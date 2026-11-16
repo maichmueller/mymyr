@@ -181,6 +181,21 @@ TEST(ChunkedStore, StatesStayInPlaceAsTheStoreGrows)
     }
 }
 
+TEST(ChunkedStore, BytesCountTheStoredStatesNotTheReservedSegments)
+{
+    // 30 chunk ids per state: the first insert reserves the first segment of id rows (1024 rows, 120 KB) and of chunks
+    ChunkedStateStore store(240);
+    const u64 empty = store.bytes();  // the two hash tables
+    std::vector<u64> w(240, 0);
+    w[0] = 1;
+    ASSERT_TRUE(store.insert(w.data(), 240).second);
+    const u64 one = store.bytes();
+    EXPECT_LT(one - empty, u64{1024} * store.chunks_per_state() * sizeof(u32) / 4);
+    w[100] = 3;
+    ASSERT_TRUE(store.insert(w.data(), 240).second);
+    EXPECT_GE(store.bytes(), one + store.chunks_per_state() * sizeof(u32));
+}
+
 TEST(ChunkedStore, FindSuccessorFindsStoredStatesOnly)
 {
     ChunkedStateStore store(24);

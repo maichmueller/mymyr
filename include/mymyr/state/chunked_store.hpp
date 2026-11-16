@@ -59,9 +59,11 @@ public:
     [[nodiscard]] u32 chunks_per_state() const noexcept { return m_nc + m_nnc; }
     [[nodiscard]] u32 size() const noexcept { return m_count; }
     [[nodiscard]] u32 num_chunks() const noexcept { return m_nchunks; }
+    /// Bytes the store has filled: the interned chunks, the two hash tables and the id rows of the stored states (a
+    /// segment of chunks or id rows is counted as it fills, not when it is reserved).
     [[nodiscard]] u64 bytes() const noexcept
     {
-        return m_chunks.capacity() * sizeof(Chunk) + m_cslot.size() * sizeof(u32) + m_ids.bytes() +
+        return m_chunks.size() * sizeof(Chunk) + m_cslot.size() * sizeof(u32) + m_ids.bytes() +
                m_sslot.size() * (sizeof(u32) + sizeof(u64));
     }
 
@@ -310,14 +312,8 @@ private:
                 m_seg[k] = std::make_unique_for_overwrite<u32[]>((u64{1} << (k_base_log + k)) * m_width);
             return row(static_cast<u32>(m_size++));
         }
-        [[nodiscard]] u64 bytes() const noexcept
-        {
-            u64 rows = 0;
-            for (u32 k = 0; k < k_segments; ++k)
-                if (m_seg[k])
-                    rows += u64{1} << (k_base_log + k);
-            return rows * m_width * sizeof(u32);
-        }
+        /// Bytes of the appended rows.
+        [[nodiscard]] u64 bytes() const noexcept { return m_size * m_width * sizeof(u32); }
 
     private:
         static constexpr u32 k_base_log = 10;
