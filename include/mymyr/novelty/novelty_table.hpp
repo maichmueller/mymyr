@@ -90,6 +90,10 @@ public:
     [[nodiscard]] u64 size() const noexcept { return m_size; }
     [[nodiscard]] u64 bytes() const noexcept { return m_slots.capacity() * sizeof(Key); }
     void clear();
+    /// Makes room for `more` keys beyond size() that then insert without a rehash. A growth fills the new slots and
+    /// moves the keys over in chunks, asking `stop` between them; once it answers true the set stays as it was and
+    /// reserve returns false.
+    bool reserve(u64 more, const std::function<bool()>& stop);
 
 private:
     [[nodiscard]] static u64 hash(Key k) noexcept { return hash::mix64(k.lo ^ hash::mix64(k.hi + 0x9E3779B97F4A7C15ULL)); }
@@ -139,6 +143,8 @@ public:
     [[nodiscard]] u64 size() const noexcept { return m_size; }
     [[nodiscard]] u64 bytes() const noexcept { return m_slots.capacity() * sizeof(u64); }
     void clear();
+    /// As TupleSet::reserve.
+    bool reserve(u64 more, const std::function<bool()>& stop);
 
 private:
     void rehash(usize n);
@@ -297,6 +303,8 @@ private:
     static bool test_generic(Self& self, const u64* parent, u32 np, const u64* succ, u32 ns, std::span<const u32> add, Scratch& s);
 
     void grow(u32 atoms);
+    // mark_state with a stop: room in each sparse level for the tuples that contain one more atom besides `others`
+    bool make_room(u32 others, const std::function<bool()>& stop);
     [[nodiscard]] TupleSet::Key pack(const u32* sorted, u32 j) const noexcept;
     [[nodiscard]] u64 binom(u32 a, u32 i) const noexcept { return m_binom[static_cast<usize>(i) * m_cap + a]; }
     [[nodiscard]] u64 rank(const u32* sorted, u32 j) const noexcept

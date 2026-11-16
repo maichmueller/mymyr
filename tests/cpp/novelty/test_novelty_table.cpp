@@ -276,4 +276,38 @@ TEST(NoveltyTable, MarkingAStateAsksItsStopAndMarksTheSameTuples)
     }
 }
 
+TEST(NoveltyTable, SparseSetsGrowAheadOrStayAsTheyWere)
+{
+    RankSet ranks;
+    TupleSet packed;
+    for (u64 k = 0; k < 1000; ++k)
+    {
+        ranks.insert(k * 7919);
+        packed.insert({k * 7919, k});
+    }
+    const u64 rank_bytes = ranks.bytes(), packed_bytes = packed.bytes();
+    // a growth to 2^21 slots asks its stop between chunks: answered at once, nothing changes
+    u32 asked = 0;
+    EXPECT_FALSE(ranks.reserve((u64{1} << 20) - 1000, [&] { return ++asked, true; }));
+    EXPECT_FALSE(packed.reserve((u64{1} << 20) - 1000, [&] { return ++asked, true; }));
+    EXPECT_EQ(asked, 2u);
+    EXPECT_EQ(ranks.bytes(), rank_bytes);
+    EXPECT_EQ(packed.bytes(), packed_bytes);
+    // answered never: the keys are found again and the reserved keys insert without a further growth
+    EXPECT_TRUE(ranks.reserve((u64{1} << 20) - 1000, [] { return false; }));
+    EXPECT_TRUE(packed.reserve((u64{1} << 20) - 1000, [] { return false; }));
+    EXPECT_EQ(ranks.bytes(), (u64{1} << 21) * sizeof(u64));
+    EXPECT_EQ(packed.size(), 1000u);
+    for (u64 k = 0; k < 1000; ++k)
+    {
+        ASSERT_TRUE(ranks.contains(k * 7919));
+        ASSERT_TRUE(packed.contains({k * 7919, k}));
+    }
+    const u64 grown = packed.bytes();
+    for (u64 k = 1000; k < 1000 + (u64{1} << 20) - 1000; ++k)
+        packed.insert({k * 7919, k});
+    EXPECT_EQ(packed.bytes(), grown);
+    EXPECT_TRUE(ranks.reserve(10, [] { return true; }));  // room already: no growth, no question
+}
+
 }  // namespace
