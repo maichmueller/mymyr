@@ -12,6 +12,9 @@ namespace mymyr::novelty
 {
 namespace
 {
+/// Tuples mark_state marks between two questions to its stop (a sparse tuple costs up to about 0.1 us).
+constexpr u64 k_mark_poll_tuples = u64{1} << 16;
+
 u32 round64(u64 n) { return static_cast<u32>(std::min<u64>((n + 63) / 64 * 64, u64{1} << 31)); }
 
 /// Bytes of a dense level j over cap atoms (level 2: the cap x cap matrix; j >= 3: C(cap, j) bits), saturating.
@@ -342,26 +345,63 @@ void NoveltyTable::clear()
     }
 }
 
-bool NoveltyTable::mark_state(const u64* w, u32 n)
+bool NoveltyTable::mark_state(const u64* w, u32 n, const std::function<bool()>& stop)
 {
     std::vector<u32> atoms;
     bits::for_each(w, n, [&](u64 b) { atoms.push_back(static_cast<u32>(b)); });
     if (!atoms.empty())
         reserve(atoms.back() + 1);
+    const u32 na = static_cast<u32>(atoms.size());
+    // the tuples of a state with a atoms (sizes 2..k) that contain its smallest atom: C(a - 1, 1) + ... + C(a - 1, k - 1)
+    auto with_smallest = [&](u32 a) -> u64
+    {
+        u64 total = 0, c = 1;
+        for (u32 j = 1; j < m_k && j < a; ++j)
+        {
+            c = std::min<u64>(c * (a - j) / j, u64{1} << 40);
+            total += c;
+        }
+        return total;
+    };
     bool novel = false;
     if (m_k == 1)
     {
         novel = any_new1(atoms);
         mark1(atoms);
     }
-    else if (m_k == 2 && m_dense2)
+    else if (!stop || with_smallest(na) * na <= k_mark_poll_tuples)
     {
-        // every atom is "added" relative to the empty state
-        novel = test_dense2<false>(w, n, atoms);
-        mark_dense2(w, n, atoms);
+        if (m_k == 2 && m_dense2)
+        {
+            // every atom is "added" relative to the empty state
+            novel = test_dense2<false>(w, n, atoms);
+            mark_dense2(w, n, atoms);
+        }
+        else
+            novel = test_generic<true>(*this, nullptr, 0, w, n, atoms, m_scratch);
     }
     else
-        novel = test_generic<true>(*this, nullptr, 0, w, n, atoms, m_scratch);
+    {
+        // atom by atom from the largest: each step adds the next smaller atom to the atoms marked so far and marks the
+        // tuples that contain it (it is the smallest, so the enumeration visits only those), which are the tuples
+        // of the state once every atom is in
+        std::vector<u64> prev(n, 0), cur(n, 0);
+        u64 since = 0;
+        for (u32 i = na; i-- > 0;)
+        {
+            const u32 a = atoms[i];
+            bits::set(cur.data(), a);
+            novel = test<true>(prev.data(), n, cur.data(), n, std::span<const u32>(&atoms[i], 1)) || novel;
+            bits::set(prev.data(), a);
+            since += with_smallest(na - i) + 1;
+            if (since >= k_mark_poll_tuples)
+            {
+                since = 0;
+                if (stop())
+                    break;
+            }
+        }
+    }
     return novel;
 }
 }  // namespace mymyr::novelty

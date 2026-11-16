@@ -31,6 +31,7 @@
 #include "mymyr/core/types.hpp"
 
 #include <array>
+#include <functional>
 #include <span>
 #include <vector>
 
@@ -185,8 +186,11 @@ public:
     }
 
     // --------------------------------------------------------------------------------------------- states
-    /// Marks every tuple of the state (words w, n words; slots < capacity()). Returns whether one was unseen.
-    bool mark_state(const u64* w, u32 n);
+    /// Marks every tuple of the state (words w, n words; slots < capacity()). Returns whether one was unseen. A large
+    /// state at a high arity has many tuples (thousands of atoms at arity 2 take seconds); `stop`, when set, is asked
+    /// every few ten thousand tuples whether to give up. Once it answers true the marking ends there: the table then
+    /// holds some of the tuples, and only a search that ends should go on to use it.
+    bool mark_state(const u64* w, u32 n, const std::function<bool()>& stop = {});
     /// Whether a tuple has been marked: `sorted` holds 1..arity() distinct slots in ascending order, each below
     /// capacity(). Read-only.
     [[nodiscard]] bool seen(std::span<const u32> sorted) const noexcept;

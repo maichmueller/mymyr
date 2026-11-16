@@ -256,7 +256,6 @@ void run_pass(Context& c, StateView root, const GoalTest& goal, const PassSpec& 
     {
         table.emplace(k, std::max<u32>(task.atoms().max_fluent_slots(), 1), o.tables);
         table->reserve(std::max<u32>(task.atoms().fluent_slots(), 1));
-        table->mark_state(root.w, root.nw);
     }
     SeenStates seen;
     const mymyr::detail::DisposeOnExit drop(tree, seen);  // however the pass ends
@@ -796,9 +795,14 @@ void run_pass(Context& c, StateView root, const GoalTest& goal, const PassSpec& 
         return !relaxed || select_relaxed();
     };
 
+    // the root's tuples (seconds for a large root at a high arity): the time, the token and the memory budget end the
+    // pass meanwhile
+    if (table)
+        table->mark_state(root.w, root.nw, interrupted);
+
     bool layer_start = true;  // the root's layer, then each layer after the boundary
     bool root_layer = true;
-    for (u32 step = 0;; ++step)
+    for (u32 step = 0; !stop; ++step)
     {
         u32 id = step;
         if (lo)

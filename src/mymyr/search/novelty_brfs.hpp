@@ -1302,10 +1302,11 @@ public:
     {
         m_table.reserve(std::max<u32>(task.atoms().fluent_slots(), 1));
     }
-    bool init(const u64* w, u32 n, const std::function<bool()>&)
+    /// Marks the start state's tuples; it gives up when `stop` says so, and the pass then ends.
+    bool init(const u64* w, u32 n, const std::function<bool()>& stop)
     {
         reserve_words(n);
-        m_table.mark_state(w, n);
+        m_table.mark_state(w, n, stop);
         return true;  // as search::iw(): the start state always enters
     }
     void begin(const u64*, u32) {}

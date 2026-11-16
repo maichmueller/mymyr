@@ -198,6 +198,13 @@ public:
             usize until_poll = k_poll_bindings;
             auto buffer = [&]() -> bool
             {
+                if constexpr (polled)
+                    if (m_rows.size() + arity > m_rows.capacity())  // the growth copies every row so far: ask first
+                    {
+                        until_poll = k_poll_bindings;
+                        if (stop())
+                            return false;
+                    }
                 const ObjectId* b = m_e.bind();
                 for (u32 i = 0; i < arity; ++i)
                     m_rows.push_back(b[i].v);
@@ -219,13 +226,21 @@ public:
             ObjectId* bind = m_e.bind();
             if (arity * m_pack_bits <= 64)
             {
-                m_keys.resize(n);
-                for (usize r = 0; r < n; ++r)
+                m_keys.clear();
+                m_keys.reserve(n);
+                for (usize r0 = 0; r0 < n; r0 += k_poll_bindings)
                 {
-                    u64 k = 0;
-                    for (u32 i = 0; i < arity; ++i)
-                        k = (k << m_pack_bits) | m_rows[r * arity + i];
-                    m_keys[r] = k;
+                    if constexpr (polled)
+                        if (r0 != 0 && stop())
+                            return false;
+                    const usize r1 = std::min(n, r0 + k_poll_bindings);
+                    for (usize r = r0; r < r1; ++r)
+                    {
+                        u64 k = 0;
+                        for (u32 i = 0; i < arity; ++i)
+                            k = (k << m_pack_bits) | m_rows[r * arity + i];
+                        m_keys.push_back(k);
+                    }
                 }
                 if (!sort_keys(arity * m_pack_bits, stop))
                     return false;

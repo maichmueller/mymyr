@@ -220,4 +220,60 @@ TEST(NoveltyTable, PairNoveltyNeedsANewPair)
     EXPECT_TRUE(t.test<true>(p.data(), 4, d.data(), 4, add4));
     EXPECT_FALSE(t.test<false>(p.data(), 4, d.data(), 4, add4));
 }
+TEST(NoveltyTable, MarkingAStateAsksItsStopAndMarksTheSameTuples)
+{
+    // large enough states that the marking asks its stop: 400 atoms at arity 2, 120 at arity 3 (dense and sparse)
+    struct Shape
+    {
+        u32 k, atoms;
+        u64 dense_bytes;
+    };
+    for (const Shape c : {Shape{2, 400, u64{256} << 20}, Shape{2, 400, 0}, Shape{3, 120, u64{256} << 20}, Shape{3, 120, 0}})
+    {
+        SCOPED_TRACE("k " + std::to_string(c.k) + " dense " + std::to_string(c.dense_bytes));
+        std::mt19937_64 rng(c.k * 7 + c.dense_bytes);
+        std::vector<u32> atoms;
+        for (u32 a = 0; a < 1000; ++a)
+            if (rng() % 1000 < c.atoms)
+                atoms.push_back(a);
+        const u32 nw = 16;
+        const std::vector<u64> w = words_of(atoms, nw);
+        const TableOptions opt{.max_dense_bytes = c.dense_bytes};
+        NoveltyTable plain(c.k, 1000, opt), polled(c.k, 1000, opt), cut(c.k, 1000, opt);
+        for (NoveltyTable* t : {&plain, &polled, &cut})
+            t->reserve(1000);
+        u32 asked = 0;
+        EXPECT_TRUE(plain.mark_state(w.data(), nw));
+        EXPECT_TRUE(polled.mark_state(w.data(), nw, [&] { return ++asked, false; }));
+        EXPECT_GT(asked, 0u);
+        EXPECT_FALSE(polled.mark_state(w.data(), nw, [] { return false; }));  // every tuple seen
+        // the tuples of the state, and pairs and triples with an atom outside it
+        const u32 n = static_cast<u32>(atoms.size());
+        for (u32 i = 0; i < n; ++i)
+            for (u32 j = i + 1; j < n; ++j)
+            {
+                ASSERT_TRUE(polled.seen(std::vector<u32>{atoms[i], atoms[j]}));
+                if (c.k == 3)
+                {
+                    for (u32 l = j + 1; l < n; ++l)
+                        ASSERT_TRUE(polled.seen(std::vector<u32>{atoms[i], atoms[j], atoms[l]}));
+                }
+            }
+        for (u32 r = 0; r < 2000; ++r)
+        {
+            std::vector<u32> t{static_cast<u32>(rng() % 1000), static_cast<u32>(rng() % 1000), static_cast<u32>(rng() % 1000)};
+            t.resize(2 + r % (c.k - 1));
+            std::sort(t.begin(), t.end());
+            if (std::adjacent_find(t.begin(), t.end()) != t.end())
+                continue;
+            ASSERT_EQ(polled.seen(t), plain.seen(t));
+        }
+        // a stop that answers at once ends the marking: part of the tuples stay unmarked
+        u32 cut_asked = 0;
+        cut.mark_state(w.data(), nw, [&] { return ++cut_asked, true; });
+        EXPECT_EQ(cut_asked, 1u);
+        EXPECT_FALSE(cut.seen(std::vector<u32>{atoms[0], atoms[1]}));
+    }
+}
+
 }  // namespace
