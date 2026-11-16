@@ -3,10 +3,9 @@
 //
 // A tree is append-only, it is read by id while it grows, and its rows can be wide (a dense task's state is a few
 // thousand words). So the store neither relocates nor re-lays out:
-//   - a doubling std::vector copies the whole tree each time it grows, in one memmove that polls no deadline or
-//     cancel. Past a job's memory limit that copy runs at swap speed: a 26 GB LIW(1) tree spent two minutes in it
-//     after its deadline had passed (blocksworld hard, 2026-11-16);
-//   - a fixed stride has to re-lay out every row when lazy slots widen the states.
+//   - a doubling std::vector would copy the whole tree each time it grows, in one memmove that polls no deadline or
+//     cancel; past a memory limit that copy runs at swap speed;
+//   - a fixed stride would have to re-lay out every row when lazy slots widen the states.
 // Instead each record is allocated contiguously in a SegmentedArena (segments double, nothing moves), at its own
 // width: [fluent words as pushed | numeric words | binding]. Rows pushed before a widening stay narrow: view()
 // reports a row at its own width (StateView equality and hashing ignore trailing zero words), and copy_row() pads it
@@ -19,6 +18,7 @@
 #include "mymyr/task/task.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cstring>
 #include <new>
@@ -185,23 +185,63 @@ private:
 /// Stores of at least this many bytes are freed off the caller's thread by dispose().
 inline constexpr u64 k_background_free_bytes = u64{256} << 20;
 
+/// The one background free a process runs at a time (dispose()).
+class BackgroundFree
+{
+public:
+    /// Claims the slot; false while another background free holds it.
+    [[nodiscard]] static bool try_begin() noexcept
+    {
+        bool expected = false;
+        return flag().compare_exchange_strong(expected, true, std::memory_order_acq_rel);
+    }
+    /// Releases the slot.
+    static void end() noexcept { flag().store(false, std::memory_order_release); }
+    /// Whether a background free is running.
+    [[nodiscard]] static bool busy() noexcept { return flag().load(std::memory_order_acquire); }
+
+private:
+    static std::atomic<bool>& flag() noexcept
+    {
+        static std::atomic<bool> f{false};
+        return f;
+    }
+};
+
 /// Drops `store`. Returning a large tree's pages to the system (and, past a memory limit, its swap slots) takes
 /// seconds per tens of GB after the search has already stopped, so a store of at least `background_from` bytes is
-/// freed on a detached thread and the caller returns at once. A smaller one, or one no thread could be started for,
-/// stays with the caller and is freed inline when it goes out of scope.
-inline void dispose(NodeStore&& store, u64 background_from = k_background_free_bytes) noexcept
+/// freed on a detached thread and the caller returns at once. At most one such free runs per process: a store that
+/// finds one in flight (or for which no thread could be started) is freed here, on the caller's thread, before
+/// dispose() returns, so back-to-back searches never stack the memory of several trees on top of a running search.
+/// A smaller store stays with the caller and is freed when it goes out of scope. Returns whether the store went to a
+/// background thread.
+inline bool dispose(NodeStore&& store, u64 background_from = k_background_free_bytes) noexcept
 {
     if (store.bytes() < background_from)
-        return;
-    NodeStore* owned = nullptr;
-    try
+        return false;
+    if (BackgroundFree::try_begin())
     {
-        owned = new NodeStore(std::move(store));
-        std::thread([owned] { delete owned; }).detach();
+        NodeStore* owned = nullptr;
+        try
+        {
+            owned = new NodeStore(std::move(store));
+            std::thread(
+                [owned]
+                {
+                    delete owned;
+                    BackgroundFree::end();
+                })
+                .detach();
+            return true;
+        }
+        catch (...)
+        {
+            delete owned;
+            BackgroundFree::end();
+            return false;
+        }
     }
-    catch (...)
-    {
-        delete owned;
-    }
+    NodeStore dropped(std::move(store));  // freed here, as this scope ends
+    return false;
 }
 }  // namespace mymyr::search::detail

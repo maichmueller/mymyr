@@ -397,7 +397,9 @@ expansions as well (device BrFS and the numeric device A* and GBFS stop at the s
 GPU searches check `max_states`, the deadline and the cancellation between chunks, and stop once a chunk's new states
 reach `max_states`). The IW-family passes keep their trees in storage that never moves, so growing a tree costs no
 whole-tree copy between two of those checks (past a memory limit such a copy runs at swap speed), and a tree of
-256 MiB or more is freed on a background thread once the search has returned. On CPU, `goal=` accepts the task goal (`None`), a callable `state -> bool`, one
+256 MiB or more is freed on a background thread once the search has returned. At most one such free runs per process:
+a search that ends while one is still running frees its own tree before it returns, so back-to-back searches never
+hold the memory of several finished trees on top of the running one. On CPU, `goal=` accepts the task goal (`None`), a callable `state -> bool`, one
 `mymyr.formalism.GroundCondition`, or a sequence of goals. Each goal in that sequence is a `GroundCondition` or a
 sequence of ground atoms and literals; any one that holds ends the search. See [Formula values](formulas.md) for
 construction examples. CUDA multi-IW, batched IW(1) and rollouts accept `GroundCondition` goals with fluent/derived
