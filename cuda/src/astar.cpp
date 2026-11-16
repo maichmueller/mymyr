@@ -113,6 +113,8 @@ std::string best_first_unsupported(const Task& task, const DeviceBestFirstOption
         return "blocked states";
     if (so.control.observer)
         return "search observers";
+    if (so.control.budget.max_bytes != std::numeric_limits<u64>::max())
+        return "a memory budget (max_bytes)";
     if (so.evaluator)
         return "a caller-owned evaluator (the device builds its heuristic from search.heuristic)";
     if (so.weight != 1)

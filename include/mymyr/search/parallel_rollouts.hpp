@@ -35,7 +35,8 @@
 // GoalSpec::make_worker(k) the same way. If the observer's make_worker or the goal's returns null/empty for some
 // rollout, the batch runs on the calling thread alone (threads_used = 1) with every event on the root observer and
 // the shared goal test. IwOptions::successor_order is called from the workers and must be thread-safe.
-// Budgets: max_seconds spans the whole call; the other budgets apply per rollout as in iw(). A coordination
+// Budgets: max_seconds spans the whole call; max_bytes is split evenly between the threads_used rollouts that run at
+// once; the other budgets apply per rollout as in iw(). A coordination
 // (SearchControl::coordination) is rejected.
 
 #include "mymyr/search/iw.hpp"

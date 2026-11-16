@@ -86,6 +86,7 @@ void accumulate(RolloutIwStatistics& a, const RolloutIwStatistics& b)
     a.max_rollout_depth = std::max(a.max_rollout_depth, b.max_rollout_depth);
     a.tree_nodes += b.tree_nodes;
     a.seconds += b.seconds;
+    a.memory_bytes = std::max(a.memory_bytes, b.memory_bytes);  // a round's tree is freed before the next one
 }
 
 void add_stats(SearchStatistics& a, const SearchStatistics& b)
@@ -189,6 +190,8 @@ PortfolioResult atomic_goal_portfolio(const Task& task, const PortfolioOptions& 
     if (root)
         root->on_start(start);
 
+    // max_bytes bounds the workers running at once together: each holds at most its share
+    u64 worker_bytes = control.budget.max_bytes;
     auto run_certifier = [&]
     {
         const WorkspaceLease lease = task.workspace();
@@ -197,6 +200,7 @@ PortfolioResult atomic_goal_portfolio(const Task& task, const PortfolioOptions& 
         const detail::BlockedSet blocked(control.blocked_states);
         SearchControl cc;
         cc.budget = control.budget;
+        cc.budget.max_bytes = worker_bytes;
         cc.budget.max_expanded = std::numeric_limits<u64>::max();  // the total cap is the coordination's
         cc.budget.max_seconds = std::numeric_limits<double>::infinity();
         cc.cancel = control.cancel;
@@ -230,6 +234,7 @@ PortfolioResult atomic_goal_portfolio(const Task& task, const PortfolioOptions& 
                                                                 : o.rollout_orderings[offset % o.rollout_orderings.size()];
         RolloutIwOptions ro;
         ro.control.budget = control.budget;
+        ro.control.budget.max_bytes = worker_bytes;
         ro.control.budget.max_expanded = std::numeric_limits<u64>::max();
         ro.control.cancel = control.cancel;
         ro.control.goal = goal_of(k);
@@ -287,6 +292,8 @@ PortfolioResult atomic_goal_portfolio(const Task& task, const PortfolioOptions& 
     if (!safe)
         T = 1;
     result.threads_used = T;
+    if (worker_bytes != std::numeric_limits<u64>::max())
+        worker_bytes /= std::max(T, 1u);
     if (T <= 1)
     {
         // serial: every worker to completion in order, the certifier first

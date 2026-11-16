@@ -84,6 +84,15 @@ void run_ordered_pass(Context& c, StateView root, const GoalTest& goal, bool roo
     std::vector<u8> taken;
     u32 layer_begin = 0, layer_end = 1;
     bool stop = false;
+    // what the pass holds (Budget::max_bytes, the pass's memory_bytes): the novelty table, and the nodes: the tree,
+    // the root's seen successors and the transitions of the layer being ordered
+    auto node_bytes = [&]() -> u64
+    {
+        return nodes.bytes() + map_bytes(root_seen) + cands.capacity() * sizeof(Candidate) +
+               (words.capacity() + adds_buf.capacity() + parent_words.capacity()) * sizeof(u64) +
+               binding.capacity() * sizeof(ObjectId) + views.capacity() * sizeof(LayerTransition);
+    };
+    auto held = [&] { return table.bytes() + node_bytes(); };
 
     auto discard_pending = [&]()
     {
@@ -125,6 +134,12 @@ void run_ordered_pass(Context& c, StateView root, const GoalTest& goal, bool roo
             if (cancel.requested())
             {
                 finish(SearchStatus::Cancelled);
+                stop = true;
+                break;
+            }
+            if (out_of_memory(budget, held))
+            {
+                finish(SearchStatus::OutOfMemory);
                 stop = true;
                 break;
             }
@@ -186,9 +201,11 @@ void run_ordered_pass(Context& c, StateView root, const GoalTest& goal, bool roo
                 {
                     // the time and the token inside the expansion, every k_check_transitions transitions
                     if (st.generated % k_check_transitions == k_check_transitions - 1 &&
-                        (c.out_of_time() || cancel.requested()))
+                        (c.out_of_time() || cancel.requested() || out_of_memory(budget, held)))
                     {
-                        finish(c.out_of_time() ? SearchStatus::OutOfTime : SearchStatus::Cancelled);
+                        finish(c.out_of_time()      ? SearchStatus::OutOfTime
+                               : cancel.requested() ? SearchStatus::Cancelled
+                                                    : SearchStatus::OutOfMemory);
                         stop = true;
                         return false;
                     }
@@ -358,7 +375,7 @@ void run_ordered_pass(Context& c, StateView root, const GoalTest& goal, bool roo
     if (!status_set)
         st.status = SearchStatus::Exhausted;
     out.table_bytes = table.bytes();
-    out.node_bytes = nodes.bytes();
+    out.node_bytes = node_bytes();
     if (sink)
     {
         nodes.release(*sink);

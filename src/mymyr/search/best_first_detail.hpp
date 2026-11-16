@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstring>
 #include <format>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <span>
@@ -852,16 +853,19 @@ public:
     {
         return m_has_blocked && m_blocked.find({w, n, num, nn}).valid();
     }
-    /// Budget, time, cancellation and progress, once per expansion. False (and r.status set) to stop.
+    /// The bytes the running search holds (Budget::max_bytes; the search's memory_bytes): set by each search once its
+    /// store, nodes and open lists exist, and reset before they go.
+    std::function<u64()> held;
+    /// Budget, memory, time, cancellation and progress, once per expansion. False (and r.status set) to stop.
     bool keep_going();
-    /// Inside an expansion, before a transition: the time and the cancellation every k_check_transitions transitions.
-    /// False (and r.status set) to stop.
+    /// Inside an expansion, before a transition: the time, the cancellation and the memory every k_check_transitions
+    /// transitions. False (and r.status set) to stop.
     bool keep_generating()
     {
         if (++m_transitions != k_check_transitions) [[likely]]
             return true;
         m_transitions = 0;
-        return check_time_and_token();
+        return check_time_and_token() && check_memory();
     }
     /// The task's goal has a false static literal.
     [[nodiscard]] bool unsolvable() const;
@@ -887,6 +891,7 @@ public:
 
 private:
     bool check_time_and_token();
+    bool check_memory();
 
     std::unique_ptr<heuristics::Heuristic> m_owned;
     std::unique_ptr<heuristics::ActionCosts> m_costs;
@@ -902,6 +907,19 @@ private:
     std::vector<StateView> m_batch;
     std::vector<u32> m_batch_index;
     std::vector<f64> m_batch_h;
+};
+
+/// Points Context::held at a search's memory while the search runs.
+class HeldScope
+{
+public:
+    HeldScope(Context& c, std::function<u64()> held) : m_c(c) { m_c.held = std::move(held); }
+    ~HeldScope() { m_c.held = nullptr; }
+    HeldScope(const HeldScope&) = delete;
+    HeldScope& operator=(const HeldScope&) = delete;
+
+private:
+    Context& m_c;
 };
 
 /// A metric value for an error message (shortest round-trip form).

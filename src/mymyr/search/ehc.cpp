@@ -70,6 +70,7 @@ public:
 
     Outcome run()
     {
+        const HeldScope held_scope(m_c, [this] { return bytes(); });
         Outcome out;
         const StateView s0 = m_c.start.view();
         m_root = m_store.insert(s0).first;
@@ -132,11 +133,18 @@ private:
         Stop,      // solved, or stopped by a budget (the status is set)
     };
 
+    /// The bytes hill-climbing holds (Budget::max_bytes, memory_bytes): the states every lookahead shares, their
+    /// visits and the lookahead's queue.
+    [[nodiscard]] u64 bytes() const noexcept
+    {
+        return m_store.bytes() + m_visits.capacity() * sizeof(Visit) + m_bind.capacity() * sizeof(ObjectId) +
+               m_status.capacity() * 8 + m_queue.capacity() * 4 + m_seen.capacity() * 4;
+    }
+
     Outcome& done(Outcome& out)
     {
         out.states = m_store.size();
-        out.bytes = m_store.bytes() + m_visits.capacity() * sizeof(Visit) + m_bind.capacity() * sizeof(ObjectId) +
-                    m_status.capacity() * 8 + m_queue.capacity() * 4 + m_seen.capacity() * 4;
+        out.bytes = bytes();
         m_st.expanded = m_r.stats.expanded;
         m_st.evaluations = m_r.evaluations;
         return out;

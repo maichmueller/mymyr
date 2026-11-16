@@ -240,6 +240,7 @@ public:
         return k_none;
     }
     void insert(StateView s, u32 id) { m_map.emplace(s.hash(), id); }
+    [[nodiscard]] u64 bytes() const noexcept { return map_bytes(m_map); }
 
 private:
     std::unordered_multimap<u64, u32> m_map;
@@ -308,6 +309,20 @@ void run_pass(Context& c, StateView root, const GoalTest& goal, const PassSpec& 
     std::vector<u8> closed;
     usize lpos = 0;
     bool truncated = false;
+    // what the pass holds (Budget::max_bytes, the pass's memory_bytes): the novelty table (and the IW(1) action
+    // filter) and the nodes: the tree, the seen states and the layers
+    auto table_bytes = [&]() -> u64
+    {
+        u64 b = table ? table->bytes() : 0;
+        if constexpr (Filtering)
+            b += actions ? actions->bytes() : 0;
+        return b;
+    };
+    auto node_bytes = [&]() -> u64
+    {
+        return tree.bytes() + seen.bytes() + (layer.capacity() + next_layer.capacity()) * sizeof(u32) + closed.capacity();
+    };
+    auto held = [&] { return table_bytes() + node_bytes(); };
     // an entry of the next layer; false stops the expansion (the next layer is full)
     auto enter = [&](u32 node) -> bool
     {
@@ -372,6 +387,8 @@ void run_pass(Context& c, StateView root, const GoalTest& goal, const PassSpec& 
             finish(SearchStatus::OutOfTime);
         else if (cancel.requested())
             finish(SearchStatus::Cancelled);
+        else if (out_of_memory(budget, held))
+            finish(SearchStatus::OutOfMemory);
         else
             return false;
         stop = true;
@@ -632,6 +649,11 @@ void run_pass(Context& c, StateView root, const GoalTest& goal, const PassSpec& 
             finish(SearchStatus::Cancelled);
             return false;
         }
+        if (out_of_memory(budget, held))
+        {
+            finish(SearchStatus::OutOfMemory);
+            return false;
+        }
         const u32 W = tree.stride();
         tree.copy_row(e, cur);
         const u32 n = bits::trimmed_size(cur.data(), W);
@@ -863,6 +885,11 @@ void run_pass(Context& c, StateView root, const GoalTest& goal, const PassSpec& 
         if (cancel.requested())
         {
             finish(SearchStatus::Cancelled);
+            break;
+        }
+        if (out_of_memory(budget, held))
+        {
+            finish(SearchStatus::OutOfMemory);
             break;
         }
         const u32 W = tree.stride();
@@ -1138,10 +1165,8 @@ void run_pass(Context& c, StateView root, const GoalTest& goal, const PassSpec& 
         st.status = SearchStatus::Exhausted;
     if (beam)
         st.generated_in_tree -= next_layer.size();  // candidates of a next layer that was never selected
-    out.table_bytes = table ? table->bytes() : 0;
-    if constexpr (Filtering)
-        out.table_bytes += actions ? actions->bytes() : 0;
-    out.node_bytes = tree.bytes();
+    out.table_bytes = table_bytes();
+    out.node_bytes = node_bytes();
     if (sink)
     {
         if (beam)

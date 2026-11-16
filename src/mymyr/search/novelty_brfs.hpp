@@ -107,11 +107,7 @@ public:
                            }
                            if (m_co)
                            {
-                               if (m_rows.size() <= a)
-                                   m_rows.resize(a + 1);
-                               std::vector<u64>& row = m_rows[a];
-                               if (row.size() < n)
-                                   row.resize(n, 0);
+                               std::vector<u64>& row = co_row(static_cast<u32>(a), n);
                                for (u32 i = 0; i < n; ++i)
                                    row[i] |= w[i];
                            }
@@ -193,10 +189,8 @@ public:
     [[nodiscard]] const std::vector<std::vector<u64>>& co_occurrence() const noexcept { return m_rows; }
     [[nodiscard]] u64 bytes() const noexcept
     {
-        u64 b = m_store.bytes() + m_reached.capacity() * 8 + m_first_achiever.capacity() * 4;
-        for (const auto& r : m_rows)
-            b += r.capacity() * 8;
-        return b;
+        return m_store.bytes() + m_reached.capacity() * 8 + m_first_achiever.capacity() * 4 +
+               m_rows.capacity() * sizeof(std::vector<u64>) + m_row_bytes;
     }
 
 private:
@@ -207,7 +201,11 @@ private:
             m_rows.resize(a + 1);
         std::vector<u64>& row = m_rows[a];
         if (row.size() < n)
+        {
+            m_row_bytes -= row.capacity() * 8;
             row.resize(n, 0);
+            m_row_bytes += row.capacity() * 8;
+        }
         return row;
     }
 
@@ -216,6 +214,7 @@ private:
     std::vector<u64> m_reached, m_reached_derived;
     std::vector<u32> m_first_achiever;
     std::vector<std::vector<u64>> m_rows;
+    u64 m_row_bytes = 0;  // the capacities of m_rows' rows
     std::vector<u32> m_pending;
 };
 
@@ -308,6 +307,7 @@ public:
         return k_no_node;
     }
     void insert(const u64* w, u32 n, u32 id) { m_map.emplace(hash::state_words(w, n), id); }
+    [[nodiscard]] u64 bytes() const noexcept { return map_bytes(m_map); }
 
 private:
     std::unordered_multimap<u64, u32> m_map;
@@ -443,6 +443,21 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
     std::vector<u64> words, child, view_scratch;
     std::vector<u32> add;
     bool stop = false, status_set = false, truncated = false;
+    // what the pass holds (Budget::max_bytes, the pass's memory_bytes): the pruner's tables (and the IW(1) action
+    // filter), and the nodes: the tree, the seen states, the layers and the state tracker
+    auto table_bytes = [&]() -> u64
+    {
+        u64 b = pruner.bytes();
+        if constexpr (Filtering)
+            b += actions ? actions->bytes() : 0;
+        return b;
+    };
+    auto node_bytes = [&]() -> u64
+    {
+        return tree.bytes() + seen.bytes() + (cur.capacity() + next.capacity()) * sizeof(u32) +
+               (env.tracker ? env.tracker->bytes() : 0);
+    };
+    auto held = [&] { return table_bytes() + node_bytes(); };
     auto finish = [&](SearchStatus s)
     {
         st.status = s;
@@ -637,6 +652,11 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
         if (env.cancelled())
         {
             finish(SearchStatus::Cancelled);
+            return false;
+        }
+        if (out_of_memory(budget, held))
+        {
+            finish(SearchStatus::OutOfMemory);
             return false;
         }
         if (tree.closed(e))
@@ -898,6 +918,11 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
             finish(SearchStatus::Cancelled);
             break;
         }
+        if (out_of_memory(budget, held))
+        {
+            finish(SearchStatus::OutOfMemory);
+            break;
+        }
         if (tree.closed(id))
             continue;
         tree.close(id);
@@ -1120,9 +1145,9 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
                 return false;
             if (st.generated % k_check_transitions != 0) [[likely]]
                 return true;
-            if (!env.out_of_time() && !env.cancelled())
+            if (!env.out_of_time() && !env.cancelled() && !out_of_memory(budget, held))
                 return true;
-            finish(env.out_of_time() ? SearchStatus::OutOfTime : SearchStatus::Cancelled);
+            finish(env.out_of_time() ? SearchStatus::OutOfTime : env.cancelled() ? SearchStatus::Cancelled : SearchStatus::OutOfMemory);
             stop = true;
             return false;
         };
@@ -1152,10 +1177,8 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
     }
     if (beam)
         st.generated_in_tree -= next.size();  // candidates of a next layer that was never selected
-    out.table_bytes = pruner.bytes();
-    if constexpr (Filtering)
-        out.table_bytes += actions ? actions->bytes() : 0;
-    out.node_bytes = tree.bytes();
+    out.table_bytes = table_bytes();
+    out.node_bytes = node_bytes();
     if (sink)
     {
         if (beam)

@@ -202,6 +202,8 @@ bool Context::keep_going()
     }
     if ((m_tick++ & 7) == 0 && !check_time_and_token())
         return false;
+    if (!check_memory())
+        return false;
     if (obs && r.stats.expanded >= m_next_progress)
     {
         m_next_progress = r.stats.expanded + std::max<u64>(1, o.control.progress_interval);
@@ -228,6 +230,19 @@ bool Context::check_time_and_token()
         return false;
     }
     return true;
+}
+
+bool Context::check_memory()
+{
+    const u64 limit = o.control.budget.max_bytes;
+    if (limit == std::numeric_limits<u64>::max())
+        return true;
+    if (!held)
+        throw std::logic_error("mymyr " + r.algorithm + ": the search does not measure its memory (max_bytes)");
+    if (held() < limit)
+        return true;
+    r.status = SearchStatus::OutOfMemory;
+    return false;
 }
 
 void Context::solved(const Nodes& nodes, u32 id, StateView goal, bool cheapest)

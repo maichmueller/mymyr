@@ -235,6 +235,10 @@ ParallelRolloutsResult find_rollouts_parallel(const Task& task, const ParallelRo
     if (!safe)
         T = 1;
     out.threads_used = T;
+    // max_bytes bounds the rollouts running at once together: each holds at most its share
+    SearchControl worker_control = control;
+    if (worker_control.budget.max_bytes != std::numeric_limits<u64>::max())
+        worker_control.budget.max_bytes /= std::max(T, 1u);
 
     const State start = o.iw.start ? *o.iw.start : task.initial_state();
     const double secs = control.budget.max_seconds;
@@ -251,7 +255,7 @@ ParallelRolloutsResult find_rollouts_parallel(const Task& task, const ParallelRo
         const GoalSpec& spec = worker_goals.empty() ? control.goal : worker_goals[k];
         const detail::GoalTest goal = detail::GoalTest::from_spec(task, spec);
         const detail::BlockedSet blocked(control.blocked_states);
-        detail::Env env(task, succ, goal, blocked, control);
+        detail::Env env(task, succ, goal, blocked, worker_control);
         env.obs = worker_obs[k] ? worker_obs[k].get() : root;
         env.root = nullptr;  // lifecycle events are replayed on the calling thread
         env.coord = nullptr;

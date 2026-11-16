@@ -79,10 +79,12 @@ struct AStarEager
         Transitions tr;
         Cur cur;
         std::vector<u64> next;
+        auto held = [&]() -> u64 { return store.bytes() + nodes.bytes() + open.bytes() + goals.bytes(); };
+        const HeldScope held_scope(c, held);
         auto finish = [&]
         {
             r.queue = queue_name(open, goals);
-            c.finish(store.size(), store.bytes() + nodes.bytes() + open.bytes() + goals.bytes());
+            c.finish(store.size(), held());
         };
 
         const StateView s0 = c.start.view();
@@ -272,10 +274,12 @@ struct AStarLazy
         Transitions tr;
         Cur cur;
         std::vector<u64> next;
+        auto held = [&]() -> u64 { return store.bytes() + nodes.bytes() + open.bytes() + goals.bytes(); };
+        const HeldScope held_scope(c, held);
         auto finish = [&]
         {
             r.queue = queue_name(open, goals);
-            c.finish(store.size(), store.bytes() + nodes.bytes() + open.bytes() + goals.bytes());
+            c.finish(store.size(), held());
         };
 
         const StateView s0 = c.start.view();

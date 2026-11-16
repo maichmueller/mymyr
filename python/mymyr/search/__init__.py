@@ -128,7 +128,10 @@ run at once on one task (free-threaded CPython). Common keyword arguments:
   its parent's expansion, so it never stores more. The deadline and the cancellation are checked inside expansions
   too. Budgets bound the whole search: every pass of an IW or LIW ladder, every SIW subproblem and every anytime
   iteration together; iw, siw, liw, find_rollouts_parallel and anytime_astar take ``max_expanded_local``, the
-  expansions of each pass alone;
+  expansions of each pass alone. ``max_bytes`` (every search but brfs) bounds the memory a search holds at once, as
+  ``stats.memory_bytes`` counts it, checked where the deadline is: the search stops with OUT_OF_MEMORY, and each pass of
+  a ladder, SIW subproblem and anytime iteration gets all of it, and the parallel searches split it evenly between
+  the workers that run at once;
 - ``cancel``: a :class:`CancelToken`; ``token.request()`` from any thread stops the search (status CANCELLED);
 - ``goal``: ``None`` (the task's goal), a callable ``state -> bool``, a :class:`mymyr.GroundCondition`, or a sequence
   of goals, each a GroundCondition or a sequence of ground literals and atoms (anything ``task.ground_condition``

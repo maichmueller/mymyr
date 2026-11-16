@@ -387,9 +387,9 @@ fact landmark can differ. To keep a computed index exactly, pickle the graph (or
 
 ## Goals, budgets and callbacks
 
-Common search options include `start=`, `goal=`, `blocked_states=`, `max_states=`, `max_expanded=`, `max_depth=` and
-`max_seconds=`. Budgets bound the whole search, every pass of an IW ladder, every SIW subproblem and every anytime
-iteration together; the searches made of several passes take `max_expanded_local=` for the expansions of each pass
+Common search options include `start=`, `goal=`, `blocked_states=`, `max_states=`, `max_expanded=`, `max_depth=`,
+`max_seconds=` and `max_bytes=`. Budgets bound the whole search, every pass of an IW ladder, every SIW subproblem
+and every anytime iteration together (`max_bytes=` excepted, see below); the searches made of several passes take `max_expanded_local=` for the expansions of each pass
 ([API conventions](conventions.md)). `max_states=` counts the states a search stores, the start state included (IW:
 the nodes of the passes' trees): the search stops with `OUT_OF_STATES` at the new state that fills them, inside its parent's expansion, so it
 never stores more ([API conventions](conventions.md)); the deadline and the cancellation are checked inside
@@ -401,7 +401,18 @@ state as the list of its true atoms when that is smaller than its words (in dens
 words: 600 true atoms of 200,000 take about 1.2 KB instead of 25 KB), and a tree of
 256 MiB or more is freed on a background thread once the search has returned. At most one such free runs per process:
 a search that ends while one is still running frees its own tree before it returns, so back-to-back searches never
-hold the memory of several finished trees on top of the running one. On CPU, `goal=` accepts the task goal (`None`), a callable `state -> bool`, one
+hold the memory of several finished trees on top of the running one.
+
+`max_bytes=` (every search but `brfs`) bounds the memory a search holds at once, as `stats.memory_bytes` counts it:
+the states and tree nodes, the novelty tables, the open lists and the seen-state sets, as they are filled. It is
+checked where the deadline is, and the search then stops with `OUT_OF_MEMORY`, a status distinct from `OUT_OF_TIME`,
+`OUT_OF_STATES`, `EXHAUSTED` and `UNSOLVABLE`. Unlike the other budgets it is not consumed by earlier passes: every
+pass of a ladder, SIW subproblem and anytime iteration may hold all of it, and the parallel searches split it between
+the workers that run at once. To keep a search inside a job's memory limit, give it the limit minus what the process
+holds besides the search (the task, the interpreter, the caller's data) and a margin for what one check interval
+stores.
+
+On CPU, `goal=` accepts the task goal (`None`), a callable `state -> bool`, one
 `mymyr.formalism.GroundCondition`, or a sequence of goals. Each goal in that sequence is a `GroundCondition` or a
 sequence of ground atoms and literals; any one that holds ends the search. See [Formula values](formulas.md) for
 construction examples. CUDA multi-IW, batched IW(1) and rollouts accept `GroundCondition` goals with fluent/derived

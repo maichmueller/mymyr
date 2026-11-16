@@ -297,6 +297,8 @@ std::string multi_iw_unsupported(const Task& task, const MultiIwOptions& o)
 {
     if (std::string why = ChunkGenerator::search_unsupported(task); !why.empty())
         return why;
+    if (o.budget.max_bytes != std::numeric_limits<u64>::max())
+        return "a memory budget (max_bytes)";
     if (o.landmarks && task.numeric_slots())
         return "LIW does not support tasks with numeric fluents";
     if (o.landmarks && o.max_width > 1)

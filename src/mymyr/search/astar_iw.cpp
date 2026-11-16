@@ -60,6 +60,8 @@ void run(Context& c, const AStarIwOptions& o, AStarIwResult& r)
     std::vector<u64> next;
     Transitions tr;
     std::optional<detail::MinimumGBackend> novelty;
+    auto held = [&]() -> u64 { return store.bytes() + nodes.bytes() + open.bytes() + (novelty ? novelty->bytes() : 0); };
+    const HeldScope held_scope(c, held);
     auto finish = [&]
     {
         r.novelty.table_bytes = novelty ? novelty->bytes() : 0;

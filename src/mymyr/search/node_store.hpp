@@ -88,7 +88,7 @@ public:
     {
         const Node& x = m_nodes[id];
         const u64* r = m_rows.ptr(x.at);
-        if (s.nnum != m_NN || (m_NN && std::memcmp(r, s.num, usize{m_NN} * sizeof(u64)) != 0))
+        if (s.nnum != m_NN || !std::equal(r, r + m_NN, s.num))
             return false;
         const u64* f = r + fluent_offset(x);
         if (!(x.flags & k_compact))
@@ -175,7 +175,7 @@ public:
         const Node& x = m_nodes[id];
         std::vector<ObjectId> b(x.arity);
         if (x.arity)
-            std::memcpy(b.data(), m_rows.ptr(x.at) + m_NN, usize{x.arity} * sizeof(ObjectId));
+            std::memcpy(static_cast<void*>(b.data()), m_rows.ptr(x.at) + m_NN, usize{x.arity} * sizeof(ObjectId));
         return Action(SchemaId{static_cast<u32>(x.schema)}, std::move(b));
     }
     [[nodiscard]] std::vector<Action> plan(u32 id) const
@@ -212,7 +212,7 @@ public:
             boff[i] = binding.size();
             binding.resize(binding.size() + x.arity);
             if (x.arity)
-                std::memcpy(binding.data() + boff[i], r + m_NN, usize{x.arity} * sizeof(ObjectId));
+                std::memcpy(static_cast<void*>(binding.data() + boff[i]), r + m_NN, usize{x.arity} * sizeof(ObjectId));
         }
         sink.nodes(std::move(rows), m_W, std::move(parent), std::move(depth), std::move(schema), boff, binding);
     }

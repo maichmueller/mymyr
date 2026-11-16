@@ -15,6 +15,7 @@ option names, defaults and result shape. A function documents only where it depa
 | `max_expanded_local=` | states each pass of a search made of passes expands | `None` |
 | `max_depth=` | the length of the paths a search explores, in actions | `None` |
 | `max_seconds=` | wall time of the whole call, in seconds | `None` |
+| `max_bytes=` | bytes a search holds at once, as its `stats.memory_bytes` counts them | `None` |
 | `max_<noun>=` | any other limit (`max_width=`, `max_next_layer_states=`, `max_steps=`, ...) | `None` or a stated value |
 | `width=` | the novelty width of one pass (`iw_pass`, `astar_iw`, `abstracted_iw`, tuple graphs) | per function |
 | `max_width=` | the largest novelty width of an IW ladder (`iw`, `siw`, rollouts) | per function |
@@ -25,17 +26,25 @@ option names, defaults and result shape. A function documents only where it depa
 
 The thread count never changes a result unless the function says so (the relaxed survivors-only beam does). Seeds are
 integers in `[0, 2**64)`. `max_states` and `max_expanded` end a search with `OUT_OF_STATES`, `max_seconds` with
-`OUT_OF_TIME`; `max_depth` leaves deeper states unexpanded, so a search that runs out of shallower ones ends with
-`EXHAUSTED`. `max_states`, `max_expanded` and `max_seconds` bound the whole search: a search made of passes (the
-ladders of `iw`, `liw` and each rollout of `find_rollouts_parallel`, the subproblems of `siw`, the iterations of
-`anytime_astar`, the fallback of `ehc`) hands each pass what the earlier passes left, and ends with `OUT_OF_STATES`
-when nothing is left. Those with several passes of their own (`iw`, `siw`, `liw`, `find_rollouts_parallel`,
-`anytime_astar`) also take `max_expanded_local=`, the expansions of each pass alone; `max_depth` applies within each
-pass. A budget stops a search when it is reached, exactly: the new state that makes the store hold
-`max_states` states stops the search inside its parent's expansion, so a stopped search holds exactly
+`OUT_OF_TIME`, `max_bytes` with `OUT_OF_MEMORY`; `max_depth` leaves deeper states unexpanded, so a search that runs
+out of shallower ones ends with `EXHAUSTED`. `max_states`, `max_expanded` and `max_seconds` bound the whole search: a
+search made of passes (the ladders of `iw`, `liw` and each rollout of `find_rollouts_parallel`, the subproblems of
+`siw`, the iterations of `anytime_astar`, the fallback of `ehc`) hands each pass what the earlier passes left, and
+ends with `OUT_OF_STATES` when nothing is left. Those with several passes of their own (`iw`, `siw`, `liw`,
+`find_rollouts_parallel`, `anytime_astar`) also take `max_expanded_local=`, the expansions of each pass alone;
+`max_depth` applies within each pass. A budget stops a search when it is reached, exactly: the new state that makes
+the store hold `max_states` states stops the search inside its parent's expansion, so a stopped search holds exactly
 `max(max_states, 1)` states (the start state always counts), and `max_expanded` stops it before the expansion after
 that many, on every store, thread count and device. State-space generation follows the same rule: it fails with
 `OUT_OF_STATES` when the space has `max(max_states, 1)` states or more, and reports that limit as its `stats.states`.
+
+`max_bytes` bounds memory, not work: it is not handed down. Each pass of a ladder, each SIW subproblem and each
+anytime iteration frees what the previous one held and may hold up to `max_bytes` itself; `find_rollouts_parallel`
+and `atomic_goal_portfolio` split it evenly between the workers that run at once. It counts the bytes the search has
+filled (states and tree nodes, novelty tables, open lists, seen-state sets), not reserved address space, and is checked
+where `max_seconds` is, so a search can pass it by what it stores between two checks. A search that cannot measure
+its memory does not take it: `brfs` has no `max_bytes=`, and the C++ searches that cannot honour it (the CUDA searches)
+refuse a set `Budget::max_bytes` with `std::invalid_argument`.
 
 `None` is the only "no limit": a limit of `0` is a limit of zero (`reachability_budget=0` gives the analysis no steps,
 `max_disjunctive_landmark_depth=0` expands no layer), and a limit that cannot be zero refuses it with `ValueError`.
@@ -64,7 +73,9 @@ Every search result, on the CPU and on the device, has the same fields:
 | `message` | why a search failed or stopped early (empty when it ran to its end) |
 
 `search.Statistics` has `expanded`, `generated`, `states` (stored), `pruned`, `seconds` (wall time) and
-`memory_bytes` (the peak bytes of the search's state store, `0` where a search does not measure it). A search adds its
+`memory_bytes` (the bytes the search holds when it ends: its states and tree nodes, novelty tables, open lists and
+seen-state sets, as `max_bytes` counts them; IW ladders and SIW report their largest pass; `0` where a search does
+not measure it). A search adds its
 own fields beside these (`passes` for IW, `rollout` for Rollout IW, `num_goal_states` for BrFS, ...); device results add
 `counters`, a dict of device counters and times, as do heuristics (`Heuristic.counters`: their evaluations). Counts
 are integers, times are seconds as floats unless the name says otherwise (`*_ms`).
@@ -77,6 +88,7 @@ are integers, times are seconds as floats unless the name says otherwise (`*_ms`
 | `EXHAUSTED` | every reachable state was expanded (a generated space is complete) |
 | `OUT_OF_STATES` | `max_states`, `max_expanded` or another work budget (`max_rollouts`) was hit |
 | `OUT_OF_TIME` | `max_seconds` was hit |
+| `OUT_OF_MEMORY` | `max_bytes` was hit |
 | `CANCELLED` | the `CancelToken` was set or an observer stopped the search |
 | `FAILED` | the search cannot run on this task; `message` says why |
 | `UNSOLVABLE` | the goal can never hold (a static goal literal is false), or a space without goal states was dropped |

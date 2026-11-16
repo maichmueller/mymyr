@@ -188,6 +188,10 @@ public:
                     r.status = SearchStatus::OutOfStates;
                     r.message = "state budget expired";
                     break;
+                case Interrupt::Memory:
+                    r.status = SearchStatus::OutOfMemory;
+                    r.message = "memory budget expired";
+                    break;
                 case Interrupt::Rollouts:
                     r.status = SearchStatus::OutOfStates;
                     r.message = "rollout budget expired";
@@ -199,6 +203,7 @@ public:
                     break;
             }
         st.tree_nodes = m_nodes.size();
+        st.memory_bytes = bytes();
         st.seconds = std::chrono::duration<double>(Clock::now() - t0).count();
         r.rollout = st;
         r.fluent_slots = m_task.atoms().fluent_slots();
@@ -213,6 +218,7 @@ private:
         Cancelled,
         States,
         Rollouts,
+        Memory,
     };
     struct Node
     {
@@ -243,7 +249,22 @@ private:
             m_interrupt = Interrupt::Cancelled;
             return true;
         }
+        if (check_time && m_o.control.budget.max_bytes != ~u64{0} && bytes() >= m_o.control.budget.max_bytes)
+        {
+            m_interrupt = Interrupt::Memory;
+            return true;
+        }
         return false;
+    }
+    /// The bytes the search holds (Budget::max_bytes, memory_bytes): the states, the tree with its action pools, and
+    /// the best depth of every atom.
+    [[nodiscard]] u64 bytes() const noexcept
+    {
+        return m_store.bytes() + m_nodes.capacity() * sizeof(Node) +
+               (m_schema.capacity() + m_child.capacity() + m_succ_arity.capacity() + m_dndel.capacity() + m_act_rank.capacity() +
+                m_best.capacity()) * sizeof(u32) +
+               (m_boff.capacity() + m_doff.capacity()) * sizeof(u64) + m_binding.capacity() * sizeof(ObjectId) +
+               m_delta.capacity() * sizeof(SlotId) + m_act_solved.capacity();
     }
     [[nodiscard]] u32 incumbent_bound() const
     {

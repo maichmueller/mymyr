@@ -57,6 +57,8 @@ add_executable(mymyr_tests
     search/test_rollouts.cpp
     # the node store of the IW-family passes
     search/test_node_store.cpp
+    # the memory budget of the searches
+    search/test_memory_budget.cpp
 )
 target_link_libraries(mymyr_tests PRIVATE mymyr::core mymyr_warnings GTest::gtest_main)
 target_compile_definitions(mymyr_tests PRIVATE MYMYR_SOURCE_DIR="${PROJECT_SOURCE_DIR}"

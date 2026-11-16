@@ -64,10 +64,12 @@ struct GbfsEager
         Transitions tr;
         Cur cur;
         std::vector<u64> next;
+        auto held = [&]() -> u64 { return store.bytes() + nodes.bytes() + open.bytes(); };
+        const HeldScope held_scope(c, held);
         auto finish = [&]
         {
             r.queue = open.name();
-            c.finish(store.size(), store.bytes() + nodes.bytes() + open.bytes());
+            c.finish(store.size(), held());
         };
         u32 root = 0;
         f64 h0 = 0;
@@ -165,10 +167,12 @@ struct GbfsLazy
         Transitions tr;
         Cur cur;
         std::vector<u64> next;
+        auto held = [&]() -> u64 { return store.bytes() + nodes.bytes() + open.bytes(); };
+        const HeldScope held_scope(c, held);
         auto finish = [&]
         {
             r.queue = open.name();
-            c.finish(store.size(), store.bytes() + nodes.bytes() + open.bytes());
+            c.finish(store.size(), held());
         };
         u32 root = 0;
         f64 h0 = 0;

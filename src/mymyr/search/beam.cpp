@@ -47,10 +47,11 @@ struct Beam
             const u64* w = cand_words.data() + x.woff;
             return {w, x.nw, c.nn ? w + x.nw : nullptr, c.nn};
         };
+        auto held = [&]() -> u64 { return store.bytes() + nodes.bytes() + cand.capacity() * sizeof(Candidate) + cand_words.capacity() * 8 + (layer.capacity() + next_layer.capacity()) * 4; };
+        const HeldScope held_scope(c, held);
         auto finish = [&]
         {
-            c.finish(store.size(), store.bytes() + nodes.bytes() + cand.capacity() * sizeof(Candidate) +
-                                       cand_words.capacity() * 8 + (layer.capacity() + next_layer.capacity()) * 4);
+            c.finish(store.size(), held());
         };
 
         const StateView s0 = c.start.view();
