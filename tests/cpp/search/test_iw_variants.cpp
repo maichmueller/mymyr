@@ -1272,3 +1272,32 @@ TEST(Iw1Actions, IncrementalRefusesCapsSurvivorsOnlyBeamsAndThreads)
     lo.beam_novelty = LayerOrdering::BeamNovelty::AllTested;
     refused(lo, 2, "one thread");
 }
+
+TEST(EngineOnSparseStates, ClassicLadderEqualsIwInDenseAtomMode)
+{
+    // dense atom mode leaves most words of a state zero: both engines store such rows as atom lists (iw() is checked
+    // against the reference pass on these tasks in test_iw.cpp), including the goal-count layer keys and a beam
+    for (const char* name : {"freecell__p02", "organic-synthesis-opt18-strips__p20"})
+    {
+        TaskOptions to;
+        to.atoms = TaskOptions::Atoms::Dense;
+        const auto task = Task::from_text_file(task_path(name), to);
+        const std::vector<LayerOrdering> orderings{LayerOrdering{}, LayerOrdering{.kind = LayerOrdering::Kind::GoalCount},
+                                                   LayerOrdering{.kind = LayerOrdering::Kind::GoalCount, .beam_width = 50}};
+        for (u32 k : {1u, 2u})
+            for (usize i = 0; i < orderings.size(); ++i)
+            {
+                const LayerOrdering& lo = orderings[i];
+                SearchControl control;
+                control.budget.max_expanded = 1500;
+                IwOptions o;
+                o.max_width = k;
+                o.layers = lo;
+                o.control = control;
+                const IwResult ref = iw(*task, o);
+                ASSERT_NE(ref.status, SearchStatus::Failed) << ref.message;
+                expect_same_passes(run_classic(*task, k, {.layers = lo}, nullptr, control), ref,
+                                   std::string(name) + " k=" + std::to_string(k) + " ordering " + std::to_string(i));
+            }
+    }
+}

@@ -396,7 +396,9 @@ never stores more ([API conventions](conventions.md)); the deadline and the canc
 expansions as well (device BrFS and the numeric device A* and GBFS stop at the same state as the CPU's; the other
 GPU searches check `max_states`, the deadline and the cancellation between chunks, and stop once a chunk's new states
 reach `max_states`). The IW-family passes keep their trees in storage that never moves, so growing a tree costs no
-whole-tree copy between two of those checks (past a memory limit such a copy runs at swap speed), and a tree of
+whole-tree copy between two of those checks (past a memory limit such a copy runs at swap speed). A tree stores each
+state as the list of its true atoms when that is smaller than its words (in dense atom mode a state sets few of many
+words: 600 true atoms of 200,000 take about 1.2 KB instead of 25 KB), and a tree of
 256 MiB or more is freed on a background thread once the search has returned. At most one such free runs per process:
 a search that ends while one is still running frees its own tree before it returns, so back-to-back searches never
 hold the memory of several finished trees on top of the running one. On CPU, `goal=` accepts the task goal (`None`), a callable `state -> bool`, one

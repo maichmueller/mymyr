@@ -303,7 +303,7 @@ public:
     {
         const auto range = m_map.equal_range(hash::state_words(w, n));
         for (auto it = range.first; it != range.second; ++it)
-            if (const StateView v = tree.view(it->second); bits::equal(v.w, v.nw, w, n))
+            if (tree.equals(it->second, StateView{w, n, nullptr, 0}))
                 return it->second;
         return k_no_node;
     }
@@ -440,7 +440,7 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
         cur.push_back(0);
     std::vector<u32>* target = ordered ? &next : &cur;
     usize pos = 0;
-    std::vector<u64> words, child;
+    std::vector<u64> words, child, view_scratch;
     std::vector<u32> add;
     bool stop = false, status_set = false, truncated = false;
     auto finish = [&](SearchStatus s)
@@ -513,7 +513,7 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
     // a member's scratch, on cache lines of its own: the member writes it for every transition
     struct alignas(64) Scratch
     {
-        std::vector<u64> words, next, covered;
+        std::vector<u64> words, next, covered, view;
         std::vector<u32> add, covered_atoms;
     };
     std::vector<Scratch> mscratch(members);
@@ -855,11 +855,11 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
                 keys.resize(next.size());
                 team->for_each(next.size(), 64,
                                [&](u32 t, usize i)
-                               { keys[i] = env.layers->key(team->succ(t), tree.view(next[i])); });
+                               { keys[i] = env.layers->key(team->succ(t), tree.view(next[i], mscratch[t].view)); });
                 st.generated_in_tree -= env.layers->select_keyed(next, keys);
             }
             else
-                st.generated_in_tree -= env.layers->select(next, succ, [&](u32 e) { return tree.view(e); });
+                st.generated_in_tree -= env.layers->select(next, succ, [&](u32 e) { return tree.view(e, view_scratch); });
             if (survivors && pc.root != RootRule::ArityZero)
             {
                 replay();
@@ -1128,7 +1128,7 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
         };
         if constexpr (Filtering)
         {
-            const StateView parent = actions && !at_root ? tree.view(tree.parent(id)) : StateView{};
+            const StateView parent = actions && !at_root ? tree.view(tree.parent(id), view_scratch) : StateView{};
             if (!(rule == RootRule::ArityZero && !at_root && (env.incremental_first_applicability || env.precheck_add_effects)))
                 driver.run<true>(env, cv, emit, actions.get(), parent, at_root);
             if (actions && !stop && (env.out_of_time() || env.cancelled()))

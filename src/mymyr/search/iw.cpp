@@ -235,7 +235,7 @@ public:
     {
         const auto range = m_map.equal_range(s.hash());
         for (auto it = range.first; it != range.second; ++it)
-            if (tree.view(it->second) == s)
+            if (tree.equals(it->second, s))
                 return it->second;
         return k_none;
     }
@@ -281,7 +281,7 @@ void run_pass(Context& c, StateView root, const GoalTest& goal, const PassSpec& 
     }
     SeenStates seen;
 
-    std::vector<u64> cur, next;
+    std::vector<u64> cur, next, view_scratch;
     std::vector<u32> add;
     bool stop = false;
     bool status_set = false;
@@ -448,7 +448,7 @@ void run_pass(Context& c, StateView root, const GoalTest& goal, const PassSpec& 
         if constexpr (Filtering)
             if (actions)
             {
-                const StateView parent = id == 0 ? StateView{} : tree.view(tree.parent(id));
+                const StateView parent = id == 0 ? StateView{} : tree.view(tree.parent(id), view_scratch);
                 actions->run(parent, cv, id == 0, witness, canonical, !c.blocked.empty(), checked, interrupted);
                 if (!stop)
                     (void) interrupted();
@@ -508,7 +508,7 @@ void run_pass(Context& c, StateView root, const GoalTest& goal, const PassSpec& 
     struct alignas(64) Scratch
     {
         novelty::NoveltyTable::Scratch table;
-        std::vector<u64> words, next;
+        std::vector<u64> words, next, view;
         std::vector<u32> add;
     };
     std::vector<Scratch> mscratch(members);
@@ -815,11 +815,11 @@ void run_pass(Context& c, StateView root, const GoalTest& goal, const PassSpec& 
                     keys.resize(next_layer.size());
                     team->for_each(next_layer.size(), 64,
                                    [&](u32 t, usize i)
-                                   { keys[i] = lo->key(team->succ(t), tree.view(next_layer[i])); });
+                                   { keys[i] = lo->key(team->succ(t), tree.view(next_layer[i], mscratch[t].view)); });
                     st.generated_in_tree -= lo->select_keyed(next_layer, keys);
                 }
                 else
-                    st.generated_in_tree -= lo->select(next_layer, succ, [&](u32 e) { return tree.view(e); });
+                    st.generated_in_tree -= lo->select(next_layer, succ, [&](u32 e) { return tree.view(e, view_scratch); });
                 if (survivors && k >= 1)
                 {
                     replay();

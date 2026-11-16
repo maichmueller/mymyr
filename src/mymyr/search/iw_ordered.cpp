@@ -76,7 +76,9 @@ void run_ordered_pass(Context& c, StateView root, const GoalTest& goal, bool roo
     std::vector<u64> words, adds_buf;
     std::vector<ObjectId> binding;
     std::vector<u32> adds;
-    std::vector<u64> cur, next;
+    std::vector<u64> cur, next, scratch, parent_words;
+    std::vector<StateView> parent_view;  // per node of the layer being expanded
+    std::vector<u8> parent_seen;
     std::vector<LayerTransition> views;
     std::vector<u32> order, perm;
     std::vector<u8> taken;
@@ -126,7 +128,7 @@ void run_ordered_pass(Context& c, StateView root, const GoalTest& goal, bool roo
                 stop = true;
                 break;
             }
-            const StateView sv = nodes.view(id);
+            const StateView sv = nodes.view(id, scratch);
             cur.assign(sv.w, sv.w + sv.nw);
             const u32 n = sv.nw;
             const StateView cv{cur.data(), n, nullptr, 0};
@@ -213,12 +215,39 @@ void run_ordered_pass(Context& c, StateView root, const GoalTest& goal, bool roo
             break;
         }
 
-        // 2. order the layer
+        // 2. order the layer, with the parents' states at hand (compact ones decoded into parent_words)
         const u32 m = static_cast<u32>(cands.size());
+        const u32 L = layer_end - layer_begin;
+        parent_view.assign(L, StateView{});
+        parent_seen.assign(L, 0);
+        usize decoded = 0;
+        for (const Candidate& x : cands)
+            if (!parent_seen[x.parent - layer_begin])
+            {
+                parent_seen[x.parent - layer_begin] = 1;
+                if (nodes.compact(x.parent))
+                    decoded += nodes.width(x.parent);
+            }
+        parent_words.assign(decoded, 0);
+        decoded = 0;
+        for (u32 i = 0; i < L; ++i)
+            if (parent_seen[i])
+            {
+                const u32 p = layer_begin + i;
+                const StateView v = nodes.view(p, scratch);
+                if (!nodes.compact(p))
+                {
+                    parent_view[i] = v;
+                    continue;
+                }
+                std::copy_n(v.w, v.nw, parent_words.data() + decoded);
+                parent_view[i] = {parent_words.data() + decoded, v.nw, nullptr, 0};
+                decoded += v.nw;
+            }
         views.clear();
         views.reserve(m);
         for (const Candidate& x : cands)
-            views.push_back({nodes.view(x.parent),
+            views.push_back({parent_view[x.parent - layer_begin],
                              ActionLabel{SchemaId{x.schema}, std::span<const ObjectId>(binding.data() + x.boff, succ.arity(x.schema))},
                              StateView{words.data() + x.woff, x.wlen, nullptr, 0}});
         order.clear();
@@ -240,7 +269,7 @@ void run_ordered_pass(Context& c, StateView root, const GoalTest& goal, bool roo
         for (u32 i : perm)
         {
             Candidate& x = cands[i];
-            const StateView pv = nodes.view(x.parent);
+            const StateView pv = parent_view[x.parent - layer_begin];
             const StateView child{words.data() + x.woff, x.wlen, nullptr, 0};
             const std::span<const ObjectId> b(binding.data() + x.boff, succ.arity(x.schema));
             auto reject = [&](TransitionOutcome outcome = TransitionOutcome::Pruned)
@@ -282,8 +311,7 @@ void run_ordered_pass(Context& c, StateView root, const GoalTest& goal, bool roo
                 bool dup = false;
                 for (auto [it, end] = root_seen.equal_range(h); it != end && !dup; ++it)
                 {
-                    const StateView e = nodes.view(it->second);
-                    dup = bits::equal(e.w, e.nw, child.w, child.nw);
+                    dup = nodes.equals(it->second, child);
                 }
                 if (dup)
                 {
