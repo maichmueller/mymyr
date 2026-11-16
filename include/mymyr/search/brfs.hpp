@@ -21,9 +21,14 @@
 //
 // Control (search/control.hpp): max_states stops the search (OutOfStates) as soon as that many states are stored, at
 // the new state that fills the store, inside its parent's expansion; max_expanded stops it (OutOfStates) before the
-// expansion that would exceed it; max_seconds and cancel stop it (OutOfTime, Cancelled), checked every few expansions
-// and every search::k_check_transitions transitions inside one. `start` replaces the initial state; `blocked_states`
-// are never stored (compared by content; the start state is exempt) and count as pruned.
+// expansion that would exceed it; max_seconds, cancel and max_bytes stop it (OutOfTime, Cancelled, OutOfMemory),
+// checked every few expansions and every search::k_check_transitions transitions inside one. max_bytes bounds what the
+// search holds as memory_bytes counts it (the store and the search nodes); the flat, chunked and compact stores take
+// it, the concurrent store refuses it (std::invalid_argument): its threads fill their own arenas while a check would
+// read them. `start` replaces the initial state; `blocked_states` are never stored (compared by content; the start
+// state is exempt) and count as pruned. The store and the search nodes of a large single-threaded search are freed on
+// a background thread once it has ended, so that a stop returns at once (one such free runs at a time per process; a
+// search that ends while one runs frees its own before it returns).
 //
 // The thread count does not change the result: status, plan, counts and (with deterministic_ids) ids. A layer in
 // which the goal (under stop_at_goal), max_states or max_expanded stops the search is settled in id order: the threads
@@ -95,6 +100,9 @@ struct BrfsOptions
     /// RelaxedSurvivorsOnly stores only the selected successors (search/layer_ordering.hpp).
     search::LayerOrdering layers{};
     double max_seconds = std::numeric_limits<double>::infinity();  // wall time of the search (status OutOfTime)
+    /// Bytes the search may hold at once, as BrfsResult::memory_bytes counts them (status OutOfMemory); needs the flat,
+    /// chunked or compact store.
+    u64 max_bytes = ~u64{0};
     search::CancelToken cancel{};               // request() from any thread stops the search (status Cancelled)
     search::SearchObserver* observer = nullptr;  // not owned; must outlive the search
     u64 progress_interval = u64{1} << 16;       // expansions between on_progress calls
@@ -104,8 +112,8 @@ struct BrfsResult
 {
     /// Solved (a goal state was expanded; the plan reaches the first one), Exhausted (every state of depth below
     /// max_depth was expanded), Unsolvable (under stop_at_goal, a compiled goal that no state satisfies: the start
-    /// state alone is stored and nothing is expanded), OutOfStates (max_states or max_expanded stopped it), OutOfTime
-    /// or Cancelled (the token, or an observer's on_progress).
+    /// state alone is stored and nothing is expanded), OutOfStates (max_states or max_expanded stopped it), OutOfTime,
+    /// OutOfMemory (max_bytes) or Cancelled (the token, or an observer's on_progress).
     search::SearchStatus status = search::SearchStatus::Exhausted;
     u64 states = 0;     // stored states (at most max(max_states, 1))
     u64 expanded = 0;

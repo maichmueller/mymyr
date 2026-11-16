@@ -2,7 +2,8 @@
 //   - every search that takes a Budget stops with OutOfMemory when the bytes it holds reach max_bytes: the IW ladder
 //     (optimized IW(1), IW(2), layer orderings on a thread team, the transition-ordered pass), LIW with landmarks,
 //     abstracted and projective IW, SIW, rollout IW, parallel rollouts, the atomic-goal portfolio, eager and lazy A*
-//     and GBFS, batched A*, beam search, anytime A*, EHC and A*-IW;
+//     and GBFS, batched A*, beam search, anytime A*, EHC and A*-IW, BrFS on the flat, chunked and compact stores (also
+//     a beam on a thread team), while BrFS on the concurrent store refuses a set max_bytes;
 //   - a budget of half the bytes an unbudgeted run ends with stops the search with at least that many bytes held and
 //     fewer expansions;
 //   - a budget far above what a search needs leaves its result unchanged.
@@ -13,6 +14,7 @@
 #include "mymyr/search/anytime.hpp"
 #include "mymyr/search/astar_iw.hpp"
 #include "mymyr/search/best_first.hpp"
+#include "mymyr/search/brfs.hpp"
 #include "mymyr/search/ehc.hpp"
 #include "mymyr/search/iw.hpp"
 #include "mymyr/search/liw.hpp"
@@ -27,6 +29,7 @@
 
 #include <memory>
 #include <set>
+#include <stdexcept>
 #include <string>
 
 using namespace mymyr;
@@ -181,6 +184,63 @@ TEST(MemoryBudget, BestFirstFamilyStopsWithOutOfMemory)
     check(anytime_astar(*task, one_byte<AnytimeOptions>()), "anytime A*");
     check(ehc(*task, one_byte<EhcOptions>()), "EHC");
     check(astar_iw(*task, one_byte<AStarIwOptions>()), "A*-IW");
+}
+
+TEST(MemoryBudget, BrfsStopsWithOutOfMemoryOnTheStoresThatMeasureIt)
+{
+    const auto task = load();
+    using Store = BrfsOptions::Store;
+    for (Store store : {Store::Flat, Store::Chunked, Store::Compact})
+    {
+        BrfsOptions o;
+        o.store = store;
+        o.max_bytes = 1;
+        const BrfsResult r = brfs(*task, o);
+        EXPECT_EQ(r.status, SearchStatus::OutOfMemory) << r.store << ": " << to_string(r.status) << " " << r.message;
+        EXPECT_GT(r.memory_bytes, 0u) << r.store;
+    }
+    {
+        BrfsOptions o;  // a beam's layer step on two threads (the calling thread stores)
+        o.threads = 2;
+        o.store = Store::Chunked;
+        o.layers.kind = LayerOrdering::Kind::GoalCount;
+        o.layers.beam_width = 8;
+        o.max_bytes = 1;
+        EXPECT_EQ(brfs(*task, o).status, SearchStatus::OutOfMemory);
+    }
+    for (Store store : {Store::Concurrent, Store::Auto})
+    {
+        BrfsOptions o;
+        o.threads = 2;  // Auto picks the concurrent store
+        o.store = store;
+        o.max_bytes = u64{1} << 40;
+        EXPECT_THROW((void) brfs(*task, o), std::invalid_argument);
+    }
+}
+
+TEST(MemoryBudget, BrfsStopsWhenTheHeldBytesReachTheBudget)
+{
+    const auto task = load();
+    for (BrfsOptions::Store store : {BrfsOptions::Store::Flat, BrfsOptions::Store::Chunked})
+    {
+        BrfsOptions o;
+        o.store = store;
+        o.stop_at_goal = false;
+        o.max_expanded = 20000;
+        const BrfsResult free_run = brfs(*task, o);
+        ASSERT_EQ(free_run.status, SearchStatus::OutOfStates) << to_string(free_run.status);
+        o.max_bytes = free_run.memory_bytes / 2;
+        const BrfsResult r = brfs(*task, o);
+        EXPECT_EQ(r.status, SearchStatus::OutOfMemory) << r.store;
+        EXPECT_GE(r.memory_bytes, o.max_bytes) << r.store;
+        EXPECT_LT(r.expanded, free_run.expanded) << r.store;
+        o.max_bytes = u64{1} << 40;  // ample: the same search
+        const BrfsResult same = brfs(*task, o);
+        EXPECT_EQ(same.status, free_run.status);
+        EXPECT_EQ(same.expanded, free_run.expanded);
+        EXPECT_EQ(same.states, free_run.states);
+        EXPECT_EQ(same.memory_bytes, free_run.memory_bytes);
+    }
 }
 
 TEST(MemoryBudget, StopsWhenTheHeldBytesReachTheBudget)

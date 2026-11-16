@@ -2140,12 +2140,13 @@ const char* k_control_doc =
     "them, inside its parent's expansion. max_states, max_expanded and max_seconds bound the whole search: a "
     "search of several passes (the IW and LIW ladders, SIW, anytime_astar's iterations) hands each pass what the "
     "earlier ones left, and those searches take max_expanded_local, the expansions of each pass alone.\n"
-    "    max_bytes (every search but brfs): the memory the search may hold at once, in bytes, as stats.memory_bytes "
-    "counts it (states and tree nodes, novelty tables, open lists, seen-state sets; filled pages, not reserved "
+    "    max_bytes: the memory the search may hold at once, in bytes, as stats.memory_bytes counts it (states and "
+    "tree nodes, novelty tables, open lists, seen-state sets, buffered transitions; filled pages, not reserved "
     "address space). It is checked where max_seconds is (before each expansion and every 1024 transitions inside "
-    "one; rollout_iw every 64 rollout steps), and the search stops with OUT_OF_MEMORY once it holds max_bytes or more. Each pass of a ladder, SIW "
-    "subproblem and anytime iteration gets the whole of it; find_rollouts_parallel and atomic_goal_portfolio split it "
-    "evenly between the workers that run at once.\n"
+    "one; rollout_iw every 64 rollout steps), and the search stops with OUT_OF_MEMORY once it holds max_bytes or "
+    "more. Each pass of a ladder, SIW subproblem and anytime iteration gets the whole of it; find_rollouts_parallel "
+    "and atomic_goal_portfolio split it evenly between the workers that run at once; brfs takes it with the flat, "
+    "chunked and compact stores and refuses it (ValueError) with the concurrent one.\n"
     "    cancel: a CancelToken, requestable from any thread.\n"
     "    goal: None (the task's goal); a callable state -> bool; a GroundCondition; or a sequence of goals, "
     "any of which counts, each a GroundCondition or a sequence of ground literals and atoms as "
@@ -3363,11 +3364,11 @@ void bind_search(nb::module_& parent)
            bool fingerprint, LayerArg layer_order,
            IntArg seed, IntArg max_next_layer_states, bool prefer_more_satisfied_goals, IntArg beam_width,
            BeamNoveltyArg beam_novelty, bool randomize_ties, IntArg beam_chunk, IntArg max_states, IntArg max_expanded,
-           IntArg max_depth, FloatArg max_seconds, CancelArg cancel, GoalArg goal, StatesArg blocked_states,
+           IntArg max_depth, FloatArg max_seconds, IntArg max_bytes, CancelArg cancel, GoalArg goal, StatesArg blocked_states,
            ObserverArg observer, IntArg progress_interval) {
             const Owner o = owner_of(task);
             ControlScope cs;
-            fill_control(cs, o, max_states, max_expanded, max_depth, max_seconds, nb::none(), cancel, goal, blocked_states,
+            fill_control(cs, o, max_states, max_expanded, max_depth, max_seconds, max_bytes, cancel, goal, blocked_states,
                          observer, progress_interval);
             BrfsOptions opts;
             opts.goal = std::move(cs.control.goal);
@@ -3378,6 +3379,7 @@ void bind_search(nb::module_& parent)
             if (!start.is_none())
                 opts.start = state_for(o, start, "start");
             opts.max_seconds = cs.control.budget.max_seconds;
+            opts.max_bytes = cs.control.budget.max_bytes;
             opts.cancel = cs.control.cancel;
             opts.observer = cs.control.observer;
             opts.progress_interval = cs.control.progress_interval;
@@ -3409,7 +3411,8 @@ void bind_search(nb::module_& parent)
         "task"_a, nb::kw_only(), "threads"_a = 1, "store"_a = "auto", "witness_pruning"_a = true,
         "canonical_order"_a = true, "deterministic_ids"_a = true, "start"_a = nb::none(), "stop_at_goal"_a = true,
         "fingerprint"_a = false, MYMYR_LAYER_ARGS, "max_states"_a = nb::none(), "max_expanded"_a = nb::none(),
-        "max_depth"_a = nb::none(), "max_seconds"_a = nb::none(), "cancel"_a = nb::none(), "goal"_a = nb::none(),
+        "max_depth"_a = nb::none(), "max_seconds"_a = nb::none(), "max_bytes"_a = nb::none(), "cancel"_a = nb::none(),
+        "goal"_a = nb::none(),
         "blocked_states"_a = nb::none(), "observer"_a = nb::none(), "progress_interval"_a = nb::none(),
         paragraphs({"Breadth-first search over the reachable states: single-threaded, or "
                      "layer-synchronous on `threads` threads with ids independent of the thread count. A search that "

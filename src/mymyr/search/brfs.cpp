@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -99,11 +100,24 @@ struct LayerLog
 /// No goal state expanded yet.
 constexpr u32 k_no_goal = ~u32{0};
 
-/// The stop conditions of BrfsOptions (max_seconds, cancel, on_progress) and the lifecycle events of the observer,
-/// for a single-threaded search and the calling thread of the multi-threaded one.
+/// The stop conditions of BrfsOptions (max_seconds, cancel, max_bytes, on_progress) and the lifecycle events of the
+/// observer, for a single-threaded search and the calling thread of the multi-threaded one.
 class Control
 {
 public:
+    /// Points the memory check at a search's memory while the search runs (hold()).
+    class Holding
+    {
+    public:
+        Holding(Control& c, std::function<u64()> held) : m_c(c) { m_c.m_held = std::move(held); }
+        ~Holding() { m_c.m_held = nullptr; }
+        Holding(const Holding&) = delete;
+        Holding& operator=(const Holding&) = delete;
+
+    private:
+        Control& m_c;
+    };
+
     Control(const Task& task, const BrfsOptions& o, search::SearchObserver* obs)
         : m_o(o), m_obs(obs), m_timed(o.max_seconds < std::numeric_limits<double>::infinity()),
           m_next_progress(std::max<u64>(1, o.progress_interval)), m_blocked(o.blocked_states),
@@ -129,6 +143,9 @@ public:
     }
     [[nodiscard]] Clock::time_point deadline() const { return m_deadline; }
     [[nodiscard]] bool timed() const { return m_timed; }
+    /// max_bytes measures `held` (the bytes the search holds: what it reports as memory_bytes) until the returned
+    /// scope ends.
+    [[nodiscard]] Holding hold(std::function<u64()> held) { return Holding(*this, std::move(held)); }
 
     void start(StateView initial) const
     {
@@ -172,13 +189,15 @@ public:
     }
     [[nodiscard]] bool stopped() const { return m_stopped.has_value(); }
 
-    /// The time and the token: false (and the reason recorded) once one of them stops the search.
+    /// The time, the token and the memory: false (and the reason recorded) once one of them stops the search.
     bool check()
     {
         if (m_timed && Clock::now() >= m_deadline)
             stop(search::SearchStatus::OutOfTime);
         else if (m_o.cancel.requested())
             stop(search::SearchStatus::Cancelled);
+        else if (m_o.max_bytes != ~u64{0} && m_held && m_held() >= m_o.max_bytes)
+            stop(search::SearchStatus::OutOfMemory);
         return !m_stopped;
     }
     void stop(search::SearchStatus why)
@@ -225,6 +244,7 @@ private:
     std::optional<search::SearchStatus> m_stopped;
     search::detail::BlockedSet m_blocked;
     State m_start;
+    std::function<u64()> m_held;  // hold()
 };
 
 /// The action of a successor as the observer gets it.
@@ -281,6 +301,7 @@ BrfsResult run_flat(const Task& task, const BrfsOptions& o, Successors& succ, Co
     const u32 NN = task.numeric_words();
     FlatStateStore store(std::max<u32>(1, task.words()), 16, NN);
     Nodes nodes;
+    const auto holding = ctl.hold([&] { return store.bytes() + nodes.bytes(); });
     const detail::DisposeOnExit drop(store, nodes);  // however the search ends
     const State& s0 = ctl.start_state();
     store.insert(s0.view());
@@ -416,6 +437,7 @@ BrfsResult run_chunked(const Task& task, const BrfsOptions& o, Successors& succ,
     const u32 NN = task.numeric_words();
     ChunkedStateStore store(std::max<u32>(1, task.words()), NN);
     Nodes nodes;
+    const auto holding = ctl.hold([&] { return store.bytes() + nodes.bytes(); });
     const detail::DisposeOnExit drop(store, nodes);  // however the search ends
     const State& s0 = ctl.start_state();
     store.insert(s0.view());
@@ -593,6 +615,7 @@ BrfsResult run_beam(const Task& task, const BrfsOptions& o, u32 T, Control& ctl)
             return Store(std::max<u32>(1, task.words()), NN);
     }();
     Nodes nodes;
+    const auto holding = ctl.hold([&] { return store.bytes() + nodes.bytes(); });
     const detail::DisposeOnExit drop(store, nodes);  // however the search ends
     const State& s0 = ctl.start_state();
     store.insert(s0.view());
@@ -974,6 +997,7 @@ BrfsResult run_compact(const Task& task, const BrfsOptions& o, Successors& succ,
         const usize layer_words = layer.capacity() + next_layer.capacity() + layer_num.capacity() + next_layer_num.capacity();
         return closed.bytes() + nodes.bytes() + layer_words * sizeof(u64);
     };
+    const auto holding = ctl.hold(held);
     const detail::DisposeOnExit drop(closed, nodes, layer, next_layer);  // however the search ends
     Fingerprint128 f0;
     ensure_keys(task.atoms().fluent_slots());
@@ -1848,6 +1872,9 @@ BrfsResult brfs(const Task& task, const BrfsOptions& options)
     }
     if (store != BrfsOptions::Store::Concurrent && T > 1 && !beam)
         throw std::invalid_argument("mymyr brfs: the flat, chunked and compact stores are single-threaded (but for a beam)");
+    if (store == BrfsOptions::Store::Concurrent && options.max_bytes != ~u64{0})
+        throw std::invalid_argument(
+            "mymyr brfs: max_bytes needs the flat, chunked or compact store (threads == 1, or a beam)");
     if (options.goal.kind == search::GoalSpec::Kind::Custom && (T > 1 || !options.goal.test))
         throw std::invalid_argument("mymyr brfs: a custom goal test needs threads == 1 and a test function");
     if (std::string e = search::check_layers(options.layers); !e.empty())

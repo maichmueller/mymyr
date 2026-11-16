@@ -405,9 +405,9 @@ by its deadline or token returns at once instead of returning tens of GB to the 
 runs per process: a search that ends while one is still running frees its own structures before it returns, so
 back-to-back searches never hold the memory of several finished searches on top of the running one.
 
-`max_bytes=` (every search but `brfs`) bounds the memory a search holds at once, as `stats.memory_bytes` counts it:
-the states and tree nodes, the novelty tables, the open lists, the seen-state sets and the transitions of the
-expansion being buffered, as they are filled. It is
+`max_bytes=` bounds the memory a search holds at once, as `stats.memory_bytes` counts it: the states and tree nodes,
+the novelty tables, the open lists, the seen-state sets and the transitions of the expansion being buffered, as they
+are filled (`brfs` takes it with the flat, chunked and compact stores and refuses it with the concurrent one). It is
 checked where the deadline is, and the search then stops with `OUT_OF_MEMORY`, a status distinct from `OUT_OF_TIME`,
 `OUT_OF_STATES`, `EXHAUSTED` and `UNSOLVABLE`. Unlike the other budgets it is not consumed by earlier passes: every
 pass of a ladder, SIW subproblem and anytime iteration may hold all of it, and the parallel searches split it between

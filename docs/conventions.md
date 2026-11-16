@@ -43,8 +43,8 @@ anytime iteration frees what the previous one held and may hold up to `max_bytes
 and `atomic_goal_portfolio` split it evenly between the workers that run at once. It counts the bytes the search has
 filled (states and tree nodes, novelty tables, open lists, seen-state sets), not reserved address space, and is checked
 where `max_seconds` is, so a search can pass it by what it stores between two checks. A search that cannot measure
-its memory does not take it: `brfs` has no `max_bytes=`, and the C++ searches that cannot honour it (the CUDA searches)
-refuse a set `Budget::max_bytes` with `std::invalid_argument`.
+its memory refuses it: `brfs` with the concurrent store (`threads > 1` without a beam) raises `ValueError`, and the C++
+searches that cannot honour it (the CUDA searches) refuse a set `Budget::max_bytes` with `std::invalid_argument`.
 
 `None` is the only "no limit": a limit of `0` is a limit of zero (`reachability_budget=0` gives the analysis no steps,
 `max_disjunctive_landmark_depth=0` expands no layer), and a limit that cannot be zero refuses it with `ValueError`.
