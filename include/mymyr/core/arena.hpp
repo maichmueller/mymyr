@@ -56,6 +56,15 @@ public:
     [[nodiscard]] u64 size() const noexcept { return m_size; }
     [[nodiscard]] bool empty() const noexcept { return m_size == 0; }
     [[nodiscard]] u64 base() const noexcept { return u64{1} << m_base_log; }
+    /// Elements in the allocated segments.
+    [[nodiscard]] u64 capacity() const noexcept
+    {
+        u64 n = 0;
+        for (u32 k = 0; k < k_max_segments; ++k)
+            if (m_seg[k])
+                n += segment_size(k);
+        return n;
+    }
     [[nodiscard]] MemoryResource* resource() const noexcept { return m_mr; }
     /// Largest n accepted by alloc_contiguous.
     [[nodiscard]] u64 max_contiguous() const noexcept { return base(); }

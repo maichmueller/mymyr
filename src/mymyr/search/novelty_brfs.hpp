@@ -48,6 +48,7 @@
 #include "iw_detail.hpp"
 #include "iw1_actions.hpp"
 #include "layer_order_detail.hpp"
+#include "node_store.hpp"
 #include "tree_sink.hpp"
 
 #include "mymyr/core/random.hpp"
@@ -293,101 +294,16 @@ struct NullPruner
     [[nodiscard]] u64 bytes() const { return 0; }
 };
 
-/// The states of one pass: fixed-stride words (re-laid out when lazy slots widen the states) and SoA plan records
-/// (the IW pass's tree plus a closed flag per node).
-class NodeTree
-{
-public:
-    explicit NodeTree(u32 words) : m_W(std::max<u32>(1, words)) {}
-
-    [[nodiscard]] u32 size() const noexcept { return static_cast<u32>(m_parent.size()); }
-    [[nodiscard]] u32 stride() const noexcept { return m_W; }
-    [[nodiscard]] const u64* words(u32 id) const noexcept { return m_words.data() + static_cast<usize>(id) * m_W; }
-    [[nodiscard]] u32 depth(u32 id) const noexcept { return m_depth[id]; }
-    [[nodiscard]] bool skip(u32 id) const noexcept { return (m_flags[id] & 1) != 0; }
-    void set_skip(u32 id, bool skip) noexcept { m_flags[id] = static_cast<u8>((m_flags[id] & ~1) | (skip ? 1 : 0)); }
-    [[nodiscard]] bool closed(u32 id) const noexcept { return (m_flags[id] & 2) != 0; }
-    void close(u32 id) noexcept { m_flags[id] |= 2; }
-    [[nodiscard]] u32 parent(u32 id) const noexcept { return m_parent[id]; }
-
-    void push(const u64* w, u32 n, u32 parent, u32 schema, const ObjectId* binding, u32 arity, u32 depth, bool skip)
-    {
-        if (n > m_W) [[unlikely]]
-            widen(n);
-        const usize at = m_words.size();
-        m_words.resize(at + m_W);
-        u64* dst = m_words.data() + at;
-        MYMYR_NOVECTOR
-        for (u32 i = 0; i < n; ++i)
-            dst[i] = w[i];
-        MYMYR_NOVECTOR
-        for (u32 i = n; i < m_W; ++i)
-            dst[i] = 0;
-        m_parent.push_back(static_cast<i32>(parent));
-        m_schema.push_back(static_cast<i32>(schema));
-        m_depth.push_back(static_cast<i32>(depth));
-        m_flags.push_back(skip ? 1 : 0);
-        m_boff.push_back(m_binding.size());
-        if (arity)
-            m_binding.insert(m_binding.end(), binding, binding + arity);
-    }
-
-    [[nodiscard]] Action action(u32 id, Successors& succ) const
-    {
-        const u32 s = m_schema[id];
-        const ObjectId* b = m_binding.data() + m_boff[id];
-        return Action(SchemaId{s}, std::vector<ObjectId>(b, b + succ.arity(s)));
-    }
-    [[nodiscard]] std::vector<Action> plan(u32 id, Successors& succ) const
-    {
-        std::vector<Action> out;
-        for (u32 v = id; m_parent[v] != -1; v = m_parent[v])
-            out.push_back(action(v, succ));
-        std::reverse(out.begin(), out.end());
-        return out;
-    }
-
-    [[nodiscard]] u64 bytes() const noexcept
-    {
-        return m_words.capacity() * 8 + (m_parent.capacity() + m_schema.capacity() + m_depth.capacity()) * 4 + m_flags.capacity() +
-               m_boff.capacity() * 8 + m_binding.capacity() * sizeof(ObjectId);
-    }
-
-    void release(TreeSink& sink)
-    {
-        sink.nodes(std::move(m_words), m_W, std::move(m_parent), std::move(m_depth), std::move(m_schema), m_boff, m_binding);
-    }
-
-private:
-    void widen(u32 n)
-    {
-        const u32 nw = std::max(m_W * 2, n);
-        const usize rows = m_parent.size();
-        std::vector<u64> w(rows * nw, 0);
-        for (usize i = 0; i < rows; ++i)
-            std::memcpy(w.data() + i * nw, m_words.data() + i * m_W, m_W * sizeof(u64));
-        m_words.swap(w);
-        m_W = nw;
-    }
-
-    u32 m_W;
-    std::vector<u64> m_words;
-    std::vector<i32> m_parent, m_schema, m_depth;
-    std::vector<u8> m_flags;  // 1: skip expansion, 2: closed
-    std::vector<u64> m_boff;
-    std::vector<ObjectId> m_binding;
-};
-
 /// Distinct states of the tree, by content: the successors of the root and, in a beam with
 /// BeamNovelty::SurvivorsOnly, every candidate.
 class SeenStates
 {
 public:
-    [[nodiscard]] u32 find(const NodeTree& tree, const u64* w, u32 n) const
+    [[nodiscard]] u32 find(const NodeStore& tree, const u64* w, u32 n) const
     {
         const auto range = m_map.equal_range(hash::state_words(w, n));
         for (auto it = range.first; it != range.second; ++it)
-            if (bits::equal(tree.words(it->second), tree.stride(), w, n))
+            if (const StateView v = tree.view(it->second); bits::equal(v.w, v.nw, w, n))
                 return it->second;
         return k_no_node;
     }
@@ -507,7 +423,7 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
     std::optional<TreeSink> sink;
     if (env.tree != TreeRecord::None)
         sink.emplace(env.tree, task, pc.arity);
-    NodeTree tree(std::max(task.words(), root.nw));
+    NodeStore tree = NodeStore::for_task(task, root.nw);
     const u32 rn = bits::trimmed_size(root.w, root.nw);
     tree.push(root.w, rn, k_no_node, k_no_node, nullptr, 0, 0, false);
     if (env.tracker)
@@ -550,8 +466,8 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
         {
             const u32 p = tree.parent(e);
             const u32 W = tree.stride();
-            rparent.assign(tree.words(p), tree.words(p) + W);
-            rchild.assign(tree.words(e), tree.words(e) + W);
+            tree.copy_words(p, rparent);
+            tree.copy_words(e, rchild);
             const u32 pn = bits::trimmed_size(rparent.data(), W), cn = bits::trimmed_size(rchild.data(), W);
             radd.clear();
             rslots.clear();
@@ -637,7 +553,7 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
         for (u32 a : covered_atoms)
             covered[a >> 6] = 0;
         covered_atoms.clear();
-        pw.assign(tree.words(e), tree.words(e) + tree.stride());
+        tree.copy_words(e, pw);
         const u32 n = bits::trimmed_size(pw.data(), tree.stride());
         const StateView cv{pw.data(), n, nullptr, 0};
         bool prepared = false;
@@ -730,7 +646,7 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
         if (depth > g)
             g = depth;  // no coordination with ordered layers (apply_layers)
         const u32 W = tree.stride();
-        words.assign(tree.words(e), tree.words(e) + W);
+        tree.copy_words(e, words);
         const u32 n = bits::trimmed_size(words.data(), W);
         const StateView cv{words.data(), n, nullptr, 0};
         bool is_goal;
@@ -751,7 +667,7 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
         if (is_goal)
         {
             finish(SearchStatus::Solved);
-            out.plan = tree.plan(e, succ);
+            out.plan = tree.plan(e);
             out.goal_state = State(words.data(), n);
             out.goal_node = e;
             return false;
@@ -939,11 +855,11 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
                 keys.resize(next.size());
                 team->for_each(next.size(), 64,
                                [&](u32 t, usize i)
-                               { keys[i] = env.layers->key(team->succ(t), StateView{tree.words(next[i]), tree.stride(), nullptr, 0}); });
+                               { keys[i] = env.layers->key(team->succ(t), tree.view(next[i])); });
                 st.generated_in_tree -= env.layers->select_keyed(next, keys);
             }
             else
-                st.generated_in_tree -= env.layers->select(next, succ, [&](u32 e) { return StateView{tree.words(e), tree.stride(), nullptr, 0}; });
+                st.generated_in_tree -= env.layers->select(next, succ, [&](u32 e) { return tree.view(e); });
             if (survivors && pc.root != RootRule::ArityZero)
             {
                 replay();
@@ -1000,7 +916,7 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
             g = depth;
         }
         const u32 W = tree.stride();
-        words.assign(tree.words(id), tree.words(id) + W);  // the tree may move while this state is expanded
+        tree.copy_words(id, words);  // a working copy, padded to the stride
         const u32 n = bits::trimmed_size(words.data(), W);
         const u64* cw = words.data();
         const StateView cv{cw, n, nullptr, 0};
@@ -1016,7 +932,7 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
         if (is_goal)
         {
             finish(SearchStatus::Solved);
-            out.plan = tree.plan(id, succ);
+            out.plan = tree.plan(id);
             out.goal_state = State(cw, n);
             out.goal_node = id;
             break;
@@ -1212,7 +1128,7 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
         };
         if constexpr (Filtering)
         {
-            const StateView parent = actions && !at_root ? StateView{tree.words(tree.parent(id)), tree.stride(), nullptr, 0} : StateView{};
+            const StateView parent = actions && !at_root ? tree.view(tree.parent(id)) : StateView{};
             if (!(rule == RootRule::ArityZero && !at_root && (env.incremental_first_applicability || env.precheck_add_effects)))
                 driver.run<true>(env, cv, emit, actions.get(), parent, at_root);
             if (actions && !stop && (env.out_of_time() || env.cancelled()))
@@ -1249,6 +1165,7 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
         out.node_bytes = std::max(out.node_bytes, tree_bytes(*st.tree));
     }
     st.seconds = std::chrono::duration<double>(Clock::now() - t0).count();
+    dispose(std::move(tree));
 }
 
 /// An IW-style ladder over passes: run_pass(k, PassOut&) for k = first..top (after an optional placeholder entry

@@ -29,8 +29,10 @@ public:
 
 MemoryResource* host_memory() noexcept
 {
-    static HostMemory resource;
-    return &resource;
+    // Never destroyed: a search tree may still be freeing on a background thread (search/node_store.hpp, dispose)
+    // while the process exits.
+    static HostMemory* resource = new HostMemory;
+    return resource;
 }
 
 void advise_huge_pages([[maybe_unused]] void* p, [[maybe_unused]] usize bytes) noexcept

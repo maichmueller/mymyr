@@ -5,6 +5,7 @@
 #include "iw1_actions.hpp"
 #include "beam_detail.hpp"
 #include "layer_order_detail.hpp"
+#include "node_store.hpp"
 #include "tree_sink.hpp"
 
 #include "mymyr/search/goal.hpp"
@@ -208,99 +209,6 @@ constexpr u32 k_none = ~u32{0};
 
 double seconds_since(Clock::time_point t0) { return std::chrono::duration<double>(Clock::now() - t0).count(); }
 
-/// The states of one IW tree: fixed-stride words (re-laid out when lazy slots widen the states, as in the probe) and
-/// SoA plan records.
-class Tree
-{
-public:
-    explicit Tree(u32 words, u32 numeric_words = 0) : m_W(std::max<u32>(1, words)), m_NN(numeric_words) {}
-
-    [[nodiscard]] u32 size() const noexcept { return static_cast<u32>(m_parent.size()); }
-    /// Fluent words per row; a row is [stride() bits | numeric_words()] (numeric tasks).
-    [[nodiscard]] u32 stride() const noexcept { return m_W; }
-    [[nodiscard]] u32 row() const noexcept { return m_W + m_NN; }
-    [[nodiscard]] const u64* words(u32 id) const noexcept { return m_words.data() + static_cast<usize>(id) * row(); }
-    [[nodiscard]] u32 depth(u32 id) const noexcept { return m_depth[id]; }
-    [[nodiscard]] bool skip(u32 id) const noexcept { return m_skip[id] != 0; }
-    void set_skip(u32 id, bool skip) noexcept { m_skip[id] = skip ? 1 : 0; }
-    [[nodiscard]] u32 parent(u32 id) const noexcept { return m_parent[id]; }
-
-    void push(const u64* w, u32 n, const u64* num, u32 parent, u32 schema, const ObjectId* binding, u32 arity, u32 depth,
-              bool skip)
-    {
-        if (n > m_W) [[unlikely]]
-            widen(n);
-        const usize at = m_words.size();
-        m_words.resize(at + row());
-        u64* dst = m_words.data() + at;
-        MYMYR_NOVECTOR
-        for (u32 i = 0; i < n; ++i)
-            dst[i] = w[i];
-        MYMYR_NOVECTOR
-        for (u32 i = n; i < m_W; ++i)
-            dst[i] = 0;
-        MYMYR_NOVECTOR
-        for (u32 i = 0; i < m_NN; ++i)
-            dst[m_W + i] = num[i];
-        m_parent.push_back(static_cast<i32>(parent));
-        m_schema.push_back(static_cast<i32>(schema));
-        m_depth.push_back(static_cast<i32>(depth));
-        m_skip.push_back(skip ? 1 : 0);
-        m_boff.push_back(m_binding.size());
-        if (arity)
-            m_binding.insert(m_binding.end(), binding, binding + arity);
-    }
-
-    [[nodiscard]] std::vector<Action> plan(u32 id, const Successors& succ) const
-    {
-        std::vector<Action> out;
-        for (u32 v = id; m_parent[v] != -1; v = m_parent[v])
-        {
-            const u32 s = m_schema[v];
-            const ObjectId* b = m_binding.data() + m_boff[v];
-            out.emplace_back(SchemaId{s}, std::vector<ObjectId>(b, b + const_cast<Successors&>(succ).arity(s)));
-        }
-        std::reverse(out.begin(), out.end());
-        return out;
-    }
-
-    [[nodiscard]] u64 bytes() const noexcept
-    {
-        return m_words.capacity() * 8 + (m_parent.capacity() + m_schema.capacity() + m_depth.capacity()) * 4 + m_skip.capacity() +
-               m_boff.capacity() * 8 + m_binding.capacity() * sizeof(ObjectId);
-    }
-
-    void release(TreeSink& sink)
-    {
-        sink.nodes(std::move(m_words), m_W, std::move(m_parent), std::move(m_depth), std::move(m_schema), m_boff, m_binding);
-    }
-
-private:
-    void widen(u32 n)
-    {
-        const u32 nw = std::max(m_W * 2, n);
-        const usize rows = m_parent.size();
-        const usize nrow = static_cast<usize>(nw) + m_NN;
-        std::vector<u64> w(rows * nrow, 0);
-        for (usize i = 0; i < rows; ++i)
-        {
-            std::memcpy(w.data() + i * nrow, m_words.data() + i * row(), m_W * sizeof(u64));
-            if (m_NN)
-                std::memcpy(w.data() + i * nrow + nw, m_words.data() + i * row() + m_W, m_NN * sizeof(u64));
-        }
-        m_words.swap(w);
-        m_W = nw;
-    }
-
-    u32 m_W;
-    u32 m_NN = 0;
-    std::vector<u64> m_words;
-    std::vector<i32> m_parent, m_schema, m_depth;
-    std::vector<u8> m_skip;
-    std::vector<u64> m_boff;
-    std::vector<ObjectId> m_binding;
-};
-
 struct PassSpec
 {
     u32 arity = 0;
@@ -323,15 +231,12 @@ class SeenStates
 {
 public:
     /// The id of an earlier state equal to s, or k_none.
-    [[nodiscard]] u32 find(const Tree& tree, StateView s) const
+    [[nodiscard]] u32 find(const NodeStore& tree, StateView s) const
     {
         const auto range = m_map.equal_range(s.hash());
         for (auto it = range.first; it != range.second; ++it)
-        {
-            const u64* r = tree.words(it->second);
-            if (StateView{r, tree.stride(), s.nnum ? r + tree.stride() : nullptr, s.nnum} == s)
+            if (tree.view(it->second) == s)
                 return it->second;
-        }
         return k_none;
     }
     void insert(StateView s, u32 id) { m_map.emplace(s.hash(), id); }
@@ -365,7 +270,7 @@ void run_pass(Context& c, StateView root, const GoalTest& goal, const PassSpec& 
     if (o.tree != TreeRecord::None)
         sink.emplace(o.tree, task, k);
     const u32 NN = task.numeric_words();
-    Tree tree(std::max(task.words(), root.nw), NN);
+    NodeStore tree = NodeStore::for_task(task, root.nw, NN);
     tree.push(root.w, bits::trimmed_size(root.w, root.nw), root.num, k_none, k_none, nullptr, 0, 0, false);
     std::optional<novelty::NoveltyTable> table;
     if (k >= 1)
@@ -543,7 +448,7 @@ void run_pass(Context& c, StateView root, const GoalTest& goal, const PassSpec& 
         if constexpr (Filtering)
             if (actions)
             {
-                const StateView parent = id == 0 ? StateView{} : StateView{tree.words(tree.parent(id)), tree.stride(), nullptr, 0};
+                const StateView parent = id == 0 ? StateView{} : tree.view(tree.parent(id));
                 actions->run(parent, cv, id == 0, witness, canonical, !c.blocked.empty(), checked, interrupted);
                 if (!stop)
                     (void) interrupted();
@@ -564,8 +469,8 @@ void run_pass(Context& c, StateView root, const GoalTest& goal, const PassSpec& 
         {
             const u32 p = tree.parent(e);
             const u32 W = tree.stride();
-            rparent.assign(tree.words(p), tree.words(p) + W);
-            rchild.assign(tree.words(e), tree.words(e) + W);
+            tree.copy_words(p, rparent);
+            tree.copy_words(e, rchild);
             const u32 pn = bits::trimmed_size(rparent.data(), W), cn = bits::trimmed_size(rchild.data(), W);
             add.clear();
             for (u32 i = 0; i < cn; ++i)
@@ -632,7 +537,7 @@ void run_pass(Context& c, StateView root, const GoalTest& goal, const PassSpec& 
         std::vector<u32>& ad = mscratch[t].add;
         novelty::NoveltyTable::Scratch& scr = mscratch[t].table;
         const u32 W = tree.stride();
-        pc.assign(tree.words(e), tree.words(e) + tree.row());
+        tree.copy_row(e, pc);
         const u32 n = bits::trimmed_size(pc.data(), W);
         const StateView cv{pc.data(), n, NN ? pc.data() + W : nullptr, NN};
         bool prepared = false;
@@ -728,7 +633,7 @@ void run_pass(Context& c, StateView root, const GoalTest& goal, const PassSpec& 
             return false;
         }
         const u32 W = tree.stride();
-        cur.assign(tree.words(e), tree.words(e) + tree.row());
+        tree.copy_row(e, cur);
         const u32 n = bits::trimmed_size(cur.data(), W);
         const StateView cv{cur.data(), n, NN ? cur.data() + W : nullptr, NN};
         bool is_goal;
@@ -749,7 +654,7 @@ void run_pass(Context& c, StateView root, const GoalTest& goal, const PassSpec& 
         if (is_goal)
         {
             finish(SearchStatus::Solved);
-            out.plan = tree.plan(e, succ);
+            out.plan = tree.plan(e);
             out.goal_state = State(cv);
             return false;
         }
@@ -910,17 +815,11 @@ void run_pass(Context& c, StateView root, const GoalTest& goal, const PassSpec& 
                     keys.resize(next_layer.size());
                     team->for_each(next_layer.size(), 64,
                                    [&](u32 t, usize i)
-                                   {
-                                       const u64* r = tree.words(next_layer[i]);
-                                       keys[i] = lo->key(team->succ(t), StateView{r, tree.stride(), NN ? r + tree.stride() : nullptr, NN});
-                                   });
+                                   { keys[i] = lo->key(team->succ(t), tree.view(next_layer[i])); });
                     st.generated_in_tree -= lo->select_keyed(next_layer, keys);
                 }
                 else
-                    st.generated_in_tree -= lo->select(next_layer, succ, [&](u32 e) {
-                        const u64* r = tree.words(e);
-                        return StateView{r, tree.stride(), NN ? r + tree.stride() : nullptr, NN};
-                    });
+                    st.generated_in_tree -= lo->select(next_layer, succ, [&](u32 e) { return tree.view(e); });
                 if (survivors && k >= 1)
                 {
                     replay();
@@ -967,7 +866,7 @@ void run_pass(Context& c, StateView root, const GoalTest& goal, const PassSpec& 
             break;
         }
         const u32 W = tree.stride();
-        cur.assign(tree.words(id), tree.words(id) + tree.row());  // the tree may move while this state is expanded
+        tree.copy_row(id, cur);  // a working copy, padded to the stride
         const u32 n = bits::trimmed_size(cur.data(), W);
         const StateView cv{cur.data(), n, NN ? cur.data() + W : nullptr, NN};
         bool prepared = false;
@@ -982,7 +881,7 @@ void run_pass(Context& c, StateView root, const GoalTest& goal, const PassSpec& 
         if (is_goal)
         {
             finish(SearchStatus::Solved);
-            out.plan = tree.plan(id, succ);
+            out.plan = tree.plan(id);
             out.goal_state = State(cv);
             break;
         }
@@ -1252,6 +1151,7 @@ void run_pass(Context& c, StateView root, const GoalTest& goal, const PassSpec& 
         out.node_bytes = std::max(out.node_bytes, tree_bytes(*st.tree));
     }
     st.seconds = seconds_since(t0);
+    dispose(std::move(tree));
 }
 }  // namespace
 
