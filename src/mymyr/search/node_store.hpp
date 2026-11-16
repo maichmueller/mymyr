@@ -31,11 +31,8 @@
 #include "mymyr/task/task.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <bit>
 #include <cstring>
-#include <new>
-#include <thread>
 #include <vector>
 
 namespace mymyr::search::detail
@@ -313,67 +310,4 @@ private:
     SegmentedArena<Node> m_nodes{12};
     std::vector<u16> m_enc;  // push()'s scratch
 };
-
-/// Stores of at least this many bytes are freed off the caller's thread by dispose().
-inline constexpr u64 k_background_free_bytes = u64{256} << 20;
-
-/// The one background free a process runs at a time (dispose()).
-class BackgroundFree
-{
-public:
-    /// Claims the slot; false while another background free holds it.
-    [[nodiscard]] static bool try_begin() noexcept
-    {
-        bool expected = false;
-        return flag().compare_exchange_strong(expected, true, std::memory_order_acq_rel);
-    }
-    /// Releases the slot.
-    static void end() noexcept { flag().store(false, std::memory_order_release); }
-    /// Whether a background free is running.
-    [[nodiscard]] static bool busy() noexcept { return flag().load(std::memory_order_acquire); }
-
-private:
-    static std::atomic<bool>& flag() noexcept
-    {
-        static std::atomic<bool> f{false};
-        return f;
-    }
-};
-
-/// Drops `store`. Returning a large tree's pages to the system (and, past a memory limit, its swap slots) takes
-/// seconds per tens of GB after the search has already stopped, so a store of at least `background_from` bytes is
-/// freed on a detached thread and the caller returns at once. At most one such free runs per process: a store that
-/// finds one in flight (or for which no thread could be started) is freed here, on the caller's thread, before
-/// dispose() returns, so back-to-back searches never stack the memory of several trees on top of a running search.
-/// A smaller store stays with the caller and is freed when it goes out of scope. Returns whether the store went to a
-/// background thread.
-inline bool dispose(NodeStore&& store, u64 background_from = k_background_free_bytes) noexcept
-{
-    if (store.bytes() < background_from)
-        return false;
-    if (BackgroundFree::try_begin())
-    {
-        NodeStore* owned = nullptr;
-        try
-        {
-            owned = new NodeStore(std::move(store));
-            std::thread(
-                [owned]
-                {
-                    delete owned;
-                    BackgroundFree::end();
-                })
-                .detach();
-            return true;
-        }
-        catch (...)
-        {
-            delete owned;
-            BackgroundFree::end();
-            return false;
-        }
-    }
-    NodeStore dropped(std::move(store));  // freed here, as this scope ends
-    return false;
-}
 }  // namespace mymyr::search::detail

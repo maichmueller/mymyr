@@ -4,16 +4,13 @@
 //     zero-padded;
 //   - numeric words, bindings, plans and flags round-trip;
 //   - a record whose true atoms take fewer words as a delta-coded list than as dense words is stored compact, and
-//     reads back the same through every reader (view, copy_words, copy_row, equals), also from several threads at once;
-//   - dispose() hands a large store to a background thread and leaves a small one with the caller; while one
-//     background free runs, a second large store is freed on the caller's thread.
+//     reads back the same through every reader (view, copy_words, copy_row, equals), also from several threads at once.
 
 #include "../../../src/mymyr/search/node_store.hpp"
 
 #include <gtest/gtest.h>
 
 #include <atomic>
-#include <chrono>
 #include <thread>
 #include <vector>
 
@@ -134,54 +131,6 @@ TEST(NodeStore, PlansBindingsAndFlags)
     t.set_skip(1, false);
     EXPECT_FALSE(t.skip(1));
     EXPECT_TRUE(t.closed(1));
-}
-
-namespace
-{
-/// Waits (up to a few seconds) until no background free runs.
-bool background_idle()
-{
-    for (int i = 0; i < 5000 && BackgroundFree::busy(); ++i)
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    return !BackgroundFree::busy();
-}
-}  // namespace
-
-TEST(NodeStore, DisposeFreesLargeStoresOffThread)
-{
-    ASSERT_TRUE(background_idle());
-    const u64 w[1] = {1};
-    NodeStore small(1, 1, 0, 0), large(1, 1, 0, 0);
-    small.push(w, 1, ~u32{0}, ~u32{0}, nullptr, 0, 0, false);
-    large.push(w, 1, ~u32{0}, ~u32{0}, nullptr, 0, 0, false);
-    EXPECT_FALSE(dispose(std::move(small)));
-    EXPECT_EQ(small.size(), 1u);  // below the threshold: the caller frees it
-    EXPECT_TRUE(dispose(std::move(large), 0));
-    EXPECT_EQ(large.size(), 0u);  // handed to the background thread
-    EXPECT_TRUE(background_idle());
-}
-
-TEST(NodeStore, AtMostOneBackgroundFreeInFlight)
-{
-    ASSERT_TRUE(background_idle());
-    const u64 w[1] = {1};
-    // another free holds the slot: a large store is freed inline, before dispose() returns
-    ASSERT_TRUE(BackgroundFree::try_begin());
-    EXPECT_FALSE(BackgroundFree::try_begin());
-    NodeStore a(1, 1, 0, 0);
-    a.push(w, 1, ~u32{0}, ~u32{0}, nullptr, 0, 0, false);
-    EXPECT_FALSE(dispose(std::move(a), 0));
-    EXPECT_EQ(a.size(), 0u);
-    EXPECT_EQ(a.bytes(), 0u);  // nothing is left with the caller
-    EXPECT_TRUE(BackgroundFree::busy());
-    BackgroundFree::end();
-
-    // once the slot is free again, the next large store goes to the background
-    NodeStore b(1, 1, 0, 0);
-    b.push(w, 1, ~u32{0}, ~u32{0}, nullptr, 0, 0, false);
-    EXPECT_TRUE(dispose(std::move(b), 0));
-    EXPECT_EQ(b.size(), 0u);
-    EXPECT_TRUE(background_idle());
 }
 
 namespace

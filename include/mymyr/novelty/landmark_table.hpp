@@ -33,6 +33,7 @@
 #include "mymyr/core/types.hpp"
 #include "mymyr/novelty/novelty_table.hpp"
 
+#include <functional>
 #include <span>
 #include <vector>
 
@@ -112,8 +113,13 @@ public:
     /// Slots below n become addressable.
     void reserve(u32 n);
 
-    /// Marks ranks x state tuples of w; true if a pair was unmarked.
-    bool mark_state(const u64* w, u32 n, std::span<const u32> ranks);
+    /// Marks ranks x state tuples of w; true if a pair was unmarked. Marking a large start state takes seconds (ranks x
+    /// tuples pairs); `stop`, when set, is asked every few thousand pairs whether to give up. Once it answers true the
+    /// marking ends there and stopped() reports it: the table then holds some of the pairs, and only a search that ends
+    /// should go on to use it.
+    bool mark_state(const u64* w, u32 n, std::span<const u32> ranks, const std::function<bool()>& stop = {});
+    /// Whether the last mark_state gave up on its `stop`.
+    [[nodiscard]] bool stopped() const noexcept { return m_stopped; }
     /// Marks ranks x the tuples of the successor w that contain an atom false in the parent p; true if a pair was
     /// unmarked.
     bool mark_transition(const u64* p, u32 np, const u64* w, u32 n, std::span<const u32> ranks);
@@ -143,6 +149,7 @@ private:
     template<class Visit>
     void transition_tuples(const u64* p, u32 np, Visit&& visit);
     bool visit(const u32* sorted, u32 j);
+    bool stopping(u64 pairs);
     [[nodiscard]] u64 code(const u32* sorted, u32 j) const noexcept;
     void unrank(u64 r, u32* sorted, u32& j) const;
     [[nodiscard]] u64 rows_for(u32 cap) const;
@@ -170,5 +177,9 @@ private:
     std::vector<u32> m_low;
     std::vector<u64> m_mask;
     bool m_novel = false;
+    // mark_state's stop: asked when m_poll pairs have been marked since the last question
+    const std::function<bool()>* m_stop = nullptr;
+    u64 m_poll = 0;
+    bool m_stopped = false;
 };
 }  // namespace mymyr::novelty

@@ -882,11 +882,14 @@ public:
         return Action(SchemaId{schema}, std::vector<ObjectId>(b, b + succ.arity(schema)));
     }
 
-    /// Runs the successor generator on the prepared state; emit returns false to stop.
+    /// Runs the successor generator on the prepared state; emit returns false to stop. False (and r.status set) when
+    /// the time or the token stopped it while it buffered a schema's bindings for the canonical order.
     template<class Emit>
-    void generate(Emit&& emit)
+    bool generate(Emit&& emit)
     {
-        succ.generate<true>(emit, witness, canonical);
+        bool stopped = false;
+        succ.generate_polled<true>(emit, [&] { return stopped = !check_time_and_token(); }, witness, canonical);
+        return !stopped;
     }
 
 private:
@@ -949,7 +952,7 @@ bool expand(Context& c, S& store, Nodes& nodes, u32 id, Cur& cur, std::vector<u6
     // path-dependent: A* re-evaluates on reopening; a cost bound: A* evaluates a state it pruned when it reaches it again
     const bool keep_all = S::k_needs_words || c.obs != nullptr || c.path_dependent || c.bounded;
     bool stop = false;
-    c.generate(
+    const bool generated = c.generate(
         [&](u32 s, const ObjectId* b, const Delta& d) -> bool
         {
             if (!c.keep_generating())
@@ -1005,6 +1008,7 @@ bool expand(Context& c, S& store, Nodes& nodes, u32 id, Cur& cur, std::vector<u6
             }
             return true;
         });
+    stop = stop || !generated;
     if (c.lowered_g)
         throw std::invalid_argument("mymyr " + c.r.algorithm + ": " +
                                     (c.nonnegative ? "A* needs non-negative action costs"
@@ -1075,6 +1079,12 @@ void dispatch(Context& c)
 {
     return control.cancel.requested() ? SearchStatus::Cancelled : SearchStatus::OutOfTime;
 }
+
+/// The heuristic a search builds for itself from `ho`: its grounding stays within the time left of control's budget
+/// (counted from t0) and stops on control's token; beyond the grounding budget the lifted fallback takes over. Throws
+/// heuristics::Interrupted when the time ran out or the token was requested while it was built.
+std::unique_ptr<heuristics::Heuristic> own_heuristic(const Task& task, heuristics::Options ho, const SearchControl& control,
+                                                     Clock::time_point t0);
 
 /// Throws std::invalid_argument for option values the search does not take (`astar`: A*, which takes a weight and a
 /// cost bound).

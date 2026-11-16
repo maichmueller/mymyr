@@ -126,13 +126,6 @@ template<class Held>
     return budget.max_bytes != std::numeric_limits<u64>::max() && held() >= budget.max_bytes;
 }
 
-/// Bytes of an unordered (multi)map: its nodes and its bucket array.
-template<class Map>
-[[nodiscard]] u64 map_bytes(const Map& m) noexcept
-{
-    return m.size() * (sizeof(typename Map::value_type) + 2 * sizeof(void*)) + m.bucket_count() * sizeof(void*);
-}
-
 /// Everything a ladder needs besides the start state and the goal.
 class LayerOrderer;  // layer_order_detail.hpp
 class BeamTeam;      // beam_detail.hpp

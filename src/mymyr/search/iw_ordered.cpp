@@ -4,17 +4,16 @@
 
 #include "iw_detail.hpp"
 #include "node_store.hpp"
+#include "seen_states.hpp"
 #include "tree_sink.hpp"
 
 #include "mymyr/core/bitset.hpp"
-#include "mymyr/core/hash.hpp"
 #include "mymyr/novelty/novelty_table.hpp"
 #include "mymyr/search/transition_ordering.hpp"
 #include "mymyr/task/task.hpp"
 
 #include <algorithm>
 #include <stdexcept>
-#include <unordered_map>
 
 namespace mymyr::search::detail
 {
@@ -61,7 +60,8 @@ void run_ordered_pass(Context& c, StateView root, const GoalTest& goal, bool roo
     novelty::NoveltyTable table(1, std::max<u32>(task.atoms().max_fluent_slots(), 1), o.tables);
     table.reserve(std::max<u32>(task.atoms().fluent_slots(), 1));
     table.mark_state(root.w, root.nw);
-    std::unordered_multimap<u64, u32> root_seen;  // the optimized-IW(1) root admits each distinct successor once
+    SeenStates root_seen;  // the optimized-IW(1) root admits each distinct successor once
+    const mymyr::detail::DisposeOnExit drop(nodes, root_seen);  // however the pass ends
 
     bool status_set = false;
     auto finish = [&](SearchStatus s)
@@ -88,7 +88,7 @@ void run_ordered_pass(Context& c, StateView root, const GoalTest& goal, bool roo
     // the root's seen successors and the transitions of the layer being ordered
     auto node_bytes = [&]() -> u64
     {
-        return nodes.bytes() + map_bytes(root_seen) + cands.capacity() * sizeof(Candidate) +
+        return nodes.bytes() + root_seen.bytes() + cands.capacity() * sizeof(Candidate) +
                (words.capacity() + adds_buf.capacity() + parent_words.capacity()) * sizeof(u64) +
                binding.capacity() * sizeof(ObjectId) + views.capacity() * sizeof(LayerTransition);
     };
@@ -324,19 +324,13 @@ void run_ordered_pass(Context& c, StateView root, const GoalTest& goal, bool roo
             {
                 // the optimized IW(1) root: every new successor other than the root enters, the non-novel ones
                 // are not expanded
-                const u64 h = hash::state_words(child.w, child.nw);
-                bool dup = false;
-                for (auto [it, end] = root_seen.equal_range(h); it != end && !dup; ++it)
-                {
-                    dup = nodes.equals(it->second, child);
-                }
-                if (dup)
+                if (root_seen.find(nodes, child.w, child.nw) != SeenStates::k_none)
                 {
                     reject(TransitionOutcome::Duplicate);
                     continue;
                 }
                 skip = adds.empty() || !table.test<true>(pv.w, pv.nw, child.w, child.nw, adds);
-                root_seen.emplace(h, nodes.size());
+                root_seen.insert(child.w, child.nw, nodes.size());
             }
             else if (adds.empty() || !table.test<true>(pv.w, pv.nw, child.w, child.nw, adds))
             {
@@ -383,6 +377,5 @@ void run_ordered_pass(Context& c, StateView root, const GoalTest& goal, bool roo
         out.node_bytes = std::max(out.node_bytes, tree_bytes(*st.tree));
     }
     st.seconds = std::chrono::duration<double>(Clock::now() - t0).count();
-    dispose(std::move(nodes));
 }
 }  // namespace mymyr::search::detail

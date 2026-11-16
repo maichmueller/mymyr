@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace mymyr::novelty
 {
@@ -210,6 +211,12 @@ void LandmarkCoordinates::split_masks(const u64* pmask, bool pany, const u64* sm
 }
 
 // ------------------------------------------------------------------------------------------ LandmarkNoveltyTable
+namespace
+{
+/// Pairs mark_state marks between two questions to its stop (a sparse pair costs up to about 0.1 us).
+constexpr u64 k_stop_poll_pairs = 4096;
+}  // namespace
+
 LandmarkNoveltyTable::LandmarkNoveltyTable(u32 arity, u32 num_ranks, u32 max_atoms, const LandmarkTableOptions& options)
     : m_k(arity), m_ranks(std::max<u32>(num_ranks, 1)), m_rw(bits::words_for(std::max<u32>(num_ranks, 1))), m_max_atoms(std::max<u32>(max_atoms, 1)),
       m_options(options)
@@ -454,6 +461,22 @@ void LandmarkNoveltyTable::set_ranks(std::span<const u32> ranks)
         bits::set(m_mask.data(), r);
 }
 
+bool LandmarkNoveltyTable::stopping(u64 pairs)
+{
+    if (!m_stop)
+        return false;
+    if (m_stopped)
+        return true;
+    if (pairs < m_poll)
+    {
+        m_poll -= pairs;
+        return false;
+    }
+    m_poll = k_stop_poll_pairs;
+    m_stopped = (*m_stop)();
+    return m_stopped;
+}
+
 bool LandmarkNoveltyTable::visit(const u32* sorted, u32 j)
 {
     if (m_dense)
@@ -464,17 +487,18 @@ bool LandmarkNoveltyTable::visit(const u32* sorted, u32 j)
             m_novel = m_novel || (m_mask[w] & ~row[w]) != 0;
             row[w] |= m_mask[w];
         }
-        return true;
+        return !stopping(m_rank_list.size());
     }
     const u64 c = m_packed ? 0 : code(sorted, j);
     for (u32 r : m_rank_list)
         m_novel = sparse_insert(sorted, j, c, r) || m_novel;
-    return true;
+    return !stopping(m_rank_list.size());
 }
 
 namespace
 {
-/// Calls f(out) for every r-combination of items[0, n), in lexicographic order; out holds the chosen items.
+/// Calls f(out) for every r-combination of items[0, n), in lexicographic order; out holds the chosen items. An f that
+/// returns bool ends the enumeration by returning false.
 template<class F>
 void for_each_combination(const u32* items, u32 n, u32 r, F&& f)
 {
@@ -488,7 +512,13 @@ void for_each_combination(const u32* items, u32 n, u32 r, F&& f)
     {
         for (u32 i = 0; i < r && i < k_max_arity; ++i)
             out[i] = items[idx[i]];
-        f(static_cast<const u32*>(out));
+        if constexpr (std::is_same_v<std::invoke_result_t<F&, const u32*>, bool>)
+        {
+            if (!f(static_cast<const u32*>(out)))
+                return;  // f asked to stop
+        }
+        else
+            f(static_cast<const u32*>(out));
         // advance the rightmost index that can still move
         u32 i = r;
         while (i > 0 && idx[i - 1] == n - r + (i - 1))
@@ -508,8 +538,8 @@ void LandmarkNoveltyTable::state_tuples(Visit&& visit_fn)
     const u32 m = static_cast<u32>(m_atoms.size());
     if (m + 1 < m_k)
         return;
-    for (u32 j = 0; j <= m_k; ++j)
-        for_each_combination(m_atoms.data(), m, j, [&](const u32* t) { visit_fn(t, j); });
+    for (u32 j = 0; j <= m_k && !m_stopped; ++j)
+        for_each_combination(m_atoms.data(), m, j, [&](const u32* t) { return visit_fn(t, j); });
 }
 
 template<class Visit>
@@ -693,8 +723,16 @@ bool LandmarkNoveltyTable::mark_successor(const u64* p, u32 np, const u64* w, u3
     return novel;
 }
 
-bool LandmarkNoveltyTable::mark_state(const u64* w, u32 n, std::span<const u32> ranks)
+bool LandmarkNoveltyTable::mark_state(const u64* w, u32 n, std::span<const u32> ranks, const std::function<bool()>& stop)
 {
+    m_stop = stop ? &stop : nullptr;
+    m_poll = k_stop_poll_pairs;
+    m_stopped = false;
+    struct Release
+    {
+        const std::function<bool()>*& stop;
+        ~Release() { stop = nullptr; }
+    } release{m_stop};
     if (m_fast != 0)
     {
         if (m_cap == 0 || u64{n} * 64 > m_cap)
@@ -703,19 +741,32 @@ bool LandmarkNoveltyTable::mark_state(const u64* w, u32 n, std::span<const u32> 
         {
             if (m_k == 2 && !bits::any(w, n))
                 return false;
+            // the word operations of one rank, counted as pairs: its test reads n words (k = 1) or a row per atom
+            // (k = 2), its marking writes as much plus a row bit per atom
+            const u64 atoms = bits::count(w, n);
+            const u64 test_cost = m_k == 1 ? u64{n} + 1 : atoms * n + 1;
+            const u64 mark_cost = test_cost + atoms;
             bool novel = false;
             for (u32 r : ranks)
-                novel = novel || fast_state_novel(w, n, r);
+            {
+                if (novel || stopping(test_cost))
+                    break;
+                novel = fast_state_novel(w, n, r);
+            }
             if (novel)
                 for (u32 r : ranks)
+                {
+                    if (stopping(mark_cost))
+                        break;
                     fast_state_mark(w, n, r);
+                }
             return novel;
         }
     }
     load_atoms(w, n);
     set_ranks(ranks);
     m_novel = false;
-    state_tuples([&](const u32* t, u32 j) { visit(t, j); });
+    state_tuples([&](const u32* t, u32 j) { return visit(t, j); });
     return m_novel;
 }
 

@@ -18,6 +18,7 @@ add_executable(mymyr_tests
     core/test_bitset.cpp
     core/test_hash.cpp
     core/test_arena.cpp
+    core/test_background_free.cpp
     core/test_per_thread.cpp
     core/test_once.cpp
     core/test_block_cache.cpp

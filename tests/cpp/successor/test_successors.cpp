@@ -15,8 +15,10 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <map>
 #include <random>
+#include <sstream>
 
 using namespace mymyr;
 using namespace mymyr::test;
@@ -246,3 +248,42 @@ TEST(Successors, RejectsInapplicableAndMalformedLabels)
     EXPECT_TRUE(found_inapplicable);
 }
 }  // namespace
+
+TEST(Successors, PolledGenerationStopsWhileItSortsAndKeepsTheOrder)
+{
+    // one schema with 41^3 applicable bindings; forward checking buffers and sorts them for the canonical order
+    std::istringstream input("O 41\nP 2\nF 0 free\nF 3 trip\nSI 0\nFI 1\n0\nG 1\n1 1 0 0 0\nA 1\n"
+                             "touch 3\nL 1\n0 1\nE 1\n0\nL 0\nF 1\n1 1 0 1 2\n");
+    TaskOptions options;
+    options.matching = TaskOptions::Matching::ForwardChecking;
+    const auto task = Task::create(formalism::read_task_text(input), options);
+    const WorkspaceLease lease = task->workspace();
+    Successors& succ = lease->successors();
+    const State s = task->initial_state();
+    succ.prepare(s.view());
+    using Row = std::array<u32, 3>;
+    std::vector<Row> plain, polled;
+    auto record = [](std::vector<Row>& out)
+    {
+        return [&out](u32, const ObjectId* b, const Delta&)
+        {
+            out.push_back({b[0].v, b[1].v, b[2].v});
+            return true;
+        };
+    };
+    ASSERT_TRUE(succ.generate<true>(record(plain), false, true));
+    ASSERT_EQ(plain.size(), usize{41} * 41 * 41);
+    u32 asked = 0;
+    EXPECT_TRUE(succ.generate_polled<true>(record(polled), [&] { return ++asked, false; }, false, true));
+    EXPECT_EQ(polled, plain) << "the radix sort of a polled generation keeps the canonical order";
+    EXPECT_GT(asked, 4u) << "asked while buffering and while sorting";
+    // the first ask comes while the bindings are buffered, the sixth during the sort: nothing is emitted either way
+    for (u32 at : {1u, 6u})
+    {
+        polled.clear();
+        u32 n = 0;
+        EXPECT_FALSE(succ.generate_polled<true>(record(polled), [&] { return ++n == at; }, false, true)) << at;
+        EXPECT_EQ(n, at);
+        EXPECT_TRUE(polled.empty()) << at;
+    }
+}

@@ -6,8 +6,11 @@
 // admitted successors.
 //
 // A pruner decides novelty. Its interface (duck-typed):
-//   bool init(const u64* w, u32 n);                        marks the start state; false: it is pruned
-//                                                          (the pass then ends at once)
+//   bool init(const u64* w, u32 n, const std::function<bool()>& stop);
+//                                                          marks the start state; false: it is pruned (the pass
+//                                                          then ends at once). A long marking asks stop() (the
+//                                                          deadline, the token, the memory budget) and gives up once
+//                                                          it says so; the pass then ends with the stop's status
 //   void begin(const u64* w, u32 n);                       once per expanded state, before its transitions
 //   bool test(const u64* pw, u32 pn, const u64* cw, u32 cn, std::span<const u32> add, const Delta& d);
 //                                                          novelty of parent -> child, marking what is new
@@ -49,6 +52,7 @@
 #include "iw1_actions.hpp"
 #include "layer_order_detail.hpp"
 #include "node_store.hpp"
+#include "seen_states.hpp"
 #include "tree_sink.hpp"
 
 #include "mymyr/core/random.hpp"
@@ -63,7 +67,6 @@
 #include <functional>
 #include <span>
 #include <stdexcept>
-#include <unordered_map>
 #include <vector>
 
 namespace mymyr::search::detail
@@ -286,31 +289,11 @@ struct PassOut
 /// The pruner of the width-0 pass (and a placeholder type): never novel.
 struct NullPruner
 {
-    bool init(const u64*, u32) { return true; }
+    bool init(const u64*, u32, const std::function<bool()>&) { return true; }
     void begin(const u64*, u32) {}
     bool test(const u64*, u32, const u64*, u32, std::span<const u32>, const Delta&) { return false; }
     bool peek(const u64*, u32, const u64*, u32, std::span<const u32>, const Delta&) { return false; }
     [[nodiscard]] u64 bytes() const { return 0; }
-};
-
-/// Distinct states of the tree, by content: the successors of the root and, in a beam with
-/// BeamNovelty::SurvivorsOnly, every candidate.
-class SeenStates
-{
-public:
-    [[nodiscard]] u32 find(const NodeStore& tree, const u64* w, u32 n) const
-    {
-        const auto range = m_map.equal_range(hash::state_words(w, n));
-        for (auto it = range.first; it != range.second; ++it)
-            if (tree.equals(it->second, StateView{w, n, nullptr, 0}))
-                return it->second;
-        return k_no_node;
-    }
-    void insert(const u64* w, u32 n, u32 id) { m_map.emplace(hash::state_words(w, n), id); }
-    [[nodiscard]] u64 bytes() const noexcept { return map_bytes(m_map); }
-
-private:
-    std::unordered_multimap<u64, u32> m_map;
 };
 
 /// Runs process(schema, binding, delta) -> bool over the transitions of the prepared state `cv`: in generation order,
@@ -327,16 +310,23 @@ public:
             m_actions.clear();
             m_slots.clear();
             m_ranges.clear();
-            succ.generate<false>(
+            // buffered, with the deadline and the token asked every k_check_transitions transitions and while a
+            // schema's bindings are sorted; a stopped buffering ends the expansion (the pass reads the stop)
+            auto stop = [&env] { return env.out_of_time() || env.cancelled(); };
+            const bool whole = succ.generate_polled<true>(
                 [&](u32 s, const ObjectId* b, const Delta& d) -> bool
                 {
+                    if ((m_actions.size() + 1) % k_check_transitions == 0 && stop())
+                        return false;
                     m_actions.emplace_back(SchemaId{s}, std::vector<ObjectId>(b, b + succ.arity(s)));
                     m_ranges.push_back({static_cast<u32>(m_slots.size()), static_cast<u32>(d.add.size()), static_cast<u32>(d.del.size())});
                     m_slots.insert(m_slots.end(), d.add.begin(), d.add.end());
                     m_slots.insert(m_slots.end(), d.del.begin(), d.del.end());
                     return true;
                 },
-                env.witness, env.canonical);
+                stop, env.witness, env.canonical);
+            if (!whole)
+                return;
             m_order.clear();
             (*env.successor_order)(cv, m_actions, m_order);
             const u32 m = static_cast<u32>(m_actions.size());
@@ -370,7 +360,9 @@ public:
                              [&] { return env.out_of_time() || env.cancelled(); });
                 return;
             }
-        succ.generate<true>(process, env.witness, env.canonical);
+        // the deadline and the token also while a schema's bindings are buffered and sorted (canonical order)
+        succ.generate_polled<true>(process, [&env] { return env.out_of_time() || env.cancelled(); }, env.witness,
+                                   env.canonical);
     }
 
 private:
@@ -431,13 +423,11 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
         env.tracker->record(root.w, rn);
         env.tracker->flush_derived(succ);
     }
-    const bool root_enters = pruner.init(root.w, rn);  // false: the pass is FAILED (the ladder goes on)
     SeenStates seen;
+    const mymyr::detail::DisposeOnExit drop(tree, seen);  // however the pass ends
     Driver driver;
 
     std::vector<u32> cur, next;
-    if (root_enters)
-        cur.push_back(0);
     std::vector<u32>* target = ordered ? &next : &cur;
     usize pos = 0;
     std::vector<u64> words, child, view_scratch;
@@ -463,6 +453,19 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
         st.status = s;
         status_set = true;
     };
+    // marking the root can take seconds (LIW) and fill the pruner's tables; it gives up on the deadline, the token or
+    // the memory budget, and the pass ends here then
+    // false: the pass is FAILED (the ladder goes on)
+    const bool root_enters =
+        pruner.init(root.w, rn, [&] { return env.out_of_time() || env.cancelled() || out_of_memory(budget, held); });
+    if (env.out_of_time())
+        finish(SearchStatus::OutOfTime);
+    else if (env.cancelled())
+        finish(SearchStatus::Cancelled);
+    else if (out_of_memory(budget, held))
+        finish(SearchStatus::OutOfMemory);
+    else if (root_enters)
+        cur.push_back(0);
     const u64 interval = std::max<u64>(env.control.progress_interval, 1);
     u64 progress_next = interval;
     u32 g = 0;  // the layer being popped (coordination)
@@ -1156,14 +1159,16 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
             const StateView parent = actions && !at_root ? tree.view(tree.parent(id), view_scratch) : StateView{};
             if (!(rule == RootRule::ArityZero && !at_root && (env.incremental_first_applicability || env.precheck_add_effects)))
                 driver.run<true>(env, cv, emit, actions.get(), parent, at_root);
-            if (actions && !stop && (env.out_of_time() || env.cancelled()))
-            {
-                finish(env.out_of_time() ? SearchStatus::OutOfTime : SearchStatus::Cancelled);
-                stop = true;
-            }
         }
         else
             driver.run(env, cv, emit);
+        // a generation the deadline or the token stopped outside emit (bindings buffered or sorted, the IW(1) action
+        // filter, the successor order's buffer)
+        if (!stop && (env.out_of_time() || env.cancelled()))
+        {
+            finish(env.out_of_time() ? SearchStatus::OutOfTime : SearchStatus::Cancelled);
+            stop = true;
+        }
         if (env.tracker && env.tracker->pending())
             env.tracker->flush_derived(succ);
         if (truncated)
@@ -1188,7 +1193,6 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
         out.node_bytes = std::max(out.node_bytes, tree_bytes(*st.tree));
     }
     st.seconds = std::chrono::duration<double>(Clock::now() - t0).count();
-    dispose(std::move(tree));
 }
 
 /// An IW-style ladder over passes: run_pass(k, PassOut&) for k = first..top (after an optional placeholder entry
@@ -1298,7 +1302,7 @@ public:
     {
         m_table.reserve(std::max<u32>(task.atoms().fluent_slots(), 1));
     }
-    bool init(const u64* w, u32 n)
+    bool init(const u64* w, u32 n, const std::function<bool()>&)
     {
         reserve_words(n);
         m_table.mark_state(w, n);

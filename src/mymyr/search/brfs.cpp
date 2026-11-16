@@ -340,7 +340,7 @@ BrfsResult run_flat(const Task& task, const BrfsOptions& o, Successors& succ, Co
         if constexpr (Observed)
             obs->on_expand(id, sv);
         bool full = false;
-        succ.generate<true>(
+        succ.generate_polled<true>(
             [&](u32 s, const ObjectId* b, const Delta& d)
             {
                 if (!ctl.keep_generating())
@@ -379,7 +379,7 @@ BrfsResult run_flat(const Task& task, const BrfsOptions& o, Successors& succ, Co
                 }
                 return true;
             },
-            witness, canonical);
+            [&ctl] { return !ctl.check(); }, witness, canonical);  // also while a schema's bindings are sorted
         if (full || ctl.stopped())
             break;  // max_states, the time or the token, inside the expansion
         if constexpr (Ordered)
@@ -476,7 +476,7 @@ BrfsResult run_chunked(const Task& task, const BrfsOptions& o, Successors& succ,
         if constexpr (Observed)
             obs->on_expand(id, sv);
         bool full = false;
-        succ.generate<true>(
+        succ.generate_polled<true>(
             [&](u32 s, const ObjectId* b, const Delta& d)
             {
                 if (!ctl.keep_generating())
@@ -534,7 +534,7 @@ BrfsResult run_chunked(const Task& task, const BrfsOptions& o, Successors& succ,
                 }
                 return true;
             },
-            witness, canonical);
+            [&ctl] { return !ctl.check(); }, witness, canonical);  // also while a schema's bindings are sorted
         if (full || ctl.stopped())
             break;  // max_states, the time or the token, inside the expansion
         if constexpr (Ordered)

@@ -115,6 +115,52 @@ TEST(ChunkedStore, SuccessorInsertReusesUntouchedChunks)
     EXPECT_FALSE(store.insert(b.data(), 24).second);
 }
 
+TEST(ChunkedStore, StatesStayInPlaceAsTheStoreGrows)
+{
+    // 70k states of three chunks: many segments of ids and chunks, and several doublings of both tables
+    constexpr u32 n = 70000;
+    ChunkedStateStore store(24);
+    auto words = [](u32 i)
+    {
+        std::vector<u64> w(24, 0);
+        w[0] = i + 1;
+        w[9] = u64{i} * 0x9E3779B97F4A7C15ULL;
+        w[17] = i % 7;
+        return w;
+    };
+    const std::vector<u64> w0 = words(0);
+    const StateId first = store.insert(w0.data(), 24).first;
+    const u32* first_ids = store.ids(first);
+    const u64* first_chunk = store.chunk(first_ids[1]);
+    for (u32 i = 1; i < n; ++i)
+    {
+        const std::vector<u64> w = words(i);
+        const auto [id, fresh] = store.insert(w.data(), 24);
+        ASSERT_TRUE(fresh);
+        ASSERT_EQ(id.v, i);
+    }
+    EXPECT_EQ(store.ids(first), first_ids) << "a stored id vector never moves";
+    EXPECT_EQ(store.chunk(first_ids[1]), first_chunk) << "a stored chunk never moves";
+    EXPECT_GE(store.bytes(), u64{n} * store.chunks_per_state() * sizeof(u32));
+    for (u32 i = 0; i < n; i += 7)
+    {
+        const std::vector<u64> w = words(i);
+        const auto [id, fresh] = store.insert(w.data(), 24);
+        ASSERT_FALSE(fresh);
+        ASSERT_EQ(id.v, i);
+        ASSERT_EQ(store.state(id), State(w.data(), 24));
+    }
+    store.widen(40);  // every state gets a zero chunk; all are found again
+    EXPECT_EQ(store.chunks_per_state(), 5u);
+    for (u32 i = 0; i < n; i += 7)
+    {
+        const std::vector<u64> w = words(i);
+        const auto [id, fresh] = store.insert(w.data(), 24);
+        ASSERT_FALSE(fresh);
+        ASSERT_EQ(id.v, i);
+    }
+}
+
 TEST(ChunkedStore, FindSuccessorFindsStoredStatesOnly)
 {
     ChunkedStateStore store(24);

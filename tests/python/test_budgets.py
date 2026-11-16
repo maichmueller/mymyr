@@ -18,7 +18,7 @@ pytestmark = pytest.mark.skipif(not hasattr(mymyr, "Domain"), reason="built with
 FANOUT = 4096  # successors of the initial state
 
 
-def fanout_task(objects, extra="", collapse_unused_parameters=True):
+def fanout_task(objects, extra="", collapse_unused_parameters=True, **task_options):
     """The initial state has `objects` successors, each a dead end: objects + 1 states (plus `extra` actions)."""
     domain = mymyr.Domain.from_string(
         "(define (domain d) (:requirements :strips :typing) (:types item)"
@@ -28,7 +28,7 @@ def fanout_task(objects, extra="", collapse_unused_parameters=True):
     names = " ".join(f"o{i}" for i in range(objects))
     problem = f"(define (problem p) (:domain d) (:objects {names} - item) (:init (free)) (:goal (p o{objects - 1})))"
     data = domain.instantiate_string(problem, collapse_unused_parameters=collapse_unused_parameters)
-    return mymyr.Task(data, atoms="lazy")
+    return mymyr.Task(data, atoms="lazy", **task_options)
 
 
 @pytest.fixture(scope="module")
@@ -176,3 +176,61 @@ def test_a_cancellation_stops_inside_an_expansion(wide, name):
     r = WIDE[name](wide, cancel=token, observer=observer)
     assert r.status == Status.CANCELLED
     assert_stopped_inside_the_first_expansion(r, observer)
+
+
+# The wide expansion again, matched by forward checking: touch's 2**24 bindings are buffered and sorted for the
+# canonical order before the first of them is emitted, so a search must also check while it buffers. put's 256
+# transitions come first, so a stop during touch's buffering leaves exactly those.
+PUT_TRANSITIONS = 256
+
+
+@pytest.fixture(scope="module")
+def wide_sorted():
+    return fanout_task(
+        256,
+        " (:action touch :parameters (?x ?y ?z - item) :precondition (free) :effect (and (done) (not (free))))",
+        collapse_unused_parameters=False,
+        matching="fc",
+    )
+
+
+SORTED = {
+    "brfs": lambda t, **kw: search.brfs(t, witness_pruning=False, **kw),
+    "brfs_chunked": lambda t, **kw: search.brfs(t, store="chunked", witness_pruning=False, **kw),
+    "astar": lambda t, **kw: search.astar(t, heuristic="blind", **kw),
+    "gbfs": lambda t, **kw: search.gbfs(t, heuristic="blind", **kw),
+    "iw": lambda t, **kw: search.iw(t, max_width=1, **kw),
+    "liw": lambda t, **kw: search.liw(t, max_width=1, **kw),
+}
+
+
+@pytest.mark.parametrize("name", sorted(SORTED))
+def test_the_deadline_stops_while_bindings_are_sorted(wide_sorted, name):
+    deadline = 0.5
+    observer = StopOnFirstExpansion(lambda: time.sleep(deadline + 0.01))
+    start = time.perf_counter()
+    r = SORTED[name](wide_sorted, max_seconds=deadline, observer=observer)
+    assert r.status == Status.OUT_OF_TIME
+    assert r.stats.expanded == 1 and r.stats.generated == PUT_TRANSITIONS
+    assert time.perf_counter() - start < 30
+
+
+@pytest.mark.parametrize("name", sorted(SORTED))
+def test_a_cancellation_stops_while_bindings_are_sorted(wide_sorted, name):
+    token = search.CancelToken()
+    observer = StopOnFirstExpansion(token.request)
+    r = SORTED[name](wide_sorted, cancel=token, observer=observer)
+    assert r.status == Status.CANCELLED
+    assert r.stats.expanded == 1 and r.stats.generated == PUT_TRANSITIONS
+
+
+@pytest.mark.parametrize("name", ["astar", "gbfs", "anytime_astar"])
+def test_a_token_requested_before_the_call_stops_the_grounding(wide, name):
+    # the heuristic's grounding (2**24 relaxed operators here, beyond its budget after seconds) is the first thing the
+    # search does: it gives up on the token at once, and the search ends Cancelled before it stores a state, where a
+    # grounded-only evaluation would otherwise fail on the budget
+    token = search.CancelToken()
+    token.request()
+    r = getattr(search, name)(wide, heuristic="ff", evaluation="grounded", cancel=token)
+    assert r.status == Status.CANCELLED
+    assert r.stats.expanded == 0

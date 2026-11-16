@@ -29,7 +29,7 @@ public:
 
 MemoryResource* host_memory() noexcept
 {
-    // Never destroyed: a search tree may still be freeing on a background thread (search/node_store.hpp, dispose)
+    // Never destroyed: a search's structures may still be freeing on a background thread (core/background_free.hpp)
     // while the process exits.
     static HostMemory* resource = new HostMemory;
     return resource;

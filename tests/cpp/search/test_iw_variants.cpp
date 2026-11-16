@@ -8,6 +8,7 @@
 #include "../support/suite.hpp"
 #include "../support/search_tree.hpp"
 #include "mymyr/formalism/task_data.hpp"
+#include "mymyr/formalism/text_format.hpp"
 #include "mymyr/landmarks/fact_landmark_graph.hpp"
 #include "mymyr/novelty/landmark_table.hpp"
 #include "mymyr/search/aiw.hpp"
@@ -21,11 +22,15 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
+#include <chrono>
 #include <set>
+#include <sstream>
 #include <string>
+#include <thread>
 #include <unordered_set>
 
 using namespace mymyr;
@@ -1299,5 +1304,250 @@ TEST(EngineOnSparseStates, ClassicLadderEqualsIwInDenseAtomMode)
                 expect_same_passes(run_classic(*task, k, {.layers = lo}, nullptr, control), ref,
                                    std::string(name) + " k=" + std::to_string(k) + " ordering " + std::to_string(i));
             }
+    }
+}
+
+// ================================================================================================ stops inside a pass
+namespace
+{
+/// One schema with objects^3 applicable bindings in the initial state, all distinct successors. With the
+/// forward-checking matcher its bindings are buffered and sorted for the canonical order before the first one is
+/// emitted.
+TaskPtr cube_task(u32 objects)
+{
+    std::ostringstream text;
+    text << "O " << objects << "\nP 2\nF 0 free\nF 3 trip\nSI 0\nFI 1\n0\nG 1\n1 1 0 0 0\nA 1\n"
+         << "touch 3\nL 1\n0 1\nE 1\n0\nL 0\nF 1\n1 1 0 1 2\n";
+    std::istringstream input(text.str());
+    TaskOptions options;
+    options.matching = TaskOptions::Matching::ForwardChecking;
+    return Task::create(formalism::read_task_text(input), options);
+}
+
+/// A pruner whose tables hold a terabyte once the start state is marked; it records what the stop it was handed said.
+struct HeavyRootPruner : sd::NullPruner
+{
+    u64 held = 0;
+    bool said_stop = false;
+    bool init(const u64*, u32, const std::function<bool()>& stop)
+    {
+        held = u64{1} << 40;
+        said_stop = stop();
+        return true;
+    }
+    [[nodiscard]] u64 bytes() const { return held; }
+};
+
+/// A pruner whose root marking was cut short by the search's stop: it requests the token and reports the root as not
+/// entering (a partly marked root need not count as novel).
+struct StoppedRootPruner : sd::NullPruner
+{
+    CancelToken token;
+    bool init(const u64*, u32, const std::function<bool()>&)
+    {
+        token.request();
+        return false;
+    }
+};
+}  // namespace
+
+TEST(LandmarkTable, MarkStateGivesUpOnItsStop)
+{
+    constexpr u32 ranks = 200;
+    std::vector<u32> rank_list(ranks);
+    for (u32 r = 0; r < ranks; ++r)
+        rank_list[r] = r;
+    for (u32 k : {1u, 2u})
+        for (u64 budget : {u64{256} << 20, u64{0}})  // rank-major dense, sparse
+        {
+            const std::string what = "k=" + std::to_string(k) + (budget ? " dense" : " sparse");
+            novelty::LandmarkTableOptions options;
+            options.max_dense_bytes = budget;
+            const u32 atoms = k == 1 ? 500 : 60;
+            std::vector<u32> state(atoms);
+            for (u32 a = 0; a < atoms; ++a)
+                state[a] = a;
+            const std::vector<u64> w = words_of(state);
+            const u32 n = static_cast<u32>(w.size());
+            novelty::LandmarkNoveltyTable plain(k, ranks + 1, atoms, options), polled(k, ranks + 1, atoms, options),
+                stopped(k, ranks + 1, atoms, options), late(k, ranks + 1, atoms, options);
+            for (auto* t : {&plain, &polled, &stopped, &late})
+                t->reserve(atoms);
+            ASSERT_EQ(plain.dense(), budget != 0) << what;
+            u32 asked = 0;
+            EXPECT_TRUE(plain.mark_state(w.data(), n, rank_list)) << what;
+            EXPECT_TRUE(polled.mark_state(w.data(), n, rank_list, [&] { return ++asked, false; })) << what;
+            EXPECT_GT(asked, 1u) << what;
+            EXPECT_FALSE(polled.stopped()) << what;
+            EXPECT_FALSE(plain.mark_state(w.data(), n, rank_list)) << what << ": every pair is marked";
+            EXPECT_FALSE(polled.mark_state(w.data(), n, rank_list)) << what << ": a stop that never says yes changes nothing";
+            EXPECT_EQ(plain.bytes(), polled.bytes()) << what;
+
+            u32 asked_stop = 0;
+            stopped.mark_state(w.data(), n, rank_list, [&] { return ++asked_stop, true; });
+            EXPECT_TRUE(stopped.stopped()) << what;
+            EXPECT_EQ(asked_stop, 1u) << what << ": the first yes ends the marking";
+            u32 asked_late = 0;
+            late.mark_state(w.data(), n, rank_list, [&] { return ++asked_late == 2; });
+            EXPECT_TRUE(late.stopped()) << what;
+            EXPECT_EQ(asked_late, 2u) << what;
+            // a stopped marking holds only some pairs, so marking the state again finds unmarked ones
+            EXPECT_TRUE(stopped.mark_state(w.data(), n, rank_list)) << what;
+            EXPECT_FALSE(stopped.stopped()) << what << ": stopped() describes the last marking";
+            EXPECT_TRUE(late.mark_state(w.data(), n, rank_list)) << what;
+        }
+}
+
+TEST(NoveltyPass, AStoppedRootMarkingEndsThePassWithTheStopsStatus)
+{
+    const auto task = Task::from_text_file(task_path("gripper__prob05"));
+    const State root = task->initial_state();
+    for (bool deadline : {false, true})
+    {
+        SearchControl control;
+        StoppedRootPruner pruner;
+        control.cancel = pruner.token;
+        if (deadline)
+            control.budget.max_seconds = 0;  // due at once
+        const WorkspaceLease lease = task->workspace();
+        Successors& succ = lease->successors();
+        const sd::GoalTest goal = sd::GoalTest::from_spec(*task, control.goal);
+        const sd::BlockedSet blocked(control.blocked_states);
+        sd::Env env(*task, succ, goal, blocked, control);
+        sd::PassOut out;
+        sd::novelty_pass(env, root.view(), pruner, sd::PassConfig{.arity = 1}, out);
+        // the root did not enter, yet the pass is not exhausted: it was stopped
+        EXPECT_EQ(out.st.status, deadline ? SearchStatus::OutOfTime : SearchStatus::Cancelled);
+        EXPECT_EQ(out.st.expanded, 0u);
+    }
+}
+
+TEST(NoveltyPass, ARootMarkingPastTheMemoryBudgetEndsThePassOutOfMemory)
+{
+    const auto task = Task::from_text_file(task_path("gripper__prob05"));
+    const State root = task->initial_state();
+    for (bool budget : {true, false})
+    {
+        SearchControl control;
+        if (budget)
+            control.budget.max_bytes = u64{1} << 30;
+        HeavyRootPruner pruner;
+        const WorkspaceLease lease = task->workspace();
+        Successors& succ = lease->successors();
+        const sd::GoalTest goal = sd::GoalTest::from_spec(*task, control.goal);
+        const sd::BlockedSet blocked(control.blocked_states);
+        sd::Env env(*task, succ, goal, blocked, control);
+        sd::PassOut out;
+        sd::novelty_pass(env, root.view(), pruner, sd::PassConfig{.arity = 1}, out);
+        // the marking's stop says so as soon as the tables pass the budget, and the root is never expanded
+        EXPECT_EQ(pruner.said_stop, budget);
+        if (budget)
+        {
+            EXPECT_EQ(out.st.status, SearchStatus::OutOfMemory);
+            EXPECT_EQ(out.st.expanded, 0u);
+        }
+        else
+            EXPECT_GT(out.st.expanded, 0u);
+    }
+}
+
+TEST(Liw, ACancellationStopsWhileTheRootsActionsAreSorted)
+{
+    // 41^3 = 68921 bindings of one schema, buffered and sorted before any is emitted: the search asks the token while
+    // it buffers, so it stops before the first transition (it used to wait for the first check of an emitted one)
+    const auto task = cube_task(41);
+    for (bool deadline : {false, true})
+    {
+        LiwOptions o;
+        o.max_width = 1;
+        CancelToken token = o.control.cancel;
+        o.control.goal.kind = GoalSpec::Kind::Custom;
+        o.control.goal.test = [&](StateView) {
+            if (deadline)
+                std::this_thread::sleep_for(std::chrono::milliseconds(60));
+            else
+                token.request();
+            return false;
+        };
+        if (deadline)
+            o.control.budget.max_seconds = 0.05;
+        const IwResult r = liw(*task, o);
+        EXPECT_EQ(r.status, deadline ? SearchStatus::OutOfTime : SearchStatus::Cancelled);
+        ASSERT_EQ(r.passes.size(), 1u);
+        EXPECT_EQ(r.passes[0].expanded, 1u);
+        EXPECT_LT(r.passes[0].generated, k_check_transitions);
+        EXPECT_EQ(r.passes[0].generated, 0u);
+    }
+    // unstopped, the same pass sees every binding
+    LiwOptions o;
+    o.max_width = 0;
+    o.width_zero = WidthZero::RootOnly;
+    o.control.goal.kind = GoalSpec::Kind::Custom;
+    o.control.goal.test = [](StateView) { return false; };
+    const IwResult r = liw(*task, o);
+    ASSERT_EQ(r.passes.size(), 1u);
+    EXPECT_EQ(r.passes[0].generated, u64{41} * 41 * 41);
+}
+
+TEST(SeenStates, FindsStatesByContentAcrossGrowthAndWidths)
+{
+    sd::NodeStore tree(2, 64, 0, 0);
+    sd::SeenStates seen;
+    SplitMix64 rng(5);
+    std::vector<std::vector<u64>> rows;
+    for (u32 i = 0; i < 5000; ++i)
+    {
+        std::vector<u64> w(1 + rng.bounded(6), 0);
+        for (u64& x : w)
+            x = rng.next();
+        w.back() |= 1;  // no trailing zero word: rows of different lengths differ
+        w[0] = i;       // distinct
+        const u32 n = static_cast<u32>(w.size());
+        ASSERT_EQ(seen.find(tree, w.data(), n), sd::SeenStates::k_none);
+        seen.insert(w.data(), n, tree.size());
+        tree.push(w.data(), n, sd::k_no_node, sd::k_no_node, nullptr, 0, 0, false);
+        rows.push_back(std::move(w));
+    }
+    EXPECT_EQ(seen.size(), rows.size());
+    for (u32 i = 0; i < rows.size(); ++i)
+    {
+        ASSERT_EQ(seen.find(tree, rows[i].data(), static_cast<u32>(rows[i].size())), i);
+        std::vector<u64> padded = rows[i];
+        padded.resize(padded.size() + 3, 0);  // equal up to trailing zero words
+        ASSERT_EQ(seen.find(tree, StateView{padded.data(), static_cast<u32>(padded.size()), nullptr, 0}), i);
+    }
+    std::vector<u64> absent = rows[7];
+    absent[0] = 999999;
+    EXPECT_EQ(seen.find(tree, absent.data(), static_cast<u32>(absent.size())), sd::SeenStates::k_none);
+
+    // sparse rows are stored as atom lists: found by content without decoding, and not confused with a row of as many
+    // atoms elsewhere
+    const u32 first_sparse = tree.size();
+    for (u32 i = 0; i < 2000; ++i)
+    {
+        std::vector<u64> w(64, 0);
+        for (u32 a : {i, 2000 + (i * 7) % 1000, 3000 + static_cast<u32>(rng.bounded(1000))})
+            w[a >> 6] |= u64{1} << (a & 63);
+        if (seen.find(tree, w.data(), 64) != sd::SeenStates::k_none)
+            continue;  // the random atom repeated an earlier row
+        seen.insert(w.data(), 64, tree.size());
+        tree.push(w.data(), 64, sd::k_no_node, sd::k_no_node, nullptr, 0, 0, false);
+        ASSERT_TRUE(tree.compact(tree.size() - 1));
+        rows.push_back(std::move(w));
+    }
+    for (u32 i = first_sparse; i < rows.size(); ++i)
+    {
+        ASSERT_EQ(seen.find(tree, rows[i].data(), 64), i);
+        const u32 n = bits::trimmed_size(rows[i].data(), 64);  // the same state, trimmed
+        ASSERT_EQ(seen.find(tree, rows[i].data(), n), i);
+        std::vector<u64> moved = rows[i];  // its lowest atom moved to atom 4095, which no row holds
+        for (u64& x : moved)
+            if (x)
+            {
+                x &= x - 1;
+                break;
+            }
+        moved[63] |= u64{1} << 63;
+        ASSERT_EQ(seen.find(tree, moved.data(), 64), sd::SeenStates::k_none);
     }
 }
