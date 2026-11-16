@@ -49,6 +49,7 @@
 #include "iw1_actions.hpp"
 #include "layer_order_detail.hpp"
 #include "node_store.hpp"
+#include "seen_states.hpp"
 #include "tree_sink.hpp"
 
 #include "mymyr/core/random.hpp"
@@ -63,7 +64,6 @@
 #include <functional>
 #include <span>
 #include <stdexcept>
-#include <unordered_map>
 #include <vector>
 
 namespace mymyr::search::detail
@@ -294,25 +294,6 @@ struct NullPruner
     [[nodiscard]] u64 bytes() const { return 0; }
 };
 
-/// Distinct states of the tree, by content: the successors of the root and, in a beam with
-/// BeamNovelty::SurvivorsOnly, every candidate.
-class SeenStates
-{
-public:
-    [[nodiscard]] u32 find(const NodeStore& tree, const u64* w, u32 n) const
-    {
-        const auto range = m_map.equal_range(hash::state_words(w, n));
-        for (auto it = range.first; it != range.second; ++it)
-            if (const StateView v = tree.view(it->second); bits::equal(v.w, v.nw, w, n))
-                return it->second;
-        return k_no_node;
-    }
-    void insert(const u64* w, u32 n, u32 id) { m_map.emplace(hash::state_words(w, n), id); }
-
-private:
-    std::unordered_multimap<u64, u32> m_map;
-};
-
 /// Runs process(schema, binding, delta) -> bool over the transitions of the prepared state `cv`: in generation order,
 /// or, with a successor order hook, buffered and reordered by it (IwOptions::successor_order semantics).
 class Driver
@@ -370,7 +351,9 @@ public:
                              [&] { return env.out_of_time() || env.cancelled(); });
                 return;
             }
-        succ.generate<true>(process, env.witness, env.canonical);
+        // the deadline and the token also while a schema's bindings are buffered and sorted (canonical order)
+        succ.generate_polled<true>(process, [&env] { return env.out_of_time() || env.cancelled(); }, env.witness,
+                                   env.canonical);
     }
 
 private:
@@ -436,8 +419,6 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
     Driver driver;
 
     std::vector<u32> cur, next;
-    if (root_enters)
-        cur.push_back(0);
     std::vector<u32>* target = ordered ? &next : &cur;
     usize pos = 0;
     std::vector<u64> words, child;
@@ -448,6 +429,13 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
         st.status = s;
         status_set = true;
     };
+    // marking the root can take seconds (LIW) and gives up on the deadline or the token: the pass ends here then
+    if (env.out_of_time())
+        finish(SearchStatus::OutOfTime);
+    else if (env.cancelled())
+        finish(SearchStatus::Cancelled);
+    else if (root_enters)
+        cur.push_back(0);
     const u64 interval = std::max<u64>(env.control.progress_interval, 1);
     u64 progress_next = interval;
     u32 g = 0;  // the layer being popped (coordination)
@@ -1138,7 +1126,14 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
             }
         }
         else
+        {
             driver.run(env, cv, emit);
+            if (!stop && (env.out_of_time() || env.cancelled()))
+            {
+                finish(env.out_of_time() ? SearchStatus::OutOfTime : SearchStatus::Cancelled);
+                stop = true;
+            }
+        }
         if (env.tracker && env.tracker->pending())
             env.tracker->flush_derived(succ);
         if (truncated)

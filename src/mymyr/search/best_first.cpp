@@ -52,10 +52,7 @@ Context::Context(const Task& t, const BestFirstOptions& opt, BestFirstResult& re
         h = o.evaluator;
     else
     {
-        heuristics::Options ho = o.heuristic;
-        if (m_timed)  // the grounding stops within the search's time budget (then the lifted fallback takes over)
-            ho.budget.max_seconds = std::min(ho.budget.max_seconds, std::max(0.0, b.max_seconds));
-        m_owned = heuristics::make_heuristic(task, ho);
+        m_owned = own_heuristic(task, o.heuristic, o.control, m_t0);
         h = m_owned.get();
     }
     h->set_interrupt([this] { return (m_timed && Clock::now() >= m_deadline) || o.control.cancel.requested(); });
@@ -76,6 +73,31 @@ Context::Context(const Task& t, const BestFirstOptions& opt, BestFirstResult& re
         m_blocked.insert(s.view());
     }
     m_has_blocked = !o.control.blocked_states.empty();
+}
+
+std::unique_ptr<heuristics::Heuristic> own_heuristic(const Task& task, heuristics::Options ho, const SearchControl& control,
+                                                     Clock::time_point t0)
+{
+    const double secs = control.budget.max_seconds;
+    const bool timed = std::isfinite(secs);
+    if (timed)
+        ho.budget.max_seconds = std::min(ho.budget.max_seconds, std::max(0.0, secs - seconds_since(t0)));
+    ho.budget.cancel = control.cancel;
+    auto stopped = [&] { return control.cancel.requested() || (timed && seconds_since(t0) >= secs); };
+    std::unique_ptr<heuristics::Heuristic> h;
+    try
+    {
+        h = heuristics::make_heuristic(task, ho);
+    }
+    catch (const std::runtime_error&)
+    {
+        if (stopped())  // a grounded-only kind whose grounding the time or the token cut short
+            throw heuristics::Interrupted();
+        throw;
+    }
+    if (stopped())
+        throw heuristics::Interrupted();
+    return h;
 }
 
 void check_options(const BestFirstOptions& o, const char* algorithm, bool astar)

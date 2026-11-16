@@ -27,6 +27,8 @@
 #include "mymyr/core/types.hpp"
 #include "mymyr/successor/action.hpp"
 
+#include "mymyr/search/control.hpp"
+
 #include <memory>
 #include <span>
 #include <string>
@@ -45,6 +47,7 @@ struct GroundingBudget
     u64 max_bindings = 100'000'000;   // relaxed bindings enumerated by the exploration rounds
     double max_seconds = 60;          // wall time of the whole grounding
     u64 max_ground_actions = ~u64{0};  // ground actions (the size of a landmark graph's achiever index); ~0: unbounded
+    search::CancelToken cancel;        // the grounding stops, as over budget, once this is requested (a search's token)
 };
 
 struct GroundingStats

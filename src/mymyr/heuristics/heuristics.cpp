@@ -387,6 +387,8 @@ private:
         u32 c, p;
         while (left && m_q.pop(c, p))
         {
+            if ((++m_pops & 4095) == 0 && m_interrupt && m_interrupt())
+                throw Interrupted();  // a large grounding takes milliseconds per state: the search stops within one
             if (c != m_cost[p])
                 continue;
             if (m_gmark[p] == m_stamp)
@@ -586,6 +588,7 @@ private:
     std::vector<u32> m_goal_props, m_goal_begin, m_union;
     std::vector<u8> m_goal_dead;
     u32 m_stamp = 0, m_pstamp = 0, m_plan_stamp = 0;
+    u64 m_pops = 0;  // explore's pops, for the interrupt polls
     bool m_plan_valid = false;
     RelaxedQueue m_q;
     // lifted fallback

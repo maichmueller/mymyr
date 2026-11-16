@@ -6,6 +6,7 @@
 #include "beam_detail.hpp"
 #include "layer_order_detail.hpp"
 #include "node_store.hpp"
+#include "seen_states.hpp"
 #include "tree_sink.hpp"
 
 #include "mymyr/search/goal.hpp"
@@ -17,7 +18,6 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
-#include <unordered_map>
 
 namespace mymyr::search
 {
@@ -222,27 +222,6 @@ struct PassOut
     std::optional<State> goal_state;
     u64 table_bytes = 0;
     u64 node_bytes = 0;
-};
-
-/// Distinct states of the tree, by content: the successors of the root (width 0 and the optimized IW(1) root rule
-/// deduplicate them) and, in a beam with BeamNovelty::SurvivorsOnly, every candidate (the "is new" test: a
-/// candidate the beam dropped has marked nothing, so it could pass the read-only novelty test again).
-class SeenStates
-{
-public:
-    /// The id of an earlier state equal to s, or k_none.
-    [[nodiscard]] u32 find(const NodeStore& tree, StateView s) const
-    {
-        const auto range = m_map.equal_range(s.hash());
-        for (auto it = range.first; it != range.second; ++it)
-            if (tree.view(it->second) == s)
-                return it->second;
-        return k_none;
-    }
-    void insert(StateView s, u32 id) { m_map.emplace(s.hash(), id); }
-
-private:
-    std::unordered_multimap<u64, u32> m_map;
 };
 
 /// One IW pass. Slow: an observer or blocked states are set (every successor is materialized).
@@ -454,7 +433,7 @@ void run_pass(Context& c, StateView root, const GoalTest& goal, const PassSpec& 
                     (void) interrupted();
                 return;
             }
-        succ.generate<true>(checked, witness, canonical);
+        succ.generate_polled<true>(checked, interrupted, witness, canonical);  // also while bindings are sorted
     };
 
     // SurvivorsOnly: the kept entries in rank order, each tested and marked against the table plus the tuples of the

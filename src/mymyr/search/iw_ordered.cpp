@@ -4,17 +4,16 @@
 
 #include "iw_detail.hpp"
 #include "node_store.hpp"
+#include "seen_states.hpp"
 #include "tree_sink.hpp"
 
 #include "mymyr/core/bitset.hpp"
-#include "mymyr/core/hash.hpp"
 #include "mymyr/novelty/novelty_table.hpp"
 #include "mymyr/search/transition_ordering.hpp"
 #include "mymyr/task/task.hpp"
 
 #include <algorithm>
 #include <stdexcept>
-#include <unordered_map>
 
 namespace mymyr::search::detail
 {
@@ -61,7 +60,7 @@ void run_ordered_pass(Context& c, StateView root, const GoalTest& goal, bool roo
     novelty::NoveltyTable table(1, std::max<u32>(task.atoms().max_fluent_slots(), 1), o.tables);
     table.reserve(std::max<u32>(task.atoms().fluent_slots(), 1));
     table.mark_state(root.w, root.nw);
-    std::unordered_multimap<u64, u32> root_seen;  // the optimized-IW(1) root admits each distinct successor once
+    SeenStates root_seen;  // the optimized-IW(1) root admits each distinct successor once
 
     bool status_set = false;
     auto finish = [&](SearchStatus s)
@@ -278,20 +277,13 @@ void run_ordered_pass(Context& c, StateView root, const GoalTest& goal, bool roo
             {
                 // the optimized IW(1) root: every new successor other than the root enters, the non-novel ones
                 // are not expanded
-                const u64 h = hash::state_words(child.w, child.nw);
-                bool dup = false;
-                for (auto [it, end] = root_seen.equal_range(h); it != end && !dup; ++it)
-                {
-                    const StateView e = nodes.view(it->second);
-                    dup = bits::equal(e.w, e.nw, child.w, child.nw);
-                }
-                if (dup)
+                if (root_seen.find(nodes, child.w, child.nw) != SeenStates::k_none)
                 {
                     reject(TransitionOutcome::Duplicate);
                     continue;
                 }
                 skip = adds.empty() || !table.test<true>(pv.w, pv.nw, child.w, child.nw, adds);
-                root_seen.emplace(h, nodes.size());
+                root_seen.insert(child.w, child.nw, nodes.size());
             }
             else if (adds.empty() || !table.test<true>(pv.w, pv.nw, child.w, child.nw, adds))
             {

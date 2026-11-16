@@ -6,7 +6,9 @@
 
 #include "mymyr/task/workspace.hpp"
 
+#include <functional>
 #include <stdexcept>
+#include <utility>
 
 namespace mymyr::search
 {
@@ -18,18 +20,23 @@ namespace
 class LiwPruner
 {
 public:
-    LiwPruner(const Task& task, const novelty::LandmarkCoordinates& coords, u32 k, const novelty::LandmarkTableOptions& options)
+    /// `stop`: whether the search must end (its deadline or cancellation), asked while the start state is marked.
+    LiwPruner(const Task& task, const novelty::LandmarkCoordinates& coords, u32 k, const novelty::LandmarkTableOptions& options,
+              std::function<bool()> stop)
         : m_coords(coords), m_table(k, coords.num_ranks(), std::max<u32>(task.atoms().max_fluent_slots(), 1), options),
-          m_pmask(coords.mask_words()), m_smask(coords.mask_words()), m_fmask(coords.mask_words()), m_kmask(coords.mask_words())
+          m_pmask(coords.mask_words()), m_smask(coords.mask_words()), m_fmask(coords.mask_words()), m_kmask(coords.mask_words()),
+          m_stop(std::move(stop))
     {
         m_table.reserve(std::max<u32>(task.atoms().fluent_slots(), 1));
     }
 
+    /// Marks the start state: every coordinate it holds x every atom tuple of it, which takes seconds when both are many
+    /// (thousands of private disjunctive landmark atoms); it gives up when `stop` says so, and the pass then ends.
     bool init(const u64* w, u32 n)
     {
         const bool any = m_coords.mask(w, n, m_pmask.data());
         m_coords.collect(m_pmask.data(), any, m_ranks);
-        return m_table.mark_state(w, n, m_ranks);
+        return m_table.mark_state(w, n, m_ranks, m_stop);
     }
     void begin(const u64* w, u32 n) { m_pany = m_coords.mask(w, n, m_pmask.data()); }
     bool test(const u64* pw, u32 pn, const u64* cw, u32 cn, std::span<const u32> add, const Delta& d)
@@ -46,6 +53,7 @@ private:
     std::vector<u64> m_pmask, m_smask, m_fmask, m_kmask;
     bool m_pany = false;
     std::vector<u32> m_ranks;
+    std::function<bool()> m_stop;
 };
 }  // namespace
 }  // namespace detail
@@ -97,7 +105,8 @@ IwResult liw(const Task& task, const LiwOptions& o)
                                                                      po);
                                                 return;
                                             }
-                                            detail::LiwPruner p(task, coords, k, o.landmarks.tables);
+                                            detail::LiwPruner p(task, coords, k, o.landmarks.tables,
+                                                                [&env] { return env.out_of_time() || env.cancelled(); });
                                             detail::novelty_pass(env, root, p, detail::PassConfig{.arity = k}, po);
                                         });
     detail::finish_result(env, root, r);
