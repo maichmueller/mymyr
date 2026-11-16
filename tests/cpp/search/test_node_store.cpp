@@ -209,7 +209,8 @@ TEST(NodeStore, CompactRowsWidenAndKeepNumericWords)
     want.resize(400, 0);
     EXPECT_EQ(out, want);
     t.copy_row(0, out);
-    want.insert(want.end(), {11, 12});
+    want.push_back(11);
+    want.push_back(12);
     EXPECT_EQ(out, want);
     t.copy_row(1, out);
     auto want1 = wide;

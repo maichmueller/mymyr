@@ -421,7 +421,9 @@ TEST(Heuristics, TheInterruptStopsAnExplorationOfTheGrounding)
     const auto task = trips_task(41);
     for (const H::Kind kind : {H::Kind::Max, H::Kind::Add, H::Kind::FF})
     {
-        const auto h = H::make_heuristic(*task, {.kind = kind});
+        H::Options ho;
+        ho.kind = kind;
+        const auto h = H::make_heuristic(*task, ho);
         ASSERT_NE(h->relaxed(), nullptr);
         u32 asked = 0;
         h->set_interrupt([&] { return ++asked == 3; });

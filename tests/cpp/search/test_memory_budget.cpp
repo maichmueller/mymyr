@@ -149,8 +149,12 @@ TEST(MemoryBudget, RolloutsAndPortfolioStopWithOutOfMemory)
         EXPECT_TRUE(r.certifier_ran);
         EXPECT_EQ(r.certifier_status, SearchStatus::OutOfMemory);
         for (u32 k = 0; k < r.rollout_statuses.size(); ++k)
+        {
             if (r.rollout_rounds[k] > 0)
+            {
                 EXPECT_EQ(r.rollout_statuses[k], SearchStatus::OutOfMemory) << "worker " << k;
+            }
+        }
     }
 }
 

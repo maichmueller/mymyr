@@ -18,6 +18,7 @@ inline const char* reference_status_name(search::SearchStatus s) noexcept
         case SearchStatus::Cancelled: return "canceled";
         case SearchStatus::Failed: return "error";
         case SearchStatus::Unsolvable: return "unsolvable";
+        case SearchStatus::OutOfMemory: return "out_of_memory";
     }
     return "?";
 }

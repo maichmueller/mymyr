@@ -85,8 +85,11 @@ public:
     {
         const Node& x = m_nodes[id];
         const u64* r = m_rows.ptr(x.at);
-        if (s.nnum != m_NN || !std::equal(r, r + m_NN, s.num))
+        if (s.nnum != m_NN)
             return false;
+        for (u32 i = 0; i < m_NN; ++i)
+            if (r[i] != s.num[i])
+                return false;
         const u64* f = r + fluent_offset(x);
         if (!(x.flags & k_compact))
             return bits::equal(f, x.n, s.w, s.nw);
