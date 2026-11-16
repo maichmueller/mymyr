@@ -38,6 +38,13 @@ public:
     }
     FlatStateStore(const FlatStateStore&) = delete;
     FlatStateStore& operator=(const FlatStateStore&) = delete;
+    /// Takes o's states; o may only be destroyed afterwards.
+    FlatStateStore(FlatStateStore&& o) noexcept
+        : m_w(o.m_w), m_nn(o.m_nn), m_rs(o.m_rs), m_arena(std::exchange(o.m_arena, nullptr)), m_cap(std::exchange(o.m_cap, 0)),
+          m_table(std::move(o.m_table)), m_mask(o.m_mask), m_count(std::exchange(o.m_count, 0))
+    {
+    }
+    FlatStateStore& operator=(FlatStateStore&&) = delete;
     ~FlatStateStore() { std::free(m_arena); }
 
     /// Inserts the state with words w[0, n) (missing words are zero) and, numeric tasks, numeric words num[0, NW).

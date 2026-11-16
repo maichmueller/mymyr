@@ -84,6 +84,26 @@ TEST(FlatStore, DedupIdsAndWidening)
     EXPECT_FALSE(store.find({absent.data(), 2, nullptr, 0}).valid());
 }
 
+TEST(FlatStore, AMoveTakesTheStates)
+{
+    FlatStateStore store(2);
+    for (u64 i = 1; i <= 100; ++i)
+    {
+        const u64 w[2] = {i, ~i};
+        store.insert(w, 2);
+    }
+    const u64 bytes = store.bytes();
+    FlatStateStore taken(std::move(store));
+    EXPECT_EQ(taken.size(), 100u);
+    EXPECT_EQ(taken.bytes(), bytes);
+    for (u64 i = 1; i <= 100; ++i)
+    {
+        const u64 w[2] = {i, ~i};
+        ASSERT_EQ(taken.find({w, 2, nullptr, 0}).v, i - 1);
+    }
+    EXPECT_EQ(store.size(), 0u);  // the moved-from store holds nothing
+}
+
 TEST(ChunkedStore, DedupIdsAndWidening)
 {
     ChunkedStateStore store(8);

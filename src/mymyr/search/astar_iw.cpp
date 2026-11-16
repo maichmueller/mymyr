@@ -58,14 +58,15 @@ void run(Context& c, const AStarIwOptions& o, AStarIwResult& r)
     Queue open;
     Cur cur;
     std::vector<u64> next;
-    Transitions tr;
+    Transitions tr(c.task);
+    const mymyr::detail::DisposeOnExit drop(store, nodes, open, tr);  // however the search ends
     std::optional<detail::MinimumGBackend> novelty;
-    auto held = [&]() -> u64 { return store.bytes() + nodes.bytes() + open.bytes() + (novelty ? novelty->bytes() : 0); };
+    auto held = [&]() -> u64 { return store.bytes() + nodes.bytes() + open.bytes() + tr.bytes() + (novelty ? novelty->bytes() : 0); };
     const HeldScope held_scope(c, held);
     auto finish = [&]
     {
         r.novelty.table_bytes = novelty ? novelty->bytes() : 0;
-        c.finish(store.size(), store.bytes() + nodes.bytes() + open.bytes() + r.novelty.table_bytes);
+        c.finish(store.size(), store.bytes() + nodes.bytes() + open.bytes() + tr.bytes() + r.novelty.table_bytes);
     };
     const StateView s0 = c.start.view();
     const u32 root = store.insert(s0).first;
@@ -147,10 +148,10 @@ void run(Context& c, const AStarIwOptions& o, AStarIwResult& r)
         if (c.obs)
             c.obs->on_expand(e.id, cur.view());
         // Heuristic evaluation may reuse the successor engine, so buffer each transition before evaluating any.
-        tr.clear();
+        tr.clear(0);
         c.succ.prepare(cur.view());
         bool full = false, interrupted = false;
-        c.generate([&](u32 schema, const ObjectId* binding, const Delta& delta) -> bool
+        const bool generated = c.generate([&](u32 schema, const ObjectId* binding, const Delta& delta) -> bool
         {
             if (!c.keep_generating())  // the time or the cancellation (r.status set)
             {
@@ -180,9 +181,7 @@ void run(Context& c, const AStarIwOptions& o, AStarIwResult& r)
                 nodes.add(k_none, k_none, nullptr, 0, k_inf);
             c.progress(nodes, e.id, cur.view(), schema, binding, id, child, fresh);
             const u32 trimmed = bits::trimmed_size(next.data(), nw);
-            tr.t.push_back({schema, id, tr.bind.size(), tr.words.size(), trimmed, g, fresh, false});
-            tr.bind.insert(tr.bind.end(), binding, binding + c.succ.arity(schema));
-            tr.words.insert(tr.words.end(), next.data(), next.data() + trimmed);
+            tr.push(schema, binding, c.succ.arity(schema), id, g, fresh, false, true, next.data(), trimmed, nullptr);
             if (fresh && store.size() >= c.max_states)
             {
                 full = true;
@@ -190,15 +189,16 @@ void run(Context& c, const AStarIwOptions& o, AStarIwResult& r)
             }
             return true;
         });
-        if (interrupted)
+        if (interrupted || !generated)  // the time or the cancellation (r.status set), also while bindings were sorted
         {
             if (c.obs)  // the transitions generated before the stop
-                for (const Transitions::T& t : tr.t)
+                for (const Transitions::T& t : tr)
                     c.obs->on_generate(e.id, c.action(t.schema, tr.binding(t)), t.child, tr.view(t), t.fresh);
             break;
         }
-        for (const Transitions::T& t : tr.t)
+        for (usize i = 0; i < tr.size(); ++i)
         {
+            const Transitions::T& t = tr[i];
             const StateView child = tr.view(t);
             const Action action = c.obs ? c.action(t.schema, tr.binding(t)) : Action{};
             auto outcome = [&](TransitionOutcome kind)
@@ -208,7 +208,7 @@ void run(Context& c, const AStarIwOptions& o, AStarIwResult& r)
             };
             if (c.obs)
                 c.obs->on_generate(e.id, action, t.child, child, t.fresh);
-            if (full && &t == &tr.t.back())
+            if (full && i + 1 == tr.size())
             {
                 outcome(TransitionOutcome::Pruned);
                 break;

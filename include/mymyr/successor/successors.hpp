@@ -247,19 +247,9 @@ public:
             }
             else
             {
-                m_perm.resize(n);
-                for (usize r = 0; r < n; ++r)
-                    m_perm[r] = static_cast<u32>(r);
+                if (!sort_rows(arity, stop))
+                    return false;
                 const u32* rows = m_rows.data();
-                if constexpr (polled)
-                    if (n >= k_radix_from && stop())
-                        return false;
-                std::sort(m_perm.begin(), m_perm.end(),
-                          [&](u32 a, u32 b)
-                          {
-                              return std::lexicographical_compare(rows + static_cast<usize>(a) * arity, rows + static_cast<usize>(a + 1) * arity,
-                                                                  rows + static_cast<usize>(b) * arity, rows + static_cast<usize>(b + 1) * arity);
-                          });
                 for (usize r = 0; r < n; ++r)
                 {
                     for (u32 i = 0; i < arity; ++i)
@@ -307,9 +297,63 @@ private:
     };
     /// Bindings buffered, and keys sorted, between two questions to generate_polled's stop.
     static constexpr usize k_poll_bindings = usize{1} << 14;
-    /// Schemas with at least this many bindings in a state sort their keys by radix (passes that can stop between
-    /// chunks, and faster than a comparison sort at that size); fewer take std::sort.
+    /// Schemas with at least this many bindings in a state sort them by radix, as packed keys or, wider, as rows of
+    /// ids (passes that can stop between chunks, and faster than a comparison sort at that size); fewer take std::sort.
     static constexpr usize k_radix_from = usize{1} << 16;
+
+    /// m_perm = the order of the buffered rows (m_rows, `arity` ids each) that sorts them lexicographically; false
+    /// (order unspecified) when stop() asked to give up. Many rows of a polled generation sort by radix, column by
+    /// column from the last, with stop() asked between chunks.
+    template<class StopFn>
+    bool sort_rows(u32 arity, StopFn& stop)
+    {
+        const usize n = m_rows.size() / arity;
+        const u32* rows = m_rows.data();
+        m_perm.resize(n);
+        for (usize r = 0; r < n; ++r)
+            m_perm[r] = static_cast<u32>(r);
+        if (n < k_radix_from || std::is_same_v<std::remove_cvref_t<StopFn>, NeverStop>)
+        {
+            std::sort(m_perm.begin(), m_perm.end(),
+                      [&](u32 a, u32 b)
+                      {
+                          return std::lexicographical_compare(rows + static_cast<usize>(a) * arity, rows + static_cast<usize>(a + 1) * arity,
+                                                              rows + static_cast<usize>(b) * arity, rows + static_cast<usize>(b + 1) * arity);
+                      });
+            return true;
+        }
+        constexpr u32 digit = 16;
+        constexpr usize radix = usize{1} << digit;
+        m_perm_tmp.resize(n);
+        m_radix_count.resize(radix);
+        u32* src = m_perm.data();
+        u32* dst = m_perm_tmp.data();
+        for (u32 col = arity; col-- > 0;)
+            for (u32 shift = 0; shift < m_pack_bits; shift += digit)
+            {
+                auto key = [&](u32 r) { return (rows[static_cast<usize>(r) * arity + col] >> shift) & (radix - 1); };
+                std::fill(m_radix_count.begin(), m_radix_count.end(), usize{0});
+                for (usize i = 0; i < n; ++i)
+                {
+                    ++m_radix_count[key(src[i])];
+                    if ((i + 1) % k_poll_bindings == 0 && stop())
+                        return false;
+                }
+                usize sum = 0;
+                for (usize& c : m_radix_count)
+                    sum += std::exchange(c, sum);
+                for (usize i = 0; i < n; ++i)
+                {
+                    dst[m_radix_count[key(src[i])]++] = src[i];
+                    if ((i + 1) % k_poll_bindings == 0 && stop())
+                        return false;
+                }
+                std::swap(src, dst);
+            }
+        if (src != m_perm.data())
+            m_perm.swap(m_perm_tmp);
+        return true;
+    }
 
     /// Sorts m_keys (each below 2^bits) ascending; false (keys unspecified) when stop() asked to give up.
     template<class StopFn>
@@ -474,7 +518,7 @@ private:
     std::vector<u32> m_arity;
     LineVector<SlotId> m_adds, m_dels;  // per-state scratch (see LineAllocator)
     Delta m_cd, m_nd;                   // delta(): classical schemas, numeric schemas
-    LineVector<u32> m_rows, m_perm;
+    LineVector<u32> m_rows, m_perm, m_perm_tmp;
     LineVector<u64> m_keys, m_keys_tmp;
     std::vector<usize> m_radix_count;
     // numerics (per-state scratch)

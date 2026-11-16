@@ -399,12 +399,15 @@ reach `max_states`). The IW-family passes keep their trees in storage that never
 whole-tree copy between two of those checks (past a memory limit such a copy runs at swap speed). A tree stores each
 state as the list of its true atoms when that is smaller than its words (in dense atom mode a state sets few of many
 words: 600 true atoms of 200,000 take about 1.2 KB instead of 25 KB), and a tree of
-256 MiB or more is freed on a background thread once the search has returned. At most one such free runs per process:
-a search that ends while one is still running frees its own tree before it returns, so back-to-back searches never
-hold the memory of several finished trees on top of the running one.
+256 MiB or more is freed on a background thread once the search has returned. The same holds for the state stores,
+search nodes, open lists and buffered transitions of single-threaded BrFS and the best-first searches: a search stopped
+by its deadline or token returns at once instead of returning tens of GB to the system first. At most one such free
+runs per process: a search that ends while one is still running frees its own structures before it returns, so
+back-to-back searches never hold the memory of several finished searches on top of the running one.
 
 `max_bytes=` (every search but `brfs`) bounds the memory a search holds at once, as `stats.memory_bytes` counts it:
-the states and tree nodes, the novelty tables, the open lists and the seen-state sets, as they are filled. It is
+the states and tree nodes, the novelty tables, the open lists, the seen-state sets and the transitions of the
+expansion being buffered, as they are filled. It is
 checked where the deadline is, and the search then stops with `OUT_OF_MEMORY`, a status distinct from `OUT_OF_TIME`,
 `OUT_OF_STATES`, `EXHAUSTED` and `UNSOLVABLE`. Unlike the other budgets it is not consumed by earlier passes: every
 pass of a ladder, SIW subproblem and anytime iteration may hold all of it, and the parallel searches split it between

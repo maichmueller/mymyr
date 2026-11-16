@@ -156,11 +156,11 @@ void Context::evaluate_fresh(const Transitions& tr, bool stop_at_goal, bool goal
 {
     m_batch.clear();
     m_batch_index.clear();
-    fresh_goal.assign(tr.t.size(), 0);
-    fresh_h.assign(tr.t.size(), 0);
-    for (usize i = 0; i < tr.t.size(); ++i)
+    fresh_goal.assign(tr.size(), 0);
+    fresh_h.assign(tr.size(), 0);
+    for (usize i = 0; i < tr.size(); ++i)
     {
-        const Transitions::T& t = tr.t[i];
+        const Transitions::T& t = tr[i];
         if (!t.fresh)
             continue;
         const StateView v = tr.view(t);

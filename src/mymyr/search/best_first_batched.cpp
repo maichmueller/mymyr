@@ -24,6 +24,9 @@ constexpr f64 k_inf = std::numeric_limits<f64>::infinity();
 /// The expansions of one round and the goal flags and h values of their new successors.
 struct Round
 {
+    explicit Round(const Task& t) : task(&t) {}
+
+    const Task* task;
     std::vector<u32> ids;            // the expanded nodes, in pop order
     std::vector<Transitions> tr;     // their transitions
     std::vector<usize> first;        // the flat index of each expansion's first transition
@@ -33,13 +36,20 @@ struct Round
     std::vector<usize> where;
     std::vector<f64> values;
 
-    [[nodiscard]] usize at(usize j, const Transitions::T& t) const { return first[j] + tr[j].index(t); }
+    /// Bytes of the expansions' transitions.
+    [[nodiscard]] u64 bytes() const noexcept
+    {
+        u64 b = 0;
+        for (const Transitions& x : tr)
+            b += x.bytes();
+        return b;
+    }
 
     /// The transitions of the next expansion (buffers are kept across rounds).
     [[nodiscard]] Transitions& next()
     {
         if (tr.size() == ids.size())
-            tr.emplace_back();
+            tr.emplace_back(*task);
         return tr[ids.size()];
     }
 
@@ -50,7 +60,7 @@ struct Round
         if (!c.obs)
             return;
         for (usize j = 0; j < ids.size(); ++j)
-            for (const Transitions::T& t : tr[j].t)
+            for (const Transitions::T& t : tr[j])
                 c.obs->on_generate(ids[j], c.action(t.schema, tr[j].binding(t)), t.child, tr[j].view(t), t.fresh);
     }
 
@@ -62,19 +72,20 @@ struct Round
         const usize n = ids.size();
         first.assign(n + 1, 0);
         for (usize j = 0; j < n; ++j)
-            first[j + 1] = first[j] + tr[j].t.size();
+            first[j + 1] = first[j] + tr[j].size();
         goal.assign(first[n], 0);
         h.assign(first[n], 0);
         views.clear();
         where.clear();
         bool stop = false;
         for (usize j = 0; j < n && !stop; ++j)
-            for (const Transitions::T& t : tr[j].t)
+            for (usize k = 0; k < tr[j].size(); ++k)
             {
+                const Transitions::T& t = tr[j][k];
                 if (!t.fresh)
                     continue;
                 const StateView v = tr[j].view(t);
-                const usize i = at(j, t);
+                const usize i = first[j] + k;
                 goal[i] = c.is_goal(v);
                 if (goal[i] && stop_at_goal)
                 {
@@ -158,10 +169,11 @@ struct AStarEagerBatched
         Nodes nodes;
         nodes.track_depth = c.o.control.budget.max_depth != std::numeric_limits<u32>::max();
         Q open(c.queue_fallback), goals(c.queue_fallback);  // goal states wait in their own list
-        Round round;
+        Round round(c.task);
         Cur cur;
         std::vector<u64> next;
-        auto held = [&]() -> u64 { return store.bytes() + nodes.bytes() + open.bytes() + goals.bytes(); };
+        const mymyr::detail::DisposeOnExit drop(store, nodes, open, goals, round);  // however the search ends
+        auto held = [&]() -> u64 { return store.bytes() + nodes.bytes() + open.bytes() + goals.bytes() + round.bytes(); };
         const HeldScope held_scope(c, held);
         auto finish = [&]
         {
@@ -279,14 +291,15 @@ struct AStarEagerBatched
             {
                 const u32 id = round.ids[j];
                 const Transitions& tr = round.tr[j];
-                for (const Transitions::T& t : tr.t)
+                for (usize k = 0; k < tr.size(); ++k)
                 {
+                    const Transitions::T& t = tr[k];
                     const u32 cid = t.child;
                     if (c.obs)
                         c.obs->on_generate(id, c.action(t.schema, tr.binding(t)), cid, tr.view(t), t.fresh);
                     if (t.fresh)
                     {
-                        const usize i = round.at(j, t);
+                        const usize i = round.first[j] + k;
                         if (round.goal[i])
                             nodes.set(cid, Nodes::Goal);
                         if (c.bounded && c.beyond_bound(t.g, 0))
@@ -370,10 +383,11 @@ struct GbfsEagerBatched
         Nodes nodes;
         nodes.track_depth = c.o.control.budget.max_depth != std::numeric_limits<u32>::max();
         Q open(c.queue_fallback);
-        Round round;
+        Round round(c.task);
         Cur cur;
         std::vector<u64> next;
-        auto held = [&]() -> u64 { return store.bytes() + nodes.bytes() + open.bytes(); };
+        const mymyr::detail::DisposeOnExit drop(store, nodes, open, round);  // however the search ends
+        auto held = [&]() -> u64 { return store.bytes() + nodes.bytes() + open.bytes() + round.bytes(); };
         const HeldScope held_scope(c, held);
         auto finish = [&]
         {
@@ -468,8 +482,9 @@ struct GbfsEagerBatched
             {
                 const u32 id = round.ids[j];
                 const Transitions& tr = round.tr[j];
-                for (const Transitions::T& t : tr.t)
+                for (usize k = 0; k < tr.size(); ++k)
                 {
+                    const Transitions::T& t = tr[k];
                     const u32 cid = t.child;
                     if (c.obs)
                         c.obs->on_generate(id, c.action(t.schema, tr.binding(t)), cid, tr.view(t), t.fresh);
@@ -477,7 +492,7 @@ struct GbfsEagerBatched
                         continue;  // no reopening; after the goal only the observer's events remain
                     const StateView v = tr.view(t);
                     nodes.set_status(cid, Nodes::Open);
-                    const usize i = round.at(j, t);
+                    const usize i = round.first[j] + k;
                     if (round.goal[i])  // early goal test
                     {
                         nodes.set(cid, Nodes::Goal);

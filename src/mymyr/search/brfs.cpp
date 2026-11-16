@@ -8,6 +8,8 @@
 #include "iw_detail.hpp"
 #include "layer_order_detail.hpp"
 
+#include "../core/background_free.hpp"
+
 #include "mymyr/core/team.hpp"
 #include "mymyr/search/goal.hpp"
 #include "mymyr/state/chunked_store.hpp"
@@ -279,6 +281,7 @@ BrfsResult run_flat(const Task& task, const BrfsOptions& o, Successors& succ, Co
     const u32 NN = task.numeric_words();
     FlatStateStore store(std::max<u32>(1, task.words()), 16, NN);
     Nodes nodes;
+    const detail::DisposeOnExit drop(store, nodes);  // however the search ends
     const State& s0 = ctl.start_state();
     store.insert(s0.view());
     nodes.root();
@@ -413,6 +416,7 @@ BrfsResult run_chunked(const Task& task, const BrfsOptions& o, Successors& succ,
     const u32 NN = task.numeric_words();
     ChunkedStateStore store(std::max<u32>(1, task.words()), NN);
     Nodes nodes;
+    const detail::DisposeOnExit drop(store, nodes);  // however the search ends
     const State& s0 = ctl.start_state();
     store.insert(s0.view());
     nodes.root();
@@ -589,6 +593,7 @@ BrfsResult run_beam(const Task& task, const BrfsOptions& o, u32 T, Control& ctl)
             return Store(std::max<u32>(1, task.words()), NN);
     }();
     Nodes nodes;
+    const detail::DisposeOnExit drop(store, nodes);  // however the search ends
     const State& s0 = ctl.start_state();
     store.insert(s0.view());
     nodes.root();
@@ -663,15 +668,12 @@ BrfsResult run_beam(const Task& task, const BrfsOptions& o, u32 T, Control& ctl)
         if constexpr (!flat)
             mscratch[t].ids.resize(store.chunks_per_state());
         u32 transitions = 0;  // counted on this thread's stack: the members' Expansions share cache lines
-        sc.generate<true>(
+        auto due = [&] { return (ctl.timed() && Clock::now() >= ctl.deadline()) || o.cancel.requested(); };
+        const bool whole = sc.generate_polled<true>(
             [&](u32 s, const ObjectId* b, const Delta& d) -> bool
             {
-                if ((transitions + 1) % search::k_check_transitions == 0 &&
-                    ((ctl.timed() && Clock::now() >= ctl.deadline()) || o.cancel.requested()))
-                {
-                    x.interrupted = 1;
+                if ((transitions + 1) % search::k_check_transitions == 0 && due())
                     return false;
-                }
                 const u32 seq = transitions++;
                 const u32 nn = apply_delta(cv.w, cv.nw, d, nx);
                 if (ctl.blocked(nx.data(), nn, d.num, NN))
@@ -693,7 +695,8 @@ BrfsResult run_beam(const Task& task, const BrfsOptions& o, u32 T, Control& ctl)
                 cs.push(seq, s, b, sc.arity(s), {}, flat ? nullptr : &d, nx.data(), nn, d.num, NN);
                 return true;
             },
-            witness, canonical);
+            due, witness, canonical);  // also while a schema's bindings are sorted
+        x.interrupted = whole ? 0 : 1;  // the time or the token
         x.transitions = transitions;
         x.count = cs.size() - x.first;
         if (relaxed)
@@ -966,6 +969,12 @@ BrfsResult run_compact(const Task& task, const BrfsOptions& o, Successors& succ,
     std::vector<Fingerprint128> layer_f, next_f;
     Nodes nodes;
     CompactStateSet closed;
+    auto held = [&]
+    {
+        const usize layer_words = layer.capacity() + next_layer.capacity() + layer_num.capacity() + next_layer_num.capacity();
+        return closed.bytes() + nodes.bytes() + layer_words * sizeof(u64);
+    };
+    const detail::DisposeOnExit drop(closed, nodes, layer, next_layer);  // however the search ends
     Fingerprint128 f0;
     ensure_keys(task.atoms().fluent_slots());
     bits::for_each(s0.data(), s0.size_words(), [&](u64 slot) { f0.toggle(keys[slot]); });
@@ -1017,7 +1026,7 @@ BrfsResult run_compact(const Task& task, const BrfsOptions& o, Successors& succ,
             if constexpr (Observed)
                 obs->on_expand(pid, sv);
             bool full = false;
-            succ.generate<true>(
+            succ.generate_polled<true>(
                 [&](u32 s, const ObjectId* b, const Delta& d)
                 {
                     if (!ctl.keep_generating())
@@ -1103,7 +1112,7 @@ BrfsResult run_compact(const Task& task, const BrfsOptions& o, Successors& succ,
                     }
                     return true;
                 },
-                witness, canonical);
+                [&ctl] { return !ctl.check(); }, witness, canonical);  // also while a schema's bindings are sorted
             if (full || ctl.stopped())
             {
                 stopped = true;  // max_states, the time or the token, inside the expansion
@@ -1120,8 +1129,7 @@ BrfsResult run_compact(const Task& task, const BrfsOptions& o, Successors& succ,
     r.exhausted = !stopped && layer_f.empty();
     r.states = closed.size();
     r.words = W;
-    r.memory_bytes = closed.bytes() + nodes.bytes() +
-                    (layer.capacity() + next_layer.capacity() + layer_num.capacity() + next_layer_num.capacity()) * sizeof(u64);
+    r.memory_bytes = held();
     if (o.fingerprint)
         r.fingerprint = 0;  // closed states are not kept: no per-id fingerprint
     if (first_goal != k_no_goal)
