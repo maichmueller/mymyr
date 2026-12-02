@@ -49,7 +49,7 @@ Every encoder is built from a `Task`, a `TaskHandle` or a one-domain `rl.TaskTab
 |---|---|---|
 | `FlatRelationEncoder` | one graph per state | all but the horizon options |
 | `SimpleEncoder` | one [Simple graph](#the-simple-graph) per state | those of `FlatRelationEncoder` but `outputs` (fixed to `('simple',)`) |
-| `FlatHorizonEncoder` | one graph per [horizon](#horizons-and-transitions) | all but `history` and `history_max_steps`; `horizon_mode` is required |
+| `FlatHorizonEncoder` | one graph per [horizon](#horizons-and-transitions) | all but the history options; `horizon_mode` is required |
 | `FlatRootedHorizonEncoder` | a horizon seen from its root | those of `FlatHorizonEncoder`, with other defaults |
 | `FlatTransitionEncoder`, `FlatTransitionEffectsEncoder` | the [transitions](#transitions) of states | all but the history and the horizon mode (fixed), `sibling_relation` and `cousin_relation` |
 | `EncodingSchema` | nothing: the [relation catalog](#the-relation-catalog) | all; none is required |
@@ -69,6 +69,8 @@ Every encoder is built from a `Task`, a `TaskHandle` or a one-domain `rl.TaskTab
 | `target_sources` | a collection of `'goal'`, `'subgoal'`, `'action'`, `'history'` | `()` | which entities the batch lists as targets |
 | `history` | bool | `False` | the [history](#history) relations |
 | `history_max_steps` | `None` or an int of at least 1 | `None` (all steps) | how many of a row's newest history steps are encoded |
+| `history_actions` | bool | `False` | a history relation per action relation: the [action of each step](#actions-of-history-steps) |
+| `history_order` | bool | `False` | the `_hist_next_` relation of [consecutive steps](#actions-of-history-steps) |
 | `layout` | `'graph'`, `'relation'` | `'graph'` | the order of the cells ([Layouts](#layouts-and-omitted-arrays)) |
 | `index_dtype` | `'int32'`, `'int64'` | `'int32'` | the dtype of the index arrays |
 | `numeric_dtype` | `'float32'`, `'float64'` | `'float32'` | the dtype of `numeric_values` |
@@ -92,8 +94,8 @@ raises `ValueError` naming the allowed ones, an option a class does not take `Ty
 **Invalid combinations** raise `ValueError` when the schema is made:
 
 - subgoal targets without `max_goal_level >= 1`; action targets without `include_actions`; goal or subgoal targets
-  without the `plain` goal derivation (only the plain goal relations carry the target slot); history targets or
-  `history_max_steps` without `history`;
+  without the `plain` goal derivation (only the plain goal relations carry the target slot); history targets,
+  `history_max_steps`, `history_actions` or `history_order` without `history`;
 - added derivations without the delta horizon mode; targets together with a horizon mode (the state nodes of a horizon
   are its targets); `history` together with a horizon mode; the action horizon mode without `include_actions`;
   `parent_relation`, `sibling_relation`, `cousin_relation` or a `root_policy` other than `include` without a horizon
@@ -114,11 +116,14 @@ instances of a table, so tables over one domain give the same relation ids to th
 
 - **Names and order.** Relations are named `[+]on[g][sat]`: a sign for goal and history relations, the predicate or
   action schema name, `[hist]`, a goal level (`[g]`, `[sg]`, `[ssg]`, `[sssg]`) and a derivation (`[sat]`, `[unsat]`,
-  `[sat+]`, `[sat-]`). State relations carry the plain name, numeric relations the prefix `[num]`. The catalog is
+  `[sat+]`, `[sat-]`). State relations carry the plain name, numeric relations the prefix `[num]`. The history
+  relations of the steps' actions (`history_actions`) are named for their action relation with `[hist]` and no sign
+  (`move[hist]`, `name#arity[hist]`), the order of the steps `_hist_next_`. The catalog is
   sorted by name, bytewise, with the numeric relations last; a relation's id is its position. `relation_lanes`,
   `relation_signs`, `relation_levels`, `relation_derivations`, `relation_predicates`, `relation_compiled` and
   `relation_schemas` describe each relation, `relation_arities` the encoded arity of its tuples and
-  `relation_slot_roles` each position of them.
+  `relation_slot_roles` each position of them; `schema.schema_history_relations` gives the history relation of each
+  action schema (empty without `history_actions`).
 - **What is listed.** Every domain predicate and action schema, the helper predicates of quantified conditions
   (`@domain-<k>`, see [helper predicates](parsing-and-tasks.md#helper-predicates)) included; the predicates only a
   problem's axioms define (`@problem-<k>`) are not. Goal relations exist for every
@@ -144,7 +149,8 @@ instances of a table, so tables over one domain give the same relation ids to th
   relation `name#arity` per arity. The catalog lists only relations a graph can have tuples in.
 - **Fingerprint.** `schema_fingerprint` hashes the catalog (names, lanes, arities, slot roles) and the options that
   shape the output but not the catalog (target sources, layout, index type, `numeric_dtype` where values are stored,
-  history and `history_max_steps`, horizon mode and root policy), `repeated_literals` (always with subgoal relations,
+  history, `history_max_steps`, `history_actions` and `history_order`, horizon mode and root policy),
+  `repeated_literals` (always with subgoal relations,
   otherwise only for a nondefault value), `statics='shared'` (the repeated form adds nothing to
   the hash), the outputs and, with `constant_labels`, the names of the constants, and which arrays are omitted:
   `relation_counts` (`emit_counts=False`) and `entity_role` / `entity_ref` (implicit entity arrays); an encoding that
@@ -380,7 +386,7 @@ A relation's lane (`schema.relation_lanes`) says what fills its tuples:
   history tuple, the predicate's virtual node).
 - **goal**, **goal_derivation** and **goal_satisfaction**: the [goal](#goals) and [subgoal](#subgoals) literals;
 - **action**: one tuple per action of the state ([Actions](#actions));
-- **history**: the literals of the row's [history](#history) steps;
+- **history**: the literals of the row's [history](#history) steps, their [actions and order](#actions-of-history-steps);
 - **numeric**: one tuple per numeric slot of the instance ([Numeric functions](#numeric-functions));
 - **parent**, **sibling** and **cousin**: the edges of a horizon and the kinship of its nodes
   ([Horizons and transitions](#horizons-and-transitions)).
@@ -691,6 +697,53 @@ assert [n for n in lowest.entity_names(lowest_batch, 0) if n.endswith("[sg]")] =
 
 `(at o2 o1)` is also a literal of the task's goal. Under the default `repeated_literals="every"` it is in the goal
 relations and in level 1, so it has a subgoal entity; under `"lowest"` it stays in the goal relations alone.
+
+#### Actions of history steps
+
+With `history_actions=True` a step may also carry the action taken at it. Each action relation of the schema has a
+history relation of the same name with `[hist]` (`move[hist]`; a name of several arities `move#2[hist]`), whose tuple
+is `([history target,] history step, o_1, ..., o_k)`: the objects are those of the step's action as its action relation
+holds them (the schema's full parameter list, without the parameters that the unused-parameter collapse drops). A
+schema without parameters follows `nullary` as a nullary predicate does: the step and the auxiliary entity, the step
+alone (`'arity0'`), or no relation (`'omit'`). A step's action is a tuple of its own with a history target of its
+own, named for the action (`history:-1#0:(move o0 o1)`) and numbered with the other history targets, in the order of
+the history relations.
+
+`history=` then takes eight arrays, `(pos, neg, dt, count, derived_pos, derived_neg, action_schema, action_binding)`:
+`action_schema` an integer array `[N, H]` with the table's schema id of each step's action (-1: the step has none)
+and `action_binding` `[N, H, B]` its objects, instance-local, the schema's arity of them and then -1 (`B` at least the
+table's `label_width`; the binding of an expansion row, `rl.Expansion.binding`, as it is). A padding step has no
+action. Steps of actions alone need no masks: `pos`, `neg` and the derived masks may be `None`, and `H` comes from
+`dt`. `history_masks` takes a triple `(dt, literals, action)` per step, the action an `Action`, its text, `(schema,
+objects)` by name or index, or `(expansion, row)`, and returns the eight arrays when any step has one. An action
+schema outside the table, an object outside the row's instance, an object past the schema's arity or an action on a
+padding step raises `ValueError` (`invalid_input` on the device and in JAX); the actions of a schema without
+`history_actions` raise too.
+
+With `history_order=True` the relation `_hist_next_` holds `(step, next step)` for every two consecutive encoded
+steps of a row (no target): the order of the steps is visible in the tuples as well as in `history_dt`.
+
+```python
+acting = encoding.FlatRelationEncoder(task, history=True, history_actions=True, history_order=True,
+                                      target_sources=("history",))
+steps = [(-1, ["(at-robby o1)"], "(move o0 o1)"), (0, [], "(move o1 o0)")]
+acting_history = encoding.history_masks(acting, [steps])
+pos, neg, dt, count, _, _, action_schema, action_binding = acting_history
+assert action_schema.tolist() == [[0, 0]] and action_binding[0].tolist() == [[0, 1, -1], [1, 0, -1]]
+
+acting_batch = acting.encode([state], history=acting_history)
+relations = acting.describe(acting_batch, 0).relations
+assert relations["move[hist]"] == (("history:-1#0:(move o0 o1)", "history:-1#0", "o0", "o1"),
+                                   ("history:0#1:(move o1 o0)", "history:0#1", "o1", "o0"))
+assert relations["_hist_next_"] == (("history:-1#0", "history:0#1"),)
+assert acting.entity_names(acting_batch, 0)[-3:] == [
+    "history:-1#0:[+](at-robby o1)", "history:-1#0:(move o0 o1)", "history:0#1:(move o1 o0)"]
+
+# the steps of actions alone: no masks
+alone = acting.encode([state], history=(None, None, dt, count, None, None, action_schema, action_binding))
+assert acting.describe(alone, 0).relations["move[hist]"] == relations["move[hist]"]
+assert acting.schema.schema_history_relations[0] == acting.relation_id("move[hist]")
+```
 
 ## Horizons and transitions
 
@@ -1318,6 +1371,7 @@ catalog order, `exact` and `relation_exact` tell which bounds some batch reaches
 | a fluent or derived state relation | the atom slots of its predicate | upper bound |
 | a goal relation (any level and derivation) | the atom slots of its predicate, plus the instance goal's literals of fixed truth | upper bound |
 | a history relation | the steps times the atom slots of its predicate | upper bound |
+| the history relation of an action relation, `_hist_next_` | the steps (one action a step), the steps less one | upper bound |
 | an action relation | the ground actions of its schemas that the delete relaxation reaches and whose static preconditions hold | upper bound |
 | `successors` | those ground actions of every schema: the expansion rows of a state | upper bound |
 | `entities`, `args`, `targets` | counted from the relations as the encoder counts them | upper bound |
@@ -1456,8 +1510,9 @@ assert len(mutable) == 1
 list must contain at least one batch. The result equals one encode of all rows in the same order. Entity references
 stay local to their graph; entity ids and offsets receive the appropriate prefixes. Relation-major cells are
 interleaved by relation across the slices. Mixed schemas, tables (`table_fingerprint`), layouts, index types,
-static representations or devices raise `ValueError`; so does a device batch of an encoder with subgoal layers or
-history steps. Host collation also takes batches with [shared statics](#shared-statics): the result holds one static
+static representations or devices raise `ValueError`. Batches with subgoal layers and history steps (their actions
+and order included) collate on the host and on the device alike: the history arrays are concatenated as the target
+arrays are, and a device collation's `capacities` bound the steps with `history`. Host collation also takes batches with [shared statics](#shared-statics): the result holds one static
 block per instance of its graphs, in ascending instance order, as one encode of all rows does; slices whose static
 relations differ, or whose blocks of one instance differ in their tuples or arguments, raise `ValueError`. It takes
 `numeric_values` (each value follows its tuple into the result's segment order; the slices agree on
@@ -1538,7 +1593,8 @@ assert not fixed.sizes["overflow"]                       # explicitly reads devi
 
 | Output or input | Torch device path | JAX FFI, CPU and CUDA |
 |---|---|---|
-| Relations, goals, derived atoms, subgoal layers, history, targets | Yes | Yes |
+| Relations, goals, derived atoms, subgoal layers, targets | Yes | Yes |
+| History steps: literals, actions (`history_actions`), order (`history_order`) | Yes, also in device rows streams and collation | Yes |
 | Graph/relation layouts, int32/int64 indices, omitted counts/entities | Yes | Yes; int64 needs `jax_enable_x64` |
 | Numeric relations and values | Yes | Numeric tables refused |
 | Simple alone or beside relations | Yes; refused with numeric relations (`include_numeric=False` encodes it) | Refused |
@@ -1633,7 +1689,8 @@ torch.ops.mymyr.encode_flat(
     action_schema=None, action_binding=None, action_offsets=None, action_parent=None,
     node_offsets=None, edge_offsets=None, edge_src=None, edge_dst=None,
     edge_schema=None, edge_binding=None, action_succ=None, expand_actions=False,
-    action_index=None, action_status=None, goal_constants=None, subgoal_constants=None)
+    action_index=None, action_status=None, goal_constants=None, subgoal_constants=None,
+    history_action_schema=None, history_action_binding=None)
 ```
 
 Absent input tensors are `None`. The capacities are `graphs, entities, args, targets, history`, with optional
@@ -1643,7 +1700,11 @@ for transitions. `action_index` gives each expansion row's canonical successor i
 `index`) and `action_status` the expansion's device status word, whose overflow and invalid-row bits the batch then
 reports. `expand_actions=True` requests bounded observation actions and takes no explicit action/horizon
 arrays. `goal_constants` and `subgoal_constants` are the constant literals of the goals and subgoal layers
-(`GoalMasks.constants`, `LayerMasks.constants`: int32 `[N or 1, K, C]` on the rows' device), each with its masks. Its fake implementation derives shapes from metadata, so `torch.compile(fullgraph=True)` can trace it.
+(`GoalMasks.constants`, `LayerMasks.constants`: int32 `[N or 1, K, C]` on the rows' device), each with its masks.
+`history_action_schema` int32 `[N, H]` and `history_action_binding` int32 `[N, H, B]` are the
+[actions of the history steps](#actions-of-history-steps), the last two arrays of `history_masks`; with them the
+history masks may be `None` (steps of actions alone). Its fake implementation derives shapes from metadata, so
+`torch.compile(fullgraph=True)` can trace it.
 
 The result list is ordered by `DeviceFlatBatch.array_names`: output arrays, `static_sizes`, then `sizes`.
 Absent arrays are empty tensors. Wrap it with `DeviceFlatBatch.from_arrays`. The handle registry owns the encoder
@@ -1685,12 +1746,17 @@ contiguous and zero past `offsets[N]`. Pass the rows to `encode_flat` as `action
 
 ### Device row streams and collation
 
-`encoder.device_stream(capacity, device=..., goals=False, derived=False, derived_goals=False, constant_literals=0)`
-makes a `DeviceFlatStream` ring on the current stream. Choose optional columns at construction; every append supplies
-those columns. The ring copies rows, task ids and optional masks. With `constant_literals=K` (it needs `goals`) each row
-of the ring holds up to `K` constant literals of its goal: an append gives them with its masks (`goals.constants`, at
-most `K` per row), or none. It accepts shared statics and Simple output, but no
-subgoal layers or history. Mutable streams are host-only.
+`encoder.device_stream(capacity, device=..., goals=False, derived=False, derived_goals=False, constant_literals=0,
+history=0, history_literals=True, history_derived=False)` makes a `DeviceFlatStream` ring on the current stream.
+Choose optional columns at construction; every append supplies those columns. The ring copies rows, task ids and
+optional masks. With `constant_literals=K` (it needs `goals`) each row of the ring holds up to `K` constant literals of
+its goal: an append gives them with its masks (`goals.constants`, at most `K` per row), or none. With `history=H` (a
+schema with history) each row holds up to `H` [history steps](#history): an append gives them as `encode` takes them,
+`[n, h, ...]` with `h` at most `H` (the steps past `h` are padding: no literals, `dt` 0, no action), or none (its rows
+have no steps). The ring holds the steps' literal masks (`history_literals=False`: steps of actions alone, which needs
+`history_actions`), their derived masks with `history_derived=True` and, with `history_actions`, their actions; an
+append's masks are as wide as the table's words and its action bindings `label_width` wide. It accepts shared statics
+and Simple output, but no subgoal layers. Mutable streams are host-only.
 
 ```python needs-torch skip-if-no-cuda
 ring = encoder.device_stream(16, device=0)
@@ -1708,7 +1774,49 @@ per-cell tails are zero, but **variable tails are unwritten**: read only the liv
 zeroes every per-graph output and reports capacity overflow. Construct the ring outside capture; append and capacity
 flush can be recorded. Keep the ring, inputs and returned batches alive through the last replay's completion.
 
-`encoding.collate(batches, capacities=...)` accepts CUDA batches; subgoal/history schemas are refused. Prepare
+The history of an environment's rows is the caller's: arrays that a step updates in place, on the device and without a
+host wait, so that a captured graph appends them to a ring with the rows. The recipe below keeps the last `H` actions
+of every environment of a [`BatchedEnv`](rl.md) (its `step()` gives each row's action as `schema` int32 `[N]`, -1 for
+none, and `binding` int32 `[N, label_width]`): a full row drops its oldest step, the `dt` of the older steps goes down
+by one and the new step's is 0, and a row whose episode ended starts again with no steps.
+
+```python needs-torch skip-if-no-cuda
+def push_action(history, schema, binding, restart):
+    _, _, dt, count, _, _, steps_schema, steps_binding = history
+    steps = steps_schema.shape[1]
+    full = count == steps
+    for t in (dt, steps_schema, steps_binding):  # a full row drops its oldest step
+        t.copy_(torch.where(full.view(-1, *[1] * (t.ndim - 1)), t.roll(-1, 1), t))
+    at = torch.where(full, steps - 1, count).long()
+    row = torch.arange(count.shape[0], device=count.device)
+    dt.sub_(1)
+    dt[row, at] = 0
+    steps_schema[row, at] = schema
+    steps_binding[row, at] = binding[:, : steps_binding.shape[2]]
+    count.copy_(torch.clamp(count + 1, max=steps))
+    count.masked_fill_(restart, 0)
+    steps_schema.masked_fill_(restart[:, None], -1)
+    steps_binding.masked_fill_(restart[:, None, None], -1)
+
+acting_table = rl.as_table(task)
+acting_encoder = encoding.FlatRelationEncoder(task, history=True, history_actions=True, history_order=True)
+envs, H = 4, 3
+env = rt.BatchedEnv(acting_table, envs, device=0, seed=1)
+steps = (None, None, torch.zeros((envs, H), dtype=torch.int32, device="cuda:0"),
+         torch.zeros(envs, dtype=torch.int32, device="cuda:0"), None, None,
+         torch.full((envs, H), -1, dtype=torch.int32, device="cuda:0"),
+         torch.full((envs, H, acting_table.label_width), -1, dtype=torch.int32, device="cuda:0"))
+acting_ring = acting_encoder.device_stream(envs, device=0, history=H, history_literals=False)
+for _ in range(5):
+    step = env.step()
+    push_action(steps, step.schema, step.binding, step.terminated | step.truncated)
+acting_ring.append(step.states[:, : acting_table.words].contiguous(), step.task_ids, history=steps)
+acting_batch = acting_ring.flush(capacities=acting_encoder.capacity_bounds(acting_table, envs, actions=False, history=H))
+assert not acting_batch.sizes["overflow"] and acting_batch.sizes["history"] == int(steps[3].sum())
+env.close()
+```
+
+`encoding.collate(batches, capacities=...)` accepts CUDA batches, with subgoal layers and history steps too. Prepare
 `encoding.DeviceCollator(batches)` outside capture for repeated collation, then call `collator.encode(capacities=...)`
 on its construction stream. The collator fixes each input's graph count at preparation (reading a live count waits
 then); replay uses those counts. Keep the collator, source tensors and outputs alive. Capacity collation has no
@@ -1790,9 +1898,11 @@ assert np.array_equal(np.asarray(jax_batch.history_dt), host.history_dt)
   table of several instances), `derived` the rows' derived words, and `goals` the masks `(goal_pos, goal_neg)` or all
   four, with `N` rows or one row for all, as in `encoder.encode`. `subgoals` (`(pos, neg)` or all four masks, `[N, L,
   2 W]` halves or `[N, L, W]` words, or one row `[1, L, ...]` for all) and `history` (`(pos, neg, dt)`, `(pos, neg,
-  dt, count)` or all six, masks `[N, H, ...]`, `dt` `int32` `[N, H]` and `count` `int32` `[N]`) are the subgoal layers
-  and history steps of `encoder.encode`, on both platforms. A wider integer `dt` or `count` is taken where int32 holds
-  its values: a concrete value outside int32 raises `ValueError`, a traced one marks its row invalid.
+  dt, count)`, all six, or all eight with the [steps' actions](#actions-of-history-steps), masks `[N, H, ...]`, `dt`
+  `int32` `[N, H]`, `count` `int32` `[N]`, `action_schema` `int32` `[N, H]` and `action_binding` `int32` `[N, H, B]`;
+  the masks may be `None` beside actions) are the subgoal layers and history steps of `encoder.encode`, on both
+  platforms. A wider integer `dt`, `count` or action is taken where int32 holds its values: a concrete value outside
+  int32 raises `ValueError`, a traced one marks its row invalid, as does an invalid action.
   The constant literals of a `GoalMasks` or `LayerMasks` (`constants`, int32 `[N or 1, K, C]`) are two more operands,
   taken as `encoder.encode` takes them.
   With `live=`, subgoal layers and history steps are read only for the live prefix on both platforms; their unused
@@ -1938,7 +2048,7 @@ The name of an entity follows its role:
 | subgoal | `[+](on c b)[sg]`: like a goal, with the level of its relation (`[sg]`, `[ssg]`, `[sssg]`) |
 | action | `(unstack a b)`: the action schema, then the objects of its action tuple |
 | history step | `history:-2#0`: the `dt` of the step and its index among the graph's encoded steps (`history_entity`), counted from 0 |
-| history target | `history:-2#0:[+](on c b)`: the step, then the sign, predicate and objects of the history tuple |
+| history target | `history:-2#0:[+](on c b)`: the step, then the sign, predicate and objects of the history tuple; of a step's action `history:-2#0:(stack c b)`, the action as its action relation holds it |
 | state | `target:k`: the graph-local node index of a horizon's node |
 | predicate virtual node | `predicate:on` |
 
@@ -1972,7 +2082,9 @@ does both within `BatchShape{graphs, entities, args, targets, history, numeric}`
 when a capacity is too small. `encode_capacity(in, capacities, pool, scratch, sizes)` returns a bundle whose variable
 arrays have the capacity sizes, zero after the batch; `validate` accepts such a bundle. The host encoder runs on the
 CPU. `mymyr/encoding/schema.hpp` is the catalog (`EncodingSchema`), `mymyr/encoding/options.hpp` the options
-(`FlatOptions`).
+(`FlatOptions`). `HistoryInput` (`mymyr/encoding/layers.hpp`) carries the actions of the history steps with
+`FlatOptions::history_actions` (`action_schema`, `action_binding`, `action_width`), and
+`EncodingSchema::schema_history_relations()` gives the history relation of each action schema (-1 for none).
 
 Literals resolve through the context: `detail::resolve_literal(context.view(), instance, predicate, objects, width)`
 (`mymyr/encoding/detail/literals.hpp`, host and device code) gives the `LiteralKind` and slot of an atom given as a
@@ -2073,8 +2185,9 @@ both small and wide instances. The C++ driver accepts `--secondary-problem PATH`
 captured thread and warp fill launches.
 
 The device row streams and collation are `cuda::DeviceRowStream(context, encoder, capacity, stream, goals, derived,
-derived_goals)` with `append`, `flush(DeviceOutput)`, `clear`, and `status()`; and `cuda::DeviceCollator(context,
-batch_views, stream)` with caller scratch sized by `scratch_bytes()`. The batch views come from
+derived_goals, constant_literals, history)` with `append`, `flush(DeviceOutput)`, `clear`, and `status()`, its
+history steps a `cuda::RingHistory{steps, literals, derived}`; and `cuda::DeviceCollator(context, batch_views, stream)`
+with caller scratch sized by `scratch_bytes()`. The batch views come from
 `cuda::collation_batch(encoder, arrays, sizes, graphs)`, which refuses an encoder that the device does not encode.
 `DeviceOutput::graphs` optionally receives a live graph count.
 The native Python encoder handle's `graph_count` pointer is both input and output: it reads an int64 device scalar

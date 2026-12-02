@@ -881,7 +881,9 @@ assert (domain, graph) == (1, 1) and result.rows[1][graph] == 2
 `result.domain[i]` and `result.index[i]` are the domain and the graph of row `i` of the call, `result.rows[d]` the rows
 of the call in domain `d`'s batch, and `result.expansions[d]` the expansion that domain's action entities index
 (`encoding.action_rows(result[d], result.expansions[d])`). The inputs of `encode` (`goals`, `derived`, `subgoals`,
-`history`) are given for all rows of the call and split by domain. A `CpuEnvPool` over a suite takes this path with
+`history`) are given for all rows of the call and split by domain; the actions of history steps
+(`history_actions`) name each row's schema in its own domain's table, as `history_masks(suite_encoder.encoders[d],
+...)` gives them. A `CpuEnvPool` over a suite takes this path with
 `suite_encoder.encode(step.states, step.task_ids, goals=(step.goal_pos, step.goal_neg), actions=True)`.
 
 ## Gymnasium
