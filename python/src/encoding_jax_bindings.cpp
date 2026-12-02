@@ -20,7 +20,9 @@
 //               or [0]: every row), the live rows: only the first min(live, N) rows are graphs, the per-graph and
 //               per-cell arrays keep the entries of N graphs and are zero past the live ones; goal_constants and
 //               subgoal_constants int32 [M, K, C] (or [0]: none), the constant literals of the goals and of the
-//               subgoal layers (encoding::ConstantInput; M = 1: of every row)
+//               subgoal layers (encoding::ConstantInput; M = 1: of every row); history_action_schema int32 [N, H] and
+//               history_action_binding int32 [N, H, B] (or [0]: none), the action of each history step (-1: none),
+//               with which the history masks may be [0] (steps of actions alone)
 //   attributes  args, entities, targets, history: the capacities of relation_args, of the entity arrays, of the
 //               target arrays and of the history step arrays; handle: the registry handle; threads: the CPU target's
 //               worker threads (0: one per hardware thread; the CUDA target ignores it)
@@ -392,13 +394,16 @@ enum : usize
     live,
     goal_constants,
     subgoal_constants,
+    history_action_schema,
+    history_action_binding,
     count
 };
 constexpr const char* names[count] = {
     "states",          "task_ids",          "derived",           "goal_pos",           "goal_neg",
     "goal_derived_pos", "goal_derived_neg", "subgoal_pos",       "subgoal_neg",        "subgoal_derived_pos",
     "subgoal_derived_neg", "history_pos",   "history_neg",       "history_dt",         "history_count",
-    "history_derived_pos", "history_derived_neg", "live", "goal_constants", "subgoal_constants"};
+    "history_derived_pos", "history_derived_neg", "live", "goal_constants", "subgoal_constants",
+    "history_action_schema", "history_action_binding"};
 }  // namespace operand
 
 /// One call's inputs and destinations, checked against the encoder (shapes and dtypes; the rows' contents are the
@@ -527,7 +532,44 @@ Call call_of(const EncoderEntry& e, i64 args, i64 entities, i64 history, i64 tar
     layer_pair(operand::history_pos, false);
     layer_pair(operand::history_derived_pos, false);
     const Layers& sub = layers[operand::subgoal_pos];
-    const Layers& steps = layers[operand::history_pos];
+    Layers steps = layers[operand::history_pos];
+    // the actions of the history steps: int32 [N, H] and [N, H, B], or [0]; with them the masks may be [0] (steps of
+    // actions alone, as many as the schema array has)
+    const ffi::AnyBuffer& action_schema = buffers[operand::history_action_schema];
+    const ffi::AnyBuffer& action_binding = buffers[operand::history_action_binding];
+    const auto schema_dims = action_schema.dimensions(), binding_dims = action_binding.dimensions();
+    const bool actions = !(schema_dims.size() == 1 && schema_dims[0] == 0);
+    if (action_schema.element_type() != ffi::DataType::S32 || action_binding.element_type() != ffi::DataType::S32)
+        fail("'history_action_schema' and 'history_action_binding' must be int32");
+    if (actions != !(binding_dims.size() == 1 && binding_dims[0] == 0))
+        fail("the history actions need both their schema and their binding");
+    if (actions)
+    {
+        if (!schema.options().history_actions)
+            fail("history actions are given, but the schema has no history actions (history_actions)");
+        if (schema_dims.size() != 2 || binding_dims.size() != 3)
+            fail("'history_action_schema' and 'history_action_binding' must be int32 [N, H] and [N, H, B]");
+        if (!steps.given)
+        {
+            steps.given = true;
+            steps.rows = c.graphs;
+            steps.layers = static_cast<u32>(schema_dims[1]);
+        }
+        if (static_cast<u64>(schema_dims[0]) != c.graphs || static_cast<u64>(schema_dims[1]) != steps.layers ||
+            binding_dims[0] != schema_dims[0] || binding_dims[1] != schema_dims[1])
+            fail("'history_action_schema' and 'history_action_binding' must have a row per state and an entry per "
+                 "history step");
+        if (static_cast<u64>(binding_dims[2]) < enc.table().label_width())
+            fail("the history actions have bindings of " + std::to_string(binding_dims[2]) +
+                 " columns, below the table's largest action arity " + std::to_string(enc.table().label_width()));
+        if (action_schema.element_count())
+        {
+            c.history.action_schema = static_cast<const i32*>(action_schema.untyped_data());
+            c.history.action_binding =
+                action_binding.element_count() ? static_cast<const i32*>(action_binding.untyped_data()) : nullptr;
+        }
+        c.history.action_width = static_cast<u32>(binding_dims[2]);
+    }
     if (layers[operand::subgoal_derived_pos].given &&
         (!sub.given || layers[operand::subgoal_derived_pos].layers != sub.layers))
         fail("the derived subgoal masks need the subgoal masks over the fluent slots, with as many layers");

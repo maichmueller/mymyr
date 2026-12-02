@@ -86,9 +86,12 @@ struct DeviceCollator::Impl
                 (b.static_capacities.args && !b.arrays.static_args) ||
                 (b.static_relations && !b.arrays.static_relations)))
                 invalid("shared collation needs the source static blocks and their sizes");
-            if (b.max_goal_level != 0 || b.history || b.arrays.history_offsets || b.arrays.history_entity ||
-                b.arrays.history_dt)
-                invalid("device collation carries no subgoal layers or history steps");
+            if (b.max_goal_level != first.max_goal_level || b.history != first.history)
+                invalid("collate received mixed schemas");
+            if (b.stored.history && b.graphs && !b.arrays.history_offsets)
+                invalid("collation needs the source history offsets");
+            if (!b.stored.history && (b.arrays.history_offsets || b.arrays.history_entity || b.arrays.history_dt))
+                invalid("collation history arrays do not match the schema");
             if (b.relations != first.relations || b.stored != first.stored) invalid("collate received different stored arrays");
             host[i] = {b, params.graphs};
             params.graphs = add(params.graphs, b.graphs);
@@ -171,8 +174,10 @@ struct DeviceCollator::Impl
                 (output.static_capacities.args && !a.static_args) ||
                 (params.static_relations && !a.static_relations)))
                 invalid("shared collation needs the static output arrays");
-            if (a.history_offsets || a.history_entity || a.history_dt)
-                invalid("device collation carries no subgoal layers or history steps");
+            if (bool(a.history_offsets) != stored.history ||
+                (stored.history ? (output.capacities.history && (!a.history_entity || !a.history_dt))
+                                : (a.history_entity || a.history_dt)))
+                invalid("collation history arrays do not match the schema");
         }
         auto p = params;
         auto* base = static_cast<std::byte*>(scratch);
@@ -207,7 +212,7 @@ void DeviceCollator::count(void* scratch, u64 bytes, encoding::FlatSizes* sizes,
     out.static_sizes = statics;
     if (m_impl->params.shared_statics)
         out.static_capacities = {~u64{0}, ~u64{0}};
-    out.capacities = {graphs(), ~u64{0}, ~u64{0}, ~u64{0}, 0, ~u64{0}};
+    out.capacities = {graphs(), ~u64{0}, ~u64{0}, ~u64{0}, ~u64{0}, ~u64{0}};
     m_impl->run(1, scratch, bytes, out);
 }
 void DeviceCollator::fill(void* scratch, u64 bytes, const DeviceOutput& out) const { m_impl->run(2, scratch, bytes, out); }

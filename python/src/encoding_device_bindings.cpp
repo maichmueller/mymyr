@@ -76,13 +76,15 @@ struct Rows
     // the constant literals of the goals, then of the subgoal layers: rows, row stride, capacity, width
     // (mymyr.encoding._device._ROW_CONSTANTS and after)
     std::array<std::uintptr_t, 4> goal_constants{}, subgoal_constants{};
+    // the actions of the history steps: schema, binding, binding width (mymyr.encoding._device._ROW_HISTORY_ACTIONS)
+    std::uintptr_t history_action_schema = 0, history_action_binding = 0, history_action_width = 0;
     // the rows the scratch covers: the graphs, or every node of a horizon view
     [[nodiscard]] u64 input_rows() const noexcept
     {
         return horizon[0] ? std::max<u64>(graphs, horizon[k_horizon_nodes]) : graphs;
     }
 };
-constexpr usize k_row_fields = 63;
+constexpr usize k_row_fields = 66;
 
 Rows rows_of(const std::vector<std::uintptr_t>& v)
 {
@@ -117,6 +119,9 @@ Rows rows_of(const std::vector<std::uintptr_t>& v)
     for (auto* constants : {&r.goal_constants, &r.subgoal_constants})
         for (std::uintptr_t& field : *constants)
             field = v[i++];
+    r.history_action_schema = v[i++];
+    r.history_action_binding = v[i++];
+    r.history_action_width = v[i++];
     return r;
 }
 
@@ -172,6 +177,9 @@ cuda::DeviceEncodeInput input_of(const Rows& r, u32 numeric_words = 0)
     in.history.masks = layers_of(r.history);
     in.history.dt = ptr<const i32>(r.history_dt);
     in.history.count = ptr<const i32>(r.history_count);
+    in.history.action_schema = ptr<const i32>(r.history_action_schema);
+    in.history.action_binding = ptr<const i32>(r.history_action_binding);
+    in.history.action_width = static_cast<u32>(r.history_action_width);
     const auto& a = r.actions;
     in.actions = {ptr<const i32>(a[0]), ptr<const i32>(a[1]), ptr<const i32>(a[2]), ptr<const i32>(a[3]),
                   a[4], static_cast<u32>(a[5]), ptr<const u64>(a[6]), ptr<const i32>(a[7])};
@@ -199,8 +207,6 @@ struct CountedSizes
 };
 /// allocate(entities, tuples, args, targets, history, numeric, flags, static_instances, static_tuples, static_args)
 using ExactAllocation = std::function<std::vector<std::uintptr_t>(u64, u64, u64, u64, u64, u64, u32, u64, u64, u64)>;
-/// allocate(entities, tuples, args, targets, numeric, flags, static_instances, static_tuples, static_args)
-using CollationAllocation = std::function<std::vector<std::uintptr_t>(u64, u64, u64, u64, u64, u32, u64, u64, u64)>;
 
 cuda::DeviceOutput output_of(const std::vector<std::uintptr_t>& v, const encoding::BatchShape& capacities,
                               bool numeric = false, const encoding::StaticShape& statics = {})
@@ -629,7 +635,7 @@ public:
         m_collator->encode(ptr<void>(scratch), bytes, out);
     }
     void encode_exact(std::uintptr_t scratch, u64 bytes,
-                       const CollationAllocation& allocate)
+                       const ExactAllocation& allocate)
     {
         nb::gil_scoped_release release;
         std::lock_guard lock(m_mutex);
@@ -649,10 +655,10 @@ public:
         const auto counted = counts.flat;
         const u64 n = counts.numeric;
         const auto statics = m_shared ? counts.statics : encoding::StaticSizes{};
-        const auto outputs = allocate(counted.entities, counted.tuples, counted.args, counted.targets, n, counted.overflow,
-                                      statics.instances, statics.tuples, statics.args);
-        auto out = output_of(outputs, {m_collator->graphs(), counted.entities, counted.args, counted.targets, 0, n}, m_numeric,
-                             {statics.instances, statics.args});
+        const auto outputs = allocate(counted.entities, counted.tuples, counted.args, counted.targets, counted.history, n,
+                                      counted.overflow, statics.instances, statics.tuples, statics.args);
+        auto out = output_of(outputs, {m_collator->graphs(), counted.entities, counted.args, counted.targets,
+                                       counted.history, n}, m_numeric, {statics.instances, statics.args});
         out.sizes = sizes;
         m_collator->fill(ptr<void>(scratch), bytes, out);
     }

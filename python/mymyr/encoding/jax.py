@@ -560,18 +560,35 @@ def _subgoals(subgoals: Any, graphs: int, reg: _Registration) -> tuple[Any, ...]
 
 
 def _history(history: Any, graphs: int, reg: _Registration) -> tuple[Any, ...]:
-    """The six history operands: (pos, neg, dt, count, derived_pos, derived_neg), [0] for an absent one."""
+    """The eight history operands: (pos, neg, dt, count, derived_pos, derived_neg, action_schema, action_binding), [0]
+    for an absent one."""
     empty, none = jnp.zeros((0,), jnp.uint32), jnp.zeros((0,), jnp.int32)
     if history is None:
-        return empty, empty, none, none, empty, empty
-    if isinstance(history, str) or not hasattr(history, "__len__") or len(history) not in (3, 4, 6):
-        raise _error("history must be (pos, neg, dt), (pos, neg, dt, count) or (pos, neg, dt, count, derived_pos, "
-                     "derived_neg)")
+        return empty, empty, none, none, empty, empty, none, none
+    if isinstance(history, str) or not hasattr(history, "__len__") or len(history) not in (3, 4, 6, 8):
+        raise _error("history must be (pos, neg, dt), (pos, neg, dt, count), (pos, neg, dt, count, derived_pos, "
+                     "derived_neg) or (pos, neg, dt, count, derived_pos, derived_neg, action_schema, action_binding)")
     names = ("history[0] (pos)", "history[1] (neg)", "history[2] (dt)", "history[3] (count)",
-             "history[4] (derived_pos)", "history[5] (derived_neg)")
+             "history[4] (derived_pos)", "history[5] (derived_neg)", "history[6] (action_schema)",
+             "history[7] (action_binding)")
     items = tuple(history)
-    pos, neg = _layer_pair(items, 0, names, graphs, False)
-    steps = pos.shape[1]
+    actions = len(items) == 8
+    if actions and (items[6] is None or items[7] is None):
+        raise _error(f"'{names[6]}' and '{names[7]}' must be arrays, not None")
+    if actions and not reg.options["history_actions"]:
+        raise _error("history actions are given, but the schema has no history actions (history_actions)")
+    if actions and items[0] is None and items[1] is None:
+        # steps of actions alone: no masks
+        if items[4] is not None or items[5] is not None:
+            raise _error("the history's derived masks need its masks over the fluent slots")
+        pos = neg = empty
+        steps = int(np.shape(items[6])[1]) if np.ndim(items[6]) == 2 else -1
+        if steps < 0:
+            raise _error(f"'{names[6]}' must be int32 of shape [{graphs}, steps], not of shape "
+                         f"{list(np.shape(items[6]))}")
+    else:
+        pos, neg = _layer_pair(items, 0, names, graphs, False)
+        steps = pos.shape[1]
     if steps and not reg.options["history"]:
         raise _error("history steps are given, but the schema has no history relations")
     dt_outside = count_outside = None
@@ -586,20 +603,30 @@ def _history(history: Any, graphs: int, reg: _Registration) -> tuple[Any, ...]:
         count, count_outside = _ints(items[3], names[3], (graphs,))
     if steps == 0:
         dt_outside = None
-    if dt_outside is not None or count_outside is not None:
+    action_schema = action_binding = none
+    outside = [dt_outside]
+    if actions:
+        width = int(np.shape(items[7])[2]) if np.ndim(items[7]) == 3 else -1
+        action_schema, schema_outside = _ints(items[6], names[6], (graphs, steps))
+        action_binding, binding_outside = _ints(items[7], names[7], (graphs, steps, width))
+        outside += [schema_outside, None if binding_outside is None else binding_outside.any(axis=2)]
+    if any(o is not None for o in outside) or count_outside is not None:
         # a traced entry that int32 cannot hold makes its row invalid: its count becomes -1, which the target flags
         # (the invalid-input flag) as it flags any count outside [0, steps]
         bad = jnp.zeros((graphs,), jnp.bool_)
-        if dt_outside is not None:
-            bad = bad | dt_outside.any(axis=1)
+        for o in outside:
+            if o is not None and steps:
+                bad = bad | o.any(axis=1)
         if count_outside is not None:
             bad = bad | count_outside
         valid = count if count.shape == (graphs,) else jnp.full((graphs,), steps, jnp.int32)
         count = jnp.where(bad, jnp.int32(-1), valid)
     derived = (empty, empty)
-    if len(items) == 6:
+    if len(items) >= 6 and not (actions and items[4] is None and items[5] is None):
+        if pos is empty:
+            raise _error("the history's derived masks need its masks over the fluent slots")
         derived = _layer_pair((pos, *items[1:]), 4, names, graphs, False)
-    return pos, neg, dt, count, *derived
+    return pos, neg, dt, count, *derived, action_schema, action_binding
 
 
 def _cuda_device() -> Optional[Any]:
@@ -693,11 +720,14 @@ def encode(
 
     subgoals: ``(pos, neg)`` or ``(pos, neg, derived_pos, derived_neg)``, the subgoal layers of the rows as masks
     [N, L, 2 W] (halves; or [N, L, W] words; one row [1, L, ...] for all), at most as many layers as the encoder's
-    ``max_goal_level``. history: ``(pos, neg, dt)``, ``(pos, neg, dt, count)`` or ``(pos, neg, dt, count,
-    derived_pos, derived_neg)``, the history steps of the rows, oldest first: masks [N, H, 2 W], ``dt`` int32 [N, H]
-    and ``count`` int32 [N], the valid steps of each row (None: all H); wider integers are accepted where int32 holds
-    their values: a concrete value outside int32 raises ``ValueError``, a traced one makes its row invalid (its
-    ``invalid_input`` flag). Both as in ``FlatRelationEncoder.encode``; the schema needs subgoal levels or history.
+    ``max_goal_level``. history: ``(pos, neg, dt)``, ``(pos, neg, dt, count)``, ``(pos, neg, dt, count,
+    derived_pos, derived_neg)`` or, for ``history_actions=True``, ``(pos, neg, dt, count, derived_pos, derived_neg,
+    action_schema, action_binding)``, the history steps of the rows, oldest first: masks [N, H, 2 W], ``dt`` int32
+    [N, H], ``count`` int32 [N], the valid steps of each row (None: all H), and the action of each step, its schema
+    int32 [N, H] (-1: none) and binding int32 [N, H, B] (the masks may be None for steps of actions alone); wider
+    integers are accepted where int32 holds their values: a concrete value outside int32 raises ``ValueError``, a
+    traced one makes its row invalid (its ``invalid_input`` flag). Both as in ``FlatRelationEncoder.encode``; the
+    schema needs subgoal levels or history.
 
     capacities: ``dict(graphs=, entities=, args=, targets=, history=)`` (``targets`` only with target sources,
     ``history`` only with history steps; ``graphs`` at least N), required under ``jax.jit``: the arrays have static
@@ -756,9 +786,9 @@ def encode(
             raise _error("live rows need capacities (the arrays keep the entries of every row)")
         live_count = jnp.clip(jnp.asarray(live).reshape(()), 0, graphs).astype(jnp.int32)
         live_words = jnp.stack([live_count.astype(jnp.uint32), jnp.uint32(0)])
-    operands = (rows, ids, derived_words, goal_pos, goal_neg, goal_derived_pos, goal_derived_neg, *layers, *steps,
+    operands = (rows, ids, derived_words, goal_pos, goal_neg, goal_derived_pos, goal_derived_neg, *layers, *steps[:6],
                 live_words, _constants(goals, "goals.constants", graphs, info["constant_width"]),
-                _constants(subgoals, "subgoals.constants", graphs, info["constant_width"]))
+                _constants(subgoals, "subgoals.constants", graphs, info["constant_width"]), *steps[6:])
     static = (
         tuple(n for n in _ARRAYS if reg.layout.present(n)),
         reg.layout.relations,

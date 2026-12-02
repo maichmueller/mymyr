@@ -18,7 +18,7 @@ struct AddGraphs
     __host__ __device__ GraphCounts operator()(const GraphCounts& a, const GraphCounts& b) const
     {
         return {saturating(a.entities, b.entities), saturating(a.targets, b.targets), saturating(a.numeric, b.numeric),
-                saturating(a.nodes, b.nodes), saturating(a.edges, b.edges)};
+                saturating(a.nodes, b.nodes), saturating(a.edges, b.edges), saturating(a.history, b.history)};
     }
 };
 struct AddCells
@@ -101,6 +101,8 @@ template<class I> __global__ void __launch_bounds__(k_block) count_kernel(Collat
                 }
                 if (a.target_offsets)
                     counts.targets = static_cast<u64>(as<I>(a.target_offsets)[g + 1] - as<I>(a.target_offsets)[g]);
+                if (a.history_offsets)
+                    counts.history = static_cast<u64>(as<I>(a.history_offsets)[g + 1] - as<I>(a.history_offsets)[g]);
             }
             p.graph_counts[at] = counts;
         }
@@ -131,13 +133,15 @@ __device__ encoding::FlatSizes sizes_of(const CollationParams& p)
     sizes.tuples = p.simple ? graphs.nodes - graphs.entities : cells.tuples;
     sizes.args = p.simple ? graphs.edges / 2 : cells.args;
     sizes.targets = graphs.targets;
+    sizes.history = graphs.history;
     const u64 limit = p.index64 ? 0x7fffffffffffffffull : 0x7fffffffull;
     if ((p.simple && (graphs.nodes > limit || graphs.edges > limit)) ||
         sizes.entities > limit || sizes.tuples > limit || sizes.args > limit || sizes.targets > limit ||
-        p.graphs >= limit || p.cells >= limit)
+        sizes.history > limit || p.graphs >= limit || p.cells >= limit)
         sizes.overflow |= encoding::k_overflow_index;
     if (sizes.entities > p.output.capacities.entities || sizes.args > p.output.capacities.args ||
-        sizes.targets > p.output.capacities.targets || cells.numeric > p.output.capacities.numeric)
+        sizes.targets > p.output.capacities.targets || sizes.history > p.output.capacities.history ||
+        cells.numeric > p.output.capacities.numeric)
         sizes.overflow |= encoding::k_overflow_capacity;
     if (p.shared_statics)
     {
@@ -216,6 +220,8 @@ template<class I> __global__ void __launch_bounds__(k_block) fill_kernel(Collati
         zero(as<I>(out.relation_args), bad ? 0 : sizes.args, capacities.args);
         zero(as<I>(out.target_entity), bad ? 0 : sizes.targets, capacities.targets);
         zero(out.target_group, bad ? 0 : sizes.targets, capacities.targets);
+        zero(as<I>(out.history_entity), bad ? 0 : sizes.history, capacities.history);
+        zero(out.history_dt, bad ? 0 : sizes.history, capacities.history);
         const u64 numeric = p.cell_counts[p.cells].numeric;
         if (p.numeric_f64) zero(as<f64>(out.numeric_values), bad ? 0 : numeric, capacities.numeric);
         else zero(as<f32>(out.numeric_values), bad ? 0 : numeric, capacities.numeric);
@@ -231,6 +237,7 @@ template<class I> __global__ void __launch_bounds__(k_block) fill_kernel(Collati
         zero(out.goal_complete, graphs, capacities.graphs);
         zero(as<I>(out.entity_offsets), graphs + closing, capacities.graphs + 1);
         zero(as<I>(out.target_offsets), graphs + closing, capacities.graphs + 1);
+        zero(as<I>(out.history_offsets), graphs + closing, capacities.graphs + 1);
         zero(as<I>(out.node_offsets), graphs + closing, capacities.graphs + 1);
         zero(as<I>(out.edge_offsets), graphs + closing, capacities.graphs + 1);
         zero(as<I>(out.relation_counts), cells, capacity_cells);
@@ -243,6 +250,7 @@ template<class I> __global__ void __launch_bounds__(k_block) fill_kernel(Collati
         const GraphCounts before = p.graph_counts[g];
         as<I>(out.entity_offsets)[g] = static_cast<I>(before.entities);
         if (out.target_offsets) as<I>(out.target_offsets)[g] = static_cast<I>(before.targets);
+        if (out.history_offsets) as<I>(out.history_offsets)[g] = static_cast<I>(before.history);
         if (p.simple)
         {
             as<I>(out.node_offsets)[g] = static_cast<I>(before.nodes);
@@ -290,6 +298,17 @@ template<class I> __global__ void __launch_bounds__(k_block) fill_kernel(Collati
                              static_cast<u64>(as<I>(a.target_offsets)[g - s.first]) + t - p.graph_counts[g].targets;
                          as<I>(out.target_entity)[t] = static_cast<I>(as<I>(a.target_entity)[src] + shift_of(s, g));
                          out.target_group[t] = a.target_group[src];
+                     });
+    if (out.history_offsets)
+        for_elements(sizes.history, p.graphs - 1, [&](u64 g) { return p.graph_counts[g].history; },
+                     [&](u64 h, u64 g)
+                     {
+                         const auto& s = slice_of(p, g);
+                         const auto& a = s.batch.arrays;
+                         const u64 src =
+                             static_cast<u64>(as<I>(a.history_offsets)[g - s.first]) + h - p.graph_counts[g].history;
+                         as<I>(out.history_entity)[h] = static_cast<I>(as<I>(a.history_entity)[src] + shift_of(s, g));
+                         out.history_dt[h] = a.history_dt[src];
                      });
     if (p.relations_stored)
         for_elements(p.cell_counts[p.cells].numeric, p.cells - 1, [&](u64 c) { return p.cell_counts[c].numeric; },

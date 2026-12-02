@@ -1549,12 +1549,14 @@ def test_device_row_stream_flush_zeroes_the_per_graph_tails_and_leaves_the_varia
                 assert bool((batch._arrays[name][start:] == 0x5a).all()), (count, name)
 
 
-@pytest.mark.parametrize("option", [{"max_goal_level": 1}, {"history": True}])
-def test_device_row_stream_refuses_subgoal_layers_and_history(cases, option):
+def test_device_row_stream_refuses_subgoal_layers_and_takes_history(cases):
     gpu()
-    encoder = encoding.FlatRelationEncoder(cases["gripper"].source, **option)
-    with pytest.raises(ValueError, match="^mymyr: encoding: a device stream carries no subgoal layers or history steps"):
+    encoder = encoding.FlatRelationEncoder(cases["gripper"].source, max_goal_level=1)
+    with pytest.raises(ValueError, match="^mymyr: encoding: a device stream carries no subgoal layers$"):
         encoder.device_stream(8)
+    encoder = encoding.FlatRelationEncoder(cases["gripper"].source, history=True)
+    assert encoder.device_stream(8).capacity == 8
+    assert encoder.device_stream(8, history=3).capacity == 8
 
 
 def test_device_row_stream_append_and_flush_are_capturable(cases):

@@ -421,7 +421,7 @@ __device__ __forceinline__ void count_graphs(const EncodeParams& p)
         totals.set(p.numeric_at + 1 + g - shift, ok ? ed::numeric_slot_count(r.v) : 0);
 }
 
-/// A live launch carries no subgoal layers or history (the rings refuse them).
+/// A live launch with subgoal layers or history runs the structured kernels (launch_counts), not this one.
 template<u32 Lanes, bool Live, bool Layered>
 __global__ void __launch_bounds__(k_block) count_kernel(const EncodeParams p)
 {

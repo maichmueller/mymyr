@@ -10,11 +10,11 @@ struct CollationSlice
     DeviceCollationBatch batch;
     u64 first = 0;
 };
-/// Scanned in place to the entities, targets, numeric values, Simple nodes and edges before each graph (entry 0 stays
-/// zero).
+/// Scanned in place to the entities, targets, numeric values, Simple nodes and edges and history steps before each graph
+/// (entry 0 stays zero).
 struct GraphCounts
 {
-    u64 entities = 0, targets = 0, numeric = 0, nodes = 0, edges = 0;
+    u64 entities = 0, targets = 0, numeric = 0, nodes = 0, edges = 0, history = 0;
 };
 /// Scanned in place to the tuples and arguments before each cell (entry 0 stays zero).
 struct CellCounts

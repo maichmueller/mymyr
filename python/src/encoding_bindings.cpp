@@ -2183,11 +2183,18 @@ void define_reduce(nb::class_<Py, Extra...>& cls, const char* class_name)
         "__reduce__",
         [class_name](Py& self)
         {
+            const encoding::FlatOptions& o = self.encoder->schema().options();
+            nb::dict options = options_dict(o);
+            // the options of history actions are left out while they are off, so that the pickle of an encoder
+            // without them loads in a build that does not have them
+            if (!o.history_actions)
+                nb::del(options["history_actions"]);
+            if (!o.history_order)
+                nb::del(options["history_order"]);
             return nb::make_tuple(nb::module_::import_("mymyr._pickle").attr("_restore_flat_encoder"),
                                   nb::make_tuple(class_name,
                                                  self.pickle_source.is_valid() ? self.pickle_source : self.reference.obj,
-                                                 options_dict(self.encoder->schema().options()),
-                                                 self.encoder->schema().fingerprint()));
+                                                 options, self.encoder->schema().fingerprint()));
         },
         "An encoder pickles as its table and options with the schema fingerprint; loading builds the encoder again "
         "and raises ValueError (\"mymyr: encoding: ...\") if its schema's fingerprint differs.");
@@ -3383,16 +3390,21 @@ void bind_encoding(nb::module_& parent)
         .def(
             "device_stream",
             [](nb::handle self, IntArg capacity, Arg<ann::Any> device, bool goals, bool derived, bool derived_goals,
-               IntArg constant_literals)
+               IntArg constant_literals, IntArg history, bool history_literals, bool history_derived)
             {
                 return Arg<ann::EncodingDeviceStream>(nb::module_::import_("mymyr.encoding._device").attr("DeviceFlatStream")(
                     self, capacity, "device"_a = device, "goals"_a = goals, "derived"_a = derived,
-                    "derived_goals"_a = derived_goals, "constant_literals"_a = constant_literals));
+                    "derived_goals"_a = derived_goals, "constant_literals"_a = constant_literals, "history"_a = history,
+                    "history_literals"_a = history_literals, "history_derived"_a = history_derived));
             },
             "capacity"_a, nb::kw_only(), "device"_a = nb::none(), "goals"_a = false, "derived"_a = false,
-            "derived_goals"_a = false, "constant_literals"_a = 0,
+            "derived_goals"_a = false, "constant_literals"_a = 0, "history"_a = 0, "history_literals"_a = true,
+            "history_derived"_a = false,
             "A ring of CUDA rows bound to the current torch stream, with capturable append and capacity flush. "
-            "constant_literals: the constant literals of its goal each row can hold (needs goals).")
+            "constant_literals: the constant literals of its goal each row can hold (needs goals). history: the history "
+            "steps each row can hold (needs a schema with history), with their literal masks (history_literals; False: "
+            "steps of actions alone, for history_actions), their derived masks (history_derived) and, with "
+            "history_actions, their actions.")
         .def(
             "mutable_stream",
             [](PyFlatEncoder& self, Arg<ann::Framework> framework)

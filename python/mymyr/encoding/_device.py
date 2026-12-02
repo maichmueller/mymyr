@@ -17,8 +17,10 @@ no scratch reservation is needed. Exact calls reuse a workspace per stream; ``re
 and ``release_device`` frees it.
 
 The subgoal layers and history steps of the rows (``subgoals=``, ``history=``) are CUDA tensors of the same forms as on
-the host: masks [N, L, W] (or [1, L, W] for layers that every row shares) of 64-bit words, ``dt`` int32 [N, H] and the
-valid step ``count`` int32 [N]; device streams and device collation carry neither. What the device does not encode: the
+the host: masks [N, L, W] (or [1, L, W] for layers that every row shares) of 64-bit words, ``dt`` int32 [N, H], the
+valid step ``count`` int32 [N] and the steps' actions (int32 [N, H] and [N, H, B]). A device stream holds history steps
+(``DeviceFlatStream``, ``history=``) but no subgoal layers; device collation concatenates the history arrays of its
+batches as it does every other array. What the device does not encode: the
 Simple graph with numeric relations or of a horizon. Shared statics (``statics='shared'``) keep one static block per
 instance of the batch, as on the host. The device evaluates axioms into scratch when a graph needs derived atoms and
 ``derived=`` is absent; supplied derived words take precedence.
@@ -72,14 +74,16 @@ _POINTER_FIELDS = len(_OUTPUTS) + len(_RELATION_SCRATCH) + 1
 # (11, with dt and count); the expansion rows (offsets, schema, binding, parent, capacity, label width, status,
 # canonical index); the
 # horizon view (node offsets, edge offsets, src, dst, schema, binding, nodes, edges, label width, scratch, scratch
-# words, status); the constant literals of the goals and of the subgoal layers (rows, row stride, capacity, width).
+# words, status); the constant literals of the goals and of the subgoal layers (rows, row stride, capacity, width); the
+# actions of the history steps (schema, binding, binding width).
 _ROW_STATES = 1
 _ROW_DERIVED = 5
 _ROW_ACTIONS = 35
 _ROW_HORIZON = 43
 _ROW_HORIZON_NODES = _ROW_HORIZON + 6
 _ROW_CONSTANTS = 55
-_ROW_FIELDS = 63
+_ROW_HISTORY_ACTIONS = 63
+_ROW_FIELDS = 66
 _GOAL_LANES = {"goal", "goal_derivation", "goal_satisfaction"}
 _SIZE_FIELDS = ("entities", "tuples", "args", "targets", "history", "overflow")
 _OVERFLOW_CAPACITY, _OVERFLOW_INDEX, _OVERFLOW_INPUT = 1, 2, 4
@@ -366,7 +370,7 @@ def _layer_words(torch: Any, t: Any, name: str, graphs: int, may_share: bool) ->
 class _Rows:
     """The checked rows of a call: the device pointers and strides the native side takes."""
 
-    __slots__ = ("device", "fields", "graphs", "history_layers", "tensors")
+    __slots__ = ("device", "fields", "graphs", "history_actions", "history_layers", "tensors")
 
     def __init__(self, torch: Any, states: Any, task_ids: Any, derived: Any, goals: Any, subgoals: Any = None,
                  history: Any = None):
@@ -419,7 +423,7 @@ class _Rows:
                 at = 4 * pair
                 goal[at:at + 4] = [pos.data_ptr(), neg.data_ptr(), 0 if shared else _stride(pos), pos.shape[1]]
         sub = self._subgoals(torch, subgoals, graphs, tensors)
-        hist, self.history_layers = self._history(torch, history, graphs, tensors)
+        hist, self.history_layers, self.history_actions = self._history(torch, history, graphs, tensors)
         constants = [*self._constants(torch, getattr(goals, "constants", None), "goals.constants", graphs, tensors),
                      *self._constants(torch, getattr(subgoals, "constants", None), "subgoals.constants", graphs,
                                       tensors)]
@@ -428,6 +432,7 @@ class _Rows:
                        derived_stride, *goal[:4], *goal[4:], *sub, *hist]
         self.fields += [0] * (_ROW_CONSTANTS - _ROW_ACTIONS)  # no expansion rows, no horizon view
         self.fields += constants
+        self.fields += self.history_actions
         if len(self.fields) != _ROW_FIELDS:
             raise AssertionError("the row fields have a fixed length")
 
@@ -508,20 +513,41 @@ class _Rows:
             raise _error("subgoals must be (pos, neg) or (pos, neg, derived_pos, derived_neg)")
         return self._layers(torch, subgoals, names, 2, graphs, True, tensors)
 
-    def _history(self, torch: Any, history: Any, graphs: int, tensors: list) -> tuple[list[int], int]:
-        """The fields of the history (its masks, the pointers of dt and count) and the steps of its longest row."""
+    def _history(self, torch: Any, history: Any, graphs: int, tensors: list) -> tuple[list[int], int, list[int]]:
+        """The fields of the history (its masks, the pointers of dt and count), the steps of its longest row and the
+        fields of the steps' actions (schema, binding, binding width)."""
         if history is None:
-            return [0] * 11, 0
+            return [0] * 11, 0, [0] * 3
         names = ("history[0] (pos)", "history[1] (neg)", "history[2] (dt)", "history[3] (count)",
-                 "history[4] (derived_pos)", "history[5] (derived_neg)")
-        if isinstance(history, str) or not hasattr(history, "__len__") or len(history) not in (3, 4, 6):
-            raise _error("history must be (pos, neg, dt), (pos, neg, dt, count) or (pos, neg, dt, count, derived_pos, "
-                         "derived_neg)")
-        masks = self._layers(torch, (history[0], history[1], *history[4:]), (names[0], names[1], *names[4:]), 2, graphs,
-                             False, tensors)
+                 "history[4] (derived_pos)", "history[5] (derived_neg)", "history[6] (action_schema)",
+                 "history[7] (action_binding)")
+        if isinstance(history, str) or not hasattr(history, "__len__") or len(history) not in (3, 4, 6, 8):
+            raise _error("history must be (pos, neg, dt), (pos, neg, dt, count), (pos, neg, dt, count, derived_pos, "
+                         "derived_neg) or (pos, neg, dt, count, derived_pos, derived_neg, action_schema, "
+                         "action_binding)")
+        actions = len(history) == 8
+        if actions and (history[6] is None or history[7] is None):
+            raise _error(f"'{names[6]}' and '{names[7]}' must be arrays, not None")
+        if actions and history[0] is None and history[1] is None:
+            # steps of actions alone: no masks
+            if history[4] is not None or history[5] is not None:
+                raise _error("the history's derived masks need its masks over the fluent slots")
+            schema = history[6]
+            if schema.ndim != 2:
+                raise _error(f"'{names[6]}' must be an int32 tensor [{graphs}, steps], not of shape {list(schema.shape)}")
+            masks = [0, 0, 0, schema.shape[1], 0, 0, 0, 0, 0]
+        else:
+            derived = () if len(history) < 6 or (actions and history[4] is None and history[5] is None) else \
+                history[4:6]
+            masks = self._layers(torch, (history[0], history[1], *derived), (names[0], names[1], *names[4:6]), 2,
+                                 graphs, False, tensors)
         steps = masks[3]
         ptrs = []
-        for k, shape in ((2, (graphs, steps)), (3, (graphs,))):
+        shapes = ((2, (graphs, steps)), (3, (graphs,)))
+        if actions:
+            width = history[7].shape[-1] if history[7].ndim == 3 else -1
+            shapes += ((6, (graphs, steps)), (7, (graphs, steps, width)))
+        for k, shape in shapes:
             x = history[k] if k < len(history) else None
             if x is None:
                 if k == 2 and graphs * steps != 0:
@@ -535,7 +561,9 @@ class _Rows:
             self._same_device(t, names[k])
             tensors.append(t)
             ptrs.append(t.data_ptr() if t.numel() else 0)
-        return [*masks, *ptrs], steps
+        if not actions:
+            return [*masks, *ptrs], steps, [0] * 3
+        return [*masks, *ptrs[:2]], steps, [*ptrs[2:], history[7].shape[-1]]
 
 
 def _capacities(value: Any, layout: _Layout) -> tuple[int, int, int, int, int, int, int, int]:
@@ -1164,17 +1192,24 @@ del _name
 
 
 class DeviceFlatStream:
-    """A fixed-capacity ring of CUDA rows, task ids and optional goal masks and derived words.
+    """A fixed-capacity ring of CUDA rows, task ids and optional goal masks, derived words and history steps.
 
     The ring is bound to the current torch stream at construction. Append and capacity flush may be captured;
     keep the stream, inputs, returned batches and this ring alive through the last replay. Append copies all rows
     or sets the sticky device overflow flag without changing the ring. ``clear`` clears that flag. The mutable
     stream remains host-only. With ``constant_literals``, each row holds up to that many constant literals of its goal:
     appended goals may carry them (``GoalMasks.constants``, at most that many per row; under capture a CUDA array).
+
+    With ``history`` (a schema with history), each row holds up to that many history steps: their literal masks over
+    the fluent slots (unless ``history_literals`` is False, for steps of actions alone), over the derived slots with
+    ``history_derived``, their dt, the row's valid steps and, with the schema's ``history_actions``, their actions.
+    Appended rows give theirs as ``encode`` takes them (``history=``), with at most that many steps, masks as wide as
+    the table's words and bindings as wide as its largest action arity; a row appended without history has none.
     """
 
     def __init__(self, encoder: Any, capacity: int, *, device: Any = None, goals: bool = False,
-                 derived: bool = False, derived_goals: bool = False, constant_literals: int = 0):
+                 derived: bool = False, derived_goals: bool = False, constant_literals: int = 0, history: int = 0,
+                 history_literals: bool = True, history_derived: bool = False):
         torch = _torch()
         from mymyr import rl
         from mymyr.rl.torch._ops import _stream
@@ -1187,6 +1222,15 @@ class DeviceFlatStream:
             raise _error(f"constant_literals must be an int of at least 0, got {constant_literals!r}")
         if constant_literals and not goals:
             raise _error("constant goal literals need goal masks")
+        if isinstance(history, bool) or not isinstance(history, int) or history < 0:
+            raise _error(f"history must be an int of at least 0 (the steps a row holds), got {history!r}")
+        options = encoder.options
+        if history and not options["history"]:
+            raise _error("history steps need a schema with history (history=True)")
+        if history and not history_literals and not options["history_actions"]:
+            raise _error("history steps without literals need the schema's history_actions")
+        if history_derived and not (history and history_literals):
+            raise _error("derived history masks need history steps with literals")
         self.encoder, self.capacity = encoder, capacity
         self.device = torch.device("cuda", _device_index(torch, device))
         self._stream = torch.cuda.current_stream(self.device)
@@ -1213,7 +1257,25 @@ class DeviceFlatStream:
                 self._goals = _ConstantMasks(self._goals)
                 self._goals.constants = torch.full((capacity, constant_literals, _constant_width(encoder)), -1,
                                                    dtype=torch.int32, device=self.device)
-        self._rows = _Rows(torch, self._states, self._ids, self._derived, self._goals)
+        self.history_steps = history
+        self._history = None
+        if history:
+            steps = (capacity, history)
+            masks = [None] * 4
+            if history_literals:
+                masks[:2] = (torch.zeros((*steps, table.words), dtype=torch.int64, device=self.device) for _ in range(2))
+                if history_derived and table.derived_words:
+                    masks[2:] = (torch.zeros((*steps, table.derived_words), dtype=torch.int64, device=self.device)
+                                 for _ in range(2))
+            dt = torch.zeros(steps, dtype=torch.int32, device=self.device)
+            count = torch.zeros(capacity, dtype=torch.int32, device=self.device)
+            if options["history_actions"]:
+                schema = torch.full(steps, -1, dtype=torch.int32, device=self.device)
+                binding = torch.full((*steps, table.label_width), -1, dtype=torch.int32, device=self.device)
+                self._history = (*masks[:2], dt, count, *masks[2:], schema, binding)
+            else:
+                self._history = (*masks[:2], dt, count, *(masks[2:] if masks[2] is not None else ()))
+        self._rows = _Rows(torch, self._states, self._ids, self._derived, self._goals, history=self._history)
 
     def _check_stream(self) -> None:
         from mymyr.rl.torch._ops import _stream
@@ -1230,8 +1292,10 @@ class DeviceFlatStream:
         self._check_stream()
         return int(self.device_status[1].item())
 
-    def append(self, states: Any, task_ids: Any = None, *, derived: Any = None, goals: Any = None) -> None:
-        """Copy CUDA rows into the ring. Widths and optional inputs match the columns chosen at construction."""
+    def append(self, states: Any, task_ids: Any = None, *, derived: Any = None, goals: Any = None,
+               history: Any = None) -> None:
+        """Copy CUDA rows into the ring. Widths and optional inputs match the columns chosen at construction;
+        ``history`` takes the forms of ``encode`` with at most the ring's steps (none: the rows have no steps)."""
         torch = _torch()
         self._check_stream()
         keep: list = []
@@ -1239,9 +1303,15 @@ class DeviceFlatStream:
         ids = None if task_ids is None else _cuda_tensor(torch, task_ids, "task_ids", keep)
         d = None if derived is None else _cuda_tensor(torch, derived, "derived", keep)
         g = _cuda_tuple(torch, goals, "goals", keep)
-        rows = _Rows(torch, states, ids, d, g)
+        h = _cuda_tuple(torch, history, "history", keep)
+        if h is not None and self._history is None:
+            raise _error("the device ring holds no history steps: construct it with history=<steps>")
+        rows = _Rows(torch, states, ids, d, g, history=h)
         if rows.device != self.device:
             raise _error("appended rows and the device ring must be on the same device")
+        if rows.history_layers > self.history_steps:
+            raise _error(f"the appended rows have {rows.history_layers} history steps, the device ring holds at most "
+                         f"{self.history_steps}")
         if not rows.graphs:
             return
         self._native.append(self._stream_ptr, rows.fields, self._rows.fields, self.device_status.data_ptr())
@@ -1283,7 +1353,6 @@ def _flush_rows(torch: Any, native: Any, stream: int, rows: "_Rows", status: Any
     rows carry their derived words. ``zero_unused`` also zeroes the variable arrays past their sizes. Returns the batch
     (its ``device_graphs`` the live count) and the scratch, which must live as long as the batch."""
     layout = layout_of(encoder)
-    # a ring's schema has no history steps: the history capacity plays no part
     out = _outputs(torch, layout.specs(torch, capacity, *caps[1:5], numeric=caps[5], static_instances=caps[6],
                                        static_args=caps[7]), device)
     _relation_scratch(torch, out, layout, capacity, caps[2], device)
@@ -1357,13 +1426,13 @@ class DeviceCollator:
         out: dict[str, Any] = {}
         caps = None if capacities is None else _capacities(capacities, layout)
         if caps is None:
-            def allocate(entities: int, tuples: int, args: int, targets: int, numeric: int, flags: int,
+            def allocate(entities: int, tuples: int, args: int, targets: int, history: int, numeric: int, flags: int,
                          static_instances: int, static_tuples: int, static_args: int) -> list[int]:
                 if flags & _OVERFLOW_INDEX:
                     raise OverflowError("mymyr: encoding: collated totals exceed the index type")
                 if flags:
                     raise _error("cannot collate an overflowed batch")
-                specs = layout.specs(torch, graphs, entities, args, targets, tuples=tuples, numeric=numeric,
+                specs = layout.specs(torch, graphs, entities, args, targets, history, tuples=tuples, numeric=numeric,
                                      static_instances=static_instances, static_args=static_args)
                 out["_entity_capacity"] = entities
                 for name, (shape, dtype) in specs.items():
@@ -1375,7 +1444,6 @@ class DeviceCollator:
         else:
             if caps[0] < graphs:
                 raise _error("collated graphs exceed the output capacity")
-            # collated batches have no history steps: the history capacity plays no part
             out = _outputs(torch, layout.specs(torch, graphs, *caps[1:5], numeric=caps[5], static_instances=caps[6],
                                                static_args=caps[7]), first.device)
             out["_entity_capacity"] = caps[1]

@@ -195,8 +195,8 @@ struct DeviceEncodeInput
     /// Optional device count, bounded by `graphs`. A circular row view starts at *row_start modulo row_capacity.
     /// Counts and starts are read on the encoder's stream; derived inputs and goal masks use the same row order.
     /// An encode with any of them (or with DeviceOutput::graphs) is sized for `graphs` rows but costs what the live rows
-    /// cost; it takes no launch order. Circular views carry no subgoal layers and their schema has no history steps;
-    /// linear live views support both.
+    /// cost; it takes no launch order. Circular views carry no subgoal layers; linear live views support them. Both
+    /// carry history steps.
     const u64* graphs_device = nullptr;
     const u64* row_start = nullptr;
     u64 row_capacity = 0;
@@ -211,7 +211,7 @@ struct DeviceEncodeInput
 /// memory and remain live through all uses of a collator, including graph replays. Capacity tails are ignored; sizes,
 /// when supplied, reports input overflow. table_fingerprint is rl::TaskTable::fingerprint of the encoder's table: the
 /// task ids of batches with different ones name different instances. max_goal_level and history are the schema's
-/// options: device collation carries no subgoal layers or history steps.
+/// options.
 struct DeviceCollationBatch
 {
     encoding::FlatBuffers arrays;

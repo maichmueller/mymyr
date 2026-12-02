@@ -58,7 +58,8 @@ per-env counters, as uint32 bits).
   views follow as keyword tensors: ``action_schema``, ``action_binding``, ``action_offsets``, ``action_parent``,
   ``node_offsets``, ``edge_offsets``, ``edge_src``, ``edge_dst``, ``edge_schema``, ``edge_binding`` and
   ``action_succ``, and so do the constant literals of the goals and subgoal layers (``goal_constants``,
-  ``subgoal_constants``: int32 [N or 1, K, C], ``GoalMasks.constants``).
+  ``subgoal_constants``: int32 [N or 1, K, C], ``GoalMasks.constants``) and the actions of the history steps
+  (``history_action_schema`` int32 [N, H], ``history_action_binding`` int32 [N, H, B]).
 - ``mymyr::visited_mask(table, count, succ_hash, parent, rows)``: membership of successor hashes in visited tables
   (bool [M]); ``mymyr::clear_visited(env, ...)``: restarts the visited tables of rows.
 - ``mymyr::target_visited(target, role, ref, entity_offsets, live, row_offsets, row_index, succ_hash, status, table,
@@ -987,6 +988,8 @@ def encode_flat(
     action_status: Optional[Tensor] = None,
     goal_constants: Optional[Tensor] = None,
     subgoal_constants: Optional[Tensor] = None,
+    history_action_schema: Optional[Tensor] = None,
+    history_action_binding: Optional[Tensor] = None,
 ) -> list[Tensor]:
     """``mymyr::encode_flat``: ``FlatRelationEncoder.encode`` of the device rows ``states`` [N, W] (int64 words; the
     other arguments as in ``encode``: ``task_ids`` int32 [N], ``derived`` [N, D], the goal masks [N or 1, W] and
@@ -1010,7 +1013,10 @@ def encode_flat(
     ``action_status``, the expansion's int32 or int64 device status word [1] (bit 0 overflow, bit 1 invalid input),
     which the batch's overflow flags then report (capacity, invalid row): such a batch is all zero. ``goal_constants``
     and ``subgoal_constants`` (int32 [N or 1, K, C]) are the constant literals of the goals and the subgoal layers
-    (``GoalMasks.constants``, ``LayerMasks.constants``). The arguments after ``numeric`` are passed by keyword."""
+    (``GoalMasks.constants``, ``LayerMasks.constants``). ``history_action_schema`` int32 [N, H] and
+    ``history_action_binding`` int32 [N, H, B] are the actions of the history steps (``history_masks``' last two
+    arrays, for ``history_actions=True``); with them the history masks may be None (steps of actions alone). The
+    arguments after ``numeric`` are passed by keyword."""
     goals = (goal_pos, goal_neg, goal_derived_pos, goal_derived_neg)
     given = [g for g in goals if g is not None]
     if len(given) not in (0, 2, 4) or any(goals[k] is None for k in range(len(given))):
@@ -1029,9 +1035,8 @@ def encode_flat(
     if subgoal_constants is not None and subgoals is None:
         raise ValueError("mymyr: encoding: subgoal_constants need the subgoal masks")
     subgoals = _with_constants(subgoals, subgoal_constants)
-    steps = _layer_tuple(
-        "history", (history_pos, history_neg), (history_derived_pos, history_derived_neg), (history_dt, history_count)
-    )
+    steps = _history_tuple((history_pos, history_neg), (history_derived_pos, history_derived_neg),
+                           (history_dt, history_count), (history_action_schema, history_action_binding))
     actions = None
     if expand_actions:
         if any(a is not None for a in (action_schema, action_binding, action_offsets, action_parent, action_succ,
@@ -1077,6 +1082,18 @@ def _with_constants(masks: Optional[tuple], constants: Optional[Tensor]) -> Opti
     return out
 
 
+def _history_tuple(masks: tuple, derived: tuple, rest: tuple, actions: tuple) -> Optional[tuple]:
+    """The ``history`` argument of ``encode`` from the operands of the op: (pos, neg, dt, count, derived_pos,
+    derived_neg) and, with the steps' actions, (action_schema, action_binding) after them (None when absent)."""
+    if all(a is None for a in actions):
+        return _layer_tuple("history", masks, derived, rest)
+    if any(a is None for a in actions):
+        raise ValueError("mymyr: encoding: the history actions need their schema and their binding")
+    if (masks[0] is None) != (masks[1] is None) or (derived[0] is None) != (derived[1] is None):
+        raise ValueError("mymyr: encoding: the history masks come in pairs (positive and negative)")
+    return (*masks, *rest, *derived, *actions)
+
+
 def _layer_tuple(name: str, masks: tuple, derived: tuple, rest: tuple) -> Optional[tuple]:
     """The ``subgoals`` or ``history`` argument of ``encode`` from the operands of the op: the masks, then for the
     history (dt, count) and the derived masks (None when the pair is absent)."""
@@ -1105,6 +1122,8 @@ def _(
     action_status=None,
     goal_constants=None,
     subgoal_constants=None,
+    history_action_schema=None,
+    history_action_binding=None,
 ):  # fmt: skip
     if node_offsets is not None:
         states = states[:node_offsets.shape[0] - 1]

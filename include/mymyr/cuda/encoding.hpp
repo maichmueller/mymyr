@@ -195,14 +195,18 @@ struct OutputLayout
 /// [head, live rows, overflow]; a grid copies the rows, then one thread advances the tail. One stream orders all uses.
 /// The ring's columns have table-wide widths, fixed presence, and room for ring.graphs rows. Its status is zeroed
 /// before first use. The input's widths equal the columns' widths; row strides may differ or broadcast goals.
-/// Neither view carries expansion labels or horizon nodes.
+/// Neither view carries expansion labels, horizon nodes or subgoal layers. A ring that holds history steps (with H steps
+/// per row, its `history.count` the valid steps of each row) takes rows with at most H steps, as wide as its masks and
+/// action bindings, and rows without history (no steps); the steps of a row are copied first and the rest are padding
+/// (no action). A row whose count lies outside [0, its steps] is copied with count -1, which the encode reports as
+/// an invalid row as it would the row's own count.
 void append_rows(const DeviceEncodeInput& input, const DeviceEncodeInput& ring, u64* status, cudaStream_t stream);
 /// Advances the head by the live rows modulo capacity, empties the ring, and clears the overflow flag.
 void clear_rows(u64* status, u64 capacity, cudaStream_t stream);
 /// Empties the ring while preserving its sticky overflow flag.
 void finish_rows(u64* status, u64 capacity, cudaStream_t stream);
-/// Throws std::invalid_argument for a schema whose rows a device ring does not carry: subgoal layers, history steps
-/// and horizon graphs.
+/// Throws std::invalid_argument for a schema whose rows a device ring does not carry: subgoal layers and horizon
+/// graphs.
 void check_stream_schema(const encoding::EncodingSchema& schema);
 
 /// Builds depth-one horizons from parent and successor rows on the stream. Output storage follows DeviceHorizonBuild;
@@ -408,12 +412,25 @@ private:
     mutable std::mutex m_workspace_mutex;
     mutable std::unordered_map<cudaStream_t, std::shared_ptr<Workspace>> m_workspaces;
 };
+/// The history steps that each row of a device ring holds (DeviceRowStream): up to `steps` of them (0: none), with
+/// their literal masks over the fluent slots (`literals`; false: steps of actions alone) and over the derived slots
+/// (`derived`), their dt, the row's valid steps and, for a schema with history_actions, their actions.
+struct RingHistory
+{
+    u32 steps = 0;
+    bool literals = true;
+    bool derived = false;
+};
+
 /// A device ring bound to one stream. Append copies device rows and inputs; flush encodes every live row once,
 /// advances the head and empties the ring on that stream. The overflow flag is sticky until clear(), and every flush
 /// while it is set reports k_overflow_capacity (nothing of the batch is written): a batch never silently lacks the rows
-/// of an append that did not fit. The rows carry no subgoal layers or history steps (check_stream_schema).
+/// of an append that did not fit. The rows carry no subgoal layers (check_stream_schema).
 /// With `constant_literals`, each row of the ring holds up to that many constant literals of its goal
 /// (DeviceEncodeInput::goal_constants), which the appended rows may give (as wide as the encoder's: at most that many).
+/// With `history.steps` (a schema with history), each row holds up to that many history steps (RingHistory), which the
+/// appended rows may give (DeviceEncodeInput::history, as append_rows takes them); a row appended without them has
+/// none.
 /// Construct outside capture and keep the ring, encoder and stream alive through the final replay. All operations
 /// on one ring are ordered on its stream; independent rings may run concurrently. The mutable stream is host-only.
 class DeviceRowStream
@@ -421,7 +438,7 @@ class DeviceRowStream
 public:
     DeviceRowStream(ContextPtr context, std::shared_ptr<const encoding::FlatEncoder> encoder, u64 capacity,
                     cudaStream_t stream = nullptr, bool goals = false, bool derived = false, bool derived_goals = false,
-                    u32 constant_literals = 0);
+                    u32 constant_literals = 0, const RingHistory& history = {});
     ~DeviceRowStream();
     DeviceRowStream(const DeviceRowStream&) = delete;
     DeviceRowStream& operator=(const DeviceRowStream&) = delete;
@@ -441,9 +458,11 @@ private:
 };
 
 /// An uploaded list of batch views, bound to one stream. Construction validates common schema, table, layout, index
-/// type, statics and stored arrays, and refuses subgoal layers and history steps; empty slices are accepted. Construct outside capture. encode/count/fill only launch
-/// count, scan and fill kernels, with caller-owned 256-byte-aligned scratch, and may be captured. Keep the collator,
-/// source arrays, scratch, output and stream alive through the final replay. No host loop visits individual graphs.
+/// type, statics and stored arrays; empty slices are accepted. The history arrays of a schema with history are
+/// concatenated like the target arrays (DeviceOutput::capacities.history bounds the steps). Construct outside capture.
+/// encode/count/fill only launch count, scan and fill kernels, with caller-owned 256-byte-aligned scratch, and may be
+/// captured. Keep the collator, source arrays, scratch, output and stream alive through the final replay. No host loop
+/// visits individual graphs.
 class DeviceCollator
 {
 public:

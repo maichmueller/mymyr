@@ -37,6 +37,62 @@ __device__ void copy_constants(const encoding::ConstantInput& src, const encodin
         output[i] = i < given ? src.rows[row * src.stride + i] : -1;
 }
 
+/// Layer masks `words` wide: row `row` of `src` (null: none; `given` layers) into ring row `at` of `dst` (`layers`
+/// layers), its layers first and zero masks after them.
+__device__ void copy_steps(const u64* src, u64 src_stride, u32 given, const u64* dst, u64 dst_stride, u32 layers,
+                           u32 words, u64 row, u64 at, u32 lane)
+{
+    u64* output = const_cast<u64*>(dst) + at * dst_stride;
+    const u64 copied = src ? u64{given} * words : 0;
+    const u64 entries = u64{layers} * words;
+    for (u64 i = lane; i < entries; i += 32)
+        output[i] = i < copied ? src[row * src_stride + i] : 0;
+}
+
+/// The history steps of row `row` of `src` (none: no steps) into ring row `at` of `dst` (the append checked that the
+/// ring holds as many steps, as wide): the row's steps first, then padding (zero masks and dt, no action), and its
+/// valid steps, -1 for a count outside [0, its steps] (which the encode refuses as it refuses that count).
+__device__ void copy_history(const encoding::HistoryInput& src, const encoding::HistoryInput& dst, u64 row, u64 at,
+                             u32 lane)
+{
+    const encoding::LayerInput &s = src.masks, &d = dst.masks;
+    const u32 given = s.layers;
+    if (d.pos)
+    {
+        copy_steps(s.pos, s.stride, given, d.pos, d.stride, d.layers, d.words, row, at, lane);
+        copy_steps(s.neg, s.stride, given, d.neg, d.stride, d.layers, d.words, row, at, lane);
+    }
+    if (d.derived_pos)
+    {
+        copy_steps(s.derived_pos, s.derived_stride, given, d.derived_pos, d.derived_stride, d.layers, d.derived_words, row,
+                   at, lane);
+        copy_steps(s.derived_neg, s.derived_stride, given, d.derived_neg, d.derived_stride, d.layers, d.derived_words, row,
+                   at, lane);
+    }
+    i32* dt = const_cast<i32*>(dst.dt) + at * d.layers;
+    i32* schema = const_cast<i32*>(dst.action_schema);
+    for (u32 k = lane; k < d.layers; k += 32)
+    {
+        const bool step = k < given;
+        dt[k] = step && src.dt ? src.dt[row * given + k] : 0;
+        if (schema)
+            schema[at * d.layers + k] = step && src.action_schema ? src.action_schema[row * given + k] : -1;
+    }
+    if (dst.action_binding)
+    {
+        i32* binding = const_cast<i32*>(dst.action_binding) + at * d.layers * dst.action_width;
+        const u64 copied = src.action_schema && src.action_binding ? u64{given} * src.action_width : 0;
+        const u64 entries = u64{d.layers} * dst.action_width;
+        for (u64 i = lane; i < entries; i += 32)
+            binding[i] = i < copied ? src.action_binding[row * copied + i] : -1;
+    }
+    if (lane == 0)
+    {
+        const i32 count = src.count ? src.count[row] : static_cast<i32>(given);
+        const_cast<i32*>(dst.count)[at] = count < 0 || static_cast<u32>(count) > given ? -1 : count;
+    }
+}
+
 /// The copy of an append that fits: a warp per row, its lanes over the row's words, the warps striding over the rows.
 /// The tail stays as it is (append_commit_kernel advances it after the copy).
 __global__ void __launch_bounds__(k_append_threads) append_copy_kernel(DeviceEncodeInput in, DeviceEncodeInput ring,
@@ -72,6 +128,8 @@ __global__ void __launch_bounds__(k_append_threads) append_copy_kernel(DeviceEnc
         }
         if (ring.goal_constants.rows)
             copy_constants(in.goal_constants, ring.goal_constants, row, at, lane);
+        if (ring.history.masks.layers)
+            copy_history(in.history, ring.history, row, at, lane);
         if (lane == 0)
             const_cast<i32*>(ring.task_ids)[at] = in.task_ids ? in.task_ids[row] : 0;
     }

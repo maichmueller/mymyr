@@ -65,7 +65,8 @@ def walked_histories(task, rng, rows, steps):
             if not successors:
                 break
             action, after = rng.choice(successors)
-            literals = [literal(a) for a in rng.sample(list(state.atoms()), rng.randrange(0, 3))]
+            atoms = list(state.atoms())
+            literals = [literal(a) for a in rng.sample(atoms, rng.randrange(0, min(3, len(atoms) + 1)))]
             row.append((k, literals, None if rng.random() < 0.2 else action))
             state = after
         states.append(state)
@@ -416,6 +417,11 @@ def test_a_pickled_encoder_keeps_the_options_and_an_older_pickle_loads():
     options = {k: v for k, v in plain.options.items() if k not in ("history_actions", "history_order")}
     restored = _pickle._restore_flat_encoder("FlatRelationEncoder", task, options, plain.schema_fingerprint)
     assert restored.options == plain.options
+    # and an encoder pickles them only while they are on, so that a build without them loads its pickle
+    assert plain.__reduce__()[1][2] == options
+    ordered = encoding.FlatRelationEncoder(task, history=True, history_order=True)
+    assert "history_actions" not in ordered.__reduce__()[1][2] and ordered.__reduce__()[1][2]["history_order"]
+    assert pickle.loads(pickle.dumps(ordered)).options == ordered.options
 
 
 def test_the_options_off_leave_the_schema_and_its_batches_unchanged():

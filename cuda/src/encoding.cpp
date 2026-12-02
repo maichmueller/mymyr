@@ -155,10 +155,30 @@ std::shared_ptr<detail::EncodingFacts> context_facts(const encoding::EncodingCon
         {
             u64 tuples = 0, args = 0, targets = 0;
             u64 step_tuples = 0, step_args = 0, step_targets = 0;
+            u64 action_arity = 0;         // the widest history action cell
+            bool action_targets = false;  // whether such a cell has history targets
             bool nullary = false;
             for (u32 c = 0; c < list.count; ++c)
             {
                 const ed::Cell& cell = list.cells[c];
+                if (ed::is_history_action_op(cell.op))
+                {
+                    // a step has at most one action, in one of the cells: the widest bounds it (after the loop)
+                    if (cell.a < cell.b)
+                    {
+                        action_arity = std::max<u64>(action_arity, cell.arity);
+                        action_targets = action_targets || ed::history_cell_target(cell);
+                        nullary = nullary || cell.logical_arity == 0;
+                    }
+                    continue;
+                }
+                if (ed::is_history_order_op(cell.op))
+                {
+                    // a pair of steps per step after the first, without a target
+                    step_tuples = add(step_tuples, 1);
+                    step_args = add(step_args, cell.arity);
+                    continue;
+                }
                 if (ed::is_history_op(cell.op))
                 {
                     // every step of a row may have a tuple for each slot of the cell
@@ -180,6 +200,12 @@ std::shared_ptr<detail::EncodingFacts> context_facts(const encoding::EncodingCon
                 if (ed::is_goal_op(cell.op) && ed::goal_op_mode(cell.op) == ed::GoalMode::PlainTarget)
                     targets = add(targets, n);
                 nullary = nullary || (ed::cell_present(cell, static_cast<u32>(n)) && cell.logical_arity == 0);
+            }
+            if (action_arity != 0)
+            {
+                step_tuples = add(step_tuples, 1);
+                step_args = add(step_args, action_arity);
+                step_targets = add(step_targets, action_targets ? 1 : 0);
             }
             // objects, the auxiliary entity, one entity per goal or subgoal target and one per predicate virtual node
             const u64 entities =
@@ -1235,7 +1261,7 @@ void DeviceEncoder::run(Phase phase, const detail::EncodingExecution& execution,
                     "give fewer literals per row or fewer rows");
     }
     if (in.row_start && in.subgoal_constants.rows)
-        invalid("a circular row view carries no subgoal layers or history steps");
+        invalid("a circular row view carries no subgoal layers");
     // the masks of an empty batch may be null (an empty tensor has no data pointer), but not only one of them
     const auto check_layers = [graphs](const encoding::LayerInput& l, const char* what, bool rows_share)
     {
@@ -1262,18 +1288,38 @@ void DeviceEncoder::run(Phase phase, const detail::EncodingExecution& execution,
     }
     // a count without steps (H = 0) is checked against zero steps whether or not the schema has history, as the host
     // encoder does
+    if (hist.action_schema && !opts.history_actions)
+        invalid("history actions are given, but the schema has no history actions (history_actions)");
     if (hist.masks.layers != 0 || hist.count)
     {
         if (hist.masks.layers != 0 && !schema.has_history())
             invalid("history steps are given, but the schema has no history relations");
         if (hist.masks.layers != 0 && graphs != 0 && !hist.dt)
             invalid("the history steps need their dt");
-        if (hist.masks.layers == 0 && (hist.masks.pos || hist.masks.neg || hist.dt))
-            invalid("history masks or dt are given without steps");
-        check_layers(hist.masks, "history steps", false);
+        if (hist.masks.layers == 0 && (hist.masks.pos || hist.masks.neg || hist.dt || hist.action_schema))
+            invalid("history masks, dt or actions are given without steps");
+        // steps of actions alone have no masks
+        if (hist.action_schema && !hist.masks.pos && !hist.masks.neg && !hist.masks.derived_pos &&
+            !hist.masks.derived_neg)
+        {
+            if (hist.masks.words != 0 || hist.masks.derived_words != 0)
+                invalid("history steps without masks must have 0 words");
+        }
+        else
+            check_layers(hist.masks, "history steps", false);
     }
-    if (in.row_start && (layout.history || sub.layers != 0))
-        invalid("a circular row view carries no subgoal layers or history steps");
+    if (hist.action_schema || hist.action_binding)
+    {
+        if (graphs != 0 && hist.masks.layers != 0 && !hist.action_schema)
+            invalid("the history actions need their schemas");
+        if (hist.action_width < facts.label_width)
+            invalid("the history actions have bindings of " + std::to_string(hist.action_width) +
+                    " columns, below the table's largest action arity " + std::to_string(facts.label_width));
+        if (hist.action_width != 0 && graphs != 0 && hist.masks.layers != 0 && !hist.action_binding)
+            invalid("the history actions need their bindings");
+    }
+    if (in.row_start && sub.layers != 0)
+        invalid("a circular row view carries no subgoal layers");
     // the rows of a batch without task ids are instance 0's: a refusal of its axioms refuses the call; otherwise the
     // rows of a refused instance are invalid rows (the input flag)
     if (evaluate && !in.task_ids && !facts.axioms.empty() && ((facts.axioms[0].modes >> mode) & 1u) &&
