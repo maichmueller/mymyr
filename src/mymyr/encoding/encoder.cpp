@@ -83,7 +83,9 @@ bool same_input(const EncodeInput& a, const EncodeInput& b)
            ha.edge_src == hb.edge_src && ha.edge_dst == hb.edge_dst && ha.edge_schema == hb.edge_schema &&
            ha.edge_binding == hb.edge_binding && ha.label_width == hb.label_width &&
            same_layers(a.subgoals, b.subgoals) && same_layers(a.history.masks, b.history.masks) &&
-           a.history.dt == b.history.dt && a.history.count == b.history.count && a.states.data == b.states.data &&
+           a.history.dt == b.history.dt && a.history.count == b.history.count &&
+           a.history.action_schema == b.history.action_schema && a.history.action_binding == b.history.action_binding &&
+           a.history.action_width == b.history.action_width && a.states.data == b.states.data &&
            a.states.rows == b.states.rows && a.states.words == b.states.words &&
            a.states.stride == b.states.stride && a.states.numeric_words == b.states.numeric_words &&
            a.slot_map == b.slot_map && a.slot_map_size == b.slot_map_size && a.slot_maps == b.slot_maps &&
@@ -253,6 +255,9 @@ struct Pass
         case detail::LayerValidity::BadHistoryCount: m.bad_history_count = std::min(m.bad_history_count, g); break;
         case detail::LayerValidity::NarrowSubgoals: m.narrow_subgoals = std::min(m.narrow_subgoals, g); break;
         case detail::LayerValidity::NarrowHistory: m.narrow_history = std::min(m.narrow_history, g); break;
+        case detail::LayerValidity::BadHistoryAction:
+            m.bad_history_action = std::min(m.bad_history_action, g);
+            break;
     }
     return true;
 }
@@ -291,6 +296,7 @@ void count_range(const Pass& p, u32 t)
     m.entities = m.tuples = m.args = m.targets = m.history = m.numeric = 0;
     m.bad_id = m.narrow = m.bad_bits = m.narrow_goal = m.bad_goal_bits = m.bad_constants = k_none;
     m.narrow_subgoals = m.bad_subgoal_bits = m.narrow_history = m.bad_history_bits = m.bad_history_count = k_none;
+    m.bad_history_action = k_none;
     m.bad_slice = m.bad_action_order = m.bad_action_label = m.omitted = k_none;
     m.virtual_scratch.resize(p.view.num_virtual);
     const bool keep_counts = p.relation_major || p.view.num_virtual != 0 || p.layered || p.simple;
@@ -621,13 +627,32 @@ void FlatEncoder::check_layer_inputs(const EncodeInput& in) const
                     std::to_string(m_schema->options().max_goal_level) + " levels");
         check_layers(in.subgoals, "subgoal layers", true);
     }
-    if (in.history.masks.layers != 0)
+    const HistoryInput& h = in.history;
+    if (h.action_schema && !m_schema->options().history_actions)
+        invalid("history actions are given, but the schema has no history actions (history_actions)");
+    if (h.masks.layers != 0)
     {
         if (!m_schema->has_history())
             invalid("history steps are given, but the schema has no history relations");
-        if (!in.history.dt)
+        if (!h.dt)
             invalid("the history steps need their dt");
-        check_layers(in.history.masks, "history steps", false);
+        // steps of actions alone have no masks
+        if (h.action_schema && !h.masks.pos && !h.masks.neg && !h.masks.derived_pos && !h.masks.derived_neg)
+        {
+            if (h.masks.words != 0 || h.masks.derived_words != 0)
+                invalid("history steps without masks must have 0 words");
+        }
+        else
+            check_layers(h.masks, "history steps", false);
+    }
+    if (h.action_schema)
+    {
+        const u32 width = m_context->table().label_width();
+        if (h.action_width < width)
+            invalid("the history actions have bindings of " + std::to_string(h.action_width) +
+                    " columns, below the table's largest action arity " + std::to_string(width));
+        if (h.action_width != 0 && !h.action_binding)
+            invalid("the history actions need their bindings");
     }
 }
 
@@ -725,7 +750,7 @@ FlatSizes FlatEncoder::count(const EncodeInput& in, ThreadPool& pool, EncodeScra
     u64 bad_id = k_none, narrow = k_none, bad_bits = k_none, narrow_goal = k_none, bad_goal_bits = k_none;
     u64 bad_slice = k_none, bad_action_order = k_none, bad_action_label = k_none, bad_constants = k_none;
     u64 narrow_subgoals = k_none, bad_subgoal_bits = k_none, narrow_history = k_none, bad_history_bits = k_none,
-        bad_history_count = k_none, omitted = k_none;
+        bad_history_count = k_none, bad_history_action = k_none, omitted = k_none;
     const std::string* omitted_fault = nullptr;
     for (const Member& m : s.members)
     {
@@ -739,6 +764,7 @@ FlatSizes FlatEncoder::count(const EncodeInput& in, ThreadPool& pool, EncodeScra
         narrow_history = std::min(narrow_history, m.narrow_history);
         bad_history_bits = std::min(bad_history_bits, m.bad_history_bits);
         bad_history_count = std::min(bad_history_count, m.bad_history_count);
+        bad_history_action = std::min(bad_history_action, m.bad_history_action);
         bad_slice = std::min(bad_slice, m.bad_slice);
         bad_action_order = std::min(bad_action_order, m.bad_action_order);
         bad_action_label = std::min(bad_action_label, m.bad_action_label);
@@ -780,6 +806,9 @@ FlatSizes FlatEncoder::count(const EncodeInput& in, ThreadPool& pool, EncodeScra
         invalid("the history count of row " + std::to_string(bad_history_count) + " is " +
                 std::to_string(in.history.count[bad_history_count]) + ", outside [0, " +
                 std::to_string(in.history.masks.layers) + "]");
+    if (bad_history_action != k_none)
+        invalid(history_action_fault(pass.view, pass.source, pass.instance_of(bad_history_action), bad_history_action,
+                                     "the history of row " + std::to_string(bad_history_action)));
     if (bad_bits != k_none)
         invalid("row " + std::to_string(bad_bits) + " sets an atom bit its instance does not have");
     if (bad_subgoal_bits != k_none)

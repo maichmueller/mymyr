@@ -65,6 +65,46 @@ inline std::string omitted_input_fault(const EncodingContext& context, u32 insta
     return where + graph + " lists the literal " + literal + ", which " + k_omitted_literal_reason;
 }
 
+/// Why the actions of graph g's history steps (`in.history`, of `instance`, named `what` in the message) cannot be
+/// encoded (history_actions_valid): the first step at fault and what is wrong with it.
+inline std::string history_action_fault(const ContextView& view, const LayerSource& source, u32 instance, u64 g,
+                                        const std::string& what)
+{
+    const HistoryInput& h = source.history;
+    const InstanceView v = instance_view(view, instance);
+    const u32 steps = h.masks.layers, valid = history_valid(source, g), used = history_used(source, g);
+    const i32* schema = h.action_schema + g * steps;
+    for (u32 k = valid; k < steps; ++k)
+        if (schema[k] != -1)
+            return what + " has an action on its padding step " + std::to_string(k) + " (its valid steps are " +
+                   std::to_string(valid) + ")";
+    for (u32 k = valid - used; k < valid; ++k)
+    {
+        const std::string step = what + ", step " + std::to_string(k) + ": ";
+        const i32 a = schema[k];
+        if (a == -1)
+            continue;
+        if (a < 0 || static_cast<u32>(a) >= v.num_schemas)
+            return step + "schema " + std::to_string(a) + " is not one of the table's " + std::to_string(v.num_schemas) +
+                   " action schemas";
+        const u32 arity = v.schema_arity[a];
+        if (arity > h.action_width)
+            return step + "the action's schema has " + std::to_string(arity) + " parameters, the bindings have " +
+                   std::to_string(h.action_width) + " columns";
+        const i32* binding = h.action_binding + (g * steps + k) * h.action_width;
+        for (u32 j = 0; j < h.action_width; ++j)
+        {
+            if (j < arity && (binding[j] < 0 || static_cast<u32>(binding[j]) >= v.num_objects))
+                return step + "object " + std::to_string(binding[j]) + " of the action is outside the instance's " +
+                       std::to_string(v.num_objects) + " objects";
+            if (j >= arity && binding[j] != -1)
+                return step + "the binding has " + std::to_string(binding[j]) + " past the schema's " +
+                       std::to_string(arity) + " parameters, where -1 is expected";
+        }
+    }
+    return what + ": an action is invalid";
+}
+
 /// The kin scratch of the graphs of a member's slice (horizon relations _sibling_ and _cousin_): per graph, the words
 /// of horizon_kin_words followed by its far lists, from the count to the fill. Made when the schema needs it, behind a
 /// pointer so that the members of the other schemas stay small.
@@ -91,7 +131,7 @@ struct alignas(k_cache_line) Member
     u64 bad_id = k_none, narrow = k_none, bad_bits = k_none;  // the first row of each kind of invalid input
     u64 narrow_goal = k_none, bad_goal_bits = k_none, bad_constants = k_none;
     u64 narrow_subgoals = k_none, bad_subgoal_bits = k_none;
-    u64 narrow_history = k_none, bad_history_bits = k_none, bad_history_count = k_none;
+    u64 narrow_history = k_none, bad_history_bits = k_none, bad_history_count = k_none, bad_history_action = k_none;
     u64 bad_slice = k_none, bad_action_order = k_none, bad_action_label = k_none;
     u64 bad_edge = k_none;  // horizon: the first graph with an invalid edge
     u64 omitted = k_none;   // the first graph whose masks list a literal the encoding leaves out

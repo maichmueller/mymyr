@@ -26,16 +26,24 @@ struct LayerInput
     u32 derived_words = 0;
 };
 
-/// The history of each row: steps of literals, oldest first. `masks` has one set of layers per row, as many as the
-/// longest history (`masks.layers`), and a nonzero stride of at least layers * words (derived_stride likewise): rows
-/// never share. `dt` [rows, masks.layers] is the dt of each step and `count` [rows] the valid steps of each row, a
-/// prefix of its layers (null: all of them). Only the newest FlatOptions::history_max_steps of a row's valid steps are
-/// encoded (all of them when it is not set).
+/// The history of each row: steps of literals and actions, oldest first. `masks` has one set of layers per row, as many
+/// as the longest history (`masks.layers`, the steps H), and a nonzero stride of at least layers * words
+/// (derived_stride likewise): rows never share. `dt` [rows, H] is the dt of each step and `count` [rows] the valid steps
+/// of each row, a prefix of its steps (null: all of them). Only the newest FlatOptions::history_max_steps of a row's
+/// valid steps are encoded (all of them when it is not set).
+///
+/// With FlatOptions::history_actions a step may carry one action: `action_schema` [rows, H] is the table's schema id
+/// of each step's action, -1 for a step without one, and `action_binding` [rows, H, action_width] its objects
+/// (instance-local ids, the schema's arity of them, then -1). A padding step (past a row's valid steps) has no action.
+/// Without literals the masks are null (masks.pos, neg and their derived masks) and masks.layers still gives H.
 struct HistoryInput
 {
     LayerInput masks;
     const i32* dt = nullptr;
     const i32* count = nullptr;
+    const i32* action_schema = nullptr;
+    const i32* action_binding = nullptr;
+    u32 action_width = 0;
 };
 
 /// The constant literals of each row: the literals of fixed truth (over a static predicate, or an atom without a slot)

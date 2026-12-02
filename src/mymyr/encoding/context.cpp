@@ -290,8 +290,8 @@ void build_numeric_cells(const Task& task, const EncodingSchema& schema, u32 max
 
 InstanceRows build_instance(const rl::TaskTable& table, u32 index, const std::vector<i32>& state_relation,
                             const GoalRelations& goal_relations, const LayerRelations& layer_relations,
-                            const std::vector<Cell>& action_cells, const EncodingSchema& schema, u32 max_arity,
-                            const HorizonRelations* horizon)
+                            const std::vector<Cell>& action_cells, const std::vector<Cell>& step_cells,
+                            const EncodingSchema& schema, u32 max_arity, const HorizonRelations* horizon)
 {
     const rl::TaskTable::Instance& instance = table.instance(index);
     const Task& task = *instance.task;
@@ -711,9 +711,10 @@ InstanceRows build_instance(const rl::TaskTable& table, u32 index, const std::ve
         std::ranges::copy_if(*list, std::back_inserter(*plain),
                              [](const Cell& c) { return !detail::is_action_op(c.op); });
     // The cells of subgoal layers and history steps: one per relation of a predicate that has slots, over all of its
-    // slots; they come from the rows, so every graph that has such rows uses them whichever goal it has.
+    // slots, and the cells of the history actions and of the steps' order (`step_cells`, the same in every instance);
+    // they come from the rows, so every graph that has such rows uses them whichever goal it has.
     // The fixed lists also have the cells of the subgoal levels of the predicates without slots (fixed_levels).
-    std::vector<Cell> layer_cells, history_cells, fixed_levels;
+    std::vector<Cell> layer_cells, history_cells(step_cells), fixed_levels;
     for (u32 ip = 0; ip < predicates; ++ip)
     {
         const u32 tp = instance.pred_map[ip];
@@ -849,7 +850,8 @@ std::shared_ptr<const EncodingContext> EncodingContext::create(rl::TaskTablePtr 
         const u32 sign = relation.sign > 0 ? 0 : 1;
         if (relation.lane == Lane::History)
         {
-            if (!own->options().history)
+            // the relations of the history actions and of the steps' order have no predicate (their cells follow)
+            if (!own->options().history || relation.predicate < 0)
                 continue;
             max_arity = std::max(max_arity, relation.logical_arity);
             layer_relations.history[u64{static_cast<u32>(relation.predicate)} * 2 + sign] = static_cast<i32>(id);
@@ -947,6 +949,33 @@ std::shared_ptr<const EncodingContext> EncodingContext::create(rl::TaskTablePtr 
         const CellOp op = own->options().targets.contains(TargetSource::Action) ? CellOp::ActionTarget : CellOp::Action;
         action_cells.push_back({id, static_cast<u32>(op), begin, end, relation.arity, relation.logical_arity});
     }
+    // The history relations of actions, whose schemas follow those of the action relations in the list, and the
+    // relation of the steps' order: one cell each in every instance, among the cells of the history steps.
+    std::vector<Cell> step_cells;
+    for (u32 id = 0; id < own->num_relations() && own->options().history; ++id)
+    {
+        const Relation& relation = own->relation(id);
+        if (relation.lane != Lane::History || relation.predicate >= 0)
+            continue;
+        if (relation.schema < 0)
+        {
+            step_cells.push_back({id, static_cast<u32>(CellOp::HistoryOrder), 0, 0, relation.arity, 0});
+            continue;
+        }
+        const u32 begin = static_cast<u32>(action_schemas.size());
+        for (u32 s = 0; s < own->schema_history_relations().size(); ++s)
+            if (own->schema_history_relations()[s] == static_cast<i32>(id))
+            {
+                if (schema_arity[s] != relation.logical_arity)
+                    throw std::logic_error("mymyr: encoding: the history relation " + relation.name +
+                                           " does not match its schema");
+                action_schemas.push_back(s);
+            }
+        const u32 end = static_cast<u32>(action_schemas.size());
+        const u32 target = leads_with(*own, id, SlotRole::HistoryTarget) ? 1u : 0u;
+        step_cells.push_back(
+            {id, static_cast<u32>(CellOp::HistoryAction), begin, end, relation.arity, relation.logical_arity, target});
+    }
     // The predicate virtual nodes: the virtual index of every relation's predicate (its rank by predicate name) and
     // the key relation of every virtual index.
     std::vector<u32> relation_virtual, virtual_relation;
@@ -965,7 +994,7 @@ std::shared_ptr<const EncodingContext> EncodingContext::create(rl::TaskTablePtr 
     instances.reserve(table->size());
     for (u32 i = 0; i < table->size(); ++i)
         instances.push_back(build_instance(*table, i, state_relation, goal_relations, layer_relations, action_cells,
-                                           *own, max_arity, horizon ? &horizon_relations : nullptr));
+                                           step_cells, *own, max_arity, horizon ? &horizon_relations : nullptr));
 
     auto context = std::shared_ptr<EncodingContext>(new EncodingContext());
     context->m_max_arity = max_arity;

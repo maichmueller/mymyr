@@ -9,7 +9,9 @@
 // the predicate or action schema name, a modifier `[hist]` for history relations, a goal level `[g]` (the goal) or
 // `[sg]`, `[ssg]`, `[sssg]` (subgoal layers), a derivation `[sat]` / `[unsat]` / `[sat+]` / `[sat-]`, and `[state]` for
 // the state-anchored variant of a full horizon without its root; the numeric relations `[num]f` list the ground terms of
-// a numeric function f. The catalog is sorted by name, bytewise, which makes the relation ids independent of the
+// a numeric function f. The history relations of actions (FlatOptions::history_actions) carry the action relation name
+// with `[hist]` and no sign, `drive[hist]`, and `_hist_next_` (FlatOptions::history_order) relates consecutive history
+// steps. The catalog is sorted by name, bytewise, which makes the relation ids independent of the
 // declaration order in the domain, and the numeric relations follow it, sorted by name: their ids are the last ones, so
 // a schema without numeric functions has the ids it would have without that lane. State relations carry the plain
 // predicate name.
@@ -94,7 +96,7 @@ enum class Lane : u8
     Goal,             // goal literals (and subgoal literals of a level above 0)
     GoalDerivation,   // goal literals that hold / do not hold in the state
     GoalSatisfaction, // the same for the nodes of a horizon, and the goals a delta node newly satisfies / falsifies
-    History,          // literals of earlier steps
+    History,          // literals and actions of earlier steps, and the order of the steps
     Action,           // the ground actions of one action schema
     Parent,           // the parent relation of a horizon
     Sibling,          // the sibling relation of a horizon
@@ -223,6 +225,9 @@ public:
     /// action whose precondition has a disjunction into one schema per disjunct: schemas of one name and arity share a
     /// relation, and a name with several arities has one relation `name#arity` per arity.
     [[nodiscard]] std::span<const i32> schema_relations() const noexcept { return m_schema_relation; }
+    /// The history relation of each action schema of the domain (FlatOptions::history_actions; empty without it),
+    /// shared like the action relations; -1 for a schema without parameters under Nullary::Omit, which has none.
+    [[nodiscard]] std::span<const i32> schema_history_relations() const noexcept { return m_schema_history_relation; }
 
     /// The key of a relation's predicate for the predicate virtual nodes, a relation id: the predicate's plain state
     /// relation, or its first relation if the schema has none; -1 for a relation without a predicate. The entity_ref
@@ -329,6 +334,7 @@ private:
     std::vector<SlotRole> m_roles;
     std::vector<u32> m_role_offsets;
     std::vector<i32> m_schema_relation;
+    std::vector<i32> m_schema_history_relation;
     std::vector<i32> m_virtual_key;
     std::vector<i32> m_virtual_rank;
     std::vector<u32> m_static_relations;

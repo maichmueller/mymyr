@@ -86,6 +86,8 @@ private:
     /// Adds a predicate relation: `lead` roles, the predicate slot with virtual nodes, then the arguments.
     void add_predicate(u32 predicate, Lane lane, const Key& key, std::initializer_list<SlotRole> lead);
     void add_action(u32 schema, bool split, std::initializer_list<SlotRole> lead);
+    /// Adds the history relation of an action schema's relation name: the history slots, then the arguments.
+    void add_history_action(u32 schema, bool split);
     void add(Pending&& pending);
 
     [[nodiscard]] static Lane state_lane(PredicateKind kind)
@@ -155,6 +157,30 @@ void Catalog::add_action(u32 schema, bool split, std::initializer_list<SlotRole>
     pending.relation.logical_arity = source.arity;
     pending.roles.assign(lead.begin(), lead.end());
     pending.roles.insert(pending.roles.end(), source.arity, SlotRole::Argument);
+    add(std::move(pending));
+}
+
+void Catalog::add_history_action(u32 schema, bool split)
+{
+    const DomainSignature::ActionSchema& source = m_domain.schemas[schema];
+    // a schema without parameters is encoded as a nullary predicate is
+    if (source.arity == 0 && m_options.nullary == Nullary::Omit)
+        return;
+    Pending pending;
+    pending.relation.name = action_relation_name(source, split) + "[hist]";
+    pending.relation.lane = Lane::History;
+    pending.relation.schema = static_cast<i32>(schema);
+    pending.relation.logical_arity = source.arity;
+    if (m_options.targets.contains(TargetSource::History))
+        pending.roles.push_back(SlotRole::HistoryTarget);
+    pending.roles.push_back(SlotRole::History);
+    if (source.arity == 0)
+    {
+        if (m_options.nullary == Nullary::Auxiliary)
+            pending.roles.push_back(SlotRole::Auxiliary);
+    }
+    else
+        pending.roles.insert(pending.roles.end(), source.arity, SlotRole::Argument);
     add(std::move(pending));
 }
 
@@ -299,7 +325,7 @@ void Catalog::build()
         else
             build_flat(predicate, state_relation, top);
     }
-    if (o.include_actions)
+    if (o.include_actions || o.history_actions)
     {
         // Schemas of one name and arity (the front end splits an action with a disjunctive precondition) share a
         // relation; a name with several arities gets one relation per arity, named `name#arity`.
@@ -310,13 +336,22 @@ void Catalog::build()
         for (u32 schema = 0; schema < m_domain.schemas.size(); ++schema)
         {
             const DomainSignature::ActionSchema& source = m_domain.schemas[schema];
-            if (!seen.insert(action_relation_name(source, arities[source.name].size() > 1)).second)
+            const bool split = arities[source.name].size() > 1;
+            if (!seen.insert(action_relation_name(source, split)).second)
                 continue;
-            if (horizon)
-                add_action(schema, arities[source.name].size() > 1, {SlotRole::State});
-            else
-                add_action(schema, arities[source.name].size() > 1, {SlotRole::Action});
+            if (o.include_actions)
+                add_action(schema, split, {horizon ? SlotRole::State : SlotRole::Action});
+            if (o.history_actions)
+                add_history_action(schema, split);
         }
+    }
+    if (o.history_order)
+    {
+        Pending next;
+        next.relation.name = "_hist_next_";
+        next.relation.lane = Lane::History;
+        next.roles = {SlotRole::History, SlotRole::History};
+        add(std::move(next));
     }
     if (o.include_numeric && !horizon)
         for (u32 f = 0; f < m_domain.functions.size(); ++f)
@@ -494,13 +529,18 @@ std::shared_ptr<const EncodingSchema> EncodingSchema::create(const DomainSignatu
         schema->m_role_offsets.push_back(static_cast<u32>(schema->m_roles.size()));
         schema->m_relations.push_back(std::move(entry.relation));
     }
-    if (schema->m_options.include_actions)
-        for (const auto& action : domain.schemas)
-        {
-            const bool split = std::ranges::any_of(domain.schemas, [&](const auto& other)
-                                                   { return other.name == action.name && other.arity != action.arity; });
+    for (const auto& action : domain.schemas)
+    {
+        const bool split = std::ranges::any_of(domain.schemas, [&](const auto& other)
+                                               { return other.name == action.name && other.arity != action.arity; });
+        if (schema->m_options.include_actions)
             schema->m_schema_relation.push_back(static_cast<i32>(*schema->find(action_relation_name(action, split))));
+        if (schema->m_options.history_actions)
+        {
+            const std::optional<u32> id = schema->find(action_relation_name(action, split) + "[hist]");
+            schema->m_schema_history_relation.push_back(id ? static_cast<i32>(*id) : -1);
         }
+    }
     {
         // the key of a predicate: its plain state relation, else its first relation
         std::unordered_map<i32, i32> key;
@@ -582,6 +622,11 @@ std::shared_ptr<const EncodingSchema> EncodingSchema::create(const DomainSignatu
     {
         hasher.text("history");
         hasher.integer(o.history_max_steps.value_or(0));  // 0 (never a limit): all steps
+        // hashed only when on: the fingerprint of a schema without them does not depend on them
+        if (o.history_actions)
+            hasher.text("history actions");
+        if (o.history_order)
+            hasher.text("history order");
     }
     if (schema->stores_numeric_values())
     {

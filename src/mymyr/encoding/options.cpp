@@ -124,6 +124,10 @@ FlatOptions normalized(const FlatOptions& options)
         invalid("history targets need history");
     if (!out.history && out.history_max_steps)
         invalid("history_max_steps needs history");
+    if (!out.history && out.history_actions)
+        invalid("history_actions needs history");
+    if (!out.history && out.history_order)
+        invalid("history_order needs history");
     if (out.history_max_steps && *out.history_max_steps == 0)
         invalid("history_max_steps must be at least 1 (nullopt: all steps)");
     if (out.history && horizon)

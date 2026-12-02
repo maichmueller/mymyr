@@ -224,6 +224,14 @@ struct FlatOptions
     bool history = false;
     /// With history, the newest this many steps of a row are encoded (at least 1; nullopt: all of them).
     std::optional<u32> history_max_steps = std::nullopt;
+    /// With history, a step may also carry one action (HistoryInput::action_schema), encoded in the history relation
+    /// `<a>[hist]` of its schema's action relation name `a` (`name`, or `name#arity` for a name with several arities):
+    /// [history target]? + [history step] + the objects of the action's binding. A schema without parameters has the
+    /// auxiliary slot, no argument slot or no relation as `nullary` gives nullary predicates. Needs history.
+    bool history_actions = false;
+    /// With history, the relation `_hist_next_` (history step, history step) holds each pair of consecutive encoded steps
+    /// of a row, the older one first, so the order of the steps is visible in the tuples. Needs history.
+    bool history_order = false;
     /// The arrays a batch stores: the relation arrays, the Simple graph, or both. Simple needs no predicate virtual
     /// nodes and stores the entity arrays; without Relations a batch has no relation arrays (and the layout and
     /// emit_counts have no meaning, so they stay at their defaults).
@@ -251,8 +259,8 @@ struct FlatOptions
 
 /// Checks the options and returns them in normal form. Throws std::invalid_argument ("mymyr: encoding: ...") for
 /// - max_goal_level above 3, or subgoal targets without subgoal levels;
-/// - history targets or history_max_steps without history, history_max_steps of 0, or history together with a horizon
-///   mode;
+/// - history targets, history_max_steps, history_actions or history_order without history, history_max_steps of 0, or
+///   history together with a horizon mode;
 /// - action targets without action relations (include_actions);
 /// - goal or subgoal targets without the plain goal derivation: only the plain goal relations carry the target slot;
 /// - added goal derivations without the delta horizon mode;

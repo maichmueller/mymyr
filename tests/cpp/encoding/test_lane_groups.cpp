@@ -236,9 +236,10 @@ TEST(EncodingLaneGroups, ARowWithoutLayersLeavesTheLayerStorageUntouched)
 TEST(EncodingLaneGroups, TheLevelsOfARowAreAPointerAndAPresenceMask)
 {
     // a device thread holds the layers of its row in local memory: the levels name their masks by one storage
-    // pointer, the presence of each goal cell kind and the offsets of level_plane_offset, not by a pointer per kind
+    // pointer, the presence of each goal cell kind and the offsets of level_plane_offset, not by a pointer per kind;
+    // the history steps add their dt and their actions
     EXPECT_LE(sizeof(ed::LevelPlanes), 32u);
-    EXPECT_LE(sizeof(ed::RowLayers), 160u);
+    EXPECT_LE(sizeof(ed::RowLayers), 176u);
     const auto table = table_of("philosophers", {"p03-phil4"});
     const auto encoder = encoding::FlatEncoder::create(table, configs().back().options);
     const auto v = ed::instance_view(encoder->context().view(), 0);

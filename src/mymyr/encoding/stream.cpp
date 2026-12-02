@@ -1,5 +1,6 @@
 #include "mymyr/encoding/stream.hpp"
 
+#include "encode_pass.hpp"
 #include "mymyr/core/hash.hpp"
 #include "mymyr/encoding/literals.hpp"
 
@@ -74,7 +75,9 @@ public:
         : m_encoder(encoder), m_words(encoder.table().words()), m_numeric_words(encoder.table().numeric_words()),
           m_row_words(m_words + m_numeric_words), m_derived_words(encoder.context().max_derived_words()),
           m_label_width(encoder.table().label_width()), m_subgoals(encoder.schema().has_subgoals()),
-          m_history(encoder.schema().has_history()), m_levels(encoder.schema().options().max_goal_level),
+          m_history(encoder.schema().has_history()),
+          m_history_actions(encoder.schema().has_history() && encoder.schema().options().history_actions),
+          m_levels(encoder.schema().options().max_goal_level),
           m_constant_width(detail::k_constant_objects + encoder.context().view().max_arity),
           m_history_max_steps(encoder.schema().options().history_max_steps.value_or(0))
     {
@@ -190,17 +193,26 @@ public:
                 if (steps < 0 || steps > static_cast<i64>(l.layers))
                     invalid("the history count of state " + std::to_string(g) + " is " + std::to_string(steps) +
                             ", outside [0, " + std::to_string(l.layers) + "]");
-                if (steps != 0 &&
+                // steps of actions only have no masks
+                if (steps != 0 && l.pos &&
                     (l.words < instance.words || (l.derived_pos && l.derived_words < instance.derived_words)))
                     invalid("the history steps of state " + std::to_string(g) +
                             " are narrower than its instance needs (" + std::to_string(instance.words) + " words, " +
                             std::to_string(instance.derived_words) + " derived words)");
-                if (!zero_layer_tails(l, g, static_cast<u32>(steps)))
+                if (l.pos && !zero_layer_tails(l, g, static_cast<u32>(steps)))
                     invalid("the history steps of state " + std::to_string(g) +
                             " set an atom bit its instance does not have");
                 // the encoded steps: the newest history_max_steps of the valid ones
                 const u32 used = static_cast<u32>(std::min<i64>(steps, m_history_max_steps ? m_history_max_steps : steps));
                 check_omitted(l, g, instance_id, static_cast<u32>(steps) - used, static_cast<u32>(steps), "history step");
+                if (in.history.action_schema)
+                {
+                    const detail::LayerSource source{{}, in.history, m_history_max_steps, {}};
+                    const detail::ContextView view = m_encoder.context().view();
+                    if (!detail::history_actions_valid(detail::instance_view(view, instance_id), source, g))
+                        invalid(detail::history_action_fault(view, source, instance_id, g,
+                                                             "the history of state " + std::to_string(g)));
+                }
             }
             if (in.goal_pos && in.goal_constants.rows)
                 check_constants(in.goal_constants, g, instance_id, 1, "the goal of state " + std::to_string(g));
@@ -455,6 +467,8 @@ public:
         m_history_derived_pos.clear();
         m_history_derived_neg.clear();
         m_history_dt.clear();
+        m_history_action.clear();
+        m_history_binding.clear();
         m_free.clear();
         m_garbage = 0;
         m_history_garbage = 0;
@@ -629,7 +643,8 @@ private:
         }
     }
 
-    /// Stores the valid history steps of row g of `in` into the history arena as the slot's span.
+    /// Stores the valid history steps of row g of `in` into the history arena as the slot's span: their masks (zero
+    /// for steps of actions only), their dt and, with history actions, their actions (-1 where a step has none).
     void write_history(u32 slot, const EncodeInput& in, u64 g)
     {
         drop_history(slot);
@@ -645,7 +660,10 @@ private:
         {
             to.resize((begin + steps) * width);
             for (u32 k = 0; k < steps; ++k)
-                copy_words(to.data() + (begin + k) * width, width, from + at + u64{k} * from_width, from_width);
+                if (from)
+                    copy_words(to.data() + (begin + k) * width, width, from + at + u64{k} * from_width, from_width);
+                else
+                    std::fill_n(to.data() + (begin + k) * width, width, u64{0});
         };
         append(m_history_pos, l.pos, m_words, l.words, g * l.stride);
         append(m_history_neg, l.neg, m_words, l.words, g * l.stride);
@@ -655,6 +673,21 @@ private:
             append(m_history_derived_neg, l.derived_neg, m_derived_words, l.derived_words, g * l.derived_stride);
         }
         m_history_dt.insert(m_history_dt.end(), in.history.dt + g * l.layers, in.history.dt + g * l.layers + steps);
+        if (m_history_actions)
+        {
+            const HistoryInput& h = in.history;
+            m_history_action.resize(begin + steps, -1);
+            m_history_binding.resize((begin + steps) * m_label_width, -1);
+            for (u32 k = 0; k < steps && h.action_schema; ++k)
+            {
+                const u64 step = g * l.layers + k;
+                m_history_action[begin + k] = h.action_schema[step];
+                // the binding past the table's width holds -1 only (checked)
+                if (m_label_width)
+                    std::memcpy(&m_history_binding[(begin + k) * m_label_width], h.action_binding + step * h.action_width,
+                                usize{m_label_width} * sizeof(i32));
+            }
+        }
     }
 
     /// Gives up the history steps of `slot`.
@@ -718,6 +751,25 @@ private:
         }
         in.history.dt = m_gather_history_dt.data();
         in.history.count = m_gather_history_count.data();
+        if (m_history_actions)
+        {
+            m_gather_history_action.assign(n * longest, -1);
+            m_gather_history_binding.assign(n * longest * m_label_width, -1);
+            for (u64 i = 0; i < n; ++i)
+            {
+                const Span span = m_history_spans[order ? order[i] : i];
+                if (span.count == 0)
+                    continue;
+                std::copy_n(m_history_action.begin() + static_cast<std::ptrdiff_t>(span.begin), span.count,
+                            m_gather_history_action.begin() + static_cast<std::ptrdiff_t>(i * longest));
+                std::copy_n(m_history_binding.begin() + static_cast<std::ptrdiff_t>(span.begin * m_label_width),
+                            u64{span.count} * m_label_width,
+                            m_gather_history_binding.begin() + static_cast<std::ptrdiff_t>(i * longest * m_label_width));
+            }
+            in.history.action_schema = m_gather_history_action.data();
+            in.history.action_binding = m_gather_history_binding.data();
+            in.history.action_width = m_label_width;
+        }
     }
 
     void compact_history_if_sparse()
@@ -739,6 +791,20 @@ private:
         {
             keep(m_history_derived_pos, m_derived_words);
             keep(m_history_derived_neg, m_derived_words);
+        }
+        const auto keep_i32 = [&](std::vector<i32>& arena, u32 width)
+        {
+            std::vector<i32> next;
+            next.reserve((m_history_dt.size() - m_history_garbage) * width);
+            for (const Span& span : m_history_spans)
+                next.insert(next.end(), arena.begin() + static_cast<std::ptrdiff_t>(span.begin * width),
+                            arena.begin() + static_cast<std::ptrdiff_t>((span.begin + span.count) * width));
+            arena = std::move(next);
+        };
+        if (m_history_actions)
+        {
+            keep_i32(m_history_action, 1);
+            keep_i32(m_history_binding, m_label_width);
         }
         std::vector<i32> dt;
         dt.reserve(m_history_dt.size() - m_history_garbage);
@@ -857,6 +923,7 @@ private:
     const FlatEncoder& m_encoder;
     u32 m_words, m_numeric_words, m_row_words, m_derived_words, m_label_width;
     bool m_subgoals, m_history;  // the schema has subgoal / history relations: the store holds the rows' layers / steps
+    bool m_history_actions;      // the schema has history actions: the store holds the actions of the steps
     u32 m_levels;                // the subgoal layers stored per row: the schema's levels
     Inputs m_inputs;
     u64 m_live = 0, m_slots = 0;
@@ -880,6 +947,7 @@ private:
     std::vector<Span> m_history_spans;
     std::vector<u64> m_history_pos, m_history_neg, m_history_derived_pos, m_history_derived_neg;  // [steps, words]
     std::vector<i32> m_history_dt;                                                                // [steps]
+    std::vector<i32> m_history_action, m_history_binding;  // with history actions: [steps], [steps, label width]
     u64 m_history_garbage = 0;  // steps of the arena that no slot owns
     // the buffers of a flush
     std::vector<u64> m_gather_states, m_gather_derived, m_gather_goal_pos, m_gather_goal_neg, m_gather_goal_derived_pos,
@@ -887,7 +955,7 @@ private:
     std::vector<u64> m_gather_sub_pos, m_gather_sub_neg, m_gather_sub_derived_pos, m_gather_sub_derived_neg;
     std::vector<u64> m_gather_history_pos, m_gather_history_neg, m_gather_history_derived_pos,
         m_gather_history_derived_neg;
-    std::vector<i32> m_gather_history_dt, m_gather_history_count;
+    std::vector<i32> m_gather_history_dt, m_gather_history_count, m_gather_history_action, m_gather_history_binding;
     std::vector<i32> m_gather_ids, m_gather_schema, m_gather_index, m_gather_binding, m_action_offsets;
     rl::Expansion m_expansion;
 };

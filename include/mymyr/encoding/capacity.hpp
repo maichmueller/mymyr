@@ -13,7 +13,8 @@
 //   - a numeric relation: the instance's numeric slots (exact);
 //   - a goal relation of any level and derivation: the atom slots of its predicate, plus, with the instance's goal, the
 //     goal's literals of fixed truth (an upper bound);
-//   - a history relation: the steps times the atom slots of its predicate (an upper bound);
+//   - a history relation: the steps times the atom slots of its predicate (an upper bound); a history relation of
+//     actions: the steps (an upper bound); the order of the steps: the steps less one (an upper bound);
 //   - an action relation (with `actions`): the ground actions of its schemas that the delete relaxation reaches and
 //     whose static preconditions hold (heuristics::RelaxedTask): every action a reachable state has is one of them (an
 //     upper bound). The grounding may exceed its budget; the action bounds are then unknown (k_unbounded).

@@ -47,6 +47,10 @@
 //     oldest first), the step's positive (negative) literals of the cell's predicate in ascending slot order; a tuple
 //     is [history target]? + [history step] + [predicate]? + objects. With history targets each tuple has its own
 //     target entity.
+//   - History action cell `drive[hist]`: for each used step in order whose action (HistoryRows::action_schema) is of
+//     one of the cell's schemas, the tuple [history target]? + [history step] + the action's objects (the auxiliary
+//     entity for a schema without parameters, unless nullary tuples have no auxiliary slot);
+//   - History order cell `_hist_next_`: the tuple [step j] + [step j + 1] for each pair of consecutive used steps.
 //   - Numeric cell: one tuple per numeric slot [a, b) of the instance, in slot order (the slots of one function are
 //     consecutive and ascend in the objects of their function terms): the objects of the function term (the auxiliary
 //     entity for a nullary function, or no argument without the auxiliary slot). The cell has the same tuples in every graph of the instance, so its count is a
@@ -74,8 +78,8 @@
 //     ActionRows::index entry when the rows carry one, else the row counted from the graph's first row;
 //   - one history entity per used step, in step order; its `entity_ref` is the step's index among the row's valid
 //     steps (so the input step of the entity is history[g][entity_ref]);
-//   - one history-target entity per tuple of a history cell with history targets, numbered like the goal entities
-//     (relation, then tuple), referring to its tuple like them;
+//   - one history-target entity per tuple of a history cell (of literals or of actions) with history targets, numbered
+//     like the goal entities (relation, then tuple), referring to its tuple like them;
 //   - one virtual entity per predicate that has a tuple in the graph, in the order of the predicates' names; its
 //     `entity_ref` is the predicate's key (the id of its plain state relation, else of its first relation). Predicates
 //     without a tuple have no entity, so the entities of a graph depend on its own tuples only.
@@ -141,6 +145,9 @@ enum class CellOp : u32
     Action = 3,        // the ground actions of the schemas a..b of ContextView::action_schemas
     ActionTarget = 4,  // the same; the action entities are also listed as targets
     Numeric = 5,       // the numeric slots a..b of the instance
+    HistoryAction = 6,  // the actions of the history steps of the schemas a..b of ContextView::action_schemas; c is 1
+                        // when each tuple has a history target
+    HistoryOrder = 7,   // the pairs of consecutive history steps
 };
 
 /// The variants of a goal cell: the plain goal literals (with the goal entity in front of each tuple for PlainTarget) and
@@ -185,6 +192,13 @@ MYMYR_HD constexpr bool is_action_op(u32 op)
     return op == static_cast<u32>(CellOp::Action) || op == static_cast<u32>(CellOp::ActionTarget);
 }
 MYMYR_HD constexpr bool is_numeric_op(u32 op) { return op == static_cast<u32>(CellOp::Numeric); }
+MYMYR_HD constexpr bool is_history_action_op(u32 op) { return op == static_cast<u32>(CellOp::HistoryAction); }
+MYMYR_HD constexpr bool is_history_order_op(u32 op) { return op == static_cast<u32>(CellOp::HistoryOrder); }
+/// Whether the cell is one of the history steps: of literals, of actions or of their order.
+MYMYR_HD constexpr bool is_history_cell_op(u32 op)
+{
+    return is_history_op(op) || is_history_action_op(op) || is_history_order_op(op);
+}
 
 /// One relation of one instance that can have tuples. An instance's cells are sorted by relation id.
 struct Cell
@@ -194,16 +208,24 @@ struct Cell
     u32 a, b;           // Fluent / Derived: the slot range [a, b); Static: the rows [a, b) of the instance's static tuples;
                         // a goal cell: the slots of its predicate's atoms that the goal masks can set (empty for a
                         // static predicate);
-                        // an action cell: the entries [a, b) of the context's action schema list;
+                        // an action cell or a history action cell: the entries [a, b) of the context's action schema
+                        // list;
                         // a numeric cell: the instance's numeric slots [a, b)
     u32 arity;          // encoded arity: the logical arity, or 1 for a nullary predicate, plus the slots of the other roles
     u32 logical_arity;  // the predicate's arity
     u32 c = 0, d = 0;   // a goal cell of level 0 in a list of the instance's goal: the rows [c, d) of the
                         // instance's goal_constants that it lists (InstanceView::goal_constants); any other goal cell:
                         // c is the table domain predicate of its literals (the key of the row's constant literals),
-                        // d is 0; a shared static cell: the rows [c, d) of the instance's static tuples
+                        // d is 0; a shared static cell: the rows [c, d) of the instance's static tuples; a history
+                        // action cell: c is 1 when each tuple has a history target
 };
 static_assert(sizeof(Cell) == 32);
+
+/// Whether each tuple of a history cell (of literals or of actions) starts with its history target entity.
+MYMYR_HD constexpr bool history_cell_target(const Cell& c)
+{
+    return is_history_op(c.op) ? history_op_target(c.op) : is_history_action_op(c.op) && c.c != 0;
+}
 
 /// Whether `c` is a shared static cell: a Static cell whose tuples are in the batch's static block, not in a graph.
 MYMYR_HD bool is_shared_static(const Cell& c) { return c.op == static_cast<u32>(CellOp::Static) && c.c != c.d; }
@@ -396,7 +418,8 @@ struct ContextView
     const i32* goal_constants = nullptr;  // [constant goal literals of all instances, k_constant_objects + max_arity]:
                                           // each instance's constant part, a ConstantRows of layer 0, followed by
                                           // the rows its goal cells list (InstanceView::goal_constants)
-    const u32* action_schemas = nullptr;  // the schemas of every action relation, ascending: the entries of an action cell
+    const u32* action_schemas = nullptr;  // the schemas of every action relation, then of every history action relation,
+                                          // ascending per relation: the entries of an action or history action cell
     const u32* schema_arity = nullptr;    // [num_schemas] the objects of each action schema's ground actions
     u32 num_schemas = 0;
     // Predicate virtual nodes (null: the context has none): the virtual index of each relation's predicate, or
@@ -628,13 +651,17 @@ struct MaskLayers
 };
 
 /// The history steps a row uses: `masks.layers` of them, the newest of its valid steps (`first` is the index of the
-/// first used one among the valid steps, so that the masks of used step j are those of step first + j), and the `dt` of
-/// each.
+/// first used one among the valid steps, so that the masks of used step j are those of step first + j), the `dt` of
+/// each, and the action of each (`action_schema[j]`, -1 for none, and its objects at `action_binding + j *
+/// action_width`; null: no step has an action). The masks are null for steps of actions only.
 struct HistoryRows
 {
     MaskLayers masks{};
     const i32* dt = nullptr;
+    const i32* action_schema = nullptr;
+    const i32* action_binding = nullptr;
     u32 first = 0;
+    u32 action_width = 0;
 };
 
 /// The most subgoal levels of a row (FlatOptions::max_goal_level): the kind of a goal cell of a level holds it in two bits.
@@ -724,10 +751,41 @@ MYMYR_HD u32 history_used(const LayerSource& s, u64 g)
     return s.history_max_steps != 0 && valid > s.history_max_steps ? s.history_max_steps : valid;
 }
 
+/// Whether the actions of row g's history steps can be encoded for instance `v`: the action of each used step has a
+/// schema of the table and, in its binding, objects of the instance up to the schema's arity and -1 past it, and no
+/// padding step (past the row's valid steps) has an action. The valid steps that history_max_steps leaves out are not
+/// read. The row's history count must lie in [0, H].
+MYMYR_HD bool history_actions_valid(const InstanceView& v, const LayerSource& s, u64 g)
+{
+    const encoding::HistoryInput& h = s.history;
+    if (!h.action_schema)
+        return true;
+    const u32 steps = h.masks.layers, valid = history_valid(s, g), used = history_used(s, g);
+    const i32* schema = h.action_schema + g * steps;
+    for (u32 k = valid; k < steps; ++k)
+        if (schema[k] != -1)
+            return false;
+    for (u32 k = valid - used; k < valid; ++k)
+    {
+        const i32 a = schema[k];
+        if (a == -1)
+            continue;
+        if (a < 0 || static_cast<u32>(a) >= v.num_schemas || v.schema_arity[a] > h.action_width)
+            return false;
+        const u32 arity = v.schema_arity[a];
+        const i32* binding = h.action_binding + (g * steps + k) * h.action_width;
+        for (u32 j = 0; j < h.action_width; ++j)
+            if (j < arity ? (binding[j] < 0 || static_cast<u32>(binding[j]) >= v.num_objects) : binding[j] != -1)
+                return false;
+    }
+    return true;
+}
+
 /// Whether the subgoal layers and history steps of row g can be encoded for its instance `v`: its history count lies in
-/// [0, H], and its layers and steps are at least as wide as the instance (words and derived words). The first fault in
-/// this order is reported; nothing of the row's layers is read before it is Valid.
-enum class LayerValidity : u8 { Valid, BadHistoryCount, NarrowSubgoals, NarrowHistory };
+/// [0, H], its layers and steps are at least as wide as the instance (words and derived words), and the actions of its
+/// steps are valid (history_actions_valid). The first fault in this order is reported; nothing of the row's layers is
+/// read before it is Valid.
+enum class LayerValidity : u8 { Valid, BadHistoryCount, NarrowSubgoals, NarrowHistory, BadHistoryAction };
 
 MYMYR_HD LayerValidity layer_validity(const InstanceView& v, const LayerSource& s, u64 g)
 {
@@ -737,8 +795,11 @@ MYMYR_HD LayerValidity layer_validity(const InstanceView& v, const LayerSource& 
         return LayerValidity::BadHistoryCount;
     if (sub.layers != 0 && (sub.words < v.words || (sub.derived_pos && sub.derived_words < v.derived_words)))
         return LayerValidity::NarrowSubgoals;
-    if (history_used(s, g) != 0 && (hist.words < v.words || (hist.derived_pos && hist.derived_words < v.derived_words)))
+    if (history_used(s, g) != 0 && hist.pos &&
+        (hist.words < v.words || (hist.derived_pos && hist.derived_words < v.derived_words)))
         return LayerValidity::NarrowHistory;
+    if (!history_actions_valid(v, s, g))
+        return LayerValidity::BadHistoryAction;
     return LayerValidity::Valid;
 }
 
@@ -779,6 +840,13 @@ MYMYR_HD bool bind_layers(const LayerSource& s, u64 g, RowLayers& layers)
                                 l.derived_words};
         layers.history.dt = s.history.dt + g * l.layers + first;
         layers.history.first = first;
+        if (s.history.action_schema)
+        {
+            const u64 step = g * l.layers + first;
+            layers.history.action_schema = s.history.action_schema + step;
+            layers.history.action_binding = s.history.action_binding + step * s.history.action_width;
+            layers.history.action_width = s.history.action_width;
+        }
     }
     return true;
 }
@@ -1927,6 +1995,34 @@ MYMYR_HD u32 history_cell_count(const Cell& c, const RowInput& in)
     return n;
 }
 
+/// Whether `schema` (a table schema id, or -1 for none) is one of the schemas of history action cell `c`.
+MYMYR_HD bool history_action_in_cell(const InstanceView& v, const Cell& c, i32 schema)
+{
+    for (u32 k = c.a; k < c.b; ++k)
+        if (static_cast<i32>(v.action_schemas[k]) == schema)
+            return true;
+    return false;
+}
+
+/// The tuples of a history action cell in this graph: the used steps whose action is of one of the cell's schemas.
+MYMYR_HD u32 history_action_cell_count(const InstanceView& v, const Cell& c, const RowInput& in)
+{
+    if (!in.layers || !in.layers->history.action_schema)
+        return 0;
+    const HistoryRows& h = in.layers->history;
+    u32 n = 0;
+    for (u32 j = 0; j < h.masks.layers; ++j)
+        n += history_action_in_cell(v, c, h.action_schema[j]) ? 1u : 0u;
+    return n;
+}
+
+/// The tuples of the history order cell in this graph: one per pair of consecutive used steps.
+MYMYR_HD u32 history_order_cell_count(const RowInput& in)
+{
+    const u32 steps = in.layers ? in.layers->history.masks.layers : 0u;
+    return steps > 1u ? steps - 1u : 0u;
+}
+
 /// The words of a fluent or derived cell from which on the lanes of a group count the cell together.
 inline constexpr u32 k_shared_count_words = 4;
 
@@ -1949,6 +2045,10 @@ MYMYR_HD_COLD u32 special_cell_count(const InstanceView& v, const Cell& c, const
         return goal_cell_count<Layered>(v, c, goal_words(v, in), in);
     if (Layered && is_history_op(c.op))
         return history_cell_count(c, in);
+    if (is_history_action_op(c.op))
+        return Layered ? history_action_cell_count(v, c, in) : 0u;
+    if (is_history_order_op(c.op))
+        return Layered ? history_order_cell_count(in) : 0u;
     return action_cell_count(v, c, in.actions);
 }
 
@@ -1976,10 +2076,11 @@ MYMYR_HD bool cell_present(const Cell& c, u32 n)
 
 /// Adds a cell of instance `v` with `n` tuples to the totals of its graph: tuples, arguments, the goal entities (the
 /// tuples of a plain goal cell with a goal target; the subgoal entities likewise), the action entities (the tuples of an
-/// action cell) and the auxiliary flag (a nullary cell that cell_present counts, goal cells and shared static cells
-/// included, when nullary tuples are over the auxiliary entity; an action relation has no auxiliary slot, its action
-/// entity is its only entity). The entity count, the used predicates and the bad-row flags are set by count_graph and
-/// finish_totals.
+/// action cell), the history targets and the auxiliary flag (a nullary cell that cell_present counts, goal cells,
+/// history action cells of schemas without parameters and shared static cells included, when nullary tuples are over
+/// the auxiliary entity; an action relation has no auxiliary slot, its action entity is its only entity, and the history
+/// order relation holds two step entities). The entity count, the used predicates and the bad-row flags are set by
+/// count_graph and finish_totals.
 template<bool Layered>
 MYMYR_HD void accumulate_cell(GraphTotals& t, const InstanceView& v, const Cell& c, u32 n)
 {
@@ -2005,6 +2106,8 @@ MYMYR_HD void accumulate_cell(GraphTotals& t, const InstanceView& v, const Cell&
             t.targets += n;
         return;
     }
+    if (is_history_order_op(c.op))
+        return;
     if (nullary && cell_present(c, n))
         t.flags |= k_graph_auxiliary;
     if (is_goal_op(c.op))
@@ -2018,7 +2121,7 @@ MYMYR_HD void accumulate_cell(GraphTotals& t, const InstanceView& v, const Cell&
             t.targets += n;
         }
     }
-    else if (Layered && history_op_target(c.op))
+    else if (Layered && history_cell_target(c))
     {
         t.history_targets += n;
         t.targets += n;
@@ -3024,16 +3127,65 @@ MYMYR_HD u32 fill_history_cell(const InstanceView& v, const Cell& c, const RowIn
     return n;
 }
 
-/// Writes a history cell of a graph and, with history targets, the entities of its tuples and their target entries (see
-/// fill_cell_at). Kept out of line: the cells of the other lanes are the hot ones.
+/// Writes the tuples of history action cell `c` in this graph to `dst`: for each used step in order whose action is of
+/// one of the cell's schemas, [history target]? + [history step] + the action's objects (the entity `auxiliary` for a
+/// schema without parameters, unless k_no_entity). Targets and steps are numbered as in fill_history_cell. Returns the
+/// number of tuples. Writes count * c.arity entries.
+template<class I>
+MYMYR_HD u32 fill_history_action_cell(const InstanceView& v, const Cell& c, const RowInput& in, u64 entity_base,
+                                      u64 auxiliary, u64 first_target, u64 first_step, I* dst)
+{
+    if (!in.layers || !in.layers->history.action_schema)
+        return 0;
+    const HistoryRows& h = in.layers->history;
+    const bool target = history_cell_target(c);
+    const u32 arity = c.logical_arity;
+    u32 n = 0;
+    for (u32 j = 0; j < h.masks.layers; ++j)
+    {
+        if (!history_action_in_cell(v, c, h.action_schema[j]))
+            continue;
+        if (target)
+            *dst++ = static_cast<I>(first_target + n);
+        *dst++ = static_cast<I>(first_step + j);
+        if (arity != 0)
+            dst = emit_tuple<I>(dst, h.action_binding + static_cast<u64>(j) * h.action_width, arity, entity_base);
+        else if (auxiliary != k_no_entity)
+            *dst++ = static_cast<I>(auxiliary);
+        ++n;
+    }
+    return n;
+}
+
+/// Writes the tuples of the history order cell in this graph to `dst`: (step j, step j + 1) for each pair of
+/// consecutive used steps, step j being the entity `first_step + j`. Returns the number of tuples.
+template<class I>
+MYMYR_HD u32 fill_history_order_cell(const RowInput& in, u64 first_step, I* dst)
+{
+    const u32 n = history_order_cell_count(in);
+    for (u32 j = 0; j < n; ++j)
+    {
+        *dst++ = static_cast<I>(first_step + j);
+        *dst++ = static_cast<I>(first_step + j + 1u);
+    }
+    return n;
+}
+
+/// Writes a history cell (of literals, of actions or of the steps' order) of a graph and, with history targets, the
+/// entities of its tuples and their target entries (see fill_cell_at). Kept out of line: the cells of the other lanes
+/// are the hot ones.
 template<class I>
 MYMYR_NOINLINE u32 fill_history_cell_at(const InstanceView& v, const Cell& c, const RowInput& in, u64 entity_base,
                                         u64 auxiliary, u64 graph_tuple, u64 pred, FillCursor& cursor,
                                         const GraphOut<I>& out, I* dst)
 {
     const u64 first = cursor.blocks.history_target + cursor.history_written;
-    const u32 n = fill_history_cell<I>(v, c, in, entity_base, auxiliary, first, cursor.blocks.history_step, pred, dst);
-    if (history_op_target(c.op))
+    const u64 step = cursor.blocks.history_step;
+    const u32 n = is_history_action_op(c.op)
+                      ? fill_history_action_cell<I>(v, c, in, entity_base, auxiliary, first, step, dst)
+                  : is_history_order_op(c.op) ? fill_history_order_cell<I>(in, step, dst)
+                                              : fill_history_cell<I>(v, c, in, entity_base, auxiliary, first, step, pred, dst);
+    if (history_cell_target(c))
     {
         for (u32 k = 0; k < n; ++k)
         {
@@ -3313,7 +3465,7 @@ MYMYR_HD void advance_cursor(FillCursor& cursor, const Cell& c, u32 n)
         if (goal_op_mode(c.op) == GoalMode::PlainTarget)
             (goal_op_level(c.op) != 0 ? cursor.subgoals_written : cursor.goals_written) += n;
     }
-    else if (is_history_op(c.op) && history_op_target(c.op))
+    else if (history_cell_target(c))
         cursor.history_written += n;
 }
 
