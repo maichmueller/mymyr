@@ -1,6 +1,6 @@
 """Literals of the instances of a table and the masks they make: the goals of rows (``goal_masks``), their subgoal layers
-(``subgoal_masks``) and history steps (``history_masks``) from lists of literals, the same from arrays of predicate and
-object ids (``literal_masks``), and the lookup of each literal (``literal_slots``).
+(``subgoal_masks``) and history steps (``history_masks``, with the steps' actions) from lists of literals, the same from
+arrays of predicate and object ids (``literal_masks``), and the lookup of each literal (``literal_slots``).
 
 A literal is anything ``Task.literal`` takes: a GroundLiteral or GroundAtom, ``'(on a b)'``, ``'(not (on a b))'`` or
 ``('on', 'a', 'b')``, read in the task of its row's instance (names are looked up by name, so a literal written for
@@ -30,7 +30,9 @@ from collections.abc import Sequence
 
 import numpy as np
 
-from mymyr._core._encoding import LiteralKind, _literal_masks, _literal_slots, _named_literal_masks
+from mymyr._core._encoding import (LiteralKind, _literal_masks, _literal_slots, _named_history_actions,
+                                   _named_literal_masks)
+from mymyr._core._rl import Expansion
 
 
 class _Masks(tuple):
@@ -194,31 +196,59 @@ def subgoal_masks(source, subgoals, task_ids=None, *, fixed="raise"):
     return _masks(LayerMasks, _named_literal_masks(source, rows, _task_ids(task_ids), True, _fixed(fixed)))
 
 
+def _history_action(action):
+    # a row of an rl.Expansion, (expansion, row), is the Action of that row
+    if isinstance(action, tuple) and len(action) == 2 and isinstance(action[0], Expansion):
+        return action[0].action(action[1])
+    return action
+
+
 def history_masks(source, history, task_ids=None):
     """The ``history`` argument of ``encode`` for the rows ``history``: per row, its steps oldest first, each a pair
-    ``(dt, literals)``. Returns ``(pos, neg, dt, count)``, or ``(pos, neg, dt, count, derived_pos, derived_neg)``
-    for a table with derived predicates: masks ``[rows, steps, words]`` (``[rows, steps, derived_words]``) of as many
-    steps as the longest history, ``dt`` int32 ``[rows, steps]`` and ``count`` int32 ``[rows]`` the steps of each row.
-    A step says which literals were observed, so a literal of fixed truth raises ValueError (see the module), as do
-    task ids outside the table."""
+    ``(dt, literals)`` or a triple ``(dt, literals, action)``. Returns ``(pos, neg, dt, count)``, or ``(pos, neg, dt,
+    count, derived_pos, derived_neg)`` for a table with derived predicates: masks ``[rows, steps, words]`` (``[rows,
+    steps, derived_words]``) of as many steps as the longest history, ``dt`` int32 ``[rows, steps]`` and ``count``
+    int32 ``[rows]`` the steps of each row. A step says which literals were observed, so a literal of fixed truth
+    raises ValueError (see the module), as do task ids outside the table.
+
+    With a triple among the steps the result is ``(pos, neg, dt, count, derived_pos, derived_neg, action_schema,
+    action_binding)``, for an encoder of ``history_actions=True``: ``action_schema`` int32 ``[rows, steps]`` the
+    table's schema id of each step's action (-1 for none) and ``action_binding`` int32 ``[rows, steps,
+    label_width]`` its objects, instance-local, -1 past the schema's parameters. ``action`` is None (no action) or
+    anything ``Task.action`` takes alone, read in the task of the row's instance: an Action (``expansion.action(row)``
+    for a row of an ``rl.Expansion``), ``'(drive t a b)'`` or ``(schema, objects)`` by names or indices, with or
+    without the objects of collapsed parameters; ``(expansion, row)`` names a row of an ``rl.Expansion`` too. The
+    action need not be applicable in the row's state. An unknown name raises KeyError (as ``Task.action``), a wrong
+    arity or an index out of range ValueError."""
     _check_sequence(history, "history")
     for row in history:
         _check_sequence(row, "the history of a row")
     steps = max((len(row) for row in history), default=0)
     dt = np.zeros((len(history), steps), dtype=np.int32)
     count = np.fromiter((len(row) for row in history), dtype=np.int32, count=len(history))
-    rows = []
+    rows, actions, with_actions = [], [], False
     for r, row in enumerate(history):
-        layers = []
+        layers, row_actions = [], []
         for step, item in enumerate(row):
-            if isinstance(item, (str, bytes)) or len(item) != 2:
-                raise TypeError("mymyr: encoding: a history step is a pair (dt, literals)")
-            delta, literals = item
+            if isinstance(item, (str, bytes)) or len(item) not in (2, 3):
+                raise TypeError("mymyr: encoding: a history step is a pair (dt, literals) or a triple (dt, literals, "
+                                "action)")
+            delta, literals, *action = item
             _check_sequence(literals, "the literals of a history step")
             dt[r, step] = delta
             layers.append(list(literals))
+            row_actions.append(_history_action(action[0]) if action else None)
+            with_actions = with_actions or bool(action)
         rows.append(layers)
-    pos, neg, derived_pos, derived_neg, _, _ = _named_literal_masks(source, rows, _task_ids(task_ids), True, "raise")
+        actions.append(row_actions)
+    ids = _task_ids(task_ids)
+    pos, neg, derived_pos, derived_neg, _, _ = _named_literal_masks(source, rows, ids, True, "raise")
+    if with_actions:
+        try:
+            schema, binding = _named_history_actions(source, actions, ids)
+        except IndexError as e:
+            raise ValueError(str(e)) from None
+        return pos, neg, dt, count, derived_pos, derived_neg, schema, binding
     if derived_pos is not None:
         return pos, neg, dt, count, derived_pos, derived_neg
     return pos, neg, dt, count

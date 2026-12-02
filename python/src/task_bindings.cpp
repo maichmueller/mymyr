@@ -2127,6 +2127,11 @@ i64 py_hash(u64 h)
 }
 }  // namespace
 
+std::pair<u32, std::vector<u32>> action_label_of(PyTaskCore& core, nb::handle action)
+{
+    return action_label(core, action, nb::none());
+}
+
 GroundLiteral ground_literal_of(PyTaskCore& core, nb::handle literal)
 {
     const LiteralSpec l = literal_spec(core, literal);

@@ -10,7 +10,7 @@ A batch stores no names. The naming rules, per entity role:
 - an action entity is named after its action tuple: ``(unstack a b)``, the schema name followed by the objects;
 - a history step is ``history:<dt>#<i>``, with the dt of the step and ``i`` its position among the graph's history
   steps, counted from 0; a history target is ``history:<dt>#<i>:[+](on c b)``, after the step and the literal of the
-  history tuple it is the target of;
+  history tuple it is the target of, or ``history:<dt>#<i>:(drive t a b)`` after the step and its action;
 - a predicate virtual node is ``predicate:<name>`` after the predicate of its key relation (``entity_ref``);
 - a state entity of a horizon graph is ``target:<k>``, with ``k`` its ``entity_ref``: the node's index in its graph (the
   root is ``target:0``; under the ``exclude`` root policy the graph has no entity for the root, and the root's relations
@@ -29,6 +29,7 @@ from mymyr._core._encoding import FlatBatch
 from mymyr.encoding._device import DeviceFlatBatch, _Host
 
 _TARGET_RELATION = re.compile(r"^\[([+-])\](.+?)(\[g\]|\[sg\]|\[ssg\]|\[sssg\]|\[hist\])$")
+_HISTORY_ACTION_RELATION = re.compile(r"^([^\[\]#]+)(?:#\d+)?\[hist\]$")
 _DECORATION = re.compile(r"^(?:\[[+-]\])?(.+?)(?:\[[a-z+\-]+\])*$")
 
 _OBJECT, _PREDICATE_VIRTUAL, _STATE, _AUXILIARY = 0, 1, 7, 8
@@ -210,7 +211,14 @@ def _names(encoder, batch, graph):
     for relation, name in enumerate(g.names):
         roles = g.slot_roles[relation]
         target = next((r for r in (_GOAL_TARGET_SLOT, _SUBGOAL_TARGET_SLOT, _HISTORY_TARGET_SLOT) if r in roles), None)
-        if target is not None:
+        action = _HISTORY_ACTION_RELATION.match(name)
+        if target is not None and action is not None:
+            # the history target of a step's action
+            position, step = roles.index(target), roles.index(_HISTORY_SLOT)
+            for local, row in enumerate(g.tuples(relation)):
+                label = f"({' '.join([action.group(1)] + _argument_names(g, relation, local, objects))})"
+                names[int(row[position])] = f"{names[int(row[step])]}:{label}"
+        elif target is not None:
             position = roles.index(target)
             sign, predicate, suffix = _TARGET_RELATION.match(name).groups()
             for local, row in enumerate(g.tuples(relation)):

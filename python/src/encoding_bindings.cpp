@@ -196,7 +196,9 @@ struct type_caster<mymyr::python::ann::EncodingHistory>
         "tuple[mymyr._typing.SupportsDLPack, mymyr._typing.SupportsDLPack, mymyr._typing.SupportsDLPack, "
         "mymyr._typing.SupportsDLPack | None] | tuple[mymyr._typing.SupportsDLPack, mymyr._typing.SupportsDLPack, "
         "mymyr._typing.SupportsDLPack, mymyr._typing.SupportsDLPack | None, mymyr._typing.SupportsDLPack, "
-        "mymyr._typing.SupportsDLPack]");
+        "mymyr._typing.SupportsDLPack] | tuple[mymyr._typing.SupportsDLPack | None, mymyr._typing.SupportsDLPack | "
+        "None, mymyr._typing.SupportsDLPack, mymyr._typing.SupportsDLPack | None, mymyr._typing.SupportsDLPack | None, "
+        "mymyr._typing.SupportsDLPack | None, mymyr._typing.SupportsDLPack, mymyr._typing.SupportsDLPack]");
 };
 template<>
 struct type_caster<mymyr::python::ann::EncodingGraphDescription>
@@ -459,7 +461,8 @@ encoding::FlatOptions schema_options(nb::handle max_goal_level, nb::handle repea
                                      nb::handle entity_arrays, nb::handle statics, nb::handle outputs, bool constant_labels,
                                      nb::handle horizon_mode, nb::handle root_policy, bool parent_relation,
                                      bool sibling_relation, bool cousin_relation, bool history,
-                                     nb::handle history_max_steps, bool horizon_optional)
+                                     nb::handle history_max_steps, bool history_actions, bool history_order,
+                                     bool horizon_optional)
 {
     using namespace encoding;
     FlatOptions options;
@@ -504,6 +507,8 @@ encoding::FlatOptions schema_options(nb::handle max_goal_level, nb::handle repea
     options.horizon.cousin_relation = cousin_relation;
     options.history = history;
     options.history_max_steps = opt_int_arg<u32>(history_max_steps, "history_max_steps", 1);
+    options.history_actions = history_actions;
+    options.history_order = history_order;
     return options;
 }
 
@@ -551,6 +556,8 @@ nb::dict options_dict(const encoding::FlatOptions& o)
     out["cousin_relation"] = o.horizon.cousin_relation;
     out["history"] = o.history;
     out["history_max_steps"] = o.history_max_steps ? nb::object(nb::cast(*o.history_max_steps)) : nb::none();
+    out["history_actions"] = o.history_actions;
+    out["history_order"] = o.history_order;
     return out;
 }
 
@@ -561,7 +568,11 @@ constexpr const char* k_option_doc =
     "repeated_literals: 'every' keeps a literal at every listing level, 'lowest' at its lowest, 'highest' at its "
     "highest (the goal is level 0); each cell contains unique tuples. history: "
     "the history relations `[+]p[hist]` / `[-]p[hist]` hold the literals of the `history` steps of a row; "
-    "history_max_steps: only the newest this many steps of a row are encoded (None: all). "
+    "history_max_steps: only the newest this many steps of a row are encoded (None: all). history_actions: a step "
+    "may also carry one action, held by the history relation `<a>[hist]` of its schema's action relation name `a` "
+    "(`name`, or `name#arity` for a name with several arities): the step and the objects of the action's binding (a "
+    "schema without parameters is encoded as nullary predicates are). history_order: the relation `_hist_next_` holds "
+    "(step, next step) for each pair of consecutive encoded steps of a row. Both need history. "
     "include_static / include_derived: the state relations of the static (types included) / derived "
     "predicates (their goal, subgoal and history relations stay); include_derived='domain' removes every relation "
     "(state, goal, subgoal, history, horizon) of the helpers `@domain-<k>` that normalization introduces for "
@@ -652,7 +663,7 @@ void define_init(nb::class_<Py, Extra...>& cls, Make make, const char* doc)
 {
     auto construct = [make](Py* self, MYMYR_ENCODING_ARGS, nb::handle horizon_mode, nb::handle root_policy,
                             bool parent_relation, bool sibling_relation, bool cousin_relation, bool history,
-                            nb::handle history_max_steps)
+                            nb::handle history_max_steps, bool history_actions, bool history_order)
     {
         nb::object source = nb::borrow(table);
         if constexpr (H == HorizonArgs::Absent || H == HorizonArgs::Simple || H == HorizonArgs::Optional)
@@ -669,7 +680,7 @@ void define_init(nb::class_<Py, Extra...>& cls, Make make, const char* doc)
             predicate_virtual_nodes,
             include_actions, goal_derivations, target_sources, layout, index_dtype, numeric_dtype, emit_counts,
             entity_arrays, statics, outputs, constant_labels, horizon_mode, root_policy, parent_relation,
-            sibling_relation, cousin_relation, history, history_max_steps,
+            sibling_relation, cousin_relation, history, history_max_steps, history_actions, history_order,
             H == HorizonArgs::Optional);
         make(self, reference, options);
         if constexpr (H == HorizonArgs::Absent || H == HorizonArgs::Simple)
@@ -681,38 +692,43 @@ void define_init(nb::class_<Py, Extra...>& cls, Make make, const char* doc)
             "__init__",
             [construct](Py* self, MYMYR_ENCODING_ARGS, Arg<ann::EncodingHorizonMode> horizon_mode,
                         Arg<ann::EncodingRootPolicy> root_policy, bool parent_relation, bool sibling_relation,
-                        bool cousin_relation, bool history, IntArg history_max_steps)
+                        bool cousin_relation, bool history, IntArg history_max_steps, bool history_actions,
+                        bool history_order)
             {
                 construct(self, MYMYR_ENCODING_PASS, horizon_mode, root_policy, parent_relation, sibling_relation,
-                          cousin_relation, history, history_max_steps);
+                          cousin_relation, history, history_max_steps, history_actions, history_order);
             },
             "table"_a, nb::kw_only(), MYMYR_ENCODING_DEFAULTS, "horizon_mode"_a = nb::none(),
             "root_policy"_a = nb::none(), "parent_relation"_a = false, "sibling_relation"_a = false,
-            "cousin_relation"_a = false, "history"_a = false, "history_max_steps"_a.none() = nb::none(), doc);
+            "cousin_relation"_a = false, "history"_a = false, "history_max_steps"_a.none() = nb::none(),
+            "history_actions"_a = false, "history_order"_a = false, doc);
     }
     else if constexpr (H == HorizonArgs::Absent)
     {
         cls.def(
             "__init__",
-            [construct](Py* self, MYMYR_ENCODING_ARGS, bool history, IntArg history_max_steps)
+            [construct](Py* self, MYMYR_ENCODING_ARGS, bool history, IntArg history_max_steps, bool history_actions,
+                        bool history_order)
             {
                 construct(self, MYMYR_ENCODING_PASS, nb::none(), nb::none(), false, false, false, history,
-                          history_max_steps);
+                          history_max_steps, history_actions, history_order);
             },
-            "table"_a, nb::kw_only(), MYMYR_ENCODING_DEFAULTS, "history"_a = false, "history_max_steps"_a.none() = nb::none(), doc);
+            "table"_a, nb::kw_only(), MYMYR_ENCODING_DEFAULTS, "history"_a = false, "history_max_steps"_a.none() = nb::none(),
+            "history_actions"_a = false, "history_order"_a = false, doc);
     }
     else if constexpr (H == HorizonArgs::Simple)
     {
         cls.def(
             "__init__",
             [construct](Py* self, MYMYR_ENCODING_ARGS_BASE, bool constant_labels, bool history,
-                        IntArg history_max_steps)
+                        IntArg history_max_steps, bool history_actions, bool history_order)
             {
                 construct(self, MYMYR_ENCODING_PASS_BASE, TextSequenceArg(nb::make_tuple("simple")), constant_labels,
-                          nb::none(), nb::none(), false, false, false, history, history_max_steps);
+                          nb::none(), nb::none(), false, false, false, history, history_max_steps, history_actions,
+                          history_order);
             },
             "table"_a, nb::kw_only(), MYMYR_ENCODING_DEFAULTS_BASE, "constant_labels"_a = false, "history"_a = false,
-            "history_max_steps"_a.none() = nb::none(), doc);
+            "history_max_steps"_a.none() = nb::none(), "history_actions"_a = false, "history_order"_a = false, doc);
     }
     else if constexpr (H == HorizonArgs::Required)
     {
@@ -731,7 +747,7 @@ void define_init(nb::class_<Py, Extra...>& cls, Make make, const char* doc)
                         bool cousin_relation)
             {
                 construct(self, MYMYR_ENCODING_PASS, horizon_mode, root_policy, parent_relation, sibling_relation,
-                          cousin_relation, false, nb::none());
+                          cousin_relation, false, nb::none(), false, false);
             },
             "table"_a, nb::kw_only(), "horizon_mode"_a.none(), MYMYR_ENCODING_DEFAULTS, "root_policy"_a = nb::none(),
             "parent_relation"_a = false, "sibling_relation"_a = false, "cousin_relation"_a = false, doc);
@@ -753,7 +769,7 @@ void define_init(nb::class_<Py, Extra...>& cls, Make make, const char* doc)
                         bool cousin_relation)
             {
                 construct(self, MYMYR_ENCODING_PASS, horizon_mode, root_policy, parent_relation, sibling_relation,
-                          cousin_relation, false, nb::none());
+                          cousin_relation, false, nb::none(), false, false);
             },
             "table"_a, nb::kw_only(), "horizon_mode"_a.none() = "full", MYMYR_ENCODING_DEFAULTS,
             "root_policy"_a = "encode_only", "parent_relation"_a = true, "sibling_relation"_a = false,
@@ -768,7 +784,7 @@ void define_init(nb::class_<Py, Extra...>& cls, Make make, const char* doc)
             {
                 const nb::str fixed_mode(H == HorizonArgs::Transition ? "full" : "delta");
                 construct(self, MYMYR_ENCODING_PASS, fixed_mode, root_policy, parent_relation, false, false, false,
-                          nb::none());
+                          nb::none(), false, false);
             },
             "table"_a, nb::kw_only(), MYMYR_ENCODING_DEFAULTS, "root_policy"_a = "exclude", "parent_relation"_a = false,
             doc);
@@ -866,7 +882,8 @@ void define_schema_properties(nb::class_<Py>& cls, SchemaOf schema_of)
             "relation_predicates",
             [schema_of](const Py& self)
             { return relation_column(schema_of(self), [](const encoding::Relation& r) { return r.predicate; }); },
-            "The domain predicate id of each relation, -1 for action and parent relations.")
+            "The domain predicate id of each relation, -1 for action and parent relations, the history relations of "
+            "actions and the order of the history steps.")
         .def_prop_ro(
             "relation_compiled",
             [schema_of](const Py& self)
@@ -878,7 +895,8 @@ void define_schema_properties(nb::class_<Py>& cls, SchemaOf schema_of)
             "relation_schemas",
             [schema_of](const Py& self)
             { return relation_column(schema_of(self), [](const encoding::Relation& r) { return r.schema; }); },
-            "The first action schema id of each action relation, -1 for the others.")
+            "The first action schema id of each action relation and of each history relation of actions, -1 for the "
+            "others.")
         .def_prop_ro(
             "relation_slot_roles",
             [schema_of](const Py& self)
@@ -904,6 +922,16 @@ void define_schema_properties(nb::class_<Py>& cls, SchemaOf schema_of)
             },
             "The relation id of each action schema of the domain (empty without action relations). Action schemas "
             "of one name and arity share a relation; a name with several arities has one relation `name#arity` each.")
+        .def_prop_ro(
+            "schema_history_relations",
+            [schema_of](const Py& self)
+            {
+                const auto ids = schema_of(self).schema_history_relations();
+                return std::vector<i32>(ids.begin(), ids.end());
+            },
+            "The history relation of each action schema of the domain (empty without history_actions): the relation "
+            "`<a>[hist]` of its action relation name `a`, shared like the action relations; -1 for a schema without "
+            "parameters under nullary='omit', which has none.")
         .def_prop_ro("slot_role_names",
                      [schema_of](const Py& self)
                      {
@@ -1201,27 +1229,63 @@ void import_subgoals(rlimp::Imports& imports, nb::handle subgoals, u64 rows, enc
     import_constants(imports, subgoals, "subgoals.constants", rows, constants_copy, input.subgoal_constants);
 }
 
-/// The history of the rows from `history`, (pos, neg, dt), (pos, neg, dt, count) or (pos, neg, dt, count, derived_pos,
-/// derived_neg): masks [N, H, W], dt [N, H] and count [N] (None: every step valid).
-void import_history(rlimp::Imports& imports, std::vector<i32>& dt_copy, std::vector<i32>& count_copy,
-                    nb::handle history, u64 count_rows, encoding::HistoryInput& out)
+/// The int32 copies of the history arrays that are not int32 already.
+struct HistoryCopies
+{
+    std::vector<i32> dt, count, action_schema, action_binding;
+};
+
+/// The history of the rows from `history`, (pos, neg, dt), (pos, neg, dt, count), (pos, neg, dt, count, derived_pos,
+/// derived_neg) or (pos, neg, dt, count, derived_pos, derived_neg, action_schema, action_binding): masks [N, H, W], dt
+/// [N, H], count [N] (None: every step valid) and the action of each step, its schema [N, H] (-1: none) and binding
+/// [N, H, B]. In the last form the derived pair may be None, and so may the masks: steps of actions alone, H from
+/// action_schema.
+void import_history(rlimp::Imports& imports, HistoryCopies& copies, nb::handle history, u64 count_rows,
+                    encoding::HistoryInput& out)
 {
     constexpr const char* k_shape =
-        "mymyr: encoding: history must be (pos, neg, dt), (pos, neg, dt, count) or (pos, neg, dt, count, derived_pos, "
-        "derived_neg)";
-    const usize size = layer_tuple_size(history, k_shape, {3, 4, 6});
+        "mymyr: encoding: history must be (pos, neg, dt), (pos, neg, dt, count), (pos, neg, dt, count, derived_pos, "
+        "derived_neg) or (pos, neg, dt, count, derived_pos, derived_neg, action_schema, action_binding)";
+    const usize size = layer_tuple_size(history, k_shape, {3, 4, 6, 8});
     static constexpr const char* names[] = {"history[0] (pos)",         "history[1] (neg)",
                                             "history[2] (dt)",          "history[3] (count)",
-                                            "history[4] (derived_pos)", "history[5] (derived_neg)"};
-    import_layer_pair(imports, history, 0, names, count_rows, false, false, out.masks);
+                                            "history[4] (derived_pos)", "history[5] (derived_neg)",
+                                            "history[6] (action_schema)", "history[7] (action_binding)"};
+    const bool actions = size == 8;
+    const i64 rows = static_cast<i64>(count_rows);
+    auto none = [&](usize at) { return history[at].is_none() && history[at + 1].is_none(); };
+    if (actions && (history[6].is_none() || history[7].is_none()))
+        throw nb::type_error("mymyr: encoding: history[6] (action_schema) and history[7] (action_binding) must be "
+                             "arrays, not None");
+    // a copy of no entries still points somewhere: a null array means "no actions"
+    copies.action_schema.reserve(1);
+    copies.action_binding.reserve(1);
+    if (actions && none(0))
+    {
+        // steps of actions alone: no masks
+        if (!none(4))
+            throw nb::value_error("mymyr: encoding: the history's derived masks need its masks over the fluent slots");
+        std::vector<i64> extents;
+        out.action_schema = imports.ints32(history[6], names[6], {rows, -1}, copies.action_schema, &extents);
+        out.masks.layers = static_cast<u32>(extents[1]);
+    }
+    else
+        import_layer_pair(imports, history, 0, names, count_rows, false, false, out.masks);
     const i64 steps = out.masks.layers;
-    out.dt = imports.ints32(history[2], names[2], {static_cast<i64>(count_rows), steps}, dt_copy);
+    out.dt = imports.ints32(history[2], names[2], {rows, steps}, copies.dt);
     if (!out.dt && count_rows * static_cast<u64>(steps) != 0)
         throw nb::type_error("mymyr: encoding: history[2] (dt) must be an array, not None");
     if (size >= 4)
-        out.count = imports.ints32(history[3], names[3], {static_cast<i64>(count_rows)}, count_copy);
-    if (size == 6)
+        out.count = imports.ints32(history[3], names[3], {rows}, copies.count);
+    if (size >= 6 && !(actions && none(4)))
         import_layer_pair(imports, history, 4, names, count_rows, false, true, out.masks);
+    if (!actions)
+        return;
+    if (!out.action_schema)
+        out.action_schema = imports.ints32(history[6], names[6], {rows, steps}, copies.action_schema);
+    std::vector<i64> extents;
+    out.action_binding = imports.ints32(history[7], names[7], {rows, steps, -1}, copies.action_binding, &extents);
+    out.action_width = static_cast<u32>(extents[2]);
 }
 
 /// The rows of one call, imported from the Python objects: the arrays are read where they are, and the members keep
@@ -1232,7 +1296,8 @@ struct ImportedRows
     std::unordered_map<const SlotMap*, std::shared_ptr<const std::vector<u32>>> map_snapshots;
     std::vector<SlotMapView> slot_maps;
     std::unordered_map<const std::vector<u32>*, std::vector<u32>> missing_slots;
-    std::vector<i32> ids_copy, dt_copy, count_copy, edge_binding_copy, goal_constants_copy, subgoal_constants_copy;
+    std::vector<i32> ids_copy, edge_binding_copy, goal_constants_copy, subgoal_constants_copy;
+    HistoryCopies history_copies;
     std::vector<std::vector<i32>> horizon_copies;  // the converted offset and edge arrays of a horizon
     std::shared_ptr<void> ids_keep;
     rlimp::Imports imports{-1, dl::k_stream_default, false};
@@ -1319,7 +1384,7 @@ void import_rows(ImportedRows& rows, const encoding::FlatEncoder& encoder, State
     if (!subgoals_arg.is_none())
         import_subgoals(rows.imports, subgoals_arg, states.view.rows, input, rows.subgoal_constants_copy);
     if (!history_arg.is_none())
-        import_history(rows.imports, rows.dt_copy, rows.count_copy, history_arg, states.view.rows, input.history);
+        import_history(rows.imports, rows.history_copies, history_arg, states.view.rows, input.history);
 
     if (!actions_arg.is_none())
     {
@@ -2870,6 +2935,20 @@ MasksTuple literal_masks(LiteralSourceArg source, I32Vector predicates, I32Matri
     return masks_tuple(encoding::literal_masks(*s.context, literals, placement, fixed_of(fixed)), layers.has_value());
 }
 
+/// The instance of each of `num_rows` rows from `task_ids` (empty: instance 0, for a table of one instance).
+std::span<const i32> row_instances(const rl::TaskTable& table, u32 num_rows, const std::optional<I32Vector>& task_ids)
+{
+    if (task_ids ? task_ids->shape(0) != num_rows : num_rows > 0 && table.size() != 1)
+        throw nb::value_error(task_ids ? "mymyr: encoding: task_ids must have one entry per row"
+                                       : "mymyr: encoding: task_ids are required for a table of several instances");
+    const std::span<const i32> instances = span_of(task_ids);
+    for (const i32 instance : instances)
+        if (instance < 0 || static_cast<u32>(instance) >= table.size())
+            throw nb::value_error(
+                ("mymyr: encoding: task_ids must be in [0, " + std::to_string(table.size()) + ")").c_str());
+    return instances;
+}
+
 /// The masks of rows of literals given as Task.literal takes them: `rows[r]` is a list of literals, or with `layered`
 /// a list of layers, each a list of literals. Names are parsed in the task of each row's instance.
 MasksTuple named_literal_masks(LiteralSourceArg source, nb::typed<nb::list, ann::Any> rows,
@@ -2880,14 +2959,7 @@ MasksTuple named_literal_masks(LiteralSourceArg source, nb::typed<nb::list, ann:
     const LiteralSource s = literal_source(source);
     const rl::TaskTable& table = s.context->table();
     const u32 num_rows = static_cast<u32>(rows.size());
-    if (task_ids ? task_ids->shape(0) != num_rows : num_rows > 0 && table.size() != 1)
-        throw nb::value_error(task_ids ? "mymyr: encoding: task_ids must have one entry per row"
-                                       : "mymyr: encoding: task_ids are required for a table of several instances");
-    const std::span<const i32> instances = span_of(task_ids);
-    for (const i32 instance : instances)
-        if (instance < 0 || static_cast<u32>(instance) >= table.size())
-            throw nb::value_error(
-                ("mymyr: encoding: task_ids must be in [0, " + std::to_string(table.size()) + ")").c_str());
+    const std::span<const i32> instances = row_instances(table, num_rows, task_ids);
     const u32 width = s.context->max_arity();
     std::vector<i32> predicates, objects, row_of, layer_of;
     std::vector<u8> positive;
@@ -2932,6 +3004,43 @@ MasksTuple named_literal_masks(LiteralSourceArg source, nb::typed<nb::list, ann:
                                                instance_constants};
     return masks_tuple(encoding::literal_masks(*s.context, literals, placement, fixed), layered);
 }
+
+/// The actions of rows of history steps given as Task.action takes them alone: `rows[r][k]` is the action of step k
+/// of row r, or None. Returns (schema int32 [rows, steps], binding int32 [rows, steps, label_width]), steps the most of
+/// any row: -1 for a step without an action and past a schema's parameters.
+nb::typed<nb::tuple, ann::Any, ann::Any> named_history_actions(LiteralSourceArg source,
+                                                               nb::typed<nb::list, ann::Any> rows,
+                                                               std::optional<I32Vector> task_ids)
+{
+    const LiteralSource s = literal_source(source);
+    const rl::TaskTable& table = s.context->table();
+    const u32 num_rows = static_cast<u32>(rows.size());
+    const std::span<const i32> instances = row_instances(table, num_rows, task_ids);
+    usize steps = 0;
+    for (u32 r = 0; r < num_rows; ++r)
+        steps = std::max<usize>(steps, nb::len(nb::handle(rows[r])));
+    const usize width = table.label_width();
+    std::vector<i32> schema(num_rows * steps, -1), binding(num_rows * steps * width, -1);
+    for (u32 r = 0; r < num_rows; ++r)
+    {
+        PyTaskCore& core = s.reference.core_of(instances.empty() ? 0 : static_cast<u32>(instances[r]));
+        usize k = r * steps;
+        for (nb::handle item : rows[r])
+        {
+            if (!item.is_none())
+            {
+                const auto [id, objects] = action_label_of(core, item);
+                schema[k] = static_cast<i32>(id);
+                for (usize j = 0; j < objects.size(); ++j)
+                    binding[k * width + j] = static_cast<i32>(objects[j]);
+            }
+            ++k;
+        }
+    }
+    return nb::typed<nb::tuple, ann::Any, ann::Any>(nb::make_tuple(
+        numpy_array(std::move(schema), {usize{num_rows}, steps}),
+        numpy_array(std::move(binding), {usize{num_rows}, steps, width})));
+}
 }  // namespace
 
 void bind_encoding(nb::module_& parent)
@@ -2966,6 +3075,9 @@ void bind_encoding(nb::module_& parent)
                "fixed"_a, "instance_constants"_a = false,
                "(pos, neg, derived_pos, derived_neg, unsatisfiable, constants) of rows of literals as Task.literal "
                "takes them (mymyr.encoding.goal_masks, subgoal_masks, history_masks).");
+    module.def("_named_history_actions", &named_history_actions, "source"_a, "rows"_a, "task_ids"_a.none(),
+               "(schema int32 [N, H], binding int32 [N, H, label_width]) of rows of history steps' actions as "
+               "Task.action takes them, None for a step without one (mymyr.encoding.history_masks).");
     module.def("_collate", [](const std::vector<PyFlatBatch>& batches)
     {
         if (batches.empty())
@@ -3204,11 +3316,16 @@ void bind_encoding(nb::module_& parent)
              "subgoals: the subgoal layers of each row, (pos, neg) or (pos, neg, derived_pos, derived_neg): masks "
              "[N, L, W] ([N, L, D]), or [1, L, W] for layers shared by all rows, with L at most max_goal_level; layer "
              "l fills the relations of level l + 1, with repeated_literals deciding the placement of literals "
-             "listed at several levels. history: the history of each row, (pos, neg, dt), (pos, neg, dt, count) or (pos, neg, "
-             "dt, count, derived_pos, derived_neg): masks [N, H, W] ([N, H, D]) of its steps oldest first, dt "
+             "listed at several levels. history: the history of each row, (pos, neg, dt), (pos, neg, dt, count), (pos, "
+             "neg, dt, count, derived_pos, derived_neg) or (pos, neg, dt, count, derived_pos, derived_neg, "
+             "action_schema, action_binding): masks [N, H, W] ([N, H, D]) of its steps oldest first, dt "
              "[N, H] integers and count [N] the valid steps of each row (a prefix; None: all H); only the newest "
-             "history_max_steps of them are encoded. `mymyr.encoding.subgoal_masks` (a LayerMasks) and "
-             "`history_masks` build both from lists of literals. "
+             "history_max_steps of them are encoded. With history_actions, action_schema [N, H] (-1: none) and "
+             "action_binding [N, H, B] give the action of each step: its schema in the table's numbering and its "
+             "objects, instance-local, -1 past the schema's parameters (rl.Expansion.schema and .binding); the "
+             "derived pair and, for steps of actions alone, the masks may then be None. "
+             "`mymyr.encoding.subgoal_masks` (a LayerMasks) and `history_masks` build both from lists of literals "
+             "and actions. "
              "The arrays of the result are in `framework` (default: that of `states`; NumPy for States). Raises "
              "ValueError for invalid input. threads: graphs are split over this many threads (0: one per "
              "hardware thread; a batch of 1024 graphs or fewer is encoded on the calling thread); the encoder keeps "

@@ -186,6 +186,11 @@ struct Owner
 /// written by name for another parse of the same problem resolves here too. Raises ValueError for a literal with
 /// variables or a wrong arity, KeyError for an unknown name.
 [[nodiscard]] GroundLiteral ground_literal_of(PyTaskCore& core, nb::handle literal);
+/// The schema and canonical binding of an action given as Task.action takes it alone: an Action of this task (or of a
+/// task with its fingerprint), '(stack a b)', or (schema, objects) by names or indices; a collapsed parameter's object
+/// may be given and is dropped. Raises KeyError for an unknown name, IndexError for an index out of range and
+/// ValueError for a wrong arity.
+[[nodiscard]] std::pair<u32, std::vector<u32>> action_label_of(PyTaskCore& core, nb::handle action);
 
 [[nodiscard]] Arg<PyState> make_state(const Owner& o, State&& s);
 /// An Action (label) owned by `o`; `binding` holds `arity` object ids.

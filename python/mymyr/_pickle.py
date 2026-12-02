@@ -88,7 +88,7 @@ def _restore_perfect_heuristic(space, costs):
 
 
 _HORIZON_OPTIONS = ("horizon_mode", "root_policy", "parent_relation", "sibling_relation", "cousin_relation")
-_HISTORY_OPTIONS = ("history", "history_max_steps")
+_HISTORY_OPTIONS = ("history", "history_max_steps", "history_actions", "history_order")
 # the options that each encoder class does not take (its constructor has none of them or fixes them)
 _NOT_TAKEN = {
     "FlatRelationEncoder": _HORIZON_OPTIONS,
