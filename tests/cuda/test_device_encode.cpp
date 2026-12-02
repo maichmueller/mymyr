@@ -2009,7 +2009,7 @@ TEST(DeviceRowStream, AFlushZeroesThePerGraphTailsAndWritesTheVariableTailsOnlyW
         }
 }
 
-TEST(DeviceRowStream, RefusesSchemasWithSubgoalLayersOrHistory)
+TEST(DeviceRowStream, RefusesSchemasWithSubgoalLayersAndTakesSchemasWithHistory)
 {
     SKIP_WITHOUT_GPU();
     const auto ctx = device_context();
@@ -2020,7 +2020,10 @@ TEST(DeviceRowStream, RefusesSchemasWithSubgoalLayersOrHistory)
         if (change == 0) options.max_goal_level = 1;
         else options.history = true;
         const auto encoder = encoding::FlatEncoder::create(c.table, options);
-        EXPECT_THROW(cuda::DeviceRowStream(ctx, encoder, 8), std::invalid_argument) << change;
+        if (change == 0)
+            EXPECT_THROW(cuda::DeviceRowStream(ctx, encoder, 8), std::invalid_argument);
+        else
+            EXPECT_NO_THROW(cuda::DeviceRowStream(ctx, encoder, 8));
     }
     u64 status[3] = {};
     EXPECT_THROW(cuda::finish_rows(nullptr, 8, nullptr), std::invalid_argument);
@@ -2212,6 +2215,92 @@ TEST(DeviceRowStream, MixedWidthsReadOnlyTheirInstanceWords)
             }
         }
 }
+
+namespace
+{
+/// The rows of `in` from row `start` on: every row array of the input advanced by `start` rows.
+cuda::DeviceEncodeInput rows_from(cuda::DeviceEncodeInput in, u64 start)
+{
+    in.states += start * in.state_stride;
+    if (in.task_ids) in.task_ids += start;
+    if (in.derived) in.derived += start * in.derived_stride;
+    if (in.goal_pos) { in.goal_pos += start * in.goal_stride; in.goal_neg += start * in.goal_stride; }
+    if (in.goal_derived_pos)
+    {
+        in.goal_derived_pos += start * in.goal_derived_stride;
+        in.goal_derived_neg += start * in.goal_derived_stride;
+    }
+    const auto advance = [start](encoding::LayerInput& l)
+    {
+        if (l.pos) { l.pos += start * l.stride; l.neg += start * l.stride; }
+        if (l.derived_pos) { l.derived_pos += start * l.derived_stride; l.derived_neg += start * l.derived_stride; }
+    };
+    advance(in.subgoals);
+    advance(in.history.masks);
+    if (in.history.dt) in.history.dt += start * in.history.masks.layers;
+    if (in.history.count) in.history.count += start;
+    if (in.goal_constants.rows) in.goal_constants.rows += start * in.goal_constants.stride;
+    if (in.subgoal_constants.rows) in.subgoal_constants.rows += start * in.subgoal_constants.stride;
+    return in;
+}
+
+TEST(DeviceCollate, SlicesWithSubgoalLayersAndHistoryEqualOneEncodeEagerAndCaptured)
+{
+    SKIP_WITHOUT_GPU();
+    const auto ctx = device_context();
+    cuda::Stream stream;
+    const auto c = corpus()[1];  // with derived atoms
+    const u64 n = 41;
+    const Batch batch = layered_batch(c.table, n, c.walk, 191);
+    const DeviceRows rows(ctx, stream, batch);
+    for (const u64 which : {u64{3}, u64{9}, u64{11}})
+        for (const auto layout : {encoding::Layout::Graph, encoding::Layout::Relation})
+        {
+            const Config config = layered_configs()[which];
+            SCOPED_TRACE(testing::Message() << config.name << " " << static_cast<int>(layout));
+            const auto encoder = encoding::FlatEncoder::create(c.table, with(config.options, layout, encoding::IndexType::I32));
+            cuda::DeviceEncoder device(ctx, encoder);
+            const auto host = host_reference(*encoder, host_input(batch, n, config.inputs));
+            std::vector<cuda::DeviceBuffer> blocks;
+            std::vector<cuda::DeviceCollationBatch> inputs;
+            u64 start = 0;
+            for (const u64 size : {u64{5}, u64{0}, u64{17}, u64{19}})
+            {
+                auto in = rows_from(rows.input(batch, n, config.inputs), start);
+                in.graphs = size;
+                const auto shape = device.worst_case(size, batch.steps);
+                device.reserve(shape, stream);
+                const auto part_layout = device.output_layout(shape);
+                blocks.emplace_back(ctx, part_layout.bytes, stream);
+                const auto out = cuda::output_of(part_layout, shape, blocks.back().data());
+                device.encode(in, out, stream);
+                inputs.push_back(cuda::collation_batch(*encoder, out.arrays, out.sizes, size));
+                start += size;
+            }
+            ASSERT_EQ(start, n);
+            cuda::DeviceCollator collator(ctx, inputs, stream);
+            const auto shape = shape_of(n, host.sizes);
+            const auto out_layout = device.output_layout(shape);
+            cuda::DeviceBuffer scratch(ctx, collator.scratch_bytes(), stream), block(ctx, out_layout.bytes, stream);
+            const auto out = cuda::output_of(out_layout, shape, block.data());
+            collator.encode(scratch.data(), scratch.size(), out);
+            const auto result = download_encoding(ctx, stream, out_layout, block);
+            expect_sizes(host.sizes, result.sizes);
+            expect_same_arrays(*host.bundle, result);
+            cuda::check(cudaMemsetAsync(block.data(), 0, block.size(), stream), "clear the output");
+            cudaGraph_t graph = nullptr;
+            cudaGraphExec_t executable = nullptr;
+            cuda::check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "begin capture");
+            collator.encode(scratch.data(), scratch.size(), out);
+            cuda::check(cudaStreamEndCapture(stream, &graph), "end capture");
+            cuda::check(cudaGraphInstantiate(&executable, graph, 0), "instantiate");
+            for (int pass = 0; pass < 2; ++pass) cuda::check(cudaGraphLaunch(executable, stream), "replay");
+            expect_same_arrays(*host.bundle, download_encoding(ctx, stream, out_layout, block));
+            cuda::check(cudaGraphExecDestroy(executable), "destroy executable");
+            cuda::check(cudaGraphDestroy(graph), "destroy graph");
+        }
+}
+}  // namespace
 
 // ------------------------------------------------------------------------------------------------ layers and history
 
@@ -2518,7 +2607,7 @@ TEST(DeviceEncode, TheCallRefusesLayersAndHistoryThatDoNotMatchTheSchema)
     // a schema with levels does not need layers in every call, and one with history not history
     DeviceRows no_layers(ctx, stream, batch);
     EXPECT_NO_THROW(device.encode(no_layers.input(batch, n, Inputs{true, true, true}), good, stream));
-    // a circular row view carries no subgoal layers and no history steps
+    // a circular row view carries no subgoal layers; it may carry history steps
     cuda::DeviceBuffer live(ctx, 3 * sizeof(u64), stream);
     cuda::check(cudaMemsetAsync(live.data(), 0, live.size(), stream), "clear the live count");
     {
@@ -2527,11 +2616,14 @@ TEST(DeviceEncode, TheCallRefusesLayersAndHistoryThatDoNotMatchTheSchema)
         in.row_start = static_cast<const u64*>(live.data()) + 1;
         in.row_capacity = n;
         expect_invalid(in, good);
-        in = no_layers.input(batch, n, Inputs{true, true, true});
-        in.graphs_device = static_cast<const u64*>(live.data());
-        in.row_start = static_cast<const u64*>(live.data()) + 1;
-        in.row_capacity = n;
-        expect_invalid(in, good);  // the schema has history steps
+        for (const bool steps : {false, true})
+        {
+            in = no_layers.input(batch, n, Inputs{true, true, true, 0, steps, steps});
+            in.graphs_device = static_cast<const u64*>(live.data());
+            in.row_start = static_cast<const u64*>(live.data()) + 1;
+            in.row_capacity = n;
+            EXPECT_NO_THROW(device.encode(in, good, stream)) << steps;
+        }
     }
     EXPECT_THROW(cuda::append_rows(input, input, static_cast<u64*>(live.data()), stream), std::invalid_argument);
     cuda::check(cudaStreamSynchronize(stream), "wait");

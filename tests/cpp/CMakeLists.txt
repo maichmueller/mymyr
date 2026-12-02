@@ -212,6 +212,7 @@ if(TARGET mymyr_cuda)
         add_executable(mymyr_device_encoding_tests ${PROJECT_SOURCE_DIR}/tests/cuda/test_device_encoding.cpp
                                                    ${PROJECT_SOURCE_DIR}/tests/cuda/test_device_encode.cpp
                                                    ${PROJECT_SOURCE_DIR}/tests/cuda/test_device_encoding_numeric.cpp
+                                                   ${PROJECT_SOURCE_DIR}/tests/cuda/test_device_history.cpp
                                                    ${PROJECT_SOURCE_DIR}/tests/cuda/context_probe.cu)
         target_link_libraries(mymyr_device_encoding_tests PRIVATE mymyr::cuda mymyr::encoding mymyr::frontend GTest::gtest_main)
         target_link_libraries(mymyr_device_encoding_tests PRIVATE mymyr_warnings)
