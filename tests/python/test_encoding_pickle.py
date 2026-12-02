@@ -93,7 +93,8 @@ def test_the_pickle_stores_the_table_the_options_and_the_fingerprint():
     assert restore is _pickle._restore_flat_encoder
     assert name == "FlatRelationEncoder"
     assert table is task
-    assert options == encoder.options and options["layout"] == "relation"
+    off = ("history_actions", "history_order")  # stored only when on
+    assert options == {k: v for k, v in encoder.options.items() if k not in off} and options["layout"] == "relation"
     assert fingerprint == encoder.schema_fingerprint
 
 

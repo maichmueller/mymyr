@@ -113,7 +113,9 @@ def test_an_encoder_pickle_carries_the_fingerprint_of_its_schema():
     encoder = encoding.FlatRelationEncoder(task, target_sources=("action",))
     function, (name, table, options, fingerprint) = encoder.__reduce__()
     assert (name, fingerprint) == ("FlatRelationEncoder", encoder.schema.schema_fingerprint)
-    assert options == encoder.schema.options and table is encoder.table
+    # the options of history actions are stored only when they are on, so that the pickle loads in builds without them
+    assert options == {k: v for k, v in encoder.schema.options.items() if k not in ("history_actions", "history_order")}
+    assert table is encoder.table
     with pytest.raises(ValueError, match="schema fingerprint"):
         function(name, table, options, fingerprint ^ 1)
     loaded = pickle.loads(pickle.dumps(encoder))
