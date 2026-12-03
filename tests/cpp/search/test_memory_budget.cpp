@@ -6,9 +6,13 @@
 //     a beam on a thread team), while BrFS on the concurrent store refuses a set max_bytes;
 //   - a budget of half the bytes an unbudgeted run ends with stops the search with at least that many bytes held and
 //     fewer expansions;
-//   - a budget far above what a search needs leaves its result unchanged.
+//   - a budget far above what a search needs leaves its result unchanged;
+//   - the bytes held include the candidates the members of a relaxed beam buffer, which they check against the budget
+//     while they buffer; the dense size a recorded tree's export needs; and the most a best-first expansion has
+//     buffered, which clearing the buffer for the next one keeps resident.
 
 #include "../support/suite.hpp"
+#include "mymyr/formalism/text_format.hpp"
 #include "mymyr/landmarks/approximate.hpp"
 #include "mymyr/search/aiw.hpp"
 #include "mymyr/search/anytime.hpp"
@@ -29,6 +33,7 @@
 
 #include <memory>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 
@@ -58,6 +63,48 @@ LandmarkNovelty landmarks_of(const Task& task)
 }
 
 bool ran_to_its_end(SearchStatus s) { return s == SearchStatus::Solved || s == SearchStatus::Exhausted; }
+
+TaskPtr from_text(const std::string& text, TaskOptions::Atoms atoms = TaskOptions::Atoms::Auto)
+{
+    std::istringstream input(text);
+    TaskOptions options;
+    options.atoms = atoms;
+    return Task::create(formalism::read_task_text(input), options);
+}
+
+/// n objects; touch(x, y) needs free and adds trip(x, y): the start state has n * n successors, and the goal
+/// trip(n - 1, n - 1) is the last of them. With `spend`, touch deletes free and the goal is trip(0, 0) and trip(1, 1):
+/// every successor is a dead end and the task is unsolvable.
+TaskPtr fan_task(u32 n, bool spend = false)
+{
+    std::ostringstream text;
+    text << "O " << n << "\nP 2\nF 0 free\nF 2 trip\nSI 0\nFI 1\n0\n";
+    if (spend)
+        text << "G 2\n1 1 0 0\n1 1 1 1\n";
+    else
+        text << "G 1\n1 1 " << n - 1 << ' ' << n - 1 << '\n';
+    text << "A 1\ntouch 2\nL 1\n0 1\nE 1\n0\nL 0\n" << (spend ? "F 2\n1 1 0 1\n0 0\n" : "F 1\n1 1 0 1\n");
+    return from_text(text.str());
+}
+
+/// 448 objects and one binary predicate in dense slots (200,704 of them: set(x, y) adds cell(x, y)): the start state
+/// holds only the last slot's atom, which is the goal. The search stores the state in a few words; a tree export pads
+/// it to 3,136.
+TaskPtr wide_goal_task()
+{
+    return from_text("O 448\nP 1\nF 2 cell\nSI 0\nFI 1\n0 447 447\nG 1\n0 1 447 447\nA 1\nset 2\nL 0\nE 1\n0\nL 0\nF 1\n"
+                     "0 1 0 1\n",
+                     TaskOptions::Atoms::Dense);
+}
+
+LayerOrdering relaxed_beam()
+{
+    LayerOrdering l;
+    l.kind = LayerOrdering::Kind::GoalCount;
+    l.beam_width = 1;
+    l.beam_novelty = LayerOrdering::BeamNovelty::RelaxedSurvivorsOnly;
+    return l;
+}
 
 struct KeepOrder : TransitionOrdering
 {
@@ -317,4 +364,89 @@ TEST(MemoryBudget, AmpleBudgetChangesNothing)
         EXPECT_EQ(a.plan, b.plan);
         EXPECT_EQ(a.stats.expanded, b.stats.expanded);
     }
+}
+
+TEST(MemoryBudget, BeamMembersCountTheCandidatesTheyBuffer)
+{
+    // the members of a relaxed beam buffer the start state's 16,384 successors (each with its 257 words) before the
+    // layer is ranked: the bytes they buffer are held, and the members stop on a budget far below them while they
+    // buffer (what each search holds besides them stays below it)
+    const auto task = fan_task(128);
+    constexpr u64 budget = u64{4} << 20;
+    {
+        IwOptions o;
+        o.layers = relaxed_beam();
+        o.threads = 2;
+        ASSERT_EQ(iw_pass(*task, 1, o).status, SearchStatus::Solved);
+        o.control.budget.max_bytes = budget;
+        const IwResult r = iw_pass(*task, 1, o);
+        EXPECT_EQ(r.status, SearchStatus::OutOfMemory) << to_string(r.status);
+        EXPECT_GE(r.stats.memory_bytes, budget);
+    }
+    {
+        AbstractedIwOptions o;
+        o.layers = relaxed_beam();
+        o.threads = 2;
+        ASSERT_EQ(abstracted_iw(*task, o).status, SearchStatus::Solved);
+        o.control.budget.max_bytes = budget;
+        const IwResult r = abstracted_iw(*task, o);
+        EXPECT_EQ(r.status, SearchStatus::OutOfMemory) << to_string(r.status);
+        EXPECT_GE(r.stats.memory_bytes, budget);
+    }
+    {
+        BrfsOptions o;
+        o.store = BrfsOptions::Store::Chunked;
+        o.layers = relaxed_beam();
+        o.threads = 2;
+        ASSERT_EQ(brfs(*task, o).status, SearchStatus::Solved);
+        o.max_bytes = budget;
+        const BrfsResult r = brfs(*task, o);
+        EXPECT_EQ(r.status, SearchStatus::OutOfMemory) << to_string(r.status);
+        EXPECT_GE(r.memory_bytes, budget);
+    }
+}
+
+TEST(MemoryBudget, RecordedTreeHoldsTheBytesItsExportNeeds)
+{
+    // the search stores the start state in a few words and its tree export pads the row to 3,136: a pass that records
+    // a tree holds the export's dense size, so a budget below it stops the pass before it hands out the tree
+    const auto task = wide_goal_task();
+    constexpr u64 budget = 4096;
+    IwOptions o;
+    for (TreeRecord record : {TreeRecord::Nodes, TreeRecord::Transitions})
+    {
+        o.tree = record;
+        o.control.budget.max_bytes = std::numeric_limits<u64>::max();
+        const IwResult free_run = iw_pass(*task, 0, o);
+        ASSERT_EQ(free_run.status, SearchStatus::Solved);
+        ASSERT_TRUE(free_run.passes.back().tree);
+        EXPECT_GE(free_run.stats.memory_bytes, u64{3136} * sizeof(u64));
+        o.control.budget.max_bytes = budget;
+        const IwResult r = iw_pass(*task, 0, o);
+        EXPECT_EQ(r.status, SearchStatus::OutOfMemory) << to_string(r.status);
+    }
+    o.tree = TreeRecord::None;  // without a record the same budget suffices
+    EXPECT_EQ(iw_pass(*task, 0, o).status, SearchStatus::Solved);
+}
+
+TEST(MemoryBudget, BestFirstHoldsTheLargestExpansionItBuffered)
+{
+    // the start state's 4,096 transitions are buffered, then every child expands to none: clearing the buffer keeps
+    // its pages, so the bytes the search reports cover them, and a budget just above that report changes nothing
+    const auto task = fan_task(64, true);
+    BestFirstOptions o;
+    o.heuristic.kind = heuristics::Kind::Blind;
+    auto check = [&](auto search, const char* what)
+    {
+        o.control.budget.max_bytes = std::numeric_limits<u64>::max();
+        const BestFirstResult free_run = search(*task, o);
+        ASSERT_EQ(free_run.stats.expanded, 4097u) << what;
+        o.control.budget.max_bytes = free_run.stats.memory_bytes + 1;
+        const BestFirstResult r = search(*task, o);
+        EXPECT_EQ(r.status, free_run.status) << what << ": " << to_string(r.status);
+        EXPECT_EQ(r.stats.expanded, free_run.stats.expanded) << what;
+        EXPECT_EQ(r.stats.memory_bytes, free_run.stats.memory_bytes) << what;
+    };
+    check([](const Task& t, const BestFirstOptions& x) { return gbfs_eager(t, x); }, "eager GBFS");
+    check([](const Task& t, const BestFirstOptions& x) { return astar_eager(t, x); }, "eager A*");
 }

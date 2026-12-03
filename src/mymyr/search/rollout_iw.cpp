@@ -256,15 +256,21 @@ private:
         }
         return false;
     }
-    /// The bytes the search holds (Budget::max_bytes, memory_bytes): the states, the tree with its action pools, and
-    /// the best depth of every atom.
+    /// The bytes the search holds (Budget::max_bytes, memory_bytes): the states, the tree with its action pools, the
+    /// best depth of every atom, and the buffer of the node being materialized (its actions, their deltas and order;
+    /// the actions handed to a successor order hold copies of the buffered bindings).
     [[nodiscard]] u64 bytes() const noexcept
     {
         return m_store.bytes() + m_nodes.capacity() * sizeof(Node) +
                (m_schema.capacity() + m_child.capacity() + m_succ_arity.capacity() + m_dndel.capacity() + m_act_rank.capacity() +
                 m_best.capacity()) * sizeof(u32) +
                (m_boff.capacity() + m_doff.capacity()) * sizeof(u64) + m_binding.capacity() * sizeof(ObjectId) +
-               m_delta.capacity() * sizeof(SlotId) + m_act_solved.capacity();
+               m_delta.capacity() * sizeof(SlotId) + m_act_solved.capacity() +
+               (m_buf_schema.capacity() + m_buf_boff.capacity() + m_buf_doff.capacity() + m_order.capacity() +
+                m_perm.capacity()) * sizeof(u32) +
+               m_buf_binding.capacity() * sizeof(ObjectId) + m_buf_delta.capacity() * sizeof(SlotId) +
+               m_buf_goal.capacity() + m_taken.capacity() + m_buf_actions.capacity() * sizeof(Action) +
+               (m_buf_actions.empty() ? 0 : m_buf_binding.size() * sizeof(ObjectId));
     }
     [[nodiscard]] u32 incumbent_bound() const
     {

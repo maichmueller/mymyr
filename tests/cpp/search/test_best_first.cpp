@@ -618,6 +618,34 @@ TEST(Heuristics, InterruptStopsTheLiftedFallback)
     EXPECT_EQ(r.status, SearchStatus::OutOfTime) << to_string(r.status) << " " << r.message;
 }
 
+TEST(BestFirstTransitions, BytesKeepCountingWhatClearKeeps)
+{
+    // clear() keeps the filled segments: bytes() counts the most an expansion has buffered, not what the current one
+    // holds, so a small expansion after a large one does not hide the memory the large one left resident
+    const auto task = load("depot__p02");
+    bf::Transitions tr(*task);
+    const u32 W = std::max<u32>(2, task->words());
+    std::vector<u64> w(W, 1);
+    const ObjectId b[2] = {ObjectId{1}, ObjectId{2}};
+    auto fill = [&](u32 n)
+    {
+        tr.clear(0);
+        for (u32 i = 0; i < n; ++i)
+            tr.push(0, b, 2, i, 0.0, true, false, true, w.data(), W, nullptr);
+    };
+    EXPECT_EQ(tr.bytes(), 0u);
+    fill(20000);
+    const u64 large = tr.bytes();
+    EXPECT_GE(large, u64{20000} * (sizeof(bf::Transitions::T) + 2 * sizeof(ObjectId) + W * sizeof(u64)));
+    tr.clear(0);
+    EXPECT_EQ(tr.size(), 0u);
+    EXPECT_EQ(tr.bytes(), large);
+    fill(10);
+    EXPECT_EQ(tr.bytes(), large);
+    fill(30000);
+    EXPECT_GT(tr.bytes(), large);
+}
+
 TEST(BestFirstTransitions, BufferedTransitionsNeverMoveAndReadBack)
 {
     // an expansion's transitions are buffered in segments that never move: a kept state read early is still in place

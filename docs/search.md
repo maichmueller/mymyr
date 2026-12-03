@@ -406,12 +406,16 @@ runs per process: a search that ends while one is still running frees its own st
 back-to-back searches never hold the memory of several finished searches on top of the running one.
 
 `max_bytes=` bounds the memory a search holds at once, as `stats.memory_bytes` counts it: the states and tree nodes,
-the novelty tables, the open lists, the seen-state sets and the transitions of the expansion being buffered, as they
-are filled (`brfs` takes it with the flat, chunked and compact stores and refuses it with the concurrent one). It is
-checked where the deadline is, and the search then stops with `OUT_OF_MEMORY`, a status distinct from `OUT_OF_TIME`,
-`OUT_OF_STATES`, `EXHAUSTED` and `UNSOLVABLE`. Unlike the other budgets it is not consumed by earlier passes: every
-pass of a ladder, SIW subproblem and anytime iteration may hold all of it, and the parallel searches split it between
-the workers that run at once. To keep a search inside a job's memory limit, give it the limit minus what the process
+the novelty tables, the open lists, the seen-state sets, the transitions of the expansion being buffered and the
+candidates the members of a beam's thread team buffer, as they are filled (`brfs` takes it with the flat, chunked and
+compact stores and refuses it with the concurrent one). A buffer emptied for the next expansion keeps counting the
+most it has held, since its pages stay resident. With `tree=` the search also holds, from its start, the dense size
+the tree's export will allocate (every node as a row of the task's words; with `"transitions"` also the transition
+rows and columns), so the budget covers the tree the result carries. It is checked where the deadline is, also by
+each member of a beam's thread team as it buffers, and the search then stops with `OUT_OF_MEMORY`, a status distinct
+from `OUT_OF_TIME`, `OUT_OF_STATES`, `EXHAUSTED` and `UNSOLVABLE`. Unlike the other budgets it is not consumed by
+earlier passes: every pass of a ladder, SIW subproblem and anytime iteration may hold all of it, less the trees earlier
+passes recorded, which the result keeps; the parallel searches split it between the workers that run at once. To keep a search inside a job's memory limit, give it the limit minus what the process
 holds besides the search (the task, the interpreter, the caller's data) and a margin for what one check interval
 stores.
 

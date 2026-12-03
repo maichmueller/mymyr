@@ -37,6 +37,14 @@ public:
     TreeRows& operator=(const TreeRows&) = delete;
 
     [[nodiscard]] u32 size() const noexcept { return m_size; }
+    /// Fluent words per row.
+    [[nodiscard]] u32 words() const noexcept { return m_W; }
+    /// Bytes the rows, the index and the staged batch hold.
+    [[nodiscard]] u64 bytes() const noexcept
+    {
+        return (m_rows.capacity() + m_table.capacity() + m_staged.capacity()) * sizeof(u64) +
+               m_pending.capacity() * sizeof(Pending);
+    }
     [[nodiscard]] StateView operator[](u32 id) const noexcept
     {
         const u64* row = m_rows.data() + static_cast<usize>(id) * (m_W + m_NN);

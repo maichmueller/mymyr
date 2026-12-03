@@ -41,8 +41,12 @@ that many, on every store, thread count and device. State-space generation follo
 `max_bytes` bounds memory, not work: it is not handed down. Each pass of a ladder, each SIW subproblem and each
 anytime iteration frees what the previous one held and may hold up to `max_bytes` itself; `find_rollouts_parallel`
 and `atomic_goal_portfolio` split it evenly between the workers that run at once. It counts the bytes the search has
-filled (states and tree nodes, novelty tables, open lists, seen-state sets), not reserved address space, and is checked
-where `max_seconds` is, so a search can pass it by what it stores between two checks. A search that cannot measure
+filled (states and tree nodes, novelty tables, open lists, seen-state sets, and the transitions and candidates an
+expansion or a beam's layer step buffers), not reserved address space; a buffer emptied for reuse keeps counting the
+most it has held, whose pages stay resident. A search that records a tree (`tree=`) holds from its start the dense
+size the tree's export will allocate, and a pass of a ladder also the trees of earlier passes that the result keeps,
+so the budget covers the recorded result. It is checked where `max_seconds` is (on a beam's thread team by each member
+as it buffers), so a search can pass it by what it stores between two checks. A search that cannot measure
 its memory refuses it: `brfs` with the concurrent store (`threads > 1` without a beam) raises `ValueError`, and the C++
 searches that cannot honour it (the CUDA searches) refuse a set `Budget::max_bytes` with `std::invalid_argument`.
 
@@ -73,8 +77,8 @@ Every search result, on the CPU and on the device, has the same fields:
 | `message` | why a search failed or stopped early (empty when it ran to its end) |
 
 `search.Statistics` has `expanded`, `generated`, `states` (stored), `pruned`, `seconds` (wall time) and
-`memory_bytes` (the bytes the search holds when it ends: its states and tree nodes, novelty tables, open lists and
-seen-state sets, as `max_bytes` counts them; IW ladders and SIW report their largest pass; `0` where a search does
+`memory_bytes` (the bytes the search holds when it ends: its states and tree nodes, novelty tables, open lists,
+seen-state sets, buffers and recorded trees, as `max_bytes` counts them; IW ladders and SIW report their largest pass; `0` where a search does
 not measure it). A search adds its
 own fields beside these (`passes` for IW, `rollout` for Rollout IW, `num_goal_states` for BrFS, ...); device results add
 `counters`, a dict of device counters and times, as do heuristics (`Heuristic.counters`: their evaluations). Counts

@@ -192,13 +192,18 @@ public:
     /// of the last segment is not counted.
     [[nodiscard]] u64 bytes() const noexcept { return m_rows.size() * sizeof(u64) + m_nodes.size() * sizeof(Node); }
 
-    /// Hands the tree to the recorder, flattened to [stride() words | numeric words] rows.
+    /// Hands the tree to the recorder, flattened to [stride() words | numeric words] rows (TreeSink::export_bytes
+    /// counts what this allocates).
     void release(TreeSink& sink) const
     {
         const usize N = size(), R = usize{m_W} + m_NN;
         std::vector<u64> rows(N * R, 0), boff(N);
         std::vector<i32> parent(N), depth(N), schema(N);
         std::vector<ObjectId> binding;
+        usize bound = 0;
+        for (usize i = 0; i < N; ++i)
+            bound += m_nodes[i].arity;
+        binding.reserve(bound);
         for (usize i = 0; i < N; ++i)
         {
             const Node& x = m_nodes[i];

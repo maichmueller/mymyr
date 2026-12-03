@@ -37,6 +37,43 @@ public:
             throw std::length_error("SearchTree: more than 2^31 - 1 rows or nodes");
         return static_cast<i32>(n);
     }
+
+    /// Bytes the recorder holds while the search runs: the node flags, the expansion order and the goals tested, and
+    /// with transitions recorded their columns and the interned states of their successors.
+    [[nodiscard]] u64 bytes() const noexcept
+    {
+        const SearchTree& t = *m_tree;
+        u64 b = t.node_flags.capacity() + t.t_outcome.capacity() + m_goals.capacity() +
+                (t.expansion_order.capacity() + t.t_schema.capacity() + t.t_binding.capacity() + t.t_row.capacity() +
+                 t.t_child.capacity()) * sizeof(i32) +
+                m_segments.capacity() * sizeof(Segment);
+        if (m_rows)
+            b += m_rows->bytes();
+        return b;
+    }
+    /// Bytes the export of a tree of `nodes` nodes with rows of `stride` fluent words (NodeStore::release, nodes(),
+    /// finish()) allocates besides what the search holds, counted as if allocated at once: the dense node rows (once
+    /// more at the task's width when the stride differs from it), the node columns (parent, depth, schema, binding
+    /// offsets, the binding as handed over and packed to the label width, flags, goals) and, with transitions recorded,
+    /// the dense rows of the nodes and their successors' states together, the row map, the CSR offsets and the order
+    /// of the transitions with one reordered column.
+    [[nodiscard]] u64 export_bytes(u64 nodes, u32 stride) const noexcept
+    {
+        const SearchTree& t = *m_tree;
+        const u64 nn = t.numeric_words, label = t.label_width;
+        const u64 words = t.numeric_words ? std::max<u32>(1, m_task.words()) : m_task.words();
+        auto dense = [nn](u64 rows, u64 w) { return rows * (w + nn) * sizeof(u64); };
+        u64 b = dense(nodes, stride) + nodes * (3 * sizeof(i32) + sizeof(u64) + 2 * label * sizeof(i32) + 2);
+        if (words != stride)
+            b += dense(nodes, words);
+        if (m_rows)
+        {
+            const u64 other = m_rows->size(), transitions = t.t_row.size();
+            b += dense(nodes + other, words) + other * (sizeof(i32) + 1) + (nodes + 1) * sizeof(i64) +
+                 transitions * (sizeof(usize) + label * sizeof(i32));
+        }
+        return b;
+    }
     void flag(u32 id, TreeNodeFlag flag)
     {
         m_tree->node_flags.resize(std::max<usize>(m_tree->node_flags.size(), usize{id} + 1), 0);

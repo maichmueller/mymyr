@@ -71,6 +71,15 @@ public:
     /// too, but by one call of the scorer per layer in select().
     [[nodiscard]] bool scored() const noexcept { return m_kind == LayerOrdering::Kind::GoalCount; }
     [[nodiscard]] bool random_ties() const noexcept { return m_random_ties; }
+    /// Bytes the buffers of select() hold (the ranking, the keys, and the copied states and scores of a Scored layer),
+    /// which they keep for the next layer.
+    [[nodiscard]] u64 bytes() const noexcept
+    {
+        return m_ranked.capacity() * sizeof(Ranked) + m_keys.capacity() * sizeof(u32) +
+               (m_rows.capacity() + m_wide_keys.capacity()) * sizeof(u64) + m_offsets.capacity() * sizeof(usize) +
+               m_counts.capacity() * sizeof(std::pair<u32, u32>) + m_views.capacity() * sizeof(StateView) +
+               m_scores.capacity() * sizeof(f64);
+    }
 
     /// GoalCount: the rank key of state s (smaller first). Points the engine of `succ` at s; callable from several
     /// threads at once with one Successors each.

@@ -85,12 +85,18 @@ void run_ordered_pass(Context& c, StateView root, const GoalTest& goal, bool roo
     u32 layer_begin = 0, layer_end = 1;
     bool stop = false;
     // what the pass holds (Budget::max_bytes, the pass's memory_bytes): the novelty table, and the nodes: the tree,
-    // the root's seen successors and the transitions of the layer being ordered
+    // the root's seen successors, the transitions of the layer being ordered with their order, and a recorded tree,
+    // with the dense rows and columns its export will allocate (TreeSink::export_bytes)
     auto node_bytes = [&]() -> u64
     {
-        return nodes.bytes() + root_seen.bytes() + cands.capacity() * sizeof(Candidate) +
-               (words.capacity() + adds_buf.capacity() + parent_words.capacity()) * sizeof(u64) +
-               binding.capacity() * sizeof(ObjectId) + views.capacity() * sizeof(LayerTransition);
+        u64 b = nodes.bytes() + root_seen.bytes() + cands.capacity() * sizeof(Candidate) +
+                (words.capacity() + adds_buf.capacity() + parent_words.capacity()) * sizeof(u64) +
+                binding.capacity() * sizeof(ObjectId) + views.capacity() * sizeof(LayerTransition) +
+                parent_view.capacity() * sizeof(StateView) + (order.capacity() + perm.capacity()) * sizeof(u32) +
+                parent_seen.capacity() + taken.capacity();
+        if (sink)
+            b += sink->bytes() + sink->export_bytes(nodes.size(), nodes.stride()) + c.kept_tree_bytes;
+        return b;
     };
     auto held = [&] { return table.bytes() + node_bytes(); };
 
@@ -374,7 +380,7 @@ void run_ordered_pass(Context& c, StateView root, const GoalTest& goal, bool roo
     {
         nodes.release(*sink);
         st.tree = sink->finish(succ, goal);
-        out.node_bytes = std::max(out.node_bytes, tree_bytes(*st.tree));
+        out.node_bytes = std::max(out.node_bytes, tree_bytes(*st.tree) + c.kept_tree_bytes);
     }
     st.seconds = std::chrono::duration<double>(Clock::now() - t0).count();
 }

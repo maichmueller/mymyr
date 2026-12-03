@@ -72,11 +72,15 @@ inline constexpr u32 k_check_transitions = 1024;
 /// expansion and every k_check_transitions transitions inside one.
 ///
 /// max_bytes bounds the memory the search holds at once: the bytes its statistics report as memory_bytes (states and
-/// tree nodes, novelty tables, open lists, seen-state sets), counted as they are filled, not as address space is
-/// reserved. It is checked where max_seconds is, and the search stops with OutOfMemory once it holds max_bytes or
-/// more, so it can overrun by what one expansion stores between two checks. Unlike max_states it is not consumed by
-/// earlier passes: each pass of a ladder, each SIW subproblem and each anytime iteration holds its own memory and gets
-/// the whole max_bytes. The parallel searches (parallel rollouts, the portfolio) split it evenly between the
+/// tree nodes, novelty tables, open lists, seen-state sets, the transitions an expansion buffers and the candidates the
+/// members of a beam's thread team buffer), counted as they are filled, not as address space is reserved; a buffer
+/// emptied for reuse keeps counting the most it has held. A search that records a tree (IwOptions::tree) holds from
+/// its start the dense size the tree's export allocates, so the budget covers the recorded tree. It is checked where
+/// max_seconds is (on a beam's thread team also by each member as it buffers), and the search stops with OutOfMemory
+/// once it holds max_bytes or more, so it can overrun by what one expansion stores between two checks. Unlike
+/// max_states it is not consumed by earlier passes: each pass of a ladder, each SIW subproblem and each anytime
+/// iteration holds its own memory and gets the whole max_bytes, less the trees earlier passes recorded, which the
+/// result keeps. The parallel searches (parallel rollouts, the portfolio) split it evenly between the
 /// workers that run at once, so together they hold at most max_bytes. Searches that cannot measure their memory
 /// refuse a set max_bytes (std::invalid_argument).
 struct Budget

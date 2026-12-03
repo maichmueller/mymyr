@@ -11,6 +11,7 @@
 #include "mymyr/core/team.hpp"
 #include "mymyr/core/threads.hpp"
 #include "mymyr/core/types.hpp"
+#include "mymyr/search/control.hpp"
 #include "mymyr/successor/action.hpp"
 #include "mymyr/successor/successors.hpp"
 #include "mymyr/task/task.hpp"
@@ -18,6 +19,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <limits>
 #include <span>
 #include <thread>
 #include <vector>
@@ -54,6 +56,14 @@ public:
         m_woff.push_back(0);
     }
     [[nodiscard]] u32 size() const noexcept { return static_cast<u32>(m_seq.size()); }
+    /// Bytes the buffers hold: their capacities, which clear() keeps for the next layer step.
+    [[nodiscard]] u64 bytes() const noexcept
+    {
+        return (m_seq.capacity() + m_schema.capacity() + m_value.capacity() + m_add.capacity()) * sizeof(u32) +
+               m_flag.capacity() + (m_boff.capacity() + m_aoff.capacity() + m_doff.capacity() + m_woff.capacity()) * sizeof(u64) +
+               m_binding.capacity() * sizeof(ObjectId) + (m_dadd.capacity() + m_ddel.capacity()) * sizeof(SlotId) +
+               (m_words.capacity() + m_num.capacity()) * sizeof(u64);
+    }
 
     /// Records a transition; returns its index. `words` may be null (nn = 0) when the engine needs no successor.
     u32 push(u32 seq, u32 schema, const ObjectId* binding, u32 arity, std::span<const u32> add, const Delta* delta,
@@ -118,16 +128,23 @@ struct Expansion
     u32 transitions = 0;  // all transitions generated (recorded or not)
     u8 goal = 0;          // the goal test, when the engine runs it in parallel
     u8 expanded = 0;      // 1: the successors were generated
-    u8 interrupted = 0;   // 1: the deadline or the token stopped the generation (the transitions are incomplete)
+    u8 interrupted = 0;   // 1: the deadline, the token or the memory budget stopped the generation (incomplete)
 };
 
 /// The members of a parallel layer step: a Team and each member's successor generator (its own workspace; member 0
 /// is the calling thread) and Candidates.
+///
+/// The memory budget (Budget::max_bytes) while the members fill their Candidates: budget() sets what the search holds
+/// besides them for the next for_each calls, and a member asks out_of_memory() where it checks the deadline
+/// (check_due()), adding what its own Candidates grew by since it last asked to a total the members share. A member
+/// so sees every member's Candidates as of that member's last check: at most k_check_transitions transitions per
+/// member are buffered between two checks, as in the serial passes.
 class BeamTeam
 {
 public:
     BeamTeam(const Task& task, u32 threads)
-        : m_team(threads), m_leases(m_team.size()), m_succ(m_team.size()), m_cands(m_team.size())
+        : m_team(threads), m_leases(m_team.size()), m_succ(m_team.size()), m_cands(m_team.size()),
+          m_members(m_team.size())
     {
         m_team.run(
             [&](u32 t)
@@ -141,14 +158,58 @@ public:
     [[nodiscard]] Successors& succ(u32 t) noexcept { return *m_succ[t]; }
     [[nodiscard]] Candidates& candidates(u32 t) noexcept { return m_cands[t]; }
     [[nodiscard]] const Candidates& candidates(u32 t) const noexcept { return m_cands[t]; }
+    /// Bytes the members' Candidates hold. Not while a for_each runs.
+    [[nodiscard]] u64 bytes() const noexcept
+    {
+        u64 b = 0;
+        for (const Candidates& c : m_cands)
+            b += c.bytes();
+        return b;
+    }
+
+    /// The memory budget of the next for_each calls: the search holds `others` bytes besides the members' Candidates,
+    /// and stops at max_bytes (the largest u64: no budget).
+    void budget(u64 others, u64 max_bytes) noexcept
+    {
+        m_others = others;
+        m_max_bytes = max_bytes;
+    }
+    /// On member t, once per transition it generates: true every k_check_transitions transitions of the member
+    /// (across the states it expands in a for_each), where the deadline, the token and the memory are checked.
+    [[nodiscard]] bool check_due(u32 t) noexcept
+    {
+        Member& m = m_members[t];
+        if (++m.transitions != k_check_transitions) [[likely]]
+            return false;
+        m.transitions = 0;
+        return true;
+    }
+    /// On member t inside a for_each: whether the search holds max_bytes or more (budget()), with every member's
+    /// Candidates as of that member's last call.
+    [[nodiscard]] bool out_of_memory(u32 t) noexcept
+    {
+        if (m_max_bytes == std::numeric_limits<u64>::max())
+            return false;
+        Member& m = m_members[t];
+        const u64 now = m_cands[t].bytes();  // capacities only grow
+        m_filled.fetch_add(now - m.reported, std::memory_order_relaxed);
+        m.reported = now;
+        return m_others + m_filled.load(std::memory_order_relaxed) >= m_max_bytes;
+    }
 
     /// Clears every member's Candidates, then calls f(t, i) for every i in [0, n) on the members (t: the member),
     /// handing out `grain` consecutive indices at a time. f may write only to what belongs to i or to member t.
     template<class F>
     void for_each(usize n, usize grain, F&& f)
     {
-        for (Candidates& c : m_cands)
-            c.clear();
+        u64 filled = 0;
+        for (u32 t = 0; t < m_cands.size(); ++t)
+        {
+            m_cands[t].clear();
+            m_members[t] = Member{.reported = m_cands[t].bytes(), .transitions = 0};
+            filled += m_members[t].reported;
+        }
+        m_filled.store(filled, std::memory_order_relaxed);
         std::atomic<usize> next{0};
         m_team.run(
             [&](u32 t)
@@ -173,9 +234,20 @@ public:
     }
 
 private:
+    /// A member's own counters, on a cache line of its own.
+    struct alignas(64) Member
+    {
+        u64 reported = 0;      // the bytes of its Candidates it last added to m_filled
+        u32 transitions = 0;   // since its last check
+    };
+
     Team m_team;
     std::vector<WorkspaceLease> m_leases;
     std::vector<Successors*> m_succ;
     std::vector<Candidates> m_cands;
+    std::vector<Member> m_members;
+    std::atomic<u64> m_filled{0};  // the members' Candidates, as they last reported them
+    u64 m_others = 0;
+    u64 m_max_bytes = std::numeric_limits<u64>::max();
 };
 }  // namespace mymyr::search::detail

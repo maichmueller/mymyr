@@ -127,3 +127,26 @@ TEST(Arena, MoveTransfersOwnership)
     EXPECT_EQ(&b[50], p);
     EXPECT_EQ(a.size(), 0u);
 }
+
+TEST(Arena, TouchedKeepsTheFilledSizeAcrossClear)
+{
+    // clear() keeps the segments and the pages filled in them: touched() still counts them, until release
+    SegmentedArena<u64> a(4);
+    EXPECT_EQ(a.touched(), 0u);
+    for (u64 i = 0; i < 100; ++i)
+        a.push_back(i);
+    EXPECT_EQ(a.touched(), 100u);
+    a.clear();
+    EXPECT_EQ(a.size(), 0u);
+    EXPECT_EQ(a.touched(), 100u);
+    for (u64 i = 0; i < 30; ++i)
+        a.push_back(i);
+    EXPECT_EQ(a.touched(), 100u);
+    a.clear();
+    for (u64 i = 0; i < 150; ++i)
+        a.push_back(i);
+    EXPECT_EQ(a.touched(), 150u);
+    SegmentedArena<u64> b(std::move(a));
+    EXPECT_EQ(b.touched(), 150u);
+    EXPECT_EQ(a.touched(), 0u);
+}

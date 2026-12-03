@@ -36,10 +36,13 @@ struct Round
     std::vector<usize> where;
     std::vector<f64> values;
 
-    /// Bytes of the expansions' transitions.
+    /// Bytes of the expansions' transitions and of the round's goal tests and evaluation, which the buffers keep for
+    /// the next round.
     [[nodiscard]] u64 bytes() const noexcept
     {
-        u64 b = 0;
+        u64 b = ids.capacity() * sizeof(u32) + (first.capacity() + where.capacity()) * sizeof(usize) + goal.capacity() +
+                (h.capacity() + values.capacity()) * sizeof(f64) + views.capacity() * sizeof(StateView) +
+                tr.capacity() * sizeof(Transitions);
         for (const Transitions& x : tr)
             b += x.bytes();
         return b;

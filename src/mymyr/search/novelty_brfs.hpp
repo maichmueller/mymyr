@@ -245,6 +245,7 @@ struct Env
     BeamTeam* team = nullptr;        // the beam's layer step (threads > 1 or a relaxed beam; fast path only)
     u64 max_expanded_local = ~u64{0};  // the expansions of each pass of a ladder
     Budget budget;                     // the running pass's budget (pass_budget; novelty_ladder sets it per pass)
+    u64 kept_tree_bytes = 0;           // the trees the passes so far recorded, which the result keeps
 
     Env(const Task& t, Successors& s, const GoalTest& g, const BlockedSet& b, const SearchControl& c)
         : task(t), succ(s), goal(g), blocked(b), control(c), obs(c.observer), root(c.observer), coord(c.coordination),
@@ -297,28 +298,31 @@ struct NullPruner
 };
 
 /// Runs process(schema, binding, delta) -> bool over the transitions of the prepared state `cv`: in generation order,
-/// or, with a successor order hook, buffered and reordered by it (IwOptions::successor_order semantics).
+/// or, with a successor order hook, buffered and reordered by it (IwOptions::successor_order semantics). stop() -> bool
+/// (the deadline, the token, the memory budget) is asked while bindings are buffered and sorted, by the IW(1) action
+/// filter, and every k_check_transitions transitions the successor order buffers; once it answers true the expansion
+/// ends (the pass reads the stop).
 class Driver
 {
 public:
-    template<bool Filtering = false, class Process>
-    void run(Env& env, StateView cv, Process&& process, Iw1Actions* actions = nullptr, StateView parent = {}, bool root = true)
+    template<bool Filtering = false, class Process, class Stop>
+    void run(Env& env, StateView cv, Process&& process, Stop&& stop, Iw1Actions* actions = nullptr, StateView parent = {},
+             bool root = true)
     {
         Successors& succ = env.succ;
         if (env.successor_order && *env.successor_order)
         {
             m_actions.clear();
+            m_binding_bytes = 0;
             m_slots.clear();
             m_ranges.clear();
-            // buffered, with the deadline and the token asked every k_check_transitions transitions and while a
-            // schema's bindings are sorted; a stopped buffering ends the expansion (the pass reads the stop)
-            auto stop = [&env] { return env.out_of_time() || env.cancelled(); };
             const bool whole = succ.generate_polled<true>(
                 [&](u32 s, const ObjectId* b, const Delta& d) -> bool
                 {
                     if ((m_actions.size() + 1) % k_check_transitions == 0 && stop())
                         return false;
                     m_actions.emplace_back(SchemaId{s}, std::vector<ObjectId>(b, b + succ.arity(s)));
+                    m_binding_bytes += m_actions.back().binding.capacity() * sizeof(ObjectId);
                     m_ranges.push_back({static_cast<u32>(m_slots.size()), static_cast<u32>(d.add.size()), static_cast<u32>(d.del.size())});
                     m_slots.insert(m_slots.end(), d.add.begin(), d.add.end());
                     m_slots.insert(m_slots.end(), d.del.begin(), d.del.end());
@@ -356,17 +360,23 @@ public:
         if constexpr (Filtering)
             if (actions)
             {
-                actions->run(parent, cv, root, env.witness, env.canonical, !env.blocked.empty(), process,
-                             [&] { return env.out_of_time() || env.cancelled(); });
+                actions->run(parent, cv, root, env.witness, env.canonical, !env.blocked.empty(), process, stop);
                 return;
             }
-        // the deadline and the token also while a schema's bindings are buffered and sorted (canonical order)
-        succ.generate_polled<true>(process, [&env] { return env.out_of_time() || env.cancelled(); }, env.witness,
-                                   env.canonical);
+        succ.generate_polled<true>(process, stop, env.witness, env.canonical);
+    }
+
+    /// Bytes the successor order's buffer holds.
+    [[nodiscard]] u64 bytes() const noexcept
+    {
+        return m_actions.capacity() * sizeof(Action) + m_binding_bytes + m_slots.capacity() * sizeof(SlotId) +
+               m_ranges.capacity() * sizeof(std::array<u32, 3>) + (m_order.capacity() + m_perm.capacity()) * sizeof(u32) +
+               m_taken.capacity();
     }
 
 private:
     std::vector<Action> m_actions;
+    u64 m_binding_bytes = 0;  // the bindings of m_actions, each in an allocation of its own
     std::vector<SlotId> m_slots;
     std::vector<std::array<u32, 3>> m_ranges;
     std::vector<u32> m_order, m_perm;
@@ -433,8 +443,26 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
     std::vector<u64> words, child, view_scratch;
     std::vector<u32> add;
     bool stop = false, status_set = false, truncated = false;
+
+    // The beam's layer step on env.team (beam_detail.hpp, step_layer below): the members' expansions and the ranking
+    // of a relaxed beam's candidates.
+    BeamTeam* const team = slow ? nullptr : env.team;
+    const bool relaxed = team && env.layers->relaxed();
+    const u32 members = team ? team->size() : 0;
+    std::vector<Expansion> exps;
+    struct Ref
+    {
+        u32 member, cand, parent;
+    };
+    std::vector<LayerOrderer::Ranked> ranked;
+    std::vector<Ref> refs;
+    std::vector<u32> keys;
+
     // what the pass holds (Budget::max_bytes, the pass's memory_bytes): the pruner's tables (and the IW(1) action
-    // filter), and the nodes: the tree, the seen states, the layers and the state tracker
+    // filter); the nodes: the tree, the seen states, the layers and their ordering's buffers, and the state tracker;
+    // the buffers of an expansion and of the layer step (the successor order's buffer, the members' candidates and
+    // their ranking); and a recorded tree, with the dense rows and columns its export will allocate
+    // (TreeSink::export_bytes)
     auto table_bytes = [&]() -> u64
     {
         u64 b = pruner.bytes();
@@ -444,10 +472,26 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
     };
     auto node_bytes = [&]() -> u64
     {
-        return tree.bytes() + seen.bytes() + (cur.capacity() + next.capacity()) * sizeof(u32) +
-               (env.tracker ? env.tracker->bytes() : 0);
+        u64 b = tree.bytes() + seen.bytes() + (cur.capacity() + next.capacity()) * sizeof(u32) +
+                (env.layers ? env.layers->bytes() : 0) + (env.tracker ? env.tracker->bytes() : 0) + driver.bytes();
+        if (team)
+            b += team->bytes() + exps.capacity() * sizeof(Expansion) + ranked.capacity() * sizeof(LayerOrderer::Ranked) +
+                 refs.capacity() * sizeof(Ref) + keys.capacity() * sizeof(u32);
+        if (sink)
+            b += sink->bytes() + sink->export_bytes(tree.size(), tree.stride()) + env.kept_tree_bytes;
+        return b;
     };
     auto held = [&] { return table_bytes() + node_bytes(); };
+    const bool limited_memory = budget.max_bytes != std::numeric_limits<u64>::max();
+    // the stop of a generation (Driver::run); memory_stop: it stopped on the memory budget
+    bool memory_stop = false;
+    auto stopped = [&]() -> bool
+    {
+        if (env.out_of_time() || env.cancelled())
+            return true;
+        memory_stop = out_of_memory(budget, held);
+        return memory_stop;
+    };
     auto finish = [&](SearchStatus s)
     {
         st.status = s;
@@ -524,10 +568,6 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
     // The beam's layer step on env.team (beam_detail.hpp), as in the IW pass (iw.cpp): exact below the root layer of
     // passes without the width-0 rule, the members generating the successors and the pruner deciding on this thread
     // in the serial order; relaxed on every layer (the pruner's read-only test, on this thread).
-    BeamTeam* const team = slow ? nullptr : env.team;
-    const bool relaxed = team && env.layers->relaxed();
-    const u32 members = team ? team->size() : 0;
-    std::vector<Expansion> exps;
     // a member's scratch, on cache lines of its own: the member writes it for every transition
     struct alignas(64) Scratch
     {
@@ -543,13 +583,6 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
     if constexpr (AtomPrechecking<Pruner>)
         member_precheck = pruner.prechecks();
     const bool member_marks = member_precheck && !survivors && !relaxed;
-    struct Ref
-    {
-        u32 member, cand, parent;
-    };
-    std::vector<LayerOrderer::Ranked> ranked;
-    std::vector<Ref> refs;
-    std::vector<u32> keys;
     u64 layer_transitions = 0;
     bool preselected = false;
 
@@ -596,8 +629,9 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
         sc.generate<true>(
             [&](u32 s, const ObjectId* b, const Delta& d) -> bool
             {
-                // the time and the token: the pop of this entry then stops the pass (both stay set once set)
-                if ((transitions + 1) % k_check_transitions == 0 && (env.out_of_time() || env.cancelled()))
+                // the time, the token and the memory: the pop of this entry then stops the pass (each stays set once
+                // set: the candidates only grow until then)
+                if (team->check_due(t) && (env.out_of_time() || env.cancelled() || team->out_of_memory(t)))
                 {
                     x.interrupted = 1;
                     return false;
@@ -845,6 +879,7 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
         for (usize a = 0; a < L; a += B)
         {
             const usize bend = std::min(L, a + B);
+            team->budget(limited_memory ? held() - team->bytes() : 0, budget.max_bytes);
             team->for_each(bend - a, 1, [&](u32 t, usize i) { expand_one(t, a + i); });
             for (usize i = a; i < bend; ++i)
             {
@@ -1158,15 +1193,15 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
         {
             const StateView parent = actions && !at_root ? tree.view(tree.parent(id), view_scratch) : StateView{};
             if (!(rule == RootRule::ArityZero && !at_root && (env.incremental_first_applicability || env.precheck_add_effects)))
-                driver.run<true>(env, cv, emit, actions.get(), parent, at_root);
+                driver.run<true>(env, cv, emit, stopped, actions.get(), parent, at_root);
         }
         else
-            driver.run(env, cv, emit);
-        // a generation the deadline or the token stopped outside emit (bindings buffered or sorted, the IW(1) action
-        // filter, the successor order's buffer)
-        if (!stop && (env.out_of_time() || env.cancelled()))
+            driver.run(env, cv, emit, stopped);
+        // a generation the deadline, the token or the memory budget stopped outside emit (bindings buffered or sorted,
+        // the IW(1) action filter, the successor order's buffer)
+        if (!stop && (env.out_of_time() || env.cancelled() || memory_stop))
         {
-            finish(env.out_of_time() ? SearchStatus::OutOfTime : SearchStatus::Cancelled);
+            finish(env.out_of_time() ? SearchStatus::OutOfTime : env.cancelled() ? SearchStatus::Cancelled : SearchStatus::OutOfMemory);
             stop = true;
         }
         if (env.tracker && env.tracker->pending())
@@ -1190,7 +1225,7 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
             sink->selected(next, {});
         tree.release(*sink);
         st.tree = sink->finish(succ, env.goal);
-        out.node_bytes = std::max(out.node_bytes, tree_bytes(*st.tree));
+        out.node_bytes = std::max(out.node_bytes, tree_bytes(*st.tree) + env.kept_tree_bytes);
     }
     st.seconds = std::chrono::duration<double>(Clock::now() - t0).count();
 }
@@ -1205,6 +1240,8 @@ IwResult novelty_ladder(Env& env, StateView root, u32 first, u32 top, bool place
     {
         r.passes.push_back(p);
         add_pass(r.stats, p);
+        if (p.tree)
+            env.kept_tree_bytes += tree_bytes(*p.tree);
         if (env.root)
             env.root->on_pass(p.width, p.stats());
     };

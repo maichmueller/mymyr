@@ -797,10 +797,11 @@ public:
         const u64* w = m_words.ptr(x.woff);
         return {w, x.nw, m_nn ? w + x.nw : nullptr, m_nn};
     }
-    /// Bytes of the filled buffers.
+    /// Bytes the buffers hold: the most each has been filled with, by this expansion or an earlier one (clear() keeps
+    /// the segments, whose filled pages stay resident).
     [[nodiscard]] u64 bytes() const noexcept
     {
-        return m_t.size() * sizeof(T) + m_bind.size() * sizeof(ObjectId) + m_words.size() * sizeof(u64);
+        return m_t.touched() * sizeof(T) + m_bind.touched() * sizeof(ObjectId) + m_words.touched() * sizeof(u64);
     }
 
     class Iterator
@@ -928,8 +929,17 @@ public:
         return m_has_blocked && m_blocked.find({w, n, num, nn}).valid();
     }
     /// The bytes the running search holds (Budget::max_bytes; the search's memory_bytes): set by each search once its
-    /// store, nodes and open lists exist, and reset before they go.
+    /// store, nodes and open lists exist, and reset before they go. The budget and memory_bytes add the context's own
+    /// buffers (buffer_bytes()).
     std::function<u64()> held;
+    /// Bytes of the buffers of batched evaluation (evaluate_fresh: the goals and values of an expansion's fresh
+    /// transitions and the batch handed to the heuristic), which keep their capacity from one expansion to the next.
+    [[nodiscard]] u64 buffer_bytes() const noexcept
+    {
+        return fresh_goal.capacity() + (fresh_h.capacity() + m_batch_h.capacity()) * sizeof(f64) +
+               m_batch.capacity() * sizeof(StateView) + m_batch_index.capacity() * sizeof(u32) +
+               m_status.capacity() * sizeof(u64);
+    }
     /// Budget, memory, time, cancellation and progress, once per expansion. False (and r.status set) to stop.
     bool keep_going();
     /// Inside an expansion, before a transition: the time, the cancellation and the memory every k_check_transitions

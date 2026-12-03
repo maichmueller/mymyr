@@ -1,12 +1,15 @@
 """The memory budget (max_bytes, Status.OUT_OF_MEMORY): every search that takes a budget stops with its own status when
 the bytes it holds (stats.memory_bytes) reach max_bytes; brfs takes it on the flat, chunked and compact stores and
-refuses it on the concurrent one; a budget above what a search needs changes nothing."""
+refuses it on the concurrent one; a budget above what a search needs changes nothing. The bytes held include the
+candidates a relaxed beam's members buffer, the dense size a recorded tree's export needs, and the most a best-first
+expansion has buffered."""
 
 import pytest
 
 from mymyr import search
 from mymyr.search import Status
 
+import mymyr
 from conftest import text_task
 
 
@@ -81,3 +84,57 @@ def test_budget_arguments_are_checked_and_concurrent_brfs_refuses_one(blocks8):
             search.brfs(blocks8, threads=2, store=store, max_bytes=1 << 40)
     with pytest.raises((ValueError, OverflowError, TypeError)):
         search.iw(blocks8, max_bytes=-1)
+
+
+def fan(tmp_path, n, spend=False):
+    """n objects; touch(x, y) needs free and adds trip(x, y): n * n successors of the start state, the goal
+    trip(n - 1, n - 1) the last of them. With spend, touch deletes free and the goal is trip(0, 0) and trip(1, 1): every
+    successor is a dead end."""
+    text = f"O {n}\nP 2\nF 0 free\nF 2 trip\nSI 0\nFI 1\n0\n"
+    text += "G 2\n1 1 0 0\n1 1 1 1\n" if spend else f"G 1\n1 1 {n - 1} {n - 1}\n"
+    text += "A 1\ntouch 2\nL 1\n0 1\nE 1\n0\nL 0\n" + ("F 2\n1 1 0 1\n0 0\n" if spend else "F 1\n1 1 0 1\n")
+    path = tmp_path / f"fan-{n}-{int(spend)}.txt"
+    path.write_text(text)
+    return mymyr.Task.from_text(path)
+
+
+RELAXED_BEAM = dict(layer_order="goal_count", beam_width=1, beam_novelty="relaxed_survivors_only", threads=2)
+
+
+@pytest.mark.parametrize("name", ["iw_pass", "abstracted_iw", "brfs"])
+def test_beam_members_count_the_candidates_they_buffer(tmp_path, name):
+    run = {
+        "iw_pass": lambda t, **kw: search.iw_pass(t, 1, **kw),
+        "abstracted_iw": lambda t, **kw: search.abstracted_iw(t, **kw),
+        "brfs": lambda t, **kw: search.brfs(t, store="chunked", **kw),
+    }[name]
+    # 16,384 candidates of 257 words each; what the search holds besides them stays below the budget
+    task = fan(tmp_path, 128)
+    assert run(task, **RELAXED_BEAM).status == Status.SOLVED
+    r = run(task, max_bytes=4 << 20, **RELAXED_BEAM)
+    assert r.status == Status.OUT_OF_MEMORY
+    assert r.stats.memory_bytes >= 4 << 20
+
+
+@pytest.mark.parametrize("level", ["nodes", "transitions"])
+def test_a_recorded_tree_holds_the_bytes_its_export_needs(tmp_path, level):
+    # 200,704 dense slots, the start state holds the last one and is the goal: stored in a few words, exported as 3,136
+    text = "O 448\nP 1\nF 2 cell\nSI 0\nFI 1\n0 447 447\nG 1\n0 1 447 447\nA 1\nset 2\nL 0\nE 1\n0\nL 0\nF 1\n0 1 0 1\n"
+    path = tmp_path / "wide-goal.txt"
+    path.write_text(text)
+    task = mymyr.Task.from_text(path, atoms="dense")
+    free = search.iw_pass(task, 0, tree=level)
+    assert free.status == Status.SOLVED
+    assert free.stats.memory_bytes >= 3136 * 8
+    assert search.iw_pass(task, 0, tree=level, max_bytes=4096).status == Status.OUT_OF_MEMORY
+    assert search.iw_pass(task, 0, max_bytes=4096).status == Status.SOLVED
+
+
+@pytest.mark.parametrize("name", ["gbfs", "astar"])
+def test_best_first_holds_the_largest_expansion_it_buffered(tmp_path, name):
+    run = getattr(search, name)
+    task = fan(tmp_path, 64, spend=True)
+    free = run(task, heuristic="blind")
+    assert free.stats.expanded == 4097
+    r = run(task, heuristic="blind", max_bytes=free.stats.memory_bytes + 1)
+    assert (r.status, r.stats.expanded, r.stats.memory_bytes) == (free.status, free.stats.expanded, free.stats.memory_bytes)

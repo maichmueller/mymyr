@@ -146,6 +146,9 @@ struct Context
     /// every subproblem's ladder on one context, so the budget of the whole search spans them all.
     Budget pass{};
     u64 spent_expanded = 0, spent_states = 0;
+    /// The bytes of the trees the passes run so far recorded (IwOptions::tree): the result keeps them, so the later
+    /// passes hold them too (Budget::max_bytes).
+    u64 kept_tree_bytes = 0;
 
     Context(const Task& t, const IwOptions& o, Successors& s);
     ~Context();

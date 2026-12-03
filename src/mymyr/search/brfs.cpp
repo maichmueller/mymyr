@@ -301,7 +301,6 @@ BrfsResult run_flat(const Task& task, const BrfsOptions& o, Successors& succ, Co
     const u32 NN = task.numeric_words();
     FlatStateStore store(std::max<u32>(1, task.words()), 16, NN);
     Nodes nodes;
-    const auto holding = ctl.hold([&] { return store.bytes() + nodes.bytes(); });
     const detail::DisposeOnExit drop(store, nodes);  // however the search ends
     const State& s0 = ctl.start_state();
     store.insert(s0.view());
@@ -322,6 +321,10 @@ BrfsResult run_flat(const Task& task, const BrfsOptions& o, Successors& succ, Co
     [[maybe_unused]] bool truncated = false;
     if constexpr (Ordered)
         lo = search::detail::LayerOrderer(task, o.layers);
+    // what the search holds (max_bytes, memory_bytes): the store and the nodes, and an ordered layer with its
+    // ordering's buffers
+    auto held = [&] { return store.bytes() + nodes.bytes() + order.capacity() * sizeof(u32) + lo.bytes(); };
+    const auto holding = ctl.hold(held);
     for (; pos < store.size() && store.size() < o.max_states; ++pos)
     {
         if (!ctl.keep_going(r, store.size()))
@@ -415,7 +418,7 @@ BrfsResult run_flat(const Task& task, const BrfsOptions& o, Successors& succ, Co
     r.exhausted = pos == store.size();  // every stored state expanded (stop_at_goal stops before)
     r.states = store.size();
     r.words = store.stride();
-    r.memory_bytes = store.bytes() + nodes.bytes();
+    r.memory_bytes = held();
     if (o.fingerprint)
         for (u32 i = 0; i < store.size(); ++i)
             r.fingerprint ^= brfs_fingerprint_term(i, task.canonical_hash(store[StateId{i}]));
@@ -437,7 +440,6 @@ BrfsResult run_chunked(const Task& task, const BrfsOptions& o, Successors& succ,
     const u32 NN = task.numeric_words();
     ChunkedStateStore store(std::max<u32>(1, task.words()), NN);
     Nodes nodes;
-    const auto holding = ctl.hold([&] { return store.bytes() + nodes.bytes(); });
     const detail::DisposeOnExit drop(store, nodes);  // however the search ends
     const State& s0 = ctl.start_state();
     store.insert(s0.view());
@@ -458,6 +460,10 @@ BrfsResult run_chunked(const Task& task, const BrfsOptions& o, Successors& succ,
     [[maybe_unused]] bool truncated = false;
     if constexpr (Ordered)
         lo = search::detail::LayerOrderer(task, o.layers);
+    // what the search holds (max_bytes, memory_bytes): the store and the nodes, and an ordered layer with its
+    // ordering's buffers
+    auto held = [&] { return store.bytes() + nodes.bytes() + order.capacity() * sizeof(u32) + lo.bytes(); };
+    const auto holding = ctl.hold(held);
     for (; pos < store.size() && store.size() < o.max_states; ++pos)
     {
         if (!ctl.keep_going(r, store.size()))
@@ -572,7 +578,7 @@ BrfsResult run_chunked(const Task& task, const BrfsOptions& o, Successors& succ,
     r.exhausted = pos == store.size();  // every stored state expanded (stop_at_goal stops before)
     r.states = store.size();
     r.words = store.words();
-    r.memory_bytes = store.bytes() + nodes.bytes();
+    r.memory_bytes = held();
     if (o.fingerprint)
     {
         std::vector<u64> w(store.words());
@@ -615,7 +621,6 @@ BrfsResult run_beam(const Task& task, const BrfsOptions& o, u32 T, Control& ctl)
             return Store(std::max<u32>(1, task.words()), NN);
     }();
     Nodes nodes;
-    const auto holding = ctl.hold([&] { return store.bytes() + nodes.bytes(); });
     const detail::DisposeOnExit drop(store, nodes);  // however the search ends
     const State& s0 = ctl.start_state();
     store.insert(s0.view());
@@ -667,6 +672,16 @@ BrfsResult run_beam(const Task& task, const BrfsOptions& o, u32 T, Control& ctl)
     std::vector<Ref> refs;
     u64 layer_transitions = 0;
     std::vector<u64> cur, curnum, next;
+    // what the search holds (max_bytes, memory_bytes): the store and the nodes, the layer with its keys and its
+    // ordering's buffers, and the members' candidates with their ranking
+    auto held = [&]
+    {
+        return store.bytes() + nodes.bytes() + (order.capacity() + keys.capacity()) * sizeof(u32) + lo.bytes() +
+               team.bytes() + exps.capacity() * sizeof(Expansion) + ranked.capacity() * sizeof(LayerOrderer::Ranked) +
+               refs.capacity() * sizeof(Ref);
+    };
+    const auto holding = ctl.hold(held);
+    const bool limited_memory = o.max_bytes != ~u64{0};
 
     // phase 1, on member t: the expansion of order[i]
     auto expand_one = [&](u32 t, usize i)
@@ -691,11 +706,14 @@ BrfsResult run_beam(const Task& task, const BrfsOptions& o, u32 T, Control& ctl)
         if constexpr (!flat)
             mscratch[t].ids.resize(store.chunks_per_state());
         u32 transitions = 0;  // counted on this thread's stack: the members' Expansions share cache lines
-        auto due = [&] { return (ctl.timed() && Clock::now() >= ctl.deadline()) || o.cancel.requested(); };
+        auto due = [&]
+        {
+            return (ctl.timed() && Clock::now() >= ctl.deadline()) || o.cancel.requested() || team.out_of_memory(t);
+        };
         const bool whole = sc.generate_polled<true>(
             [&](u32 s, const ObjectId* b, const Delta& d) -> bool
             {
-                if ((transitions + 1) % search::k_check_transitions == 0 && due())
+                if (team.check_due(t) && due())
                     return false;
                 const u32 seq = transitions++;
                 const u32 nn = apply_delta(cv.w, cv.nw, d, nx);
@@ -719,7 +737,7 @@ BrfsResult run_beam(const Task& task, const BrfsOptions& o, u32 T, Control& ctl)
                 return true;
             },
             due, witness, canonical);  // also while a schema's bindings are sorted
-        x.interrupted = whole ? 0 : 1;  // the time or the token
+        x.interrupted = whole ? 0 : 1;  // the time, the token or the memory
         x.transitions = transitions;
         x.count = cs.size() - x.first;
         if (relaxed)
@@ -895,6 +913,7 @@ BrfsResult run_beam(const Task& task, const BrfsOptions& o, u32 T, Control& ctl)
         for (usize a = 0; a < L && !stop; a += B)
         {
             const usize bend = std::min(L, a + B);
+            team.budget(limited_memory ? held() - team.bytes() : 0, o.max_bytes);
             team.for_each(bend - a, 1, [&](u32 t, usize i) { expand_one(t, a + i); });
             for (usize i = a; i < bend; ++i)
             {
@@ -938,7 +957,7 @@ BrfsResult run_beam(const Task& task, const BrfsOptions& o, u32 T, Control& ctl)
         r.words = store.stride();
     else
         r.words = store.words();
-    r.memory_bytes = store.bytes() + nodes.bytes();
+    r.memory_bytes = held();
     if (o.fingerprint)
     {
         std::vector<u64> w, num;

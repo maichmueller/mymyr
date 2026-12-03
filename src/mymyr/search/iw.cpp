@@ -287,8 +287,34 @@ void run_pass(Context& c, StateView root, const GoalTest& goal, const PassSpec& 
     std::vector<u8> closed;
     usize lpos = 0;
     bool truncated = false;
+
+    // the successor order's buffer (drive below): the transitions of one expansion
+    std::vector<Action> buf_actions;
+    u64 buf_binding_bytes = 0;  // the bindings of buf_actions, each in an allocation of its own
+    std::vector<SlotId> buf_slots;
+    std::vector<u64> buf_num;
+    std::vector<std::array<u32, 3>> buf_ranges;  // (first slot, adds, dels)
+    std::vector<u32> order, perm;
+    std::vector<u8> taken;
+
+    // The beam's layer step on c.team (beam_detail.hpp, step_layer below): the members' expansions and the ranking
+    // of a relaxed beam's candidates.
+    BeamTeam* const team = c.team.get();  // null on the slow path (Context)
+    const bool relaxed = team && lo->relaxed();
+    std::vector<Expansion> exps;
+    const u32 members = team ? team->size() : 0;
+    struct Ref
+    {
+        u32 member, cand, parent;
+    };
+    std::vector<LayerOrderer::Ranked> ranked;
+    std::vector<Ref> refs;
+    std::vector<u32> keys;
+
     // what the pass holds (Budget::max_bytes, the pass's memory_bytes): the novelty table (and the IW(1) action
-    // filter) and the nodes: the tree, the seen states and the layers
+    // filter); the nodes: the tree, the seen states, the layers and their ordering's buffers; the buffers of an
+    // expansion and of the layer step (the successor order's buffer, the members' candidates and their ranking); and
+    // a recorded tree, with the dense rows and columns its export will allocate (TreeSink::export_bytes)
     auto table_bytes = [&]() -> u64
     {
         u64 b = table ? table->bytes() : 0;
@@ -298,9 +324,21 @@ void run_pass(Context& c, StateView root, const GoalTest& goal, const PassSpec& 
     };
     auto node_bytes = [&]() -> u64
     {
-        return tree.bytes() + seen.bytes() + (layer.capacity() + next_layer.capacity()) * sizeof(u32) + closed.capacity();
+        u64 b = tree.bytes() + seen.bytes() + (layer.capacity() + next_layer.capacity()) * sizeof(u32) + closed.capacity() +
+                (lo ? lo->bytes() : 0);
+        if constexpr (Slow)
+            b += buf_actions.capacity() * sizeof(Action) + buf_binding_bytes + buf_slots.capacity() * sizeof(SlotId) +
+                 buf_num.capacity() * sizeof(u64) + buf_ranges.capacity() * sizeof(std::array<u32, 3>) +
+                 (order.capacity() + perm.capacity()) * sizeof(u32) + taken.capacity();
+        if (team)
+            b += team->bytes() + exps.capacity() * sizeof(Expansion) + ranked.capacity() * sizeof(LayerOrderer::Ranked) +
+                 refs.capacity() * sizeof(Ref) + keys.capacity() * sizeof(u32);
+        if (sink)
+            b += sink->bytes() + sink->export_bytes(tree.size(), tree.stride()) + c.kept_tree_bytes;
+        return b;
     };
     auto held = [&] { return table_bytes() + node_bytes(); };
+    const bool limited_memory = budget.max_bytes != std::numeric_limits<u64>::max();
     // an entry of the next layer; false stops the expansion (the next layer is full)
     auto enter = [&](u32 node) -> bool
     {
@@ -352,12 +390,6 @@ void run_pass(Context& c, StateView root, const GoalTest& goal, const PassSpec& 
 
     // Runs process(schema, binding, delta) -> bool over the transitions of the prepared state: in generation order,
     // or (IwOptions::successor_order, slow path only) buffered and reordered by the hook.
-    std::vector<Action> buf_actions;
-    std::vector<SlotId> buf_slots;
-    std::vector<u64> buf_num;
-    std::vector<std::array<u32, 3>> buf_ranges;  // (first slot, adds, dels)
-    std::vector<u32> order, perm;
-    std::vector<u8> taken;
     // inside an expansion: the time and the token (true stops the pass)
     auto interrupted = [&]() -> bool
     {
@@ -387,6 +419,7 @@ void run_pass(Context& c, StateView root, const GoalTest& goal, const PassSpec& 
             if (o.successor_order)
             {
                 buf_actions.clear();
+                buf_binding_bytes = 0;
                 buf_slots.clear();
                 buf_num.clear();
                 buf_ranges.clear();
@@ -397,6 +430,7 @@ void run_pass(Context& c, StateView root, const GoalTest& goal, const PassSpec& 
                         if (++buffered % k_check_transitions == 0 && interrupted())
                             return false;
                         buf_actions.emplace_back(SchemaId{s}, std::vector<ObjectId>(b, b + succ.arity(s)));
+                        buf_binding_bytes += buf_actions.back().binding.capacity() * sizeof(ObjectId);
                         if (NN)
                             buf_num.insert(buf_num.end(), d.num, d.num + NN);
                         buf_ranges.push_back({static_cast<u32>(buf_slots.size()), static_cast<u32>(d.add.size()), static_cast<u32>(d.del.size())});
@@ -495,10 +529,6 @@ void run_pass(Context& c, StateView root, const GoalTest& goal, const PassSpec& 
     // the batch starts (one that fails it fails the marking test too, as the table only grows), and the serial step
     // is replayed over them. Relaxed: every layer, with the selection of RelaxedSurvivorsOnly over the scored
     // candidates of the whole layer.
-    BeamTeam* const team = c.team.get();  // null on the slow path (Context)
-    const bool relaxed = team && lo->relaxed();
-    std::vector<Expansion> exps;
-    const u32 members = team ? team->size() : 0;
     // a member's scratch, on cache lines of its own: the member writes it for every transition
     struct alignas(64) Scratch
     {
@@ -507,13 +537,6 @@ void run_pass(Context& c, StateView root, const GoalTest& goal, const PassSpec& 
         std::vector<u32> add;
     };
     std::vector<Scratch> mscratch(members);
-    struct Ref
-    {
-        u32 member, cand, parent;
-    };
-    std::vector<LayerOrderer::Ranked> ranked;
-    std::vector<Ref> refs;
-    std::vector<u32> keys;
     u64 layer_transitions = 0;  // relaxed: transitions of the layer so far (the generation positions)
     bool preselected = false;   // relaxed: next_layer was selected while it was built
 
@@ -557,8 +580,9 @@ void run_pass(Context& c, StateView root, const GoalTest& goal, const PassSpec& 
         sc.generate<true>(
             [&](u32 s, const ObjectId* b, const Delta& d) -> bool
             {
-                // the time and the token: the pop of this entry then stops the pass (both stay set once set)
-                if ((transitions + 1) % k_check_transitions == 0 && (c.out_of_time() || cancel.requested()))
+                // the time, the token and the memory: the pop of this entry then stops the pass (each stays set once
+                // set: the candidates only grow until then)
+                if (team->check_due(t) && (c.out_of_time() || cancel.requested() || team->out_of_memory(t)))
                 {
                     x.interrupted = 1;
                     return false;
@@ -778,6 +802,7 @@ void run_pass(Context& c, StateView root, const GoalTest& goal, const PassSpec& 
         for (usize a = 0; a < L; a += B)
         {
             const usize bend = std::min(L, a + B);
+            team->budget(limited_memory ? held() - team->bytes() : 0, budget.max_bytes);
             team->for_each(bend - a, 1, [&](u32 t, usize i) { expand_one(t, a + i); });
             for (usize i = a; i < bend; ++i)
             {
@@ -1156,7 +1181,7 @@ void run_pass(Context& c, StateView root, const GoalTest& goal, const PassSpec& 
             sink->selected(next_layer, {});
         tree.release(*sink);
         st.tree = sink->finish(succ, goal);
-        out.node_bytes = std::max(out.node_bytes, tree_bytes(*st.tree));
+        out.node_bytes = std::max(out.node_bytes, tree_bytes(*st.tree) + c.kept_tree_bytes);
     }
     st.seconds = seconds_since(t0);
 }
@@ -1183,6 +1208,8 @@ IwResult run_ladder(Context& c, StateView root, const GoalTest& goal, u32 max_wi
         add_pass(r.stats, p);
         c.spent_expanded += p.expanded;
         c.spent_states += p.stats().states;
+        if (p.tree)
+            c.kept_tree_bytes += tree_bytes(*p.tree);
         if (c.observer)
             c.observer->on_pass(p.width, p.stats());
     };

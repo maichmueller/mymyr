@@ -261,7 +261,7 @@ bool Context::check_memory()
         return true;
     if (!held)
         throw std::logic_error("mymyr " + r.algorithm + ": the search does not measure its memory (max_bytes)");
-    if (held() < limit)
+    if (held() + buffer_bytes() < limit)
         return true;
     r.status = SearchStatus::OutOfMemory;
     return false;
@@ -289,7 +289,7 @@ void Context::finish(u64 states, u64 bytes)
 {
     r.stats.states = states;
     r.stats.seconds = seconds_since(m_search_t0);
-    r.stats.memory_bytes = bytes;
+    r.stats.memory_bytes = bytes + buffer_bytes();
     if (h)
         r.heuristic = h->stats();
     if (r.status != SearchStatus::Solved)

@@ -54,6 +54,9 @@ public:
     ~SegmentedArena() { release(); }
 
     [[nodiscard]] u64 size() const noexcept { return m_size; }
+    /// The largest size the arena has had since its segments were allocated: clear() keeps the segments, and with them
+    /// the pages that were filled, so this is what the arena holds in memory, and size() what is in use.
+    [[nodiscard]] u64 touched() const noexcept { return std::max(m_touched, m_size); }
     [[nodiscard]] bool empty() const noexcept { return m_size == 0; }
     [[nodiscard]] u64 base() const noexcept { return u64{1} << m_base_log; }
     /// Elements in the allocated segments.
@@ -140,7 +143,12 @@ public:
         }
     }
 
-    void clear() noexcept { m_size = 0; }  // keeps the segments for reuse
+    /// Empties the arena; keeps the segments for reuse (touched() keeps counting what they were filled with).
+    void clear() noexcept
+    {
+        m_touched = touched();
+        m_size = 0;
+    }
 
     [[nodiscard]] u64 segment_size(u32 k) const noexcept { return base() << k; }
     [[nodiscard]] u64 segment_start(u32 k) const noexcept { return ((u64{1} << k) - 1) << m_base_log; }
@@ -169,17 +177,20 @@ private:
                 m_seg[k] = nullptr;
             }
         m_size = 0;
+        m_touched = 0;
     }
     void swap(SegmentedArena& o) noexcept
     {
         std::swap(m_seg, o.m_seg);
         std::swap(m_size, o.m_size);
+        std::swap(m_touched, o.m_touched);
         std::swap(m_base_log, o.m_base_log);
         std::swap(m_mr, o.m_mr);
     }
 
     std::array<T*, k_max_segments> m_seg{};
     u64 m_size = 0;
+    u64 m_touched = 0;  // the largest size before the last clear()
     u32 m_base_log = 12;
     MemoryResource* m_mr = host_memory();
 };
