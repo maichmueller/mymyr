@@ -15,8 +15,15 @@
 // declaration order in the domain, and the numeric relations follow it, sorted by name: their ids are the last ones, so
 // a schema without numeric functions has the ids it would have without that lane. State relations carry the plain
 // predicate name.
+//
+// A schema can also be the binding of a relation definition (EncodingSpec, spec.hpp) to a domain: its relations are the
+// preset's 0.3 relations (if the definition extends one) and the definition's own relations, of lane Custom, sorted
+// together by name with the numeric relations last. Such a custom schema allocates an entity role and a slot role
+// `<collection>_slot` for each collection of the definition, after the built-in codes, in bytewise name order within
+// each namespace. Binding an unchanged preset gives the preset's 0.3 schema.
 
 #include "mymyr/encoding/options.hpp"
+#include "mymyr/encoding/spec.hpp"
 #include "mymyr/rl/task_table.hpp"
 
 #include <array>
@@ -102,6 +109,7 @@ enum class Lane : u8
     Sibling,          // the sibling relation of a horizon
     Cousin,           // the cousin relation of a horizon
     Numeric,          // the ground terms of a numeric function, each with a value of the state
+    Custom,           // a relation of a definition (EncodingSchema::custom_relation describes it)
 };
 
 [[nodiscard]] std::string_view to_string(Lane lane) noexcept;
@@ -170,6 +178,32 @@ inline constexpr std::array<std::string_view, 5> k_target_group_names = {"goal",
     return k_target_group_names[static_cast<usize>(group)];
 }
 
+/// The most codes of each role namespace (entity roles, slot roles, target groups): their codes are u8.
+inline constexpr u32 k_max_role_codes = 256;
+
+/// How a custom relation's tuples are made, resolved against a domain.
+struct CustomRelation
+{
+    u32 relation = 0;  // SpecProgram::relations index
+    u32 producer = 0;  // SpecProgram::operators index of its source
+};
+
+/// A domain's resolution of an operator of a definition that reads facts (SpecOp::StateFacts, InputFacts, and the
+/// operands of Difference and Intersection): the domain predicate and its kind.
+struct ResolvedFacts
+{
+    i32 predicate = -1;  // DomainSignature::predicates id; -1 for an operator that reads no predicate
+    PredicateKind kind = PredicateKind::Fluent;
+};
+
+/// The codes of a definition's collection in a custom schema.
+struct CustomCollection
+{
+    u32 collection = 0;  // SpecProgram::collections index
+    u8 entity_role = 0;  // the role of its entities (EncodingSchema::entity_role_names)
+    u8 slot_role = 0;    // the role of a slot that refers to one of them (EncodingSchema::slot_role_names)
+};
+
 /// One relation of the catalog.
 struct Relation
 {
@@ -201,9 +235,47 @@ public:
                                                                      const FlatOptions& options = {});
     [[nodiscard]] static std::shared_ptr<const EncodingSchema> create(const rl::TaskTable& table,
                                                                      const FlatOptions& options = {});
+    /// Binds the definition `spec` (frozen by the call) to `domain` with the physical options `physical`. An unchanged
+    /// preset gives create(domain, preset options with `physical`). Otherwise the result is a custom schema: the
+    /// preset's relations and the definition's, resolved against the domain (predicates by name, checked against their
+    /// declared arity and kind; mask operands checked to share their slot universe). Throws std::invalid_argument for
+    /// a definition that does not bind: a predicate the domain lacks or has with another arity or kind, masks over
+    /// different slot universes, the facts of a predicate the options leave out (`=` without equality), a relation
+    /// name that is also a preset relation's, more than k_max_role_codes codes in a role namespace, and the physical
+    /// or preset options a custom schema does not support (the Simple output, shared statics, numeric relations).
+    [[nodiscard]] static std::shared_ptr<const EncodingSchema> create(const DomainSignature& domain,
+                                                                     const EncodingSpec& spec,
+                                                                     const PhysicalOptions& physical = {});
+    [[nodiscard]] static std::shared_ptr<const EncodingSchema> create(const rl::TaskTable& table,
+                                                                     const EncodingSpec& spec,
+                                                                     const PhysicalOptions& physical = {});
+    /// The schema of `domain` without any relation: the native part of a custom schema without a preset.
+    [[nodiscard]] static std::shared_ptr<const EncodingSchema> empty(const DomainSignature& domain,
+                                                                    const PhysicalOptions& physical = {});
 
-    /// The options in normal form.
+    /// The options in normal form. Of a custom schema: the preset's options (with every relation family off for a
+    /// definition without a preset) and the physical options of the binding.
     [[nodiscard]] const FlatOptions& options() const noexcept { return m_options; }
+    /// The physical options (PhysicalOptions) of options().
+    [[nodiscard]] PhysicalOptions physical() const noexcept { return physical_options(m_options); }
+
+    /// Whether the schema binds a definition that is not an unchanged preset: it has relations of lane Custom or
+    /// collections, and the encoder needs an executor for them.
+    [[nodiscard]] bool custom() const noexcept { return m_spec != nullptr; }
+    /// The definition a custom schema binds (null for any other schema).
+    [[nodiscard]] const std::shared_ptr<const SpecProgram>& spec() const noexcept { return m_spec; }
+    /// Whether the definition of a custom schema extends a preset (options() then gives the preset's options).
+    [[nodiscard]] bool has_preset() const noexcept { return m_spec && m_spec->preset.has_value(); }
+    /// The custom relation with id `id`, or null for a relation of another lane.
+    [[nodiscard]] const CustomRelation* custom_relation(u32 id) const;
+    /// The resolution of each operator of the definition (SpecProgram::operators), empty for a schema without one.
+    [[nodiscard]] std::span<const ResolvedFacts> resolved_operators() const noexcept { return m_resolved; }
+    /// The codes of each collection of the definition, in SpecProgram::collections order.
+    [[nodiscard]] std::span<const CustomCollection> custom_collections() const noexcept { return m_collections; }
+    /// The relation id of a handle of a definition with this schema's definition fingerprint. Throws
+    /// std::invalid_argument for a handle of another definition (even one whose node index matches) or of another
+    /// kind, and for a schema that binds no definition.
+    [[nodiscard]] u32 find(const RelationHandle& relation) const;
 
     /// The relations, sorted by name (bytewise) and followed by the numeric relations, sorted by name; a relation's id is
     /// its position.
@@ -241,10 +313,12 @@ public:
     /// The predicates that have relations (the distinct ranks).
     [[nodiscard]] u32 num_virtual_predicates() const noexcept { return m_num_virtual_predicates; }
 
-    /// The names of all entity roles and slot roles, indexed by role value. The codes are fixed: the auxiliary role is
-    /// listed whether or not the schema has nullary relations.
-    [[nodiscard]] static std::span<const std::string_view> entity_role_names() noexcept { return k_entity_role_names; }
-    [[nodiscard]] static std::span<const std::string_view> slot_role_names() noexcept { return k_slot_role_names; }
+    /// The names of all entity roles, slot roles and target groups, indexed by code. The built-in codes are fixed (the
+    /// auxiliary role is listed whether or not the schema has nullary relations); a custom schema appends the codes of
+    /// its collections.
+    [[nodiscard]] std::span<const std::string_view> entity_role_names() const noexcept { return m_entity_role_names; }
+    [[nodiscard]] std::span<const std::string_view> slot_role_names() const noexcept { return m_slot_role_names; }
+    [[nodiscard]] std::span<const std::string_view> target_group_names() const noexcept { return m_target_group_names; }
 
     /// Whether a batch of this schema omits `entity_role` and `entity_ref`: the options say `entity_arrays = auto` and
     /// configure nothing that makes an entity of another role than object or auxiliary: no target sources, no predicate
@@ -319,7 +393,8 @@ public:
     [[nodiscard]] std::span<const u32> static_relations() const noexcept { return m_static_relations; }
 
     /// A 64-bit hash of the catalog (names, lanes, arities, slot roles), the rule version, and the options that shape
-    /// the encoded arrays beyond the catalog: the layout, the index type, whether relation_counts and the entity arrays
+    /// the encoded arrays beyond the catalog (of a custom schema: of the catalog, the role names, the definition's
+    /// fingerprint and the kinds of the predicates its operators resolved to, and of no physical option): the layout, the index type, whether relation_counts and the entity arrays
     /// are stored, whether the statics are shared, the target sources, the history lane with its step limit, the horizon
     /// mode and root policy, the outputs and constant labels when they differ from the default (relations only, no
     /// constant labels), and the numeric dtype of a schema that stores numeric values. It does not depend on the
@@ -328,8 +403,16 @@ public:
 
 private:
     EncodingSchema() = default;
+    friend struct SchemaBuilder;
 
     FlatOptions m_options;
+    std::shared_ptr<const SpecProgram> m_spec;
+    std::vector<CustomRelation> m_custom;   // per custom relation, in id order
+    std::vector<u32> m_custom_index;        // per relation: its m_custom entry, or ~0
+    std::vector<ResolvedFacts> m_resolved;
+    std::vector<CustomCollection> m_collections;
+    std::vector<std::string> m_role_storage;  // the custom role names
+    std::vector<std::string_view> m_entity_role_names, m_slot_role_names, m_target_group_names;
     std::vector<Relation> m_relations;
     std::vector<SlotRole> m_roles;
     std::vector<u32> m_role_offsets;

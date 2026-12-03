@@ -1,10 +1,11 @@
 #include "mymyr/encoding/schema.hpp"
 
-#include "mymyr/core/hash.hpp"
+#include "fnv.hpp"
 #include "mymyr/rl/task_arrays.hpp"
 #include "mymyr/task/task.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
 #include <tuple>
@@ -377,36 +378,6 @@ void Catalog::build()
         }
 }
 
-/// FNV-1a over a canonical byte stream: integers as 8 little-endian bytes, strings with their length in front.
-class Hasher
-{
-public:
-    void bytes(const void* data, usize size)
-    {
-        const auto* p = static_cast<const unsigned char*>(data);
-        for (usize i = 0; i < size; ++i)
-        {
-            m_state ^= p[i];
-            m_state *= 0x100000001b3ULL;
-        }
-    }
-    void integer(u64 value)
-    {
-        unsigned char b[8];
-        for (u32 i = 0; i < 8; ++i)
-            b[i] = static_cast<unsigned char>(value >> (8 * i));
-        bytes(b, 8);
-    }
-    void text(std::string_view value)
-    {
-        integer(value.size());
-        bytes(value.data(), value.size());
-    }
-    [[nodiscard]] u64 value() const { return hash::mix64(m_state); }
-
-private:
-    u64 m_state = 0xcbf29ce484222325ULL;
-};
 }
 
 DomainSignature DomainSignature::of(const rl::TaskTable& table)
@@ -480,6 +451,7 @@ std::string_view to_string(Lane lane) noexcept
     case Lane::Sibling: return "sibling";
     case Lane::Cousin: return "cousin";
     case Lane::Numeric: return "numeric";
+    case Lane::Custom: return "custom";
     }
     return "";
 }
@@ -489,35 +461,82 @@ std::shared_ptr<const EncodingSchema> EncodingSchema::create(const rl::TaskTable
     return create(DomainSignature::of(table), options);
 }
 
-std::shared_ptr<const EncodingSchema> EncodingSchema::create(const DomainSignature& domain, const FlatOptions& options)
+/// The steps of building a schema that the 0.3 catalog and a custom schema share.
+struct SchemaBuilder
 {
-    std::shared_ptr<EncodingSchema> schema(new EncodingSchema);
-    schema->m_options = normalized(options);
+    static void check_domain(const DomainSignature& domain, const FlatOptions& options)
     {
-        std::unordered_set<std::string_view> seen;
-        for (const auto& predicate : domain.predicates)
-            if (!seen.insert(predicate.name).second)
-                invalid("the domain has two predicates named '" + predicate.name + "'");
-    }
-
-    if (schema->m_options.horizon.mode != HorizonMode::None &&
-        std::ranges::any_of(domain.functions, [](const auto& f) { return f.kind == DomainSignature::FunctionKind::Fluent; }))
-        invalid("horizon encodings do not encode numeric functions");
-    {
+        {
+            std::unordered_set<std::string_view> seen;
+            for (const auto& predicate : domain.predicates)
+                if (!seen.insert(predicate.name).second)
+                    invalid("the domain has two predicates named '" + predicate.name + "'");
+        }
+        if (options.horizon.mode != HorizonMode::None &&
+            std::ranges::any_of(domain.functions,
+                                [](const auto& f) { return f.kind == DomainSignature::FunctionKind::Fluent; }))
+            invalid("horizon encodings do not encode numeric functions");
         std::unordered_set<std::string_view> seen;
         for (const auto& function : domain.functions)
             if (!seen.insert(function.name).second)
                 invalid("the domain has two functions named '" + function.name + "'");
     }
 
+    /// Sorts the relations (numeric ones last) and fills everything of the schema but the fingerprint and the
+    /// implicit entity rule.
+    static void assemble(EncodingSchema& schema, const DomainSignature& domain, std::vector<Pending> pending,
+                         std::vector<u8> custom = {});
+    static void set_role_names(EncodingSchema& schema);
+    static void hash_legacy(EncodingSchema& schema, const DomainSignature& domain);
+    static std::shared_ptr<const EncodingSchema> bind(const DomainSignature& domain,
+                                                      const std::shared_ptr<const SpecProgram>& program,
+                                                      const PhysicalOptions& physical);
+};
+
+std::shared_ptr<const EncodingSchema> EncodingSchema::create(const DomainSignature& domain, const FlatOptions& options)
+{
+    std::shared_ptr<EncodingSchema> schema(new EncodingSchema);
+    schema->m_options = normalized(options);
+    SchemaBuilder::check_domain(domain, schema->m_options);
     Catalog catalog(domain, schema->m_options);
     catalog.build();
-    std::vector<Pending> pending = catalog.take();
-    std::ranges::sort(pending, {},
-                      [](const Pending& p) { return std::tie(p.numeric, p.relation.name); });
-    for (usize i = 1; i < pending.size(); ++i)
-        if (pending[i].relation.name == pending[i - 1].relation.name)
-            invalid("two relations are named '" + pending[i].relation.name + "'");
+    SchemaBuilder::assemble(*schema, domain, catalog.take());
+    SchemaBuilder::set_role_names(*schema);
+    const FlatOptions& o = schema->m_options;
+    schema->m_implicit_entities = o.entity_arrays == EntityArrays::Auto && o.targets.empty() &&
+                                  !o.predicate_virtual_nodes && !o.include_actions && !o.history &&
+                                  o.horizon.mode == HorizonMode::None;
+    SchemaBuilder::hash_legacy(*schema, domain);
+    return schema;
+}
+
+void SchemaBuilder::assemble(EncodingSchema& target, const DomainSignature& domain, std::vector<Pending> pending,
+                             std::vector<u8> custom)
+{
+    EncodingSchema* schema = &target;
+    custom.resize(pending.size(), 0);
+    std::vector<u32> order(pending.size());
+    for (u32 k = 0; k < order.size(); ++k)
+        order[k] = k;
+    std::ranges::sort(order, {}, [&](u32 k) { return std::tie(pending[k].numeric, pending[k].relation.name); });
+    for (usize i = 1; i < order.size(); ++i)
+    {
+        const Pending& a = pending[order[i - 1]];
+        const Pending& b = pending[order[i]];
+        if (a.relation.name != b.relation.name)
+            continue;
+        if (custom[order[i - 1]] != custom[order[i]])
+            invalid("the relation name '" + b.relation.name + "' of the definition is also the name of a relation of "
+                    "its preset");
+        invalid("two relations are named '" + b.relation.name + "'");
+    }
+    {
+        std::vector<Pending> sorted;
+        sorted.reserve(pending.size());
+        for (u32 k : order)
+            sorted.push_back(std::move(pending[k]));
+        pending = std::move(sorted);
+    }
 
     schema->m_role_offsets.reserve(pending.size() + 1);
     schema->m_role_offsets.push_back(0);
@@ -595,9 +614,12 @@ std::shared_ptr<const EncodingSchema> EncodingSchema::create(const DomainSignatu
         schema->m_constants = domain.constants;
         schema->m_simple_constants = static_cast<u32>(domain.constants.size());
     }
-    schema->m_implicit_entities = o.entity_arrays == EntityArrays::Auto && o.targets.empty() &&
-                                  !o.predicate_virtual_nodes && !o.include_actions && !o.history &&
-                                  o.horizon.mode == HorizonMode::None;
+}
+
+void SchemaBuilder::hash_legacy(EncodingSchema& target, const DomainSignature& domain)
+{
+    EncodingSchema* schema = &target;
+    const FlatOptions& o = schema->m_options;
     Hasher hasher;
     hasher.text("mymyr.encoding.schema");
     hasher.integer(k_schema_version);
@@ -658,7 +680,246 @@ std::shared_ptr<const EncodingSchema> EncodingSchema::create(const DomainSignatu
             hasher.integer(static_cast<u64>(role));
     }
     schema->m_fingerprint = hasher.value();
+}
+
+void SchemaBuilder::set_role_names(EncodingSchema& schema)
+{
+    schema.m_entity_role_names.assign(k_entity_role_names.begin(), k_entity_role_names.end());
+    schema.m_slot_role_names.assign(k_slot_role_names.begin(), k_slot_role_names.end());
+    schema.m_target_group_names.assign(k_target_group_names.begin(), k_target_group_names.end());
+    if (!schema.m_spec)
+        return;
+    // the custom names are stored first: the views point into the storage, which does not change afterwards
+    const SpecProgram& program = *schema.m_spec;
+    schema.m_role_storage.clear();
+    for (const SpecProgram::Collection& c : program.collections)
+        schema.m_role_storage.push_back(c.name);
+    for (const SpecProgram::Collection& c : program.collections)
+        schema.m_role_storage.push_back(c.name + "_slot");
+    const usize n = program.collections.size();
+    std::vector<std::string_view> entities(schema.m_role_storage.begin(), schema.m_role_storage.begin() + n);
+    std::vector<std::string_view> slots(schema.m_role_storage.begin() + n, schema.m_role_storage.end());
+    std::ranges::sort(entities);
+    std::ranges::sort(slots);
+    const auto limit = [](std::string_view what, usize codes)
+    {
+        if (codes > k_max_role_codes)
+            invalid("the schema has " + std::to_string(codes) + " " + std::string(what) + ", more than the " +
+                    std::to_string(k_max_role_codes) + " that a u8 code holds");
+    };
+    limit("entity roles", k_entity_role_names.size() + entities.size());
+    limit("slot roles", k_slot_role_names.size() + slots.size());
+    schema.m_entity_role_names.insert(schema.m_entity_role_names.end(), entities.begin(), entities.end());
+    schema.m_slot_role_names.insert(schema.m_slot_role_names.end(), slots.begin(), slots.end());
+    schema.m_collections.clear();
+    for (u32 c = 0; c < n; ++c)
+    {
+        const auto code = [](std::span<const std::string_view> names, std::string_view name)
+        { return static_cast<u8>(std::ranges::find(names, name) - names.begin()); };
+        schema.m_collections.push_back({c, code(schema.m_entity_role_names, program.collections[c].name),
+                                        code(schema.m_slot_role_names, program.collections[c].name + "_slot")});
+    }
+}
+
+namespace
+{
+/// The options of a custom schema without a preset: no relation family of the 0.3 catalog.
+FlatOptions no_preset_options()
+{
+    FlatOptions o;
+    o.goal_derivations = {};
+    o.include_static = false;
+    o.include_derived = DerivedRelations::None;
+    o.include_numeric = false;
+    o.include_actions = false;
+    return o;
+}
+}  // namespace
+
+std::shared_ptr<const EncodingSchema> SchemaBuilder::bind(const DomainSignature& domain,
+                                                          const std::shared_ptr<const SpecProgram>& program,
+                                                          const PhysicalOptions& physical)
+{
+    std::shared_ptr<EncodingSchema> schema(new EncodingSchema);
+    schema->m_spec = program;
+    if (physical.outputs != Outputs{Output::Relations})
+        invalid("a custom schema stores the relation arrays only: outputs=('relations',)");
+    if (physical.statics == Statics::Shared)
+        invalid("a custom schema repeats the static tuples in every graph: statics='repeat'");
+    schema->m_options = with_physical(program->preset ? normalized(*program->preset) : no_preset_options(), physical);
+    const FlatOptions& o = schema->m_options;
+    check_domain(domain, o);
+
+    std::vector<Pending> pending;
+    if (program->preset)
+    {
+        Catalog catalog(domain, o);
+        catalog.build();
+        pending = catalog.take();
+        if (std::ranges::any_of(pending, [](const Pending& p) { return p.numeric; }))
+            invalid("a custom schema has no numeric relations: extend a preset with include_numeric=False");
+    }
+    const usize preset_relations = pending.size();
+
+    // the operators, resolved against the domain
+    std::unordered_map<std::string_view, u32> by_name;
+    for (u32 p = 0; p < domain.predicates.size(); ++p)
+        by_name.emplace(domain.predicates[p].name, p);
+    const auto kind_name = [](PredicateKind kind)
+    { return kind == PredicateKind::Static ? "static" : kind == PredicateKind::Fluent ? "fluent" : "derived"; };
+    schema->m_resolved.resize(program->operators.size());
+    for (u32 k = 0; k < program->operators.size(); ++k)
+    {
+        const SpecProgram::Operator& op = program->operators[k];
+        ResolvedFacts& out = schema->m_resolved[k];
+        if (op.op == SpecOp::StateFacts || op.op == SpecOp::InputFacts)
+        {
+            const auto found = by_name.find(op.predicate);
+            if (found == by_name.end())
+                invalid("the definition reads " + op.key + ", but the domain has no predicate '" + op.predicate + "'");
+            const DomainSignature::Predicate& p = domain.predicates[found->second];
+            if (p.arity != op.arity)
+                invalid("the definition reads " + op.key + ", but the domain's predicate '" + op.predicate +
+                        "' has arity " + std::to_string(p.arity));
+            if (op.kind && *op.kind != p.kind)
+                invalid("the definition reads " + op.key + ", but the domain's predicate '" + op.predicate + "' is " +
+                        kind_name(p.kind));
+            if (op.op == SpecOp::InputFacts && p.kind != PredicateKind::Fluent)
+                invalid("the definition reads " + op.key + ": state words hold fluent slots, and the domain's "
+                        "predicate '" + op.predicate + "' is " + kind_name(p.kind));
+            out = {static_cast<i32>(found->second), p.kind};
+        }
+        else if (op.op == SpecOp::Difference || op.op == SpecOp::Intersection)
+        {
+            const ResolvedFacts a = schema->m_resolved[op.a], b = schema->m_resolved[op.b];
+            if (a.kind != b.kind)
+                invalid("the masks of " + op.key + " are over different slot universes: " + kind_name(a.kind) +
+                        " and " + kind_name(b.kind) + " slots of '" + op.predicate + "'");
+            if (a.kind == PredicateKind::Static)
+                invalid("the facts of the static predicate '" + op.predicate + "' are rows, not a mask over slots: " +
+                        op.key);
+            out = a;
+        }
+    }
+
+    // the collections' codes, then the custom relations
+    set_role_names(*schema);
+    std::vector<u8> custom(preset_relations, 0);
+    for (u32 r = 0; r < program->relations.size(); ++r)
+    {
+        const SpecProgram::Relation& relation = program->relations[r];
+        Pending p;
+        p.relation.name = relation.name;
+        p.relation.lane = Lane::Custom;
+        for (u32 k = 0; k < relation.slots; ++k)
+        {
+            const SpecProgram::Projection& projection = program->projections[relation.first_projection + k];
+            if (projection.kind == ProjectionKind::Object)
+            {
+                p.roles.push_back(SlotRole::Argument);
+                ++p.relation.logical_arity;
+            }
+            else
+                p.roles.push_back(static_cast<SlotRole>(schema->m_collections[projection.collection].slot_role));
+        }
+        pending.push_back(std::move(p));
+        custom.push_back(1);
+    }
+    assemble(*schema, domain, std::move(pending), std::move(custom));
+    schema->m_custom_index.assign(schema->m_relations.size(), ~u32{0});
+    for (u32 id = 0; id < schema->m_relations.size(); ++id)
+    {
+        if (schema->m_relations[id].lane != Lane::Custom)
+            continue;
+        const u32 r = program->find_relation(schema->m_relations[id].name);
+        schema->m_custom_index[id] = static_cast<u32>(schema->m_custom.size());
+        schema->m_custom.push_back({r, program->relations[r].producer});
+    }
+    // every entity of a graph is an object or the auxiliary entity only without collections and under the preset's rule
+    schema->m_implicit_entities = o.entity_arrays == EntityArrays::Auto && program->collections.empty() &&
+                                  o.targets.empty() && !o.predicate_virtual_nodes && !o.include_actions && !o.history;
+
+    Hasher hasher;
+    hasher.text("mymyr.encoding.custom_schema");
+    hasher.integer(k_schema_version);
+    hasher.integer(program->fingerprint);
+    for (const ResolvedFacts& r : schema->m_resolved)
+        hasher.integer(r.predicate < 0 ? 0xff : static_cast<u64>(r.kind));
+    for (const auto names : {schema->entity_role_names(), schema->slot_role_names(), schema->target_group_names()})
+    {
+        hasher.integer(names.size());
+        for (std::string_view name : names)
+            hasher.text(name);
+    }
+    hasher.integer(schema->m_relations.size());
+    for (u32 id = 0; id < schema->m_relations.size(); ++id)
+    {
+        const Relation& relation = schema->m_relations[id];
+        hasher.text(relation.name);
+        hasher.integer(static_cast<u64>(relation.lane));
+        hasher.integer(relation.arity);
+        for (SlotRole role : schema->slot_roles(id))
+            hasher.integer(static_cast<u64>(role));
+    }
+    schema->m_fingerprint = hasher.value();
     return schema;
+}
+
+std::shared_ptr<const EncodingSchema> EncodingSchema::create(const DomainSignature& domain, const EncodingSpec& spec,
+                                                             const PhysicalOptions& physical)
+{
+    const std::shared_ptr<const SpecProgram>& program = spec.program();
+    if (program->legacy())
+        return create(domain, with_physical(*program->preset, physical));
+    return SchemaBuilder::bind(domain, program, physical);
+}
+
+std::shared_ptr<const EncodingSchema> EncodingSchema::create(const rl::TaskTable& table, const EncodingSpec& spec,
+                                                             const PhysicalOptions& physical)
+{
+    return create(DomainSignature::of(table), spec, physical);
+}
+
+std::shared_ptr<const EncodingSchema> EncodingSchema::empty(const DomainSignature& domain,
+                                                            const PhysicalOptions& physical)
+{
+    std::shared_ptr<EncodingSchema> schema(new EncodingSchema);
+    schema->m_options = with_physical(no_preset_options(), physical);
+    SchemaBuilder::check_domain(domain, schema->m_options);
+    SchemaBuilder::assemble(*schema, domain, {});
+    SchemaBuilder::set_role_names(*schema);
+    Hasher hasher;
+    hasher.text("mymyr.encoding.empty_schema");
+    hasher.integer(k_schema_version);
+    schema->m_fingerprint = hasher.value();
+    return schema;
+}
+
+const CustomRelation* EncodingSchema::custom_relation(u32 id) const
+{
+    if (id >= m_relations.size())
+        throw std::out_of_range("mymyr: encoding: relation id out of range");
+    return m_custom_index.empty() || m_custom_index[id] == ~u32{0} ? nullptr : &m_custom[m_custom_index[id]];
+}
+
+u32 EncodingSchema::find(const RelationHandle& relation) const
+{
+    if (!m_spec)
+        invalid("the schema binds no definition with relation handles: find its relations by name");
+    const u64 fingerprint = definition_fingerprint(relation);
+    if (fingerprint != m_spec->fingerprint)
+    {
+        char text[2][17];
+        std::snprintf(text[0], sizeof text[0], "%016llx", static_cast<unsigned long long>(fingerprint));
+        std::snprintf(text[1], sizeof text[1], "%016llx", static_cast<unsigned long long>(m_spec->fingerprint));
+        invalid("the relation handle '" + relation.key() + "' belongs to another definition (fingerprint " +
+                (fingerprint == 0 ? std::string("none: it is not frozen") : std::string(text[0])) +
+                ") than the schema's (" + text[1] + ")");
+    }
+    const std::optional<u32> id = find(relation.key());
+    if (!id || m_relations[*id].lane != Lane::Custom)
+        invalid("the schema has no custom relation '" + relation.key() + "'");
+    return *id;
 }
 
 std::vector<std::string> EncodingSchema::simple_label_names() const
