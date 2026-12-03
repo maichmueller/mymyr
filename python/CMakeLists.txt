@@ -25,6 +25,7 @@ nanobind_add_module(_core FREE_THREADED NB_STATIC
     src/datasets_bindings.cpp
     src/encoding_bindings.cpp
     src/encoding_jax_bindings.cpp
+    src/encoding_spec_bindings.cpp
 )
 target_link_libraries(_core PRIVATE mymyr::core mymyr::encoding mymyr_warnings)
 # mymyr.Domain, when the loki front end is built (MYMYR_FRONTEND, the default).

@@ -1,4 +1,5 @@
-"""The serialized form of an encoding schema: a plain dictionary of options, catalog, fingerprint and version."""
+"""The serialized form of an encoding schema: a plain dictionary of options (or of a custom schema's relation
+definition and physical options), catalog, fingerprint and version."""
 
 from __future__ import annotations
 
@@ -38,6 +39,13 @@ def _plain(value: Any) -> Any:
 # not have them (as an encoder's pickle leaves them out)
 _WRITTEN_WHEN_ON = ("history_actions", "history_order")
 
+# the options that only choose how a batch is stored: a custom schema's record holds them beside its definition
+_PHYSICAL = ("layout", "index_dtype", "numeric_dtype", "emit_counts", "entity_arrays", "statics", "outputs",
+             "constant_labels")
+
+# the members of a custom schema's record beyond the catalog
+_CUSTOM = (("spec", dict), ("physical", dict), ("roles", dict), ("signature", dict), ("fields", dict))
+
 
 def schema_to_dict(schema: EncodingSchema) -> dict[str, Any]:
     """The serialized form of a schema, a dictionary that ``json`` writes and reads back unchanged:
@@ -53,7 +61,37 @@ def schema_to_dict(schema: EncodingSchema) -> dict[str, Any]:
 
     A schema is a function of a domain and its options, so the record holds no domain: ``schema_from_dict(record,
     table)`` rebuilds the schema over a table of the domain and checks it against the record.
+
+    The record of a custom schema (``schema.custom``: one that binds a relation definition) has, in place of
+    ``options``, the definition and the physical options, and describes the schema's own vocabulary:
+
+    - ``spec``: the definition (``EncodingSpec.to_dict``; its preset's options are part of it);
+    - ``physical``: the physical options (layout, index_dtype, numeric_dtype, emit_counts, entity_arrays, statics,
+      outputs, constant_labels);
+    - ``roles``: the names of its ``entity``, ``slot`` and ``target`` role codes (the built-in ones, then the
+      definition's collections);
+    - ``signature``: ``schema.signature``, the operands and results of an encode call;
+    - ``fields``: the exported fields of each collection, by collection name.
+
+    Its fingerprint covers the definition and the domain's resolution of it, not the physical options.
     """
+    if schema.custom:
+        spec = schema.spec.to_dict()
+        options = schema.options
+        return {
+            "version": schema.version,
+            "spec": spec,
+            "physical": {key: _plain(options[key]) for key in _PHYSICAL},
+            "fingerprint": f"{schema.schema_fingerprint & (2**64 - 1):016x}",
+            "catalog": {key: _plain(getattr(schema, attribute)) for key, attribute in _CATALOG.items()},
+            "roles": {
+                "entity": list(schema.entity_role_names),
+                "slot": list(schema.slot_role_names),
+                "target": list(schema.target_group_names),
+            },
+            "signature": _plain(schema.signature),
+            "fields": {c["name"]: [f["name"] for f in c["fields"]] for c in spec["collections"]},
+        }
     return {
         "version": schema.version,
         "options": {key: value for key, value in _plain(schema.options).items()
@@ -70,7 +108,9 @@ def _bad(message: str) -> ValueError:
 def _check_record(record: Any) -> None:
     if not isinstance(record, Mapping):
         raise _bad(f"a schema record is a dict, not {type(record).__name__}")
-    for key, kind in (("version", int), ("options", dict), ("fingerprint", str), ("catalog", dict)):
+    members = (("version", int), ("fingerprint", str), ("catalog", dict))
+    members += _CUSTOM if "spec" in record else (("options", dict),)
+    for key, kind in members:
         if not isinstance(record.get(key), kind) or isinstance(record.get(key), bool):
             raise _bad(f"the schema record has no {kind.__name__} '{key}'")
     try:
@@ -101,7 +141,9 @@ def _first_difference(recorded: dict[str, list[Any]], rebuilt: dict[str, list[An
 
 def schema_from_dict(record: Mapping[str, Any], table: TaskTable | Any) -> EncodingSchema:
     """The schema that ``record`` (the output of ``schema_to_dict``, also after a JSON round trip) describes, built over
-    ``table`` (a Task, TaskHandle or one-domain TaskTable of the domain it was made for) with the record's options.
+    ``table`` (a Task, TaskHandle or one-domain TaskTable of the domain it was made for) with the record's options
+    (of a custom schema's record: its definition, bound with its physical options; ``schema.spec`` then gives the
+    definition's handles by name and kind, and ``schema.relation_id`` takes them).
 
     Raises ``ValueError`` ("mymyr: encoding: ...") for a malformed record, for a record of another version of the
     catalog rules, and when the schema rebuilt over ``table`` does not have the record's fingerprint or catalog (the
@@ -109,8 +151,12 @@ def schema_from_dict(record: Mapping[str, Any], table: TaskTable | Any) -> Encod
     """
     _check_record(record)
     record = dict(record)
+    custom = "spec" in record
     try:
-        schema = _core.EncodingSchema(table, **record["options"])
+        if custom:
+            schema = _core.EncodingSchema(table, spec=_core.EncodingSpec.from_dict(record["spec"]), **record["physical"])
+        else:
+            schema = _core.EncodingSchema(table, **record["options"])
     except TypeError as error:
         _core.EncodingSchema(table)  # a table that is no table keeps its TypeError
         raise _bad(f"the schema record's options are not options of this build: {error}") from error
@@ -121,6 +167,11 @@ def schema_from_dict(record: Mapping[str, Any], table: TaskTable | Any) -> Encod
         )
     rebuilt = schema_to_dict(schema)
     difference = _first_difference(record["catalog"], rebuilt["catalog"])
+    if custom and not difference:
+        for key, _ in _CUSTOM:
+            if _plain(record[key]) != rebuilt[key]:
+                difference = f"the record's {key} differs from the schema's"
+                break
     if difference or rebuilt["fingerprint"] != record["fingerprint"].lower().rjust(16, "0"):
         raise _bad(
             f"the schema record's fingerprint is {record['fingerprint']}, the schema rebuilt over the table has "

@@ -129,8 +129,10 @@ class SuiteEncoder:
 
     ``SuiteEncoder(suite, encoder=FlatRelationEncoder, **options)`` builds ``encoder(table, **options)`` for the table
     of each domain (``encoder`` is any encoder class that takes a table and options; a ``TaskTable`` is a suite of one
-    domain). ``encoders[d]`` is domain ``d``'s encoder and ``schemas[d]`` its ``EncodingSchema``. The encoder is
-    reentrant like its parts. CUDA rows and task ids are grouped on their device and produce torch batches.
+    domain); ``spec=`` (an ``EncodingSpec``) binds one relation definition to the table of every domain, each with the
+    relation ids of its own domain. ``encoders[d]`` is domain ``d``'s encoder and ``schemas[d]`` its
+    ``EncodingSchema``. The encoder is reentrant like its parts. CUDA rows and task ids are grouped on their device and
+    produce torch batches.
     """
 
     def __init__(self, suite: TaskSuite | TaskTable, encoder: type = _core.FlatRelationEncoder, **options: Any) -> None:

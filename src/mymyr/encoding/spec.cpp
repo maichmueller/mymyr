@@ -11,6 +11,7 @@
 #include <deque>
 #include <mutex>
 #include <set>
+#include <type_traits>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -278,6 +279,16 @@ void check_collection_name(std::string_view name)
 // ------------------------------------------------------------------------------------------------ handles
 
 HandleKind SpecHandle::kind() const { return m_state->at(m_node).kind; }
+std::optional<InputKind> SpecHandle::input_kind() const
+{
+    const SpecNode& node = m_state->at(m_node);
+    return node.kind == HandleKind::Input ? std::optional(node.input_kind) : std::nullopt;
+}
+std::optional<SpecOp> SpecHandle::op() const
+{
+    const SpecNode& node = m_state->at(m_node);
+    return node.kind == HandleKind::View ? std::optional(node.op) : std::nullopt;
+}
 const std::string& SpecHandle::key() const { return m_state->at(m_node).key; }
 EncodingSpec SpecHandle::spec() const { return EncodingSpec(m_state); }
 
@@ -796,6 +807,47 @@ Collection EncodingSpec::collection(std::string_view name) const
 }
 
 SpecHandle EncodingSpec::input(std::string_view name) const { return handle(HandleKind::Input, name); }
+
+template<class H>
+H EncodingSpec::typed(const SpecHandle& handle) const
+{
+    same_definition(m_state, handle.m_state, "the handle");
+    const SpecNode& node = m_state->at(handle.m_node);
+    const auto input = [&](InputKind kind) { return node.kind == HandleKind::Input && node.input_kind == kind; };
+    bool fits = false;
+    std::string_view name;
+    if constexpr (std::is_same_v<H, Facts>)
+        fits = is_mask(node), name = "the facts of a predicate";
+    else if constexpr (std::is_same_v<H, StateWords>)
+        fits = input(InputKind::StateWords), name = "a state-words input";
+    else if constexpr (std::is_same_v<H, ObjectRows>)
+        fits = input(InputKind::ObjectRows), name = "an object-rows input";
+    else if constexpr (std::is_same_v<H, Sequence>)
+        fits = input(InputKind::Sequence), name = "a sequence input";
+    else if constexpr (std::is_same_v<H, Field>)
+        fits = node.kind == HandleKind::Field, name = "a field";
+    else if constexpr (std::is_same_v<H, Pairs>)
+        fits = node.kind == HandleKind::View && node.op == SpecOp::Pairs, name = "the pairs of a sequence";
+    else if constexpr (std::is_same_v<H, Collection>)
+        fits = node.kind == HandleKind::Collection, name = "a collection";
+    else
+    {
+        static_assert(std::is_same_v<H, RelationHandle>);
+        fits = node.kind == HandleKind::Relation, name = "a relation";
+    }
+    if (!fits)
+        invalid("the handle " + node.key + " is not " + std::string(name));
+    return H(handle.m_state, handle.m_node);
+}
+
+template Facts EncodingSpec::typed<Facts>(const SpecHandle&) const;
+template StateWords EncodingSpec::typed<StateWords>(const SpecHandle&) const;
+template ObjectRows EncodingSpec::typed<ObjectRows>(const SpecHandle&) const;
+template Sequence EncodingSpec::typed<Sequence>(const SpecHandle&) const;
+template Field EncodingSpec::typed<Field>(const SpecHandle&) const;
+template Pairs EncodingSpec::typed<Pairs>(const SpecHandle&) const;
+template Collection EncodingSpec::typed<Collection>(const SpecHandle&) const;
+template RelationHandle EncodingSpec::typed<RelationHandle>(const SpecHandle&) const;
 
 // ------------------------------------------------------------------------------------------------ lookup
 

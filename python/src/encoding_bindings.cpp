@@ -1,5 +1,6 @@
 #include "arrays.hpp"
 #include "device_hooks.hpp"
+#include "encoding_spec.hpp"
 #include "py_expansion.hpp"
 #include "py_datasets.hpp"
 #include "py_pool.hpp"
@@ -289,6 +290,7 @@ struct PyFlatEncoder
 {
     TableRef reference;
     nb::object pickle_source;
+    nb::object spec;  // the EncodingSpec the encoder was built from, if any
     std::shared_ptr<const encoding::FlatEncoder> encoder;
     std::mutex pool_mutex;  // guards the idle pools
     struct IdlePools
@@ -656,14 +658,21 @@ enum class HorizonArgs
     "emit_counts"_a = true, "entity_arrays"_a = "always", "statics"_a = "repeat"
 #define MYMYR_ENCODING_DEFAULTS MYMYR_ENCODING_DEFAULTS_BASE, "outputs"_a = nb::make_tuple("relations"), "constant_labels"_a = false
 
+/// The physical options of the keyword arguments: the ones that a relation definition (spec=) leaves to the encoder.
+constexpr std::string_view k_physical_option_names =
+    "layout, index_dtype, numeric_dtype, emit_counts, entity_arrays, statics, outputs and constant_labels";
+
 /// The constructor of the classes that are built from a table and the encoding options (EncodingSchema, the encoders):
-/// the keyword arguments are parsed here once. `make(self, reference, options)` constructs the object.
+/// the keyword arguments are parsed here once. `make(self, reference, options)` constructs the object; with a relation
+/// definition (EncodingSchema and FlatRelationEncoder: spec=), `make(self, reference, options, spec)`, the definition
+/// null without one.
 template<HorizonArgs H, class Py, class... Extra, class Make>
 void define_init(nb::class_<Py, Extra...>& cls, Make make, const char* doc)
 {
     auto construct = [make](Py* self, MYMYR_ENCODING_ARGS, nb::handle horizon_mode, nb::handle root_policy,
                             bool parent_relation, bool sibling_relation, bool cousin_relation, bool history,
-                            nb::handle history_max_steps, bool history_actions, bool history_order)
+                            nb::handle history_max_steps, bool history_actions, bool history_order,
+                            const encoding::EncodingSpec* spec)
     {
         nb::object source = nb::borrow(table);
         if constexpr (H == HorizonArgs::Absent || H == HorizonArgs::Simple || H == HorizonArgs::Optional)
@@ -682,7 +691,17 @@ void define_init(nb::class_<Py, Extra...>& cls, Make make, const char* doc)
             entity_arrays, statics, outputs, constant_labels, horizon_mode, root_policy, parent_relation,
             sibling_relation, cousin_relation, history, history_max_steps, history_actions, history_order,
             H == HorizonArgs::Optional);
-        make(self, reference, options);
+        if constexpr (H == HorizonArgs::Optional || H == HorizonArgs::Absent)
+        {
+            if (spec && !(encoding::logical_options(options) == encoding::logical_options(encoding::FlatOptions{})))
+                throw nb::value_error(("mymyr: encoding: with spec=, the definition gives the relations: pass only "
+                                       "the physical options (" + std::string(k_physical_option_names) +
+                                       "), and extend EncodingSpec.from_legacy(...) for the catalog of other options")
+                                          .c_str());
+            make(self, reference, options, spec);
+        }
+        else
+            make(self, reference, options);
         if constexpr (H == HorizonArgs::Absent || H == HorizonArgs::Simple)
             self->pickle_source = nb::borrow(table);
     };
@@ -693,28 +712,29 @@ void define_init(nb::class_<Py, Extra...>& cls, Make make, const char* doc)
             [construct](Py* self, MYMYR_ENCODING_ARGS, Arg<ann::EncodingHorizonMode> horizon_mode,
                         Arg<ann::EncodingRootPolicy> root_policy, bool parent_relation, bool sibling_relation,
                         bool cousin_relation, bool history, IntArg history_max_steps, bool history_actions,
-                        bool history_order)
+                        bool history_order, std::optional<encoding::EncodingSpec> spec)
             {
                 construct(self, MYMYR_ENCODING_PASS, horizon_mode, root_policy, parent_relation, sibling_relation,
-                          cousin_relation, history, history_max_steps, history_actions, history_order);
+                          cousin_relation, history, history_max_steps, history_actions, history_order,
+                          spec ? &*spec : nullptr);
             },
             "table"_a, nb::kw_only(), MYMYR_ENCODING_DEFAULTS, "horizon_mode"_a = nb::none(),
             "root_policy"_a = nb::none(), "parent_relation"_a = false, "sibling_relation"_a = false,
             "cousin_relation"_a = false, "history"_a = false, "history_max_steps"_a.none() = nb::none(),
-            "history_actions"_a = false, "history_order"_a = false, doc);
+            "history_actions"_a = false, "history_order"_a = false, "spec"_a.none() = nb::none(), doc);
     }
     else if constexpr (H == HorizonArgs::Absent)
     {
         cls.def(
             "__init__",
             [construct](Py* self, MYMYR_ENCODING_ARGS, bool history, IntArg history_max_steps, bool history_actions,
-                        bool history_order)
+                        bool history_order, std::optional<encoding::EncodingSpec> spec)
             {
                 construct(self, MYMYR_ENCODING_PASS, nb::none(), nb::none(), false, false, false, history,
-                          history_max_steps, history_actions, history_order);
+                          history_max_steps, history_actions, history_order, spec ? &*spec : nullptr);
             },
             "table"_a, nb::kw_only(), MYMYR_ENCODING_DEFAULTS, "history"_a = false, "history_max_steps"_a.none() = nb::none(),
-            "history_actions"_a = false, "history_order"_a = false, doc);
+            "history_actions"_a = false, "history_order"_a = false, "spec"_a.none() = nb::none(), doc);
     }
     else if constexpr (H == HorizonArgs::Simple)
     {
@@ -725,7 +745,7 @@ void define_init(nb::class_<Py, Extra...>& cls, Make make, const char* doc)
             {
                 construct(self, MYMYR_ENCODING_PASS_BASE, TextSequenceArg(nb::make_tuple("simple")), constant_labels,
                           nb::none(), nb::none(), false, false, false, history, history_max_steps, history_actions,
-                          history_order);
+                          history_order, nullptr);
             },
             "table"_a, nb::kw_only(), MYMYR_ENCODING_DEFAULTS_BASE, "constant_labels"_a = false, "history"_a = false,
             "history_max_steps"_a.none() = nb::none(), "history_actions"_a = false, "history_order"_a = false, doc);
@@ -747,7 +767,7 @@ void define_init(nb::class_<Py, Extra...>& cls, Make make, const char* doc)
                         bool cousin_relation)
             {
                 construct(self, MYMYR_ENCODING_PASS, horizon_mode, root_policy, parent_relation, sibling_relation,
-                          cousin_relation, false, nb::none(), false, false);
+                          cousin_relation, false, nb::none(), false, false, nullptr);
             },
             "table"_a, nb::kw_only(), "horizon_mode"_a.none(), MYMYR_ENCODING_DEFAULTS, "root_policy"_a = nb::none(),
             "parent_relation"_a = false, "sibling_relation"_a = false, "cousin_relation"_a = false, doc);
@@ -769,7 +789,7 @@ void define_init(nb::class_<Py, Extra...>& cls, Make make, const char* doc)
                         bool cousin_relation)
             {
                 construct(self, MYMYR_ENCODING_PASS, horizon_mode, root_policy, parent_relation, sibling_relation,
-                          cousin_relation, false, nb::none(), false, false);
+                          cousin_relation, false, nb::none(), false, false, nullptr);
             },
             "table"_a, nb::kw_only(), "horizon_mode"_a.none() = "full", MYMYR_ENCODING_DEFAULTS,
             "root_policy"_a = "encode_only", "parent_relation"_a = true, "sibling_relation"_a = false,
@@ -784,12 +804,40 @@ void define_init(nb::class_<Py, Extra...>& cls, Make make, const char* doc)
             {
                 const nb::str fixed_mode(H == HorizonArgs::Transition ? "full" : "delta");
                 construct(self, MYMYR_ENCODING_PASS, fixed_mode, root_policy, parent_relation, false, false, false,
-                          nb::none(), false, false);
+                          nb::none(), false, false, nullptr);
             },
             "table"_a, nb::kw_only(), MYMYR_ENCODING_DEFAULTS, "root_policy"_a = "exclude", "parent_relation"_a = false,
             doc);
     }
 }
+/// EncodingSpec.from_legacy: the definition of the catalog of the keyword options of EncodingSchema (without a table).
+void define_spec_from_legacy(nb::module_& module)
+{
+    module.def(
+        "_spec_from_legacy",
+        [](TextSequenceArg goal_derivations, IntArg max_goal_level, Arg<ann::EncodingRepeatedLiterals> repeated_literals,
+           bool include_static, Arg<ann::EncodingIncludeDerived> include_derived, bool include_numeric,
+           Arg<ann::EncodingNullary> nullary, bool equality, bool predicate_virtual_nodes, bool include_actions,
+           TextSequenceArg target_sources, Arg<ann::EncodingLayout> layout, Arg<ann::EncodingIndexDtype> index_dtype,
+           Arg<ann::EncodingNumericDtype> numeric_dtype, bool emit_counts, Arg<ann::EncodingEntityArrays> entity_arrays,
+           Arg<ann::EncodingStatics> statics, TextSequenceArg outputs, bool constant_labels,
+           Arg<ann::EncodingHorizonMode> horizon_mode, Arg<ann::EncodingRootPolicy> root_policy, bool parent_relation,
+           bool sibling_relation, bool cousin_relation, bool history, IntArg history_max_steps, bool history_actions,
+           bool history_order)
+        {
+            return encoding::EncodingSpec::from_legacy(schema_options(
+                max_goal_level, repeated_literals, include_static, include_derived, include_numeric, nullary, equality,
+                predicate_virtual_nodes, include_actions, goal_derivations, target_sources, layout, index_dtype,
+                numeric_dtype, emit_counts, entity_arrays, statics, outputs, constant_labels, horizon_mode, root_policy,
+                parent_relation, sibling_relation, cousin_relation, history, history_max_steps, history_actions,
+                history_order, true));
+        },
+        nb::kw_only(), MYMYR_ENCODING_DEFAULTS, "horizon_mode"_a = nb::none(), "root_policy"_a = nb::none(),
+        "parent_relation"_a = false, "sibling_relation"_a = false, "cousin_relation"_a = false, "history"_a = false,
+        "history_max_steps"_a.none() = nb::none(), "history_actions"_a = false, "history_order"_a = false,
+        "The definition of the catalog of the keyword options (EncodingSpec.from_legacy).");
+}
+
 #undef MYMYR_ENCODING_ARGS_BASE
 #undef MYMYR_ENCODING_ARGS
 #undef MYMYR_ENCODING_PASS_BASE
@@ -969,12 +1017,28 @@ void define_schema_properties(nb::class_<Py>& cls, SchemaOf schema_of)
             "What a batch stores: 'relations' (the relation_* arrays) and/or 'simple' (the Simple graph).")
         .def_prop_ro(
             "target_group_names",
-            [](const Py&)
+            [schema_of](const Py& self)
             {
-                return std::vector<std::string>(encoding::k_target_group_names.begin(),
-                                                encoding::k_target_group_names.end());
+                const auto names = schema_of(self).target_group_names();
+                return std::vector<std::string>(names.begin(), names.end());
             },
             "The target groups: the group code of a target is its index.")
+        .def_prop_ro(
+            "custom", [schema_of](const Py& self) { return schema_of(self).custom(); },
+            "Whether the schema binds a relation definition that is not an unchanged preset (EncodingSpec): its "
+            "relations of lane 'custom' and its collections need the definition's executors to be encoded.")
+        .def_prop_ro(
+            "spec", [schema_of](const Py& self) { return spec_of(schema_of(self)); },
+            "The relation definition of the schema (EncodingSpec, frozen): the one a custom schema binds, restored "
+            "from its canonical form (its handles have the definition's identity: relation_id takes them), the "
+            "preset of the options of any other flat schema, None for a horizon schema.")
+        .def_prop_ro(
+            "signature", [schema_of](const Py& self) { return signature_dict(schema_of(self)); },
+            "The logical call signature of the schema: {'operands': [...], 'results': [...], 'size_words': [...]}, "
+            "one dict per array (name, dtype, extents as symbols, row_axis, optional) in call order: the operands an "
+            "encode call reads (the states, task ids, derived words, the row goals, subgoal layers and history steps "
+            "the schema has, then the definition's inputs by name) and the results it writes (the batch arrays, then "
+            "per collection its offsets, entities and fields, then the size words). None for a horizon schema.")
         .def_prop_ro(
             "schema_fingerprint", [schema_of](const Py& self) { return schema_of(self).fingerprint(); },
             "A 64-bit hash of the catalog and the options that shape the output; stable across processes and builds.")
@@ -991,7 +1055,13 @@ void define_schema_properties(nb::class_<Py>& cls, SchemaOf schema_of)
                     throw nb::key_error(("mymyr: encoding: no relation named '" + name + "'").c_str());
                 return *id;
             },
-            "name"_a, "The id of the relation with this name. Raises KeyError for an unknown name.");
+            "name"_a, "The id of the relation with this name. Raises KeyError for an unknown name.")
+        .def(
+            "relation_id",
+            [schema_of](const Py& self, const encoding::RelationHandle& relation) { return schema_of(self).find(relation); },
+            "relation"_a,
+            "The id of the relation of a relation definition's handle. The handle must be of a definition with this "
+            "schema's definition fingerprint (the bound one, or one equal to it); raises ValueError otherwise.");
 }
 
 // ------------------------------------------------------------------------------------------------ encoding
@@ -2185,11 +2255,21 @@ void define_reduce(nb::class_<Py, Extra...>& cls, const char* class_name)
         {
             const encoding::FlatOptions& o = self.encoder->schema().options();
             nb::dict options = options_dict(o);
+            if (self.encoder->schema().custom())
+            {
+                // a custom encoder: its definition and the physical options
+                nb::dict physical;
+                for (const char* key : {"layout", "index_dtype", "numeric_dtype", "emit_counts", "entity_arrays",
+                                        "statics", "outputs", "constant_labels"})
+                    physical[key] = options[key];
+                physical["spec"] = self.spec.is_valid() ? self.spec : spec_of(self.encoder->schema());
+                options = physical;
+            }
             // the options of history actions are left out while they are off, so that the pickle of an encoder
             // without them loads in a build that does not have them
-            if (!o.history_actions)
+            if (!o.history_actions && options.contains("history_actions"))
                 nb::del(options["history_actions"]);
-            if (!o.history_order)
+            if (!o.history_order && options.contains("history_order"))
                 nb::del(options["history_order"]);
             return nb::make_tuple(nb::module_::import_("mymyr._pickle").attr("_restore_flat_encoder"),
                                   nb::make_tuple(class_name,
@@ -2242,7 +2322,27 @@ void define_encoder_common(nb::class_<Py, Extra...>& cls, const char* class_name
             "batch"_a, "graph"_a,
             "A readable view of graph `graph` of `batch`: a GraphDescription with its entities (role and name, in entity "
             "order) and, for each relation that has tuples, the tuples as tuples of entity names; `str(description)` "
-            "prints it.");
+            "prints it.")
+        .def_prop_ro(
+            "spec",
+            [](const Py& self)
+            {
+                return self.spec.is_valid() ? nb::typed<nb::object, std::optional<encoding::EncodingSpec>>(self.spec)
+                                            : spec_of(self.encoder->schema());
+            },
+            "The relation definition of the encoder: the EncodingSpec it was built from (spec=), or the preset of its "
+            "options.")
+        .def(
+            "explain",
+            [](const Py& self)
+            {
+                return nb::typed<nb::object, ann::EncodingExplanation>(
+                    nb::module_::import_("mymyr.encoding._spec")
+                        .attr("_explanation")(explanation_dict(self.encoder->context())));
+            },
+            "What the encoder does with its schema over its table (an Explanation): per relation its source, slots, "
+            "native operator and the bound on its tuples per graph, the inputs a call supplies, and how many "
+            "instances need derived words.");
     define_reduce(cls, class_name);
 }
 
@@ -3058,6 +3158,8 @@ nb::typed<nb::tuple, ann::Any, ann::Any> named_history_actions(LiteralSourceArg 
 void bind_encoding(nb::module_& parent)
 {
     nb::module_ module = parent.def_submodule("_encoding", "Native classical relational encodings");
+    bind_encoding_spec(module);
+    define_spec_from_legacy(module);
 
     nb::enum_<encoding::LiteralKind>(module, "LiteralKind", nb::is_arithmetic(),
                                      "What decides the truth of a ground atom in an instance's states (literal_slots).")
@@ -3120,8 +3222,13 @@ void bind_encoding(nb::module_& parent)
         k_option_doc + k_horizon_option_doc;
     define_init<HorizonArgs::Optional>(
         schema_class,
-        [](PyEncodingSchema* self, const TableRef& reference, const encoding::FlatOptions& options)
-        { new (self) PyEncodingSchema{encoding::EncodingSchema::create(*reference.table, options)}; },
+        [](PyEncodingSchema* self, const TableRef& reference, const encoding::FlatOptions& options,
+           const encoding::EncodingSpec* spec)
+        {
+            new (self) PyEncodingSchema{
+                spec ? encoding::EncodingSchema::create(*reference.table, *spec, encoding::physical_options(options))
+                     : encoding::EncodingSchema::create(*reference.table, options)};
+        },
         schema_doc.c_str());
     define_schema_properties(schema_class,
                              [](const PyEncodingSchema& self) -> const encoding::EncodingSchema& { return *self.schema; });
@@ -3225,8 +3332,15 @@ void bind_encoding(nb::module_& parent)
         k_option_doc;
     define_init<HorizonArgs::Absent>(
         encoder_class,
-        [](PyFlatEncoder* self, const TableRef& reference, const encoding::FlatOptions& options)
-        { new (self) PyFlatEncoder{reference, encoding::FlatEncoder::create(reference.table, options)}; },
+        [](PyFlatEncoder* self, const TableRef& reference, const encoding::FlatOptions& options,
+           const encoding::EncodingSpec* spec)
+        {
+            new (self) PyFlatEncoder{
+                reference, spec ? encoding::FlatEncoder::create(reference.table, *spec, encoding::physical_options(options))
+                                : encoding::FlatEncoder::create(reference.table, options)};
+            if (spec)
+                self->spec = nb::cast(*spec);
+        },
         encoder_doc.c_str());
     define_encoder_common(encoder_class, "FlatRelationEncoder");
     module.def(

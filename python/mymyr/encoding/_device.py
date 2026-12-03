@@ -124,6 +124,13 @@ class _Layout:
         options = encoder.options
         numeric_relations = encoder.relation_lanes.count("numeric")
         # the refusals of the device encoder (DeviceEncoder::check_schema), also where the build has no CUDA backend
+        if encoder.custom:
+            first = encoder.relation_names[encoder.relation_lanes.index("custom")]
+            raise _error(
+                "encoding a custom relation definition needs its CUDA executor, which this build does not have (the "
+                f"schema's first custom relation is '{first}'); binding, explain() and the schema records work "
+                "without it"
+            )
         if numeric_relations and "simple" in options["outputs"]:
             raise _error("the device does not encode Simple with numeric relations")
         if options["horizon_mode"] is not None and "simple" in options["outputs"]:

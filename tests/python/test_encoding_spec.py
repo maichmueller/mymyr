@@ -1,0 +1,371 @@
+"""Relation definitions of the flat encoder (EncodingSpec): declaring them from typed handles, binding them to a table,
+their identity and serialized forms, explain(), the schema records and pickles of custom schemas, and the refusal to
+encode a custom definition without its executor."""
+
+import json
+import pickle
+
+import numpy as np
+import pytest
+
+import mymyr
+from mymyr import encoding, rl
+from mymyr.encoding import EncodingSchema, EncodingSpec, FlatRelationEncoder
+
+from conftest import ROOT, text_task
+from test_encoding_schema import FINGERPRINT_VARIANTS
+
+PHYSICAL = ("layout", "index_dtype", "numeric_dtype", "emit_counts", "entity_arrays", "statics", "outputs",
+            "constant_labels")
+needs_pddl = pytest.mark.skipif(not hasattr(mymyr, "Domain"), reason="built without the loki front end")
+
+
+def worked_example(spec=None):
+    """The facts of on that the previous state words do not have, bounded candidate rows, and a trace whose four
+    newest steps are entities linked to their successors and to the steps two back."""
+    spec = EncodingSpec() if spec is None else spec
+    previous = spec.input.state_words("previous")
+    on = spec.state.facts("on", arity=2)
+    new_on = on - previous.facts("on", arity=2)
+    added = spec.relation("added_on", each=new_on, slots=new_on.objects)
+
+    candidates = spec.input.object_rows("candidates", arity=2)
+    spec.relation("proposed_support", each=candidates, slots=candidates.objects)
+
+    trace = spec.input.sequence("trace", keep_last=4)
+    dt = trace.field("dt", dtype="int32")
+    step = spec.entities("step", each=trace, ref=trace.source_index, fields={"dt": dt})
+    pair = trace.pairs(0, 1)
+    spec.relation("next_step", each=pair, slots=(step[pair.left], step[pair.right]))
+    back = trace.pairs(2, 0)
+    spec.relation("two_steps_back", each=back, slots=(step[back.left], step[back.right]))
+    return spec, added
+
+
+@pytest.fixture(scope="module")
+def blocks():
+    return text_task("blocks__probBLOCKS-8-0")
+
+
+def test_the_worked_example_binds_to_a_table(blocks):
+    spec, added = worked_example()
+    encoder = FlatRelationEncoder(blocks, spec=spec)
+    schema = encoder.schema
+    assert schema.custom and spec.frozen
+    assert encoder.spec == spec
+    assert schema.relation_names == ["added_on", "next_step", "proposed_support", "two_steps_back"]
+    assert schema.relation_id(added) == schema.relation_id("added_on") == 0
+    assert schema.relation_lanes == ["custom"] * 4
+    assert schema.relation_arities == [2, 2, 2, 2]
+    assert schema.relation_logical_arities == [2, 0, 2, 0]
+    assert schema.entity_role_names[-1] == "step"
+    assert schema.slot_role_names[-1] == "step_slot"
+    step_slot = len(schema.slot_role_names) - 1
+    assert schema.relation_slot_roles[1] == [step_slot, step_slot]
+    assert schema.relation_slot_roles[0] == [0, 0]  # argument slots
+
+    # a preset extended by declarations: the preset's relations and the definition's, sorted together
+    extended, _ = worked_example(EncodingSpec.from_legacy(goal_derivations=()))
+    custom = EncodingSchema(blocks, spec=extended)
+    legacy = EncodingSchema(blocks, goal_derivations=())
+    assert custom.custom and not legacy.custom
+    assert sorted(custom.relation_names) == custom.relation_names
+    assert set(custom.relation_names) == set(legacy.relation_names) | set(schema.relation_names)
+    assert custom.schema_fingerprint != legacy.schema_fingerprint
+
+
+def test_handles_are_typed_and_belong_to_one_definition():
+    spec, added = worked_example()
+    assert isinstance(spec.input["previous"], encoding.StateWords)
+    assert isinstance(spec.input["candidates"], encoding.ObjectRows)
+    assert isinstance(spec.input["trace"], encoding.Sequence)
+    assert spec.input["trace"].keep_last == 4
+    view = spec.handle("view", "(state.facts(on/2) - previous.facts(on/2))")
+    assert isinstance(view, encoding.Facts) and view.predicate == "on" and view.arity == 2
+    assert isinstance(spec.handle("view", "trace.pairs(0, 1)"), encoding.Pairs)
+    assert isinstance(spec.handle("field", "trace.dt"), encoding.SequenceField)
+    assert spec.relation("added_on") == added and hash(spec.relation("added_on")) == hash(added)
+    assert added.kind == "relation" and added.key == "added_on" and added.spec == spec
+    assert {added: 1}[spec.relation("added_on")] == 1
+    assert spec.collection("step").kind == "collection"
+    with pytest.raises(ValueError, match="has no relation 'missing'"):
+        spec.relation("missing")
+
+    # a handle of another definition, also one with the same declarations
+    other, other_added = worked_example()
+    assert other_added != added
+    on = spec.state.facts("on", arity=2)
+    with pytest.raises(ValueError, match="belongs to another definition"):
+        spec.relation("foreign", each=other.state.facts("on", arity=2), slots=on.objects)
+    with pytest.raises(ValueError, match="belongs to another definition"):
+        _ = on - other.input["previous"].facts("on", arity=2)
+    with pytest.raises(ValueError, match="already has the relation 'added_on'"):
+        spec.relation("added_on", each=on, slots=on.objects)
+    with pytest.raises(ValueError, match="an invalid projection"):
+        spec.relation("wrong", each=on, slots=spec.state.facts("clear", arity=1).objects)
+    with pytest.raises(ValueError, match="'state' is reserved"):
+        spec.input.state_words("state")
+    with pytest.raises(ValueError, match="kind is 'fluent', 'derived', 'static' or None"):
+        spec.state.facts("on", arity=2, kind="numeric")
+    with pytest.raises(TypeError, match="Slots or a sequence of Slots"):
+        spec.relation("bad_slots", each=on, slots=[1])
+    spec.freeze()
+    with pytest.raises(ValueError, match="the definition is frozen"):
+        spec.input.state_words("late")
+
+
+def test_the_fingerprint_is_the_logical_identity_of_a_definition():
+    def difference(reverse=False, intersect=False, optional=False):
+        spec = EncodingSpec()
+        on = spec.state.facts("on", arity=2)
+        previous = spec.input.state_words("previous", optional=optional).facts("on", arity=2)
+        view = (on & previous) if intersect else (previous - on) if reverse else (on - previous)
+        spec.relation("r", each=view, slots=view.objects)
+        return spec.fingerprint
+
+    prints = [difference(), difference(reverse=True), difference(intersect=True), difference(optional=True)]
+    assert len(set(prints)) == len(prints)
+    assert difference() == difference()
+
+    # declaration order does not matter, slot order does
+    a, _ = worked_example()
+    b = EncodingSpec()
+    trace = b.input.sequence("trace", keep_last=4)
+    step = b.entities("step", each=trace, ref=trace.source_index, fields={"dt": trace.field("dt")})
+    back = trace.pairs(2, 0)
+    b.relation("two_steps_back", each=back, slots=step[back.left] + step[back.right])
+    pair = trace.pairs(0, 1)
+    b.relation("next_step", each=pair, slots=[step[pair.left], step[pair.right]])
+    candidates = b.input.object_rows("candidates", arity=2)
+    b.relation("proposed_support", each=candidates, slots=candidates.objects)
+    new_on = b.state.facts("on", arity=2) - b.input.state_words("previous").facts("on", arity=2)
+    b.relation("added_on", each=new_on, slots=new_on.objects)
+    assert a.canonical == b.canonical and a.fingerprint == b.fingerprint
+    swapped = EncodingSpec()
+    trace = swapped.input.sequence("trace", keep_last=4)
+    step = swapped.entities("step", each=trace, ref=trace.source_index)
+    pair = trace.pairs(0, 1)
+    swapped.relation("next_step", each=pair, slots=(step[pair.right], step[pair.left]))
+    straight = EncodingSpec()
+    trace = straight.input.sequence("trace", keep_last=4)
+    step = straight.entities("step", each=trace, ref=trace.source_index)
+    pair = trace.pairs(0, 1)
+    straight.relation("next_step", each=pair, slots=(step[pair.left], step[pair.right]))
+    assert swapped.fingerprint != straight.fingerprint
+
+
+def test_a_definition_round_trips_through_its_dict_json_and_pickle():
+    spec, _ = worked_example(EncodingSpec.from_legacy(goal_derivations=("plain",)))
+    record = spec.to_dict()
+    assert record["format"] == 1 and record["preset"]["goal_derivations"] == ["plain"]
+    assert json.loads(json.dumps(record)) == record
+    restored = EncodingSpec.from_dict(json.loads(json.dumps(record)))
+    assert restored.frozen and restored.canonical == spec.canonical and restored.fingerprint == spec.fingerprint
+    assert restored != spec  # an equal definition, not the same one
+    loaded = pickle.loads(pickle.dumps(spec))
+    assert loaded.fingerprint == spec.fingerprint
+    assert loaded.relation("next_step").key == "next_step"
+    with pytest.raises(TypeError):
+        hash(spec)
+    broken = json.loads(json.dumps(record))
+    broken["format"] = 7
+    with pytest.raises(ValueError, match="the serialized definition"):
+        EncodingSpec.from_dict(broken)
+    with pytest.raises(TypeError):
+        EncodingSpec.from_dict("{}")
+
+
+def test_an_unedited_preset_is_the_schema_of_its_options():
+    task = text_task("philosophers__p03-phil4")
+    for name, options in {"default": {}, **FINGERPRINT_VARIANTS}.items():
+        if "horizon_mode" in options:
+            continue
+        logical = {k: v for k, v in options.items() if k not in PHYSICAL}
+        physical = {k: v for k, v in options.items() if k in PHYSICAL}
+        spec = EncodingSpec.from_legacy(**logical)
+        assert spec.is_preset, name
+        bound = EncodingSchema(task, spec=spec, **physical)
+        legacy = EncodingSchema(task, **options)
+        assert not bound.custom, name
+        assert bound.schema_fingerprint == legacy.schema_fingerprint, name
+        assert bound.relation_names == legacy.relation_names, name
+        assert bound.relation_slot_roles == legacy.relation_slot_roles, name
+        assert encoding.schema_to_dict(bound) == encoding.schema_to_dict(legacy), name
+        # the preset of a flat schema is its definition
+        assert legacy.spec.fingerprint == spec.fingerprint, name
+    with pytest.raises(ValueError, match="a horizon encoding has no definition form"):
+        EncodingSpec.from_legacy(horizon_mode="full")
+    with pytest.raises(ValueError, match="are options of the encoder"):
+        EncodingSpec.from_legacy(layout="relation")
+    with pytest.raises(TypeError):
+        EncodingSpec.from_legacy(no_such_option=True)
+    assert EncodingSchema(task, horizon_mode="full").spec is None
+
+
+def test_an_unedited_preset_encodes_as_its_options(blocks):
+    states = [blocks.initial_state]
+    legacy = FlatRelationEncoder(blocks, goal_derivations=(), layout="relation")
+    preset = FlatRelationEncoder(blocks, spec=EncodingSpec.from_legacy(goal_derivations=()), layout="relation")
+    assert preset.schema_fingerprint == legacy.schema_fingerprint and not preset.schema.custom
+    a, b = legacy.encode(states).as_dict(), preset.encode(states).as_dict()
+    assert a.keys() == b.keys()
+    for key in a:
+        assert np.array_equal(np.asarray(a[key]), np.asarray(b[key])), key
+    # with spec= the logical options come from the definition
+    with pytest.raises(ValueError, match="pass only the physical options"):
+        FlatRelationEncoder(blocks, spec=EncodingSpec(), include_static=False)
+    with pytest.raises(ValueError, match="pass only the physical options"):
+        EncodingSchema(blocks, spec=EncodingSpec(), horizon_mode="full")
+
+
+def test_encoding_a_custom_definition_is_refused_naming_the_missing_executor(blocks):
+    spec, _ = worked_example()
+    encoder = FlatRelationEncoder(blocks, spec=spec)
+    message = r"needs its CPU executor, which this build does not have \(the schema's first custom relation is 'added_on'\)"
+    with pytest.raises(ValueError, match=message):
+        encoder.encode([blocks.initial_state])
+    with pytest.raises(ValueError, match="needs its CPU executor"):
+        encoder.stream()
+    with pytest.raises(ValueError, match="needs its CPU executor"):
+        encoder.mutable_stream()
+    with pytest.raises(ValueError, match="needs its CPU executor"):
+        encoder.capacity_bounds(blocks, 4)
+    from mymyr._core import _encoding_jax
+
+    with pytest.raises(ValueError, match="needs its JAX executor"):
+        _encoding_jax.register(encoder)
+    from mymyr.encoding._device import layout_of
+
+    with pytest.raises(ValueError, match="needs its CUDA executor"):
+        layout_of(encoder)
+
+
+def test_explain_shows_the_source_slots_operator_and_bound_of_each_relation(blocks):
+    spec, _ = worked_example(EncodingSpec.from_legacy(goal_derivations=()))
+    encoder = FlatRelationEncoder(blocks, spec=spec)
+    x = encoder.explain()
+    assert isinstance(x, encoding.Explanation)
+    assert [plan.name for plan in x.relations] == encoder.relation_names
+    added = x.relation("added_on")
+    assert (added.lane, added.op, added.source) == ("custom", "mask_difference", "(state.facts(on/2) - previous.facts(on/2))")
+    assert added.slots == ("object 0", "object 1") and added.bound == "slots(on)"
+    on = x.relation("on")
+    assert (on.op, on.bound) == ("fluent_slots", "slots(on)")
+    assert added.max_tuples == on.max_tuples > 0  # the instance's slots of on
+    support = x.relation("proposed_support")
+    assert (support.op, support.bound, support.max_tuples) == (
+        "object_rows", "min(count[candidates], K[candidates])", None)
+    next_step = x.relation("next_step")
+    assert next_step.slots == ("step[left]", "step[right]")
+    assert (next_step.op, next_step.bound, next_step.max_tuples) == (
+        "sequence_pairs", "max(min(count[trace], 4) - 1, 0)", 3)
+    assert x.relation("two_steps_back").max_tuples == 2
+    assert [i.name for i in x.inputs] == ["candidates", "previous", "trace"]
+    assert [a["name"] for a in x.inputs[2].arrays] == ["trace.count", "trace.dt"]
+    assert (x.derived_instances, x.instances) == (0, 1)
+    assert "added_on [custom] mask_difference <- (state.facts(on/2) - previous.facts(on/2))" in str(x)
+    with pytest.raises(KeyError):
+        x.relation("missing")
+    # a legacy encoder explains its built-in relations
+    plain = FlatRelationEncoder(blocks).explain()
+    assert plain.inputs == () and plain.relation("on").op == "fluent_slots"
+
+
+def test_the_signature_lists_the_operands_and_results_of_a_call(blocks):
+    spec, _ = worked_example()
+    schema = EncodingSchema(blocks, spec=spec, index_dtype="int64")
+    s = schema.signature
+    assert [a["name"] for a in s["operands"]] == ["states", "task_ids", "derived", "candidates.count",
+                                                 "candidates.objects", "previous", "trace.count", "trace.dt"]
+    assert [a["name"] for a in s["results"]][-4:] == ["step_offsets", "step_entity", "step_dt", "sizes"]
+    assert s["size_words"] == ("entities", "tuples", "args", "targets", "history", "status", "step")
+    objects = s["operands"][4]
+    assert objects == {"name": "candidates.objects", "dtype": "int32", "extents": ("G", "K[candidates]", "2"),
+                       "row_axis": 0, "optional": False}
+    assert s["results"][1]["dtype"] == "int64"
+    assert EncodingSchema(blocks, horizon_mode="full").signature is None
+
+
+def test_a_custom_schema_record_round_trips_and_restores_the_handles(blocks):
+    spec, added = worked_example(EncodingSpec.from_legacy(goal_derivations=()))
+    schema = EncodingSchema(blocks, spec=spec, layout="relation")
+    record = encoding.schema_to_dict(schema)
+    assert set(record) == {"version", "spec", "physical", "fingerprint", "catalog", "roles", "signature", "fields"}
+    assert record["physical"]["layout"] == "relation"
+    assert record["fields"] == {"step": ["dt"]}
+    assert record["roles"]["entity"][-1] == "step" and record["roles"]["target"] == list(schema.target_group_names)
+    assert record["fingerprint"] == f"{schema.schema_fingerprint:016x}"
+    assert json.loads(json.dumps(record)) == record
+    for copy in (json.loads(json.dumps(record)), pickle.loads(pickle.dumps(record))):
+        rebuilt = encoding.schema_from_dict(copy, blocks)
+        assert rebuilt.custom and rebuilt.schema_fingerprint == schema.schema_fingerprint
+        assert encoding.schema_to_dict(rebuilt) == record
+        # the restored definition gives the handles by name and kind; the schema takes them and the original ones
+        handle = rebuilt.spec.relation("added_on")
+        assert rebuilt.relation_id(handle) == rebuilt.relation_id(added) == schema.relation_id(added)
+    # a record whose catalog or vocabulary differs from the rebuilt schema's is refused
+    altered = json.loads(json.dumps(record))
+    altered["roles"]["entity"][-1] = "stage"
+    with pytest.raises(ValueError, match="the record's roles differs"):
+        encoding.schema_from_dict(altered, blocks)
+    with pytest.raises(ValueError, match="has no dict 'signature'"):
+        encoding.schema_from_dict({k: v for k, v in record.items() if k != "signature"}, blocks)
+    # the physical options are the encoder's: they leave the fingerprint alone
+    assert EncodingSchema(blocks, spec=spec).schema_fingerprint == schema.schema_fingerprint
+    # a legacy record keeps its members
+    assert set(encoding.schema_to_dict(EncodingSchema(blocks))) == {"version", "options", "fingerprint", "catalog"}
+
+
+def test_a_custom_encoder_pickles_as_its_definition_and_physical_options(blocks):
+    spec, added = worked_example()
+    encoder = FlatRelationEncoder(blocks, spec=spec, index_dtype="int64")
+    loaded = pickle.loads(pickle.dumps(encoder))
+    assert loaded.schema.custom and loaded.schema_fingerprint == encoder.schema_fingerprint
+    assert loaded.options["index_dtype"] == "int64"
+    assert loaded.spec.fingerprint == spec.fingerprint
+    assert loaded.schema.relation_id(added) == encoder.schema.relation_id(added)
+    # a legacy encoder's pickle holds its options, as before
+    reduced = FlatRelationEncoder(blocks).__reduce__()
+    assert "spec" not in reduced[1][2]
+
+
+@needs_pddl
+def test_a_reordered_domain_binds_to_the_same_ids_and_fingerprint(tmp_path):
+    directory = ROOT / "tests/data/pddl/blocks"
+    text = (directory / "domain.pddl").read_text()
+    declared = "(:predicates (on ?x ?y)\n\t       (ontable ?x)\n\t       (clear ?x)\n\t       (handempty)\n\t       (holding ?x)\n\t       )"
+    assert declared in text
+    reordered = tmp_path / "domain.pddl"
+    reordered.write_text(text.replace(declared, "(:predicates (holding ?x) (handempty) (clear ?x) (ontable ?x) (on ?x ?y))"))
+    a = mymyr.Task.from_pddl(directory / "domain.pddl", directory / "smedium.pddl")
+    b = mymyr.Task.from_pddl(reordered, directory / "smedium.pddl")
+    spec, added = worked_example(EncodingSpec.from_legacy(goal_derivations=()))
+    x, y = FlatRelationEncoder(a, spec=spec), FlatRelationEncoder(b, spec=spec)
+    assert x.schema_fingerprint == y.schema_fingerprint
+    assert x.relation_names == y.relation_names
+    assert x.schema.relation_id(added) == y.schema.relation_id(added)
+    assert x.explain().relation("added_on").max_tuples == y.explain().relation("added_on").max_tuples
+
+
+def test_a_suite_binds_one_definition_to_each_domain():
+    spec = EncodingSpec.from_legacy(goal_derivations=())
+    trace = spec.input.sequence("trace", keep_last=3)
+    step = spec.entities("step", each=trace, ref=trace.source_index)
+    pair = trace.pairs(0, 1)
+    link = spec.relation("next_step", each=pair, slots=(step[pair.left], step[pair.right]))
+    blocks, gripper = text_task("blocks__probBLOCKS-8-0"), text_task("gripper__prob05")
+    suite = encoding.SuiteEncoder(rl.TaskSuite([rl.TaskTable([blocks]), rl.TaskTable([gripper])]), spec=spec)
+    assert all(schema.custom for schema in suite.schemas)
+    assert all(encoder.spec == spec for encoder in suite.encoders)
+    # each domain's catalog holds its own relations and the definition's, with ids of its own
+    for schema, task in zip(suite.schemas, (blocks, gripper)):
+        legacy = EncodingSchema(task, goal_derivations=())
+        assert schema.relation_names == sorted([*legacy.relation_names, "next_step"])
+        assert schema.relation_id(link) == schema.relation_names.index("next_step")
+    # a definition that reads a predicate binds only where the domain has it
+    reads = EncodingSpec()
+    clear = reads.state.facts("clear", arity=1)
+    reads.relation("clear_now", each=clear, slots=clear.objects)
+    FlatRelationEncoder(blocks, spec=reads)
+    with pytest.raises(ValueError, match="the domain has no predicate 'clear'"):
+        FlatRelationEncoder(gripper, spec=reads)

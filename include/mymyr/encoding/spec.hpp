@@ -246,6 +246,9 @@ class SpecHandle
 {
 public:
     [[nodiscard]] HandleKind kind() const;
+    /// The kind of an input handle and the operator of a view handle; none for the other handles.
+    [[nodiscard]] std::optional<InputKind> input_kind() const;
+    [[nodiscard]] std::optional<SpecOp> op() const;
     /// The symbolic key: the name of an input, collection or relation, `<input>.<field>` of a field, and an expression
     /// such as `(state.facts(on/2) - previous.facts(on/2))` of a view.
     [[nodiscard]] const std::string& key() const;
@@ -500,6 +503,11 @@ public:
     [[nodiscard]] SpecHandle input(std::string_view name) const;
     /// The handle of kind `kind` with symbolic key `key` (SpecHandle::key).
     [[nodiscard]] SpecHandle handle(HandleKind kind, std::string_view key) const;
+    /// `handle`, a handle of this definition, as its typed class H: Facts (a mask view), StateWords, ObjectRows or
+    /// Sequence (an input of that kind), Field, Pairs, Collection or RelationHandle. Throws std::invalid_argument for a
+    /// handle of another definition or class.
+    template<class H>
+    [[nodiscard]] H typed(const SpecHandle& handle) const;
 
     /// Whether two specs are the same definition (not merely equal ones: compare fingerprints for that).
     [[nodiscard]] friend bool operator==(const EncodingSpec& a, const EncodingSpec& b) noexcept

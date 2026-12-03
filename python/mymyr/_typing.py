@@ -11,6 +11,7 @@ if TYPE_CHECKING:
     from mymyr._core._rl_ops import TensorViewMarker
     from mymyr.encoding import DeviceFlatBatch as DeviceFlatBatch
     from mymyr.encoding import DeviceFlatStream as DeviceFlatStream
+    from mymyr.encoding import Explanation as Explanation
     from mymyr.encoding import GoalMasks as GoalMasks
     from mymyr.encoding import GraphDescription as GraphDescription
     from mymyr.encoding import LayerMasks as LayerMasks

@@ -599,7 +599,9 @@ def test_generated_native_encoding_stubs_are_typed():
     assert "derived: mymyr._typing.SupportsDLPack" in source
     assert "def relation_counts(self) -> Any" in source
     assert "def as_dict(self, framework:" in source and "-> dict[str, Any]" in source
-    assert ": object" not in source and "-> object" not in source
+    # comparisons take any object (python/stubgen-patterns.txt)
+    typed = source.replace("def __eq__(self, other: object, /) -> bool: ...", "")
+    assert ": object" not in typed and "-> object" not in typed
     assert "-> FlatBatch | mymyr._typing.DeviceFlatBatch:" in source
     assert "def reserve_device(self, graphs: int, *, device: Any | None = None, stream: int | " in source
     assert "def release_device(self, *, device: Any | None = None, stream: int | " in source

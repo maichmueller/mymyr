@@ -18,7 +18,9 @@ can store by reference (native nanobind functions cannot be pickled).
   states as States, statistics and statuses as numbers; loading checks the labels and atoms against the task.
 - A mymyr.encoding encoder (FlatRelationEncoder, SimpleEncoder, FlatHorizonEncoder, FlatRootedHorizonEncoder,
   FlatTransitionEncoder, FlatTransitionEffectsEncoder) pickles as its class, its table, its options and its schema's
-  fingerprint; loading builds the encoder again and checks the fingerprint.
+  fingerprint; loading builds the encoder again and checks the fingerprint. An encoder of a custom relation definition
+  pickles its definition and physical options in place of the options. A mymyr.encoding.EncodingSpec pickles as its
+  canonical form.
 - A FactLandmarkGraph pickles as its task, the task's content fingerprint and its arrays (FactLandmarkGraph.to_arrays:
   canonical atom ids, the same under lazy atom slots); loading checks the fingerprint and validates the arrays
   (FactLandmarkGraph.from_arrays). The achiever index travels as computed; nothing is grounded again.
@@ -109,6 +111,10 @@ def _restore_flat_encoder(name, table, options, fingerprint):
             f"its table and options has {encoder.schema_fingerprint:#018x} (the catalog or its rules differ)"
         )
     return encoder
+
+
+def _restore_encoding_spec(canonical):
+    return _core._encoding._spec_from_canonical(canonical)
 
 
 def _restore_goal_templates(source, options, state):
