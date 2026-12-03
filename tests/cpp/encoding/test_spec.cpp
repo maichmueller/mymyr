@@ -377,6 +377,7 @@ TEST(EncodingSchema, ACustomSchemaExtendsItsPresetCatalog)
     EXPECT_EQ(schema->find("added_on"), added);
     EXPECT_EQ(schema->relation(added).lane, Lane::Custom);
     EXPECT_EQ(schema->relation(added).logical_arity, 2u);
+    EXPECT_EQ(schema->relation(added).arity, 2u);
     EXPECT_EQ(roles(*schema, added), (std::vector<SlotRole>{SlotRole::Argument, SlotRole::Argument}));
     ASSERT_NE(schema->custom_relation(added), nullptr);
     EXPECT_EQ(schema->custom_relation(*schema->find("on")), nullptr);
@@ -396,6 +397,7 @@ TEST(EncodingSchema, ACustomSchemaExtendsItsPresetCatalog)
     const SlotRole step_slot = static_cast<SlotRole>(k_slot_role_names.size());
     EXPECT_EQ(roles(*schema, next), (std::vector<SlotRole>{step_slot, step_slot}));
     EXPECT_EQ(schema->relation(next).logical_arity, 0u);
+    EXPECT_EQ(schema->relation(next).arity, 2u);
     // the built-in schema keeps its names
     EXPECT_EQ(legacy->entity_role_names().size(), k_entity_role_names.size());
 

@@ -822,6 +822,7 @@ std::shared_ptr<const EncodingSchema> SchemaBuilder::bind(const DomainSignature&
             else
                 p.roles.push_back(static_cast<SlotRole>(schema->m_collections[projection.collection].slot_role));
         }
+        p.relation.arity = static_cast<u32>(p.roles.size());
         pending.push_back(std::move(p));
         custom.push_back(1);
     }
