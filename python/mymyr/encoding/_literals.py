@@ -220,12 +220,12 @@ def history_masks(source, history, task_ids=None):
       the schema's parameters.
 
     An encoder of ``history_actions=False`` as the source raises ValueError for a step whose action is not None, and
-    takes triples whose actions are all None as pairs (one of the first two forms), which it can encode. ``action`` is None (no action) or
-    anything ``Task.action`` takes alone, read in the task of the row's instance: an Action (``expansion.action(row)``
-    for a row of an ``rl.Expansion``), ``'(drive t a b)'`` or ``(schema, objects)`` by names or indices, with or
-    without the objects of collapsed parameters; ``(expansion, row)`` names a row of an ``rl.Expansion`` too. The
-    action need not be applicable in the row's state. An unknown name raises KeyError (as ``Task.action``), a wrong
-    arity or an index out of range ValueError."""
+    takes triples whose actions are all None as pairs (one of the first two forms), which it can encode. ``action`` is
+    None (no action) or anything ``Task.action`` takes alone, read in the task of the row's instance: an Action
+    (``expansion.action(row)`` for a row of an ``rl.Expansion``), ``'(drive t a b)'`` or ``(schema, objects)`` by names
+    or indices, with or without the objects of collapsed parameters; ``(expansion, row)`` names a row of an
+    ``rl.Expansion`` too. The action need not be applicable in the row's state. An unknown name raises KeyError (as
+    ``Task.action``), a wrong arity or an index out of range ValueError."""
     _check_sequence(history, "history")
     for row in history:
         _check_sequence(row, "the history of a row")
