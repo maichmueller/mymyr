@@ -408,6 +408,26 @@ def test_the_masks_of_an_encoder_without_history_actions_refuse_a_step_with_an_a
         assert len(encoding.history_masks(source, [[(-1, [atom], None), (0, [], action)]])) == 8
 
 
+class _ShortList(list):
+    """A list that reports one item fewer than it holds, as a list another thread appends to between a length and a
+    read would."""
+
+    def __len__(self):
+        return max(super().__len__() - 1, 0)
+
+
+def test_the_actions_of_the_steps_are_read_from_one_snapshot_of_the_rows():
+    from mymyr._core import _encoding as core
+
+    task = text_task(BLOCKS)
+    encoder = make(task)
+    actions = task.initial_state.applicable_actions()[:3]
+    schema, binding = core._named_history_actions(encoder, [_ShortList(actions), _ShortList([None])], None)
+    expected = encoding.history_masks(encoder, [[(0, [], a) for a in actions], [(0, [], None)]])
+    np.testing.assert_array_equal(schema, expected[6])
+    np.testing.assert_array_equal(binding, expected[7])
+
+
 def test_streams_refuse_invalid_actions_and_keep_their_rows():
     task = text_task(BLOCKS)
     state = task.initial_state

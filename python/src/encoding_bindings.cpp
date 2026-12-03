@@ -3021,18 +3021,23 @@ nb::typed<nb::tuple, ann::Any, ann::Any> named_history_actions(LiteralSourceArg 
 {
     const LiteralSource s = literal_source(source);
     const rl::TaskTable& table = s.context->table();
-    const u32 num_rows = static_cast<u32>(rows.size());
+    // the rows and their steps as tuples, which no other thread can change: the arrays are sized and filled from the
+    // same snapshot of the lists
+    std::vector<nb::tuple> row_steps;
+    for (nb::handle row : nb::tuple(rows))
+        row_steps.emplace_back(row);
+    const u32 num_rows = static_cast<u32>(row_steps.size());
     const std::span<const i32> instances = row_instances(table, num_rows, task_ids);
     usize steps = 0;
-    for (u32 r = 0; r < num_rows; ++r)
-        steps = std::max<usize>(steps, nb::len(nb::handle(rows[r])));
+    for (const nb::tuple& row : row_steps)
+        steps = std::max<usize>(steps, row.size());
     const usize width = table.label_width();
     std::vector<i32> schema(num_rows * steps, -1), binding(num_rows * steps * width, -1);
     for (u32 r = 0; r < num_rows; ++r)
     {
         PyTaskCore& core = s.reference.core_of(instances.empty() ? 0 : static_cast<u32>(instances[r]));
         usize k = r * steps;
-        for (nb::handle item : rows[r])
+        for (nb::handle item : row_steps[r])
         {
             if (!item.is_none())
             {
