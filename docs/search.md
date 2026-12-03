@@ -421,8 +421,8 @@ workers that run at once.
 `max_bytes=` does not count, and no check sees, the memory a search uses outside its own structures:
 
 - the heuristic of `astar`, `gbfs`, `beam`, `ehc`, `anytime_astar` and `astar_iw`: its structures and what its
-  evaluations allocate. A delete-relaxation heuristic (`"ff"`, the default, `"add"`, `"max"`, ...) grows with the
-  ground actions it reaches and can hold far more than the search: `gbfs` with `"ff"` on a task whose start state has
+  evaluations allocate. A delete-relaxation heuristic (`"max"`, `"add"`, `"ff"`, ...) grows with the ground actions
+  it reaches and can hold far more than the search: `gbfs` with `"ff"`, its default, on a task whose start state has
   4 million applicable bindings of one binary schema holds about 1 GB while `memory_bytes` reaches 35 MB at the
   search's stop. (The landmark status that `"lmcount"` keeps per node is the search's and counted.)
 - the successor generator's scratch: in canonical order it buffers and sorts the bindings of one schema in one state
