@@ -425,21 +425,40 @@ workers that run at once.
   it reaches and can hold far more than the search: `gbfs` with `"ff"`, its default, on a task whose start state has
   4 million applicable bindings of one binary schema holds about 1 GB while `memory_bytes` reaches 35 MB at the
   search's stop. (The landmark status that `"lmcount"` keeps per node is the search's and counted.)
-- the successor generator's scratch: in canonical order it buffers and sorts the bindings of one schema in one state
-  before it emits them (a few MB for those 4 million bindings), in the task's workspace, which keeps the buffer from
-  one search to the next;
-- the widening of recorded trees when an IW or LIW ladder, `siw` or a rollout of `find_rollouts_parallel` ends: if a
-  later pass widened the task's state words (lazy atom slots), every earlier pass's tree is copied with its rows at
-  the final width after the last check, so the trees the result carries hold more than `memory_bytes` counted, by
-  their wider rows;
+- the successor generator's buffers. In canonical order (the default; with `canonical_order=False`, where a search
+  takes it, the generator buffers nothing) a schema of two or more parameters that is not bound in parameter order has
+  the bindings it has in one state buffered and sorted before they are emitted: every such schema under forward
+  checking (`matching="fc"`, and `"auto"` with more than `fc_free_params` free parameters) and, under fixed matching,
+  one whose binding order, which the task chooses from the schema's constraints, is not its parameter order
+  ([State encodings](parsing-and-tasks.md#state-encodings) lists these task options). The buffer holds each
+  binding's object ids, 4 bytes per parameter, and a 64-bit sort key, two for the radix sort of 65,536 bindings or
+  more (32-bit positions instead of keys when the ids do not pack into 64 bits): up to about `4 * arity + 16` bytes
+  per binding, roughly 100 MB for 4 million bindings of a binary schema. Each thread a search runs on has its own
+  buffer (each thread of a `brfs` or of a beam's layer step run with `threads=`, of `find_rollouts_parallel` and of
+  `atomic_goal_portfolio`). The buffers live in the task's workspaces, which keep them after the search, at the size
+  they reached, for the next search on the same thread, and free them with the task;
+- the widening of recorded trees as `iw`, `iw_pass`, `siw`, `liw`, `abstracted_iw`, `projective_iw` or a rollout of
+  `find_rollouts_parallel` returns: when the task's state words (lazy atom slots) grew after a tree was recorded,
+  through a later pass of the search or through another search running on the same task at the same time, the tree
+  is copied with its rows at the final width, after the last check. While a tree is copied the search holds it twice
+  plus its wider rows, and the trees the result carries exceed what `memory_bytes` counted by their wider rows;
 - in `find_rollouts_parallel`, the trees of the rollouts that have ended: the result carries every rollout's trees,
-  while each rollout's share of the budget counts only its own.
+  while each rollout's share of the budget (`max_bytes` divided by the result's `threads_used`) counts only its own,
+  so with `tree=` the trees can reach `len(seeds) / threads_used` times `max_bytes`;
+- what the caller's callbacks allocate while the search runs: an evaluator given as `layer_order=` (given as
+  `heuristic=` it is the heuristic above), a callable `goal=` and the methods of an `observer=`; in C++ also a scored
+  layer order's `scorer` and an `IwOptions::successor_order` hook.
 
-To keep a search inside a job's memory limit, give it the limit minus what the process holds besides the search (the
-task, the interpreter, the caller's data) and minus a margin for what one check interval stores, the generator's
-buffer for the most bindings one schema has in one state, and, for a search with a heuristic, the heuristic's working
-memory: measure that on a task of the size the job runs (the process's peak resident set against `memory_bytes`), or
-give a heuristic search a job limit with room for it and use `max_bytes=` only to bound the search's own structures.
+To keep a search inside a job's memory limit, subtract from the limit what the process holds besides the search (the
+task, the interpreter, the caller's data) and a margin for what `max_bytes=` does not see: what one check interval
+stores on each thread; the generator's buffers, one per thread the search runs on, each for the most bindings one
+schema has in one state; the widening of recorded trees (their wider rows, and while one is copied a second copy of
+it); what the callbacks allocate; and, for a search with a heuristic, the heuristic's working memory. Pass what
+remains as `max_bytes=`, except to `find_rollouts_parallel` with `tree=`: its trees can reach
+`len(seeds) / threads_used` times `max_bytes`, so pass it what remains times `threads_used / len(seeds)`. Measure the
+heuristic's working memory on a task of the size the job runs (the process's peak resident set against
+`memory_bytes`), or give a heuristic search a job limit with room for it and use `max_bytes=` only to bound the
+search's own structures.
 
 On CPU, `goal=` accepts the task goal (`None`), a callable `state -> bool`, one
 `mymyr.formalism.GroundCondition`, or a sequence of goals. Each goal in that sequence is a `GroundCondition` or a

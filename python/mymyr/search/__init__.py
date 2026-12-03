@@ -132,8 +132,9 @@ run at once on one task (free-threaded CPython). Common keyword arguments:
   ``stats.memory_bytes`` counts it, checked where the deadline is: the search stops with OUT_OF_MEMORY, and each pass
   of a ladder, SIW subproblem and anytime iteration gets all of it, and the parallel searches split it evenly between
   the workers that run at once (brfs: the flat, chunked and compact stores; the concurrent store refuses it). It does
-  not count a heuristic's structures and evaluation memory, the successor generator's scratch, the widening of
-  recorded trees after a ladder or the trees of finished rollouts, so a job's memory limit needs room for them;
+  not count a heuristic's structures and evaluation memory, the successor generator's buffers (one per thread), the
+  widening of recorded trees as a search returns, the trees of finished rollouts or what the caller's callbacks
+  allocate, so a job's memory limit needs room for them;
 - ``cancel``: a :class:`CancelToken`; ``token.request()`` from any thread stops the search (status CANCELLED);
 - ``goal``: ``None`` (the task's goal), a callable ``state -> bool``, a :class:`mymyr.GroundCondition`, or a sequence
   of goals, each a GroundCondition or a sequence of ground literals and atoms (anything ``task.ground_condition``

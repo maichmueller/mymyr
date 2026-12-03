@@ -47,8 +47,9 @@ most it has held, whose pages stay resident. A search that records a tree (`tree
 size the tree's export will allocate, and a pass of a ladder also the trees of earlier passes that the result keeps,
 so the budget covers the recorded result. It is checked where `max_seconds` is (on a beam's thread team by each member
 as it buffers), so a search can pass it by what it stores between two checks. It counts the search's own structures
-only: a heuristic's structures and evaluation memory, the successor generator's scratch, the widening of recorded trees
-after a ladder and the trees of finished rollouts are outside it
+only: a heuristic's structures and evaluation memory, the successor generator's buffers (one per thread), the
+widening of recorded trees as a search returns, the trees of finished rollouts and what the caller's callbacks allocate
+are outside it
 ([Goals, budgets and callbacks](search.md#goals-budgets-and-callbacks) lists them, with how to size a job's limit). A
 search that does not measure its structures refuses it: `brfs` with the concurrent store (`threads > 1` without a beam)
 raises `ValueError`, and the C++ searches that cannot honour it (the CUDA searches) refuse a set `Budget::max_bytes`

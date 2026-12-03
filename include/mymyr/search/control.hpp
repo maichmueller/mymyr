@@ -87,13 +87,23 @@ inline constexpr u32 k_check_transitions = 1024;
 ///   - the heuristic of the best-first searches, beam search, EHC, anytime A* and A*-IW: its structures and what its
 ///     evaluations allocate (a delete-relaxation heuristic grows with the ground actions it reaches, which can be far
 ///     more than the search holds); the status a path-dependent heuristic keeps per node is the search's and counted;
-///   - the successor generator's scratch: in canonical order it buffers and sorts the bindings of one schema in one
-///     state before it emits them, in the task's workspace, which keeps the buffer from one search to the next;
-///   - the widening of recorded trees once a ladder, an SIW search or a parallel rollout has ended: when a later pass
-///     widened the task's state words (lazy atom slots), each earlier tree is copied with its rows at the final width,
-///     after the last check, and the trees the result keeps exceed what memory_bytes counted by their wider rows;
-///   - in find_rollouts_parallel, the trees of the rollouts that have ended: the result keeps every rollout's trees,
-///     and each rollout's share counts only its own.
+///   - the successor generator's buffers: in canonical order a schema of two or more parameters that is not bound in
+///     parameter order (forward checking, or a fixed order other than the parameter order) has the bindings it has in
+///     one state buffered and sorted before they are emitted, up to about 4 * arity + 16 bytes per binding (4 bytes
+///     per parameter, and two 64-bit sort keys, or two 32-bit positions when the ids do not pack into 64 bits); each
+///     thread a search runs on has its own buffer (each member of a beam's or BrFS's thread team, each parallel
+///     rollout running at once, each portfolio worker), in the task's workspaces, which keep the buffers after the
+///     search and free them with the task;
+///   - the widening of recorded trees as iw, iw_pass, SIW, LIW, abstracted or projective IW or a parallel rollout
+///     returns: when the task's state words (lazy atom slots) grew after a tree was recorded, through a later pass or
+///     through another search running on the task at the same time, the tree is copied with its rows at the final
+///     width, after the last check; while it is copied the search holds the tree twice plus its wider rows, and the
+///     trees the result keeps exceed what memory_bytes counted by their wider rows;
+///   - in find_rollouts_parallel, the trees of the rollouts that have ended: the result keeps every rollout's trees and
+///     each rollout's share (max_bytes / threads_used) counts only its own, so the trees can reach
+///     (seeds.size() / threads_used) * max_bytes;
+///   - what the caller's callbacks allocate: a Custom GoalSpec's goal tests, observers, a Scored LayerOrdering's
+///     scorer and a successor_order hook.
 /// The searches that do not measure their structures (BrFS on the concurrent store, the CUDA searches) refuse a set
 /// max_bytes (std::invalid_argument).
 struct Budget
