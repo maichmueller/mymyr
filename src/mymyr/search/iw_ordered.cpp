@@ -3,83 +3,23 @@
 // pop, budget and observer conventions are those of the queued pass in iw.cpp.
 
 #include "iw_detail.hpp"
+#include "node_store.hpp"
+#include "seen_states.hpp"
 #include "tree_sink.hpp"
 
 #include "mymyr/core/bitset.hpp"
-#include "mymyr/core/hash.hpp"
 #include "mymyr/novelty/novelty_table.hpp"
 #include "mymyr/search/transition_ordering.hpp"
 #include "mymyr/task/task.hpp"
 
 #include <algorithm>
 #include <stdexcept>
-#include <unordered_map>
 
 namespace mymyr::search::detail
 {
 namespace
 {
 constexpr u32 k_none = ~u32{0};
-
-/// The admitted states with their plan records (variable-length words: lazy slots may widen later states).
-class Nodes
-{
-public:
-    [[nodiscard]] u32 size() const noexcept { return static_cast<u32>(m_parent.size()); }
-    [[nodiscard]] StateView view(u32 id) const noexcept
-    {
-        return {m_words.data() + m_woff[id], m_wlen[id], nullptr, 0};
-    }
-    [[nodiscard]] u32 depth(u32 id) const noexcept { return m_depth[id]; }
-    [[nodiscard]] bool skip(u32 id) const noexcept { return m_skip[id] != 0; }
-
-    void push(const u64* w, u32 n, u32 parent, u32 schema, std::span<const ObjectId> binding, u32 depth, bool skip)
-    {
-        m_woff.push_back(m_words.size());
-        m_wlen.push_back(n);
-        m_words.insert(m_words.end(), w, w + n);
-        m_parent.push_back(static_cast<i32>(parent));
-        m_schema.push_back(static_cast<i32>(schema));
-        m_boff.push_back(m_binding.size());
-        m_binding.insert(m_binding.end(), binding.begin(), binding.end());
-        m_depth.push_back(static_cast<i32>(depth));
-        m_skip.push_back(skip ? 1 : 0);
-    }
-
-    [[nodiscard]] std::vector<Action> plan(u32 id, const Successors& succ) const
-    {
-        std::vector<Action> out;
-        for (u32 v = id; m_parent[v] != -1; v = m_parent[v])
-        {
-            const ObjectId* b = m_binding.data() + m_boff[v];
-            out.emplace_back(SchemaId{static_cast<u32>(m_schema[v])}, std::vector<ObjectId>(b, b + succ.arity(m_schema[v])));
-        }
-        std::reverse(out.begin(), out.end());
-        return out;
-    }
-
-    [[nodiscard]] u64 bytes() const noexcept
-    {
-        return m_words.capacity() * 8 + (m_woff.capacity() + m_boff.capacity()) * 8 +
-               (m_wlen.capacity() + m_parent.capacity() + m_schema.capacity() + m_depth.capacity()) * 4 + m_skip.capacity() +
-               m_binding.capacity() * sizeof(ObjectId);
-    }
-
-    void release(TreeSink& sink, u32 words)
-    {
-        std::vector<u64> rows(static_cast<usize>(size()) * words, 0);
-        for (u32 i = 0; i < size(); ++i)
-            std::copy_n(view(i).w, view(i).nw, rows.data() + static_cast<usize>(i) * words);
-        sink.nodes(std::move(rows), words, std::move(m_parent), std::move(m_depth), std::move(m_schema), m_boff, m_binding);
-    }
-
-private:
-    std::vector<u64> m_words, m_woff, m_boff;
-    std::vector<u32> m_wlen;
-    std::vector<i32> m_parent, m_schema, m_depth;
-    std::vector<u8> m_skip;
-    std::vector<ObjectId> m_binding;
-};
 
 /// One generated transition of the current layer.
 struct Candidate
@@ -114,13 +54,14 @@ void run_ordered_pass(Context& c, StateView root, const GoalTest& goal, bool roo
     std::optional<TreeSink> sink;
     if (o.tree != TreeRecord::None)
         sink.emplace(o.tree, task, 1);
-    Nodes nodes;
     const u32 rn = bits::trimmed_size(root.w, root.nw);
-    nodes.push(root.w, rn, k_none, k_none, {}, 0, false);
+    NodeStore nodes = NodeStore::for_task(task, rn);
+    nodes.push(root.w, rn, k_none, k_none, nullptr, 0, 0, false);
     novelty::NoveltyTable table(1, std::max<u32>(task.atoms().max_fluent_slots(), 1), o.tables);
     table.reserve(std::max<u32>(task.atoms().fluent_slots(), 1));
     table.mark_state(root.w, root.nw);
-    std::unordered_multimap<u64, u32> root_seen;  // the optimized-IW(1) root admits each distinct successor once
+    SeenStates root_seen;  // the optimized-IW(1) root admits each distinct successor once
+    const mymyr::detail::DisposeOnExit drop(nodes, root_seen);  // however the pass ends
 
     bool status_set = false;
     auto finish = [&](SearchStatus s)
@@ -135,12 +76,23 @@ void run_ordered_pass(Context& c, StateView root, const GoalTest& goal, bool roo
     std::vector<u64> words, adds_buf;
     std::vector<ObjectId> binding;
     std::vector<u32> adds;
-    std::vector<u64> cur, next;
+    std::vector<u64> cur, next, scratch, parent_words;
+    std::vector<StateView> parent_view;  // per node of the layer being expanded
+    std::vector<u8> parent_seen;
     std::vector<LayerTransition> views;
     std::vector<u32> order, perm;
     std::vector<u8> taken;
     u32 layer_begin = 0, layer_end = 1;
     bool stop = false;
+    // what the pass holds (Budget::max_bytes, the pass's memory_bytes): the novelty table, and the nodes: the tree,
+    // the root's seen successors and the transitions of the layer being ordered
+    auto node_bytes = [&]() -> u64
+    {
+        return nodes.bytes() + root_seen.bytes() + cands.capacity() * sizeof(Candidate) +
+               (words.capacity() + adds_buf.capacity() + parent_words.capacity()) * sizeof(u64) +
+               binding.capacity() * sizeof(ObjectId) + views.capacity() * sizeof(LayerTransition);
+    };
+    auto held = [&] { return table.bytes() + node_bytes(); };
 
     auto discard_pending = [&]()
     {
@@ -185,7 +137,13 @@ void run_ordered_pass(Context& c, StateView root, const GoalTest& goal, bool roo
                 stop = true;
                 break;
             }
-            const StateView sv = nodes.view(id);
+            if (out_of_memory(budget, held))
+            {
+                finish(SearchStatus::OutOfMemory);
+                stop = true;
+                break;
+            }
+            const StateView sv = nodes.view(id, scratch);
             cur.assign(sv.w, sv.w + sv.nw);
             const u32 n = sv.nw;
             const StateView cv{cur.data(), n, nullptr, 0};
@@ -201,7 +159,7 @@ void run_ordered_pass(Context& c, StateView root, const GoalTest& goal, bool roo
             if (is_goal)
             {
                 finish(SearchStatus::Solved);
-                out.plan = nodes.plan(id, succ);
+                out.plan = nodes.plan(id);
                 out.goal_state = State(cur.data(), n);
                 stop = true;
                 break;
@@ -243,9 +201,11 @@ void run_ordered_pass(Context& c, StateView root, const GoalTest& goal, bool roo
                 {
                     // the time and the token inside the expansion, every k_check_transitions transitions
                     if (st.generated % k_check_transitions == k_check_transitions - 1 &&
-                        (c.out_of_time() || cancel.requested()))
+                        (c.out_of_time() || cancel.requested() || out_of_memory(budget, held)))
                     {
-                        finish(c.out_of_time() ? SearchStatus::OutOfTime : SearchStatus::Cancelled);
+                        finish(c.out_of_time()      ? SearchStatus::OutOfTime
+                               : cancel.requested() ? SearchStatus::Cancelled
+                                                    : SearchStatus::OutOfMemory);
                         stop = true;
                         return false;
                     }
@@ -272,12 +232,39 @@ void run_ordered_pass(Context& c, StateView root, const GoalTest& goal, bool roo
             break;
         }
 
-        // 2. order the layer
+        // 2. order the layer, with the parents' states at hand (compact ones decoded into parent_words)
         const u32 m = static_cast<u32>(cands.size());
+        const u32 L = layer_end - layer_begin;
+        parent_view.assign(L, StateView{});
+        parent_seen.assign(L, 0);
+        usize decoded = 0;
+        for (const Candidate& x : cands)
+            if (!parent_seen[x.parent - layer_begin])
+            {
+                parent_seen[x.parent - layer_begin] = 1;
+                if (nodes.compact(x.parent))
+                    decoded += nodes.width(x.parent);
+            }
+        parent_words.assign(decoded, 0);
+        decoded = 0;
+        for (u32 i = 0; i < L; ++i)
+            if (parent_seen[i])
+            {
+                const u32 p = layer_begin + i;
+                const StateView v = nodes.view(p, scratch);
+                if (!nodes.compact(p))
+                {
+                    parent_view[i] = v;
+                    continue;
+                }
+                std::copy_n(v.w, v.nw, parent_words.data() + decoded);
+                parent_view[i] = {parent_words.data() + decoded, v.nw, nullptr, 0};
+                decoded += v.nw;
+            }
         views.clear();
         views.reserve(m);
         for (const Candidate& x : cands)
-            views.push_back({nodes.view(x.parent),
+            views.push_back({parent_view[x.parent - layer_begin],
                              ActionLabel{SchemaId{x.schema}, std::span<const ObjectId>(binding.data() + x.boff, succ.arity(x.schema))},
                              StateView{words.data() + x.woff, x.wlen, nullptr, 0}});
         order.clear();
@@ -299,7 +286,7 @@ void run_ordered_pass(Context& c, StateView root, const GoalTest& goal, bool roo
         for (u32 i : perm)
         {
             Candidate& x = cands[i];
-            const StateView pv = nodes.view(x.parent);
+            const StateView pv = parent_view[x.parent - layer_begin];
             const StateView child{words.data() + x.woff, x.wlen, nullptr, 0};
             const std::span<const ObjectId> b(binding.data() + x.boff, succ.arity(x.schema));
             auto reject = [&](TransitionOutcome outcome = TransitionOutcome::Pruned)
@@ -337,20 +324,13 @@ void run_ordered_pass(Context& c, StateView root, const GoalTest& goal, bool roo
             {
                 // the optimized IW(1) root: every new successor other than the root enters, the non-novel ones
                 // are not expanded
-                const u64 h = hash::state_words(child.w, child.nw);
-                bool dup = false;
-                for (auto [it, end] = root_seen.equal_range(h); it != end && !dup; ++it)
-                {
-                    const StateView e = nodes.view(it->second);
-                    dup = bits::equal(e.w, e.nw, child.w, child.nw);
-                }
-                if (dup)
+                if (root_seen.find(nodes, child.w, child.nw) != SeenStates::k_none)
                 {
                     reject(TransitionOutcome::Duplicate);
                     continue;
                 }
                 skip = adds.empty() || !table.test<true>(pv.w, pv.nw, child.w, child.nw, adds);
-                root_seen.emplace(h, nodes.size());
+                root_seen.insert(child.w, child.nw, nodes.size());
             }
             else if (adds.empty() || !table.test<true>(pv.w, pv.nw, child.w, child.nw, adds))
             {
@@ -372,7 +352,7 @@ void run_ordered_pass(Context& c, StateView root, const GoalTest& goal, bool roo
                 obs->on_generate(x.parent, a, nodes.size(), child, true);
                 obs->on_transition(x.parent, a, nodes.size(), child, TransitionOutcome::Opened);
             }
-            nodes.push(child.w, child.nw, x.parent, x.schema, b, nodes.depth(x.parent) + 1, skip);
+            nodes.push(child.w, child.nw, x.parent, x.schema, b.data(), static_cast<u32>(b.size()), nodes.depth(x.parent) + 1, skip);
             ++st.generated_in_tree;
             if (nodes.size() >= budget.max_states)
             {
@@ -389,10 +369,10 @@ void run_ordered_pass(Context& c, StateView root, const GoalTest& goal, bool roo
     if (!status_set)
         st.status = SearchStatus::Exhausted;
     out.table_bytes = table.bytes();
-    out.node_bytes = nodes.bytes();
+    out.node_bytes = node_bytes();
     if (sink)
     {
-        nodes.release(*sink, std::max<u32>(task.words(), 1));
+        nodes.release(*sink);
         st.tree = sink->finish(succ, goal);
         out.node_bytes = std::max(out.node_bytes, tree_bytes(*st.tree));
     }

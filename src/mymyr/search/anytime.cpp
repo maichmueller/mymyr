@@ -56,10 +56,7 @@ AnytimeResult anytime_astar(const Task& task, const AnytimeOptions& o)
         heuristics::Heuristic* h = o.evaluator;
         if (!h)
         {
-            heuristics::Options ho = o.heuristic;
-            if (timed)
-                ho.budget.max_seconds = std::min(ho.budget.max_seconds, std::max(0.0, budget.max_seconds));
-            owned = heuristics::make_heuristic(task, ho);
+            owned = bf::own_heuristic(task, o.heuristic, o.control, t0);
             h = owned.get();
         }
         const bool admissible = h->admissible() && o.control.goal.kind != GoalSpec::Kind::Custom;
@@ -158,6 +155,10 @@ AnytimeResult anytime_astar(const Task& task, const AnytimeOptions& o)
         r.heuristic = h->stats();
         if (obs)
             obs->on_end(r.status, r.stats);
+    }
+    catch (const heuristics::Interrupted&)
+    {
+        r.status = bf::interrupted_status(o.control);  // while the heuristic was built
     }
     catch (const std::exception& e)
     {

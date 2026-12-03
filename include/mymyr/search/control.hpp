@@ -34,6 +34,7 @@ enum class SearchStatus : u8
     Cancelled,    // CancelToken requested, or an observer asked to stop
     Failed,       // the search cannot run on this task (e.g. an unsupported feature); see the result's message
     Unsolvable,   // the goal can never hold: it contains a static literal that is false
+    OutOfMemory,  // Budget::max_bytes hit
 };
 
 [[nodiscard]] constexpr const char* to_string(SearchStatus s) noexcept
@@ -47,6 +48,7 @@ enum class SearchStatus : u8
         case SearchStatus::Cancelled: return "cancelled";
         case SearchStatus::Failed: return "failed";
         case SearchStatus::Unsolvable: return "unsolvable";
+        case SearchStatus::OutOfMemory: return "out_of_memory";
     }
     return "?";
 }
@@ -68,12 +70,22 @@ inline constexpr u32 k_check_transitions = 1024;
 /// it, search/brfs.hpp, and the GPU searches check between chunks; see
 /// mymyr/cuda). max_expanded is checked before each expansion; max_seconds and the cancellation before each
 /// expansion and every k_check_transitions transitions inside one.
+///
+/// max_bytes bounds the memory the search holds at once: the bytes its statistics report as memory_bytes (states and
+/// tree nodes, novelty tables, open lists, seen-state sets), counted as they are filled, not as address space is
+/// reserved. It is checked where max_seconds is, and the search stops with OutOfMemory once it holds max_bytes or
+/// more, so it can overrun by what one expansion stores between two checks. Unlike max_states it is not consumed by
+/// earlier passes: each pass of a ladder, each SIW subproblem and each anytime iteration holds its own memory and gets
+/// the whole max_bytes. The parallel searches (parallel rollouts, the portfolio) split it evenly between the
+/// workers that run at once, so together they hold at most max_bytes. Searches that cannot measure their memory
+/// refuse a set max_bytes (std::invalid_argument).
 struct Budget
 {
     u64 max_states = std::numeric_limits<u64>::max();    // stored states, all passes together
     u64 max_expanded = std::numeric_limits<u64>::max();  // expanded states, all passes together
     u32 max_depth = std::numeric_limits<u32>::max();     // g-depth in actions (BrFS/IW layers)
     double max_seconds = std::numeric_limits<double>::infinity();  // wall time of the whole call
+    u64 max_bytes = std::numeric_limits<u64>::max();     // memory held at once (memory_bytes)
 };
 
 /// Cooperative cancellation, cheap to copy and safe to request from any thread (the Python binding hands one to

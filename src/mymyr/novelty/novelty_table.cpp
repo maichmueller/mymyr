@@ -12,6 +12,44 @@ namespace mymyr::novelty
 {
 namespace
 {
+/// Tuples mark_state marks between two questions to its stop (a sparse tuple costs up to about 0.1 us).
+constexpr u64 k_mark_poll_tuples = u64{1} << 16;
+/// Slots a polled growth of a sparse set fills, or moves keys out of, between two questions to its stop.
+constexpr usize k_grow_poll_slots = usize{1} << 18;
+
+/// The slots of an open-addressing set grown to n (a power of two) with the keys of `slots` moved over, in chunks that
+/// ask `stop` between them; false (and `slots` untouched) once it answers true.
+template<class K, class Hash>
+bool grow_polled(std::vector<K>& slots, usize n, K empty, Hash hash, const std::function<bool()>& stop)
+{
+    std::vector<K> grown;
+    grown.reserve(n);
+    for (usize i = 0; i < n; i += k_grow_poll_slots)
+    {
+        if (i != 0 && stop())
+            return false;
+        grown.insert(grown.end(), std::min(k_grow_poll_slots, n - i), empty);
+    }
+    const usize mask = n - 1;
+    for (usize i = 0; i < slots.size(); ++i)
+    {
+        if ((i + 1) % k_grow_poll_slots == 0 && stop())
+            return false;
+        const K k = slots[i];
+        if (k == empty)
+            continue;
+        usize j = hash(k) & mask;
+        while (!(grown[j] == empty))
+            j = (j + 1) & mask;
+        grown[j] = k;
+    }
+    slots.swap(grown);
+    return true;
+}
+
+/// Room in an open-addressing set of `size` keys for `more`: the slot count (a power of two, at least twice the keys).
+usize slots_for(u64 size, u64 more) { return std::bit_ceil(static_cast<usize>(std::max<u64>((size + more) * 2, 64))); }
+
 u32 round64(u64 n) { return static_cast<u32>(std::min<u64>((n + 63) / 64 * 64, u64{1} << 31)); }
 
 /// Bytes of a dense level j over cap atoms (level 2: the cap x cap matrix; j >= 3: C(cap, j) bits), saturating.
@@ -60,6 +98,17 @@ void RankSet::rehash(usize n)
             insert(k);
 }
 
+bool RankSet::reserve(u64 more, const std::function<bool()>& stop)
+{
+    const usize n = slots_for(m_size, more);
+    if (n <= m_slots.size())
+        return true;
+    if (!grow_polled(m_slots, n, k_empty, [](u64 k) { return hash::mix64(k); }, stop))
+        return false;
+    m_mask = n - 1;
+    return true;
+}
+
 void RankSet::clear()
 {
     m_slots.assign(64, k_empty);
@@ -78,6 +127,17 @@ void TupleSet::rehash(usize n)
     for (const Key& k : old)
         if (!(k == k_empty))
             insert(k);
+}
+
+bool TupleSet::reserve(u64 more, const std::function<bool()>& stop)
+{
+    const usize n = slots_for(m_size, more);
+    if (n <= m_slots.size())
+        return true;
+    if (!grow_polled(m_slots, n, k_empty, [](Key k) { return hash(k); }, stop))
+        return false;
+    m_mask = n - 1;
+    return true;
 }
 
 void TupleSet::clear()
@@ -342,26 +402,86 @@ void NoveltyTable::clear()
     }
 }
 
-bool NoveltyTable::mark_state(const u64* w, u32 n)
+bool NoveltyTable::make_room(u32 others, const std::function<bool()>& stop)
+{
+    u64 c = 1;  // C(others, j - 1): the tuples of size j with the new atom
+    for (u32 j = 2; j <= m_k; ++j)
+    {
+        const u32 m = j - 1;
+        c = others + 1 > m ? std::min<u64>(c * (others - m + 1) / m, u64{1} << 40) : 0;
+        if (c == 0)
+            return true;
+        bool room = true;
+        if (j == 2)
+            room = m_dense2 || m_s2.reserve(c, stop);
+        else if (Level& l = m_levels[j]; !l.dense)
+            room = l.ranked ? l.ranks.reserve(c, stop) : l.packed.reserve(c, stop);
+        if (!room)
+            return false;
+    }
+    return true;
+}
+
+bool NoveltyTable::mark_state(const u64* w, u32 n, const std::function<bool()>& stop)
 {
     std::vector<u32> atoms;
     bits::for_each(w, n, [&](u64 b) { atoms.push_back(static_cast<u32>(b)); });
     if (!atoms.empty())
         reserve(atoms.back() + 1);
+    const u32 na = static_cast<u32>(atoms.size());
+    // the tuples of a state with a atoms (sizes 2..k) that contain its smallest atom: C(a - 1, 1) + ... + C(a - 1, k - 1)
+    auto with_smallest = [&](u32 a) -> u64
+    {
+        u64 total = 0, c = 1;
+        for (u32 j = 1; j < m_k && j < a; ++j)
+        {
+            c = std::min<u64>(c * (a - j) / j, u64{1} << 40);
+            total += c;
+        }
+        return total;
+    };
     bool novel = false;
     if (m_k == 1)
     {
         novel = any_new1(atoms);
         mark1(atoms);
     }
-    else if (m_k == 2 && m_dense2)
+    else if (!stop || with_smallest(na) * na <= k_mark_poll_tuples)
     {
-        // every atom is "added" relative to the empty state
-        novel = test_dense2<false>(w, n, atoms);
-        mark_dense2(w, n, atoms);
+        if (m_k == 2 && m_dense2)
+        {
+            // every atom is "added" relative to the empty state
+            novel = test_dense2<false>(w, n, atoms);
+            mark_dense2(w, n, atoms);
+        }
+        else
+            novel = test_generic<true>(*this, nullptr, 0, w, n, atoms, m_scratch);
     }
     else
-        novel = test_generic<true>(*this, nullptr, 0, w, n, atoms, m_scratch);
+    {
+        // atom by atom from the largest: each step adds the next smaller atom to the atoms marked so far and marks the
+        // tuples that contain it (it is the smallest, so the enumeration visits only those), which are the tuples
+        // of the state once every atom is in. A sparse level grows before a step that could fill it, polled (a
+        // growth moves every key it holds, seconds for a large level), so the step's inserts never rehash.
+        std::vector<u64> prev(n, 0), cur(n, 0);
+        u64 since = 0;
+        for (u32 i = na; i-- > 0;)
+        {
+            if (!make_room(na - i - 1, stop))
+                break;
+            const u32 a = atoms[i];
+            bits::set(cur.data(), a);
+            novel = test<true>(prev.data(), n, cur.data(), n, std::span<const u32>(&atoms[i], 1)) || novel;
+            bits::set(prev.data(), a);
+            since += with_smallest(na - i) + 1;
+            if (since >= k_mark_poll_tuples)
+            {
+                since = 0;
+                if (stop())
+                    break;
+            }
+        }
+    }
     return novel;
 }
 }  // namespace mymyr::novelty

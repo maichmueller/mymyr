@@ -8,8 +8,13 @@
 //   - numeric tasks: the numeric words are cut into chunks of their own (never mixed with bit words), which
 //     follow the bit chunks in a state's id vector. A transition changes 1 to 3 slots, so a successor re-interns only
 //     the numeric chunks whose content changed.
+// Chunks and id vectors live in segments that double and never move, so a growing store never copies what it holds
+// (a doubling copy of many gigabytes needs both copies at once and, past a memory limit, swaps for minutes without
+// a check of the time or the token). The state table keeps each entry's full hash, so growing it moves entries
+// without reading the id vectors again.
 // Single-threaded, but for the read-only find_successor.
 
+#include "mymyr/core/arena.hpp"
 #include "mymyr/core/bitset.hpp"
 #include "mymyr/core/hash.hpp"
 #include "mymyr/core/ids.hpp"
@@ -18,7 +23,10 @@
 #include "mymyr/successor/action.hpp"
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -37,8 +45,9 @@ public:
           m_nnc((numeric_words + k_chunk_words - 1) / k_chunk_words),
           m_cslot(1u << 16, 0),
           m_cmask((1u << 16) - 1),
+          m_ids(m_nc + m_nnc),
           m_sslot(1u << 16, 0),
-          m_stag(1u << 16, 0),
+          m_shash(1u << 16, 0),
           m_smask((1u << 16) - 1)
     {
     }
@@ -50,17 +59,16 @@ public:
     [[nodiscard]] u32 chunks_per_state() const noexcept { return m_nc + m_nnc; }
     [[nodiscard]] u32 size() const noexcept { return m_count; }
     [[nodiscard]] u32 num_chunks() const noexcept { return m_nchunks; }
+    /// Bytes the store has filled: the interned chunks, the two hash tables and the id rows of the stored states (a
+    /// segment of chunks or id rows is counted as it fills, not when it is reserved).
     [[nodiscard]] u64 bytes() const noexcept
     {
-        return m_chunks.capacity() * sizeof(u64) + m_cslot.size() * sizeof(u32) + m_ids.capacity() * sizeof(u32) +
-               m_sslot.size() * 2 * sizeof(u32);
+        return m_chunks.size() * sizeof(Chunk) + m_cslot.size() * sizeof(u32) + m_ids.bytes() +
+               m_sslot.size() * (sizeof(u32) + sizeof(u64));
     }
 
-    [[nodiscard]] const u64* chunk(u32 c) const noexcept { return m_chunks.data() + static_cast<usize>(c) * k_chunk_words; }
-    [[nodiscard]] const u32* ids(StateId id) const noexcept
-    {
-        return m_ids.data() + static_cast<usize>(id.v) * (m_nc + m_nnc);
-    }
+    [[nodiscard]] const u64* chunk(u32 c) const noexcept { return m_chunks[c].w; }
+    [[nodiscard]] const u32* ids(StateId id) const noexcept { return m_ids.row(id.v); }
 
     /// Interns one chunk (k_chunk_words words).
     u32 intern_chunk(const u64* w)
@@ -85,7 +93,7 @@ public:
             if (!v)
             {
                 m_cslot[j] = m_nchunks + 1;
-                m_chunks.insert(m_chunks.end(), w, w + k_chunk_words);
+                std::memcpy(m_chunks[m_chunks.alloc_contiguous(1)].w, w, sizeof(Chunk));
                 return m_nchunks++;
             }
             if (std::memcmp(chunk(v - 1), w, k_chunk_words * sizeof(u64)) == 0)
@@ -98,13 +106,8 @@ public:
     {
         const u32 nc = chunks_per_state();  // every id of the state
         if ((static_cast<u64>(m_count) + 1) * 10 > m_sslot.size() * 7)
-        {
-            m_sslot.assign(m_sslot.size() * 2, 0);
-            m_stag.assign(m_sslot.size(), 0);
-            rehash_states();
-        }
+            grow_states();
         const u64 h = hash_ids(x, nc);
-        const u32 tag = static_cast<u32>(h >> 32);
         for (u64 j = h & m_smask;; j = (j + 1) & m_smask)
         {
             const u32 v = m_sslot[j];
@@ -113,11 +116,11 @@ public:
                 if (m_count == ~u32{0} - 1)
                     throw std::length_error("ChunkedStateStore: more than 2^32 - 2 states");
                 m_sslot[j] = m_count + 1;
-                m_stag[j] = tag;
-                m_ids.insert(m_ids.end(), x, x + nc);
+                m_shash[j] = h;
+                std::memcpy(m_ids.append(), x, nc * sizeof(u32));
                 return {StateId{m_count++}, true};
             }
-            if (m_stag[j] == tag && std::memcmp(ids(StateId{v - 1}), x, nc * sizeof(u32)) == 0)
+            if (m_shash[j] == h && std::memcmp(ids(StateId{v - 1}), x, nc * sizeof(u32)) == 0)
                 return {StateId{v - 1}, false};
         }
     }
@@ -231,13 +234,12 @@ public:
                     return StateId{};
             }
         const u64 h = hash_ids(x, nc);
-        const u32 tag = static_cast<u32>(h >> 32);
         for (u64 j = h & m_smask;; j = (j + 1) & m_smask)
         {
             const u32 v = m_sslot[j];
             if (!v)
                 return StateId{};
-            if (m_stag[j] == tag && std::memcmp(ids(StateId{v - 1}), x, nc * sizeof(u32)) == 0)
+            if (m_shash[j] == h && std::memcmp(ids(StateId{v - 1}), x, nc * sizeof(u32)) == 0)
                 return StateId{v - 1};
         }
     }
@@ -270,20 +272,57 @@ public:
             return;
         const u64 zero[k_chunk_words] = {};
         const u32 z = intern_chunk(zero);
-        const u32 per = nnc + m_nnc;
-        std::vector<u32> nids(static_cast<usize>(m_count) * per, z);
+        Rows nids(nnc + m_nnc);
         for (u32 i = 0; i < m_count; ++i)
         {
-            std::memcpy(nids.data() + static_cast<usize>(i) * per, ids(StateId{i}), m_nc * sizeof(u32));
+            u32* row = nids.append();
+            std::memcpy(row, ids(StateId{i}), m_nc * sizeof(u32));
+            std::fill(row + m_nc, row + nnc, z);
             if (m_nnc)
-                std::memcpy(nids.data() + static_cast<usize>(i) * per + nnc, ids(StateId{i}) + m_nc, m_nnc * sizeof(u32));
+                std::memcpy(row + nnc, ids(StateId{i}) + m_nc, m_nnc * sizeof(u32));
         }
-        m_ids.swap(nids);
+        m_ids = std::move(nids);
         m_nc = nnc;
         rehash_states();
     }
 
 private:
+    struct Chunk
+    {
+        u64 w[k_chunk_words];
+    };
+
+    /// Rows of `width` u32 at stable addresses: segment k holds 2^(k_base_log + k) rows, allocated when first
+    /// needed, so appending never moves a row.
+    class Rows
+    {
+    public:
+        explicit Rows(u32 width) : m_width(width) {}
+        [[nodiscard]] u32* row(u32 i) const noexcept
+        {
+            const u64 j = (u64{i} >> k_base_log) + 1;
+            const u32 k = static_cast<u32>(63 - std::countl_zero(j));
+            return m_seg[k].get() + (u64{i} - (((u64{1} << k) - 1) << k_base_log)) * m_width;
+        }
+        /// The next row, uninitialized.
+        [[nodiscard]] u32* append()
+        {
+            const u32 k = static_cast<u32>(63 - std::countl_zero((m_size >> k_base_log) + 1));
+            if (!m_seg[k])
+                m_seg[k] = std::make_unique_for_overwrite<u32[]>((u64{1} << (k_base_log + k)) * m_width);
+            return row(static_cast<u32>(m_size++));
+        }
+        /// Bytes of the appended rows.
+        [[nodiscard]] u64 bytes() const noexcept { return m_size * m_width * sizeof(u32); }
+
+    private:
+        static constexpr u32 k_base_log = 10;
+        static constexpr u32 k_segments = 33 - k_base_log;  // 2^32 rows
+        std::array<std::unique_ptr<u32[]>, k_segments> m_seg;
+        u64 m_size = 0;
+        u32 m_width;
+    };
+
     [[nodiscard]] u32 find_chunk(const u64* w) const noexcept
     {
         for (u64 j = hash::words(w, k_chunk_words) & m_cmask;; j = (j + 1) & m_cmask)
@@ -306,6 +345,26 @@ private:
         }
         return h ^ (h >> 29);
     }
+    /// Doubles the state table, moving each entry by its kept hash.
+    void grow_states()
+    {
+        std::vector<u32> slot(m_sslot.size() * 2, 0);
+        std::vector<u64> hash(slot.size());
+        const u64 m = slot.size() - 1;
+        for (usize i = 0; i < m_sslot.size(); ++i)
+            if (m_sslot[i])
+            {
+                u64 j = m_shash[i] & m;
+                while (slot[j])
+                    j = (j + 1) & m;
+                slot[j] = m_sslot[i];
+                hash[j] = m_shash[i];
+            }
+        m_sslot.swap(slot);
+        m_shash.swap(hash);
+        m_smask = m;
+    }
+    /// Rebuilds the state table from the id vectors (after widen changed them).
     void rehash_states()
     {
         std::fill(m_sslot.begin(), m_sslot.end(), 0);
@@ -317,7 +376,7 @@ private:
             while (m_sslot[j])
                 j = (j + 1) & m;
             m_sslot[j] = i + 1;
-            m_stag[j] = static_cast<u32>(h >> 32);
+            m_shash[j] = h;
         }
         m_smask = m;
     }
@@ -325,12 +384,13 @@ private:
     u32 m_nc;
     u32 m_nn = 0;   // numeric words
     u32 m_nnc = 0;  // numeric chunks
-    std::vector<u64> m_chunks;  // chunk arena
-    std::vector<u32> m_cslot;   // open addressing: chunk id + 1
+    SegmentedArena<Chunk> m_chunks;  // chunk arena
+    std::vector<u32> m_cslot;        // open addressing: chunk id + 1
     u64 m_cmask;
     u32 m_nchunks = 0;
-    std::vector<u32> m_ids;  // state arena: m_nc chunk ids per state
-    std::vector<u32> m_sslot, m_stag;
+    Rows m_ids;                  // state arena: chunks_per_state() chunk ids per state
+    std::vector<u32> m_sslot;    // open addressing: state id + 1
+    std::vector<u64> m_shash;    // the hash of the state in each slot
     u64 m_smask;
     u32 m_count = 0;
     std::vector<u64> m_scratch_w;

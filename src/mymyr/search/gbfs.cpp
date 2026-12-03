@@ -61,13 +61,16 @@ struct GbfsEager
         nodes.track_depth = c.o.control.budget.max_depth != std::numeric_limits<u32>::max();
         nodes.path_words = c.status_words;
         Q open(c.queue_fallback);
-        Transitions tr;
+        Transitions tr(c.task);
         Cur cur;
         std::vector<u64> next;
+        const mymyr::detail::DisposeOnExit drop(store, nodes, open, tr);  // however the search ends
+        auto held = [&]() -> u64 { return store.bytes() + nodes.bytes() + open.bytes() + tr.bytes(); };
+        const HeldScope held_scope(c, held);
         auto finish = [&]
         {
             r.queue = open.name();
-            c.finish(store.size(), store.bytes() + nodes.bytes() + open.bytes());
+            c.finish(store.size(), held());
         };
         u32 root = 0;
         f64 h0 = 0;
@@ -109,8 +112,9 @@ struct GbfsEager
             if (c.batched)
                 c.evaluate_fresh(tr, true, false);
             bool done = false;
-            for (const Transitions::T& t : tr.t)
+            for (usize i = 0; i < tr.size(); ++i)
             {
+                const Transitions::T& t = tr[i];
                 const u32 cid = t.child;
                 if (c.obs)
                     c.obs->on_generate(id, c.action(t.schema, tr.binding(t)), cid, tr.view(t), t.fresh);
@@ -118,18 +122,18 @@ struct GbfsEager
                     continue;  // no reopening
                 const StateView v = tr.view(t);
                 nodes.set_status(cid, Nodes::Open);
-                if (c.batched ? c.fresh_goal[tr.index(t)] != 0 : c.is_goal(v))  // early goal test
+                if (c.batched ? c.fresh_goal[i] != 0 : c.is_goal(v))  // early goal test
                 {
                     nodes.set(cid, Nodes::Goal);
                     c.solved(nodes, cid, v, true);
                     if (c.obs)  // the transitions after the goal's were generated too
-                        for (const Transitions::T* u = &t + 1; u != tr.t.data() + tr.t.size(); ++u)
-                            c.obs->on_generate(id, c.action(u->schema, tr.binding(*u)), u->child, tr.view(*u),
-                                               u->fresh);
+                        for (usize j = i + 1; j < tr.size(); ++j)
+                            c.obs->on_generate(id, c.action(tr[j].schema, tr.binding(tr[j])), tr[j].child,
+                                               tr.view(tr[j]), tr[j].fresh);
                     done = true;
                     break;
                 }
-                const f64 hv = c.batched ? c.fresh_h[tr.index(t)] : c.evaluate(v, nodes, cid);
+                const f64 hv = c.batched ? c.fresh_h[i] : c.evaluate(v, nodes, cid);
                 if (c.dead_end(hv))
                 {
                     nodes.set_status(cid, Nodes::DeadEnd);
@@ -162,13 +166,16 @@ struct GbfsLazy
         nodes.path_words = c.status_words;
         // default weights {64, 1}: 64 pops from the preferred list per pop from the standard one
         Alternating<Q> open(c.o.preferred_weight ? c.o.preferred_weight : 64, c.o.standard_weight, c.queue_fallback);
-        Transitions tr;
+        Transitions tr(c.task);
         Cur cur;
         std::vector<u64> next;
+        const mymyr::detail::DisposeOnExit drop(store, nodes, open, tr);  // however the search ends
+        auto held = [&]() -> u64 { return store.bytes() + nodes.bytes() + open.bytes() + tr.bytes(); };
+        const HeldScope held_scope(c, held);
         auto finish = [&]
         {
             r.queue = open.name();
-            c.finish(store.size(), store.bytes() + nodes.bytes() + open.bytes());
+            c.finish(store.size(), held());
         };
         u32 root = 0;
         f64 h0 = 0;
@@ -226,8 +233,9 @@ struct GbfsLazy
             if (!expand(c, store, nodes, id, cur, next, tr, use_preferred))
                 break;  // r.status is set
             bool done = false;
-            for (const Transitions::T& t : tr.t)
+            for (usize i = 0; i < tr.size(); ++i)
             {
+                const Transitions::T& t = tr[i];
                 const u32 cid = t.child;
                 if (c.obs)
                     c.obs->on_generate(id, c.action(t.schema, tr.binding(t)), cid, tr.view(t), t.fresh);
@@ -240,9 +248,9 @@ struct GbfsLazy
                     nodes.set(cid, Nodes::Goal);
                     c.solved(nodes, cid, v, true);
                     if (c.obs)  // the transitions after the goal's were generated too
-                        for (const Transitions::T* u = &t + 1; u != tr.t.data() + tr.t.size(); ++u)
-                            c.obs->on_generate(id, c.action(u->schema, tr.binding(*u)), u->child, tr.view(*u),
-                                               u->fresh);
+                        for (usize j = i + 1; j < tr.size(); ++j)
+                            c.obs->on_generate(id, c.action(tr[j].schema, tr.binding(tr[j])), tr[j].child,
+                                               tr.view(tr[j]), tr[j].fresh);
                     done = true;
                     break;
                 }

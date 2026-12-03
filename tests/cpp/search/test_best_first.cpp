@@ -4,6 +4,7 @@
 // return valid plans; SearchControl budgets, cancellation, observer events, blocked states and goal specs. Also
 // heuristic unit tests on the same tasks.
 
+#include "../../../src/mymyr/search/best_first_detail.hpp"
 #include "../support/suite.hpp"
 #include "mymyr/heuristics/heuristic.hpp"
 #include "mymyr/search/best_first.hpp"
@@ -615,4 +616,58 @@ TEST(Heuristics, InterruptStopsTheLiftedFallback)
     so.control.budget.max_seconds = 1e-4;
     const BestFirstResult r = gbfs_eager(*task, so);
     EXPECT_EQ(r.status, SearchStatus::OutOfTime) << to_string(r.status) << " " << r.message;
+}
+
+TEST(BestFirstTransitions, BufferedTransitionsNeverMoveAndReadBack)
+{
+    // an expansion's transitions are buffered in segments that never move: a kept state read early is still in place
+    // after hundreds of thousands more, and every binding and state reads back as pushed, also after clear()
+    const auto task = load("depot__p02");
+    bf::Transitions tr(*task);
+    const u32 W = std::max<u32>(2, task->words());
+    std::vector<u64> w(W);
+    const ObjectId b[3] = {ObjectId{1}, ObjectId{2}, ObjectId{3}};
+    for (int round = 0; round < 2; ++round)
+    {
+        tr.clear(0);
+        constexpr u32 N = 300000;
+        const u64* first = nullptr;
+        for (u32 i = 0; i < N; ++i)
+        {
+            w.assign(W, 0);
+            w[0] = i + 1;
+            w[W - 1] = u64{1} << (i % 64);
+            const bool keep = i % 3 != 2;
+            tr.push(i % 5, b, i % 4, i, 0.5 * i, keep, i % 2 == 0, keep, w.data(), keep ? W : 0, nullptr);
+            if (i == 0)
+                first = tr.view(tr[0]).w;
+        }
+        ASSERT_EQ(tr.size(), usize{N});
+        EXPECT_EQ(tr.view(tr[0]).w, first);
+        EXPECT_GE(tr.bytes(), u64{N} * sizeof(bf::Transitions::T));
+        usize i = 0;
+        for (const bf::Transitions::T& t : tr)
+        {
+            ASSERT_EQ(t.schema, i % 5);
+            ASSERT_EQ(t.child, i);
+            ASSERT_EQ(t.g, 0.5 * static_cast<double>(i));
+            ASSERT_EQ(t.fresh, i % 3 != 2);
+            ASSERT_EQ(t.preferred, i % 2 == 0);
+            const u32 arity = static_cast<u32>(i % 4);
+            if (arity == 0)
+            {
+                ASSERT_EQ(tr.binding(t), nullptr);
+            }
+            for (u32 k = 0; k < arity; ++k)
+                ASSERT_EQ(tr.binding(t)[k], b[k]);
+            if (t.fresh)
+            {
+                const StateView v = tr.view(t);
+                ASSERT_EQ(v.nw, W);
+                ASSERT_EQ(v.w[0], i + 1);
+                ASSERT_EQ(v.w[W - 1], u64{1} << (i % 64));
+            }
+            ++i;
+        }
+    }
 }

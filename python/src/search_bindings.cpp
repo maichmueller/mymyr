@@ -513,7 +513,7 @@ u64 max_expanded_local_arg(nb::handle v)
 }
 
 void fill_control(ControlScope& cs, const Owner& o, nb::handle max_states, nb::handle max_expanded, nb::handle max_depth,
-                  nb::handle max_seconds, nb::handle cancel, nb::handle goal, nb::handle blocked_states,
+                  nb::handle max_seconds, nb::handle max_bytes, nb::handle cancel, nb::handle goal, nb::handle blocked_states,
                   nb::handle observer, nb::handle progress_interval)
 {
     search::SearchControl& c = cs.control;
@@ -525,6 +525,8 @@ void fill_control(ControlScope& cs, const Owner& o, nb::handle max_states, nb::h
         c.budget.max_depth = *v;
     if (auto v = opt_float_arg(max_seconds, "max_seconds", 0))
         c.budget.max_seconds = *v;
+    if (auto v = opt_int_arg<u64>(max_bytes, "max_bytes", 0))
+        c.budget.max_bytes = *v;
     if (!cancel.is_none())
     {
         if (!nb::isinstance<PyCancelToken>(cancel))
@@ -787,7 +789,7 @@ public:
     SearchStatus status()
     {
         const int v = get<int>();
-        if (v < 0 || v > static_cast<int>(SearchStatus::Unsolvable))
+        if (v < 0 || v > static_cast<int>(SearchStatus::OutOfMemory))
             corrupt();
         return static_cast<SearchStatus>(v);
     }
@@ -1187,7 +1189,7 @@ nb::tuple enc(const search::RolloutIwStatistics& s)
 {
     return nb::make_tuple(s.rollouts, s.generated, s.expanded, s.feature_depth_improvements, s.case1, s.case2, s.case3, s.case4,
                           s.solved_propagations, s.dead_ends, s.depth_bound_prunings, s.incumbent_bound_prunings, s.blocked,
-                          s.max_rollout_depth, s.tree_nodes, s.seconds);
+                          s.max_rollout_depth, s.tree_nodes, s.seconds, s.memory_bytes);
 }
 search::RolloutIwStatistics dec_rollout_stats(nb::handle h)
 {
@@ -1199,6 +1201,7 @@ search::RolloutIwStatistics dec_rollout_stats(nb::handle h)
     s.max_rollout_depth = f.get<u32>();
     s.tree_nodes = f.get<u64>();
     s.seconds = f.get<double>();
+    s.memory_bytes = f.get<u64>();
     f.done();
     return s;
 }
@@ -1460,7 +1463,7 @@ search::PortfolioResult dec_portfolio(const Owner& o, nb::handle h)
     r.rollout_statistics = dec_list<search::RolloutIwStatistics>(f.next(), what, dec_rollout_stats);
     r.rollout_statuses = dec_list<SearchStatus>(f.next(), what, [&](nb::handle x) {
         int v = -1;
-        if (!nb::try_cast(x, v) || v < 0 || v > static_cast<int>(SearchStatus::Unsolvable))
+        if (!nb::try_cast(x, v) || v < 0 || v > static_cast<int>(SearchStatus::OutOfMemory))
             f.corrupt();
         return static_cast<SearchStatus>(v);
     });
@@ -1889,12 +1892,12 @@ auto best_first(Search search_fn, nb::handle task, nb::handle heuristic, nb::han
                              bool lazy_requeue, bool preferred_operators, u32 preferred_weight, u32 standard_weight,
                              u32 beam_width, bool witness_pruning, nb::handle max_states,
                              nb::handle max_expanded,
-                             nb::handle max_depth, nb::handle max_seconds, nb::handle cancel, nb::handle goal,
+                             nb::handle max_depth, nb::handle max_seconds, nb::handle max_bytes, nb::handle cancel, nb::handle goal,
                              nb::handle blocked_states, nb::handle observer, nb::handle progress_interval)
 {
     const Owner o = owner_of(task);
     ControlScope cs;
-    fill_control(cs, o, max_states, max_expanded, max_depth, max_seconds, cancel, goal, blocked_states, observer,
+    fill_control(cs, o, max_states, max_expanded, max_depth, max_seconds, max_bytes, cancel, goal, blocked_states, observer,
                  progress_interval);
     search::BestFirstOptions opts;
     opts.control = cs.control;
@@ -1997,12 +2000,12 @@ PyBestFirstResult bf_call(BfFn fn, nb::handle task, nb::handle heuristic, nb::ha
                           nb::handle store, nb::handle queue, nb::handle start, bool reopen, bool lazy_requeue,
                           bool preferred_operators, u32 preferred_weight, u32 standard_weight, u32 beam_width,
                           bool witness_pruning, nb::handle max_states, nb::handle max_expanded, nb::handle max_depth,
-                          nb::handle max_seconds, nb::handle cancel, nb::handle goal, nb::handle blocked_states,
-                          nb::handle observer, nb::handle progress_interval)
+                          nb::handle max_seconds, nb::handle max_bytes, nb::handle cancel, nb::handle goal,
+                          nb::handle blocked_states, nb::handle observer, nb::handle progress_interval)
 {
     return best_first(fn, task, heuristic, costs, evaluation, store, queue, start, reopen, lazy_requeue,
                       preferred_operators, preferred_weight, standard_weight, beam_width, witness_pruning, max_states,
-                      max_expanded, max_depth, max_seconds, cancel, goal, blocked_states, observer, progress_interval);
+                      max_expanded, max_depth, max_seconds, max_bytes, cancel, goal, blocked_states, observer, progress_interval);
 }
 
 // ------------------------------------------------------------------------------------------------ IW / SIW
@@ -2078,8 +2081,8 @@ search::AbstractedIwOptions aiw_options(ControlScope& cs, const Owner& o, bool k
 
 #define MYMYR_CONTROL_ARGS                                                                                             \
     "max_states"_a = nb::none(), "max_expanded"_a = nb::none(), "max_depth"_a = nb::none(),                            \
-        "max_seconds"_a = nb::none(), "cancel"_a = nb::none(), "goal"_a = nb::none(), "blocked_states"_a = nb::none(), \
-        "observer"_a = nb::none(), "progress_interval"_a = nb::none()
+        "max_seconds"_a = nb::none(), "max_bytes"_a = nb::none(), "cancel"_a = nb::none(), "goal"_a = nb::none(),      \
+        "blocked_states"_a = nb::none(), "observer"_a = nb::none(), "progress_interval"_a = nb::none()
 
 constexpr const char* k_iw1_actions_doc =
     "Width 1: incremental_first_applicability processes each ground action until its add features have been tested "
@@ -2137,6 +2140,13 @@ const char* k_control_doc =
     "them, inside its parent's expansion. max_states, max_expanded and max_seconds bound the whole search: a "
     "search of several passes (the IW and LIW ladders, SIW, anytime_astar's iterations) hands each pass what the "
     "earlier ones left, and those searches take max_expanded_local, the expansions of each pass alone.\n"
+    "    max_bytes: the memory the search may hold at once, in bytes, as stats.memory_bytes counts it (states and "
+    "tree nodes, novelty tables, open lists, seen-state sets, buffered transitions; filled pages, not reserved "
+    "address space). It is checked where max_seconds is (before each expansion and every 1024 transitions inside "
+    "one; rollout_iw every 64 rollout steps), and the search stops with OUT_OF_MEMORY once it holds max_bytes or "
+    "more. Each pass of a ladder, SIW subproblem and anytime iteration gets the whole of it; find_rollouts_parallel "
+    "and atomic_goal_portfolio split it evenly between the workers that run at once; brfs takes it with the flat, "
+    "chunked and compact stores and refuses it (ValueError) with the concurrent one.\n"
     "    cancel: a CancelToken, requestable from any thread.\n"
     "    goal: None (the task's goal); a callable state -> bool; a GroundCondition; or a sequence of goals, "
     "any of which counts, each a GroundCondition or a sequence of ground literals and atoms as "
@@ -2245,6 +2255,7 @@ void bind_search(nb::module_& parent)
         .value("CANCELLED", SearchStatus::Cancelled)
         .value("FAILED", SearchStatus::Failed)
         .value("UNSOLVABLE", SearchStatus::Unsolvable)
+        .value("OUT_OF_MEMORY", SearchStatus::OutOfMemory)
         .def("__str__", [](SearchStatus s) { return std::string(search::to_string(s)); });
 
     nb::enum_<search::ActionOrdering>(m, "ActionOrdering",
@@ -2654,6 +2665,8 @@ void bind_search(nb::module_& parent)
                 "The nodes of the tree (the stored states).")
         .def_ro("seconds", &RS::seconds,
                 "Wall time in seconds.")
+        .def_ro("memory_bytes", &RS::memory_bytes,
+                "Bytes of the states, the tree and the atom depths when the search ended (what max_bytes bounds).")
         .def("__repr__", [](const RS& s) {
             return "RolloutIwStatistics(rollouts=" + std::to_string(s.rollouts) + ", generated=" + std::to_string(s.generated) +
                    ", expanded=" + std::to_string(s.expanded) + ", tree_nodes=" + std::to_string(s.tree_nodes) + ")";
@@ -3245,13 +3258,13 @@ void bind_search(nb::module_& parent)
         [](TaskArg task, IntArg max_width, WidthZeroArg width_zero, bool optimize_iw1, bool witness_pruning,
            bool canonical_order, StateArg start, IntArg max_states, IntArg max_expanded,
            IntArg max_depth,
-           FloatArg max_seconds, CancelArg cancel, GoalArg goal, StatesArg blocked_states, ObserverArg observer,
+           FloatArg max_seconds, IntArg max_bytes, CancelArg cancel, GoalArg goal, StatesArg blocked_states, ObserverArg observer,
            IntArg progress_interval, IntArg max_expanded_local, TransitionArg transition_ordering, LayerArg layer_order,
            IntArg seed, IntArg max_next_layer_states, bool prefer_more_satisfied_goals, IntArg beam_width,
            BeamNoveltyArg beam_novelty, bool randomize_ties, IntArg beam_chunk, IntArg threads, Arg<ann::TreeRecord> tree, bool incremental_first_applicability, bool precheck_add_effects) {
             const Owner o = owner_of(task);
             ControlScope cs;
-            fill_control(cs, o, max_states, max_expanded, max_depth, max_seconds, cancel, goal, blocked_states,
+            fill_control(cs, o, max_states, max_expanded, max_depth, max_seconds, max_bytes, cancel, goal, blocked_states,
                          observer, progress_interval);
             search::IwOptions opts = iw_options(cs, o, int_arg<u32>(max_width, "max_width", 0, novelty::k_max_arity), width_zero, optimize_iw1,
                                                 witness_pruning, canonical_order, start, transition_ordering);
@@ -3282,7 +3295,7 @@ void bind_search(nb::module_& parent)
         "iw_pass",
         [](TaskArg task, IntArg width, WidthZeroArg width_zero, bool witness_pruning, bool canonical_order,
            StateArg start, IntArg max_states, IntArg max_expanded, IntArg max_depth,
-           FloatArg max_seconds,
+           FloatArg max_seconds, IntArg max_bytes,
            CancelArg cancel, GoalArg goal, StatesArg blocked_states, ObserverArg observer,
            IntArg progress_interval, TransitionArg transition_ordering, LayerArg layer_order, IntArg seed,
            IntArg max_next_layer_states, bool prefer_more_satisfied_goals, IntArg beam_width,
@@ -3290,7 +3303,7 @@ void bind_search(nb::module_& parent)
             const Owner o = owner_of(task);
             const u32 k = int_arg<u32>(width, "width", 0, novelty::k_max_arity);
             ControlScope cs;
-            fill_control(cs, o, max_states, max_expanded, max_depth, max_seconds, cancel, goal, blocked_states,
+            fill_control(cs, o, max_states, max_expanded, max_depth, max_seconds, max_bytes, cancel, goal, blocked_states,
                          observer, progress_interval);
             search::IwOptions opts =
                 iw_options(cs, o, k, width_zero, false, witness_pruning, canonical_order, start,
@@ -3315,13 +3328,13 @@ void bind_search(nb::module_& parent)
         [](TaskArg task, IntArg max_width, WidthZeroArg width_zero, bool optimize_iw1, bool witness_pruning,
            bool canonical_order, StateArg start, IntArg max_states, IntArg max_expanded,
            IntArg max_depth,
-           FloatArg max_seconds, CancelArg cancel, GoalArg goal, StatesArg blocked_states, ObserverArg observer,
+           FloatArg max_seconds, IntArg max_bytes, CancelArg cancel, GoalArg goal, StatesArg blocked_states, ObserverArg observer,
            IntArg progress_interval, IntArg max_expanded_local, TransitionArg transition_ordering, LayerArg layer_order,
            IntArg seed, IntArg max_next_layer_states, bool prefer_more_satisfied_goals, IntArg beam_width,
            BeamNoveltyArg beam_novelty, bool randomize_ties, IntArg beam_chunk, IntArg threads, Arg<ann::TreeRecord> tree) {
             const Owner o = owner_of(task);
             ControlScope cs;
-            fill_control(cs, o, max_states, max_expanded, max_depth, max_seconds, cancel, goal, blocked_states,
+            fill_control(cs, o, max_states, max_expanded, max_depth, max_seconds, max_bytes, cancel, goal, blocked_states,
                          observer, progress_interval);
             search::SiwOptions opts = iw_options(cs, o, int_arg<u32>(max_width, "max_width", 0, novelty::k_max_arity), width_zero, optimize_iw1,
                                                  witness_pruning, canonical_order, start, transition_ordering);
@@ -3351,11 +3364,11 @@ void bind_search(nb::module_& parent)
            bool fingerprint, LayerArg layer_order,
            IntArg seed, IntArg max_next_layer_states, bool prefer_more_satisfied_goals, IntArg beam_width,
            BeamNoveltyArg beam_novelty, bool randomize_ties, IntArg beam_chunk, IntArg max_states, IntArg max_expanded,
-           IntArg max_depth, FloatArg max_seconds, CancelArg cancel, GoalArg goal, StatesArg blocked_states,
+           IntArg max_depth, FloatArg max_seconds, IntArg max_bytes, CancelArg cancel, GoalArg goal, StatesArg blocked_states,
            ObserverArg observer, IntArg progress_interval) {
             const Owner o = owner_of(task);
             ControlScope cs;
-            fill_control(cs, o, max_states, max_expanded, max_depth, max_seconds, cancel, goal, blocked_states,
+            fill_control(cs, o, max_states, max_expanded, max_depth, max_seconds, max_bytes, cancel, goal, blocked_states,
                          observer, progress_interval);
             BrfsOptions opts;
             opts.goal = std::move(cs.control.goal);
@@ -3366,6 +3379,7 @@ void bind_search(nb::module_& parent)
             if (!start.is_none())
                 opts.start = state_for(o, start, "start");
             opts.max_seconds = cs.control.budget.max_seconds;
+            opts.max_bytes = cs.control.budget.max_bytes;
             opts.cancel = cs.control.cancel;
             opts.observer = cs.control.observer;
             opts.progress_interval = cs.control.progress_interval;
@@ -3397,7 +3411,8 @@ void bind_search(nb::module_& parent)
         "task"_a, nb::kw_only(), "threads"_a = 1, "store"_a = "auto", "witness_pruning"_a = true,
         "canonical_order"_a = true, "deterministic_ids"_a = true, "start"_a = nb::none(), "stop_at_goal"_a = true,
         "fingerprint"_a = false, MYMYR_LAYER_ARGS, "max_states"_a = nb::none(), "max_expanded"_a = nb::none(),
-        "max_depth"_a = nb::none(), "max_seconds"_a = nb::none(), "cancel"_a = nb::none(), "goal"_a = nb::none(),
+        "max_depth"_a = nb::none(), "max_seconds"_a = nb::none(), "max_bytes"_a = nb::none(), "cancel"_a = nb::none(),
+        "goal"_a = nb::none(),
         "blocked_states"_a = nb::none(), "observer"_a = nb::none(), "progress_interval"_a = nb::none(),
         paragraphs({"Breadth-first search over the reachable states: single-threaded, or "
                      "layer-synchronous on `threads` threads with ids independent of the thread count. A search that "
@@ -3424,7 +3439,7 @@ void bind_search(nb::module_& parent)
         [](TaskArg task, bool lazy, HeuristicArg heuristic, FloatArg weight, FloatArg cost_bound, StrArg costs,
            StrArg evaluation, StrArg store, StrArg queue, StateArg start, bool reopen, bool lazy_requeue,
            bool preferred_operators, IntArg preferred_weight, IntArg standard_weight, IntArg expansion_batch,
-           bool witness_pruning, IntArg max_states, IntArg max_expanded, IntArg max_depth, FloatArg max_seconds,
+           bool witness_pruning, IntArg max_states, IntArg max_expanded, IntArg max_depth, FloatArg max_seconds, IntArg max_bytes,
            CancelArg cancel, GoalArg goal, StatesArg blocked_states, ObserverArg observer, IntArg progress_interval) {
             const double w = float_arg(weight, "weight", 1.0);
             const double bound =
@@ -3439,7 +3454,7 @@ void bind_search(nb::module_& parent)
                 return fn(t, options);
             }, task, heuristic, costs, evaluation, store, queue, start, reopen, lazy_requeue, preferred_operators,
                 int_arg<u32>(preferred_weight, "preferred_weight"), int_arg<u32>(standard_weight, "standard_weight", 1),
-                1000, witness_pruning, max_states, max_expanded, max_depth, max_seconds, cancel, goal,
+                1000, witness_pruning, max_states, max_expanded, max_depth, max_seconds, max_bytes, cancel, goal,
                 blocked_states, observer, progress_interval);
         },
         "task"_a, nb::kw_only(), "lazy"_a = false, "heuristic"_a = "max", "weight"_a = 1.0, "cost_bound"_a = nb::none(),
@@ -3447,7 +3462,7 @@ void bind_search(nb::module_& parent)
         "store"_a = "auto", "queue"_a = "auto", "start"_a = nb::none(), "reopen"_a = true, "lazy_requeue"_a = true,
         "preferred_operators"_a = true, "preferred_weight"_a = 0, "standard_weight"_a = 1, "expansion_batch"_a = 1,
         "witness_pruning"_a = false, "max_states"_a = nb::none(), "max_expanded"_a = nb::none(),
-        "max_depth"_a = nb::none(), "max_seconds"_a = nb::none(), "cancel"_a = nb::none(), "goal"_a = nb::none(),
+        "max_depth"_a = nb::none(), "max_seconds"_a = nb::none(), "max_bytes"_a = nb::none(), "cancel"_a = nb::none(), "goal"_a = nb::none(),
         "blocked_states"_a = nb::none(), "observer"_a = nb::none(), "progress_interval"_a = nb::none(),
         paragraphs({"A*, eager or lazy. heuristic: a kind ('blind', 'goal_count', 'max', "
                      "'add', 'ff', 'set_additive', 'h2', 'lmcut', 'lmcount', as for Heuristic), 'perfect' (h* from the "
@@ -3479,7 +3494,7 @@ void bind_search(nb::module_& parent)
            double weight, bool preserve_goal_atoms, bool preserve_landmark_atoms,
            bool allow_non_novel_root_goal, bool probe_novelty_before_heuristic, StrArg costs,
            StrArg evaluation, StrArg store, StateArg start, bool witness_pruning, bool canonical_order,
-           IntArg max_states, IntArg max_expanded, IntArg max_depth, FloatArg max_seconds,
+           IntArg max_states, IntArg max_expanded, IntArg max_depth, FloatArg max_seconds, IntArg max_bytes,
            CancelArg cancel, GoalArg goal, StatesArg blocked_states, ObserverArg observer, IntArg progress_interval) {
             const Owner owner = owner_of(task);
             search::AStarIwOptions options;
@@ -3509,7 +3524,7 @@ void bind_search(nb::module_& parent)
                 options.witness_pruning = base.witness_pruning;
                 return search::astar_iw(t, options);
             }, task, heuristic, costs, evaluation, store, nb::str("heap"), start, true, true, false, 0, 1,
-                1000, witness_pruning, max_states, max_expanded, max_depth, max_seconds, cancel, goal,
+                1000, witness_pruning, max_states, max_expanded, max_depth, max_seconds, max_bytes, cancel, goal,
                 blocked_states, observer, progress_interval);
         },
         "task"_a, nb::kw_only(), "heuristic"_a = "max", "width"_a = 1, "features"_a = "classical",
@@ -3536,7 +3551,7 @@ void bind_search(nb::module_& parent)
         [](TaskArg task, bool lazy, HeuristicArg heuristic, StrArg costs, StrArg evaluation, StrArg store,
            StrArg queue, StateArg start, bool preferred_operators, IntArg preferred_weight, IntArg standard_weight,
            IntArg expansion_batch, bool witness_pruning, IntArg max_states, IntArg max_expanded, IntArg max_depth,
-           FloatArg max_seconds, CancelArg cancel, GoalArg goal, StatesArg blocked_states, ObserverArg observer,
+           FloatArg max_seconds, IntArg max_bytes, CancelArg cancel, GoalArg goal, StatesArg blocked_states, ObserverArg observer,
            IntArg progress_interval) {
             const u32 k = expansion_batch_arg(expansion_batch, lazy);
             const BfFn fn = lazy ? &search::gbfs_lazy : &search::gbfs_eager;
@@ -3546,14 +3561,14 @@ void bind_search(nb::module_& parent)
                 return fn(t, options);
             }, task, heuristic, costs, evaluation, store, queue, start, true, true, preferred_operators,
                 int_arg<u32>(preferred_weight, "preferred_weight"), int_arg<u32>(standard_weight, "standard_weight", 1),
-                1000, witness_pruning, max_states, max_expanded, max_depth, max_seconds, cancel, goal,
+                1000, witness_pruning, max_states, max_expanded, max_depth, max_seconds, max_bytes, cancel, goal,
                 blocked_states, observer, progress_interval);
         },
         "task"_a, nb::kw_only(), "lazy"_a = false, "heuristic"_a = "ff", "costs"_a = "auto", "evaluation"_a = "auto",
         "store"_a = "auto", "queue"_a = "auto", "start"_a = nb::none(), "preferred_operators"_a = true,
         "preferred_weight"_a = 0, "standard_weight"_a = 1, "expansion_batch"_a = 1, "witness_pruning"_a = false,
         "max_states"_a = nb::none(),
-        "max_expanded"_a = nb::none(), "max_depth"_a = nb::none(), "max_seconds"_a = nb::none(),
+        "max_expanded"_a = nb::none(), "max_depth"_a = nb::none(), "max_seconds"_a = nb::none(), "max_bytes"_a = nb::none(),
         "cancel"_a = nb::none(), "goal"_a = nb::none(), "blocked_states"_a = nb::none(), "observer"_a = nb::none(),
         "progress_interval"_a = nb::none(),
         paragraphs({"Greedy best-first search, eager or lazy (preferred and standard lists "
@@ -3567,7 +3582,7 @@ void bind_search(nb::module_& parent)
         "ehc",
         [](TaskArg task, HeuristicArg heuristic, HelpfulArg helpful_actions, FallbackArg fallback, StrArg costs,
            StrArg evaluation, StrArg store, StateArg start, bool witness_pruning, bool canonical_order,
-           IntArg max_states, IntArg max_expanded, IntArg max_depth, FloatArg max_seconds, CancelArg cancel,
+           IntArg max_states, IntArg max_expanded, IntArg max_depth, FloatArg max_seconds, IntArg max_bytes, CancelArg cancel,
            GoalArg goal, StatesArg blocked_states, ObserverArg observer, IntArg progress_interval) {
             search::EhcOptions options;
             const std::string helpful = str_arg(helpful_actions, "helpful_actions");
@@ -3598,7 +3613,7 @@ void bind_search(nb::module_& parent)
                 options.witness_pruning = base.witness_pruning;
                 return search::ehc(t, options);
             }, task, heuristic, costs, evaluation, store, nb::str("auto"), start, true, true, true, 0, 1, 1000,
-                witness_pruning, max_states, max_expanded, max_depth, max_seconds, cancel, goal, blocked_states,
+                witness_pruning, max_states, max_expanded, max_depth, max_seconds, max_bytes, cancel, goal, blocked_states,
                 observer, progress_interval);
         },
         "task"_a, nb::kw_only(), "heuristic"_a = "ff", "helpful_actions"_a = "auto", "fallback"_a = "gbfs",
@@ -3630,7 +3645,7 @@ void bind_search(nb::module_& parent)
         [](TaskArg task, WeightsArg weights, bool lazy, HeuristicArg heuristic, FloatArg cost_bound, StrArg costs,
            StrArg evaluation, StrArg store, StrArg queue, StateArg start, bool reopen, bool lazy_requeue,
            bool preferred_operators, IntArg preferred_weight, IntArg standard_weight, bool witness_pruning,
-           IntArg max_states, IntArg max_expanded, IntArg max_depth, FloatArg max_seconds, CancelArg cancel,
+           IntArg max_states, IntArg max_expanded, IntArg max_depth, FloatArg max_seconds, IntArg max_bytes, CancelArg cancel,
            GoalArg goal, StatesArg blocked_states, ObserverArg observer, IntArg progress_interval,
            IntArg max_expanded_local) {
             search::AnytimeOptions options;
@@ -3647,7 +3662,7 @@ void bind_search(nb::module_& parent)
                 return search::anytime_astar(t, options);
             }, task, heuristic, costs, evaluation, store, queue, start, reopen, lazy_requeue, preferred_operators,
                 int_arg<u32>(preferred_weight, "preferred_weight"), int_arg<u32>(standard_weight, "standard_weight", 1),
-                1000, witness_pruning, max_states, max_expanded, max_depth, max_seconds, cancel, goal,
+                1000, witness_pruning, max_states, max_expanded, max_depth, max_seconds, max_bytes, cancel, goal,
                 blocked_states, observer, progress_interval);
         },
         "task"_a, nb::kw_only(), "weights"_a = nb::make_tuple(5, 3, 2, 1), "lazy"_a = false, "heuristic"_a = "ff",
@@ -3680,15 +3695,15 @@ void bind_search(nb::module_& parent)
         [](TaskArg task, IntArg beam_width, HeuristicArg heuristic, StrArg costs, StrArg evaluation, StrArg store,
            StateArg start, bool witness_pruning, IntArg max_states, IntArg max_expanded,
            IntArg max_depth,
-           FloatArg max_seconds, CancelArg cancel, GoalArg goal, StatesArg blocked_states, ObserverArg observer,
+           FloatArg max_seconds, IntArg max_bytes, CancelArg cancel, GoalArg goal, StatesArg blocked_states, ObserverArg observer,
            IntArg progress_interval) {
             return bf_call(&search::beam, task, heuristic, costs, evaluation, store, nb::str("auto"), start, true, true,
                            true, 0, 1, int_arg<u32>(beam_width, "beam_width", 1), witness_pruning, max_states, max_expanded,
-                           max_depth, max_seconds, cancel, goal, blocked_states, observer, progress_interval);
+                           max_depth, max_seconds, max_bytes, cancel, goal, blocked_states, observer, progress_interval);
         },
         "task"_a, nb::kw_only(), "beam_width"_a = 1000, "heuristic"_a = "ff", "costs"_a = "auto", "evaluation"_a = "auto",
         "store"_a = "auto", "start"_a = nb::none(), "witness_pruning"_a = false, "max_states"_a = nb::none(),
-        "max_expanded"_a = nb::none(), "max_depth"_a = nb::none(), "max_seconds"_a = nb::none(),
+        "max_expanded"_a = nb::none(), "max_depth"_a = nb::none(), "max_seconds"_a = nb::none(), "max_bytes"_a = nb::none(),
         "cancel"_a = nb::none(), "goal"_a = nb::none(), "blocked_states"_a = nb::none(), "observer"_a = nb::none(),
         "progress_interval"_a = nb::none(),
         paragraphs({"Heuristic beam search: the best `width` new successors of each layer by "
@@ -3865,12 +3880,12 @@ void bind_search(nb::module_& parent)
            BeamNoveltyArg beam_novelty, bool randomize_ties, IntArg beam_chunk, IntArg threads, WidthZeroArg width_zero,
            bool witness_pruning, bool canonical_order,
            StateArg start, IntArg max_states, IntArg max_expanded, IntArg max_depth,
-           FloatArg max_seconds,
+           FloatArg max_seconds, IntArg max_bytes,
            CancelArg cancel, GoalArg goal, StatesArg blocked_states, ObserverArg observer,
            IntArg progress_interval, IntArg max_expanded_local, Arg<ann::TreeRecord> tree) {
             const Owner o = owner_of(task);
             ControlScope cs;
-            fill_control(cs, o, max_states, max_expanded, max_depth, max_seconds, cancel, goal, blocked_states,
+            fill_control(cs, o, max_states, max_expanded, max_depth, max_seconds, max_bytes, cancel, goal, blocked_states,
                          observer, progress_interval);
             search::LiwOptions opts;
             static_cast<search::IwOptions&>(opts) =
@@ -3908,11 +3923,11 @@ void bind_search(nb::module_& parent)
            IntArg max_next_layer_states, bool prefer_more_satisfied_goals, IntArg beam_width,
            BeamNoveltyArg beam_novelty, bool randomize_ties, IntArg beam_chunk, IntArg threads, bool witness_pruning,
            bool canonical_order, StateArg start,
-           IntArg max_states, IntArg max_expanded, IntArg max_depth, FloatArg max_seconds, CancelArg cancel,
+           IntArg max_states, IntArg max_expanded, IntArg max_depth, FloatArg max_seconds, IntArg max_bytes, CancelArg cancel,
            GoalArg goal, StatesArg blocked_states, ObserverArg observer, IntArg progress_interval, Arg<ann::TreeRecord> tree, bool incremental_first_applicability, bool precheck_add_effects) {
             const Owner o = owner_of(task);
             ControlScope cs;
-            fill_control(cs, o, max_states, max_expanded, max_depth, max_seconds, cancel, goal, blocked_states,
+            fill_control(cs, o, max_states, max_expanded, max_depth, max_seconds, max_bytes, cancel, goal, blocked_states,
                          observer, progress_interval);
             search::AbstractedIwOptions opts =
                 aiw_options(cs, o, keep_depth_one_novel, landmarks, disjunctive, all_private, unshared_atoms,
@@ -3956,12 +3971,12 @@ void bind_search(nb::module_& parent)
            IntArg max_next_layer_states, bool prefer_more_satisfied_goals, IntArg beam_width,
            BeamNoveltyArg beam_novelty, bool randomize_ties, IntArg beam_chunk, IntArg threads, bool witness_pruning,
            bool canonical_order, StateArg start,
-           IntArg max_states, IntArg max_expanded, IntArg max_depth, FloatArg max_seconds, CancelArg cancel,
+           IntArg max_states, IntArg max_expanded, IntArg max_depth, FloatArg max_seconds, IntArg max_bytes, CancelArg cancel,
            GoalArg goal, StatesArg blocked_states, ObserverArg observer, IntArg progress_interval, Arg<ann::TreeRecord> tree,
            bool incremental_first_applicability, bool precheck_add_effects) {
             const Owner o = owner_of(task);
             ControlScope cs;
-            fill_control(cs, o, max_states, max_expanded, max_depth, max_seconds, cancel, goal, blocked_states,
+            fill_control(cs, o, max_states, max_expanded, max_depth, max_seconds, max_bytes, cancel, goal, blocked_states,
                          observer, progress_interval);
             search::ProjectiveIwOptions opts;
             static_cast<search::AbstractedIwOptions&>(opts) =
@@ -3997,12 +4012,12 @@ void bind_search(nb::module_& parent)
         "rollout_iw",
         [](TaskArg task, OrderingArg ordering, IntArg seed, IntArg max_rollouts, IntArg incumbent_bound,
            bool canonical_order, StateArg start, IntArg max_states, IntArg max_depth,
-           FloatArg max_seconds,
+           FloatArg max_seconds, IntArg max_bytes,
            CancelArg cancel, GoalArg goal, StatesArg blocked_states, ObserverArg observer,
            IntArg progress_interval) {
             const Owner o = owner_of(task);
             ControlScope cs;
-            fill_control(cs, o, max_states, nb::none(), max_depth, max_seconds, cancel, goal, blocked_states, observer,
+            fill_control(cs, o, max_states, nb::none(), max_depth, max_seconds, max_bytes, cancel, goal, blocked_states, observer,
                          progress_interval);
             search::RolloutIwOptions opts;
             opts.control = cs.control;
@@ -4022,7 +4037,7 @@ void bind_search(nb::module_& parent)
         "task"_a, nb::kw_only(), "ordering"_a = search::ActionOrdering::InOrder, "seed"_a = 0,
         "max_rollouts"_a = nb::none(), "incumbent_bound"_a = nb::none(), "canonical_order"_a = true,
         "start"_a = nb::none(), "max_states"_a = nb::none(), "max_depth"_a = nb::none(),
-        "max_seconds"_a = nb::none(),
+        "max_seconds"_a = nb::none(), "max_bytes"_a = nb::none(),
         "cancel"_a = nb::none(), "goal"_a = nb::none(), "blocked_states"_a = nb::none(), "observer"_a = nb::none(),
         "progress_interval"_a = nb::none(),
         paragraphs({"Rollout IW(1) (Bandres et al. 2018): "
@@ -4045,11 +4060,11 @@ void bind_search(nb::module_& parent)
            bool report_landing_states, bool report_co_occurrence, WidthZeroArg width_zero, bool optimize_iw1,
            bool witness_pruning, bool canonical_order, StateArg start, IntArg max_states,
            IntArg max_expanded,
-           IntArg max_depth, FloatArg max_seconds, CancelArg cancel, GoalArg goal, StatesArg blocked_states,
+           IntArg max_depth, FloatArg max_seconds, IntArg max_bytes, CancelArg cancel, GoalArg goal, StatesArg blocked_states,
            ObserverArg observer, IntArg progress_interval, IntArg max_expanded_local, Arg<ann::TreeRecord> tree) {
             const Owner o = owner_of(task);
             ControlScope cs;
-            fill_control(cs, o, max_states, max_expanded, max_depth, max_seconds, cancel, goal, blocked_states,
+            fill_control(cs, o, max_states, max_expanded, max_depth, max_seconds, max_bytes, cancel, goal, blocked_states,
                          observer, progress_interval);
             search::ParallelRolloutOptions opts;
             opts.iw = iw_options(cs, o, int_arg<u32>(max_width, "max_width", 0, novelty::k_max_arity), width_zero, optimize_iw1, witness_pruning,
@@ -4130,11 +4145,11 @@ void bind_search(nb::module_& parent)
         [](TaskArg task, IntArg num_rollout_workers, IntArg threads, IntArg seed, OrderingsArg rollout_orderings,
            bool canonical_order, StateArg start, IntArg max_states, IntArg max_expanded,
            IntArg max_depth,
-           FloatArg max_seconds, CancelArg cancel, GoalArg goal, StatesArg blocked_states, ObserverArg observer,
+           FloatArg max_seconds, IntArg max_bytes, CancelArg cancel, GoalArg goal, StatesArg blocked_states, ObserverArg observer,
            IntArg progress_interval) {
             const Owner o = owner_of(task);
             ControlScope cs;
-            fill_control(cs, o, max_states, max_expanded, max_depth, max_seconds, cancel, goal, blocked_states,
+            fill_control(cs, o, max_states, max_expanded, max_depth, max_seconds, max_bytes, cancel, goal, blocked_states,
                          observer, progress_interval);
             search::PortfolioOptions opts;
             opts.control = cs.control;

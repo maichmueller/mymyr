@@ -49,6 +49,12 @@ def test_stubs_parse_and_are_typed():
         assert "incremental_first_applicability: bool = False" in signature
         assert "precheck_add_effects: bool = False" in signature
     assert "def tree(self) -> SearchTree | None" in search
+    # the memory budget: every search with a budget
+    for name in ("iw", "iw_pass", "siw", "liw", "abstracted_iw", "projective_iw", "rollout_iw", "find_rollouts_parallel",
+                 "atomic_goal_portfolio", "astar", "gbfs", "beam", "ehc", "anytime_astar", "astar_iw", "brfs"):
+        signature = next(line for line in search.splitlines() if line.startswith(f"def {name}("))
+        assert "max_bytes: int | None = None" in signature, name
+    assert "OUT_OF_MEMORY" in search
     assert search.count("tree: Literal['nodes', 'transitions'] | None = None") == 7
     # the IW family variants, landmarks and relaxed reachability (search_bindings.cpp, landmarks_bindings.cpp)
     task = "task: mymyr._core.Task | mymyr._core.TaskHandle"

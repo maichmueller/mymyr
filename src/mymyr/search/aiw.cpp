@@ -9,6 +9,7 @@
 #include "mymyr/task/workspace.hpp"
 
 #include <algorithm>
+#include <functional>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -50,14 +51,19 @@ public:
             m_prow.resize(m_single.size());
     }
 
-    bool init(const u64* w, u32 n)
+    /// Marks the start state (with landmarks: once per coordinate it holds), asking `stop` between coordinates.
+    bool init(const u64* w, u32 n, const std::function<bool()>& stop)
     {
         if (m_coords)
         {
             const bool any = m_coords->mask(w, n, m_pmask.data());
             m_coords->collect(m_pmask.data(), any, m_ranks);
             for (u32 r : m_ranks)
+            {
+                if (stop())
+                    break;  // the pass ends with the stop's status
                 state_update<true>(w, n, r);
+            }
             return true;
         }
         state_update<true>(w, n, 0);

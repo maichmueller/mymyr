@@ -349,11 +349,18 @@ private:
             m_reason = "more than " + std::to_string(m_budget.max_bindings) + " relaxed bindings";
             return false;
         }
-        if ((m_out.m_stats.bindings & 4095) == 0 &&
-            std::chrono::duration<double>(Clock::now() - m_t0).count() > m_budget.max_seconds)
+        if ((m_out.m_stats.bindings & 4095) == 0)
         {
-            m_reason = "grounding took more than " + std::to_string(m_budget.max_seconds) + " s";
-            return false;
+            if (std::chrono::duration<double>(Clock::now() - m_t0).count() > m_budget.max_seconds)
+            {
+                m_reason = "grounding took more than " + std::to_string(m_budget.max_seconds) + " s";
+                return false;
+            }
+            if (m_budget.cancel.requested())
+            {
+                m_reason = "grounding cancelled";
+                return false;
+            }
         }
         return true;
     }

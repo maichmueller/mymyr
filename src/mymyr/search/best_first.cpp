@@ -52,10 +52,7 @@ Context::Context(const Task& t, const BestFirstOptions& opt, BestFirstResult& re
         h = o.evaluator;
     else
     {
-        heuristics::Options ho = o.heuristic;
-        if (m_timed)  // the grounding stops within the search's time budget (then the lifted fallback takes over)
-            ho.budget.max_seconds = std::min(ho.budget.max_seconds, std::max(0.0, b.max_seconds));
-        m_owned = heuristics::make_heuristic(task, ho);
+        m_owned = own_heuristic(task, o.heuristic, o.control, m_t0);
         h = m_owned.get();
     }
     h->set_interrupt([this] { return (m_timed && Clock::now() >= m_deadline) || o.control.cancel.requested(); });
@@ -76,6 +73,31 @@ Context::Context(const Task& t, const BestFirstOptions& opt, BestFirstResult& re
         m_blocked.insert(s.view());
     }
     m_has_blocked = !o.control.blocked_states.empty();
+}
+
+std::unique_ptr<heuristics::Heuristic> own_heuristic(const Task& task, heuristics::Options ho, const SearchControl& control,
+                                                     Clock::time_point t0)
+{
+    const double secs = control.budget.max_seconds;
+    const bool timed = std::isfinite(secs);
+    if (timed)
+        ho.budget.max_seconds = std::min(ho.budget.max_seconds, std::max(0.0, secs - seconds_since(t0)));
+    ho.budget.cancel = control.cancel;
+    auto stopped = [&] { return control.cancel.requested() || (timed && seconds_since(t0) >= secs); };
+    std::unique_ptr<heuristics::Heuristic> h;
+    try
+    {
+        h = heuristics::make_heuristic(task, ho);
+    }
+    catch (const std::runtime_error&)
+    {
+        if (stopped())  // a grounded-only kind whose grounding the time or the token cut short
+            throw heuristics::Interrupted();
+        throw;
+    }
+    if (stopped())
+        throw heuristics::Interrupted();
+    return h;
 }
 
 void check_options(const BestFirstOptions& o, const char* algorithm, bool astar)
@@ -134,11 +156,11 @@ void Context::evaluate_fresh(const Transitions& tr, bool stop_at_goal, bool goal
 {
     m_batch.clear();
     m_batch_index.clear();
-    fresh_goal.assign(tr.t.size(), 0);
-    fresh_h.assign(tr.t.size(), 0);
-    for (usize i = 0; i < tr.t.size(); ++i)
+    fresh_goal.assign(tr.size(), 0);
+    fresh_h.assign(tr.size(), 0);
+    for (usize i = 0; i < tr.size(); ++i)
     {
-        const Transitions::T& t = tr.t[i];
+        const Transitions::T& t = tr[i];
         if (!t.fresh)
             continue;
         const StateView v = tr.view(t);
@@ -202,6 +224,8 @@ bool Context::keep_going()
     }
     if ((m_tick++ & 7) == 0 && !check_time_and_token())
         return false;
+    if (!check_memory())
+        return false;
     if (obs && r.stats.expanded >= m_next_progress)
     {
         m_next_progress = r.stats.expanded + std::max<u64>(1, o.control.progress_interval);
@@ -228,6 +252,19 @@ bool Context::check_time_and_token()
         return false;
     }
     return true;
+}
+
+bool Context::check_memory()
+{
+    const u64 limit = o.control.budget.max_bytes;
+    if (limit == std::numeric_limits<u64>::max())
+        return true;
+    if (!held)
+        throw std::logic_error("mymyr " + r.algorithm + ": the search does not measure its memory (max_bytes)");
+    if (held() < limit)
+        return true;
+    r.status = SearchStatus::OutOfMemory;
+    return false;
 }
 
 void Context::solved(const Nodes& nodes, u32 id, StateView goal, bool cheapest)

@@ -118,6 +118,14 @@ private:
     return b;
 }
 
+/// Whether a search is out of its memory budget: held() (the bytes it holds, evaluated only under a set max_bytes)
+/// reached budget.max_bytes.
+template<class Held>
+[[nodiscard]] bool out_of_memory(const Budget& budget, Held&& held)
+{
+    return budget.max_bytes != std::numeric_limits<u64>::max() && held() >= budget.max_bytes;
+}
+
 /// Everything a ladder needs besides the start state and the goal.
 class LayerOrderer;  // layer_order_detail.hpp
 class BeamTeam;      // beam_detail.hpp

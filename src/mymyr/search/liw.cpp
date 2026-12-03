@@ -6,6 +6,7 @@
 
 #include "mymyr/task/workspace.hpp"
 
+#include <functional>
 #include <stdexcept>
 
 namespace mymyr::search
@@ -25,11 +26,13 @@ public:
         m_table.reserve(std::max<u32>(task.atoms().fluent_slots(), 1));
     }
 
-    bool init(const u64* w, u32 n)
+    /// Marks the start state: every coordinate it holds x every atom tuple of it, which takes seconds when both are many
+    /// (thousands of private disjunctive landmark atoms); it gives up when `stop` says so, and the pass then ends.
+    bool init(const u64* w, u32 n, const std::function<bool()>& stop)
     {
         const bool any = m_coords.mask(w, n, m_pmask.data());
         m_coords.collect(m_pmask.data(), any, m_ranks);
-        return m_table.mark_state(w, n, m_ranks);
+        return m_table.mark_state(w, n, m_ranks, stop);
     }
     void begin(const u64* w, u32 n) { m_pany = m_coords.mask(w, n, m_pmask.data()); }
     bool test(const u64* pw, u32 pn, const u64* cw, u32 cn, std::span<const u32> add, const Delta& d)

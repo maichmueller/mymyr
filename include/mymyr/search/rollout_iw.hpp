@@ -19,8 +19,9 @@
 // Rollouts run until a goal is found, the root is SOLVED (Exhausted: the width-1 space is exhausted, relative to the
 // depth and incumbent bounds when those cut anything) or a budget stops the search: max_seconds (OutOfTime), cancel or
 // SearchCoordination::cancel (Cancelled), max_states (OutOfStates), max_rollouts (OutOfStates, "rollout
-// budget expired"). With SearchControl::coordination the incumbent bound is also the published incumbent length and
-// every materialization adds one expansion.
+// budget expired"), max_bytes (OutOfMemory, checked where the clock is read: every 64 rollout steps). With
+// SearchControl::coordination the incumbent bound is also the published incumbent length and every materialization
+// adds one expansion.
 //
 // Orderings (guidance, never pruning; stable sorts keep the generation order among equals):
 //   - InOrder: generation order (canonical; or SuccessorOrder);
@@ -73,7 +74,7 @@ enum class ActionOrdering : u8
 
 struct RolloutIwOptions
 {
-    /// budget.max_states: generated states; max_depth; max_seconds; max_expanded is not
+    /// budget.max_states: generated states; max_depth; max_seconds; max_bytes; max_expanded is not
     /// used. cancel, goal, blocked_states, observer, coordination as documented above.
     SearchControl control;
     ActionOrdering ordering = ActionOrdering::InOrder;
@@ -102,10 +103,12 @@ struct RolloutIwStatistics
     u32 max_rollout_depth = 0;
     u64 tree_nodes = 0;
     double seconds = 0;
+    u64 memory_bytes = 0;  // the states, the tree and the atom depths when the search ended (Budget::max_bytes)
 
     [[nodiscard]] SearchStatistics stats() const
     {
-        return {.expanded = expanded, .generated = generated, .states = tree_nodes, .pruned = case2 + depth_bound_prunings + incumbent_bound_prunings + blocked, .seconds = seconds};
+        return {.expanded = expanded, .generated = generated, .states = tree_nodes, .pruned = case2 + depth_bound_prunings + incumbent_bound_prunings + blocked, .seconds = seconds,
+                .memory_bytes = memory_bytes};
     }
 };
 

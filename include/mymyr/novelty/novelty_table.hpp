@@ -31,6 +31,7 @@
 #include "mymyr/core/types.hpp"
 
 #include <array>
+#include <functional>
 #include <span>
 #include <vector>
 
@@ -89,6 +90,10 @@ public:
     [[nodiscard]] u64 size() const noexcept { return m_size; }
     [[nodiscard]] u64 bytes() const noexcept { return m_slots.capacity() * sizeof(Key); }
     void clear();
+    /// Makes room for `more` keys beyond size() that then insert without a rehash. A growth fills the new slots and
+    /// moves the keys over in chunks, asking `stop` between them; once it answers true the set stays as it was and
+    /// reserve returns false.
+    bool reserve(u64 more, const std::function<bool()>& stop);
 
 private:
     [[nodiscard]] static u64 hash(Key k) noexcept { return hash::mix64(k.lo ^ hash::mix64(k.hi + 0x9E3779B97F4A7C15ULL)); }
@@ -138,6 +143,8 @@ public:
     [[nodiscard]] u64 size() const noexcept { return m_size; }
     [[nodiscard]] u64 bytes() const noexcept { return m_slots.capacity() * sizeof(u64); }
     void clear();
+    /// As TupleSet::reserve.
+    bool reserve(u64 more, const std::function<bool()>& stop);
 
 private:
     void rehash(usize n);
@@ -185,8 +192,11 @@ public:
     }
 
     // --------------------------------------------------------------------------------------------- states
-    /// Marks every tuple of the state (words w, n words; slots < capacity()). Returns whether one was unseen.
-    bool mark_state(const u64* w, u32 n);
+    /// Marks every tuple of the state (words w, n words; slots < capacity()). Returns whether one was unseen. A large
+    /// state at a high arity has many tuples (thousands of atoms at arity 2 take seconds); `stop`, when set, is asked
+    /// every few ten thousand tuples whether to give up. Once it answers true the marking ends there: the table then
+    /// holds some of the tuples, and only a search that ends should go on to use it.
+    bool mark_state(const u64* w, u32 n, const std::function<bool()>& stop = {});
     /// Whether a tuple has been marked: `sorted` holds 1..arity() distinct slots in ascending order, each below
     /// capacity(). Read-only.
     [[nodiscard]] bool seen(std::span<const u32> sorted) const noexcept;
@@ -293,6 +303,8 @@ private:
     static bool test_generic(Self& self, const u64* parent, u32 np, const u64* succ, u32 ns, std::span<const u32> add, Scratch& s);
 
     void grow(u32 atoms);
+    // mark_state with a stop: room in each sparse level for the tuples that contain one more atom besides `others`
+    bool make_room(u32 others, const std::function<bool()>& stop);
     [[nodiscard]] TupleSet::Key pack(const u32* sorted, u32 j) const noexcept;
     [[nodiscard]] u64 binom(u32 a, u32 i) const noexcept { return m_binom[static_cast<usize>(i) * m_cap + a]; }
     [[nodiscard]] u64 rank(const u32* sorted, u32 j) const noexcept

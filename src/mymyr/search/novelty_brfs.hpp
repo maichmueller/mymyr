@@ -6,8 +6,11 @@
 // admitted successors.
 //
 // A pruner decides novelty. Its interface (duck-typed):
-//   bool init(const u64* w, u32 n);                        marks the start state; false: it is pruned
-//                                                          (the pass then ends at once)
+//   bool init(const u64* w, u32 n, const std::function<bool()>& stop);
+//                                                          marks the start state; false: it is pruned (the pass
+//                                                          then ends at once). A long marking asks stop() (the
+//                                                          deadline, the token, the memory budget) and gives up once
+//                                                          it says so; the pass then ends with the stop's status
 //   void begin(const u64* w, u32 n);                       once per expanded state, before its transitions
 //   bool test(const u64* pw, u32 pn, const u64* cw, u32 cn, std::span<const u32> add, const Delta& d);
 //                                                          novelty of parent -> child, marking what is new
@@ -48,6 +51,8 @@
 #include "iw_detail.hpp"
 #include "iw1_actions.hpp"
 #include "layer_order_detail.hpp"
+#include "node_store.hpp"
+#include "seen_states.hpp"
 #include "tree_sink.hpp"
 
 #include "mymyr/core/random.hpp"
@@ -62,7 +67,6 @@
 #include <functional>
 #include <span>
 #include <stdexcept>
-#include <unordered_map>
 #include <vector>
 
 namespace mymyr::search::detail
@@ -106,11 +110,7 @@ public:
                            }
                            if (m_co)
                            {
-                               if (m_rows.size() <= a)
-                                   m_rows.resize(a + 1);
-                               std::vector<u64>& row = m_rows[a];
-                               if (row.size() < n)
-                                   row.resize(n, 0);
+                               std::vector<u64>& row = co_row(static_cast<u32>(a), n);
                                for (u32 i = 0; i < n; ++i)
                                    row[i] |= w[i];
                            }
@@ -192,10 +192,8 @@ public:
     [[nodiscard]] const std::vector<std::vector<u64>>& co_occurrence() const noexcept { return m_rows; }
     [[nodiscard]] u64 bytes() const noexcept
     {
-        u64 b = m_store.bytes() + m_reached.capacity() * 8 + m_first_achiever.capacity() * 4;
-        for (const auto& r : m_rows)
-            b += r.capacity() * 8;
-        return b;
+        return m_store.bytes() + m_reached.capacity() * 8 + m_first_achiever.capacity() * 4 +
+               m_rows.capacity() * sizeof(std::vector<u64>) + m_row_bytes;
     }
 
 private:
@@ -206,7 +204,11 @@ private:
             m_rows.resize(a + 1);
         std::vector<u64>& row = m_rows[a];
         if (row.size() < n)
+        {
+            m_row_bytes -= row.capacity() * 8;
             row.resize(n, 0);
+            m_row_bytes += row.capacity() * 8;
+        }
         return row;
     }
 
@@ -215,6 +217,7 @@ private:
     std::vector<u64> m_reached, m_reached_derived;
     std::vector<u32> m_first_achiever;
     std::vector<std::vector<u64>> m_rows;
+    u64 m_row_bytes = 0;  // the capacities of m_rows' rows
     std::vector<u32> m_pending;
 };
 
@@ -286,115 +289,11 @@ struct PassOut
 /// The pruner of the width-0 pass (and a placeholder type): never novel.
 struct NullPruner
 {
-    bool init(const u64*, u32) { return true; }
+    bool init(const u64*, u32, const std::function<bool()>&) { return true; }
     void begin(const u64*, u32) {}
     bool test(const u64*, u32, const u64*, u32, std::span<const u32>, const Delta&) { return false; }
     bool peek(const u64*, u32, const u64*, u32, std::span<const u32>, const Delta&) { return false; }
     [[nodiscard]] u64 bytes() const { return 0; }
-};
-
-/// The states of one pass: fixed-stride words (re-laid out when lazy slots widen the states) and SoA plan records
-/// (the IW pass's tree plus a closed flag per node).
-class NodeTree
-{
-public:
-    explicit NodeTree(u32 words) : m_W(std::max<u32>(1, words)) {}
-
-    [[nodiscard]] u32 size() const noexcept { return static_cast<u32>(m_parent.size()); }
-    [[nodiscard]] u32 stride() const noexcept { return m_W; }
-    [[nodiscard]] const u64* words(u32 id) const noexcept { return m_words.data() + static_cast<usize>(id) * m_W; }
-    [[nodiscard]] u32 depth(u32 id) const noexcept { return m_depth[id]; }
-    [[nodiscard]] bool skip(u32 id) const noexcept { return (m_flags[id] & 1) != 0; }
-    void set_skip(u32 id, bool skip) noexcept { m_flags[id] = static_cast<u8>((m_flags[id] & ~1) | (skip ? 1 : 0)); }
-    [[nodiscard]] bool closed(u32 id) const noexcept { return (m_flags[id] & 2) != 0; }
-    void close(u32 id) noexcept { m_flags[id] |= 2; }
-    [[nodiscard]] u32 parent(u32 id) const noexcept { return m_parent[id]; }
-
-    void push(const u64* w, u32 n, u32 parent, u32 schema, const ObjectId* binding, u32 arity, u32 depth, bool skip)
-    {
-        if (n > m_W) [[unlikely]]
-            widen(n);
-        const usize at = m_words.size();
-        m_words.resize(at + m_W);
-        u64* dst = m_words.data() + at;
-        MYMYR_NOVECTOR
-        for (u32 i = 0; i < n; ++i)
-            dst[i] = w[i];
-        MYMYR_NOVECTOR
-        for (u32 i = n; i < m_W; ++i)
-            dst[i] = 0;
-        m_parent.push_back(static_cast<i32>(parent));
-        m_schema.push_back(static_cast<i32>(schema));
-        m_depth.push_back(static_cast<i32>(depth));
-        m_flags.push_back(skip ? 1 : 0);
-        m_boff.push_back(m_binding.size());
-        if (arity)
-            m_binding.insert(m_binding.end(), binding, binding + arity);
-    }
-
-    [[nodiscard]] Action action(u32 id, Successors& succ) const
-    {
-        const u32 s = m_schema[id];
-        const ObjectId* b = m_binding.data() + m_boff[id];
-        return Action(SchemaId{s}, std::vector<ObjectId>(b, b + succ.arity(s)));
-    }
-    [[nodiscard]] std::vector<Action> plan(u32 id, Successors& succ) const
-    {
-        std::vector<Action> out;
-        for (u32 v = id; m_parent[v] != -1; v = m_parent[v])
-            out.push_back(action(v, succ));
-        std::reverse(out.begin(), out.end());
-        return out;
-    }
-
-    [[nodiscard]] u64 bytes() const noexcept
-    {
-        return m_words.capacity() * 8 + (m_parent.capacity() + m_schema.capacity() + m_depth.capacity()) * 4 + m_flags.capacity() +
-               m_boff.capacity() * 8 + m_binding.capacity() * sizeof(ObjectId);
-    }
-
-    void release(TreeSink& sink)
-    {
-        sink.nodes(std::move(m_words), m_W, std::move(m_parent), std::move(m_depth), std::move(m_schema), m_boff, m_binding);
-    }
-
-private:
-    void widen(u32 n)
-    {
-        const u32 nw = std::max(m_W * 2, n);
-        const usize rows = m_parent.size();
-        std::vector<u64> w(rows * nw, 0);
-        for (usize i = 0; i < rows; ++i)
-            std::memcpy(w.data() + i * nw, m_words.data() + i * m_W, m_W * sizeof(u64));
-        m_words.swap(w);
-        m_W = nw;
-    }
-
-    u32 m_W;
-    std::vector<u64> m_words;
-    std::vector<i32> m_parent, m_schema, m_depth;
-    std::vector<u8> m_flags;  // 1: skip expansion, 2: closed
-    std::vector<u64> m_boff;
-    std::vector<ObjectId> m_binding;
-};
-
-/// Distinct states of the tree, by content: the successors of the root and, in a beam with
-/// BeamNovelty::SurvivorsOnly, every candidate.
-class SeenStates
-{
-public:
-    [[nodiscard]] u32 find(const NodeTree& tree, const u64* w, u32 n) const
-    {
-        const auto range = m_map.equal_range(hash::state_words(w, n));
-        for (auto it = range.first; it != range.second; ++it)
-            if (bits::equal(tree.words(it->second), tree.stride(), w, n))
-                return it->second;
-        return k_no_node;
-    }
-    void insert(const u64* w, u32 n, u32 id) { m_map.emplace(hash::state_words(w, n), id); }
-
-private:
-    std::unordered_multimap<u64, u32> m_map;
 };
 
 /// Runs process(schema, binding, delta) -> bool over the transitions of the prepared state `cv`: in generation order,
@@ -411,16 +310,23 @@ public:
             m_actions.clear();
             m_slots.clear();
             m_ranges.clear();
-            succ.generate<false>(
+            // buffered, with the deadline and the token asked every k_check_transitions transitions and while a
+            // schema's bindings are sorted; a stopped buffering ends the expansion (the pass reads the stop)
+            auto stop = [&env] { return env.out_of_time() || env.cancelled(); };
+            const bool whole = succ.generate_polled<true>(
                 [&](u32 s, const ObjectId* b, const Delta& d) -> bool
                 {
+                    if ((m_actions.size() + 1) % k_check_transitions == 0 && stop())
+                        return false;
                     m_actions.emplace_back(SchemaId{s}, std::vector<ObjectId>(b, b + succ.arity(s)));
                     m_ranges.push_back({static_cast<u32>(m_slots.size()), static_cast<u32>(d.add.size()), static_cast<u32>(d.del.size())});
                     m_slots.insert(m_slots.end(), d.add.begin(), d.add.end());
                     m_slots.insert(m_slots.end(), d.del.begin(), d.del.end());
                     return true;
                 },
-                env.witness, env.canonical);
+                stop, env.witness, env.canonical);
+            if (!whole)
+                return;
             m_order.clear();
             (*env.successor_order)(cv, m_actions, m_order);
             const u32 m = static_cast<u32>(m_actions.size());
@@ -454,7 +360,9 @@ public:
                              [&] { return env.out_of_time() || env.cancelled(); });
                 return;
             }
-        succ.generate<true>(process, env.witness, env.canonical);
+        // the deadline and the token also while a schema's bindings are buffered and sorted (canonical order)
+        succ.generate_polled<true>(process, [&env] { return env.out_of_time() || env.cancelled(); }, env.witness,
+                                   env.canonical);
     }
 
 private:
@@ -507,7 +415,7 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
     std::optional<TreeSink> sink;
     if (env.tree != TreeRecord::None)
         sink.emplace(env.tree, task, pc.arity);
-    NodeTree tree(std::max(task.words(), root.nw));
+    NodeStore tree = NodeStore::for_task(task, root.nw);
     const u32 rn = bits::trimmed_size(root.w, root.nw);
     tree.push(root.w, rn, k_no_node, k_no_node, nullptr, 0, 0, false);
     if (env.tracker)
@@ -515,23 +423,49 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
         env.tracker->record(root.w, rn);
         env.tracker->flush_derived(succ);
     }
-    const bool root_enters = pruner.init(root.w, rn);  // false: the pass is FAILED (the ladder goes on)
     SeenStates seen;
+    const mymyr::detail::DisposeOnExit drop(tree, seen);  // however the pass ends
     Driver driver;
 
     std::vector<u32> cur, next;
-    if (root_enters)
-        cur.push_back(0);
     std::vector<u32>* target = ordered ? &next : &cur;
     usize pos = 0;
-    std::vector<u64> words, child;
+    std::vector<u64> words, child, view_scratch;
     std::vector<u32> add;
     bool stop = false, status_set = false, truncated = false;
+    // what the pass holds (Budget::max_bytes, the pass's memory_bytes): the pruner's tables (and the IW(1) action
+    // filter), and the nodes: the tree, the seen states, the layers and the state tracker
+    auto table_bytes = [&]() -> u64
+    {
+        u64 b = pruner.bytes();
+        if constexpr (Filtering)
+            b += actions ? actions->bytes() : 0;
+        return b;
+    };
+    auto node_bytes = [&]() -> u64
+    {
+        return tree.bytes() + seen.bytes() + (cur.capacity() + next.capacity()) * sizeof(u32) +
+               (env.tracker ? env.tracker->bytes() : 0);
+    };
+    auto held = [&] { return table_bytes() + node_bytes(); };
     auto finish = [&](SearchStatus s)
     {
         st.status = s;
         status_set = true;
     };
+    // marking the root can take seconds (LIW) and fill the pruner's tables; it gives up on the deadline, the token or
+    // the memory budget, and the pass ends here then
+    // false: the pass is FAILED (the ladder goes on)
+    const bool root_enters =
+        pruner.init(root.w, rn, [&] { return env.out_of_time() || env.cancelled() || out_of_memory(budget, held); });
+    if (env.out_of_time())
+        finish(SearchStatus::OutOfTime);
+    else if (env.cancelled())
+        finish(SearchStatus::Cancelled);
+    else if (out_of_memory(budget, held))
+        finish(SearchStatus::OutOfMemory);
+    else if (root_enters)
+        cur.push_back(0);
     const u64 interval = std::max<u64>(env.control.progress_interval, 1);
     u64 progress_next = interval;
     u32 g = 0;  // the layer being popped (coordination)
@@ -550,8 +484,8 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
         {
             const u32 p = tree.parent(e);
             const u32 W = tree.stride();
-            rparent.assign(tree.words(p), tree.words(p) + W);
-            rchild.assign(tree.words(e), tree.words(e) + W);
+            tree.copy_words(p, rparent);
+            tree.copy_words(e, rchild);
             const u32 pn = bits::trimmed_size(rparent.data(), W), cn = bits::trimmed_size(rchild.data(), W);
             radd.clear();
             rslots.clear();
@@ -597,7 +531,7 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
     // a member's scratch, on cache lines of its own: the member writes it for every transition
     struct alignas(64) Scratch
     {
-        std::vector<u64> words, next, covered;
+        std::vector<u64> words, next, covered, view;
         std::vector<u32> add, covered_atoms;
     };
     std::vector<Scratch> mscratch(members);
@@ -637,7 +571,7 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
         for (u32 a : covered_atoms)
             covered[a >> 6] = 0;
         covered_atoms.clear();
-        pw.assign(tree.words(e), tree.words(e) + tree.stride());
+        tree.copy_words(e, pw);
         const u32 n = bits::trimmed_size(pw.data(), tree.stride());
         const StateView cv{pw.data(), n, nullptr, 0};
         bool prepared = false;
@@ -723,6 +657,11 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
             finish(SearchStatus::Cancelled);
             return false;
         }
+        if (out_of_memory(budget, held))
+        {
+            finish(SearchStatus::OutOfMemory);
+            return false;
+        }
         if (tree.closed(e))
             return true;
         tree.close(e);
@@ -730,7 +669,7 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
         if (depth > g)
             g = depth;  // no coordination with ordered layers (apply_layers)
         const u32 W = tree.stride();
-        words.assign(tree.words(e), tree.words(e) + W);
+        tree.copy_words(e, words);
         const u32 n = bits::trimmed_size(words.data(), W);
         const StateView cv{words.data(), n, nullptr, 0};
         bool is_goal;
@@ -751,7 +690,7 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
         if (is_goal)
         {
             finish(SearchStatus::Solved);
-            out.plan = tree.plan(e, succ);
+            out.plan = tree.plan(e);
             out.goal_state = State(words.data(), n);
             out.goal_node = e;
             return false;
@@ -939,11 +878,11 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
                 keys.resize(next.size());
                 team->for_each(next.size(), 64,
                                [&](u32 t, usize i)
-                               { keys[i] = env.layers->key(team->succ(t), StateView{tree.words(next[i]), tree.stride(), nullptr, 0}); });
+                               { keys[i] = env.layers->key(team->succ(t), tree.view(next[i], mscratch[t].view)); });
                 st.generated_in_tree -= env.layers->select_keyed(next, keys);
             }
             else
-                st.generated_in_tree -= env.layers->select(next, succ, [&](u32 e) { return StateView{tree.words(e), tree.stride(), nullptr, 0}; });
+                st.generated_in_tree -= env.layers->select(next, succ, [&](u32 e) { return tree.view(e, view_scratch); });
             if (survivors && pc.root != RootRule::ArityZero)
             {
                 replay();
@@ -982,6 +921,11 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
             finish(SearchStatus::Cancelled);
             break;
         }
+        if (out_of_memory(budget, held))
+        {
+            finish(SearchStatus::OutOfMemory);
+            break;
+        }
         if (tree.closed(id))
             continue;
         tree.close(id);
@@ -1000,7 +944,7 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
             g = depth;
         }
         const u32 W = tree.stride();
-        words.assign(tree.words(id), tree.words(id) + W);  // the tree may move while this state is expanded
+        tree.copy_words(id, words);  // a working copy, padded to the stride
         const u32 n = bits::trimmed_size(words.data(), W);
         const u64* cw = words.data();
         const StateView cv{cw, n, nullptr, 0};
@@ -1016,7 +960,7 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
         if (is_goal)
         {
             finish(SearchStatus::Solved);
-            out.plan = tree.plan(id, succ);
+            out.plan = tree.plan(id);
             out.goal_state = State(cw, n);
             out.goal_node = id;
             break;
@@ -1204,25 +1148,27 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
                 return false;
             if (st.generated % k_check_transitions != 0) [[likely]]
                 return true;
-            if (!env.out_of_time() && !env.cancelled())
+            if (!env.out_of_time() && !env.cancelled() && !out_of_memory(budget, held))
                 return true;
-            finish(env.out_of_time() ? SearchStatus::OutOfTime : SearchStatus::Cancelled);
+            finish(env.out_of_time() ? SearchStatus::OutOfTime : env.cancelled() ? SearchStatus::Cancelled : SearchStatus::OutOfMemory);
             stop = true;
             return false;
         };
         if constexpr (Filtering)
         {
-            const StateView parent = actions && !at_root ? StateView{tree.words(tree.parent(id)), tree.stride(), nullptr, 0} : StateView{};
+            const StateView parent = actions && !at_root ? tree.view(tree.parent(id), view_scratch) : StateView{};
             if (!(rule == RootRule::ArityZero && !at_root && (env.incremental_first_applicability || env.precheck_add_effects)))
                 driver.run<true>(env, cv, emit, actions.get(), parent, at_root);
-            if (actions && !stop && (env.out_of_time() || env.cancelled()))
-            {
-                finish(env.out_of_time() ? SearchStatus::OutOfTime : SearchStatus::Cancelled);
-                stop = true;
-            }
         }
         else
             driver.run(env, cv, emit);
+        // a generation the deadline or the token stopped outside emit (bindings buffered or sorted, the IW(1) action
+        // filter, the successor order's buffer)
+        if (!stop && (env.out_of_time() || env.cancelled()))
+        {
+            finish(env.out_of_time() ? SearchStatus::OutOfTime : SearchStatus::Cancelled);
+            stop = true;
+        }
         if (env.tracker && env.tracker->pending())
             env.tracker->flush_derived(succ);
         if (truncated)
@@ -1236,10 +1182,8 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
     }
     if (beam)
         st.generated_in_tree -= next.size();  // candidates of a next layer that was never selected
-    out.table_bytes = pruner.bytes();
-    if constexpr (Filtering)
-        out.table_bytes += actions ? actions->bytes() : 0;
-    out.node_bytes = tree.bytes();
+    out.table_bytes = table_bytes();
+    out.node_bytes = node_bytes();
     if (sink)
     {
         if (beam)
@@ -1358,10 +1302,11 @@ public:
     {
         m_table.reserve(std::max<u32>(task.atoms().fluent_slots(), 1));
     }
-    bool init(const u64* w, u32 n)
+    /// Marks the start state's tuples; it gives up when `stop` says so, and the pass then ends.
+    bool init(const u64* w, u32 n, const std::function<bool()>& stop)
     {
         reserve_words(n);
-        m_table.mark_state(w, n);
+        m_table.mark_state(w, n, stop);
         return true;  // as search::iw(): the start state always enters
     }
     void begin(const u64*, u32) {}

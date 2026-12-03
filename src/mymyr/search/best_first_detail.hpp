@@ -2,6 +2,9 @@
 // Internals of the best-first searches (astar.cpp, gbfs.cpp, beam.cpp): open lists, store adapters, SoA search nodes
 // and the context every search shares (heuristic, action costs, goal test, blocked states, budgets, observer, plans).
 
+#include "../core/background_free.hpp"
+
+#include "mymyr/core/arena.hpp"
 #include "mymyr/core/bitset.hpp"
 #include "mymyr/core/hash.hpp"
 #include "mymyr/heuristics/action_costs.hpp"
@@ -19,6 +22,7 @@
 #include <cmath>
 #include <cstring>
 #include <format>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <span>
@@ -722,38 +726,109 @@ struct Nodes
 };
 
 /// The transitions of one expansion, buffered while the successor generator runs (goal tests and evaluations need
-/// the engine afterwards). A kept state is its trimmed fluent words followed by `nn` numeric words.
-struct Transitions
+/// the engine afterwards). A kept state is its trimmed fluent words followed by `nn` numeric words. An expansion can
+/// have tens of millions of transitions, so the buffers live in segments that never move (a doubling vector would copy
+/// all of them, between two checks of the time and the token, each time it grows); clear() keeps the segments for the
+/// next expansion.
+class Transitions
 {
+public:
     struct T
     {
+        u64 boff;  // binding in the binding arena (k_absent: arity 0)
+        u64 woff;  // words in the word arena (k_absent: not kept)
+        f64 g;     // g of the child through this transition
         u32 schema;
         u32 child;
-        u64 boff;  // binding in `bind`
-        u64 woff;  // words in `words` (when kept)
-        u32 nw;
-        f64 g;  // g of the child through this transition
+        u32 nw;  // fluent words kept (0: none, or not kept)
         bool fresh;
         bool preferred;
     };
-    std::vector<T> t;
-    std::vector<ObjectId> bind;
-    std::vector<u64> words;
-    u32 nn = 0;  // numeric words per kept state
 
-    void clear()
+    /// Buffers for the transitions of `task`'s states (a kept state is at most max_words() + numeric_words() words).
+    explicit Transitions(const Task& task)
+        : m_t(10), m_bind(12), m_words(std::max<u32>(12, std::bit_width(u64{task.max_words()} + task.numeric_words())))
     {
-        t.clear();
-        bind.clear();
-        words.clear();
     }
-    [[nodiscard]] usize index(const T& x) const noexcept { return static_cast<usize>(&x - t.data()); }
-    [[nodiscard]] const ObjectId* binding(const T& x) const noexcept { return bind.data() + x.boff; }
-    [[nodiscard]] const u64* state(const T& x) const noexcept { return words.data() + x.woff; }
+
+    /// Empties the buffers; kept states will carry `numeric_words` numeric words.
+    void clear(u32 numeric_words) noexcept
+    {
+        m_t.clear();
+        m_bind.clear();
+        m_words.clear();
+        m_nn = numeric_words;
+    }
+    /// Appends a transition by (schema, b) to `child`, keeping the state when `keep`: its fluent words w[0, nw)
+    /// (trimmed) and numeric_words numeric words num.
+    void push(u32 schema, const ObjectId* b, u32 arity, u32 child, f64 g, bool fresh, bool preferred, bool keep,
+              const u64* w, u32 nw, const u64* num)
+    {
+        T t{k_absent, k_absent, g, schema, child, 0, fresh, preferred};
+        if (arity)
+        {
+            t.boff = m_bind.alloc_contiguous(arity);
+            std::memcpy(static_cast<void*>(m_bind.ptr(t.boff)), b, usize{arity} * sizeof(ObjectId));
+        }
+        if (keep)
+        {
+            t.nw = nw;
+            t.woff = m_words.alloc_contiguous(u64{nw} + m_nn);  // the empty state of a classical task: no words
+            u64* dst = m_words.ptr(t.woff);
+            if (nw != 0)
+                std::memcpy(dst, w, usize{nw} * sizeof(u64));
+            if (m_nn != 0 && num != nullptr)
+                std::memcpy(dst + nw, num, usize{m_nn} * sizeof(u64));
+        }
+        m_t.push_back(t);
+    }
+
+    [[nodiscard]] usize size() const noexcept { return m_t.size(); }
+    [[nodiscard]] const T& operator[](usize i) const noexcept { return m_t[i]; }
+    [[nodiscard]] const ObjectId* binding(const T& x) const noexcept
+    {
+        return x.boff == k_absent ? nullptr : m_bind.ptr(x.boff);
+    }
+    /// The kept state of x (empty when x keeps none).
     [[nodiscard]] StateView view(const T& x) const noexcept
     {
-        return {state(x), x.nw, nn ? state(x) + x.nw : nullptr, nn};
+        if (x.woff == k_absent)
+            return {nullptr, 0, nullptr, 0};
+        const u64* w = m_words.ptr(x.woff);
+        return {w, x.nw, m_nn ? w + x.nw : nullptr, m_nn};
     }
+    /// Bytes of the filled buffers.
+    [[nodiscard]] u64 bytes() const noexcept
+    {
+        return m_t.size() * sizeof(T) + m_bind.size() * sizeof(ObjectId) + m_words.size() * sizeof(u64);
+    }
+
+    class Iterator
+    {
+    public:
+        Iterator(const Transitions& tr, usize i) noexcept : m_tr(&tr), m_i(i) {}
+        const T& operator*() const noexcept { return (*m_tr)[m_i]; }
+        Iterator& operator++() noexcept
+        {
+            ++m_i;
+            return *this;
+        }
+        bool operator==(const Iterator&) const noexcept = default;
+
+    private:
+        const Transitions* m_tr;
+        usize m_i;
+    };
+    [[nodiscard]] Iterator begin() const noexcept { return {*this, 0}; }
+    [[nodiscard]] Iterator end() const noexcept { return {*this, size()}; }
+
+private:
+    static constexpr u64 k_absent = ~u64{0};
+
+    SegmentedArena<T> m_t;
+    SegmentedArena<ObjectId> m_bind;
+    SegmentedArena<u64> m_words;
+    u32 m_nn = 0;  // numeric words per kept state
 };
 
 // ================================================================================================ context
@@ -843,7 +918,7 @@ public:
     void evaluate(std::span<const StateView> states, std::span<f64> out);
     /// Batched evaluators: goal-tests the fresh transitions of tr in order (stopping after the first goal state when
     /// `stop_at_goal`, where GBFS ends the search) and evaluates in one call the fresh ones up to that point
-    /// (`goals_too`: goal states as well, as A* does), into fresh_goal and fresh_h (indexed like tr.t).
+    /// (`goals_too`: goal states as well, as A* does), into fresh_goal and fresh_h (indexed like tr).
     void evaluate_fresh(const Transitions& tr, bool stop_at_goal, bool goals_too);
     std::vector<u8> fresh_goal;
     std::vector<f64> fresh_h;
@@ -852,16 +927,19 @@ public:
     {
         return m_has_blocked && m_blocked.find({w, n, num, nn}).valid();
     }
-    /// Budget, time, cancellation and progress, once per expansion. False (and r.status set) to stop.
+    /// The bytes the running search holds (Budget::max_bytes; the search's memory_bytes): set by each search once its
+    /// store, nodes and open lists exist, and reset before they go.
+    std::function<u64()> held;
+    /// Budget, memory, time, cancellation and progress, once per expansion. False (and r.status set) to stop.
     bool keep_going();
-    /// Inside an expansion, before a transition: the time and the cancellation every k_check_transitions transitions.
-    /// False (and r.status set) to stop.
+    /// Inside an expansion, before a transition: the time, the cancellation and the memory every k_check_transitions
+    /// transitions. False (and r.status set) to stop.
     bool keep_generating()
     {
         if (++m_transitions != k_check_transitions) [[likely]]
             return true;
         m_transitions = 0;
-        return check_time_and_token();
+        return check_time_and_token() && check_memory();
     }
     /// The task's goal has a false static literal.
     [[nodiscard]] bool unsolvable() const;
@@ -878,15 +956,19 @@ public:
         return Action(SchemaId{schema}, std::vector<ObjectId>(b, b + succ.arity(schema)));
     }
 
-    /// Runs the successor generator on the prepared state; emit returns false to stop.
+    /// Runs the successor generator on the prepared state; emit returns false to stop. False (and r.status set) when
+    /// the time or the token stopped it while it buffered a schema's bindings for the canonical order.
     template<class Emit>
-    void generate(Emit&& emit)
+    bool generate(Emit&& emit)
     {
-        succ.generate<true>(emit, witness, canonical);
+        bool stopped = false;
+        succ.generate_polled<true>(emit, [&] { return stopped = !check_time_and_token(); }, witness, canonical);
+        return !stopped;
     }
 
 private:
     bool check_time_and_token();
+    bool check_memory();
 
     std::unique_ptr<heuristics::Heuristic> m_owned;
     std::unique_ptr<heuristics::ActionCosts> m_costs;
@@ -904,6 +986,19 @@ private:
     std::vector<f64> m_batch_h;
 };
 
+/// Points Context::held at a search's memory while the search runs.
+class HeldScope
+{
+public:
+    HeldScope(Context& c, std::function<u64()> held) : m_c(c) { m_c.held = std::move(held); }
+    ~HeldScope() { m_c.held = nullptr; }
+    HeldScope(const HeldScope&) = delete;
+    HeldScope& operator=(const HeldScope&) = delete;
+
+private:
+    Context& m_c;
+};
+
 /// A metric value for an error message (shortest round-trip form).
 inline std::string format_g(f64 g) { return std::format("{}", g); }
 
@@ -919,8 +1014,7 @@ inline std::string format_g(f64 g) { return std::format("{}", g); }
 template<class S>
 bool expand(Context& c, S& store, Nodes& nodes, u32 id, Cur& cur, std::vector<u64>& next, Transitions& tr, bool preferred)
 {
-    tr.clear();
-    tr.nn = c.nn;
+    tr.clear(c.nn);
     if (store.size() >= c.max_states)  // the start state alone fills the store
     {
         c.r.status = SearchStatus::OutOfStates;
@@ -931,7 +1025,7 @@ bool expand(Context& c, S& store, Nodes& nodes, u32 id, Cur& cur, std::vector<u6
     // path-dependent: A* re-evaluates on reopening; a cost bound: A* evaluates a state it pruned when it reaches it again
     const bool keep_all = S::k_needs_words || c.obs != nullptr || c.path_dependent || c.bounded;
     bool stop = false;
-    c.generate(
+    const bool generated = c.generate(
         [&](u32 s, const ObjectId* b, const Delta& d) -> bool
         {
             if (!c.keep_generating())
@@ -967,18 +1061,10 @@ bool expand(Context& c, S& store, Nodes& nodes, u32 id, Cur& cur, std::vector<u6
             if (fresh)
                 nodes.add(id, s, b, arity, g);
             c.progress(nodes, id, cur.view(), s, b, cid, {next.data(), nn, d.num, c.nn}, fresh);
-            Transitions::T t{s, cid, tr.bind.size(), tr.words.size(), 0, g, fresh, false};
-            tr.bind.insert(tr.bind.end(), b, b + arity);
-            if (fresh || keep_all)
-            {
-                t.nw = bits::trimmed_size(next.data(), nn);
-                tr.words.insert(tr.words.end(), next.data(), next.data() + t.nw);
-                if (c.nn)
-                    tr.words.insert(tr.words.end(), d.num, d.num + c.nn);
-            }
-            if (preferred)
-                t.preferred = c.h->preferred(ActionLabel{SchemaId{s}, std::span<const ObjectId>(b, arity)});
-            tr.t.push_back(t);
+            const bool pref = preferred && c.h->preferred(ActionLabel{SchemaId{s}, std::span<const ObjectId>(b, arity)});
+            const bool keep = fresh || keep_all;
+            tr.push(s, b, arity, cid, g, fresh, pref, keep, next.data(), keep ? bits::trimmed_size(next.data(), nn) : 0,
+                    d.num);
             if (fresh && store.size() >= c.max_states)
             {
                 c.r.status = SearchStatus::OutOfStates;
@@ -987,6 +1073,7 @@ bool expand(Context& c, S& store, Nodes& nodes, u32 id, Cur& cur, std::vector<u6
             }
             return true;
         });
+    stop = stop || !generated;
     if (c.lowered_g)
         throw std::invalid_argument("mymyr " + c.r.algorithm + ": " +
                                     (c.nonnegative ? "A* needs non-negative action costs"
@@ -994,7 +1081,7 @@ bool expand(Context& c, S& store, Nodes& nodes, u32 id, Cur& cur, std::vector<u6
                                     ", and a transition lowered the metric value from " + format_g(c.lowered_from) +
                                     " to " + format_g(c.lowered_to) + " (a negative action cost)");
     if (stop && c.obs)  // the search ends inside the expansion: the transitions generated so far still get their event
-        for (const Transitions::T& t : tr.t)
+        for (const Transitions::T& t : tr)
             c.obs->on_generate(id, c.action(t.schema, tr.binding(t)), t.child, tr.view(t), t.fresh);
     return !stop;
 }
@@ -1057,6 +1144,12 @@ void dispatch(Context& c)
 {
     return control.cancel.requested() ? SearchStatus::Cancelled : SearchStatus::OutOfTime;
 }
+
+/// The heuristic a search builds for itself from `ho`: its grounding stays within the time left of control's budget
+/// (counted from t0) and stops on control's token; beyond the grounding budget the lifted fallback takes over. Throws
+/// heuristics::Interrupted when the time ran out or the token was requested while it was built.
+std::unique_ptr<heuristics::Heuristic> own_heuristic(const Task& task, heuristics::Options ho, const SearchControl& control,
+                                                     Clock::time_point t0);
 
 /// Throws std::invalid_argument for option values the search does not take (`astar`: A*, which takes a weight and a
 /// cost bound).

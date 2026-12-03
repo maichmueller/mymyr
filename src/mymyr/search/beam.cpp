@@ -35,7 +35,7 @@ struct Beam
         Nodes nodes;
         nodes.track_depth = c.o.control.budget.max_depth != std::numeric_limits<u32>::max();
         nodes.path_words = c.status_words;
-        Transitions tr;
+        Transitions tr(c.task);
         Cur cur;
         std::vector<u64> next, cand_words;
         std::vector<Candidate> cand;
@@ -47,10 +47,16 @@ struct Beam
             const u64* w = cand_words.data() + x.woff;
             return {w, x.nw, c.nn ? w + x.nw : nullptr, c.nn};
         };
+        const mymyr::detail::DisposeOnExit drop(store, nodes, tr, cand, cand_words);  // however the search ends
+        auto held = [&]() -> u64
+        {
+            return store.bytes() + nodes.bytes() + tr.bytes() + cand.capacity() * sizeof(Candidate) + cand_words.capacity() * 8 +
+                   (layer.capacity() + next_layer.capacity()) * 4;
+        };
+        const HeldScope held_scope(c, held);
         auto finish = [&]
         {
-            c.finish(store.size(), store.bytes() + nodes.bytes() + cand.capacity() * sizeof(Candidate) +
-                                       cand_words.capacity() * 8 + (layer.capacity() + next_layer.capacity()) * 4);
+            c.finish(store.size(), held());
         };
 
         const StateView s0 = c.start.view();
@@ -116,7 +122,7 @@ struct Beam
                     stop = true;  // r.status is set
                     break;
                 }
-                for (const Transitions::T& t : tr.t)
+                for (const Transitions::T& t : tr)
                 {
                     const u32 cid = t.child;
                     if (c.obs)

@@ -13,6 +13,7 @@
 #include "../support/heuristic_task.hpp"
 #include "h2_reference.hpp"
 #include "mymyr/datasets/state_space.hpp"
+#include "mymyr/formalism/text_format.hpp"
 #include "mymyr/heuristics/heuristic.hpp"
 #include "mymyr/heuristics/perfect.hpp"
 #include "mymyr/search/best_first.hpp"
@@ -26,6 +27,7 @@
 #include <cmath>
 #include <memory>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -353,5 +355,81 @@ TEST(Heuristics, H2RefusesPairTablesBeyondThePropositionLimit)
         const std::string msg = e.what();
         EXPECT_NE(msg.find("8192"), std::string::npos);
         EXPECT_NE(msg.find("8191"), std::string::npos);
+    }
+}
+
+// ================================================================================================ stops while building
+namespace
+{
+/// touch(x, y, z) adds trip(x, y, z) (objects^3 of them, all of relaxed cost 1); finish(x, y, z) needs one and adds
+/// the goal atom done (cost 2), so an exploration pops every trip atom before the goal.
+std::shared_ptr<const Task> trips_task(u32 objects)
+{
+    std::ostringstream text;
+    text << "O " << objects << "\nP 3\nF 0 free\nF 3 trip\nF 0 done\nSI 0\nFI 1\n0\nG 1\n2 1\nA 2\n"
+         << "touch 3\nL 1\n0 1\nE 1\n0\nL 0\nF 1\n1 1 0 1 2\n"
+         << "finish 3\nL 1\n1 1 0 1 2\nE 1\n0\nL 0\nF 1\n2 1\n";
+    std::istringstream input(text.str());
+    return Task::create(formalism::read_task_text(input));
+}
+}  // namespace
+
+TEST(Grounding, StopsOnItsToken)
+{
+    const auto task = trips_task(41);
+    H::GroundingStats free_run;
+    ASSERT_NE(H::ground(*task, {}, &free_run), nullptr);
+    EXPECT_GT(free_run.bindings, 2u * 41 * 41 * 41);
+    H::GroundingBudget budget;
+    budget.cancel.request();
+    H::GroundingStats stats;
+    EXPECT_EQ(H::ground(*task, budget, &stats), nullptr);
+    EXPECT_TRUE(stats.over_budget);
+    EXPECT_EQ(stats.reason, "grounding cancelled");
+    EXPECT_LE(stats.bindings, 4096u);  // at its first check
+}
+
+TEST(Grounding, ATokenOrDeadlineStopsTheSearchWhileItsHeuristicIsGrounded)
+{
+    // a grounded-only evaluation over a grounding beyond its budget fails the search; stopped by the token or the
+    // deadline, the grounding ends the search with their status instead, before it stores a state
+    const auto task = trips_task(41);
+    for (const bool astar : {true, false})
+    {
+        auto run = [&](auto&& set)
+        {
+            search::BestFirstOptions o;
+            o.heuristic.kind = H::Kind::FF;
+            o.heuristic.evaluation = H::Evaluation::Grounded;
+            o.heuristic.budget.max_operators = 10000;
+            set(o);
+            return astar ? search::astar_eager(*task, o) : search::gbfs_eager(*task, o);
+        };
+        const auto failed = run([](search::BestFirstOptions&) {});
+        EXPECT_EQ(failed.status, search::SearchStatus::Failed) << failed.message;
+        const auto cancelled = run([](search::BestFirstOptions& o) { o.control.cancel.request(); });
+        EXPECT_EQ(cancelled.status, search::SearchStatus::Cancelled) << cancelled.message;
+        EXPECT_EQ(cancelled.stats.expanded, 0u);
+        const auto timed = run([](search::BestFirstOptions& o) { o.control.budget.max_seconds = 0; });
+        EXPECT_EQ(timed.status, search::SearchStatus::OutOfTime) << timed.message;
+        EXPECT_EQ(timed.stats.expanded, 0u);
+    }
+}
+
+TEST(Heuristics, TheInterruptStopsAnExplorationOfTheGrounding)
+{
+    const auto task = trips_task(41);
+    for (const H::Kind kind : {H::Kind::Max, H::Kind::Add, H::Kind::FF})
+    {
+        H::Options ho;
+        ho.kind = kind;
+        const auto h = H::make_heuristic(*task, ho);
+        ASSERT_NE(h->relaxed(), nullptr);
+        u32 asked = 0;
+        h->set_interrupt([&] { return ++asked == 3; });
+        EXPECT_THROW((void) h->evaluate(task->initial_state().view()), H::Interrupted) << H::to_string(kind);
+        EXPECT_EQ(asked, 3u);
+        h->set_interrupt({});
+        EXPECT_EQ(h->evaluate(task->initial_state().view()), 2.0) << H::to_string(kind) << ": usable after an interrupt";
     }
 }

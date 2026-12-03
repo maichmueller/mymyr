@@ -1003,3 +1003,44 @@ TEST(IwSearchTree, EmptyStateHasZeroWordRows)
     EXPECT_EQ(t.num_nodes(), 1u);
     EXPECT_EQ(t.row_goal, std::vector<u8>{1});
 }
+
+TEST(IwSearchTree, SparseStatesInWideTasksMatchTheReferenceAndReplay)
+{
+    // dense atom mode numbers every atom of the grounding, so a state sets few of its many words: the tree stores
+    // such rows as atom lists, and every reader must see the same states as with dense rows
+    for (const char* name : {"freecell__p02", "organic-synthesis-opt18-strips__p20"})
+    {
+        TaskOptions to;
+        to.atoms = TaskOptions::Atoms::Dense;
+        const auto task = Task::from_text_file(task_path(name), to);
+        const WorkspaceLease lease = task->workspace();
+        Successors& succ = lease->successors();
+        for (u32 k : {1u, 2u})
+        {
+            RefSpec sp;
+            sp.k = k;
+            sp.max_expanded = 1000;
+            const RefPass ref = ref_pass(*task, task->initial_state(), sp, task_goal(*task));
+            IwOptions o;
+            o.tree = TreeRecord::Nodes;
+            o.control.budget.max_expanded = sp.max_expanded;
+            const IwResult r = iw_pass(*task, k, o);
+            ASSERT_EQ(r.passes.size(), 1u);
+            expect_pass(r.passes[0], ref, std::string(name) + " arity " + std::to_string(k));
+            const SearchTree& t = *r.passes[0].tree;
+            ASSERT_GT(t.num_nodes(), 1u);
+            const usize R = t.words + t.numeric_words;
+            for (usize i = 1; i < t.num_nodes(); ++i)
+            {
+                const usize p = static_cast<usize>(t.parent[i]);
+                std::vector<ObjectId> b;
+                for (usize j = 0; j < t.label_width; ++j)
+                    if (t.binding[i * t.label_width + j] >= 0)
+                        b.push_back(ObjectId{static_cast<u32>(t.binding[i * t.label_width + j])});
+                const Action a(SchemaId{static_cast<u32>(t.schema[i])}, std::move(b));
+                const State child = succ.apply(StateView{t.rows.data() + p * R, t.words, nullptr, 0}, a.label());
+                ASSERT_EQ(child.view(), (StateView{t.rows.data() + i * R, t.words, nullptr, 0})) << name << " node " << i;
+            }
+        }
+    }
+}

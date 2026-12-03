@@ -346,7 +346,7 @@ def _plan(a: argparse.Namespace) -> int:
         what = "the goal is unreachable" if status == search.Status.UNSOLVABLE else "the search space is exhausted"
         print(f"mymyr: no plan: {what} ({status})", file=sys.stderr)
         return EXIT_NO_PLAN
-    if status in (search.Status.OUT_OF_STATES, search.Status.OUT_OF_TIME):
+    if status in (search.Status.OUT_OF_STATES, search.Status.OUT_OF_TIME, search.Status.OUT_OF_MEMORY):
         print(f"mymyr: no plan: the search stopped at its budget ({status})", file=sys.stderr)
         return EXIT_BUDGET
     if status == search.Status.CANCELLED:

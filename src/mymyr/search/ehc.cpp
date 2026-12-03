@@ -64,12 +64,13 @@ class HillClimbing
 {
 public:
     HillClimbing(Context& c, EhcOptions::Helpful helpful, EhcStatistics& stats)
-        : m_c(c), m_r(c.r), m_store(c.task), m_helpful(helpful), m_st(stats), m_sw(c.status_words)
+        : m_c(c), m_r(c.r), m_store(c.task), m_helpful(helpful), m_st(stats), m_sw(c.status_words), m_tr(c.task)
     {
     }
 
     Outcome run()
     {
+        const HeldScope held_scope(m_c, [this] { return bytes(); });
         Outcome out;
         const StateView s0 = m_c.start.view();
         m_root = m_store.insert(s0).first;
@@ -124,6 +125,14 @@ public:
         }
     }
 
+    /// The bytes hill-climbing holds (Budget::max_bytes, memory_bytes): the states every lookahead shares, their
+    /// visits, the lookahead's queue and the transitions of the expansion.
+    [[nodiscard]] u64 bytes() const noexcept
+    {
+        return m_store.bytes() + m_visits.capacity() * sizeof(Visit) + m_bind.capacity() * sizeof(ObjectId) +
+               m_status.capacity() * 8 + m_queue.capacity() * 4 + m_seen.capacity() * 4 + m_tr.bytes();
+    }
+
 private:
     enum class Step : u8
     {
@@ -135,8 +144,7 @@ private:
     Outcome& done(Outcome& out)
     {
         out.states = m_store.size();
-        out.bytes = m_store.bytes() + m_visits.capacity() * sizeof(Visit) + m_bind.capacity() * sizeof(ObjectId) +
-                    m_status.capacity() * 8 + m_queue.capacity() * 4 + m_seen.capacity() * 4;
+        out.bytes = bytes();
         m_st.expanded = m_r.stats.expanded;
         m_st.evaluations = m_r.evaluations;
         return out;
@@ -289,8 +297,7 @@ private:
     bool expand(u32 v, bool helpful)
     {
         Transitions& tr = m_tr;
-        tr.clear();
-        tr.nn = m_c.nn;
+        tr.clear(m_c.nn);
         if (m_store.size() >= m_c.max_states)
         {
             m_r.status = SearchStatus::OutOfStates;
@@ -300,7 +307,7 @@ private:
         const f64 gp = m_visits[v].g;
         m_c.succ.prepare(m_cur.view());
         bool stop = false;
-        m_c.generate(
+        const bool generated = m_c.generate(
             [&](u32 s, const ObjectId* b, const Delta& d) -> bool
             {
                 if (!m_c.keep_generating())
@@ -330,16 +337,9 @@ private:
                 const bool is_new = !seen(cid);
                 if (is_new)
                     mark(cid);
-                Transitions::T t{s, cid, tr.bind.size(), tr.words.size(), 0, g, is_new, false};
-                tr.bind.insert(tr.bind.end(), b, b + arity);
-                if (is_new || m_c.obs)
-                {
-                    t.nw = bits::trimmed_size(m_next.data(), nn);
-                    tr.words.insert(tr.words.end(), m_next.data(), m_next.data() + t.nw);
-                    if (m_c.nn)
-                        tr.words.insert(tr.words.end(), d.num, d.num + m_c.nn);
-                }
-                tr.t.push_back(t);
+                const bool keep = is_new || m_c.obs;
+                tr.push(s, b, arity, cid, g, is_new, false, keep, m_next.data(),
+                        keep ? bits::trimmed_size(m_next.data(), nn) : 0, d.num);
                 if (fresh && m_store.size() >= m_c.max_states)
                 {
                     m_r.status = SearchStatus::OutOfStates;
@@ -348,18 +348,18 @@ private:
                 }
                 return true;
             });
-        if (stop)
+        if (stop || !generated)  // !generated: the time or the token while bindings were sorted (status set)
         {
             if (m_c.obs)  // the transitions generated before the stop
-                for (const Transitions::T& t : tr.t)
+                for (const Transitions::T& t : tr)
                     m_c.obs->on_generate(id, m_c.action(t.schema, tr.binding(t)), t.child, tr.view(t), t.fresh);
             return false;
         }
         const StateView pv = m_cur.view();
         const u32 depth = m_visits[v].depth + 1;
-        for (usize i = 0; i < tr.t.size(); ++i)
+        for (usize i = 0; i < tr.size(); ++i)
         {
-            const Transitions::T& t = tr.t[i];
+            const Transitions::T& t = tr[i];
             const ObjectId* b = tr.binding(t);
             if (m_c.obs)
                 m_c.obs->on_generate(id, m_c.action(t.schema, b), t.child, tr.view(t), t.fresh);
@@ -371,9 +371,9 @@ private:
                 m_st.max_depth = std::max<u64>(m_st.max_depth, depth);
                 m_c.solved(plan_to(v, t.schema, b), t.g, cv, true);
                 if (m_c.obs)  // the transitions after the goal's were generated too
-                    for (usize j = i + 1; j < tr.t.size(); ++j)
-                        m_c.obs->on_generate(id, m_c.action(tr.t[j].schema, tr.binding(tr.t[j])), tr.t[j].child,
-                                             tr.view(tr.t[j]), tr.t[j].fresh);
+                    for (usize j = i + 1; j < tr.size(); ++j)
+                        m_c.obs->on_generate(id, m_c.action(tr[j].schema, tr.binding(tr[j])), tr[j].child,
+                                             tr.view(tr[j]), tr[j].fresh);
                 return false;
             }
             const u32 w = add_visit(v, t.child, t.schema, b, t.g, depth);
@@ -416,6 +416,7 @@ Outcome climb(Context& c, EhcOptions::Helpful helpful, EhcStatistics& stats)
 {
     c.r.store = S::k_name;
     HillClimbing<S> h(c, helpful, stats);
+    const mymyr::detail::DisposeOnExit drop(h);  // its store and lookahead, however the climb ends
     return h.run();
 }
 }  // namespace

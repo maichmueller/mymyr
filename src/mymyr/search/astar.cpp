@@ -76,13 +76,16 @@ struct AStarEager
         nodes.track_depth = c.o.control.budget.max_depth != std::numeric_limits<u32>::max();
         nodes.path_words = c.status_words;
         Q open(c.queue_fallback), goals(c.queue_fallback);  // goal states wait in their own list: popped first among equal f
-        Transitions tr;
+        Transitions tr(c.task);
         Cur cur;
         std::vector<u64> next;
+        const mymyr::detail::DisposeOnExit drop(store, nodes, open, goals, tr);  // however the search ends
+        auto held = [&]() -> u64 { return store.bytes() + nodes.bytes() + open.bytes() + goals.bytes() + tr.bytes(); };
+        const HeldScope held_scope(c, held);
         auto finish = [&]
         {
             r.queue = queue_name(open, goals);
-            c.finish(store.size(), store.bytes() + nodes.bytes() + open.bytes() + goals.bytes());
+            c.finish(store.size(), held());
         };
 
         const StateView s0 = c.start.view();
@@ -161,22 +164,23 @@ struct AStarEager
                 break;  // r.status is set
             if (c.batched)
                 c.evaluate_fresh(tr, false, true);
-            for (const Transitions::T& t : tr.t)
+            for (usize i = 0; i < tr.size(); ++i)
             {
+                const Transitions::T& t = tr[i];
                 const u32 cid = t.child;
                 if (c.obs)
                     c.obs->on_generate(id, c.action(t.schema, tr.binding(t)), cid, tr.view(t), t.fresh);
                 if (t.fresh)
                 {
                     const StateView v = tr.view(t);
-                    if (c.batched ? c.fresh_goal[tr.index(t)] != 0 : c.is_goal(v))
+                    if (c.batched ? c.fresh_goal[i] != 0 : c.is_goal(v))
                         nodes.set(cid, Nodes::Goal);
                     if (c.bounded && c.beyond_bound(t.g, 0))
                     {
                         ++r.stats.pruned;  // stays New: a cheaper path may reach it again
                         continue;
                     }
-                    const f64 hv = c.batched ? c.fresh_h[tr.index(t)] : c.evaluate(v, nodes, cid);
+                    const f64 hv = c.batched ? c.fresh_h[i] : c.evaluate(v, nodes, cid);
                     if (c.dead_end(hv))
                     {
                         nodes.set_status(cid, Nodes::DeadEnd);
@@ -269,13 +273,16 @@ struct AStarLazy
         nodes.path_words = c.status_words;
         Alternating<Q> open(c.o.preferred_weight ? c.o.preferred_weight : 1, c.o.standard_weight, c.queue_fallback);
         Q goals(c.queue_fallback);  // requeue: evaluated goal states, accepted once no open entry has a smaller key
-        Transitions tr;
+        Transitions tr(c.task);
         Cur cur;
         std::vector<u64> next;
+        const mymyr::detail::DisposeOnExit drop(store, nodes, open, goals, tr);  // however the search ends
+        auto held = [&]() -> u64 { return store.bytes() + nodes.bytes() + open.bytes() + goals.bytes() + tr.bytes(); };
+        const HeldScope held_scope(c, held);
         auto finish = [&]
         {
             r.queue = queue_name(open, goals);
-            c.finish(store.size(), store.bytes() + nodes.bytes() + open.bytes() + goals.bytes());
+            c.finish(store.size(), held());
         };
 
         const StateView s0 = c.start.view();
@@ -399,7 +406,7 @@ struct AStarLazy
             const bool pref = use_preferred;
             if (!expand(c, store, nodes, id, cur, next, tr, pref))
                 break;  // r.status is set
-            for (const Transitions::T& t : tr.t)
+            for (const Transitions::T& t : tr)
             {
                 const u32 cid = t.child;
                 if (c.obs)
