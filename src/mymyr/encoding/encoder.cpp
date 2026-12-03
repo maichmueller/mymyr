@@ -585,6 +585,29 @@ std::shared_ptr<const FlatEncoder> FlatEncoder::create(TaskPtr task, const FlatO
     return create(rl::TaskTable::single(std::move(task)), options);
 }
 
+std::shared_ptr<const FlatEncoder> FlatEncoder::create(rl::TaskTablePtr table, const EncodingSpec& spec,
+                                                       const PhysicalOptions& physical)
+{
+    if (!table)
+        invalid("an encoder needs a task table");
+    const std::shared_ptr<const SpecProgram>& program = spec.program();
+    if (program->legacy())
+        return create(std::move(table), with_physical(*program->preset, physical));
+    auto encoder = std::shared_ptr<FlatEncoder>(new FlatEncoder());
+    encoder->m_schema = EncodingSchema::create(*table, spec, physical);
+    encoder->m_table_fingerprint = table->fingerprint();
+    encoder->m_context = EncodingContext::create(std::move(table), encoder->m_schema);
+    return encoder;
+}
+
+std::shared_ptr<const FlatEncoder> FlatEncoder::create(TaskPtr task, const EncodingSpec& spec,
+                                                       const PhysicalOptions& physical)
+{
+    if (task && !task->atoms().frozen())
+        task = task->frozen();
+    return create(rl::TaskTable::single(std::move(task)), spec, physical);
+}
+
 void FlatEncoder::check_layer_inputs(const EncodeInput& in) const
 {
     // a literal has a column for each object of the widest predicate
@@ -663,6 +686,7 @@ u64 FlatEncoder::graphs_of(const EncodeInput& in) const noexcept
 
 FlatSizes FlatEncoder::count(const EncodeInput& in, ThreadPool& pool, EncodeScratch& scratch, ExtraSizes* extra) const
 {
+    require_executor(*m_schema, "CPU");
     const EncodingContext& context = *m_context;
     Scratch& s = scratch.impl();
     s.counted = false;
@@ -867,6 +891,7 @@ FlatSizes FlatEncoder::count(const EncodeInput& in, ThreadPool& pool, EncodeScra
 void FlatEncoder::fill(const EncodeInput& in, const FlatSizes& sizes, const FlatBuffers& out, ThreadPool& pool,
                        EncodeScratch& scratch) const
 {
+    require_executor(*m_schema, "CPU");
     Scratch& s = scratch.impl();
     if (!s.counted || !same_input(s.counted_input, in) || s.sizes.entities != sizes.entities ||
         s.sizes.tuples != sizes.tuples || s.sizes.args != sizes.args || s.sizes.targets != sizes.targets ||

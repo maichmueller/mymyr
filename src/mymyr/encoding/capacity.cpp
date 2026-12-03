@@ -59,6 +59,7 @@ CapacityBounds capacity_bounds(const EncodingContext& context, const CapacityBou
     const EncodingSchema& schema = context.schema();
     if (schema.has_horizon())
         invalid("capacity bounds need a schema without a horizon: a horizon's graphs grow with its nodes");
+    require_executor(schema, "CPU");
     if (options.graphs == 0)
         invalid("capacity bounds need at least one graph");
     const u64 steps = history_steps(schema, options.history_steps);

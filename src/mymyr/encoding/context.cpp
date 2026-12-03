@@ -808,6 +808,130 @@ InstanceRows build_instance(const rl::TaskTable& table, u32 index, const std::ve
     fill_literal_ranges();
     return out;
 }
+/// The custom cells of one instance of a custom schema, and the traversals of its native lists merged with them.
+struct CustomRows
+{
+    std::vector<detail::CustomCell> cells;  // ascending relation id
+    std::vector<u32> traversal;            // the distinct traversals, one after the other
+    std::array<std::pair<u32, u32>, detail::k_traversal_lists> lists{};  // (offset into traversal, count)
+    bool needs_derived = false;
+};
+
+/// The word source of a facts operator in instance-independent form (detail::k_words_*).
+u32 word_source(const SpecProgram::Operator& op, const ResolvedFacts& resolved)
+{
+    if (op.op == SpecOp::InputFacts)
+        return detail::k_words_input + op.input;
+    return resolved.kind == PredicateKind::Derived ? detail::k_words_derived : detail::k_words_fluent;
+}
+
+/// The custom cells of instance `rows` (its literal section filled) under the custom schema `bound` (bound to the
+/// table's own domain: its predicate ids are the table's), and its traversals.
+CustomRows build_custom(const EncodingSchema& bound, const InstanceRows& rows, const std::vector<u32>& projection_of,
+                        const std::array<const std::vector<Cell>*, 32>& lists)
+{
+    using detail::CustomOp;
+    const SpecProgram& program = *bound.spec();
+    CustomRows out;
+    for (u32 id = 0; id < bound.num_relations(); ++id)
+    {
+        const CustomRelation* custom = bound.custom_relation(id);
+        if (!custom)
+            continue;
+        const SpecProgram::Operator& op = program.operators[custom->producer];
+        detail::CustomCell cell{id, 0, 0, 0, 0, 0, projection_of[id], bound.relation(id).arity};
+        const auto range = [&](const SpecProgram::Operator& facts) -> std::pair<u32, u32>
+        {
+            const ResolvedFacts& r = bound.resolved_operators()[&facts - program.operators.data()];
+            const u32* columns =
+                rows.literal_ranges.data() + (u64{static_cast<u32>(r.predicate)}) * detail::k_literal_columns;
+            if (columns[detail::k_literal_predicate_kind] == detail::k_literal_absent_predicate)
+                return {0, 0};
+            if (r.kind == PredicateKind::Static)
+                return {columns[detail::k_literal_static_begin], columns[detail::k_literal_static_end]};
+            if (r.kind == PredicateKind::Derived)
+                return {columns[detail::k_literal_derived_begin], columns[detail::k_literal_derived_end]};
+            return {columns[detail::k_literal_fluent_begin], columns[detail::k_literal_fluent_end]};
+        };
+        switch (op.op)
+        {
+        case SpecOp::StateFacts:
+        case SpecOp::InputFacts:
+        case SpecOp::Difference:
+        case SpecOp::Intersection:
+        {
+            const bool binary = op.op == SpecOp::Difference || op.op == SpecOp::Intersection;
+            const SpecProgram::Operator& first = binary ? program.operators[op.a] : op;
+            const ResolvedFacts& resolved = bound.resolved_operators()[custom->producer];
+            std::tie(cell.a, cell.b) = range(first);
+            if (cell.a == cell.b)
+                continue;  // the instance has no slot (static row) of the predicate: the relation is empty in it
+            if (op.op == SpecOp::StateFacts)
+                cell.op = static_cast<u32>(resolved.kind == PredicateKind::Static    ? CustomOp::StaticFacts
+                                           : resolved.kind == PredicateKind::Derived ? CustomOp::DerivedFacts
+                                                                                     : CustomOp::FluentFacts);
+            else if (op.op == SpecOp::InputFacts)
+                cell.op = static_cast<u32>(CustomOp::InputFacts);
+            else
+                cell.op = static_cast<u32>(op.op == SpecOp::Difference ? CustomOp::Difference : CustomOp::Intersection);
+            if (!binary)
+                cell.operand = word_source(op, resolved);
+            else
+            {
+                cell.operand = word_source(program.operators[op.a], bound.resolved_operators()[op.a]);
+                cell.operand2 = word_source(program.operators[op.b], bound.resolved_operators()[op.b]);
+            }
+            out.needs_derived = out.needs_derived || cell.operand == detail::k_words_derived ||
+                                (binary && cell.operand2 == detail::k_words_derived);
+            break;
+        }
+        case SpecOp::Rows:
+            cell.op = static_cast<u32>(CustomOp::Rows);
+            cell.operand = op.input;
+            break;
+        case SpecOp::Items:
+            cell.op = static_cast<u32>(CustomOp::Items);
+            cell.operand = op.input;
+            break;
+        case SpecOp::Pairs:
+            cell.op = static_cast<u32>(CustomOp::Pairs);
+            cell.operand = op.input;
+            cell.a = op.left;
+            cell.b = op.right;
+            break;
+        }
+        out.cells.push_back(cell);
+    }
+    // one traversal per native list: the list's cells and the custom cells, merged by relation id
+    std::vector<std::vector<u32>> distinct;
+    for (u32 k = 0; k < detail::k_traversal_lists; ++k)
+    {
+        const std::vector<Cell>& native = *lists[k];
+        std::vector<u32> merged;
+        merged.reserve(native.size() + out.cells.size());
+        u32 n = 0, c = 0;
+        while (n < native.size() || c < out.cells.size())
+        {
+            if (c == out.cells.size() || (n < native.size() && native[n].relation < out.cells[c].relation))
+                merged.push_back(n++);
+            else
+                merged.push_back(detail::k_custom_ref | c++);
+        }
+        usize same = 0;
+        while (same < distinct.size() && distinct[same] != merged)
+            ++same;
+        if (same == distinct.size())
+            distinct.push_back(std::move(merged));
+        u32 offset = 0;
+        for (usize d = 0; d < same; ++d)
+            offset += static_cast<u32>(distinct[d].size());
+        out.lists[k] = {offset, static_cast<u32>(distinct[same].size())};
+    }
+    for (const std::vector<u32>& traversal : distinct)
+        out.traversal.insert(out.traversal.end(), traversal.begin(), traversal.end());
+    return out;
+}
+
 }  // namespace
 
 std::shared_ptr<const EncodingContext> EncodingContext::create(rl::TaskTablePtr table,
@@ -817,10 +941,25 @@ std::shared_ptr<const EncodingContext> EncodingContext::create(rl::TaskTablePtr 
         throw std::invalid_argument("mymyr: encoding: a context needs a table and a schema");
     // The schema of the table's own domain. Relation ids follow the sorted names, so they agree with the passed schema
     // when the fingerprints are equal, but a relation's predicate id follows the table's declaration order, which the
-    // fingerprint ignores: predicates are mapped to relations through this schema only.
-    const std::shared_ptr<const EncodingSchema> own = EncodingSchema::create(*table, schema->options());
-    if (own->fingerprint() != schema->fingerprint())
-        throw std::invalid_argument("mymyr: encoding: the schema is not the schema of the table's domain");
+    // fingerprint ignores: predicates are mapped to relations through this schema only. A custom schema is rebound to
+    // the table's domain (`bound`, its resolution of the definition's predicates is the table's) and its native cells
+    // are those of its preset's schema (`own`), whose relation ids are mapped to the custom schema's.
+    std::shared_ptr<const EncodingSchema> own, bound;
+    if (schema->custom())
+    {
+        const DomainSignature domain = DomainSignature::of(*table);
+        bound = schema->rebind(domain);
+        if (bound->fingerprint() != schema->fingerprint())
+            throw std::invalid_argument("mymyr: encoding: the schema is not the schema of the table's domain");
+        own = schema->has_preset() ? EncodingSchema::create(domain, schema->options())
+                                   : EncodingSchema::empty(domain, schema->physical());
+    }
+    else
+    {
+        own = EncodingSchema::create(*table, schema->options());
+        if (own->fingerprint() != schema->fingerprint())
+            throw std::invalid_argument("mymyr: encoding: the schema is not the schema of the table's domain");
+    }
     // The relation of each domain predicate's state atoms.
     std::vector<i32> state_relation(table->num_domain_predicates(), -1);
     // The rows of the object arrays are as wide as the widest domain predicate (or numeric function): a state or goal
@@ -995,6 +1134,70 @@ std::shared_ptr<const EncodingContext> EncodingContext::create(rl::TaskTablePtr 
     for (u32 i = 0; i < table->size(); ++i)
         instances.push_back(build_instance(*table, i, state_relation, goal_relations, layer_relations, action_cells,
                                            step_cells, *own, max_arity, horizon ? &horizon_relations : nullptr));
+    // A custom schema: the native cells get the custom schema's relation ids (a monotone map, both catalogs being
+    // sorted by name), and every instance its custom cells and traversals.
+    std::vector<CustomRows> custom;
+    std::vector<u32> projection_of;
+    std::vector<detail::CustomSlot> custom_slots;
+    if (bound)
+    {
+        std::vector<u32> to_public(own->num_relations());
+        for (u32 id = 0; id < own->num_relations(); ++id)
+            to_public[id] = *schema->find(own->relation(id).name);
+        const auto remap = [&](std::vector<Cell>& cells)
+        {
+            for (Cell& cell : cells)
+                cell.relation = to_public[cell.relation];
+        };
+        for (InstanceRows& rows : instances)
+        {
+            for (std::vector<Cell>* list : {&rows.cells, &rows.row_cells, &rows.plain_cells, &rows.plain_row_cells,
+                                            &rows.numeric_cells})
+                remap(*list);
+            for (std::vector<Cell>& list : rows.extended)
+                remap(list);
+            for (std::vector<Cell>& list : rows.fixed)
+                remap(list);
+        }
+        if (!relation_virtual.empty())
+        {
+            std::vector<u32> by_public(schema->num_relations(), detail::k_no_virtual);
+            for (u32 id = 0; id < own->num_relations(); ++id)
+                by_public[to_public[id]] = relation_virtual[id];
+            relation_virtual = std::move(by_public);
+            for (u32& key : virtual_relation)
+                key = to_public[key];
+        }
+        const SpecProgram& program = *schema->spec();
+        projection_of.assign(schema->num_relations(), 0);
+        for (u32 id = 0; id < schema->num_relations(); ++id)
+        {
+            const CustomRelation* relation = schema->custom_relation(id);
+            if (!relation)
+                continue;
+            projection_of[id] = static_cast<u32>(custom_slots.size());
+            const SpecProgram::Relation& r = program.relations[relation->relation];
+            for (u32 k = 0; k < r.slots; ++k)
+            {
+                const SpecProgram::Projection& p = program.projections[r.first_projection + k];
+                custom_slots.push_back(
+                    {p.kind == ProjectionKind::Object ? detail::k_slot_object : detail::k_slot_entity, p.column,
+                     p.kind == ProjectionKind::Entity ? p.collection : 0u, static_cast<u32>(p.position)});
+            }
+        }
+        for (InstanceRows& rows : instances)
+        {
+            std::array<const std::vector<Cell>*, 32> lists = {&rows.cells, &rows.row_cells, &rows.plain_cells,
+                                                              &rows.plain_row_cells};
+            for (usize k = 0; k < rows.extended.size(); ++k)
+                lists[4 + k] = &rows.extended[k];
+            for (usize k = 0; k < rows.fixed.size(); ++k)
+                lists[16 + k] = &rows.fixed[k];
+            custom.push_back(build_custom(*bound, rows, projection_of, lists));
+            if (custom.back().needs_derived)
+                rows.needs |= k_needs_state;
+        }
+    }
 
     auto context = std::shared_ptr<EncodingContext>(new EncodingContext());
     context->m_max_arity = max_arity;
@@ -1112,21 +1315,66 @@ std::shared_ptr<const EncodingContext> EncodingContext::create(rl::TaskTablePtr 
     builder.add("relation_virtual", rl::DType::U32, {static_cast<i64>(relation_virtual.size())}, relation_virtual);
     builder.add("virtual_relation", rl::DType::U32, {static_cast<i64>(virtual_relation.size())}, virtual_relation);
     std::vector<u32> relation_arity;
-    for (u32 id = 0; id < own->num_relations(); ++id)
-        relation_arity.push_back(own->relation(id).arity);
+    for (u32 id = 0; id < schema->num_relations(); ++id)
+        relation_arity.push_back(schema->relation(id).arity);
     builder.add("relation_arity", rl::DType::U32, {static_cast<i64>(relation_arity.size())}, relation_arity);
-    builder.add("static_relations", rl::DType::U32, {static_cast<i64>(own->static_relations().size())},
-                std::vector<u32>(own->static_relations().begin(), own->static_relations().end()));
+    builder.add("static_relations", rl::DType::U32, {static_cast<i64>(schema->static_relations().size())},
+                std::vector<u32>(schema->static_relations().begin(), schema->static_relations().end()));
     builder.add("numeric_args", rl::DType::I32, shape(numeric_args), numeric_args);
     builder.add("literal_ranges", rl::DType::U32,
                 {static_cast<i64>(instances.size()), static_cast<i64>(table->num_domain_predicates()),
                  detail::k_literal_columns},
                 literal_ranges);
+    if (bound)
+    {
+        std::vector<u32> custom_inst, custom_cells, traversal;
+        for (const CustomRows& rows : custom)
+        {
+            const u64 first = custom_cells.size() / 8;
+            custom_inst.push_back(static_cast<u32>(first));
+            custom_inst.push_back(static_cast<u32>(rows.cells.size()));
+            custom_inst.push_back(rows.needs_derived ? 1u : 0u);
+            for (const auto& [offset, count] : rows.lists)
+            {
+                custom_inst.push_back(static_cast<u32>(traversal.size()) + offset);
+                custom_inst.push_back(count);
+            }
+            for (const detail::CustomCell& cell : rows.cells)
+                custom_cells.insert(custom_cells.end(), {cell.relation, cell.op, cell.operand, cell.operand2, cell.a,
+                                                         cell.b, cell.projection, cell.arity});
+            traversal.insert(traversal.end(), rows.traversal.begin(), rows.traversal.end());
+        }
+        std::vector<u32> slots;
+        for (const detail::CustomSlot& slot : custom_slots)
+            slots.insert(slots.end(), {slot.kind, slot.column, slot.collection, slot.position});
+        builder.add("custom_inst", rl::DType::U32,
+                    {static_cast<i64>(instances.size()), static_cast<i64>(detail::k_custom_columns)}, custom_inst);
+        builder.add("custom_cells", rl::DType::U32, {static_cast<i64>(custom_cells.size() / 8), 8}, custom_cells);
+        builder.add("custom_slots", rl::DType::U32, {static_cast<i64>(slots.size() / 4), 4}, slots);
+        builder.add("custom_traversal", rl::DType::U32, {static_cast<i64>(traversal.size())}, traversal);
+    }
     context->m_num_virtual = static_cast<u32>(virtual_relation.size());
     context->m_arrays = builder.build();
     context->m_table = std::move(table);
     context->m_schema = std::move(schema);
     return context;
+}
+
+detail::CustomView EncodingContext::custom_view(const std::byte* block) const noexcept
+{
+    detail::CustomView v;
+    if (!m_schema->custom())
+        return v;
+    // the custom arrays follow the 15 arrays of view()
+    const std::byte* base = block ? block : m_arrays.block();
+    const auto& arrays = m_arrays.arrays();
+    auto at = [&](usize k) { return base + arrays[k].offset; };
+    v.inst = reinterpret_cast<const u32*>(at(15));
+    v.cells = reinterpret_cast<const detail::CustomCell*>(at(16));
+    v.slots = reinterpret_cast<const detail::CustomSlot*>(at(17));
+    v.traversal = reinterpret_cast<const u32*>(at(18));
+    v.num_instances = m_table->size();
+    return v;
 }
 
 detail::ContextView EncodingContext::view(const std::byte* block) const noexcept

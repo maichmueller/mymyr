@@ -828,6 +828,7 @@ struct DeviceEncoder::Workspace
 
 void DeviceEncoder::check_schema(const encoding::EncodingSchema& schema)
 {
+    encoding::require_executor(schema, "CUDA");
     auto refuse = [](const char* what) { throw std::invalid_argument(std::string("mymyr: encoding: the device does not encode ") + what); };
     if (schema.stores_node_value()) refuse("Simple with numeric relations");
     // the nodes and edges of a horizon are encoded into relations only

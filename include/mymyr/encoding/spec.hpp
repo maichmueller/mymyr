@@ -334,7 +334,8 @@ public:
     [[nodiscard]] u32 arity() const;
     /// The predicate's arguments of each fact, one slot per argument.
     [[nodiscard]] Slots objects() const;
-    /// The facts of this mask that `other` does not have (a & ~b); both name the same predicate and arity.
+    /// The facts of this mask that `other` does not have (a & ~b); both are the facts of the state or of an input (not
+    /// themselves a difference or intersection) and name the same predicate and arity.
     [[nodiscard]] Facts operator-(const Facts& other) const;
     /// The facts both masks have (a & b).
     [[nodiscard]] Facts operator&(const Facts& other) const;

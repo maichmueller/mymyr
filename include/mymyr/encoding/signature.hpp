@@ -1,0 +1,45 @@
+#pragma once
+
+// The logical call signature of a schema: the ordered operands an encode call reads and the ordered results it writes,
+// with their names, dtypes, symbolic extents and row axis. Every executor and framework entry point derives its operand
+// and result order from this one generator.
+//
+// Operands: the core arrays in a fixed order (states, task_ids, derived; the row goals with goal relations; the subgoal
+// layers with subgoal relations; the history steps with history), then the definition's inputs sorted by name: state
+// words as one array, object rows as their count and objects, a sequence as its count and then its fields by name.
+// Results: the schema's base arrays in the order of the flat batch (task_ids, num_objects, the entity arrays, the
+// relation arrays, goal_complete, the target and history arrays, the Simple, numeric and static block arrays), then per
+// collection of the definition by name its offsets, entities and fields by name, then the size words: entities,
+// tuples, args, targets, history, status, and one live count per collection.
+//
+// Extents are symbols: G (graphs), W (the widest row's fluent words), D (derived words), L (subgoal layers), H (history
+// steps), B (the history binding width), R (relations), E (entities), A (arguments), T (targets), S (history steps of
+// the batch), K[name] and H[name] (the rows of an object-rows input, the items of a sequence) and C[name] (a
+// collection's entities), products and sums of them (`G*R+1`), and decimal constants (an arity).
+
+#include "mymyr/encoding/schema.hpp"
+
+#include <string>
+#include <vector>
+
+namespace mymyr::encoding
+{
+struct SignatureArray
+{
+    std::string name;
+    std::string dtype;                 // "uint64", "int32", "int64", "uint8", "float32", "float64"
+    std::vector<std::string> extents;  // one symbolic extent per axis
+    u32 row_axis = 0;                  // the axis of the graphs (rows) the array is split by
+    bool optional = false;             // an operand a call may leave out; a result the schema may omit is not listed
+};
+
+struct LogicalSignature
+{
+    std::vector<SignatureArray> operands;
+    std::vector<SignatureArray> results;
+    std::vector<std::string> size_words;  // the words of the `sizes` result, in order
+};
+
+/// The signature of `schema` (a flat schema: horizons have no signature). Index arrays have the schema's index dtype.
+[[nodiscard]] LogicalSignature logical_signature(const EncodingSchema& schema);
+}

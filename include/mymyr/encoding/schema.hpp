@@ -224,6 +224,13 @@ struct Relation
     u32 logical_arity = 0;                      // arguments: the arity of the predicate or action schema
 };
 
+class EncodingSchema;
+
+/// Throws std::invalid_argument for a custom schema (EncodingSchema::custom): its relations need the `executor`
+/// executor of relation definitions (the CPU, CUDA or JAX one), which this build does not have. The message names the
+/// executor and the schema's first custom relation.
+void require_executor(const EncodingSchema& schema, std::string_view executor);
+
 class EncodingSchema
 {
 public:
@@ -249,6 +256,9 @@ public:
     [[nodiscard]] static std::shared_ptr<const EncodingSchema> create(const rl::TaskTable& table,
                                                                      const EncodingSpec& spec,
                                                                      const PhysicalOptions& physical = {});
+    /// The same definition (or options) and physical options bound to `domain`: equal to this schema iff the
+    /// fingerprints are equal, with `domain`'s own predicate and schema ids.
+    [[nodiscard]] std::shared_ptr<const EncodingSchema> rebind(const DomainSignature& domain) const;
     /// The schema of `domain` without any relation: the native part of a custom schema without a preset.
     [[nodiscard]] static std::shared_ptr<const EncodingSchema> empty(const DomainSignature& domain,
                                                                     const PhysicalOptions& physical = {});

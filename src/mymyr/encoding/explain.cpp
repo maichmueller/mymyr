@@ -1,0 +1,211 @@
+#include "mymyr/encoding/explain.hpp"
+
+#include <algorithm>
+
+namespace mymyr::encoding
+{
+namespace
+{
+std::string_view custom_op_name(SpecOp op, PredicateKind kind)
+{
+    switch (op)
+    {
+    case SpecOp::StateFacts:
+        return kind == PredicateKind::Static ? "static_rows" : kind == PredicateKind::Derived ? "derived_slots"
+                                                                                               : "fluent_slots";
+    case SpecOp::InputFacts: return "input_slots";
+    case SpecOp::Difference: return "mask_difference";
+    case SpecOp::Intersection: return "mask_intersection";
+    case SpecOp::Rows: return "object_rows";
+    case SpecOp::Items: return "sequence_items";
+    case SpecOp::Pairs: return "sequence_pairs";
+    }
+    return "";
+}
+
+std::string native_op_name(const Relation& r)
+{
+    switch (r.lane)
+    {
+    case Lane::Fluent: return r.sign == 0 && !r.level ? "fluent_slots" : "fluent_delta";
+    case Lane::Derived: return r.sign == 0 && !r.level ? "derived_slots" : "derived_delta";
+    case Lane::Static: return "static_rows";
+    case Lane::Goal: return "goal_literals";
+    case Lane::GoalDerivation:
+    case Lane::GoalSatisfaction: return "goal_literals_in_state";
+    case Lane::History:
+        return r.predicate >= 0 ? "history_literals" : r.schema >= 0 ? "history_actions" : "history_order";
+    case Lane::Action: return "ground_actions";
+    case Lane::Numeric: return "numeric_slots";
+    default: return std::string(to_string(r.lane));
+    }
+}
+}  // namespace
+
+Explanation explain(const EncodingContext& context)
+{
+    const EncodingSchema& schema = context.schema();
+    const rl::TaskTable& table = context.table();
+    // the schema over the table's own domain: its predicate ids are the table's
+    const std::shared_ptr<const EncodingSchema> local = schema.rebind(DomainSignature::of(table));
+    const detail::ContextView view = context.view();
+    const u32 P = view.num_predicates;
+    // the most slots (static rows) of table predicate `tp` that an instance has
+    const auto most = [&](i32 tp, PredicateKind kind)
+    {
+        u64 out = 0;
+        for (u64 i = 0; i < view.num_instances; ++i)
+        {
+            const u32* c = view.literal_ranges + (i * P + static_cast<u32>(tp)) * detail::k_literal_columns;
+            if (c[detail::k_literal_predicate_kind] == detail::k_literal_absent_predicate)
+                continue;
+            const u32 begin = kind == PredicateKind::Static    ? c[detail::k_literal_static_begin]
+                              : kind == PredicateKind::Derived ? c[detail::k_literal_derived_begin]
+                                                               : c[detail::k_literal_fluent_begin];
+            const u32 end = kind == PredicateKind::Static    ? c[detail::k_literal_static_end]
+                            : kind == PredicateKind::Derived ? c[detail::k_literal_derived_end]
+                                                             : c[detail::k_literal_fluent_end];
+            out = std::max<u64>(out, end - begin);
+        }
+        return out;
+    };
+    const auto predicate_name = [&](i32 tp) { return tp >= 0 ? table.predicate_names()[static_cast<u32>(tp)] : ""; };
+    const auto kind_of = [&](i32 tp)
+    {
+        const i32 code = table.predicate_kinds()[static_cast<u32>(tp)];
+        return code == rl::k_pred_static ? PredicateKind::Static
+               : code == rl::k_pred_fluent ? PredicateKind::Fluent
+                                           : PredicateKind::Derived;
+    };
+
+    Explanation out;
+    out.instances = static_cast<u32>(table.size());
+    for (u32 i = 0; i < table.size(); ++i)
+        out.derived_instances += context.needs_derived(i) ? 1u : 0u;
+    const SpecProgram* program = schema.spec().get();
+    for (u32 id = 0; id < schema.num_relations(); ++id)
+    {
+        const Relation& r = local->relation(id);
+        RelationPlan plan;
+        plan.id = id;
+        plan.name = r.name;
+        plan.lane = std::string(to_string(r.lane));
+        const CustomRelation* custom = local->custom_relation(id);
+        if (custom)
+        {
+            const SpecProgram::Relation& relation = program->relations[custom->relation];
+            const SpecProgram::Operator& op = program->operators[custom->producer];
+            const ResolvedFacts& resolved = local->resolved_operators()[custom->producer];
+            plan.source = op.key;
+            plan.op = std::string(custom_op_name(op.op, resolved.kind));
+            for (u32 k = 0; k < relation.slots; ++k)
+            {
+                const SpecProgram::Projection& p = program->projections[relation.first_projection + k];
+                plan.slots.push_back(p.kind == ProjectionKind::Object
+                                         ? "object " + std::to_string(p.column)
+                                         : program->collections[p.collection].name + "[" +
+                                               std::string(to_string(p.position)) + "]");
+            }
+            const std::string input = op.input == SpecProgram::k_none ? "" : program->inputs[op.input].name;
+            switch (op.op)
+            {
+            case SpecOp::StateFacts:
+            case SpecOp::InputFacts:
+            case SpecOp::Difference:
+            case SpecOp::Intersection:
+                plan.bound = (resolved.kind == PredicateKind::Static ? "static_rows(" : "slots(") + op.predicate + ")";
+                plan.max_tuples = most(resolved.predicate, resolved.kind);
+                break;
+            case SpecOp::Rows: plan.bound = "min(count[" + input + "], K[" + input + "])"; break;
+            case SpecOp::Items:
+            {
+                const u32 keep = program->inputs[op.input].keep_last;
+                plan.bound = "min(count[" + input + "], " + std::to_string(keep) + ")";
+                plan.max_tuples = keep;
+                break;
+            }
+            case SpecOp::Pairs:
+            {
+                const u32 keep = program->inputs[op.input].keep_last, gap = std::max(op.left, op.right);
+                plan.bound = "max(min(count[" + input + "], " + std::to_string(keep) + ") - " + std::to_string(gap) +
+                             ", 0)";
+                plan.max_tuples = keep > gap ? keep - gap : 0;
+                break;
+            }
+            }
+        }
+        else
+        {
+            plan.op = native_op_name(r);
+            plan.source = plan.lane;
+            if (r.predicate >= 0)
+                plan.source += " " + predicate_name(r.predicate);
+            for (SlotRole role : local->slot_roles(id))
+                plan.slots.emplace_back(local->slot_role_names()[static_cast<u8>(role)]);
+            const std::string p = predicate_name(r.predicate);
+            const bool state = (r.lane == Lane::Fluent || r.lane == Lane::Derived || r.lane == Lane::Static) &&
+                               r.sign == 0 && !r.level && r.predicate >= 0;
+            if (state)
+            {
+                const PredicateKind kind = kind_of(r.predicate);
+                plan.bound = (kind == PredicateKind::Static ? "static_rows(" : "slots(") + p + ")";
+                plan.max_tuples = schema.shared_statics() && kind == PredicateKind::Static ? 0 : most(r.predicate, kind);
+            }
+            else if (r.lane == Lane::Goal || r.lane == Lane::GoalDerivation)
+                plan.bound = "slots(" + p + ") + the goal's literals of fixed truth";
+            else if (r.lane == Lane::History)
+                plan.bound = r.predicate >= 0 ? "H * slots(" + p + ")" : r.schema >= 0 ? "H" : "max(H - 1, 0)";
+            else if (r.lane == Lane::Action)
+                plan.bound = "the ground actions of its schemas";
+            else if (r.lane == Lane::Numeric)
+                plan.bound = "numeric slots";
+            else
+                plan.bound = "the graph's nodes";
+        }
+        out.relations.push_back(std::move(plan));
+    }
+    if (program)
+    {
+        const LogicalSignature signature = logical_signature(schema);
+        for (const SpecProgram::Input& in : program->inputs)
+        {
+            InputRequirement requirement{in.name, std::string(to_string(in.kind)), in.optional, {}};
+            for (const SignatureArray& array : signature.operands)
+                if (array.name == in.name || array.name.starts_with(in.name + "."))
+                    requirement.arrays.push_back(array);
+            out.inputs.push_back(std::move(requirement));
+        }
+    }
+    return out;
+}
+
+std::string Explanation::text() const
+{
+    std::string out;
+    for (const RelationPlan& r : relations)
+    {
+        out += std::to_string(r.id) + " " + r.name + " [" + r.lane + "] " + r.op + " <- " + r.source + "; slots (";
+        for (usize k = 0; k < r.slots.size(); ++k)
+            out += (k ? ", " : "") + r.slots[k];
+        out += "); tuples <= " + r.bound;
+        if (r.max_tuples)
+            out += " <= " + std::to_string(*r.max_tuples);
+        out += "\n";
+    }
+    for (const InputRequirement& in : inputs)
+    {
+        out += "input " + in.name + " (" + in.kind + (in.optional ? ", optional" : ", required") + "):";
+        for (const SignatureArray& a : in.arrays)
+        {
+            out += " " + a.name + " " + a.dtype + "[";
+            for (usize k = 0; k < a.extents.size(); ++k)
+                out += (k ? ", " : "") + a.extents[k];
+            out += "]";
+        }
+        out += "\n";
+    }
+    out += "derived words evaluated for " + std::to_string(derived_instances) + " of " + std::to_string(instances) +
+           " instances\n";
+    return out;
+}
+}

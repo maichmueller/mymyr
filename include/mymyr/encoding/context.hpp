@@ -8,6 +8,7 @@
 // width arrays in one rl::ArrayBundle with per-instance offsets, so a copy of the block (for example on a device) is
 // read through the same POD view, detail::ContextView (detail/lanes.hpp).
 
+#include "mymyr/encoding/detail/custom_cells.hpp"
 #include "mymyr/encoding/literal_index.hpp"
 #include "mymyr/encoding/schema.hpp"
 #include "mymyr/rl/task_table.hpp"
@@ -35,6 +36,18 @@ public:
     /// static tuple.
     [[nodiscard]] static std::shared_ptr<const EncodingContext> create(rl::TaskTablePtr table,
                                                                        std::shared_ptr<const EncodingSchema> schema);
+    ///
+    /// A custom schema (EncodingSchema::custom) binds its definition to the table: the schema rebound to the table's
+    /// domain (EncodingSchema::rebind) must have its fingerprint, which a domain with the same predicates in another
+    /// declaration order does. The native cells are those of the preset's 0.3 schema (none without a preset), with
+    /// the custom schema's relation ids. Four more arrays hold the definition's own relations (custom_view,
+    /// detail/custom_cells.hpp): custom_inst (u32 [instances, detail::k_custom_columns]: per instance its custom cells
+    /// and, for each native cell list, the traversal of that list merged with them in relation order), custom_cells (u32
+    /// [cells, 8], detail::CustomCell), custom_slots (u32 [rows, 4], detail::CustomSlot: the slots of each custom
+    /// relation) and custom_traversal (u32). An instance has a custom cell for each custom relation over the facts of a
+    /// predicate it has slots (or static rows) of, and one for each custom relation over an input. A custom cell that
+    /// reads the derived words of the row adds the instance's need for them (needs_derived), so the derived evaluator
+    /// runs once for every consumer.
 
     /// One block: inst (u64 [instances, detail::k_instance_columns]), cell (u32 [cells, 8]), slot_args, derived_args
     /// and static_args (i32 [rows, max_arity]; the objects of each fluent slot, derived slot and sorted, deduplicated
@@ -75,6 +88,9 @@ public:
     /// The arrays as a POD view on the copy of the block that starts at `block` (the host block by default; a device
     /// copy of the same bytes gives a device view).
     [[nodiscard]] detail::ContextView view(const std::byte* block = nullptr) const noexcept;
+    /// The bound definition of a custom schema as a POD view on the copy of the block at `block` (empty for any other
+    /// schema).
+    [[nodiscard]] detail::CustomView custom_view(const std::byte* block = nullptr) const noexcept;
 
     [[nodiscard]] const rl::TaskTable& table() const noexcept { return *m_table; }
     [[nodiscard]] const rl::TaskTablePtr& table_ptr() const noexcept { return m_table; }

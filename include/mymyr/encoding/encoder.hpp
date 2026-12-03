@@ -264,6 +264,14 @@ public:
     /// Throws std::invalid_argument ("mymyr: encoding: ...") for invalid options.
     [[nodiscard]] static std::shared_ptr<const FlatEncoder> create(rl::TaskTablePtr table, const FlatOptions& options);
     [[nodiscard]] static std::shared_ptr<const FlatEncoder> create(TaskPtr task, const FlatOptions& options);
+    /// The encoder of the relation definition `spec` (frozen by the call) bound to `table`'s domain, with the physical
+    /// options `physical`. An unchanged preset gives the encoder create(table, preset options with `physical`) gives;
+    /// any other definition a custom schema (EncodingSchema::create(table, spec, physical)) and its context
+    /// (EncodingContext::create). Throws std::invalid_argument for a definition that does not bind.
+    [[nodiscard]] static std::shared_ptr<const FlatEncoder> create(rl::TaskTablePtr table, const EncodingSpec& spec,
+                                                                   const PhysicalOptions& physical = {});
+    [[nodiscard]] static std::shared_ptr<const FlatEncoder> create(TaskPtr task, const EncodingSpec& spec,
+                                                                   const PhysicalOptions& physical = {});
 
     [[nodiscard]] const rl::TaskTable& table() const noexcept { return m_context->table(); }
     [[nodiscard]] const rl::TaskTablePtr& table_ptr() const noexcept { return m_context->table_ptr(); }
@@ -309,7 +317,7 @@ public:
     void check_layer_inputs(const EncodeInput& in) const;
 
     /// The capacity form, step one: checks the input (the exceptions of encode, except std::overflow_error), counts and
-    /// scans the batch, and returns its true sizes; `overflow` has k_overflow_index set when a size or count does not
+    /// scans the batch, and returns its true sizes (a custom schema is refused: require_executor); `overflow` has k_overflow_index set when a size or count does not
     /// fit the index type. `scratch` keeps the counts for fill(). `extra` (if not null) receives the numeric count and,
     /// with shared statics, the sizes of the static blocks, which also count for the index type.
     [[nodiscard]] FlatSizes count(const EncodeInput& in, ThreadPool& pool, EncodeScratch& scratch,

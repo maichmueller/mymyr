@@ -880,6 +880,11 @@ std::shared_ptr<const EncodingSchema> EncodingSchema::create(const rl::TaskTable
     return create(DomainSignature::of(table), spec, physical);
 }
 
+std::shared_ptr<const EncodingSchema> EncodingSchema::rebind(const DomainSignature& domain) const
+{
+    return m_spec ? SchemaBuilder::bind(domain, m_spec, physical()) : create(domain, m_options);
+}
+
 std::shared_ptr<const EncodingSchema> EncodingSchema::empty(const DomainSignature& domain,
                                                             const PhysicalOptions& physical)
 {
@@ -893,6 +898,22 @@ std::shared_ptr<const EncodingSchema> EncodingSchema::empty(const DomainSignatur
     hasher.integer(k_schema_version);
     schema->m_fingerprint = hasher.value();
     return schema;
+}
+
+void require_executor(const EncodingSchema& schema, std::string_view executor)
+{
+    if (!schema.custom())
+        return;
+    std::string first;
+    for (const Relation& relation : schema.relations())
+        if (relation.lane == Lane::Custom)
+        {
+            first = relation.name;
+            break;
+        }
+    invalid("encoding a custom relation definition needs its " + std::string(executor) +
+            " executor, which this build does not have (the schema's first custom relation is '" + first +
+            "'); binding, explain() and the schema records work without it");
 }
 
 const CustomRelation* EncodingSchema::custom_relation(u32 id) const

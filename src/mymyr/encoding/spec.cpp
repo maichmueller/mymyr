@@ -242,15 +242,10 @@ bool is_mask(const SpecNode& node)
             node.op == SpecOp::Intersection);
 }
 
-/// The declared kind a mask's slot universe must have (fluent for an input), if it is known before binding.
-std::optional<PredicateKind> declared_universe(const SpecState& s, const SpecNode& node)
+/// The declared kind a facts mask's slot universe must have (fluent for an input), if it is known before binding.
+std::optional<PredicateKind> declared_universe(const SpecNode& node)
 {
-    if (node.op == SpecOp::InputFacts)
-        return PredicateKind::Fluent;
-    if (node.op == SpecOp::StateFacts)
-        return node.pkind;
-    const auto a = declared_universe(s, s.at(node.a));
-    return a ? a : declared_universe(s, s.at(node.b));
+    return node.op == SpecOp::InputFacts ? std::optional(PredicateKind::Fluent) : node.pkind;
 }
 
 /// The names of the arrays and scalars of a batch, which the outputs of a collection must not take.
@@ -330,10 +325,14 @@ Facts Facts::combine(const Facts& other, SpecOp op) const
     const SpecNode& x = state->at(a);
     const SpecNode& y = state->at(b);
     const char* symbol = op == SpecOp::Difference ? " - " : " & ";
+    for (const SpecNode* operand : {&x, &y})
+        if (operand->op != SpecOp::StateFacts && operand->op != SpecOp::InputFacts)
+            invalid("the operands of a mask difference or intersection are the facts of the state or of an input, not " +
+                    operand->key);
     if (x.name != y.name || x.arity != y.arity)
         invalid("the masks " + x.key + " and " + y.key + " are over different predicates: a mask difference or "
                 "intersection needs the same predicate, slot universe and row instance");
-    const auto ux = declared_universe(*state, x), uy = declared_universe(*state, y);
+    const auto ux = declared_universe(x), uy = declared_universe(y);
     if (ux && uy && *ux != *uy)
         invalid("the masks " + x.key + " and " + y.key + " are over different slot universes (" +
                 std::string(kind_text(*ux)) + " and " + std::string(kind_text(*uy)) + ")");

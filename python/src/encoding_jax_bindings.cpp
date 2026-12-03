@@ -1036,6 +1036,7 @@ void bind_encoding_jax(nb::module_& parent)
         "register",
         [](Arg<ann::Any> encoder) {
             auto flat = flat_encoder_of(encoder);
+            encoding::require_executor(flat->schema(), "JAX");
             if (flat->table().numeric() || flat->schema().has_numeric())
                 throw nb::value_error("mymyr: encoding: the JAX FFI has no numeric output buffer; encode numeric rows "
                                       "with torch or on the host");
