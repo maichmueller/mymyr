@@ -6,10 +6,9 @@ expansion has buffered."""
 
 import pytest
 
+import mymyr
 from mymyr import search
 from mymyr.search import Status
-
-import mymyr
 from conftest import text_task
 
 

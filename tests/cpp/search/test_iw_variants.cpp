@@ -1453,8 +1453,8 @@ TEST(NoveltyPass, ARootMarkingPastTheMemoryBudgetEndsThePassOutOfMemory)
 
 TEST(Liw, ACancellationStopsWhileTheRootsActionsAreSorted)
 {
-    // 41^3 = 68921 bindings of one schema, buffered and sorted before any is emitted: the search asks the token while
-    // it buffers, so it stops before the first transition (it used to wait for the first check of an emitted one)
+    // 41^3 = 68921 bindings of one schema, buffered and sorted before any is emitted: the search asks the token and
+    // the deadline while it buffers, so it stops before the first transition
     const auto task = cube_task(41);
     for (bool deadline : {false, true})
     {

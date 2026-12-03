@@ -55,8 +55,8 @@ def literal(atom, positive=True):
 
 
 def walked_histories(task, rng, rows, steps):
-    """Per row, a walk's state and the steps that led there: (dt, literals, action) with the action taken, a literal
-    of the state it was taken in, and now and then a step without its action or without literals."""
+    """Per row, a walk's state and the steps that led there: (dt, literals, action) with the action taken (None in
+    about one step of five) and up to two literals of the state it was taken in (none in some steps)."""
     states, history = [], []
     for _ in range(rows):
         state, row = task.initial_state, []
