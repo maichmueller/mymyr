@@ -17,10 +17,10 @@
 // predicate name.
 //
 // A schema can also be the binding of a relation definition (EncodingSpec, spec.hpp) to a domain: its relations are the
-// preset's 0.3 relations (if the definition extends one) and the definition's own relations, of lane Custom, sorted
+// preset's built-in relations (if the definition extends one) and the definition's own relations, of lane Custom, sorted
 // together by name with the numeric relations last. Such a custom schema allocates an entity role and a slot role
 // `<collection>_slot` for each collection of the definition, after the built-in codes, in bytewise name order within
-// each namespace. Binding an unchanged preset gives the preset's 0.3 schema.
+// each namespace. Binding an unchanged preset gives the preset's built-in schema.
 
 #include "mymyr/encoding/options.hpp"
 #include "mymyr/encoding/spec.hpp"

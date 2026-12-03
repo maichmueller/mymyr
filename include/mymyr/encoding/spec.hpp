@@ -7,7 +7,7 @@
 // beside the states (state words aligned with the row's task, bounded lists of object rows, sequences of steps with
 // int32 fields) and the views over them (aligned mask differences and intersections, the retained items of a sequence
 // and pairs of its positions). Relations name a source and the slots of each tuple: objects of the source's items and
-// entities of declared collections. EncodingSpec::from_legacy(options) is the definition of the 0.3 catalog that the
+// entities of declared collections. EncodingSpec::from_legacy(options) is the definition of the built-in catalog that the
 // options give; declarations added to it extend that catalog.
 //
 //     EncodingSpec spec;
@@ -172,7 +172,7 @@ struct SpecProgram
         u32 slots = 0;
     };
 
-    /// The 0.3 options this definition extends (only their logical fields; the physical ones are at their defaults),
+    /// The keyword options this definition extends (only their logical fields; the physical ones are at their defaults),
     /// or none for a definition that starts from an empty catalog.
     std::optional<FlatOptions> preset;
     std::vector<Input> inputs;
@@ -188,7 +188,7 @@ struct SpecProgram
     std::string canonical;
     u64 fingerprint = 0;
 
-    /// Whether the program is a preset without declarations: binding it gives the preset's 0.3 schema.
+    /// Whether the program is a preset without declarations: binding it gives the preset's built-in schema.
     [[nodiscard]] bool legacy() const noexcept
     {
         return preset && inputs.empty() && collections.empty() && relations.empty();
@@ -455,7 +455,7 @@ class EncodingSpec
 public:
     /// A definition that starts from an empty catalog.
     EncodingSpec();
-    /// The definition of the 0.3 catalog of `options`: binding it unchanged gives the schema EncodingSchema::create
+    /// The definition of the built-in catalog of `options`: binding it unchanged gives the schema EncodingSchema::create
     /// gives for the options (same relations, ids and fingerprint). Throws std::invalid_argument for invalid options,
     /// a horizon (a horizon has no definition form), and physical options that differ from their defaults (they are
     /// the encoder's: see PhysicalOptions).

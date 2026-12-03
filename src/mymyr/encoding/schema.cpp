@@ -461,7 +461,7 @@ std::shared_ptr<const EncodingSchema> EncodingSchema::create(const rl::TaskTable
     return create(DomainSignature::of(table), options);
 }
 
-/// The steps of building a schema that the 0.3 catalog and a custom schema share.
+/// The steps of building a schema that the built-in catalog and a custom schema share.
 struct SchemaBuilder
 {
     static void check_domain(const DomainSignature& domain, const FlatOptions& options)
@@ -723,7 +723,7 @@ void SchemaBuilder::set_role_names(EncodingSchema& schema)
 
 namespace
 {
-/// The options of a custom schema without a preset: no relation family of the 0.3 catalog.
+/// The options of a custom schema without a preset: no relation family of the built-in catalog.
 FlatOptions no_preset_options()
 {
     FlatOptions o;

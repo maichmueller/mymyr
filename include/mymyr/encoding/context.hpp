@@ -34,12 +34,10 @@ public:
     /// An instance has a cell for each domain predicate that has a state relation in the schema (the options can leave
     /// out statics, derived predicates, `=` and nullary predicates) and, in that instance, at least one atom slot or
     /// static tuple.
-    [[nodiscard]] static std::shared_ptr<const EncodingContext> create(rl::TaskTablePtr table,
-                                                                       std::shared_ptr<const EncodingSchema> schema);
     ///
     /// A custom schema (EncodingSchema::custom) binds its definition to the table: the schema rebound to the table's
     /// domain (EncodingSchema::rebind) must have its fingerprint, which a domain with the same predicates in another
-    /// declaration order does. The native cells are those of the preset's 0.3 schema (none without a preset), with
+    /// declaration order does. The native cells are those of the preset's built-in schema (none without a preset), with
     /// the custom schema's relation ids. Four more arrays hold the definition's own relations (custom_view,
     /// detail/custom_cells.hpp): custom_inst (u32 [instances, detail::k_custom_columns]: per instance its custom cells
     /// and, for each native cell list, the traversal of that list merged with them in relation order), custom_cells (u32
@@ -48,6 +46,8 @@ public:
     /// predicate it has slots (or static rows) of, and one for each custom relation over an input. A custom cell that
     /// reads the derived words of the row adds the instance's need for them (needs_derived), so the derived evaluator
     /// runs once for every consumer.
+    [[nodiscard]] static std::shared_ptr<const EncodingContext> create(rl::TaskTablePtr table,
+                                                                       std::shared_ptr<const EncodingSchema> schema);
 
     /// One block: inst (u64 [instances, detail::k_instance_columns]), cell (u32 [cells, 8]), slot_args, derived_args
     /// and static_args (i32 [rows, max_arity]; the objects of each fluent slot, derived slot and sorted, deduplicated

@@ -70,7 +70,7 @@ include(GoogleTest)
 set(CMAKE_GTEST_DISCOVER_TESTS_DISCOVERY_MODE PRE_TEST)
 gtest_discover_tests(mymyr_tests DISCOVERY_TIMEOUT 60 PROPERTIES TIMEOUT 1800)
 
-add_executable(mymyr_encoding_tests encoding/test_schema.cpp encoding/test_lanes.cpp
+add_executable(mymyr_encoding_tests encoding/test_schema.cpp encoding/test_lanes.cpp encoding/test_spec.cpp
     encoding/test_validate.cpp)
 target_link_libraries(mymyr_encoding_tests PRIVATE mymyr::encoding mymyr_warnings GTest::gtest_main)
 gtest_discover_tests(mymyr_encoding_tests DISCOVERY_TIMEOUT 60 PROPERTIES TIMEOUT 600 LABELS encoding)
