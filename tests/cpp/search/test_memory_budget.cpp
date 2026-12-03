@@ -8,8 +8,9 @@
 //     fewer expansions;
 //   - a budget far above what a search needs leaves its result unchanged;
 //   - the bytes held include the candidates the members of a relaxed beam buffer, which they check against the budget
-//     while they buffer; the dense size a recorded tree's export needs; and the most a best-first expansion has
-//     buffered, which clearing the buffer for the next one keeps resident.
+//     while they buffer; the dense size a recorded tree's export needs (the plain, transition-ordered and LIW passes);
+//     the trees earlier passes of a ladder kept; and the most a best-first expansion has buffered, which clearing the
+//     buffer for the next one keeps resident.
 
 #include "../support/suite.hpp"
 #include "mymyr/formalism/text_format.hpp"
@@ -95,6 +96,16 @@ TaskPtr wide_goal_task()
     return from_text("O 448\nP 1\nF 2 cell\nSI 0\nFI 1\n0 447 447\nG 1\n0 1 447 447\nA 1\nset 2\nL 0\nE 1\n0\nL 0\nF 1\n"
                      "0 1 0 1\n",
                      TaskOptions::Atoms::Dense);
+}
+
+/// n objects and one binary predicate in dense slots (set(x, y) adds cell(x, y)): the start state holds cell(n - 1,
+/// n - 1) and the goal is cell(0, 0) and cell(1, 1), which no state at depth one holds.
+TaskPtr cells_task(u32 n)
+{
+    std::ostringstream text;
+    text << "O " << n << "\nP 1\nF 2 cell\nSI 0\nFI 1\n0 " << n - 1 << ' ' << n - 1
+         << "\nG 2\n0 1 0 0\n0 1 1 1\nA 1\nset 2\nL 0\nE 1\n0\nL 0\nF 1\n0 1 0 1\n";
+    return from_text(text.str(), TaskOptions::Atoms::Dense);
 }
 
 LayerOrdering relaxed_beam()
@@ -368,9 +379,10 @@ TEST(MemoryBudget, AmpleBudgetChangesNothing)
 
 TEST(MemoryBudget, BeamMembersCountTheCandidatesTheyBuffer)
 {
-    // the members of a relaxed beam buffer the start state's 16,384 successors (each with its 257 words) before the
-    // layer is ranked: the bytes they buffer are held, and the members stop on a budget far below them while they
-    // buffer (what each search holds besides them stays below it)
+    // the members of a relaxed beam buffer the start state's 16,384 successors (each with its 257 words, about 33 MB
+    // together) before the layer is ranked: the bytes they buffer are held, and the members stop on a budget far below
+    // them while they buffer, so each search ends holding the budget and what one member buffers between two checks,
+    // well under twice the budget (what each search holds besides the candidates stays below it)
     const auto task = fan_task(128);
     constexpr u64 budget = u64{4} << 20;
     {
@@ -382,6 +394,7 @@ TEST(MemoryBudget, BeamMembersCountTheCandidatesTheyBuffer)
         const IwResult r = iw_pass(*task, 1, o);
         EXPECT_EQ(r.status, SearchStatus::OutOfMemory) << to_string(r.status);
         EXPECT_GE(r.stats.memory_bytes, budget);
+        EXPECT_LT(r.stats.memory_bytes, 2 * budget);
     }
     {
         AbstractedIwOptions o;
@@ -392,6 +405,7 @@ TEST(MemoryBudget, BeamMembersCountTheCandidatesTheyBuffer)
         const IwResult r = abstracted_iw(*task, o);
         EXPECT_EQ(r.status, SearchStatus::OutOfMemory) << to_string(r.status);
         EXPECT_GE(r.stats.memory_bytes, budget);
+        EXPECT_LT(r.stats.memory_bytes, 2 * budget);
     }
     {
         BrfsOptions o;
@@ -403,6 +417,7 @@ TEST(MemoryBudget, BeamMembersCountTheCandidatesTheyBuffer)
         const BrfsResult r = brfs(*task, o);
         EXPECT_EQ(r.status, SearchStatus::OutOfMemory) << to_string(r.status);
         EXPECT_GE(r.memory_bytes, budget);
+        EXPECT_LT(r.memory_bytes, 2 * budget);
     }
 }
 
@@ -427,6 +442,73 @@ TEST(MemoryBudget, RecordedTreeHoldsTheBytesItsExportNeeds)
     }
     o.tree = TreeRecord::None;  // without a record the same budget suffices
     EXPECT_EQ(iw_pass(*task, 0, o).status, SearchStatus::Solved);
+}
+
+TEST(MemoryBudget, OrderedAndLandmarkPassesHoldTheBytesTheirTreeExportsNeed)
+{
+    // as for the plain pass: the transition-ordered pass and the passes of LIW that record a tree hold its export's
+    // dense size, so a budget the pass fits in without a record stops it before it hands out the root's row of 3,136
+    // words
+    const auto task = wide_goal_task();
+    auto check = [&](auto search, auto o, const char* what)
+    {
+        o.tree = TreeRecord::None;
+        const IwResult free_run = search(*task, o);
+        ASSERT_EQ(free_run.status, SearchStatus::Solved) << what << ": " << to_string(free_run.status);
+        o.control.budget.max_bytes = free_run.stats.memory_bytes + u64{3136} * sizeof(u64) / 2;
+        EXPECT_EQ(search(*task, o).status, SearchStatus::Solved) << what;
+        for (TreeRecord record : {TreeRecord::Nodes, TreeRecord::Transitions})
+        {
+            o.tree = record;
+            const IwResult r = search(*task, o);
+            EXPECT_EQ(r.status, SearchStatus::OutOfMemory) << what << ": " << to_string(r.status);
+        }
+    };
+    IwOptions o;
+    o.transition_ordering = std::make_shared<KeepOrder>();
+    check([](const Task& t, const IwOptions& x) { return iw_pass(t, 1, x); }, o, "transition-ordered IW(1)");
+    LiwOptions l;
+    l.max_width = 1;
+    l.landmarks = landmarks_of(*task);
+    check([](const Task& t, const LiwOptions& x) { return liw(t, x); }, l, "LIW");
+}
+
+TEST(MemoryBudget, LaterPassesHoldTheTreesEarlierPassesKept)
+{
+    // pass 1 of a ladder holds, besides its own memory, the trees of the passes before it, which the result keeps.
+    // Both passes record the root's 4,096 successors in rows of 64 words (2 MB a tree), and what pass 1 holds besides
+    // its own export is far less than that: a budget of its own tree and half of the kept one stops pass 1 once pass 0
+    // has ended
+    const auto task = cells_task(64);
+    auto check = [&](auto search, auto o, const char* what)
+    {
+        o.tree = TreeRecord::Nodes;
+        o.width_zero = WidthZero::RootOnly;
+        o.max_width = 0;
+        const IwResult width_zero = search(*task, o);
+        ASSERT_EQ(width_zero.status, SearchStatus::Exhausted) << what << ": " << to_string(width_zero.status);
+        o.max_width = 1;
+        o.control.budget.max_expanded = width_zero.stats.expanded + 2;  // pass 1 expands the root and one successor
+        const IwResult free_run = search(*task, o);
+        ASSERT_EQ(free_run.passes.size(), 2u) << what;
+        ASSERT_TRUE(free_run.passes[0].tree && free_run.passes[1].tree) << what;
+        const u64 kept = free_run.passes[0].tree->rows.size() * sizeof(u64);
+        const u64 own = free_run.passes[1].tree->rows.size() * sizeof(u64);
+        ASSERT_GE(kept, u64{4096} * 64 * sizeof(u64)) << what;
+        EXPECT_GE(free_run.stats.memory_bytes, kept + own) << what;
+        o.control.budget.max_bytes = own + kept / 2;
+        const IwResult r = search(*task, o);
+        EXPECT_EQ(r.status, SearchStatus::OutOfMemory) << what << ": " << to_string(r.status);
+        ASSERT_EQ(r.passes.size(), 2u) << what;
+        EXPECT_EQ(r.passes[0].status, free_run.passes[0].status) << what;
+        EXPECT_EQ(r.passes[1].status, SearchStatus::OutOfMemory) << what;
+    };
+    IwOptions o;
+    o.optimize_iw1 = false;
+    check([](const Task& t, const IwOptions& x) { return iw(t, x); }, o, "IW");
+    LiwOptions l;
+    l.landmarks = landmarks_of(*task);
+    check([](const Task& t, const LiwOptions& x) { return liw(t, x); }, l, "LIW");
 }
 
 TEST(MemoryBudget, BestFirstHoldsTheLargestExpansionItBuffered)
