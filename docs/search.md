@@ -405,19 +405,41 @@ by its deadline or token returns at once instead of returning tens of GB to the 
 runs per process: a search that ends while one is still running frees its own structures before it returns, so
 back-to-back searches never hold the memory of several finished searches on top of the running one.
 
-`max_bytes=` bounds the memory a search holds at once, as `stats.memory_bytes` counts it: the states and tree nodes,
-the novelty tables, the open lists, the seen-state sets, the transitions of the expansion being buffered and the
-candidates the members of a beam's thread team buffer, as they are filled (`brfs` takes it with the flat, chunked and
-compact stores and refuses it with the concurrent one). A buffer emptied for the next expansion keeps counting the
-most it has held, since its pages stay resident. With `tree=` the search also holds, from its start, the dense size
-the tree's export will allocate (every node as a row of the task's words; with `"transitions"` also the transition
-rows and columns), so the budget covers the tree the result carries. It is checked where the deadline is, also by
-each member of a beam's thread team as it buffers, and the search then stops with `OUT_OF_MEMORY`, a status distinct
-from `OUT_OF_TIME`, `OUT_OF_STATES`, `EXHAUSTED` and `UNSOLVABLE`. Unlike the other budgets it is not consumed by
-earlier passes: every pass of a ladder, SIW subproblem and anytime iteration may hold all of it, less the trees earlier
-passes recorded, which the result keeps; the parallel searches split it between the workers that run at once. To keep a search inside a job's memory limit, give it the limit minus what the process
-holds besides the search (the task, the interpreter, the caller's data) and a margin for what one check interval
-stores.
+`max_bytes=` bounds the memory a search's own structures hold at once, as `stats.memory_bytes` counts it: the states
+and tree nodes, the novelty tables, the open lists, the seen-state sets, the transitions of the expansion being
+buffered and the candidates the members of a beam's thread team buffer, as they are filled (`brfs` takes it with the
+flat, chunked and compact stores and refuses it with the concurrent one). A buffer emptied for the next expansion
+keeps counting the most it has held, since its pages stay resident. With `tree=` the search also holds, from its
+start, the dense size the tree's export will allocate (every node as a row of the task's words; with `"transitions"`
+also the transition rows and columns), so the budget covers the tree the result carries. It is checked where the
+deadline is, also by each member of a beam's thread team as it buffers, and the search then stops with
+`OUT_OF_MEMORY`, a status distinct from `OUT_OF_TIME`, `OUT_OF_STATES`, `EXHAUSTED` and `UNSOLVABLE`. Unlike the other
+budgets it is not consumed by earlier passes: every pass of a ladder, SIW subproblem and anytime iteration may hold
+all of it, less the trees earlier passes recorded, which the result keeps; the parallel searches split it between the
+workers that run at once.
+
+`max_bytes=` does not count, and no check sees, the memory a search uses outside its own structures:
+
+- the heuristic of `astar`, `gbfs`, `beam`, `ehc`, `anytime_astar` and `astar_iw`: its structures and what its
+  evaluations allocate. A delete-relaxation heuristic (`"ff"`, the default, `"add"`, `"max"`, ...) grows with the
+  ground actions it reaches and can hold far more than the search: `gbfs` with `"ff"` on a task whose start state has
+  4 million applicable bindings of one binary schema holds about 1 GB while `memory_bytes` reaches 35 MB at the
+  search's stop. (The landmark status that `"lmcount"` keeps per node is the search's and counted.)
+- the successor generator's scratch: in canonical order it buffers and sorts the bindings of one schema in one state
+  before it emits them (a few MB for those 4 million bindings), in the task's workspace, which keeps the buffer from
+  one search to the next;
+- the widening of recorded trees when an IW or LIW ladder, `siw` or a rollout of `find_rollouts_parallel` ends: if a
+  later pass widened the task's state words (lazy atom slots), every earlier pass's tree is copied with its rows at
+  the final width after the last check, so the trees the result carries hold more than `memory_bytes` counted, by
+  their wider rows;
+- in `find_rollouts_parallel`, the trees of the rollouts that have ended: the result carries every rollout's trees,
+  while each rollout's share of the budget counts only its own.
+
+To keep a search inside a job's memory limit, give it the limit minus what the process holds besides the search (the
+task, the interpreter, the caller's data) and minus a margin for what one check interval stores, the generator's
+buffer for the most bindings one schema has in one state, and, for a search with a heuristic, the heuristic's working
+memory: measure that on a task of the size the job runs (the process's peak resident set against `memory_bytes`), or
+give a heuristic search a job limit with room for it and use `max_bytes=` only to bound the search's own structures.
 
 On CPU, `goal=` accepts the task goal (`None`), a callable `state -> bool`, one
 `mymyr.formalism.GroundCondition`, or a sequence of goals. Each goal in that sequence is a `GroundCondition` or a

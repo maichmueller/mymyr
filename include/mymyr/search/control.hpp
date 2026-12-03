@@ -71,18 +71,31 @@ inline constexpr u32 k_check_transitions = 1024;
 /// mymyr/cuda). max_expanded is checked before each expansion; max_seconds and the cancellation before each
 /// expansion and every k_check_transitions transitions inside one.
 ///
-/// max_bytes bounds the memory the search holds at once: the bytes its statistics report as memory_bytes (states and
-/// tree nodes, novelty tables, open lists, seen-state sets, the transitions an expansion buffers and the candidates the
-/// members of a beam's thread team buffer), counted as they are filled, not as address space is reserved; a buffer
-/// emptied for reuse keeps counting the most it has held. A search that records a tree (IwOptions::tree) holds from
-/// its start the dense size the tree's export allocates, so the budget covers the recorded tree. It is checked where
-/// max_seconds is (on a beam's thread team also by each member as it buffers), and the search stops with OutOfMemory
-/// once it holds max_bytes or more, so it can overrun by what one expansion stores between two checks. Unlike
-/// max_states it is not consumed by earlier passes: each pass of a ladder, each SIW subproblem and each anytime
-/// iteration holds its own memory and gets the whole max_bytes, less the trees earlier passes recorded, which the
-/// result keeps. The parallel searches (parallel rollouts, the portfolio) split it evenly between the
-/// workers that run at once, so together they hold at most max_bytes. Searches that cannot measure their memory
-/// refuse a set max_bytes (std::invalid_argument).
+/// max_bytes bounds the memory the search's own structures hold at once: the bytes its statistics report as
+/// memory_bytes (states and tree nodes, novelty tables, open lists, seen-state sets, the transitions an expansion
+/// buffers and the candidates the members of a beam's thread team buffer), counted as they are filled, not as address
+/// space is reserved; a buffer emptied for reuse keeps counting the most it has held. A search that records a tree
+/// (IwOptions::tree) holds from its start the dense size the tree's export allocates, so the budget covers the
+/// recorded tree. It is checked where max_seconds is (on a beam's thread team also by each member as it buffers), and
+/// the search stops with OutOfMemory once it holds max_bytes or more, so it can overrun by what one expansion stores
+/// between two checks. Unlike max_states it is not consumed by earlier passes: each pass of a ladder, each SIW
+/// subproblem and each anytime iteration holds its own memory and gets the whole max_bytes, less the trees earlier
+/// passes recorded, which the result keeps. The parallel searches (parallel rollouts, the portfolio) split it evenly
+/// between the workers that run at once, so together their structures hold at most max_bytes.
+///
+/// max_bytes does not count, and no check sees:
+///   - the heuristic of the best-first searches, beam search, EHC, anytime A* and A*-IW: its structures and what its
+///     evaluations allocate (a delete-relaxation heuristic grows with the ground actions it reaches, which can be far
+///     more than the search holds); the status a path-dependent heuristic keeps per node is the search's and counted;
+///   - the successor generator's scratch: in canonical order it buffers and sorts the bindings of one schema in one
+///     state before it emits them, in the task's workspace, which keeps the buffer from one search to the next;
+///   - the widening of recorded trees once a ladder, an SIW search or a parallel rollout has ended: when a later pass
+///     widened the task's state words (lazy atom slots), each earlier tree is copied with its rows at the final width,
+///     after the last check, and the trees the result keeps exceed what memory_bytes counted by their wider rows;
+///   - in find_rollouts_parallel, the trees of the rollouts that have ended: the result keeps every rollout's trees,
+///     and each rollout's share counts only its own.
+/// The searches that do not measure their structures (BrFS on the concurrent store, the CUDA searches) refuse a set
+/// max_bytes (std::invalid_argument).
 struct Budget
 {
     u64 max_states = std::numeric_limits<u64>::max();    // stored states, all passes together

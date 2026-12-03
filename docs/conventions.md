@@ -46,9 +46,13 @@ expansion or a beam's layer step buffers), not reserved address space; a buffer 
 most it has held, whose pages stay resident. A search that records a tree (`tree=`) holds from its start the dense
 size the tree's export will allocate, and a pass of a ladder also the trees of earlier passes that the result keeps,
 so the budget covers the recorded result. It is checked where `max_seconds` is (on a beam's thread team by each member
-as it buffers), so a search can pass it by what it stores between two checks. A search that cannot measure
-its memory refuses it: `brfs` with the concurrent store (`threads > 1` without a beam) raises `ValueError`, and the C++
-searches that cannot honour it (the CUDA searches) refuse a set `Budget::max_bytes` with `std::invalid_argument`.
+as it buffers), so a search can pass it by what it stores between two checks. It counts the search's own structures
+only: a heuristic's structures and evaluation memory, the successor generator's scratch, the widening of recorded trees
+after a ladder and the trees of finished rollouts are outside it
+([Goals, budgets and callbacks](search.md#goals-budgets-and-callbacks) lists them, with how to size a job's limit). A
+search that does not measure its structures refuses it: `brfs` with the concurrent store (`threads > 1` without a beam)
+raises `ValueError`, and the C++ searches that cannot honour it (the CUDA searches) refuse a set `Budget::max_bytes`
+with `std::invalid_argument`.
 
 `None` is the only "no limit": a limit of `0` is a limit of zero (`reachability_budget=0` gives the analysis no steps,
 `max_disjunctive_landmark_depth=0` expands no layer), and a limit that cannot be zero refuses it with `ValueError`.
