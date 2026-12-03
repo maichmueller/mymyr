@@ -977,13 +977,329 @@ def collate_case(rec):
         rec.out(f"{layout}/equals_direct", digest(batch_arrays(collated)) == digest(batch_arrays(direct)))
 
 
+# --- shared by the device and JAX cases
+
+
+ARRAY_NAMES = ("task_ids", "num_objects", "entity_offsets", "entity_role", "entity_ref", "relation_counts",
+               "relation_offsets", "relation_arg_offsets", "relation_args", "goal_complete", "target_offsets",
+               "target_entity", "target_group", "history_offsets", "history_entity", "history_dt")
+PER_GRAPH = ("task_ids", "num_objects", "entity_offsets", "relation_counts", "relation_offsets",
+             "relation_arg_offsets", "goal_complete", "target_offsets", "history_offsets")
+
+
+def capacities_of(batch, slack):
+    """Capacities `slack` above the sizes of an exact host batch, one key per array family it has."""
+    arrays = batch.as_dict()
+    caps = dict(graphs=batch.num_graphs + slack, entities=int(batch.entity_offsets[-1]) + slack,
+                args=int(batch.relation_arg_offsets[-1]) + slack)
+    if "target_offsets" in arrays:
+        caps["targets"] = int(batch.target_offsets[-1]) + slack
+    if "history_offsets" in arrays:
+        caps["history"] = int(batch.history_offsets[-1]) + slack
+    return caps
+
+
+def cut(history, a, b):
+    return tuple(None if x is None else x[a:b] for x in history)
+
+
+def acting_inputs(rec, source, encoder, seed, steps):
+    """Rows reached by walks, their eight history arrays and capacities 3 above the exact host sizes."""
+    from mymyr import encoding
+
+    rows, walked = rec.input("walk", lambda: history_walk(source, seed=seed, steps=steps, with_actions=True))
+    history = rec.input("history8", lambda: encoding.history_masks(encoder, walked), rebuilt=True)
+    caps = rec.input("capacities", lambda: capacities_of(encoder.encode(rows, history=history), 3))
+    return rows, history, caps
+
+
+def with_padding_action(history):
+    """A copy of eight history arrays with an action on the last (padding) step of row 0, whose count is below H."""
+    arrays = [None if x is None else x.copy() for x in history]
+    steps = arrays[2].shape[1]
+    row, step = np.argwhere(arrays[6] >= 0)[0]  # an action of the history, valid in every row's instance
+    arrays[3][0] = min(arrays[3][0], steps - 1)
+    arrays[6][0, steps - 1] = arrays[6][row, step]
+    arrays[7][0, steps - 1] = arrays[7][row, step]
+    return tuple(arrays)
+
+
+# --- the device encoder (torch, CUDA device 0)
+
+
+def on_device(value):
+    """NumPy inputs as CUDA tensors of device 0 (u64 words as int64), through tuples; None stays None."""
+    import torch
+
+    if value is None:
+        return None
+    if isinstance(value, tuple):
+        return tuple(on_device(v) for v in value)
+    value = np.ascontiguousarray(value)
+    if value.dtype == np.uint64:
+        value = value.view(np.int64)
+    return torch.as_tensor(value).to("cuda:0")
+
+
+def record_device_batch(rec, key, encoder, batch, *, names=True):
+    """A device batch as record_batch records a host one, with its device sizes words."""
+    sizes = batch.device_sizes
+    if sizes is not None:
+        rec.out(f"{key}/device_sizes", host(sizes))
+    record_batch(rec, key, encoder, batch, names=names)
+
+
+def device_encode(rec, key, encoder, call, *, names=True):
+    batch = attempt(rec, f"{key}/error", call)
+    if batch is not None:
+        record_device_batch(rec, key, encoder, batch, names=names)
+    return batch
+
+
+@case("cuda", "cuda/eager")
+def device_eager_case(rec):
+    """Eager device calls: exact and capacity, both layouts and index types, history with actions, order and targets,
+    a call of no rows, and the status of each failure (a capacity too small, an action on a padding step, a task id
+    out of range): every array zero, the status word set."""
+    source = task("blocks__probBLOCKS-8-0")
+    for layout in ("graph", "relation"):
+        for index_dtype in ("int32", "int64"):
+            encoder = history_encoder(source, layout=layout, index_dtype=index_dtype, history_actions=True,
+                                      history_order=True, target_sources=("goal", "history"))
+            if layout == "graph" and index_dtype == "int32":
+                rows, history, caps = acting_inputs(rec, source, encoder, seed=301, steps=(3, 0, 2, 4))
+                d_rows, d_history = on_device(rows), on_device(history)
+            prefix = f"{layout}/{index_dtype}"
+            device_encode(rec, f"{prefix}/exact", encoder, lambda: encoder.encode(d_rows, history=d_history))
+            device_encode(rec, f"{prefix}/capacity", encoder,
+                          lambda: encoder.encode(d_rows, history=d_history, capacities=caps))
+    device_encode(rec, "plain_exact", encoder, lambda: encoder.encode(d_rows))
+    short = dict(caps, entities=1)
+    device_encode(rec, "short_entities", encoder, lambda: encoder.encode(d_rows, history=d_history, capacities=short),
+                  names=False)
+    padded = on_device(with_padding_action(history))
+    device_encode(rec, "action_on_padding", encoder, lambda: encoder.encode(d_rows, history=padded, capacities=caps),
+                  names=False)
+    device_encode(rec, "action_on_padding_exact", encoder, lambda: encoder.encode(d_rows, history=padded))
+    import torch
+
+    ids = torch.tensor([0, 0, 3, 0], dtype=torch.int32, device="cuda:0")
+    device_encode(rec, "task_id", encoder, lambda: encoder.encode(d_rows, ids, history=d_history, capacities=caps),
+                  names=False)
+    empty = on_device(np.zeros((0, rows.shape[1]), np.uint64))
+    device_encode(rec, "no_rows_exact", encoder, lambda: encoder.encode(empty))
+    device_encode(rec, "no_rows_capacity", encoder, lambda: encoder.encode(empty, capacities=caps))
+
+
+@case("cuda", "cuda/derived")
+def device_derived_case(rec):
+    """Derived relations on the device: evaluated, and from supplied words."""
+    from mymyr import rl
+
+    source = task("philosophers__p03-phil4")
+    states = walk_rows(rec, "states", source, 3, seed=303)
+    expansion = rl.expand(rl.as_table(source), states, derived=True)
+    rows = np.ascontiguousarray(np.asarray(expansion.succ)[:6])
+    derived = np.ascontiguousarray(np.asarray(expansion.derived)[:6])
+    encoder = encoder_of(source, goal_derivations=("plain", "satisfied", "unsatisfied"), target_sources=("goal",))
+    caps = capacities_of(encoder.encode(rows), 2)
+    device_encode(rec, "evaluated", encoder, lambda: encoder.encode(on_device(rows), capacities=caps))
+    device_encode(rec, "supplied", encoder,
+                  lambda: encoder.encode(on_device(rows), derived=on_device(derived), capacities=caps))
+
+
+@case("cuda", "cuda/captured-replay")
+def device_replay_case(rec):
+    """One capacity encode captured into a CUDA graph and replayed, before and after the inputs change in place (rows
+    and history reversed), and the eager capacity call on the changed inputs."""
+    import torch
+
+    source = task("blocks__probBLOCKS-8-0")
+    encoder = history_encoder(source, history_actions=True, history_order=True, target_sources=("goal", "history"))
+    rows, history, caps = acting_inputs(rec, source, encoder, seed=311, steps=(2, 4, 1, 3))
+    d_rows, d_history = on_device(rows), on_device(history)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        encoder.encode(d_rows, history=d_history, capacities=caps)
+    stream.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        captured = encoder.encode(d_rows, history=d_history, capacities=caps)
+    with torch.cuda.stream(stream):
+        graph.replay()
+    stream.synchronize()
+    record_device_batch(rec, "replay", encoder, captured)
+    with torch.cuda.stream(stream):
+        for tensor in (d_rows, *(t for t in d_history if t is not None)):
+            tensor.copy_(tensor.flip(0))
+        graph.replay()
+    stream.synchronize()
+    record_device_batch(rec, "replay_changed", encoder, captured)
+    with torch.cuda.stream(stream):
+        eager = encoder.encode(d_rows, history=d_history, capacities=caps)
+    stream.synchronize()
+    rec.out("replay_changed_equals_eager", digest(batch_arrays(captured)) == digest(batch_arrays(eager)))
+    del graph
+
+
+def record_ring(rec, key, encoder, ring, batch):
+    """A flushed ring batch: its live arrays (the variable tails of a ring are unwritten), only the per-graph arrays
+    after an overflow, its sizes words and the ring's status words."""
+    rec.out(f"{key}/ring_status", host(ring.device_status))
+    rec.out(f"{key}/device_sizes", host(batch.device_sizes))
+    sizes = batch.sizes
+    arrays = batch_arrays(batch)
+    if sizes["overflow"]:
+        arrays = {k: v for k, v in arrays.items() if not isinstance(v, np.ndarray) or k in PER_GRAPH}
+    record_batch(rec, key, encoder, batch, arrays=arrays, names=not sizes["overflow"])
+
+
+@case("cuda", "cuda/ring")
+def device_ring_case(rec):
+    """A device ring with history steps: two appends and a flush, a second flush of a refilled ring, an append past
+    the ring's capacity (sticky overflow) and its flush, clear, and a row of a task id out of range."""
+    import torch
+
+    source = task("blocks__probBLOCKS-8-0")
+    encoder = history_encoder(source, history_actions=True, history_order=True, target_sources=("history",))
+    rows, history, caps = acting_inputs(rec, source, encoder, seed=321, steps=(3, 1, 0, 2))
+    steps = history[2].shape[1]
+    caps = dict(caps, graphs=6)
+    d_rows, d_history = on_device(rows), on_device(history)
+    ring = encoder.device_stream(6, device=0, history=steps)
+    ring.append(d_rows[:3], history=cut(d_history, 0, 3))
+    ring.append(d_rows[3:], history=cut(d_history, 3, 4))
+    record_ring(rec, "flush", encoder, ring, ring.flush(capacities=caps))
+    ring.append(d_rows[1:3], history=cut(d_history, 1, 3))
+    ring.append(d_rows[:1])
+    record_ring(rec, "refilled", encoder, ring, ring.flush(capacities=caps))
+    ring.append(d_rows, history=d_history)
+    ring.append(d_rows, history=d_history)
+    rec.out("overflowed_status", host(ring.device_status))
+    record_ring(rec, "overflow", encoder, ring, ring.flush(capacities=caps))
+    ring.clear()
+    rec.out("cleared_status", host(ring.device_status))
+    ids = torch.tensor([0, 2], dtype=torch.int32, device="cuda:0")
+    ring.append(d_rows[:2], ids, history=cut(d_history, 0, 2))
+    record_ring(rec, "task_id", encoder, ring, ring.flush(capacities=caps))
+    torch.cuda.synchronize()
+
+
+@case("cuda", "cuda/collate")
+def device_collate_case(rec):
+    """Device collation of capacity slices (an empty one among them) with history, by collate and by a prepared
+    DeviceCollator, and of exact slices."""
+    from mymyr import encoding
+
+    source = task("blocks__probBLOCKS-8-0")
+    encoder = history_encoder(source, history_actions=True, history_order=True, target_sources=("goal", "history"))
+    rows, history, caps = acting_inputs(rec, source, encoder, seed=331, steps=(1, 3, 0, 2, 2))
+    d_rows, d_history = on_device(rows), on_device(history)
+    pieces = ((0, 2), (2, 2), (2, 5))
+    sliced = [encoder.encode(d_rows[a:b], history=cut(d_history, a, b), capacities=dict(caps, graphs=max(b - a, 1)))
+              for a, b in pieces]
+    device_encode(rec, "capacity", encoder, lambda: encoding.collate(sliced, capacities=caps))
+    collator = encoding.DeviceCollator(sliced)
+    device_encode(rec, "collator", encoder, lambda: collator.encode(capacities=caps))
+    exact = [encoder.encode(d_rows[a:b], history=cut(d_history, a, b)) for a, b in pieces]
+    device_encode(rec, "exact", encoder, lambda: encoding.collate(exact))
+
+
+# --- mymyr.encoding.jax
+
+
+def jax_device(platform):
+    import jax
+
+    return jax.devices("cpu" if platform == "cpu" else "gpu")[0]
+
+
+def to_jax(value, device):
+    """NumPy inputs as JAX arrays on `device` (u64 words as u32 halves), through tuples; None stays None."""
+    import jax
+
+    if value is None:
+        return None
+    if isinstance(value, tuple):
+        return tuple(to_jax(v, device) for v in value)
+    value = np.ascontiguousarray(value)
+    if value.dtype == np.uint64:
+        value = value.view(np.uint32)
+    return jax.device_put(value, device)
+
+
+def record_jax_batch(rec, key, encoder, batch, *, names=True):
+    """Every array of a JaxFlatBatch at its full (capacity) extent, its size words, flags and sizes."""
+    for name in ARRAY_NAMES:
+        try:
+            value = getattr(batch, name)
+        except AttributeError:
+            continue
+        rec.out(f"{key}/array/{name}", np.asarray(value))
+    rec.out(f"{key}/device_sizes", np.asarray(batch.device_sizes))
+    rec.out(f"{key}/overflow", int(np.asarray(batch.overflow)))
+    rec.out(f"{key}/sizes", dict(batch.sizes))
+    if names:
+        description = attempt(rec, f"{key}/describe/0", lambda: encoder.describe(batch, 0))
+        if description is not None:
+            rec.out(f"{key}/describe/0", [[n, [list(t) for t in tuples]] for n, tuples in description.relations.items()])
+
+
+def jax_encode(rec, key, encoder, call, *, names=False):
+    batch = attempt(rec, f"{key}/error", call)
+    if batch is not None:
+        record_jax_batch(rec, key, encoder, batch, names=names)
+    return batch
+
+
+def jax_case(rec, platform):
+    """mymyr.encoding.jax with history: under jax.jit with capacities for the four-array, eight-array and
+    actions-alone forms, a live prefix (an invalid row past it), a capacity too small, an invalid live row (an
+    action on a padding step), no history; eager exact calls."""
+    import jax
+    import mymyr.encoding.jax as ej
+
+    device = jax_device(platform)
+    source = task("blocks__probBLOCKS-8-0")
+    encoder = history_encoder(source, history_actions=True, history_order=True, target_sources=("goal", "history"))
+    rows, history, caps = acting_inputs(rec, source, encoder, seed=401, steps=(3, 0, 2, 4))
+    j_rows, j_history = to_jax(rows, device), to_jax(history, device)
+    four = j_history[:4]
+    alone = (None, None, *j_history[2:4], None, None, *j_history[6:])
+    jitted = jax.jit(lambda r, h: ej.encode(encoder, r, history=h, capacities=caps))
+    jax_encode(rec, "jit/eight", encoder, lambda: jitted(j_rows, j_history), names=True)
+    jax_encode(rec, "jit/four", encoder, lambda: jitted(j_rows, four))
+    jax_encode(rec, "jit/actions_alone", encoder, lambda: jitted(j_rows, alone))
+    plain = jax.jit(lambda r: ej.encode(encoder, r, capacities=caps))
+    jax_encode(rec, "jit/no_history", encoder, lambda: plain(j_rows))
+    padded = to_jax(with_padding_action(history), device)
+    reversed_rows = to_jax(np.ascontiguousarray(rows[::-1]), device)
+    reversed_padded = to_jax(tuple(None if x is None else np.ascontiguousarray(x[::-1])
+                                   for x in with_padding_action(history)), device)
+    live = jax.jit(lambda r, h, n: ej.encode(encoder, r, history=h, capacities=caps, live=n))
+    jax_encode(rec, "jit/live2", encoder, lambda: live(j_rows, j_history, 2))
+    jax_encode(rec, "jit/live3_invalid_past", encoder, lambda: live(reversed_rows, reversed_padded, 3))
+    jax_encode(rec, "jit/invalid_live_row", encoder, lambda: jitted(j_rows, padded))
+    short = jax.jit(lambda r, h: ej.encode(encoder, r, history=h, capacities=dict(caps, args=4)))
+    jax_encode(rec, "jit/short_args", encoder, lambda: short(j_rows, j_history))
+    jax_encode(rec, "eager/exact", encoder, lambda: ej.encode(encoder, j_rows, history=j_history), names=True)
+    jax_encode(rec, "eager/exact_invalid", encoder, lambda: ej.encode(encoder, j_rows, history=padded))
+    jax_encode(rec, "eager/capacity", encoder, lambda: ej.encode(encoder, j_rows, history=j_history,
+                                                                 capacities=caps))
+
+
+register("jax", "jax/history", lambda rec: jax_case(rec, "cpu"))
+register("jax-cuda", "jax-cuda/history", lambda rec: jax_case(rec, "cuda"))
+
+
 # ------------------------------------------------------------------------------------------------ running
 
 
 def unavailable(group):
     """Why `group` cannot run in this process, or None."""
-    import mymyr
-
+    if group not in GROUPS:
+        return f"no group {group}"
     if group in ("jax", "jax-cuda"):
         try:
             import jax  # noqa: F401
@@ -1015,9 +1331,14 @@ def unavailable(group):
 
         if not _encoding_jax.has_cuda():
             return "the encoding FFI target has no CUDA handler"
-    if any(frontend for g, _, frontend in CASES.values() if g == group) and not hasattr(mymyr, "Domain"):
-        return "mymyr was built without the PDDL front end"
     return None
+
+
+def without_frontend():
+    """Whether this build lacks the PDDL front end, which the cases over PDDL texts need."""
+    import mymyr
+
+    return not hasattr(mymyr, "Domain")
 
 
 def run_case(name, stored=None):
@@ -1035,7 +1356,7 @@ def write(directory=DIRECTORY, groups=GROUPS):
     """Runs every case of `groups` and stores the fixtures; returns {group: path} of the written files."""
     written = {}
     for group in groups:
-        reason = unavailable(group)
+        reason = unavailable(group) or (without_frontend() and "mymyr was built without the PDDL front end")
         if reason:
             raise RuntimeError(f"cannot write the {group} fixtures: {reason}")
         records = {}
@@ -1064,8 +1385,10 @@ def check_round_trip(records, path):
 def check(directory=DIRECTORY, groups=GROUPS, *, cases=None, stored=None):
     """Encodes the stored inputs of every case of `groups` (whose name contains `cases`) with this build and
     compares the outputs. `stored` maps a group to its loaded fixtures (default: the files under `directory`).
-    Returns (differences, skipped): the lines of every difference and {group: reason} of the groups not run."""
+    Returns (differences, skipped): the lines of every difference and {group or case: reason} of the groups that
+    cannot run here and of the cases over PDDL texts in a build without the PDDL front end."""
     lines, skipped = [], {}
+    frontend_missing = without_frontend()
     for group in groups:
         reason = unavailable(group)
         if reason:
@@ -1078,6 +1401,9 @@ def check(directory=DIRECTORY, groups=GROUPS, *, cases=None, stored=None):
         for name in names:
             if name not in fixtures:
                 lines.append(f"{name}: no stored fixture")
+                continue
+            if CASES[name][2] and frontend_missing:
+                skipped[name] = "mymyr was built without the PDDL front end"
                 continue
             try:
                 rec = run_case(name, fixtures[name])
@@ -1118,7 +1444,7 @@ def main(argv=None):
     print(f"checked {', '.join(checked) or 'nothing'}: {len(lines)} difference{'s' if len(lines) != 1 else ''}")
     if lines:
         return 1
-    return 3 if skipped and args.require else 0
+    return 3 if args.require and any(g in skipped for g in groups) else 0
 
 
 if __name__ == "__main__":
