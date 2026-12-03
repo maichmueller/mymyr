@@ -56,13 +56,18 @@ enum class InputKind : u8
     Sequence,    // count i32 [G] and one array [G, H] per field: the first count[g] items of graph g, oldest first
 };
 
-/// The types of the fields of a sequence's items. A new field type (masks or bindings per item) is a new enumerator.
+/// The types of the fields of a sequence's items. The per-item sources of later kinds are further enumerators with
+/// their array forms: signed literal masks over a step's fluent and derived slots, and tagged action bindings (a schema
+/// id or -1 and its normalized binding).
 enum class FieldType : u8
 {
     I32,
 };
 
-/// The operators of a normalized definition: how the items of a relation's source are extracted.
+/// The operators of a normalized definition: how the items of a relation's source are extracted. Further sources are
+/// further operators, each with its operands in SpecProgram::Operator and its own canonical form: the positive or
+/// negative literals of a step's signed masks, the action of a step's tagged binding, and the complement of a mask
+/// within a declared slot range.
 enum class SpecOp : u8
 {
     StateFacts,    // the facts of a predicate: the set bits of the row's fluent or derived slots, or the instance's
@@ -83,7 +88,8 @@ enum class Position : u8
     Right,
 };
 
-/// What one slot of a relation's tuples holds.
+/// What one slot of a relation's tuples holds. A target slot that a relation prepends to its tuples (an entity of a
+/// target group, one per tuple) is a further kind, with its group's code allocated like the collections' roles.
 enum class ProjectionKind : u8
 {
     Object,  // object `column` of the item: a predicate argument of a fact, a column of an object row
@@ -96,7 +102,10 @@ enum class EntityKey : u8
     SourceIndex,  // the item's index in its input sequence (before the retained window drops older items)
 };
 
-/// The kinds of handles; a handle's symbolic key is unique among the handles of its kind in one definition.
+/// The kinds of handles; a handle's symbolic key is unique among the handles of its kind in one definition. A
+/// declaration made once per member of a domain family (every fluent predicate, every action family), whose relation
+/// names are templates expanded at binding, is a further kind: its expansion runs where the catalog is built
+/// (EncodingSchema::create) and gives relations of lane Custom like the others.
 enum class HandleKind : u8
 {
     Input,
