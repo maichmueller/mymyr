@@ -34,11 +34,18 @@ def _plain(value: Any) -> Any:
     return value
 
 
+# options written only while they are on, so that the record of a schema without them is read by a build that does
+# not have them (as an encoder's pickle leaves them out)
+_WRITTEN_WHEN_ON = ("history_actions", "history_order")
+
+
 def schema_to_dict(schema: EncodingSchema) -> dict[str, Any]:
     """The serialized form of a schema, a dictionary that ``json`` writes and reads back unchanged:
 
     - ``version``: the version of the catalog rules (``schema.version``);
     - ``options``: the schema's options in normal form (``schema.options``), including ``repeated_literals``;
+      ``history_actions`` and ``history_order`` only while they are on (a record without them rebuilds a schema with
+      them off);
     - ``fingerprint``: ``schema.schema_fingerprint`` as 16 hex digits (the unsigned 64-bit value);
     - ``catalog``: the relations in id order, one list per column: ``names``, ``arities``, ``logical_arities``,
       ``lanes``, ``signs``, ``levels``, ``derivations`` and ``slot_roles`` (a list of role codes per relation, named
@@ -49,7 +56,8 @@ def schema_to_dict(schema: EncodingSchema) -> dict[str, Any]:
     """
     return {
         "version": schema.version,
-        "options": _plain(schema.options),
+        "options": {key: value for key, value in _plain(schema.options).items()
+                    if value or key not in _WRITTEN_WHEN_ON},
         "fingerprint": f"{schema.schema_fingerprint & (2**64 - 1):016x}",
         "catalog": {key: _plain(getattr(schema, attribute)) for key, attribute in _CATALOG.items()},
     }

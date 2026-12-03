@@ -38,6 +38,21 @@ def test_a_schema_record_rebuilds_the_schema_over_a_table(name, options):
     assert encoding.schema_to_dict(rebuilt) == record
 
 
+def test_a_record_writes_the_options_of_history_actions_only_while_they_are_on():
+    # as the encoders' pickles, so that the record of a schema without them is read by a build without them
+    task = text_task("gripper__prob05")
+    off = ("history_actions", "history_order")
+    for options in ({}, {"history": True}, {"history": True, "history_actions": True},
+                    {"history": True, "history_actions": True, "history_order": True}):
+        schema = encoding.EncodingSchema(task, **options)
+        record = encoding.schema_to_dict(schema)
+        on = {key for key in off if schema.options[key]}
+        assert set(record["options"]) == set(schema.options) - (set(off) - on), options
+        rebuilt = encoding.schema_from_dict(json.loads(json.dumps(record)), task)
+        assert rebuilt.options == schema.options and rebuilt.schema_fingerprint == schema.schema_fingerprint
+        assert encoding.schema_to_dict(rebuilt) == record
+
+
 def test_a_record_of_a_horizon_schema_keeps_the_horizon_options():
     task = text_task("gripper__prob05")
     schema = encoding.EncodingSchema(task, horizon_mode="delta", root_policy="exclude", parent_relation=True,
