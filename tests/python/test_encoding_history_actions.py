@@ -389,6 +389,25 @@ def test_invalid_actions_are_refused():
     encoder.encode([state], history=encoding.history_masks(encoder, [[(0, [], blocked)]]))
 
 
+def test_the_masks_of_an_encoder_without_history_actions_refuse_a_step_with_an_action():
+    task = text_task(BLOCKS)
+    state = task.initial_state
+    action = state.applicable_actions()[0]
+    atom = str(next(iter(state.atoms())))
+    plain = make(task, history_actions=False, target_sources=("goal",))
+    with pytest.raises(ValueError, match=r"has an action, but the encoder has no history actions \(history_actions\)"):
+        encoding.history_masks(plain, [[(-1, [atom], None), (0, [], action)]])
+    # triples without actions are steps of literals: the form of pairs, which the encoder takes
+    masks = encoding.history_masks(plain, [[(-1, [atom], None), (0, [], None)]])
+    assert len(masks) == 4
+    for got, expected in zip(masks, encoding.history_masks(plain, [[(-1, [atom]), (0, [])]])):
+        np.testing.assert_array_equal(got, expected)
+    plain.encode([state], history=masks)
+    # a table or task as the source, and an encoder with the option, give the eight arrays of a triple
+    for source in (task, rl.as_table(task), make(task)):
+        assert len(encoding.history_masks(source, [[(-1, [atom], None), (0, [], action)]])) == 8
+
+
 def test_streams_refuse_invalid_actions_and_keep_their_rows():
     task = text_task(BLOCKS)
     state = task.initial_state

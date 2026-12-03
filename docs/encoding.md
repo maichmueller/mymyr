@@ -662,7 +662,8 @@ derived_pos, derived_neg)`: masks `[N, H, W]` (`[N, H, D]`) of the steps of a ro
 `[N, H]` (the time of each step relative to the state, as the caller defines it; the encoder only stores it) and
 `count` an integer array `[N]` with the valid steps of each row, a prefix of its `H` (`None`: all `H`). Steps past a
 row's count are padding and never read. `mymyr.encoding.history_masks(source, steps, task_ids=None)` builds the
-arrays from lists of `(dt, literals)`; a literal of fixed truth says nothing about a step and raises `ValueError`.
+arrays from lists of `(dt, literals)`: `(pos, neg, dt, count)`, or `(pos, neg, dt, count, derived_pos, derived_neg)`
+when the table has derived predicates; a literal of fixed truth says nothing about a step and raises `ValueError`.
 
 Of a row's valid steps only the **newest** `history_max_steps` are encoded (`None`, the default: all of them). Each
 encoded step is one **history step entity** (after the action entities), in step order, oldest first; the batch lists
@@ -715,10 +716,12 @@ and `action_binding` `[N, H, B]` its objects, instance-local, the schema's arity
 table's `label_width`; the binding of an expansion row, `rl.Expansion.binding`, as it is). A padding step has no
 action. Steps of actions alone need no masks: `pos`, `neg` and the derived masks may be `None`, and `H` comes from
 `dt`. `history_masks` takes a triple `(dt, literals, action)` per step, the action an `Action`, its text, `(schema,
-objects)` by name or index, or `(expansion, row)`, and returns the eight arrays when any step has one. An action
-schema outside the table, an object outside the row's instance, an object past the schema's arity or an action on a
-padding step raises `ValueError` (`invalid_input` on the device and in JAX); the actions of a schema without
-`history_actions` raise too.
+objects)` by name or index, or `(expansion, row)`, and returns the eight arrays when any step is such a triple
+(`derived_pos` and `derived_neg` are `None` when the table has no derived predicates). With an encoder without
+`history_actions` as its source it raises `ValueError` for a step whose action is not `None` and takes triples whose
+actions are all `None` as pairs. An action schema outside the table, an object outside the row's instance, an object
+past the schema's arity or an action on a padding step raises `ValueError` (`invalid_input` on the device and in JAX);
+the actions of a schema without `history_actions` raise too.
 
 With `history_order=True` the relation `_hist_next_` holds `(step, next step)` for every two consecutive encoded
 steps of a row (no target): the order of the steps is visible in the tuples as well as in `history_dt`.

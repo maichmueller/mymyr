@@ -205,16 +205,22 @@ def _history_action(action):
 
 def history_masks(source, history, task_ids=None):
     """The ``history`` argument of ``encode`` for the rows ``history``: per row, its steps oldest first, each a pair
-    ``(dt, literals)`` or a triple ``(dt, literals, action)``. Returns ``(pos, neg, dt, count)``, or ``(pos, neg, dt,
-    count, derived_pos, derived_neg)`` for a table with derived predicates: masks ``[rows, steps, words]`` (``[rows,
-    steps, derived_words]``) of as many steps as the longest history, ``dt`` int32 ``[rows, steps]`` and ``count``
-    int32 ``[rows]`` the steps of each row. A step says which literals were observed, so a literal of fixed truth
-    raises ValueError (see the module), as do task ids outside the table.
+    ``(dt, literals)`` or a triple ``(dt, literals, action)``. Masks are ``[rows, steps, words]`` (``[rows, steps,
+    derived_words]``) of as many steps as the longest history, ``dt`` int32 ``[rows, steps]`` and ``count`` int32
+    ``[rows]`` the steps of each row. A step says which literals were observed, so a literal of fixed truth raises
+    ValueError (see the module), as do task ids outside the table. The result has one of three forms:
 
-    With a triple among the steps the result is ``(pos, neg, dt, count, derived_pos, derived_neg, action_schema,
-    action_binding)``, for an encoder of ``history_actions=True``: ``action_schema`` int32 ``[rows, steps]`` the
-    table's schema id of each step's action (-1 for none) and ``action_binding`` int32 ``[rows, steps,
-    label_width]`` its objects, instance-local, -1 past the schema's parameters. ``action`` is None (no action) or
+    - ``(pos, neg, dt, count)`` when no step is a triple and the table has no derived predicates;
+    - ``(pos, neg, dt, count, derived_pos, derived_neg)`` when no step is a triple and the table has derived
+      predicates;
+    - ``(pos, neg, dt, count, derived_pos, derived_neg, action_schema, action_binding)`` when a step is a triple
+      (``derived_pos`` and ``derived_neg`` None without derived predicates), for an encoder of
+      ``history_actions=True``: ``action_schema`` int32 ``[rows, steps]`` the table's schema id of each step's action
+      (-1 for none) and ``action_binding`` int32 ``[rows, steps, label_width]`` its objects, instance-local, -1 past
+      the schema's parameters.
+
+    An encoder of ``history_actions=False`` as the source raises ValueError for a step whose action is not None, and
+    takes triples whose actions are all None as pairs (one of the first two forms), which it can encode. ``action`` is None (no action) or
     anything ``Task.action`` takes alone, read in the task of the row's instance: an Action (``expansion.action(row)``
     for a row of an ``rl.Expansion``), ``'(drive t a b)'`` or ``(schema, objects)`` by names or indices, with or
     without the objects of collapsed parameters; ``(expansion, row)`` names a row of an ``rl.Expansion`` too. The
@@ -241,6 +247,12 @@ def history_masks(source, history, task_ids=None):
             with_actions = with_actions or bool(action)
         rows.append(layers)
         actions.append(row_actions)
+    encoded_by = getattr(source, "schema", None)  # an encoder's schema; a table or task has none
+    if with_actions and encoded_by is not None and not encoded_by.options.get("history_actions", False):
+        if any(action is not None for row_actions in actions for action in row_actions):
+            raise ValueError("mymyr: encoding: a history step has an action, but the encoder has no history actions "
+                             "(history_actions)")
+        with_actions = False
     ids = _task_ids(task_ids)
     pos, neg, derived_pos, derived_neg, _, _ = _named_literal_masks(source, rows, ids, True, "raise")
     if with_actions:
