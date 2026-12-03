@@ -1780,8 +1780,9 @@ flush can be recorded. Keep the ring, inputs and returned batches alive through 
 The history of an environment's rows is the caller's: arrays that a step updates in place, on the device and without a
 host wait, so that a captured graph appends them to a ring with the rows. The recipe below keeps the last `H` actions
 of every environment of a [`BatchedEnv`](rl.md) (its `step()` gives each row's action as `schema` int32 `[N]`, -1 for
-none, and `binding` int32 `[N, label_width]`): a full row drops its oldest step, the `dt` of the older steps goes down
-by one and the new step's is 0, and a row whose episode ended starts again with no steps.
+none, and `binding` int32 `[N, label_width]`): a full row drops its oldest step, the `dt` of the older valid steps goes
+down by one and the new step's is 0, padding steps keep `dt` 0 and no action, and a row whose episode ended starts
+again with no steps.
 
 ```python needs-torch skip-if-no-cuda
 def push_action(history, schema, binding, restart):
@@ -1792,12 +1793,14 @@ def push_action(history, schema, binding, restart):
         t.copy_(torch.where(full.view(-1, *[1] * (t.ndim - 1)), t.roll(-1, 1), t))
     at = torch.where(full, steps - 1, count).long()
     row = torch.arange(count.shape[0], device=count.device)
-    dt.sub_(1)
+    older = torch.arange(steps, device=dt.device) < at[:, None]  # the valid steps before the new one
+    dt.sub_(older.to(dt.dtype))
     dt[row, at] = 0
     steps_schema[row, at] = schema
     steps_binding[row, at] = binding[:, : steps_binding.shape[2]]
     count.copy_(torch.clamp(count + 1, max=steps))
     count.masked_fill_(restart, 0)
+    dt.masked_fill_(restart[:, None], 0)
     steps_schema.masked_fill_(restart[:, None], -1)
     steps_binding.masked_fill_(restart[:, None, None], -1)
 
