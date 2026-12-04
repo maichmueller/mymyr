@@ -197,7 +197,7 @@ class Observer:
         # the encoders with relation definitions encode through mymyr::encode_flat_v2 with the providers' arrays (on a
         # device, and on the CPU under torch.compile), at fixed shapes: what a traced call needs is made here
         self.custom = [bool(e.custom) for e in encoders]
-        self._env = weakref.ref(env)
+        self._env = weakref.ref(env) if any(self.custom) else None  # warm() encodes with its providers
         if any(self.custom) and self.capacities is not None:
             from mymyr.encoding import _call
             from mymyr.rl.torch import _ops
@@ -251,7 +251,7 @@ class Observer:
         stream = _stream(self.device)
         for e in self.encoders:
             _device._device_encoder(e, self.device.index).scratch_bytes(stream, rows, False)
-        env = self._env()
+        env = None if self._env is None else self._env()
         if self.capacities is not None and any(self.custom) and env is not None:
             # prepares the calls of the providers' shapes (outside the capture)
             inputs = None if env._inputs is None else env._inputs.arrays(False)
