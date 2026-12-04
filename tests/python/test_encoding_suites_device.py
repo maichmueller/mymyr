@@ -11,7 +11,7 @@ import pytest
 from mymyr import encoding, rl
 from conftest import text_task
 from test_encoding_device_actions import gpu, tensor, toggle_tasks
-from test_encoding_suites import constant_mask_inputs, literal_mask_inputs
+from test_encoding_suites import constant_mask_inputs, definition_inputs, literal_mask_inputs, suite_definition
 from test_rl_table import sets  # noqa: F401
 from test_rl_task_suite import suite_batch, suite_of
 from test_rl_torch_obs import assert_same
@@ -109,6 +109,88 @@ def test_capacity_suite_capture_replays_changed_domain_counts_without_host_downl
         torch.cuda.synchronize(device)
         expected = encoder.encode(host_words, selection, actions=actions)
         compare(actual, expected, len(ids))
+
+
+def device_inputs(inputs, device):
+    out = {}
+    for name, value in inputs.items():
+        if isinstance(value, encoding.SequenceRing):
+            out[name] = encoding.SequenceRing(tensor(value.count, device), tensor(value.head, device),
+                                              **{k: tensor(v, device) for k, v in value.fields.items()})
+        elif isinstance(value, dict):
+            out[name] = {k: tensor(v, device) for k, v in value.items()}
+        else:
+            out[name] = tuple(tensor(v, device) for v in value)
+    return out
+
+
+def assert_domains(actual, expected):
+    """Each domain's device batch (its live rows) holds the arrays of the host batch of the domain's rows."""
+    for k, batch in actual.items():
+        got = batch.as_dict("numpy")
+        if k not in expected:
+            assert batch.num_graphs == 0
+            continue
+        for name, value in expected[k].as_dict().items():
+            if np.ndim(value):
+                np.testing.assert_array_equal(np.asarray(got[name]), np.asarray(value), err_msg=f"{k} {name}")
+
+
+@pytest.mark.parametrize("ring", [False, True], ids=["plain", "ring"])
+@pytest.mark.parametrize("capacity", [False, True], ids=["exact", "capacity"])
+def test_definition_inputs_follow_their_rows_to_each_domain(sets, capacity, ring):  # noqa: F811
+    """The inputs of a suite's definition are gathered with their rows on the device: exact calls and the live rows of
+    capacity calls equal the host suite's batches."""
+    device = gpu()
+    suite = suite_of(sets, "gripper+blocks")
+    states, ids = suite_batch(suite, per=2)
+    encoder = encoding.SuiteEncoder(suite, spec=suite_definition())
+    inputs = definition_inputs(len(ids), ring)
+    expected = encoder.encode(states, ids, inputs=inputs)
+    caps = {k: dict(graphs=len(ids), entities=4000, args=16000, targets=4000, collections={"step": 256})
+            for k in range(suite.num_domains)} if capacity else None
+    actual = encoder.encode(tensor(states, device), tensor(ids, device), inputs=device_inputs(inputs, device),
+                            capacities=caps)
+    assert_domains(actual, expected)
+
+
+@pytest.mark.parametrize("ring", [False, True], ids=["plain", "ring"])
+def test_a_captured_suite_call_reads_the_definition_inputs_written_in_place(sets, ring):  # noqa: F811
+    device = gpu()
+    suite = suite_of(sets, "gripper+blocks")
+    states, ids = suite_batch(suite, per=2)
+    encoder = encoding.SuiteEncoder(suite, spec=suite_definition())
+    n = len(ids)
+    caps = {k: dict(graphs=n, entities=4000, args=16000, targets=4000, collections={"step": 256})
+            for k in range(suite.num_domains)}
+    words, task_ids = tensor(states, device), tensor(ids, device)
+    given = device_inputs(definition_inputs(n, ring), device)
+    stream = torch.cuda.Stream(device=device)
+    stream.wait_stream(torch.cuda.current_stream(device))
+    with torch.cuda.stream(stream):
+        encoder.encode(words, task_ids, inputs=given, capacities=caps)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            actual = encoder.encode(words, task_ids, inputs=given, capacities=caps)
+    torch.cuda.current_stream(device).wait_stream(stream)
+    rng = np.random.default_rng(5)
+    for seed in (1, 2, 3):
+        order = rng.permutation(n)
+        values = definition_inputs(n, ring, seed)
+        words.copy_(tensor(states[order], device))
+        task_ids.copy_(tensor(ids[order], device))
+        for name, value in device_inputs(values, device).items():
+            targets = given[name]
+            pairs = (zip((targets.count, targets.head, *targets.fields.values()),
+                         (value.count, value.head, *value.fields.values())) if ring and name == "trace" else
+                     zip(targets.values(), value.values()) if isinstance(value, dict) else zip(targets, value))
+            for target, source in pairs:
+                target.copy_(source)
+        graph.replay()
+        torch.cuda.synchronize(device)
+        assert_domains(actual, encoder.encode(states[order], ids[order], inputs=values))
+    del graph
+    torch.cuda.synchronize(device)
 
 
 @pytest.mark.parametrize("capacity", [False, True])

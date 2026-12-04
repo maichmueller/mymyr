@@ -119,6 +119,28 @@ def _take_input(value: Any, idx: np.ndarray, rows: int) -> Any:
     return value if _shared(value, rows) else _take(value, idx, None)
 
 
+def _take_inputs(inputs: Mapping[Any, Any] | None, idx: np.ndarray, rows: int) -> dict | None:
+    """The rows `idx` of a definition's inputs ({input handle or name: arrays}): each array's rows, the parts of a
+    dict or a tuple by part, a SequenceRing a ring of its parts' rows."""
+    if inputs is None:
+        return None
+    if not isinstance(inputs, Mapping):
+        raise TypeError(f"mymyr: encoding: inputs must be a dict {{input handle or name: arrays}}, not "
+                        f"{type(inputs).__name__}")
+    return {key: _take_part(value, idx, rows) for key, value in inputs.items()}
+
+
+def _take_part(value: Any, idx: np.ndarray, rows: int) -> Any:
+    from mymyr.encoding._spec import SequenceRing
+
+    if isinstance(value, SequenceRing):
+        return SequenceRing(_take_part(value.count, idx, rows), _take_part(value.head, idx, rows),
+                            **{name: _take_part(field, idx, rows) for name, field in value.fields.items()})
+    if isinstance(value, Mapping):
+        return {name: _take_part(part, idx, rows) for name, part in value.items()}
+    return _take_input(value, idx, rows)
+
+
 class SuiteEncoder:
     """The encoders of a task suite: one encoder per domain, all under the same options, and the encoding of a batch of
     rows of any instances of any domain.
@@ -158,6 +180,7 @@ class SuiteEncoder:
         actions: bool | Mapping[int, Expansion] = False,
         subgoals: Any = None,
         history: Any = None,
+        inputs: Mapping[Any, Any] | None = None,
         framework: str | None = None,
         threads: int = 1,
         pool: ThreadPool | None = None,
@@ -169,7 +192,10 @@ class SuiteEncoder:
 
         ``derived``, ``goals``, ``subgoals`` and ``history`` are the per-row inputs of ``FlatRelationEncoder.encode``,
         over the rows of the call (an input of one row, ``[1, ...]``, is shared by all rows); each domain's rows get
-        their share. ``actions=True`` expands every domain's rows (``rl.expand`` over the domain's table) and encodes
+        their share. ``inputs`` ({input handle or name: arrays}) holds the arrays of the definition's inputs (``spec=``)
+        in the forms of ``FlatRelationEncoder.encode``, over the rows of the call as well: each array's leading axis is
+        the rows (the state words, an object rows' count and objects, a sequence's count, ring head and fields), and
+        each domain's encoder reads its rows' share. ``actions=True`` expands every domain's rows (``rl.expand`` over the domain's table) and encodes
         their actions; a mapping from a domain to an ``rl.Expansion`` of that domain's rows (in the order of the call,
         over the domain's table with the domain's instance numbers) is used instead where it names a domain.
         ``drop_noops=True`` (with ``actions=True``) expands with ``rl.expand(..., drop_noops=True)``: the actions whose
@@ -201,8 +227,8 @@ class SuiteEncoder:
             from mymyr.encoding._suite_device import encode
 
             return encode(self, states, task_ids, derived=derived, goals=goals, actions=actions, subgoals=subgoals,
-                          history=history, framework=framework, threads=threads, pool=pool, capacities=capacities,
-                          drop_noops=drop_noops)
+                          history=history, inputs=inputs, framework=framework, threads=threads, pool=pool,
+                          capacities=capacities, drop_noops=drop_noops)
         if drop_noops and actions is not True:
             raise ValueError("mymyr: encoding: drop_noops needs actions=True")
         suite = self.suite
@@ -243,12 +269,13 @@ class SuiteEncoder:
                 successors = caps.pop("successors", None)
                 if successors is not None and actions is not True:
                     raise ValueError("mymyr: encoding: capacities['successors'] bounds the expansion of actions=True")
-            inputs = {
+            arguments = {
                 "derived": _take_input(derived, idx, rows),
                 "goals": _take_input(goals, idx, rows),
                 "actions": exp,
                 "subgoals": _take_input(subgoals, idx, rows),
                 "history": _take_input(history, idx, rows),
+                "inputs": _take_inputs(inputs, idx, rows),
                 "framework": framework,
                 "capacities": caps,
             }  # the inputs a call does not give are left out: not every encoder takes all of them
@@ -257,7 +284,7 @@ class SuiteEncoder:
                 local.astype(np.int32),
                 threads=threads,
                 pool=pool,
-                **{name: value for name, value in inputs.items() if value is not None},
+                **{name: value for name, value in arguments.items() if value is not None},
             )
             if caps is not None and actions is True:
                 from mymyr.encoding._device_actions import bound_status, overflowed
