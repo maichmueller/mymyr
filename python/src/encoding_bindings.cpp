@@ -1806,15 +1806,96 @@ void import_spec_input(ImportedRows& rows, const encoding::SpecProgram::Input& i
         std::vector<const i32*>& arrays = rows.spec_fields[k];
         arrays.assign(F, nullptr);
         i64 H = -1;
+        // the parts of a field of signed masks or a tagged binding: a dict of them, or a tuple in this order
+        const auto parts = [&](const nb::object& value, const std::string& field,
+                               std::initializer_list<const char*> keys, usize required)
+        {
+            std::vector<nb::object> out(keys.size(), nb::none());
+            const std::string what = "mymyr: encoding: the field '" + field + "' of the input '" + name + "' ";
+            if (nb::isinstance<nb::dict>(value))
+            {
+                const nb::dict d = nb::borrow<nb::dict>(value);
+                for (auto [key, item] : d)
+                {
+                    const auto at = std::ranges::find_if(keys, [&](const char* k)
+                                                         { return nb::isinstance<nb::str>(key) &&
+                                                                  nb::cast<std::string>(key) == k; });
+                    if (at == keys.end())
+                        throw nb::value_error((what + "has no part " + nb::cast<std::string>(nb::repr(key))).c_str());
+                    out[static_cast<usize>(at - keys.begin())] = nb::borrow(item);
+                }
+            }
+            else if ((nb::isinstance<nb::tuple>(value) || nb::isinstance<nb::list>(value)) &&
+                     nb::len(value) >= required && nb::len(value) <= keys.size())
+                for (usize i = 0; i < nb::len(value); ++i)
+                    out[i] = nb::borrow(value[i]);
+            for (usize i = 0; i < required; ++i)
+                if (out[i].is_none())
+                    throw nb::value_error(
+                        (what + "is missing its '" + std::string(*(keys.begin() + i)) + "' array").c_str());
+            return out;
+        };
         for (usize f = 0; f < F; ++f)
         {
+            const std::string& field = input.fields[f].name;
             if (fields[f].is_none())
-                throw nb::value_error(("mymyr: encoding: the field '" + input.fields[f].name + "' of the input '" +
-                                       name + "' is missing")
+                throw nb::value_error(("mymyr: encoding: the field '" + field + "' of the input '" + name +
+                                       "' is missing")
                                           .c_str());
             std::vector<i64> extents;
-            arrays[f] = ints(fields[f], name + "." + input.fields[f].name, {g, H}, &extents);
-            H = extents[1];
+            switch (input.fields[f].type)
+            {
+            case encoding::FieldType::I32:
+                arrays[f] = ints(fields[f], name + "." + field, {g, H}, &extents);
+                H = extents[1];
+                break;
+            case encoding::FieldType::SignedMasks:
+            {
+                const std::vector<nb::object> masks =
+                    parts(fields[f], field, {"pos", "neg", "derived_pos", "derived_neg"}, 2);
+                const auto words = [&](const nb::object& array, const char* part, u64& stride, u32& width)
+                {
+                    std::vector<i64> lead;
+                    const u64* data = rows.imports.words_nd(array, (name + "." + field + "." + part).c_str(), {g, H},
+                                                            false, lead, width);
+                    H = lead[1];
+                    stride = static_cast<u64>(H) * width;
+                    return data;
+                };
+                a.masks.pos = words(masks[0], "pos", a.masks.stride, a.masks.words);
+                u64 stride = 0;
+                u32 width = 0;
+                a.masks.neg = words(masks[1], "neg", stride, width);
+                if (width != a.masks.words)
+                    throw nb::value_error(("mymyr: encoding: the masks of the field '" + field + "' of the input '" +
+                                           name + "' have different widths")
+                                              .c_str());
+                if (!masks[2].is_none() || !masks[3].is_none())
+                {
+                    if (masks[2].is_none() || masks[3].is_none())
+                        throw nb::value_error(("mymyr: encoding: the field '" + field + "' of the input '" + name +
+                                               "' needs both derived masks or neither")
+                                                  .c_str());
+                    a.masks.derived_pos = words(masks[2], "derived_pos", a.masks.derived_stride,
+                                                a.masks.derived_words);
+                    a.masks.derived_neg = words(masks[3], "derived_neg", stride, width);
+                    if (width != a.masks.derived_words)
+                        throw nb::value_error(("mymyr: encoding: the derived masks of the field '" + field +
+                                               "' of the input '" + name + "' have different widths")
+                                                  .c_str());
+                }
+                break;
+            }
+            case encoding::FieldType::TaggedBinding:
+            {
+                const std::vector<nb::object> tagged = parts(fields[f], field, {"schema", "binding"}, 2);
+                a.schema = ints(tagged[0], name + "." + field + ".schema", {g, H}, &extents);
+                H = extents[1];
+                a.binding = ints(tagged[1], name + "." + field + ".binding", {g, H, -1}, &extents);
+                a.binding_width = static_cast<u32>(extents[2]);
+                break;
+            }
+            }
         }
         // a sequence without fields has no physical items: its counts are bounded by int32 alone
         a.items = F == 0 ? static_cast<u64>(std::numeric_limits<i32>::max()) : static_cast<u64>(H);

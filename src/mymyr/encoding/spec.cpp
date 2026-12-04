@@ -346,6 +346,16 @@ std::optional<SpecOp> SpecHandle::op() const
     const SpecNode& node = m_state->at(m_node);
     return node.kind == HandleKind::View ? std::optional(node.op) : std::nullopt;
 }
+std::optional<FieldType> SpecHandle::field_type() const
+{
+    const SpecNode& node = m_state->at(m_node);
+    return node.kind == HandleKind::Field ? std::optional(node.type) : std::nullopt;
+}
+std::optional<FamilyKind> SpecHandle::family_kind() const
+{
+    const SpecNode& node = m_state->at(m_node);
+    return node.kind == HandleKind::Family ? std::optional(node.family_kind) : std::nullopt;
+}
 const std::string& SpecHandle::key() const { return m_state->at(m_node).key; }
 EncodingSpec SpecHandle::spec() const { return EncodingSpec(m_state); }
 

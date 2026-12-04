@@ -344,6 +344,9 @@ public:
     /// The kind of an input handle and the operator of a view handle; none for the other handles.
     [[nodiscard]] std::optional<InputKind> input_kind() const;
     [[nodiscard]] std::optional<SpecOp> op() const;
+    /// The type of a field handle and the kind of a family handle; none for the other handles.
+    [[nodiscard]] std::optional<FieldType> field_type() const;
+    [[nodiscard]] std::optional<FamilyKind> family_kind() const;
     /// The symbolic key: the name of an input, collection or relation, `<input>.<field>` of a field, and an expression
     /// such as `(state.facts(on/2) - previous.facts(on/2))` of a view.
     [[nodiscard]] const std::string& key() const;
