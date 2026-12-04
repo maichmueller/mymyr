@@ -1003,10 +1003,12 @@ MYMYR_HD CustomTotals count_custom_graph(GraphTotals& t, const SpecCall& call, u
                                          const RowInput& in, u64 g, u32* counts, u32* virtual_scratch,
                                          BoundItems& bound)
 {
-    CustomTotals own{0u, 0u, 0u, 0u, 1u};
     const CustomCells cells = custom_cells(call.custom, instance);
     const CustomCellInfo* infos = call.custom.info + (cells.cells - call.custom.cells);
     const bool virtual_nodes = has_virtual_nodes(v) && virtual_scratch;
+    // accumulated in locals, without branches on the counts, which follow the input
+    u64 tuples = 0, args = 0, own_targets = 0;
+    u32 history_targets = 0, flags = 0, virtuals = 0;
     for (u32 i = 0; i < cells.count; ++i)
     {
         const CustomCell& c = cells.cells[i];
@@ -1015,29 +1017,30 @@ MYMYR_HD CustomTotals count_custom_graph(GraphTotals& t, const SpecCall& call, u
                                             bound_items(bound, call.inputs[c.operand], c.operand, g))
                           : custom_cell_count(c, in, call.inputs, g);
         counts[i] = n;
-        // without branches on n, which follows the input
-        own.tuples += n;
-        own.args += static_cast<u64>(n) * c.arity;
+        tuples += n;
+        args += static_cast<u64>(n) * c.arity;
         const CustomCellInfo& info = infos[i];
         if (info.target_group == k_target_group_history)
-        {
-            t.history_targets += n;
-            t.targets += n;
-        }
+            history_targets += n;
         else if (info.target_group != k_no_target_group)
-            own.targets += n;
-        if ((info.flags & k_cell_auxiliary) != 0u)
-            t.flags |= n != 0u ? k_graph_auxiliary : 0u;
+            own_targets += n;
+        if ((info.flags & k_cell_auxiliary) != 0u && n != 0u)
+            flags |= k_graph_auxiliary;
         if (virtual_nodes && n != 0u)
         {
             const u32 p = v.relation_virtual[c.relation];
             if (p != k_no_virtual && !virtual_scratch[p])
             {
                 virtual_scratch[p] = 1u;
-                ++t.virtuals;
+                ++virtuals;
             }
         }
     }
+    t.history_targets += history_targets;
+    t.targets += history_targets;
+    t.flags |= flags;
+    t.virtuals += virtuals;
+    CustomTotals own{tuples, args, 0u, own_targets, 1u};
     own.entities = own.targets;
     for (u32 k = 0; k < call.num_collections; ++k)
     {
@@ -1179,7 +1182,6 @@ MYMYR_HD void fill_graph_custom(const InstanceView& v, const RowInput& in, const
     I* offsets = out.relation_offsets + g * R;
     I* arg_offsets = out.relation_arg_offsets + g * R;
     u64 tuples = tuple_base, args = arg_base;
-    u64 graph_tuple = 0;  // the tuples of the graph's cells before this one, in relation order
     BoundItems bound;     // the items of the sequence the item cells read
     bound.input = k_unbound;
     u32 r = 0;
@@ -1206,33 +1208,34 @@ MYMYR_HD void fill_graph_custom(const InstanceView& v, const RowInput& in, const
     {
         if (counts)
             counts[relation] = static_cast<I>(n);
-        graph_tuple += n;
         tuples += n;
         args += static_cast<u64>(n) * arity;
         r = relation + 1u;
     };
+    // a cell without tuples in this graph (but an action cell, which writes its entities) is left to the gaps: a
+    // relation has one cell
     for (u32 e = 0; e < traversal.count; ++e)
     {
         const u32 entry = traversal.entries[e];
+        const u64 graph_tuple = tuples - tuple_base;  // the graph's tuples before the cell, in relation order
         if (!is_custom_entry(entry))
         {
             const Cell& c = list.cells[entry];
+            const bool action = is_action_op(c.op);
+            if (!action && native_counts[entry] == 0u)
+                continue;
             I* dst = open(c.relation);
-            const u32 n = is_action_op(c.op)          ? fill_action_cell<I>(v, c, in, entity_base, cursor, out, dst)
-                          : native_counts[entry] == 0 ? 0u
-                                                      : fill_cell_at<I, Layered>(v, c, in, entity_base, auxiliary,
-                                                                                 graph_tuple, cursor, out, dst);
+            const u32 n = action ? fill_action_cell<I>(v, c, in, entity_base, cursor, out, dst)
+                                 : fill_cell_at<I, Layered>(v, c, in, entity_base, auxiliary, graph_tuple, cursor, out,
+                                                            dst);
             close(c.relation, n, c.arity);
             continue;
         }
         const u32 i = custom_entry_index(entry);
+        if (custom_counts[i] == 0u)
+            continue;
         const CustomCell& c = cells.cells[i];
         I* dst = open(c.relation);
-        if (custom_counts[i] == 0u)
-        {
-            close(c.relation, 0u, c.arity);
-            continue;
-        }
         u32 n;
         if (!is_item_op(c.op))
             n = fill_custom_cell<I>(c, call.custom.slots + c.projection, v, in, call.inputs, g, entity_base,

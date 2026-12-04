@@ -91,7 +91,7 @@ void fill_custom_range(const FlatPass& p, const FlatBuffers& b, const std::vecto
             history += totals.history_steps;
     };
     // the cells of graph g: its native cell list and its custom cells, none when the graph's custom part is empty (the
-    // count pass stores no custom counts for it)
+    // count pass stores no custom counts for it); the custom cells' counts follow the native ones
     InstanceViews list_views(p.view);
     const auto native_cells = [&](u64 g) { return p.cells_of<Layered>(list_views.of(p.instance_of(g)), g); };
     const auto custom_cells = [&](u64 g)
@@ -100,15 +100,13 @@ void fill_custom_range(const FlatPass& p, const FlatBuffers& b, const std::vecto
                                                : detail::CustomCells{nullptr, 0u, 0u};
     };
     // fills graph g and moves past its counts
-    const u32* native_counts = m.cell_counts.data();
-    const u32* custom_counts = m.custom_counts.data();
+    const u32* counts = m.cell_counts.data();
     const auto fill_next = [&](u64 g)
     {
+        const u32 native = native_cells(g).count;
         const bool present = m.custom_totals[g - lo].present != 0u;
-        fill_one(g, native_counts, present ? custom_counts : nullptr);
-        native_counts += native_cells(g).count;
-        if (present)
-            custom_counts += detail::custom_cells(p.call.custom, p.instance_of(g)).count;
+        fill_one(g, counts, present ? counts + native : nullptr);
+        counts += native + custom_cells(g).count;
     };
     if (!p.relation_major)
     {
@@ -127,18 +125,17 @@ void fill_custom_range(const FlatPass& p, const FlatBuffers& b, const std::vecto
         const u64 width = std::min(detail::k_scan_tile, hi - first);
         // the tile's counts, relation by relation (a relation without a cell in a graph has count 0)
         std::fill(m.tile_counts.begin(), m.tile_counts.end(), 0u);
-        const u32* next_native = native_counts;
-        const u32* next_custom = custom_counts;
+        const u32* next = counts;
         for (u64 j = 0; j < width; ++j)
         {
             const detail::CellList native = native_cells(first + j);
             for (u32 i = 0; i < native.count; ++i)
-                m.tile_counts[native.cells[i].relation * detail::k_scan_tile + j] = next_native[i];
-            next_native += native.count;
+                m.tile_counts[native.cells[i].relation * detail::k_scan_tile + j] = next[i];
+            next += native.count;
             const detail::CustomCells custom = custom_cells(first + j);
             for (u32 i = 0; i < custom.count; ++i)
-                m.tile_counts[custom.cells[i].relation * detail::k_scan_tile + j] = next_custom[i];
-            next_custom += custom.count;
+                m.tile_counts[custom.cells[i].relation * detail::k_scan_tile + j] = next[i];
+            next += custom.count;
         }
         // the exclusive scan in segment order r * G + g, written in runs of `width` per relation
         for (u32 r = 0; r < R; ++r)

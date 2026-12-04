@@ -246,7 +246,6 @@ void count_range(const FlatPass& p, u32 t)
     const bool keep_counts = Custom || p.relation_major || p.view.num_virtual != 0 || p.layered || p.simple;
     if constexpr (Custom)
     {
-        m.custom_counts.clear();
         m.custom_totals.assign(hi - lo, detail::CustomTotals{0, 0, 0, 0, 0});
         m.collection_totals.assign(p.call.num_collections, 0);
         m.bad_input = k_none;
@@ -317,27 +316,31 @@ void count_range(const FlatPass& p, u32 t)
         if (Layered && input.layers)
             p.bind_levels(v, input, layers, m.effective);
         const detail::CellList cells = detail::cell_list<Layered>(v, input);
+        // a custom schema's graph: the custom cells' counts follow the native ones (none with empty inputs: such a
+        // graph has no custom part)
+        [[maybe_unused]] bool custom_empty = false;
+        [[maybe_unused]] detail::CustomCells custom{nullptr, 0u, 0u};
+        if constexpr (Custom)
+        {
+            custom_empty = detail::custom_graph_empty(p.call, g);
+            if (!custom_empty)
+                custom = detail::custom_cells(p.call.custom, instance);
+        }
         u32* cell_counts = nullptr;
         if (keep_counts)
         {
             const usize at = m.cell_counts.size();
-            m.cell_counts.resize(at + cells.count);
+            m.cell_counts.resize(at + cells.count + custom.count);
             cell_counts = m.cell_counts.data() + at;
         }
         detail::GraphTotals& totals = m.totals[g - lo];
         totals = detail::count_graph<Layered>(v, input, cell_counts, m.virtual_scratch.data());
-        [[maybe_unused]] usize custom_at = 0;
-        [[maybe_unused]] bool custom_empty = false;
         if constexpr (Custom)
         {
-            // the custom cells and collections, and what they add to the native blocks (nothing with empty inputs: such
-            // a graph has no custom counts)
-            custom_empty = detail::custom_graph_empty(p.call, g);
+            // the custom cells and collections, and what they add to the native blocks
             if (!custom_empty)
             {
-                custom_at = m.custom_counts.size();
-                m.custom_counts.resize(custom_at + detail::custom_cells(p.call.custom, instance).count);
-                u32* counts = m.custom_counts.data() + custom_at;
+                u32* counts = cell_counts + cells.count;
                 detail::BoundItems bound;
                 bound.input = detail::k_unbound;
                 m.custom_totals[g - lo] = detail::count_custom_graph<Layered>(totals, p.call, instance, v, input, g,
@@ -398,7 +401,6 @@ void count_range(const FlatPass& p, u32 t)
         {
             if (custom_empty)
                 continue;
-            const detail::CustomCells custom = detail::custom_cells(p.call.custom, instance);
             const detail::CustomTotals& sizes = m.custom_totals[g - lo];
             m.entities = detail::add_saturated(m.entities, sizes.entities);
             m.tuples = detail::add_saturated(m.tuples, sizes.tuples);
@@ -408,7 +410,7 @@ void count_range(const FlatPass& p, u32 t)
                 m.collection_totals[k] += detail::sequence_window(p.call.inputs[p.call.collections[k].input], g).used;
             if (p.relation_major)
                 for (u32 i = 0; i < custom.count; ++i)
-                    m.tally[custom.cells[i].relation] += m.custom_counts[custom_at + i];
+                    m.tally[custom.cells[i].relation] += cell_counts[cells.count + i];
         }
     }
 }

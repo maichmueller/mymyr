@@ -123,7 +123,9 @@ struct alignas(k_cache_line) Member
     // pass one
     std::vector<GraphTotals> totals;  // the slice's graphs
     std::vector<u32> cell_counts;     // the slice's cells, graph after graph, in cell order (relation-major or
-                                      // with predicate virtual nodes or layers)
+                                      // with predicate virtual nodes or layers); a custom schema's graph has its
+                                      // custom cells' counts after the native ones, in custom_cells order (none when
+                                      // its custom part is empty: CustomTotals::present)
     std::vector<u32> action_starts;   // [slice graphs, starts_stride] the run starts of each graph's rows
     std::vector<u32> action_cursors;  // [num_schemas] the cursors of the merge of one action relation's runs
     std::vector<u64> tally;           // [R] tuples per relation in the slice (relation-major)
@@ -150,8 +152,6 @@ struct alignas(k_cache_line) Member
     std::vector<u32> tile_counts;           // [R, k_scan_tile] the counts of the tile being scanned
     std::unique_ptr<KinStore> kin;          // horizon: the kinship of the slice's graphs, made when the schema needs it
     // a custom schema (its definition's cells and collections)
-    std::vector<u32> custom_counts;  // the slice's custom cells, graph after graph, in custom_cells order (none for a
-                                     // graph whose custom part is empty: custom_graph_empty)
     std::vector<CustomTotals> custom_totals;  // the slice's graphs
     std::vector<u64> collection_totals;       // [collections] the slice's entities of each collection
     std::vector<u64> collection_start;        // [collections] where the slice starts in each collection
