@@ -1,5 +1,6 @@
 """The encoded observations of a BatchedEnv: its rows through FlatRelationEncoders, on the environments' device."""
 
+import weakref
 from collections.abc import Mapping, Sequence
 from typing import Any, NamedTuple, Optional
 
@@ -193,12 +194,24 @@ class Observer:
             for e in encoders:
                 if not e.options["include_actions"]:
                     raise ValueError("mymyr: obs_actions needs an encoder with action relations (include_actions=True)")
+        # the encoders with relation definitions encode through mymyr::encode_flat_v2 with the providers' arrays (on a
+        # device, and on the CPU under torch.compile), at fixed shapes: what a traced call needs is made here
+        self.custom = [bool(e.custom) for e in encoders]
+        self._env = weakref.ref(env)
+        if any(self.custom) and self.capacities is not None:
+            from mymyr.encoding import _call
+            from mymyr.rl.torch import _ops
+
+            self._calls = [_call.template(e) if c else None for e, c in zip(encoders, self.custom, strict=True)]
+            self._call_templates = [_device.DeviceFlatBatch._call_template(e) if c else None
+                                    for e, c in zip(encoders, self.custom, strict=True)]
+            self._call_capacities = [
+                list(_call.capacities_of(e, {k: v for k, v in caps.items() if k not in ("graphs", "successors")}))
+                if c else None for e, c, caps in zip(encoders, self.custom, self.capacities, strict=True)]
+            self._call_handles = [_ops._register_owned(e) if c else None
+                                  for e, c in zip(encoders, self.custom, strict=True)]
         if self.device.type == "cuda":
             for k, e in enumerate(encoders):
-                # the device paths of an observation (eager, captured, traced and suite rings) carry no inputs
-                if e.custom:
-                    raise ValueError("mymyr: a device environment's observation does not encode relation definitions: "
-                                     "encode its rows with encoder.encode(states, task_ids, inputs=...) instead")
                 layout = _device.layout_of(e)  # refuses schemas the device does not encode
                 if self.capacities is not None:
                     _device._capacities(self.capacities[k], layout)
@@ -238,7 +251,12 @@ class Observer:
         stream = _stream(self.device)
         for e in self.encoders:
             _device._device_encoder(e, self.device.index).scratch_bytes(stream, rows, False)
-        if self.actions and self.capacities is not None:
+        env = self._env()
+        if self.capacities is not None and any(self.custom) and env is not None:
+            # prepares the calls of the providers' shapes (outside the capture)
+            inputs = None if env._inputs is None else env._inputs.arrays(False)
+            self.encode(env.states, env.task_ids, (env.goal_pos, env.goal_neg) if env.goals else None, inputs)
+        elif self.actions and self.capacities is not None:
             self.encode(*self._warm_rows)
 
     # ------------------------------------------------------------------------------------------ the device rings
@@ -248,8 +266,9 @@ class Observer:
 
         n, d = env.num_envs, self.device
         native = _device._native()
-        for e in self.encoders:
-            native.check_stream_schema(e)
+        for e, custom in zip(self.encoders, self.custom, strict=True):
+            if not custom:  # a definition's domain encodes its live rows through its call
+                native.check_stream_schema(e)
         self._stream = _stream(d)
         self._natives = [_device._device_encoder(e, d.index) for e in self.encoders]
         for native_d in self._natives:
@@ -262,8 +281,8 @@ class Observer:
                                 torch.zeros((n, env.words), dtype=torch.int64, device=d))
         self._status = torch.zeros((len(self.encoders), 3), dtype=torch.int64, device=d)
         self._ring = [
-            _device._Rows(torch, self._rows_states, self._rows_ids, None,
-                          self._rows_goals if self.goals[k] else None)
+            None if self.custom[k] else _device._Rows(torch, self._rows_states, self._rows_ids, None,
+                                                      self._rows_goals if self.goals[k] else None)
             for k in range(len(self.encoders))
         ]
 
@@ -277,11 +296,9 @@ class Observer:
         a row per environment row (None or empty: the encoders' definitions have no inputs)."""
         if self.suite is None:
             return self._encode(0, states, task_ids, goals, inputs)
-        if inputs:
-            return self._encode_suite_split(states, task_ids, goals, inputs)
         if self.device.type == "cuda" and self.capacities is not None:
-            return self._encode_suite_device(states, task_ids, goals)
-        return self._encode_suite_split(states, task_ids, goals)
+            return self._encode_suite_device(states, task_ids, goals, inputs)
+        return self._encode_suite_split(states, task_ids, goals, inputs)
 
     def _expand(self, k: int, states: Tensor, task_ids: Tensor, caps: Optional[dict], live: Any = None) -> Any:
         """The expansion of the rows that the observation's action entities stand for: digests and the canonical index
@@ -301,17 +318,19 @@ class Observer:
     def _encode(self, k: int, states: Tensor, task_ids: Tensor, goals: Optional[tuple],
                 inputs: Optional[dict] = None) -> tuple[Any, Any]:
         encoder = self.encoders[k]
+        goals = goals if self.goals[k] else None
+        caps = None if self.capacities is None else self.capacities[k]
+        if self.custom[k] and caps is not None and (self.device.type == "cuda" or torch.compiler.is_compiling()):
+            return self._encode_call(k, states, task_ids, goals, inputs)
         extra = {}
         if inputs:
             from mymyr.rl._inputs import encoder_inputs
 
             extra["inputs"] = encoder_inputs(encoder, inputs)
-        goals = goals if self.goals[k] else None
-        caps = None if self.capacities is None else self.capacities[k]
         if self.device.type == "cuda" and torch.compiler.is_compiling():
             return self._encode_op(k, states, task_ids, goals, caps)
         actions = self._expand(k, states, task_ids, caps) if self.actions else None
-        if self.device.type == "cuda":
+        if self.device.type == "cuda" and not self.custom[k]:
             rows = None if actions is None else _action_rows(actions, self.device, self.drop_noops)
             arrays = _device.encode_arrays(encoder, states, task_ids, None, goals,
                                            None if caps is None else _device._capacities(caps, _device.layout_of(encoder)),
@@ -330,6 +349,34 @@ class Observer:
             batch = overflowed(batch)
         rows = _action_rows(actions, self.device, self.drop_noops, action_capacity(encoder, caps["entities"]), status)
         return batch, rows
+
+    def _encode_call(self, k: int, states: Tensor, task_ids: Tensor, goals: Optional[tuple],
+                     inputs: Optional[dict], live: Optional[Tensor] = None) -> tuple[Any, Any]:
+        """The encoding of a definition's rows through ``mymyr::encode_flat_v2``: the rows, their goals, the bounded
+        expansion of their actions on a device (``obs_actions``) and the providers' arrays ``inputs`` ({input name:
+        arrays}) as the call's operands, placed without a native call (so that it traces), ``live`` the live rows."""
+        from mymyr.encoding import _call
+
+        from . import _ops
+
+        rows, actions = None, None
+        if self.actions and live is not None:  # the domain rows of a suite: the expansion of the live rows
+            actions = self._expand(k, states, task_ids, self.capacities[k], live=live)
+            rows = _action_rows(actions, self.device, self.drop_noops)
+        elif self.actions:
+            if self.device.type != "cuda":
+                raise ValueError("mymyr: obs_actions with a relation definition is encoded on a device, or eagerly on "
+                                 "the CPU")
+            out = _ops.bounded_actions(self._call_handles[k], states, task_ids, self._call_capacities[k][0],
+                                       self.successors[k], self.drop_noops)
+            labels, binding, offsets, succ_hash, noop, status = out
+            index = labels[2] if self.drop_noops else None
+            rows = ActionRows(labels[0], labels[1], binding, offsets, succ_hash, noop, index, status)
+            actions = rows
+        operands = _call.operands(None, states, task_ids, goals=goals, actions=actions, inputs=inputs, live=live,
+                                  of=self._calls[k])
+        outs = _ops.encode_flat_v2(self._call_handles[k], operands, self._call_capacities[k])
+        return _device.DeviceFlatBatch._of_call(self._call_templates[k], outs, self._call_capacities[k][0], live), rows
 
     def _encode_op(self, k: int, states: Tensor, task_ids: Tensor, goals: Optional[tuple],
                    caps: Optional[dict]) -> tuple[Any, Any]:
@@ -373,8 +420,8 @@ class Observer:
         starts = counts.cumsum(0) - counts
         return index, starts[domain] + index, counts
 
-    def _encode_suite_device(self, states: Tensor, task_ids: Tensor,
-                             goals: Optional[tuple]) -> tuple[SuiteObservation, Any]:
+    def _encode_suite_device(self, states: Tensor, task_ids: Tensor, goals: Optional[tuple],
+                             inputs: Optional[dict] = None) -> tuple[SuiteObservation, Any]:
         if torch.compiler.is_compiling():
             raise ValueError("mymyr: the observations of a suite of several domains are not traced by torch.compile: "
                              "capture the steps with BatchedEnv.capture or torch.cuda.graph")
@@ -394,6 +441,23 @@ class Observer:
         batches, rows = [], []
         for k, encoder in enumerate(self.encoders):
             caps = _device._capacities(self.capacities[k], _device.layout_of(encoder))
+            if self.custom[k]:
+                # the domain's rows (grouped at the front, their inputs gathered alike) as the live rows of its call
+                from mymyr.rl._inputs import take_rows
+
+                live = counts[k:k + 1].clone()
+                row = torch.arange(n, device=self.device)
+                idx = (starts[k] + row).clamp(max=n - 1)
+                mask = row < live
+                states_k = torch.where(mask[:, None], self._rows_states[idx, :self.tables[k].words], 0)
+                ids_k = torch.where(mask, self._rows_ids[idx], 0)
+                goals_k = None if goals is None or not self.goals[k] else tuple(g[idx] for g in self._rows_goals)
+                order = torch.empty_like(position).index_copy_(0, position, torch.arange(n, device=self.device))
+                part = None if not inputs else take_rows(inputs, order[idx])
+                batch, rows_k = self._encode_call(k, states_k, ids_k, goals_k, part, live=live)
+                batches.append(batch)
+                rows.append(rows_k)
+                continue
             if self.actions:
                 from mymyr.encoding._device_horizon import bind_actions
 
