@@ -396,7 +396,7 @@ FlatSizes FlatEncoder::count(const EncodeInput& in, ThreadPool& pool, EncodeScra
         *extra = {};
     if (m_schema->has_horizon() && (in.slot_map || in.slot_maps))
         invalid("slot-mapped states require an encoder without a horizon");
-    if (!m_schema->custom() && (in.inputs || in.num_inputs))
+    if ((in.inputs || in.num_inputs) && !m_schema->custom())
         invalid("inputs are given, but the schema binds no relation definition with inputs");
     if (m_schema->has_horizon())
         return count_horizon(in, pool, scratch);
@@ -593,22 +593,34 @@ FlatSizes FlatEncoder::count(const EncodeInput& in, ThreadPool& pool, EncodeScra
     }
     s.static_sizes = statics;
     // the collections of the executed definition: where each member starts in each, and their sizes (a declared
-    // history's steps are the history arrays, which the batch sizes count)
-    s.collection_sizes.assign(pass.custom ? s.call.num_collections : 0u, 0);
-    for (Member& m : s.members)
+    // history's steps are the history arrays, which the batch sizes count); a schema without a definition has none
+    if (pass.custom)
     {
-        m.collection_start.assign(s.collection_sizes.size(), 0);
-        for (usize k = 0; k < s.collection_sizes.size(); ++k)
+        s.collection_sizes.assign(s.call.num_collections, 0);
+        for (Member& m : s.members)
         {
-            m.collection_start[k] = s.collection_sizes[k];
-            s.collection_sizes[k] += m.collection_totals[k];
+            m.collection_start.assign(s.collection_sizes.size(), 0);
+            for (usize k = 0; k < s.collection_sizes.size(); ++k)
+            {
+                m.collection_start[k] = s.collection_sizes[k];
+                s.collection_sizes[k] += m.collection_totals[k];
+            }
         }
+        for (const u64 size : s.collection_sizes)
+            if (size > index_limit(m_schema->options().index))
+                sizes.overflow |= k_overflow_index;
     }
-    for (const u64 size : s.collection_sizes)
-        if (size > index_limit(m_schema->options().index))
-            sizes.overflow |= k_overflow_index;
+    else
+        s.collection_sizes.clear();
     if (extra)
-        *extra = {s.numeric_total, statics, m_schema->custom() ? s.collection_sizes : std::vector<u64>{}};
+    {
+        extra->numeric = s.numeric_total;
+        extra->statics = statics;
+        if (m_schema->custom())
+            extra->collections = s.collection_sizes;
+        else
+            extra->collections.clear();
+    }
 
     s.sizes = sizes;
     s.counted = true;
