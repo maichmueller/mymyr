@@ -1371,7 +1371,10 @@ def main(argv=None):
     run.add_argument("--min-rounds", type=int, default=MIN_ROUNDS)
     run.add_argument("--bootstrap", type=int, default=10000)
     run.add_argument("--seed", type=int, default=0)
-    run.add_argument("--cpus", help="pin every process of both sides to these CPUs (taskset -c)")
+    run.add_argument("--cpus", help="pin every process of both sides to these CPUs (taskset -c). Single-thread "
+                     "workloads take one CPU: over a set of CPUs the side that runs second in a round can run much "
+                     "slower (a position effect the paired rounds turn into wide intervals); multi-thread ones "
+                     "take physical cores without their SMT siblings")
     run.add_argument("--device", type=int, default=0)
     run.add_argument("--raw", type=Path, help="JSON lines of every round of every side")
     run.add_argument("--summary", type=Path, help="the summary as JSON")
