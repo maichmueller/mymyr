@@ -1068,7 +1068,7 @@ void only_keys(const Value& object, std::initializer_list<std::string_view> keys
 {
     if (object.type != json::Type::Object)
         bad("has " + std::string(what) + " that is not an object");
-    for (const auto& [key, value] : object.members)
+    for (const std::string& key : object.keys)
         if (std::ranges::find(keys, key) == keys.end())
             bad("has an unknown key '" + key + "' in " + std::string(what));
 }

@@ -31,14 +31,14 @@ struct Value
     bool flag = false;
     i64 number = 0;
     std::string text;
-    std::vector<Value> items;
-    std::vector<std::pair<std::string, Value>> members;
+    std::vector<Value> items;       // an array's elements, an object's values
+    std::vector<std::string> keys;  // an object's keys: keys[i] names items[i]
 
     [[nodiscard]] const Value* get(std::string_view key) const
     {
-        for (const auto& [name, value] : members)
-            if (name == key)
-                return &value;
+        for (usize i = 0; i < keys.size(); ++i)
+            if (keys[i] == key)
+                return &items[i];
         return nullptr;
     }
 };
@@ -193,14 +193,15 @@ private:
                 if (m_at >= m_text.size() || m_text[m_at] != '"')
                     fail("a missing key");
                 std::string name = string();
-                for (const auto& member : v.members)
-                    if (member.first == name)
+                for (const std::string& key : v.keys)
+                    if (key == name)
                         fail("a repeated key '" + name + "'");
                 space();
                 if (m_at >= m_text.size() || m_text[m_at] != ':')
                     fail("a missing ':'");
                 ++m_at;
-                v.members.emplace_back(std::move(name), value(depth + 1));
+                v.items.push_back(value(depth + 1));
+                v.keys.push_back(std::move(name));
                 space();
                 if (m_at < m_text.size() && m_text[m_at] == ',')
                     ++m_at;
