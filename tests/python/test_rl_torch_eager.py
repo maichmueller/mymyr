@@ -17,6 +17,7 @@ def _exercise_ops(task_path, traced=None):
 
     import mymyr
     from mymyr import encoding, rl
+    from mymyr.encoding import _call
     from mymyr.rl import torch as rt
     from mymyr.rl.torch import _masks, _ops
 
@@ -26,6 +27,10 @@ def _exercise_ops(task_path, traced=None):
         assert not {"torch._dynamo", "torch._inductor", "triton"}.intersection(sys.modules)
         if sysconfig.get_config_var("Py_GIL_DISABLED"):
             assert not sys._is_gil_enabled()
+
+    def tensors(inputs, convert):
+        return tuple(convert(x) if isinstance(x, torch.Tensor) else tensors(x, convert) if isinstance(x, list) else x
+                     for x in inputs)
 
     check_imports()
     registered = {name.split("::")[1] for name in torch._C._dispatch_get_all_op_names()
@@ -59,6 +64,9 @@ def _exercise_ops(task_path, traced=None):
             predicates = torch.zeros(2, dtype=torch.int32, device=device)
             objects = torch.zeros((2, 2), dtype=torch.int32, device=device)
             positive = torch.ones(2, dtype=torch.bool, device=device)
+            call = _call.template(encoder)
+            operands = [None] * (len(call.names) + 1)
+            operands[call.index["states"]] = states
             args = {
                 "reset": (env.handle, states, None, env.steps, env.counts, env.views, None, None,
                           env.count, env.at_goal, None, False, env.visited, env.visited_count, env.visited_status),
@@ -86,6 +94,7 @@ def _exercise_ops(task_path, traced=None):
                                        None, states.clone().unsqueeze(0), 2),
                 "bounded_actions": (encoder_handle, states, None, 256),
                 "encode_flat": (encoder_handle, states, *([None] * 16), 2, 256, 1024, 256, 0),
+                "encode_flat_v2": (encoder_handle, operands, [256, 1024, 256, 0]),
                 "literal_slots": (encoder_handle, predicates, objects),
                 "literal_masks": (encoder_handle, predicates, objects, positive, parents, 2),
             }
@@ -101,21 +110,19 @@ def _exercise_ops(task_path, traced=None):
                     from torch._subclasses.fake_tensor import FakeTensorMode
 
                     with FakeTensorMode() as fake_mode:
-                        fake_inputs = tuple(fake_mode.from_tensor(x) if isinstance(x, torch.Tensor) else x
-                                            for x in inputs)
+                        fake_inputs = tensors(inputs, fake_mode.from_tensor)
                         fake = op(*fake_inputs)
                     op(*fake_inputs)
                     if name == "applicable_schemas":
                         op(table=inputs[0], states=fake_inputs[1])
-                    meta_inputs = tuple(torch.empty_like(x, device="meta") if isinstance(x, torch.Tensor) else x
-                                        for x in inputs)
+                    meta_inputs = tensors(inputs, lambda x: torch.empty_like(x, device="meta"))
                     meta = op(*meta_inputs)
                     if traced == "compile":
                         torch.compiler.reset()
                         result = torch.compile(op, fullgraph=True, backend="aot_eager")(*inputs)
                     else:
                         result = op(*inputs)
-                        if name in {"applicable_schemas", "her_relabel_lifted"}:
+                        if name in {"applicable_schemas", "her_relabel_lifted", "encode_flat_v2"}:
                             checked = torch.library.opcheck(op, inputs)
                             assert set(checked.values()) == {"SUCCESS"}, checked
                     fake = () if fake is None else (fake,) if isinstance(fake, torch.Tensor) else fake
