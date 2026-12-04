@@ -1358,12 +1358,16 @@ row mapping `"env"`, the task mapping `"row"`, the dtypes, the device and the ti
   captures with it). The JAX environment is functional and takes them with each call (`inputs=` of `reset`,
   `reset_where`, `step` and `observation`; attach `ExternalInput()` without arrays).
 
-On the in-place torch environment a step snapshots the requested pre-step columns (the state words and the episode
-step counters) into reserved tensors before the mutating step, commits the executed transitions by the emitted
-labels, encodes `final_obs` from the reached states, their old tasks and the appended rings, then clears the reset
-rows and encodes the next observation on its own task. Every update is a torch operation on the environments' device
-and current stream, without host synchronization and at fixed addresses, so `capture`, `torch.cuda.graph` and
-`torch.compile` record it with the step and a replay equals the eager steps byte for byte. In JAX the previous words,
+On the in-place torch environment the providers' buffers are registered with the environment. On a GPU the step
+itself updates them: after its own kernels it launches one more on its stream, which appends each executed transition
+from the pre-step columns (state words and step counter) staged by the step before (or by a reset or refresh), writes
+the views of the final observation (the appended rings, `previous` = the pre-step words), starts the reset rows over
+and stages the reached rows for the next step. `final_obs` is encoded from these views, the reached states and their
+old tasks; the next observation from the live buffers on its own task. On the CPU the same updates run as torch
+operations around the step (snapshot, commit, final views, clear). Either way nothing synchronizes with the host and
+every buffer keeps its address, so `capture`, `torch.cuda.graph` and `torch.compile` record the updates with the step
+and a replay equals the eager steps byte for byte. `StepResult.final_inputs`, like `inputs`, is owned with `copy=True`;
+with `copy=False` the device environment lends its buffers until the next step, reset or refresh. In JAX the previous words,
 rings, heads, counts and clocks are array leaves of `EnvState.inputs` (`rl.jax.InputState`): a step returns new
 leaves, so `jit`, `lax.scan`, `vmap`, buffer donation and branching rollouts from a saved state treat them like the
 environment's own state; the CPU and the CUDA backend apply the same updates in the same order.
@@ -1372,8 +1376,10 @@ environment's own state; the CPU and the CUDA backend apply the same updates in 
 [action=True] + 4 [a clock or age field] + 4 [a timestamp field])` bytes (`TransitionRecorder.bytes_per_env`); the
 environment adds 4 for the task its providers' state is numbered by, `8 * words` for the previous words (with a
 `PreviousObservation` or a recorder of words) and 4 for the pre-step step counter (with a timestamp field).
-`rl.bytes_per_env(attachments, words, label_width)` and `env.input_bytes_per_env` give the total; external arrays are
-the caller's. Without providers an environment keeps nothing and its step does no extra work.
+`rl.bytes_per_env(attachments, words, label_width)` gives the total; external arrays are the caller's. A torch
+environment on a GPU keeps in addition the staged pre-step words, the final observation's previous words and ring
+counters and an age column in place of an unread clock column; `env.input_bytes_per_env` reports the bytes an
+environment keeps. Without providers an environment keeps nothing and its step does no extra work.
 
 ```python
 import numpy as np

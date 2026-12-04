@@ -17,7 +17,7 @@ from mymyr.rl._inputs import (
     check_external,
 )
 
-__all__ = ["TorchInputs"]
+__all__ = ["NativeInputs", "TorchInputs"]
 
 
 def _rows_where(mask: Tensor, new: Tensor, old: Tensor) -> None:
@@ -102,6 +102,8 @@ class TorchInputs:
     :meth:`finish` clears the autoreset rows and takes the rows' task ids. :meth:`clear` serves resets and
     :meth:`refresh` rows whose task id the caller changed."""
 
+    native = False
+
     def __init__(self, attachments: tuple[Attachment, ...], num_envs: int, words: int, label_width: int,
                  device: torch.device) -> None:
         n = num_envs
@@ -145,9 +147,9 @@ class TorchInputs:
         for ring in self.rings.values():
             ring.append(moved, self.previous, self.pre_steps, schema, binding)
 
-    def clear(self, mask: Optional[Tensor], states: Tensor, task_ids: Tensor) -> None:
+    def clear(self, mask: Optional[Tensor], states: Tensor, task_ids: Tensor, steps: Optional[Tensor] = None) -> None:
         """The rows with ``mask`` (None: every row) start over: ``previous`` = their states, empty rings; every row
-        takes its task id."""
+        takes its task id (``steps``: the rows' step counters, which a step's snapshot takes anyway)."""
         if self.previous is not None:
             if mask is None:
                 self.previous.copy_(states[:, : self.words])
@@ -164,13 +166,14 @@ class TorchInputs:
         else:
             self.clear(done, states, task_ids)
 
-    def refresh(self, states: Tensor, task_ids: Tensor) -> None:
+    def refresh(self, states: Tensor, task_ids: Tensor, steps: Optional[Tensor] = None) -> None:
         """The rows whose task id differs from the one their provider state is numbered by start over."""
-        self.clear(self.task != task_ids, states, task_ids)
+        self.clear(self.task != task_ids, states, task_ids, steps)
 
-    def arrays(self, copy: bool = True) -> dict[str, Any]:
+    def arrays(self, copy: bool = True, final: bool = False) -> dict[str, Any]:
         """The inputs of the current observations: ``{input name: arrays}`` (``copy=False`` borrows the live buffers;
-        a recorder's ``age`` fields are new tensors either way)."""
+        a recorder's ``age`` fields are new tensors either way). Between :meth:`commit` and :meth:`finish` they are the
+        final observation's (``final`` is the same)."""
         out: dict[str, Any] = {}
         for a in self.attachments:
             if isinstance(a.provider, PreviousObservation):
@@ -179,4 +182,127 @@ class TorchInputs:
                 out[a.name] = self.rings[a.name].trace(copy)
             else:
                 out[a.name] = a.provider.value
+        return out
+
+
+class NativeInputs(TorchInputs):
+    """The providers of a device environment, updated by the environment's step itself: the step launches one kernel
+    after its own (registered with the environment, so it is captured with the step) that appends the executed
+    transitions from the pre-step columns staged by the step before (or by a reset or refresh), writes the final
+    observation's views, starts the autoreset rows over and stages the reached rows for the next step. Resets and
+    refreshes run as torch operations.
+
+    Beside :class:`TorchInputs`' buffers: ``stage`` [N, words] and ``pre_steps`` [N] the staged pre-step columns,
+    ``final_previous`` and per ring ``final_count`` and ``final_head`` the final observation's views, and per ring an
+    ``age`` column [N, H] that the kernel keeps (live items only)."""
+
+    native = True
+
+    def __init__(self, attachments: tuple[Attachment, ...], num_envs: int, words: int, label_width: int,
+                 device: torch.device, core: Any, row_words: int, autoreset: bool, task_ids: Tensor) -> None:
+        super().__init__(attachments, num_envs, words, label_width, device)
+        n = num_envs
+        i32 = dict(dtype=torch.int32, device=device)
+        has_previous = any(isinstance(a.provider, PreviousObservation) for a in attachments)
+        self.stage = self.previous
+        self.previous = torch.zeros((n, words), dtype=torch.int64, device=device) if has_previous else None
+        self.final_previous = (torch.zeros((n, words), dtype=torch.int64, device=device)
+                               if has_previous and autoreset else None)
+        for ring in self.rings.values():
+            H = ring.recorder.capacity
+            ring.age = (torch.zeros((n, H), **i32) if any(c == "age" for _, c in ring.recorder.fields) else None)
+            if not any(c == "clock" for _, c in ring.recorder.fields):  # the kernel keeps the ages itself
+                ring.cells.pop("clock", None)
+                ring.clock = None
+            ring.final_count = torch.zeros(n, **i32) if autoreset else None
+            ring.final_head = torch.zeros(n, **i32) if autoreset else None
+        if len(self.rings) > 4:
+            raise ValueError("mymyr: a device environment records at most 4 sequence inputs")
+        ptr = lambda t: 0 if t is None else t.data_ptr()  # noqa: E731
+        env = [ptr(t) for t in (self.task, self.stage, self.pre_steps, self.previous, self.final_previous, task_ids)]
+        rings = [[ring.recorder.capacity] + [ptr(t) for t in (
+            ring.count, ring.head, ring.executed, ring.final_count, ring.final_head, ring.clock, ring.age,
+            ring.timestamp, ring.words, ring.schema, ring.binding)] for ring in self.rings.values()]  # fmt: skip
+        self.core = core
+        core._set_inputs(n, words, row_words, label_width, autoreset, env, rings)
+        self._views = {final: self._arrays(final) for final in (False, True)}
+
+    @property
+    def nbytes_per_env(self) -> int:
+        """The bytes per environment of these buffers: :func:`mymyr.rl.bytes_per_env`'s, plus the staged pre-step
+        words, the final observation's previous words and ring counters (with autoreset), and an ``age`` column in
+        place of the clock column when no field reads the clock."""
+        views = [self.task, self.stage, self.pre_steps, self.previous, self.final_previous]
+        for ring in self.rings.values():
+            views += [ring.count, ring.head, ring.executed, ring.final_count, ring.final_head, ring.clock, ring.age,
+                      ring.timestamp, ring.words, ring.schema, ring.binding]
+        return sum(t[0].numel() * t.element_size() for t in views if t is not None)
+
+    def tensors(self) -> list[Tensor]:
+        out = [t for t in (self.task, self.stage, self.pre_steps, self.previous, self.final_previous) if t is not None]
+        for ring in self.rings.values():
+            out += ring.tensors() + [t for t in (ring.age, ring.final_count, ring.final_head) if t is not None]
+        return out
+
+    def before_step(self, states: Tensor, steps: Tensor) -> None:
+        pass  # the step's kernel stages the reached rows; resets and refreshes stage theirs
+
+    def commit(self, schema: Tensor, binding: Tensor) -> None:
+        pass
+
+    def finish(self, done: Optional[Tensor], states: Tensor, task_ids: Tensor) -> None:
+        pass
+
+    def clear(self, mask: Optional[Tensor], states: Tensor, task_ids: Tensor, steps: Optional[Tensor] = None) -> None:
+        super().clear(mask, states, task_ids)
+        self._stage(mask, states, steps)
+
+    def refresh(self, states: Tensor, task_ids: Tensor, steps: Optional[Tensor] = None) -> None:
+        super().clear(self.task != task_ids, states, task_ids)
+        self._stage(None, states, steps)  # the caller may have written any row
+
+    def _stage(self, mask: Optional[Tensor], states: Tensor, steps: Optional[Tensor]) -> None:
+        if self.stage is not None:
+            if mask is None:
+                self.stage.copy_(states[:, : self.words])
+            else:
+                _rows_where(mask, states[:, : self.words], self.stage)
+        if self.pre_steps is not None:
+            if mask is None:
+                self.pre_steps.copy_(steps)
+            else:
+                _rows_where(mask, steps, self.pre_steps)
+
+    def _arrays(self, final: bool) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for a in self.attachments:
+            if isinstance(a.provider, PreviousObservation):
+                out[a.name] = self.final_previous if final else self.previous
+            elif isinstance(a.provider, TransitionRecorder):
+                ring = self.rings[a.name]
+                columns = dict(age=ring.age, clock=ring.clock, timestamp=ring.timestamp)
+                out[a.name] = Trace(ring.final_count if final else ring.count, ring.final_head if final else ring.head,
+                                    {name: columns[column] for name, column in a.provider.fields}, ring.words,
+                                    ring.schema, ring.binding)
+            else:
+                out[a.name] = a.provider.value
+        return out
+
+    def arrays(self, copy: bool = True, final: bool = False) -> dict[str, Any]:
+        """The inputs of the current observations (``final``: of the last step's final observations, which the
+        autoreset rows' next observations do not share): ``copy=False`` borrows the buffers, valid until the next step,
+        reset or refresh."""
+        views = self._views[final]
+        if not copy:
+            return dict(views)
+        clone = lambda t: None if t is None else t.clone()  # noqa: E731
+        out: dict[str, Any] = {}
+        for a in self.attachments:
+            value = views[a.name]
+            if isinstance(a.provider, PreviousObservation):
+                value = clone(value)
+            elif isinstance(a.provider, TransitionRecorder):
+                value = Trace(clone(value.count), clone(value.head), {k: clone(v) for k, v in value.fields.items()},
+                              clone(value.words), clone(value.schema), clone(value.binding))
+            out[a.name] = value
         return out

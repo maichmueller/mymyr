@@ -552,6 +552,88 @@ __global__ void k_copy_words(u64* dst, u64 dst_stride, const u64* src, u64 src_s
     }
 }
 
+/// One environment's rollout inputs after its step (Inputs), by one warp: its rings append the executed transition
+/// from the staged pre-step columns (the lanes take the live items' ages and the words, lane 0 the scalars), the final
+/// observation's views are written, autoreset rows start over, and the reached row is staged for the next step. Each
+/// staged word is read and then overwritten by the same lane; the scalars are written after every lane has read them.
+__global__ void k_inputs(Inputs p)
+{
+    const u32 lane = threadIdx.x % 32u;
+    const u64 per_block = blockDim.x / 32u;
+    for (u64 i = u64{blockIdx.x} * per_block + threadIdx.x / 32u; i < p.rows; i += u64{gridDim.x} * per_block)
+    {
+        const u64* reached = p.states + i * p.row_words;
+        const u64* pre = p.stage ? p.stage + i * p.words : nullptr;
+        const i32 schema = p.schema[i];
+        const bool moved = schema >= 0;
+        const bool done = p.autoreset && (p.terminated[i] || p.truncated[i]);
+        for (u32 r = 0; r < p.num_rings; ++r)
+        {
+            const InputRing& R = p.rings[r];
+            const i32 H = static_cast<i32>(R.capacity);
+            const i32 c = R.count[i], h = R.head[i], e = R.executed[i];
+            const u64 row = i * R.capacity;
+            const u64 at = row + static_cast<u64>((h + c) % H);
+            if (moved)
+            {
+                // the live items age by one; the new item (at the oldest's slot when the ring is full) has age 1
+                for (i32 j = static_cast<i32>(lane); R.age && j < (c < H ? c + 1 : H); j += 32)
+                {
+                    const u64 slot = row + static_cast<u64>((h + j) % H);
+                    R.age[slot] = j == c || (c == H && j == 0) ? 1 : R.age[slot] + 1;
+                }
+                for (u32 w = lane; R.words && w < p.words; w += 32)
+                    R.words[at * p.words + w] = pre[w];
+                for (u32 w = lane; R.binding && w < p.label_width; w += 32)
+                    R.binding[at * p.label_width + w] = p.binding[i * p.label_width + w];
+            }
+            __syncwarp();
+            if (lane != 0)
+                continue;
+            i32 c2 = c, h2 = h, e2 = e;
+            if (moved)
+            {
+                if (R.clock)
+                    R.clock[at] = e;
+                if (R.timestamp)
+                    R.timestamp[at] = p.stage_steps[i];
+                if (R.schema)
+                    R.schema[at] = schema;
+                if (c == H)
+                    h2 = (h + 1) % H;
+                else
+                    ++c2;
+                ++e2;
+            }
+            if (R.final_count)
+            {
+                R.final_count[i] = c2;
+                R.final_head[i] = h2;
+            }
+            if (done)
+                c2 = h2 = e2 = 0;
+            R.count[i] = c2;
+            R.head[i] = h2;
+            R.executed[i] = e2;
+        }
+        for (u32 w = lane; pre && w < p.words; w += 32)
+        {
+            const u64 before = pre[w], now = reached[w];
+            if (p.final_previous)
+                p.final_previous[i * p.words + w] = before;
+            if (p.previous)
+                p.previous[i * p.words + w] = done ? now : before;
+            p.stage[i * p.words + w] = now;
+        }
+        if (lane == 0)
+        {
+            if (p.stage_steps)
+                p.stage_steps[i] = p.steps[i];
+            p.task[i] = p.task_ids[i];
+        }
+    }
+}
+
 __global__ void k_philox(const u32* counters, const u32* keys, u64 n, u32* out)
 {
     for (u64 i = u64{blockIdx.x} * blockDim.x + threadIdx.x; i < n; i += u64{gridDim.x} * blockDim.x)
@@ -744,6 +826,28 @@ cudaError_t launch_copy_words(u64* dst, u64 dst_stride, const u64* src, u64 src_
     if (!dst || !src)
         return cudaErrorInvalidValue;
     k_copy_words<<<grid_for(rows * words), k_block, 0, s>>>(dst, dst_stride, src, src_stride, words, rows);
+    return cudaGetLastError();
+}
+
+cudaError_t launch_inputs(const Inputs& p, cudaStream_t s)
+{
+    if (p.rows == 0)
+        return cudaSuccess;
+    bool words = false, timestamp = false;
+    bool ok = p.states && p.task && p.task_ids && p.schema && p.num_rings <= k_input_rings &&
+              (!p.autoreset || (p.terminated && p.truncated));
+    for (u32 r = 0; ok && r < p.num_rings; ++r)
+    {
+        const InputRing& R = p.rings[r];
+        words = words || R.words;
+        timestamp = timestamp || R.timestamp;
+        ok = R.capacity && R.count && R.head && R.executed && !R.final_count == !R.final_head &&
+             (!R.binding || p.binding) && (!R.timestamp || p.steps);
+    }
+    if (!ok || ((words || p.previous || p.final_previous) && !p.stage) || (timestamp && !p.stage_steps) ||
+        (p.stage_steps && !p.steps))
+        return cudaErrorInvalidValue;
+    k_inputs<<<grid_for(p.rows * 32), k_block, 0, s>>>(p);  // a warp per environment
     return cudaGetLastError();
 }
 

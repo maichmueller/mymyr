@@ -144,3 +144,47 @@ def test_refusals(table):
     with pytest.raises(ValueError, match="lead with the 2 environments"):
         candidate_providers[candidates_spec.input["candidates"]] = rl.ExternalInput((count,))
         rt.BatchedEnv(table, 2, obs_inputs=candidate_providers)
+
+
+def windows(inputs):
+    """The providers' arrays on the host with each ring's live items in logical order (what an encoder reads)."""
+    host = lambda t: t.cpu().numpy()  # noqa: E731
+    trace = inputs["trace"]
+    count, head = host(trace.count), host(trace.head)
+    ring = rl.Trace(count, head, {})
+    columns = dict(trace.fields, words=trace.words, schema=trace.schema, binding=trace.binding)
+    live = {name: [row[:c] for row, c in zip(ring.logical(host(value)), count, strict=True)]
+            for name, value in columns.items()}
+    return host(inputs["previous"]), count, live
+
+
+def assert_same_windows(a, b, where):
+    (pa, ca, la), (pb, cb, lb) = windows(a), windows(b)
+    np.testing.assert_array_equal(pa, pb, err_msg=where)
+    np.testing.assert_array_equal(ca, cb, err_msg=where)
+    for name in la:
+        for x, y in zip(la[name], lb[name], strict=True):
+            np.testing.assert_array_equal(x, y, err_msg=f"{where} {name}")
+
+
+@pytest.mark.parametrize("copy", [True, False])
+def test_device_providers_equal_the_cpu_ones(table, copy):
+    """The device environment's native providers (the step's own kernel) and the CPU environment's: the same arrays
+    of every observation and final observation over one rollout (partial resets, autoresets and wrapping rings)."""
+    n, capacity = 16, 3
+    envs = [make(table, n, dev, capacity, seed=5, max_steps=6) for dev in ("cpu", "cuda")]
+    assert not envs[0]._inputs.native and envs[1]._inputs.native
+    rng = np.random.default_rng(5)
+    for t in range(40):
+        if t and t % 7 == 0:
+            mask = rng.random(n) < 0.3
+            ids = rng.integers(0, len(table), n).astype(np.int32)
+            for env in envs:
+                env.reset(torch.as_tensor(mask, device=env.device), task_ids=torch.as_tensor(ids, device=env.device))
+        actions = rng.integers(-1, 6, n)
+        cpu, dev = (env.step(torch.as_tensor(actions, device=env.device), copy=copy) for env in envs)
+        assert torch.equal(cpu.schema, dev.schema.cpu()) and torch.equal(cpu.states, dev.states.cpu())
+        assert_same_windows(cpu.final_inputs, dev.final_inputs, f"final {t}")
+        assert_same_windows(cpu.inputs, dev.inputs, f"step {t}")
+    assert envs[1].input_bytes_per_env > rl.bytes_per_env(envs[1].input_attachments, envs[1].words,
+                                                          envs[1].label_width)

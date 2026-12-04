@@ -388,8 +388,73 @@ public:
             throw nb::value_error("mymyr: label mode requires explicit labels, not action indices");
         if ((labels.schema || labels.binding) && config().actions != rl::ActionSpace::Label)
             throw nb::value_error("mymyr: explicit labels require actions='label'");
-        c.run([&] { run_step(b, o, act, ptr<const i32>(p[9]),
-                            config().actions == rl::ActionSpace::Label ? &labels : nullptr); });
+        c.run([&] {
+            run_step(b, o, act, ptr<const i32>(p[9]), config().actions == rl::ActionSpace::Label ? &labels : nullptr);
+            run_inputs(b, o);
+        });
+    }
+
+    /// Registers the rollout inputs of a device environment (mymyr.rl.torch's providers): every later step launches
+    /// envk::launch_inputs after itself on its stream. `env` holds the data pointers of task, stage, stage_steps,
+    /// previous, final_previous and the environments' task ids; each of `rings` the capacity, then count, head,
+    /// executed, final_count, final_head, clock, age, timestamp, words, schema and binding (0: None). The tensors stay
+    /// alive and in place while registered; clear_inputs() unregisters them.
+    void set_inputs(u64 rows, u32 words, u32 row_words, u32 label_width, bool autoreset, const Ptrs& env,
+                    const std::vector<Ptrs>& rings)
+    {
+#if defined(MYMYR_HAS_CUDA)
+        if (!m_dev)
+            throw nb::value_error("mymyr: native rollout inputs run on a device environment");
+        check_ptrs(env, 6);
+        if (rings.size() > cuda::envk::k_input_rings)
+            throw nb::value_error("mymyr: a device environment records at most 4 sequence inputs");
+        if (words != m_W || label_width != m_L)
+            throw nb::value_error("mymyr: the rollout inputs' widths differ from the environment's");
+        cuda::envk::Inputs in;
+        in.rows = rows;
+        in.words = words;
+        in.row_words = row_words;
+        in.label_width = label_width;
+        in.autoreset = autoreset ? 1 : 0;
+        in.task = ptr<i32>(env[0]);
+        in.stage = ptr<u64>(env[1]);
+        in.stage_steps = ptr<i32>(env[2]);
+        in.previous = ptr<u64>(env[3]);
+        in.final_previous = ptr<u64>(env[4]);
+        in.task_ids = ptr<const i32>(env[5]);
+        in.num_rings = static_cast<u32>(rings.size());
+        for (usize r = 0; r < rings.size(); ++r)
+        {
+            const Ptrs& q = rings[r];
+            check_ptrs(q, 12);
+            cuda::envk::InputRing& R = in.rings[r];
+            R.capacity = static_cast<u32>(q[0]);
+            R.count = ptr<i32>(q[1]);
+            R.head = ptr<i32>(q[2]);
+            R.executed = ptr<i32>(q[3]);
+            R.final_count = ptr<i32>(q[4]);
+            R.final_head = ptr<i32>(q[5]);
+            R.clock = ptr<i32>(q[6]);
+            R.age = ptr<i32>(q[7]);
+            R.timestamp = ptr<i32>(q[8]);
+            R.words = ptr<u64>(q[9]);
+            R.schema = ptr<i32>(q[10]);
+            R.binding = ptr<i32>(q[11]);
+        }
+        std::lock_guard lock(m_mutex);
+        m_inputs = in;
+#else
+        (void)rows, (void)words, (void)row_words, (void)label_width, (void)autoreset, (void)env, (void)rings;
+        throw nb::value_error("mymyr: native rollout inputs run on a device environment");
+#endif
+    }
+
+    void clear_inputs()
+    {
+#if defined(MYMYR_HAS_CUDA)
+        std::lock_guard lock(m_mutex);
+        m_inputs.reset();
+#endif
     }
 
     /// The random policy's next choices (rl::rng::successor_index at the current draw counters), limited to
@@ -513,6 +578,28 @@ private:
         if (labels)
             return m_host->step(b, o, *labels, next_task_ids, m_pool.get());
         m_host->step(b, o, rl::Actions{action, nullptr}, next_task_ids, m_pool.get());
+    }
+    /// The registered rollout inputs after a step of all rows (set_inputs), on the step's stream.
+    void run_inputs(const rl::EnvBatch& b, const rl::StepOutputs& o)
+    {
+#if defined(MYMYR_HAS_CUDA)
+        if (!m_dev || !m_inputs || b.rows == 0)
+            return;
+        if (b.rows != m_inputs->rows)
+            throw nb::value_error("mymyr: a step with rollout inputs steps all of the registered environments");
+        if (o.binding && o.label_width != m_inputs->label_width)
+            throw nb::value_error("mymyr: the step's label width differs from the rollout inputs'");
+        cuda::envk::Inputs in = *m_inputs;
+        in.states = b.states;
+        in.steps = b.steps;
+        in.schema = o.schema;
+        in.binding = o.binding;
+        in.terminated = o.terminated;
+        in.truncated = o.truncated;
+        cuda::check(cuda::envk::launch_inputs(in, m_dev->stream()), "launch_inputs");
+#else
+        (void)b, (void)o;
+#endif
     }
     void run_clear_visited(rl::EnvBatch& b, const u8* mask)
     {
@@ -707,6 +794,7 @@ private:
     std::deque<Pending> m_pending;  // declared before m_dev: destroyed after it (its destructor synchronizes)
     std::vector<std::shared_ptr<void>> m_captured;  // the imports of captured calls
     std::unique_ptr<cuda::DeviceEnv> m_dev;
+    std::optional<cuda::envk::Inputs> m_inputs;  // set_inputs (each step fills in its own pointers)
 #endif
     std::unique_ptr<rl::HostEnv> m_host;
     std::unique_ptr<ThreadPool> m_pool;
@@ -912,6 +1000,12 @@ void bind_rl_torch(nb::module_& parent)
              "next_task_ids, reward, terminated, truncated, count, final_states, schema, binding, invalid, goal, "
              "at_goal, action_schema, action_binding, visited, visited_count, visited_status, revisited, reset_counts; 0: "
              "None) of checked tensors; binding_stride is the input binding width.")
+        .def("_set_inputs", &PyEnv::set_inputs, "rows"_a, "words"_a, "row_words"_a, "label_width"_a, "autoreset"_a,
+             "env"_a, "rings"_a,
+             "Registers the rollout inputs a device environment's steps update natively: data pointers of task, stage, "
+             "stage_steps, previous, final_previous and the task ids, and per ring its capacity, then count, head, "
+             "executed, final_count, final_head, clock, age, timestamp, words, schema and binding (0: None).")
+        .def("_clear_inputs", &PyEnv::clear_inputs, "Unregisters the rollout inputs (_set_inputs).")
         .def("_random_actions_ptrs", &PyEnv::random_actions_ptrs, "rows"_a, "ptrs"_a, "first_env"_a = 0,
              "max_actions"_a = nb::none(), "stream"_a = nb::none(),
              "random_actions() on data pointers (draws, count, out) of checked tensors.")
