@@ -302,6 +302,8 @@ struct PreparedShape
     BatchShape capacities;
     std::vector<u64> collections;
     encoding::StaticShape statics{};
+    /// As DeviceOutput::zero_unused: the variable arrays past their sizes are zero (an overflow zeroes every result);
+    /// without it they are not written.
     bool zero_unused = false;
 };
 
@@ -329,8 +331,9 @@ public:
     /// DeviceEncoder::address_limit()).
     [[nodiscard]] u32 addresses() const noexcept { return m_addresses; }
     /// Enqueues the encode on `stream` (operands and results in signature order; null for an absent operand).
-    /// `live` (optional) is a device u64, the live rows: only the first min(*live, graphs) rows are graphs, and the
-    /// per-graph and per-cell results are zero past them (DeviceEncodeInput::graphs_device).
+    /// `live` (optional) is a device u64, the live rows: only the first min(*live, graphs) rows are graphs, the
+    /// per-graph and per-cell results are zero past them, and the variable results past their sizes follow the shape's
+    /// zero_unused, as an eager encode with DeviceEncodeInput::graphs_device does.
     /// Throws std::invalid_argument for an acquisition of another generation or encoder, too little or misaligned
     /// scratch, a null address of a present operand or of a result with entries, or a misaligned address.
     void encode(const EncodingAcquisition& context, cudaStream_t stream, void* scratch, u64 bytes,
