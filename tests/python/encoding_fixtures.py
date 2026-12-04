@@ -1188,9 +1188,8 @@ def record_ring(rec, key, encoder, ring, batch):
 @case("cuda", "cuda/ring")
 def device_ring_case(rec):
     """Device rings. With history steps: two appends and a flush, a second flush of a refilled ring, an append past
-    the ring's capacity (a sticky overflow, which the flushes of a ring with history steps leave out of their status
-    word) and two flushes, clear, and a row of a task id out of range. Without history: an append past the capacity,
-    two flushes that report it, clear and a flush."""
+    the ring's capacity (a sticky overflow) and two flushes that report it, clear, and a row of a task id out of range.
+    Without history: an append past the capacity, two flushes that report it, clear and a flush."""
     import torch
 
     source = task("blocks__probBLOCKS-8-0")

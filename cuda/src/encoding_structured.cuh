@@ -183,8 +183,8 @@ __global__ void structured_fill_kernel(const EncodeParams params)
     const Totals totals{p.totals, p.wide};
     u64 base = 0;
     auto* first = reinterpret_cast<u64*>(shared_bytes);
-    const enc::FlatSizes sizes = p.relation_major ? batch_sizes<true, false>(p, totals, first, base)
-                                                 : batch_sizes<false, false>(p, totals, first, base);
+    const enc::FlatSizes sizes = p.relation_major ? batch_sizes<true, true>(p, totals, first, base)
+                                                 : batch_sizes<false, true>(p, totals, first, base);
     if (!blockIdx.x && !threadIdx.x)
     {
         *p.sizes = sizes;

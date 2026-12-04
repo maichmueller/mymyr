@@ -293,6 +293,36 @@ def test_the_device_stream_holds_history_steps(cases, name, form):
                      history=on_all(dev, case.history(encoder, literals=literals)))
 
 
+@pytest.mark.parametrize("form", list(RING_FORMS))
+def test_every_flush_of_a_device_stream_with_history_reports_a_dropped_append_until_clear(cases, form):
+    """An append that does not fit is dropped: every flush until clear() is a capacity overflow (status 1, all-zero
+    arrays), as in a ring without history steps."""
+    dev = gpu()
+    case = cases["blocks"]
+    options, ring_options = RING_FORMS[form]
+    encoder = encoder_of(case, options)
+    literals = ring_options.get("history_literals", True)
+    n, steps = case.n, max(len(row) for row in case.steps)
+    host = host_encode(encoder, case, history=case.history(encoder, literals=literals))
+    caps = {**exact_capacities(host, 2), "graphs": n}
+    ring = encoder.device_stream(n, history=steps, **ring_options)
+    rows, ids = on(dev, case.rows), on(dev, case.ids_of())
+    ring.append(rows, ids, history=on_all(dev, case.history(encoder, literals=literals)))
+    one = slice(0, 1)
+    ring.append(rows[one], None if ids is None else ids[one],
+                history=on_all(dev, case.history(encoder, one, literals)))
+    assert int(ring.device_overflow.item()) == 1 and len(ring) == n
+    for _ in range(2):
+        dropped = ring.flush(capacities=caps)
+        assert int(dropped.device_sizes[5].item()) == 1
+        assert dropped.sizes["capacity_overflow"] and not dropped.sizes["invalid_input"]
+        assert not torch.count_nonzero(dropped.entity_offsets).item()
+    ring.clear()
+    assert int(ring.device_overflow.item()) == 0
+    ring.append(rows, ids, history=on_all(dev, case.history(encoder, literals=literals)))
+    same_batch(host, ring.flush(capacities=caps))
+
+
 def test_the_device_stream_refuses_what_its_columns_cannot_hold(cases):
     dev = gpu()
     case = cases["blocks"]
