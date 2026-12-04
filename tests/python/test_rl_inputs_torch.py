@@ -23,7 +23,7 @@ def device_of(name):
 
 
 def words_of(env, x):
-    return x[:, : env.words].cpu().numpy().view(np.uint64)
+    return x[:, : env.words].cpu().numpy().view(np.uint64).copy()  # a CPU tensor's numpy() shares its memory
 
 
 def make(table, n, dev, capacity, seed, **options):
