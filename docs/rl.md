@@ -1319,6 +1319,89 @@ print(observation.encoding.num_graphs, int(observation.encoding.overflow))
 assert observation.encoding.nbytes == sum(observation.encoding.nbytes_by_array.values())
 ```
 
+## Rollout inputs of relation definitions
+
+A [relation definition](encoding.md) can read inputs beside the states: state words aligned with the row's task,
+bounded object rows and sequences of steps. In a rollout the environment supplies them through **providers** attached
+once, by input handle, when it is built: `obs_inputs={handle: provider}` of the torch `BatchedEnv` and the JAX `Env`,
+`graph_inputs=` of the Gymnasium environments (with `graph_options={"spec": spec}`), and `rl.HostInputs` over the
+batches of a `CpuEnvPool`. Every required input of the observation encoder's definition needs a provider (the
+environment refuses to start without one), and a handle of another definition is refused. The providers keep their
+state per environment, update it with fixed array operations at every reset and step (no callback per fact or step)
+and give the encoder ready arrays; `Observation.inputs` and `StepResult.inputs` / `final_inputs` (JAX:
+`info["final_inputs"]`) hold them as `{input name: arrays}`, so a replay buffer can store them and an offline call
+can pass the same arrays explicitly. `env.input_attachments` lists the resolved attachments (`rl.Attachment`: the
+row mapping `"env"`, the task mapping `"row"`, the dtypes, the device and the time of observation).
+
+- **`rl.PreviousObservation()`** (a `state_words` input): each environment's previous observed state words on its
+  task. A step makes the observed state the previous one, moving or not; a reset (partial, autoreset, into another
+  instance or domain) sets `previous` to the new state, so that the first observation of an episode has no newly true
+  facts. A refresh does the same for rows whose task id the caller changed.
+- **`rl.TransitionRecorder(H, fields=..., words=..., action=...)`** (a `sequence` input): a ring of each
+  environment's last `H` executed transitions in the episode, oldest first. A step appends exactly the transitions
+  it executes, those whose emitted label `schema` is not -1: a legal action that leaves the state unchanged counts;
+  an invalid action, a stuck state and an absorbing goal or dead end leave the ring as it is. For the transition from
+  `s_t` to `s_{t+1}` the pre-step state and the chosen action are appended, then `s_{t+1}` is encoded against the
+  resulting window: a terminal observation (`final_obs`) sees its terminal transition, and the observation after an
+  autoreset sees an empty ring, also when both come from one step. `fields` maps the sequence's int32 fields to the
+  recorder's clocks: `"clock"` (the transition's index among the episode's executed transitions, the default age
+  clock), `"age"` (executed transitions from it to the observation, 1 for the newest) and `"timestamp"` (the episode's
+  step counter when it was taken, invalid actions included). `words=True` stores the pre-step state words and
+  `action=True` the label (schema id and binding, `-1` past the arity) that the step emitted; the JAX environment then
+  emits the bindings even with `labels=False`. The arrays are in the ring layout: `count` [N], `head` [N] (the
+  physical slot of the oldest item) and per column `[N, H, ...]`, logical item `j` at slot `(head + j) % H`; a full
+  ring overwrites its oldest item without moving the others, and the encoder numbers items by their logical position
+  in the window (a collection's `source_index`), never by physical slot.
+- **`rl.ExternalInput(value)`** (any input): arrays the caller produces, in the form the encoder takes, a row per
+  environment. The torch and host environments read `value` at every observation: the producer writes into it in
+  place before each step (on a device on the environments' stream, so the encoding depends on it in stream order and
+  captures with it). The JAX environment is functional and takes them with each call (`inputs=` of `reset`,
+  `reset_where`, `step` and `observation`; attach `ExternalInput()` without arrays).
+
+On the in-place torch environment a step snapshots the requested pre-step columns (the state words and the episode
+step counters) into reserved tensors before the mutating step, commits the executed transitions by the emitted
+labels, encodes `final_obs` from the reached states, their old tasks and the appended rings, then clears the reset
+rows and encodes the next observation on its own task. Every update is a torch operation on the environments' device
+and current stream, without host synchronization and at fixed addresses, so `capture`, `torch.cuda.graph` and
+`torch.compile` record it with the step and a replay equals the eager steps byte for byte. In JAX the previous words,
+rings, heads, counts and clocks are array leaves of `EnvState.inputs` (`rl.jax.InputState`): a step returns new
+leaves, so `jit`, `lax.scan`, `vmap`, buffer donation and branching rollouts from a saved state treat them like the
+environment's own state; the CPU and the CUDA backend apply the same updates in the same order.
+
+**Bytes per environment.** A recorder keeps `12 + H * (8 * words [words=True] + 4 * (1 + label_width)
+[action=True] + 4 [a clock or age field] + 4 [a timestamp field])` bytes (`TransitionRecorder.bytes_per_env`); the
+environment adds 4 for the task its providers' state is numbered by, `8 * words` for the previous words (with a
+`PreviousObservation` or a recorder of words) and 4 for the pre-step step counter (with a timestamp field).
+`rl.bytes_per_env(attachments, words, label_width)` and `env.input_bytes_per_env` give the total; external arrays are
+the caller's. Without providers an environment keeps nothing and its step does no extra work.
+
+```python
+import numpy as np
+import mymyr
+from mymyr import encoding, rl
+
+data = "tests/data/pddl/rollout"
+walk = rl.TaskTable.from_pddl(f"{data}/domain.pddl", [f"{data}/p01.pddl", f"{data}/p02.pddl"])
+spec = encoding.EncodingSpec()
+previous = spec.input.state_words("previous")
+trace = spec.input.sequence("trace", keep_last=4)
+step = spec.entities("step", each=trace, ref=trace.source_index, fields={"age": trace.field("age")})
+spec.freeze()
+providers = {previous: rl.PreviousObservation(),
+             trace: rl.TransitionRecorder(8, fields={"age": "age"}, action=True)}
+
+pool = rl.CpuEnvPool(walk, 4, seed=0, max_steps=10, sampler=None)
+inputs = rl.HostInputs(providers, num_envs=4, words=walk.words, label_width=pool.label_width, autoreset=True)
+inputs.reset(pool.reset(task_ids=np.array([0, 1, 0, 1], np.int32)))
+for t in range(3):
+    batch = pool.step(actions=np.array([0, 1, 99, 0]))  # 99: an invalid action, which leaves its ring as it is
+    final = inputs.step(batch)
+ring = inputs.arrays()["trace"]
+assert ring.count.tolist() == [3, 3, 0, 3]
+assert ring.logical(ring.fields["age"])[0, :3].tolist() == [3, 2, 1]
+assert inputs.nbytes_per_env == rl.bytes_per_env(inputs.attachments, walk.words, pool.label_width)
+```
+
 ## A learning smoke example
 
 Run `python examples/rl_learning.py` for a NumPy REINFORCE successor scorer. It scores each applicable action by an

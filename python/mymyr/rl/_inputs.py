@@ -210,7 +210,7 @@ def attach(inputs: Optional[Mapping[Any, Any]], encoders: Optional[list], *, dev
     inputs = {} if inputs is None else inputs
     if not isinstance(inputs, Mapping):
         raise TypeError("mymyr: obs_inputs must be a dict {input handle: provider}")
-    from mymyr.encoding import ObjectRows, Sequence, StateWords
+    from mymyr.encoding import SpecHandle
 
     specs = [] if not encoders else [e.spec for e in encoders]
     fingerprints = {s.fingerprint for s in specs}
@@ -224,7 +224,7 @@ def attach(inputs: Optional[Mapping[Any, Any]], encoders: Optional[list], *, dev
     out: dict[str, Attachment] = {}
     own = None
     for handle, provider in inputs.items():
-        if not isinstance(handle, (StateWords, ObjectRows, Sequence)):
+        if not isinstance(handle, SpecHandle) or handle.kind != "input":
             raise TypeError(f"mymyr: obs_inputs keys are input handles of a definition (spec.input.state_words, "
                             f"object_rows, sequence), not {type(handle).__name__}")
         if not isinstance(provider, (PreviousObservation, TransitionRecorder, ExternalInput)):
