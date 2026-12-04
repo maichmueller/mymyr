@@ -27,7 +27,8 @@ from test_rl_table import MASK_SETS, ROT, SETS, env_arrays, gpu_device, host_rol
 torch = pytest.importorskip("torch")
 rt = pytest.importorskip("mymyr.rl.torch")
 
-FIELDS = [f for f in rt.StepResult._fields if f not in ("obs", "final_obs", "actions", "action_visited")]  # the tensors
+FIELDS = [f for f in rt.StepResult._fields
+          if f not in ("obs", "final_obs", "actions", "action_visited", "inputs", "final_inputs")]  # the tensors
 CFG = dict(max_steps=6, goal_reward=1.0, dead_end="no_successors", dead_end_reward=-2.0)
 
 
@@ -403,7 +404,8 @@ def test_jax_scan_with_command_buffers_equals_without(name, path, tmp_path):
     for mode, a in runs.items():
         assert bool(a["gpu_fast"]) == (path == "auto"), mode
     keys = sorted(k[4:] for k in runs["off"] if k.startswith("cpu_") and k != "cpu_fast")
-    assert len(keys) == len(rj.EnvState._fields) + 2 * 14  # the final state's leaves, then two scans of 14 outputs
+    # the final state's leaves (one per field; no input providers, so ``inputs`` has none), then two scans of 14
+    assert len(keys) == len(rj.EnvState._fields) - 1 + 2 * 14
     for mode, a in runs.items():
         for k in keys:
             if k not in ("06", "07"):  # counts, views: the device cache ([N, 0] on the CPU)
