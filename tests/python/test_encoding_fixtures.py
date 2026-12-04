@@ -56,6 +56,12 @@ def test_the_device_encoder_gives_the_fixtures_in_a_fresh_process():
     check_in_child("cuda", env={**os.environ, "JAX_PLATFORMS": "cpu"})
 
 
+def test_the_device_encoder_gives_the_fixtures_with_the_history_as_declarations():
+    if not gpu_visible() or importlib.util.find_spec("torch") is None:
+        pytest.skip("no visible CUDA device (set CUDA_VISIBLE_DEVICES) or no torch")
+    check_in_child("cuda", env={**os.environ, "JAX_PLATFORMS": "cpu"}, history="declarations")
+
+
 def test_jax_on_the_gpu_gives_the_fixtures_in_a_fresh_process():
     if not gpu_visible() or importlib.util.find_spec("jax") is None:
         pytest.skip("no visible CUDA device (set CUDA_VISIBLE_DEVICES) or no JAX")
