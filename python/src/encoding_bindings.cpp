@@ -21,6 +21,7 @@
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/optional.h>
+#include <nanobind/stl/pair.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/vector.h>
 
@@ -1080,6 +1081,33 @@ void define_schema_properties(nb::class_<Py>& cls, SchemaOf schema_of)
                 return std::vector<std::string>(names.begin(), names.end());
             },
             "The target groups: the group code of a target is its index.")
+        .def_prop_ro(
+            "target_group_roles",
+            [schema_of](const Py& self)
+            {
+                const encoding::EncodingSchema& schema = schema_of(self);
+                std::vector<std::pair<int, int>> out;
+                for (usize g = 0; g < schema.target_group_names().size(); ++g)
+                {
+                    const auto [entity, slot] = schema.target_roles(static_cast<u8>(g));
+                    out.emplace_back(entity, slot);
+                }
+                return out;
+            },
+            "The entity role and the slot role of the targets of each target group, as (index into "
+            "entity_role_names, index into slot_role_names), indexed by group code.")
+        .def_prop_ro(
+            "relation_members",
+            [schema_of](const Py& self)
+            {
+                const encoding::EncodingSchema& schema = schema_of(self);
+                std::vector<std::string> out;
+                for (u32 id = 0; id < schema.num_relations(); ++id)
+                    out.emplace_back(schema.member_name(id));
+                return out;
+            },
+            "The domain name of each relation's predicate, action schema or numeric function (an action relation "
+            "`name#arity` has the schema name); '' for a relation of none of them.")
         .def_prop_ro(
             "custom", [schema_of](const Py& self) { return schema_of(self).custom(); },
             "Whether the schema binds a relation definition that is not an unchanged preset (EncodingSpec): its "

@@ -379,6 +379,15 @@ public:
     [[nodiscard]] std::span<const std::string_view> entity_role_names() const noexcept { return m_entity_role_names; }
     [[nodiscard]] std::span<const std::string_view> slot_role_names() const noexcept { return m_slot_role_names; }
     [[nodiscard]] std::span<const std::string_view> target_group_names() const noexcept { return m_target_group_names; }
+    /// The entity role and the slot role of the targets of the target group with code `group`: of goal targets Goal
+    /// and GoalTarget, of subgoal targets Subgoal and SubgoalTarget, of ground actions Action and Action, of history
+    /// targets HistoryTarget and HistoryTarget, of horizon states State and State, and of a group `g` of a definition
+    /// the codes of `g_target` and `g_target_slot`.
+    [[nodiscard]] std::pair<u8, u8> target_roles(u8 group) const;
+    /// The domain name of a relation's predicate, action schema or numeric function, the name a description of its
+    /// tuples uses (an action relation `name#arity` has the schema name); empty for a relation of none of them (the
+    /// order of the history steps, a definition's relations over its inputs).
+    [[nodiscard]] std::string_view member_name(u32 id) const { return m_member_names.at(id); }
 
     /// Whether a batch of this schema omits `entity_role` and `entity_ref`: the options say `entity_arrays = auto` and
     /// configure nothing that makes an entity of another role than object or auxiliary: no target sources, no predicate
@@ -474,6 +483,7 @@ private:
     std::vector<std::string> m_role_storage;  // the custom role names
     std::vector<std::string_view> m_entity_role_names, m_slot_role_names, m_target_group_names;
     std::vector<Relation> m_relations;
+    std::vector<std::string> m_member_names;  // per relation: member_name
     std::vector<SlotRole> m_roles;
     std::vector<u32> m_role_offsets;
     std::vector<i32> m_schema_relation;

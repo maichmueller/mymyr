@@ -547,6 +547,11 @@ void SchemaBuilder::assemble(EncodingSchema& target, const DomainSignature& doma
     {
         schema->m_roles.insert(schema->m_roles.end(), entry.roles.begin(), entry.roles.end());
         schema->m_role_offsets.push_back(static_cast<u32>(schema->m_roles.size()));
+        const Relation& r = entry.relation;
+        schema->m_member_names.emplace_back(r.predicate >= 0  ? domain.predicates[static_cast<u32>(r.predicate)].name
+                                            : r.schema >= 0   ? domain.schemas[static_cast<u32>(r.schema)].name
+                                            : r.function >= 0 ? domain.functions[static_cast<u32>(r.function)].name
+                                                              : std::string());
         schema->m_relations.push_back(std::move(entry.relation));
     }
     for (const auto& action : domain.schemas)
@@ -752,6 +757,25 @@ void SchemaBuilder::set_role_names(EncodingSchema& schema)
     }
 }
 
+std::pair<u8, u8> EncodingSchema::target_roles(u8 group) const
+{
+    const auto pair = [](EntityRole entity, SlotRole slot)
+    { return std::pair<u8, u8>{static_cast<u8>(entity), static_cast<u8>(slot)}; };
+    switch (group)
+    {
+    case static_cast<u8>(TargetGroup::Goal): return pair(EntityRole::Goal, SlotRole::GoalTarget);
+    case static_cast<u8>(TargetGroup::Subgoal): return pair(EntityRole::Subgoal, SlotRole::SubgoalTarget);
+    case static_cast<u8>(TargetGroup::Action): return pair(EntityRole::Action, SlotRole::Action);
+    case static_cast<u8>(TargetGroup::History): return pair(EntityRole::HistoryTarget, SlotRole::HistoryTarget);
+    case static_cast<u8>(TargetGroup::State): return pair(EntityRole::State, SlotRole::State);
+    default: break;
+    }
+    const std::string name(m_target_group_names.at(group));
+    const auto code = [](std::span<const std::string_view> names, const std::string& role)
+    { return static_cast<u8>(std::ranges::find(names, role) - names.begin()); };
+    return {code(m_entity_role_names, name + "_target"), code(m_slot_role_names, name + "_target_slot")};
+}
+
 SlotGroup slot_group(const FlatOptions& options, ProjectionKind kind, u32 arity)
 {
     SlotGroup group;
@@ -776,13 +800,10 @@ struct TargetCodes
 };
 TargetCodes target_codes(const EncodingSchema& schema, const std::string& group)
 {
-    if (group == "history")
-        return {static_cast<u8>(TargetGroup::History), static_cast<u8>(EntityRole::HistoryTarget),
-                SlotRole::HistoryTarget};
-    const auto code = [](std::span<const std::string_view> names, std::string_view name)
-    { return static_cast<u8>(std::ranges::find(names, name) - names.begin()); };
-    return {code(schema.target_group_names(), group), code(schema.entity_role_names(), group + "_target"),
-            static_cast<SlotRole>(code(schema.slot_role_names(), group + "_target_slot"))};
+    const auto names = schema.target_group_names();
+    const u8 code = static_cast<u8>(std::ranges::find(names, group) - names.begin());
+    const auto [entity_role, slot_role] = schema.target_roles(code);
+    return {code, entity_role, static_cast<SlotRole>(slot_role)};
 }
 
 /// Whether domain predicate `p` is a member of a predicate family with filter `f`.

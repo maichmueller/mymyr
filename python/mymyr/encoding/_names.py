@@ -14,13 +14,20 @@ A batch stores no names. The naming rules, per entity role:
 - a predicate virtual node is ``predicate:<name>`` after the predicate of its key relation (``entity_ref``);
 - a state entity of a horizon graph is ``target:<k>``, with ``k`` its ``entity_ref``: the node's index in its graph (the
   root is ``target:0``; under the ``exclude`` root policy the graph has no entity for the root, and the root's relations
-  are the plain ones).
+  are the plain ones);
+- an entity of a collection of a relation definition is ``<collection>#<i>``, with ``i`` its position among the graph's
+  entities of that collection, counted from 0;
+- a target of a target group of a relation definition is named like a history target: after the collection entities
+  of the tuple it is the target of, then the tuple's literal or action, ``step#0:[-](on c b)``, ``step#0:(drive t a
+  b)`` (a tuple of neither is ``<relation>(<objects>)``).
+
+The names come from the schema's metadata of each relation (its sign, goal level, predicate or action schema name and
+slot roles) and of the target groups, never from a relation's display name.
 
 With shared statics (``statics="shared"``) the static relations of a graph are read from the static block of its
 instance, whose ids are graph-local.
 """
 
-import re
 from dataclasses import dataclass
 
 import numpy as np
@@ -28,13 +35,9 @@ import numpy as np
 from mymyr._core._encoding import FlatBatch
 from mymyr.encoding._device import DeviceFlatBatch, _Host
 
-_TARGET_RELATION = re.compile(r"^\[([+-])\](.+?)(\[g\]|\[sg\]|\[ssg\]|\[sssg\]|\[hist\])$")
-_HISTORY_ACTION_RELATION = re.compile(r"^([^\[\]#]+)(?:#\d+)?\[hist\]$")
-_DECORATION = re.compile(r"^(?:\[[+-]\])?(.+?)(?:\[[a-z+\-]+\])*$")
-
 _OBJECT, _PREDICATE_VIRTUAL, _STATE, _AUXILIARY = 0, 1, 7, 8
-_ARGUMENT_SLOT, _PREDICATE_SLOT, _ACTION_SLOT, _GOAL_TARGET_SLOT = 0, 1, 3, 4
-_SUBGOAL_TARGET_SLOT, _HISTORY_TARGET_SLOT, _HISTORY_SLOT = 5, 6, 7
+_ARGUMENT_SLOT, _PREDICATE_SLOT, _ACTION_SLOT, _HISTORY_SLOT, _AUXILIARY_SLOT = 0, 1, 3, 7, 8
+_GOAL_GROUP, _SUBGOAL_GROUP, _ACTION_GROUP, _STATE_GROUP = 0, 1, 2, 4
 
 
 @dataclass(frozen=True)
@@ -100,16 +103,17 @@ def _check(encoder, batch, graph):
     return graph
 
 
-def _base_predicate(relation):
-    return _DECORATION.match(relation).group(1)
-
-
 class _Graph:
     """The arrays of one graph of a batch, as NumPy."""
 
     def __init__(self, encoder, batch, graph):
         schema = batch.schema
         self.names = schema.relation_names
+        self.members = schema.relation_members
+        self.signs = schema.relation_signs
+        self.levels = schema.relation_levels
+        self.schemas = schema.relation_schemas
+        self.target_roles = schema.target_group_roles
         self.arities = schema.relation_arities
         self.slot_roles = schema.relation_slot_roles
         self.entity_role_names = schema.entity_role_names
@@ -191,47 +195,61 @@ def _argument_names(graph, relation, local, objects):
     return [objects[int(graph.ref[int(e)])] for e, role in zip(row, roles) if role == _ARGUMENT_SLOT]
 
 
+def _label(graph, relation, local, row, objects, names, collection_slots, suffix):
+    """The name of the target of a tuple: the names of the tuple's collection entities, then its literal or action."""
+    members = [graph.members[relation]] + _argument_names(graph, relation, local, objects)
+    if graph.schemas[relation] >= 0:
+        body = f"({' '.join(members)})"
+    elif graph.signs[relation] != 0 and graph.members[relation]:
+        body = f"[{'+' if graph.signs[relation] > 0 else '-'}]({' '.join(members)}){suffix}"
+    else:
+        body = f"{graph.names[relation]}({' '.join(members[1:])})"
+    roles = graph.slot_roles[relation]
+    return "".join(f"{names[int(row[p])]}:" for p, role in enumerate(roles) if role in collection_slots) + body
+
+
 def _names(encoder, batch, graph):
     g = _Graph(encoder, batch, graph)
     objects = _tasks_of(encoder)[g.task_id].objects
     names = [None] * len(g.role)
+    target_entities = {entity for entity, _ in g.target_roles}
+    collected = {}  # the entities of each collection of a definition named so far
     for i, (role, ref) in enumerate(zip(g.role.tolist(), g.ref.tolist())):
         if role == _OBJECT:
             names[i] = objects[ref]
         elif role == _AUXILIARY:
             names[i] = g.entity_role_names[_AUXILIARY]
         elif role == _PREDICATE_VIRTUAL:
-            names[i] = f"predicate:{_base_predicate(g.names[ref])}"
+            names[i] = f"predicate:{g.members[ref]}"
         elif role == _STATE:
             names[i] = f"target:{ref}"
+        elif role > _AUXILIARY and role not in target_entities:
+            position = collected.get(role, 0)
+            collected[role] = position + 1
+            names[i] = f"{g.entity_role_names[role]}#{position}"
     if g.history_entities is not None:
         for step, (entity, dt) in enumerate(zip(g.history_entities.tolist(), g.history_dt.tolist())):
             names[entity - g.begin] = f"history:{dt}#{step}"
-    # goal, subgoal, history target and action entities are the target of the tuple they stand for
-    for relation, name in enumerate(g.names):
-        roles = g.slot_roles[relation]
-        target = next((r for r in (_GOAL_TARGET_SLOT, _SUBGOAL_TARGET_SLOT, _HISTORY_TARGET_SLOT) if r in roles), None)
-        action = _HISTORY_ACTION_RELATION.match(name)
-        if target is not None and action is not None:
-            # the history target of a step's action
-            position, step = roles.index(target), roles.index(_HISTORY_SLOT)
+    # goal, subgoal, history and a definition's targets are named after the tuple they are the target of, the entities
+    # of ground actions after their action tuple
+    target_slots = {
+        slot: group for group, (_, slot) in enumerate(g.target_roles) if group not in (_ACTION_GROUP, _STATE_GROUP)
+    }
+    collection_slots = {_HISTORY_SLOT} | {
+        role for roles in g.slot_roles for role in roles if role > _AUXILIARY_SLOT and role not in target_slots
+    }
+    for relation, roles in enumerate(g.slot_roles):
+        target = next((p for p, role in enumerate(roles) if role in target_slots), None)
+        if target is not None:
+            group, level = target_slots[roles[target]], g.levels[relation]
+            suffix = f"[{'s' * level}g]" if group in (_GOAL_GROUP, _SUBGOAL_GROUP) and level >= 0 else ""
             for local, row in enumerate(g.tuples(relation)):
-                label = f"({' '.join([action.group(1)] + _argument_names(g, relation, local, objects))})"
-                names[int(row[position])] = f"{names[int(row[step])]}:{label}"
-        elif target is not None:
-            position = roles.index(target)
-            sign, predicate, suffix = _TARGET_RELATION.match(name).groups()
-            for local, row in enumerate(g.tuples(relation)):
-                literal = f"[{sign}]({' '.join([predicate] + _argument_names(g, relation, local, objects))})"
-                if target == _HISTORY_TARGET_SLOT:
-                    names[int(row[position])] = f"{names[int(row[roles.index(_HISTORY_SLOT)])]}:{literal}"
-                else:
-                    names[int(row[position])] = f"{literal}{suffix}"
+                names[int(row[target])] = _label(g, relation, local, row, objects, names, collection_slots, suffix)
         elif _ACTION_SLOT in roles:
             position = roles.index(_ACTION_SLOT)
-            schema = name.partition("#")[0]
             for local, row in enumerate(g.tuples(relation)):
-                names[int(row[position])] = f"({' '.join([schema] + _argument_names(g, relation, local, objects))})"
+                label = " ".join([g.members[relation]] + _argument_names(g, relation, local, objects))
+                names[int(row[position])] = f"({label})"
     unnamed = [i for i, name in enumerate(names) if name is None]
     if unnamed:
         raise ValueError(f"mymyr: encoding: no naming rule for the entities {unnamed} of graph {graph} (roles "
