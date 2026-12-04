@@ -36,6 +36,9 @@ class EnvState(NamedTuple):
         visited: uint32 [N, 2H], low/high halves of the per-episode hash table ([N, 0] when disabled).
         visited_count: int32 [N], stored hashes per row; H denotes overflow.
         visited_status: int32 [N], sticky bit 0 once a row's table overflowed ([N, 0] when disabled).
+        inputs: the state of the input providers attached with ``obs_inputs`` (an ``InputState``: the current
+            states' staged words and step counters, the previous observations' words, the recorders' rings, heads,
+            counts and clocks; ``()`` without providers).
 
     Every array leads with the environment rows, so a state can be split and joined by rows (``x[idx]``,
     ``jnp.concatenate``).
@@ -58,6 +61,7 @@ class EnvState(NamedTuple):
     visited: Any
     visited_count: Any
     visited_status: Any
+    inputs: Any = ()
 
 
 class Observation(NamedTuple):
@@ -65,7 +69,8 @@ class Observation(NamedTuple):
     successor slots is ``arange(K) < count``), the instance [N], the per-env goal masks ([N, 2 words], or [N, 0]
     without goals=True) and whether the state is a goal already (bool [N]: a reset into a solved state, or a goal mask
     that holds; the next step absorbs it). With an ``observation`` encoder, ``encoding`` is the encoding of the rows (a
-    ``mymyr.encoding.jax.JaxFlatBatch``); None without one."""
+    ``mymyr.encoding.jax.JaxFlatBatch``); None without one. ``inputs`` holds the arrays of the input providers
+    (``obs_inputs``) the rows are encoded with, ``{input name: arrays}`` (None without providers)."""
 
     state: Any
     count: Any
@@ -74,6 +79,7 @@ class Observation(NamedTuple):
     goal_neg: Any
     at_goal: Any
     encoding: Any = None
+    inputs: Any = None
 
 
 class SuiteObservation(NamedTuple):
@@ -291,6 +297,7 @@ class Env:
         obs_capacities: Optional[dict] = None,
         obs_actions: bool = False,
         track_visited: bool | int = False,
+        obs_inputs: Any = None,
     ) -> None:
         numeric = _numeric(table)
         self.sampler = _instance_sampler(sampler, _num_instances(table))
@@ -340,6 +347,28 @@ class Env:
         if self.observation_encoders is not None and len(self.observation_encoders) > 1:
             self._domain_of = np.asarray(table.domain_of, np.int32)
             self._local_ids = np.asarray(table.local_ids, np.int32)
+        from mymyr.rl._inputs import attach, needs_labels
+
+        from ._inputs import JaxInputs
+
+        attachments = attach(obs_inputs, self.observation_encoders, device=str(self.device), words_dtype="uint32")
+        self._inputs = (JaxInputs(attachments, self.words, self.label_width, self.native.autoreset and final_state)
+                        if attachments else None)
+        if self._inputs is not None and self.observation_encoders is not None and len(self.observation_encoders) > 1:
+            raise ValueError("mymyr: obs_inputs with an observation encoder per domain: definition inputs are encoded "
+                             "over a table here")
+        # a recorder of actions needs the step's bindings
+        self._labels = labels or needs_labels(attachments)
+
+    @property
+    def input_attachments(self) -> tuple:
+        """The input providers attached with ``obs_inputs`` (``mymyr.rl.Attachment`` records, by input name)."""
+        return () if self._inputs is None else self._inputs.attachments
+
+    @property
+    def input_bytes_per_env(self) -> int:
+        """The bytes the attached input providers keep per environment (``mymyr.rl.bytes_per_env``; 0 without)."""
+        return 0 if self._inputs is None else self._inputs.nbytes_per_env
 
     def __repr__(self) -> str:
         return f"mymyr.rl.jax.Env({self.native!r}, device={self.device})"
@@ -390,15 +419,28 @@ class Env:
                 )
         return jnp.asarray(ids).astype(jnp.int32)
 
-    def observation(self, state: EnvState) -> Observation:
-        """The observation of ``state`` (with its encoding, given an observation encoder)."""
+    def observation(self, state: EnvState, *, inputs: Optional[Any] = None) -> Observation:
+        """The observation of ``state`` (with its encoding, given an observation encoder, and its providers' arrays).
+        ``inputs``: the arrays of external inputs ({input handle or name: arrays})."""
+        arrays = self._input_arrays(state.inputs, inputs)
         return Observation(state.states, state.count, state.task_id, state.goal_pos, state.goal_neg, state.at_goal,
-                           self.encode(state.states, state.task_id, state.goal_pos, state.goal_neg))
+                           self.encode(state.states, state.task_id, state.goal_pos, state.goal_neg, arrays), arrays)
 
-    def encode(self, states: Any, task_ids: Any, goal_pos: Any = None, goal_neg: Any = None) -> Any:
+    def _input_arrays(self, provided: Any, inputs: Optional[Any], final: Any = None) -> Optional[dict]:
+        if self._inputs is None:
+            if inputs:
+                raise ValueError("mymyr: inputs= are the arrays of external inputs attached with obs_inputs")
+            return None
+        from ._inputs import external_inputs
+
+        return self._inputs.arrays(provided, external_inputs(inputs), final)
+
+    def encode(self, states: Any, task_ids: Any, goal_pos: Any = None, goal_neg: Any = None,
+               inputs: Optional[dict] = None) -> Any:
         """The encoding of rows (uint32 [N, 2 row_words]) of the instances ``task_ids`` with the observation encoders,
-        the goal relations from the goal masks with goals=True: a ``JaxFlatBatch`` over a table, a
-        :class:`SuiteObservation` over a suite of several domains; None without an encoder."""
+        the goal relations from the goal masks with goals=True, the definition's inputs from ``inputs`` ({input
+        name: arrays}): a ``JaxFlatBatch`` over a table, a :class:`SuiteObservation` over a suite of several domains;
+        None without an encoder."""
         encoders = self.observation_encoders
         if encoders is None:
             return None
@@ -406,8 +448,14 @@ class Env:
 
         with self._dev():
             if len(encoders) == 1:
+                extra = {}
+                if inputs:
+                    from mymyr.rl._inputs import encoder_inputs
+
+                    encoding_jax.register(encoders[0])  # refuses a definition the JAX encoder cannot execute
+                    extra["inputs"] = encoder_inputs(encoders[0], inputs)
                 return encoding_jax.encode(encoders[0], states, task_ids, goals=self._obs_goal_pair(0, goal_pos, goal_neg),
-                                           capacities=self._obs_caps(0, states.shape[0]))
+                                           capacities=self._obs_caps(0, states.shape[0]), **extra)
             return self._encode_suite(encoding_jax, states, task_ids, goal_pos, goal_neg)
 
     def _obs_goal_pair(self, d: int, goal_pos: Any, goal_neg: Any) -> Optional[tuple]:
@@ -460,11 +508,14 @@ class Env:
         first_env: int = 0,
         goal_pos: Optional[Any] = None,
         goal_neg: Optional[Any] = None,
+        inputs: Optional[Any] = None,
     ) -> tuple[EnvState, Observation]:
         """Environments at initial states, with env ids ``first_env + i`` and zero action draw counters. ``task_ids``:
         int32 [N] explicit instances, or an int N (sample N instances with ``key``; None means seed 0). ``sampler=None``
         disables sampling and an int N then starts instance 0. ``goal_pos`` / ``goal_neg`` [N, 2 words] (goals=True)
-        set the goals (default: the instances'). The key and counters are retained in the functional state."""
+        set the goals (default: the instances'). The key and counters are retained in the functional state. The
+        input providers start every environment (``previous`` = its state, empty rings); ``inputs`` gives the arrays of
+        external inputs for the observation."""
         if isinstance(task_ids, (int, np.integer)):
             n, first_env = _env_range(task_ids, first_env)
             env_id = jnp.arange(first_env, first_env + n, dtype=jnp.uint32)
@@ -508,7 +559,10 @@ class Env:
                 states=states, steps=steps, count=count, counts=counts, views=views, goal_pos=gpos, goal_neg=gneg,
                 at_goal=at_goal, visited=visited, visited_count=visited_count, visited_status=visited_status,
             )
-        return state, self.observation(state)
+        if self._inputs is not None:
+            with self._dev():
+                state = state._replace(inputs=self._inputs.init(state.states, state.steps, state.task_id))
+        return state, self.observation(state, inputs=inputs)
 
     def reset_where(
         self,
@@ -519,11 +573,13 @@ class Env:
         key: Any = None,
         goal_pos: Optional[Any] = None,
         goal_neg: Optional[Any] = None,
+        inputs: Optional[Any] = None,
     ) -> tuple[EnvState, Observation]:
         """Resets the environments with ``mask[i]`` (bool [N]) to sampled instances (steps 0; action draw counters
         and env ids kept). ``task_ids`` [N] overrides sampling; sampler=None keeps the instances. ``key`` reseeds only
         reset rows, restarting their sampling counters. Otherwise the retained sampling keys are used, independent
-        of action keys. ``goal_pos`` / ``goal_neg`` [N, 2 words] set their goals (default: their instances')."""
+        of action keys. ``goal_pos`` / ``goal_neg`` [N, 2 words] set their goals (default: their instances'). The input
+        providers of the reset rows start over; ``inputs`` gives the arrays of external inputs."""
         m = jnp.asarray(mask, jnp.bool_)
         sampling_seed = state.sampling_seed if key is None else jnp.broadcast_to(key_seed(key), state.sampling_seed.shape)
         reset_counts = state.reset_counts if key is None else jnp.where(m, jnp.uint32(0), state.reset_counts)
@@ -548,7 +604,10 @@ class Env:
             reset_counts=reset_counts + m.astype(jnp.uint32),
             sampling_seed=jnp.where(m[:, None], sampling_seed, state.sampling_seed),
         )
-        return s, self.observation(s)
+        if self._inputs is not None:
+            with self._dev():
+                s = s._replace(inputs=self._inputs.clear(state.inputs, m, states, steps, ids))
+        return s, self.observation(s, inputs=inputs)
 
     def clear_visited(self, state: EnvState, mask: Any = None) -> EnvState:
         """Clears selected histories and inserts their current states, retaining the sticky overflow status.
@@ -570,15 +629,21 @@ class Env:
     def refresh(self, state: EnvState) -> EnvState:
         """Recomputes the successor counts, the device cache and ``at_goal`` of states, task ids or goal masks the
         caller wrote into ``state``. Goal masks stay in the current instance's slot layout; bits outside its fluent
-        slots raise an FFI error on the CPU or set a device error reported by :meth:`check_errors`."""
+        slots raise an FFI error on the CPU or set a device error reported by :meth:`check_errors`. The input providers
+        of rows whose task id changed start over."""
         with self._dev():
             count, counts, views, at_goal = _ffi.env_refresh(
                 self.handle, state.states, state.task_id, state.counts, state.views, state.goal_pos, state.goal_neg
             )
-        return state._replace(count=count, counts=counts, views=views, at_goal=at_goal)
+        s = state._replace(count=count, counts=counts, views=views, at_goal=at_goal)
+        if self._inputs is not None:
+            with self._dev():
+                s = s._replace(inputs=self._inputs.refresh(state.inputs, state.states, state.steps, state.task_id))
+        return s
 
     def step(
-        self, key: Any, state: EnvState, action: Optional[Any] = None, *, next_task_ids: Optional[Any] = None
+        self, key: Any, state: EnvState, action: Optional[Any] = None, *, next_task_ids: Optional[Any] = None,
+        inputs: Optional[Any] = None,
     ) -> tuple[EnvState, Observation, Any, Any, Any, dict[str, Any]]:
         """One step of every environment: ``(state, obs, reward, terminated, truncated, info)``.
 
@@ -588,7 +653,14 @@ class Env:
         reached state is a goal), ``invalid`` (the action was outside [0, count)), ``schema`` [N] and ``binding``
         [N, L] (the action's label, objects of the env's instance before the autoreset; -1 for no move; binding with
         labels=True). ``revisited`` bool [N] says whether the reached state was in the episode history before
-        this step (before autoreset; false for absorbing rows or disabled tracking)."""
+        this step (before autoreset; false for absorbing rows or disabled tracking).
+
+        Input providers (``obs_inputs``): the step's executed transitions (``schema`` >= 0) are appended to the rings
+        and the pre-step states become the previous observations; ``info["final_inputs"]`` (final_state=True) holds
+        the arrays of the final observation, which include the transition; then the autoreset rows start over, so the
+        observation after an autoreset has empty rings and previous = its state. The step's own FFI call updates them
+        (its pre-step columns are the states staged by the step, reset or refresh before). ``inputs`` gives the arrays
+        of external inputs for both observations."""
         n = state.states.shape[:-1]
         with self._dev():
             seed = jnp.broadcast_to(key_seed(key), (*n, 2))
@@ -617,11 +689,13 @@ class Env:
                 state.sampling_seed,
                 act,
                 nxt,
-                self.label_width if self.labels else None,
+                self.label_width if self._labels else None,
                 self.final_state,
+                *(() if self._inputs is None else (
+                    self._inputs.operands(state.inputs), self._inputs.capacities, self._inputs.results(n))),
             )
         (states, task_id, steps, draws, count, counts, views, gpos, gneg, at_goal, visited, visited_count, visited_status,
-         reset_counts, reward, terminated, truncated, goal, invalid, schema, binding, final, revisited) = outs  # fmt: skip
+         reset_counts, reward, terminated, truncated, goal, invalid, schema, binding, final, revisited) = outs[:23]  # fmt: skip
         s = state._replace(
             states=states, task_id=task_id, steps=steps, draws=draws, count=count, counts=counts, views=views,
             goal_pos=gpos, goal_neg=gneg, reset_counts=reset_counts, at_goal=at_goal,
@@ -634,10 +708,18 @@ class Env:
             info["final_state"] = final
         if not self.native.autoreset:
             info["no_autoreset"] = ()
-        obs = self.observation(s)
+        final_inputs = None
+        if self._inputs is not None:
+            provided, final_views = self._inputs.unpack(state.inputs, outs[23:])
+            if final_views is not None:
+                final_inputs = self._input_arrays(provided, inputs, final_views)
+            s = s._replace(inputs=provided)
+        obs = self.observation(s, inputs=inputs)
+        if self.final_state and self._inputs is not None:
+            info["final_inputs"] = final_inputs if self.native.autoreset else obs.inputs
         if self.final_state and self.observation_encoders is not None:
             # the reached states in the instances and goals before the step (the observation without autoreset)
-            info["final_obs"] = (self.encode(final, state.task_id, state.goal_pos, state.goal_neg)
+            info["final_obs"] = (self.encode(final, state.task_id, state.goal_pos, state.goal_neg, final_inputs)
                                  if self.native.autoreset else obs.encoding)
         return s, obs, reward, terminated, truncated, info
 

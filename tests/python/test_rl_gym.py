@@ -632,6 +632,140 @@ def test_graph_and_bits_observations_match_their_sources():
         mg.Env(rl.TaskSuite.group([table("blocks")[0], table("gripper")[0]]), observation="graph")
 
 
+def rollout_table():
+    from test_rl_inputs import ROLLOUT
+
+    return rl.TaskTable.from_pddl(str(ROLLOUT / "domain.pddl"), [str(ROLLOUT / f"p0{k}.pddl") for k in (1, 2, 3)])
+
+
+def state_words(t, task_ids, states):
+    """The state words [N, t.words] of states of t's instances."""
+    out = np.zeros((len(states), t.words), np.uint64)
+    for k, (task_id, state) in enumerate(zip(task_ids, states, strict=True)):
+        row = np.asarray(t.tasks[int(task_id)].encode([state])[0], np.uint64)[: t.words]
+        out[k, : len(row)] = row
+    return out
+
+
+def assert_graph(obs, batch, keys=None):
+    """A graph observation holds the arrays of an encoder's batch (``keys``: only those)."""
+    expected = {k: v for k, v in batch.as_dict().items() if isinstance(v, np.ndarray)}
+    assert set(obs) == set(expected)
+    for key in expected if keys is None else keys:
+        np.testing.assert_array_equal(obs[key], expected[key], err_msg=key)
+
+
+@needs_gym
+@needs_frontend
+def test_graph_observations_of_a_definition_encode_the_providers_windows():
+    """observation="graph" with a relation definition (graph_options["spec"]) and its providers (graph_inputs): every
+    observation equals the encoding of the state with the plain arrays of the same window (the previous words and the
+    trace oldest first), with rings that wrap past the definition's keep_last, and lies in the observation space with
+    its collection arrays (offsets, batch-global entity ids, field values) and size words."""
+    from gymnasium.utils.env_checker import check_env
+    from mymyr import encoding
+    from mymyr.rl import gym as mg
+    from test_rl_inputs import Oracle, definition, explicit_inputs
+
+    t, capacity = rollout_table(), 3
+    spec, providers = definition(capacity=capacity)
+    encoder = encoding.FlatRelationEncoder(t, spec=spec, emit_counts=False, entity_arrays="auto")
+    env = mg.Env(t, observation="graph", graph_options={"spec": spec}, graph_inputs=providers, max_steps=8)
+    check_env(env, skip_render_check=True)
+    space = env.observation_space
+    assert {"step_offsets", "step_entity", "step_age", "step_clock", "step_stamp", "sizes"} <= set(space.spaces)
+    oracle = Oracle(1, capacity, False)
+    rng = np.random.default_rng(6)
+    seen = dict(wrapped=0, items=0, invalid=0)
+
+    def words():
+        return state_words(t, [env.task_id], [env.state])
+
+    def check(obs):
+        assert space.contains(obs)
+        inputs = explicit_inputs(spec, oracle.snapshot([0]), capacity, t.words)
+        assert_graph(obs, encoder.encode(words(), [env.task_id], inputs=inputs))
+        seen["items"] += len(obs["step_entity"])
+        seen["wrapped"] += int(env._inputs.arrays()["trace"].head[0] > 0)
+
+    obs, info = env.reset(seed=6)
+    oracle.reset([0], words())
+    check(obs)
+    for _ in range(60):
+        pre, pre_steps, absorbing = words(), info["steps"], info["is_goal"] or info["num_actions"] == 0
+        obs, _, terminated, truncated, info = env.step(int(rng.integers(0, info["num_actions"] + 1)))
+        schema = -1 if info["invalid"] or absorbing else 0  # a terminal state does not move
+        oracle.step([0], pre, [pre_steps], [schema], [(0,)], [False], words())
+        seen["invalid"] += info["invalid"]
+        check(obs)
+        if terminated or truncated:
+            obs, info = env.reset()
+            oracle.reset([0], words())
+            check(obs)
+    assert all(seen.values()), seen
+
+
+@needs_gym
+@needs_frontend
+@pytest.mark.parametrize("mode", ["next_step", "same_step"])
+def test_vector_graph_observations_of_a_definition_encode_the_providers_windows(mode):
+    """The vector environment's batched graphs with a relation definition and its providers: each step's batch equals
+    the encoding of the N states with the plain arrays of their windows and lies in the observation space; under
+    same_step a final observation lies in the single observation space and holds the collection of its window (which
+    does not depend on the final state)."""
+    from mymyr import encoding
+    from mymyr.rl import gym as mg
+    from test_rl_inputs import Oracle, definition, explicit_inputs
+
+    t, capacity, n = rollout_table(), 3, 5
+    spec, providers = definition(capacity=capacity)
+    encoder = encoding.FlatRelationEncoder(t, spec=spec, emit_counts=False, entity_arrays="auto")
+    env = mg.VectorEnv(t, n, observation="graph", graph_options={"spec": spec}, graph_inputs=providers, max_steps=6,
+                       autoreset_mode=mode)
+    same = mode == "same_step"
+    oracle = Oracle(n, capacity, same)
+    rng = np.random.default_rng(7)
+    seen = dict(items=0, done=0, final=0)
+
+    def words():
+        return state_words(t, env.task_ids, env.states())
+
+    def encode(snapshot, rows, task_ids):
+        return encoder.encode(rows, task_ids, inputs=explicit_inputs(spec, snapshot, capacity, t.words))
+
+    obs, info = env.reset(seed=7)
+    oracle.reset(range(n), words())
+    pending = np.zeros(n, np.bool_)
+    for _ in range(40):
+        assert env.observation_space.contains(obs)
+        assert_graph(obs, encode(oracle.snapshot(range(n)), words(), env.task_ids))
+        seen["items"] += len(obs["step_entity"])
+        pre, pre_steps, pre_ids = words(), info["steps"].copy(), env.task_ids.copy()
+        absorbing = info["is_goal"] | (info["num_actions"] == 0)
+        obs, _, terminated, truncated, info = env.step(rng.integers(0, info["num_actions"] + 1))
+        done = terminated | truncated
+        moving = np.flatnonzero(~pending)
+        schema = np.where(info["invalid"] | absorbing, -1, 0)  # a terminal state does not move
+        expected = oracle.step(moving.tolist(), pre[moving], pre_steps[moving], schema[moving],
+                               np.zeros((len(moving), 1), np.int32), done[moving], words()[moving])
+        oracle.reset(np.flatnonzero(pending).tolist(), words()[pending])
+        if same:
+            for k, i in enumerate(moving.tolist()):
+                if not done[i]:
+                    continue
+                final = info["final_obs"][i]
+                assert env.single_observation_space.contains(final)
+                keys = [key for key in final if key.startswith("step_")]
+                assert_graph(final, encode([expected[k]], pre[i : i + 1], pre_ids[i : i + 1]), keys)
+                seen["final"] += len(final["step_entity"])
+        else:
+            pending = done
+            seen["final"] += int(done.sum())
+        seen["done"] += int(done.sum())
+    assert all(seen.values()), seen
+    env.close()
+
+
 @needs_gym
 @needs_frontend
 def test_index_and_ground_actions():

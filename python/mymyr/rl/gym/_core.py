@@ -401,47 +401,121 @@ class BitsObserver:
 
 
 _GRAPH_DEFAULTS = {"goal_derivations": (), "include_actions": False, "emit_counts": False, "entity_arrays": "auto"}
+# the defaults that are physical options, which an encoder of a relation definition (spec=) takes
+_GRAPH_PHYSICAL = ("emit_counts", "entity_arrays")
 # per-graph arrays of the encoder's batch and their sizes per graph (n graphs: n * size, plus one for the offsets)
 _GRAPH_FIXED = {"task_ids": 1, "num_objects": 1, "entity_offsets": 1, "relation_offsets": "R", "relation_arg_offsets": "R"}
 _GRAPH_VARIABLE = ("entity_role", "entity_ref", "relation_args")
 
 
+def _input_extents(definition: dict, attachments: tuple, probe: dict) -> dict[str, Optional[int]]:
+    """The extent of each object-rows and sequence input of a definition (``spec.to_dict()``), as capacity_bounds'
+    ``input_shapes`` takes it: a recorder's capacity, the K or H of an external producer's arrays (``probe``: the
+    arrays of one row), 0 for an optional input without a provider and None where the arrays do not say."""
+    from mymyr.rl._inputs import Trace, TransitionRecorder
+
+    providers = {a.name: a.provider for a in attachments}
+    out: dict[str, Optional[int]] = {}
+    for record in definition["inputs"]:
+        name, kind = record["name"], record["kind"]
+        if kind == "state_words":
+            continue
+        provider = providers.get(name)
+        if provider is None:
+            out[name] = 0
+        elif isinstance(provider, TransitionRecorder):
+            out[name] = provider.capacity
+        elif kind == "object_rows":
+            out[name] = int(np.shape(probe[name][1])[1])
+        else:
+            value = probe[name]
+            columns = (list(value.fields.values()) + [value.words, value.schema, value.binding]
+                       if isinstance(value, Trace) else list(value[1].values()))  # fmt: skip
+            shapes = [np.shape(c) for c in columns if c is not None and np.ndim(c) >= 2]
+            out[name] = int(shapes[0][1]) if shapes else None
+    return out
+
+
 class GraphObserver:
     """Relational graphs of rows through mymyr.encoding: the arrays of the encoder's FlatBatch as a dict (one graph
-    per row; the scalars of ``as_dict`` are left out)."""
+    per row; the scalars of ``as_dict`` are left out). With ``options["spec"]`` (a relation definition) the inputs of
+    the definition come from the providers ``inputs`` ({input handle: provider}, see ``mymyr.rl.HostInputs``)."""
 
-    def __init__(self, problems: Problems, options: Optional[dict]) -> None:
+    def __init__(self, problems: Problems, options: Optional[dict], inputs: Optional[dict] = None) -> None:
         from mymyr.encoding import FlatRelationEncoder
+        from mymyr.rl._inputs import attach, probe_inputs
 
         if problems.numeric:
             raise ValueError("mymyr: graph observations need a classical task (the encoder refuses numeric fluents)")
         self.problems = problems
-        self.encoder = FlatRelationEncoder(problems.domain_table(), **{**_GRAPH_DEFAULTS, **(options or {})})
+        options = dict(options or {})
+        defaults = _GRAPH_DEFAULTS
+        if options.get("spec") is not None:
+            defaults = {k: v for k, v in _GRAPH_DEFAULTS.items() if k in _GRAPH_PHYSICAL}
+        self.encoder = FlatRelationEncoder(problems.domain_table(), **{**defaults, **options})
+        self.attachments = attach(inputs, [self.encoder])
         self.num_relations = int(self.encoder.num_relations)
-        probe = self.encoder.encode([problems.tasks[0].initial_state], [0])
+        task = problems.tasks[0]
+        initial: dict = {}
+        if self.attachments:  # the initial state with its providers' arrays at a reset
+            words = np.zeros((1, problems.words), np.uint64)
+            encoded = np.asarray(task.encode(task.initial_state), np.uint64)[: problems.words]
+            words[0, : len(encoded)] = encoded
+            initial = probe_inputs(self.attachments, words)
+            probe = self.observe(words, np.zeros(1, np.int32), initial, batch=True)
+        else:
+            probe = self.encoder.encode([task.initial_state], [0])
         arrays = {k: v for k, v in probe.as_dict().items() if isinstance(v, np.ndarray)}
         self.keys = tuple(arrays)
         self.dtypes = {k: v.dtype for k, v in arrays.items()}
-        max_objects = max(int(task.num_objects) for task in problems.tasks)
-        self.max_entities = max_objects + 1  # the auxiliary entity of the nullary atoms
+        self.sizes_shape = arrays["sizes"].shape if "sizes" in arrays else None
+        self.max_objects = max(int(task.num_objects) for task in problems.tasks)
+        self.max_entities = self.max_objects + 1  # the auxiliary entity of the nullary atoms
+        self.max_ref = self.max_objects - 1  # entity_ref: instance-local object ids (-1 for the auxiliary entity)
+        self.collection_entity: set[str] = set()
+        self.collection_values: set[str] = set()
+        self.collection_offsets: set[str] = set()
+        if options.get("spec") is not None:
+            definition = self.encoder.spec.to_dict()
+            extents = _input_extents(definition, self.attachments, initial)
+            # the entities of one graph (objects, the auxiliary entity and the collections' entities); entity_ref of
+            # a collection's entity is its item's index in the window of its sequence
+            bound = None
+            if None not in extents.values():
+                bound = self.encoder.capacity_bounds(problems.domain_table(), 1, actions=False,
+                                                     input_shapes=extents).get("entities")  # fmt: skip
+            self.max_entities = _INT32_MAX if bound is None else max(int(bound), self.max_entities)
+            self.max_ref = _INT32_MAX - 1 if bound is None else max([self.max_ref, *(h - 1 for h in extents.values())])
+            for collection in definition["collections"]:
+                name = collection["name"]
+                self.collection_offsets.add(f"{name}_offsets")
+                self.collection_entity.add(f"{name}_entity")
+                self.collection_values.update(f"{name}_{field['name']}" for field in collection["fields"])
 
     def _shape(self, key: str, n: int) -> tuple:
         if key == "relation_counts":
             return (n, self.num_relations)
+        if key in self.collection_offsets:
+            return (n + 1,)
         size = _GRAPH_FIXED[key]
         return (n * (self.num_relations if size == "R" else 1) + (1 if key.endswith("offsets") else 0),)
 
     def space(self, n: int = 1) -> spaces.Dict:
+        """The space of the observations of ``n`` rows (one graph per row). The entity ids of relation_args and of each
+        collection's ``<name>_entity`` are batch-global; a collection's field values ``<name>_<field>`` are any int32;
+        ``sizes`` (a definition's batch: its size words) has one shape for every ``n``."""
         out: dict[str, spaces.Space] = {}
         for key in self.keys:
             dtype = self.dtypes[key]
             high = np.iinfo(dtype).max if np.issubdtype(dtype, np.integer) else 1
-            if key in _GRAPH_VARIABLE:
+            if key in _GRAPH_VARIABLE or key in self.collection_entity or key in self.collection_values:
                 # Discrete elements: the stacked sequence's items are NumPy integer scalars, which Discrete takes
-                if key == "relation_args":  # batch-global entity ids
-                    item = spaces.Discrete(n * self.max_entities)
+                if key == "relation_args" or key in self.collection_entity:  # batch-global entity ids
+                    item = spaces.Discrete(min(n * self.max_entities, _INT32_MAX + 1))
                 elif key == "entity_ref":  # instance-local object ids, -1 for the auxiliary entity
-                    item = spaces.Discrete(self.max_entities, start=-1)
+                    item = spaces.Discrete(self.max_ref + 2, start=-1)
+                elif key in self.collection_values:
+                    item = spaces.Discrete(2 * (_INT32_MAX + 1), start=-(_INT32_MAX + 1))
                 else:
                     item = spaces.Discrete(int(high) + 1)
                 out[key] = spaces.Sequence(item, stack=True)
@@ -449,24 +523,38 @@ class GraphObserver:
                 # bounded by at least 1 so that a table of one instance does not give a degenerate Box
                 out[key] = spaces.Box(0, max(1, len(self.problems) - 1), (n,), dtype)
             elif key == "num_objects":
-                out[key] = spaces.Box(0, max(1, self.max_entities - 1), (n,), dtype)
+                out[key] = spaces.Box(0, max(1, self.max_objects), (n,), dtype)
+            elif key == "sizes":
+                out[key] = spaces.Box(0, high, self.sizes_shape, dtype)
             else:
                 out[key] = spaces.Box(0, min(high, _INT32_MAX), self._shape(key, n), dtype)
         return spaces.Dict(out)
 
-    def observe(self, rows: np.ndarray, task_ids: np.ndarray) -> dict:
-        batch = self.encoder.encode(rows[:, : self.problems.words], task_ids)
-        arrays = batch.as_dict()
+    def observe(self, rows: np.ndarray, task_ids: np.ndarray, inputs: Optional[dict] = None,
+                batch: bool = False) -> Any:
+        """The graphs of the rows; ``inputs``: the providers' arrays of the rows ({input name: arrays})."""
+        extra = {}
+        if inputs:
+            from mymyr.rl._inputs import encoder_inputs
+
+            extra["inputs"] = encoder_inputs(self.encoder, inputs)
+        out = self.encoder.encode(rows[:, : self.problems.words], task_ids, **extra)
+        if batch:
+            return out
+        arrays = out.as_dict()
         return {key: arrays[key] for key in self.keys}
 
 
-def make_observer(problems: Problems, mode: str, symbolic: dict, graph_options: Optional[dict]) -> Any:
+def make_observer(problems: Problems, mode: str, symbolic: dict, graph_options: Optional[dict],
+                  graph_inputs: Optional[dict] = None) -> Any:
+    if graph_inputs and mode != "graph":
+        raise ValueError("mymyr: graph_inputs are the input providers of graph observations (observation='graph')")
     if mode == "symbolic":
         return SymbolicObserver(problems, **symbolic)
     if mode == "bits":
         return BitsObserver(problems)
     if mode == "graph":
-        return GraphObserver(problems, graph_options)
+        return GraphObserver(problems, graph_options, graph_inputs)
     raise ValueError(f"mymyr: observation must be one of {OBSERVATION_MODES}, not {mode!r}")
 
 

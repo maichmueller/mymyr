@@ -1,0 +1,236 @@
+"""mymyr.rl.jax: the input providers of Env (``obs_inputs``) as leaves of EnvState against the independent model of
+the environment loop (test_rl_inputs.Oracle), on the CPU and, with a visible GPU, on the device: jitted steps,
+``lax.scan`` and ``vmap`` equal to the stepwise rollout, buffer donation, two rollouts branched from one state (a legal
+self-loop and an invalid action), partial resets and refreshes with reassigned task ids, autoresets into another
+domain and rings that wrap.
+
+    env CUDA_VISIBLE_DEVICES=0 JAX_PLATFORMS=cuda,cpu XLA_PYTHON_CLIENT_PREALLOCATE=false \\
+        .venv-rl/bin/python -m pytest tests/python/test_rl_inputs_jax.py
+"""
+
+import numpy as np
+import pytest
+
+from mymyr import rl
+from test_rl_inputs import Oracle, check, definition, suite, table  # noqa: F401
+
+jax = pytest.importorskip("jax")
+jnp = pytest.importorskip("jax.numpy")
+rj = pytest.importorskip("mymyr.rl.jax")
+
+
+def devices():
+    out = ["cpu"]
+    try:
+        if jax.devices("gpu"):
+            out.append("cuda")
+    except RuntimeError:
+        pass
+    return out
+
+
+def words_of(env, states):
+    return np.ascontiguousarray(np.asarray(states)[:, : 2 * env.words]).view(np.uint64)
+
+
+def make(table, dev, capacity, **options):
+    spec, providers = definition(capacity=capacity)
+    return rj.Env(table, device=dev, sampler=None, obs_inputs=providers, **options)
+
+
+def ids_of(table, n, seed):
+    return np.random.default_rng(seed).integers(0, len(table), n).astype(np.int32)
+
+
+@pytest.mark.parametrize("dev", devices())
+def test_jitted_rollout_matches_the_oracle(table, dev):
+    env = make(table, dev, 3, max_steps=7)
+    n, capacity = 12, 3
+    state, obs = env.reset(jax.random.key(0), ids_of(table, n, 1))
+    oracle = Oracle(n, capacity, True)
+    oracle.reset(range(n), words_of(env, state.states))
+    check(oracle.snapshot(range(n)), obs.inputs, capacity)
+    step = jax.jit(env.step)
+    reset_where = jax.jit(env.reset_where)
+    refresh = jax.jit(env.refresh)
+    rng = np.random.default_rng(1)
+    seen = dict(moved=0, still=0, done=0, wrapped=0)
+    for t in range(50):
+        if t and t % 6 == 0:  # partial resets into other instances
+            mask = rng.random(n) < 0.3
+            state, obs = reset_where(state, jnp.asarray(mask), jnp.asarray(ids_of(table, n, t)))
+            oracle.reset(np.flatnonzero(mask).tolist(), words_of(env, state.states)[mask])
+            check(oracle.snapshot(range(n)), obs.inputs, capacity)
+        if t and t % 9 == 0:  # the caller writes a row of another instance and refreshes
+            row, other = int(rng.integers(0, n)), int(rng.integers(0, len(table)))
+            changed = int(state.task_id[row]) != other
+            initial = jnp.asarray(env.initial_states[other])
+            state = refresh(state._replace(states=state.states.at[row].set(initial),
+                                           task_id=state.task_id.at[row].set(other)))
+            if changed:
+                oracle.reset([row], words_of(env, state.states)[row : row + 1])
+        pre, pre_steps = words_of(env, state.states), np.asarray(state.steps).copy()
+        actions = jnp.asarray(rng.integers(-1, 6, n).astype(np.int32))
+        state, obs, reward, terminated, truncated, info = step(jax.random.key(t), state, actions)
+        schema = np.asarray(info["schema"])
+        done = np.asarray(terminated) | np.asarray(truncated)
+        expected = oracle.step(list(range(n)), pre, pre_steps, schema, np.asarray(info["binding"]), done,
+                               words_of(env, state.states))
+        check(expected, info["final_inputs"], capacity)
+        check(oracle.snapshot(range(n)), obs.inputs, capacity)
+        seen["moved"] += int((schema >= 0).sum())
+        seen["still"] += int((schema < 0).sum())
+        seen["done"] += int(done.sum())
+        seen["wrapped"] += sum(e > capacity for e in oracle.executed)
+    assert all(seen.values()), seen
+
+
+def leaves(state):
+    return [np.asarray(x) for x in jax.tree.leaves(state.inputs)]
+
+
+def assert_same_inputs(a, b):
+    for x, y in zip(leaves(a), leaves(b), strict=True):
+        np.testing.assert_array_equal(x, y)
+
+
+@pytest.mark.parametrize("dev", devices())
+def test_scan_and_donation_equal_the_stepwise_rollout(table, dev):
+    env = make(table, dev, 2, max_steps=5)
+    n, K = 8, 12
+    actions = jnp.asarray(np.random.default_rng(2).integers(-1, 6, (K, n)).astype(np.int32))
+    start, _ = env.reset(jax.random.key(1), ids_of(table, n, 2))
+    stepwise = start
+    step = jax.jit(env.step)
+    for k in range(K):
+        stepwise = step(jax.random.key(k), stepwise, actions[k])[0]
+
+    def body(state, xs):
+        k, action = xs
+        return env.step(jax.random.key(k), state, action)[0], None
+
+    scanned, _ = jax.jit(lambda s: jax.lax.scan(body, s, (jnp.arange(K), actions)))(start)
+    assert_same_inputs(stepwise, scanned)
+    # the states of reset, an eager step and refresh, donated as they are: their leaves own their buffers
+    donated = jax.jit(env.step, donate_argnums=1)
+    state, _ = env.reset(jax.random.key(1), jnp.asarray(ids_of(table, n, 2)))
+    assert_own_buffers(state)
+    state = donated(jax.random.key(0), state, actions[0])[0]
+    state = env.step(jax.random.key(1), state, actions[1])[0]
+    assert_own_buffers(state)
+    state = env.refresh(state)
+    assert_own_buffers(state)
+    for k in range(2, K):
+        state = donated(jax.random.key(k), state, actions[k])[0]
+    assert_same_inputs(stepwise, state)
+
+
+def assert_own_buffers(state):
+    pointers = [x.unsafe_buffer_pointer() for x in jax.tree.leaves(state) if isinstance(x, jax.Array) and x.size]
+    assert len(set(pointers)) == len(pointers)
+
+
+@pytest.mark.parametrize("dev", devices())
+def test_vmap_transforms_every_leaf(table, dev):
+    env = make(table, dev, 2, max_steps=5)
+    n, B, K = 6, 3, 8
+    rng = np.random.default_rng(3)
+    starts = [env.reset(jax.random.key(b), ids_of(table, n, 10 + b))[0] for b in range(B)]
+    batched = jax.tree.map(lambda *xs: jnp.stack(xs), *starts)
+    actions = jnp.asarray(rng.integers(-1, 6, (K, B, n)).astype(np.int32))
+    vstep = jax.jit(jax.vmap(lambda key, s, a: env.step(key, s, a)[0], in_axes=(None, 0, 0)))
+    singles = list(starts)
+    for k in range(K):
+        batched = vstep(jax.random.key(k), batched, actions[k])
+        singles = [env.step(jax.random.key(k), s, actions[k, b])[0] for b, s in enumerate(singles)]
+    for b in range(B):
+        assert_same_inputs(singles[b], jax.tree.map(lambda x: x[b], batched))
+
+
+@pytest.mark.parametrize("dev", devices())
+def test_branches_from_one_state(table, dev):
+    """Two rollouts from one saved state: a legal self-loop appends a transition whose pre-step state is the
+    current one, an invalid action leaves the trace as it is; the saved state is unchanged."""
+    env = make(table, dev, 4)
+    state, _ = env.reset(jax.random.key(0), np.zeros(2, np.int32))
+    state = env.step(jax.random.key(1), state, jnp.zeros(2, jnp.int32))[0]  # one transition in each ring
+    saved = jax.tree.map(np.asarray, state.inputs)
+    expansion = env.expand(state.states, 8, state.task_id, noops=True)
+    loop = int(np.flatnonzero(np.asarray(expansion.noop)[0])[0])
+    looped = env.step(jax.random.key(2), state, jnp.full(2, loop, jnp.int32))
+    invalid = env.step(jax.random.key(2), state, jnp.full(2, 99, jnp.int32))
+    assert np.asarray(looped[5]["schema"])[0] >= 0 and np.asarray(invalid[5]["schema"])[0] == -1
+    a, b = looped[1].inputs["trace"], invalid[1].inputs["trace"]
+    assert int(a.count[0]) == 2 and int(b.count[0]) == 1
+    newest = (int(a.head[0]) + 1) % 4
+    np.testing.assert_array_equal(np.asarray(a.words[0, newest]), np.asarray(state.states[0, : 2 * env.words]))
+    np.testing.assert_array_equal(np.asarray(looped[1].inputs["previous"]), np.asarray(state.states[:, : 2 * env.words]))
+    np.testing.assert_array_equal(np.asarray(invalid[1].inputs["previous"]), np.asarray(state.states[:, : 2 * env.words]))
+    for x, y in zip(jax.tree.leaves(saved), jax.tree.leaves(state.inputs), strict=True):
+        np.testing.assert_array_equal(x, np.asarray(y))
+
+
+@pytest.mark.parametrize("dev", devices())
+def test_autoresets_into_another_domain(suite, dev):
+    env = make(suite, dev, 2, max_steps=4)
+    n, capacity = 10, 2
+    state, obs = env.reset(jax.random.key(0), ids_of(suite, n, 4))
+    oracle = Oracle(n, capacity, True)
+    oracle.reset(range(n), words_of(env, state.states))
+    step = jax.jit(env.step)
+    rng = np.random.default_rng(4)
+    crossed = 0
+    for t in range(30):
+        pre, pre_steps, before = words_of(env, state.states), np.asarray(state.steps).copy(), np.asarray(state.task_id)
+        nxt = jnp.asarray(ids_of(suite, n, 100 + t))
+        actions = jnp.asarray(rng.integers(-1, 6, n).astype(np.int32))
+        state, obs, _, terminated, truncated, info = step(jax.random.key(t), state, actions, next_task_ids=nxt)
+        done = np.asarray(terminated) | np.asarray(truncated)
+        expected = oracle.step(list(range(n)), pre, pre_steps, np.asarray(info["schema"]), np.asarray(info["binding"]),
+                               done, words_of(env, state.states))
+        check(expected, info["final_inputs"], capacity)
+        check(oracle.snapshot(range(n)), obs.inputs, capacity)
+        domain = np.asarray(suite.domain_of)
+        crossed += int((done & (domain[before] != domain[np.asarray(state.task_id)])).sum())
+    assert crossed
+
+
+def test_labels_are_emitted_for_a_recorder_of_actions(table):
+    env = make(table, "cpu", 2, labels=False)
+    state, _ = env.reset(jax.random.key(0), np.zeros(2, np.int32))
+    _, obs, *_, info = env.step(jax.random.key(1), state, jnp.zeros(2, jnp.int32))
+    assert "binding" not in info  # the caller's choice stands; the recorder still has the bindings
+    assert np.asarray(obs.inputs["trace"].binding).shape == (2, 2, env.label_width)
+    # the leaves of the state: the generic count, the staged words and an age column beside the clock column
+    assert env.input_bytes_per_env == sum(x.nbytes for x in jax.tree.leaves(state.inputs)) // 2
+    assert env.input_bytes_per_env == rl.bytes_per_env(env.input_attachments, env.words, env.label_width) + \
+        8 * env.words + 4 * 2
+
+
+def test_external_inputs_come_with_each_call(table):
+    spec, providers = definition(external=True)
+    providers[spec.input["candidates"]] = rl.ExternalInput()
+    env = rj.Env(table, device="cpu", sampler=None, obs_inputs=providers)
+    with pytest.raises(ValueError, match="needs its arrays"):
+        env.reset(jax.random.key(0), np.zeros(2, np.int32))
+    arrays = (jnp.ones(2, jnp.int32), jnp.zeros((2, 3, 1), jnp.int32))
+    state, obs = env.reset(jax.random.key(0), np.zeros(2, np.int32), inputs={spec.input["candidates"]: arrays})
+    assert obs.inputs["candidates"] is arrays
+    providers[spec.input["candidates"]] = rl.ExternalInput(arrays)
+    with pytest.raises(ValueError, match="with each call"):
+        rj.Env(table, device="cpu", obs_inputs=providers)
+
+
+@pytest.mark.parametrize("dev", devices())
+def test_the_step_updates_the_providers_in_its_own_call(table, dev):
+    """The jitted step with providers is one environment call that takes the providers' leaves in place: no scatter,
+    gather or second custom call, and with donation no copy of a ring column."""
+    env = make(table, dev, 3, max_steps=5)
+    state, _ = env.reset(jax.random.key(0), ids_of(table, 8, 5))
+    hlo = jax.jit(lambda s: env.step(jax.random.key(1), s)[0], donate_argnums=0).lower(state).compile().as_text()
+    assert hlo.count("custom_call_target=\"mymyr_env_step") == 1
+    assert "scatter" not in hlo and "gather" not in hlo
+    trace = state.inputs.rings[0]
+    for column in (trace.words, trace.binding):
+        dims = ",".join(str(d) for d in column.shape)
+        assert "copy(" not in "\n".join(line for line in hlo.splitlines() if f"[{dims}]" in line), dims

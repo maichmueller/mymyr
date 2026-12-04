@@ -7,6 +7,7 @@
 //
 // Device-code subset: included by .cu files compiled by nvcc as C++23; POD, raw pointers and cudaStream_t.
 
+#include "mymyr/rl/inputs.hpp"
 #include "mymyr/rl/task_arrays_view.hpp"
 
 #include <cuda_runtime_api.h>
@@ -303,6 +304,9 @@ cudaError_t launch_copy_words(u64* dst, u64 dst_stride, const u64* src, u64 src_
 
 /// *dst = value, stream-ordered (the value is the launch's parameter: a later host change does not reach it).
 cudaError_t launch_store(u64* dst, u64 value, cudaStream_t s);
+
+/// The rollout inputs of every environment after its step (rl::Inputs; rl::inputs_row by a warp per environment).
+cudaError_t launch_inputs(const rl::Inputs& p, cudaStream_t s);
 
 /// The Philox-4x32-10 block of each counter (tests: cuRAND and the host agree with rl/rng.hpp).
 cudaError_t launch_philox(const u32* counters, const u32* keys, u64 n, u32* out, cudaStream_t s);

@@ -10,6 +10,7 @@ from gymnasium.vector.utils import batch_space
 
 from mymyr._core import Action, State
 from mymyr._core._rl import CpuEnvPool
+from mymyr.rl._inputs import HostInputs, take_rows
 
 from ._core import (
     Draws,
@@ -105,6 +106,7 @@ class VectorEnv(gymnasium.vector.VectorEnv):
         dead_end_terminal: bool = True,
         render_mode: Optional[str] = None,
         max_episode_steps: Optional[int] = None,
+        graph_inputs: Optional[dict] = None,
     ) -> None:
         if render_mode is not None and render_mode not in self.metadata["render_modes"]:
             raise ValueError(f"mymyr: render_mode must be None or 'ansi', not {render_mode!r}")
@@ -126,6 +128,7 @@ class VectorEnv(gymnasium.vector.VectorEnv):
         self._observer = make_observer(
             self._problems, observation,
             dict(objects=objects, goal=goal, static=static, derived=derived, numeric=numeric), graph_options,
+            graph_inputs,
         )  # fmt: skip
         self._action_mode = check_action_mode(action)
         if self._action_mode == "index":
@@ -165,6 +168,11 @@ class VectorEnv(gymnasium.vector.VectorEnv):
                 [GroundActionSpace(self._problems, (lambda i: lambda: self._current_actions(i))(i)) for i in range(n)]
             )
 
+        self._inputs: Optional[HostInputs] = None
+        self._final_inputs: Optional[dict] = None
+        if getattr(self._observer, "attachments", ()):
+            self._inputs = HostInputs(self._observer.attachments, num_envs=n, words=self._problems.words,
+                                      label_width=self._pool.label_width, autoreset=mode == AutoresetMode.SAME_STEP)
         rw = self._problems.row_words
         self._rows = np.zeros((n, rw), np.uint64)
         self._task_ids = np.zeros(n, np.int32)
@@ -364,6 +372,11 @@ class VectorEnv(gymnasium.vector.VectorEnv):
             raise RuntimeError("mymyr: call reset() before step()")
 
     def _capture(self, envs: Union[np.ndarray, slice], batch: Any) -> None:
+        if self._inputs is not None:
+            if batch.stepped:
+                self._final_inputs = self._inputs.step(batch)
+            else:
+                self._inputs.reset(batch)
         self._rows[envs] = batch.states
         self._task_ids[envs] = batch.task_ids
         self._count[envs] = batch.count
@@ -429,14 +442,18 @@ class VectorEnv(gymnasium.vector.VectorEnv):
         if isinstance(self._observer, SymbolicObserver):
             states = self._decode_all()
             return tuple(self._observer.observe(states[i], int(self._task_ids[i])) for i in range(self.num_envs))
+        if self._inputs is not None:
+            return self._observer.observe(self._rows, self._task_ids, self._inputs.arrays())
         return self._observer.observe(self._rows, self._task_ids)
 
-    def _observe_rows(self, rows: np.ndarray, task_ids: np.ndarray) -> list:
+    def _observe_rows(self, rows: np.ndarray, task_ids: np.ndarray, inputs: Optional[dict] = None) -> list:
         if isinstance(self._observer, SymbolicObserver):
             states = self._problems.decode(rows, task_ids)
             return [self._observer.observe(s, int(t)) for s, t in zip(states, task_ids)]
         if self._observation_mode == "graph":
-            return [self._observer.observe(rows[i : i + 1], task_ids[i : i + 1]) for i in range(len(rows))]
+            return [self._observer.observe(rows[i : i + 1], task_ids[i : i + 1],
+                                           None if inputs is None else take_rows(inputs, slice(i, i + 1)))
+                    for i in range(len(rows))]
         out = self._observer.observe(rows, task_ids)
         if isinstance(out, dict):
             return [{key: value[i] for key, value in out.items()} for i in range(len(rows))]
@@ -462,7 +479,8 @@ class VectorEnv(gymnasium.vector.VectorEnv):
         mask = np.zeros(n, np.bool_)
         mask[done] = True
         final_obs = np.full(n, None, dtype=object)
-        for i, obs in zip(done.tolist(), self._observe_rows(rows, task_ids)):
+        inputs = None if self._final_inputs is None else take_rows(self._final_inputs, done)
+        for i, obs in zip(done.tolist(), self._observe_rows(rows, task_ids, inputs)):
             final_obs[i] = obs
         final_task = np.zeros(n, np.int32)
         final_task[done] = task_ids

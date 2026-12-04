@@ -552,6 +552,26 @@ __global__ void k_copy_words(u64* dst, u64 dst_stride, const u64* src, u64 src_s
     }
 }
 
+/// The barrier of a warp's lanes.
+struct WarpSync
+{
+    MYMYR_HD void operator()() const noexcept
+    {
+#if defined(__CUDA_ARCH__)
+        __syncwarp();
+#endif
+    }
+};
+
+/// The rollout inputs after a step (rl::Inputs), a warp per environment.
+__global__ void k_inputs(rl::Inputs p)
+{
+    const u32 lane = threadIdx.x % 32u;
+    const u64 per_block = blockDim.x / 32u;
+    for (u64 i = u64{blockIdx.x} * per_block + threadIdx.x / 32u; i < p.rows; i += u64{gridDim.x} * per_block)
+        rl::inputs_row(p, i, lane, 32u, WarpSync{});
+}
+
 __global__ void k_philox(const u32* counters, const u32* keys, u64 n, u32* out)
 {
     for (u64 i = u64{blockIdx.x} * blockDim.x + threadIdx.x; i < n; i += u64{gridDim.x} * blockDim.x)
@@ -744,6 +764,16 @@ cudaError_t launch_copy_words(u64* dst, u64 dst_stride, const u64* src, u64 src_
     if (!dst || !src)
         return cudaErrorInvalidValue;
     k_copy_words<<<grid_for(rows * words), k_block, 0, s>>>(dst, dst_stride, src, src_stride, words, rows);
+    return cudaGetLastError();
+}
+
+cudaError_t launch_inputs(const rl::Inputs& p, cudaStream_t s)
+{
+    if (p.rows == 0)
+        return cudaSuccess;
+    if (!rl::inputs_valid(p))
+        return cudaErrorInvalidValue;
+    k_inputs<<<grid_for(p.rows * 32), k_block, 0, s>>>(p);  // a warp per environment
     return cudaGetLastError();
 }
 

@@ -1,0 +1,541 @@
+"""Rollout inputs of relation definitions: providers that an environment attaches to the inputs of an encoder's
+definition (``mymyr.encoding.EncodingSpec``), and their host implementation over CpuEnvPool batches.
+
+A definition can read inputs beside the states: state words aligned with the row's task, bounded object rows and
+sequences of steps. In a rollout an environment supplies them through providers attached once, by input handle, when
+the environment (its observer) is built:
+
+- :class:`PreviousObservation` for a ``state_words`` input: each environment's previous observed state;
+- :class:`TransitionRecorder` for a ``sequence`` input: a ring of each environment's executed transitions;
+- :class:`ExternalInput` for any input: arrays that the caller produces.
+
+The environments (``mymyr.rl.torch.BatchedEnv``, ``mymyr.rl.jax.Env``, the Gymnasium environments and
+:class:`HostInputs` over a ``CpuEnvPool``) keep the providers' state per environment, update it with fixed array
+operations at every reset and step (no per-fact or per-step callback) and give the encoder ready arrays. The same
+definition accepts explicit arrays in an offline call, such as the arrays an observation's ``inputs`` holds.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any, NamedTuple, Optional
+
+import numpy as np
+
+__all__ = [
+    "Attachment",
+    "ExternalInput",
+    "HostInputs",
+    "PreviousObservation",
+    "Trace",
+    "TransitionRecorder",
+    "attach",
+]
+
+# The int32 columns a recorder can give a sequence field.
+FIELD_COLUMNS = ("age", "clock", "timestamp")
+
+
+@dataclass(frozen=True)
+class PreviousObservation:
+    """The provider of a ``state_words`` input: per environment, the state words of its previous observation, numbered
+    by the environment's task.
+
+    A step makes the observed state the previous one (its pre-step state), whether it moves or not: after a step that
+    does not move (an invalid action, a stuck or an absorbing state) ``previous`` equals the current state. A reset (a
+    partial one, an autoreset, one into another instance or domain) sets ``previous`` to the new state, so that the
+    first observation of an episode has no newly true facts; so does a refresh of a row whose task id changed. The
+    final observation of an autoresetting step sees the pre-step state of its episode."""
+
+
+@dataclass(frozen=True, init=False)
+class TransitionRecorder:
+    """The provider of a ``sequence`` input: per environment a ring of its last ``capacity`` executed transitions in
+    the current episode, oldest first.
+
+    A step appends exactly the transitions it executes: those whose emitted label (the step's ``schema``) is not -1.
+    A legal action that leaves the state unchanged is a transition; an invalid action, a stuck state and an absorbing
+    goal or dead end are not and leave the ring as it is. For the transition from ``s_t`` to ``s_{t+1}`` the recorder
+    samples the pre-step state and the chosen action, appends them, and the successor is encoded against the resulting
+    window: a terminal observation sees its terminal transition, and the observation after an autoreset sees an empty
+    ring, also when both come from one step. Resets (partial ones, autoresets, refreshes of rows whose task id changed)
+    clear the rings of their rows only. A full ring overwrites its oldest item.
+
+    The ring stores only the declared columns:
+
+    - ``fields`` maps the int32 fields of the sequence to the recorder's clocks: ``"clock"`` is the transition's index
+      among the episode's executed transitions (the default age clock), ``"age"`` the executed transitions from it to
+      the observation (1 for the newest item), ``"timestamp"`` the episode's step counter when the transition was
+      taken (``steps`` before the step: invalid actions count, absorbing steps do not);
+    - ``words=True`` the pre-step state words of each transition (on the environment's task);
+    - ``action=True`` the transition's label: its schema id (of the environment's domain) and its binding
+      (instance-local objects, -1 past the schema's arity), as the step emits them.
+
+    Its arrays are in the ring layout: ``count`` [N] items (at most ``capacity``), ``head`` [N] the physical slot of
+    the oldest one, and per column ``[N, capacity, ...]`` physical slots; logical item ``j`` (0 the oldest) of row
+    ``i`` is at slot ``(head[i] + j) % capacity``. An encoder numbers the items by their logical positions (a
+    collection's ``source_index`` is the item's position in this window), never by physical slots.
+    """
+
+    capacity: int
+    fields: tuple[tuple[str, str], ...]
+    words: bool
+    action: bool
+
+    def __init__(self, capacity: int, *, fields: Optional[Mapping[str, str]] = None, words: bool = False,
+                 action: bool = False) -> None:
+        if isinstance(capacity, bool) or not isinstance(capacity, (int, np.integer)) or capacity < 1:
+            raise ValueError(f"mymyr: a TransitionRecorder needs a capacity of at least 1, not {capacity!r}")
+        pairs = []
+        for name, column in dict(fields or {}).items():
+            if not isinstance(name, str) or column not in FIELD_COLUMNS:
+                raise ValueError(f"mymyr: a TransitionRecorder maps sequence fields to one of {FIELD_COLUMNS}, not "
+                                 f"{name!r}: {column!r}")
+            pairs.append((name, column))
+        object.__setattr__(self, "capacity", int(capacity))
+        object.__setattr__(self, "fields", tuple(sorted(pairs)))
+        object.__setattr__(self, "words", bool(words))
+        object.__setattr__(self, "action", bool(action))
+
+    @property
+    def clock(self) -> bool:
+        """Whether the ring stores the clock column (a field maps to ``"clock"`` or ``"age"``)."""
+        return any(c in ("clock", "age") for _, c in self.fields)
+
+    @property
+    def timestamp(self) -> bool:
+        """Whether the ring stores the timestamp column."""
+        return any(c == "timestamp" for _, c in self.fields)
+
+    def bytes_per_env(self, words: int, label_width: int) -> int:
+        """The bytes of one environment's ring: ``12 + capacity * (8 * words [words=True] + 4 * (1 + label_width)
+        [action=True] + 4 [clock] + 4 [timestamp])`` (``count``, ``head`` and the episode's executed transitions, then
+        the columns; ``words`` atom words of a state row, ``label_width`` binding columns of a label)."""
+        item = 8 * int(words) * self.words + 4 * (1 + int(label_width)) * self.action + 4 * self.clock + 4 * self.timestamp
+        return 12 + self.capacity * item
+
+
+@dataclass(frozen=True, eq=False)
+class ExternalInput:
+    """An input that the caller produces: ``value`` holds its arrays in the form the encoder takes for the input
+    (state words [N, W]; object rows ``(count [N], objects [N, K, arity])``; a sequence ``(count [N], {field:
+    [N, H]})`` or a :class:`Trace`), row ``i`` for environment ``i``.
+
+    The torch and host environments read ``value`` at every observation, so the producer writes into these arrays in
+    place before each step (on a device on the environments' stream: the encoding depends on the producer's work in
+    stream order and captures with it). The JAX environment is functional: it takes the arrays with each call
+    (``inputs=``), and ``value`` stays None there."""
+
+    value: Any = None
+
+
+class Trace(NamedTuple):
+    """The arrays of a :class:`TransitionRecorder` at an observation, in the ring layout: ``count`` int32 [N] items,
+    ``head`` int32 [N] the physical slot of the oldest one (0 for an empty ring), ``fields`` the declared int32 fields
+    ``{name: [N, H]}``, and with ``words=True`` / ``action=True`` the columns ``words`` [N, H, W] (the framework's
+    word form), ``schema`` int32 [N, H] and ``binding`` int32 [N, H, L]. Physical slots outside a row's live items
+    are unspecified."""
+
+    count: Any
+    head: Any
+    fields: dict
+    words: Any = None
+    schema: Any = None
+    binding: Any = None
+
+    def logical(self, column: Any) -> Any:
+        """A column [N, H, ...] in logical order, oldest item first (a NumPy copy; slots past a row's count hold its
+        physical slots past the window)."""
+        array = np.asarray(column)
+        n, h = array.shape[:2]
+        if h == 0:
+            return array.copy()
+        slots = (np.asarray(self.head)[:, None].astype(np.int64) + np.arange(h)) % h
+        return np.take_along_axis(array, slots.reshape(n, h, *([1] * (array.ndim - 2))), axis=1)
+
+
+class Attachment(NamedTuple):
+    """A provider attached to an input of a definition, resolved once when the environment is built.
+
+    ``rows`` and ``task`` give the row and task mapping (row ``i`` of every array is environment ``i``, numbered by
+    the environment's task), ``dtypes`` the arrays and their dtypes, ``device`` where they live, ``time`` when the
+    arrays are taken: ``"previous observation"``, ``"after the transition"`` (the recorder's window includes the
+    transition that led to the observation) or ``"caller"`` (an external producer's arrays as they are)."""
+
+    name: str
+    kind: str
+    provider: Any
+    optional: bool
+    record: dict
+    rows: str
+    task: str
+    dtypes: tuple
+    device: str
+    time: str
+
+
+_KINDS = {PreviousObservation: ("state_words",), TransitionRecorder: ("sequence",)}
+_TIME = {PreviousObservation: "previous observation", TransitionRecorder: "after the transition", ExternalInput: "caller"}
+
+
+def _input_records(spec: Any) -> dict[str, dict]:
+    return {record["name"]: record for record in spec.to_dict()["inputs"]}
+
+
+def _dtypes(record: dict, provider: Any, words_dtype: str) -> tuple:
+    kind = record["kind"]
+    if kind == "state_words":
+        return ((record["name"], words_dtype),)
+    if kind == "object_rows":
+        return ((record["name"] + ".count", "int32"), (record["name"] + ".objects", "int32"))
+    out = [(record["name"] + ".count", "int32"), (record["name"] + ".head", "int32")]
+    out += [(f"{record['name']}.{f['name']}", f["type"]) for f in record.get("fields", ())]
+    if isinstance(provider, TransitionRecorder):
+        if provider.words:
+            out.append((record["name"] + ".words", words_dtype))
+        if provider.action:
+            out += [(record["name"] + ".schema", "int32"), (record["name"] + ".binding", "int32")]
+    return tuple(out)
+
+
+def attach(inputs: Optional[Mapping[Any, Any]], encoders: Optional[list], *, device: str = "cpu",
+           words_dtype: str = "uint64") -> tuple[Attachment, ...]:
+    """Resolves ``inputs`` ({input handle: provider}) against the definitions of ``encoders`` (one per domain; None:
+    the handles' own definition) into attachments sorted by input name.
+
+    Raises TypeError for a key that is no input handle or a value that is no provider, and ValueError for a handle of
+    another definition, a provider of another input kind, a recorder whose fields do not cover the sequence's fields
+    exactly, and, given encoders, a required input of their definitions without a provider."""
+    inputs = {} if inputs is None else inputs
+    if not isinstance(inputs, Mapping):
+        raise TypeError("mymyr: obs_inputs must be a dict {input handle: provider}")
+    from mymyr.encoding import SpecHandle
+
+    specs = [] if not encoders else [e.spec for e in encoders]
+    fingerprints = {s.fingerprint for s in specs}
+    declared: dict[str, dict] = {}
+    for spec in specs:
+        for name, record in _input_records(spec).items():
+            other = declared.setdefault(name, record)
+            if other["kind"] != record["kind"]:
+                raise ValueError(f"mymyr: the input '{name}' is a {other['kind']} in one domain's definition and a "
+                                 f"{record['kind']} in another")
+    out: dict[str, Attachment] = {}
+    own = None
+    for handle, provider in inputs.items():
+        if not isinstance(handle, SpecHandle) or handle.kind != "input":
+            raise TypeError(f"mymyr: obs_inputs keys are input handles of a definition (spec.input.state_words, "
+                            f"object_rows, sequence), not {type(handle).__name__}")
+        if not isinstance(provider, (PreviousObservation, TransitionRecorder, ExternalInput)):
+            raise TypeError(f"mymyr: the provider of the input '{handle.key}' is a PreviousObservation, a "
+                            f"TransitionRecorder or an ExternalInput, not {type(provider).__name__}")
+        spec = handle.spec
+        if specs:
+            if spec.fingerprint not in fingerprints:
+                raise ValueError(f"mymyr: the input handle '{handle.key}' belongs to another definition than the "
+                                 "observation encoder's")
+        elif own is None:
+            own = spec.fingerprint
+        elif spec.fingerprint != own:
+            raise ValueError("mymyr: the obs_inputs handles belong to different definitions")
+        record = _input_records(spec)[handle.key]
+        name, kind = record["name"], record["kind"]
+        if name in out:
+            raise ValueError(f"mymyr: the input '{name}' has two providers")
+        allowed = _KINDS.get(type(provider))
+        if allowed is not None and kind not in allowed:
+            raise ValueError(f"mymyr: a {type(provider).__name__} provides a {allowed[0]} input; '{name}' is a {kind}")
+        if isinstance(provider, TransitionRecorder):
+            declared_fields = sorted(f["name"] for f in record.get("fields", ()))
+            mapped = sorted(f for f, _ in provider.fields)
+            if declared_fields != mapped:
+                raise ValueError(f"mymyr: the recorder of the sequence '{name}' maps the fields {mapped}; the sequence "
+                                 f"declares {declared_fields} (each field needs one recorder column)")
+        out[name] = Attachment(name, kind, provider, bool(record["optional"]), record, "env", "row",
+                               _dtypes(record, provider, words_dtype), device, _TIME[type(provider)])
+    for name, record in declared.items():
+        if not record["optional"] and name not in out:
+            raise ValueError(f"mymyr: the required input '{name}' of the observation encoder's definition has no "
+                             "provider: attach one with obs_inputs={handle: provider} (PreviousObservation, "
+                             "TransitionRecorder or ExternalInput)")
+    return tuple(out[name] for name in sorted(out))
+
+
+def bytes_per_env(attachments: tuple[Attachment, ...], words: int, label_width: int) -> int:
+    """The bytes that the providers of ``attachments`` keep per environment: the recorders' rings
+    (:meth:`TransitionRecorder.bytes_per_env`), the owner task (4), the previous words (``8 * words``, with a
+    PreviousObservation or a recorder of words) and the pre-step timestamp (4, with a timestamp column). External
+    arrays are the caller's and not counted."""
+    if not attachments:
+        return 0
+    recorders = [a.provider for a in attachments if isinstance(a.provider, TransitionRecorder)]
+    total = 4 + sum(r.bytes_per_env(words, label_width) for r in recorders)
+    if any(isinstance(a.provider, PreviousObservation) for a in attachments) or any(r.words for r in recorders):
+        total += 8 * int(words)
+    if any(r.timestamp for r in recorders):
+        total += 4
+    return total
+
+
+def needs_labels(attachments: tuple[Attachment, ...]) -> bool:
+    """Whether a recorder stores the actions' bindings (the step must emit them)."""
+    return any(isinstance(a.provider, TransitionRecorder) and a.provider.action for a in attachments)
+
+
+def check_external(attachment: Attachment, rows: int, device_ok: Any) -> None:
+    """Checks the arrays of an ExternalInput: every array leads with the environment rows and lives where
+    ``device_ok(array)`` says (ValueError otherwise)."""
+
+    def leaves(value: Any) -> list:
+        if isinstance(value, Mapping):
+            return [x for v in value.values() for x in leaves(v)]
+        if isinstance(value, (tuple, list)):
+            return [x for v in value for x in leaves(v)]
+        return [value]
+
+    value = attachment.provider.value
+    if value is None:
+        raise ValueError(f"mymyr: the ExternalInput of '{attachment.name}' needs its arrays (ExternalInput(value)) in "
+                         "an environment that reads them at every observation")
+    for array in leaves(value):
+        if array is None:
+            continue
+        shape = getattr(array, "shape", None)
+        if shape is None or len(shape) == 0 or shape[0] != rows:
+            raise ValueError(f"mymyr: the arrays of the external input '{attachment.name}' lead with the {rows} "
+                             f"environments, not shape {shape}")
+        if not device_ok(array):
+            raise ValueError(f"mymyr: the arrays of the external input '{attachment.name}' live on "
+                             f"{getattr(array, 'device', 'the host')}, not on the environments' device "
+                             f"{attachment.device}")
+
+
+# ---------------------------------------------------------------------------------------------- the host providers
+
+
+class _HostRing:
+    """One recorder's ring over N environments in NumPy arrays (updated in place)."""
+
+    def __init__(self, recorder: TransitionRecorder, n: int, words: int, label_width: int) -> None:
+        H = recorder.capacity
+        self.recorder = recorder
+        self.count = np.zeros(n, np.int32)
+        self.head = np.zeros(n, np.int32)
+        self.executed = np.zeros(n, np.int32)
+        self.clock = np.zeros((n, H), np.int32) if recorder.clock else None
+        self.timestamp = np.zeros((n, H), np.int32) if recorder.timestamp else None
+        self.words = np.zeros((n, H, words), np.uint64) if recorder.words else None
+        self.schema = np.zeros((n, H), np.int32) if recorder.action else None
+        self.binding = np.zeros((n, H, label_width), np.int32) if recorder.action else None
+
+    def append(self, rows: np.ndarray, moved: np.ndarray, pre_words: Optional[np.ndarray], pre_steps: np.ndarray,
+               schema: np.ndarray, binding: np.ndarray) -> None:
+        rows = rows[moved]
+        if not len(rows):
+            return
+        H = self.recorder.capacity
+        count, head = self.count[rows], self.head[rows]
+        slot = (head + count) % H
+        if self.clock is not None:
+            self.clock[rows, slot] = self.executed[rows]
+        if self.timestamp is not None:
+            self.timestamp[rows, slot] = pre_steps[moved]
+        if self.words is not None:
+            self.words[rows, slot] = pre_words[moved]
+        if self.schema is not None:
+            self.schema[rows, slot] = schema[moved]
+            width = min(binding.shape[1], self.binding.shape[2])
+            self.binding[rows, slot] = -1
+            self.binding[rows, slot, :width] = binding[moved][:, :width]
+        full = count == H
+        self.head[rows] = np.where(full, (head + 1) % H, head)
+        self.count[rows] = np.where(full, count, count + 1)
+        self.executed[rows] += 1
+
+    def clear(self, rows: np.ndarray) -> None:
+        self.count[rows] = 0
+        self.head[rows] = 0
+        self.executed[rows] = 0
+
+    def trace(self, rows: Any) -> Trace:
+        fields = {}
+        for name, column in self.recorder.fields:
+            if column == "age":
+                fields[name] = self.executed[rows][:, None] - self.clock[rows]
+            else:
+                fields[name] = (self.clock if column == "clock" else self.timestamp)[rows].copy()
+        return Trace(self.count[rows].copy(), self.head[rows].copy(), fields,
+                     None if self.words is None else self.words[rows].copy(),
+                     None if self.schema is None else self.schema[rows].copy(),
+                     None if self.binding is None else self.binding[rows].copy())
+
+
+class HostInputs:
+    """The providers of host environments: the attached providers' state for ``num_envs`` environments of a
+    ``CpuEnvPool`` (or any host environment) in NumPy arrays, fed with the pool's batches.
+
+    ``reset(batch)`` and ``step(batch)`` take the ``PoolBatch`` of a reset or a step (of any subset of the
+    environments, in the order of their env ids; a batch's rows may be narrower than ``words``). A step takes the
+    pre-step state and episode step counter of each of its environments from the batch before (the providers keep the
+    current rows), appends its executed transitions, returns the inputs of its final observations (the reached
+    states before an autoreset, with the transition appended) and then clears the rows that the pool autoreset.
+    ``arrays(env_ids)`` gives the inputs of the current observations: ``{input name: arrays}`` in the form the encoder
+    takes (state words uint64 [B, words], a recorder's :class:`Trace`, an external input's value), owned copies.
+
+    ``attachments``: :func:`attach`'s result, or a dict {input handle: provider} with ``encoders`` (one per domain)
+    to check it against. ``words``: the atom words of a row (the table's or suite's ``words``); ``label_width``: the
+    pool's; ``autoreset``: whether the pool autoresets finished environments within the step."""
+
+    def __init__(self, attachments: Any, *, num_envs: int, words: int, label_width: int, autoreset: bool,
+                 encoders: Optional[list] = None) -> None:
+        if not isinstance(attachments, tuple):
+            attachments = attach(attachments, encoders)
+        n = int(num_envs)
+        self.attachments = attachments
+        self.num_envs = n
+        self.words = int(words)
+        self.label_width = int(label_width)
+        self.autoreset = bool(autoreset)
+        self.task = np.full(n, -1, np.int32)
+        self.current = np.zeros((n, self.words), np.uint64)
+        self.steps = np.zeros(n, np.int32)
+        recorders = [a for a in attachments if isinstance(a.provider, TransitionRecorder)]
+        self.previous = None
+        if any(isinstance(a.provider, PreviousObservation) for a in attachments) or any(
+                a.provider.words for a in recorders):
+            self.previous = np.zeros((n, self.words), np.uint64)
+        self.rings = {a.name: _HostRing(a.provider, n, self.words, self.label_width) for a in recorders}
+        for a in attachments:
+            if isinstance(a.provider, ExternalInput):
+                check_external(a, n, lambda array: isinstance(array, np.ndarray))
+
+    @property
+    def nbytes_per_env(self) -> int:
+        """The providers' bytes per environment (:func:`bytes_per_env`)."""
+        return bytes_per_env(self.attachments, self.words, self.label_width)
+
+    def _rows(self, batch: Any) -> tuple[np.ndarray, np.ndarray]:
+        ids = np.asarray(batch.env_ids, np.int64)
+        states = np.asarray(batch.states)
+        words = np.zeros((len(ids), self.words), np.uint64)
+        w = min(int(batch.words), self.words)
+        words[:, :w] = states[:, :w]
+        return ids, words
+
+    def reset(self, batch: Any) -> None:
+        """Takes a reset's batch: its environments start with ``previous`` = their states and empty rings."""
+        ids, words = self._rows(batch)
+        self._start(ids, words, np.asarray(batch.task_ids), np.asarray(batch.steps))
+
+    def _start(self, ids: np.ndarray, words: np.ndarray, task_ids: np.ndarray, steps: np.ndarray) -> None:
+        self.current[ids] = words
+        if self.previous is not None:
+            self.previous[ids] = words
+        for ring in self.rings.values():
+            ring.clear(ids)
+        self.task[ids] = task_ids
+        self.steps[ids] = steps
+
+    def step(self, batch: Any) -> dict[str, Any]:
+        """Takes a step's batch and returns the inputs of its final observations (the reached states before the
+        autoreset, in the batch's rows); then the autoreset rows start empty."""
+        if not batch.stepped:
+            raise ValueError("mymyr: HostInputs.step takes a step's batch (use reset for a reset's)")
+        ids, words = self._rows(batch)
+        pre = self.current[ids]
+        schema = np.asarray(batch.schema)
+        moved = schema >= 0
+        for ring in self.rings.values():
+            ring.append(ids, moved, pre, self.steps[ids], schema, np.asarray(batch.binding))
+        if self.previous is not None:
+            self.previous[ids] = pre
+        final = self.arrays(ids)
+        task_ids, steps = np.asarray(batch.task_ids), np.asarray(batch.steps)
+        self.current[ids] = words
+        self.steps[ids] = steps
+        self.task[ids] = task_ids
+        if self.autoreset:
+            done = np.asarray(batch.terminated) | np.asarray(batch.truncated)
+            self._start(ids[done], words[done], task_ids[done], steps[done])
+        return final
+
+    def arrays(self, env_ids: Any = None) -> dict[str, Any]:
+        """The inputs of the current observations of ``env_ids`` (None: every environment, in env order)."""
+        rows = np.arange(self.num_envs) if env_ids is None else np.asarray(env_ids, np.int64)
+        out: dict[str, Any] = {}
+        for a in self.attachments:
+            if isinstance(a.provider, PreviousObservation):
+                out[a.name] = self.previous[rows].copy()
+            elif isinstance(a.provider, TransitionRecorder):
+                out[a.name] = self.rings[a.name].trace(rows)
+            else:
+                out[a.name] = _take(a.provider.value, rows)
+        return out
+
+
+def _take(value: Any, rows: np.ndarray) -> Any:
+    """The rows of an external value (arrays, tuples, dicts and Traces of them)."""
+    if isinstance(value, Trace):
+        return Trace(*(_take(v, rows) for v in value))
+    if isinstance(value, Mapping):
+        return {k: _take(v, rows) for k, v in value.items()}
+    if isinstance(value, (tuple, list)):
+        return type(value)(_take(v, rows) for v in value)
+    if value is None:
+        return None
+    return np.asarray(value)[rows].copy()
+
+
+def take_rows(inputs: Mapping[str, Any], rows: Any) -> dict[str, Any]:
+    """The rows ``rows`` of every array of ``inputs`` (NumPy arrays or torch tensors; Traces, dicts and tuples of
+    them), as new arrays."""
+
+    def take(value: Any) -> Any:
+        if value is None:
+            return None
+        if isinstance(value, Trace):
+            return Trace(take(value.count), take(value.head), take(value.fields), take(value.words),
+                         take(value.schema), take(value.binding))
+        if isinstance(value, Mapping):
+            return {k: take(v) for k, v in value.items()}
+        if isinstance(value, (tuple, list)):
+            return type(value)(take(v) for v in value)
+        return value[rows]
+
+    return {name: take(value) for name, value in inputs.items()}
+
+
+def encoder_inputs(encoder: Any, inputs: Mapping[str, Any]) -> dict[Any, Any]:
+    """``inputs`` ({input name: arrays}, as the providers give them) in the form an encode call of ``encoder`` takes:
+    keyed by the input handles of its definition; a recorder's Trace as a ``mymyr.encoding.SequenceRing`` of its
+    count, head and fields (the encoder reads the logical window, oldest first)."""
+    from mymyr.encoding import SequenceRing
+
+    spec = encoder.spec
+    out: dict[Any, Any] = {}
+    for name, value in inputs.items():
+        if isinstance(value, Trace):
+            value = SequenceRing(value.count, value.head, **value.fields)
+        out[spec.input[name]] = value
+    return out
+
+
+def probe_inputs(attachments: tuple[Attachment, ...], words: np.ndarray) -> dict[str, Any]:
+    """The inputs of the first observation of an episode whose state words are ``words`` [B, W]: previous = the
+    words, empty rings, and the external arrays' first B rows."""
+    b = words.shape[0]
+    out: dict[str, Any] = {}
+    for a in attachments:
+        provider = a.provider
+        if isinstance(provider, PreviousObservation):
+            out[a.name] = words.copy()
+        elif isinstance(provider, TransitionRecorder):
+            H = provider.capacity
+            zeros = lambda *shape: np.zeros((b, *shape), np.int32)  # noqa: E731
+            out[a.name] = Trace(zeros(), zeros(), {name: zeros(H) for name, _ in provider.fields},
+                                np.zeros((b, H, words.shape[1]), np.uint64) if provider.words else None,
+                                zeros(H) if provider.action else None, zeros(H, 1) if provider.action else None)
+        elif provider.value is not None:
+            out[a.name] = take_rows({a.name: provider.value}, slice(0, b))[a.name]
+    return out
