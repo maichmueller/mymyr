@@ -1,0 +1,585 @@
+#include "support.hpp"
+
+#include "mymyr/encoding/capacity.hpp"
+#include "mymyr/encoding/context.hpp"
+
+#include <gtest/gtest.h>
+
+#include <cstring>
+#include <map>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+using namespace mymyr;
+using namespace mymyr::encoding;
+
+namespace
+{
+template <class F>
+void expect_refused(F&& run, std::string_view part)
+{
+    try
+    {
+        run();
+        ADD_FAILURE() << "no exception, expected one with: " << part;
+    }
+    catch (const std::invalid_argument& x)
+    {
+        EXPECT_NE(std::string_view(x.what()).find(part), std::string_view::npos) << x.what();
+    }
+}
+
+u32 object_id(const Task& task, std::string_view name)
+{
+    for (u32 o = 0; o < task.data().objects.size(); ++o)
+        if (task.object_name(ObjectId{o}) == name)
+            return o;
+    ADD_FAILURE() << "no object " << name;
+    return 0;
+}
+
+/// A batch decoded per graph with graph-local entity ids: the entities' roles and refs, each relation's tuples by name
+/// and each collection's entities and field values by name.
+struct Graph
+{
+    std::vector<i64> roles, refs;
+    std::map<std::string, std::vector<std::vector<i64>>> tuples;
+    std::map<std::string, std::vector<i64>> collections;
+    std::vector<i64> targets;  // the target entities' refs
+    bool operator==(const Graph&) const = default;
+};
+
+template <class T>
+const T* data_of(const rl::ArrayBundle& b, const std::string& name)
+{
+    const rl::ArrayInfo* info = b.find(name);
+    EXPECT_NE(info, nullptr) << name;
+    return info ? static_cast<const T*>(b.data(*info)) : nullptr;
+}
+
+template <class I>
+std::vector<Graph> decode_as(const rl::ArrayBundle& b, const EncodingSchema& schema)
+{
+    const u64 G = static_cast<u64>(b.scalar("num_graphs"));
+    const u32 R = static_cast<u32>(schema.num_relations());
+    const bool relation_major = b.scalar("layout") == 1;
+    const I* entity_offsets = data_of<I>(b, "entity_offsets");
+    const u8* roles = b.find("entity_role") ? data_of<u8>(b, "entity_role") : nullptr;
+    const I* refs = b.find("entity_ref") ? data_of<I>(b, "entity_ref") : nullptr;
+    const I* arg_offsets = data_of<I>(b, "relation_arg_offsets");
+    const I* args = data_of<I>(b, "relation_args");
+    std::vector<Graph> out(G);
+    for (u64 g = 0; g < G; ++g)
+    {
+        Graph& graph = out[g];
+        const i64 base = entity_offsets[g];
+        for (i64 e = entity_offsets[g]; roles && e < entity_offsets[g + 1]; ++e)
+        {
+            graph.roles.push_back(roles[e]);
+            graph.refs.push_back(refs[e]);
+        }
+        for (u32 r = 0; r < R; ++r)
+        {
+            const u64 segment = relation_major ? u64{r} * G + g : g * R + r;
+            const u32 arity = schema.relation(r).arity;
+            auto& tuples = graph.tuples[schema.relation(r).name];
+            for (i64 k = arg_offsets[segment]; k < arg_offsets[segment + 1]; k += arity)
+            {
+                std::vector<i64> t;
+                for (u32 j = 0; j < arity; ++j)
+                    t.push_back(args[k + j] - base);
+                tuples.push_back(t);
+            }
+        }
+        if (b.find("target_offsets"))
+        {
+            const I* t_offsets = data_of<I>(b, "target_offsets");
+            const I* t_entity = data_of<I>(b, "target_entity");
+            for (i64 k = t_offsets[g]; k < t_offsets[g + 1]; ++k)
+                graph.targets.push_back(refs[t_entity[k]]);
+        }
+        if (schema.spec())
+            for (const SpecProgram::Collection& c : schema.spec()->collections)
+            {
+                const I* offsets = data_of<I>(b, c.name + "_offsets");
+                const I* entity = data_of<I>(b, c.name + "_entity");
+                auto& values = graph.collections[c.name];
+                for (i64 k = offsets[g]; k < offsets[g + 1]; ++k)
+                    values.push_back(entity[k] - base);
+                for (const SpecProgram::CollectionField& f : c.fields)
+                {
+                    const i32* field = data_of<i32>(b, c.name + "_" + f.name);
+                    auto& column = graph.collections[c.name + "." + f.name];
+                    for (i64 k = offsets[g]; k < offsets[g + 1]; ++k)
+                        column.push_back(field[k]);
+                }
+            }
+    }
+    return out;
+}
+
+std::vector<Graph> decode(const rl::ArrayBundle& b, const EncodingSchema& schema)
+{
+    return b.scalar("index_dtype") == 1 ? decode_as<i64>(b, schema) : decode_as<i32>(b, schema);
+}
+
+/// The definition of the worked row: the facts of on that the previous words do not have, candidate rows, and a trace
+/// of four retained steps linked to their successors and to the steps two back.
+struct Worked
+{
+    EncodingSpec spec;
+    RelationHandle added_on, proposed_support, next_step, two_steps_back;
+};
+
+Worked worked_definition()
+{
+    Worked w{EncodingSpec(), {}, {}, {}, {}};
+    EncodingSpec& spec = w.spec;
+    const StateWords previous = spec.state_words("previous");
+    const Facts on = spec.facts("on", 2);
+    const Facts new_on = on - previous.facts("on", 2);
+    w.added_on = spec.relation("added_on", new_on, new_on.objects());
+    const ObjectRows candidates = spec.object_rows("candidates", 2);
+    w.proposed_support = spec.relation("proposed_support", candidates, candidates.objects());
+    const Sequence trace = spec.sequence("trace", 4);
+    const Collection step = spec.entities("step", trace, trace.source_index(), {{"dt", trace.field("dt")}});
+    const Pairs pair = trace.pairs(0, 1);
+    w.next_step = spec.relation("next_step", pair, step[pair.left()] + step[pair.right()]);
+    const Pairs back = trace.pairs(2, 0);
+    w.two_steps_back = spec.relation("two_steps_back", back, step[back.left()] + step[back.right()]);
+    return w;
+}
+
+/// The rows of the worked row and two more: graph 0 the worked row (a live count of five in a trace of six), graph 1
+/// unchanged facts with no candidate and an empty trace, graph 2 duplicate candidates and two steps. Padding (rows past
+/// a count, items past a count) holds values that no encoding may read.
+struct WorkedRows
+{
+    test::Rows rows;
+    std::vector<u64> previous;
+    std::vector<i32> candidate_count{2, 0, 3};
+    std::vector<i32> candidate_objects;
+    std::vector<i32> trace_count{5, 0, 2};
+    std::vector<i32> dt;    // [3, 6], oldest first
+    std::vector<i32> head;  // the ring layout of the same trace
+    std::vector<i32> ring_dt;
+    const i32* fields[1] = {nullptr};
+    const i32* ring_fields[1] = {nullptr};
+    InputArrays inputs[3];
+
+    std::map<std::string, u32> object;
+};
+
+void make_worked_rows(const rl::TaskTable& table, WorkedRows& w, bool ring)
+{
+    const Task& task = *table.task(0);
+    for (const char* name : {"a", "b", "c", "d", "g", "h"})
+        w.object[name] = object_id(task, name);
+    auto& o = w.object;
+    const u32 words = table.words();
+    w.rows.words = words;
+    w.rows.data.assign(3 * words, 0);
+    w.rows.task_ids = {0, 0, 0};
+    w.previous.assign(3 * words, 0);
+    auto set = [&](std::vector<u64>& rows, u64 g, const char* x, const char* y)
+    {
+        std::vector<u64> row(words, 0);
+        test::set_bit(row, test::atom_slot(task, AtomKind::Fluent, "on", {o[x], o[y]}));
+        for (u32 k = 0; k < words; ++k)
+            rows[g * words + k] |= row[k];
+    };
+    set(w.previous, 0, "a", "b");
+    set(w.previous, 0, "c", "d");
+    set(w.rows.data, 0, "b", "c");
+    set(w.rows.data, 0, "c", "d");
+    set(w.previous, 1, "b", "c");
+    set(w.rows.data, 1, "b", "c");
+    set(w.rows.data, 2, "a", "b");
+    const i32 poison = -77;
+    w.candidate_objects = {i32(o["d"]), i32(o["a"]), i32(o["a"]), i32(o["b"]), poison, 999,  // graph 0: 2 live rows
+                           poison, poison, poison, poison, poison, poison,                    // graph 1: none
+                           i32(o["h"]), i32(o["g"]), i32(o["g"]), i32(o["h"]), i32(o["h"]), i32(o["g"])};
+    w.dt = {10, 11, 12, 13, 14, poison, poison, poison, poison, poison, poison, poison, 20, 21, poison, poison, poison,
+            poison};
+    // the ring layout: the oldest item of graph g at slot head[g], logical position p at (head[g] + p) mod 6
+    w.head = {3, 5, 4};
+    w.ring_dt.assign(18, poison);
+    for (u64 g = 0; g < 3; ++g)
+        for (i32 p = 0; p < w.trace_count[g]; ++p)
+            w.ring_dt[g * 6 + (w.head[g] + p) % 6] = w.dt[g * 6 + p];
+    w.fields[0] = w.dt.data();
+    w.ring_fields[0] = w.ring_dt.data();
+    // the inputs in definition order: candidates, previous, trace (by name)
+    w.inputs[0] = {};
+    w.inputs[0].count = w.candidate_count.data();
+    w.inputs[0].objects = w.candidate_objects.data();
+    w.inputs[0].rows = 3;
+    w.inputs[1] = {};
+    w.inputs[1].words = w.previous.data();
+    w.inputs[1].stride = words;
+    w.inputs[1].width = words;
+    w.inputs[2] = {};
+    w.inputs[2].count = w.trace_count.data();
+    w.inputs[2].fields = ring ? w.ring_fields : w.fields;
+    w.inputs[2].head = ring ? w.head.data() : nullptr;
+    w.inputs[2].items = 6;
+}
+
+EncodeInput input_of(const WorkedRows& w)
+{
+    EncodeInput in;
+    in.states = w.rows.view();
+    in.task_ids = w.rows.task_ids.data();
+    in.inputs = w.inputs;
+    in.num_inputs = 3;
+    return in;
+}
+
+rl::TaskTablePtr eight_blocks() { return rl::TaskTable::single(test::pddl_task("blocks", "probBLOCKS-8-0")); }
+
+TEST(EncodingRelations, TheWorkedRowHasItsTuplesEntitiesAndFieldsInEveryLayoutIndexTypeAndRingLayout)
+{
+    const auto table = eight_blocks();
+    const Worked def = worked_definition();
+    const auto encoder = FlatEncoder::create(table, def.spec);
+    const EncodingSchema& schema = encoder->schema();
+    ASSERT_EQ(schema.spec()->inputs[0].name, "candidates");
+    ASSERT_EQ(schema.spec()->inputs[2].name, "trace");
+    WorkedRows w;
+    make_worked_rows(*table, w, false);
+    const auto batch = encoder->encode(input_of(w));
+    EXPECT_EQ(batch->scalar("version"), 2);
+    auto& o = w.object;
+    const i64 a = o["a"], b = o["b"], c = o["c"], d = o["d"], g = o["g"], h = o["h"];
+    const std::vector<Graph> graphs = decode(*batch, schema);
+    ASSERT_EQ(graphs.size(), 3u);
+    const u8 step_role = schema.custom_collections()[0].entity_role;
+    // graph 0: 8 objects, then the steps of source positions 1 ... 4
+    const Graph& g0 = graphs[0];
+    ASSERT_EQ(g0.roles.size(), 12u);
+    EXPECT_EQ(std::vector<i64>(g0.roles.begin() + 8, g0.roles.end()), std::vector<i64>(4, step_role));
+    EXPECT_EQ(std::vector<i64>(g0.refs.begin() + 8, g0.refs.end()), (std::vector<i64>{1, 2, 3, 4}));
+    EXPECT_EQ(g0.tuples.at("added_on"), (std::vector<std::vector<i64>>{{b, c}}));
+    EXPECT_EQ(g0.tuples.at("proposed_support"), (std::vector<std::vector<i64>>{{d, a}, {a, b}}));
+    EXPECT_EQ(g0.tuples.at("next_step"), (std::vector<std::vector<i64>>{{8, 9}, {9, 10}, {10, 11}}));
+    EXPECT_EQ(g0.tuples.at("two_steps_back"), (std::vector<std::vector<i64>>{{10, 8}, {11, 9}}));
+    EXPECT_EQ(g0.collections.at("step"), (std::vector<i64>{8, 9, 10, 11}));
+    EXPECT_EQ(g0.collections.at("step.dt"), (std::vector<i64>{11, 12, 13, 14}));
+    // graph 1: an empty trace has no step entity and no edge
+    const Graph& g1 = graphs[1];
+    EXPECT_EQ(g1.roles.size(), 8u);
+    for (const auto& [name, tuples] : g1.tuples)
+        EXPECT_TRUE(tuples.empty()) << name;
+    EXPECT_TRUE(g1.collections.at("step").empty());
+    // graph 2: duplicate rows are kept in input order; two steps have one successor link and none two back
+    const Graph& g2 = graphs[2];
+    EXPECT_EQ(g2.tuples.at("added_on"), (std::vector<std::vector<i64>>{{a, b}}));
+    EXPECT_EQ(g2.tuples.at("proposed_support"), (std::vector<std::vector<i64>>{{h, g}, {g, h}, {h, g}}));
+    EXPECT_EQ(g2.tuples.at("next_step"), (std::vector<std::vector<i64>>{{8, 9}}));
+    EXPECT_TRUE(g2.tuples.at("two_steps_back").empty());
+    EXPECT_EQ(g2.collections.at("step.dt"), (std::vector<i64>{20, 21}));
+    EXPECT_EQ(std::vector<i64>(g2.refs.begin() + 8, g2.refs.end()), (std::vector<i64>{0, 1}));
+    // the batch-global ids: graph 2's steps follow graph 0's 12 and graph 1's 8 entities
+    const i32* step_entity = data_of<i32>(*batch, "step_entity");
+    EXPECT_EQ(step_entity[4], 28);
+    const u64* size_words = data_of<u64>(*batch, "sizes");
+    EXPECT_EQ(size_words[0], 30u);  // entities
+    EXPECT_EQ(size_words[5], 0u);   // status
+    EXPECT_EQ(size_words[6], 6u);   // the steps
+
+    // the ring layout of the same items gives the same bytes
+    WorkedRows ring;
+    make_worked_rows(*table, ring, true);
+    const auto ringed = encoder->encode(input_of(ring));
+    ASSERT_EQ(ringed->arrays().size(), batch->arrays().size());
+    for (usize i = 0; i < batch->arrays().size(); ++i)
+    {
+        const rl::ArrayInfo& x = batch->arrays()[i];
+        const rl::ArrayInfo& y = ringed->arrays()[i];
+        ASSERT_EQ(x.name, y.name);
+        ASSERT_EQ(x.shape, y.shape) << x.name;
+        EXPECT_EQ(std::memcmp(batch->data(x), ringed->data(y), x.elements() * rl::dtype_bytes(x.dtype)), 0) << x.name;
+    }
+
+    // relation-major with int64 indices decodes to the same graphs
+    PhysicalOptions physical;
+    physical.layout = Layout::Relation;
+    physical.index = IndexType::I64;
+    const auto wide = FlatEncoder::create(table, def.spec, physical);
+    EXPECT_EQ(decode(*wide->encode(input_of(w)), wide->schema()), graphs);
+}
+
+TEST(EncodingRelations, CustomCellsInterleaveWithTheNativeOnesAndShiftTheTargetOrdinals)
+{
+    const auto table = eight_blocks();
+    FlatOptions options = test::encoder_options();
+    options.goal_derivations = {GoalDerivation::Plain};
+    options.targets = {TargetSource::Goal};
+    for (const Layout layout : {Layout::Graph, Layout::Relation})
+    {
+        EncodingSpec spec = EncodingSpec::from_legacy(options);
+        PhysicalOptions physical;
+        physical.layout = layout;
+        // a relation before every native one over an optional input that is missing, one between the native ones,
+        // and one after them all over a sequence
+        const ObjectRows extra = spec.object_rows("extra", 1, true);
+        spec.relation("A_first", extra, extra.objects());
+        const StateWords previous = spec.state_words("previous");
+        const Facts on = spec.facts("on", 2);
+        const Facts new_on = on - previous.facts("on", 2);
+        spec.relation("on_new", new_on, new_on.objects());
+        const Sequence trace = spec.sequence("trace", 3);
+        const Collection step = spec.entities("step", trace, trace.source_index(), {});
+        spec.relation("zzz_steps", trace, step[trace.item()]);
+        const auto custom = FlatEncoder::create(table, spec, physical);
+        FlatOptions native_options = options;
+        native_options.layout = layout;
+        const auto native = FlatEncoder::create(table, native_options);
+        ASSERT_TRUE(native->schema().has_targets());
+        const EncodingSchema& schema = custom->schema();
+        ASSERT_EQ(schema.find("A_first"), std::optional<u32>(0u));
+        ASSERT_EQ(schema.find("zzz_steps"), std::optional<u32>(schema.num_relations() - 1));
+
+        const test::Rows rows = test::random_walk(*table, 0, 40, 7);
+        std::vector<u64> previous_words(rows.data);  // each row's predecessor in the walk (the first row: none)
+        std::rotate(previous_words.rbegin(), previous_words.rbegin() + rows.words, previous_words.rend());
+        std::fill(previous_words.begin(), previous_words.begin() + rows.words, 0);
+        std::vector<i32> count(rows.size()), dt(rows.size() * 5, -1);
+        for (u64 g = 0; g < rows.size(); ++g)
+            count[g] = static_cast<i32>(g % 6);
+        const i32* fields[1] = {nullptr};
+        InputArrays inputs[3];  // extra, previous, trace
+        inputs[1].words = previous_words.data();
+        inputs[1].stride = rows.words;
+        inputs[1].width = rows.words;
+        inputs[2].count = count.data();
+        inputs[2].fields = fields;
+        inputs[2].items = 5;
+        EncodeInput in;
+        in.states = rows.view();
+        in.task_ids = rows.task_ids.data();
+        in.inputs = inputs;
+        in.num_inputs = 3;
+        const std::vector<Graph> got = decode(*custom->encode(in), schema);
+        in.inputs = nullptr;
+        in.num_inputs = 0;
+        const std::vector<Graph> want = decode(*native->encode(in), native->schema());
+        for (u64 g = 0; g < rows.size(); ++g)
+        {
+            // every native relation has the tuples of the native encoding
+            u64 before = 0;  // the tuples of the custom relations before each native one
+            std::map<std::string, u64> shift;
+            for (u32 r = 0; r < schema.num_relations(); ++r)
+            {
+                const std::string& name = schema.relation(r).name;
+                if (schema.custom_relation(r))
+                    before += got[g].tuples.at(name).size();
+                else
+                {
+                    EXPECT_EQ(got[g].tuples.at(name), want[g].tuples.at(name)) << name << " in graph " << g;
+                    shift[name] = before;
+                }
+            }
+            EXPECT_TRUE(got[g].tuples.at("A_first").empty());
+            EXPECT_EQ(got[g].tuples.at("zzz_steps").size(), static_cast<u64>(std::min(count[g], 3)));
+            // a target's ref is the graph-major ordinal of its tuple: shifted by the custom tuples before it
+            ASSERT_EQ(got[g].targets.size(), want[g].targets.size());
+            for (usize k = 0; k < want[g].targets.size(); ++k)
+            {
+                i64 ordinal = want[g].targets[k];
+                std::string owner;
+                for (u32 r = 0; r < native->schema().num_relations(); ++r)
+                {
+                    const auto& tuples = want[g].tuples.at(native->schema().relation(r).name);
+                    if (ordinal < static_cast<i64>(tuples.size()))
+                    {
+                        owner = native->schema().relation(r).name;
+                        break;
+                    }
+                    ordinal -= static_cast<i64>(tuples.size());
+                }
+                ASSERT_FALSE(owner.empty());
+                EXPECT_EQ(got[g].targets[k], want[g].targets[k] + static_cast<i64>(shift.at(owner)))
+                    << owner << " in graph " << g;
+            }
+        }
+    }
+}
+
+TEST(EncodingRelations, OneLessUnitOfEachCapacityIsACapacityOverflowWithTheTrueSizes)
+{
+    const auto table = eight_blocks();
+    const Worked def = worked_definition();
+    const auto encoder = FlatEncoder::create(table, def.spec);
+    WorkedRows w;
+    make_worked_rows(*table, w, false);
+    const EncodeInput in = input_of(w);
+    ThreadPool pool(2);
+    EncodeScratch scratch;
+    FlatSizes sizes;
+    ExtraSizes extra;
+    const BatchShape exact{3, 30, 0, 0, 0, 0};
+    BatchShape shape = exact;
+    shape.args = 2 * (1 + 2 + 3 + 2 + 1 + 3 + 1);
+    const std::vector<u64> steps{6};
+    const auto fits = encoder->encode_capacity(in, shape, pool, scratch, sizes, nullptr, &extra, steps);
+    EXPECT_EQ(sizes.overflow, 0u);
+    EXPECT_EQ(sizes.args, shape.args);
+    EXPECT_EQ(extra.collections, steps);
+    EXPECT_EQ(decode(*fits, encoder->schema()), decode(*encoder->encode(in), encoder->schema()));
+    auto refused = [&](BatchShape caps, std::vector<u64> collections)
+    {
+        const auto batch = encoder->encode_capacity(in, caps, pool, scratch, sizes, nullptr, &extra, collections);
+        EXPECT_EQ(sizes.overflow, k_overflow_capacity);
+        const u64* words = data_of<u64>(*batch, "sizes");
+        EXPECT_EQ(words[0], 30u);
+        EXPECT_EQ(words[2], shape.args);
+        EXPECT_EQ(words[5], k_overflow_capacity);
+        EXPECT_EQ(words[6], 6u);
+        for (const rl::ArrayInfo& info : batch->arrays())
+            if (info.name != "sizes")
+            {
+                const auto* bytes = static_cast<const std::byte*>(batch->data(info));
+                for (u64 k = 0; k < info.elements() * rl::dtype_bytes(info.dtype); ++k)
+                    ASSERT_EQ(bytes[k], std::byte{0}) << info.name;
+            }
+    };
+    BatchShape less = shape;
+    --less.entities;
+    refused(less, steps);
+    less = shape;
+    --less.args;
+    refused(less, steps);
+    refused(shape, {5});
+    expect_refused([&] { (void)encoder->encode_capacity(in, shape, pool, scratch, sizes, nullptr, &extra, {}); },
+                   "1 collections, 0 collection capacities");
+}
+
+TEST(EncodingRelations, MalformedInputsAreRefusedNamingTheRowAndTheInput)
+{
+    const auto table = eight_blocks();
+    const Worked def = worked_definition();
+    const auto encoder = FlatEncoder::create(table, def.spec);
+    auto refused = [&](auto edit, std::string_view part)
+    {
+        WorkedRows w;
+        make_worked_rows(*table, w, true);
+        edit(w);
+        expect_refused([&] { (void)encoder->encode(input_of(w)); }, part);
+    };
+    refused([](WorkedRows& w) { w.trace_count[1] = -1; }, "the input 'trace' of row 1 has the count -1, outside [0, 6]");
+    refused([](WorkedRows& w) { w.trace_count[2] = 7; }, "the input 'trace' of row 2 has the count 7, outside [0, 6]");
+    refused([](WorkedRows& w) { w.candidate_count[0] = 4; }, "the input 'candidates' of row 0 has the count 4");
+    refused([](WorkedRows& w) { w.candidate_objects[3] = 8; },
+            "the input 'candidates' of row 0 has the object 8 in column 1 of its live row 1, outside its instance's 8");
+    refused([](WorkedRows& w) { w.candidate_objects[12] = -1; }, "has the object -1 in column 0 of its live row 0");
+    refused([](WorkedRows& w) { w.head[0] = 6; }, "the input 'trace' of row 0 has the ring head 6, outside [0, 6)");
+    refused([](WorkedRows& w) { w.head[1] = -2; }, "the ring head -2");
+    refused([](WorkedRows& w) { w.inputs[1].width = 0; }, "the input 'previous' of row 0 has 0 words");
+    refused([](WorkedRows& w) { w.inputs[1].words = nullptr; }, "the input 'previous' is required");
+    refused([](WorkedRows& w) { w.inputs[2].fields = nullptr; }, "the input 'trace' has 6 items but no fields");
+    refused([](WorkedRows& w) { w.inputs[0].head = w.head.data(); }, "is object rows: it takes a count and objects");
+    // padding is never read: poisoned rows and items past a count change nothing
+    WorkedRows w;
+    make_worked_rows(*table, w, false);
+    const auto clean = decode(*encoder->encode(input_of(w)), encoder->schema());
+    w.candidate_objects[4] = 1 << 30;
+    w.candidate_objects[7] = -1 << 30;
+    w.dt[5] = 1 << 30;
+    EXPECT_EQ(decode(*encoder->encode(input_of(w)), encoder->schema()), clean);
+}
+
+TEST(EncodingRelations, SizesPastThirtyTwoBitsAreCountedExactlyWithoutTheirArrays)
+{
+    // two collections of 2^31 - 1 retained items per graph: their entities, and the arguments of an arity-4 relation over
+    // their pairs, are past 2^32; the counts are read, the (absent) fields never
+    const auto table = eight_blocks();
+    EncodingSpec spec;
+    const u32 big = 0x7fffffffu;
+    const Sequence left = spec.sequence("left", big);
+    const Sequence right = spec.sequence("right", big);
+    const Collection l = spec.entities("l", left, left.source_index(), {});
+    spec.entities("r", right, right.source_index(), {});
+    const Pairs pair = left.pairs(0, 1);
+    spec.relation("quad", pair, l[pair.left()] + l[pair.right()] + l[pair.left()] + l[pair.right()]);
+    PhysicalOptions physical;
+    physical.index = IndexType::I64;
+    for (const IndexType index : {IndexType::I32, IndexType::I64})
+    {
+        physical.index = index;
+        const auto encoder = FlatEncoder::create(table, spec, physical);
+        test::Rows rows = test::random_walk(*table, 0, 2, 3);
+        std::vector<i32> count{static_cast<i32>(big), static_cast<i32>(big)};
+        InputArrays inputs[2];
+        for (InputArrays& input : inputs)
+        {
+            input.count = count.data();
+            input.items = big;
+        }
+        EncodeInput in;
+        in.states = rows.view();
+        in.task_ids = rows.task_ids.data();
+        in.inputs = inputs;
+        in.num_inputs = 2;
+        ThreadPool pool(1);
+        EncodeScratch scratch;
+        ExtraSizes extra;
+        const FlatSizes sizes = encoder->count(in, pool, scratch, &extra);
+        EXPECT_EQ(sizes.entities, 2 * (8 + 2 * u64{big}));
+        EXPECT_EQ(sizes.tuples, 2 * (u64{big} - 1));
+        EXPECT_EQ(sizes.args, 8 * (u64{big} - 1));
+        EXPECT_EQ(extra.collections, (std::vector<u64>{2 * u64{big}, 2 * u64{big}}));
+        EXPECT_EQ(sizes.overflow, index == IndexType::I32 ? k_overflow_index : 0u);
+        FlatSizes capped;
+        const auto batch = encoder->encode_capacity(in, {2, 64, 64, 0, 0, 0}, pool, scratch, capped, nullptr, &extra,
+                                                    std::vector<u64>{16, 16});
+        EXPECT_NE(capped.overflow & k_overflow_capacity, 0u);
+        EXPECT_EQ(data_of<u64>(*batch, "sizes")[2], sizes.args);
+        if (index == IndexType::I32)
+        {
+            try
+            {
+                (void)encoder->encode(in);
+                ADD_FAILURE() << "no overflow error";
+            }
+            catch (const std::overflow_error&)
+            {
+            }
+        }
+    }
+}
+
+TEST(EncodingRelations, CapacityBoundsCoverTheDefinitionAndSaturate)
+{
+    const auto table = eight_blocks();
+    const Worked def = worked_definition();
+    const auto encoder = FlatEncoder::create(table, def.spec);
+    const EncodingSchema& schema = encoder->schema();
+    // candidates K = 3, trace H = 6
+    const CapacityBounds bounds = capacity_bounds(encoder->context(), {.graphs = 3, .input_extents = {3, 0, 6}});
+    EXPECT_EQ(bounds.collections, std::vector<u64>{12});
+    EXPECT_EQ(bounds.relation_tuples[*schema.find("proposed_support")], 9u);
+    EXPECT_EQ(bounds.relation_tuples[*schema.find("next_step")], 9u);
+    EXPECT_EQ(bounds.relation_tuples[*schema.find("two_steps_back")], 6u);
+    EXPECT_EQ(bounds.entities, 3 * (8 + 4u));
+    // every batch of the worked rows fits them
+    WorkedRows w;
+    make_worked_rows(*table, w, false);
+    ThreadPool pool(1);
+    EncodeScratch scratch;
+    FlatSizes sizes;
+    ExtraSizes extra;
+    (void)encoder->encode_capacity(input_of(w), {bounds.graphs, bounds.entities, bounds.args, 0, 0, 0}, pool,
+                                   scratch, sizes, nullptr, &extra, bounds.collections);
+    EXPECT_EQ(sizes.overflow, 0u);
+    // products past 64 bits saturate
+    const CapacityBounds huge =
+        capacity_bounds(encoder->context(), {.graphs = u64{1} << 40, .input_extents = {u64{1} << 40, 0, 6}});
+    EXPECT_EQ(huge.relation_tuples[*schema.find("proposed_support")], k_unbounded);
+    EXPECT_EQ(huge.args, k_unbounded);
+    EXPECT_EQ(huge.collections, std::vector<u64>{u64{4} << 40});
+    expect_refused([&] { (void)capacity_bounds(encoder->context(), {.graphs = 1, .input_extents = {1}}); },
+                   "3 inputs, 1 extents are given");
+}
+}  // namespace
