@@ -3,7 +3,9 @@
 Each build runs as a warmed persistent worker process (one per build and backend); every round times the same
 workload on both, in alternating order, on identical serialized inputs, and the raw times of every round go to a
 JSON-lines file. Before timing, the outputs of both sides on those inputs must be byte-identical (their digests are
-compared), unless the workload says otherwise. Backends:
+compared), unless the workload says otherwise. The rounds of a workload are split into ``--blocks`` blocks, each on
+fresh worker processes and targets servers of both sides (warmed again): a process keeps some speed of its own for
+its whole life (its memory layout, its heap), and only new processes show it. Backends:
 
 - ``cpu-native``: each build's ``mymyr_encoding_bench --targets-server`` on one task, N rows and seed (the bench makes
   the rows from a seeded walk); one ``run`` per side and round gives every metric of the report (core_us: one thread,
@@ -37,7 +39,8 @@ both sides read (``function(workload, context)`` returns a dict of arrays). ``"s
 "candidate": {...}}`` overrides workload fields per side, for instance a reference setup on one side.
 
 Decision per workload and metric, with at least 15 paired warm rounds: the paired ratio candidate / baseline of every
-round, its median, and the 95% bootstrap interval of that median (``--bootstrap`` resamples, seeded). The upper bound at
+round, its median, and the 95% bootstrap interval of that median (``--bootstrap`` resamples, seeded; it draws blocks,
+then rounds within each drawn block, so that the spread between processes widens the interval). The upper bound at
 most 1.05 passes, a lower bound above 1.05 fails, anything else is inconclusive (repeat on an idle GPU or a pinned
 CPU). A workload that is skipped, falls back to another backend, lacks a trace or whose sides disagree on N, hash,
 status, backend or outputs is invalid, never a pass. A p95 of the candidate more than 10% above the baseline's is
@@ -477,10 +480,13 @@ def percentile(values, q):
     return ordered[low] + (ordered[high] - ordered[low]) * (position - low)
 
 
-def decide(baseline, candidate, *, resamples=10000, seed=0, min_rounds=MIN_ROUNDS):
+def decide(baseline, candidate, *, blocks=None, resamples=10000, seed=0, min_rounds=MIN_ROUNDS):
     """The verdict on paired samples (one per round and side): the medians and p95 of both sides, the median of the
     per-round ratios candidate / baseline with its 95% bootstrap interval, the verdict (pass: upper bound <= 1.05;
-    fail: lower bound > 1.05; inconclusive otherwise; invalid with fewer than `min_rounds` rounds) and the flags."""
+    fail: lower bound > 1.05; inconclusive otherwise; invalid with fewer than `min_rounds` rounds) and the flags.
+
+    `blocks` gives the block of each round (the rounds of a block share their processes): the bootstrap then resamples
+    blocks and, within each drawn block, its rounds, so that what differs between processes widens the interval."""
     if len(baseline) != len(candidate):
         raise ValueError("unpaired samples")
     out = {"rounds": len(baseline), "flags": []}
@@ -488,7 +494,17 @@ def decide(baseline, candidate, *, resamples=10000, seed=0, min_rounds=MIN_ROUND
         return dict(out, verdict="invalid", reason="no rounds")
     ratios = [c / b for b, c in zip(baseline, candidate)]
     rng = random.Random(seed)
-    medians = sorted(statistics.median(rng.choices(ratios, k=len(ratios))) for _ in range(resamples))
+    groups = {}
+    for block, ratio in zip(blocks or [0] * len(ratios), ratios):
+        groups.setdefault(block, []).append(ratio)
+    groups = list(groups.values())
+    out["blocks"] = len(groups)
+
+    def resample():
+        drawn = rng.choices(groups, k=len(groups))
+        return statistics.median(r for group in drawn for r in rng.choices(group, k=len(group)))
+
+    medians = sorted(resample() for _ in range(resamples))
     low, high = percentile(medians, 2.5), percentile(medians, 97.5)
     out.update(baseline={"median": statistics.median(baseline), "p95": percentile(baseline, 95)},
                candidate={"median": statistics.median(candidate), "p95": percentile(candidate, 95)},
@@ -624,6 +640,7 @@ class Run:
         self.raw = open(args.raw, "w") if args.raw else None
         self.results = []
         self.workers = {}
+        self.makers = {}
         self.workdir = Path(tempfile.mkdtemp(prefix="encoding-ab-", dir=args.workdir))
         self.inputs = {}
 
@@ -632,14 +649,14 @@ class Run:
             self.raw.write(json.dumps(dict(record, time=time.time(), load=os.getloadavg())) + "\n")
             self.raw.flush()
 
-    def result(self, workload, metric, samples=None, *, invalid=None, checks=None, extra=None):
+    def result(self, workload, metric, samples=None, *, blocks=None, invalid=None, checks=None, extra=None):
         record = {"workload": workload["name"], "backend": workload["backend"], "metric": metric,
                   "checks": checks or {}, **(extra or {})}
         if invalid is not None:
             record.update(verdict="invalid", reason=invalid, rounds=0, flags=[])
         else:
-            record.update(decide(samples["baseline"], samples["candidate"], resamples=self.args.bootstrap,
-                                 seed=self.args.seed, min_rounds=self.args.min_rounds))
+            record.update(decide(samples["baseline"], samples["candidate"], blocks=blocks,
+                                 resamples=self.args.bootstrap, seed=self.args.seed, min_rounds=self.args.min_rounds))
         self.results.append(record)
         ratio = record.get("ratio")
         shown = f"{ratio['median']:.4f} [{ratio['low']:.4f}, {ratio['high']:.4f}]" if ratio else "-"
@@ -650,24 +667,39 @@ class Run:
     def order(self, round_index):
         return SIDES if round_index % 2 == 0 else SIDES[::-1]
 
+    def blocks(self):
+        """The rounds split into `--blocks` consecutive blocks of near-equal size, each a range of round indices."""
+        count = max(1, min(self.args.blocks, self.args.rounds))
+        bounds = [self.args.rounds * b // count for b in range(count + 1)]
+        return [range(bounds[b], bounds[b + 1]) for b in range(count)]
+
     # --- Python workers
 
-    def worker(self, side, interpreter):
+    def worker(self, side, interpreter, *, fresh=False):
+        """The persistent worker of a side and interpreter; `fresh` replaces it with a new process."""
         key = (side, interpreter)
+        if fresh and key in self.workers:
+            self.workers.pop(key).close()
         if key not in self.workers:
             python = self.sides[side].python if interpreter == "cpu" else self.sides[side].python_rl
             self.workers[key] = Worker(python, self.args)
         return self.workers[key]
 
     def input_file(self, workload, interpreter):
-        """The inputs of `workload`, made once by the baseline's worker and read by both sides."""
+        """The inputs of `workload`, made once and read by both sides. A process of the baseline's environment of
+        its own makes them, so that the two timed workers have the same history (making the inputs grows a
+        process's heap, and a worker that made them times large batches faster than one that did not)."""
         fields = {k: workload.get(k) for k in ("task", "rows", "distinct", "seed", "history", "goals", "derived",
                                                "inputs")}
         fields["history_actions"] = bool(workload.get("options", {}).get("history_actions"))
         key = json.dumps(fields, sort_keys=True)
         if key not in self.inputs:
             path = self.workdir / f"inputs-{len(self.inputs)}.npz"
-            self.worker("baseline", interpreter).request(op="inputs", workload=workload, path=str(path))
+            if interpreter not in self.makers:
+                baseline = self.sides["baseline"]
+                self.makers[interpreter] = Worker(baseline.python if interpreter == "cpu" else baseline.python_rl,
+                                                  self.args)
+            self.makers[interpreter].request(op="inputs", workload=workload, path=str(path))
             self.inputs[key] = path
         return self.inputs[key]
 
@@ -675,34 +707,41 @@ class Run:
         return dict(workload, **workload.get("sides", {}).get(side, {}))
 
     def run_python(self, workload):
+        """Each block of rounds on fresh workers of both sides: prepare (the output digests of the sides and of every
+        block must agree), warm up, then alternating timed rounds."""
         interpreter = "cpu" if workload["backend"] == "python" else "rl"
         path = self.input_file(workload, interpreter)
-        digests, prepared = {}, []
-        try:
-            for side in SIDES:
-                reply = self.worker(side, interpreter).request(op="prepare", id=workload["name"], path=str(path),
-                                                               workload=self.per_side(workload, side))
-                prepared.append(side)
-                digests[side] = reply["digest"]
-            checks = {"digests": digests}
-            if workload.get("equal_outputs", True) and digests["baseline"] != digests["candidate"]:
-                return self.result(workload, "call_us", invalid="the outputs of the two sides differ", checks=checks)
-            samples = {side: [] for side in SIDES}
-            calls = int(workload.get("calls", 5))
-            for side in SIDES:
-                for _ in range(self.args.warmup):
-                    self.worker(side, interpreter).request(op="time", id=workload["name"], calls=calls)
-            for round_index in range(self.args.rounds):
-                for position, side in enumerate(self.order(round_index)):
-                    times = self.worker(side, interpreter).request(op="time", id=workload["name"], calls=calls)
-                    value = statistics.median(times["times_us"])
-                    samples[side].append(value)
-                    self.write_raw(workload=workload["name"], metric="call_us", round=round_index, side=side,
-                                   position=position, value_us=value, calls_us=times["times_us"])
-            self.result(workload, "call_us", samples, checks=checks)
-        finally:
-            for side in prepared:
-                self.worker(side, interpreter).request(op="release", id=workload["name"])
+        samples, blocks, digests = {side: [] for side in SIDES}, [], {}
+        calls = int(workload.get("calls", 5))
+        for block, rounds in enumerate(self.blocks()):
+            prepared = []
+            try:
+                for side in SIDES:
+                    worker = self.worker(side, interpreter, fresh=block > 0)
+                    reply = worker.request(op="prepare", id=workload["name"], path=str(path),
+                                           workload=self.per_side(workload, side))
+                    prepared.append(side)
+                    if digests.setdefault(side, reply["digest"]) != reply["digest"]:
+                        return self.result(workload, "call_us", invalid=f"the {side} outputs differ between blocks",
+                                           checks={"digests": digests})
+                if workload.get("equal_outputs", True) and digests["baseline"] != digests["candidate"]:
+                    return self.result(workload, "call_us", invalid="the outputs of the two sides differ",
+                                       checks={"digests": digests})
+                for side in SIDES:
+                    for _ in range(self.args.warmup):
+                        self.worker(side, interpreter).request(op="time", id=workload["name"], calls=calls)
+                for round_index in rounds:
+                    for position, side in enumerate(self.order(round_index)):
+                        times = self.worker(side, interpreter).request(op="time", id=workload["name"], calls=calls)
+                        value = statistics.median(times["times_us"])
+                        samples[side].append(value)
+                        self.write_raw(workload=workload["name"], metric="call_us", round=round_index, block=block,
+                                       side=side, position=position, value_us=value, calls_us=times["times_us"])
+                    blocks.append(block)
+            finally:
+                for side in prepared:
+                    self.worker(side, interpreter).request(op="release", id=workload["name"])
+        self.result(workload, "call_us", samples, blocks=blocks, checks={"digests": digests})
 
     def run_cold(self, workload):
         underlying = workload.get("under", "python")
@@ -735,68 +774,72 @@ class Run:
     # --- the native benches
 
     def run_cpu_native(self, workloads):
-        """One targets server per side for the workloads of one (task, rows, seed); each round's report gives every
-        metric they ask for."""
+        """For each block of rounds, a fresh targets server per side for the workloads of one (task, rows, seed); each
+        round's report gives every metric they ask for."""
         first = workloads[0]
         domain, problem = task_files(first["task"], self.args.data)
         n, seed = int(first["rows"]), int(first.get("seed", 1))
-        servers = {}
         samples = {w["name"]: {side: [] for side in SIDES} for w in workloads}
+        blocks = []
         checks = {"N": {}, "hash": {}}
         try:
-            for side in SIDES:
-                binary = self.sides[side].cpu_bench
-                command = [str(binary), "--targets-server", str(domain), str(problem), str(n), str(seed)]
-                servers[side] = subprocess.Popen(_pinned(command, self.args.cpus), text=True, stdin=subprocess.PIPE,
-                                                 stdout=subprocess.PIPE)
-            for round_index in range(-self.args.warmup, self.args.rounds):
-                reports = {}
-                for position, side in enumerate(self.order(round_index)):
-                    server = servers[side]
-                    server.stdin.write("run\n")
-                    server.stdin.flush()
-                    line = server.stdout.readline()
-                    if not line:
-                        raise WorkloadError(f"the {side} targets server exited with status {server.wait()}")
-                    reports[side] = json.loads(line)
-                    if round_index >= 0:
-                        self.write_raw(workload=f"cpu-native/{first['task']}/{n}", round=round_index, side=side,
-                                       position=position, report=reports[side])
-                for side in SIDES:
-                    checks["N"].setdefault(side, set()).add(reports[side]["N"])
-                    checks["hash"].setdefault(side, set()).add(reports[side]["hash"])
-                if reports["baseline"]["N"] != n or reports["candidate"]["N"] != n:
-                    raise WorkloadError(f"the servers report N {reports['baseline']['N']} and "
-                                        f"{reports['candidate']['N']}, the run asks for {n}")
-                if reports["baseline"]["hash"] != reports["candidate"]["hash"]:
-                    raise WorkloadError("the two sides encode different batches (hash "
-                                        f"{reports['baseline']['hash']} != {reports['candidate']['hash']})")
-                if round_index < 0:
-                    continue
-                for workload in workloads:
+            for block, rounds in enumerate(self.blocks()):
+                servers = {}
+                try:
                     for side in SIDES:
-                        value = reports[side].get(workload["metric"])
-                        if value is None:
-                            raise WorkloadError(f"the {side} report has no {workload['metric']}")
-                        samples[workload["name"]][side].append(value)
+                        command = [str(self.sides[side].cpu_bench), "--targets-server", str(domain), str(problem),
+                                   str(n), str(seed)]
+                        servers[side] = subprocess.Popen(_pinned(command, self.args.cpus), text=True,
+                                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+                    for round_index in [*range(-self.args.warmup, 0), *rounds]:
+                        reports = {}
+                        for position, side in enumerate(self.order(round_index)):
+                            server = servers[side]
+                            server.stdin.write("run\n")
+                            server.stdin.flush()
+                            line = server.stdout.readline()
+                            if not line:
+                                raise WorkloadError(f"the {side} targets server exited with status {server.wait()}")
+                            reports[side] = json.loads(line)
+                            if round_index >= 0:
+                                self.write_raw(workload=f"cpu-native/{first['task']}/{n}", round=round_index,
+                                               block=block, side=side, position=position, report=reports[side])
+                        for side in SIDES:
+                            checks["N"].setdefault(side, set()).add(reports[side]["N"])
+                            checks["hash"].setdefault(side, set()).add(reports[side]["hash"])
+                        if reports["baseline"]["N"] != n or reports["candidate"]["N"] != n:
+                            raise WorkloadError(f"the servers report N {reports['baseline']['N']} and "
+                                                f"{reports['candidate']['N']}, the run asks for {n}")
+                        if reports["baseline"]["hash"] != reports["candidate"]["hash"]:
+                            raise WorkloadError("the two sides encode different batches (hash "
+                                                f"{reports['baseline']['hash']} != {reports['candidate']['hash']})")
+                        if round_index < 0:
+                            continue
+                        for workload in workloads:
+                            for side in SIDES:
+                                value = reports[side].get(workload["metric"])
+                                if value is None:
+                                    raise WorkloadError(f"the {side} report has no {workload['metric']}")
+                                samples[workload["name"]][side].append(value)
+                        blocks.append(block)
+                finally:
+                    for server in servers.values():
+                        if server.poll() is None:
+                            try:
+                                server.stdin.write("quit\n")
+                                server.stdin.flush()
+                            except BrokenPipeError:
+                                pass
+                        server.stdin.close()
+                        server.wait()
+                        server.stdout.close()
         except WorkloadError as error:
             for workload in workloads:
                 self.result(workload, workload["metric"], invalid=str(error))
             return
-        finally:
-            for server in servers.values():
-                if server.poll() is None:
-                    try:
-                        server.stdin.write("quit\n")
-                        server.stdin.flush()
-                    except BrokenPipeError:
-                        pass
-                server.stdin.close()
-                server.wait()
-                server.stdout.close()
         plain = {k: {s: sorted(v) for s, v in by_side.items()} for k, by_side in checks.items()}
         for workload in workloads:
-            self.result(workload, workload["metric"], samples[workload["name"]], checks=plain)
+            self.result(workload, workload["metric"], samples[workload["name"]], blocks=blocks, checks=plain)
 
     def run_cuda_native(self, workload):
         """Alternating runs of both sides' device bench on the same rows file and arguments."""
@@ -921,7 +964,7 @@ class Run:
                 self.result(workload, workload.get("metric", "call_us"), invalid=str(error).strip())
 
     def close(self):
-        for worker in self.workers.values():
+        for worker in (*self.workers.values(), *self.makers.values()):
             worker.close()
         if self.raw:
             self.raw.close()
@@ -980,7 +1023,9 @@ def main(argv=None):
             run.add_argument(f"--{side}-{option}")
     run.add_argument("--data", type=Path, help="a directory with pddl/ and ipc/ task data")
     run.add_argument("--rounds", type=int, default=MIN_ROUNDS)
-    run.add_argument("--warmup", type=int, default=1, help="untimed rounds before the paired rounds")
+    run.add_argument("--warmup", type=int, default=1, help="untimed rounds before the paired rounds of each block")
+    run.add_argument("--blocks", type=int, default=4,
+                     help="split the rounds into this many blocks, each on fresh workers and targets servers")
     run.add_argument("--min-rounds", type=int, default=MIN_ROUNDS)
     run.add_argument("--bootstrap", type=int, default=10000)
     run.add_argument("--seed", type=int, default=0)
