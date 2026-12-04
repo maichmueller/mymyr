@@ -913,22 +913,6 @@ std::shared_ptr<const EncodingSchema> EncodingSchema::empty(const DomainSignatur
     return schema;
 }
 
-void require_executor(const EncodingSchema& schema, std::string_view executor)
-{
-    if (!schema.custom())
-        return;
-    std::string first;
-    for (const Relation& relation : schema.relations())
-        if (relation.lane == Lane::Custom)
-        {
-            first = relation.name;
-            break;
-        }
-    invalid("encoding a custom relation definition needs its " + std::string(executor) +
-            " executor, which this build does not have (the schema's first custom relation is '" + first +
-            "'); binding, explain() and the schema records work without it");
-}
-
 const CustomRelation* EncodingSchema::custom_relation(u32 id) const
 {
     if (id >= m_relations.size())

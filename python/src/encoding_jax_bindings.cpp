@@ -1,9 +1,10 @@
 // mymyr._core._encoding_jax: the native side of mymyr.encoding.jax.
 //   register(encoder) -> handle  enters a FlatRelationEncoder into the FFI handle registry (ffi_registry.hpp), where
 //                                it stays until unregister(handle) (mymyr.encoding.jax: when the encoder is collected)
-//   info(handle), scratch_bytes(handle, graphs, device, derived), prepare(handle, device), leaked_devices(),
+//   info(handle), scratch_bytes(handle, graphs, device, derived), call_scratch_bytes(handle, present, extents,
+//   capacities, device), prepare(handle, device), leaked_devices(),
 //   calls(handle)
-//   ffi_targets(), ffi_types()   the XLA FFI handlers and the state type, for jax.ffi.register_ffi_target and
+//   ffi_targets(), ffi_types()   the XLA FFI handlers and the state types, for jax.ffi.register_ffi_target and
 //                                jax.ffi.register_ffi_type (empty without the XLA FFI headers)
 //
 // The target mymyr_encode_flat (typed XLA FFI; CPU: FlatEncoder::encode_into, CUDA: cuda::DeviceEncoder on XLA's
@@ -33,8 +34,20 @@
 //               CUDA and ignored on the CPU, a uint8 scratch of at least scratch_bytes(handle, N, device, derived) +
 //               255 bytes
 // Both targets give the capacity form's result: the arrays hold the batch and are zero past its sizes, or are all
-// zero when a flag is set (1: a capacity, 2: the index type, 4: an invalid row; an invalid row is a flag on both
-// targets, its sizes are those its counting reached).
+// zero when a flag is set (1: a capacity, 2: the index type, 4: an invalid row). A batch with an invalid row reports the
+// sizes of its valid rows on both targets (an invalid row counts as an empty graph), with the flag 4 and the flags of
+// those sizes. A schema with relation definitions has no call of this target.
+//
+// The target mymyr_encode_flat_v2: the encoder's call signature (mymyr/encoding/call.hpp, version 2) with the u64 words
+// of its word operands and its size words as uint32 halves (low half first), for every flat schema with relational
+// output, relation definitions included.
+//   attributes  handle; present int64 [operands + 1] (1 for each operand of the logical signature that the call
+//               passes, then 1 for the live rows: the variant); capacities int64 [4 + collections] (entities, args,
+//               targets, history, then one per collection of the definition); threads (the CPU target's workers)
+//   operands    the variant's operands; results: the variant's results, on CUDA then a uint8 scratch of at least
+//               call_scratch_bytes(...) + 255 bytes
+// Every call checks the types, ranks and extents of its buffers against the variant, which its first call binds for
+// their shape (on CUDA the initialize stage: the encode is prepared there).
 //
 // State and lifetime: the instantiate stage looks the handle up once and keeps the encoder's entry as the call's
 // state, which XLA destroys with the executable; the registry and every executable that calls the encoder keep it
@@ -49,10 +62,12 @@
 
 #include "mymyr/core/thread_pool.hpp"
 #include "mymyr/core/threads.hpp"
+#include "mymyr/encoding/call.hpp"
 #include "mymyr/encoding/encoder.hpp"
 
 #if defined(MYMYR_HAS_CUDA)
 #include "capture_scope.hpp"
+#include "encoding_call.hpp"
 #include "deferred_release.hpp"
 #include "mymyr/cuda/encoding.hpp"
 #include "mymyr/cuda/runtime.hpp"
@@ -459,6 +474,8 @@ Call call_of(const EncoderEntry& e, i64 args, i64 entities, i64 history, i64 tar
     const encoding::FlatEncoder& enc = *e.encoder;
     const encoding::EncodingSchema& schema = enc.schema();
     Call c;
+    if (schema.custom())
+        fail("the schema binds relation definitions: its calls are those of mymyr_encode_flat_v2");
     if (args < 0 || entities < 0 || targets < 0 || history < 0)
         fail("the capacities must be at least 0");
     if (ops.size() != operand::count)
@@ -812,9 +829,9 @@ ffi::Error encode_cpu(CpuCall* call, i64 args, i64 entities, i64 /*handle*/, i64
             {
                 // the rows' contents (a task id outside the table, a row, goal mask, subgoal layer or history step
                 // narrower than its instance, a bit its instance has no atom for, a history count outside the row's
-                // steps, a derived literal over a predicate the encoding leaves out): a flag, as on the device
-                sizes = encoding::FlatSizes{};
-                sizes.overflow = encoding::k_overflow_input;
+                // steps, a derived literal over a predicate the encoding leaves out): as on the device, the sizes of
+                // the valid rows with the input flag
+                sizes = encoding::invalid_batch_sizes(*e.encoder, in, c.capacities, {}, pool, e.scratch);
             }
         }
         auto zero_from = [&](usize k, u64 from, u64 size) {
@@ -975,6 +992,293 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_encode_cuda, encode_cuda,
                                   .Ctx<ffi::State<CudaCall>>() MYMYR_ENCODE_ATTRS MYMYR_ENCODE_OPERANDS,
                               {ffi::Traits::kCmdBufferCompatible});
 #endif  // MYMYR_HAS_CUDA
+
+// ---- the call signature: mymyr_encode_flat_v2
+
+/// The state of one mymyr_encode_flat_v2 call site: the encoder's entry, the variant's call signature (instantiate) and
+/// the call bound for the shape of its buffers (the first call; on CUDA the initialize stage): a host call on the CPU,
+/// a prepared encode on the device. Each platform has its own state type, as EncodeCall.
+template<int Platform>
+struct CallState
+{
+    static ffi::TypeId id;
+    EntryPtr entry;
+    encoding::CallSignature signature;
+    encoding::BatchShape capacities;
+    std::vector<u64> collections;
+    std::mutex mutex;
+    std::vector<std::vector<u64>> extents;  // of the bound shape
+    std::vector<std::vector<u64>> results;  // the extents of its results
+    std::unique_ptr<encoding::HostCall> host;
+#if defined(MYMYR_HAS_CUDA)
+    std::shared_ptr<EncoderEntry::Device> device;
+    std::optional<cuda::PreparedEncode> prepared;
+#endif
+};
+template<int Platform>
+ffi::TypeId CallState<Platform>::id = {};
+template<int Platform>
+constexpr ffi::TypeInfo k_call_state_info = ffi::MakeTypeInfo<CallState<Platform>>();
+using CpuCallState = CallState<0>;
+using CudaCallState = CallState<1>;
+
+ffi::DataType call_dtype(const std::string& dtype)
+{
+    if (dtype == "uint32")
+        return ffi::DataType::U32;
+    if (dtype == "int32")
+        return ffi::DataType::S32;
+    if (dtype == "int64")
+        return ffi::DataType::S64;
+    if (dtype == "uint64")
+        return ffi::DataType::U64;
+    if (dtype == "uint8")
+        return ffi::DataType::U8;
+    fail("a call array of type " + dtype + " has no XLA type here");
+}
+
+/// The extents of the operand buffers (checked against the signature's types and ranks) and their addresses.
+std::vector<std::vector<u64>> call_operands(const ffi::RemainingArgs& ops, const encoding::CallSignature& s,
+                                            std::vector<const void*>& addresses)
+{
+    if (ops.size() != s.operands.size())
+        fail("the variant of mymyr_encode_flat_v2 has " + std::to_string(s.operands.size()) + " operands, not " +
+             std::to_string(ops.size()));
+    std::vector<std::vector<u64>> extents(ops.size());
+    addresses.assign(ops.size(), nullptr);
+    for (usize i = 0; i < ops.size(); ++i)
+    {
+        const encoding::SignatureArray& a = s.operands[i];
+        auto b = ops.get<ffi::AnyBuffer>(i);
+        if (!b.has_value() || b->element_type() != call_dtype(a.dtype) || b->dimensions().size() != a.extents.size())
+            fail("the operand '" + a.name + "' must be " + a.dtype + " of rank " + std::to_string(a.extents.size()));
+        for (const i64 d : b->dimensions())
+            extents[i].push_back(static_cast<u64>(d));
+        addresses[i] = b->untyped_data();
+    }
+    return extents;
+}
+
+/// The addresses of the result buffers, checked against the variant's types and the bound extents; the scratch result
+/// (CallForm::scratch) goes to `scratch` and `scratch_bytes`.
+std::vector<void*> call_results(const ffi::RemainingRets& rets, const encoding::CallSignature& s,
+                                const std::vector<std::vector<u64>>& want, void** scratch, u64* scratch_bytes)
+{
+    if (rets.size() != s.results.size())
+        fail("the variant of mymyr_encode_flat_v2 has " + std::to_string(s.results.size()) + " results, not " +
+             std::to_string(rets.size()));
+    const usize arrays = s.results.size() - (s.form.scratch ? 1 : 0);
+    std::vector<void*> out(arrays, nullptr);
+    for (usize i = 0; i < rets.size(); ++i)
+    {
+        const encoding::SignatureArray& a = s.results[i];
+        auto r = rets.get<ffi::AnyBuffer>(i);
+        if (!r.has_value() || (**r).element_type() != call_dtype(a.dtype))
+            fail("the result '" + a.name + "' must be " + a.dtype);
+        const ffi::AnyBuffer& b = **r;
+        if (i == arrays)
+        {
+            *scratch = b.untyped_data();
+            *scratch_bytes = b.size_bytes();
+            continue;
+        }
+        const auto dims = b.dimensions();
+        bool same = dims.size() == want[i].size();
+        for (usize k = 0; same && k < dims.size(); ++k)
+            same = static_cast<u64>(dims[k]) == want[i][k];
+        if (!same)
+        {
+            std::string shape;
+            for (const u64 d : want[i])
+                shape += (shape.empty() ? "" : ", ") + std::to_string(d);
+            fail("the result '" + a.name + "' must be [" + shape + "]");
+        }
+        out[i] = b.untyped_data();
+    }
+    return out;
+}
+
+template<class State>
+ffi::ErrorOr<std::unique_ptr<State>> call_instantiate(ffi::Dictionary attrs)
+{
+    try
+    {
+        const auto handle = attrs.get<i64>("handle");
+        const auto present = attrs.get<ffi::Span<const i64>>("present");
+        const auto capacities = attrs.get<ffi::Span<const i64>>("capacities");
+        if (!handle.has_value() || !present.has_value() || !capacities.has_value())
+            fail("a call of mymyr_encode_flat_v2 needs its 'handle', 'present' and 'capacities' attributes");
+        EntryPtr e = ffi_registry().find_as<EncoderEntry>(handle.value());
+        if (!e)
+            fail("no encoder is registered under handle " + std::to_string(handle.value()) +
+                 " (see mymyr.encoding.jax.register)");
+        const ffi::Span<const i64> bits = present.value();
+        const ffi::Span<const i64> caps = capacities.value();
+        if (bits.size() < 1 || caps.size() < 4)
+            fail("'present' marks each logical operand and the live rows; 'capacities' has at least four entries");
+        auto state = std::make_unique<State>();
+        std::vector<u8> marks;
+        for (usize i = 0; i + 1 < bits.size(); ++i)
+            marks.push_back(bits[i] != 0);
+        encoding::CallForm form;
+        form.words = encoding::WordForm::Halves;
+        form.sizes = encoding::WordForm::Halves;
+        form.live = bits[bits.size() - 1] != 0;
+        form.scratch = std::is_same_v<State, CallState<1>>;
+        state->signature = encoding::call_signature(e->encoder->schema(), marks, form);
+        for (const i64 c : caps)
+            if (c < 0)
+                fail("the capacities must be at least 0");
+        state->capacities = {0, static_cast<u64>(caps[0]), static_cast<u64>(caps[1]), static_cast<u64>(caps[2]),
+                             static_cast<u64>(caps[3]), 0};
+        for (usize i = 4; i < caps.size(); ++i)
+            state->collections.push_back(static_cast<u64>(caps[i]));
+        state->entry = std::move(e);
+        return state;
+    }
+    catch (const std::exception& x)
+    {
+        return ffi::Error::InvalidArgument(x.what());
+    }
+}
+
+ffi::Error call_cpu(CpuCallState* state, ffi::Span<const i64> /*capacities*/, i64 /*handle*/,
+                    ffi::Span<const i64> /*present*/, i64 threads, ffi::RemainingArgs ops, ffi::RemainingRets rets)
+{
+    return guarded([&] {
+        CpuCallState& c = *state_of(state);
+        std::vector<const void*> in;
+        const auto extents = call_operands(ops, c.signature, in);
+        std::lock_guard bound(c.mutex);
+        if (!c.host || c.extents != extents)
+        {
+            c.host = std::make_unique<encoding::HostCall>(
+                c.entry->encoder, c.signature, encoding::CallShape{extents, c.capacities, c.collections});
+            c.extents = extents;
+            c.results = c.host->result_extents();
+        }
+        const std::vector<void*> out = call_results(rets, c.signature, c.results, nullptr, nullptr);
+        EncoderEntry& e = *c.entry;
+        ++e.cpu_calls;
+        std::lock_guard lock(e.host_mutex);
+        c.host->encode(in, out, e.pool_of(resolve_threads(static_cast<u64>(std::max<i64>(threads, 0)))), e.scratch);
+    });
+}
+
+#define MYMYR_CALL_ATTRS                                                                                                \
+    .Attr<ffi::Span<const i64>>("capacities")                                                                          \
+        .Attr<i64>("handle")                                                                                            \
+        .Attr<ffi::Span<const i64>>("present")                                                                          \
+        .Attr<i64>("threads")
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_call_instantiate_cpu, call_instantiate<CpuCallState>,
+                              ffi::Ffi::BindInstantiate().Attrs());
+XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_call_cpu, call_cpu,
+                              ffi::Ffi::Bind().Ctx<ffi::State<CpuCallState>>() MYMYR_CALL_ATTRS
+                                  .RemainingArgs()
+                                  .RemainingRets());
+
+#if defined(MYMYR_HAS_CUDA)
+/// Binds the call for `extents` on device `ordinal`: the encoder's context there (uploaded on first use) and an encode
+/// prepared for the shape on its held generation (the caller holds the state's mutex; outside a capture).
+void bind_device(CudaCallState& c, i32 ordinal, const std::vector<std::vector<u64>>& extents)
+{
+    if (c.prepared && c.extents == extents && c.device && c.device->ordinal == ordinal)
+        return;
+    auto d = c.entry->device(ordinal, true);
+    const encoding::CallShape shape{extents, c.capacities, c.collections};
+    const encoding::CallExtents resolved(c.signature, c.entry->encoder->schema(), shape);
+    cuda::DeviceGuard guard(ordinal);
+    c.prepared.emplace(d->encoder->prepare(prepared_shape(c.signature, resolved, shape)));
+    c.results = resolved.results();
+    c.extents = extents;
+    c.device = std::move(d);
+}
+
+ffi::Error call_cuda(cudaStream_t st, i32 ordinal, CudaCallState* state, ffi::Span<const i64> /*capacities*/,
+                     i64 /*handle*/, ffi::Span<const i64> /*present*/, i64 /*threads*/, ffi::RemainingArgs ops,
+                     ffi::RemainingRets rets)
+{
+    return guarded([&] {
+        CudaCallState& c = *state_of(state);
+        std::vector<const void*> in;
+        const auto extents = call_operands(ops, c.signature, in);
+        cuda::DeviceGuard guard(ordinal);
+        cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+        cuda::check(cudaStreamIsCapturing(st, &status), "cudaStreamIsCapturing");
+        const bool capturing = status != cudaStreamCaptureStatusNone;
+        std::lock_guard bound(c.mutex);
+        if (!c.prepared || c.extents != extents || !c.device || c.device->ordinal != ordinal)
+        {
+            if (capturing)
+                fail("the call is not bound on cuda:" + std::to_string(ordinal) + " for its shape (the initialize "
+                     "stage binds it)");
+            bind_device(c, ordinal, extents);
+        }
+        void* scratch = nullptr;
+        u64 bytes = 0;
+        const std::vector<void*> out = call_results(rets, c.signature, c.results, &scratch, &bytes);
+        const auto base = reinterpret_cast<std::uintptr_t>(scratch);
+        const u64 pad = (k_scratch_align - base % k_scratch_align) % k_scratch_align;
+        const u64 need = c.prepared->scratch_bytes();
+        if (!scratch || bytes < pad || bytes - pad < need)
+            fail("the scratch result has " + std::to_string(bytes) + " bytes; the call needs " +
+                 std::to_string(need + k_scratch_align - 1));
+        const u64* live = nullptr;
+        const std::vector<const void*> all = logical_operands(c.signature, in, live);
+        EncoderEntry::Device& d = *c.device;
+        ++c.entry->cuda_calls;
+        if (capturing)
+            ++c.entry->captured_calls;
+        try
+        {
+            c.prepared->encode(*d.held, st, reinterpret_cast<void*>(base + pad), bytes - pad, all, out, live);
+        }
+        catch (...)
+        {
+            if (!capturing)
+                try { d.record(st); } catch (...) { d.failed.store(true); }
+            throw;
+        }
+        if (!capturing)
+            d.record(st);
+    });
+}
+
+/// The initialize stage: binds the call for its buffers' shape (uploads the encoder's context to the device once and
+/// prepares the encode), so that the execute stage, which XLA may trace into a command buffer, allocates nothing.
+ffi::Error call_initialize_cuda(i32 ordinal, CudaCallState* state, ffi::Dictionary, ffi::RemainingArgs ops,
+                                ffi::RemainingRets)
+{
+    return guarded([&] {
+        CudaCallState& c = *state_of(state);
+        std::vector<const void*> in;
+        const auto extents = call_operands(ops, c.signature, in);
+        std::lock_guard bound(c.mutex);
+        bind_device(c, ordinal, extents);
+    });
+}
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_call_instantiate_cuda, call_instantiate<CudaCallState>,
+                              ffi::Ffi::BindInstantiate().Attrs());
+XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_call_initialize_cuda, call_initialize_cuda,
+                              ffi::Ffi::BindInitialize()
+                                  .Ctx<ffi::DeviceOrdinal>()
+                                  .Ctx<ffi::State<CudaCallState>>()
+                                  .Attrs()
+                                  .RemainingArgs()
+                                  .RemainingRets());
+// The prepared encode's kernels on XLA's stream, with XLA's scratch: compatible with command buffers.
+XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_call_cuda, call_cuda,
+                              ffi::Ffi::Bind()
+                                  .Ctx<ffi::PlatformStream<cudaStream_t>>()
+                                  .Ctx<ffi::DeviceOrdinal>()
+                                  .Ctx<ffi::State<CudaCallState>>() MYMYR_CALL_ATTRS
+                                  .RemainingArgs()
+                                  .RemainingRets(),
+                              {ffi::Traits::kCmdBufferCompatible});
+#endif  // MYMYR_HAS_CUDA
+#undef MYMYR_CALL_ATTRS
 #undef MYMYR_ENCODE_ATTRS
 #undef MYMYR_ENCODE_OPERANDS
 #endif  // MYMYR_HAS_XLA_FFI
@@ -994,6 +1298,12 @@ std::vector<Target> ffi_targets()
         stages.emplace("execute", capsule(mymyr_ffi_encode_cpu));
         out.emplace_back("mymyr_encode_flat", "cpu", std::move(stages), false);
     }
+    {
+        std::map<std::string, nb::capsule> stages;
+        stages.emplace("instantiate", capsule(mymyr_ffi_call_instantiate_cpu));
+        stages.emplace("execute", capsule(mymyr_ffi_call_cpu));
+        out.emplace_back("mymyr_encode_flat_v2", "cpu", std::move(stages), false);
+    }
 #if defined(MYMYR_HAS_CUDA)
     {
         std::map<std::string, nb::capsule> stages;
@@ -1001,6 +1311,13 @@ std::vector<Target> ffi_targets()
         stages.emplace("initialize", capsule(mymyr_ffi_encode_initialize_cuda));
         stages.emplace("execute", capsule(mymyr_ffi_encode_cuda));
         out.emplace_back("mymyr_encode_flat", "CUDA", std::move(stages), true);
+    }
+    {
+        std::map<std::string, nb::capsule> stages;
+        stages.emplace("instantiate", capsule(mymyr_ffi_call_instantiate_cuda));
+        stages.emplace("initialize", capsule(mymyr_ffi_call_initialize_cuda));
+        stages.emplace("execute", capsule(mymyr_ffi_call_cuda));
+        out.emplace_back("mymyr_encode_flat_v2", "CUDA", std::move(stages), true);
     }
 #endif
 #endif
@@ -1013,15 +1330,17 @@ std::vector<TypeRegistration> ffi_types()
 {
     std::vector<TypeRegistration> out;
 #if defined(MYMYR_HAS_XLA_FFI)
-    auto add = [&](const char* platform, ffi::TypeId* id, const ffi::TypeInfo* info) {
+    auto add = [&](const char* name, const char* platform, ffi::TypeId* id, const ffi::TypeInfo* info) {
         std::map<std::string, nb::capsule> reg;
         reg.emplace("type_id", nb::capsule(static_cast<void*>(id)));
         reg.emplace("type_info", nb::capsule(const_cast<void*>(static_cast<const void*>(info))));
-        out.emplace_back("mymyr_encode_flat_call", platform, std::move(reg));
+        out.emplace_back(name, platform, std::move(reg));
     };
-    add("cpu", &CpuCall::id, &k_encode_call_info<0>);
+    add("mymyr_encode_flat_call", "cpu", &CpuCall::id, &k_encode_call_info<0>);
+    add("mymyr_encode_flat_v2_call", "cpu", &CpuCallState::id, &k_call_state_info<0>);
 #if defined(MYMYR_HAS_CUDA)
-    add("CUDA", &CudaCall::id, &k_encode_call_info<1>);
+    add("mymyr_encode_flat_call", "CUDA", &CudaCall::id, &k_encode_call_info<1>);
+    add("mymyr_encode_flat_v2_call", "CUDA", &CudaCallState::id, &k_call_state_info<1>);
 #endif
 #endif
     return out;
@@ -1036,7 +1355,6 @@ void bind_encoding_jax(nb::module_& parent)
         "register",
         [](Arg<ann::Any> encoder) {
             auto flat = flat_encoder_of(encoder);
-            encoding::require_executor(flat->schema(), "JAX");
             if (flat->table().numeric() || flat->schema().has_numeric())
                 throw nb::value_error("mymyr: encoding: the JAX FFI has no numeric output buffer; encode numeric rows "
                                       "with torch or on the host");
@@ -1120,6 +1438,43 @@ void bind_encoding_jax(nb::module_& parent)
         "handle"_a, "graphs"_a, "device"_a, "derived"_a,
         "The device scratch of a batch of `graphs` rows on CUDA device `device`, for a call that passes its derived words "
         "(`derived`) or lets the device evaluate them (the result 'scratch' adds 255 bytes of alignment slack).");
+    m.def(
+        "call_scratch_bytes",
+        [](i64 handle, const std::vector<bool>& present, const std::vector<std::vector<u64>>& extents,
+           const std::vector<u64>& capacities, int device) -> u64 {
+#if defined(MYMYR_HAS_CUDA)
+            const EntryPtr e = entry_of(handle);
+            if (present.empty() || capacities.size() < 4)
+                throw nb::value_error("mymyr: encoding: 'present' marks each logical operand and the live rows; "
+                                      "'capacities' has at least four entries");
+            std::vector<u8> marks(present.begin(), present.end() - 1);
+            encoding::CallForm form;
+            form.words = encoding::WordForm::Halves;
+            form.sizes = encoding::WordForm::Halves;
+            form.live = present.back();
+            form.scratch = true;
+            const encoding::CallSignature signature = encoding::call_signature(e->encoder->schema(), marks, form);
+            const encoding::CallShape shape{extents,
+                                            {0, capacities[0], capacities[1], capacities[2], capacities[3], 0},
+                                            {capacities.begin() + 4, capacities.end()}};
+            const encoding::CallExtents resolved(signature, e->encoder->schema(), shape);
+            nb::gil_scoped_release release;
+            const auto d = e->device(device, true);
+            cuda::DeviceGuard guard(device);
+            return d->encoder->prepare(prepared_shape(signature, resolved, shape)).scratch_bytes();
+#else
+            (void)handle;
+            (void)present;
+            (void)extents;
+            (void)capacities;
+            (void)device;
+            throw nb::value_error("mymyr: encoding: this mymyr was built without the CUDA backend");
+#endif
+        },
+        "handle"_a, "present"_a, "extents"_a, "capacities"_a, "device"_a,
+        "The device scratch of a call of mymyr_encode_flat_v2 on CUDA device `device`: the variant `present` (each "
+        "logical operand, then the live rows), the extents of its operands and the capacities (entities, args, "
+        "targets, history, then one per collection); the scratch result adds 255 bytes of alignment slack.");
     m.def(
         "prepare",
         [](i64 handle, int device) {

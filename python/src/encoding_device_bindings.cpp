@@ -14,11 +14,11 @@
 #include "arrays.hpp"
 #include "cuda_stream.hpp"
 #include "dlpack.hpp"
+#include "encoding_call.hpp"
 #include "typing.hpp"
 
 #include "mymyr/cuda/encoding.hpp"
 #include "mymyr/cuda/runtime.hpp"
-#include "mymyr/encoding/call.hpp"
 #include "mymyr/encoding/encoder.hpp"
 
 #include <nanobind/nanobind.h>
@@ -760,15 +760,7 @@ public:
         m_shape.collections = collections;
         const encoding::CallExtents resolved(m_signature, schema, m_shape);
         m_results = resolved.results();
-        cuda::PreparedShape shape;
-        shape.graphs = resolved.graphs();
-        shape.operands.resize(m_signature.logical.operands.size());
-        for (usize i = 0; i < m_signature.passed.size(); ++i)
-            if (m_signature.passed[i] != ~u32{0})
-                shape.operands[m_signature.passed[i]] = {true, resolved.logical(i)};
-        shape.capacities = {shape.graphs, capacities[0], capacities[1], capacities[2], capacities[3], 0};
-        shape.collections = collections;
-        shape.zero_unused = true;
+        const cuda::PreparedShape shape = prepared_shape(m_signature, resolved, m_shape);
         nb::gil_scoped_release release;
         cuda::DeviceGuard guard(owner.device());
         m_prepared.emplace(owner.device_encoder().prepare(shape));
@@ -786,18 +778,11 @@ public:
             refuse("the call gives " + std::to_string(operands.size()) + " operands and " +
                    std::to_string(results.size()) + " results, the variant has " +
                    std::to_string(m_signature.operands.size()) + " and " + std::to_string(m_signature.results.size()));
-        std::vector<const void*> ops;
-        const u64* live = nullptr;
+        std::vector<const void*> passed(operands.size());
         for (usize i = 0; i < operands.size(); ++i)
-            if (m_signature.passed[i] == ~u32{0})
-                live = reinterpret_cast<const u64*>(operands[i]);
-            else
-                ops.push_back(reinterpret_cast<const void*>(operands[i]));
-        // the prepared encode takes every logical operand (null: absent)
-        std::vector<const void*> all(m_signature.logical.operands.size(), nullptr);
-        for (usize i = 0, k = 0; i < m_signature.passed.size(); ++i)
-            if (m_signature.passed[i] != ~u32{0})
-                all[m_signature.passed[i]] = ops[k++];
+            passed[i] = reinterpret_cast<const void*>(operands[i]);
+        const u64* live = nullptr;
+        const std::vector<const void*> all = logical_operands(m_signature, passed, live);
         std::vector<void*> rets(results.size());
         for (usize i = 0; i < results.size(); ++i)
             rets[i] = reinterpret_cast<void*>(results[i]);

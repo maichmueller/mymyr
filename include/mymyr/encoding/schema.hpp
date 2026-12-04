@@ -224,13 +224,6 @@ struct Relation
     u32 logical_arity = 0;                      // arguments: the arity of the predicate or action schema
 };
 
-class EncodingSchema;
-
-/// Throws std::invalid_argument for a custom schema (EncodingSchema::custom) on an executor without relation definitions
-/// (`executor`: the JAX one; the CPU and CUDA encoders execute them). The message names the executor and the
-/// schema's first custom relation.
-void require_executor(const EncodingSchema& schema, std::string_view executor);
-
 class EncodingSchema
 {
 public:
