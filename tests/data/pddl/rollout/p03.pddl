@@ -1,0 +1,5 @@
+(define (problem rollout-p03)
+  (:domain rollout)
+  (:objects c0 c1 - cell)
+  (:init (at c0) (open c0) (open c1) (next c0 c1) (marked c0))
+  (:goal (and (at c0))))

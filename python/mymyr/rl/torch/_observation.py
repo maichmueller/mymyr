@@ -265,12 +265,16 @@ class Observer:
 
     # ------------------------------------------------------------------------------------------ encoding
 
-    def encode(self, states: Tensor, task_ids: Tensor, goals: Optional[tuple]) -> tuple[Any, Any]:
+    def encode(self, states: Tensor, task_ids: Tensor, goals: Optional[tuple],
+               inputs: Optional[dict] = None) -> tuple[Any, Any]:
         """The encoding of the rows and the expansion rows of its action entities (:class:`ActionRows`; None without
         ``obs_actions``): a batch over a table, a :class:`SuiteObservation` (and a tuple of rows, one per domain) over
-        a suite of several domains."""
+        a suite of several domains. ``inputs``: the arrays of the definition's inputs, ``{input name: arrays}`` with
+        a row per environment row (None or empty: the encoders' definitions have no inputs)."""
         if self.suite is None:
-            return self._encode(0, states, task_ids, goals)
+            return self._encode(0, states, task_ids, goals, inputs)
+        if inputs:
+            return self._encode_suite_split(states, task_ids, goals, inputs)
         if self.device.type == "cuda" and self.capacities is not None:
             return self._encode_suite_device(states, task_ids, goals)
         return self._encode_suite_split(states, task_ids, goals)
@@ -290,8 +294,14 @@ class Observer:
         return bounded_actions(self.encoders[k], states, task_ids, caps["entities"], successors=self.successors[k],
                                live=live, **options)
 
-    def _encode(self, k: int, states: Tensor, task_ids: Tensor, goals: Optional[tuple]) -> tuple[Any, Any]:
+    def _encode(self, k: int, states: Tensor, task_ids: Tensor, goals: Optional[tuple],
+                inputs: Optional[dict] = None) -> tuple[Any, Any]:
         encoder = self.encoders[k]
+        extra = {}
+        if inputs:
+            from mymyr.rl._inputs import encoder_inputs
+
+            extra["inputs"] = encoder_inputs(encoder, inputs)
         goals = goals if self.goals[k] else None
         caps = None if self.capacities is None else self.capacities[k]
         if self.device.type == "cuda" and torch.compiler.is_compiling():
@@ -303,7 +313,7 @@ class Observer:
                                            None if caps is None else _device._capacities(caps, _device.layout_of(encoder)),
                                            actions=actions)
             return _device.DeviceFlatBatch(encoder, arrays, exact=caps is None), rows
-        batch = encoder.encode(states, task_ids, goals=goals, actions=actions, capacities=caps)
+        batch = encoder.encode(states, task_ids, goals=goals, actions=actions, capacities=caps, **extra)
         if actions is None:
             return batch, None
         if caps is None:
@@ -407,8 +417,8 @@ class Observer:
         observation = SuiteObservation(tuple(batches), domain.to(torch.int32), index.to(torch.int32))
         return observation, tuple(rows) if self.actions else None
 
-    def _encode_suite_split(self, states: Tensor, task_ids: Tensor,
-                            goals: Optional[tuple]) -> tuple[SuiteObservation, Any]:
+    def _encode_suite_split(self, states: Tensor, task_ids: Tensor, goals: Optional[tuple],
+                            inputs: Optional[dict] = None) -> tuple[SuiteObservation, Any]:
         """Groups the rows on the host (a CPU environment, or exact encodings on a device, which wait anyway)."""
         domain, local = self._suite_ids(task_ids)
         one_hot = (domain.unsqueeze(1) == self._domains).to(torch.int64)  # no host check of the values
@@ -418,7 +428,12 @@ class Observer:
         for k in range(len(self.encoders)):
             taken = torch.nonzero(host_domain == k).reshape(-1).to(states.device)
             g = None if goals is None else (goals[0][taken], goals[1][taken])
-            batch, actions = self._encode(k, states[taken], local[taken].contiguous(), g)
+            part = None
+            if inputs:
+                from mymyr.rl._inputs import take_rows
+
+                part = take_rows(inputs, taken)
+            batch, actions = self._encode(k, states[taken], local[taken].contiguous(), g, part)
             batches.append(batch)
             if actions is not None:
                 # N + 1 offsets, as a device's domain batches have them: the total past the domain's graphs

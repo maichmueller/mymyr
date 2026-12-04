@@ -31,6 +31,7 @@ Numeric tasks use the general device environment path.
 
 from ._env import Env, EnvState, FlatExpansion, Observation, PaddedExpansion, SuiteObservation, as_words, key_seed
 from ._ffi import register, registered
+from ._inputs import InputState, RingState
 from ._flashbax import transition_example, transition_item, transition_spec
 from ._mctx import goal_count_value, mctx_recurrent_fn, mctx_root
 from ._ops import HerBatch, her_relabel, novelty_update, prefix_masks, schema_masks, visited_mask
@@ -41,8 +42,10 @@ __all__ = [
     "EnvState",
     "FlatExpansion",
     "HerBatch",
+    "InputState",
     "Observation",
     "PaddedExpansion",
+    "RingState",
     "SuiteObservation",
     "as_words",
     "goal_count_value",

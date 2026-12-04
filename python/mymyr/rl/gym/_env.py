@@ -8,6 +8,7 @@ from gymnasium import spaces
 
 from mymyr._core import Action, State, Task
 from mymyr._core._rl import CpuEnvPool
+from mymyr.rl._inputs import HostInputs
 
 from ._core import (
     Draws,
@@ -110,6 +111,7 @@ class Env(gymnasium.Env):
         dead_end_reward: float = 0.0,
         dead_end_terminal: bool = True,
         render_mode: Optional[str] = None,
+        graph_inputs: Optional[dict] = None,
     ) -> None:
         if render_mode is not None and render_mode not in self.metadata["render_modes"]:
             raise ValueError(f"mymyr: render_mode must be None or 'ansi', not {render_mode!r}")
@@ -118,6 +120,7 @@ class Env(gymnasium.Env):
         self._observer = make_observer(
             self._problems, observation,
             dict(objects=objects, goal=goal, static=static, derived=derived, numeric=numeric), graph_options,
+            graph_inputs,
         )  # fmt: skip
         self._action_mode = check_action_mode(action)
         if self._action_mode == "index":
@@ -136,6 +139,10 @@ class Env(gymnasium.Env):
             self._problems.table, 1, threads=1, autoreset=False, sampler=None, words=words,
             **env_config(max_steps, step_reward, goal_reward, dead_end, dead_end_reward, dead_end_terminal),
         )  # fmt: skip
+        self._inputs: Optional[HostInputs] = None
+        if getattr(self._observer, "attachments", ()):
+            self._inputs = HostInputs(self._observer.attachments, num_envs=1, words=self._problems.words,
+                                      label_width=self._pool.label_width, autoreset=False)
         if isinstance(self._observer, SymbolicObserver):
             self.observation_space = SymbolicSpace(self._observer)
         elif observation == "graph":
@@ -273,6 +280,11 @@ class Env(gymnasium.Env):
             raise RuntimeError("mymyr: call reset() before step()")
 
     def _capture(self, batch: Any) -> None:
+        if self._inputs is not None:
+            if batch.stepped:
+                self._inputs.step(batch)
+            else:
+                self._inputs.reset(batch)
         self._rows = np.array(batch.states)
         self._task_id = int(batch.task_ids[0])
         self._count = int(batch.count[0])
@@ -301,7 +313,10 @@ class Env(gymnasium.Env):
         if isinstance(self._observer, SymbolicObserver):
             return self._observer.observe(self.state, self._task_id)
         ids = np.array([self._task_id], np.int32)
-        out = self._observer.observe(self._rows, ids)
+        if self._inputs is not None:
+            out = self._observer.observe(self._rows, ids, self._inputs.arrays())
+        else:
+            out = self._observer.observe(self._rows, ids)
         if self._observation_mode == "graph":
             return out
         if isinstance(out, dict):

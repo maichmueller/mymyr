@@ -1,0 +1,288 @@
+"""mymyr.rl input providers of relation definitions on the host: attachments of PreviousObservation,
+TransitionRecorder and ExternalInput to a definition's inputs and their checks, and HostInputs over CpuEnvPool rollouts
+against an independent model of the environment loop (Oracle, shared with the torch and JAX provider tests): random
+actions with invalid indices, legal self-loops, stuck and absorbing states, terminal steps with autoreset, partial
+resets with reassigned task ids, autoresets into another domain of a suite and rings that wrap."""
+
+from pathlib import Path
+from typing import NamedTuple
+
+import numpy as np
+import pytest
+
+import mymyr
+from mymyr import encoding, rl
+
+ROLLOUT = Path(__file__).resolve().parents[2] / "tests/data/pddl/rollout"
+GRIPPER = Path(__file__).resolve().parents[2] / "tests/data/benchmarks/small/gripper"
+
+
+@pytest.fixture(scope="module")
+def table():
+    if not hasattr(mymyr, "Domain"):
+        pytest.skip("built without the PDDL front end")
+    return rl.TaskTable.from_pddl(str(ROLLOUT / "domain.pddl"), [str(ROLLOUT / f"p0{k}.pddl") for k in (1, 2, 3)])
+
+
+@pytest.fixture(scope="module")
+def suite(table):
+    gripper = rl.TaskTable.from_pddl(str(GRIPPER / "domain.pddl"), [str(GRIPPER / "test_problem4.pddl")])
+    return rl.TaskSuite([table, gripper])
+
+
+def definition(capacity=3, keep_last=2, words=True, action=True, external=False):
+    """A definition with a previous-words input, a trace with the three clock fields and optionally candidates."""
+    spec = encoding.EncodingSpec()
+    previous = spec.input.state_words("previous")
+    at = spec.state.facts("at", arity=1)
+    moved = at - previous.facts("at", arity=1)
+    spec.relation("arrived", each=moved, slots=moved.objects)
+    trace = spec.input.sequence("trace", keep_last=keep_last)
+    fields = {name: trace.field(name) for name in ("age", "clock", "stamp")}
+    step = spec.entities("step", each=trace, ref=trace.source_index, fields=fields)
+    pair = trace.pairs(0, 1)
+    spec.relation("next_step", each=pair, slots=(step[pair.left], step[pair.right]))
+    if external:
+        candidates = spec.input.object_rows("candidates", arity=1)
+        spec.relation("candidate", each=candidates, slots=candidates.objects)
+    spec.freeze()
+    providers = {previous: rl.PreviousObservation(),
+                 trace: rl.TransitionRecorder(capacity, fields={"age": "age", "clock": "clock", "stamp": "timestamp"},
+                                              words=words, action=action)}
+    return spec, providers
+
+
+# ---------------------------------------------------------------------------------------------- the oracle
+
+
+class Item(NamedTuple):
+    words: tuple
+    schema: int
+    binding: tuple
+    clock: int
+    timestamp: int
+
+
+class Oracle:
+    """The providers' contract as a Python model of the environment loop, one list of executed transitions per
+    environment: a step makes the pre-step words the previous ones, appends a transition when the emitted schema is not
+    -1 (keeping the newest ``capacity``), snapshots the final observation, then starts the autoreset rows over."""
+
+    def __init__(self, n, capacity, autoreset):
+        self.capacity = capacity
+        self.autoreset = autoreset
+        self.items = [[] for _ in range(n)]
+        self.executed = [0] * n
+        self.previous = [None] * n
+
+    def reset(self, rows, words):
+        for k, i in enumerate(rows):
+            self.items[i] = []
+            self.executed[i] = 0
+            self.previous[i] = tuple(int(w) for w in words[k])
+
+    def step(self, rows, pre_words, pre_steps, schema, binding, done, post_words):
+        for k, i in enumerate(rows):
+            self.previous[i] = tuple(int(w) for w in pre_words[k])
+            if schema[k] >= 0:
+                self.items[i].append(Item(self.previous[i], int(schema[k]), tuple(int(b) for b in binding[k]),
+                                          self.executed[i], int(pre_steps[k])))
+                self.executed[i] += 1
+                del self.items[i][: -self.capacity]
+        final = self.snapshot(rows)
+        if self.autoreset:
+            ended = [k for k in range(len(rows)) if done[k]]
+            self.reset([rows[k] for k in ended], [post_words[k] for k in ended])
+        return final
+
+    def snapshot(self, rows):
+        return [(self.previous[i], list(self.items[i]), self.executed[i]) for i in rows]
+
+
+def numpy_words(x):
+    """State words as uint64 (from uint64, torch's int64 bit patterns or JAX's uint32 halves)."""
+    a = np.asarray(x.cpu() if hasattr(x, "cpu") else x)
+    if a.dtype == np.uint32:
+        return np.ascontiguousarray(a).view(np.uint64)
+    return a.view(np.uint64) if a.dtype == np.int64 else a.astype(np.uint64)
+
+
+def host(x):
+    return None if x is None else np.asarray(x.cpu() if hasattr(x, "cpu") else x)
+
+
+def check(snapshot, inputs, capacity, words=True, action=True, label_width=None):
+    """The providers' arrays ``inputs`` (previous, trace) equal the oracle's ``snapshot``, row by row."""
+    previous = numpy_words(inputs["previous"])
+    trace = inputs["trace"]
+    count, head = host(trace.count), host(trace.head)
+    fields = {name: host(value) for name, value in trace.fields.items()}
+    tw = None if trace.words is None else numpy_words(trace.words)
+    schema, binding = host(trace.schema), host(trace.binding)
+    assert count.dtype == np.int32 and head.dtype == np.int32
+    for k, (prev, items, executed) in enumerate(snapshot):
+        W = len(prev)
+        assert tuple(previous[k, :W]) == prev, k
+        assert count[k] == len(items) and 0 <= head[k] < capacity, (k, count[k], head[k], len(items))
+        for j, item in enumerate(items):
+            slot = (head[k] + j) % capacity
+            assert fields["clock"][k, slot] == item.clock
+            assert fields["age"][k, slot] == executed - item.clock
+            assert fields["stamp"][k, slot] == item.timestamp
+            if words:
+                assert tuple(tw[k, slot, :W]) == item.words
+            if action:
+                assert schema[k, slot] == item.schema
+                L = len(item.binding) if label_width is None else label_width
+                assert tuple(binding[k, slot, :L]) == item.binding[:L]
+
+
+# ---------------------------------------------------------------------------------------------- attachments
+
+
+def test_attachments_resolve_by_handle_and_declare_their_mapping(table):
+    spec, providers = definition()
+    encoder = encoding.FlatRelationEncoder(table, spec=spec)
+    attachments = rl._inputs.attach(providers, [encoder])
+    assert [a.name for a in attachments] == ["previous", "trace"]
+    previous, trace = attachments
+    assert (previous.kind, previous.rows, previous.task, previous.time) == ("state_words", "env", "row",
+                                                                           "previous observation")
+    assert dict(previous.dtypes) == {"previous": "uint64"}
+    assert trace.time == "after the transition" and not trace.optional
+    assert dict(trace.dtypes) == {"trace.count": "int32", "trace.head": "int32", "trace.age": "int32",
+                                  "trace.clock": "int32", "trace.stamp": "int32", "trace.words": "uint64",
+                                  "trace.schema": "int32", "trace.binding": "int32"}
+    # without an encoder the handles' own definition
+    assert rl._inputs.attach(providers, None) == attachments
+
+
+def test_attachment_refusals(table):
+    spec, providers = definition()
+    encoder = encoding.FlatRelationEncoder(table, spec=spec)
+    previous = spec.input["previous"]
+    trace = spec.input["trace"]
+    with pytest.raises(ValueError, match="required input 'trace'"):
+        rl._inputs.attach({previous: rl.PreviousObservation()}, [encoder])
+    with pytest.raises(ValueError, match="provides a sequence input"):
+        rl._inputs.attach({previous: rl.TransitionRecorder(2), trace: providers[trace]}, [encoder])
+    with pytest.raises(ValueError, match="provides a state_words input"):
+        rl._inputs.attach({previous: rl.PreviousObservation(), trace: rl.PreviousObservation()}, [encoder])
+    with pytest.raises(ValueError, match="declares"):
+        rl._inputs.attach({previous: rl.PreviousObservation(), trace: rl.TransitionRecorder(2, fields={"age": "age"})},
+                          [encoder])
+    # an equal definition is the same one (equal fingerprints); another one is refused
+    rl._inputs.attach(definition()[1], [encoder])
+    other, other_providers = definition(keep_last=3)
+    with pytest.raises(ValueError, match="another definition"):
+        rl._inputs.attach(other_providers, [encoder])
+    with pytest.raises(TypeError, match="input handles"):
+        rl._inputs.attach({spec.relation("arrived"): rl.PreviousObservation()}, [encoder])
+    with pytest.raises(TypeError, match="PreviousObservation, a TransitionRecorder or an ExternalInput"):
+        rl._inputs.attach({previous: "previous", trace: providers[trace]}, [encoder])
+    with pytest.raises(ValueError, match="capacity of at least 1"):
+        rl.TransitionRecorder(0)
+    with pytest.raises(ValueError, match="maps sequence fields"):
+        rl.TransitionRecorder(2, fields={"dt": "steps"})
+    # a legacy encoder has no inputs: handles of a definition do not belong to it
+    with pytest.raises(ValueError, match="another definition"):
+        rl._inputs.attach(providers, [encoding.FlatRelationEncoder(table)])
+
+
+def test_recorder_bytes_per_env():
+    full = rl.TransitionRecorder(16, fields={"a": "age", "t": "timestamp"}, words=True, action=True)
+    assert full.bytes_per_env(words=3, label_width=2) == 12 + 16 * (8 * 3 + 4 * 3 + 4 + 4)
+    assert rl.TransitionRecorder(5).bytes_per_env(words=3, label_width=2) == 12
+    assert rl.TransitionRecorder(5, fields={"c": "clock"}).bytes_per_env(3, 2) == 12 + 5 * 4
+    spec, providers = definition(capacity=7)
+    attachments = rl._inputs.attach(providers, None)
+    recorder = providers[spec.input["trace"]]
+    # the ring, the owner task, the previous words and the pre-step timestamp
+    assert rl.bytes_per_env(attachments, 3, 2) == recorder.bytes_per_env(3, 2) + 4 + 8 * 3 + 4
+
+
+def test_trace_logical_order():
+    trace = rl.Trace(np.array([3, 0], np.int32), np.array([2, 0], np.int32), {})
+    column = np.array([[10, 11, 12, 13], [0, 1, 2, 3]], np.int32)
+    assert trace.logical(column).tolist() == [[12, 13, 10, 11], [0, 1, 2, 3]]
+
+
+# ---------------------------------------------------------------------------------------------- host rollouts
+
+
+def host_rollout(table, n, steps, capacity, seed, *, autoreset=True, max_steps=7, reset_every=5, next_ids=None,
+                 dead_end_terminal=False):
+    """A CpuEnvPool rollout with HostInputs, checked against the Oracle after every reset and step (the final
+    observations' arrays too)."""
+    spec, providers = definition(capacity=capacity)
+    pool = rl.CpuEnvPool(table, n, seed=seed, max_steps=max_steps, autoreset=autoreset,
+                         dead_end_terminal=dead_end_terminal, sampler=None)
+    inputs = rl.HostInputs(providers, num_envs=n, words=table.words, label_width=pool.label_width,
+                           autoreset=autoreset)
+    oracle = Oracle(n, capacity, autoreset)
+    rng = np.random.default_rng(seed)
+    ids = rng.integers(0, len(table), n).astype(np.int32)
+    batch = pool.reset(task_ids=ids)
+    inputs.reset(batch)
+    words = lambda b: np.asarray(b.states)[:, : table.words]  # noqa: E731
+    oracle.reset(range(n), words(batch))
+    rows, steps_before = words(batch).copy(), np.asarray(batch.steps).copy()
+    seen = dict(moved=0, still=0, wrapped=0, done=0)
+    for t in range(steps):
+        if t and t % reset_every == 0:  # a partial reset into other instances
+            env_ids = np.flatnonzero(rng.random(n) < 0.3).astype(np.int32)
+            new_ids = rng.integers(0, len(table), len(env_ids)).astype(np.int32)
+            batch = pool.reset(env_ids=env_ids, task_ids=new_ids)
+            inputs.reset(batch)
+            oracle.reset(env_ids.tolist(), words(batch))
+            rows[env_ids], steps_before[env_ids] = words(batch), np.asarray(batch.steps)
+        actions = rng.integers(-1, 6, n)  # invalid indices included
+        nxt = None if next_ids is None else next_ids(rng, n)
+        batch = pool.step(actions=actions, next_task_ids=nxt)
+        final = inputs.step(batch)
+        schema = np.asarray(batch.schema)
+        done = np.asarray(batch.terminated) | np.asarray(batch.truncated)
+        expected = oracle.step(list(range(n)), rows, steps_before, schema, np.asarray(batch.binding), done,
+                               words(batch))
+        check(expected, final, capacity)
+        check(oracle.snapshot(range(n)), inputs.arrays(), capacity)
+        seen["moved"] += int((schema >= 0).sum())
+        seen["still"] += int((schema < 0).sum())
+        seen["done"] += int(done.sum())
+        seen["wrapped"] += sum(oracle.executed[i] > capacity for i in range(n))
+        rows, steps_before = words(batch).copy(), np.asarray(batch.steps).copy()
+    return seen
+
+
+def test_host_rollout_matches_the_oracle(table):
+    seen = host_rollout(table, 12, 60, capacity=3, seed=1)
+    assert all(seen[k] > 0 for k in seen), seen
+
+
+def test_host_rollout_without_autoreset_and_terminal_pits(table):
+    seen = host_rollout(table, 8, 40, capacity=4, seed=2, autoreset=False, dead_end_terminal=True)
+    assert seen["moved"] and seen["still"], seen
+
+
+def test_host_rollout_across_domains(suite):
+    """Autoresets into instances of either domain of a suite (next_task_ids), with rows as wide as the suite's."""
+    seen = host_rollout(suite, 10, 50, capacity=2, seed=3,
+                        next_ids=lambda rng, n: rng.integers(0, len(suite), n).astype(np.int32))
+    assert seen["done"] and seen["wrapped"], seen
+
+
+def test_host_external_inputs_are_the_callers_arrays(table):
+    spec, providers = definition(external=True)
+    candidates = spec.input["candidates"]
+    count = np.zeros(4, np.int32)
+    objects = np.zeros((4, 3, 1), np.int32)
+    providers[candidates] = rl.ExternalInput((count, objects))
+    inputs = rl.HostInputs(providers, num_envs=4, words=table.words, label_width=2, autoreset=True)
+    count[:] = [1, 2, 0, 3]
+    got = inputs.arrays([1, 3])["candidates"]
+    assert got[0].tolist() == [2, 3] and got[1].shape == (2, 3, 1)
+    with pytest.raises(ValueError, match="lead with the 5 environments"):
+        rl.HostInputs(providers, num_envs=5, words=table.words, label_width=2, autoreset=True)
+    providers[candidates] = rl.ExternalInput()
+    with pytest.raises(ValueError, match="needs its arrays"):
+        rl.HostInputs(providers, num_envs=4, words=table.words, label_width=2, autoreset=True)

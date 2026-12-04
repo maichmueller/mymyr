@@ -1,0 +1,146 @@
+"""mymyr.rl.torch: the input providers of BatchedEnv (``obs_inputs``) against the independent model of the
+environment loop (test_rl_inputs.Oracle), on the CPU and, with a visible GPU, on the device, eagerly and captured
+into CUDA graphs (a replay equals the eager steps byte for byte): invalid actions, legal self-loops, stuck and
+absorbing states, terminal steps with autoreset, partial resets and refreshes with reassigned task ids, autoresets
+into another domain, rings that wrap.
+
+    env CUDA_VISIBLE_DEVICES=0 .venv-rl/bin/python -m pytest tests/python/test_rl_inputs_torch.py
+"""
+
+import numpy as np
+import pytest
+
+from mymyr import rl
+from test_rl_inputs import Oracle, check, definition, suite, table  # noqa: F401
+from test_rl_table import gpu_device
+
+torch = pytest.importorskip("torch")
+rt = pytest.importorskip("mymyr.rl.torch")
+
+
+def device_of(name):
+    return torch.device("cpu") if name == "cpu" else gpu_device()
+
+
+def words_of(env, x):
+    return x[:, : env.words].cpu().numpy().view(np.uint64)
+
+
+def make(table, n, dev, capacity, seed, **options):
+    spec, providers = definition(capacity=capacity)
+    env = rt.BatchedEnv(table, n, device=device_of(dev), seed=seed, sampler=None, obs_inputs=providers,
+                        task_ids=np.random.default_rng(seed).integers(0, len(table), n).astype(np.int32), **options)
+    return env
+
+
+def rollout(env, steps, capacity, seed, *, next_ids=None, partial=True):
+    """Steps with random actions (invalid indices included), partial resets and refreshes with reassigned task ids,
+    checking the providers' arrays of every observation (final ones too) against the Oracle."""
+    n = env.num_envs
+    instances = env.num_instances
+    oracle = Oracle(n, capacity, env._autoreset)
+    oracle.reset(range(n), words_of(env, env.states))
+    check(oracle.snapshot(range(n)), env.observation().inputs, capacity)
+    rng = np.random.default_rng(seed)
+    seen = dict(moved=0, still=0, done=0, wrapped=0)
+    initial = None
+    for t in range(steps):
+        if partial and t and t % 6 == 0:
+            mask = torch.as_tensor(rng.random(n) < 0.3)
+            ids = torch.as_tensor(rng.integers(0, instances, n).astype(np.int32))
+            env.reset(mask, task_ids=ids)
+            oracle.reset(np.flatnonzero(mask.numpy()).tolist(), words_of(env, env.states)[mask.numpy()])
+        if partial and t and t % 9 == 0:  # the caller writes a row of another instance and refreshes
+            if initial is None:
+                probe = rt.BatchedEnv(env.table, instances, device=env.device, sampler=None,
+                                      task_ids=np.arange(instances, dtype=np.int32))
+                initial = probe.states.clone()
+            row, other = int(rng.integers(0, n)), int(rng.integers(0, instances))
+            changed = int(env.task_ids[row]) != other
+            env.states[row] = initial[other]
+            env.task_ids[row] = other
+            env.refresh()
+            if changed:
+                oracle.reset([row], words_of(env, env.states)[row : row + 1])
+        pre, pre_steps = words_of(env, env.states), env.steps.cpu().numpy().copy()
+        actions = torch.as_tensor(rng.integers(-1, 6, n), device=env.device)
+        nxt = None if next_ids is None else torch.as_tensor(next_ids(rng, n), device=env.device)
+        r = env.step(actions, next_task_ids=nxt)
+        schema = r.schema.cpu().numpy()
+        done = (r.terminated | r.truncated).cpu().numpy()
+        expected = oracle.step(list(range(n)), pre, pre_steps, schema, r.binding.cpu().numpy(), done,
+                               words_of(env, env.states))
+        check(expected, r.final_inputs, capacity)
+        check(oracle.snapshot(range(n)), r.inputs, capacity)
+        seen["moved"] += int((schema >= 0).sum())
+        seen["still"] += int((schema < 0).sum())
+        seen["done"] += int(done.sum())
+        seen["wrapped"] += sum(e > capacity for e in oracle.executed)
+    return seen
+
+
+@pytest.mark.parametrize("dev", ["cpu", "cuda"])
+def test_rollout_matches_the_oracle(table, dev):
+    env = make(table, 12, dev, 3, seed=1, max_steps=7)
+    seen = rollout(env, 50, 3, seed=1)
+    assert all(seen.values()), seen
+
+
+@pytest.mark.parametrize("dev", ["cpu", "cuda"])
+def test_without_autoreset_absorbing_rows_keep_their_trace(table, dev):
+    env = make(table, 8, dev, 4, seed=2, max_steps=6, autoreset=False, dead_end_terminal=True)
+    seen = rollout(env, 30, 4, seed=2)
+    assert seen["moved"] and seen["still"], seen
+
+
+@pytest.mark.parametrize("dev", ["cpu", "cuda"])
+def test_autoresets_into_another_domain(suite, dev):
+    env = make(suite, 10, dev, 2, seed=3, max_steps=5)
+    seen = rollout(env, 40, 2, seed=3, next_ids=lambda rng, n: rng.integers(0, len(suite), n).astype(np.int32))
+    assert seen["done"] and seen["wrapped"], seen
+
+
+def test_capture_equals_eager_steps(table):
+    """A captured rollout of K steps, replayed, leaves the providers' buffers byte-equal to K eager steps from the
+    same environments' state."""
+    dev = gpu_device()
+    n, K, capacity = 16, 5, 3
+    eager = make(table, n, "cuda", capacity, seed=4, max_steps=4)
+    captured = make(table, n, "cuda", capacity, seed=4, max_steps=4)
+    policy = lambda env: torch.remainder(env.draws, 5) - 1  # noqa: E731 (invalid -1 included)
+    rollout = captured.capture(K, policy, final=True)
+    buffers = lambda env: [t.clone() for t in env._inputs.tensors()]  # noqa: E731
+    for _ in range(3):
+        for _ in range(K):
+            eager.step(policy(eager))
+        rollout.replay()
+        torch.cuda.synchronize(dev)
+        for a, b in zip(buffers(eager), buffers(captured), strict=True):
+            assert torch.equal(a, b)
+        assert torch.equal(eager.states, captured.states)
+
+
+def test_input_arrays_are_owned_or_borrowed(table):
+    env = make(table, 4, "cpu", 2, seed=6)
+    owned = env.observation().inputs
+    borrowed = env.observation(copy=False).inputs
+    assert borrowed["previous"] is env._inputs.previous
+    assert owned["previous"] is not env._inputs.previous
+    assert env.input_bytes_per_env == rl.bytes_per_env(env.input_attachments, env.words, env.label_width)
+    assert [a.name for a in env.input_attachments] == ["previous", "trace"]
+
+
+def test_refusals(table):
+    spec, providers = definition()
+    with pytest.raises(ValueError, match="another definition"):
+        from mymyr import encoding
+
+        rt.BatchedEnv(table, 2, observation=encoding.FlatRelationEncoder(table), obs_inputs=providers)
+    candidates_spec, candidate_providers = definition(external=True)
+    with pytest.raises(ValueError, match="needs its arrays"):
+        candidate_providers[candidates_spec.input["candidates"]] = rl.ExternalInput()
+        rt.BatchedEnv(table, 2, obs_inputs=candidate_providers)
+    count = torch.zeros(3, dtype=torch.int32)
+    with pytest.raises(ValueError, match="lead with the 2 environments"):
+        candidate_providers[candidates_spec.input["candidates"]] = rl.ExternalInput((count,))
+        rt.BatchedEnv(table, 2, obs_inputs=candidate_providers)
