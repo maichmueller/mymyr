@@ -382,7 +382,7 @@ void bind_encoding_spec(nb::module_& module)
         "The literals of one sign of a predicate (or of each member of a predicate family) in the signed masks of a "
         "sequence's retained items: a relation over them has a tuple per literal, oldest item first.")
         .def_prop_ro("item", &encoding::ItemFacts::item,
-                     "The item a literal was observed at, for a collection over the sequence.")
+                     "The item at which a literal is observed, for a collection over the sequence.")
         .def_prop_ro("sign", &encoding::ItemFacts::sign, "+1 or -1.");
 
     nb::class_<encoding::ItemBindings, SpecHandle>(

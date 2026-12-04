@@ -608,7 +608,7 @@ private:
 class ItemFacts : public SpecHandle
 {
 public:
-    /// The item a literal was observed at, for a collection over the sequence (`step[rows.item()]`).
+    /// The item at which a literal is observed, for a collection over the sequence (`step[rows.item()]`).
     [[nodiscard]] PositionRef item() const;
     [[nodiscard]] i32 sign() const;
 
