@@ -2,7 +2,8 @@
 comparison with what the build that imports ``mymyr`` gives, byte for byte.
 
     python tests/python/encoding_fixtures.py write [--groups G,...] [--directory DIR]
-    python tests/python/encoding_fixtures.py check [--groups G,...] [--directory DIR] [--cases SUBSTRING]
+    python tests/python/encoding_fixtures.py check [--groups G,...] [--directory DIR] [--cases SUBSTRING] [--require]
+    python tests/python/encoding_fixtures.py list
 
 A case encodes small tasks of tests/data with some options and inputs and records every output: each array of each
 batch with its dtype and shape, ``sizes`` and the device status words, the entity names and described relations of
