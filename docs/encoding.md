@@ -1633,7 +1633,9 @@ The status is a bitmask, with bits that may be combined:
 | 4 | Invalid task id, row/mask width or atom bit, history count, action label or horizon structure | `invalid_input` |
 
 Any nonzero status makes `sizes['overflow']` true. Ordinary encodes zero every output array on failure; rings have
-the separate tail contract below. Successful ordinary capacity calls
+the separate tail contract below. A batch with an invalid row keeps the sizes of its valid rows in its size words (an
+invalid row counts as an empty graph), with the bit 4 and the bits 1 and 2 of those sizes: the device encoder, the
+torch ops and both JAX targets (CPU and CUDA) report it alike. Successful ordinary capacity calls
 zero unused variable tails; shared static offset tails repeat the closing offset. Shape/type errors and graph counts
 above the host-provided graph capacity raise before encoding. Status stays on the device until explicitly read.
 
@@ -1922,7 +1924,8 @@ assert np.array_equal(np.asarray(jax_batch.history_dt), host.history_dt)
   flags: 1 a capacity, 2 the index type, 4 an invalid row) as halves, low half first; `batch.overflow` is the flags as
   a `uint32` scalar for use inside the function, and `batch.sizes` reads them on the host (NumPy arrays over the
   stacked axes for a batch stacked by `lax.scan` or `jax.vmap`). A batch that does not fit, or has an invalid row, is
-  all zero with its flag set. An eager call without capacities waits once for the batch's sizes (the first call for a
+  all zero with its flag set; with an invalid row the size words hold the sizes of the valid rows, on the CPU as on
+  CUDA. An eager call without capacities waits once for the batch's sizes (the first call for a
   number of rows also counts the batch; later ones reuse the capacities held for it, which only grow) and returns
   exact arrays (`ValueError` for an invalid row, `OverflowError` when `int32` indices do not suffice); a traced call
   without them raises `ValueError`.

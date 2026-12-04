@@ -59,6 +59,21 @@ def test_jax_on_the_gpu_gives_the_fixtures_in_a_fresh_process():
                                     "XLA_PYTHON_CLIENT_PREALLOCATE": "false"})
 
 
+def test_an_invalid_live_row_keeps_the_sizes_of_the_valid_rows_on_both_jax_targets():
+    """Both JAX targets report a batch with an invalid row as the device encoder does: the valid rows' sizes (the
+    invalid row an empty graph) with the flag 4, and every array zero."""
+    cpu = fixtures.load(fixtures.fixture_path(fixtures.DIRECTORY, "jax"))["jax/history"]["outputs"]
+    cuda = fixtures.load(fixtures.fixture_path(fixtures.DIRECTORY, "jax-cuda"))["jax-cuda/history"]["outputs"]
+    words = np.asarray(cpu["jit/invalid_live_row/device_sizes"])
+    assert words.tolist() == [[68, 0], [104, 0], [201, 0], [35, 0], [6, 0], [4, 0]]
+    assert np.array_equal(words, np.asarray(cuda["jit/invalid_live_row/device_sizes"]))
+    assert cpu["jit/invalid_live_row/sizes"] == cuda["jit/invalid_live_row/sizes"]
+    assert cpu["jit/invalid_live_row/sizes"]["invalid_input"] and not cpu["jit/invalid_live_row/sizes"]["capacity_overflow"]
+    for key, value in cpu.items():
+        if key.startswith("jit/invalid_live_row/array/"):
+            assert not np.asarray(value).any(), key
+
+
 # ------------------------------------------------------------------------------------------------ the comparison
 
 
