@@ -5,6 +5,7 @@
 // layout. Not part of the interface.
 
 #include "mymyr/encoding/detail/horizon.hpp"
+#include "mymyr/encoding/detail/relations.hpp"
 #include "mymyr/encoding/encoder.hpp"
 #include "mymyr/encoding/literals.hpp"
 
@@ -148,6 +149,14 @@ struct alignas(k_cache_line) Member
     std::vector<u64> run_tuples, run_args;  // [R] the running positions
     std::vector<u32> tile_counts;           // [R, k_scan_tile] the counts of the tile being scanned
     std::unique_ptr<KinStore> kin;          // horizon: the kinship of the slice's graphs, made when the schema needs it
+    // a custom schema (its definition's cells and collections)
+    std::vector<u32> custom_counts;           // the slice's custom cells, graph after graph, in custom_cells order
+    std::vector<CustomTotals> custom_totals;  // the slice's graphs
+    std::vector<u64> collection_totals;       // [collections] the slice's entities of each collection
+    std::vector<u64> collection_start;        // [collections] where the slice starts in each collection
+    std::vector<u64> collection_run;          // [collections] the running positions of the fill
+    std::vector<u64> collection_base;         // [collections] the first entity of each in the graph being filled
+    u64 bad_input = k_none;                   // the first graph with an input that input_fault refuses
 };
 }  // namespace detail
 
@@ -173,6 +182,13 @@ struct EncodeScratch::Impl
     std::vector<u64> bounds;  // horizon: the first graph of each member, and the graphs (members + 1 entries)
     std::vector<u32> edge_order;  // horizon: the canonical edge lists of every graph (horizon_order_words per graph)
     std::vector<detail::Member> members;
+    // a custom schema: the call's inputs and collections as the custom cells read them (SpecCall), and the entities of
+    // each collection in the counted batch
+    std::vector<detail::InputView> inputs;
+    std::vector<detail::CollectionView> collections;
+    std::vector<u32> collection_fields;
+    detail::SpecCall call{};
+    std::vector<u64> collection_sizes;
 };
 
 namespace detail
@@ -284,6 +300,15 @@ void fill_member(Member& m, const FillShape& shape, u64 lo, u64 hi, I* relation_
     }
 }
 
+/// a + b, or the largest u64 when the sum does not fit: a saturated size exceeds every index type.
+[[nodiscard]] inline u64 add_saturated(u64 a, u64 b) noexcept { return a > ~u64{0} - b ? ~u64{0} : a + b; }
+
+/// a * b, saturated like add_saturated.
+[[nodiscard]] inline u64 mul_saturated(u64 a, u64 b) noexcept
+{
+    return b != 0 && a > ~u64{0} / b ? ~u64{0} : a * b;
+}
+
 /// Step three of count(): the members' sizes scanned in u64 (where each starts in the batch and, relation-major, in
 /// every relation) and the batch's sizes, with k_overflow_index set when one does not fit the index type.
 inline FlatSizes scan_members(EncodeScratch::Impl& s, const EncodingSchema& schema, u64 graphs)
@@ -299,9 +324,9 @@ inline FlatSizes scan_members(EncodeScratch::Impl& s, const EncodingSchema& sche
         m.arg_start = args;
         m.target_start = targets;
         m.history_start = history;
-        entities += m.entities;
-        tuples += m.tuples;
-        args += m.args;
+        entities = add_saturated(entities, m.entities);
+        tuples = add_saturated(tuples, m.tuples);
+        args = add_saturated(args, m.args);
         targets += m.targets;
         history += m.history;
     }
@@ -321,8 +346,8 @@ inline FlatSizes scan_members(EncodeScratch::Impl& s, const EncodingSchema& sche
             {
                 m.start_tuples[r] = tuple_position;
                 m.start_args[r] = arg_position;
-                tuple_position += m.tally[r];
-                arg_position += m.tally[r] * s.arity[r];
+                tuple_position = add_saturated(tuple_position, m.tally[r]);
+                arg_position = add_saturated(arg_position, mul_saturated(m.tally[r], s.arity[r]));
             }
         }
     }

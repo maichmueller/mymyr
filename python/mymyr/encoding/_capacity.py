@@ -18,6 +18,7 @@ _EXACT = {
     "static_instances": True,
     "static_args": True,
     "successors": False,
+    "collections": True,
 }
 
 
@@ -28,7 +29,9 @@ class CapacityBounds(dict):
     ``targets``, ``history``, ``numeric``, ``static_instances`` / ``static_args`` where the schema has them) and, when
     the bounds were made with ``actions`` and ``drop_noops``, ``successors``: pass it as ``capacities=`` of ``encode``
     or as ``BatchedEnv(obs_capacities=...)``. A value is None where no bound is known (the action bounds of an instance
-    whose grounding exceeds its budget; ``reason`` says why), and such a dict is refused as capacities.
+    whose grounding exceeds its budget; ``reason`` says why), and such a dict is refused as capacities. For a schema
+    bound to a relation definition, ``collections`` is the dict of each collection's entities by name (made with
+    ``input_shapes``), as ``capacities`` needs it.
 
     - ``relation_tuples``: ``{relation name: tuples}`` in catalog order, the tuples of each relation in the rows;
     - ``relation_exact``: ``{relation name: bool}``, True where some batch has exactly that many tuples (the static
@@ -80,13 +83,13 @@ def _count(name: str, value: Any, least: int) -> int:
 
 
 def capacity_bounds(encoder: Any, table_or_suite: Any, graphs: Any, actions: bool = True, drop_noops: bool = False,
-                    history: Any = 0) -> CapacityBounds:
+                    history: Any = 0, input_shapes: Any = None) -> CapacityBounds:
     """The bounds of ``encoder.capacity_bounds`` (its docstring has the arguments)."""
     graphs = _count("graphs", graphs, 1)
     history = _count("history", history, 0)
     merged: Optional[dict] = None
     for table in _tables(encoder, table_or_suite):
-        counts = _encoding._capacity_counts(encoder, table, graphs, bool(actions), history)
+        counts = _encoding._capacity_counts(encoder, table, graphs, bool(actions), history, input_shapes)
         if merged is None:
             merged = counts
             continue
@@ -97,6 +100,8 @@ def capacity_bounds(encoder: Any, table_or_suite: Any, graphs: Any, actions: boo
                 merged[key] = [a and b for a, b in zip(merged[key], value)]
             elif key == "reason":
                 merged[key] = merged[key] or value
+            elif key == "collections":
+                merged[key] = {name: _bigger(merged[key][name], value[name]) for name in value}
             else:
                 merged[key] = _bigger(merged[key], value)
     assert merged is not None
