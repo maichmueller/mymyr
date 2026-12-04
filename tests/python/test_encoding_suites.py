@@ -96,6 +96,67 @@ def test_inputs_per_row_are_split_by_domain(sets):  # noqa: F811
     assert not result.expansions
 
 
+def suite_definition():
+    """A definition that binds to every domain: candidate objects and a trace of steps linked to their successors."""
+    spec = encoding.EncodingSpec.from_legacy(**OPTIONS)
+    candidates = spec.input.object_rows("candidates", arity=1)
+    spec.relation("candidate", each=candidates, slots=candidates.objects)
+    trace = spec.input.sequence("trace", keep_last=3)
+    step = spec.entities("step", each=trace, ref=trace.source_index, fields={"dt": trace.field("dt")})
+    pair = trace.pairs(0, 1)
+    spec.relation("next_step", each=pair, slots=(step[pair.left], step[pair.right]))
+    return spec
+
+
+def definition_inputs(n, ring, seed=0):
+    """Random arrays of suite_definition's inputs for n rows (objects 0 and 1, which every instance has), the trace in
+    the ring layout or oldest first."""
+    rng = np.random.default_rng(seed)
+    count = rng.integers(0, 3, n).astype(np.int32)
+    objects = rng.integers(0, 2, (n, 2, 1)).astype(np.int32)
+    steps = rng.integers(0, 5, n).astype(np.int32)
+    dt = rng.integers(0, 50, (n, 4)).astype(np.int32)
+    head = rng.integers(0, 4, n).astype(np.int32)
+    trace = encoding.SequenceRing(steps, head, dt=dt) if ring else {"count": steps, "dt": dt}
+    return {"candidates": (count, objects), "trace": trace}
+
+
+def rows_of(inputs, rows):
+    out = {}
+    for name, value in inputs.items():
+        if isinstance(value, encoding.SequenceRing):
+            out[name] = encoding.SequenceRing(value.count[rows], value.head[rows],
+                                              **{k: v[rows] for k, v in value.fields.items()})
+        elif isinstance(value, dict):
+            out[name] = {k: v[rows] for k, v in value.items()}
+        else:
+            out[name] = tuple(v[rows] for v in value)
+    return out
+
+
+@pytest.mark.parametrize("ring", [False, True], ids=["plain", "ring"])
+def test_definition_inputs_are_split_by_domain(sets, ring):  # noqa: F811
+    """A suite of one definition per domain: each domain's batch is its encoder's encoding of its rows with their
+    share of the inputs."""
+    suite = suite_of(sets, "gripper+blocks")
+    states, ids = suite_batch(suite)
+    spec = suite_definition()
+    encoder = encoding.SuiteEncoder(suite, spec=spec)
+    inputs = definition_inputs(len(ids), ring)
+    result = encoder.encode(states, ids, inputs=inputs)
+    by_handle = encoder.encode(states, ids, inputs={spec.input[name]: value for name, value in inputs.items()})
+    items = 0
+    for d in result:
+        rows, local, own, _ = encode_domain_alone(suite, d, states, ids)
+        alone = encoder.encoders[d].encode(own, local, inputs=rows_of(inputs, rows))
+        arrays_equal(result[d], alone)
+        arrays_equal(by_handle[d], alone)
+        items += len(alone.as_dict()["step_entity"])
+    assert items
+    with pytest.raises(TypeError, match="inputs must be a dict"):
+        encoder.encode(states, ids, inputs=[inputs["trace"]])
+
+
 def literal_mask_inputs(name, layout, shared):
     tasks = [text_task(name), text_task(name)]
     table = rl.TaskTable(tasks)

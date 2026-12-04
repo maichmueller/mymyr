@@ -60,6 +60,10 @@ per-env counters, as uint32 bits).
   ``action_succ``, and so do the constant literals of the goals and subgoal layers (``goal_constants``,
   ``subgoal_constants``: int32 [N or 1, K, C], ``GoalMasks.constants``) and the actions of the history steps
   (``history_action_schema`` int32 [N, H], ``history_action_binding`` int32 [N, H, B]).
+- ``mymyr::encode_flat_v2(encoder, operands, capacities, threads=1)``: the same encoding through the encoder's call
+  signature (version 2), on CPU and CUDA tensors: ``operands`` one tensor or None per logical operand of the encoder
+  (the definition's inputs included), then the live rows; ``capacities`` entities, args, targets, history and one per
+  collection; returns the variant's results (``DeviceFlatBatch.from_call`` wraps them).
 - ``mymyr::visited_mask(table, count, succ_hash, parent, rows)``: membership of successor hashes in visited tables
   (bool [M]); ``mymyr::clear_visited(env, ...)``: restarts the visited tables of rows.
 - ``mymyr::target_visited(target, role, ref, entity_offsets, live, row_offsets, row_index, succ_hash, status, table,
@@ -75,6 +79,7 @@ are empty tensors; a capacity keeps counts and status on the device.
 import functools
 import itertools
 import threading
+import weakref
 from typing import Any, Optional
 
 import torch
@@ -87,6 +92,7 @@ from mymyr.rl._ops import tensor_view
 __all__ = [
     "bounded_actions",
     "encode_flat",
+    "encode_flat_v2",
     "literal_masks",
     "literal_slots",
     "match_first",
@@ -137,14 +143,15 @@ class _EagerOp(torch.library.CustomOpDef):
         ):
             return super().__call__(*args, **kwargs)
         for index, name, default in self._eager_tensors:
-            tensor = args[index] if index < len(args) else kwargs.get(name, default)
-            if tensor is not None and (
-                type(tensor) is not Tensor
-                or torch._C._dispatch_keys(tensor).raw_repr() & ~_eager_tensor_keys
-                or tensor.requires_grad
-                or (tensor.is_inference() and not torch.is_inference_mode_enabled())
-            ):
-                return super().__call__(*args, **kwargs)
+            value = args[index] if index < len(args) else kwargs.get(name, default)
+            for tensor in value if type(value) is list else (value,):
+                if tensor is not None and (
+                    type(tensor) is not Tensor
+                    or torch._C._dispatch_keys(tensor).raw_repr() & ~_eager_tensor_keys
+                    or tensor.requires_grad
+                    or (tensor.is_inference() and not torch.is_inference_mode_enabled())
+                ):
+                    return super().__call__(*args, **kwargs)
         if self._eager_mutations:
             # Invalidate saved tensors before the implementation can write and then raise.
             torch.autograd.graph.increment_version([
@@ -1129,6 +1136,115 @@ def _(
         states = states[:node_offsets.shape[0] - 1]
     return _encode_flat_outputs(encoder, states, graphs, entities, args, targets, history, numeric, static_instances,
                                 static_args)
+
+
+# ------------------------------------------------------------------------------------------------ the call signature
+# mymyr::encode_flat_v2 passes the operands of an encoder's call signature (mymyr.encoding._call) as one positional
+# list. A variant (presence bitmap) bound for one shape is made once per encoder, device and shape: a HostCall on the
+# CPU, a prepared device encode on CUDA (made outside any capture: warm the shape before capturing it).
+
+_CALL_DTYPES = {"uint64": torch.int64, "int64": torch.int64, "int32": torch.int32, "uint8": torch.uint8}
+_calls_lock = threading.Lock()
+_calls: "weakref.WeakKeyDictionary[Any, dict]" = weakref.WeakKeyDictionary()
+_CALLS_PER_ENCODER = 64
+
+
+def _call_variant(enc: Any, operands: list) -> tuple[Any, Any, tuple]:
+    from mymyr.encoding import _call
+
+    t = _call.template(enc)
+    if len(operands) != len(t.names) + 1:
+        raise ValueError(f"mymyr: encoding: encode_flat_v2 takes {len(t.names) + 1} operands, the encoder's logical "
+                         f"operands ({', '.join(t.names)}) and the live rows, not {len(operands)}")
+    present = tuple(o is not None for o in operands)
+    return t, t.variant(present), present
+
+
+def _call_capacities(t: Any, capacities: list) -> tuple[int, ...]:
+    if len(capacities) != 4 + len(t.collections):
+        raise ValueError(f"mymyr: encoding: encode_flat_v2 takes the capacities entities, args, targets, history"
+                         f"{', then one per collection' if t.collections else ''} ({4 + len(t.collections)}), not "
+                         f"{len(capacities)}")
+    return tuple(int(c) for c in capacities)
+
+
+def _bound_call(enc: Any, key: tuple, make: Any) -> Any:
+    with _calls_lock:
+        calls = _calls.get(enc)
+        if calls is None:
+            calls = _calls[enc] = {}
+        call = calls.get(key)
+    if call is None:
+        call = make()
+        with _calls_lock:
+            if len(calls) >= _CALLS_PER_ENCODER:
+                calls.pop(next(iter(calls)))
+            call = calls.setdefault(key, call)
+    return call
+
+
+@_op("mymyr::encode_flat_v2", mutates_args=())
+def encode_flat_v2(encoder: int, operands: list[Optional[Tensor]], capacities: list[int],
+                   threads: int = 1) -> list[Tensor]:
+    """``mymyr::encode_flat_v2``: the encoding of rows by a ``FlatRelationEncoder`` (``register`` handle) through its
+    call signature (``mymyr.encoding.call_signature``, version 2, with u64 words and sizes). ``operands`` has one entry
+    per operand of the encoder's logical signature (``encoder.signature["operands"]``: the core arrays, then the
+    definition's inputs by name), then the live rows; None for an absent operand (which operands are given selects the variant; a given
+    operand may be empty). Word operands are int64 bit patterns, counts, ids, objects and fields int32, the live rows
+    int64 [1] (only the first min(live, N) rows are graphs). ``capacities``: entities, args, targets, history, then one
+    per collection of the definition in its order. Returns the variant's results: the arrays the schema stores in the
+    order of the flat batch, each collection's offsets, entity ids and fields, then ``sizes`` int64 (the six size
+    words, then each collection's entities), all on the rows' device (CPU or CUDA). ``threads`` is the CPU encoder's
+    worker count (0: one per hardware thread). Nothing waits for the device, and a CUDA call captures in a CUDA graph
+    once its shape has been called outside the capture; keep the encoder registered and the inputs alive while a
+    graph can replay. A batch past a capacity, its index type or with an invalid row is zero but for ``sizes``."""
+    enc = lookup(encoder)
+    t, v, present = _call_variant(enc, operands)
+    caps = _call_capacities(t, capacities)
+    states = operands[t.index["states"]]
+    device = states.device
+    arrays = []
+    for op, slot in zip(v.signature["operands"], v.slots, strict=True):
+        a = operands[slot]
+        want = _CALL_DTYPES[op["dtype"]]
+        if a.dtype != want or a.device != device:
+            raise ValueError(f"mymyr: encoding: the operand '{op['name']}' of encode_flat_v2 is {want} on {device}, "
+                             f"not {a.dtype} on {a.device}")
+        arrays.append(a.contiguous())
+    extents = tuple(tuple(a.shape) for a in arrays)
+    key = (present, extents, caps, device)
+    if device.type == "cuda":
+        native = _device._device_encoder(enc, device.index)
+        call = _bound_call(enc, key, lambda: native.prepare_call(list(present[:-1]), present[-1],
+                                                                 [list(e) for e in extents], list(caps[:4]),
+                                                                 list(caps[4:])))
+    else:
+        from mymyr._core import _encoding
+
+        call = _bound_call(enc, key, lambda: _encoding.HostCall(enc, list(present[:-1]), "words", present[-1],
+                                                                [list(e) for e in extents], list(caps[:4]),
+                                                                list(caps[4:])))
+    results = [torch.empty(tuple(shape), dtype=_CALL_DTYPES[dtype], device=device)
+               for shape, (_, dtype, _) in zip(call.results, v.results, strict=True)]
+    pointers = [a.data_ptr() for a in arrays]
+    result_pointers = [r.data_ptr() for r in results]
+    if device.type == "cuda":
+        scratch = torch.empty(call.scratch_bytes + 256, dtype=torch.uint8, device=device)
+        address = (scratch.data_ptr() + 255) // 256 * 256
+        call.encode(_stream(device), pointers, result_pointers, address, call.scratch_bytes)
+    else:
+        call.encode(pointers, result_pointers, threads)
+    return results
+
+
+@encode_flat_v2.register_fake
+def _(encoder, operands, capacities, threads=1):
+    t, v, _ = _call_variant(lookup(int(encoder)), operands)
+    caps = _call_capacities(t, capacities)
+    states = operands[t.index["states"]]
+    values = t.values(states.shape[0], caps)
+    return [states.new_empty(shape, dtype=_CALL_DTYPES[dtype])
+            for shape, (_, dtype, _) in zip(v.result_shapes(values), v.results, strict=True)]
 
 
 @_op("mymyr::literal_slots", mutates_args=())

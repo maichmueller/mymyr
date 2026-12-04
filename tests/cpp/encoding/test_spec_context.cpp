@@ -213,7 +213,7 @@ TEST(EncodingSpecContext, RelationsOverDerivedFactsAddTheNeedForDerivedWords)
     EXPECT_EQ(custom->context().custom_view().inst[lanes::k_custom_needs], 1u);
 }
 
-TEST(EncodingSpecContext, ACustomDefinitionNeedsItsInputsAndTheExecutorsWithoutItAreNamed)
+TEST(EncodingSpecContext, ACustomDefinitionNeedsItsInputs)
 {
     const auto table = rl::TaskTable::single(test::pddl_task("blocks", "smedium"));
     const Example e = worked_example(EncodingSpec::from_legacy(test::encoder_options()));
@@ -227,8 +227,6 @@ TEST(EncodingSpecContext, ACustomDefinitionNeedsItsInputsAndTheExecutorsWithoutI
     expect_refused([&] { stream.append(in); }, "the definition has 3 inputs, the call gives 0");
     EXPECT_EQ(stream.size(), 0u);
     expect_refused([&] { (void)capacity_bounds(encoder->context(), {.graphs = 4}); }, "3 inputs, 0 extents are given");
-    expect_refused([&] { require_executor(encoder->schema(), "JAX"); }, "needs its JAX executor");
-    expect_refused([&] { require_executor(encoder->schema(), "JAX"); }, "the schema's first custom relation is 'added_on'");
 
     // an unedited preset encodes as its options do
     const auto preset = FlatEncoder::create(table, EncodingSpec::from_legacy(test::encoder_options()));

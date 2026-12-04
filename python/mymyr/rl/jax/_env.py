@@ -354,9 +354,6 @@ class Env:
         attachments = attach(obs_inputs, self.observation_encoders, device=str(self.device), words_dtype="uint32")
         self._inputs = (JaxInputs(attachments, self.words, self.label_width, self.native.autoreset and final_state)
                         if attachments else None)
-        if self._inputs is not None and self.observation_encoders is not None and len(self.observation_encoders) > 1:
-            raise ValueError("mymyr: obs_inputs with an observation encoder per domain: definition inputs are encoded "
-                             "over a table here")
         # a recorder of actions needs the step's bindings
         self._labels = labels or needs_labels(attachments)
 
@@ -452,11 +449,10 @@ class Env:
                 if inputs:
                     from mymyr.rl._inputs import encoder_inputs
 
-                    encoding_jax.register(encoders[0])  # refuses a definition the JAX encoder cannot execute
                     extra["inputs"] = encoder_inputs(encoders[0], inputs)
                 return encoding_jax.encode(encoders[0], states, task_ids, goals=self._obs_goal_pair(0, goal_pos, goal_neg),
                                            capacities=self._obs_caps(0, states.shape[0]), **extra)
-            return self._encode_suite(encoding_jax, states, task_ids, goal_pos, goal_neg)
+            return self._encode_suite(encoding_jax, states, task_ids, goal_pos, goal_neg, inputs)
 
     def _obs_goal_pair(self, d: int, goal_pos: Any, goal_neg: Any) -> Optional[tuple]:
         return (goal_pos, goal_neg) if self.goals and self._obs_goals[d] else None
@@ -465,9 +461,19 @@ class Env:
         caps = self.obs_capacities
         return None if caps is None else {"graphs": rows, **caps[d]}
 
-    def _encode_suite(self, encoding_jax: Any, states: Any, task_ids: Any, goal_pos: Any, goal_neg: Any) -> Any:
+    def _encode_suite(self, encoding_jax: Any, states: Any, task_ids: Any, goal_pos: Any, goal_neg: Any,
+                      inputs: Optional[dict] = None) -> Any:
         """One batch per domain: the rows of each domain moved to the front of rows of their own (in row order),
-        encoded as the live rows of a batch of N."""
+        encoded as the live rows of a batch of N; the providers' arrays ``inputs`` move with their rows, to the domain
+        encoders with relation definitions."""
+        from mymyr.rl._inputs import encoder_inputs
+
+        def given(d: int, take: Any) -> dict:
+            encoder = self.observation_encoders[d]
+            if not inputs or not encoder.custom:
+                return {}
+            return {"inputs": encoder_inputs(encoder, jax.tree_util.tree_map(take, inputs))}
+
         D = len(self.observation_encoders)
         n = states.shape[0]
         ids = jnp.asarray(task_ids).astype(jnp.int32)
@@ -482,7 +488,8 @@ class Env:
                 rows = jnp.asarray(np.flatnonzero(host == d))
                 goals = self._obs_goal_pair(d, None if goal_pos is None else goal_pos[rows],
                                             None if goal_neg is None else goal_neg[rows])
-                batches.append(encoding_jax.encode(self.observation_encoders[d], states[rows], local[rows], goals=goals))
+                batches.append(encoding_jax.encode(self.observation_encoders[d], states[rows], local[rows], goals=goals,
+                                                   **given(d, lambda x, rows=rows: x[rows])))
             return SuiteObservation(tuple(batches), domain, index.astype(jnp.int32))
         counts = within[-1] if n else jnp.zeros((D,), jnp.int32)
 
@@ -495,7 +502,8 @@ class Env:
             if goals is not None:
                 goals = (front(goals[0], at), front(goals[1], at))
             batches.append(encoding_jax.encode(self.observation_encoders[d], front(states, at), front(local, at),
-                                               goals=goals, capacities=self._obs_caps(d, n), live=counts[d]))
+                                               goals=goals, capacities=self._obs_caps(d, n), live=counts[d],
+                                               **given(d, lambda x, at=at: front(x, at))))
         return SuiteObservation(tuple(batches), domain, index.astype(jnp.int32))
 
     # ---------------------------------------------------------------------------------------------- env functions

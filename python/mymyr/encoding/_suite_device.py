@@ -62,6 +62,52 @@ def _input(value: Any, idx: Any, count: int, keep: list) -> Any:
     return value[idx]
 
 
+def _inputs(inputs: Any, idx: Any, count: int, keep: list) -> Any:
+    """The rows `idx` of a definition's inputs ({input handle or name: arrays}), part by part."""
+    if inputs is None:
+        return None
+    if not isinstance(inputs, Mapping):
+        raise d._error(f"inputs must be a dict {{input handle or name: arrays}}, not {type(inputs).__name__}")
+    return {key: _input_part(value, idx, count, keep) for key, value in inputs.items()}
+
+
+def _input_part(value: Any, idx: Any, count: int, keep: list) -> Any:
+    from mymyr.encoding._spec import SequenceRing
+
+    if isinstance(value, SequenceRing):
+        return SequenceRing(_input_part(value.count, idx, count, keep), _input_part(value.head, idx, count, keep),
+                            **{name: _input_part(f, idx, count, keep) for name, f in value.fields.items()})
+    if isinstance(value, Mapping):
+        return {name: _input_part(part, idx, count, keep) for name, part in value.items()}
+    return _input(value, idx, count, keep)
+
+
+def _definition(encoder: Any, inputs: Any, caps: Mapping, rows: int, device: Any, keep: list) -> tuple[list, tuple]:
+    """The device arrays of a domain's definition inputs (``inputs``: its rows' share, by handle or name) and the
+    capacities of its collections (``caps['collections']``: by name or handle, or in definition order)."""
+    from mymyr._core import _encoding
+
+    layout = d.layout_of(encoder)
+    if not layout.inputs and not layout.collections:
+        if inputs:
+            raise d._error("inputs are given, but the encoder's schema binds no relation definition with inputs")
+        return [], d._collection_capacities(caps, layout)
+    ordered: list = [None] * len(layout.inputs)
+    for key, value in (inputs or {}).items():
+        k = _encoding.definition_index(encoder, key, False)
+        if ordered[k] is not None:
+            raise d._error(f"inputs gives the input '{layout.inputs[k][0]}' twice")
+        ordered[k] = value
+    given = caps.get("collections")
+    if isinstance(given, Mapping):
+        per: list = [None] * len(layout.collections)
+        for key, value in given.items():
+            per[_encoding.definition_index(encoder, key, True)] = value
+        given = per
+    collections = d._collection_capacities({} if given is None else {"collections": given}, layout)
+    return d._spec_inputs(d._torch(), layout, ordered, rows, device, keep), collections
+
+
 def _states(states: Any, idx: Any, table: Any, suite: Any) -> Any:
     rows = states[idx]
     if table.numeric_words:
@@ -72,7 +118,7 @@ def _states(states: Any, idx: Any, table: Any, suite: Any) -> Any:
 
 def encode(encoder: Any, states: Any, task_ids: Any, *, derived: Any, goals: Any, actions: Any,
            subgoals: Any, history: Any, framework: Any, threads: Any, pool: Any, capacities: Any,
-           drop_noops: bool = False) -> Any:
+           drop_noops: bool = False, inputs: Any = None) -> Any:
     from mymyr import rl
     from mymyr.encoding._suite import SuiteBatch
     from mymyr.rl.torch._ops import _stream
@@ -166,18 +212,22 @@ def encode(encoder: Any, states: Any, task_ids: Any, *, derived: Any, goals: Any
                                       drop_noops=drop_noops)
         if exp is not None:
             expansions[k] = exp
-        inputs = [_input(v, idx, n, keep) for v in (derived, goals, subgoals, history)]
+        per_row = [_input(v, idx, n, keep) for v in (derived, goals, subgoals, history)]
+        taken = _inputs(inputs, idx, n, keep)
         if live is None:
-            kwargs = dict(derived=inputs[0], goals=inputs[1], actions=exp, subgoals=inputs[2], history=inputs[3],
-                          framework=framework)
+            kwargs = dict(derived=per_row[0], goals=per_row[1], actions=exp, subgoals=per_row[2], history=per_row[3],
+                          inputs=taken, framework=framework)
             batches[k] = part_encoder.encode(part, part_ids, threads=threads,
                                              **{name: value for name, value in kwargs.items() if value is not None})
         else:
-            checked = d._Rows(torch, part, part_ids, inputs[0], inputs[1], inputs[2], inputs[3])
+            checked = d._Rows(torch, part, part_ids, per_row[0], per_row[1], per_row[2], per_row[3])
             if exp is not None:
                 from mymyr.encoding._device_horizon import bind_actions
                 bind_actions(part_encoder, checked, exp)
-            arrays = d._encode_rows(part_encoder, checked, caps, keep, graph_count=live)
+            # the definition's inputs of the domain's rows: the live rows' inputs at the front, like their states
+            spec_inputs, collections = _definition(part_encoder, taken, given_caps, n, device, keep)
+            arrays = d._encode_rows(part_encoder, checked, caps, keep, graph_count=live, inputs=spec_inputs,
+                                    collections=collections)
             batches[k] = d.DeviceFlatBatch(part_encoder, arrays, exact=False)
             batches[k]._device_graphs = live
     d._retain(torch, [encoder, *keep, *expansions.values()], device)

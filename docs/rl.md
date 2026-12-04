@@ -1389,6 +1389,17 @@ counters and an age column in place of an unread clock column; a JAX environment
 pre-step words beside the previous words and the age column in place of an unread clock column.
 `env.input_bytes_per_env` reports the bytes an environment keeps. Without providers an environment keeps nothing and its step does no extra work.
 
+**Where the observation is encoded.** The observation encoder reads the providers' arrays wherever the environment
+encodes it: on the CPU; on a device, eagerly, under `torch.compile(fullgraph=True)` and captured by `env.capture` or
+`torch.cuda.graph`; in JAX under `jit`, `lax.scan` and `vmap`; and over a suite with an encoder per domain (each of
+its own definition), where each domain's rows are encoded with their own arrays. With `obs_capacities` the torch
+environment encodes on a device (and on the CPU under `torch.compile`) through the op `mymyr::encode_flat_v2`, the
+providers' tensors among its operands, and a suite's domains as the live rows of their calls; the JAX environment
+through the target `mymyr_encode_flat_v2` (see [the call of a relation
+definition](encoding.md#the-call-of-a-relation-definition)). No host round trip happens in either: the replayed or
+compiled step reads the providers' buffers in place. Expansion rows of the observation (`obs_actions`) are encoded on
+a device or eagerly on the CPU.
+
 ```python
 import numpy as np
 import mymyr

@@ -14,6 +14,7 @@
 #include "arrays.hpp"
 #include "cuda_stream.hpp"
 #include "dlpack.hpp"
+#include "encoding_call.hpp"
 #include "typing.hpp"
 
 #include "mymyr/cuda/encoding.hpp"
@@ -23,6 +24,7 @@
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/function.h>
 #include <nanobind/stl/optional.h>
+#include <nanobind/stl/unique_ptr.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/vector.h>
 
@@ -720,6 +722,21 @@ public:
         }
     }
 
+    [[nodiscard]] const std::shared_ptr<const encoding::FlatEncoder>& encoder() const noexcept { return m_encoder; }
+    [[nodiscard]] const cuda::DeviceEncoder& device_encoder() const noexcept { return *m_device_encoder; }
+
+    /// Enqueues a prepared encode on `stream` with the stream's context acquisition (acquired on first use, outside
+    /// a capture), which must hold the generation it was prepared on.
+    void encode_prepared(const cuda::PreparedEncode& prepared, std::intptr_t stream, std::span<const void* const> ops,
+                         std::span<void* const> rets, void* scratch, u64 bytes, const u64* live)
+    {
+        const auto slot = slot_of(stream);
+        std::lock_guard lock(slot->mutex);
+        ensure_context(*slot, cuda_stream(stream));
+        cuda::DeviceGuard guard(m_device);
+        prepared.encode(*slot->context, cuda_stream(stream), scratch, bytes, ops, rets, live);
+    }
+
 private:
     bool numeric() const { return m_encoder->schema().stores_numeric_values(); }
     std::shared_ptr<StreamSlot> slot_of(std::intptr_t stream)
@@ -770,6 +787,66 @@ private:
     std::unique_ptr<cuda::DeviceEncoder> m_device_encoder;
     mutable std::mutex m_mutex;
     std::map<cudaStream_t, std::shared_ptr<StreamSlot>> m_slots;
+};
+
+/// A variant of the encoder's call (encoding::call_signature, 64-bit words) prepared for one shape on the device
+/// (cuda::PreparedEncode): the device side of mymyr::encode_flat_v2 on CUDA tensors.
+class PreparedCallHandle
+{
+public:
+    PreparedCallHandle(DeviceEncoderHandle& owner, const std::vector<bool>& present, bool live,
+                       const std::vector<std::vector<u64>>& extents, const std::vector<u64>& capacities,
+                       const std::vector<u64>& collections)
+        : m_owner(&owner)
+    {
+        if (capacities.size() != 4)
+            refuse("a prepared call takes the capacities entities, args, targets, history");
+        const encoding::EncodingSchema& schema = owner.encoder()->schema();
+        std::vector<u8> bits(present.begin(), present.end());
+        encoding::CallForm form;
+        form.live = live;
+        m_signature = encoding::call_signature(schema, bits, form);
+        m_shape.extents = extents;
+        m_shape.capacities = {0, capacities[0], capacities[1], capacities[2], capacities[3], 0};
+        m_shape.collections = collections;
+        const encoding::CallExtents resolved(m_signature, schema, m_shape);
+        m_results = resolved.results();
+        const cuda::PreparedShape shape = prepared_shape(m_signature, resolved, m_shape);
+        nb::gil_scoped_release release;
+        cuda::DeviceGuard guard(owner.device());
+        m_prepared.emplace(owner.device_encoder().prepare(shape));
+    }
+
+    [[nodiscard]] std::vector<std::vector<u64>> results() const { return m_results; }
+    [[nodiscard]] u64 scratch_bytes() const { return m_prepared->scratch_bytes(); }
+    [[nodiscard]] u64 generation() const { return m_prepared->generation(); }
+    [[nodiscard]] u32 addresses() const { return m_prepared->addresses(); }
+
+    void encode(std::intptr_t stream, const std::vector<std::uintptr_t>& operands,
+                const std::vector<std::uintptr_t>& results, std::uintptr_t scratch, u64 bytes)
+    {
+        if (operands.size() != m_signature.operands.size() || results.size() != m_signature.results.size())
+            refuse("the call gives " + std::to_string(operands.size()) + " operands and " +
+                   std::to_string(results.size()) + " results, the variant has " +
+                   std::to_string(m_signature.operands.size()) + " and " + std::to_string(m_signature.results.size()));
+        std::vector<const void*> passed(operands.size());
+        for (usize i = 0; i < operands.size(); ++i)
+            passed[i] = reinterpret_cast<const void*>(operands[i]);
+        const u64* live = nullptr;
+        const std::vector<const void*> all = logical_operands(m_signature, passed, live);
+        std::vector<void*> rets(results.size());
+        for (usize i = 0; i < results.size(); ++i)
+            rets[i] = reinterpret_cast<void*>(results[i]);
+        nb::gil_scoped_release release;
+        m_owner->encode_prepared(*m_prepared, stream, all, rets, reinterpret_cast<void*>(scratch), bytes, live);
+    }
+
+private:
+    DeviceEncoderHandle* m_owner;
+    encoding::CallSignature m_signature;
+    encoding::CallShape m_shape;
+    std::vector<std::vector<u64>> m_results;
+    std::optional<cuda::PreparedEncode> m_prepared;
 };
 
 class DeviceCollatorHandle
@@ -964,11 +1041,32 @@ void bind_encoding_device(nb::module_& parent)
              "scalar counting the live prefix, bounded by the row count; the clamped count is written back to that "
              "scalar. Negative int64 counts are read as unsigned and clamp to the row count. Per-graph tails are "
              "zeroed. No host wait.")
+        .def(
+            "prepare_call",
+            [](DeviceEncoderHandle& self, const std::vector<bool>& present, bool live,
+               const std::vector<std::vector<u64>>& extents, const std::vector<u64>& capacities,
+               const std::vector<u64>& collections)
+            { return std::make_unique<PreparedCallHandle>(self, present, live, extents, capacities, collections); },
+            nb::keep_alive<0, 1>(), "present"_a, "live"_a, "extents"_a, "capacities"_a, "collections"_a,
+            "A variant of the call (encoding call signature with 64-bit words) prepared for these operand extents and "
+            "capacities (entities, args, targets, history; one per collection) on the current context generation.")
         .def("encode_exact", &DeviceEncoderHandle::encode_exact, "stream"_a, "rows"_a, "allocate"_a,
              "inputs"_a = std::vector<std::vector<std::uintptr_t>>{},
              "Counts the rows, waits once for their sizes, calls allocate(entities, tuples, args, targets, history, numeric, "
              "flags, static_instances, static_tuples, static_args, collections) to check the flags and return the graph "
              "extent, the output fields and each collection's arrays, then fills them on `stream`.");
+
+    nb::class_<PreparedCallHandle>(module, "PreparedCall",
+                                   "A variant of a device encoder's call prepared for one shape (mymyr::encode_flat_v2 "
+                                   "on CUDA tensors); not part of the public API.")
+        .def_prop_ro("results", &PreparedCallHandle::results, "The extents of each result.")
+        .def_prop_ro("scratch_bytes", &PreparedCallHandle::scratch_bytes,
+                     "The scratch bytes of a call (its address aligned to 256 bytes).")
+        .def_prop_ro("generation", &PreparedCallHandle::generation, "The context generation it was prepared on.")
+        .def_prop_ro("addresses", &PreparedCallHandle::addresses,
+                     "The input and collection arrays each launch passes by value.")
+        .def("encode", &PreparedCallHandle::encode, "stream"_a, "operands"_a, "results"_a, "scratch"_a, "bytes"_a,
+             "Enqueues the encode on `stream` (device addresses in signature order); capturable.");
 
     nb::class_<DeviceCollatorHandle>(module, "DeviceCollator", "An uploaded list of device batch views.")
         .def("__init__", [](DeviceCollatorHandle* self, const std::vector<nb::handle>& encoders, int device, std::intptr_t stream,

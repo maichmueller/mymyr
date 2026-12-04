@@ -30,6 +30,9 @@ using RecordDict = nb::typed<nb::dict, std::string, ann::Any>;
 /// Defines EncodingSpec, its input and state namespaces, the handle classes and Slots in `module`.
 void bind_encoding_spec(nb::module_& module);
 
+/// Defines call_signature and HostCall (encoding_call_bindings.cpp) in `module`.
+void bind_encoding_call(nb::module_& module);
+
 /// The logical call signature of `schema` (encoding::logical_signature) as {"operands": [...], "results": [...],
 /// "size_words": [...]}, one dict per array (name, dtype, extents, row_axis, optional); None for a horizon schema.
 [[nodiscard]] nb::typed<nb::object, std::optional<RecordDict>> signature_dict(const encoding::EncodingSchema& schema);

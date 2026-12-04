@@ -1,6 +1,6 @@
 """Relation definitions of the flat encoder (EncodingSpec): declaring them from typed handles, binding them to a table,
 their identity and serialized forms, explain(), the schema records and pickles of custom schemas, and the refusal to
-encode a custom definition without its executor."""
+encode a custom definition without its inputs."""
 
 import json
 import pickle
@@ -221,17 +221,13 @@ def test_an_unedited_preset_encodes_as_its_options(blocks):
         EncodingSchema(blocks, spec=EncodingSpec(), horizon_mode="full")
 
 
-def test_a_custom_definition_needs_its_inputs_and_the_jax_executor_is_named(blocks):
+def test_a_custom_definition_needs_its_inputs(blocks):
     spec, _ = worked_example()
     encoder = FlatRelationEncoder(blocks, spec=spec)
     with pytest.raises(ValueError, match="the input 'candidates' is required"):
         encoder.encode([blocks.initial_state])
     with pytest.raises(ValueError, match=r"input_shapes\['candidates'\]: K, its rows"):
         encoder.capacity_bounds(blocks, 4)
-    from mymyr._core import _encoding_jax
-
-    with pytest.raises(ValueError, match="needs its JAX executor"):
-        _encoding_jax.register(encoder)
     # the device path reads the definition's inputs and collections from the signature
     from mymyr.encoding._device import layout_of
 
