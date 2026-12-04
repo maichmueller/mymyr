@@ -1479,12 +1479,14 @@ std::shared_ptr<const EncodingContext> EncodingContext::create(rl::TaskTablePtr 
     context->m_arrays = builder.build();
     context->m_table = std::move(table);
     context->m_schema = std::move(schema);
+    context->m_view = context->make_view(context->m_arrays.block());
+    context->m_custom_view = context->make_custom_view(context->m_arrays.block());
     if (context->m_program)
         context->m_lean = detail::build_lean_program(*context);
     return context;
 }
 
-detail::CustomView EncodingContext::custom_view(const std::byte* block) const noexcept
+detail::CustomView EncodingContext::make_custom_view(const std::byte* block) const noexcept
 {
     detail::CustomView v;
     if (!m_program)
@@ -1508,7 +1510,7 @@ detail::CustomView EncodingContext::custom_view(const std::byte* block) const no
     return v;
 }
 
-detail::ContextView EncodingContext::view(const std::byte* block) const noexcept
+detail::ContextView EncodingContext::make_view(const std::byte* block) const noexcept
 {
     const std::byte* base = block ? block : m_arrays.block();
     // the arrays are in the order create() adds them: inst, cell, slot_args, derived_args, static_args, goal_words,

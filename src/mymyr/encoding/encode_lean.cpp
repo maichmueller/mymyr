@@ -610,7 +610,9 @@ void fill_lean_range(const FlatPass& p, const FlatBuffers& b, const std::vector<
     const u64 target = m.target_start;  // a lean graph has no target
     m.collection_run = m.collection_start;
     m.collection_base.resize(p.call.num_collections);
-    (void)bind_lean_call(p, m);
+    // the count pass of this call bound the member's sources and items; a graph rebinds only what it changes
+    if (m.lean_sources.size() != k_words_input + p.call.num_inputs)
+        (void)bind_lean_call(p, m);
     m.lean_fields_in.clear();
     m.lean_fields_out.clear();
     for (u32 k = 0; k < p.call.num_collections; ++k)

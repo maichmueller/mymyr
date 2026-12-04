@@ -94,12 +94,18 @@ public:
     [[nodiscard]] const rl::ArrayBundle& arrays() const noexcept { return m_arrays; }
     /// The arrays as a POD view on the copy of the block that starts at `block` (the host block by default; a device
     /// copy of the same bytes gives a device view).
-    [[nodiscard]] detail::ContextView view(const std::byte* block = nullptr) const noexcept;
+    [[nodiscard]] detail::ContextView view(const std::byte* block = nullptr) const noexcept
+    {
+        return block ? make_view(block) : m_view;
+    }
     /// The bound definition of a custom schema, or of a preset's history run as declarations (program()), as a POD view
     /// on the copy of the block at `block` (empty for any other schema). Its fifth array, custom_schemas (u32), lists
     /// the action schemas of each ItemActions cell; its sixth, custom_cell_info (u32 [cells, 4]), holds the
     /// detail::CustomCellInfo of each custom cell.
-    [[nodiscard]] detail::CustomView custom_view(const std::byte* block = nullptr) const noexcept;
+    [[nodiscard]] detail::CustomView custom_view(const std::byte* block = nullptr) const noexcept
+    {
+        return block ? make_custom_view(block) : m_custom_view;
+    }
     /// The definition this context executes: a custom schema's, or for a schema whose history runs as declarations
     /// (HistoryExecution::Declarations) EncodingSpec::preset_history of its options; null for neither.
     [[nodiscard]] const std::shared_ptr<const SpecProgram>& program() const noexcept { return m_program; }
@@ -131,6 +137,8 @@ public:
 
 private:
     EncodingContext() = default;
+    [[nodiscard]] detail::ContextView make_view(const std::byte* block) const noexcept;
+    [[nodiscard]] detail::CustomView make_custom_view(const std::byte* block) const noexcept;
 
     rl::TaskTablePtr m_table;
     std::shared_ptr<const EncodingSchema> m_schema;
@@ -144,5 +152,7 @@ private:
     bool m_declares_history = false;
     bool m_history_blocks = false;
     std::shared_ptr<const detail::LeanProgram> m_lean;
+    detail::ContextView m_view{};      // view() and custom_view() of the host block, made once
+    detail::CustomView m_custom_view{};
 };
 }
