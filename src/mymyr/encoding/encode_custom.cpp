@@ -1,0 +1,293 @@
+// The executor of a schema's relation definition on the CPU: binds the inputs of a call, and counts and fills each
+// graph's native and custom cells in one traversal, with the entities and arrays of the definition's collections.
+
+#include "encode_range.hpp"
+
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace mymyr::encoding::detail
+{
+namespace
+{
+[[noreturn]] void invalid(const std::string& why) { throw std::invalid_argument("mymyr: encoding: " + why); }
+
+/// Pass two of a member for a custom schema: like fill_range, with each graph's native and custom cells written in one
+/// traversal (fill_graph_custom) and its collections' entities and arrays. Relation-major, the offsets of a tile's
+/// segments are scanned from the counts of both kinds of cells before the tile's graphs are filled.
+template<class I, bool Layered, bool Lanes>
+void fill_custom_range(const FlatPass& p, const FlatBuffers& b, const std::vector<CollectionOut<I>>& collections, u32 t)
+{
+    const auto [lo, hi] = ThreadPool::slice(p.graphs, t, p.members);
+    const detail::GraphOut<I> out{p.graphs,
+                                  static_cast<I*>(b.num_objects),
+                                  static_cast<I*>(b.relation_counts),
+                                  static_cast<I*>(b.relation_offsets),
+                                  static_cast<I*>(b.relation_arg_offsets),
+                                  static_cast<I*>(b.relation_args),
+                                  b.entity_role,
+                                  static_cast<I*>(b.entity_ref),
+                                  b.goal_complete,
+                                  static_cast<I*>(b.target_offsets),
+                                  static_cast<I*>(b.target_entity),
+                                  b.target_group,
+                                  static_cast<I*>(b.history_offsets),
+                                  static_cast<I*>(b.history_entity),
+                                  b.history_dt,
+                                  nullptr,
+                                  nullptr,
+                                  0};
+    I* entity_offsets = static_cast<I*>(b.entity_offsets);
+    Member& m = p.s.members[t];
+    u64 entity = m.entity_start, tuple = m.tuple_start, arg = m.arg_start, target = m.target_start,
+        history = m.history_start;
+    m.collection_run = m.collection_start;
+    m.collection_base.resize(p.call.num_collections);
+    u32* virtual_scratch = m.virtual_scratch.empty() ? nullptr : m.virtual_scratch.data();
+    InstanceViews views(p.view);
+    // fills graph g from its native and custom cell counts
+    auto fill_one = [&](u64 g, const u32* native_counts, const u32* custom_counts)
+    {
+        const u32 instance = p.instance_of(g);
+        const detail::InstanceView& v = views.of(instance);
+        const detail::GraphTotals& totals = m.totals[g - lo];
+        const detail::CustomTotals& sizes = m.custom_totals[g - lo];
+        detail::RowLayers layers;
+        const detail::RowInput row = p.row_input<Layered, Lanes>(
+            g, v, p.starts_stride ? m.action_starts.data() + (g - lo) * p.starts_stride : nullptr,
+            m.action_cursors.data(), layers, m.mapped_state);
+        if (Layered && row.layers)
+            p.bind_levels(v, row, layers, m.effective);
+        entity_offsets[g] = static_cast<I>(entity);
+        b.task_ids[g] = p.in.task_ids ? p.in.task_ids[g] : 0;
+        if (p.relation_major)
+            detail::fill_graph_custom<I, Layered, true>(v, row, p.call, instance, g, tuple, arg, entity, totals, out,
+                                                        collections.data(), m.collection_run.data(),
+                                                        m.collection_base.data(), target, virtual_scratch,
+                                                        native_counts, custom_counts, history);
+        else
+            detail::fill_graph_custom<I, Layered, false>(v, row, p.call, instance, g, tuple, arg, entity, totals, out,
+                                                         collections.data(), m.collection_run.data(),
+                                                         m.collection_base.data(), target, virtual_scratch,
+                                                         native_counts, custom_counts, history);
+        entity += totals.entities + sizes.entities;
+        tuple += totals.tuples + sizes.tuples;
+        arg += totals.args + sizes.args;
+        target += totals.targets;
+        if constexpr (Layered)
+            history += totals.history_steps;
+    };
+    const auto native_cells = [&](u64 g)
+    { return p.cells_of<Layered>(detail::instance_view(p.view, p.instance_of(g)), g); };
+    const auto custom_cells = [&](u64 g) { return detail::custom_cells(p.call.custom, p.instance_of(g)); };
+    const u32* native_counts = m.cell_counts.data();
+    const u32* custom_counts = m.custom_counts.data();
+    if (!p.relation_major)
+    {
+        for (u64 g = lo; g < hi; ++g)
+        {
+            fill_one(g, native_counts, custom_counts);
+            native_counts += native_cells(g).count;
+            custom_counts += custom_cells(g).count;
+        }
+        return;
+    }
+    const u32 R = p.R;
+    I* relation_offsets = out.relation_offsets;
+    I* relation_arg_offsets = out.relation_arg_offsets;
+    m.run_tuples = m.start_tuples;
+    m.run_args = m.start_args;
+    m.tile_counts.resize(R * detail::k_scan_tile);
+    for (u64 first = lo; first < hi; first += detail::k_scan_tile)
+    {
+        const u64 width = std::min(detail::k_scan_tile, hi - first);
+        // the tile's counts, relation by relation (a relation without a cell in a graph has count 0)
+        std::fill(m.tile_counts.begin(), m.tile_counts.end(), 0u);
+        const u32* next_native = native_counts;
+        const u32* next_custom = custom_counts;
+        for (u64 j = 0; j < width; ++j)
+        {
+            const detail::CellList native = native_cells(first + j);
+            for (u32 i = 0; i < native.count; ++i)
+                m.tile_counts[native.cells[i].relation * detail::k_scan_tile + j] = next_native[i];
+            next_native += native.count;
+            const detail::CustomCells custom = custom_cells(first + j);
+            for (u32 i = 0; i < custom.count; ++i)
+                m.tile_counts[custom.cells[i].relation * detail::k_scan_tile + j] = next_custom[i];
+            next_custom += custom.count;
+        }
+        // the exclusive scan in segment order r * G + g, written in runs of `width` per relation
+        for (u32 r = 0; r < R; ++r)
+        {
+            I* offsets = relation_offsets + r * p.graphs + first;
+            I* arg_offsets = relation_arg_offsets + r * p.graphs + first;
+            const u32* counts = m.tile_counts.data() + r * detail::k_scan_tile;
+            const u64 arity = p.s.arity[r];
+            u64 tuples = m.run_tuples[r];
+            u64 args = m.run_args[r];
+            for (u64 j = 0; j < width; ++j)
+            {
+                offsets[j] = static_cast<I>(tuples);
+                arg_offsets[j] = static_cast<I>(args);
+                tuples += counts[j];
+                args += counts[j] * arity;
+            }
+            m.run_tuples[r] = tuples;
+            m.run_args[r] = args;
+        }
+        for (u64 j = 0; j < width; ++j)
+        {
+            fill_one(first + j, native_counts, custom_counts);
+            native_counts += native_cells(first + j).count;
+            custom_counts += custom_cells(first + j).count;
+        }
+    }
+}
+}  // namespace
+
+void bind_inputs(const EncodingContext& context, const EncodeInput& in, EncodeScratch::Impl& s)
+{
+    const EncodingSchema& schema = context.schema();
+    const SpecProgram& program = *schema.spec();
+    const u32 n = static_cast<u32>(program.inputs.size());
+    if (in.num_inputs != n || (n != 0 && !in.inputs))
+        invalid("the definition has " + std::to_string(n) + " inputs, the call gives " + std::to_string(in.num_inputs) +
+                (n != 0 && !in.inputs ? " and no array of them" : ""));
+    s.inputs.assign(n, detail::InputView{});
+    for (u32 k = 0; k < n; ++k)
+    {
+        const SpecProgram::Input& input = program.inputs[k];
+        const InputArrays& a = in.inputs[k];
+        detail::InputView& v = s.inputs[k];
+        const std::string name = "the input '" + input.name + "'";
+        v.kind = static_cast<u32>(input.kind);
+        const bool present = input.kind == InputKind::StateWords ? a.words != nullptr : a.count != nullptr;
+        if (!present && !input.optional)
+            invalid(name + " is required: the call does not give it");
+        switch (input.kind)
+        {
+        case InputKind::StateWords:
+            if (a.count || a.objects || a.head || a.fields)
+                invalid(name + " is state words: it takes words, not counts, objects, heads or fields");
+            if (present && a.stride < a.width)
+                invalid("the row stride of " + name + " is smaller than its width");
+            v.words = a.words;
+            v.stride = a.stride;
+            v.extent = a.width;
+            break;
+        case InputKind::ObjectRows:
+            if (a.words || a.head || a.fields)
+                invalid(name + " is object rows: it takes a count and objects");
+            if (!present && a.objects)
+                invalid(name + " has objects but no count");
+            if (present && a.rows != 0 && !a.objects)
+                invalid(name + " has " + std::to_string(a.rows) + " rows but no objects");
+            v.arity = input.arity;
+            v.count = a.count;
+            v.objects = a.objects;
+            v.extent = a.rows;
+            break;
+        case InputKind::Sequence:
+            if (a.words || a.objects)
+                invalid(name + " is a sequence: it takes a count, its fields and optionally ring heads");
+            if (!present && (a.head || a.fields))
+                invalid(name + " has fields or heads but no count");
+            if (present && a.items != 0 && !input.fields.empty())
+            {
+                if (!a.fields)
+                    invalid(name + " has " + std::to_string(a.items) + " items but no fields");
+                for (usize f = 0; f < input.fields.size(); ++f)
+                    if (!a.fields[f])
+                        invalid("the field '" + input.fields[f].name + "' of " + name + " is null");
+            }
+            v.keep_last = input.keep_last;
+            v.num_fields = static_cast<u32>(input.fields.size());
+            v.count = a.count;
+            v.head = a.head;
+            v.fields = a.fields;
+            v.extent = a.items;
+            break;
+        }
+    }
+    const u32 c = static_cast<u32>(program.collections.size());
+    s.collections.assign(c, detail::CollectionView{});
+    s.collection_fields.clear();
+    for (const SpecProgram::Collection& collection : program.collections)
+        for (const SpecProgram::CollectionField& field : collection.fields)
+            s.collection_fields.push_back(field.field);
+    u32 at = 0;
+    for (u32 k = 0; k < c; ++k)
+    {
+        const SpecProgram::Collection& collection = program.collections[k];
+        s.collections[k] = {collection.input, schema.custom_collections()[k].entity_role,
+                            static_cast<u32>(collection.fields.size()), s.collection_fields.data() + at};
+        at += static_cast<u32>(collection.fields.size());
+    }
+    s.call = {context.custom_view(), s.inputs.data(), n, s.collections.data(), c};
+}
+
+std::string input_fault_text(const SpecProgram& program, const detail::SpecCall& call, const detail::InstanceView& v,
+                             u64 g)
+{
+    for (u32 k = 0; k < call.num_inputs; ++k)
+    {
+        const detail::InputView& in = call.inputs[k];
+        u64 row = 0;
+        u32 column = 0;
+        const detail::InputFault fault = detail::input_fault(in, v, g, row, column);
+        const std::string name = "the input '" + program.inputs[k].name + "' of row " + std::to_string(g);
+        switch (fault)
+        {
+        case detail::InputFault::Valid: continue;
+        case detail::InputFault::NarrowWords:
+            return name + " has " + std::to_string(in.extent) + " words, its instance needs " + std::to_string(v.words);
+        case detail::InputFault::ForeignBits: return name + " sets an atom bit its instance does not have";
+        case detail::InputFault::BadCount:
+            return name + " has the count " + std::to_string(in.count[g]) + ", outside [0, " +
+                   std::to_string(in.extent) + "]";
+        case detail::InputFault::BadObject:
+            return name + " has the object " + std::to_string(in.objects[(g * in.extent + row) * in.arity + column]) +
+                   " in column " + std::to_string(column) + " of its live row " + std::to_string(row) +
+                   ", outside its instance's " + std::to_string(v.num_objects) + " objects";
+        case detail::InputFault::BadHead:
+            return name + " has the ring head " + std::to_string(in.head[g]) + ", outside [0, " +
+                   std::to_string(in.extent) + ")";
+        }
+    }
+    return "the inputs of row " + std::to_string(g) + " are invalid";
+}
+
+void count_custom_range(const FlatPass& p, u32 t)
+{
+    if (p.lanes)
+        p.layered ? count_range<true, true, true>(p, t) : count_range<false, true, true>(p, t);
+    else
+        p.layered ? count_range<true, false, true>(p, t) : count_range<false, false, true>(p, t);
+}
+
+void fill_custom(const FlatPass& p, const FlatBuffers& work, const FlatBuffers& out, IndexType index, ThreadPool& pool)
+{
+    const auto fill = [&]<class I>(I)
+    {
+        std::vector<CollectionOut<I>> collections(p.call.num_collections);
+        for (u32 k = 0; k < p.call.num_collections; ++k)
+            collections[k] = {static_cast<I*>(out.collections[k].offsets), static_cast<I*>(out.collections[k].entity),
+                              out.collections[k].fields};
+        run(pool, p.members,
+            [&p, &work, &collections](u32 t)
+            {
+                if (p.lanes)
+                    p.layered ? fill_custom_range<I, true, true>(p, work, collections, t)
+                              : fill_custom_range<I, false, true>(p, work, collections, t);
+                else
+                    p.layered ? fill_custom_range<I, true, false>(p, work, collections, t)
+                              : fill_custom_range<I, false, false>(p, work, collections, t);
+            });
+    };
+    if (index == IndexType::I64)
+        fill(i64{});
+    else
+        fill(i32{});
+}
+}  // namespace mymyr::encoding::detail

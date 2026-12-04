@@ -526,7 +526,8 @@ TEST(LogicalSignature, TheOperandsAndResultsFollowTheSchemaAndTheDefinition)
     for (const SignatureArray& a : s.results)
         results.push_back(a.name);
     EXPECT_EQ(operands, (std::vector<std::string>{"states", "task_ids", "derived", "candidates.count",
-                                                  "candidates.objects", "previous", "trace.count", "trace.dt"}));
+                                                  "candidates.objects", "previous", "trace.count", "trace.head",
+                                                  "trace.dt"}));
     EXPECT_EQ(results, (std::vector<std::string>{"task_ids", "num_objects", "entity_offsets", "entity_role",
                                                  "entity_ref", "relation_counts", "relation_offsets",
                                                  "relation_arg_offsets", "relation_args", "step_offsets",

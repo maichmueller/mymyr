@@ -78,7 +78,7 @@ def test_handles_are_typed_and_belong_to_one_definition():
     spec, added = worked_example()
     assert isinstance(spec.input["previous"], encoding.StateWords)
     assert isinstance(spec.input["candidates"], encoding.ObjectRows)
-    assert isinstance(spec.input["trace"], encoding.Sequence)
+    assert isinstance(spec.input["trace"], encoding.SequenceInput)
     assert spec.input["trace"].keep_last == 4
     view = spec.handle("view", "(state.facts(on/2) - previous.facts(on/2))")
     assert isinstance(view, encoding.Facts) and view.predicate == "on" and view.arity == 2
@@ -218,17 +218,16 @@ def test_an_unedited_preset_encodes_as_its_options(blocks):
         EncodingSchema(blocks, spec=EncodingSpec(), horizon_mode="full")
 
 
-def test_encoding_a_custom_definition_is_refused_naming_the_missing_executor(blocks):
+def test_a_custom_definition_needs_its_inputs_and_the_device_executors_are_named(blocks):
     spec, _ = worked_example()
     encoder = FlatRelationEncoder(blocks, spec=spec)
-    message = r"needs its CPU executor, which this build does not have \(the schema's first custom relation is 'added_on'\)"
-    with pytest.raises(ValueError, match=message):
+    with pytest.raises(ValueError, match="the input 'candidates' is required"):
         encoder.encode([blocks.initial_state])
-    with pytest.raises(ValueError, match="needs its CPU executor"):
+    with pytest.raises(ValueError, match="a stream encodes the rows it is given alone"):
         encoder.stream()
-    with pytest.raises(ValueError, match="needs its CPU executor"):
+    with pytest.raises(ValueError, match="a stream encodes the rows it is given alone"):
         encoder.mutable_stream()
-    with pytest.raises(ValueError, match="needs its CPU executor"):
+    with pytest.raises(ValueError, match=r"input_shapes\['candidates'\]: K, its rows"):
         encoder.capacity_bounds(blocks, 4)
     from mymyr._core import _encoding_jax
 
@@ -248,6 +247,7 @@ def test_explain_shows_the_source_slots_operator_and_bound_of_each_relation(bloc
     assert [plan.name for plan in x.relations] == encoder.relation_names
     added = x.relation("added_on")
     assert (added.lane, added.op, added.source) == ("custom", "mask_difference", "(state.facts(on/2) - previous.facts(on/2))")
+    assert added.kernel == "objects2" and x.relation("on").kernel == ""
     assert added.slots == ("object 0", "object 1") and added.bound == "slots(on)"
     on = x.relation("on")
     assert (on.op, on.bound) == ("fluent_slots", "slots(on)")
@@ -257,13 +257,13 @@ def test_explain_shows_the_source_slots_operator_and_bound_of_each_relation(bloc
         "object_rows", "min(count[candidates], K[candidates])", None)
     next_step = x.relation("next_step")
     assert next_step.slots == ("step[left]", "step[right]")
-    assert (next_step.op, next_step.bound, next_step.max_tuples) == (
-        "sequence_pairs", "max(min(count[trace], 4) - 1, 0)", 3)
+    assert (next_step.op, next_step.kernel, next_step.bound, next_step.max_tuples) == (
+        "sequence_pairs", "left_right", "max(min(count[trace], 4) - 1, 0)", 3)
     assert x.relation("two_steps_back").max_tuples == 2
     assert [i.name for i in x.inputs] == ["candidates", "previous", "trace"]
-    assert [a["name"] for a in x.inputs[2].arrays] == ["trace.count", "trace.dt"]
+    assert [a["name"] for a in x.inputs[2].arrays] == ["trace.count", "trace.head", "trace.dt"]
     assert (x.derived_instances, x.instances) == (0, 1)
-    assert "added_on [custom] mask_difference <- (state.facts(on/2) - previous.facts(on/2))" in str(x)
+    assert "added_on [custom] mask_difference/objects2 <- (state.facts(on/2) - previous.facts(on/2))" in str(x)
     with pytest.raises(KeyError):
         x.relation("missing")
     # a legacy encoder explains its built-in relations
@@ -276,7 +276,8 @@ def test_the_signature_lists_the_operands_and_results_of_a_call(blocks):
     schema = EncodingSchema(blocks, spec=spec, index_dtype="int64")
     s = schema.signature
     assert [a["name"] for a in s["operands"]] == ["states", "task_ids", "derived", "candidates.count",
-                                                 "candidates.objects", "previous", "trace.count", "trace.dt"]
+                                                 "candidates.objects", "previous", "trace.count", "trace.head",
+                                                 "trace.dt"]
     assert [a["name"] for a in s["results"]][-4:] == ["step_offsets", "step_entity", "step_dt", "sizes"]
     assert s["size_words"] == ("entities", "tuples", "args", "targets", "history", "status", "step")
     objects = s["operands"][4]

@@ -20,6 +20,10 @@ struct RelationPlan
     std::string source;              // the definition's view (`(state.facts(on/2) - previous.facts(on/2))`) or the lane
     std::vector<std::string> slots;  // per slot: `object k` of the item, `<collection>[left]`, or a built-in slot role
     std::string op;                  // the native operator: a detail::CustomOp or the native cell kind
+    /// How the executor writes a definition's relation (detail::custom_kernel): `objects1` ... `objects4` (the item's
+    /// objects in column order), `item`, `left_right` (the two sides of a pair), `projection` (the general loop over
+    /// the slots) or `empty` (no slot); empty for a relation of the built-in catalog.
+    std::string kernel;
     std::string bound;               // the bound on the tuples of one graph, as a formula
     std::optional<u64> max_tuples;   // its value over the table when the table alone decides it
 };

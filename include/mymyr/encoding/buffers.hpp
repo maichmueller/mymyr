@@ -5,6 +5,8 @@
 
 #include "mymyr/core/types.hpp"
 
+#include <vector>
+
 namespace mymyr::encoding
 {
 /// Capacities of the arrays of a batch: graphs bound the per-graph and per-cell arrays, entities the entity arrays,
@@ -58,6 +60,9 @@ struct ExtraSizes
 {
     u64 numeric = 0;        // the numeric tuples, the length of numeric_values (0 if the schema stores none)
     StaticSizes statics{};  // the static blocks (all 0 unless the schema shares its statics)
+    /// A custom schema: the entities of each collection of its definition (SpecProgram::collections order), the length
+    /// of the collection's arrays; empty for any other schema.
+    std::vector<u64> collections;
 };
 
 /// Flags of FlatSizes::overflow.
@@ -82,6 +87,40 @@ struct FlatSizes
     [[nodiscard]] bool overflowed() const noexcept { return overflow != 0; }
 };
 static_assert(sizeof(FlatSizes) == 6 * sizeof(u64));
+
+/// The destination arrays of one collection of a custom schema's definition: `offsets` [G + 1] and `entity` [C] in the
+/// index type, and one int32 [C] array per exported field of the collection (`fields`, in the collection's field order).
+/// Graph g's entities of the collection are the entries [offsets[g], offsets[g + 1]): entity[k] is the batch-global
+/// entity id and fields[f][k] the value of field f of its item. `entity` and the fields hold at least the collection's
+/// entities (ExtraSizes::collections).
+struct CollectionBuffers
+{
+    void* offsets = nullptr;
+    void* entity = nullptr;
+    i32* const* fields = nullptr;
+};
+
+/// The arrays of one input of a custom schema's definition (SpecProgram::Input) for a call of G rows; the caller owns
+/// them. State words: `words` [G, stride] (u64), the first `width` words of a row being its fluent words, numbered by
+/// the row's task like the states. Object rows: `count` [G] (int32) and `objects` [G, rows, arity] (int32,
+/// instance-local object ids): the first count[g] rows of graph g, count[g] in [0, rows]. Sequence: `count` [G] and one
+/// [G, items] int32 array per field of the input (`fields`, in the input's field order): the first count[g] items of
+/// graph g, count[g] in [0, items], oldest first; with `head` [G] (the ring layout) the item at logical position p of
+/// graph g (0 the oldest) is at physical slot (head[g] + p) mod items, head[g] in [0, items) when items > 0. An
+/// item's index (a collection's entity_ref) is its logical position. A missing optional input has null `words` or
+/// `count`: no bit, no row, no item. Rows and items past a count are padding and never read.
+struct InputArrays
+{
+    const u64* words = nullptr;
+    u64 stride = 0;
+    u32 width = 0;
+    const i32* count = nullptr;
+    const i32* objects = nullptr;
+    u64 rows = 0;
+    const i32* head = nullptr;
+    const i32* const* fields = nullptr;
+    u64 items = 0;
+};
 
 /// The destination arrays of a batch of G graphs and R relations, typed by the index type of the options (int32 or
 /// int64). The caller owns them. Arrays of size G, G + 1, G * R or G * R + 1 must have that size; relation_args,
@@ -135,5 +174,8 @@ struct FlatBuffers
     i32* edge_label = nullptr;
     void* numeric_values = nullptr;  // [T_num] float or double (FlatOptions::numeric_dtype)
     f32* node_value = nullptr;       // [V]
+    // A custom schema with collections: one entry per collection of its definition (SpecProgram::collections order),
+    // null for any other schema.
+    const CollectionBuffers* collections = nullptr;
 };
 }

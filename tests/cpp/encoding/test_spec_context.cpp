@@ -211,7 +211,7 @@ TEST(EncodingSpecContext, RelationsOverDerivedFactsAddTheNeedForDerivedWords)
     EXPECT_EQ(custom->context().custom_view().inst[lanes::k_custom_needs], 1u);
 }
 
-TEST(EncodingSpecContext, EncodingACustomDefinitionIsRefusedNamingTheMissingExecutor)
+TEST(EncodingSpecContext, ACustomDefinitionNeedsItsInputsAndTheExecutorsWithoutItAreNamed)
 {
     const auto table = rl::TaskTable::single(test::pddl_task("blocks", "smedium"));
     const Example e = worked_example(EncodingSpec::from_legacy(test::encoder_options()));
@@ -220,10 +220,12 @@ TEST(EncodingSpecContext, EncodingACustomDefinitionIsRefusedNamingTheMissingExec
     EncodeInput in;
     in.states = rows.view();
     in.task_ids = rows.task_ids.data();
-    expect_refused([&] { (void)encoder->encode(in); }, "needs its CPU executor");
-    expect_refused([&] { FlatStream stream(encoder); }, "needs its CPU executor");
-    expect_refused([&] { FlatMutableStream stream(encoder); }, "needs its CPU executor");
-    expect_refused([&] { (void)capacity_bounds(encoder->context(), {.graphs = 4}); }, "the schema's first custom relation is 'added_on'");
+    expect_refused([&] { (void)encoder->encode(in); }, "the definition has 3 inputs, the call gives 0");
+    expect_refused([&] { FlatStream stream(encoder); }, "a stream encodes the rows it is given alone");
+    expect_refused([&] { FlatMutableStream stream(encoder); }, "a stream encodes the rows it is given alone");
+    expect_refused([&] { (void)capacity_bounds(encoder->context(), {.graphs = 4}); }, "3 inputs, 0 extents are given");
+    expect_refused([&] { require_executor(encoder->schema(), "CUDA"); }, "needs its CUDA executor");
+    expect_refused([&] { require_executor(encoder->schema(), "CUDA"); }, "the schema's first custom relation is 'added_on'");
 
     // an unedited preset encodes as its options do
     const auto preset = FlatEncoder::create(table, EncodingSpec::from_legacy(test::encoder_options()));
@@ -262,6 +264,7 @@ TEST(EncodingSpecContext, ExplainShowsTheSourceSlotsOperatorAndBoundOfEachRelati
     EXPECT_EQ(added.lane, "custom");
     EXPECT_EQ(added.source, "(state.facts(on/2) - previous.facts(on/2))");
     EXPECT_EQ(added.op, "mask_difference");
+    EXPECT_EQ(added.kernel, "objects2");
     EXPECT_EQ(added.slots, (std::vector<std::string>{"object 0", "object 1"}));
     EXPECT_EQ(added.bound, "slots(on)");
     const RelationPlan& on = x.relations[*encoder->schema().find("on")];
@@ -279,6 +282,7 @@ TEST(EncodingSpecContext, ExplainShowsTheSourceSlotsOperatorAndBoundOfEachRelati
 
     const RelationPlan& next = plan(e.next_step);
     EXPECT_EQ(next.op, "sequence_pairs");
+    EXPECT_EQ(next.kernel, "left_right");
     EXPECT_EQ(next.source, "trace.pairs(0, 1)");
     EXPECT_EQ(next.slots, (std::vector<std::string>{"step[left]", "step[right]"}));
     EXPECT_EQ(next.bound, "max(min(count[trace], 4) - 1, 0)");
@@ -292,15 +296,20 @@ TEST(EncodingSpecContext, ExplainShowsTheSourceSlotsOperatorAndBoundOfEachRelati
     EXPECT_EQ(x.inputs[0].name, "candidates");
     ASSERT_EQ(x.inputs[0].arrays.size(), 2u);
     EXPECT_EQ(x.inputs[0].arrays[1].name, "candidates.objects");
+    ASSERT_EQ(x.inputs[2].arrays.size(), 3u);
+    EXPECT_EQ(x.inputs[2].arrays[1].name, "trace.head");
+    EXPECT_TRUE(x.inputs[2].arrays[1].optional);
     EXPECT_EQ(x.inputs[2].arrays.back().name, "trace.dt");
     EXPECT_EQ(x.derived_instances, 0u);
     EXPECT_EQ(x.instances, 1u);
     const std::string text = x.text();
-    EXPECT_NE(text.find("added_on [custom] mask_difference <- (state.facts(on/2) - previous.facts(on/2)); slots (object 0, "
+    EXPECT_NE(text.find("added_on [custom] mask_difference/objects2 <- (state.facts(on/2) - previous.facts(on/2)); "
+                        "slots (object 0, "
                         "object 1); tuples <= slots(on) <= "),
               std::string::npos)
         << text;
-    EXPECT_NE(text.find("input trace (sequence, required): trace.count int32[G] trace.dt int32[G, H[trace]]"),
+    EXPECT_NE(text.find("input trace (sequence, required): trace.count int32[G] trace.head int32[G] (optional) "
+                        "trace.dt int32[G, H[trace]]"),
               std::string::npos)
         << text;
 }

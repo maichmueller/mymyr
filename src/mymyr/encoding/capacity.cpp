@@ -1,6 +1,7 @@
 #include "mymyr/encoding/capacity.hpp"
 
 #include "mymyr/encoding/detail/lanes.hpp"
+#include "mymyr/encoding/detail/relations.hpp"
 #include "mymyr/heuristics/relaxed_task.hpp"
 #include "mymyr/task/task.hpp"
 
@@ -59,9 +60,25 @@ CapacityBounds capacity_bounds(const EncodingContext& context, const CapacityBou
     const EncodingSchema& schema = context.schema();
     if (schema.has_horizon())
         invalid("capacity bounds need a schema without a horizon: a horizon's graphs grow with its nodes");
-    require_executor(schema, "CPU");
     if (options.graphs == 0)
         invalid("capacity bounds need at least one graph");
+    // a custom schema: the inputs' declared extents, as the views of a call have them
+    const SpecProgram* program = schema.custom() ? schema.spec().get() : nullptr;
+    const usize num_inputs = program ? program->inputs.size() : 0;
+    if (options.input_extents.size() != num_inputs)
+        invalid("capacity bounds need the extent of each input of the schema's definition: " +
+                std::to_string(num_inputs) + " inputs, " + std::to_string(options.input_extents.size()) +
+                " extents are given");
+    std::vector<ed::InputView> inputs(num_inputs, ed::InputView{});
+    for (usize k = 0; k < num_inputs; ++k)
+    {
+        const SpecProgram::Input& input = program->inputs[k];
+        inputs[k].kind = static_cast<u32>(input.kind);
+        inputs[k].keep_last = input.keep_last;
+        inputs[k].arity = input.arity;
+        inputs[k].extent = input.kind == InputKind::StateWords ? 0 : options.input_extents[k];
+    }
+    const ed::CustomView custom = program ? context.custom_view() : ed::CustomView{};
     const u64 steps = history_steps(schema, options.history_steps);
     const bool actions = options.actions && schema.options().include_actions;
     const bool levels = schema.has_subgoals(), history = schema.has_history();
@@ -174,6 +191,22 @@ CapacityBounds capacity_bounds(const EncodingContext& context, const CapacityBou
             u64 graph_entities = u64{inst.num_objects} + inst.num_virtual + steps;
             graph_entities += nullary && inst.nullary_auxiliary ? 1 : 0;
             graph_entities = sat_add(graph_entities, extra_entities);
+            // the relations of a custom schema's definition and its collections' entities
+            if (program)
+            {
+                const ed::CustomCells cells = ed::custom_cells(custom, i);
+                for (u32 c = 0; c < cells.count; ++c)
+                {
+                    const ed::CustomCell& cell = cells.cells[c];
+                    const u64 n = ed::custom_cell_bound(cell, inputs.data());
+                    tuples[cell.relation] = std::max(tuples[cell.relation], n);
+                    inexact[cell.relation] = inexact[cell.relation] || cell.op != static_cast<u32>(ed::CustomOp::StaticFacts);
+                    graph_args = sat_add(graph_args, sat_mul(n, cell.arity));
+                }
+                for (const SpecProgram::Collection& collection : program->collections)
+                    graph_entities = sat_add(graph_entities, std::min<u64>(inputs[collection.input].extent,
+                                                                           inputs[collection.input].keep_last));
+            }
             entities = std::max(entities, graph_entities);
             args = std::max(args, graph_args);
             targets = std::max(targets, graph_targets);
@@ -203,6 +236,10 @@ CapacityBounds capacity_bounds(const EncodingContext& context, const CapacityBou
         out.relation_tuples[r] = sat_mul(graphs, tuples[r]);
         out.relation_exact[r] = inexact[r] ? 0 : 1;
     }
+    if (program)
+        for (const SpecProgram::Collection& collection : program->collections)
+            out.collections.push_back(
+                sat_mul(graphs, std::min<u64>(inputs[collection.input].extent, inputs[collection.input].keep_last)));
     return out;
 }
 }  // namespace mymyr::encoding

@@ -57,10 +57,12 @@ facts of the encoded state, inputs passed beside the states, and views over them
 pairs of a sequence) and bound to a table by ``FlatRelationEncoder(table, spec=spec)``. ``EncodingSpec.from_legacy(
 **options)`` is the catalog of the keyword options; declarations added to it extend that catalog into a custom schema
 (``schema.custom``). ``schema.relation_id(handle)`` maps a relation handle to its id, ``schema.signature`` gives the
-ordered operands and results of an encode call, and ``encoder.explain()`` the source, slots, native operator and bound
-of every relation (Explanation). Encoding a custom schema's relations needs their executors, which this build does not
-have: encoding with one raises ValueError naming the missing executor, while binding, explain() and the schema records
-work.
+ordered operands and results of an encode call, and ``encoder.explain()`` the source, slots, native operator, kernel
+and bound of every relation (Explanation). ``encoder.encode(states, task_ids, inputs={handle: arrays}, ...)`` encodes a
+custom schema on the CPU, with each input given by its handle or name (a sequence also in the ring layout of
+SequenceRing); ``encoder.capacity_bounds(..., input_shapes=...)`` bounds its batches, ``batch.relation(handle)`` and
+``batch.collection(handle)`` view a relation's tuples and a collection's entities (RelationView, CollectionView). The
+device encoders do not encode custom schemas: rows on the device raise ValueError naming the missing executor.
 """
 
 from mymyr._core._encoding import (
@@ -96,6 +98,7 @@ from mymyr.encoding._names import GraphDescription
 from mymyr.encoding._record import schema_from_dict, schema_to_dict
 from mymyr.encoding._spec import (
     Collection,
+    CollectionView,
     EncodingSpec,
     EntityRef,
     Explanation,
@@ -106,8 +109,10 @@ from mymyr.encoding._spec import (
     PositionRef,
     RelationHandle,
     RelationPlan,
-    Sequence,
+    RelationView,
     SequenceField,
+    SequenceInput,
+    SequenceRing,
     Slots,
     SpecHandle,
     StateWords,
@@ -117,6 +122,7 @@ from mymyr.encoding._suite import SuiteBatch, SuiteEncoder
 __all__ = [
     "CapacityBounds",
     "Collection",
+    "CollectionView",
     "DeviceCollator",
     "DeviceFlatBatch",
     "DeviceFlatStream",
@@ -146,8 +152,10 @@ __all__ = [
     "PositionRef",
     "RelationHandle",
     "RelationPlan",
-    "Sequence",
+    "RelationView",
     "SequenceField",
+    "SequenceInput",
+    "SequenceRing",
     "SimpleEncoder",
     "Slots",
     "SpecHandle",

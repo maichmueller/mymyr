@@ -59,6 +59,7 @@ LogicalSignature logical_signature(const EncodingSchema& schema)
                 break;
             case InputKind::Sequence:
                 operand(in.name + ".count", "int32", {"G"}, in.optional);
+                operand(in.name + ".head", "int32", {"G"}, true);
                 for (const SpecProgram::Field& field : in.fields)
                     operand(in.name + "." + field.name, std::string(to_string(field.type)), {"G", "H[" + in.name + "]"},
                             in.optional);

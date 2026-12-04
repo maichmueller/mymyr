@@ -226,9 +226,9 @@ struct Relation
 
 class EncodingSchema;
 
-/// Throws std::invalid_argument for a custom schema (EncodingSchema::custom): its relations need the `executor`
-/// executor of relation definitions (the CPU, CUDA or JAX one), which this build does not have. The message names the
-/// executor and the schema's first custom relation.
+/// Throws std::invalid_argument for a custom schema (EncodingSchema::custom) on an executor without relation definitions
+/// (`executor`: the CUDA or the JAX one; the CPU encoder executes them). The message names the executor and the
+/// schema's first custom relation.
 void require_executor(const EncodingSchema& schema, std::string_view executor);
 
 class EncodingSchema

@@ -82,7 +82,8 @@ if(TARGET mymyr_frontend)
         encoding/test_encoder_layers.cpp encoding/test_encoder_history_actions.cpp encoding/test_expand_derived.cpp
         encoding/test_stream.cpp
         encoding/test_horizon.cpp encoding/test_horizon_graphs.cpp encoding/test_hgraph.cpp encoding/test_simple.cpp
-        encoding/test_encoder_numeric.cpp encoding/test_encoder_statics.cpp encoding/test_spec_context.cpp)
+        encoding/test_encoder_numeric.cpp encoding/test_encoder_statics.cpp encoding/test_spec_context.cpp
+        encoding/test_relations.cpp)
     target_link_libraries(mymyr_encoder_tests PRIVATE mymyr::encoding mymyr::frontend mymyr_warnings GTest::gtest_main)
     gtest_discover_tests(mymyr_encoder_tests DISCOVERY_TIMEOUT 60 PROPERTIES TIMEOUT 1800 LABELS encoding)
     add_executable(mymyr_collate_tests encoding/test_collate.cpp)
@@ -218,7 +219,8 @@ if(TARGET mymyr_cuda)
                                                    ${PROJECT_SOURCE_DIR}/tests/cuda/test_device_encode.cpp
                                                    ${PROJECT_SOURCE_DIR}/tests/cuda/test_device_encoding_numeric.cpp
                                                    ${PROJECT_SOURCE_DIR}/tests/cuda/test_device_history.cpp
-                                                   ${PROJECT_SOURCE_DIR}/tests/cuda/context_probe.cu)
+                                                   ${PROJECT_SOURCE_DIR}/tests/cuda/context_probe.cu
+                                                   ${PROJECT_SOURCE_DIR}/tests/cuda/relations_device.cu)
         target_link_libraries(mymyr_device_encoding_tests PRIVATE mymyr::cuda mymyr::encoding mymyr::frontend GTest::gtest_main)
         target_link_libraries(mymyr_device_encoding_tests PRIVATE mymyr_warnings)
         set_target_properties(mymyr_device_encoding_tests PROPERTIES CUDA_STANDARD 23 CUDA_STANDARD_REQUIRED ON CUDA_EXTENSIONS OFF)

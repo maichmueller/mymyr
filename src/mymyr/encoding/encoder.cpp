@@ -1,6 +1,6 @@
 #include "mymyr/encoding/encoder.hpp"
 
-#include "encode_pass.hpp"
+#include "encode_range.hpp"
 
 #include "mymyr/core/bitset.hpp"
 #include "mymyr/task/workspace.hpp"
@@ -62,6 +62,9 @@ EncodeScratch& EncodeScratch::of_this_thread()
 
 namespace
 {
+using detail::count_range;
+using detail::FlatPass;
+using detail::InstanceViews;
 using Scratch = EncodeScratch::Impl;
 
 /// Whether two inputs read the same buffers with the same shape: every pointer, stride and width equal.
@@ -94,326 +97,13 @@ bool same_input(const EncodeInput& a, const EncodeInput& b)
            a.goal_words == b.goal_words && a.goal_derived_pos == b.goal_derived_pos &&
            a.goal_derived_neg == b.goal_derived_neg && a.goal_derived_stride == b.goal_derived_stride &&
            a.goal_derived_words == b.goal_derived_words && a.actions == b.actions &&
-           same_constants(a.goal_constants, b.goal_constants) && same_constants(a.subgoal_constants, b.subgoal_constants);
-}
-
-/// What the passes of one call share.
-struct Pass
-{
-    const EncodeInput& in;
-    Scratch& s;
-    const EncodingContext& context;
-    detail::ContextView view;
-    u64 graphs;
-    u32 members;
-    u32 R;
-    bool relation_major;
-    bool evaluate;  // the derived words of the rows are evaluated here, into s.derived
-    u64 starts_stride;  // the words of run starts of one graph: num_schemas + 1 with expansion rows, else 0
-    // the subgoal layers and history of the call, as the lanes read them
-    detail::LayerSource source = {in.subgoals, in.history, context.schema().options().history_max_steps.value_or(0),
-                                  in.subgoal_constants};
-    // some row may have subgoal layers or history steps
-    bool layered = source.layered();
-    // the batch stores the Simple graph, which follows the fill of each graph with its cells' counts
-    bool simple = context.schema().emits_simple();
-    // some lane beyond the relation arrays is present: the Simple graph or numeric rows. The passes are instantiated
-    // without these lanes for the batches without them, which are the hot ones.
-    bool lanes = simple || in.states.numeric_words != 0;
-    // the dtype of the batch's numeric values
-    NumericDtype numeric_dtype = context.schema().options().numeric_dtype;
-    detail::SimpleParams simple_params{R, context.schema().simple_max_arity(), context.schema().simple_constants()};
-
-    [[nodiscard]] u32 instance_of(u64 g) const noexcept { return in.task_ids ? static_cast<u32>(in.task_ids[g]) : 0; }
-
-    [[nodiscard]] SlotMapView map_of(u64 g) const noexcept
-    {
-        return in.slot_maps ? in.slot_maps[g] : SlotMapView{in.slot_map, in.slot_map_size};
-    }
-
-    [[nodiscard]] const u64* derived_of(u64 g, const detail::InstanceView& v) const noexcept
-    {
-        if (!detail::reads_derived(v, in.goal_pos != nullptr, in.goal_derived_pos != nullptr,
-                                   in.subgoals.layers != 0 && in.subgoals.derived_pos != nullptr))
-            return nullptr;
-        return in.derived ? in.derived + g * s.derived_stride : s.derived.get() + g * s.derived_stride;
-    }
-
-    /// What the lanes read for graph g of `instance`: the state row, its derived words (null if not needed) and the
-    /// goal masks of the row (null: the instance's goal).
-    /// Whether graph g has expansion rows.
-    [[nodiscard]] bool has_actions(u64 g) const noexcept
-    {
-        return in.actions && in.actions->offsets[g + 1] > in.actions->offsets[g];
-    }
-
-    /// The valid history steps of graph g, and how many of the newest of them are encoded.
-    [[nodiscard]] u32 history_used(u64 g) const noexcept { return detail::history_used(source, g); }
-
-    /// Whether graph g has constant literals (of its own goal, of its subgoal layers): its cells are a fixed list.
-    template<bool Layered>
-    [[nodiscard]] bool has_constants(u64 g) const noexcept
-    {
-        return (in.goal_pos && in.goal_constants.rows && detail::constant_rows(in.goal_constants, g).count != 0) ||
-               (Layered && in.subgoals.layers != 0 && in.subgoal_constants.rows &&
-                detail::constant_rows(in.subgoal_constants, g).count != 0);
-    }
-
-    /// The cells of graph g of `v`'s instance (detail::cell_list of its row).
-    template<bool Layered>
-    [[nodiscard]] detail::CellList cells_of(const detail::InstanceView& v, u64 g) const noexcept
-    {
-        if (!Layered)
-            return has_constants<false>(g) ? detail::cell_list(v, true, has_actions(g), false, false, true)
-                                           : detail::cell_list(v, in.goal_pos != nullptr, has_actions(g));
-        return detail::cell_list(v, in.goal_pos != nullptr, has_actions(g), in.subgoals.layers != 0,
-                                 history_used(g) != 0, has_constants<true>(g));
-    }
-
-    /// Gives `row` the subgoal layers and history steps of graph g, stored in `layers`, when it has any. Out of line:
-    /// rows without layers are the hot ones.
-    [[gnu::noinline]] void attach_layers(u64 g, detail::RowLayers& layers, detail::RowInput& row) const noexcept
-    {
-        if (detail::bind_layers(source, g, layers))
-            row.layers = &layers;
-    }
-
-    /// Computes the subgoal levels of a row that has subgoal layers, into `storage`; the state words, and so the
-    /// derived words of the row, are final. Out of line, like attach_layers.
-    [[gnu::noinline]] void bind_levels(const detail::InstanceView& v, const detail::RowInput& row,
-                                       detail::RowLayers& layers, std::vector<u64>& storage) const noexcept
-    {
-        if (layers.subgoals.layers == 0)
-            return;
-        storage.resize(detail::effective_layer_words(v, layers.subgoals));
-        detail::bind_levels(detail::SoloGroup{}, v, row, layers, storage.data());
-    }
-
-    /// The input of graph g; `layers` is the storage of its subgoal layers and history steps (the row refers to it iff
-    /// it has any). `Lanes`: the batch has numeric rows.
-    template<bool Layered, bool Lanes>
-    [[nodiscard]] detail::RowInput row_input(u64 g, const detail::InstanceView& v, u32* starts, u32* cursors,
-                                             detail::RowLayers& layers, std::vector<u64>& mapped) const
-    {
-        detail::RowInput row{in.states.row(g), derived_of(g, v)};
-        if (const SlotMapView map = map_of(g); map.data)
-        {
-            mapped.resize(v.words);
-            map_fluent_words(map, {row.atoms, in.states.words}, mapped,
-                             context.table().task(instance_of(g))->atoms().fluent_slots());
-            row.atoms = mapped.data();
-        }
-        if constexpr (Lanes)
-            if (in.states.numeric_words != 0)
-                row.numeric = in.states.row(g) + in.states.words;
-        if (in.goal_pos)
-        {
-            row.goal_pos = in.goal_pos + g * in.goal_stride;
-            row.goal_neg = in.goal_neg + g * in.goal_stride;
-        }
-        if (in.goal_derived_pos)
-        {
-            row.goal_derived_pos = in.goal_derived_pos + g * in.goal_derived_stride;
-            row.goal_derived_neg = in.goal_derived_neg + g * in.goal_derived_stride;
-        }
-        if (in.goal_pos && in.goal_constants.rows)
-            row.goal_constants = detail::constant_rows(in.goal_constants, g);
-        if (in.actions)
-        {
-            const rl::Expansion& x = *in.actions;
-            const u64 first = static_cast<u64>(x.offsets[g]);
-            row.actions = {x.schema + first,
-                           x.binding + first * x.label_width,
-                           x.parent ? x.parent + first : nullptr,
-                           x.label_width,
-                           static_cast<u32>(x.offsets[g + 1] - x.offsets[g]),
-                           g,
-                           starts,
-                           cursors,
-                           x.index ? x.index + first : nullptr};
-        }
-        if constexpr (Layered)
-            attach_layers(g, layers, row);
-        return row;
-    }
-
-    /// Whether the expansion rows of graph g are a slice of the expansion: ascending offsets inside the rows written.
-    [[nodiscard]] bool action_slice_valid(u64 g) const noexcept
-    {
-        const rl::Expansion& x = *in.actions;
-        return x.offsets[g] >= 0 && x.offsets[g] <= x.offsets[g + 1] && static_cast<u64>(x.offsets[g + 1]) <= x.capacity;
-    }
-};
-
-/// Whether the subgoal layers or history steps of graph g cannot be encoded for its instance (`v`): a history count
-/// outside [0, H], or masks narrower than the instance. The first graph of each kind is recorded in the member.
-[[gnu::noinline]] bool refuse_layers(const Pass& p, Member& m, const detail::InstanceView& v, u64 g)
-{
-    switch (detail::layer_validity(v, p.source, g))
-    {
-        case detail::LayerValidity::Valid: return false;
-        case detail::LayerValidity::BadHistoryCount: m.bad_history_count = std::min(m.bad_history_count, g); break;
-        case detail::LayerValidity::NarrowSubgoals: m.narrow_subgoals = std::min(m.narrow_subgoals, g); break;
-        case detail::LayerValidity::NarrowHistory: m.narrow_history = std::min(m.narrow_history, g); break;
-        case detail::LayerValidity::BadHistoryAction:
-            m.bad_history_action = std::min(m.bad_history_action, g);
-            break;
-    }
-    return true;
-}
-
-/// The view of one instance, kept across the graphs of a range: consecutive graphs mostly share their instance.
-class InstanceViews
-{
-public:
-    explicit InstanceViews(const detail::ContextView& view) noexcept : m_view(view) {}
-
-    [[nodiscard]] const detail::InstanceView& of(u32 instance) noexcept
-    {
-        if (instance != m_instance)
-        {
-            m_v = detail::instance_view(m_view, instance);
-            m_instance = instance;
-        }
-        return m_v;
-    }
-
-private:
-    const detail::ContextView& m_view;
-    u32 m_instance = ~u32{0};
-    detail::InstanceView m_v{};
-};
-
-/// Pass one of a member: validates its graphs, evaluates their derived words, counts them, and (relation-major) tallies
-/// the tuples per relation. An invalid graph is recorded by kind and counts as empty.
-template<bool Layered, bool Lanes>
-void count_range(const Pass& p, u32 t)
-{
-    const auto [lo, hi] = ThreadPool::slice(p.graphs, t, p.members);
-    const rl::TaskTable& table = p.context.table();
-    Member& m = p.s.members[t];
-    m.totals.assign(hi - lo, detail::GraphTotals{});
-    m.entities = m.tuples = m.args = m.targets = m.history = m.numeric = 0;
-    m.bad_id = m.narrow = m.bad_bits = m.narrow_goal = m.bad_goal_bits = m.bad_constants = k_none;
-    m.narrow_subgoals = m.bad_subgoal_bits = m.narrow_history = m.bad_history_bits = m.bad_history_count = k_none;
-    m.bad_history_action = k_none;
-    m.bad_slice = m.bad_action_order = m.bad_action_label = m.omitted = k_none;
-    m.virtual_scratch.resize(p.view.num_virtual);
-    const bool keep_counts = p.relation_major || p.view.num_virtual != 0 || p.layered || p.simple;
-    if (p.starts_stride)
-    {
-        m.action_starts.resize((hi - lo) * p.starts_stride);
-        m.action_cursors.resize(p.view.num_schemas);
-    }
-    if (p.relation_major)
-        m.tally.assign(p.R, 0);
-    m.cell_counts.clear();
-    InstanceViews views(p.view);
-    for (u64 g = lo; g < hi; ++g)
-    {
-        const i32 id = p.in.task_ids ? p.in.task_ids[g] : 0;
-        if (id < 0 || static_cast<u32>(id) >= p.view.num_instances)
-        {
-            m.bad_id = std::min(m.bad_id, g);
-            continue;
-        }
-        const u32 instance = static_cast<u32>(id);
-        const detail::InstanceView& v = views.of(instance);
-        if (const auto validity = detail::row_validity(v, p.map_of(g).data ? v.words : p.in.states.words,
-                                                       p.in.goal_pos != nullptr, p.in.goal_words,
-                                                       p.in.goal_derived_pos != nullptr, p.in.goal_derived_words);
-            validity != detail::RowValidity::Valid)
-        {
-            u64& bad = validity == detail::RowValidity::NarrowState ? m.narrow : m.narrow_goal;
-            bad = std::min(bad, g);
-            continue;
-        }
-        if (p.in.actions && !p.action_slice_valid(g))
-        {
-            m.bad_slice = std::min(m.bad_slice, g);
-            continue;
-        }
-        if (Layered && refuse_layers(p, m, v, g))
-            continue;
-        detail::RowLayers layers;
-        const detail::RowInput input = p.row_input<Layered, Lanes>(
-            g, v, p.starts_stride ? m.action_starts.data() + (g - lo) * p.starts_stride : nullptr,
-            m.action_cursors.data(), layers, m.mapped_state);
-        const u64* row = input.atoms;
-        const u64* derived = input.derived;
-        if (derived && p.evaluate)
-        {
-            u64* dst = p.s.derived.get() + g * p.s.derived_stride;
-            std::fill_n(dst, p.s.derived_stride, u64{0});
-            if (!detail::has_foreign_atom_bits(v, row))  // the row is refused after the pass
-            {
-                const Task& task = *table.instance(instance).task;
-                const WorkspaceLease workspace = task.workspace();
-                auto& engine = workspace->engine();
-                engine.set_state(row, v.words);
-                engine.set_numeric(input.numeric);
-                engine.build_view();
-                workspace->axioms().evaluate();
-                std::copy_n(engine.derived(), bits::words_for(task.atoms().derived_slots()), dst);
-            }
-        }
-        if (Layered && input.layers)
-            p.bind_levels(v, input, layers, m.effective);
-        const detail::CellList cells = detail::cell_list<Layered>(v, input);
-        u32* cell_counts = nullptr;
-        if (keep_counts)
-        {
-            const usize at = m.cell_counts.size();
-            m.cell_counts.resize(at + cells.count);
-            cell_counts = m.cell_counts.data() + at;
-        }
-        detail::GraphTotals& totals = m.totals[g - lo];
-        totals = detail::count_graph<Layered>(v, input, cell_counts, m.virtual_scratch.data());
-        if (totals.flags & (detail::k_graph_bad_row | detail::k_graph_bad_goal | detail::k_graph_bad_action_order |
-                            detail::k_graph_bad_action_label | detail::k_graph_bad_layers |
-                            detail::k_graph_bad_history | detail::k_graph_bad_constants |
-                            detail::k_graph_omitted_literal))
-        {
-            if (totals.flags & detail::k_graph_bad_row)
-                m.bad_bits = std::min(m.bad_bits, g);
-            else if (totals.flags & detail::k_graph_bad_goal)
-                m.bad_goal_bits = std::min(m.bad_goal_bits, g);
-            else if (totals.flags & detail::k_graph_bad_constants)
-                m.bad_constants = std::min(m.bad_constants, g);
-            else if (totals.flags & detail::k_graph_bad_layers)
-                m.bad_subgoal_bits = std::min(m.bad_subgoal_bits, g);
-            else if (totals.flags & detail::k_graph_bad_history)
-                m.bad_history_bits = std::min(m.bad_history_bits, g);
-            else if (totals.flags & detail::k_graph_bad_action_label)
-                m.bad_action_label = std::min(m.bad_action_label, g);
-            else if (totals.flags & detail::k_graph_omitted_literal)
-            {
-                if (g < m.omitted)
-                {
-                    m.omitted = g;
-                    m.omitted_fault = detail::omitted_input_fault(p.context, instance, input, "row " + std::to_string(g));
-                }
-            }
-            else
-                m.bad_action_order = std::min(m.bad_action_order, g);
-            continue;
-        }
-        m.entities += totals.entities;
-        m.tuples += totals.tuples;
-        m.args += totals.args;
-        m.targets += totals.targets;
-        m.history += totals.history_steps;
-        if constexpr (Lanes)
-            m.numeric += detail::numeric_slot_count(v);
-        if (p.relation_major)
-            for (u32 i = 0; i < cells.count; ++i)
-                m.tally[cells.cells[i].relation] += cell_counts[i];
-    }
+           same_constants(a.goal_constants, b.goal_constants) && same_constants(a.subgoal_constants, b.subgoal_constants) &&
+           a.inputs == b.inputs && a.num_inputs == b.num_inputs;
 }
 
 /// Pass two of a member: the positions (relation-major) and the contents of its graphs.
 template<class I, bool Layered, bool Lanes>
-void fill_range(const Pass& p, const FlatBuffers& b, u32 t)
+void fill_range(const FlatPass& p, const FlatBuffers& b, u32 t)
 {
     const auto [lo, hi] = ThreadPool::slice(p.graphs, t, p.members);
     const detail::GraphOut<I> out{p.graphs,
@@ -496,13 +186,26 @@ void check_static_arguments(const EncodingSchema& schema, const StaticShape* cap
 
 /// Whether the batch of `sizes` and `extra` exceeds the capacities.
 bool exceeds_capacity(const EncodingSchema& schema, const FlatSizes& sizes, const ExtraSizes& extra,
-                      const BatchShape& capacities, const StaticShape* static_capacities)
+                      const BatchShape& capacities, const StaticShape* static_capacities,
+                      std::span<const u64> collection_capacities)
 {
+    for (usize k = 0; k < extra.collections.size(); ++k)
+        if (extra.collections[k] > collection_capacities[k])
+            return true;
     return sizes.entities > capacities.entities || sizes.args > capacities.args || sizes.targets > capacities.targets ||
            sizes.history > capacities.history ||
            (schema.stores_numeric_values() && extra.numeric > capacities.numeric) ||
            (static_capacities && (extra.statics.instances > static_capacities->instances ||
                                   extra.statics.args > static_capacities->args));
+}
+
+/// Throws unless `collection_capacities` has one entry per collection of the schema's definition.
+void check_collection_capacities(const EncodingSchema& schema, std::span<const u64> collection_capacities)
+{
+    const usize n = schema.spec() ? schema.spec()->collections.size() : 0;
+    if (collection_capacities.size() != n)
+        invalid("the schema's definition has " + std::to_string(n) + " collections, " +
+                std::to_string(collection_capacities.size()) + " collection capacities are given");
 }
 
 /// The distinct instances of the rows of a call, ascending, into s.present.
@@ -686,7 +389,6 @@ u64 FlatEncoder::graphs_of(const EncodeInput& in) const noexcept
 
 FlatSizes FlatEncoder::count(const EncodeInput& in, ThreadPool& pool, EncodeScratch& scratch, ExtraSizes* extra) const
 {
-    require_executor(*m_schema, "CPU");
     const EncodingContext& context = *m_context;
     Scratch& s = scratch.impl();
     s.counted = false;
@@ -694,6 +396,8 @@ FlatSizes FlatEncoder::count(const EncodeInput& in, ThreadPool& pool, EncodeScra
         *extra = {};
     if (m_schema->has_horizon() && (in.slot_map || in.slot_maps))
         invalid("slot-mapped states require an encoder without a horizon");
+    if (!m_schema->custom() && (in.inputs || in.num_inputs))
+        invalid("inputs are given, but the schema binds no relation definition with inputs");
     if (m_schema->has_horizon())
         return count_horizon(in, pool, scratch);
     if (in.horizon.graphs != 0 || in.horizon.node_offsets || in.horizon.nodes.rows != 0)
@@ -742,6 +446,8 @@ FlatSizes FlatEncoder::count(const EncodeInput& in, ThreadPool& pool, EncodeScra
     }
     if (R && graphs > std::numeric_limits<u64>::max() / R - 1)
         throw std::overflow_error("mymyr: encoding: the batch has too many cells");
+    if (m_schema->custom())
+        detail::bind_inputs(context, in, s);
     const bool evaluate = !in.derived && context.max_derived_words() > 0;
     s.derived_stride = in.derived ? in.derived_stride : context.max_derived_words();
     if (evaluate && graphs * s.derived_stride > s.derived_capacity)
@@ -754,12 +460,14 @@ FlatSizes FlatEncoder::count(const EncodeInput& in, ThreadPool& pool, EncodeScra
 
     // 2. validate, evaluate and count, in parallel over the graphs
     const detail::ContextView view = context.view();
-    const Pass pass{in, s, context, view, graphs, members, R, relation_major, evaluate,
+    const FlatPass pass{in, s, context, view, graphs, members, R, relation_major, evaluate,
                     in.actions ? u64{view.num_schemas} + 1 : 0};
     run(pool, members,
         [&pass](u32 t)
         {
-            if (pass.lanes)
+            if (pass.custom)
+                detail::count_custom_range(pass, t);
+            else if (pass.lanes)
             {
                 if (pass.layered)
                     count_range<true, true>(pass, t);
@@ -774,7 +482,7 @@ FlatSizes FlatEncoder::count(const EncodeInput& in, ThreadPool& pool, EncodeScra
     u64 bad_id = k_none, narrow = k_none, bad_bits = k_none, narrow_goal = k_none, bad_goal_bits = k_none;
     u64 bad_slice = k_none, bad_action_order = k_none, bad_action_label = k_none, bad_constants = k_none;
     u64 narrow_subgoals = k_none, bad_subgoal_bits = k_none, narrow_history = k_none, bad_history_bits = k_none,
-        bad_history_count = k_none, bad_history_action = k_none, omitted = k_none;
+        bad_history_count = k_none, bad_history_action = k_none, omitted = k_none, bad_input = k_none;
     const std::string* omitted_fault = nullptr;
     for (const Member& m : s.members)
     {
@@ -798,6 +506,8 @@ FlatSizes FlatEncoder::count(const EncodeInput& in, ThreadPool& pool, EncodeScra
         narrow_goal = std::min(narrow_goal, m.narrow_goal);
         bad_goal_bits = std::min(bad_goal_bits, m.bad_goal_bits);
         bad_constants = std::min(bad_constants, m.bad_constants);
+        if (pass.custom)
+            bad_input = std::min(bad_input, m.bad_input);
     }
     const rl::TaskTable& table = this->table();
     if (bad_id != k_none)
@@ -833,6 +543,9 @@ FlatSizes FlatEncoder::count(const EncodeInput& in, ThreadPool& pool, EncodeScra
     if (bad_history_action != k_none)
         invalid(history_action_fault(pass.view, pass.source, pass.instance_of(bad_history_action), bad_history_action,
                                      "the history of row " + std::to_string(bad_history_action)));
+    if (bad_input != k_none)
+        invalid(detail::input_fault_text(*m_schema->spec(), s.call,
+                                         detail::instance_view(pass.view, pass.instance_of(bad_input)), bad_input));
     if (bad_bits != k_none)
         invalid("row " + std::to_string(bad_bits) + " sets an atom bit its instance does not have");
     if (bad_subgoal_bits != k_none)
@@ -879,8 +592,22 @@ FlatSizes FlatEncoder::count(const EncodeInput& in, ThreadPool& pool, EncodeScra
             sizes.overflow |= k_overflow_index;
     }
     s.static_sizes = statics;
+    // the collections of a custom schema: where each member starts in each, and their sizes
+    s.collection_sizes.assign(s.call.num_collections * (m_schema->custom() ? 1u : 0u), 0);
+    for (Member& m : s.members)
+    {
+        m.collection_start.assign(s.collection_sizes.size(), 0);
+        for (usize k = 0; k < s.collection_sizes.size(); ++k)
+        {
+            m.collection_start[k] = s.collection_sizes[k];
+            s.collection_sizes[k] += m.collection_totals[k];
+        }
+    }
+    for (const u64 size : s.collection_sizes)
+        if (size > index_limit(m_schema->options().index))
+            sizes.overflow |= k_overflow_index;
     if (extra)
-        *extra = {s.numeric_total, statics};
+        *extra = {s.numeric_total, statics, s.collection_sizes};
 
     s.sizes = sizes;
     s.counted = true;
@@ -891,7 +618,6 @@ FlatSizes FlatEncoder::count(const EncodeInput& in, ThreadPool& pool, EncodeScra
 void FlatEncoder::fill(const EncodeInput& in, const FlatSizes& sizes, const FlatBuffers& out, ThreadPool& pool,
                        EncodeScratch& scratch) const
 {
-    require_executor(*m_schema, "CPU");
     Scratch& s = scratch.impl();
     if (!s.counted || !same_input(s.counted_input, in) || s.sizes.entities != sizes.entities ||
         s.sizes.tuples != sizes.tuples || s.sizes.args != sizes.args || s.sizes.targets != sizes.targets ||
@@ -967,6 +693,25 @@ void FlatEncoder::fill(const EncodeInput& in, const FlatSizes& sizes, const Flat
     else if (out.static_task_ids || out.static_offsets || out.static_arg_offsets || out.static_args ||
              out.static_relations)
         invalid("the static block arrays must be null, the schema repeats its statics");
+    const u32 num_collections = schema.custom() ? s.call.num_collections : 0;
+    if (num_collections == 0 ? out.collections != nullptr : out.collections == nullptr)
+        invalid(num_collections == 0 ? "the collection arrays must be null, the schema has no collections"
+                                     : "the collection arrays are null, the schema's definition has collections");
+    for (u32 k = 0; k < num_collections; ++k)
+    {
+        const CollectionBuffers& c = out.collections[k];
+        const SpecProgram::Collection& collection = schema.spec()->collections[k];
+        if (!c.offsets)
+            invalid("the offsets of the collection '" + collection.name + "' are null");
+        if (s.collection_sizes[k] == 0)
+            continue;
+        if (!c.entity || (!collection.fields.empty() && !c.fields))
+            invalid("an array of the collection '" + collection.name + "' is null, the batch has its entities");
+        for (const SpecProgram::CollectionField& field : collection.fields)
+            if (!c.fields[&field - collection.fields.data()])
+                invalid("the field '" + field.name + "' of the collection '" + collection.name +
+                        "' is null, the batch has its entities");
+    }
     const u64 cells = graphs * schema.num_relations();
     // an encoding without the relation arrays writes its tuples into scratch, from which the Simple graph is built
     FlatBuffers work = out;
@@ -989,7 +734,7 @@ void FlatEncoder::fill(const EncodeInput& in, const FlatSizes& sizes, const Flat
     {
         const bool evaluate = !in.derived && m_context->max_derived_words() > 0;
         const detail::ContextView view = m_context->view();
-        const Pass pass{in,
+        const FlatPass pass{in,
                         s,
                         *m_context,
                         view,
@@ -999,22 +744,28 @@ void FlatEncoder::fill(const EncodeInput& in, const FlatSizes& sizes, const Flat
                         options.layout == Layout::Relation,
                         evaluate,
                         in.actions ? u64{view.num_schemas} + 1 : 0};
-        run(pool, members,
-            [&pass, &work, wide = options.index == IndexType::I64](u32 t)
-            {
-                if (pass.lanes)
+        if (schema.custom())
+            detail::fill_custom(pass, work, out, options.index, pool);
+        else
+            run(pool, members,
+                [&pass, &work, wide = options.index == IndexType::I64](u32 t)
                 {
-                    if (pass.layered)
-                        wide ? fill_range<i64, true, true>(pass, work, t) : fill_range<i32, true, true>(pass, work, t);
+                    if (pass.lanes)
+                    {
+                        if (pass.layered)
+                            wide ? fill_range<i64, true, true>(pass, work, t)
+                                 : fill_range<i32, true, true>(pass, work, t);
+                        else
+                            wide ? fill_range<i64, false, true>(pass, work, t)
+                                 : fill_range<i32, false, true>(pass, work, t);
+                    }
+                    else if (pass.layered)
+                        wide ? fill_range<i64, true, false>(pass, work, t)
+                             : fill_range<i32, true, false>(pass, work, t);
                     else
-                        wide ? fill_range<i64, false, true>(pass, work, t)
-                             : fill_range<i32, false, true>(pass, work, t);
-                }
-                else if (pass.layered)
-                    wide ? fill_range<i64, true, false>(pass, work, t) : fill_range<i32, true, false>(pass, work, t);
-                else
-                    wide ? fill_range<i64, false, false>(pass, work, t) : fill_range<i32, false, false>(pass, work, t);
-            });
+                        wide ? fill_range<i64, false, false>(pass, work, t)
+                             : fill_range<i32, false, false>(pass, work, t);
+                });
     }
     auto close = [&]<class I>(I)
     {
@@ -1030,6 +781,8 @@ void FlatEncoder::fill(const EncodeInput& in, const FlatSizes& sizes, const Flat
             static_cast<I*>(out.node_offsets)[graphs] = static_cast<I>(sizes.entities + sizes.tuples);
             static_cast<I*>(out.edge_offsets)[graphs] = static_cast<I>(2 * sizes.args);
         }
+        for (u32 k = 0; k < num_collections; ++k)
+            static_cast<I*>(out.collections[k].offsets)[graphs] = static_cast<I>(s.collection_sizes[k]);
     };
     if (options.index == IndexType::I64)
         close(i64{});
@@ -1047,16 +800,17 @@ void FlatEncoder::fill(const EncodeInput& in, const FlatSizes& sizes, const Flat
 
 FlatSizes FlatEncoder::encode_into(const EncodeInput& in, const BatchShape& capacities, const FlatBuffers& out,
                                    ThreadPool& pool, EncodeScratch& scratch, const StaticShape* static_capacities,
-                                   ExtraSizes* extra) const
+                                   ExtraSizes* extra, std::span<const u64> collection_capacities) const
 {
     check_static_arguments(*m_schema, static_capacities, extra);
+    check_collection_capacities(*m_schema, collection_capacities);
     if (graphs_of(in) > capacities.graphs)
         invalid("the batch has more graphs than the output capacity");
     ExtraSizes true_extra;
     FlatSizes sizes = count(in, pool, scratch, &true_extra);
     if (extra)
         *extra = true_extra;
-    if (exceeds_capacity(*m_schema, sizes, true_extra, capacities, static_capacities))
+    if (exceeds_capacity(*m_schema, sizes, true_extra, capacities, static_capacities, collection_capacities))
         sizes.overflow |= k_overflow_capacity;
     if (!sizes.overflowed())
         fill(in, sizes, out, pool, scratch);
@@ -1071,7 +825,8 @@ std::shared_ptr<const rl::ArrayBundle> FlatEncoder::encode(const EncodeInput& in
 }
 
 FlatEncoder::Allocation FlatEncoder::allocate(u64 graphs, u64 entities, u64 args, u64 targets, u64 history,
-                                              u64 numeric, u64 nodes, u64 edges, const StaticShape& statics) const
+                                              u64 numeric, u64 nodes, u64 edges, const StaticShape& statics,
+                                              std::span<const u64> collections) const
 {
     const IndexType index = m_schema->options().index;
     const u64 R = m_schema->num_relations();
@@ -1079,8 +834,13 @@ FlatEncoder::Allocation FlatEncoder::allocate(u64 graphs, u64 entities, u64 args
     constexpr usize absent = std::numeric_limits<usize>::max();
     rl::ArrayBundle::Builder builder;
     usize count = 0;
-    auto reserve = [&](const char* name, rl::DType dtype, const rl::ArrayShape& shape)
+    u64 bytes = 0;  // saturated: a batch past the address space is refused before anything is allocated
+    auto reserve = [&](const rl::ArrayName& name, rl::DType dtype, const rl::ArrayShape& shape)
     {
+        u64 elements = 1;
+        for (usize d = 0; d < shape.size(); ++d)
+            elements = detail::mul_saturated(elements, static_cast<u64>(shape[d]));
+        bytes = detail::add_saturated(bytes, detail::add_saturated(detail::mul_saturated(elements, rl::dtype_bytes(dtype)), 63));
         builder.add_uninitialized(name, dtype, shape);
         return count++;
     };
@@ -1144,7 +904,26 @@ FlatEncoder::Allocation FlatEncoder::allocate(u64 graphs, u64 entities, u64 args
         static_args = reserve("static_args", itype, shape1(statics.args));
         static_relations = reserve("static_relations", itype, shape1(Rs));
     }
-    builder.scalar("version", 1);
+    // a custom schema: the arrays of its collections, then its size words (logical_signature)
+    const SpecProgram* program = m_schema->custom() ? m_schema->spec().get() : nullptr;
+    std::vector<usize> collection_arrays;
+    usize size_words = absent;
+    if (program)
+    {
+        for (usize k = 0; k < program->collections.size(); ++k)
+        {
+            const SpecProgram::Collection& c = program->collections[k];
+            collection_arrays.push_back(reserve(rl::ArrayName(c.name + "_offsets"), itype, shape1(graphs + 1)));
+            collection_arrays.push_back(reserve(rl::ArrayName(c.name + "_entity"), itype, shape1(collections[k])));
+            for (const SpecProgram::CollectionField& f : c.fields)
+                collection_arrays.push_back(
+                    reserve(rl::ArrayName(c.name + "_" + f.name), rl::DType::I32, shape1(collections[k])));
+        }
+        size_words = reserve("sizes", rl::DType::U64, shape1(6 + program->collections.size()));
+    }
+    if (bytes == ~u64{0} || bytes > static_cast<u64>(std::numeric_limits<i64>::max()))
+        throw std::overflow_error("mymyr: encoding: the arrays of the batch exceed the address space");
+    builder.scalar("version", program ? 2 : 1);
     builder.scalar("num_graphs", static_cast<i64>(graphs));
     builder.scalar("num_relations", static_cast<i64>(R));
     builder.scalar("layout", m_schema->options().layout == Layout::Relation ? 1 : 0);
@@ -1162,7 +941,8 @@ FlatEncoder::Allocation FlatEncoder::allocate(u64 graphs, u64 entities, u64 args
         builder.scalar("simple_node_labels", m_schema->simple_node_labels());
         builder.scalar("simple_edge_labels", m_schema->simple_edge_labels());
     }
-    Allocation allocation{std::make_shared<rl::ArrayBundle>(builder.build()), {}};
+    Allocation allocation;
+    allocation.bundle = std::make_shared<rl::ArrayBundle>(builder.build());
     rl::ArrayBundle& bundle = *allocation.bundle;
     auto at = [&](usize i) -> void* { return i == absent ? nullptr : bundle.mutable_data(bundle.arrays()[i]); };
     FlatBuffers& out = allocation.buffers;
@@ -1195,6 +975,27 @@ FlatEncoder::Allocation FlatEncoder::allocate(u64 graphs, u64 entities, u64 args
     out.static_arg_offsets = at(static_arg_offsets);
     out.static_args = at(static_args);
     out.static_relations = at(static_relations);
+    if (program)
+    {
+        usize next = 0;
+        allocation.collections.resize(program->collections.size());
+        usize num_fields = 0;
+        for (const SpecProgram::Collection& c : program->collections)
+            num_fields += c.fields.size();
+        allocation.fields.resize(num_fields);
+        usize field = 0;
+        for (usize k = 0; k < program->collections.size(); ++k)
+        {
+            CollectionBuffers& c = allocation.collections[k];
+            c.offsets = at(collection_arrays[next++]);
+            c.entity = at(collection_arrays[next++]);
+            c.fields = allocation.fields.data() + field;
+            for (usize f = 0; f < program->collections[k].fields.size(); ++f)
+                allocation.fields[field++] = static_cast<i32*>(at(collection_arrays[next++]));
+        }
+        out.collections = allocation.collections.empty() ? nullptr : allocation.collections.data();
+        allocation.size_words = static_cast<u64*>(at(size_words));
+    }
     return allocation;
 }
 
@@ -1225,17 +1026,21 @@ std::shared_ptr<const rl::ArrayBundle> FlatEncoder::encode(const EncodeInput& in
         detail::check_index_range(statics.args, index, "static tuple arguments");
         detail::check_index_range(statics.instances * m_schema->static_relations().size() + 1, index,
                                   "static block cells");
+        for (const u64 size : extra.collections)
+            detail::check_index_range(size, index, "collection entities");
     }
     Allocation allocation = allocate(graphs_of(in), sizes.entities, sizes.args, sizes.targets, sizes.history,
                                      extra.numeric, sizes.entities + sizes.tuples, 2 * sizes.args,
-                                     {statics.instances, statics.args});
+                                     {statics.instances, statics.args}, extra.collections);
     fill(in, sizes, allocation.buffers, pool, scratch);
+    if (allocation.size_words)
+        write_size_words(allocation.size_words, sizes, extra);
     return std::move(allocation.bundle);
 }
 
 void FlatEncoder::clear_capacity_tails(const FlatBuffers& out, const FlatSizes& sizes, const ExtraSizes& extra,
-                                       u64 graphs, const BatchShape& capacities,
-                                       const StaticShape& static_capacities) const
+                                       u64 graphs, const BatchShape& capacities, const StaticShape& static_capacities,
+                                       std::span<const u64> collection_capacities) const
 {
     const usize index_bytes = m_schema->options().index == IndexType::I64 ? 8 : 4;
     const StaticSizes& statics = extra.statics;
@@ -1272,6 +1077,15 @@ void FlatEncoder::clear_capacity_tails(const FlatBuffers& out, const FlatSizes& 
         zero(out.history_entity, sizes.history, capacities.history, index_bytes);
         zero(out.history_dt, sizes.history, capacities.history, 4);
     }
+    if (out.collections)
+        for (usize k = 0; k < extra.collections.size(); ++k)
+        {
+            const CollectionBuffers& c = out.collections[k];
+            const u64 size = extra.collections[k], capacity = collection_capacities[k];
+            zero(c.entity, size, capacity, index_bytes);
+            for (usize f = 0; f < m_schema->spec()->collections[k].fields.size(); ++f)
+                zero(c.fields[f], size, capacity, 4);
+        }
     if (out.static_task_ids)
     {
         zero(out.static_task_ids, statics.instances, static_capacities.instances, 4);
@@ -1296,16 +1110,18 @@ std::shared_ptr<const rl::ArrayBundle> FlatEncoder::encode_capacity(const Encode
                                                                     const BatchShape& capacities, ThreadPool& pool,
                                                                     EncodeScratch& scratch, FlatSizes& sizes,
                                                                     const StaticShape* static_capacities,
-                                                                    ExtraSizes* extra) const
+                                                                    ExtraSizes* extra,
+                                                                    std::span<const u64> collection_capacities) const
 {
     check_static_arguments(*m_schema, static_capacities, extra);
+    check_collection_capacities(*m_schema, collection_capacities);
     if (graphs_of(in) > capacities.graphs)
         invalid("the batch has more graphs than the output capacity");
     ExtraSizes true_extra;
     sizes = count(in, pool, scratch, &true_extra);
     if (extra)
         *extra = true_extra;
-    if (exceeds_capacity(*m_schema, sizes, true_extra, capacities, static_capacities))
+    if (exceeds_capacity(*m_schema, sizes, true_extra, capacities, static_capacities, collection_capacities))
         sizes.overflow |= k_overflow_capacity;
     const u64 graphs = graphs_of(in);
     const bool fits = !sizes.overflowed();
@@ -1313,17 +1129,32 @@ std::shared_ptr<const rl::ArrayBundle> FlatEncoder::encode_capacity(const Encode
     Allocation allocation = allocate(graphs, capacities.entities, capacities.args, capacities.targets,
                                      capacities.history, capacities.numeric,
                                      simple_node_capacity(graphs, capacities, m_schema->argumentless_relations()),
-                                     2 * capacities.args, static_shape);
+                                     2 * capacities.args, static_shape, collection_capacities);
     const FlatBuffers out = allocation.buffers;
     const std::shared_ptr<rl::ArrayBundle>& bundle = allocation.bundle;
     if (fits)
     {
         fill(in, sizes, out, pool, scratch);
-        clear_capacity_tails(out, sizes, true_extra, graphs, capacities, static_shape);
+        clear_capacity_tails(out, sizes, true_extra, graphs, capacities, static_shape, collection_capacities);
     }
     else
         for (const rl::ArrayInfo& info : bundle->arrays())
             std::memset(bundle->mutable_data(info), 0, info.elements() * rl::dtype_bytes(info.dtype));
+    // the size words hold the true sizes and the status, whether the batch fits or not
+    if (allocation.size_words)
+        write_size_words(allocation.size_words, sizes, true_extra);
     return bundle;
+}
+
+void write_size_words(u64* out, const FlatSizes& sizes, const ExtraSizes& extra)
+{
+    out[0] = sizes.entities;
+    out[1] = sizes.tuples;
+    out[2] = sizes.args;
+    out[3] = sizes.targets;
+    out[4] = sizes.history;
+    out[5] = sizes.overflow;
+    for (usize k = 0; k < extra.collections.size(); ++k)
+        out[6 + k] = extra.collections[k];
 }
 }  // namespace mymyr::encoding

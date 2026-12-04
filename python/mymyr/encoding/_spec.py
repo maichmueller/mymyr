@@ -2,13 +2,16 @@
 
 An EncodingSpec declares what an encoding's relations are made of; FlatRelationEncoder(table, spec=spec) binds it to a
 table. The definition classes are native (mymyr._core._encoding); this module adds the plain records of
-``encoder.explain()``.
+``encoder.explain()``, the ring layout of a sequence input (SequenceRing) and the views of a batch's relations and
+collections (``batch.relation(handle)``, ``batch.collection(handle)``).
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any
+
+import numpy as np
 
 from mymyr._core._encoding import (
     Collection,
@@ -19,8 +22,8 @@ from mymyr._core._encoding import (
     Pairs,
     PositionRef,
     RelationHandle,
-    Sequence,
     SequenceField,
+    SequenceInput,
     Slots,
     SpecHandle,
     StateWords,
@@ -38,8 +41,11 @@ __all__ = [
     "PositionRef",
     "RelationHandle",
     "RelationPlan",
-    "Sequence",
+    "CollectionView",
+    "RelationView",
     "SequenceField",
+    "SequenceInput",
+    "SequenceRing",
     "Slots",
     "SpecHandle",
     "StateWords",
@@ -53,8 +59,11 @@ class RelationPlan:
     ``source`` is the definition's view (``(state.facts(on/2) - previous.facts(on/2))``, an input name,
     ``trace.pairs(0, 1)``) or, for a relation of the built-in catalog, its lane and predicate; ``slots`` names each slot
     (``object k`` of the item, ``step[left]``, or a built-in slot role); ``op`` is the native operator that extracts
-    the tuples; ``bound`` the bound on the tuples of one graph as a formula, and ``max_tuples`` its value over the
-    table when the table alone decides it (None when it depends on a call's inputs).
+    the tuples and ``kernel`` how the executor writes them for a relation of the definition (``objects1`` ...
+    ``objects4``: the item's objects in column order, ``item``, ``left_right``: the two sides of a pair,
+    ``projection``: the general loop over the slots, ``empty``; empty for a built-in relation); ``bound`` the bound on
+    the tuples of one graph as a formula, and ``max_tuples`` its value over the table when the table alone decides it
+    (None when it depends on a call's inputs).
     """
 
     id: int
@@ -63,6 +72,7 @@ class RelationPlan:
     source: str
     slots: tuple[str, ...]
     op: str
+    kernel: str
     bound: str
     max_tuples: int | None
 
@@ -111,3 +121,110 @@ def _explanation(record: dict[str, Any]) -> Explanation:
         instances=record["instances"],
         text=record["text"],
     )
+
+
+class SequenceRing:
+    """A sequence input in the ring layout, for ``encode(inputs={sequence: SequenceRing(count, head, **fields)})``.
+
+    ``count`` int32 [N] is the live items of each row (0 <= count <= H), ``head`` int32 [N] the physical slot of the
+    oldest live item (0 <= head < H when H > 0), and each field an int32 array of physical shape [N, H]: the item at
+    logical position j of row g (0 the oldest live item) is at slot ``(head[g] + j) % H``. Nothing is shifted when an
+    item is appended: a recorder writes the new item at ``(head + count) % H`` and advances ``head`` once the window is
+    full. The retained items are the newest ``min(count, keep_last)`` of the logical window, and a collection's
+    entity_ref (``source_index``) is the logical position, never the physical slot. The plain form (oldest first) is
+    the ring with ``head`` 0. The arrays are checked as in the plain form: a count outside [0, H] or a head outside
+    [0, H) raises ValueError naming the row and the input.
+    """
+
+    __slots__ = ("count", "head", "fields")
+
+    def __init__(self, count: Any, head: Any, **fields: Any) -> None:
+        self.count = count
+        self.head = head
+        self.fields = fields
+
+    def __repr__(self) -> str:
+        return f"SequenceRing(fields={sorted(self.fields)})"
+
+
+def _host(array: Any) -> np.ndarray:
+    return np.asarray(array)
+
+
+class RelationView:
+    """The tuples of one relation in a FlatBatch (``batch.relation(handle_or_name)``), without a copy.
+
+    - ``id``, ``name``, ``arity``: the relation's schema id, name and arguments per tuple;
+    - ``layout``: ``"graph"`` (segment ``g * R + id`` of graph g: one segment per graph, apart from each other) or
+      ``"relation"`` (segments ``id * G + g``: contiguous);
+    - ``segments``: the segment of each graph, an int64 NumPy array [G];
+    - ``relation_offsets``, ``relation_arg_offsets``, ``relation_args``: the batch's resident arrays, in its framework;
+      the tuples of graph g are the entries [relation_arg_offsets[s], relation_arg_offsets[s + 1]) of relation_args for
+      its segment s, ``arity`` per tuple, batch-global entity ids.
+
+    ``counts()`` gives the tuples per graph and ``decode()`` copies the tuples to the host for inspection.
+    """
+
+    def __init__(self, batch: Any, relation_id: int, name: str, arity: int) -> None:
+        self.batch = batch
+        self.id = relation_id
+        self.name = name
+        self.arity = arity
+        arrays = batch.as_dict()
+        self.num_graphs = int(arrays["num_graphs"])
+        self.num_relations = int(arrays["num_relations"])
+        self.layout = "relation" if int(arrays["layout"]) == 1 else "graph"
+        graphs = np.arange(self.num_graphs, dtype=np.int64)
+        self.segments = (relation_id * self.num_graphs + graphs if self.layout == "relation"
+                         else graphs * self.num_relations + relation_id)
+        self.relation_offsets = arrays["relation_offsets"]
+        self.relation_arg_offsets = arrays["relation_arg_offsets"]
+        self.relation_args = arrays["relation_args"]
+
+    def counts(self) -> np.ndarray:
+        """The tuples of the relation in each graph: int64 [G] on the host."""
+        offsets = _host(self.relation_offsets).astype(np.int64)
+        return offsets[self.segments + 1] - offsets[self.segments]
+
+    def decode(self) -> list[np.ndarray]:
+        """The tuples of each graph, copied to the host: per graph an int64 array [tuples, arity] of entity ids."""
+        offsets = _host(self.relation_arg_offsets).astype(np.int64)
+        args = _host(self.relation_args).astype(np.int64)
+        out = []
+        for segment in self.segments:
+            lo, hi = offsets[segment], offsets[segment + 1]
+            out.append(args[lo:hi].reshape(-1, self.arity) if self.arity else np.zeros((hi - lo, 0), np.int64))
+        return out
+
+    def __repr__(self) -> str:
+        return f"RelationView(id={self.id}, name={self.name!r}, arity={self.arity}, layout={self.layout!r})"
+
+
+class CollectionView:
+    """The entities of one collection of a definition in a FlatBatch (``batch.collection(handle_or_name)``), without a
+    copy: ``offsets`` [G + 1] (graph g's entries are [offsets[g], offsets[g + 1])), ``entity`` [C] (their batch-global
+    entity ids, in the order of their items, oldest first) and ``fields`` (a dict of each exported field's int32 [C]
+    values), the batch's resident arrays in its framework. ``decode()`` copies them to the host per graph."""
+
+    def __init__(self, batch: Any, index: int, name: str, fields: tuple[str, ...]) -> None:
+        self.batch = batch
+        self.index = index
+        self.name = name
+        arrays = batch.as_dict()
+        self.offsets = arrays[f"{name}_offsets"]
+        self.entity = arrays[f"{name}_entity"]
+        self.fields = {field: arrays[f"{name}_{field}"] for field in fields}
+
+    def decode(self) -> list[dict[str, np.ndarray]]:
+        """Per graph a dict of its entity ids (``"entity"``) and each field's values, int64 NumPy arrays on the host."""
+        offsets = _host(self.offsets).astype(np.int64)
+        entity = _host(self.entity).astype(np.int64)
+        fields = {name: _host(values).astype(np.int64) for name, values in self.fields.items()}
+        out = []
+        for g in range(len(offsets) - 1):
+            lo, hi = offsets[g], offsets[g + 1]
+            out.append({"entity": entity[lo:hi], **{name: values[lo:hi] for name, values in fields.items()}})
+        return out
+
+    def __repr__(self) -> str:
+        return f"CollectionView(name={self.name!r}, fields={tuple(self.fields)})"
