@@ -1328,7 +1328,8 @@ class DeviceFlatBatch:
             return {**scalars, **arrays}
         if name in ("numpy", "np"):
             torch = _torch()
-            torch.cuda.current_stream(self.device).synchronize()
+            if self.device.type == "cuda":  # (a call's batch of CPU tensors is complete)
+                torch.cuda.current_stream(self.device).synchronize()
             return {**scalars, **{key: t.cpu().numpy() for key, t in arrays.items()}}
         raise _error(f"a device batch exports to 'torch', 'dlpack' or 'numpy', not {framework!r}")
 

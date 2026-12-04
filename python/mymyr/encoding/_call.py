@@ -64,8 +64,8 @@ class Template:
     """What the calls of an encoder share: its logical operands, the slots of its inputs and collections, and its
     variants by presence bitmap and form."""
 
-    __slots__ = ("encoder", "names", "index", "inputs", "collections", "relations", "variants", "lock",
-                 "__weakref__")
+    __slots__ = ("encoder", "names", "index", "inputs", "input_index", "collections", "relations", "variants",
+                 "lock", "__weakref__")
 
     def __init__(self, encoder: Any) -> None:
         signature = encoder.signature
@@ -80,6 +80,7 @@ class Template:
             self.inputs, self.collections = _definition(signature)
         else:
             self.inputs, self.collections = (), ()
+        self.input_index = {entry[0]: k for k, entry in enumerate(self.inputs)}
         self.relations = encoder.num_relations
         self.variants: dict = {}
         self.lock = threading.Lock()
@@ -168,9 +169,8 @@ def _input_parts(name: str, kind: str, fields: tuple, value: Any) -> dict[str, A
             return {"count": value[0], "objects": value[1]}
         raise _error(f"the input '{name}' is object rows: (count, objects) or {{'count': count, 'objects': "
                      "objects}, count int32 [N] and objects int32 [N, K, arity]")
-    if hasattr(value, "count") and hasattr(value, "head") and hasattr(value, "fields") and not isinstance(
-            value, (Mapping, tuple, list)):
-        count, head, named = value.count, value.head, dict(value.fields)
+    if isinstance(getattr(value, "fields", None), Mapping) and hasattr(value, "count") and hasattr(value, "head"):
+        count, head, named = value.count, value.head, dict(value.fields)  # a SequenceRing or a recorder's Trace
     elif isinstance(value, Mapping):
         count, head = value.get("count"), value.get("head")
         named = {k: v for k, v in value.items() if k not in ("count", "head")}
@@ -197,12 +197,13 @@ _HISTORY = ("history_pos", "history_neg", "history_dt", "history_count", "histor
 
 def operands(encoder: Any, states: Any, task_ids: Any = None, *, derived: Any = None, goals: Any = None,
              subgoals: Any = None, history: Any = None, actions: Any = None, inputs: Any = None,
-             live: Any = None) -> list:
+             live: Any = None, of: Optional[Template] = None) -> list:
     """The positional slots of one call: the arguments of ``FlatRelationEncoder.encode`` placed in the encoder's
     logical operand order (None: absent), the live rows last. ``goals`` (pos, neg) or all four masks; ``subgoals``
     likewise; ``history`` the 3-, 4-, 6- or 8-array forms; ``actions`` an expansion (offsets, schema, binding and
-    optional parent, index, status); ``inputs`` {input handle or name: value}."""
-    t = template(encoder)
+    optional parent, index, status); ``inputs`` {input handle or name: value}. With the encoder's template ``of``
+    and inputs by name, the placement calls nothing native (it traces under torch.compile)."""
+    t = template(encoder) if of is None else of
     slots: list = [None] * (len(t.names) + 1)
 
     def put(name: str, value: Any) -> None:
@@ -241,7 +242,9 @@ def operands(encoder: Any, states: Any, task_ids: Any = None, *, derived: Any = 
             raise _error("inputs are given, but the encoder's schema binds no relation definition with inputs")
         given_inputs = set()
         for key, value in inputs.items():
-            k = _encoding.definition_index(encoder, key, False)
+            k = t.input_index.get(key) if isinstance(key, str) else None
+            if k is None:
+                k = _encoding.definition_index(encoder, key, False)
             if k in given_inputs:
                 raise _error(f"inputs gives the input '{t.inputs[k][0]}' twice")
             given_inputs.add(k)
