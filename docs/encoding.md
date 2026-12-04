@@ -1605,6 +1605,7 @@ assert not fixed.sizes["overflow"]                       # explicitly reads devi
 | Supplied action labels and action targets | Yes, relational output on classical tables | Refused |
 | Horizons, rooted horizons, transitions | Yes, classical relational output | Refused |
 | HGraph view | Relation-major batches, created outside capture | View a host or torch batch |
+| Relation definitions (`spec=`), their inputs (`inputs=`) and relation / collection views | Yes: exact, capacity and captured calls; refused by device row streams and collation | Refused |
 
 [Action inputs](#actions), [subgoals](#subgoals), [history](#history) and [horizons](#horizons-on-the-device) use
 their host forms with device arrays. Missing derived words are evaluated on the encoding stream when needed. Supply

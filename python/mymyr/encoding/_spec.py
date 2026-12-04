@@ -148,6 +148,9 @@ class SequenceRing:
 
 
 def _host(array: Any) -> np.ndarray:
+    """``array`` on the host: a device tensor is copied (which waits for the device)."""
+    if hasattr(array, "device") and getattr(array.device, "type", "cpu") != "cpu" and hasattr(array, "cpu"):
+        return array.cpu().numpy()
     return np.asarray(array)
 
 

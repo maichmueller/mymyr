@@ -693,8 +693,8 @@ def test_count_index_overflow_raises_before_exact_allocation(cases, monkeypatch)
     encoder = encoding.FlatRelationEncoder(case.source, index_dtype="int32")
     native = encoding._device._device_encoder(encoder, 0)
 
-    def count(self, stream, rows, allocate):
-        return allocate(1 << 31, 0, 0, 0, 0, 0, 2, 0, 0, 0)
+    def count(self, stream, rows, allocate, inputs):
+        return allocate(1 << 31, 0, 0, 0, 0, 0, 2, 0, 0, 0, [])
 
     monkeypatch.setattr(type(native), "encode_exact", count)
     with pytest.raises(OverflowError, match="use index_dtype='int64'"):

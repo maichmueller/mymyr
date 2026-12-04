@@ -115,8 +115,8 @@ def oracle(rows, natives=None):
 
 
 def decoded(batch):
-    """The batch per graph, decoded through its views, with graph-local entity ids."""
-    arrays = batch.as_dict()
+    """The batch per graph (on the host or the device), decoded through its views, with graph-local entity ids."""
+    arrays = batch.as_dict("numpy")
     offsets = np.asarray(arrays["entity_offsets"]).astype(np.int64)
     refs = np.asarray(arrays["entity_ref"]).astype(np.int64)
     views = {name: batch.relation(name).decode() for name in CUSTOM}

@@ -59,10 +59,12 @@ pairs of a sequence) and bound to a table by ``FlatRelationEncoder(table, spec=s
 (``schema.custom``). ``schema.relation_id(handle)`` maps a relation handle to its id, ``schema.signature`` gives the
 ordered operands and results of an encode call, and ``encoder.explain()`` the source, slots, native operator, kernel
 and bound of every relation (Explanation). ``encoder.encode(states, task_ids, inputs={handle: arrays}, ...)`` encodes a
-custom schema on the CPU, with each input given by its handle or name (a sequence also in the ring layout of
-SequenceRing); ``encoder.capacity_bounds(..., input_shapes=...)`` bounds its batches, ``batch.relation(handle)`` and
-``batch.collection(handle)`` view a relation's tuples and a collection's entities (RelationView, CollectionView). The
-device encoders do not encode custom schemas: rows on the device raise ValueError naming the missing executor.
+custom schema, with each input given by its handle or name (a sequence also in the ring layout of SequenceRing): on
+the CPU for rows in host memory, and on the device for rows and inputs in CUDA memory (int32 tensors, state words as
+64-bit words; exact, with capacities, or captured into a CUDA graph). ``encoder.capacity_bounds(...,
+input_shapes=...)`` bounds its batches, ``batch.relation(handle)`` and ``batch.collection(handle)`` view a relation's
+tuples and a collection's entities (RelationView, CollectionView) in the batch's own arrays, on the device for a device
+batch. Device streams, device collation and the JAX executor do not encode custom schemas.
 """
 
 from mymyr._core._encoding import (

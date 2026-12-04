@@ -218,7 +218,7 @@ def test_an_unedited_preset_encodes_as_its_options(blocks):
         EncodingSchema(blocks, spec=EncodingSpec(), horizon_mode="full")
 
 
-def test_a_custom_definition_needs_its_inputs_and_the_device_executors_are_named(blocks):
+def test_a_custom_definition_needs_its_inputs_and_the_jax_executor_is_named(blocks):
     spec, _ = worked_example()
     encoder = FlatRelationEncoder(blocks, spec=spec)
     with pytest.raises(ValueError, match="the input 'candidates' is required"):
@@ -233,10 +233,13 @@ def test_a_custom_definition_needs_its_inputs_and_the_device_executors_are_named
 
     with pytest.raises(ValueError, match="needs its JAX executor"):
         _encoding_jax.register(encoder)
+    # the device path reads the definition's inputs and collections from the signature
     from mymyr.encoding._device import layout_of
 
-    with pytest.raises(ValueError, match="needs its CUDA executor"):
-        layout_of(encoder)
+    layout = layout_of(encoder)
+    assert layout.inputs == (("candidates", "object_rows", 2, ()), ("previous", "state_words", 0, ()),
+                             ("trace", "sequence", 0, ("dt",)))
+    assert layout.collections == (("step", ("dt",)),)
 
 
 def test_explain_shows_the_source_slots_operator_and_bound_of_each_relation(blocks):
