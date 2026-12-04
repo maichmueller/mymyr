@@ -116,13 +116,10 @@ class JaxInputs:
         rings = []
         for a, r in zip(self.recorders, p.rings, strict=True):
             H = a.provider.capacity
-            slot = (r.head + r.count) % H
+            slot = jnp.where(moved, (r.head + r.count) % H, H)  # H: out of range, the row keeps its ring
 
             def put(column: Any, value: Any) -> Any:
-                if column is None:
-                    return None
-                old = column[rows, slot]
-                return column.at[rows, slot].set(_where_rows(moved, value, old))
+                return None if column is None else column.at[rows, slot].set(value, mode="drop")
 
             full = r.count == H
             rings.append(RingState(
