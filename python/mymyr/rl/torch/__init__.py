@@ -19,7 +19,8 @@ of one):
   random_actions`` on an environment handle, and ``expand`` (padded [N, K]) / ``expand_flat`` (CSR;
   ``capacity=None``: the row count is an unbacked symbolic size under ``torch.compile``; ``derived=True``
   includes the derived words of the successors) on a table or suite handle
-  (:func:`register`); ``literal_slots`` / ``literal_masks`` resolve CUDA literals on an encoder handle;
+  (:func:`register`); ``literal_slots`` / ``literal_masks`` resolve CUDA literals on an encoder handle and
+  ``encode_flat_v2`` encodes rows through an encoder's call signature (CPU and CUDA tensors);
   ``applicable_schemas`` / ``applicable_objects`` / ``is_applicable`` (:mod:`mymyr.rl.torch._masks`) are the action
   masks of mymyr.rl on a table handle, with a status scalar in place of errors on a device.
   These Python entry points call their implementations directly in eager mode, keeping torch's compiler modules
@@ -68,6 +69,7 @@ from ._batched import ActionRows, BatchedEnv, Observation, StepResult, SuiteObse
 from ._graph import CapturedRollout, Rollout
 from ._masks import applicable_objects, applicable_schemas, is_applicable
 from ._ops import (
+    encode_flat_v2,
     expand,
     expand_flat,
     lookup,
@@ -102,6 +104,7 @@ __all__ = [
     "Rollout",
     "StepResult",
     "SuiteObservation",
+    "encode_flat_v2",
     "expand",
     "expand_flat",
     "fast_unsupported",
