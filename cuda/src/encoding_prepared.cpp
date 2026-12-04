@@ -5,6 +5,7 @@
 #include "mymyr/cuda/encoding.hpp"
 
 #include "encoding_kernels.hpp"
+#include "encoding_rows.hpp"
 #include "encoding_scratch.hpp"
 
 #include <array>
@@ -219,7 +220,6 @@ u64 mul(u64 a, u64 b, const std::string& name)
 }
 
 /// The items of a present sequence without fields: no operand has its extent, any count of an int32 is in range.
-constexpr u64 k_fieldless_items = 0x7fffffffu;
 }  // namespace
 
 bool PreparedEncode::wide() const noexcept { return m_state->layout.wide; }

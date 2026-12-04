@@ -1724,4 +1724,83 @@ TEST(DeviceRelations, PrepareRefusesExpansionRowsInPartAndStaticCapacitiesOfRepe
             refused(full, statics, "repeats its static tuples in every graph");
     }
 }
+
+/// The device input of rows [a, b) of `e`: its states, task ids and inputs from row a on (`inputs` and `fields` hold the
+/// moved input arrays).
+cuda::DeviceEncodeInput rows_of(const Eager& e, const SpecProgram& program, u64 a, u64 b, std::vector<InputArrays>& inputs,
+                                std::vector<std::vector<const i32*>>& fields)
+{
+    cuda::DeviceEncodeInput in = e.in;
+    in.graphs = b - a;
+    in.states += a * in.state_stride;
+    in.task_ids += a;
+    inputs = e.inputs;
+    fields = e.input_fields;
+    for (usize k = 0; k < inputs.size(); ++k)
+    {
+        InputArrays& x = inputs[k];
+        if (x.words)
+            x.words += a * x.stride;
+        if (x.count)
+            x.count += a;
+        if (x.objects)
+            x.objects += a * x.rows * program.inputs[k].arity;
+        if (x.head)
+            x.head += a;
+        for (const i32*& f : fields[k])
+            if (f)
+                f += a * x.items;
+        x.fields = fields[k].data();
+    }
+    in.inputs = inputs.data();
+    return in;
+}
+
+TEST(DeviceRowStream, TheInputsOfADefinitionTravelWithTheirRowsAroundTheRingAndEqualTheHost)
+{
+    SKIP_WITHOUT_GPU();
+    const auto ctx = device_context();
+    cuda::Stream stream;
+    const auto table = test::encoding_matrix::table_of("blocks", {"smedium", "probBLOCKS-8-0"});
+    const EncodingSpec spec = interleaved_definition();
+    u64 seed = 71;
+    for (const auto& [layout, index] : physical_modes())
+        for (const bool heads : {false, true})
+        {
+            SCOPED_TRACE(std::string(layout == Layout::Graph ? "graph-major " : "relation-major ") +
+                         (index == IndexType::I32 ? "int32" : "int64") + (heads ? " ring heads" : ""));
+            const auto encoder = FlatEncoder::create(table, spec, physical_of(layout, index));
+            const EncodingSchema& schema = encoder->schema();
+            const SpecProgram& program = *schema.spec();
+            const LogicalSignature signature = logical_signature(schema);
+            const u64 G = 9;
+            const auto rows = random_rows(table, G, ++seed, true, heads);
+            const auto host = encoder->encode(rows->in);
+            const Operands operands = operands_of(schema, rows->in);
+            const Capacities caps = capacities_of(*host);
+            const Call call = device_call(ctx, stream, schema, signature, operands, caps);
+            const auto eager = eager_of(schema, signature, operands, call, caps, G);
+            std::vector<InputArrays> inputs;
+            std::vector<std::vector<const i32*>> fields;
+            // the extra rows (3), the previous words and the trace (5 items); the rows wrap around the ring's end
+            cuda::DeviceRowStream ring(ctx, encoder, G, stream, false, false, false, 0, {}, {3, 0, 5});
+            ring.append(rows_of(*eager, program, 0, 5, inputs, fields));
+            ring.clear();
+            ring.append(rows_of(*eager, program, 0, 4, inputs, fields));
+            cuda::DeviceEncodeInput rest = rows_of(*eager, program, 4, G, inputs, fields);
+            ring.append(rest);
+            ring.flush(eager->out);
+            expect_host_bytes(*host, download(call, signature, stream));
+            // the extents the ring holds bound the appended inputs
+            EXPECT_THROW(cuda::DeviceRowStream(ctx, encoder, G, stream), std::invalid_argument);
+            cuda::DeviceRowStream short_trace(ctx, encoder, G, stream, false, false, false, 0, {}, {3, 0, 4});
+            EXPECT_THROW(short_trace.append(rest), std::invalid_argument);
+            InputArrays missing = inputs[1];
+            inputs[1] = InputArrays{};
+            EXPECT_THROW(ring.append(rest), std::invalid_argument);
+            inputs[1] = missing;
+            if (::testing::Test::HasFailure())
+                return;
+        }
+}
 }  // namespace

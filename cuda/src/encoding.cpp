@@ -1328,8 +1328,8 @@ detail::CustomBlock declared_block(const encoding::SpecProgram& program, const d
 
 /// The launch parameters of the inputs and collections of a call of a definition (`count_only`: a count, which writes
 /// no collection and checks no capacity), a custom schema's or (`declared`) a preset's history run as declarations
-/// (declared_block). Throws std::invalid_argument for arrays that do not match the definition, a circular row view,
-/// or more addresses than one launch passes (k_custom_addresses).
+/// (declared_block). Throws std::invalid_argument for arrays that do not match the definition or more addresses than one
+/// launch passes (k_custom_addresses).
 detail::CustomBlock custom_block(const encoding::SpecProgram& program, const detail::EncodingFacts& facts,
                                  const DeviceEncodeInput& in, const DeviceOutput& out, bool count_only, bool declared)
 {

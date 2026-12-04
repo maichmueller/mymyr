@@ -532,9 +532,15 @@ struct RingHistory
 class DeviceRowStream
 {
 public:
+    /// `input_extents`: for a custom schema whose definition has inputs, per input (SpecProgram::inputs order) the rows
+    /// of object rows or the items of a sequence the ring holds per row (state words: 0, the ring holds the table's
+    /// words). The ring keeps each row's inputs: an append gives them in DeviceEncodeInput::inputs (at most as many
+    /// rows or items, the table's words, a missing optional input empty), a sequence's items in logical order, and a
+    /// count or ring head the encode refuses is kept as such a count.
     DeviceRowStream(ContextPtr context, std::shared_ptr<const encoding::FlatEncoder> encoder, u64 capacity,
                     cudaStream_t stream = nullptr, bool goals = false, bool derived = false, bool derived_goals = false,
-                    u32 constant_literals = 0, const RingHistory& history = {});
+                    u32 constant_literals = 0, const RingHistory& history = {},
+                    const std::vector<u64>& input_extents = {});
     ~DeviceRowStream();
     DeviceRowStream(const DeviceRowStream&) = delete;
     DeviceRowStream& operator=(const DeviceRowStream&) = delete;

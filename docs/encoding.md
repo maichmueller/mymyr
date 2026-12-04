@@ -2303,8 +2303,11 @@ both small and wide instances. The C++ driver accepts `--secondary-problem PATH`
 captured thread and warp fill launches.
 
 The device row streams and collation are `cuda::DeviceRowStream(context, encoder, capacity, stream, goals, derived,
-derived_goals, constant_literals, history)` with `append`, `flush(DeviceOutput)`, `clear`, and `status()`, its
-history steps a `cuda::RingHistory{steps, literals, derived}`; and `cuda::DeviceCollator(context, batch_views, stream)`
+derived_goals, constant_literals, history, input_extents)` with `append`, `flush(DeviceOutput)`, `clear`, and
+`status()`, its history steps a `cuda::RingHistory{steps, literals, derived}` and, for a definition with inputs,
+`input_extents` the rows of each object-rows input and the items of each sequence (0 for state words): an append gives
+the rows' inputs in `DeviceEncodeInput::inputs`, and the ring keeps them with their rows (a sequence's items in logical
+order); and `cuda::DeviceCollator(context, batch_views, stream)`
 with caller scratch sized by `scratch_bytes()`. The batch views come from
 `cuda::collation_batch(encoder, arrays, sizes, graphs)`, which refuses an encoder that the device does not encode.
 `DeviceOutput::graphs` optionally receives a live graph count.
