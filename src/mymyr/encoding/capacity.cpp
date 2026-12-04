@@ -195,6 +195,7 @@ CapacityBounds capacity_bounds(const EncodingContext& context, const CapacityBou
             if (program)
             {
                 const ed::CustomCells cells = ed::custom_cells(custom, i);
+                bool auxiliary = nullary && inst.nullary_auxiliary;
                 for (u32 c = 0; c < cells.count; ++c)
                 {
                     const ed::CustomCell& cell = cells.cells[c];
@@ -202,6 +203,18 @@ CapacityBounds capacity_bounds(const EncodingContext& context, const CapacityBou
                     tuples[cell.relation] = std::max(tuples[cell.relation], n);
                     inexact[cell.relation] = inexact[cell.relation] || cell.op != static_cast<u32>(ed::CustomOp::StaticFacts);
                     graph_args = sat_add(graph_args, sat_mul(n, cell.arity));
+                    // a per-tuple target is an entity and an entry of the target arrays
+                    const ed::CustomSlot* slots = custom.slots + cell.projection;
+                    if (ed::cell_target_group(slots, cell.arity) != ed::k_no_target_group)
+                    {
+                        graph_entities = sat_add(graph_entities, n);
+                        graph_targets = sat_add(graph_targets, n);
+                    }
+                    if (!auxiliary && n != 0 && ed::cell_uses_auxiliary(slots, cell.arity))
+                    {
+                        auxiliary = true;
+                        graph_entities = sat_add(graph_entities, 1);
+                    }
                 }
                 for (const SpecProgram::Collection& collection : program->collections)
                     graph_entities = sat_add(graph_entities, std::min<u64>(inputs[collection.input].extent,

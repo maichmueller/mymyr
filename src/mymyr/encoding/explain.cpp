@@ -21,6 +21,8 @@ std::string_view custom_op_name(SpecOp op, PredicateKind kind)
     case SpecOp::Rows: return "object_rows";
     case SpecOp::Items: return "sequence_items";
     case SpecOp::Pairs: return "sequence_pairs";
+    case SpecOp::ItemLiterals: return "item_literals";
+    case SpecOp::ItemActions: return "item_actions";
     }
     return "";
 }
@@ -134,14 +136,18 @@ Explanation explain(const EncodingContext& context)
             plan.source = op.key;
             plan.op = std::string(custom_op_name(op.op, resolved.kind));
             plan.kernel = std::string(kernels[id]);
-            for (u32 k = 0; k < relation.slots; ++k)
-            {
-                const SpecProgram::Projection& p = program->projections[relation.first_projection + k];
-                plan.slots.push_back(p.kind == ProjectionKind::Object
-                                         ? "object " + std::to_string(p.column)
-                                         : program->collections[p.collection].name + "[" +
-                                               std::string(to_string(p.position)) + "]");
-            }
+            for (const detail::CustomSlot& slot : custom->slots)
+                switch (slot.kind)
+                {
+                case detail::k_slot_object: plan.slots.push_back("object " + std::to_string(slot.column)); break;
+                case detail::k_slot_entity:
+                    plan.slots.push_back(program->collections[slot.collection].name + "[" +
+                                         std::string(to_string(static_cast<Position>(slot.position))) + "]");
+                    break;
+                case detail::k_slot_predicate: plan.slots.emplace_back("predicate"); break;
+                case detail::k_slot_auxiliary: plan.slots.emplace_back("auxiliary"); break;
+                default: plan.slots.push_back("target " + relation.target); break;
+                }
             const std::string input = op.input == SpecProgram::k_none ? "" : program->inputs[op.input].name;
             switch (op.op)
             {
@@ -166,6 +172,26 @@ Explanation explain(const EncodingContext& context)
                 plan.bound = "max(min(count[" + input + "], " + std::to_string(keep) + ") - " + std::to_string(gap) +
                              ", 0)";
                 plan.max_tuples = keep > gap ? keep - gap : 0;
+                break;
+            }
+            case SpecOp::ItemLiterals:
+            case SpecOp::ItemActions:
+            {
+                const u32 keep = program->inputs[op.input].keep_last;
+                const std::string items =
+                    "min(count[" + input + "], " + (keep == k_keep_all ? "H" : std::to_string(keep)) + ")";
+                if (op.op == SpecOp::ItemActions)
+                {
+                    plan.bound = items;
+                    plan.max_tuples = keep == k_keep_all ? 0 : keep;
+                }
+                else
+                {
+                    const PredicateKind kind = custom->kind;
+                    plan.bound = items + " * slots(" + predicate_name(custom->predicate) + ")";
+                    const u64 per_item = kind == PredicateKind::Static ? 0 : most(custom->predicate, kind);
+                    plan.max_tuples = keep == k_keep_all ? 0 : per_item * keep;
+                }
                 break;
             }
             }

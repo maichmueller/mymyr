@@ -88,9 +88,21 @@ public:
     /// The arrays as a POD view on the copy of the block that starts at `block` (the host block by default; a device
     /// copy of the same bytes gives a device view).
     [[nodiscard]] detail::ContextView view(const std::byte* block = nullptr) const noexcept;
-    /// The bound definition of a custom schema as a POD view on the copy of the block at `block` (empty for any other
-    /// schema).
+    /// The bound definition of a custom schema, or of a preset's history run as declarations (program()), as a POD view
+    /// on the copy of the block at `block` (empty for any other schema). Its fifth array, custom_schemas (u32), lists
+    /// the action schemas of each ItemActions cell.
     [[nodiscard]] detail::CustomView custom_view(const std::byte* block = nullptr) const noexcept;
+    /// The definition this context executes: a custom schema's, or for a schema whose history runs as declarations
+    /// (HistoryExecution::Declarations) EncodingSpec::preset_history of its options; null for neither.
+    [[nodiscard]] const std::shared_ptr<const SpecProgram>& program() const noexcept { return m_program; }
+    /// The codes of program()'s collections, one per collection.
+    [[nodiscard]] std::span<const CustomCollection> custom_collections() const noexcept { return m_collections; }
+    /// Whether the history relations of the schema's preset run as declarations: the history inputs of a call are the
+    /// sequence `history` of program(), its steps the collection `history`.
+    [[nodiscard]] bool declares_history() const noexcept { return m_declares_history; }
+    /// Whether program() uses the native blocks of history steps or history targets (a graph's entity layout with
+    /// history).
+    [[nodiscard]] bool history_blocks() const noexcept { return m_history_blocks; }
 
     [[nodiscard]] const rl::TaskTable& table() const noexcept { return *m_table; }
     [[nodiscard]] const rl::TaskTablePtr& table_ptr() const noexcept { return m_table; }
@@ -116,5 +128,9 @@ private:
     u32 m_max_derived_words = 0;
     u32 m_num_virtual = 0;
     bool m_omits_derived = false;  // detail::ContextView::omits_derived
+    std::shared_ptr<const SpecProgram> m_program;
+    std::vector<CustomCollection> m_collections;
+    bool m_declares_history = false;
+    bool m_history_blocks = false;
 };
 }

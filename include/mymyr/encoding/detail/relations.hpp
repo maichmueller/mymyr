@@ -61,6 +61,13 @@ struct InputView
     const i32* head;           // sequence: [G] the ring heads (null: the oldest item first)
     const i32* objects;        // rows: [G, K, arity]
     const i32* const* fields;  // sequence: per field, [G, H]
+    // sequence: its signed masks field (null masks.pos: none), the masks of the item in physical slot p of row g at
+    // pos + g * stride + p * words (the derived ones likewise), and its tagged binding field (null schema: none), the
+    // action of that item schema[g * H + p] with the objects binding[(g * H + p) * binding_width ...]
+    encoding::LayerInput masks;
+    const i32* schema;
+    const i32* binding;
+    u32 binding_width;
 };
 
 /// One collection of a definition: the sequence it is over, the entity role of its entities, and the input field of
@@ -71,6 +78,7 @@ struct CollectionView
     u32 role;
     u32 num_fields;
     const u32* fields;
+    u32 history;  // 1: the history steps of a preset, the block of a graph's history steps (EntityBlocks::history_step)
 };
 
 /// What the custom cells of a call read beside the context: the bound definition (custom_view), the inputs and the
@@ -147,7 +155,47 @@ enum class InputFault : u32
     BadCount,
     BadObject,
     BadHead,
+    NarrowMasks,  // a sequence's signed masks narrower than the instance's words (fluent or derived)
+    BadAction,    // the action of a retained item: a schema the table does not have, or a binding that is not the
+                  // instance's objects up to the schema's arity and -1 past it
 };
+
+/// The first fault of the signed masks and tagged bindings of the retained items of sequence `in` in graph g of
+/// instance `v` (`row` the item's logical position); ForeignBits for a mask bit past the instance's slots.
+MYMYR_HD InputFault item_fault(const InputView& in, const InstanceView& v, u64 g, u64& row)
+{
+    const u32 count = static_cast<u32>(in.count[g]);
+    const u32 used = count < in.keep_last ? count : in.keep_last;
+    if (used == 0)
+        return InputFault::Valid;
+    const LayerInput& m = in.masks;
+    if (((m.pos || m.neg) && m.words < v.words) || ((m.derived_pos || m.derived_neg) && m.derived_words < v.derived_words))
+        return InputFault::NarrowMasks;
+    for (u32 p = count - used; p < count; ++p)
+    {
+        row = p;
+        const u64 slot = in.head ? (static_cast<u64>(in.head[g]) + p) % in.extent : p;
+        const u64 at = g * m.stride + slot * m.words, derived_at = g * m.derived_stride + slot * m.derived_words;
+        if ((m.pos && any_bit_from(m.pos + at, v.words, v.fluent_slots)) ||
+            (m.neg && any_bit_from(m.neg + at, v.words, v.fluent_slots)) ||
+            (m.derived_pos && any_bit_from(m.derived_pos + derived_at, v.derived_words, v.derived_slots)) ||
+            (m.derived_neg && any_bit_from(m.derived_neg + derived_at, v.derived_words, v.derived_slots)))
+            return InputFault::ForeignBits;
+        if (!in.schema)
+            continue;
+        const i32 a = in.schema[g * in.extent + slot];
+        if (a == -1)
+            continue;
+        if (a < 0 || static_cast<u32>(a) >= v.num_schemas || v.schema_arity[a] > in.binding_width)
+            return InputFault::BadAction;
+        const i32* binding = in.binding + (g * in.extent + slot) * in.binding_width;
+        for (u32 k = 0; k < in.binding_width; ++k)
+            if (k < v.schema_arity[a] ? (binding[k] < 0 || static_cast<u32>(binding[k]) >= v.num_objects)
+                                      : binding[k] != -1)
+                return InputFault::BadAction;
+    }
+    return InputFault::Valid;
+}
 
 /// The first fault of `in` in graph g of instance `v`; for BadObject, `row` and `column` locate the object. Reads the
 /// count, then only the live rows of the input and none of its items.
@@ -185,6 +233,8 @@ MYMYR_HD InputFault input_fault(const InputView& in, const InstanceView& v, u64 
     }
     if (in.head && in.extent > 0 && (in.head[g] < 0 || static_cast<u64>(in.head[g]) >= in.extent))
         return InputFault::BadHead;
+    if (in.masks.pos || in.masks.neg || in.masks.derived_pos || in.masks.derived_neg || in.schema)
+        return item_fault(in, v, g, row);
     return InputFault::Valid;
 }
 
@@ -287,13 +337,67 @@ MYMYR_HD u32 custom_cell_count(const CustomCell& c, const RowInput& row, const I
     }
     case CustomOp::Items: return sequence_window(inputs[c.operand], g).used;
     case CustomOp::Pairs: return pair_count(sequence_window(inputs[c.operand], g).used, c.a, c.b);
+    case CustomOp::ItemLiterals:
+    case CustomOp::ItemActions: return 0u;  // item_cell_count, which reads the view's schemas
     }
     return 0u;
 }
 
+/// Whether a custom op reads the signed masks or the tagged bindings of a sequence's items.
+MYMYR_HD bool is_item_op(u32 op)
+{
+    return op == static_cast<u32>(CustomOp::ItemLiterals) || op == static_cast<u32>(CustomOp::ItemActions);
+}
+
+/// The words of mask `mask` (k_item_mask_*) of the item in physical slot `slot` of row g, or null without that mask.
+MYMYR_HD const u64* item_mask(const InputView& in, u32 mask, u64 g, u64 slot)
+{
+    const LayerInput& m = in.masks;
+    const bool negative = (mask & k_item_mask_negative) != 0u;
+    if ((mask & k_item_mask_derived) != 0u)
+    {
+        const u64* base = negative ? m.derived_neg : m.derived_pos;
+        return base ? base + g * m.derived_stride + slot * m.derived_words : nullptr;
+    }
+    const u64* base = negative ? m.neg : m.pos;
+    return base ? base + g * m.stride + slot * m.words : nullptr;
+}
+
+/// Whether `schema` (a table schema id, or -1 for none) is one of the schemas of ItemActions cell `c`.
+MYMYR_HD bool item_action_in(const CustomView& view, const CustomCell& c, i32 schema)
+{
+    for (u32 k = c.a; k < c.b; ++k)
+        if (static_cast<i32>(view.schemas[k]) == schema)
+            return true;
+    return false;
+}
+
+/// The tuples of ItemLiterals or ItemActions cell `c` in graph g, whose inputs input_fault found valid: the literals
+/// of the cell's mask and slot range over the retained items, or the retained items with an action of its schemas.
+MYMYR_HD u32 item_cell_count(const CustomCell& c, const SpecCall& call, u64 g)
+{
+    const InputView& in = call.inputs[c.operand];
+    const SequenceWindow w = sequence_window(in, g);
+    u32 n = 0;
+    if (c.op == static_cast<u32>(CustomOp::ItemLiterals))
+    {
+        if (c.a >= c.b)
+            return 0u;
+        for (u32 j = 0; j < w.used; ++j)
+            if (const u64* words = item_mask(in, c.operand2, g, item_slot(in, g, w.start + j)))
+                n += popcount_range(words, c.a, c.b);
+        return n;
+    }
+    if (!in.schema)
+        return 0u;
+    for (u32 j = 0; j < w.used; ++j)
+        n += item_action_in(call.custom, c, in.schema[g * in.extent + item_slot(in, g, w.start + j)]) ? 1u : 0u;
+    return n;
+}
+
 /// An upper bound of custom_cell_count over every graph whose inputs have the extents of `inputs` (only `extent` and
 /// `keep_last` are read): the slots (static rows) of a mask cell, K rows, min(H, keep_last) items and the pairs of that
-/// many items.
+/// many items, the slots of an item literal cell per retained item, and one action per retained item.
 MYMYR_HD u64 custom_cell_bound(const CustomCell& c, const InputView* inputs)
 {
     switch (static_cast<CustomOp>(c.op))
@@ -301,11 +405,15 @@ MYMYR_HD u64 custom_cell_bound(const CustomCell& c, const InputView* inputs)
     case CustomOp::Rows: return inputs[c.operand].extent;
     case CustomOp::Items:
     case CustomOp::Pairs:
+    case CustomOp::ItemLiterals:
+    case CustomOp::ItemActions:
     {
         const InputView& in = inputs[c.operand];
         const u64 used = in.extent < in.keep_last ? in.extent : in.keep_last;
-        if (c.op == static_cast<u32>(CustomOp::Items))
+        if (c.op == static_cast<u32>(CustomOp::Items) || c.op == static_cast<u32>(CustomOp::ItemActions))
             return used;
+        if (c.op == static_cast<u32>(CustomOp::ItemLiterals))
+            return used * static_cast<u64>(c.b - c.a);
         const u64 gap = c.a > c.b ? c.a : c.b;
         return used > gap ? used - gap : 0u;
     }
@@ -313,12 +421,14 @@ MYMYR_HD u64 custom_cell_bound(const CustomCell& c, const InputView* inputs)
     }
 }
 
-/// The entities of the collections of graph g: the retained items of each collection's sequence.
+/// The entities of the collections of graph g that follow the native blocks: the retained items of each collection's
+/// sequence, but a preset's history steps (CollectionView::history), which are the native block of history steps.
 MYMYR_HD u64 collection_entities(const SpecCall& call, u64 g)
 {
     u64 n = 0;
     for (u32 k = 0; k < call.num_collections; ++k)
-        n += sequence_window(call.inputs[call.collections[k].input], g).used;
+        if (!call.collections[k].history)
+            n += sequence_window(call.inputs[call.collections[k].input], g).used;
     return n;
 }
 
@@ -505,6 +615,85 @@ MYMYR_HD u32 fill_custom_cell(const CustomCell& c, const CustomSlot* slots, cons
     }
 }
 
+/// The entities the slots of an item cell's tuples refer to beside the item's objects: the graph's first entity (an
+/// object is it plus its instance-local id), the auxiliary entity, the virtual entity of the cell's predicate (each
+/// k_no_entity if the graph has none), the entity of the cell's first per-tuple target, and the first entity of each
+/// collection.
+struct ItemEntities
+{
+    u64 entity_base;
+    u64 auxiliary;
+    u64 predicate;
+    u64 first_target;
+    const u64* collection_base;
+};
+
+/// Writes the tuple of retained item j whose objects are `objects` (a literal's slot row or an action's binding), the
+/// k-th tuple of its cell, with the `arity` slots `slots`, and returns the position after it.
+template<class I>
+MYMYR_HD I* write_item_tuple(I* dst, const CustomSlot* slots, u32 arity, const i32* objects, u32 j, u32 k,
+                             const ItemEntities& e)
+{
+    for (u32 s = 0; s < arity; ++s)
+    {
+        const CustomSlot& slot = slots[s];
+        u64 entity;
+        switch (slot.kind)
+        {
+        case k_slot_object: entity = e.entity_base + static_cast<u64>(objects[slot.column]); break;
+        case k_slot_entity: entity = e.collection_base[slot.collection] + j; break;
+        case k_slot_predicate: entity = e.predicate; break;
+        case k_slot_auxiliary: entity = e.auxiliary; break;
+        default: entity = e.first_target + k; break;
+        }
+        dst[s] = static_cast<I>(entity);
+    }
+    return dst + arity;
+}
+
+/// Writes the tuples of ItemLiterals or ItemActions cell `c` in graph g to `dst`: for each retained item j (oldest
+/// first) the literals of its mask in the cell's slot range, ascending, or its action if of one of the cell's schemas.
+/// Returns the number of tuples (item_cell_count); writes count * c.arity entries.
+template<class I>
+MYMYR_HD u32 fill_item_cell(const CustomCell& c, const CustomSlot* slots, const InstanceView& v, const SpecCall& call,
+                            u64 g, const ItemEntities& e, I* dst)
+{
+    const InputView& in = call.inputs[c.operand];
+    const SequenceWindow w = sequence_window(in, g);
+    const bool literals = c.op == static_cast<u32>(CustomOp::ItemLiterals);
+    if (literals && c.a >= c.b)
+        return 0u;
+    const u64 A = v.max_arity;
+    const i32* table = (c.operand2 & k_item_mask_derived) != 0u ? v.derived_args : v.slot_args;
+    u32 n = 0;
+    for (u32 j = 0; j < w.used; ++j)
+    {
+        const u64 slot = item_slot(in, g, w.start + j);
+        if (!literals)
+        {
+            const u64 at = g * in.extent + slot;
+            if (!in.schema || !item_action_in(call.custom, c, in.schema[at]))
+                continue;
+            dst = write_item_tuple<I>(dst, slots, c.arity, in.binding + at * in.binding_width, j, n++, e);
+            continue;
+        }
+        const u64* words = item_mask(in, c.operand2, g, slot);
+        if (!words)
+            continue;
+        for (u32 w0 = c.a >> 6; w0 <= ((c.b - 1u) >> 6); ++w0)
+        {
+            u64 bits = range_word(words, w0, c.a, c.b);
+            while (bits)
+            {
+                const u64 s = static_cast<u64>(w0) * 64u + lowest_bit64(bits);
+                bits &= bits - 1u;
+                dst = write_item_tuple<I>(dst, slots, c.arity, table + s * A, j, n++, e);
+            }
+        }
+    }
+    return n;
+}
+
 /// Writes the entities of collection `k` in graph g: for each retained item j (oldest first), entity base + j with the
 /// collection's role and its source index as entity_ref (unless the entity arrays are not stored: `entity_role`
 /// null), its id at `position` + j of `entity_out`, and each exported field's value at `position` + j of its array
@@ -539,26 +728,117 @@ struct CustomTotals
 {
     u64 tuples;
     u64 args;
-    u64 entities;
+    u64 entities;  // the collections' entities (but a preset's history steps) and the targets of `targets`
+    u64 targets;   // the per-tuple targets of the definition's own target groups: they follow the native targets
 };
+
+/// The target group code of the per-tuple targets of a custom cell with slots `slots`, or k_no_target_group.
+inline constexpr u32 k_no_target_group = ~u32{0};
+MYMYR_HD u32 cell_target_group(const CustomSlot* slots, u32 arity)
+{
+    return arity != 0u && slots[0].kind == k_slot_target ? slots[0].column : k_no_target_group;
+}
+
+/// Whether a custom cell with slots `slots` has the auxiliary entity in its tuples.
+MYMYR_HD bool cell_uses_auxiliary(const CustomSlot* slots, u32 arity)
+{
+    for (u32 k = 0; k < arity; ++k)
+        if (slots[k].kind == k_slot_auxiliary)
+            return true;
+    return false;
+}
 
 /// Counts the custom cells of graph g of `instance` (its inputs valid) and its collections' entities; with `counts`
 /// non-null it also writes the count of each custom cell of the instance, in the order of custom_cells.
 MYMYR_HD CustomTotals count_custom_cells(const SpecCall& call, u32 instance, const RowInput& in, u64 g, u32* counts)
 {
-    CustomTotals t{0u, 0u, 0u};
+    CustomTotals t{0u, 0u, 0u, 0u};
     const CustomCells cells = custom_cells(call.custom, instance);
     for (u32 i = 0; i < cells.count; ++i)
     {
         const CustomCell& c = cells.cells[i];
-        const u32 n = custom_cell_count(c, in, call.inputs, g);
+        const u32 n = is_item_op(c.op) ? item_cell_count(c, call, g) : custom_cell_count(c, in, call.inputs, g);
         if (counts)
             counts[i] = n;
         t.tuples += n;
         t.args += static_cast<u64>(n) * c.arity;
+        const u32 group = cell_target_group(call.custom.slots + c.projection, c.arity);
+        if (group != k_no_target_group && group != k_target_group_history)
+            t.targets += n;
     }
-    t.entities = collection_entities(call, g);
+    t.entities = collection_entities(call, g) + t.targets;
     return t;
+}
+
+/// Adds what the custom cells and collections of graph g (counted by count_custom_cells into `counts`) give the native
+/// blocks of its entities to its native totals `t` (count_graph's): a preset's history steps, the history targets
+/// (also entries of the target arrays), the auxiliary entity when a cell with a tuple refers to it, and the predicates
+/// with a tuple (with predicate virtual nodes: `virtual_scratch` holds count_graph's flags), then the entity count.
+template<bool Layered>
+MYMYR_HD void merge_custom_totals(GraphTotals& t, const SpecCall& call, u32 instance, const InstanceView& v, u64 g,
+                                  const u32* counts, u32* virtual_scratch)
+{
+    const CustomCells cells = custom_cells(call.custom, instance);
+    const bool virtual_nodes = has_virtual_nodes(v) && virtual_scratch;
+    for (u32 i = 0; i < cells.count; ++i)
+    {
+        const CustomCell& c = cells.cells[i];
+        const u32 n = counts[i];
+        if (n == 0u)
+            continue;
+        const CustomSlot* slots = call.custom.slots + c.projection;
+        if (cell_target_group(slots, c.arity) == k_target_group_history)
+        {
+            t.history_targets += n;
+            t.targets += n;
+        }
+        if (cell_uses_auxiliary(slots, c.arity))
+            t.flags |= k_graph_auxiliary;
+        if (virtual_nodes)
+        {
+            const u32 p = v.relation_virtual[c.relation];
+            if (p != k_no_virtual && !virtual_scratch[p])
+            {
+                virtual_scratch[p] = 1u;
+                ++t.virtuals;
+            }
+        }
+    }
+    for (u32 k = 0; k < call.num_collections; ++k)
+        if (call.collections[k].history)
+            t.history_steps += sequence_window(call.inputs[call.collections[k].input], g).used;
+    t.entities = entity_count<Layered>(t, v);
+}
+
+/// virtual_ranks over the native cells of graph g (their counts `native_counts`, in list order) and its custom cells
+/// (`custom_counts`): `rank[p]` the number of used predicates below p if p has a tuple in either, else k_no_virtual.
+template<bool Layered>
+MYMYR_HD void custom_virtual_ranks(const InstanceView& v, const RowInput& in, const SpecCall& call, u32 instance,
+                                   const u32* native_counts, const u32* custom_counts, u32* rank)
+{
+    for (u32 p = 0; p < v.num_virtual; ++p)
+        rank[p] = 0;
+    const CellList list = cell_list<Layered>(v, in);
+    for (u32 i = 0; i < list.count; ++i)
+    {
+        const u32 p = v.relation_virtual[list.cells[i].relation];
+        if (p != k_no_virtual && cell_present(list.cells[i], native_counts[i]))
+            rank[p] = 1;
+    }
+    const CustomCells cells = custom_cells(call.custom, instance);
+    for (u32 i = 0; i < cells.count; ++i)
+    {
+        const u32 p = v.relation_virtual[cells.cells[i].relation];
+        if (p != k_no_virtual && custom_counts[i] != 0u)
+            rank[p] = 1;
+    }
+    u32 used = 0;
+    for (u32 p = 0; p < v.num_virtual; ++p)
+    {
+        const u32 flag = rank[p];
+        rank[p] = flag ? used : k_no_virtual;
+        used += flag;
+    }
 }
 
 /// Where the collections of a call write: per collection its offsets [G + 1], entity ids [C] and the exported fields
@@ -572,22 +852,50 @@ struct CollectionOut
 };
 
 /// Writes the entities of graph g's collections and their outputs: the block of collection k starts at entity
-/// `custom_base` plus the blocks before it (written to collection_base[k], which the custom cells read) and at entry
-/// positions[k] of the collection's arrays (written to its offsets[g]; positions[k] advances past the graph's entries).
+/// `custom_base` plus the blocks before it (a preset's history steps at `history_step`, the native block of history
+/// steps) (written to collection_base[k], which the custom cells read) and at entry positions[k] of the collection's
+/// arrays (written to its offsets[g]; positions[k] advances past the graph's entries). Returns the entity after the
+/// blocks from `custom_base` on.
 template<class I>
-MYMYR_HD void fill_collections(const SpecCall& call, u64 g, u64 custom_base, const CollectionOut<I>* collections,
-                               u64* positions, u64* collection_base, const GraphOut<I>& out)
+MYMYR_HD u64 fill_collections(const SpecCall& call, u64 g, u64 custom_base, u64 history_step,
+                              const CollectionOut<I>* collections, u64* positions, u64* collection_base,
+                              const GraphOut<I>& out)
 {
     u64 base = custom_base;
     for (u32 k = 0; k < call.num_collections; ++k)
     {
-        collection_base[k] = base;
+        const bool history = call.collections[k].history != 0u;
+        const u64 first = history ? history_step : base;
+        collection_base[k] = first;
         const CollectionOut<I>& c = collections[k];
         c.offsets[g] = static_cast<I>(positions[k]);
         const u32 n =
-            fill_collection<I>(call, k, g, base, positions[k], out.entity_role, out.entity_ref, c.entity, c.fields);
+            fill_collection<I>(call, k, g, first, positions[k], out.entity_role, out.entity_ref, c.entity, c.fields);
         positions[k] += n;
-        base += n;
+        if (!history)
+            base += n;
+    }
+    return base;
+}
+
+/// Writes the per-tuple target entities of the `n` tuples of a custom cell (target group `group`, entity role `role`)
+/// from entity `first` on, with the graph-major ordinal of each tuple (`graph_tuple` the first's) as entity_ref, and
+/// their entries of the target arrays from `at` on.
+template<class I>
+MYMYR_HD void fill_tuple_targets(u32 n, u64 first, u64 at, u32 group, u32 role, u64 graph_tuple, const GraphOut<I>& out)
+{
+    for (u32 k = 0; k < n; ++k)
+    {
+        if (out.entity_role)
+        {
+            out.entity_role[first + k] = static_cast<u8>(role);
+            out.entity_ref[first + k] = static_cast<I>(graph_tuple + k);
+        }
+        if (out.target_entity)
+        {
+            out.target_entity[at + k] = static_cast<I>(first + k);
+            out.target_group[at + k] = static_cast<u8>(group);
+        }
     }
 }
 
@@ -625,9 +933,19 @@ MYMYR_HD void fill_graph_custom(const InstanceView& v, const RowInput& in, const
                                 u64* collection_base, u64 target_base, u32* virtual_scratch, const u32* native_counts,
                                 const u32* custom_counts, u64 history_base)
 {
+    // the virtual entities follow the ranks of the predicates over both kinds of cells
     FillCursor cursor = begin_graph<I, Layered>(v, in, g, entity_base, totals, out, target_base, native_counts,
-                                                virtual_scratch, history_base);
-    fill_collections<I>(call, g, entity_base + totals.entities, collections, positions, collection_base, out);
+                                                nullptr, history_base);
+    if (has_virtual_nodes(v) && virtual_scratch)
+    {
+        custom_virtual_ranks<Layered>(v, in, call, instance, native_counts, custom_counts, virtual_scratch);
+        cursor.rank = virtual_scratch;
+        fill_virtual_entities<I>(v, cursor.blocks, virtual_scratch, out);
+    }
+    // the targets of the definition's own groups follow its collections' entities and the native targets
+    const u64 own_targets = fill_collections<I>(call, g, entity_base + totals.entities, cursor.blocks.history_step,
+                                                collections, positions, collection_base, out);
+    u64 own_written = 0;
     const u64 auxiliary = auxiliary_entity(v, entity_base);
     const u32 R = v.num_relations;
     const CellList list = cell_list<Layered>(v, in);
@@ -666,10 +984,28 @@ MYMYR_HD void fill_graph_custom(const InstanceView& v, const RowInput& in, const
         if (is_custom_entry(entry))
         {
             const CustomCell& c = cells.cells[custom_entry_index(entry)];
-            n = custom_counts[custom_entry_index(entry)] == 0
-                    ? 0u
-                    : fill_custom_cell<I>(c, call.custom.slots + c.projection, v, in, call.inputs, g, entity_base,
-                                          collection_base, dst);
+            const CustomSlot* slots = call.custom.slots + c.projection;
+            if (custom_counts[custom_entry_index(entry)] == 0)
+                n = 0u;
+            else if (!is_item_op(c.op))
+                n = fill_custom_cell<I>(c, slots, v, in, call.inputs, g, entity_base, collection_base, dst);
+            else
+            {
+                const u32 group = cell_target_group(slots, c.arity);
+                const bool history = group == k_target_group_history;
+                const u64 first = history ? cursor.blocks.history_target + cursor.history_written
+                                          : own_targets + own_written;
+                const ItemEntities e{entity_base, auxiliary, predicate_entity(v, cursor, relation), first,
+                                     collection_base};
+                n = fill_item_cell<I>(c, slots, v, call, g, e, dst);
+                if (group != k_no_target_group)
+                {
+                    const u64 at = history ? cursor.history_target_at + cursor.history_written
+                                           : target_base + totals.targets + own_written;
+                    fill_tuple_targets<I>(n, first, at, group, slots[0].collection, graph_tuple, out);
+                    (history ? cursor.history_written : own_written) += n;
+                }
+            }
         }
         else
         {

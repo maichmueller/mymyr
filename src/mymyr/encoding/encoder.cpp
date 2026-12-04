@@ -446,7 +446,7 @@ FlatSizes FlatEncoder::count(const EncodeInput& in, ThreadPool& pool, EncodeScra
     }
     if (R && graphs > std::numeric_limits<u64>::max() / R - 1)
         throw std::overflow_error("mymyr: encoding: the batch has too many cells");
-    if (m_schema->custom())
+    if (context.program())
         detail::bind_inputs(context, in, s);
     const bool evaluate = !in.derived && context.max_derived_words() > 0;
     s.derived_stride = in.derived ? in.derived_stride : context.max_derived_words();
@@ -544,7 +544,7 @@ FlatSizes FlatEncoder::count(const EncodeInput& in, ThreadPool& pool, EncodeScra
         invalid(history_action_fault(pass.view, pass.source, pass.instance_of(bad_history_action), bad_history_action,
                                      "the history of row " + std::to_string(bad_history_action)));
     if (bad_input != k_none)
-        invalid(detail::input_fault_text(*m_schema->spec(), s.call,
+        invalid(detail::input_fault_text(*context.program(), s.call,
                                          detail::instance_view(pass.view, pass.instance_of(bad_input)), bad_input));
     if (bad_bits != k_none)
         invalid("row " + std::to_string(bad_bits) + " sets an atom bit its instance does not have");
@@ -592,8 +592,9 @@ FlatSizes FlatEncoder::count(const EncodeInput& in, ThreadPool& pool, EncodeScra
             sizes.overflow |= k_overflow_index;
     }
     s.static_sizes = statics;
-    // the collections of a custom schema: where each member starts in each, and their sizes
-    s.collection_sizes.assign(s.call.num_collections * (m_schema->custom() ? 1u : 0u), 0);
+    // the collections of the executed definition: where each member starts in each, and their sizes (a declared
+    // history's steps are the history arrays, which the batch sizes count)
+    s.collection_sizes.assign(context.program() ? s.call.num_collections : 0u, 0);
     for (Member& m : s.members)
     {
         m.collection_start.assign(s.collection_sizes.size(), 0);
@@ -607,7 +608,7 @@ FlatSizes FlatEncoder::count(const EncodeInput& in, ThreadPool& pool, EncodeScra
         if (size > index_limit(m_schema->options().index))
             sizes.overflow |= k_overflow_index;
     if (extra)
-        *extra = {s.numeric_total, statics, s.collection_sizes};
+        *extra = {s.numeric_total, statics, m_schema->custom() ? s.collection_sizes : std::vector<u64>{}};
 
     s.sizes = sizes;
     s.counted = true;
@@ -744,7 +745,7 @@ void FlatEncoder::fill(const EncodeInput& in, const FlatSizes& sizes, const Flat
                         options.layout == Layout::Relation,
                         evaluate,
                         in.actions ? u64{view.num_schemas} + 1 : 0};
-        if (schema.custom())
+        if (m_context->program())
             detail::fill_custom(pass, work, out, options.index, pool);
         else
             run(pool, members,

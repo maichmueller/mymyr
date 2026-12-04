@@ -662,6 +662,9 @@ void RelationHandle::prepend_tuple_target(std::string_view group, std::string_vi
     if (!node.target.empty())
         invalid("the relation " + quoted(node.name) + " already has per-tuple targets (group " + quoted(node.target) +
                 ")");
+    if (!is_item_view(m_state->at(node.each)))
+        invalid("the relation " + quoted(node.name) + " is not over the literals or actions of a sequence's items: "
+                "per-tuple targets are for those relations");
     node.target = group;
 }
 

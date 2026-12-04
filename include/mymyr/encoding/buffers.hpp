@@ -4,6 +4,7 @@
 // plain structs, so that device code can use them.
 
 #include "mymyr/core/types.hpp"
+#include "mymyr/encoding/layers.hpp"
 
 #include <vector>
 
@@ -109,6 +110,13 @@ struct CollectionBuffers
 /// graph g (0 the oldest) is at physical slot (head[g] + p) mod items, head[g] in [0, items) when items > 0. An
 /// item's index (a collection's entity_ref) is its logical position. A missing optional input has null `words` or
 /// `count`: no bit, no row, no item. Rows and items past a count are padding and never read.
+///
+/// The fields of other types are not in `fields` (their entries are null): a SignedMasks field is `masks`, whose
+/// `pos`/`neg` [G, items, words] (u64, the item's literals over the fluent slots of the row's task, `stride` the words
+/// of a row, `words` of an item) and optional `derived_pos`/`derived_neg` [G, items, derived_words] (`layers` unused);
+/// a TaggedBinding field is `schema` [G, items] (int32: a table schema id, or -1 for an item without an action) and
+/// `binding` [G, items, binding_width] (int32: the action's instance-local objects up to its schema's arity, -1
+/// past it).
 struct InputArrays
 {
     const u64* words = nullptr;
@@ -120,6 +128,10 @@ struct InputArrays
     const i32* head = nullptr;
     const i32* const* fields = nullptr;
     u64 items = 0;
+    LayerInput masks{};
+    const i32* schema = nullptr;
+    const i32* binding = nullptr;
+    u32 binding_width = 0;
 };
 
 /// The destination arrays of a batch of G graphs and R relations, typed by the index type of the options (int32 or

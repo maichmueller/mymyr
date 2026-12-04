@@ -31,8 +31,13 @@ struct FlatPass
     // the subgoal layers and history of the call, as the lanes read them
     detail::LayerSource source = {in.subgoals, in.history, context.schema().options().history_max_steps.value_or(0),
                                   in.subgoal_constants};
-    // some row may have subgoal layers or history steps
-    bool layered = source.layered();
+    // the schema's history runs as declarations: the call's history is the definition's sequence `history`, checked
+    // here like the built-in history's, and the rows' layers (`rows`) have no history steps
+    bool declared = context.declares_history();
+    detail::LayerSource rows =
+        declared ? detail::LayerSource{in.subgoals, HistoryInput{}, 0, in.subgoal_constants} : source;
+    // some row may have subgoal layers or history steps, or the definition uses their blocks
+    bool layered = source.layered() || context.history_blocks();
     // the batch stores the Simple graph, which follows the fill of each graph with its cells' counts
     bool simple = context.schema().emits_simple();
     // some lane beyond the relation arrays is present: the Simple graph or numeric rows. The passes are instantiated
@@ -41,8 +46,8 @@ struct FlatPass
     // the dtype of the batch's numeric values
     NumericDtype numeric_dtype = context.schema().options().numeric_dtype;
     detail::SimpleParams simple_params{R, context.schema().simple_max_arity(), context.schema().simple_constants()};
-    // a custom schema: its definition's cells, inputs and collections
-    bool custom = context.schema().custom();
+    // a custom schema, or a schema whose history runs as declarations: the definition's cells, inputs and collections
+    bool custom = context.program() != nullptr;
     const detail::SpecCall& call = s.call;
 
     [[nodiscard]] u32 instance_of(u64 g) const noexcept { return in.task_ids ? static_cast<u32>(in.task_ids[g]) : 0; }
@@ -68,8 +73,21 @@ struct FlatPass
         return in.actions && in.actions->offsets[g + 1] > in.actions->offsets[g];
     }
 
-    /// The valid history steps of graph g, and how many of the newest of them are encoded.
-    [[nodiscard]] u32 history_used(u64 g) const noexcept { return detail::history_used(source, g); }
+    /// How many of the newest valid history steps of graph g its native cells encode.
+    [[nodiscard]] u32 history_used(u64 g) const noexcept { return detail::history_used(rows, g); }
+
+    /// The flags count_graph gives graph g of `v` for its history steps (k_graph_bad_history, k_graph_omitted_literal)
+    /// when the history runs as declarations, `row` the graph's input without them.
+    [[nodiscard]] u32 history_flags(const detail::InstanceView& v, const detail::RowInput& row, u64 g) const noexcept
+    {
+        detail::RowLayers layers;
+        if (!detail::bind_layers(source, g, layers))
+            return 0;
+        u32 flags = detail::has_foreign_layer_bits(v, layers.history.masks) ? detail::k_graph_bad_history : 0u;
+        if (detail::has_omitted_bits(v, row, nullptr, &layers.history.masks))
+            flags |= detail::k_graph_omitted_literal;
+        return flags;
+    }
 
     /// Whether graph g has constant literals (of its own goal, of its subgoal layers): its cells are a fixed list.
     template<bool Layered>
@@ -95,7 +113,7 @@ struct FlatPass
     /// rows without layers are the hot ones.
     [[gnu::noinline]] void attach_layers(u64 g, detail::RowLayers& layers, detail::RowInput& row) const noexcept
     {
-        if (detail::bind_layers(source, g, layers))
+        if (detail::bind_layers(rows, g, layers))
             row.layers = &layers;
     }
 
@@ -237,7 +255,7 @@ void count_range(const FlatPass& p, u32 t)
     if constexpr (Custom)
     {
         m.custom_counts.clear();
-        m.custom_totals.assign(hi - lo, detail::CustomTotals{0, 0, 0});
+        m.custom_totals.assign(hi - lo, detail::CustomTotals{0, 0, 0, 0});
         m.collection_totals.assign(p.call.num_collections, 0);
         m.bad_input = k_none;
     }
@@ -277,7 +295,7 @@ void count_range(const FlatPass& p, u32 t)
         if (Layered && refuse_layers(p, m, v, g))
             continue;
         if constexpr (Custom)
-            if (refuse_inputs(p.call, v, g))
+            if (!p.declared && refuse_inputs(p.call, v, g))
             {
                 m.bad_input = std::min(m.bad_input, g);
                 continue;
@@ -316,6 +334,18 @@ void count_range(const FlatPass& p, u32 t)
         }
         detail::GraphTotals& totals = m.totals[g - lo];
         totals = detail::count_graph<Layered>(v, input, cell_counts, m.virtual_scratch.data());
+        [[maybe_unused]] usize custom_at = 0;
+        if constexpr (Custom)
+        {
+            // the custom cells and collections, and what they add to the native blocks
+            custom_at = m.custom_counts.size();
+            m.custom_counts.resize(custom_at + detail::custom_cells(p.call.custom, instance).count);
+            u32* counts = m.custom_counts.data() + custom_at;
+            m.custom_totals[g - lo] = detail::count_custom_cells(p.call, instance, input, g, counts);
+            detail::merge_custom_totals<Layered>(totals, p.call, instance, v, g, counts, m.virtual_scratch.data());
+            if (p.declared)
+                totals.flags |= p.history_flags(v, input, g);
+        }
         if (totals.flags & (detail::k_graph_bad_row | detail::k_graph_bad_goal | detail::k_graph_bad_action_order |
                             detail::k_graph_bad_action_label | detail::k_graph_bad_layers |
                             detail::k_graph_bad_history | detail::k_graph_bad_constants |
@@ -337,8 +367,16 @@ void count_range(const FlatPass& p, u32 t)
             {
                 if (g < m.omitted)
                 {
+                    // the history steps of a declared history are named like the built-in ones
+                    detail::RowInput named = input;
+                    detail::RowLayers full;
+                    if (p.declared && detail::bind_layers(p.source, g, full))
+                    {
+                        named.layers = &full;
+                        p.bind_levels(v, named, full, m.effective);
+                    }
                     m.omitted = g;
-                    m.omitted_fault = detail::omitted_input_fault(p.context, instance, input, "row " + std::to_string(g));
+                    m.omitted_fault = detail::omitted_input_fault(p.context, instance, named, "row " + std::to_string(g));
                 }
             }
             else
@@ -358,19 +396,16 @@ void count_range(const FlatPass& p, u32 t)
         if constexpr (Custom)
         {
             const detail::CustomCells custom = detail::custom_cells(p.call.custom, instance);
-            const usize at = m.custom_counts.size();
-            m.custom_counts.resize(at + custom.count);
-            const detail::CustomTotals sizes =
-                detail::count_custom_cells(p.call, instance, input, g, m.custom_counts.data() + at);
-            m.custom_totals[g - lo] = sizes;
+            const detail::CustomTotals& sizes = m.custom_totals[g - lo];
             m.entities = detail::add_saturated(m.entities, sizes.entities);
             m.tuples = detail::add_saturated(m.tuples, sizes.tuples);
             m.args = detail::add_saturated(m.args, sizes.args);
+            m.targets += sizes.targets;
             for (u32 k = 0; k < p.call.num_collections; ++k)
                 m.collection_totals[k] += detail::sequence_window(p.call.inputs[p.call.collections[k].input], g).used;
             if (p.relation_major)
                 for (u32 i = 0; i < custom.count; ++i)
-                    m.tally[custom.cells[i].relation] += m.custom_counts[at + i];
+                    m.tally[custom.cells[i].relation] += m.custom_counts[custom_at + i];
         }
     }
 }

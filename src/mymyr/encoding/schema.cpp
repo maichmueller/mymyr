@@ -5,6 +5,7 @@
 #include "mymyr/task/task.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
@@ -1162,8 +1163,19 @@ std::shared_ptr<const EncodingSchema> EncodingSchema::empty(const DomainSignatur
     return schema;
 }
 
+namespace
+{
+std::atomic<HistoryExecution> g_history_execution{HistoryExecution::Native};
+}
+
+void set_history_execution(HistoryExecution execution) noexcept { g_history_execution.store(execution); }
+HistoryExecution history_execution() noexcept { return g_history_execution.load(); }
+
 void require_executor(const EncodingSchema& schema, std::string_view executor)
 {
+    if (!schema.custom() && schema.options().history && history_execution() == HistoryExecution::Declarations)
+        invalid("encoding a preset's history as declarations needs the " + std::string(executor) +
+                " executor of relation definitions, which this build does not have: run the history natively");
     if (!schema.custom())
         return;
     std::string first;

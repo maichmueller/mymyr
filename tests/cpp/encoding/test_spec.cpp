@@ -131,7 +131,7 @@ TEST(EncodingSpec, DeclarationsAreCheckedWhenTheyAreMade)
     expect_refused([&] { (void)spec.entities("other_step", trace, other_trace.source_index()); },
                    "must be of its own sequence");
     expect_refused([&] { (void)trace.pairs(1, 1); }, "two different positions");
-    expect_refused([&] { (void)trace.pairs(0, 3); }, "of 'trace'");
+    EXPECT_NO_THROW((void)trace.pairs(0, 3));  // past the retained window: a relation without pairs
     expect_refused([&] { (void)spec.sequence("empty", 0); }, "retains at least one item");
     expect_refused([&] { (void)trace.field("offsets"); }, "other than 'offsets' and 'entity'");
     (void)trace.field("dt");

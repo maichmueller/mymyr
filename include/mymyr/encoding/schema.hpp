@@ -264,6 +264,18 @@ struct BoundRelation
                                                         const FlatOptions& options, const EncodingSchema& schema,
                                                         std::span<const CustomCollection> collections);
 
+/// How the history relations of a schema without a definition of its own run: the built-in history cells, or the
+/// declarations of EncodingSpec::preset_history on the executor of relation definitions (on the CPU, for flat batches
+/// of the relation arrays with repeated statics and no numeric relations; other schemas keep the built-in cells). Both
+/// give the same batches. The choice is process-wide and read when an encoding context is created.
+enum class HistoryExecution : u8
+{
+    Native,
+    Declarations,
+};
+void set_history_execution(HistoryExecution execution) noexcept;
+[[nodiscard]] HistoryExecution history_execution() noexcept;
+
 /// Throws std::invalid_argument for a custom schema (EncodingSchema::custom) on an executor without relation definitions
 /// (`executor`: the CUDA or the JAX one; the CPU encoder executes them). The message names the executor and the
 /// schema's first custom relation.

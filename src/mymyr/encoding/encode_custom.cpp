@@ -74,7 +74,7 @@ void fill_custom_range(const FlatPass& p, const FlatBuffers& b, const std::vecto
         entity += totals.entities + sizes.entities;
         tuple += totals.tuples + sizes.tuples;
         arg += totals.args + sizes.args;
-        target += totals.targets;
+        target += totals.targets + sizes.targets;
         if constexpr (Layered)
             history += totals.history_steps;
     };
@@ -146,16 +146,57 @@ void fill_custom_range(const FlatPass& p, const FlatBuffers& b, const std::vecto
 }
 }  // namespace
 
+namespace
+{
+/// The sequence `history` of a declared history (EncodingSpec::preset_history) over the call's history: its steps are
+/// the items, all of them valid without counts, with the fields dt, observed (the masks) and taken (the actions).
+void bind_history(const SpecProgram& program, const EncodeInput& in, EncodeScratch::Impl& s)
+{
+    const HistoryInput& h = in.history;
+    const SpecProgram::Input& input = program.inputs.front();
+    detail::InputView& v = s.inputs.front();
+    v.kind = detail::k_input_sequence;
+    v.keep_last = input.keep_last;
+    v.num_fields = static_cast<u32>(input.fields.size());
+    v.extent = h.masks.layers;
+    if (h.count)
+        v.count = h.count;
+    else
+    {
+        s.history_count.assign(in.states.rows, static_cast<i32>(h.masks.layers));
+        v.count = s.history_count.data();
+    }
+    s.history_fields.assign(input.fields.size(), nullptr);
+    for (usize f = 0; f < input.fields.size(); ++f)
+        if (input.fields[f].name == "dt")
+            s.history_fields[f] = h.dt;
+    v.fields = s.history_fields.data();
+    v.masks = h.masks;
+    v.schema = h.action_schema;
+    v.binding = h.action_binding;
+    v.binding_width = h.action_width;
+}
+}  // namespace
+
 void bind_inputs(const EncodingContext& context, const EncodeInput& in, EncodeScratch::Impl& s)
 {
-    const EncodingSchema& schema = context.schema();
-    const SpecProgram& program = *schema.spec();
+    const SpecProgram& program = *context.program();
     const u32 n = static_cast<u32>(program.inputs.size());
-    if (in.num_inputs != n || (n != 0 && !in.inputs))
-        invalid("the definition has " + std::to_string(n) + " inputs, the call gives " + std::to_string(in.num_inputs) +
-                (n != 0 && !in.inputs ? " and no array of them" : ""));
-    s.inputs.assign(n, detail::InputView{});
-    for (u32 k = 0; k < n; ++k)
+    if (context.declares_history())
+    {
+        if (in.inputs || in.num_inputs)
+            invalid("inputs are given, but the schema binds no relation definition with inputs");
+        s.inputs.assign(n, detail::InputView{});
+        bind_history(program, in, s);
+    }
+    else
+    {
+        if (in.num_inputs != n || (n != 0 && !in.inputs))
+            invalid("the definition has " + std::to_string(n) + " inputs, the call gives " +
+                    std::to_string(in.num_inputs) + (n != 0 && !in.inputs ? " and no array of them" : ""));
+        s.inputs.assign(n, detail::InputView{});
+    }
+    for (u32 k = 0; k < n && !context.declares_history(); ++k)
     {
         const SpecProgram::Input& input = program.inputs[k];
         const InputArrays& a = in.inputs[k];
@@ -195,11 +236,33 @@ void bind_inputs(const EncodingContext& context, const EncodeInput& in, EncodeSc
                 invalid(name + " has fields or heads but no count");
             if (present && a.items != 0 && !input.fields.empty())
             {
-                if (!a.fields)
+                const auto i32_field = [](const SpecProgram::Field& f) { return f.type == FieldType::I32; };
+                if (!a.fields && std::ranges::any_of(input.fields, i32_field))
                     invalid(name + " has " + std::to_string(a.items) + " items but no fields");
                 for (usize f = 0; f < input.fields.size(); ++f)
-                    if (!a.fields[f])
-                        invalid("the field '" + input.fields[f].name + "' of " + name + " is null");
+                {
+                    const std::string field = "the field '" + input.fields[f].name + "' of " + name;
+                    switch (input.fields[f].type)
+                    {
+                    case FieldType::I32:
+                        if (!a.fields[f])
+                            invalid(field + " is null");
+                        break;
+                    case FieldType::SignedMasks:
+                        if (!a.masks.pos || !a.masks.neg)
+                            invalid(field + " needs its positive and negative masks");
+                        if ((a.masks.derived_pos == nullptr) != (a.masks.derived_neg == nullptr))
+                            invalid(field + " needs both derived masks or neither");
+                        if (a.masks.stride < a.items * a.masks.words ||
+                            (a.masks.derived_pos && a.masks.derived_stride < a.items * a.masks.derived_words))
+                            invalid("the row stride of " + field + " is smaller than its items' words");
+                        break;
+                    case FieldType::TaggedBinding:
+                        if (!a.schema || (!a.binding && a.binding_width != 0))
+                            invalid(field + " needs its schemas and bindings");
+                        break;
+                    }
+                }
             }
             v.keep_last = input.keep_last;
             v.num_fields = static_cast<u32>(input.fields.size());
@@ -207,6 +270,13 @@ void bind_inputs(const EncodingContext& context, const EncodeInput& in, EncodeSc
             v.head = a.head;
             v.fields = a.fields;
             v.extent = a.items;
+            if (present && a.items != 0)
+            {
+                v.masks = a.masks;
+                v.schema = a.schema;
+                v.binding = a.binding;
+                v.binding_width = a.binding_width;
+            }
             break;
         }
     }
@@ -220,8 +290,9 @@ void bind_inputs(const EncodingContext& context, const EncodeInput& in, EncodeSc
     for (u32 k = 0; k < c; ++k)
     {
         const SpecProgram::Collection& collection = program.collections[k];
-        s.collections[k] = {collection.input, schema.custom_collections()[k].entity_role,
-                            static_cast<u32>(collection.fields.size()), s.collection_fields.data() + at};
+        s.collections[k] = {collection.input, context.custom_collections()[k].entity_role,
+                            static_cast<u32>(collection.fields.size()), s.collection_fields.data() + at,
+                            collection.history ? 1u : 0u};
         at += static_cast<u32>(collection.fields.size());
     }
     s.call = {context.custom_view(), s.inputs.data(), n, s.collections.data(), c};
@@ -242,7 +313,22 @@ std::string input_fault_text(const SpecProgram& program, const detail::SpecCall&
         case detail::InputFault::Valid: continue;
         case detail::InputFault::NarrowWords:
             return name + " has " + std::to_string(in.extent) + " words, its instance needs " + std::to_string(v.words);
-        case detail::InputFault::ForeignBits: return name + " sets an atom bit its instance does not have";
+        case detail::InputFault::ForeignBits:
+            if (in.kind == detail::k_input_sequence)
+                return name + ", item " + std::to_string(row) + ", sets an atom bit its instance does not have";
+            return name + " sets an atom bit its instance does not have";
+        case detail::InputFault::NarrowMasks:
+            return name + " has masks of " + std::to_string(in.masks.words) + " words (" +
+                   std::to_string(in.masks.derived_words) + " derived), its instance needs " +
+                   std::to_string(v.words) + " (" + std::to_string(v.derived_words) + " derived)";
+        case detail::InputFault::BadAction:
+        {
+            const u64 slot = in.head ? (static_cast<u64>(in.head[g]) + row) % in.extent : row;
+            return name + ", item " + std::to_string(row) + ", has the action of schema " +
+                   std::to_string(in.schema[g * in.extent + slot]) +
+                   ": not one of the table's schemas, or a binding that is not its instance's objects up to the "
+                   "schema's arity and -1 past it";
+        }
         case detail::InputFault::BadCount:
             return name + " has the count " + std::to_string(in.count[g]) + ", outside [0, " +
                    std::to_string(in.extent) + "]";
@@ -270,10 +356,19 @@ void fill_custom(const FlatPass& p, const FlatBuffers& work, const FlatBuffers& 
 {
     const auto fill = [&]<class I>(I)
     {
+        // a preset's history steps write the history arrays, the definition's collections their own
         std::vector<CollectionOut<I>> collections(p.call.num_collections);
-        for (u32 k = 0; k < p.call.num_collections; ++k)
-            collections[k] = {static_cast<I*>(out.collections[k].offsets), static_cast<I*>(out.collections[k].entity),
-                              out.collections[k].fields};
+        i32* const history_dt[1] = {out.history_dt};
+        for (u32 k = 0, own = 0; k < p.call.num_collections; ++k)
+            if (p.call.collections[k].history)
+                collections[k] = {static_cast<I*>(out.history_offsets), static_cast<I*>(out.history_entity),
+                                  history_dt};
+            else
+            {
+                collections[k] = {static_cast<I*>(out.collections[own].offsets),
+                                  static_cast<I*>(out.collections[own].entity), out.collections[own].fields};
+                ++own;
+            }
         run(pool, p.members,
             [&p, &work, &collections](u32 t)
             {
