@@ -43,6 +43,8 @@
 // time over the time of the encode (us_per_state or us_per_graph), and hgraph_full_us_per_state the view together with
 // every edge type's row 0 and every node type's ptr written (what a consumer that asks for all of them pays). They are
 // null otherwise, and with shared statics, which the view does not take.
+// history_execution = native|declarations (argv[20]) runs the history relations of the preset by its built-in cells
+// (the default) or as the declarations of EncodingSpec::preset_history.
 
 #include "mymyr/encoding/encoder.hpp"
 #include "mymyr/encoding/hgraph.hpp"
@@ -504,6 +506,11 @@ int main(int argc, char** argv)
             throw std::invalid_argument("subgoals must be at most 3 and needs goals on or targets");
         options.max_goal_level = levels;
         options.history = steps > 0;
+        const std::string history_execution = argc > 20 ? argv[20] : "native";
+        if (history_execution == "declarations")
+            encoding::set_history_execution(encoding::HistoryExecution::Declarations);
+        else if (history_execution != "native")
+            throw std::invalid_argument("history_execution must be native or declarations");
         if (goals == "targets" && levels)
             options.targets.insert(encoding::TargetSource::Subgoal);
         if (goals == "targets" && steps)
