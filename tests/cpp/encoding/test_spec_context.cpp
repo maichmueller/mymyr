@@ -105,7 +105,8 @@ TEST(EncodingSpecContext, CustomCellsAndTheTraversalFollowThePublicRelationIds)
     EXPECT_NE(context.arrays().find("custom_cells"), nullptr);
     const auto legacy = FlatEncoder::create(table, test::encoder_options());
     EXPECT_EQ(legacy->context().arrays().find("custom_cells"), nullptr);
-    EXPECT_EQ(legacy->context().arrays().arrays().size() + 4, context.arrays().arrays().size());
+    // custom_inst, custom_cells, custom_slots, custom_traversal, custom_inputs, custom_collections and custom_fields
+    EXPECT_EQ(legacy->context().arrays().arrays().size() + 7, context.arrays().arrays().size());
 
     const std::vector<lanes::CustomCell> cells = custom_cells(context, 0);
     ASSERT_EQ(cells.size(), 4u);
