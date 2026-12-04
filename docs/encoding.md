@@ -1605,7 +1605,7 @@ assert not fixed.sizes["overflow"]                       # explicitly reads devi
 | Supplied action labels and action targets | Yes, relational output on classical tables | Refused |
 | Horizons, rooted horizons, transitions | Yes, classical relational output | Refused |
 | HGraph view | Relation-major batches, created outside capture | View a host or torch batch |
-| Relation definitions (`spec=`), their inputs (`inputs=`) and relation / collection views | Yes: exact, capacity and captured calls; refused by device row streams and collation | Refused |
+| Relation definitions (`spec=`), their inputs (`inputs=`) and relation / collection views | Yes: exact, capacity and captured calls, and the op `mymyr::encode_flat_v2`; refused by device row streams and collation | Yes, through `mymyr_encode_flat_v2`; no action rows |
 
 [Action inputs](#actions), [subgoals](#subgoals), [history](#history) and [horizons](#horizons-on-the-device) use
 their host forms with device arrays. Missing derived words are evaluated on the encoding stream when needed. Supply
@@ -1750,6 +1750,65 @@ successors before the drop than `successors`, which defaults to `M`; bit 1: an i
 contiguous and zero past `offsets[N]`. Pass the rows to `encode_flat` as `action_parent`, `action_schema`,
 `action_binding`, `action_offsets`, `action_index` and `action_status`.
 
+#### The call of a relation definition
+
+An encoder with a relation definition (`spec=`) encodes inside torch through its own op, which takes the operands of
+the encoder's call as one list, on CPU or CUDA tensors:
+
+```text
+torch.ops.mymyr.encode_flat_v2(encoder, operands, capacities, threads=1) -> list[Tensor]
+```
+
+`operands` holds one tensor or `None` per operand of `encoder.signature["operands"]` (the states, task ids, derived
+words, goal, subgoal and history masks and expansion rows, then the definition's inputs by name: the state words of a
+`state_words` input, an object rows' `count` and `objects`, a sequence's `count`, ring `head` and fields), then the
+live rows (int64 `[1]`, or `None` for all rows). Which operands are given selects the variant of the call, and a given
+operand may be empty; `encoding.call_signature(encoder, present)` lists a variant's operands and results with their
+dtypes and symbolic extents (the version 2 call signature that the JAX target shares). Word operands are the int64 bit
+patterns of the u64 words, the others int32. `capacities` are entities, args, targets and history, then one per
+collection of the definition in its order. The results are the arrays the schema stores in the order of the batch,
+each collection's offsets, entity ids and fields, then `sizes` (int64: entities, tuples, args, targets, history, the
+status flags, then the entities of each collection); `DeviceFlatBatch.from_call(encoder, outputs, entity_capacity=None,
+live=None)` wraps them in a batch of their device.
+
+On CUDA the first call of a shape prepares it (outside any capture), and every call runs the prepared encode on torch's
+current stream with a scratch tensor of its own; on the CPU the op runs the host encoder (`threads` workers). Either
+way the results equal the CPU executor's capacity form byte for byte: a batch past a capacity, past its index type or
+with an invalid row is zero but for `sizes`, which then holds the sizes of its valid rows (an invalid row counts as an
+empty graph) with the flag 4. The fake implementation derives the shapes from the signature, so
+`torch.compile(fullgraph=True)` traces the op, and a CUDA graph captures it once its shape has been called. A launch
+passes the addresses of the definition's input and collection arrays by value, at most 64 of them: the device encoder
+refuses a definition with more.
+
+```python needs-torch
+import torch
+import mymyr.rl.torch as rt
+
+walk_task = mymyr.Task.from_text("tests/data/tasks/gripper__prob05.txt")
+spec = encoding.EncodingSpec()
+trace = spec.input.sequence("trace", keep_last=2)
+step = spec.entities("step", each=trace, ref=trace.source_index, fields={"dt": trace.field("dt")})
+pair = trace.pairs(0, 1)
+spec.relation("next_step", each=pair, slots=(step[pair.left], step[pair.right]))
+spec_encoder = encoding.FlatRelationEncoder(walk_task, spec=spec)
+words = np.asarray(walk_task.encode([walk_task.initial_state]))   # uint64 [1, W]
+count, dt = np.array([3], np.int32), np.array([[7, 5, 2]], np.int32)
+
+names = [operand["name"] for operand in spec_encoder.signature["operands"]]
+operands = [None] * (len(names) + 1)                            # the logical operands, then the live rows
+operands[names.index("states")] = torch.from_numpy(words.view(np.int64))
+operands[names.index("trace.count")] = torch.from_numpy(count)
+operands[names.index("trace.dt")] = torch.from_numpy(dt)
+handle = rt.register(spec_encoder)
+outputs = torch.ops.mymyr.encode_flat_v2(handle, operands, [64, 256, 0, 0, 8])  # entities, args, targets, history, step
+call_batch = encoding.DeviceFlatBatch.from_call(spec_encoder, outputs)
+host_batch = spec_encoder.encode(words, inputs={trace: {"count": count, "dt": dt}},
+                                 capacities=dict(graphs=1, entities=64, args=256, collections={step: 8}))
+assert call_batch.as_dict("numpy")["step_dt"].tolist() == host_batch.as_dict()["step_dt"].tolist()
+assert call_batch.as_dict("numpy")["step_dt"][:2].tolist() == [5, 2]   # the two newest steps
+rt.unregister(handle)
+```
+
 ### Device row streams and collation
 
 `encoder.device_stream(capacity, device=..., goals=False, derived=False, derived_goals=False, constant_literals=0,
@@ -1854,6 +1913,11 @@ the successors before `drop_noops=True` drops the no-op rows (default: the same 
 when it does on a device.
 Device suites accept Simple output as well as relations, but refuse horizon and transition schemas; encode those
 with a separate view per domain.
+A suite of a relation definition (`SuiteEncoder(suite, spec=spec)`, the definition bound to every domain) takes its
+inputs with the rows: `inputs={input handle or name: arrays}` over the rows of the call, each array's leading axis the
+rows (on the host or on the device, like the states), and each domain's encoder reads its rows' share: exact calls the
+domain's rows, capacity calls the live rows at the front (their inputs moved with them), whose collections take their
+capacities from `capacities[d]["collections"]`.
 
 [`StateRows` and `EncodingCollate`](datasets.md#training-data-encoded-on-load) use this path for resident datasets.
 [`BatchedEnv`](rl.md#encoded-observations) returns the corresponding domain batches with `domain`/`index` mappings;
@@ -1863,7 +1927,7 @@ one-domain observations.
 ## Encoding inside JAX
 
 `mymyr.encoding.jax.encode(encoder, states, task_ids=None, *, derived=None, goals=None, subgoals=None, history=None,
-capacities=None, threads=1, live=None)` is
+capacities=None, threads=1, live=None, inputs=None)` is
 `encoder.encode` as the XLA FFI target `mymyr_encode_flat`, so a jitted function, a `lax.scan` body or a `jax.vmap`
 can encode states. On the CPU the target runs the host encoder, on CUDA the device kernels on XLA's stream; both return
 the arrays of the host encoder's capacity form bit for bit, so a function gives the same batch wherever it runs. It
@@ -1933,6 +1997,18 @@ assert np.array_equal(np.asarray(jax_batch.history_dt), host.history_dt)
   including subgoal layers and history; per-graph entries beyond it and variable output tails are zero.
   `device_graphs` retains the live scalar. Array properties and byte reports keep capacity shapes without a host
   read; `num_graphs` and compact `as_dict()` read the count.
+- **Relation definitions.** An encoder with a relation definition (`spec=`) encodes through the target
+  `mymyr_encode_flat_v2`, whose operands and results are those of the encoder's call (`encoding.call_signature`, the
+  version 2 signature of the torch op `mymyr::encode_flat_v2`): the rows, task ids, derived words, goal and history
+  masks as above, and the definition's inputs, `inputs={input handle or name: arrays}` in the forms of
+  `encoder.encode` (state words as halves `[N, 2 W]` or 64-bit words, counts, objects and fields int32, a sequence as
+  `{"count": ..., field: ...}` oldest first or as a `SequenceRing`). The capacities add `collections` (each collection's
+  capacity by name or handle); the batch holds each collection's arrays (`batch.step_offsets`, ...) and its
+  `device_sizes` a size word per collection after the six of the base arrays. The variant (which optional operands a
+  call passes), the capacities and the encoder's handle are static attributes of the call, so every variant and shape
+  compiles its own call, and a compiled call holds its encoder like the target above. Live rows, `lax.scan`,
+  `jax.vmap` and the invalid-row rule are as above; expansion rows (`actions=`) are refused, and so, where mymyr has
+  the CUDA backend, is a definition whose inputs and collections pass more than the 64 arrays of one launch.
 - **`JaxFlatBatch`** is a pytree with the arrays of `FlatBatch` under the same names, dtypes and shapes (an array the
   schema does not store raises `AttributeError`), `num_graphs`, `num_relations`, `schema`, `implicit_entities`,
   `nbytes`, `nbytes_by_array` and
