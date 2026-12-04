@@ -16,7 +16,7 @@ namespace
 /// Pass two of a member for a custom schema: like fill_range, with each graph's native and custom cells written in one
 /// traversal (fill_graph_custom) and its collections' entities and arrays. Relation-major, the offsets of a tile's
 /// segments are scanned from the counts of both kinds of cells before the tile's graphs are filled.
-template<class I, bool Layered, bool Lanes>
+template<class I, bool Layered, bool Lanes, bool Lean = false>
 void fill_custom_range(const FlatPass& p, const FlatBuffers& b, const std::vector<CollectionOut<I>>& collections, u32 t)
 {
     const auto [lo, hi] = ThreadPool::slice(p.graphs, t, p.members);
@@ -48,8 +48,86 @@ void fill_custom_range(const FlatPass& p, const FlatBuffers& b, const std::vecto
     InstanceViews views(p.view);
     // fills graph g from its native and custom cell counts; `custom`: the graph has a custom part (CustomTotals::present;
     // the counts may be null when no graph of the call has a cell)
+    const u32 R = p.R;
+    // a lean schema's graph: its objects, collections and custom cells, the empty segments between them
+    const auto fill_lean = [&](u64 g, const u32* custom_counts, bool custom)
+    {
+        const u32 instance = p.instance_of(g);
+        const detail::InstanceView& v = views.of(instance);
+        const detail::GraphTotals& totals = m.totals[g - lo];
+        const detail::CustomTotals& sizes = m.custom_totals[g - lo];
+        const detail::RowInput row{p.in.states.row(g), p.derived_of(g, v)};
+        entity_offsets[g] = static_cast<I>(entity);
+        b.task_ids[g] = p.in.task_ids ? p.in.task_ids[g] : 0;
+        detail::fill_entities<I>(v, row, false, g, entity, target, out);
+        I* counts = out.relation_counts ? out.relation_counts + g * R : nullptr;
+        I* offsets = out.relation_offsets + g * R;
+        I* arg_offsets = out.relation_arg_offsets + g * R;
+        u32 r = 0;
+        u64 tuples = tuple, args = arg;  // graph-major: the next cell's first tuple and argument
+        // the segments from r up to `relation` are empty
+        const auto gap = [&](u32 relation)
+        {
+            for (; r < relation; ++r)
+            {
+                if (!p.relation_major)
+                {
+                    offsets[r] = static_cast<I>(tuples);
+                    arg_offsets[r] = static_cast<I>(args);
+                }
+                if (counts)
+                    counts[r] = static_cast<I>(0);
+            }
+        };
+        if (!custom)
+        {
+            for (u32 k = 0; k < p.call.num_collections; ++k)
+                collections[k].offsets[g] = static_cast<I>(m.collection_run[k]);
+        }
+        else
+        {
+            (void)detail::fill_collections<I>(p.call, g, g, entity + totals.entities, 0, collections.data(),
+                                              m.collection_run.data(), m.collection_base.data(), out);
+            const detail::CustomCells cells = detail::custom_cells(p.call.custom, instance);
+            for (u32 i = 0; i < cells.count; ++i)
+            {
+                if (custom_counts[i] == 0u)
+                    continue;
+                const detail::CustomCell& c = cells.cells[i];
+                gap(c.relation);
+                I* dst;
+                if (p.relation_major)
+                    dst = out.relation_args +
+                          static_cast<u64>(out.relation_arg_offsets[static_cast<u64>(c.relation) * p.graphs + g]);
+                else
+                {
+                    offsets[c.relation] = static_cast<I>(tuples);
+                    arg_offsets[c.relation] = static_cast<I>(args);
+                    dst = out.relation_args + args;
+                }
+                const u32 n = detail::fill_custom_cell<I>(c, p.call.custom.slots + c.projection, v, row, p.call.inputs, g,
+                                                          entity, m.collection_base.data(), dst);
+                if (counts)
+                    counts[c.relation] = static_cast<I>(n);
+                tuples += n;
+                args += static_cast<u64>(n) * c.arity;
+                r = c.relation + 1u;
+            }
+        }
+        gap(R);
+        entity += totals.entities + sizes.entities;
+        tuple += totals.tuples + sizes.tuples;
+        arg += totals.args + sizes.args;
+        target += totals.targets + sizes.targets;
+    };
     auto fill_one = [&](u64 g, const u32* native_counts, const u32* custom_counts, bool custom)
     {
+        if constexpr (Lean)
+        {
+            (void)native_counts;
+            fill_lean(g, custom_counts, custom);
+            return;
+        }
         const u32 instance = p.instance_of(g);
         const detail::InstanceView& v = views.of(instance);
         const detail::GraphTotals& totals = m.totals[g - lo];
@@ -116,7 +194,6 @@ void fill_custom_range(const FlatPass& p, const FlatBuffers& b, const std::vecto
             fill_next(g);
         return;
     }
-    const u32 R = p.R;
     I* relation_offsets = out.relation_offsets;
     I* relation_arg_offsets = out.relation_arg_offsets;
     m.run_tuples = m.start_tuples;
@@ -368,9 +445,122 @@ std::string input_fault_text(const SpecProgram& program, const detail::SpecCall&
     return "the inputs of row " + std::to_string(g) + " are invalid";
 }
 
+bool FlatPass::lean_custom(const FlatPass& p)
+{
+    const EncodingSchema& schema = p.context.schema();
+    if (p.declared || p.layered || p.lanes || p.simple || p.evaluate || p.view.num_virtual != 0 || p.starts_stride ||
+        p.in.actions || p.in.goal_pos || p.in.goal_derived_pos || p.in.slot_map || p.in.slot_maps ||
+        schema.has_goal_complete() || schema.has_targets() || schema.has_history())
+        return false;
+    for (u32 k = 0; k < p.call.num_collections; ++k)
+        if (p.call.collections[k].history)
+            return false;
+    for (u32 instance = 0; instance < p.view.num_instances; ++instance)
+    {
+        const detail::InstanceView v = detail::instance_view(p.view, instance);
+        if (detail::cell_list(v, false, false).count != 0)
+            return false;
+        const detail::CustomCells cells = detail::custom_cells(p.call.custom, instance);
+        const detail::CustomCellInfo* infos = p.call.custom.info + (cells.cells - p.call.custom.cells);
+        for (u32 i = 0; i < cells.count; ++i)
+            if (detail::is_item_op(cells.cells[i].op) || infos[i].target_group != detail::k_no_target_group ||
+                (infos[i].flags & detail::k_cell_auxiliary) != 0u)
+                return false;
+    }
+    return true;
+}
+
+void count_lean_range(const FlatPass& p, u32 t)
+{
+    const auto [lo, hi] = ThreadPool::slice(p.graphs, t, p.members);
+    Member& m = p.s.members[t];
+    m.totals.assign(hi - lo, detail::GraphTotals{});
+    m.entities = m.tuples = m.args = m.targets = m.history = m.numeric = 0;
+    m.bad_id = m.narrow = m.bad_bits = m.narrow_goal = m.bad_goal_bits = m.bad_constants = k_none;
+    m.narrow_subgoals = m.bad_subgoal_bits = m.narrow_history = m.bad_history_bits = m.bad_history_count = k_none;
+    m.bad_history_action = k_none;
+    m.bad_slice = m.bad_action_order = m.bad_action_label = m.omitted = k_none;
+    m.custom_totals.assign(hi - lo, detail::CustomTotals{0, 0, 0, 0, 0});
+    m.collection_totals.assign(p.call.num_collections, 0);
+    m.bad_input = k_none;
+    if (p.relation_major)
+        m.tally.assign(p.R, 0);
+    // room for the custom counts of every graph, cut to the used entries at the end
+    u32 most = 0;
+    for (u32 instance = 0; instance < p.view.num_instances; ++instance)
+        most = std::max(most, detail::custom_cells(p.call.custom, instance).count);
+    m.cell_counts.resize((hi - lo) * most);
+    u64 used = 0;
+    InstanceViews views(p.view);
+    for (u64 g = lo; g < hi; ++g)
+    {
+        const i32 id = p.in.task_ids ? p.in.task_ids[g] : 0;
+        if (id < 0 || static_cast<u32>(id) >= p.view.num_instances)
+        {
+            m.bad_id = std::min(m.bad_id, g);
+            continue;
+        }
+        const u32 instance = static_cast<u32>(id);
+        const detail::InstanceView& v = views.of(instance);
+        if (detail::row_validity(v, p.in.states.words, false, 0, false, 0) != detail::RowValidity::Valid)
+        {
+            m.narrow = std::min(m.narrow, g);
+            continue;
+        }
+        if (refuse_inputs(p.call, v, g))
+        {
+            m.bad_input = std::min(m.bad_input, g);
+            continue;
+        }
+        const detail::RowInput input{p.in.states.row(g), p.derived_of(g, v)};
+        detail::GraphTotals& totals = m.totals[g - lo];
+        totals = detail::empty_totals();
+        detail::finish_totals<false>(totals, v, input);
+        const bool custom_empty = detail::custom_graph_empty(p.call, g);
+        const detail::CustomCells custom =
+            custom_empty ? detail::CustomCells{nullptr, 0u, 0u} : detail::custom_cells(p.call.custom, instance);
+        u32* counts = m.cell_counts.data() + used;
+        if (!custom_empty)
+        {
+            detail::BoundItems bound;
+            bound.input = detail::k_unbound;
+            m.custom_totals[g - lo] =
+                detail::count_custom_graph<false>(totals, p.call, instance, v, input, g, counts, nullptr, bound);
+            used += custom.count;
+        }
+        if (totals.flags & (detail::k_graph_bad_row | detail::k_graph_omitted_literal))
+        {
+            if (totals.flags & detail::k_graph_bad_row)
+                m.bad_bits = std::min(m.bad_bits, g);
+            else if (g < m.omitted)
+            {
+                m.omitted = g;
+                m.omitted_fault = detail::omitted_input_fault(p.context, instance, input, "row " + std::to_string(g));
+            }
+            continue;
+        }
+        m.entities += totals.entities;
+        if (custom_empty)
+            continue;
+        const detail::CustomTotals& sizes = m.custom_totals[g - lo];
+        m.entities = detail::add_saturated(m.entities, sizes.entities);
+        m.tuples = detail::add_saturated(m.tuples, sizes.tuples);
+        m.args = detail::add_saturated(m.args, sizes.args);
+        m.targets += sizes.targets;
+        for (u32 k = 0; k < p.call.num_collections; ++k)
+            m.collection_totals[k] += detail::sequence_window(p.call.inputs[p.call.collections[k].input], g).used;
+        if (p.relation_major)
+            for (u32 i = 0; i < custom.count; ++i)
+                m.tally[custom.cells[i].relation] += counts[i];
+    }
+    m.cell_counts.resize(used);
+}
+
 void count_custom_range(const FlatPass& p, u32 t)
 {
-    if (p.lanes)
+    if (p.lean)
+        count_lean_range(p, t);
+    else if (p.lanes)
         p.layered ? count_range<true, true, true>(p, t) : count_range<false, true, true>(p, t);
     else
         p.layered ? count_range<true, false, true>(p, t) : count_range<false, false, true>(p, t);
@@ -396,7 +586,9 @@ void fill_custom(const FlatPass& p, const FlatBuffers& work, const FlatBuffers& 
         run(pool, p.members,
             [&p, &work, &collections](u32 t)
             {
-                if (p.lanes)
+                if (p.lean)
+                    fill_custom_range<I, false, false, true>(p, work, collections, t);
+                else if (p.lanes)
                     p.layered ? fill_custom_range<I, true, true>(p, work, collections, t)
                               : fill_custom_range<I, false, true>(p, work, collections, t);
                 else

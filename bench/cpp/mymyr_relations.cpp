@@ -14,9 +14,8 @@
 // objects, clear_now = clear, proposed = the candidate rows and proposed_twice = each row's objects twice, a collection
 // `step` over the newest 8 items of the trace (entity_ref its logical position, fields act and dt) with step_item over
 // each step and next_step over each pair of successive steps. `facts`, `object-rows` and `sequence` keep their part.
-// --extra-relations E adds E
-// relations named after all of these over the objects of an optional input of object rows that no call gives (empty
-// cells: the dense [G, R] arrays of a larger catalog).
+// --extra-relations E adds E relations named after all of these over the objects of an optional input of object rows
+// that no call gives (empty cells: the dense [G, R] arrays of a larger catalog).
 //
 // Both encoders write the capacity form into buffers allocated once with the batch's exact sizes: the rows are
 // validated (task ids, object ids, counts and ring heads), counted, scanned and filled, on T threads. The default
