@@ -78,7 +78,7 @@ def test_handles_are_typed_and_belong_to_one_definition():
     spec, added = worked_example()
     assert isinstance(spec.input["previous"], encoding.StateWords)
     assert isinstance(spec.input["candidates"], encoding.ObjectRows)
-    assert isinstance(spec.input["trace"], encoding.Sequence)
+    assert isinstance(spec.input["trace"], encoding.SequenceInput)
     assert spec.input["trace"].keep_last == 4
     view = spec.handle("view", "(state.facts(on/2) - previous.facts(on/2))")
     assert isinstance(view, encoding.Facts) and view.predicate == "on" and view.arity == 2

@@ -271,11 +271,11 @@ void bind_encoding_spec(nb::module_& module)
         .def_prop_ro("right", &encoding::Pairs::right);
 
     nb::class_<encoding::EntityRefOf, SpecHandle>(
-        module, "EntityRef", "How a collection's entities reference their items (Sequence.source_index).")
+        module, "EntityRef", "How a collection's entities reference their items (SequenceInput.source_index).")
         .def_prop_ro("ref", [](const encoding::EntityRefOf&) { return std::string("source_index"); });
 
     nb::class_<encoding::Sequence, SpecHandle>(
-        module, "Sequence",
+        module, "SequenceInput",
         "An input sequence: count int32 [G] and one array [G, H] per field; the newest keep_last items of a row are "
         "retained, oldest first.")
         .def_prop_ro("keep_last", &encoding::Sequence::keep_last)
@@ -293,7 +293,7 @@ void bind_encoding_spec(nb::module_& module)
     nb::class_<encoding::Collection, SpecHandle>(
         module, "Collection",
         "Entities, one per retained item of a sequence, with exported fields. `collection[position]` is the slot of "
-        "the entity that `position` (Sequence.item, Pairs.left, Pairs.right) refers to.")
+        "the entity that `position` (SequenceInput.item, Pairs.left, Pairs.right) refers to.")
         .def("__getitem__", &encoding::Collection::operator[], "position"_a);
 
     nb::class_<encoding::RelationHandle, SpecHandle>(
@@ -390,7 +390,7 @@ void bind_encoding_spec(nb::module_& module)
                const nb::typed<nb::object, std::variant<encoding::Slots, std::vector<encoding::Slots>>>& slots)
             { return self.relation(name, each, slots_of(slots)); },
             "name"_a, nb::kw_only(), "each"_a, "slots"_a,
-            "Declares the relation `name` with one tuple per item of `each` (Facts, ObjectRows, Sequence or Pairs) and "
+            "Declares the relation `name` with one tuple per item of `each` (Facts, ObjectRows, SequenceInput or Pairs) and "
             "the slots `slots` (Slots or a sequence of Slots, made of the objects of each's items and the entities its "
             "positions refer to).")
         .def(
