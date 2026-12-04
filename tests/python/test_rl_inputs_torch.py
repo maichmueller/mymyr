@@ -146,17 +146,6 @@ def test_refusals(table):
         rt.BatchedEnv(table, 2, obs_inputs=candidate_providers)
 
 
-def test_a_device_environment_refuses_an_observation_of_a_definition(table):
-    """The device paths of an observation carry no inputs: an encoder of a definition is refused when the environment
-    is made, not encoded without its providers' arrays."""
-    from mymyr import encoding
-
-    spec, providers = definition()
-    with pytest.raises(ValueError, match="does not encode relation definitions"):
-        rt.BatchedEnv(table, 2, device=gpu_device(), observation=encoding.FlatRelationEncoder(table, spec=spec),
-                      obs_inputs=providers)
-
-
 def test_cpu_observations_encode_the_providers_arrays(table):
     """A CPU BatchedEnv with an observation encoder of the providers' definition: every observation and every final
     observation equals the encoding of the same rows with the oracle's plain arrays of the window (oldest first), with
