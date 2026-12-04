@@ -205,9 +205,11 @@ def test_randomized_batches_match_the_oracle(table, physical, seed):
         for ring in (False, True):
             rows = random_rows(table, rng, 9, H, K, picks=rng.random() < 0.5)
             ids = np.array([r["instance"] for r in rows], np.int32)
-            batch = encoder.encode([r["state"] for r in rows], task_ids=ids,
-                                   inputs=call_inputs(h, rows, H, K, ring, width))
+            states, inputs = [r["state"] for r in rows], call_inputs(h, rows, H, K, ring, width)
+            batch = encoder.encode(states, task_ids=ids, inputs=inputs)
             assert decoded(batch) == oracle(rows), (H, K, ring)
+            threaded = encoder.encode(states, task_ids=ids, inputs=inputs, threads=4)  # graph ranges per worker
+            assert decoded(threaded) == decoded(batch), (H, K, ring)
 
 
 def test_the_relations_of_a_preset_keep_their_tuples_beside_the_definitions(table):
