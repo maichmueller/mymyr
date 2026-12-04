@@ -14,7 +14,7 @@ __device__ bool structured_row(const EncodeParams& p, u64 g, RowView& r, ed::Hor
         const auto& a = p.actions;
         const i32 first = a.offsets[g], last = a.offsets[g + 1];
         if (a.offsets[0] != 0 || first < 0 || last < first || u64(last) > a.capacity ||
-            (a.overflow && *a.overflow))
+            (a.status && *a.status))
             return false;
         r.in.actions = {a.schema ? a.schema + first : nullptr,
                         a.binding ? a.binding + u64(first) * a.label_width : a.schema,

@@ -182,7 +182,7 @@ cuda::DeviceEncodeInput input_of(const Rows& r, u32 numeric_words = 0)
     in.history.action_width = static_cast<u32>(r.history_action_width);
     const auto& a = r.actions;
     in.actions = {ptr<const i32>(a[0]), ptr<const i32>(a[1]), ptr<const i32>(a[2]), ptr<const i32>(a[3]),
-                  a[4], static_cast<u32>(a[5]), ptr<const u64>(a[6]), ptr<const i32>(a[7])};
+                  a[4], static_cast<u32>(a[5]), ptr<const u32>(a[6]), ptr<const i32>(a[7])};
     const auto& h = r.horizon;
     in.horizon = {ptr<const i32>(h[0]), ptr<const i32>(h[1]), ptr<const i32>(h[2]), ptr<const i32>(h[3]),
                   ptr<const i32>(h[4]), ptr<const i32>(h[5]), h[6], h[7], static_cast<u32>(h[8]),

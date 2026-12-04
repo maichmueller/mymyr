@@ -88,9 +88,10 @@ struct DeviceOutput
     const u64* collection_capacities = nullptr;
 };
 /// Device expansion labels. The offsets delimit one canonical (schema, binding) run per parent row; capacity bounds
-/// every label array, including unused capacity tails. Overflow is a device uint64 status word: bit 0 reports
-/// expansion capacity overflow, bit 1 reports invalid input. `index` (optional) is each row's position in its parent's
-/// full canonical successor order (a no-op-dropping expansion's rows), the `entity_ref` of its action entity.
+/// every label array, including unused capacity tails. `status` (optional) is the expansion's device uint32 status word
+/// (DeviceExpander::expand_async): bit 0 reports expansion capacity overflow, bit 1 reports invalid input. `index`
+/// (optional) is each row's position in its parent's full canonical successor order (a no-op-dropping expansion's
+/// rows), the `entity_ref` of its action entity.
 struct DeviceActionInput
 {
     const i32* offsets = nullptr;  // [graphs + 1]
@@ -99,7 +100,7 @@ struct DeviceActionInput
     const i32* parent = nullptr;   // optional [capacity]
     u64 capacity = 0;
     u32 label_width = 0;
-    const u64* overflow = nullptr;
+    const u32* status = nullptr;
     const i32* index = nullptr;  // optional [capacity], strictly ascending within each parent's rows
 };
 

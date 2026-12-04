@@ -576,9 +576,9 @@ __device__ enc::FlatSizes batch_sizes(const EncodeParams& p, const Totals& total
         if (status & 2u)
             sizes.overflow |= enc::k_overflow_input;
     }
-    if (p.actions.overflow)
+    if (p.actions.status)
     {
-        const u64 status = *p.actions.overflow;
+        const u32 status = *p.actions.status;
         if (status & 1u)
             sizes.overflow = (sizes.overflow & ~enc::k_overflow_input) | enc::k_overflow_capacity;
         if (status & 2u)
