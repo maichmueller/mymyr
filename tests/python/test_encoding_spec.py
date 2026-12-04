@@ -223,10 +223,6 @@ def test_a_custom_definition_needs_its_inputs_and_the_device_executors_are_named
     encoder = FlatRelationEncoder(blocks, spec=spec)
     with pytest.raises(ValueError, match="the input 'candidates' is required"):
         encoder.encode([blocks.initial_state])
-    with pytest.raises(ValueError, match="a stream encodes the rows it is given alone"):
-        encoder.stream()
-    with pytest.raises(ValueError, match="a stream encodes the rows it is given alone"):
-        encoder.mutable_stream()
     with pytest.raises(ValueError, match=r"input_shapes\['candidates'\]: K, its rows"):
         encoder.capacity_bounds(blocks, 4)
     from mymyr._core import _encoding_jax

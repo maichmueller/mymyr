@@ -1474,7 +1474,7 @@ assert len(mutable) == 1
 ```
 
 - **`FlatStream.append(states, task_ids=None, *, derived=None, goals=None, actions=None, subgoals=None,
-  history=None)`** takes the arguments of `encode` and adds the rows. `flush(*, framework=None, threads=1, pool=None,
+  history=None, inputs=None)`** takes the arguments of `encode` and adds the rows. `flush(*, framework=None, threads=1, pool=None,
   capacities=None)` takes the remaining arguments of `encode`, encodes the rows in the order of the appends and
   **empties** the stream. A flush that raises, or whose batch overflowed its `capacities`, keeps the rows. `clear()`
   drops the rows, `len(stream)` counts them, `stream.encoder` is the encoder.
@@ -1496,6 +1496,13 @@ assert len(mutable) == 1
   any inputs. Rows narrower than their instance are refused when appended, with the same errors as `encode`; errors
   that need the encoder (a goal bit with no atom slot, action labels of another instance, an action order that is not
   canonical) are raised by `flush`, which keeps the rows.
+- **Inputs of a definition.** With a custom schema (`spec=` with inputs), `append` and `update` take `inputs=` as
+  `encode` does, and every row of a stream gives the same inputs (an optional input is given by all rows or none).
+  They are checked when appended, with the errors of `encode`. The stream copies what the definition reads of each
+  row: its state words, its live object rows and the retained items of each sequence (the newest `keep_last`), oldest
+  first, so a `SequenceRing` is captured in logical order whatever its head and the ring's arrays can be reused at
+  once. A flush gives the definition the items at their positions in the sequence, so a collection's `entity_ref`
+  (the item's source index) is the one appended; `capacities` take the collections' capacities as in `encode`.
 - **Action rows.** The action rows of the appended expansions are copied and joined in row order, so a flushed batch
   is that of one expansion over all rows: the `entity_ref` of an action entity is what `encode` gives for the same
   states and action rows. The row of an action entity in the expansion it was appended with is `x.offsets[k] +

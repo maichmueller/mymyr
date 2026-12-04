@@ -221,8 +221,9 @@ TEST(EncodingSpecContext, ACustomDefinitionNeedsItsInputsAndTheExecutorsWithoutI
     in.states = rows.view();
     in.task_ids = rows.task_ids.data();
     expect_refused([&] { (void)encoder->encode(in); }, "the definition has 3 inputs, the call gives 0");
-    expect_refused([&] { FlatStream stream(encoder); }, "a stream encodes the rows it is given alone");
-    expect_refused([&] { FlatMutableStream stream(encoder); }, "a stream encodes the rows it is given alone");
+    FlatStream stream(encoder);
+    expect_refused([&] { stream.append(in); }, "the definition has 3 inputs, the call gives 0");
+    EXPECT_EQ(stream.size(), 0u);
     expect_refused([&] { (void)capacity_bounds(encoder->context(), {.graphs = 4}); }, "3 inputs, 0 extents are given");
     expect_refused([&] { require_executor(encoder->schema(), "CUDA"); }, "needs its CUDA executor");
     expect_refused([&] { require_executor(encoder->schema(), "CUDA"); }, "the schema's first custom relation is 'added_on'");

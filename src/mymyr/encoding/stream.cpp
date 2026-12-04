@@ -11,6 +11,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 
 namespace mymyr::encoding
@@ -26,10 +27,12 @@ struct Inputs
     bool goals = false;          // the goal masks over the fluent slots
     bool derived_goals = false;  // and over the derived slots
     bool actions = false;        // the action rows of each row's state
+    std::vector<u8> custom;      // a custom schema: per input of its definition, whether the rows give it
     [[nodiscard]] friend bool operator==(const Inputs&, const Inputs&) noexcept = default;
 };
 
-[[nodiscard]] std::string describe(const Inputs& inputs)
+/// The inputs `inputs` in words; `program` names the inputs of a custom schema's definition.
+[[nodiscard]] std::string describe(const Inputs& inputs, const SpecProgram* program)
 {
     std::string out;
     const auto add = [&out](const char* what)
@@ -43,6 +46,9 @@ struct Inputs
         add(inputs.derived_goals ? "goals with derived masks" : "goals");
     if (inputs.actions)
         add("actions");
+    for (usize k = 0; k < inputs.custom.size(); ++k)
+        if (inputs.custom[k])
+            add(("the input '" + program->inputs[k].name + "'").c_str());
     return out.empty() ? "no per-row inputs" : out;
 }
 
@@ -65,6 +71,385 @@ void copy_words(u64* to, u32 width, const u64* source, u32 from)
         std::memset(to + common, 0, usize{width - common} * sizeof(u64));
 }
 
+/// `v`'s data, or a valid pointer to no element when it is empty (an input array of no rows or items is still given).
+template<class T>
+[[nodiscard]] const T* data_or_empty(const std::vector<T>& v) noexcept
+{
+    static const T k_none{};
+    return v.empty() ? &k_none : v.data();
+}
+
+/// The inputs of a custom schema's definition (SpecProgram::inputs) that the rows of a stream give, by slot: a row's
+/// state words in a fixed-width row of the table's words, and the live rows of an object-rows input and the retained
+/// items of a sequence in an arena of the input, where a slot owns one span of entries, beside the row's count. The
+/// retained items of a sequence are stored oldest first (the items of a ring in logical order), with their int32
+/// fields, their signed masks over the table's words and derived words (zero derived masks for rows without them: they
+/// hold no literal) and their tagged bindings at the table's label width (-1 past a schema's arity, as the encoder
+/// requires of a binding). A flush gathers them in the plain layout of InputArrays: the object rows and the items of
+/// every row padded to the largest count of the flush, a retained item at its logical position (the positions before a
+/// row's window are padding, never read), so that an item's source index, a collection's entity_ref, is the one its
+/// append gave. Not synchronized.
+class CustomInputs
+{
+public:
+    CustomInputs(const FlatEncoder& encoder, u32 words, u32 derived_words, u32 label_width)
+        : m_encoder(encoder), m_program(encoder.schema().custom() ? encoder.schema().spec().get() : nullptr),
+          m_words(words), m_derived_words(derived_words), m_label_width(label_width)
+    {
+        if (!m_program)
+            return;
+        m_stored.resize(m_program->inputs.size());
+        for (usize k = 0; k < m_stored.size(); ++k)
+        {
+            const SpecProgram::Input& input = m_program->inputs[k];
+            Stored& st = m_stored[k];
+            if (input.kind == InputKind::ObjectRows)
+                st.int_width.push_back(input.arity);
+            if (input.kind == InputKind::Sequence)
+                layout_sequence(st, input);
+            st.ints.resize(st.int_width.size());
+            st.bits.resize(st.bit_width.size());
+        }
+    }
+
+    [[nodiscard]] const SpecProgram* program() const noexcept { return m_program; }
+
+    /// Checks the definition's inputs that `in` gives as an encode of `in` checks them (their arrays, then each row's
+    /// counts, heads, objects, masks and actions) and returns, per input, whether the rows give it. Throws
+    /// std::invalid_argument.
+    [[nodiscard]] std::vector<u8> check(const EncodeInput& in) const
+    {
+        if (!m_program)
+        {
+            if (in.inputs || in.num_inputs)
+                invalid("inputs are given, but the schema binds no relation definition with inputs");
+            return {};
+        }
+        std::vector<detail::InputView> views;
+        detail::bind_input_views(*m_program, in, views);
+        detail::SpecCall call{};
+        call.inputs = views.data();
+        call.num_inputs = static_cast<u32>(views.size());
+        const detail::ContextView view = m_encoder.context().view();
+        for (u64 g = 0; g < in.states.rows; ++g)
+        {
+            const detail::InstanceView v =
+                detail::instance_view(view, in.task_ids ? static_cast<u32>(in.task_ids[g]) : 0u);
+            for (const detail::InputView& input : views)
+            {
+                u64 row = 0;
+                u32 column = 0;
+                if (detail::input_fault(input, v, g, row, column) != detail::InputFault::Valid)
+                    invalid(detail::input_fault_text(*m_program, call, v, g));
+            }
+        }
+        std::vector<u8> given(views.size());
+        for (usize k = 0; k < views.size(); ++k)
+            given[k] = (views[k].kind == detail::k_input_words ? views[k].words != nullptr : views[k].count != nullptr)
+                           ? 1u
+                           : 0u;
+        return given;
+    }
+
+    /// Makes room for `slots` slots of rows that give the inputs `given`.
+    void resize(u64 slots, const std::vector<u8>& given)
+    {
+        for (usize k = 0; k < m_stored.size(); ++k)
+        {
+            Stored& st = m_stored[k];
+            st.count.resize(slots, 0);
+            st.spans.resize(slots);
+            if (given[k] && m_program->inputs[k].kind == InputKind::StateWords)
+                st.words.resize(slots * m_words);
+        }
+    }
+
+    /// Stores the inputs `given` of row g of `in` (checked) into `slot`, which gives up what it held.
+    void write(u32 slot, const EncodeInput& in, u64 g, const std::vector<u8>& given)
+    {
+        for (usize k = 0; k < m_stored.size(); ++k)
+        {
+            if (!given[k])
+                continue;
+            const SpecProgram::Input& input = m_program->inputs[k];
+            const InputArrays& a = in.inputs[k];
+            Stored& st = m_stored[k];
+            if (input.kind == InputKind::StateWords)
+            {
+                copy_words(&st.words[usize{slot} * m_words], m_words, a.words + g * a.stride, a.width);
+                continue;
+            }
+            drop(st, slot);
+            const u32 count = static_cast<u32>(a.count[g]);
+            const u32 used = input.kind == InputKind::Sequence ? std::min(count, input.keep_last) : count;
+            st.count[slot] = static_cast<i32>(count);
+            st.spans[slot] = {st.entries, used};
+            st.entries += used;
+            if (input.kind == InputKind::ObjectRows)
+            {
+                const i32* rows = a.objects + g * a.rows * input.arity;
+                st.ints[0].insert(st.ints[0].end(), rows, rows + u64{used} * input.arity);
+                continue;
+            }
+            for (u32 p = count - used; p < count; ++p)
+                append_item(st, a, g, a.head ? (static_cast<u64>(a.head[g]) + p) % a.items : p);
+        }
+    }
+
+    /// Gives up the object rows and items of `slot`.
+    void drop(u32 slot)
+    {
+        for (Stored& st : m_stored)
+            if (slot < st.spans.size())
+                drop(st, slot);
+    }
+
+    void reset()
+    {
+        for (Stored& st : m_stored)
+        {
+            st.words.clear();
+            st.count.clear();
+            st.spans.clear();
+            for (std::vector<i32>& column : st.ints)
+                column.clear();
+            for (std::vector<u64>& column : st.bits)
+                column.clear();
+            st.entries = st.garbage = 0;
+        }
+    }
+
+    /// Rewrites the arena of an input without the entries of freed or replaced slots once they outweigh the live ones.
+    void compact_if_sparse()
+    {
+        for (Stored& st : m_stored)
+        {
+            if (st.garbage < k_compact_entries || st.garbage * 2 < st.entries)
+                continue;
+            const auto keep = [&](auto& column, u32 width)
+            {
+                std::remove_cvref_t<decltype(column)> next;
+                next.reserve((st.entries - st.garbage) * width);
+                for (const Span& span : st.spans)
+                    next.insert(next.end(), column.begin() + static_cast<std::ptrdiff_t>(span.begin * width),
+                                column.begin() + static_cast<std::ptrdiff_t>((span.begin + span.count) * width));
+                column = std::move(next);
+            };
+            for (usize c = 0; c < st.ints.size(); ++c)
+                keep(st.ints[c], st.int_width[c]);
+            for (usize c = 0; c < st.bits.size(); ++c)
+                keep(st.bits[c], st.bit_width[c]);
+            u64 begin = 0;
+            for (Span& span : st.spans)
+            {
+                span.begin = begin;
+                begin += span.count;
+            }
+            st.entries = begin;
+            st.garbage = 0;
+        }
+    }
+
+    /// The inputs of the rows in the order `order` (null: slots 0 .. n - 1) into `in`, in buffers of this object valid
+    /// until the next call that changes the store or assembles. Rows that give no input of the definition (none held)
+    /// give each input empty.
+    void assemble(const u32* order, u64 n, const std::vector<u8>& given, EncodeInput& in)
+    {
+        if (!m_program)
+            return;
+        m_arrays.assign(m_stored.size(), InputArrays{});
+        for (usize k = 0; k < m_stored.size(); ++k)
+        {
+            if (n != 0 && !given[k])
+                continue;
+            const SpecProgram::Input& input = m_program->inputs[k];
+            Stored& st = m_stored[k];
+            InputArrays& a = m_arrays[k];
+            const auto slot_of = [&](u64 i) { return order ? order[i] : static_cast<u32>(i); };
+            if (input.kind == InputKind::StateWords)
+            {
+                if (order)
+                {
+                    st.gather_words.resize(n * m_words);
+                    for (u64 i = 0; i < n; ++i)
+                        std::copy_n(st.words.begin() + static_cast<std::ptrdiff_t>(usize{order[i]} * m_words), m_words,
+                                    st.gather_words.begin() + static_cast<std::ptrdiff_t>(i * m_words));
+                }
+                a.words = data_or_empty(order ? st.gather_words : st.words);
+                a.stride = a.width = m_words;
+                continue;
+            }
+            u64 extent = 0;
+            st.gather_count.resize(n);
+            for (u64 i = 0; i < n; ++i)
+            {
+                st.gather_count[i] = st.count[slot_of(i)];
+                extent = std::max<u64>(extent, static_cast<u64>(st.gather_count[i]));
+            }
+            // entry j of a row's span goes to position count - used + j of its row: the newest items last
+            const auto gather = [&](auto& to, const auto& from, u32 width, auto fill)
+            {
+                to.assign(n * extent * width, fill);
+                for (u64 i = 0; i < n; ++i)
+                {
+                    const Span span = st.spans[slot_of(i)];
+                    const u64 at = i * extent + static_cast<u64>(st.gather_count[i]) - span.count;
+                    std::copy_n(from.begin() + static_cast<std::ptrdiff_t>(span.begin * width), u64{span.count} * width,
+                                to.begin() + static_cast<std::ptrdiff_t>(at * width));
+                }
+            };
+            st.gather_ints.resize(st.ints.size());
+            st.gather_bits.resize(st.bits.size());
+            for (usize c = 0; c < st.ints.size(); ++c)
+                gather(st.gather_ints[c], st.ints[c], st.int_width[c],
+                       c == st.schema_column || c == st.schema_column + 1 ? i32{-1} : i32{0});
+            for (usize c = 0; c < st.bits.size(); ++c)
+                gather(st.gather_bits[c], st.bits[c], st.bit_width[c], u64{0});
+            a.count = data_or_empty(st.gather_count);
+            if (input.kind == InputKind::ObjectRows)
+            {
+                a.objects = data_or_empty(st.gather_ints[0]);
+                a.rows = extent;
+                continue;
+            }
+            a.items = extent;
+            st.gather_fields.assign(input.fields.size(), nullptr);
+            for (usize f = 0; f < input.fields.size(); ++f)
+                if (st.field_column[f] != k_no_column)
+                    st.gather_fields[f] = data_or_empty(st.gather_ints[st.field_column[f]]);
+            a.fields = st.gather_fields.empty() ? nullptr : st.gather_fields.data();
+            if (!st.bits.empty())
+            {
+                a.masks.pos = data_or_empty(st.gather_bits[0]);
+                a.masks.neg = data_or_empty(st.gather_bits[1]);
+                a.masks.words = m_words;
+                a.masks.stride = extent * m_words;
+                if (st.bits.size() == 4)
+                {
+                    a.masks.derived_pos = data_or_empty(st.gather_bits[2]);
+                    a.masks.derived_neg = data_or_empty(st.gather_bits[3]);
+                    a.masks.derived_words = m_derived_words;
+                    a.masks.derived_stride = extent * m_derived_words;
+                }
+            }
+            if (st.schema_column != k_no_column)
+            {
+                a.schema = data_or_empty(st.gather_ints[st.schema_column]);
+                a.binding = data_or_empty(st.gather_ints[st.schema_column + 1]);
+                a.binding_width = m_label_width;
+            }
+        }
+        in.inputs = m_arrays.data();
+        in.num_inputs = static_cast<u32>(m_arrays.size());
+    }
+
+private:
+    struct Span
+    {
+        u64 begin = 0;  // the slot's first entry in the arena
+        u32 count = 0;
+    };
+
+    static constexpr u32 k_no_column = std::numeric_limits<u32>::max();
+    /// Entries of garbage in an arena below which it is not compacted.
+    static constexpr u64 k_compact_entries = 4096;
+
+    /// The rows of one input. The arena of an object-rows input has one column, the objects of its rows; that of a
+    /// sequence the int32 fields, then the schema and binding of its tagged bindings, and the masks pos, neg, derived pos
+    /// and derived neg of its signed masks (the derived ones when the table has derived words).
+    struct Stored
+    {
+        std::vector<u64> words;              // state words: [slots, words]
+        std::vector<i32> count;              // [slots] the row's count of rows or items
+        std::vector<Span> spans;             // [slots] the row's live rows or retained items in the arena
+        std::vector<u32> int_width, bit_width;
+        std::vector<std::vector<i32>> ints;  // [entries, int_width[c]] per column c
+        std::vector<std::vector<u64>> bits;  // [entries, bit_width[c]] per column c
+        std::vector<u32> field_column;       // sequence: per field, the column of an int32 field (k_no_column: none)
+        u32 schema_column = k_no_column;     // the schema column of the tagged bindings, their binding the next one
+        u64 entries = 0;                     // the arena's entries
+        u64 garbage = 0;                     // the entries no slot owns
+        // the buffers of a flush
+        std::vector<u64> gather_words;
+        std::vector<i32> gather_count;
+        std::vector<std::vector<i32>> gather_ints;
+        std::vector<std::vector<u64>> gather_bits;
+        std::vector<const i32*> gather_fields;
+    };
+
+    /// The columns of a sequence's arena: its int32 fields, its tagged bindings and its signed masks.
+    void layout_sequence(Stored& st, const SpecProgram::Input& input) const
+    {
+        st.field_column.assign(input.fields.size(), k_no_column);
+        for (usize f = 0; f < input.fields.size(); ++f)
+            switch (input.fields[f].type)
+            {
+            case FieldType::I32:
+                st.field_column[f] = static_cast<u32>(st.int_width.size());
+                st.int_width.push_back(1);
+                break;
+            case FieldType::SignedMasks:
+                st.bit_width = {m_words, m_words};
+                if (m_derived_words)
+                    st.bit_width.insert(st.bit_width.end(), {m_derived_words, m_derived_words});
+                break;
+            case FieldType::TaggedBinding:
+                st.schema_column = static_cast<u32>(st.int_width.size());
+                st.int_width.insert(st.int_width.end(), {1u, m_label_width});
+                break;
+            }
+    }
+
+    void drop(Stored& st, u32 slot)
+    {
+        st.garbage += st.spans[slot].count;
+        st.spans[slot] = {};
+        st.count[slot] = 0;
+    }
+
+    /// Appends the item in physical slot `item` of row g of sequence `a` to the arena of `st`.
+    void append_item(Stored& st, const InputArrays& a, u64 g, u64 item)
+    {
+        const u64 at = g * a.items + item;
+        for (usize f = 0; f < st.field_column.size(); ++f)
+            if (st.field_column[f] != k_no_column)
+                st.ints[st.field_column[f]].push_back(a.fields[f][at]);
+        if (st.schema_column != k_no_column)
+        {
+            st.ints[st.schema_column].push_back(a.schema[at]);
+            std::vector<i32>& binding = st.ints[st.schema_column + 1];
+            const usize begin = binding.size();
+            binding.resize(begin + m_label_width, -1);
+            // past the label width (every schema's arity) a valid binding holds -1 only
+            std::copy_n(a.binding + at * a.binding_width, std::min(a.binding_width, m_label_width),
+                        binding.begin() + static_cast<std::ptrdiff_t>(begin));
+        }
+        if (st.bits.empty())
+            return;
+        const LayerInput& m = a.masks;
+        const auto append = [&](std::vector<u64>& column, u32 width, const u64* from, u64 stride, u32 from_width)
+        {
+            const usize begin = column.size();
+            column.resize(begin + width);
+            copy_words(column.data() + begin, width, from ? from + g * stride + item * from_width : nullptr,
+                       from ? from_width : 0u);
+        };
+        append(st.bits[0], m_words, m.pos, m.stride, m.words);
+        append(st.bits[1], m_words, m.neg, m.stride, m.words);
+        if (st.bits.size() == 4)
+        {
+            append(st.bits[2], m_derived_words, m.derived_pos, m.derived_stride, m.derived_words);
+            append(st.bits[3], m_derived_words, m.derived_neg, m.derived_stride, m.derived_words);
+        }
+    }
+
+    const FlatEncoder& m_encoder;
+    const SpecProgram* m_program;  // the definition of a custom schema, else null
+    u32 m_words, m_derived_words, m_label_width;
+    std::vector<Stored> m_stored;      // per input of the definition
+    std::vector<InputArrays> m_arrays;  // the inputs of a flush
+};
+
 /// The rows of a stream and their per-row inputs, in fixed-width columns indexed by slot, in the layout of EncodeInput.
 /// A slot holds one row; the rows of an append-only stream occupy the slots 0 .. n - 1, a mutable stream also frees
 /// slots and reuses them. Not synchronized.
@@ -79,13 +464,15 @@ public:
           m_history_actions(encoder.schema().has_history() && encoder.schema().options().history_actions),
           m_levels(encoder.schema().options().max_goal_level),
           m_constant_width(detail::k_constant_objects + encoder.context().view().max_arity),
-          m_history_max_steps(encoder.schema().options().history_max_steps.value_or(0))
+          m_history_max_steps(encoder.schema().options().history_max_steps.value_or(0)),
+          m_custom(encoder, m_words, m_derived_words, m_label_width)
     {
     }
 
     [[nodiscard]] u64 live() const noexcept { return m_live; }
     [[nodiscard]] u64 slots() const noexcept { return m_slots; }
     [[nodiscard]] const Inputs& inputs() const noexcept { return m_inputs; }
+    [[nodiscard]] const SpecProgram* program() const noexcept { return m_custom.program(); }
 
     /// Checks `in` as rows to store and returns the inputs it gives. Throws std::invalid_argument.
     [[nodiscard]] Inputs check(const EncodeInput& in) const
@@ -231,6 +618,7 @@ public:
                                     std::to_string(x->parent[r]) + ", not to state " + std::to_string(g));
             }
         }
+        given.custom = m_custom.check(in);
         return given;
     }
 
@@ -286,7 +674,8 @@ public:
     void check_inputs(const Inputs& given) const
     {
         if (m_live != 0 && !(given == m_inputs))
-            invalid("the stream holds rows with " + describe(m_inputs) + ", these rows have " + describe(given));
+            invalid("the stream holds rows with " + describe(m_inputs, program()) + ", these rows have " +
+                    describe(given, program()));
     }
 
     /// Makes room for `rows` more rows of `given` (checked) and `action_rows` more action rows, so that storing them
@@ -348,6 +737,7 @@ public:
             }
             if (m_history)
                 m_history_spans.resize(m_slots);
+            m_custom.resize(m_slots, m_inputs.custom);
             if (m_inputs.derived)
                 m_derived.resize(m_slots * m_derived_words);
             if (m_inputs.goals)
@@ -403,6 +793,7 @@ public:
             write_subgoals(slot, in, g);
         if (m_history)
             write_history(slot, in, g);
+        m_custom.write(slot, in, g, m_inputs.custom);
         if (m_inputs.actions)
         {
             const rl::Expansion& x = *in.actions;
@@ -429,6 +820,7 @@ public:
     {
         drop_actions(slot);
         drop_history(slot);
+        m_custom.drop(slot);
         mark_layers(slot, false);
         m_goal_constants[slot].clear();
         m_sub_constants[slot].clear();
@@ -469,6 +861,7 @@ public:
         m_history_dt.clear();
         m_history_action.clear();
         m_history_binding.clear();
+        m_custom.reset();
         m_free.clear();
         m_garbage = 0;
         m_history_garbage = 0;
@@ -481,6 +874,7 @@ public:
     {
         EncodeInput in;
         in.states = {nullptr, n, m_words, m_row_words, m_numeric_words};
+        m_custom.assemble(order, n, m_inputs.custom, in);
         if (n == 0)
             return in;
         const bool direct = order == nullptr;
@@ -550,6 +944,7 @@ public:
     void compact_if_sparse()
     {
         compact_history_if_sparse();
+        m_custom.compact_if_sparse();
         if (!m_inputs.actions || m_garbage < k_compact_rows || m_garbage * 2 < m_schema.size())
             return;
         std::vector<i32> schema, index, binding;
@@ -958,6 +1353,7 @@ private:
     std::vector<i32> m_gather_history_dt, m_gather_history_count, m_gather_history_action, m_gather_history_binding;
     std::vector<i32> m_gather_ids, m_gather_schema, m_gather_index, m_gather_binding, m_action_offsets;
     rl::Expansion m_expansion;
+    CustomInputs m_custom;  // the inputs of a custom schema's definition
 };
 
 /// The action rows of the states of `rows` (they have been checked).
@@ -972,9 +1368,6 @@ private:
         invalid("a stream needs an encoder");
     if (encoder->schema().has_horizon())
         invalid("a stream does not encode horizons: a horizon batch is built whole and encoded in one call");
-    if (encoder->schema().custom())
-        invalid("a stream encodes the rows it is given alone: a custom schema's definition reads inputs beside the "
-                "states, which an encode call takes (EncodeInput::inputs)");
     return *encoder;
 }
 
@@ -983,10 +1376,12 @@ private:
 std::shared_ptr<const rl::ArrayBundle> encode_rows(const FlatEncoder& encoder, const EncodeInput& in, ThreadPool& pool,
                                                    const BatchShape* capacities, FlatSizes* sizes,
                                                    const StaticShape* static_capacities = nullptr,
-                                                   ExtraSizes* extra = nullptr)
+                                                   ExtraSizes* extra = nullptr,
+                                                   std::span<const u64> collection_capacities = {})
 {
     EncodeScratch& scratch = EncodeScratch::of_this_thread();
-    return capacities ? encoder.encode_capacity(in, *capacities, pool, scratch, *sizes, static_capacities, extra)
+    return capacities ? encoder.encode_capacity(in, *capacities, pool, scratch, *sizes, static_capacities, extra,
+                                                collection_capacities)
                       : encoder.encode(in, pool, scratch);
 }
 }  // namespace
@@ -1047,12 +1442,14 @@ std::shared_ptr<const rl::ArrayBundle> FlatStream::flush(ThreadPool& pool)
 }
 
 std::shared_ptr<const rl::ArrayBundle> FlatStream::flush(ThreadPool& pool, const BatchShape& capacities, FlatSizes& sizes,
-                                                         const StaticShape* static_capacities, ExtraSizes* extra)
+                                                         const StaticShape* static_capacities, ExtraSizes* extra,
+                                                         std::span<const u64> collection_capacities)
 {
     std::lock_guard lock(m_impl->mutex);
     RowStore& store = m_impl->store;
     const EncodeInput in = store.assemble(nullptr, store.live());
-    auto out = encode_rows(*m_impl->encoder, in, pool, &capacities, &sizes, static_capacities, extra);
+    auto out = encode_rows(*m_impl->encoder, in, pool, &capacities, &sizes, static_capacities, extra,
+                           collection_capacities);
     if (!sizes.overflowed())
         store.reset();
     return out;
@@ -1414,12 +1811,13 @@ std::shared_ptr<const rl::ArrayBundle> FlatMutableStream::flush(ThreadPool& pool
 
 std::shared_ptr<const rl::ArrayBundle> FlatMutableStream::flush(ThreadPool& pool, const BatchShape& capacities,
                                                                 FlatSizes& sizes, const StaticShape* static_capacities,
-                                                                ExtraSizes* extra)
+                                                                ExtraSizes* extra,
+                                                                std::span<const u64> collection_capacities)
 {
     std::lock_guard lock(m_impl->mutex);
     Impl& s = *m_impl;
     s.order();
     const EncodeInput in = s.store.assemble(s.direct() ? nullptr : s.slots.data(), s.slots.size());
-    return encode_rows(*s.encoder, in, pool, &capacities, &sizes, static_capacities, extra);
+    return encode_rows(*s.encoder, in, pool, &capacities, &sizes, static_capacities, extra, collection_capacities);
 }
 }  // namespace mymyr::encoding

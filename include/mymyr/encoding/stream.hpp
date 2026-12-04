@@ -15,6 +15,15 @@
 // stream, or once every row of a mutable stream is removed) takes any set again. Derived words and derived goal masks
 // are only stored when some instance of the table has derived words.
 //
+// Inputs of a definition. With a custom schema, the rows also give the inputs of its definition (EncodeInput::inputs),
+// checked at the append as an encode checks them; which optional inputs are given is part of the set of inputs above.
+// The stream stores what the definition reads of each row: its state words, its live object rows, and the retained
+// items of a sequence (the newest keep_last ones) in logical order, oldest first, so that a ring's items are captured
+// in their order whatever its head, with the row's count. A flush gives each sequence in the plain layout, with the
+// retained items at their logical positions, so that the source index of an item (a collection's entity_ref) is the
+// one the append gave. Derived masks of a sequence's items that a row does not give are stored as zero masks, which
+// hold no literal.
+//
 // Action rows. An appended expansion row names the state it belongs to; the stream stores the labels of the rows
 // (schema and binding) of each state and their canonical index (the expansion's `index`, else the row's position among
 // its state's rows) and nothing else. A flush encodes with one expansion made of the stored rows, graph after graph, so
@@ -67,12 +76,14 @@ public:
     /// batch is the j-th row appended. If the encoding throws, the rows are kept.
     [[nodiscard]] std::shared_ptr<const rl::ArrayBundle> flush(ThreadPool& pool);
     /// The capacity form (FlatEncoder::encode_capacity): the rows are dropped iff the batch fits (sizes.overflow == 0),
-    /// so that a flush that overflowed can be repeated with larger capacities. `extra` receives the numeric count and
-    /// the sizes of the static blocks, whose capacities are given with shared statics (FlatEncoder::encode_capacity).
+    /// so that a flush that overflowed can be repeated with larger capacities. `extra` receives the numeric count, the
+    /// sizes of the static blocks, whose capacities are given with shared statics, and the entities of a custom
+    /// schema's collections, whose capacities are `collection_capacities` (FlatEncoder::encode_capacity).
     [[nodiscard]] std::shared_ptr<const rl::ArrayBundle> flush(ThreadPool& pool, const BatchShape& capacities,
                                                                FlatSizes& sizes,
                                                                const StaticShape* static_capacities = nullptr,
-                                                               ExtraSizes* extra = nullptr);
+                                                               ExtraSizes* extra = nullptr,
+                                                               std::span<const u64> collection_capacities = {});
 
 private:
     struct Impl;
@@ -113,11 +124,13 @@ public:
     /// Encodes the rows held, in ascending order of their indices, on the members of `pool`: graph j of the batch is the
     /// row of indices()[j]. The rows are kept.
     [[nodiscard]] std::shared_ptr<const rl::ArrayBundle> flush(ThreadPool& pool);
-    /// The capacity form (FlatEncoder::encode_capacity, with its static capacities and extra sizes). The rows are kept.
+    /// The capacity form (FlatEncoder::encode_capacity, with its static and collection capacities and extra sizes). The
+    /// rows are kept.
     [[nodiscard]] std::shared_ptr<const rl::ArrayBundle> flush(ThreadPool& pool, const BatchShape& capacities,
                                                                FlatSizes& sizes,
                                                                const StaticShape* static_capacities = nullptr,
-                                                               ExtraSizes* extra = nullptr);
+                                                               ExtraSizes* extra = nullptr,
+                                                               std::span<const u64> collection_capacities = {});
 
 private:
     struct Impl;

@@ -198,6 +198,14 @@ struct EncodeScratch::Impl
 
 namespace detail
 {
+/// The views of the inputs `in` gives a custom schema's definition `program` (`views`, one per SpecProgram::inputs
+/// entry). Throws std::invalid_argument for an input list that is not the definition's, a missing required input and
+/// arrays that do not fit their input's kind.
+void bind_input_views(const SpecProgram& program, const EncodeInput& in, std::vector<InputView>& views);
+
+/// Why the inputs of graph g (of instance `v`) cannot be read: the first fault (input_fault) of the first input.
+std::string input_fault_text(const SpecProgram& program, const SpecCall& call, const InstanceView& v, u64 g);
+
 /// The members that encode a batch of `graphs` graphs (a horizon batch: of nodes): all of the pool for a large batch,
 /// fewer for a small one, one (the calling thread) for a batch under the grain.
 [[nodiscard]] inline u32 members_for(u64 graphs, const ThreadPool& pool) noexcept

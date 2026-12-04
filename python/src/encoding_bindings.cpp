@@ -2681,7 +2681,8 @@ PyFlatBatch flush_stream(Py& self, Arg<ann::Framework> framework, IntArg threads
                         encoding::FlatSizes sizes;
                         const encoding::StaticShape* static_caps =
                             capacities->statics ? &*capacities->statics : nullptr;
-                        output.arrays = self.stream->flush(pool, capacities->batch, sizes, static_caps, &output.extra);
+                        output.arrays = self.stream->flush(pool, capacities->batch, sizes, static_caps,
+                                                           &output.extra, capacities->collections);
                         output.sizes = sizes;
                     }
                     else
@@ -2690,11 +2691,24 @@ PyFlatBatch flush_stream(Py& self, Arg<ann::Framework> framework, IntArg threads
     return output;
 }
 
+/// The rows of a stream's append or update: those of `encode`, with the inputs of a custom schema's definition.
+void import_stream_rows(ImportedRows& rows, const encoding::FlatEncoder& encoder, StatesLike states,
+                        TaskIdsArg task_ids, DerivedArg derived, GoalsArg goals, ActionsArg actions,
+                        SubgoalsArg subgoals, HistoryArg history, const InputsArg& inputs)
+{
+    if (inputs && inputs->size() != 0 && !encoder.schema().custom())
+        throw nb::value_error(
+            "mymyr: encoding: inputs are given, but the encoder's schema binds no relation definition with inputs");
+    import_rows(rows, encoder, states, task_ids, derived, goals, actions, subgoals, history);
+    import_spec_inputs(rows, encoder.schema(), inputs);
+}
+
 void append_to_stream(PyFlatStream& self, StatesLike states, TaskIdsArg task_ids, DerivedArg derived, GoalsArg goals,
-                      ActionsArg actions, SubgoalsArg subgoals, HistoryArg history)
+                      ActionsArg actions, SubgoalsArg subgoals, HistoryArg history, const InputsArg& inputs)
 {
     ImportedRows rows;
-    import_rows(rows, *self.owner().encoder, states, task_ids, derived, goals, actions, subgoals, history);
+    import_stream_rows(rows, *self.owner().encoder, states, task_ids, derived, goals, actions, subgoals, history,
+                       inputs);
     nb::gil_scoped_release release;
     self.stream->append(rows.input);
 }
@@ -2703,11 +2717,12 @@ void append_to_stream(PyFlatStream& self, StatesLike states, TaskIdsArg task_ids
 template<class Change>
 void change_mutable_stream(PyFlatMutableStream& self, IndicesArg indices_arg, StatesLike states, TaskIdsArg task_ids,
                            DerivedArg derived, GoalsArg goals, ActionsArg actions, SubgoalsArg subgoals,
-                           HistoryArg history, Change change)
+                           HistoryArg history, const InputsArg& inputs, Change change)
 {
     const std::vector<i64> indices = index_list(indices_arg);
     ImportedRows rows;
-    import_rows(rows, *self.owner().encoder, states, task_ids, derived, goals, actions, subgoals, history);
+    import_stream_rows(rows, *self.owner().encoder, states, task_ids, derived, goals, actions, subgoals, history,
+                       inputs);
     try
     {
         nb::gil_scoped_release release;
@@ -2724,7 +2739,9 @@ constexpr const char* k_row_inputs_doc =
     "copied. All rows of a stream give the same inputs (a stream without rows takes any set of them with its first "
     "rows): a stream with `goals` keeps a goal for every row, a stream with `actions` the action rows of every state. "
     "With `actions`, the rows of the expansion belong to the states of this call, in order (`actions.num_states` equals "
-    "the number of rows): the stream keeps their schemas and bindings, graph by graph. ";
+    "the number of rows): the stream keeps their schemas and bindings, graph by graph. With a custom schema, "
+    "`inputs` gives the inputs of its definition as in `encode` (every row of the stream gives the same ones): the "
+    "stream keeps each row's state words, live object rows and retained items, a ring's items in logical order. ";
 }  // namespace
 
 /// Pickling of an encoder class: its table and options with the schema fingerprint; loading builds the encoder again and
@@ -4315,6 +4332,7 @@ void bind_encoding(nb::module_& parent)
     stream_class
         .def("append", &append_to_stream, "states"_a, "task_ids"_a = nb::none(), nb::kw_only(), "derived"_a = nb::none(),
              "goals"_a = nb::none(), "actions"_a = nb::none(), "subgoals"_a = nb::none(), "history"_a = nb::none(),
+             "inputs"_a = nb::none(),
              (std::string("Appends the rows `states`. ") + k_row_inputs_doc +
               "A call that raises appends nothing. Errors that only the encoder sees (a state bit the instance has no "
               "atom for, actions out of canonical order, labels of another instance) raise at the flush, which then keeps "
@@ -4348,14 +4366,16 @@ void bind_encoding(nb::module_& parent)
         .def(
             "append",
             [](PyFlatMutableStream& self, IndicesArg indices, StatesLike states, TaskIdsArg task_ids, DerivedArg derived,
-               GoalsArg goals, ActionsArg actions, SubgoalsArg subgoals, HistoryArg history)
+               GoalsArg goals, ActionsArg actions, SubgoalsArg subgoals, HistoryArg history, const InputsArg& inputs)
             {
                 change_mutable_stream(self, indices, states, task_ids, derived, goals, actions, subgoals, history,
+                                      inputs,
                                       [](encoding::FlatMutableStream& stream, std::span<const i64> at,
                                          const encoding::EncodeInput& in) { stream.append(at, in); });
             },
             "indices"_a, "states"_a, "task_ids"_a = nb::none(), nb::kw_only(), "derived"_a = nb::none(),
             "goals"_a = nb::none(), "actions"_a = nb::none(), "subgoals"_a = nb::none(), "history"_a = nb::none(),
+            "inputs"_a = nb::none(),
             (std::string("Stores row k of `states` under `indices[k]` (an int, an integer array or a sequence of ints; "
                          "any 64-bit integers, negative ones included). ") +
              k_row_inputs_doc +
@@ -4364,14 +4384,16 @@ void bind_encoding(nb::module_& parent)
         .def(
             "update",
             [](PyFlatMutableStream& self, IndicesArg indices, StatesLike states, TaskIdsArg task_ids, DerivedArg derived,
-               GoalsArg goals, ActionsArg actions, SubgoalsArg subgoals, HistoryArg history)
+               GoalsArg goals, ActionsArg actions, SubgoalsArg subgoals, HistoryArg history, const InputsArg& inputs)
             {
                 change_mutable_stream(self, indices, states, task_ids, derived, goals, actions, subgoals, history,
+                                      inputs,
                                       [](encoding::FlatMutableStream& stream, std::span<const i64> at,
                                          const encoding::EncodeInput& in) { stream.update(at, in); });
             },
             "indices"_a, "states"_a, "task_ids"_a = nb::none(), nb::kw_only(), "derived"_a = nb::none(),
             "goals"_a = nb::none(), "actions"_a = nb::none(), "subgoals"_a = nb::none(), "history"_a = nb::none(),
+            "inputs"_a = nb::none(),
             (std::string("Replaces the rows under `indices` with the rows `states`, with all their inputs. ") +
              k_row_inputs_doc +
              "Raises KeyError for an index that is not held and ValueError for one that repeats; a call that raises "

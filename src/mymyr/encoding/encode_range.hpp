@@ -419,9 +419,6 @@ void count_range(const FlatPass& p, u32 t)
 /// input list that is not the definition's, a missing required input and arrays that do not fit their input's kind.
 void bind_inputs(const EncodingContext& context, const EncodeInput& in, EncodeScratch::Impl& s);
 
-/// Why the inputs of graph g (of instance `v`) cannot be read: the first fault (input_fault) of the first input.
-std::string input_fault_text(const SpecProgram& program, const SpecCall& call, const InstanceView& v, u64 g);
-
 /// Pass one of member t for a custom schema: count_range with the definition's inputs, cells and collections.
 void count_custom_range(const FlatPass& p, u32 t);
 

@@ -194,29 +194,18 @@ void bind_history(const SpecProgram& program, const EncodeInput& in, EncodeScrat
 }
 }  // namespace
 
-void bind_inputs(const EncodingContext& context, const EncodeInput& in, EncodeScratch::Impl& s)
+void bind_input_views(const SpecProgram& program, const EncodeInput& in, std::vector<detail::InputView>& views)
 {
-    const SpecProgram& program = *context.program();
     const u32 n = static_cast<u32>(program.inputs.size());
-    if (context.declares_history())
-    {
-        if (in.inputs || in.num_inputs)
-            invalid("inputs are given, but the schema binds no relation definition with inputs");
-        s.inputs.assign(n, detail::InputView{});
-        bind_history(program, in, s);
-    }
-    else
-    {
-        if (in.num_inputs != n || (n != 0 && !in.inputs))
-            invalid("the definition has " + std::to_string(n) + " inputs, the call gives " +
-                    std::to_string(in.num_inputs) + (n != 0 && !in.inputs ? " and no array of them" : ""));
-        s.inputs.assign(n, detail::InputView{});
-    }
-    for (u32 k = 0; k < n && !context.declares_history(); ++k)
+    if (in.num_inputs != n || (n != 0 && !in.inputs))
+        invalid("the definition has " + std::to_string(n) + " inputs, the call gives " + std::to_string(in.num_inputs) +
+                (n != 0 && !in.inputs ? " and no array of them" : ""));
+    views.assign(n, detail::InputView{});
+    for (u32 k = 0; k < n; ++k)
     {
         const SpecProgram::Input& input = program.inputs[k];
         const InputArrays& a = in.inputs[k];
-        detail::InputView& v = s.inputs[k];
+        detail::InputView& v = views[k];
         const std::string name = "the input '" + input.name + "'";
         v.kind = static_cast<u32>(input.kind);
         const bool present = input.kind == InputKind::StateWords ? a.words != nullptr : a.count != nullptr;
@@ -296,6 +285,21 @@ void bind_inputs(const EncodingContext& context, const EncodeInput& in, EncodeSc
             break;
         }
     }
+}
+
+void bind_inputs(const EncodingContext& context, const EncodeInput& in, EncodeScratch::Impl& s)
+{
+    const SpecProgram& program = *context.program();
+    const u32 n = static_cast<u32>(program.inputs.size());
+    if (context.declares_history())
+    {
+        if (in.inputs || in.num_inputs)
+            invalid("inputs are given, but the schema binds no relation definition with inputs");
+        s.inputs.assign(n, detail::InputView{});
+        bind_history(program, in, s);
+    }
+    else
+        bind_input_views(program, in, s.inputs);
     const u32 c = static_cast<u32>(program.collections.size());
     s.collections.assign(c, detail::CollectionView{});
     s.collection_fields.clear();

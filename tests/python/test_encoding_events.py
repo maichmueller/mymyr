@@ -1,12 +1,13 @@
 """An event log declared with the public recipe of the history relations (event_relations) under names of its own,
 beside a preset's history in one batch: its relations are the history's over the same steps, a replay into the same
-batch follows a changed stream, its definition round-trips through a record, and it binds to a domain with another
-vocabulary in a fresh process."""
+batch follows a changed stream, its definition round-trips through a record, it binds to a domain with another
+vocabulary in a fresh process, and row streams own the events of their rows."""
 
 import json
 import re
 
 import numpy as np
+import pytest
 
 from mymyr import encoding
 from mymyr.encoding import EncodingSpec, EventNames, FlatBatch, FlatRelationEncoder, collate, event_relations
@@ -164,3 +165,78 @@ def test_the_recipe_round_trips_through_a_record_and_binds_to_another_vocabulary
     assert out["fingerprint"] == spec.fingerprint and out["graphs"] == 1
     assert {"seen+at-robby", "seen-carry", "did:move", "did:pick"} <= set(out["names"])
     assert not any("clear" in name or "stack" in name for name in out["names"])
+
+
+def ringed(events, head):
+    """The events in the ring layout: the item at logical position p of row g in slot (head[g] + p) % H."""
+    def roll(a):
+        return None if a is None else np.stack([np.roll(a[g], int(head[g]), axis=0) for g in range(len(a))])
+    return {"count": events["count"], "head": head, "at": roll(events["at"]),
+            "seen": {k: roll(v) for k, v in events["seen"].items()},
+            "did": {k: roll(v) for k, v in events["did"].items()}}
+
+
+def rows_of_events(events, rows):
+    """The events of the rows `rows` (a slice or a list of rows), as copies."""
+    def take(a):
+        return None if a is None else np.array(a[rows])
+    return {k: ({f: take(a) for f, a in v.items()} if isinstance(v, dict) else take(v)) for k, v in events.items()}
+
+
+def poison(events):
+    for value in events.values():
+        for array in value.values() if isinstance(value, dict) else (value,):
+            if array is not None:
+                array[...] = np.iinfo(array.dtype).max // 3
+
+
+def test_streams_own_the_events_of_their_rows_and_capture_rings_in_logical_order():
+    source, rows, history = walked(9, (5, 0, 3, 6, 2))
+    spec = EncodingSpec.from_legacy(**OPTIONS)
+    declare(spec, keep_last=4)
+    encoder = FlatRelationEncoder(source, spec=spec)
+    events = events_of(history)
+    direct = encoder.encode(rows, history=history, inputs={"events": events})
+    head = ((np.arange(len(rows)) * 3 + 1) % events["at"].shape[1]).astype(np.int32)
+    ring = ringed(events, head)
+    same_arrays(encoder.encode(rows, history=history, inputs={"events": ring}), direct)
+
+    def part(a, b):
+        return {"states": rows[a:b], "history": tuple(None if x is None else x[a:b] for x in history)}
+
+    # appends of slices of the ring, whose arrays are overwritten once appended; partial flushes collate to the
+    # direct encode, and so does one flush of every row
+    stream, parts = encoder.stream(), []
+    for a, b, flush in ((0, 2, True), (2, 2, True), (2, 3, False), (3, 5, True)):
+        chunk = rows_of_events(ring, slice(a, b))
+        stream.append(**part(a, b), inputs={"events": chunk})
+        poison(chunk)
+        if flush:
+            parts.append(stream.flush())
+    same_arrays(collate(parts), direct)
+    stream.append(rows, history=history, inputs={"events": ring})
+    caps = {"graphs": 5, "entities": 600, "args": 6000, "targets": 600, "history": 64, "collections": {"moment": 32}}
+    flushed = stream.flush(capacities=caps)
+    same_arrays(flushed, encoder.encode(rows, history=history, inputs={"events": events}, capacities=caps))
+    # every row of a stream gives the events; a call that raises appends nothing
+    stream.append(**part(0, 1), inputs={"events": rows_of_events(events, slice(0, 1))})
+    with pytest.raises(ValueError, match="the input 'events' is required"):
+        stream.append(**part(1, 2))
+    bad = rows_of_events(ring, slice(0, 2))
+    bad["head"][1] = 99
+    with pytest.raises(ValueError, match="the input 'events' of row 1 has the ring head 99"):
+        stream.append(**part(0, 2), inputs={"events": bad})
+    assert len(stream) == 1
+    with pytest.raises(ValueError, match="binds no relation definition with inputs"):
+        FlatRelationEncoder(source, **OPTIONS).stream().append(**part(0, 1), inputs={"events": events})
+
+    # a mutable stream replaces and removes the events with their rows
+    mutable = encoder.mutable_stream()
+    mutable.append([8, 2, 0, 6, 4], rows, history=history, inputs={"events": ring})
+    mutable.update(2, **part(3, 4), inputs={"events": rows_of_events(ring, slice(3, 4))})
+    mutable.update([0, 4], **part(0, 2), inputs={"events": rows_of_events(events, slice(0, 2))})
+    mutable.remove(6)
+    order = [0, 3, 1, 0]  # the rows under the indices 0, 2, 4 and 8
+    expected = encoder.encode(rows[order], history=tuple(None if x is None else x[order] for x in history),
+                              inputs={"events": rows_of_events(events, order)})
+    same_arrays(mutable.flush(), expected)

@@ -2,9 +2,11 @@
 
 #include "mymyr/encoding/capacity.hpp"
 #include "mymyr/encoding/context.hpp"
+#include "mymyr/encoding/stream.hpp"
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstring>
 #include <map>
 #include <stdexcept>
@@ -581,5 +583,125 @@ TEST(EncodingRelations, CapacityBoundsCoverTheDefinitionAndSaturate)
     EXPECT_EQ(huge.collections, std::vector<u64>{u64{4} << 40});
     expect_refused([&] { (void)capacity_bounds(encoder->context(), {.graphs = 1, .input_extents = {1}}); },
                    "3 inputs, 1 extents are given");
+}
+
+/// The rows [first, first + n) of the rows `w`: its arrays from row `first` on, the inputs in `arrays` and the trace's
+/// field in `fields`.
+EncodeInput rows_of(const WorkedRows& w, u64 first, u64 n, InputArrays (&arrays)[3], const i32* (&fields)[1])
+{
+    EncodeInput in = input_of(w);
+    in.states.data += first * w.rows.words;
+    in.states.rows = n;
+    in.task_ids += first;
+    std::copy_n(w.inputs, 3, arrays);
+    arrays[0].count += first;
+    arrays[0].objects += first * arrays[0].rows * 2;
+    arrays[1].words += first * arrays[1].stride;
+    arrays[2].count += first;
+    if (arrays[2].head)
+        arrays[2].head += first;
+    fields[0] = w.inputs[2].fields[0] + first * arrays[2].items;
+    arrays[2].fields = fields;
+    in.inputs = arrays;
+    return in;
+}
+
+void expect_same_bundles(const rl::ArrayBundle& a, const rl::ArrayBundle& b)
+{
+    ASSERT_EQ(a.bytes(), b.bytes());
+    EXPECT_EQ(std::memcmp(a.block(), b.block(), a.bytes()), 0);
+    EXPECT_EQ(a.scalars(), b.scalars());
+}
+
+TEST(EncodingRelations, AStreamOwnsTheInputsOfItsRowsAndCapturesARingInLogicalOrder)
+{
+    const auto table = eight_blocks();
+    const Worked def = worked_definition();
+    const auto encoder = FlatEncoder::create(table, def.spec);
+    WorkedRows plain;
+    make_worked_rows(*table, plain, false);
+    const auto expected = encoder->encode(input_of(plain));
+    ThreadPool one(1);
+    // the ring layout, appended in two calls; the caller's arrays are overwritten after each append
+    FlatStream stream(encoder);
+    InputArrays arrays[3];
+    const i32* fields[1];
+    for (const auto& [first, n] : {std::pair<u64, u64>{0, 2}, {2, 1}})
+    {
+        WorkedRows ring;
+        make_worked_rows(*table, ring, true);
+        stream.append(rows_of(ring, first, n, arrays, fields));
+        std::ranges::fill(ring.previous, ~u64{0});
+        std::ranges::fill(ring.candidate_objects, 999);
+        std::ranges::fill(ring.ring_dt, -5);
+        std::ranges::fill(ring.head, 1);
+        std::ranges::fill(ring.trace_count, 6);
+    }
+    EXPECT_EQ(stream.size(), 3u);
+    const auto flushed = stream.flush(one);
+    expect_same_bundles(*flushed, *expected);
+    // graph 0 keeps the source positions 1 ... 4 of its retained steps
+    const std::vector<Graph> graphs = decode(*flushed, encoder->schema());
+    EXPECT_EQ(std::vector<i64>(graphs[0].refs.begin() + 8, graphs[0].refs.end()), (std::vector<i64>{1, 2, 3, 4}));
+
+    // the capacity form takes the collections' capacities
+    FlatSizes sizes, true_sizes;
+    ExtraSizes extra, true_extra;
+    EncodeScratch scratch;
+    const BatchShape shape{3, 40, 60, 0, 0, 0};
+    const std::vector<u64> steps{8};
+    stream.append(input_of(plain));
+    const auto fitted = stream.flush(one, shape, sizes, nullptr, &extra, steps);
+    const auto direct = encoder->encode_capacity(input_of(plain), shape, one, scratch, true_sizes, nullptr,
+                                                 &true_extra, steps);
+    EXPECT_FALSE(sizes.overflowed());
+    EXPECT_EQ(extra.collections, true_extra.collections);
+    expect_same_bundles(*fitted, *direct);
+    EXPECT_EQ(stream.size(), 0u);
+    // a flush of no rows gives every input empty
+    EXPECT_EQ(stream.flush(one)->scalar("num_graphs"), 0);
+}
+
+TEST(EncodingRelations, AMutableStreamReplacesAndRemovesTheInputsOfItsRows)
+{
+    const auto table = eight_blocks();
+    const Worked def = worked_definition();
+    const auto encoder = FlatEncoder::create(table, def.spec);
+    WorkedRows plain, ring;
+    make_worked_rows(*table, plain, false);
+    make_worked_rows(*table, ring, true);
+    ThreadPool one(1);
+    InputArrays arrays[3];
+    const i32* fields[1];
+    FlatMutableStream mutable_stream(encoder);
+    const std::vector<i64> indices{30, 10, 20};
+    mutable_stream.append(indices, input_of(ring));
+    // rows 0 and 2 take turns under the index 10 until the arena of the replaced items is compacted several times
+    for (u32 round = 0; round < 3001; ++round)
+    {
+        const std::vector<i64> at{10};
+        mutable_stream.update(at, rows_of(round % 2 == 0 ? plain : ring, round % 2 == 0 ? 2 : 0, 1, arrays, fields));
+    }
+    const std::vector<i64> removed{30};
+    mutable_stream.remove(removed);
+    // the rows in index order: 10 holds row 2, 20 row 2
+    FlatStream reference(encoder);
+    reference.append(rows_of(plain, 2, 1, arrays, fields));
+    reference.append(rows_of(plain, 2, 1, arrays, fields));
+    const auto expected = reference.flush(one);
+    expect_same_bundles(*mutable_stream.flush(one), *expected);
+    // a row that gives no input, and a row with a ring head outside the ring, change nothing
+    EncodeInput bare = input_of(plain);
+    bare.inputs = nullptr;
+    bare.num_inputs = 0;
+    const std::vector<i64> fresh{40, 41, 42};
+    expect_refused([&] { mutable_stream.append(fresh, bare); }, "the definition has 3 inputs, the call gives 0");
+    ring.head[1] = 6;
+    expect_refused([&] { mutable_stream.append(fresh, input_of(ring)); },
+                   "the input 'trace' of row 1 has the ring head 6, outside [0, 6)");
+    expect_refused([&] { mutable_stream.update(std::vector<i64>{20}, rows_of(ring, 1, 1, arrays, fields)); },
+                   "the input 'trace' of row 0 has the ring head 6");
+    EXPECT_EQ(mutable_stream.size(), 2u);
+    expect_same_bundles(*mutable_stream.flush(one), *expected);
 }
 }  // namespace
