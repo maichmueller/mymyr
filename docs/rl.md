@@ -1324,8 +1324,8 @@ assert observation.encoding.nbytes == sum(observation.encoding.nbytes_by_array.v
 
 ## Rollout inputs of relation definitions
 
-A [relation definition](encoding.md) can read inputs beside the states: state words aligned with the row's task,
-bounded object rows and sequences of steps. In a rollout the environment supplies them through **providers** attached
+A [relation definition](encoding.md#relation-definitions) can read inputs beside the states: state words aligned
+with the row's task, bounded object rows and sequences of steps. In a rollout the environment supplies them through **providers** attached
 once, by input handle, when it is built: `obs_inputs={handle: provider}` of the torch `BatchedEnv` and the JAX `Env`,
 `graph_inputs=` of the Gymnasium environments (with `graph_options={"spec": spec}`), and `rl.HostInputs` over the
 batches of a `CpuEnvPool`. Every required input of the observation encoder's definition needs a provider (the

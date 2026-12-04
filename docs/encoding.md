@@ -1531,6 +1531,208 @@ shifted by the nodes of the batches before).
 Overflowed inputs are refused. Host collation allocates exact arrays; device collation accepts
 `capacities=` and reports overflow through `device_sizes`. All accumulated totals use uint64 before index checks.
 
+## Relation definitions
+
+An `EncodingSpec` declares what the relations of an encoding are made of: the facts of the encoded state, inputs that
+a call passes beside the states, and views over them. `FlatRelationEncoder(table, spec=definition)` binds it to a
+table, and the encoder then works like any other: its batch has the arrays described on this page plus the collections
+of the definition, and every path of the encoder takes it (the CPU encoder, device calls, the torch op, the JAX target,
+collation, streams and the rollout environments). A definition is logical only: it names sources, relations and
+entities and nothing about how a batch is laid out, so the physical options (`layout`, `index_dtype`, `emit_counts`,
+...) stay the encoder's. The scripts `examples/relations_state.py`, `examples/relations_object_rows.py` and
+`examples/relations_sequence.py` show one source type each.
+
+```python
+blocks = mymyr.Task.from_text("tests/data/tasks/blocks__probBLOCKS-8-0.txt")
+definition = encoding.EncodingSpec()
+previous = definition.input.state_words("previous")  # each row's previous state, on the row's task
+kept = definition.state.facts("on", arity=2) & previous.facts("on", arity=2)  # the `on` facts both states have
+definition.relation("kept_on", each=kept, slots=kept.objects)
+candidates = definition.input.object_rows("candidates", arity=2, optional=True)
+definition.relation("proposed", each=candidates, slots=candidates.objects)
+trace = definition.input.sequence("trace", keep_last=3)
+step = definition.entities("step", each=trace, ref=trace.source_index, fields={"dt": trace.field("dt")})
+pair = trace.pairs(0, 1)
+definition.relation("next_step", each=pair, slots=(step[pair.left], step[pair.right]))
+defined = encoding.FlatRelationEncoder(blocks, spec=definition)
+
+first = blocks.initial_state
+rows = np.asarray(blocks.encode([first, blocks.successor_states(first)[0]]))  # uint64 [2, W]
+trace_arrays = {"count": np.array([1, 4], np.int32), "dt": np.array([[9, 0, 0, 0], [1, 2, 3, 4]], np.int32)}
+defined_batch = defined.encode(rows, inputs={previous: rows[[0, 0]], trace: trace_arrays})  # no candidates
+assert defined.relation_names == ["kept_on", "next_step", "proposed"]
+assert defined_batch.relation("proposed").counts().tolist() == [0, 0]
+assert [s["dt"].tolist() for s in defined_batch.collection("step").decode()] == [[9], [2, 3, 4]]
+assert defined_batch.relation("next_step").counts().tolist() == [0, 2]
+```
+
+### Sources, inputs and views
+
+- **State facts.** `definition.state.facts(predicate, arity=...)`: an item per fact of the predicate in the encoded
+  state; for a static predicate the instance's tuples, for a derived one the row's derived words (`derived=`, or
+  evaluated). The objects of an item are its arguments.
+- **State words.** `definition.input.state_words(name)`: uint64 `[G, W]`, one row of words per row on the row's task,
+  read like the states; `words.facts(predicate, arity=...)` are the facts they set. `a - b` (the facts of `a` that `b`
+  does not have) and `a & b` (those both have) combine two fact sources of one predicate.
+- **Object rows.** `definition.input.object_rows(name, arity=...)`: `count` int32 `[G]` and `objects` int32
+  `[G, K, arity]` of instance-local object ids. The first `count[g]` rows of graph `g` are its items, in input order and
+  with their duplicates; the rows past the count are never read.
+- **Sequences.** `definition.input.sequence(name, keep_last=...)`: `count` int32 `[G]` and an int32 `[G, H]` array per
+  field, the oldest item first. The newest `min(count[g], keep_last)` items are retained: `seq.item` gives one item
+  each, `seq.pairs(a, b)` the pairs `(j + a, j + b)` of retained positions (`max(retained - max(a, b), 0)` of them),
+  `seq.field(name)` a field and `seq.source_index` an item's position in the input. In the ring layout the oldest item
+  of row `g` is at slot `head[g]` and logical item `p` at `(head[g] + p) % H`, so a full ring overwrites its oldest
+  item without moving the others: pass `encoding.SequenceRing(count, head, **fields)`. Positions are always logical.
+- **Entities.** `definition.entities(name, each=seq, ref=seq.source_index, fields={...})` adds an entity per retained
+  item after the objects of the graph. A batch has `<name>_offsets`, `<name>_entity` and `<name>_<field>`, and
+  `batch.collection(name)` reads them (`offsets`, `decode()`).
+- **Relations.** `definition.relation(name, each=..., slots=...)` gives a tuple per item of `each`. The slots are the
+  objects of the item (`each.objects`, or columns of them) and the entities its positions refer to (`step[seq.item]`,
+  `step[pair.left]`); a tuple of slots concatenates them. `batch.relation(name)` reads a relation's tuples
+  (`counts()`, `decode()`). Without a preset the relation ids are the relation names in sorted order.
+
+A call passes `inputs={handle or name: arrays}`: state words as an array, object rows as `(count, objects)` or
+`{"count": ..., "objects": ...}`, a sequence as `{"count": ..., field: ...}` or a `SequenceRing`. An input declared
+with `optional=True` may be left out or `None`: missing object rows and sequences have no items, missing state words
+no set bit. Every input of a row is checked before it is read: words narrower than the instance or with a bit it does
+not have, a count outside `[0, K]` or `[0, H]`, an object outside the instance's objects or a ring head outside
+`[0, H)`. The host encoder raises `ValueError` naming the input and the row; device calls, the torch op and the JAX
+target encode the row as an empty graph and set the flag 4 of their sizes (`sizes['invalid_input']`). In a rollout,
+providers attached to the environment produce the inputs at every step: see [rollout inputs of relation
+definitions](rl.md#rollout-inputs-of-relation-definitions).
+
+### Records, fingerprints and explain
+
+Binding freezes a definition. Its canonical form names every logical choice and no physical one:
+`definition.fingerprint` is its 64-bit hash, `definition.to_dict()` a plain dict that `json` writes and reads back and
+`EncodingSpec.from_dict(record)` rebuilds, and a definition pickles as its canonical form. Equal definitions have equal
+fingerprints whatever the layout or index type of their encoders.
+
+`encoder.explain()` tells what the bound encoder does with its definition: per relation a `RelationPlan` (`id`,
+`name`, `lane`, `source`, `slots`, the operator `op`, the `kernel` that writes its tuples, and `bound` / `max_tuples`,
+the most tuples one graph can hold), the inputs a call takes with their dtypes and shapes, and the instances whose
+derived words are evaluated; `str(explanation)` prints it all.
+
+```python
+plan = defined.explain().relation("next_step")
+assert (plan.op, plan.kernel, plan.max_tuples) == ("sequence_pairs", "left_right", 2)
+record = definition.to_dict()
+assert encoding.EncodingSpec.from_dict(record).fingerprint == definition.fingerprint
+```
+
+### What a definition encodes
+
+| | Supported | Refused when the encoder is built |
+|---|---|---|
+| Tables | a `Task` or `TaskTable` of one domain; `SuiteEncoder(suite, spec=definition)` binds it to every domain of a suite | |
+| Outputs | the relation arrays and the collections, both layouts, int32 and int64 indices, with or without counts and entity arrays | the Simple graph and the HGraph view (`outputs=('relations',)` only), shared statics (`statics='repeat'` only) |
+| Options | the physical options of the encoder | the logical options beside `spec=`: a preset goes into the definition (`EncodingSpec.from_legacy(...)`) |
+| Encoders | `FlatRelationEncoder`, `SuiteEncoder` | horizons, transitions and the Simple encoder (they take no definition) |
+| Backends | the CPU encoder; on CUDA exact, capacity and captured calls, streams and collation; the torch op `mymyr::encode_flat_v2`; the JAX target `mymyr_encode_flat_v2` | expansion rows through JAX; on CUDA a definition with more than 64 input and collection arrays |
+
+The horizon, transition, numeric and shared-static presets keep their own paths. A definition encodes numeric tasks
+as well, but holds no numeric relations: one that extends a preset of a numeric domain is refused unless the preset
+has `include_numeric=False`.
+
+### Sizes and capacities
+
+A graph has the entities of its objects (and of its preset's parts), then the retained items of each collection:
+`objects + Σ min(count[g], keep_last)`. A relation has at most its `explain()` bound of tuples per graph: the slots of
+the predicate in the instance for state facts (the tuples of a static one), `count[g] <= K` for object rows,
+`min(count[g], keep_last)` for the items of a sequence and `max(min(count[g], keep_last) - max(a, b), 0)` for its
+pairs; a tuple has as many arguments as the relation has slots. `encoder.capacity_bounds(table, graphs,
+input_shapes={name: extent})` gives capacities that no batch of `graphs` rows exceeds, from `K` of each object-rows
+input and `H` of each sequence (a definition with such inputs needs them); they include `collections={name: ...}`,
+which `capacities=` of a call takes as well. Relation-major batches keep `G * R + 1` offsets, so the relations of a
+large catalog cost offsets in every graph even where they are empty.
+
+```python
+bounds = defined.capacity_bounds(blocks, 2, input_shapes={"candidates": 4, "trace": 4})
+bounded = defined.encode(rows, inputs={previous: rows[[0, 0]], trace: trace_arrays}, capacities=bounds)
+assert bounded.sizes["args"] == defined_batch.relation_arg_offsets[-1] and not bounded.sizes["overflow"]
+assert bounded.sizes["collections"] == {"step": 4} and bounds["collections"] == {"step": 6}
+```
+
+### Captured loops
+
+The inputs of a definition are operands like the states, so a captured or compiled loop writes them in place and
+replays. With torch on CUDA, encode once with the capacities on the capture stream (this prepares the shape), capture
+the call, then write the next rows and inputs into the same tensors and replay: the batch's arrays are rewritten in
+place.
+
+```python needs-torch skip-if-no-cuda
+import torch
+
+gpu = torch.device("cuda", 0)
+dev_rows = torch.from_numpy(rows.view(np.int64)).to(gpu)
+dev_trace = {name: torch.from_numpy(array).to(gpu) for name, array in trace_arrays.items()}
+dev_inputs = {previous: dev_rows[[0, 0]].clone(), trace: dev_trace}
+capture_stream = torch.cuda.Stream(gpu)
+capture_stream.wait_stream(torch.cuda.current_stream(gpu))
+with torch.cuda.stream(capture_stream):
+    defined.encode(dev_rows, inputs=dev_inputs, capacities=bounds)
+capture_stream.synchronize()
+replayed = torch.cuda.CUDAGraph()
+with torch.cuda.graph(replayed, stream=capture_stream):
+    captured_batch = defined.encode(dev_rows, inputs=dev_inputs, capacities=bounds)
+dev_trace["count"].copy_(torch.tensor([3, 4], dtype=torch.int32))  # the next step's inputs, in place
+replayed.replay()
+torch.cuda.synchronize()
+assert captured_batch.collection("step").offsets.tolist() == [0, 3, 6]
+```
+
+In JAX the call is functional: `mymyr.encoding.jax.encode(encoder, rows, inputs=..., capacities=...)` takes the inputs
+of a step as arrays inside `jit` or a `lax.scan` body (see [encoding inside JAX](#encoding-inside-jax)), and the
+rollout environments of `mymyr.rl.jax` carry the arrays of their providers in their state.
+
+```python needs-jax
+import jax
+import jax.numpy as jnp
+import mymyr.encoding.jax as ej
+
+halves = jnp.asarray(rows.view(np.uint32))
+trace_counts = jnp.asarray([[1, 2], [2, 3], [3, 4]], jnp.int32)  # the trace counts of three steps
+
+
+def encode_step(carry, count):
+    step_inputs = {"previous": halves, "trace": {"count": count, "dt": trace_arrays["dt"]}}
+    return carry, ej.encode(defined, halves, inputs=step_inputs, capacities=bounds).step_offsets
+
+
+_, step_offsets = jax.jit(lambda counts: jax.lax.scan(encode_step, 0, counts))(trace_counts)
+assert np.asarray(step_offsets).tolist() == [[0, 1, 3], [0, 2, 5], [0, 3, 6]]
+```
+
+### The history preset as declarations
+
+`EncodingSpec.from_legacy(**options)` is the catalog of keyword options as a definition: unchanged
+(`definition.is_preset`) it binds to that preset's schema with its relation ids and fingerprint, and declarations
+extend it, their relations numbered after the preset's. The history of a preset (`history=True`, with
+`history_actions` and `history_order`) is itself a definition: the sequence `history` of the steps of a call's
+`history=` (keep_last `history_max_steps`, or every step) with the fields `dt`, `observed` (signed atom masks) and, with
+actions, `taken` (tagged action bindings); the collection `history` of its steps; the relations `[+]p[hist]` and
+`[-]p[hist]` of every predicate and `name[hist]` of every action family, which `encoding.event_relations` declares;
+and with `history_order` the relation `_hist_next_` over `pairs(0, 1)`. The same recipe declares an event log of a
+definition's own, under names of its own:
+
+```python
+log = encoding.EncodingSpec()
+events = log.input.sequence("events", keep_last=2)
+seen = events.signed_atom_masks("seen")
+moment = log.entities("moment", each=events, ref=events.source_index, fields={"at": events.field("at")})
+log_names = encoding.EventNames(literal=lambda p, sign: ("seen+" if sign > 0 else "seen-") + p.name,
+                                action=lambda a: "did:" + a.qualified_name, group="event")
+encoding.event_relations(log, moment, seen, None, names=log_names)
+log_encoder = encoding.FlatRelationEncoder(blocks, spec=log)
+observed = np.repeat(rows[:, None, :], 2, axis=1)  # [G, H, W]: each event observes its row's state
+event_arrays = {"count": np.array([2, 1], np.int32), "at": np.zeros((2, 2), np.int32),
+                "seen": {"pos": observed, "neg": np.zeros_like(observed)}}
+log_batch = log_encoder.encode(rows, inputs={events: event_arrays})
+plain_encoder = encoding.FlatRelationEncoder(blocks)
+on_counts = plain_encoder.encode(rows).relation_counts[:, plain_encoder.relation_id("on")]
+assert log_batch.relation("seen+on").counts().tolist() == (on_counts * [2, 1]).tolist()
+```
+
 ## Encoding on the device
 
 Pass CUDA rows to `encoder.encode` to run the encoder on their device and receive a `DeviceFlatBatch` of torch
@@ -1759,8 +1961,8 @@ contiguous and zero past `offsets[N]`. Pass the rows to `encode_flat` as `action
 
 #### The call of a relation definition
 
-An encoder with a relation definition (`spec=`) encodes inside torch through its own op, which takes the operands of
-the encoder's call as one list, on CPU or CUDA tensors:
+An encoder with a [relation definition](#relation-definitions) (`spec=`) encodes inside torch through its own op,
+which takes the operands of the encoder's call as one list, on CPU or CUDA tensors:
 
 ```text
 torch.ops.mymyr.encode_flat_v2(encoder, operands, capacities, threads=1) -> list[Tensor]
@@ -2014,8 +2216,8 @@ assert np.array_equal(np.asarray(jax_batch.history_dt), host.history_dt)
   including subgoal layers and history; per-graph entries beyond it and variable output tails are zero.
   `device_graphs` retains the live scalar. Array properties and byte reports keep capacity shapes without a host
   read; `num_graphs` and compact `as_dict()` read the count.
-- **Relation definitions.** An encoder with a relation definition (`spec=`) encodes through the target
-  `mymyr_encode_flat_v2`, whose operands and results are those of the encoder's call (`encoding.call_signature`, the
+- **Relation definitions.** An encoder with a [relation definition](#relation-definitions) (`spec=`) encodes
+  through the target `mymyr_encode_flat_v2`, whose operands and results are those of the encoder's call (`encoding.call_signature`, the
   version 2 signature of the torch op `mymyr::encode_flat_v2`): the rows, task ids, derived words, goal and history
   masks as above, and the definition's inputs, `inputs={input handle or name: arrays}` in the forms of
   `encoder.encode` (state words as halves `[N, 2 W]` or 64-bit words, counts, objects and fields int32, a sequence as
