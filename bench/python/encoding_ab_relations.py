@@ -1,0 +1,133 @@
+"""Relation-definition workloads of the A/B harness (``encoding_ab.py``): the inputs and the setup of the worked
+definition and of its operators alone, on the host (``python``) and on the device (``python-device``, modes exact,
+capacity and replay).
+
+Workload fields:
+
+- ``definition``: ``worked`` (snapshot difference and intersection of ``on`` with a previous state, ``clear``, object
+  rows read by two relations, a sequence window whose retained items are entities with two fields, their items and
+  successive pairs), ``preset-and-worked`` (the same beside the relations of the default preset), or one operator
+  alone: ``facts`` (the snapshot operators), ``object-rows`` or ``sequence``;
+- ``window``: H, the sequence items per row (the newest ``KEEP`` are retained); ``candidates``: K, the object rows
+  per row.
+
+The inputs are those of ``encoding_ab.make_inputs`` (rows of shuffled instances) and the definition's: ``previous``
+(another walk state of the row's instance), ``cand_count`` / ``cand_objects`` (counts cycling over 0..K, empty and
+full lists included) and the ring ``trace_count`` / ``trace_head`` / ``trace_dt`` / ``trace_act`` (counts cycling
+over 0..H, heads random). The domain is Blocks (the definition reads ``on`` and ``clear``).
+"""
+
+import importlib.util
+from pathlib import Path
+
+KEEP = 8
+DEFINITIONS = ("worked", "preset-and-worked", "facts", "object-rows", "sequence")
+
+
+def _harness():
+    spec = importlib.util.spec_from_file_location("encoding_ab_harness", Path(__file__).with_name("encoding_ab.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def definition(name):
+    """The EncodingSpec of a workload's ``definition`` and its input handles by name."""
+    from mymyr.encoding import EncodingSpec
+
+    if name not in DEFINITIONS:
+        raise ValueError(f"unknown definition {name!r} (one of {', '.join(DEFINITIONS)})")
+    spec = EncodingSpec.from_legacy(goal_derivations=()) if name == "preset-and-worked" else EncodingSpec()
+    inputs = {}
+    worked = name in ("worked", "preset-and-worked")
+    if worked or name == "facts":
+        previous = inputs["previous"] = spec.input.state_words("previous")
+        on, before = spec.state.facts("on", arity=2), previous.facts("on", arity=2)
+        added, kept = on - before, on & before
+        spec.relation("added_on", each=added, slots=added.objects)
+        spec.relation("kept_on", each=kept, slots=kept.objects)
+        clear = spec.state.facts("clear", arity=1)
+        spec.relation("clear_now", each=clear, slots=clear.objects)
+    if worked or name == "object-rows":
+        candidates = inputs["candidates"] = spec.input.object_rows("candidates", arity=2)
+        spec.relation("proposed", each=candidates, slots=candidates.objects)
+        spec.relation("proposed_twice", each=candidates, slots=(candidates.objects, candidates.objects))
+    if worked or name == "sequence":
+        trace = inputs["trace"] = spec.input.sequence("trace", keep_last=KEEP)
+        step = spec.entities("step", each=trace, ref=trace.source_index,
+                             fields={"dt": trace.field("dt"), "act": trace.field("act")})
+        spec.relation("step_item", each=trace, slots=step[trace.item])
+        pair = trace.pairs(0, 1)
+        spec.relation("next_step", each=pair, slots=(step[pair.left], step[pair.right]))
+    return spec, inputs
+
+
+def make_inputs(workload, context):
+    """The rows of ``encoding_ab.make_inputs`` and the arrays of every input of the worked definition."""
+    import numpy as np
+
+    arrays = _harness().make_inputs(dict(workload, history=0, goals=False), context)
+    rows, ids = arrays["rows"], arrays["task_ids"]
+    n, H, K = len(rows), int(workload.get("window", 4)), int(workload.get("candidates", 4))
+    rng = np.random.default_rng(workload.get("seed", 1) + 101)
+    objects = np.array([len(task.objects) for task in context.tasks()], np.int64)[ids]
+    previous = np.zeros_like(rows)
+    for instance in np.unique(ids):
+        rows_of = np.flatnonzero(ids == instance)
+        previous[rows_of] = rows[np.roll(rows_of, 1)]
+    count = (np.arange(n) % (K + 1)).astype(np.int32)
+    cand = (rng.integers(0, 1 << 30, size=(n, K, 2)) % objects[:, None, None]).astype(np.int32)
+    cand[np.arange(K)[None, :] >= count[:, None]] = -1
+    trace_count = (np.arange(n) % (H + 1)).astype(np.int32)
+    arrays.update(previous=previous, cand_count=count, cand_objects=cand, trace_count=trace_count,
+                  trace_head=(rng.integers(0, max(H, 1), size=n) if H else np.zeros(n)).astype(np.int32),
+                  trace_dt=rng.integers(-64, 64, size=(n, H)).astype(np.int32),
+                  trace_act=rng.integers(0, 1000, size=(n, H)).astype(np.int32))
+    return arrays
+
+
+def RelationCall(workload, context):  # noqa: N802 (a setup is called like a class)
+    """The timed call of a relation-definition workload: ``encoding_ab.LegacyCall`` with the definition's encoder and
+    ``inputs=`` (host arrays or device tensors), capacities sized from an exact host call."""
+    from mymyr import encoding
+
+    harness = _harness()
+
+    class Call(harness.LegacyCall):
+        def __init__(self):
+            self.workload = workload
+            arrays = context.inputs
+            spec, handles = definition(workload["definition"])
+            self.encoder = encoding.FlatRelationEncoder(context.table(), spec=spec, **workload.get("options", {}))
+            self.device = workload["backend"] == "python-device"
+            self.mode = workload.get("mode", "exact")
+            self.threads = int(workload.get("threads", 1))
+            put = self._put if self.device else (lambda a: a)
+            self.rows, self.task_ids = put(arrays["rows"]), put(arrays["task_ids"])
+
+            def inputs(put):
+                out = {}
+                if "previous" in handles:
+                    out["previous"] = put(arrays["previous"])
+                if "candidates" in handles:
+                    out["candidates"] = (put(arrays["cand_count"]), put(arrays["cand_objects"]))
+                if "trace" in handles:
+                    out["trace"] = encoding.SequenceRing(put(arrays["trace_count"]), put(arrays["trace_head"]),
+                                                         dt=put(arrays["trace_dt"]), act=put(arrays["trace_act"]))
+                return out
+
+            self.kwargs = {"inputs": inputs(put)}
+            if not self.device:
+                self.kwargs["threads"] = self.threads
+            self.capacities = None
+            if self.mode in ("capacity", "replay"):
+                exact = self.encoder.encode(arrays["rows"], arrays["task_ids"], inputs=inputs(lambda a: a))
+                caps = self._capacities(exact, len(arrays["rows"]))
+                if "trace" in handles:
+                    caps["collections"] = {"step": max(len(exact.collection("step").entity), 1)}
+                self.capacities = caps
+            self.graph = self.out = None
+            if self.mode == "replay":
+                self._capture()
+
+    return Call()
