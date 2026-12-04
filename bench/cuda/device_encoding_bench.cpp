@@ -6,7 +6,7 @@
 //                               [--lanes 4|8|32] [--fill auto|thread|group|warp] [--streams] [--collate-slices K]
 //                               [--ring-rows L] [--instances K]
 //                               [--levels L] [--history H] [--max-steps M] [--literals K] [--targets]
-//                               [--cpu-threads T] [--outputs relations|simple|both]
+//                               [--cpu-threads T] [--outputs relations|simple|both] [--server]
 //
 // FILE holds the state rows, little-endian u64 [rows, W]; they are tiled to --n graphs. For each of the graph-major and
 // the relation-major layout the encode of the batch is captured into a CUDA graph on a stream and replayed --replays
@@ -25,6 +25,15 @@
 // --replays calls per sample. --ring-rows L appends and flushes L rows in a ring of --n rows (default: --n rows in a
 // ring of --n + 1). Tasks with derived atoms also time supplied derived words, prepared on the host before any timing.
 // --instances K encodes over a table of K instances of the problem, row g of instance g % K.
+//
+// Each layout reports `digest`, a 64-bit FNV-1a hash of its whole output block (zeroed before the first encode, so
+// alignment gaps hash as zeros) after the first eager encode, and `replay_digest`, the same after the captured replays
+// of the warm-up: two builds that write the same bytes report the same digests.
+//
+// --server sets everything up once, prints {"ready":true} and then reads commands from standard input, one per line:
+// `run` (the rounds above, one JSON object as without --server), `trace K` (K eager graph-major encodes, then K replays
+// of each layout's captured encode, all between cudaProfilerStart and cudaProfilerStop, so that a profiler started with
+// a profiler-API capture range sees exactly these calls; prints {"traced":K}) and `quit`.
 
 #include "mymyr/cuda/encoding.hpp"
 #include "../../cuda/src/encoding_scratch.hpp"
@@ -47,6 +56,10 @@
 
 using namespace mymyr;
 
+// the profiler range of the CUDA runtime (libcudart exports them; not every toolkit installs cuda_profiler_api.h)
+extern "C" cudaError_t cudaProfilerStart();
+extern "C" cudaError_t cudaProfilerStop();
+
 namespace
 {
 [[noreturn]] void usage(const char* message)
@@ -54,7 +67,7 @@ namespace
     std::fprintf(stderr,
                  "error: %s\nusage: mymyr_device_encoding_bench --domain D.pddl --problem P.pddl --rows FILE --words W "
                  "[--n N] [--rounds R] [--replays K] [--device I] [--lanes L] [--fill auto|thread|group|warp] [--streams] "
-                 "[--levels L] [--history H] [--max-steps M] [--literals K] [--targets] [--cpu-threads T]\n",
+                 "[--levels L] [--history H] [--max-steps M] [--literals K] [--targets] [--cpu-threads T] [--server]\n",
                  message);
     std::exit(2);
 }
@@ -70,6 +83,7 @@ struct Args
     u32 levels = 0, history = 0, max_steps = 0, literals = 6, cpu_threads = 1;
     bool targets = false;
     bool streams = false;
+    bool server = false;
     u64 collate_slices = 0, ring_rows = 0;
     u32 instances = 1;
 };
@@ -128,6 +142,8 @@ Args parse(int argc, char** argv)
             a.cpu_threads = static_cast<u32>(std::stoul(value()));
         else if (flag == "--targets")
             a.targets = true;
+        else if (flag == "--server")
+            a.server = true;
         else if (flag == "--fill")
         {
             const std::string mode = value();
@@ -269,6 +285,19 @@ NodeCounts count_nodes(cudaGraph_t graph)
     return counts;
 }
 
+/// FNV-1a over the bytes of a device buffer (copied to the host after the stream's work).
+u64 device_digest(const cuda::DeviceBuffer& buffer, cudaStream_t stream)
+{
+    std::vector<unsigned char> bytes(buffer.size());
+    if (!bytes.empty())
+        cuda::check(cudaMemcpyAsync(bytes.data(), buffer.data(), bytes.size(), cudaMemcpyDeviceToHost, stream), "digest");
+    cuda::check(cudaStreamSynchronize(stream), "digest");
+    u64 h = 1469598103934665603ull;
+    for (const unsigned char c : bytes)
+        h = (h ^ c) * 1099511628211ull;
+    return h;
+}
+
 /// One layout: its encoder, the rows and the output on the device, and the captured encode.
 struct Session
 {
@@ -289,6 +318,7 @@ struct Session
     cuda::detail::ScratchLayout scratch;
     u64 cells = 0;
     bool sizes_match = false;
+    u64 digest = 0, replay_digest = 0;
 
     cuda::LaunchConfig launch;
     cuda::DeviceBuffer layer_pos, layer_neg, step_pos, step_neg, step_dt;
@@ -366,6 +396,8 @@ struct Session
         cuda::check(cudaMemcpyAsync(states.data(), rows.data(), rows.size() * 8, cudaMemcpyHostToDevice, stream), "upload rows");
         layout_of = device->output_layout(shape);
         block = cuda::DeviceBuffer(ctx, layout_of.bytes, stream);
+        if (block.size())
+            cuda::check(cudaMemsetAsync(block.data(), 0, block.size(), stream), "zero the output");
         output = cuda::output_of(layout_of, shape, block.data());
         input.graphs = n;
         input.states = static_cast<const u64*>(states.data());
@@ -404,6 +436,7 @@ struct Session
         encoding::FlatSizes device_sizes;
         cuda::check(cudaMemcpyAsync(&device_sizes, output.sizes, sizeof device_sizes, cudaMemcpyDeviceToHost, stream), "sizes");
         cuda::check(cudaStreamSynchronize(stream), "sizes");
+        digest = device_digest(block, stream);
         sizes_match = device_sizes.entities == host_sizes.entities && device_sizes.tuples == host_sizes.tuples &&
                       device_sizes.args == host_sizes.args && device_sizes.targets == host_sizes.targets &&
                       device_sizes.history == host_sizes.history && device_sizes.overflow == 0 && host_sizes.overflow == 0;
@@ -424,6 +457,7 @@ struct Session
         for (int i = 0; i < 3; ++i)
             cuda::check(cudaGraphLaunch(exec, stream), "warm up");
         cuda::check(cudaStreamSynchronize(stream), "warm up");
+        replay_digest = device_digest(block, stream);
     }
 
     /// The host encoder on the same rows with `threads` threads: the time of the whole batch in microseconds per round.
@@ -619,7 +653,7 @@ void print_layout(const char* name, const Session& s)
     std::printf("\"%s\":{\"kernels\":%u,\"memsets\":%u,\"other_nodes\":%u,\"scratch_bytes\":%llu,\"cub_bytes\":%llu,"
                 "\"thread_fills\":%u,\"group_fills\":%u,\"warp_fills\":%u,\"cells\":%llu,\"relations\":%llu,\"wide\":%s,\"output_bytes\":%llu,\"sizes_match\":%s,"
                 "\"entities\":%llu,\"tuples\":%llu,\"args\":%llu,\"targets\":%llu,\"history\":%llu,"
-                "\"stores_relations\":%s,\"stores_simple\":%s}",
+                "\"stores_relations\":%s,\"stores_simple\":%s,\"digest\":\"%016llx\",\"replay_digest\":\"%016llx\"}",
                 name, s.nodes.kernels, s.nodes.memsets, s.nodes.others,
                 static_cast<unsigned long long>(s.scratch.bytes), static_cast<unsigned long long>(s.scratch.scan_temp_bytes),
                 s.nodes.thread_fills, s.nodes.group_fills, s.nodes.warp_fills, static_cast<unsigned long long>(s.cells), static_cast<unsigned long long>(s.scratch.relations),
@@ -627,7 +661,8 @@ void print_layout(const char* name, const Session& s)
                 s.sizes_match ? "true" : "false", static_cast<unsigned long long>(s.host_sizes.entities),
                 static_cast<unsigned long long>(s.host_sizes.tuples), static_cast<unsigned long long>(s.host_sizes.args),
                 static_cast<unsigned long long>(s.host_sizes.targets), static_cast<unsigned long long>(s.host_sizes.history),
-                s.host->schema().emits_relations() ? "true" : "false", s.host->schema().emits_simple() ? "true" : "false");
+                s.host->schema().emits_relations() ? "true" : "false", s.host->schema().emits_simple() ? "true" : "false",
+                static_cast<unsigned long long>(s.digest), static_cast<unsigned long long>(s.replay_digest));
 }
 }  // namespace
 
@@ -670,56 +705,102 @@ int main(int argc, char** argv)
             stream_graph = std::make_unique<StreamSession>(ctx, stream, graph_major, rows, a.ring_rows, a.collate_slices);
             stream_relation = std::make_unique<StreamSession>(ctx, stream, relation_major, rows, a.ring_rows, a.collate_slices);
         }
-        std::vector<double> graph_times, relation_times, eager_times, graph_given_times, relation_given_times;
-        for (u32 r = 0; r < a.rounds; ++r)
+        // one report: the rounds of every timing, then the facts of each layout
+        const auto report = [&]()
         {
+            std::vector<double> graph_times, relation_times, eager_times, graph_given_times, relation_given_times;
+            for (StreamSession* s : {stream_graph.get(), stream_relation.get()})
+                if (s)
+                    s->append_times.clear(), s->flush_times.clear(), s->append_flush_times.clear(), s->collate_times.clear();
+            for (u32 r = 0; r < a.rounds; ++r)
+            {
+                if (stream_graph)
+                {
+                    (r % 2 ? stream_relation : stream_graph)->measure(stream, a.replays);
+                    (r % 2 ? stream_graph : stream_relation)->measure(stream, a.replays);
+                }
+                // The first timing rotates so each mode occupies every position across rounds.
+                const u32 modes = graph_given ? 5 : 3;
+                for (u32 k = 0; k < modes; ++k)
+                    switch ((r + k) % modes)
+                    {
+                        case 0: graph_times.push_back(replay_us(stream, graph_major, a.replays)); break;
+                        case 1: relation_times.push_back(replay_us(stream, relation_major, a.replays)); break;
+                        case 2: eager_times.push_back(eager_us(stream, graph_major)); break;
+                        case 3: graph_given_times.push_back(replay_us(stream, *graph_given, a.replays)); break;
+                        default: relation_given_times.push_back(replay_us(stream, *relation_given, a.replays)); break;
+                    }
+            }
+            std::printf("{\"outputs\":\"%s\",\"n\":%llu,\"words\":%u,\"instances\":%u,\"replays\":%u,\"rounds\":%u,\"times_us\":{",
+                        a.outputs.c_str(), static_cast<unsigned long long>(a.n), a.words, table->size(), a.replays, a.rounds);
+            print_times("graph", graph_times);
+            std::printf(",");
+            print_times("relation", relation_times);
+            std::printf(",");
+            print_times("eager", eager_times);
+            std::printf(",");
+            print_times("cpu_graph_major_us", graph_major.cpu_times);
+            if (graph_given)
+            {
+                std::printf(","); print_times("graph_given", graph_given_times);
+                std::printf(","); print_times("relation_given", relation_given_times);
+            }
+            std::printf("},");
+            print_layout("graph", graph_major);
+            std::printf(",");
+            print_layout("relation", relation_major);
+            if (graph_given)
+            {
+                std::printf(","); print_layout("graph_given", *graph_given);
+                std::printf(","); print_layout("relation_given", *relation_given);
+            }
             if (stream_graph)
             {
-                (r % 2 ? stream_relation : stream_graph)->measure(stream, a.replays);
-                (r % 2 ? stream_graph : stream_relation)->measure(stream, a.replays);
+                std::printf(",\"streams\":{");
+                print_streams("graph", *stream_graph); std::printf(","); print_streams("relation", *stream_relation);
+                std::printf("}");
             }
-            // The first timing rotates so each mode occupies every position across rounds.
-            const u32 modes = graph_given ? 5 : 3;
-            for (u32 k = 0; k < modes; ++k)
-                switch ((r + k) % modes)
-                {
-                    case 0: graph_times.push_back(replay_us(stream, graph_major, a.replays)); break;
-                    case 1: relation_times.push_back(replay_us(stream, relation_major, a.replays)); break;
-                    case 2: eager_times.push_back(eager_us(stream, graph_major)); break;
-                    case 3: graph_given_times.push_back(replay_us(stream, *graph_given, a.replays)); break;
-                    default: relation_given_times.push_back(replay_us(stream, *relation_given, a.replays)); break;
-                }
-        }
-        std::printf("{\"outputs\":\"%s\",\"n\":%llu,\"words\":%u,\"instances\":%u,\"replays\":%u,\"rounds\":%u,\"times_us\":{",
-                    a.outputs.c_str(), static_cast<unsigned long long>(a.n), a.words, table->size(), a.replays, a.rounds);
-        print_times("graph", graph_times);
-        std::printf(",");
-        print_times("relation", relation_times);
-        std::printf(",");
-        print_times("eager", eager_times);
-        std::printf(",");
-        print_times("cpu_graph_major_us", graph_major.cpu_times);
-        if (graph_given)
+            std::printf("}\n");
+            std::fflush(stdout);
+        };
+        // K eager encodes and K replays of each layout, the only work inside the profiler range
+        const auto trace = [&](u32 calls)
         {
-            std::printf(","); print_times("graph_given", graph_given_times);
-            std::printf(","); print_times("relation_given", relation_given_times);
-        }
-        std::printf("},");
-        print_layout("graph", graph_major);
-        std::printf(",");
-        print_layout("relation", relation_major);
-        if (graph_given)
+            cuda::check(cudaStreamSynchronize(stream), "trace");
+            cuda::check(cudaProfilerStart(), "cudaProfilerStart");
+            for (u32 i = 0; i < calls; ++i)
+                (void)eager_us(stream, graph_major);
+            for (const Session* s : {&graph_major, &relation_major, graph_given.get(), relation_given.get()})
+                if (s)
+                    (void)replay_us(stream, *s, calls);
+            cuda::check(cudaStreamSynchronize(stream), "trace");
+            cuda::check(cudaProfilerStop(), "cudaProfilerStop");
+            std::printf("{\"traced\":%u}\n", calls);
+            std::fflush(stdout);
+        };
+        if (!a.server)
         {
-            std::printf(","); print_layout("graph_given", *graph_given);
-            std::printf(","); print_layout("relation_given", *relation_given);
+            report();
+            return 0;
         }
-        if (stream_graph)
+        std::printf("{\"ready\":true}\n");
+        std::fflush(stdout);
+        char line[256];
+        while (std::fgets(line, sizeof line, stdin))
         {
-            std::printf(",\"streams\":{");
-            print_streams("graph", *stream_graph); std::printf(","); print_streams("relation", *stream_relation);
-            std::printf("}");
+            const std::string command(line, std::strcspn(line, "\r\n"));
+            if (command == "run")
+                report();
+            else if (command.rfind("trace ", 0) == 0)
+                trace(static_cast<u32>(std::stoul(command.substr(6))));
+            else if (command == "quit")
+                break;
+            else
+            {
+                std::printf("{\"error\":\"unknown command\"}\n");
+                std::fflush(stdout);
+            }
         }
-        std::printf("}\n");
         return 0;
     }
     catch (const std::exception& e)

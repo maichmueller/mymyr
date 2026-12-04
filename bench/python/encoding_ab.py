@@ -19,16 +19,34 @@ new processes show it. Backends:
   with ``device_rounds`` rounds of its own, whose median is the round's sample. Both sides must report the requested
   N, the same number of samples, matching device and host sizes, the same fill paths and scan width, and the same
   output sizes, and the workload hash (rows, task files and arguments) is recorded; otherwise the workload is not
-  compared. Kernel and memset counts of the captured graphs are recorded, and a difference is flagged.
+  compared. Kernel and memset counts of the captured graphs are recorded, and a difference is flagged. A bench that
+  reports output digests (FNV-1a of each layout's output block, after the eager encode and after replays) must report
+  the same digests on both sides. With ``--device-server`` each block of rounds runs on one persistent bench process
+  per side (``--server``), started in alternating order, instead of one process per round.
 - ``python``: ``FlatRelationEncoder.encode`` on the CPU through each build's Python environment, input binding
   included: rows, task ids, history, goals, derived words and expansion rows as the workload asks.
 - ``python-device``: the same on CUDA device rows (torch, ``--device``): ``exact`` (an eager call that sizes its
   arrays, synchronized), ``capacity`` (eager with capacities, synchronized) or ``replay`` (one capacity encode captured
   into a CUDA graph, replayed between CUDA events).
+- ``relations-native``: each build's ``mymyr_relations_bench`` (the worked relation definition of
+  ``encoding_ab_relations.py`` or one of its parts, ``definition``; ``extra_relations`` empty relations more) on the
+  rows and inputs the driver writes once, as a persistent server per side and block: each round is one ``run`` per side
+  (``calls`` encodes into buffers of the batch's exact sizes; its median is the round's sample). With
+  ``"sides": {"baseline": {"bench_args": ["--reference"]}}`` and one build on both sides it compares the executor of
+  definitions with the bench's hand-specialized encoder of the same definition; both must report the same digest.
 - ``cold``: a fresh worker process per side and round (``python`` or ``python-device`` underneath): the process start
   up to an imported ``mymyr`` (``fresh_process_us``), loading the tasks (``load_us``), the first encoder construction
   (``first_bind_us``) and call (``first_call_us``, the device context upload included), the encoder of a different
   table and its first call (``second_bind_us``, ``second_call_us``), and the warm call (``warm_us``).
+
+With ``--trace K`` every ``cuda-native`` and ``python-device`` workload is also traced once per side: a process of the
+side runs under Nsight Systems (``--nsys``) with a profiler-API capture range around K warm calls (the device bench's
+``trace K`` command: K eager encodes and K replays of each layout; a Python worker's ``trace`` command: K timed calls),
+and the per-call counts of CUDA API calls (launches, graph launches, synchronizations, copies, memsets, allocations,
+frees), of kernels and of copies on the device are compared: the ``trace`` metric passes when the candidate makes no
+call of any of these kinds more often than the baseline. A Python worker also reports the CUDA caching allocator's
+allocations per call (``torch.cuda.memory_stats``). Each block of rounds records the host load and, for device
+workloads, the GPU's utilization and memory in use (its other clients are not listed under MPS) before and after.
 
 Workloads are data (``--workloads``, default ``encoding_ab_workloads.json`` next to this file): a list of objects with
 ``name`` and ``backend`` and the fields of the backend; a list value of ``task``, ``rows``, ``history``, ``layout``,
@@ -69,6 +87,7 @@ import os
 import platform
 import random
 import socket
+import sqlite3
 import statistics
 import subprocess
 import sys
@@ -83,10 +102,13 @@ MIN_ROUNDS = 15
 BUDGET = 1.05
 P95_BUDGET = 1.10
 EXPANDED_FIELDS = ("task", "rows", "history", "layout", "threads", "mode", "metric", "definition", "window",
-                   "candidates")
+                   "candidates", "index", "extra_relations")
 CPU_METRICS = ("core_us", "eight_threads_us", "single_cpp_us", "relation_us", "actions_us", "reused_derived_us",
                "without_derived_us", "simple_us", "action_core_us", "hgraph_us")
 DEVICE_METRICS = ("graph", "relation", "eager")
+NSYS = "/usr/local/bin/nsys"
+TRACE_KINDS = ("launches", "graph_launches", "syncs", "copies", "memsets", "allocations", "frees", "kernels",
+               "device_copies")
 COLD_METRICS = ("fresh_process_us", "load_us", "first_bind_us", "first_call_us", "second_bind_us", "second_call_us",
                 "warm_us")
 
@@ -424,6 +446,8 @@ def worker(data, device):
             elif op == "time":
                 call = prepared[command["id"]]
                 reply = {"times_us": [call.call() for _ in range(int(command["calls"]))]}
+            elif op == "trace":
+                reply = _trace_calls(prepared[command["id"]], int(command["calls"]), device)
             elif op == "cold":
                 reply = cold(workload, _load_inputs(command["path"]), data, device)
             elif op == "release":
@@ -441,6 +465,79 @@ def worker(data, device):
     for call in prepared.values():
         if hasattr(call, "close"):
             call.close()
+
+
+def _trace_calls(call, calls, device):
+    """`calls` timed calls of a prepared device workload between torch.cuda.profiler.start and stop (a profiler with a
+    profiler-API capture range sees exactly these), and the CUDA caching allocator's allocations during them."""
+    import torch
+
+    call.call()
+    torch.cuda.synchronize(device)
+    before = torch.cuda.memory_stats(device).get("allocation.all.allocated", 0)
+    torch.cuda.profiler.start()
+    for _ in range(calls):
+        call.call()
+    torch.cuda.synchronize(device)
+    torch.cuda.profiler.stop()
+    after = torch.cuda.memory_stats(device).get("allocation.all.allocated", 0)
+    return {"traced": calls, "torch_allocations": after - before}
+
+
+def trace_counts(database, calls):
+    """Per-call counts of an Nsight Systems export (SQLite): CUDA API calls by kind and in total by name, kernels and
+    copies on the device."""
+    connection = sqlite3.connect(database)
+    try:
+        def rows(query):
+            try:
+                return connection.execute(query).fetchall()
+            except sqlite3.OperationalError:  # the table is missing when the trace holds no such activity
+                return []
+
+        names = dict(rows("SELECT id, value FROM StringIds"))
+        api = {}
+        for (name_id,) in rows("SELECT nameId FROM CUPTI_ACTIVITY_KIND_RUNTIME"):
+            name = names.get(name_id, str(name_id)).split("_v")[0]
+            api[name] = api.get(name, 0) + 1
+        kinds = dict.fromkeys(TRACE_KINDS, 0)
+        for name, count in api.items():
+            if name.startswith(("cudaGraphLaunch", "cuGraphLaunch")):
+                kinds["graph_launches"] += count
+            elif name.startswith(("cudaLaunch", "cuLaunch")):
+                kinds["launches"] += count
+            elif "Synchronize" in name:
+                kinds["syncs"] += count
+            elif name.startswith(("cudaMemcpy", "cuMemcpy")):
+                kinds["copies"] += count
+            elif name.startswith(("cudaMemset", "cuMemset", "cuMemsetD")):
+                kinds["memsets"] += count
+            elif name.startswith(("cudaMalloc", "cuMemAlloc", "cuMemCreate", "cudaHostAlloc", "cuMemHostAlloc")):
+                kinds["allocations"] += count
+            elif name.startswith(("cudaFree", "cuMemFree", "cuMemRelease")):
+                kinds["frees"] += count
+        kinds["kernels"] = len(rows("SELECT 1 FROM CUPTI_ACTIVITY_KIND_KERNEL"))
+        kinds["device_copies"] = len(rows("SELECT 1 FROM CUPTI_ACTIVITY_KIND_MEMCPY"))
+    finally:
+        connection.close()
+    return {"per_call": {k: v / calls for k, v in kinds.items()},
+            "api_per_call": {k: v / calls for k, v in sorted(api.items())}}
+
+
+def gpu_state(device):
+    """The GPU's utilization (%) and memory in use (MiB), or None without nvidia-smi."""
+    try:
+        done = subprocess.run(["nvidia-smi", f"--id={device}", "--query-gpu=utilization.gpu,memory.used",
+                               "--format=csv,noheader,nounits"], capture_output=True, text=True, check=False)
+    except OSError:
+        return None
+    if done.returncode != 0:
+        return None
+    try:
+        utilization, memory = (int(v) for v in done.stdout.strip().split(","))
+    except ValueError:
+        return None
+    return {"utilization": utilization, "memory_mib": memory}
 
 
 def cold(workload, inputs, data, device):
@@ -552,6 +649,7 @@ class Side:
         pick = lambda option, default: Path(getattr(args, f"{name}_{option}") or default)
         self.cpu_bench = pick("cpu_bench", root / "build/dev/mymyr_encoding_bench")
         self.device_bench = pick("device_bench", root / "build/cuda/cuda/mymyr_device_encoding_bench")
+        self.relations_bench = pick("relations_bench", root / "build/dev/mymyr_relations_bench")
         self.python = pick("python", root / ".venv/bin/python")
         self.python_rl = pick("python_rl", root / ".venv-rl/bin/python")
         self.label = getattr(args, f"{name}_label") or str(root)
@@ -566,7 +664,25 @@ class Side:
         elif (self.root / "COMMIT").is_file():
             commit = (self.root / "COMMIT").read_text().split("\n")[0].strip()
         return {"label": self.label, "root": str(self.root), "commit": commit, "cpu_bench": str(self.cpu_bench),
-                "device_bench": str(self.device_bench), "python": str(self.python), "python_rl": str(self.python_rl)}
+                "device_bench": str(self.device_bench), "relations_bench": str(self.relations_bench),
+                "python": str(self.python), "python_rl": str(self.python_rl)}
+
+
+def _read_json(process):
+    """The next JSON line of a process's output; other lines (a profiler's messages) are skipped."""
+    while True:
+        line = process.stdout.readline()
+        if not line:
+            process.wait()
+            raise WorkloadError(f"the process exited with status {process.returncode}")
+        if line.lstrip().startswith("{"):
+            return json.loads(line)
+
+
+def _nsys(output, nsys=NSYS):
+    """The command prefix of a trace: Nsight Systems, CUDA API and activities only, the profiler-API range."""
+    return [str(nsys), "profile", "--trace=cuda", "--sample=none", "--cpuctxsw=none", "--capture-range=cudaProfilerApi",
+            "--capture-range-end=stop", "--export=sqlite", "--force-overwrite=true", "-o", str(output)]
 
 
 def _pinned(command, cpus):
@@ -576,9 +692,9 @@ def _pinned(command, cpus):
 class Worker:
     """A persistent Python worker of one side (this file's `worker` command under the side's interpreter)."""
 
-    def __init__(self, python, args):
+    def __init__(self, python, args, prefix=()):
         begin = time.perf_counter_ns()
-        command = [str(python), str(Path(__file__).resolve()), "worker", "--device", str(args.device)]
+        command = [*prefix, str(python), str(Path(__file__).resolve()), "worker", "--device", str(args.device)]
         if args.data:
             command += ["--data", str(args.data)]
         self.process = subprocess.Popen(_pinned(command, args.cpus), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -587,11 +703,7 @@ class Worker:
         self.info["fresh_process_us"] = (time.perf_counter_ns() - begin) / 1e3
 
     def _read(self):
-        line = self.process.stdout.readline()
-        if not line:
-            self.process.wait()
-            raise WorkloadError(f"the worker exited with status {self.process.returncode}")
-        return json.loads(line)
+        return _read_json(self.process)
 
     def request(self, **command):
         self.process.stdin.write(json.dumps(command) + "\n")
@@ -654,15 +766,27 @@ class Run:
         self.makers = {}
         self.workdir = Path(tempfile.mkdtemp(prefix="encoding-ab-", dir=args.workdir))
         self.inputs = {}
+        self.environment = {}
 
     def write_raw(self, **record):
         if self.raw:
             self.raw.write(json.dumps(dict(record, time=time.time(), load=os.getloadavg())) + "\n")
             self.raw.flush()
 
+    def block_record(self, workload, block, event):
+        """The host load (and the GPU's state for a device workload) at the start or end of a block of rounds."""
+        record = {"workload": workload["name"], "event": event, "block": block, "load": os.getloadavg()}
+        if workload["backend"] in ("cuda-native", "python-device") or workload.get("under") == "python-device":
+            record["gpu"] = gpu_state(self.args.device)
+        self.write_raw(**record)
+        self.environment.setdefault(workload["name"], []).append(
+            {k: record[k] for k in ("event", "block", "load", "gpu") if k in record})
+
     def result(self, workload, metric, samples=None, *, blocks=None, invalid=None, checks=None, extra=None):
         record = {"workload": workload["name"], "backend": workload["backend"], "metric": metric,
                   "checks": checks or {}, **(extra or {})}
+        if workload["name"] in self.environment:
+            record["environment"] = self.environment[workload["name"]]
         if invalid is not None:
             record.update(verdict="invalid", reason=invalid, rounds=0, flags=[])
         else:
@@ -674,6 +798,47 @@ class Run:
         flags = "; ".join(record["flags"])
         print(f"{record['verdict']:>12}  {workload['name']} {metric}: ratio {shown} "
               f"{record.get('reason', '')} {flags}".rstrip(), flush=True)
+
+    def trace_result(self, workload, counts):
+        """The `trace` verdict of a workload from the per-call counts of both sides: pass when the candidate makes no
+        call of any kind more often than the baseline, fail otherwise, invalid when a side traced nothing."""
+        record = {"workload": workload["name"], "backend": workload["backend"], "metric": "trace", "checks": {},
+                  "trace": counts, "rounds": 1, "flags": []}
+        per_side = {side: dict(counts[side]["per_call"]) for side in SIDES}
+        for side in SIDES:
+            if "torch_allocations" in counts[side]:
+                per_side[side]["torch_allocations"] = counts[side]["torch_allocations"]
+        if any(not (c["kernels"] or c["launches"] or c["graph_launches"]) for c in per_side.values()):
+            record.update(verdict="invalid", reason="a side's trace holds no launch")
+        else:
+            more = {k: [per_side["baseline"][k], v] for k, v in per_side["candidate"].items()
+                    if v > per_side["baseline"].get(k, 0) + 1e-9}
+            fewer = {k: [v, per_side["candidate"].get(k, 0)] for k, v in per_side["baseline"].items()
+                     if per_side["candidate"].get(k, 0) + 1e-9 < v}
+            record.update(verdict="fail" if more else "pass", more=more, fewer=fewer)
+            if more:
+                record["flags"].append(f"more calls per call: {more}")
+        self.results.append(record)
+        print(f"{record['verdict']:>12}  {workload['name']} trace: {record.get('reason', '')} "
+              f"{'; '.join(record['flags'])}".rstrip(), flush=True)
+
+    def trace_python(self, workload, path):
+        """Each side's worker under Nsight Systems: the workload prepared, then `--trace` calls inside the profiler
+        range."""
+        calls = int(self.args.trace)
+        counts = {}
+        for side in SIDES:
+            output = self.workdir / f"trace-{side}-{len(self.results)}"
+            worker = Worker(self.sides[side].python_rl, self.args, prefix=_nsys(output, self.args.nsys))
+            try:
+                worker.request(op="prepare", id=workload["name"], path=str(path),
+                               workload=self.per_side(workload, side))
+                reply = worker.request(op="trace", id=workload["name"], calls=calls)
+            finally:
+                worker.close()
+            counts[side] = trace_counts(f"{output}.sqlite", calls)
+            counts[side]["torch_allocations"] = reply["torch_allocations"] / calls
+        self.trace_result(workload, counts)
 
     def order(self, round_index):
         return SIDES if round_index % 2 == 0 else SIDES[::-1]
@@ -701,7 +866,7 @@ class Run:
         its own makes them, so that the two timed workers have the same history (making the inputs grows a
         process's heap, and a worker that made them times large batches faster than one that did not)."""
         fields = {k: workload.get(k) for k in ("task", "rows", "distinct", "seed", "history", "history_masks",
-                                               "goals", "derived", "inputs")}
+                                               "goals", "derived", "inputs", "window", "candidates")}
         fields["history_actions"] = bool(workload.get("options", {}).get("history_actions"))
         key = json.dumps(fields, sort_keys=True)
         if key not in self.inputs:
@@ -726,6 +891,7 @@ class Run:
         calls = int(workload.get("calls", 5))
         for block, rounds in enumerate(self.blocks()):
             prepared = []
+            self.block_record(workload, block, "start")
             try:
                 for side in self.order(block):  # which side allocates first alternates too
                     worker = self.worker(side, interpreter, fresh=True)
@@ -752,7 +918,10 @@ class Run:
             finally:
                 for side in prepared:
                     self.worker(side, interpreter).request(op="release", id=workload["name"])
+                self.block_record(workload, block, "end")
         self.result(workload, "call_us", samples, blocks=blocks, checks={"digests": digests})
+        if self.args.trace and workload["backend"] == "python-device":
+            self.trace_python(workload, path)
 
     def run_cold(self, workload):
         underlying = workload.get("under", "python")
@@ -796,6 +965,7 @@ class Run:
         try:
             for block, rounds in enumerate(self.blocks()):
                 servers = {}
+                self.block_record(first, block, "start")
                 try:
                     for side in self.order(block):
                         command = [str(self.sides[side].cpu_bench), "--targets-server", str(domain), str(problem),
@@ -844,10 +1014,13 @@ class Run:
                         server.stdin.close()
                         server.wait()
                         server.stdout.close()
+                    self.block_record(first, block, "end")
         except WorkloadError as error:
             for workload in workloads:
                 self.result(workload, workload["metric"], invalid=str(error))
             return
+        for workload in workloads[1:]:
+            self.environment[workload["name"]] = self.environment.get(first["name"], [])
         plain = {k: {s: sorted(v) for s, v in by_side.items()} for k, by_side in checks.items()}
         for workload in workloads:
             self.result(workload, workload["metric"], samples[workload["name"]], blocks=blocks, checks=plain)
@@ -885,47 +1058,202 @@ class Run:
         samples = {m: {side: [] for side in SIDES} for m in metrics}
         facts = {side: None for side in SIDES}
         flags = []
+        blocks = []
+        servers = {}
+
+        def start(side, prefix=()):
+            command = [*prefix, str(self.sides[side].device_bench), *arguments, "--server"]
+            server = subprocess.Popen(_pinned(command, self.args.cpus), text=True, stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            reply = _read_json(server)
+            if "error" in reply:
+                raise WorkloadError(f"the {side} device bench failed: {reply['error']}")
+            return server
+
+        def stop(server):
+            if server.poll() is None:
+                try:
+                    server.stdin.write("quit\n")
+                    server.stdin.flush()
+                except BrokenPipeError:
+                    pass
+            server.stdin.close()
+            server.wait()
+            server.stdout.close()
+            server.stderr.close()
+
+        def one(side):
+            if self.args.device_server:
+                servers[side].stdin.write("run\n")
+                servers[side].stdin.flush()
+                result = _read_json(servers[side])
+                if "error" in result:
+                    raise WorkloadError(f"the {side} device bench failed: {result['error']}")
+                return result
+            command = _pinned([str(self.sides[side].device_bench), *arguments], self.args.cpus)
+            done = subprocess.run(command, capture_output=True, text=True, check=False)
+            try:
+                result = json.loads(done.stdout.strip().splitlines()[-1])
+            except (ValueError, IndexError):
+                raise WorkloadError(f"the {side} device bench gave no result: {done.stderr.strip()[:300]}")
+            if done.returncode != 0 or "error" in result:
+                raise WorkloadError(f"the {side} device bench failed: {result.get('error', done.returncode)}")
+            return result
+
+        schedule = list(enumerate(self.blocks())) if self.args.device_server else [(0, range(self.args.rounds))]
         try:
-            for round_index in range(-self.args.warmup, self.args.rounds):
-                results = {}
-                for position, side in enumerate(self.order(round_index)):
-                    command = [str(self.sides[side].device_bench), *arguments]
-                    done = subprocess.run(command, capture_output=True, text=True, check=False)
-                    try:
-                        result = json.loads(done.stdout.strip().splitlines()[-1])
-                    except (ValueError, IndexError):
-                        raise WorkloadError(f"the {side} device bench gave no result: {done.stderr.strip()[:300]}")
-                    if done.returncode != 0 or "error" in result:
-                        raise WorkloadError(f"the {side} device bench failed: {result.get('error', done.returncode)}")
-                    results[side] = result
-                    if round_index >= 0:
-                        self.write_raw(workload=workload["name"], round=round_index, side=side, position=position,
-                                       workload_hash=workload_hash, result=result)
-                for side, result in results.items():
-                    fact = self._device_facts(result, n, device_rounds, metrics, replays)
-                    if facts[side] is None:
-                        facts[side] = fact
-                    elif fact != facts[side]:
-                        raise WorkloadError(f"the {side} device bench changed between runs: {facts[side]} -> {fact}")
-                compared = {k: v for k, v in facts["baseline"].items() if k != "launches"}
-                if compared != {k: v for k, v in facts["candidate"].items() if k != "launches"}:
-                    raise WorkloadError(f"the sides differ: {facts['baseline']} != {facts['candidate']}")
-                if round_index < 0:
-                    continue
-                for metric in metrics:
-                    scale = 1 if metric == "eager" else replays
-                    for side in SIDES:
-                        samples[metric][side].append(statistics.median(results[side]["times_us"][metric]) / scale)
+            for block, rounds in schedule:
+                self.block_record(workload, block, "start")
+                try:
+                    if self.args.device_server:
+                        for side in self.order(block):
+                            servers[side] = start(side)
+                    for round_index in [*range(-self.args.warmup, 0), *rounds]:
+                        results = {}
+                        for position, side in enumerate(self.order(round_index)):
+                            result = results[side] = one(side)
+                            if round_index >= 0:
+                                self.write_raw(workload=workload["name"], round=round_index, block=block, side=side,
+                                               position=position, workload_hash=workload_hash, result=result)
+                        for side, result in results.items():
+                            fact = self._device_facts(result, n, device_rounds, metrics, replays)
+                            if facts[side] is None:
+                                facts[side] = fact
+                            elif fact != facts[side]:
+                                raise WorkloadError(f"the {side} device bench changed between runs: {facts[side]} -> "
+                                                    f"{fact}")
+                        compared = {k: v for k, v in facts["baseline"].items() if k != "launches"}
+                        if compared != {k: v for k, v in facts["candidate"].items() if k != "launches"}:
+                            raise WorkloadError(f"the sides differ: {facts['baseline']} != {facts['candidate']}")
+                        if round_index < 0:
+                            continue
+                        for metric in metrics:
+                            scale = 1 if metric == "eager" else replays
+                            for side in SIDES:
+                                samples[metric][side].append(
+                                    statistics.median(results[side]["times_us"][metric]) / scale)
+                        blocks.append(block)
+                finally:
+                    for side in list(servers):
+                        stop(servers.pop(side))
+                    self.block_record(workload, block, "end")
         except WorkloadError as error:
             for metric in metrics:
                 self.result(workload, metric, invalid=str(error), extra={"workload_hash": workload_hash})
             return
         if facts["baseline"]["launches"] != facts["candidate"]["launches"]:
             flags.append(f"launches differ: {facts['baseline']['launches']} -> {facts['candidate']['launches']}")
+        for side in SIDES:
+            unequal = [k for k, (eager, replay) in facts[side]["digests"].items() if eager != replay]
+            if unequal:
+                flags.append(f"the {side} replay digests differ from the eager ones: {unequal}")
         for metric in metrics:
-            self.result(workload, metric, samples[metric], checks=facts,
+            self.result(workload, metric, samples[metric], blocks=blocks, checks=facts,
                         extra={"workload_hash": workload_hash, "device_flags": flags})
             self.results[-1]["flags"] += flags
+        if self.args.trace:
+            counts = {}
+            try:
+                for side in SIDES:
+                    output = self.workdir / f"trace-{side}-{len(self.results)}"
+                    server = start(side, _nsys(output, self.args.nsys))
+                    try:
+                        server.stdin.write(f"trace {int(self.args.trace)}\n")
+                        server.stdin.flush()
+                        reply = _read_json(server)
+                        if "error" in reply:
+                            raise WorkloadError(f"the {side} device bench failed: {reply['error']}")
+                    finally:
+                        stop(server)
+                    counts[side] = trace_counts(f"{output}.sqlite", int(self.args.trace))
+            except WorkloadError as error:
+                self.result(workload, "trace", invalid=str(error))
+                return
+            self.trace_result(workload, counts)
+
+    def run_relations_native(self, workload):
+        """Both sides' relations bench as persistent servers per block of rounds, on the inputs written once."""
+        import numpy as np
+
+        path = self.input_file(dict(workload, backend="python"), "cpu")
+        directory = self.workdir / f"raw-{path.stem}"
+        with np.load(path) as data:
+            arrays = {k: data[k] for k in data.files}
+        if not directory.exists():
+            directory.mkdir()
+            for name, array in arrays.items():
+                kind = np.uint64 if array.dtype in (np.uint64, np.int64) and name in ("rows", "previous") else np.int32
+                np.ascontiguousarray(array, dtype=kind).tofile(directory / name)
+        names = workload["task"] if isinstance(workload["task"], list) else workload["task"].split("+")
+        files = [task_files(name, self.args.data) for name in names]
+        n, words = arrays["rows"].shape
+        arguments = ["--domain", str(files[0][0])]
+        for _, problem in files:
+            arguments += ["--problem", str(problem)]
+        arguments += ["--inputs", str(directory), "--n", str(n), "--words", str(words),
+                      "--window", str(arrays["trace_dt"].shape[1]), "--candidates", str(arrays["cand_objects"].shape[1]),
+                      "--definition", workload.get("definition", "worked"),
+                      "--layout", workload.get("options", {}).get("layout", "graph"),
+                      "--index", workload.get("index", "int32"), "--threads", str(int(workload.get("threads", 1))),
+                      "--calls", str(int(workload.get("calls", 5))),
+                      "--extra-relations", str(int(workload.get("extra_relations", 0)))]
+        h = hashlib.sha256()
+        for part in (path.read_bytes(), *(Path(f).read_bytes() for pair in files for f in pair),
+                     json.dumps(arguments[2:], sort_keys=True).encode()):
+            h.update(part)
+        workload_hash = h.hexdigest()
+        samples, blocks, digests = {side: [] for side in SIDES}, [], {}
+        try:
+            for block, rounds in enumerate(self.blocks()):
+                servers = {}
+                self.block_record(workload, block, "start")
+                try:
+                    for side in self.order(block):
+                        side_workload = self.per_side(workload, side)
+                        command = [str(self.sides[side].relations_bench), *arguments,
+                                   *[str(a) for a in side_workload.get("bench_args", [])]]
+                        servers[side] = subprocess.Popen(_pinned(command, self.args.cpus), text=True,
+                                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+                        ready = _read_json(servers[side])
+                        if "error" in ready:
+                            raise WorkloadError(f"the {side} relations bench failed: {ready['error']}")
+                        if digests.setdefault(side, ready["digest"]) != ready["digest"]:
+                            raise WorkloadError(f"the {side} outputs differ between blocks")
+                    if workload.get("equal_outputs", True) and digests["baseline"] != digests["candidate"]:
+                        raise WorkloadError(f"the outputs of the two sides differ: {digests}")
+                    for round_index in [*range(-self.args.warmup, 0), *rounds]:
+                        for position, side in enumerate(self.order(round_index)):
+                            servers[side].stdin.write("run\n")
+                            servers[side].stdin.flush()
+                            reply = _read_json(servers[side])
+                            if "error" in reply or reply["digest"] != digests[side]:
+                                raise WorkloadError(f"the {side} relations bench failed: {reply}")
+                            if round_index < 0:
+                                continue
+                            value = statistics.median(reply["times_us"])
+                            samples[side].append(value)
+                            self.write_raw(workload=workload["name"], metric="call_us", round=round_index,
+                                           block=block, side=side, position=position, value_us=value,
+                                           calls_us=reply["times_us"])
+                        if round_index >= 0:
+                            blocks.append(block)
+                finally:
+                    for server in servers.values():
+                        if server.poll() is None:
+                            try:
+                                server.stdin.write("quit\n")
+                                server.stdin.flush()
+                            except BrokenPipeError:
+                                pass
+                        server.stdin.close()
+                        server.wait()
+                        server.stdout.close()
+                    self.block_record(workload, block, "end")
+        except WorkloadError as error:
+            self.result(workload, "call_us", invalid=str(error), extra={"workload_hash": workload_hash})
+            return
+        self.result(workload, "call_us", samples, blocks=blocks, checks={"digests": digests},
+                    extra={"workload_hash": workload_hash})
 
     @staticmethod
     def _device_facts(result, n, rounds, metrics, replays):
@@ -944,8 +1272,9 @@ class Run:
         sizes = {k: {f: result[k][f] for f in ("entities", "tuples", "args", "targets", "history", "output_bytes",
                                                "scratch_bytes")} for k in layouts}
         launches = {k: {f: result[k][f] for f in ("kernels", "memsets", "other_nodes")} for k in layouts}
+        digests = {k: (result[k].get("digest"), result[k].get("replay_digest")) for k in layouts}
         return {"n": result["n"], "words": result["words"], "instances": result["instances"], "samples": counts,
-                "backend": backend, "sizes": sizes, "launches": launches}
+                "backend": backend, "sizes": sizes, "launches": launches, "digests": digests}
 
     # --- everything
 
@@ -969,6 +1298,8 @@ class Run:
                     self.run_python(workload)
                 elif backend == "cold":
                     self.run_cold(workload)
+                elif backend == "relations-native":
+                    self.run_relations_native(workload)
                 else:
                     raise WorkloadError(f"unknown backend {backend}")
             except (WorkloadError, FileNotFoundError) as error:
@@ -1030,7 +1361,7 @@ def main(argv=None):
     run.add_argument("--baseline", type=Path, required=True, help="the baseline's build root")
     run.add_argument("--candidate", type=Path, required=True, help="the candidate's build root")
     for side in SIDES:
-        for option in ("cpu-bench", "device-bench", "python", "python-rl", "label"):
+        for option in ("cpu-bench", "device-bench", "relations-bench", "python", "python-rl", "label"):
             run.add_argument(f"--{side}-{option}")
     run.add_argument("--data", type=Path, help="a directory with pddl/ and ipc/ task data")
     run.add_argument("--rounds", type=int, default=MIN_ROUNDS)
@@ -1045,6 +1376,11 @@ def main(argv=None):
     run.add_argument("--raw", type=Path, help="JSON lines of every round of every side")
     run.add_argument("--summary", type=Path, help="the summary as JSON")
     run.add_argument("--workdir", type=Path, help="where the serialized inputs go (default: TMPDIR)")
+    run.add_argument("--device-server", action="store_true",
+                     help="cuda-native blocks of rounds on persistent device bench processes (--server)")
+    run.add_argument("--trace", type=int, default=0,
+                     help="trace this many warm calls per side of every device workload (Nsight Systems)")
+    run.add_argument("--nsys", default=NSYS, help="the Nsight Systems command line tool")
     args = parser.parse_args(argv)
     if args.command == "worker":
         worker(args.data, args.device)
