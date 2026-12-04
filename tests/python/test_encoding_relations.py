@@ -15,9 +15,13 @@ import mymyr
 from mymyr import rl
 from mymyr.encoding import EncodingSpec, FlatBatch, FlatRelationEncoder, SequenceRing, collate
 
-from conftest import ROOT
+from conftest import ROOT, walk
+
+if not hasattr(mymyr, "Domain"):
+    pytest.skip("built without the PDDL front end", allow_module_level=True)
 
 BLOCKS = ROOT / "tests" / "data" / "pddl" / "blocks"
+PHILOSOPHERS = ROOT / "tests" / "data" / "pddl" / "philosophers"
 KEEP = 3
 
 
@@ -340,3 +344,47 @@ def test_collate_and_from_arrays_refuse_the_batches_of_a_definition(table):
         collate([batch, batch])
     with pytest.raises(ValueError, match="from_arrays reads the batches of a preset schema"):
         FlatBatch.from_arrays(encoder.schema, batch.as_dict())
+
+
+def test_derived_and_static_facts_are_the_tuples_of_their_predicates():
+    """The facts of a derived predicate (evaluated once per row, or the words a call supplies) and of static ones (the
+    instance's rows, of arity four too) equal the tuples of the predicate's relation in the preset."""
+    tasks = [mymyr.Task.from_pddl(PHILOSOPHERS / "domain.pddl", PHILOSOPHERS / p).frozen()
+             for p in ("p03-phil4.pddl", "p03-phil4-one-blocked.pddl")]
+    table = rl.TaskTable(tasks)
+    spec = EncodingSpec()
+    sources = {"blocked": spec.state.facts("blocked", arity=1, kind="derived"),
+               "blocked-trans": spec.state.facts("blocked-trans", arity=2, kind="derived"),
+               "trans": spec.state.facts("trans", arity=4, kind="static"),
+               "is-a-process": spec.state.facts("is-a-process", arity=2),
+               "enabled": spec.state.facts("enabled", arity=2)}
+    for name, facts in sources.items():
+        spec.relation(f"x_{name}", each=facts, slots=facts.objects)
+    custom = FlatRelationEncoder(table, spec=spec)
+    native = FlatRelationEncoder(table)
+    assert custom.explain().derived_instances == 2
+    words = []
+    for index, task in enumerate(tasks):
+        raw = np.asarray(task.encode(walk(task, steps=30, walks=3, seed=index)))
+        padded = np.zeros((len(raw), table.words), np.uint64)
+        padded[:, :raw.shape[1]] = raw
+        words.append((padded, np.full(len(raw), index, np.int32)))
+    rows = np.ascontiguousarray(np.concatenate([w for w, _ in words]))
+    ids = np.concatenate([i for _, i in words])
+    x = rl.expand(table, rows, ids, derived=True)
+    succ, derived = np.asarray(x.succ), np.asarray(x.derived)
+    succ_ids = np.repeat(ids, np.diff(np.asarray(x.offsets)))
+
+    def local(batch, name):
+        offsets = np.asarray(batch.entity_offsets).astype(np.int64)
+        return [(t - offsets[g]).tolist() for g, t in enumerate(batch.relation(name).decode())]
+
+    plain = native.encode(succ, task_ids=succ_ids)
+    evaluated = custom.encode(succ, task_ids=succ_ids)
+    supplied = custom.encode(succ, task_ids=succ_ids, derived=derived)
+    for name in sources:
+        assert local(evaluated, f"x_{name}") == local(plain, name) == local(supplied, f"x_{name}"), name
+    assert any(local(evaluated, "x_blocked")) and any(local(evaluated, "x_blocked-trans"))
+    cleared = custom.encode(succ, task_ids=succ_ids, derived=np.zeros_like(derived))
+    assert not any(local(cleared, "x_blocked")) and not any(local(cleared, "x_blocked-trans"))
+    assert any(local(cleared, "x_trans")) and local(cleared, "x_trans") == local(plain, "trans")
