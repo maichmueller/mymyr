@@ -1,0 +1,700 @@
+#pragma once
+
+// The relations of a relation definition (EncodingSpec) in one graph, written once for the host and for device kernels
+// beside the native cells of lanes.hpp: the checks of the inputs a call passes beside the states, and per custom cell
+// (custom_cells.hpp) the same count rule, upper bound and fill rule, plus the entities and exported fields of the
+// definition's collections. Like lanes.hpp this header is part of the device-code subset: core types and lanes.hpp
+// only, no standard containers, exceptions, allocation, virtual calls or lambdas, and it compiles as C++23 under nvcc.
+//
+// The tuples of a custom cell, in this order (a cell's count is the number of tuples its fill writes):
+//   - FluentFacts, DerivedFacts, InputFacts: one tuple per set bit of the word source in the cell's slot range, in
+//     ascending slot order; StaticFacts: the instance's static rows [a, b);
+//   - Difference, Intersection: the bits of `a & ~b` / `a & b` of the two word sources in the slot range, ascending;
+//     a missing optional input has no set bit;
+//   - Rows: the first count[g] rows of the object-rows input, in input order, duplicates kept;
+//   - Items: the retained items of the sequence, oldest first: used = min(count[g], keep_last) of them, the items
+//     start = count[g] - used ... count[g] - 1 of the input;
+//   - Pairs: (j + a, j + b) for j = 0 ... used - max(a, b) - 1 over the retained positions: max(used - max(a, b), 0)
+//     tuples.
+// A slot of a tuple is an object of the item (an instance-local object id plus the graph's entity base) or the entity
+// of a collection that a position of the item refers to (the collection's first entity in the graph plus the retained
+// position). The tuple layouts that most definitions have are specialized: the objects of a fact or row in column
+// order (up to four), and the two sides of a pair; every other layout goes through the general projection loop
+// (custom_kernel names the one a relation gets).
+//
+// Inputs. A state-words input is read like the states: row g at words + g * stride, numbered by the row's task. An
+// object-rows input has count[g] live rows of [G, K, arity]; a sequence count[g] live items of [G, H] per field, the
+// oldest first, or in the ring layout with head[g] the physical slot of the oldest item (logical position p of row g
+// at slot (head[g] + p) mod H, no item shifted). Item indices (entity_ref of a collection's entity) are logical
+// positions, never physical slots. input_fault checks a graph's inputs before any address is computed from them: the
+// width of words and their bits, counts within [0, K] / [0, H], the objects of live rows and the ring heads; padding
+// (rows and items past a count) is never read.
+//
+// Entities. A graph's entities are those of lanes.hpp (objects, auxiliary, goal, subgoal, action, history step,
+// history target and virtual entities), followed by one block per collection of the definition in collection order:
+// the retained items of its sequence, oldest first, with the collection's entity role and entity_ref the item's
+// source index (its logical position in the input). The block of a collection is placed from the counts alone, so a
+// relation can refer to entities whatever the order of the relations.
+
+#include "mymyr/encoding/detail/custom_cells.hpp"
+#include "mymyr/encoding/detail/lanes.hpp"
+
+namespace mymyr::encoding::detail
+{
+/// The kinds of inputs (encoding::InputKind) as the views store them.
+inline constexpr u32 k_input_words = 0;
+inline constexpr u32 k_input_rows = 1;
+inline constexpr u32 k_input_sequence = 2;
+
+/// One input of a definition in one call: its kind and shape from the definition and the call's arrays. A missing
+/// optional input has null `words` (state words) or `count` (rows, sequence).
+struct InputView
+{
+    u32 kind;        // k_input_*
+    u32 arity;       // rows: the objects of a row
+    u32 keep_last;   // sequence: the newest items retained
+    u32 num_fields;  // sequence: the fields (`fields` entries)
+    u64 extent;      // words: the words of a row (W); rows: the rows of a graph (K); sequence: its items (H)
+    u64 stride;      // words: the words from one row to the next
+    const u64* words;
+    const i32* count;          // [G]
+    const i32* head;           // sequence: [G] the ring heads (null: the oldest item first)
+    const i32* objects;        // rows: [G, K, arity]
+    const i32* const* fields;  // sequence: per field, [G, H]
+};
+
+/// One collection of a definition: the sequence it is over, the entity role of its entities, and the input field of
+/// each exported field (`fields`: num_fields entries, in the collection's field order).
+struct CollectionView
+{
+    u32 input;
+    u32 role;
+    u32 num_fields;
+    const u32* fields;
+};
+
+/// What the custom cells of a call read beside the context: the bound definition (custom_view), the inputs and the
+/// collections, in the definition's order.
+struct SpecCall
+{
+    CustomView custom;
+    const InputView* inputs;
+    u32 num_inputs;
+    const CollectionView* collections;
+    u32 num_collections;
+};
+
+// ------------------------------------------------------------------------------------------------ the instance
+
+/// The custom cells of one instance, ascending in relation id.
+struct CustomCells
+{
+    const CustomCell* cells;
+    u32 count;
+    u32 needs;  // bit 0: a cell reads the row's derived words
+};
+
+MYMYR_HD CustomCells custom_cells(const CustomView& view, u32 instance)
+{
+    const u32* row = view.inst + static_cast<u64>(instance) * k_custom_columns;
+    return {view.cells + row[k_custom_cell_offset], row[k_custom_cell_count], row[k_custom_needs]};
+}
+
+/// The traversal of one native cell list of an instance: the list's cells and the instance's custom cells, merged in
+/// ascending relation id. An entry with k_custom_ref set is custom cell (entry & ~k_custom_ref) of the instance, any
+/// other the native cell with that index in the list.
+struct Traversal
+{
+    const u32* entries;
+    u32 count;
+};
+
+MYMYR_HD Traversal custom_traversal(const CustomView& view, u32 instance, u32 list)
+{
+    const u32* row = view.inst + static_cast<u64>(instance) * k_custom_columns + k_custom_traversal + 2u * list;
+    return {view.traversal + row[0], row[1]};
+}
+
+MYMYR_HD bool is_custom_entry(u32 entry) { return (entry & k_custom_ref) != 0u; }
+MYMYR_HD u32 custom_entry_index(u32 entry) { return entry & ~k_custom_ref; }
+
+/// The index of the native cell list that cell_list<Layered>(v, in) returns, among the k_traversal_lists lists: the
+/// four base lists (0: with the instance's goal and actions, 1: with row goals and actions, 2 and 3: the same without
+/// actions), then the twelve lists of rows with subgoal layers (4 ...), history steps (8 ...) or both (12 ...), then the
+/// sixteen fixed lists (16 + 4 * extension + base) of rows with constant literals.
+template<bool Layered>
+MYMYR_HD u32 cell_list_index(const RowInput& in)
+{
+    const u32 base = (in.goal_pos != nullptr ? 1u : 0u) + (in.actions.count != 0 ? 0u : 2u);
+    u32 extension = 0;
+    if (Layered && in.layers)
+        extension = (in.layers->subgoals.layers != 0 ? 1u : 0u) | (in.layers->history.masks.layers != 0 ? 2u : 0u);
+    if (has_row_constants<Layered>(in))
+        return 16u + 4u * extension + base;
+    return extension != 0 ? 4u + 4u * (extension - 1u) + base : base;
+}
+
+// ------------------------------------------------------------------------------------------------ inputs
+
+/// Why a graph's inputs cannot be read, by the first fault of an input in this order: words narrower than the
+/// instance's or with a bit it does not have, a count outside [0, K] (rows) or [0, H] (sequence), an object of a live
+/// row outside the instance's objects, a ring head outside [0, H) (H > 0).
+enum class InputFault : u32
+{
+    Valid,
+    NarrowWords,
+    ForeignBits,
+    BadCount,
+    BadObject,
+    BadHead,
+};
+
+/// The first fault of `in` in graph g of instance `v`; for BadObject, `row` and `column` locate the object. Reads the
+/// count, then only the live rows of the input and none of its items.
+MYMYR_HD InputFault input_fault(const InputView& in, const InstanceView& v, u64 g, u64& row, u32& column)
+{
+    if (in.kind == k_input_words)
+    {
+        if (!in.words)
+            return InputFault::Valid;
+        if (in.extent < v.words)
+            return InputFault::NarrowWords;
+        return any_bit_from(in.words + g * in.stride, v.words, v.fluent_slots) ? InputFault::ForeignBits
+                                                                              : InputFault::Valid;
+    }
+    if (!in.count)
+        return InputFault::Valid;
+    const i32 count = in.count[g];
+    if (count < 0 || static_cast<u64>(count) > in.extent)
+        return InputFault::BadCount;
+    if (in.kind == k_input_rows)
+    {
+        const i32* objects = in.objects + g * in.extent * in.arity;
+        for (u64 r = 0; r < static_cast<u64>(count); ++r)
+            for (u32 k = 0; k < in.arity; ++k)
+            {
+                const i32 o = objects[r * in.arity + k];
+                if (o < 0 || static_cast<u32>(o) >= v.num_objects)
+                {
+                    row = r;
+                    column = k;
+                    return InputFault::BadObject;
+                }
+            }
+        return InputFault::Valid;
+    }
+    if (in.head && in.extent > 0 && (in.head[g] < 0 || static_cast<u64>(in.head[g]) >= in.extent))
+        return InputFault::BadHead;
+    return InputFault::Valid;
+}
+
+/// The retained window of a sequence in graph g (a valid count): `used` items from source index `start` on.
+struct SequenceWindow
+{
+    u32 used;
+    u32 start;
+};
+
+MYMYR_HD SequenceWindow sequence_window(const InputView& in, u64 g)
+{
+    if (!in.count)
+        return {0u, 0u};
+    const u32 count = static_cast<u32>(in.count[g]);
+    const u32 used = count < in.keep_last ? count : in.keep_last;
+    return {used, count - used};
+}
+
+/// The pairs (j + left, j + right) of `used` retained positions: max(used - max(left, right), 0).
+MYMYR_HD u32 pair_count(u32 used, u32 left, u32 right)
+{
+    const u32 gap = left > right ? left : right;
+    return used > gap ? used - gap : 0u;
+}
+
+/// The physical slot of the item at logical position `p` of graph g (p below its count): p, or in the ring layout
+/// (head[g] + p) mod H.
+MYMYR_HD u64 item_slot(const InputView& in, u64 g, u32 p)
+{
+    if (!in.head)
+        return p;
+    const u64 slot = static_cast<u64>(in.head[g]) + p;
+    return slot >= in.extent ? slot - in.extent : slot;
+}
+
+/// The words of word source `source` (k_words_*) in graph g: the row's fluent words, its derived words (null when the
+/// graph reads none), or the row of a state-words input (null for a missing optional input).
+MYMYR_HD const u64* source_words(u32 source, const RowInput& row, const InputView* inputs, u64 g)
+{
+    if (source == k_words_fluent)
+        return row.atoms;
+    if (source == k_words_derived)
+        return row.derived;
+    const InputView& in = inputs[source - k_words_input];
+    return in.words ? in.words + g * in.stride : nullptr;
+}
+
+// ------------------------------------------------------------------------------------------------ counts and bounds
+
+/// Word `w` of `a & ~b` (`negate`) or `a & b` over the bit range [lo, hi), the bits outside it cleared; a null `b` has
+/// no set bit.
+MYMYR_HD u64 pair_range_word(const u64* a, const u64* b, bool negate, u32 w, u32 lo, u32 hi)
+{
+    const u64 other = b ? b[w] : 0u;
+    u64 x = a[w] & (negate ? ~other : other);
+    if (w == (lo >> 6))
+        x &= ~u64{0} << (lo & 63u);
+    if (w == ((hi - 1u) >> 6))
+        x &= ~u64{0} >> (63u - ((hi - 1u) & 63u));
+    return x;
+}
+
+/// The set bits of `a & ~b` / `a & b` in [lo, hi).
+MYMYR_HD u32 popcount_pair_range(const u64* a, const u64* b, bool negate, u32 lo, u32 hi)
+{
+    if (!a || lo >= hi)
+        return 0u;
+    if (!b && negate)
+        return popcount_range(a, lo, hi);
+    if (!b)
+        return 0u;
+    u32 n = 0;
+    for (u32 w = lo >> 6; w <= ((hi - 1u) >> 6); ++w)
+        n += popcount64(pair_range_word(a, b, negate, w, lo, hi));
+    return n;
+}
+
+/// The tuples of custom cell `c` in graph g, whose inputs input_fault found valid.
+MYMYR_HD u32 custom_cell_count(const CustomCell& c, const RowInput& row, const InputView* inputs, u64 g)
+{
+    switch (static_cast<CustomOp>(c.op))
+    {
+    case CustomOp::FluentFacts: return popcount_range(row.atoms, c.a, c.b);
+    case CustomOp::DerivedFacts: return row.derived ? popcount_range(row.derived, c.a, c.b) : 0u;
+    case CustomOp::StaticFacts: return c.b - c.a;
+    case CustomOp::InputFacts:
+    {
+        const u64* words = source_words(c.operand, row, inputs, g);
+        return words ? popcount_range(words, c.a, c.b) : 0u;
+    }
+    case CustomOp::Difference:
+    case CustomOp::Intersection:
+        return popcount_pair_range(source_words(c.operand, row, inputs, g), source_words(c.operand2, row, inputs, g),
+                                   c.op == static_cast<u32>(CustomOp::Difference), c.a, c.b);
+    case CustomOp::Rows:
+    {
+        const InputView& in = inputs[c.operand];
+        return in.count ? static_cast<u32>(in.count[g]) : 0u;
+    }
+    case CustomOp::Items: return sequence_window(inputs[c.operand], g).used;
+    case CustomOp::Pairs: return pair_count(sequence_window(inputs[c.operand], g).used, c.a, c.b);
+    }
+    return 0u;
+}
+
+/// An upper bound of custom_cell_count over every graph whose inputs have the extents of `inputs` (only `extent` and
+/// `keep_last` are read): the slots (static rows) of a mask cell, K rows, min(H, keep_last) items and the pairs of that
+/// many items.
+MYMYR_HD u64 custom_cell_bound(const CustomCell& c, const InputView* inputs)
+{
+    switch (static_cast<CustomOp>(c.op))
+    {
+    case CustomOp::Rows: return inputs[c.operand].extent;
+    case CustomOp::Items:
+    case CustomOp::Pairs:
+    {
+        const InputView& in = inputs[c.operand];
+        const u64 used = in.extent < in.keep_last ? in.extent : in.keep_last;
+        if (c.op == static_cast<u32>(CustomOp::Items))
+            return used;
+        const u64 gap = c.a > c.b ? c.a : c.b;
+        return used > gap ? used - gap : 0u;
+    }
+    default: return static_cast<u64>(c.b - c.a);
+    }
+}
+
+/// The entities of the collections of graph g: the retained items of each collection's sequence.
+MYMYR_HD u64 collection_entities(const SpecCall& call, u64 g)
+{
+    u64 n = 0;
+    for (u32 k = 0; k < call.num_collections; ++k)
+        n += sequence_window(call.inputs[call.collections[k].input], g).used;
+    return n;
+}
+
+// ------------------------------------------------------------------------------------------------ kernels
+
+/// How the executor writes the tuples of a custom relation, from its operator and its slots: the layouts with a
+/// specialized loop, and the general projection loop for the others.
+enum class CustomKernel : u32
+{
+    Objects1,    // facts or rows whose slots are the item's objects 0 ... K - 1 in order, K = 1 to 4
+    Objects2,
+    Objects3,
+    Objects4,
+    Item,        // items with one slot: the entity of the item
+    LeftRight,   // pairs with two slots: the entities of the left and the right item of one collection
+    Projection,  // any other slots: one projection per slot
+    Empty,       // no slot: tuples without arguments
+};
+
+/// The kernel of a custom relation with operator `op` (CustomOp) and the `arity` slots `slots`.
+MYMYR_HD CustomKernel custom_kernel(u32 op, const CustomSlot* slots, u32 arity)
+{
+    if (arity == 0)
+        return CustomKernel::Empty;
+    if (op == static_cast<u32>(CustomOp::Items))
+        return arity == 1 && slots[0].position == 0u ? CustomKernel::Item : CustomKernel::Projection;
+    if (op == static_cast<u32>(CustomOp::Pairs))
+        return arity == 2 && slots[0].position == 1u && slots[1].position == 2u &&
+                       slots[0].collection == slots[1].collection
+                   ? CustomKernel::LeftRight
+                   : CustomKernel::Projection;
+    if (arity > 4)
+        return CustomKernel::Projection;
+    for (u32 k = 0; k < arity; ++k)
+        if (slots[k].kind != k_slot_object || slots[k].column != k)
+            return CustomKernel::Projection;
+    return static_cast<CustomKernel>(arity - 1u);
+}
+
+// ------------------------------------------------------------------------------------------------ fills
+
+/// Writes the tuple of an item with the instance-local objects `row` (`arity` slots of `slots`) at `dst` and returns
+/// the position after it. K: the identity layout of K objects (0: the general projection).
+template<class I, u32 K>
+struct ObjectTupleWriter
+{
+    u64 entity_base;
+    const CustomSlot* slots;
+    u32 arity;
+
+    MYMYR_HD I* operator()(I* dst, const i32* row) const
+    {
+        if constexpr (K != 0)
+        {
+            for (u32 k = 0; k < K; ++k)
+                dst[k] = static_cast<I>(entity_base + static_cast<u64>(row[k]));
+            return dst + K;
+        }
+        else
+        {
+            for (u32 k = 0; k < arity; ++k)
+                dst[k] = static_cast<I>(entity_base + static_cast<u64>(row[slots[k].column]));
+            return dst + arity;
+        }
+    }
+};
+
+/// Writes the tuples of a mask cell: the set bits of `a & ~b` / `a & b` (`pair`), or of `a` alone, in the slot range
+/// [lo, hi), whose objects are the rows of `table` (`stride` entries each). Returns the number of tuples.
+template<class I, class Write>
+MYMYR_HD u32 emit_mask_tuples(const Write& write, const u64* a, const u64* b, bool pair, bool negate, u32 lo, u32 hi,
+                              const i32* table, u64 stride, I* dst)
+{
+    if (!a || lo >= hi || (pair && !b && !negate))
+        return 0u;
+    u32 n = 0;
+    for (u32 w = lo >> 6; w <= ((hi - 1u) >> 6); ++w)
+    {
+        u64 bits = pair && b ? pair_range_word(a, b, negate, w, lo, hi) : range_word(a, w, lo, hi);
+        while (bits)
+        {
+            const u64 s = static_cast<u64>(w) * 64u + lowest_bit64(bits);
+            bits &= bits - 1u;
+            ++n;
+            dst = write(dst, table + s * stride);
+        }
+    }
+    return n;
+}
+
+/// Writes the tuples of a facts or rows cell with the writer `write`.
+template<class I, class Write>
+MYMYR_HD u32 fill_object_cell(const Write& write, const CustomCell& c, const InstanceView& v, const RowInput& row,
+                              const InputView* inputs, u64 g, I* dst)
+{
+    const u64 A = v.max_arity;
+    switch (static_cast<CustomOp>(c.op))
+    {
+    case CustomOp::StaticFacts:
+    {
+        const i32* rows = v.static_args + static_cast<u64>(c.a) * A;
+        for (u32 s = c.a; s < c.b; ++s, rows += A)
+            dst = write(dst, rows);
+        return c.b - c.a;
+    }
+    case CustomOp::Rows:
+    {
+        const InputView& in = inputs[c.operand];
+        if (!in.count)
+            return 0u;
+        const u32 n = static_cast<u32>(in.count[g]);
+        const i32* objects = in.objects + g * in.extent * in.arity;
+        for (u32 r = 0; r < n; ++r, objects += in.arity)
+            dst = write(dst, objects);
+        return n;
+    }
+    default:
+    {
+        const bool pair = c.op == static_cast<u32>(CustomOp::Difference) ||
+                          c.op == static_cast<u32>(CustomOp::Intersection);
+        const i32* table = c.operand == k_words_derived ? v.derived_args : v.slot_args;
+        return emit_mask_tuples<I>(write, source_words(c.operand, row, inputs, g),
+                                   pair ? source_words(c.operand2, row, inputs, g) : nullptr, pair,
+                                   c.op == static_cast<u32>(CustomOp::Difference), c.a, c.b, table, A, dst);
+    }
+    }
+}
+
+/// The entity that slot `slot` of the tuple at retained position j of an items or pairs cell (offsets `left`,
+/// `right`) refers to; `collection_base` holds the graph's first entity of each collection.
+MYMYR_HD u64 slot_entity(const CustomSlot& slot, const u64* collection_base, u32 j, u32 left, u32 right)
+{
+    const u32 position = slot.position == 1u ? j + left : slot.position == 2u ? j + right : j;
+    return collection_base[slot.collection] + position;
+}
+
+/// Writes the arguments of the tuples of custom cell `c` in graph g to `dst`, in tuple order, and returns the number of
+/// tuples (its custom_cell_count). Objects become entity ids by adding `entity_base`; the entity of retained position
+/// p of collection k is collection_base[k] + p. Writes count * c.arity entries; the caller places `dst`.
+template<class I>
+MYMYR_HD u32 fill_custom_cell(const CustomCell& c, const CustomSlot* slots, const InstanceView& v, const RowInput& row,
+                              const InputView* inputs, u64 g, u64 entity_base, const u64* collection_base, I* dst)
+{
+    const CustomKernel kernel = custom_kernel(c.op, slots, c.arity);
+    if (c.op == static_cast<u32>(CustomOp::Items) || c.op == static_cast<u32>(CustomOp::Pairs))
+    {
+        const bool pairs = c.op == static_cast<u32>(CustomOp::Pairs);
+        const u32 used = sequence_window(inputs[c.operand], g).used;
+        const u32 n = pairs ? pair_count(used, c.a, c.b) : used;
+        const u32 left = pairs ? c.a : 0u, right = pairs ? c.b : 0u;
+        if (kernel == CustomKernel::LeftRight)
+        {
+            const u64 base = collection_base[slots[0].collection];
+            for (u32 j = 0; j < n; ++j, dst += 2)
+            {
+                dst[0] = static_cast<I>(base + j + left);
+                dst[1] = static_cast<I>(base + j + right);
+            }
+        }
+        else if (kernel == CustomKernel::Item)
+        {
+            const u64 base = collection_base[slots[0].collection];
+            for (u32 j = 0; j < n; ++j)
+                dst[j] = static_cast<I>(base + j);
+        }
+        else if (kernel == CustomKernel::Projection)
+            for (u32 j = 0; j < n; ++j)
+                for (u32 k = 0; k < c.arity; ++k)
+                    *dst++ = static_cast<I>(slot_entity(slots[k], collection_base, j, left, right));
+        return n;
+    }
+    switch (kernel)
+    {
+    case CustomKernel::Objects1:
+        return fill_object_cell<I>(ObjectTupleWriter<I, 1>{entity_base, slots, 1}, c, v, row, inputs, g, dst);
+    case CustomKernel::Objects2:
+        return fill_object_cell<I>(ObjectTupleWriter<I, 2>{entity_base, slots, 2}, c, v, row, inputs, g, dst);
+    case CustomKernel::Objects3:
+        return fill_object_cell<I>(ObjectTupleWriter<I, 3>{entity_base, slots, 3}, c, v, row, inputs, g, dst);
+    case CustomKernel::Objects4:
+        return fill_object_cell<I>(ObjectTupleWriter<I, 4>{entity_base, slots, 4}, c, v, row, inputs, g, dst);
+    default:
+        return fill_object_cell<I>(ObjectTupleWriter<I, 0>{entity_base, slots, c.arity}, c, v, row, inputs, g, dst);
+    }
+}
+
+/// Writes the entities of collection `k` in graph g: for each retained item j (oldest first), entity base + j with the
+/// collection's role and its source index as entity_ref (unless the entity arrays are not stored: `entity_role`
+/// null), its id at `position` + j of `entity_out`, and each exported field's value at `position` + j of its array
+/// (`field_out`, in the collection's field order). Returns the entities written.
+template<class I>
+MYMYR_HD u32 fill_collection(const SpecCall& call, u32 k, u64 g, u64 base, u64 position, u8* entity_role,
+                             I* entity_ref, I* entity_out, i32* const* field_out)
+{
+    const CollectionView& collection = call.collections[k];
+    const InputView& in = call.inputs[collection.input];
+    const SequenceWindow w = sequence_window(in, g);
+    for (u32 j = 0; j < w.used; ++j)
+    {
+        if (entity_role)
+        {
+            entity_role[base + j] = static_cast<u8>(collection.role);
+            entity_ref[base + j] = static_cast<I>(w.start + j);
+        }
+        entity_out[position + j] = static_cast<I>(base + j);
+        const u64 item = g * in.extent + item_slot(in, g, w.start + j);
+        for (u32 f = 0; f < collection.num_fields; ++f)
+            field_out[f][position + j] = in.fields[collection.fields[f]][item];
+    }
+    return w.used;
+}
+
+// ------------------------------------------------------------------------------------------------ graphs
+
+/// The sizes of the custom part of a graph: its custom cells' tuples and arguments and its collections' entities. They
+/// are 64-bit and kept apart from the GraphTotals of its native cells (count_graph), whose entity counters are 32-bit.
+struct CustomTotals
+{
+    u64 tuples;
+    u64 args;
+    u64 entities;
+};
+
+/// Counts the custom cells of graph g of `instance` (its inputs valid) and its collections' entities; with `counts`
+/// non-null it also writes the count of each custom cell of the instance, in the order of custom_cells.
+MYMYR_HD CustomTotals count_custom_cells(const SpecCall& call, u32 instance, const RowInput& in, u64 g, u32* counts)
+{
+    CustomTotals t{0u, 0u, 0u};
+    const CustomCells cells = custom_cells(call.custom, instance);
+    for (u32 i = 0; i < cells.count; ++i)
+    {
+        const CustomCell& c = cells.cells[i];
+        const u32 n = custom_cell_count(c, in, call.inputs, g);
+        if (counts)
+            counts[i] = n;
+        t.tuples += n;
+        t.args += static_cast<u64>(n) * c.arity;
+    }
+    t.entities = collection_entities(call, g);
+    return t;
+}
+
+/// Where the collections of a call write: per collection its offsets [G + 1], entity ids [C] and the exported fields
+/// (one [C] array per field, in the collection's field order).
+template<class I>
+struct CollectionOut
+{
+    I* offsets;
+    I* entity;
+    i32* const* fields;
+};
+
+/// Writes the entities of graph g's collections and their outputs: the block of collection k starts at entity
+/// `custom_base` plus the blocks before it (written to collection_base[k], which the custom cells read) and at entry
+/// positions[k] of the collection's arrays (written to its offsets[g]; positions[k] advances past the graph's entries).
+template<class I>
+MYMYR_HD void fill_collections(const SpecCall& call, u64 g, u64 custom_base, const CollectionOut<I>* collections,
+                               u64* positions, u64* collection_base, const GraphOut<I>& out)
+{
+    u64 base = custom_base;
+    for (u32 k = 0; k < call.num_collections; ++k)
+    {
+        collection_base[k] = base;
+        const CollectionOut<I>& c = collections[k];
+        c.offsets[g] = static_cast<I>(positions[k]);
+        const u32 n =
+            fill_collection<I>(call, k, g, base, positions[k], out.entity_role, out.entity_ref, c.entity, c.fields);
+        positions[k] += n;
+        base += n;
+    }
+}
+
+/// The relation of traversal entry `entry`: a native cell of `list` or a custom cell of `cells`.
+MYMYR_HD u32 entry_relation(u32 entry, const CellList& list, const CustomCells& cells)
+{
+    return is_custom_entry(entry) ? cells.cells[custom_entry_index(entry)].relation : list.cells[entry].relation;
+}
+
+/// The arguments per tuple of the relation of traversal entry `entry`.
+MYMYR_HD u32 entry_arity(u32 entry, const CellList& list, const CustomCells& cells)
+{
+    return is_custom_entry(entry) ? cells.cells[custom_entry_index(entry)].arity : list.cells[entry].arity;
+}
+
+/// The count of traversal entry `entry` from the graph's native counts (in list order) and custom counts.
+MYMYR_HD u32 entry_count(u32 entry, const u32* native_counts, const u32* custom_counts)
+{
+    return is_custom_entry(entry) ? custom_counts[custom_entry_index(entry)] : native_counts[entry];
+}
+
+/// Writes graph g of a custom schema: its native entities (begin_graph), its collections (fill_collections, from
+/// entity entity_base + totals.entities on), and the tuples of its cells in the one traversal of its native cell list
+/// and its custom cells, in relation order, so that a native cell's graph-major tuple ordinal (the entity_ref of its
+/// targets) counts the custom tuples before it. Graph-major (RelationMajor false), the segments g * R + r get their
+/// counts, offsets from `tuple_base` and `arg_base` and the gaps between cells, as fill_graph writes them;
+/// relation-major, each cell's arguments go to relation_arg_offsets of its segment, scanned beforehand, as
+/// fill_graph_positioned does. `native_counts` and `custom_counts` are the graph's counts from count_graph and
+/// count_custom_cells; `positions` the graph's first entry in each collection's arrays (advanced past its entries);
+/// `collection_base` is scratch of one word per collection.
+template<class I, bool Layered, bool RelationMajor>
+MYMYR_HD void fill_graph_custom(const InstanceView& v, const RowInput& in, const SpecCall& call, u32 instance, u64 g,
+                                u64 tuple_base, u64 arg_base, u64 entity_base, const GraphTotals& totals,
+                                const GraphOut<I>& out, const CollectionOut<I>* collections, u64* positions,
+                                u64* collection_base, u64 target_base, u32* virtual_scratch, const u32* native_counts,
+                                const u32* custom_counts, u64 history_base)
+{
+    FillCursor cursor = begin_graph<I, Layered>(v, in, g, entity_base, totals, out, target_base, native_counts,
+                                                virtual_scratch, history_base);
+    fill_collections<I>(call, g, entity_base + totals.entities, collections, positions, collection_base, out);
+    const u64 auxiliary = auxiliary_entity(v, entity_base);
+    const u32 R = v.num_relations;
+    const CellList list = cell_list<Layered>(v, in);
+    const CustomCells cells = custom_cells(call.custom, instance);
+    const Traversal traversal = custom_traversal(call.custom, instance, cell_list_index<Layered>(in));
+    I* counts = out.relation_counts ? out.relation_counts + g * R : nullptr;
+    I* offsets = out.relation_offsets + g * R;
+    I* arg_offsets = out.relation_arg_offsets + g * R;
+    u64 tuples = tuple_base, args = arg_base;
+    u64 graph_tuple = 0;  // the tuples of the graph's cells before this one, in relation order
+    u32 r = 0;
+    for (u32 e = 0; e < traversal.count; ++e)
+    {
+        const u32 entry = traversal.entries[e];
+        const u32 relation = entry_relation(entry, list, cells);
+        for (; r < relation; ++r)  // the relations without a cell in this graph are empty
+        {
+            if constexpr (!RelationMajor)
+            {
+                offsets[r] = static_cast<I>(tuples);
+                arg_offsets[r] = static_cast<I>(args);
+            }
+            if (counts)
+                counts[r] = static_cast<I>(0);
+        }
+        I* dst;
+        if constexpr (RelationMajor)
+            dst = out.relation_args + out.relation_arg_offsets[cell_segment(true, g, relation, out.graphs, R)];
+        else
+        {
+            offsets[relation] = static_cast<I>(tuples);
+            arg_offsets[relation] = static_cast<I>(args);
+            dst = out.relation_args + args;
+        }
+        u32 n;
+        if (is_custom_entry(entry))
+        {
+            const CustomCell& c = cells.cells[custom_entry_index(entry)];
+            n = custom_counts[custom_entry_index(entry)] == 0
+                    ? 0u
+                    : fill_custom_cell<I>(c, call.custom.slots + c.projection, v, in, call.inputs, g, entity_base,
+                                          collection_base, dst);
+        }
+        else
+        {
+            const Cell& c = list.cells[entry];
+            n = is_action_op(c.op)          ? fill_action_cell<I>(v, c, in, entity_base, cursor, out, dst)
+                : native_counts[entry] == 0 ? 0u
+                                            : fill_cell_at<I, Layered>(v, c, in, entity_base, auxiliary, graph_tuple,
+                                                                       cursor, out, dst);
+        }
+        if (counts)
+            counts[relation] = static_cast<I>(n);
+        graph_tuple += n;
+        tuples += n;
+        args += static_cast<u64>(n) * entry_arity(entry, list, cells);
+        r = relation + 1u;
+    }
+    for (; r < R; ++r)
+    {
+        if constexpr (!RelationMajor)
+        {
+            offsets[r] = static_cast<I>(tuples);
+            arg_offsets[r] = static_cast<I>(args);
+        }
+        if (counts)
+            counts[r] = static_cast<I>(0);
+    }
+}
+}  // namespace mymyr::encoding::detail

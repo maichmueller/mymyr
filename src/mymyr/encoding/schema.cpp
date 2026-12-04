@@ -748,6 +748,18 @@ std::shared_ptr<const EncodingSchema> SchemaBuilder::bind(const DomainSignature&
         invalid("a custom schema repeats the static tuples in every graph: statics='repeat'");
     schema->m_options = with_physical(program->preset ? normalized(*program->preset) : no_preset_options(), physical);
     const FlatOptions& o = schema->m_options;
+    if (o.horizon.mode != HorizonMode::None)
+        invalid("a custom schema encodes single states: extend a preset without a horizon");
+    for (const SpecProgram::Collection& c : program->collections)
+    {
+        usize longest = c.name.size() + sizeof("_offsets") - 1;
+        for (const SpecProgram::CollectionField& f : c.fields)
+            longest = std::max(longest, c.name.size() + 1 + f.name.size());
+        if (longest > rl::ArrayName::k_capacity)
+            invalid("the arrays of the collection '" + c.name + "' are named '" + c.name +
+                    "_<output>', and a batch's array names have at most " +
+                    std::to_string(rl::ArrayName::k_capacity) + " characters: a shorter collection or field name");
+    }
     check_domain(domain, o);
 
     std::vector<Pending> pending;

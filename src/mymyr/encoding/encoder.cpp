@@ -94,7 +94,8 @@ bool same_input(const EncodeInput& a, const EncodeInput& b)
            a.goal_words == b.goal_words && a.goal_derived_pos == b.goal_derived_pos &&
            a.goal_derived_neg == b.goal_derived_neg && a.goal_derived_stride == b.goal_derived_stride &&
            a.goal_derived_words == b.goal_derived_words && a.actions == b.actions &&
-           same_constants(a.goal_constants, b.goal_constants) && same_constants(a.subgoal_constants, b.subgoal_constants);
+           same_constants(a.goal_constants, b.goal_constants) && same_constants(a.subgoal_constants, b.subgoal_constants) &&
+           a.inputs == b.inputs && a.num_inputs == b.num_inputs;
 }
 
 /// What the passes of one call share.
@@ -123,6 +124,9 @@ struct Pass
     // the dtype of the batch's numeric values
     NumericDtype numeric_dtype = context.schema().options().numeric_dtype;
     detail::SimpleParams simple_params{R, context.schema().simple_max_arity(), context.schema().simple_constants()};
+    // a custom schema: its definition's cells, inputs and collections
+    bool custom = context.schema().custom();
+    const detail::SpecCall& call = s.call;
 
     [[nodiscard]] u32 instance_of(u64 g) const noexcept { return in.task_ids ? static_cast<u32>(in.task_ids[g]) : 0; }
 
@@ -284,9 +288,22 @@ private:
     detail::InstanceView m_v{};
 };
 
+/// Whether an input of the call's definition cannot be read in graph g of instance `v` (detail::input_fault).
+bool refuse_inputs(const detail::SpecCall& call, const detail::InstanceView& v, u64 g)
+{
+    u64 row = 0;
+    u32 column = 0;
+    for (u32 k = 0; k < call.num_inputs; ++k)
+        if (detail::input_fault(call.inputs[k], v, g, row, column) != detail::InputFault::Valid)
+            return true;
+    return false;
+}
+
 /// Pass one of a member: validates its graphs, evaluates their derived words, counts them, and (relation-major) tallies
-/// the tuples per relation. An invalid graph is recorded by kind and counts as empty.
-template<bool Layered, bool Lanes>
+/// the tuples per relation. An invalid graph is recorded by kind and counts as empty. `Custom`: the schema binds a
+/// definition, whose inputs are checked before anything is read from them and whose custom cells and collections are
+/// counted beside the native cells.
+template<bool Layered, bool Lanes, bool Custom = false>
 void count_range(const Pass& p, u32 t)
 {
     const auto [lo, hi] = ThreadPool::slice(p.graphs, t, p.members);
@@ -299,7 +316,14 @@ void count_range(const Pass& p, u32 t)
     m.bad_history_action = k_none;
     m.bad_slice = m.bad_action_order = m.bad_action_label = m.omitted = k_none;
     m.virtual_scratch.resize(p.view.num_virtual);
-    const bool keep_counts = p.relation_major || p.view.num_virtual != 0 || p.layered || p.simple;
+    const bool keep_counts = Custom || p.relation_major || p.view.num_virtual != 0 || p.layered || p.simple;
+    if constexpr (Custom)
+    {
+        m.custom_counts.clear();
+        m.custom_totals.assign(hi - lo, detail::CustomTotals{0, 0, 0});
+        m.collection_totals.assign(p.call.num_collections, 0);
+        m.bad_input = k_none;
+    }
     if (p.starts_stride)
     {
         m.action_starts.resize((hi - lo) * p.starts_stride);
@@ -335,6 +359,12 @@ void count_range(const Pass& p, u32 t)
         }
         if (Layered && refuse_layers(p, m, v, g))
             continue;
+        if constexpr (Custom)
+            if (refuse_inputs(p.call, v, g))
+            {
+                m.bad_input = std::min(m.bad_input, g);
+                continue;
+            }
         detail::RowLayers layers;
         const detail::RowInput input = p.row_input<Layered, Lanes>(
             g, v, p.starts_stride ? m.action_starts.data() + (g - lo) * p.starts_stride : nullptr,
@@ -408,6 +438,23 @@ void count_range(const Pass& p, u32 t)
         if (p.relation_major)
             for (u32 i = 0; i < cells.count; ++i)
                 m.tally[cells.cells[i].relation] += cell_counts[i];
+        if constexpr (Custom)
+        {
+            const detail::CustomCells custom = detail::custom_cells(p.call.custom, instance);
+            const usize at = m.custom_counts.size();
+            m.custom_counts.resize(at + custom.count);
+            const detail::CustomTotals sizes =
+                detail::count_custom_cells(p.call, instance, input, g, m.custom_counts.data() + at);
+            m.custom_totals[g - lo] = sizes;
+            m.entities = detail::add_saturated(m.entities, sizes.entities);
+            m.tuples = detail::add_saturated(m.tuples, sizes.tuples);
+            m.args = detail::add_saturated(m.args, sizes.args);
+            for (u32 k = 0; k < p.call.num_collections; ++k)
+                m.collection_totals[k] += detail::sequence_window(p.call.inputs[p.call.collections[k].input], g).used;
+            if (p.relation_major)
+                for (u32 i = 0; i < custom.count; ++i)
+                    m.tally[custom.cells[i].relation] += m.custom_counts[at + i];
+        }
     }
 }
 
@@ -485,6 +532,139 @@ void fill_range(const Pass& p, const FlatBuffers& b, u32 t)
                            out.relation_arg_offsets, fill_one, cells_of);
 }
 
+/// Pass two of a member for a custom schema: like fill_range, with each graph's native and custom cells written in one
+/// traversal (detail::fill_graph_custom) and its collections' entities and arrays. Relation-major, the offsets of a tile's
+/// segments are scanned from the counts of both kinds of cells before the tile's graphs are filled.
+template<class I, bool Layered, bool Lanes>
+void fill_custom_range(const Pass& p, const FlatBuffers& b, const std::vector<detail::CollectionOut<I>>& collections,
+                       u32 t)
+{
+    const auto [lo, hi] = ThreadPool::slice(p.graphs, t, p.members);
+    const detail::GraphOut<I> out{p.graphs,
+                                  static_cast<I*>(b.num_objects),
+                                  static_cast<I*>(b.relation_counts),
+                                  static_cast<I*>(b.relation_offsets),
+                                  static_cast<I*>(b.relation_arg_offsets),
+                                  static_cast<I*>(b.relation_args),
+                                  b.entity_role,
+                                  static_cast<I*>(b.entity_ref),
+                                  b.goal_complete,
+                                  static_cast<I*>(b.target_offsets),
+                                  static_cast<I*>(b.target_entity),
+                                  b.target_group,
+                                  static_cast<I*>(b.history_offsets),
+                                  static_cast<I*>(b.history_entity),
+                                  b.history_dt,
+                                  nullptr,
+                                  nullptr,
+                                  0};
+    I* entity_offsets = static_cast<I*>(b.entity_offsets);
+    Member& m = p.s.members[t];
+    u64 entity = m.entity_start, tuple = m.tuple_start, arg = m.arg_start, target = m.target_start,
+        history = m.history_start;
+    m.collection_run = m.collection_start;
+    m.collection_base.resize(p.call.num_collections);
+    u32* virtual_scratch = m.virtual_scratch.empty() ? nullptr : m.virtual_scratch.data();
+    InstanceViews views(p.view);
+    // fills graph g from its native and custom cell counts
+    auto fill_one = [&](u64 g, const u32* native_counts, const u32* custom_counts)
+    {
+        const u32 instance = p.instance_of(g);
+        const detail::InstanceView& v = views.of(instance);
+        const detail::GraphTotals& totals = m.totals[g - lo];
+        const detail::CustomTotals& sizes = m.custom_totals[g - lo];
+        detail::RowLayers layers;
+        const detail::RowInput row = p.row_input<Layered, Lanes>(
+            g, v, p.starts_stride ? m.action_starts.data() + (g - lo) * p.starts_stride : nullptr,
+            m.action_cursors.data(), layers, m.mapped_state);
+        if (Layered && row.layers)
+            p.bind_levels(v, row, layers, m.effective);
+        entity_offsets[g] = static_cast<I>(entity);
+        b.task_ids[g] = p.in.task_ids ? p.in.task_ids[g] : 0;
+        if (p.relation_major)
+            detail::fill_graph_custom<I, Layered, true>(v, row, p.call, instance, g, tuple, arg, entity, totals, out,
+                                                        collections.data(), m.collection_run.data(),
+                                                        m.collection_base.data(), target, virtual_scratch,
+                                                        native_counts, custom_counts, history);
+        else
+            detail::fill_graph_custom<I, Layered, false>(v, row, p.call, instance, g, tuple, arg, entity, totals, out,
+                                                         collections.data(), m.collection_run.data(),
+                                                         m.collection_base.data(), target, virtual_scratch,
+                                                         native_counts, custom_counts, history);
+        entity += totals.entities + sizes.entities;
+        tuple += totals.tuples + sizes.tuples;
+        arg += totals.args + sizes.args;
+        target += totals.targets;
+        if constexpr (Layered)
+            history += totals.history_steps;
+    };
+    const auto native_cells = [&](u64 g)
+    { return p.cells_of<Layered>(detail::instance_view(p.view, p.instance_of(g)), g); };
+    const auto custom_cells = [&](u64 g) { return detail::custom_cells(p.call.custom, p.instance_of(g)); };
+    const u32* native_counts = m.cell_counts.data();
+    const u32* custom_counts = m.custom_counts.data();
+    if (!p.relation_major)
+    {
+        for (u64 g = lo; g < hi; ++g)
+        {
+            fill_one(g, native_counts, custom_counts);
+            native_counts += native_cells(g).count;
+            custom_counts += custom_cells(g).count;
+        }
+        return;
+    }
+    const u32 R = p.R;
+    I* relation_offsets = out.relation_offsets;
+    I* relation_arg_offsets = out.relation_arg_offsets;
+    m.run_tuples = m.start_tuples;
+    m.run_args = m.start_args;
+    m.tile_counts.resize(R * detail::k_scan_tile);
+    for (u64 first = lo; first < hi; first += detail::k_scan_tile)
+    {
+        const u64 width = std::min(detail::k_scan_tile, hi - first);
+        // the tile's counts, relation by relation (a relation without a cell in a graph has count 0)
+        std::fill(m.tile_counts.begin(), m.tile_counts.end(), 0u);
+        const u32* next_native = native_counts;
+        const u32* next_custom = custom_counts;
+        for (u64 j = 0; j < width; ++j)
+        {
+            const detail::CellList native = native_cells(first + j);
+            for (u32 i = 0; i < native.count; ++i)
+                m.tile_counts[native.cells[i].relation * detail::k_scan_tile + j] = next_native[i];
+            next_native += native.count;
+            const detail::CustomCells custom = custom_cells(first + j);
+            for (u32 i = 0; i < custom.count; ++i)
+                m.tile_counts[custom.cells[i].relation * detail::k_scan_tile + j] = next_custom[i];
+            next_custom += custom.count;
+        }
+        // the exclusive scan in segment order r * G + g, written in runs of `width` per relation
+        for (u32 r = 0; r < R; ++r)
+        {
+            I* offsets = relation_offsets + r * p.graphs + first;
+            I* arg_offsets = relation_arg_offsets + r * p.graphs + first;
+            const u32* counts = m.tile_counts.data() + r * detail::k_scan_tile;
+            const u64 arity = p.s.arity[r];
+            u64 tuples = m.run_tuples[r];
+            u64 args = m.run_args[r];
+            for (u64 j = 0; j < width; ++j)
+            {
+                offsets[j] = static_cast<I>(tuples);
+                arg_offsets[j] = static_cast<I>(args);
+                tuples += counts[j];
+                args += counts[j] * arity;
+            }
+            m.run_tuples[r] = tuples;
+            m.run_args[r] = args;
+        }
+        for (u64 j = 0; j < width; ++j)
+        {
+            fill_one(first + j, native_counts, custom_counts);
+            native_counts += native_cells(first + j).count;
+            custom_counts += custom_cells(first + j).count;
+        }
+    }
+}
+
 /// Throws unless the static capacities and sizes are given exactly when the schema shares its statics.
 void check_static_arguments(const EncodingSchema& schema, const StaticShape* capacities, const ExtraSizes* extra)
 {
@@ -496,13 +676,141 @@ void check_static_arguments(const EncodingSchema& schema, const StaticShape* cap
 
 /// Whether the batch of `sizes` and `extra` exceeds the capacities.
 bool exceeds_capacity(const EncodingSchema& schema, const FlatSizes& sizes, const ExtraSizes& extra,
-                      const BatchShape& capacities, const StaticShape* static_capacities)
+                      const BatchShape& capacities, const StaticShape* static_capacities,
+                      std::span<const u64> collection_capacities)
 {
+    for (usize k = 0; k < extra.collections.size(); ++k)
+        if (extra.collections[k] > collection_capacities[k])
+            return true;
     return sizes.entities > capacities.entities || sizes.args > capacities.args || sizes.targets > capacities.targets ||
            sizes.history > capacities.history ||
            (schema.stores_numeric_values() && extra.numeric > capacities.numeric) ||
            (static_capacities && (extra.statics.instances > static_capacities->instances ||
                                   extra.statics.args > static_capacities->args));
+}
+
+/// Throws unless `collection_capacities` has one entry per collection of the schema's definition.
+void check_collection_capacities(const EncodingSchema& schema, std::span<const u64> collection_capacities)
+{
+    const usize n = schema.spec() ? schema.spec()->collections.size() : 0;
+    if (collection_capacities.size() != n)
+        invalid("the schema's definition has " + std::to_string(n) + " collections, " +
+                std::to_string(collection_capacities.size()) + " collection capacities are given");
+}
+
+/// The views of a custom schema's inputs and collections for a call (s.inputs, s.collections, s.call). Throws for an
+/// input list that is not the definition's, a missing required input and arrays that do not fit their input's kind.
+void bind_inputs(const EncodingContext& context, const EncodeInput& in, Scratch& s)
+{
+    const EncodingSchema& schema = context.schema();
+    const SpecProgram& program = *schema.spec();
+    const u32 n = static_cast<u32>(program.inputs.size());
+    if (in.num_inputs != n || (n != 0 && !in.inputs))
+        invalid("the definition has " + std::to_string(n) + " inputs, the call gives " + std::to_string(in.num_inputs) +
+                (n != 0 && !in.inputs ? " and no array of them" : ""));
+    s.inputs.assign(n, detail::InputView{});
+    for (u32 k = 0; k < n; ++k)
+    {
+        const SpecProgram::Input& input = program.inputs[k];
+        const InputArrays& a = in.inputs[k];
+        detail::InputView& v = s.inputs[k];
+        const std::string name = "the input '" + input.name + "'";
+        v.kind = static_cast<u32>(input.kind);
+        const bool present = input.kind == InputKind::StateWords ? a.words != nullptr : a.count != nullptr;
+        if (!present && !input.optional)
+            invalid(name + " is required: the call does not give it");
+        switch (input.kind)
+        {
+        case InputKind::StateWords:
+            if (a.count || a.objects || a.head || a.fields)
+                invalid(name + " is state words: it takes words, not counts, objects, heads or fields");
+            if (present && a.stride < a.width)
+                invalid("the row stride of " + name + " is smaller than its width");
+            v.words = a.words;
+            v.stride = a.stride;
+            v.extent = a.width;
+            break;
+        case InputKind::ObjectRows:
+            if (a.words || a.head || a.fields)
+                invalid(name + " is object rows: it takes a count and objects");
+            if (!present && a.objects)
+                invalid(name + " has objects but no count");
+            if (present && a.rows != 0 && !a.objects)
+                invalid(name + " has " + std::to_string(a.rows) + " rows but no objects");
+            v.arity = input.arity;
+            v.count = a.count;
+            v.objects = a.objects;
+            v.extent = a.rows;
+            break;
+        case InputKind::Sequence:
+            if (a.words || a.objects)
+                invalid(name + " is a sequence: it takes a count, its fields and optionally ring heads");
+            if (!present && (a.head || a.fields))
+                invalid(name + " has fields or heads but no count");
+            if (present && a.items != 0 && !input.fields.empty())
+            {
+                if (!a.fields)
+                    invalid(name + " has " + std::to_string(a.items) + " items but no fields");
+                for (usize f = 0; f < input.fields.size(); ++f)
+                    if (!a.fields[f])
+                        invalid("the field '" + input.fields[f].name + "' of " + name + " is null");
+            }
+            v.keep_last = input.keep_last;
+            v.num_fields = static_cast<u32>(input.fields.size());
+            v.count = a.count;
+            v.head = a.head;
+            v.fields = a.fields;
+            v.extent = a.items;
+            break;
+        }
+    }
+    const u32 c = static_cast<u32>(program.collections.size());
+    s.collections.assign(c, detail::CollectionView{});
+    s.collection_fields.clear();
+    for (const SpecProgram::Collection& collection : program.collections)
+        for (const SpecProgram::CollectionField& field : collection.fields)
+            s.collection_fields.push_back(field.field);
+    u32 at = 0;
+    for (u32 k = 0; k < c; ++k)
+    {
+        const SpecProgram::Collection& collection = program.collections[k];
+        s.collections[k] = {collection.input, schema.custom_collections()[k].entity_role,
+                            static_cast<u32>(collection.fields.size()), s.collection_fields.data() + at};
+        at += static_cast<u32>(collection.fields.size());
+    }
+    s.call = {context.custom_view(), s.inputs.data(), n, s.collections.data(), c};
+}
+
+/// Why the inputs of graph g (of instance `v`) cannot be read: the first fault (detail::input_fault) of the first input.
+std::string input_fault_text(const SpecProgram& program, const detail::SpecCall& call, const detail::InstanceView& v,
+                             u64 g)
+{
+    for (u32 k = 0; k < call.num_inputs; ++k)
+    {
+        const detail::InputView& in = call.inputs[k];
+        u64 row = 0;
+        u32 column = 0;
+        const detail::InputFault fault = detail::input_fault(in, v, g, row, column);
+        const std::string name = "the input '" + program.inputs[k].name + "' of row " + std::to_string(g);
+        switch (fault)
+        {
+        case detail::InputFault::Valid: continue;
+        case detail::InputFault::NarrowWords:
+            return name + " has " + std::to_string(in.extent) + " words, its instance needs " + std::to_string(v.words);
+        case detail::InputFault::ForeignBits: return name + " sets an atom bit its instance does not have";
+        case detail::InputFault::BadCount:
+            return name + " has the count " + std::to_string(in.count[g]) + ", outside [0, " +
+                   std::to_string(in.extent) + "]";
+        case detail::InputFault::BadObject:
+            return name + " has the object " + std::to_string(in.objects[(g * in.extent + row) * in.arity + column]) +
+                   " in column " + std::to_string(column) + " of its live row " + std::to_string(row) +
+                   ", outside its instance's " + std::to_string(v.num_objects) + " objects";
+        case detail::InputFault::BadHead:
+            return name + " has the ring head " + std::to_string(in.head[g]) + ", outside [0, " +
+                   std::to_string(in.extent) + ")";
+        }
+    }
+    return "the inputs of row " + std::to_string(g) + " are invalid";
 }
 
 /// The distinct instances of the rows of a call, ascending, into s.present.
@@ -686,7 +994,6 @@ u64 FlatEncoder::graphs_of(const EncodeInput& in) const noexcept
 
 FlatSizes FlatEncoder::count(const EncodeInput& in, ThreadPool& pool, EncodeScratch& scratch, ExtraSizes* extra) const
 {
-    require_executor(*m_schema, "CPU");
     const EncodingContext& context = *m_context;
     Scratch& s = scratch.impl();
     s.counted = false;
@@ -694,6 +1001,8 @@ FlatSizes FlatEncoder::count(const EncodeInput& in, ThreadPool& pool, EncodeScra
         *extra = {};
     if (m_schema->has_horizon() && (in.slot_map || in.slot_maps))
         invalid("slot-mapped states require an encoder without a horizon");
+    if (!m_schema->custom() && (in.inputs || in.num_inputs))
+        invalid("inputs are given, but the schema binds no relation definition with inputs");
     if (m_schema->has_horizon())
         return count_horizon(in, pool, scratch);
     if (in.horizon.graphs != 0 || in.horizon.node_offsets || in.horizon.nodes.rows != 0)
@@ -742,6 +1051,8 @@ FlatSizes FlatEncoder::count(const EncodeInput& in, ThreadPool& pool, EncodeScra
     }
     if (R && graphs > std::numeric_limits<u64>::max() / R - 1)
         throw std::overflow_error("mymyr: encoding: the batch has too many cells");
+    if (m_schema->custom())
+        bind_inputs(context, in, s);
     const bool evaluate = !in.derived && context.max_derived_words() > 0;
     s.derived_stride = in.derived ? in.derived_stride : context.max_derived_words();
     if (evaluate && graphs * s.derived_stride > s.derived_capacity)
@@ -759,7 +1070,14 @@ FlatSizes FlatEncoder::count(const EncodeInput& in, ThreadPool& pool, EncodeScra
     run(pool, members,
         [&pass](u32 t)
         {
-            if (pass.lanes)
+            if (pass.custom)
+            {
+                if (pass.lanes)
+                    pass.layered ? count_range<true, true, true>(pass, t) : count_range<false, true, true>(pass, t);
+                else
+                    pass.layered ? count_range<true, false, true>(pass, t) : count_range<false, false, true>(pass, t);
+            }
+            else if (pass.lanes)
             {
                 if (pass.layered)
                     count_range<true, true>(pass, t);
@@ -774,7 +1092,7 @@ FlatSizes FlatEncoder::count(const EncodeInput& in, ThreadPool& pool, EncodeScra
     u64 bad_id = k_none, narrow = k_none, bad_bits = k_none, narrow_goal = k_none, bad_goal_bits = k_none;
     u64 bad_slice = k_none, bad_action_order = k_none, bad_action_label = k_none, bad_constants = k_none;
     u64 narrow_subgoals = k_none, bad_subgoal_bits = k_none, narrow_history = k_none, bad_history_bits = k_none,
-        bad_history_count = k_none, bad_history_action = k_none, omitted = k_none;
+        bad_history_count = k_none, bad_history_action = k_none, omitted = k_none, bad_input = k_none;
     const std::string* omitted_fault = nullptr;
     for (const Member& m : s.members)
     {
@@ -798,6 +1116,8 @@ FlatSizes FlatEncoder::count(const EncodeInput& in, ThreadPool& pool, EncodeScra
         narrow_goal = std::min(narrow_goal, m.narrow_goal);
         bad_goal_bits = std::min(bad_goal_bits, m.bad_goal_bits);
         bad_constants = std::min(bad_constants, m.bad_constants);
+        if (pass.custom)
+            bad_input = std::min(bad_input, m.bad_input);
     }
     const rl::TaskTable& table = this->table();
     if (bad_id != k_none)
@@ -833,6 +1153,9 @@ FlatSizes FlatEncoder::count(const EncodeInput& in, ThreadPool& pool, EncodeScra
     if (bad_history_action != k_none)
         invalid(history_action_fault(pass.view, pass.source, pass.instance_of(bad_history_action), bad_history_action,
                                      "the history of row " + std::to_string(bad_history_action)));
+    if (bad_input != k_none)
+        invalid(input_fault_text(*m_schema->spec(), s.call,
+                                 detail::instance_view(pass.view, pass.instance_of(bad_input)), bad_input));
     if (bad_bits != k_none)
         invalid("row " + std::to_string(bad_bits) + " sets an atom bit its instance does not have");
     if (bad_subgoal_bits != k_none)
@@ -879,8 +1202,22 @@ FlatSizes FlatEncoder::count(const EncodeInput& in, ThreadPool& pool, EncodeScra
             sizes.overflow |= k_overflow_index;
     }
     s.static_sizes = statics;
+    // the collections of a custom schema: where each member starts in each, and their sizes
+    s.collection_sizes.assign(s.call.num_collections * (m_schema->custom() ? 1u : 0u), 0);
+    for (Member& m : s.members)
+    {
+        m.collection_start.assign(s.collection_sizes.size(), 0);
+        for (usize k = 0; k < s.collection_sizes.size(); ++k)
+        {
+            m.collection_start[k] = s.collection_sizes[k];
+            s.collection_sizes[k] += m.collection_totals[k];
+        }
+    }
+    for (const u64 size : s.collection_sizes)
+        if (size > index_limit(m_schema->options().index))
+            sizes.overflow |= k_overflow_index;
     if (extra)
-        *extra = {s.numeric_total, statics};
+        *extra = {s.numeric_total, statics, s.collection_sizes};
 
     s.sizes = sizes;
     s.counted = true;
@@ -891,7 +1228,6 @@ FlatSizes FlatEncoder::count(const EncodeInput& in, ThreadPool& pool, EncodeScra
 void FlatEncoder::fill(const EncodeInput& in, const FlatSizes& sizes, const FlatBuffers& out, ThreadPool& pool,
                        EncodeScratch& scratch) const
 {
-    require_executor(*m_schema, "CPU");
     Scratch& s = scratch.impl();
     if (!s.counted || !same_input(s.counted_input, in) || s.sizes.entities != sizes.entities ||
         s.sizes.tuples != sizes.tuples || s.sizes.args != sizes.args || s.sizes.targets != sizes.targets ||
@@ -967,6 +1303,25 @@ void FlatEncoder::fill(const EncodeInput& in, const FlatSizes& sizes, const Flat
     else if (out.static_task_ids || out.static_offsets || out.static_arg_offsets || out.static_args ||
              out.static_relations)
         invalid("the static block arrays must be null, the schema repeats its statics");
+    const u32 num_collections = schema.custom() ? s.call.num_collections : 0;
+    if (num_collections == 0 ? out.collections != nullptr : out.collections == nullptr)
+        invalid(num_collections == 0 ? "the collection arrays must be null, the schema has no collections"
+                                     : "the collection arrays are null, the schema's definition has collections");
+    for (u32 k = 0; k < num_collections; ++k)
+    {
+        const CollectionBuffers& c = out.collections[k];
+        const SpecProgram::Collection& collection = schema.spec()->collections[k];
+        if (!c.offsets)
+            invalid("the offsets of the collection '" + collection.name + "' are null");
+        if (s.collection_sizes[k] == 0)
+            continue;
+        if (!c.entity || (!collection.fields.empty() && !c.fields))
+            invalid("an array of the collection '" + collection.name + "' is null, the batch has its entities");
+        for (const SpecProgram::CollectionField& field : collection.fields)
+            if (!c.fields[&field - collection.fields.data()])
+                invalid("the field '" + field.name + "' of the collection '" + collection.name +
+                        "' is null, the batch has its entities");
+    }
     const u64 cells = graphs * schema.num_relations();
     // an encoding without the relation arrays writes its tuples into scratch, from which the Simple graph is built
     FlatBuffers work = out;
@@ -999,6 +1354,32 @@ void FlatEncoder::fill(const EncodeInput& in, const FlatSizes& sizes, const Flat
                         options.layout == Layout::Relation,
                         evaluate,
                         in.actions ? u64{view.num_schemas} + 1 : 0};
+        // a custom schema: the native and custom cells of a graph in one traversal, and the collections
+        const auto fill_custom = [&]<class I>(I)
+        {
+            std::vector<detail::CollectionOut<I>> collections(num_collections);
+            for (u32 k = 0; k < num_collections; ++k)
+                collections[k] = {static_cast<I*>(out.collections[k].offsets),
+                                  static_cast<I*>(out.collections[k].entity), out.collections[k].fields};
+            run(pool, members,
+                [&pass, &work, &collections](u32 t)
+                {
+                    if (pass.lanes)
+                        pass.layered ? fill_custom_range<I, true, true>(pass, work, collections, t)
+                                     : fill_custom_range<I, false, true>(pass, work, collections, t);
+                    else
+                        pass.layered ? fill_custom_range<I, true, false>(pass, work, collections, t)
+                                     : fill_custom_range<I, false, false>(pass, work, collections, t);
+                });
+        };
+        if (schema.custom())
+        {
+            if (options.index == IndexType::I64)
+                fill_custom(i64{});
+            else
+                fill_custom(i32{});
+        }
+        else
         run(pool, members,
             [&pass, &work, wide = options.index == IndexType::I64](u32 t)
             {
@@ -1030,6 +1411,8 @@ void FlatEncoder::fill(const EncodeInput& in, const FlatSizes& sizes, const Flat
             static_cast<I*>(out.node_offsets)[graphs] = static_cast<I>(sizes.entities + sizes.tuples);
             static_cast<I*>(out.edge_offsets)[graphs] = static_cast<I>(2 * sizes.args);
         }
+        for (u32 k = 0; k < num_collections; ++k)
+            static_cast<I*>(out.collections[k].offsets)[graphs] = static_cast<I>(s.collection_sizes[k]);
     };
     if (options.index == IndexType::I64)
         close(i64{});
@@ -1047,16 +1430,17 @@ void FlatEncoder::fill(const EncodeInput& in, const FlatSizes& sizes, const Flat
 
 FlatSizes FlatEncoder::encode_into(const EncodeInput& in, const BatchShape& capacities, const FlatBuffers& out,
                                    ThreadPool& pool, EncodeScratch& scratch, const StaticShape* static_capacities,
-                                   ExtraSizes* extra) const
+                                   ExtraSizes* extra, std::span<const u64> collection_capacities) const
 {
     check_static_arguments(*m_schema, static_capacities, extra);
+    check_collection_capacities(*m_schema, collection_capacities);
     if (graphs_of(in) > capacities.graphs)
         invalid("the batch has more graphs than the output capacity");
     ExtraSizes true_extra;
     FlatSizes sizes = count(in, pool, scratch, &true_extra);
     if (extra)
         *extra = true_extra;
-    if (exceeds_capacity(*m_schema, sizes, true_extra, capacities, static_capacities))
+    if (exceeds_capacity(*m_schema, sizes, true_extra, capacities, static_capacities, collection_capacities))
         sizes.overflow |= k_overflow_capacity;
     if (!sizes.overflowed())
         fill(in, sizes, out, pool, scratch);
@@ -1071,7 +1455,8 @@ std::shared_ptr<const rl::ArrayBundle> FlatEncoder::encode(const EncodeInput& in
 }
 
 FlatEncoder::Allocation FlatEncoder::allocate(u64 graphs, u64 entities, u64 args, u64 targets, u64 history,
-                                              u64 numeric, u64 nodes, u64 edges, const StaticShape& statics) const
+                                              u64 numeric, u64 nodes, u64 edges, const StaticShape& statics,
+                                              std::span<const u64> collections) const
 {
     const IndexType index = m_schema->options().index;
     const u64 R = m_schema->num_relations();
@@ -1079,8 +1464,13 @@ FlatEncoder::Allocation FlatEncoder::allocate(u64 graphs, u64 entities, u64 args
     constexpr usize absent = std::numeric_limits<usize>::max();
     rl::ArrayBundle::Builder builder;
     usize count = 0;
-    auto reserve = [&](const char* name, rl::DType dtype, const rl::ArrayShape& shape)
+    u64 bytes = 0;  // saturated: a batch past the address space is refused before anything is allocated
+    auto reserve = [&](const rl::ArrayName& name, rl::DType dtype, const rl::ArrayShape& shape)
     {
+        u64 elements = 1;
+        for (usize d = 0; d < shape.size(); ++d)
+            elements = detail::mul_saturated(elements, static_cast<u64>(shape[d]));
+        bytes = detail::add_saturated(bytes, detail::add_saturated(detail::mul_saturated(elements, rl::dtype_bytes(dtype)), 63));
         builder.add_uninitialized(name, dtype, shape);
         return count++;
     };
@@ -1144,7 +1534,26 @@ FlatEncoder::Allocation FlatEncoder::allocate(u64 graphs, u64 entities, u64 args
         static_args = reserve("static_args", itype, shape1(statics.args));
         static_relations = reserve("static_relations", itype, shape1(Rs));
     }
-    builder.scalar("version", 1);
+    // a custom schema: the arrays of its collections, then its size words (logical_signature)
+    const SpecProgram* program = m_schema->custom() ? m_schema->spec().get() : nullptr;
+    std::vector<usize> collection_arrays;
+    usize size_words = absent;
+    if (program)
+    {
+        for (usize k = 0; k < program->collections.size(); ++k)
+        {
+            const SpecProgram::Collection& c = program->collections[k];
+            collection_arrays.push_back(reserve(rl::ArrayName(c.name + "_offsets"), itype, shape1(graphs + 1)));
+            collection_arrays.push_back(reserve(rl::ArrayName(c.name + "_entity"), itype, shape1(collections[k])));
+            for (const SpecProgram::CollectionField& f : c.fields)
+                collection_arrays.push_back(
+                    reserve(rl::ArrayName(c.name + "_" + f.name), rl::DType::I32, shape1(collections[k])));
+        }
+        size_words = reserve("sizes", rl::DType::U64, shape1(6 + program->collections.size()));
+    }
+    if (bytes == ~u64{0} || bytes > static_cast<u64>(std::numeric_limits<i64>::max()))
+        throw std::overflow_error("mymyr: encoding: the arrays of the batch exceed the address space");
+    builder.scalar("version", program ? 2 : 1);
     builder.scalar("num_graphs", static_cast<i64>(graphs));
     builder.scalar("num_relations", static_cast<i64>(R));
     builder.scalar("layout", m_schema->options().layout == Layout::Relation ? 1 : 0);
@@ -1162,7 +1571,8 @@ FlatEncoder::Allocation FlatEncoder::allocate(u64 graphs, u64 entities, u64 args
         builder.scalar("simple_node_labels", m_schema->simple_node_labels());
         builder.scalar("simple_edge_labels", m_schema->simple_edge_labels());
     }
-    Allocation allocation{std::make_shared<rl::ArrayBundle>(builder.build()), {}};
+    Allocation allocation;
+    allocation.bundle = std::make_shared<rl::ArrayBundle>(builder.build());
     rl::ArrayBundle& bundle = *allocation.bundle;
     auto at = [&](usize i) -> void* { return i == absent ? nullptr : bundle.mutable_data(bundle.arrays()[i]); };
     FlatBuffers& out = allocation.buffers;
@@ -1195,6 +1605,27 @@ FlatEncoder::Allocation FlatEncoder::allocate(u64 graphs, u64 entities, u64 args
     out.static_arg_offsets = at(static_arg_offsets);
     out.static_args = at(static_args);
     out.static_relations = at(static_relations);
+    if (program)
+    {
+        usize next = 0;
+        allocation.collections.resize(program->collections.size());
+        usize num_fields = 0;
+        for (const SpecProgram::Collection& c : program->collections)
+            num_fields += c.fields.size();
+        allocation.fields.resize(num_fields);
+        usize field = 0;
+        for (usize k = 0; k < program->collections.size(); ++k)
+        {
+            CollectionBuffers& c = allocation.collections[k];
+            c.offsets = at(collection_arrays[next++]);
+            c.entity = at(collection_arrays[next++]);
+            c.fields = allocation.fields.data() + field;
+            for (usize f = 0; f < program->collections[k].fields.size(); ++f)
+                allocation.fields[field++] = static_cast<i32*>(at(collection_arrays[next++]));
+        }
+        out.collections = allocation.collections.empty() ? nullptr : allocation.collections.data();
+        allocation.size_words = static_cast<u64*>(at(size_words));
+    }
     return allocation;
 }
 
@@ -1225,17 +1656,21 @@ std::shared_ptr<const rl::ArrayBundle> FlatEncoder::encode(const EncodeInput& in
         detail::check_index_range(statics.args, index, "static tuple arguments");
         detail::check_index_range(statics.instances * m_schema->static_relations().size() + 1, index,
                                   "static block cells");
+        for (const u64 size : extra.collections)
+            detail::check_index_range(size, index, "collection entities");
     }
     Allocation allocation = allocate(graphs_of(in), sizes.entities, sizes.args, sizes.targets, sizes.history,
                                      extra.numeric, sizes.entities + sizes.tuples, 2 * sizes.args,
-                                     {statics.instances, statics.args});
+                                     {statics.instances, statics.args}, extra.collections);
     fill(in, sizes, allocation.buffers, pool, scratch);
+    if (allocation.size_words)
+        write_size_words(allocation.size_words, sizes, extra);
     return std::move(allocation.bundle);
 }
 
 void FlatEncoder::clear_capacity_tails(const FlatBuffers& out, const FlatSizes& sizes, const ExtraSizes& extra,
-                                       u64 graphs, const BatchShape& capacities,
-                                       const StaticShape& static_capacities) const
+                                       u64 graphs, const BatchShape& capacities, const StaticShape& static_capacities,
+                                       std::span<const u64> collection_capacities) const
 {
     const usize index_bytes = m_schema->options().index == IndexType::I64 ? 8 : 4;
     const StaticSizes& statics = extra.statics;
@@ -1272,6 +1707,15 @@ void FlatEncoder::clear_capacity_tails(const FlatBuffers& out, const FlatSizes& 
         zero(out.history_entity, sizes.history, capacities.history, index_bytes);
         zero(out.history_dt, sizes.history, capacities.history, 4);
     }
+    if (out.collections)
+        for (usize k = 0; k < extra.collections.size(); ++k)
+        {
+            const CollectionBuffers& c = out.collections[k];
+            const u64 size = extra.collections[k], capacity = collection_capacities[k];
+            zero(c.entity, size, capacity, index_bytes);
+            for (usize f = 0; f < m_schema->spec()->collections[k].fields.size(); ++f)
+                zero(c.fields[f], size, capacity, 4);
+        }
     if (out.static_task_ids)
     {
         zero(out.static_task_ids, statics.instances, static_capacities.instances, 4);
@@ -1296,16 +1740,18 @@ std::shared_ptr<const rl::ArrayBundle> FlatEncoder::encode_capacity(const Encode
                                                                     const BatchShape& capacities, ThreadPool& pool,
                                                                     EncodeScratch& scratch, FlatSizes& sizes,
                                                                     const StaticShape* static_capacities,
-                                                                    ExtraSizes* extra) const
+                                                                    ExtraSizes* extra,
+                                                                    std::span<const u64> collection_capacities) const
 {
     check_static_arguments(*m_schema, static_capacities, extra);
+    check_collection_capacities(*m_schema, collection_capacities);
     if (graphs_of(in) > capacities.graphs)
         invalid("the batch has more graphs than the output capacity");
     ExtraSizes true_extra;
     sizes = count(in, pool, scratch, &true_extra);
     if (extra)
         *extra = true_extra;
-    if (exceeds_capacity(*m_schema, sizes, true_extra, capacities, static_capacities))
+    if (exceeds_capacity(*m_schema, sizes, true_extra, capacities, static_capacities, collection_capacities))
         sizes.overflow |= k_overflow_capacity;
     const u64 graphs = graphs_of(in);
     const bool fits = !sizes.overflowed();
@@ -1313,17 +1759,32 @@ std::shared_ptr<const rl::ArrayBundle> FlatEncoder::encode_capacity(const Encode
     Allocation allocation = allocate(graphs, capacities.entities, capacities.args, capacities.targets,
                                      capacities.history, capacities.numeric,
                                      simple_node_capacity(graphs, capacities, m_schema->argumentless_relations()),
-                                     2 * capacities.args, static_shape);
+                                     2 * capacities.args, static_shape, collection_capacities);
     const FlatBuffers out = allocation.buffers;
     const std::shared_ptr<rl::ArrayBundle>& bundle = allocation.bundle;
     if (fits)
     {
         fill(in, sizes, out, pool, scratch);
-        clear_capacity_tails(out, sizes, true_extra, graphs, capacities, static_shape);
+        clear_capacity_tails(out, sizes, true_extra, graphs, capacities, static_shape, collection_capacities);
     }
     else
         for (const rl::ArrayInfo& info : bundle->arrays())
             std::memset(bundle->mutable_data(info), 0, info.elements() * rl::dtype_bytes(info.dtype));
+    // the size words hold the true sizes and the status, whether the batch fits or not
+    if (allocation.size_words)
+        write_size_words(allocation.size_words, sizes, true_extra);
     return bundle;
+}
+
+void write_size_words(u64* out, const FlatSizes& sizes, const ExtraSizes& extra)
+{
+    out[0] = sizes.entities;
+    out[1] = sizes.tuples;
+    out[2] = sizes.args;
+    out[3] = sizes.targets;
+    out[4] = sizes.history;
+    out[5] = sizes.overflow;
+    for (usize k = 0; k < extra.collections.size(); ++k)
+        out[6 + k] = extra.collections[k];
 }
 }  // namespace mymyr::encoding

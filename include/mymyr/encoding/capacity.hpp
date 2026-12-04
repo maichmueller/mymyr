@@ -23,6 +23,12 @@
 // virtual nodes; args are each relation's tuples times its arity; targets the goal, subgoal, action and history target
 // tuples. `successors` bounds the expansion rows of one state (every relaxed-reachable ground action of every
 // schema), times `graphs`. Rows that bring constant literals of their own (encoding::ConstantInput) are not covered.
+//
+// A custom schema (a relation definition) adds, per relation of its definition, the bound of its operator over the
+// declared extents of the inputs (CapacityBoundsOptions::input_extents): a facts relation the atom slots of its
+// predicate (static facts: the instance's static rows, exact), a difference or intersection the slots of its masks,
+// object rows the K rows of the input, items min(H, keep_last) and pairs that many items less the larger offset; per
+// collection min(H, keep_last) entities a graph. Every sum and product saturates at k_unbounded.
 
 #include "mymyr/core/types.hpp"
 #include "mymyr/encoding/context.hpp"
@@ -43,6 +49,10 @@ struct CapacityBoundsOptions
     bool actions = true;
     /// With history: the most steps one row has (0: history_max_steps, which a schema that encodes every step must set).
     u64 history_steps = 0;
+    /// A custom schema: per input of its definition (SpecProgram::inputs order), the extent a call declares: K rows of
+    /// object rows, H items of a sequence (an entry for state words is ignored). Required when the definition has
+    /// inputs; empty otherwise.
+    std::vector<u64> input_extents{};
 };
 
 struct CapacityBounds
@@ -57,12 +67,16 @@ struct CapacityBounds
     /// Per relation id, 1 if some batch of `graphs` rows has exactly relation_tuples[r] tuples (the static and numeric
     /// relations), 0 for an upper bound.
     std::vector<u8> relation_exact;
+    /// A custom schema: per collection of its definition (SpecProgram::collections order), its entities in `graphs`
+    /// rows.
+    std::vector<u64> collections;
     /// Why the action bounds are unknown (empty when they are known or not asked for).
     std::string unbounded_reason;
 };
 
 /// The bounds of batches of the rows of `context`'s table under its schema. Throws std::invalid_argument for a schema
-/// with a horizon (its graphs have no bound of their own), for options.graphs of 0, and for a schema with history that
-/// encodes every step when options.history_steps is 0.
+/// with a horizon (its graphs have no bound of their own), for options.graphs of 0, for a schema with history that
+/// encodes every step when options.history_steps is 0, and for input extents that are not one per input of a custom
+/// schema's definition.
 [[nodiscard]] CapacityBounds capacity_bounds(const EncodingContext& context, const CapacityBoundsOptions& options);
 }  // namespace mymyr::encoding

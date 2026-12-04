@@ -133,6 +133,21 @@
 // offsets rebased (in the graph-major layout; the cells of a relation-major slice are the same cells, in the order of
 // their own segments); no entity_ref needs a rebase.
 //
+// Relation definitions. A custom schema (EncodingSchema::custom: the binding of an EncodingSpec) has the relations of
+// its preset, encoded as above, and the relations of its definition, sorted together in one catalog. The tuples of a
+// definition's relation come from the row's state words (its fluent, derived and static facts, and differences and
+// intersections of them with state-words inputs) or from the call's inputs (EncodeInput::inputs: object rows,
+// sequences and the pairs of their retained positions); detail/relations.hpp has the rules. Graph g's cells of both
+// kinds are written in relation order, so the graph-major tuple ordinal of a goal or history target counts the tuples
+// of a definition's relations before it. After the entities above, a graph has one block per collection of the
+// definition, in collection order: one entity per retained item of the collection's sequence, oldest first, with the
+// collection's entity role and its item's source index as entity_ref. Such a batch has the arrays of
+// logical_signature(schema) in its result order: the arrays above, then per collection (in name order)
+//   <name>_offsets       I   [G + 1]   graph g's entities of the collection are entries [offsets[g], offsets[g + 1])
+//   <name>_entity        I   [C]       the batch-global id of each
+//   <name>_<field>       i32 [C]       per exported field (in name order), the value of the entity's item
+// and `sizes` (u64 [6 + collections], write_size_words), with the scalar `version` 2.
+//
 // Threads. The calls that take a ThreadPool split the graphs into one contiguous slice per member (ThreadPool::slice)
 // and run two parallel passes, count and fill, between which the members' sizes are scanned serially. Every position is
 // a sum over the graphs before it in batch order, so the output does not depend on the pool size.
@@ -146,6 +161,8 @@
 #include "mymyr/task/slot_map.hpp"
 
 #include <memory>
+#include <span>
+#include <vector>
 
 namespace mymyr::encoding
 {
@@ -230,6 +247,11 @@ struct EncodeInput
     u32 slot_map_size = 0;
     /// Optional per-row maps [N], taking precedence over slot_map. A null data pointer means an unmapped row.
     const SlotMapView* slot_maps = nullptr;
+    /// The inputs of a custom schema's definition (EncodingSchema::spec): one InputArrays per SpecProgram::inputs entry,
+    /// in that order (`num_inputs` of them; a definition without inputs takes none). A required input must be given,
+    /// an optional one may be missing (an entry with null arrays).
+    const InputArrays* inputs = nullptr;
+    u32 num_inputs = 0;
 };
 
 /// The graphs a pool member should have at least: waking a member costs about as much as encoding several hundred
@@ -307,9 +329,12 @@ public:
     /// the batch's blocks are zero, the offsets past them repeat their last entry), and a static size past its capacity
     /// sets k_overflow_capacity. `static_capacities` and `extra` are required with shared statics, and
     /// `static_capacities` must be null otherwise.
+    /// A custom schema with collections takes the capacity of each collection's arrays in `collection_capacities`
+    /// (SpecProgram::collections order); a collection past its capacity sets k_overflow_capacity.
     [[nodiscard]] std::shared_ptr<const rl::ArrayBundle> encode_capacity(
         const EncodeInput& in, const BatchShape& capacities, ThreadPool& pool, EncodeScratch& scratch,
-        FlatSizes& sizes, const StaticShape* static_capacities = nullptr, ExtraSizes* extra = nullptr) const;
+        FlatSizes& sizes, const StaticShape* static_capacities = nullptr, ExtraSizes* extra = nullptr,
+        std::span<const u64> collection_capacities = {}) const;
 
     /// Throws std::invalid_argument for the subgoal layers and history steps of `in` that the input alone shows
     /// invalid: given for a schema without subgoal or history relations, more layers than levels, a missing pair of
@@ -317,9 +342,13 @@ public:
     void check_layer_inputs(const EncodeInput& in) const;
 
     /// The capacity form, step one: checks the input (the exceptions of encode, except std::overflow_error), counts and
-    /// scans the batch, and returns its true sizes (a custom schema is refused: require_executor); `overflow` has k_overflow_index set when a size or count does not
-    /// fit the index type. `scratch` keeps the counts for fill(). `extra` (if not null) receives the numeric count and,
-    /// with shared statics, the sizes of the static blocks, which also count for the index type.
+    /// scans the batch, and returns its true sizes; `overflow` has k_overflow_index set when a size or count does not
+    /// fit the index type. `scratch` keeps the counts for fill(). `extra` (if not null) receives the numeric count,
+    /// with shared statics the sizes of the static blocks, which also count for the index type, and of a custom schema
+    /// the entities of each collection. A custom schema's inputs are checked like the states: std::invalid_argument
+    /// names the row and the input for missing required inputs, arrays whose shapes do not fit the definition, and per
+    /// row a count outside [0, rows] or [0, items], an object of a live row outside its instance, a ring head outside
+    /// [0, items), state words narrower than the row's instance or with a bit it does not have.
     [[nodiscard]] FlatSizes count(const EncodeInput& in, ThreadPool& pool, EncodeScratch& scratch,
                                   ExtraSizes* extra = nullptr) const;
     /// Step two: writes the batch counted by the last count() of `scratch` (`in` and `sizes` must be that call's) into
@@ -332,7 +361,7 @@ public:
     /// left as they were. Reuses the buffers of `scratch`. `static_capacities` and `extra` are as at encode_capacity.
     FlatSizes encode_into(const EncodeInput& in, const BatchShape& capacities, const FlatBuffers& out,
                           ThreadPool& pool, EncodeScratch& scratch, const StaticShape* static_capacities = nullptr,
-                          ExtraSizes* extra = nullptr) const;
+                          ExtraSizes* extra = nullptr, std::span<const u64> collection_capacities = {}) const;
     /// The capacity form's tails: zeroes the entries of `out` (arrays with the sizes that encode_capacity gives for
     /// `graphs` rows, `capacities` and `static_capacities`, edge_index with an edge_stride of 2 * capacities.args) past
     /// the sizes of a batch that fits them (`sizes`, `extra`: an encode_into's), and sets the offsets of the static
@@ -340,7 +369,8 @@ public:
     /// input.
     /// `static_capacities` is ignored unless the schema shares its statics.
     void clear_capacity_tails(const FlatBuffers& out, const FlatSizes& sizes, const ExtraSizes& extra, u64 graphs,
-                              const BatchShape& capacities, const StaticShape& static_capacities) const;
+                              const BatchShape& capacities, const StaticShape& static_capacities,
+                              std::span<const u64> collection_capacities = {}) const;
 
 private:
     FlatEncoder() = default;
@@ -349,12 +379,18 @@ private:
     {
         std::shared_ptr<rl::ArrayBundle> bundle;
         FlatBuffers buffers;
+        std::vector<CollectionBuffers> collections;  // what buffers.collections points at
+        std::vector<i32*> fields;                    // what the collections' fields point at
+        u64* size_words = nullptr;                   // a custom schema's `sizes` array
     };
     /// An uninitialized bundle of `graphs` graphs with room for `entities` entities, `args` tuple arguments, `targets`
     /// targets, `history` history steps, `numeric` numeric values, with the Simple graph `nodes` nodes and `edges` edges
     /// and, with shared statics, the static blocks of `statics`.
+    /// A custom schema's batch also has the arrays of its collections, `collections[k]` entities each, and its size
+    /// words (FlatBuffers::collections points at buffers the allocation owns).
     [[nodiscard]] Allocation allocate(u64 graphs, u64 entities, u64 args, u64 targets, u64 history, u64 numeric,
-                                      u64 nodes, u64 edges, const StaticShape& statics) const;
+                                      u64 nodes, u64 edges, const StaticShape& statics,
+                                      std::span<const u64> collections = {}) const;
     /// count() and fill() for a horizon schema (horizon.cpp).
     [[nodiscard]] FlatSizes count_horizon(const EncodeInput& in, ThreadPool& pool, EncodeScratch& scratch) const;
     void fill_horizon(const EncodeInput& in, const FlatSizes& sizes, const FlatBuffers& out, ThreadPool& pool,
@@ -366,6 +402,11 @@ private:
     std::shared_ptr<const EncodingContext> m_context;
     u64 m_table_fingerprint = 0;  // rl::TaskTable::fingerprint of the table
 };
+
+/// The size words of a batch (the `sizes` result of logical_signature): its entities, tuples, args, targets and history
+/// steps, its overflow flags (the status: k_overflow_* bits), then the entities of each collection of a custom schema
+/// (ExtraSizes::collections): 6 + extra.collections.size() words.
+void write_size_words(u64* out, const FlatSizes& sizes, const ExtraSizes& extra);
 
 namespace detail
 {

@@ -972,7 +972,9 @@ private:
         invalid("a stream needs an encoder");
     if (encoder->schema().has_horizon())
         invalid("a stream does not encode horizons: a horizon batch is built whole and encoded in one call");
-    require_executor(encoder->schema(), "CPU");
+    if (encoder->schema().custom())
+        invalid("a stream encodes the rows it is given alone: a custom schema's definition reads inputs beside the "
+                "states, which an encode call takes (EncodeInput::inputs)");
     return *encoder;
 }
 
