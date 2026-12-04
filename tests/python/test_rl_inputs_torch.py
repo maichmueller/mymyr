@@ -126,7 +126,8 @@ def test_input_arrays_are_owned_or_borrowed(table):
     borrowed = env.observation(copy=False).inputs
     assert borrowed["previous"] is env._inputs.previous
     assert owned["previous"] is not env._inputs.previous
-    assert env.input_bytes_per_env == rl.bytes_per_env(env.input_attachments, env.words, env.label_width)
+    kept = sum(t[0].numel() * t.element_size() for t in env._inputs.tensors())
+    assert env.input_bytes_per_env == kept > rl.bytes_per_env(env.input_attachments, env.words, env.label_width)
     assert [a.name for a in env.input_attachments] == ["previous", "trace"]
 
 
@@ -206,11 +207,11 @@ def assert_same_windows(a, b, where):
 
 @pytest.mark.parametrize("copy", [True, False])
 def test_device_providers_equal_the_cpu_ones(table, copy):
-    """The device environment's native providers (the step's own kernel) and the CPU environment's: the same arrays
-    of every observation and final observation over one rollout (partial resets, autoresets and wrapping rings)."""
+    """The providers of the device environment (updated by the step's kernel) and of the CPU environment (by its host
+    loop): the same arrays of every observation and final observation over one rollout (partial resets, autoresets and
+    wrapping rings)."""
     n, capacity = 16, 3
     envs = [make(table, n, dev, capacity, seed=5, max_steps=6) for dev in ("cpu", "cuda")]
-    assert not envs[0]._inputs.native and envs[1]._inputs.native
     rng = np.random.default_rng(5)
     for t in range(40):
         if t and t % 7 == 0:
