@@ -111,11 +111,23 @@ def test_scan_and_donation_equal_the_stepwise_rollout(table, dev):
 
     scanned, _ = jax.jit(lambda s: jax.lax.scan(body, s, (jnp.arange(K), actions)))(start)
     assert_same_inputs(stepwise, scanned)
+    # the states of reset, an eager step and refresh, donated as they are: their leaves own their buffers
     donated = jax.jit(env.step, donate_argnums=1)
-    state = jax.tree.map(jnp.copy, start)
-    for k in range(K):
+    state, _ = env.reset(jax.random.key(1), jnp.asarray(ids_of(table, n, 2)))
+    assert_own_buffers(state)
+    state = donated(jax.random.key(0), state, actions[0])[0]
+    state = env.step(jax.random.key(1), state, actions[1])[0]
+    assert_own_buffers(state)
+    state = env.refresh(state)
+    assert_own_buffers(state)
+    for k in range(2, K):
         state = donated(jax.random.key(k), state, actions[k])[0]
     assert_same_inputs(stepwise, state)
+
+
+def assert_own_buffers(state):
+    pointers = [x.unsafe_buffer_pointer() for x in jax.tree.leaves(state) if isinstance(x, jax.Array) and x.size]
+    assert len(set(pointers)) == len(pointers)
 
 
 @pytest.mark.parametrize("dev", devices())

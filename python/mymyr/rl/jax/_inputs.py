@@ -73,6 +73,11 @@ class JaxInputs:
     def _words(self, states: Any) -> Any:
         return states[..., : 2 * self.words]
 
+    @staticmethod
+    def _tasks(task_ids: Any) -> Any:
+        # a buffer of its own: a state whose leaves share a buffer cannot be donated
+        return jnp.array(task_ids, jnp.int32, copy=True)
+
     def init(self, states: Any, task_ids: Any) -> InputState:
         n = states.shape[0]
         rings = []
@@ -84,8 +89,8 @@ class JaxInputs:
                 zeros(H, 2 * self.words, dtype=jnp.uint32) if r.words else None,
                 zeros(H) if r.action else None, zeros(H, self.label_width) if r.action else None,
             ))  # fmt: skip
-        previous = self._words(states) if self.has_previous else None
-        return InputState(jnp.asarray(task_ids, jnp.int32), previous, tuple(rings))
+        previous = jnp.array(self._words(states), copy=True) if self.has_previous else None
+        return InputState(self._tasks(task_ids), previous, tuple(rings))
 
     def clear(self, p: InputState, mask: Any, states: Any, task_ids: Any) -> InputState:
         """The rows with ``mask`` start over (previous = their states, empty rings); every row takes its task id."""
@@ -95,7 +100,7 @@ class JaxInputs:
         zero = jnp.int32(0)
         rings = tuple(r._replace(count=jnp.where(mask, zero, r.count), head=jnp.where(mask, zero, r.head),
                                  executed=jnp.where(mask, zero, r.executed)) for r in p.rings)
-        return InputState(jnp.asarray(task_ids, jnp.int32), previous, rings)
+        return InputState(self._tasks(task_ids), previous, rings)
 
     def refresh(self, p: InputState, states: Any, task_ids: Any) -> InputState:
         """The rows whose task id differs from their provider state's start over."""
