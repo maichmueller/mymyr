@@ -4,8 +4,9 @@ Each build runs as a warmed persistent worker process (one per build and backend
 workload on both, in alternating order, on identical serialized inputs, and the raw times of every round go to a
 JSON-lines file. Before timing, the outputs of both sides on those inputs must be byte-identical (their digests are
 compared), unless the workload says otherwise. The rounds of a workload are split into ``--blocks`` blocks, each on
-fresh worker processes and targets servers of both sides (warmed again): a process keeps some speed of its own for
-its whole life (its memory layout, its heap), and only new processes show it. Backends:
+fresh worker processes and targets servers of both sides, started, prepared and warmed in alternating order: a process
+keeps some speed of its own for its whole life (its memory layout, its heap, which side took memory first), and only
+new processes show it. Backends:
 
 - ``cpu-native``: each build's ``mymyr_encoding_bench --targets-server`` on one task, N rows and seed (the bench makes
   the rows from a seeded walk); one ``run`` per side and round gives every metric of the report (core_us: one thread,
@@ -707,8 +708,8 @@ class Run:
         return dict(workload, **workload.get("sides", {}).get(side, {}))
 
     def run_python(self, workload):
-        """Each block of rounds on fresh workers of both sides: prepare (the output digests of the sides and of every
-        block must agree), warm up, then alternating timed rounds."""
+        """Each block of rounds on fresh workers of both sides, started in alternating order: prepare (the output
+        digests of the sides and of every block must agree), warm up, then alternating timed rounds."""
         interpreter = "cpu" if workload["backend"] == "python" else "rl"
         path = self.input_file(workload, interpreter)
         samples, blocks, digests = {side: [] for side in SIDES}, [], {}
@@ -716,8 +717,8 @@ class Run:
         for block, rounds in enumerate(self.blocks()):
             prepared = []
             try:
-                for side in SIDES:
-                    worker = self.worker(side, interpreter, fresh=block > 0)
+                for side in self.order(block):  # which side allocates first alternates too
+                    worker = self.worker(side, interpreter, fresh=True)
                     reply = worker.request(op="prepare", id=workload["name"], path=str(path),
                                            workload=self.per_side(workload, side))
                     prepared.append(side)
@@ -727,7 +728,7 @@ class Run:
                 if workload.get("equal_outputs", True) and digests["baseline"] != digests["candidate"]:
                     return self.result(workload, "call_us", invalid="the outputs of the two sides differ",
                                        checks={"digests": digests})
-                for side in SIDES:
+                for side in self.order(block):
                     for _ in range(self.args.warmup):
                         self.worker(side, interpreter).request(op="time", id=workload["name"], calls=calls)
                 for round_index in rounds:
@@ -786,7 +787,7 @@ class Run:
             for block, rounds in enumerate(self.blocks()):
                 servers = {}
                 try:
-                    for side in SIDES:
+                    for side in self.order(block):
                         command = [str(self.sides[side].cpu_bench), "--targets-server", str(domain), str(problem),
                                    str(n), str(seed)]
                         servers[side] = subprocess.Popen(_pinned(command, self.args.cpus), text=True,
