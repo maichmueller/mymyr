@@ -105,7 +105,9 @@ TEST(EncodingSpecContext, CustomCellsAndTheTraversalFollowThePublicRelationIds)
     EXPECT_NE(context.arrays().find("custom_cells"), nullptr);
     const auto legacy = FlatEncoder::create(table, test::encoder_options());
     EXPECT_EQ(legacy->context().arrays().find("custom_cells"), nullptr);
-    EXPECT_EQ(legacy->context().arrays().arrays().size() + 6, context.arrays().arrays().size());
+    // custom_inst, custom_cells, custom_slots, custom_traversal, custom_inputs, custom_collections, custom_fields,
+    // custom_schemas and custom_cell_info
+    EXPECT_EQ(legacy->context().arrays().arrays().size() + 9, context.arrays().arrays().size());
 
     const std::vector<lanes::CustomCell> cells = custom_cells(context, 0);
     ASSERT_EQ(cells.size(), 4u);
@@ -225,8 +227,8 @@ TEST(EncodingSpecContext, ACustomDefinitionNeedsItsInputsAndTheExecutorsWithoutI
     expect_refused([&] { stream.append(in); }, "the definition has 3 inputs, the call gives 0");
     EXPECT_EQ(stream.size(), 0u);
     expect_refused([&] { (void)capacity_bounds(encoder->context(), {.graphs = 4}); }, "3 inputs, 0 extents are given");
-    expect_refused([&] { require_executor(encoder->schema(), "CUDA"); }, "needs its CUDA executor");
-    expect_refused([&] { require_executor(encoder->schema(), "CUDA"); }, "the schema's first custom relation is 'added_on'");
+    expect_refused([&] { require_executor(encoder->schema(), "JAX"); }, "needs its JAX executor");
+    expect_refused([&] { require_executor(encoder->schema(), "JAX"); }, "the schema's first custom relation is 'added_on'");
 
     // an unedited preset encodes as its options do
     const auto preset = FlatEncoder::create(table, EncodingSpec::from_legacy(test::encoder_options()));

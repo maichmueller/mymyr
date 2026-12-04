@@ -195,6 +195,10 @@ class Observer:
                     raise ValueError("mymyr: obs_actions needs an encoder with action relations (include_actions=True)")
         if self.device.type == "cuda":
             for k, e in enumerate(encoders):
+                # the device paths of an observation (eager, captured, traced and suite rings) carry no inputs
+                if e.custom:
+                    raise ValueError("mymyr: a device environment's observation does not encode relation definitions: "
+                                     "encode its rows with encoder.encode(states, task_ids, inputs=...) instead")
                 layout = _device.layout_of(e)  # refuses schemas the device does not encode
                 if self.capacities is not None:
                     _device._capacities(self.capacities[k], layout)

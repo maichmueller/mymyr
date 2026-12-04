@@ -248,6 +248,49 @@ std::shared_ptr<detail::EncodingFacts> context_facts(const encoding::EncodingCon
             }
         }
     }
+    // a custom schema's definition: its cells over the facts of an instance are bounded by the instance's slot ranges
+    // and static rows, its cells over inputs (every instance has the same) and its collections by a call's inputs
+    if (schema.custom())
+    {
+        const ed::CustomView custom = host.custom_view();
+        bounds.custom = true;
+        bounds.collections = custom.num_collections;
+        for (u32 i = 0; i < instances; ++i)
+        {
+            const ed::CustomCells cells = ed::custom_cells(custom, i);
+            bounds.custom_cells = std::max<u64>(bounds.custom_cells, cells.count);
+            u64 tuples = 0, args = 0;
+            for (u32 c = 0; c < cells.count; ++c)
+            {
+                const ed::CustomCell& cell = cells.cells[c];
+                const auto op = static_cast<ed::CustomOp>(cell.op);
+                if (op == ed::CustomOp::Rows || op == ed::CustomOp::Items || op == ed::CustomOp::Pairs)
+                {
+                    if (i == 0)
+                        facts.input_cells.push_back(cell);
+                    continue;
+                }
+                tuples = add(tuples, cell.b - cell.a);
+                args = add(args, mul(cell.b - cell.a, cell.arity));
+            }
+            bounds.custom_tuples = std::max(bounds.custom_tuples, tuples);
+            bounds.custom_args = std::max(bounds.custom_args, args);
+        }
+        for (u32 k = 0; k < custom.num_inputs; ++k)
+        {
+            const u32* row = custom.inputs + u64{k} * ed::k_input_columns;
+            ed::InputView in{};
+            in.kind = row[ed::k_input_kind];
+            in.arity = row[ed::k_input_arity];
+            in.keep_last = row[ed::k_input_keep_last];
+            in.num_fields = row[ed::k_input_fields];
+            facts.inputs.push_back(in);
+        }
+        for (u32 k = 0; k < custom.num_collections; ++k)
+            facts.collection_inputs.push_back(
+                custom.collections[u64{k} * ed::k_collection_columns + ed::k_collection_input]);
+        bounds.custom_inputs = !facts.input_cells.empty() || custom.num_collections != 0;
+    }
     if (!facts.derived_words ||
         !(facts.reads_derived[0] || facts.reads_derived[1] || facts.reads_derived[2] || facts.reads_derived_layers))
         return out;
@@ -482,6 +525,8 @@ void DeviceEncodingContext::copy(const std::shared_ptr<const encoding::EncodingC
         throw;
     }
     m_view = host->view(static_cast<const std::byte*>(block->data()));
+    if (facts)
+        facts->custom = host->custom_view(static_cast<const std::byte*>(block->data()));
     m_block = std::move(block);
     m_staging = std::move(staging);
     m_host = host;
@@ -715,49 +760,66 @@ DeviceOutput output_of(const OutputLayout& layout, const BatchShape& shape, void
 
 namespace detail
 {
-u64 ScratchLayout::history_at(u64 graphs) const
+/// The rows of the scanned array of `layout` for `graphs` graphs, checked against u64 overflow first (the largest
+/// term bounds every other).
+ScanRows rows_of(const ScratchLayout& layout, u64 graphs)
 {
-    if (!history)
-        return 0;
-    if (!relation_major)
-        return mul(4, add(graphs, 1));
-    return add(add(mul(2, add(graphs, 1)), mul(graphs, relations)), 1);
+    const u64 rows = add(add(6, layout.collections), add(mul(graphs, layout.relations), 1));
+    (void)mul(add(graphs, 1), rows);
+    return scan_rows(graphs, layout.relation_major, layout.relations, layout.history, layout.numeric,
+                     layout.collections);
 }
-u64 ScratchLayout::numeric_at(u64 graphs) const
+/// The addresses of a call's inputs and collections that one launch of a custom schema passes (CustomBlock).
+u32 custom_addresses(const encoding::SpecProgram& program)
 {
-    if (!numeric) return 0;
-    return history ? add(history_at(graphs), add(graphs, 1))
-                   : (relation_major ? add(add(mul(2, add(graphs, 1)), mul(graphs, relations)), 1)
-                                     : mul(4, add(graphs, 1)));
+    u32 n = 0;
+    for (const encoding::SpecProgram::Input& input : program.inputs)
+        n += input.kind == encoding::InputKind::StateWords   ? 1u
+             : input.kind == encoding::InputKind::ObjectRows ? 2u
+                                                              : 2u + static_cast<u32>(input.fields.size());
+    for (const encoding::SpecProgram::Collection& collection : program.collections)
+        n += 2u + static_cast<u32>(collection.fields.size());
+    return n;
 }
-u64 ScratchLayout::scanned(u64 graphs) const
-{
-    if (numeric) return add(numeric_at(graphs), add(graphs, 1));
-    return history ? add(history_at(graphs), add(graphs, 1))
-                   : (relation_major ? add(add(mul(2, add(graphs, 1)), mul(graphs, relations)), 1)
-                                     : mul(4, add(graphs, 1)));
-}
-ScratchLayout scratch_layout(const BatchShape& shape, const GraphBounds& bounds, encoding::Layout layout, u64 relations)
+
+u64 ScratchLayout::history_at(u64 graphs) const { return rows_of(*this, graphs).history_at; }
+u64 ScratchLayout::numeric_at(u64 graphs) const { return rows_of(*this, graphs).numeric_at; }
+u64 ScratchLayout::collection_at(u64 graphs) const { return rows_of(*this, graphs).collection_at; }
+u64 ScratchLayout::scanned(u64 graphs) const { return rows_of(*this, graphs).length; }
+ScratchLayout scratch_layout(const BatchShape& shape, const GraphBounds& bounds, encoding::Layout layout, u64 relations,
+                             const CustomGraphBound* custom)
 {
     ScratchLayout out;
     out.relation_major = layout == encoding::Layout::Relation;
     out.relations = relations;
     out.history = bounds.history;
     out.numeric = bounds.numeric != 0;
+    out.collections = bounds.collections;
     const u64 G = shape.graphs;
     // the largest value of the scan: the sum of the totals of every row (the argument row only graph-major)
     u64 scanned = add(add(mul(G, bounds.entities), mul(G, bounds.targets)), mul(G, bounds.tuples));
     if (!out.relation_major)
         scanned = add(scanned, mul(G, bounds.args));
     scanned = add(scanned, mul(G, bounds.numeric));
+    // a definition's tuples and arguments, and its collections' entities, in the entity row and in their own rows
+    bool unbounded = false;
+    if (bounds.custom)
+    {
+        const CustomGraphBound part = custom ? *custom : CustomGraphBound{bounds.custom_tuples, bounds.custom_args, 0};
+        scanned = add(scanned, mul(G, add(part.tuples, mul(2, part.entities))));
+        if (!out.relation_major)
+            scanned = add(scanned, mul(G, part.args));
+        unbounded = bounds.custom_inputs && !custom;
+    }
     // the steps of a history are not bounded by the schema
-    out.wide = bounds.variable_inputs || bounds.history || scanned > std::numeric_limits<u32>::max();
+    out.wide = bounds.variable_inputs || bounds.history || unbounded || scanned > std::numeric_limits<u32>::max();
     out.scan_length = out.scanned(G);
     out.flags = 0;
     out.totals = k_flag_bytes;
     out.cell_counts = round_up(add(k_flag_bytes, mul(out.wide ? 8 : 4, out.scan_length)));
-    out.cell_stride = bounds.cells;
-    out.cell_entries = out.relation_major && !bounds.variable_inputs ? 0 : mul(G, bounds.cells);
+    // a graph's native cell counts, then (a custom schema) its custom cell counts
+    out.cell_stride = add(bounds.cells, bounds.custom_cells);
+    out.cell_entries = out.relation_major && !bounds.variable_inputs && !bounds.custom ? 0 : mul(G, out.cell_stride);
     // the levels of the subgoal layers of a graph: the plain mask of each level, sign and slot kind, over the instance's
     // words (and its derived words), and a last word for which of them have literals
     out.level_stride =
@@ -772,10 +834,27 @@ ScratchLayout scratch_layout(const BatchShape& shape, const GraphBounds& bounds,
     return out;
 }
 
-ScratchLayout encoding_scratch_layout(const BatchShape& shape, const EncodingFacts& facts, encoding::Layout layout,
-                                      u64 relations)
+CustomGraphBound custom_graph_bound(const EncodingFacts& facts, const u64* extents)
 {
-    auto out = scratch_layout(shape, facts.bounds, layout, relations);
+    CustomGraphBound out{facts.bounds.custom_tuples, facts.bounds.custom_args, 0};
+    std::vector<encoding::detail::InputView> inputs = facts.inputs;
+    for (usize k = 0; k < inputs.size(); ++k)
+        inputs[k].extent = extents[k];
+    for (const encoding::detail::CustomCell& cell : facts.input_cells)
+    {
+        const u64 n = encoding::detail::custom_cell_bound(cell, inputs.data());
+        out.tuples = add(out.tuples, n);
+        out.args = add(out.args, mul(n, cell.arity));
+    }
+    for (const u32 input : facts.collection_inputs)
+        out.entities = add(out.entities, std::min<u64>(extents[input], inputs[input].keep_last));
+    return out;
+}
+
+ScratchLayout encoding_scratch_layout(const BatchShape& shape, const EncodingFacts& facts, encoding::Layout layout,
+                                      u64 relations, const CustomGraphBound* custom)
+{
+    auto out = scratch_layout(shape, facts.bounds, layout, relations, custom);
     if (!facts.axioms.empty())
     {
         out.derived = out.bytes;
@@ -828,11 +907,16 @@ struct DeviceEncoder::Workspace
 
 void DeviceEncoder::check_schema(const encoding::EncodingSchema& schema)
 {
-    encoding::require_executor(schema, "CUDA");
     auto refuse = [](const char* what) { throw std::invalid_argument(std::string("mymyr: encoding: the device does not encode ") + what); };
     if (schema.stores_node_value()) refuse("Simple with numeric relations");
     // the nodes and edges of a horizon are encoded into relations only
     if (schema.has_horizon() && schema.emits_simple()) refuse("Simple horizons");
+    if (schema.custom())
+        if (const u32 n = detail::custom_addresses(*schema.spec()); n > detail::k_custom_addresses)
+            throw std::invalid_argument("mymyr: encoding: the inputs and collections of the definition have " +
+                                        std::to_string(n) + " arrays, more than the " +
+                                        std::to_string(detail::k_custom_addresses) +
+                                        " one device launch passes (DeviceEncoder::address_limit)");
 }
 
 DeviceEncoder::DeviceEncoder(ContextPtr ctx, std::shared_ptr<const encoding::FlatEncoder> encoder)
@@ -1109,7 +1193,129 @@ LaunchPlan plan_launch(u32 virtual_nodes, u64 relations, bool relation_major, bo
     return {lanes, fill_mask ? fill_mask : 1u, floor};
 }
 
+/// The extents of a call's inputs (one per input of the definition: its words W, rows K or items H).
+std::vector<u64> input_extents(const encoding::SpecProgram& program, const DeviceEncodeInput& in)
+{
+    std::vector<u64> extents(in.num_inputs);
+    for (u32 k = 0; k < in.num_inputs; ++k)
+    {
+        const encoding::InputArrays& a = in.inputs[k];
+        const encoding::InputKind kind = program.inputs[k].kind;
+        extents[k] = kind == encoding::InputKind::StateWords   ? a.width
+                     : kind == encoding::InputKind::ObjectRows ? a.rows
+                                                               : a.items;
+    }
+    return extents;
+}
+
+/// The launch parameters of the inputs and collections of a call of a custom schema (`count_only`: a count, which
+/// writes no collection and checks no capacity). Throws std::invalid_argument for arrays that do not match the
+/// definition, a circular row view, or more addresses than one launch passes (k_custom_addresses).
+detail::CustomBlock custom_block(const encoding::EncodingSchema& schema, const detail::EncodingFacts& facts,
+                                 const DeviceEncodeInput& in, const DeviceOutput& out, bool count_only)
+{
+    const encoding::SpecProgram& program = *schema.spec();
+    const u32 n = static_cast<u32>(program.inputs.size());
+    const u32 C = static_cast<u32>(program.collections.size());
+    const u32 addresses = detail::custom_addresses(program);
+    if (addresses > detail::k_custom_addresses)
+        invalid("the inputs and collections of the definition have " + std::to_string(addresses) +
+                " arrays, more than the " + std::to_string(detail::k_custom_addresses) + " one launch passes");
+    if (in.num_inputs != n || (n != 0 && !in.inputs))
+        invalid("the definition has " + std::to_string(n) + " inputs, the call gives " + std::to_string(in.num_inputs));
+    if (in.row_start)
+        invalid("a circular row view carries no inputs of a definition");
+    const bool rows = in.graphs != 0;
+    detail::CustomBlock block;
+    detail::CustomFixed& f = block.fixed;
+    f.custom = facts.custom;
+    f.custom_counts = static_cast<u32>(facts.bounds.cells);
+    f.addresses = addresses;
+    u32 at = 0, input_fields = 0, collection_fields = 0;
+    for (u32 k = 0; k < n; ++k)
+    {
+        const encoding::SpecProgram::Input& input = program.inputs[k];
+        const encoding::InputArrays& a = in.inputs[k];
+        const std::string name = "the input '" + input.name + "'";
+        const bool present = input.kind == encoding::InputKind::StateWords ? a.words != nullptr : a.count != nullptr;
+        // an empty batch reads no input, whose arrays may then have no data
+        if (!present && !input.optional && rows)
+            invalid(name + " is required: the call does not give it");
+        switch (input.kind)
+        {
+        case encoding::InputKind::StateWords:
+            if (a.count || a.objects || a.head || a.fields)
+                invalid(name + " is state words: it takes words, not counts, objects, heads or fields");
+            if (present && a.stride < a.width)
+                invalid("the row stride of " + name + " is smaller than its width");
+            f.extent[k] = a.width;
+            f.stride[k] = a.stride;
+            block.address[at++] = a.words;
+            break;
+        case encoding::InputKind::ObjectRows:
+            if (a.words || a.head || a.fields)
+                invalid(name + " is object rows: it takes a count and objects");
+            if (present && rows && a.rows != 0 && !a.objects)
+                invalid(name + " has " + std::to_string(a.rows) + " rows but no objects");
+            f.extent[k] = a.rows;
+            block.address[at++] = present ? a.count : nullptr;
+            block.address[at++] = present ? a.objects : nullptr;
+            break;
+        case encoding::InputKind::Sequence:
+            if (a.words || a.objects)
+                invalid(name + " is a sequence: it takes a count, its fields and optionally ring heads");
+            if (present && rows && a.items != 0 && !input.fields.empty() && !a.fields)
+                invalid(name + " has " + std::to_string(a.items) + " items but no fields");
+            f.extent[k] = a.items;
+            block.address[at++] = present ? a.count : nullptr;
+            block.address[at++] = present ? a.head : nullptr;
+            for (usize j = 0; j < input.fields.size(); ++j)
+            {
+                const i32* field = present && a.fields ? a.fields[j] : nullptr;
+                if (present && rows && a.items != 0 && !field)
+                    invalid("the field '" + input.fields[j].name + "' of " + name + " is null");
+                block.address[at++] = field;
+            }
+            input_fields += static_cast<u32>(input.fields.size());
+            break;
+        }
+    }
+    if (C && !count_only && (!out.arrays.collections || !out.collection_capacities))
+        invalid("the output needs the arrays and capacities of the definition's " + std::to_string(C) + " collections");
+    if (!C && (out.arrays.collections || out.collection_capacities))
+        invalid("the definition has no collection: the output takes no collection arrays");
+    for (u32 k = 0; k < C; ++k)
+    {
+        const encoding::SpecProgram::Collection& collection = program.collections[k];
+        const u32 fields = static_cast<u32>(collection.fields.size());
+        collection_fields += fields;
+        if (count_only)
+        {
+            f.capacity[k] = std::numeric_limits<u64>::max();
+            at += 2 + fields;
+            continue;
+        }
+        const encoding::CollectionBuffers& c = out.arrays.collections[k];
+        const u64 capacity = out.collection_capacities[k];
+        if (!c.offsets || (capacity && (!c.entity || (fields && !c.fields))))
+            invalid("the arrays of the collection '" + collection.name + "' are null");
+        f.capacity[k] = capacity;
+        block.address[at++] = c.offsets;
+        block.address[at++] = c.entity;
+        for (u32 j = 0; j < fields; ++j)
+        {
+            if (capacity && !c.fields[j])
+                invalid("the field '" + collection.fields[j].name + "' of the collection '" + collection.name +
+                        "' is null");
+            block.address[at++] = c.fields ? c.fields[j] : nullptr;
+        }
+    }
+    f.shared_bytes = detail::custom_shared_bytes(n, input_fields, C, collection_fields);
+    return block;
+}
 }  // namespace
+
+u32 DeviceEncoder::address_limit() noexcept { return detail::k_custom_addresses; }
 
 void DeviceEncoder::check_encoder(const encoding::FlatEncoder& encoder)
 {
@@ -1126,13 +1332,39 @@ void DeviceEncoder::check_encoder(const encoding::FlatEncoder& encoder)
 void DeviceEncoder::run(Phase phase, const detail::EncodingExecution& execution, const DeviceEncodeInput& in,
                         const DeviceOutput& out, const LaunchConfig& launch) const
 {
-    const auto& [context, block, bytes, scratch_shape, layout, stream] = execution;
+    const auto& [context, block, bytes, scratch_shape, given_layout, stream, prepared] = execution;
     DeviceGuard guard(m_ctx->device());
     if (context.m_owner != m_context.get() || !context.m_facts)
         invalid("acquire the context from this device encoder");
     const auto& facts = *context.m_facts;
     const encoding::EncodingSchema& schema = *m_schema;
     const encoding::FlatOptions& opts = schema.options();
+    // a custom schema's inputs and collections, and its scratch laid out for the extents of the call's inputs (the
+    // bytes of a layout without them, whose totals are 64-bit, hold it)
+    std::optional<detail::CustomBlock> custom;
+    std::optional<detail::ScratchLayout> call_layout;
+    if (schema.custom())
+    {
+        custom = custom_block(schema, facts, in, out, phase == Phase::Count);
+        if (!detail::custom_launch_fits(context.view.num_virtual, static_cast<u32>(schema.num_relations()),
+                                        opts.layout == encoding::Layout::Relation,
+                                        opts.index == encoding::IndexType::I64, custom->fixed.shared_bytes))
+            invalid("the definition's " + std::to_string(schema.spec()->inputs.size()) + " inputs and " +
+                    std::to_string(schema.spec()->collections.size()) + " collections, " +
+                    std::to_string(schema.num_relations()) + " relations and " +
+                    std::to_string(context.view.num_virtual) +
+                    " predicate virtual nodes need more shared memory than a block has");
+        if (!prepared && facts.bounds.custom_inputs)
+        {
+            const std::vector<u64> extents = input_extents(*schema.spec(), in);
+            const detail::CustomGraphBound bound = detail::custom_graph_bound(facts, extents.data());
+            call_layout = detail::encoding_scratch_layout(scratch_shape, facts, opts.layout, schema.num_relations(),
+                                                          &bound);
+        }
+    }
+    else if (in.inputs || in.num_inputs || out.arrays.collections || out.collection_capacities)
+        invalid("the schema has no definition: the call takes no inputs and the output no collections");
+    const detail::ScratchLayout& layout = call_layout ? *call_layout : given_layout;
     const u64 graphs = in.graphs;
     const u64 R = schema.num_relations();
     const bool relation_major = opts.layout == encoding::Layout::Relation;
@@ -1548,11 +1780,14 @@ void DeviceEncoder::run(Phase phase, const detail::EncodingExecution& execution,
             check(lifted::launch_encoding_axioms(ax, stream), "encoding axiom kernels");
         }
     }
+    const detail::CustomBlock* definition = custom ? &*custom : nullptr;
     switch (phase)
     {
-    case Phase::Whole: check(detail::launch_encode(p, shape, stream), "encoding kernels"); break;
-    case Phase::Count: check(detail::launch_count_sizes(p, shape, stream), "encoding kernels (count)"); break;
-    case Phase::Fill: check(detail::launch_fill(p, shape, stream), "encoding kernels (fill)"); break;
+    case Phase::Whole: check(detail::launch_encode(p, shape, stream, definition), "encoding kernels"); break;
+    case Phase::Count:
+        check(detail::launch_count_sizes(p, shape, stream, definition), "encoding kernels (count)");
+        break;
+    case Phase::Fill: check(detail::launch_fill(p, shape, stream, definition), "encoding kernels (fill)"); break;
     }
 }
 void DeviceEncoder::encode(const EncodingWorkspace& work, const DeviceEncodeInput& in, const DeviceOutput& out,

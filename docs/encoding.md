@@ -1612,6 +1612,7 @@ assert not fixed.sizes["overflow"]                       # explicitly reads devi
 | Supplied action labels and action targets | Yes, relational output on classical tables | Refused |
 | Horizons, rooted horizons, transitions | Yes, classical relational output | Refused |
 | HGraph view | Relation-major batches, created outside capture | View a host or torch batch |
+| Relation definitions (`spec=`), their inputs (`inputs=`) and relation / collection views | Yes: exact, capacity and captured calls; refused by device row streams and collation | Refused |
 
 [Action inputs](#actions), [subgoals](#subgoals), [history](#history) and [horizons](#horizons-on-the-device) use
 their host forms with device arrays. Missing derived words are evaluated on the encoding stream when needed. Supply
@@ -2186,6 +2187,25 @@ instance view, unless the query passes `cuda::DerivedWords::Supplied`: that size
 derived words, and an encode that would evaluate them in such scratch is refused before any launch. The Python
 device encoder sizes its scratch that way when `derived=` is given. Split count/fill reuses the derived rows produced
 by count. Acquired generations retain their axiom tables and scratch requirements across refreshes.
+
+An encoder with relation definitions (`EncodingSchema::custom()`) takes the definition's inputs in
+`DeviceEncodeInput::inputs` (`num_inputs` `encoding::InputArrays` over device arrays, with the layouts of the host
+`EncodeInput::inputs`) and its collections in `DeviceOutput::arrays.collections`, their capacities in
+`collection_capacities`; `sizes` then receives the 6 + collections size words. A count, object, ring head or state word
+outside its bounds makes its row invalid (`k_overflow_input`), checked on the stream before any address is computed from
+it. `DeviceEncoder::prepare(PreparedShape{graphs, operands, capacities, collections})` settles the checks, the scratch
+layout and the launches of one shape on the current context generation, and
+`PreparedEncode::encode(acquisition, stream, scratch, bytes, operands, results)` takes the device addresses of the
+arrays of `encoding::logical_signature(schema)` in its order. Each launch passes the inputs' and collections' addresses
+by value (at most `DeviceEncoder::address_limit()`; the device encoder refuses a definition with more), so a call reads
+nothing back to the host, allocates nothing and may be captured. With action relations, presets and definitions alike,
+the signature's operands include the expansion rows of a device expansion (`DeviceActionInput`): `action_offsets`
+`[G+1]`, `action_schema` `[X]` and `action_binding` `[X, Bx]` together, and optionally `action_parent` and
+`action_index` `[X]` and the expansion's int32 status word `action_status` `[1]`, whose capacity and invalid-row bits
+the batch reports. Without them the graphs have no action entities; their row capacity X is part of the prepared shape,
+and the offsets delimit each graph's rows within it. With shared statics the results include the static block arrays,
+whose capacities are `PreparedShape::statics`, and before `sizes` their three size words `static_sizes` (instances,
+tuples, args). `prepare` refuses horizons: their graphs are not operands of a signature.
 
 Automatic device launches choose a width class from each instance's own word count, cell count and argument bound.
 A graph-major row uses a thread up to 8 words, 128 cells and 128 arguments; relation-major uses the same word and cell

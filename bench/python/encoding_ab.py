@@ -32,12 +32,14 @@ new processes show it. Backends:
 
 Workloads are data (``--workloads``, default ``encoding_ab_workloads.json`` next to this file): a list of objects with
 ``name`` and ``backend`` and the fields of the backend; a list value of ``task``, ``rows``, ``history``, ``layout``,
-``threads``, ``mode`` or ``metric`` expands the entry to every combination, ``{field}`` in the name standing for the
-field's value. A ``python`` / ``python-device`` workload may name its own setup, ``"setup": "file.py:function"``
+``threads``, ``mode``, ``metric``, ``definition``, ``window`` or ``candidates`` expands the entry to every combination,
+``{field}`` in the name standing for the field's value. A ``python`` / ``python-device`` workload may name its own setup, ``"setup": "file.py:function"``
 (relative to this directory): ``function(workload, context)`` returns an object with ``call()`` (one timed call) and
 ``outputs()`` (a dict of NumPy arrays compared across sides), and ``"inputs": "file.py:function"`` makes the inputs
 both sides read (``function(workload, context)`` returns a dict of arrays). ``"sides": {"baseline": {...},
-"candidate": {...}}`` overrides workload fields per side, for instance a reference setup on one side.
+"candidate": {...}}`` overrides workload fields per side, for instance a reference setup on one side. The
+``*/relations/*`` workloads (``encoding_ab_relations.py``) encode relation definitions, so both sides need a build
+that has them.
 
 Decision per workload and metric, with at least 15 paired warm rounds: the paired ratio candidate / baseline of every
 round, its median, and the 95% bootstrap interval of that median (``--bootstrap`` resamples, seeded; it draws blocks,
@@ -80,7 +82,8 @@ SIDES = ("baseline", "candidate")
 MIN_ROUNDS = 15
 BUDGET = 1.05
 P95_BUDGET = 1.10
-EXPANDED_FIELDS = ("task", "rows", "history", "layout", "threads", "mode", "metric")
+EXPANDED_FIELDS = ("task", "rows", "history", "layout", "threads", "mode", "metric", "definition", "window",
+                   "candidates")
 CPU_METRICS = ("core_us", "eight_threads_us", "single_cpp_us", "relation_us", "actions_us", "reused_derived_us",
                "without_derived_us", "simple_us", "action_core_us", "hgraph_us")
 DEVICE_METRICS = ("graph", "relation", "eager")
@@ -223,8 +226,10 @@ def make_inputs(workload, context):
         succ, derived = np.asarray(expansion.succ), np.asarray(expansion.derived)
         offsets = np.asarray(expansion.offsets)
         index = np.minimum(offsets[:-1], len(succ) - 1)
+        # expansion.task_ids is per parent row: a successor's instance is its parent's
+        succ_ids = np.repeat(np.asarray(expansion.task_ids), np.diff(offsets))
         arrays["rows"] = np.ascontiguousarray(succ[index][:, : table.words])
-        arrays["task_ids"] = np.ascontiguousarray(np.asarray(expansion.task_ids)[index]).astype(np.int32)
+        arrays["task_ids"] = np.ascontiguousarray(succ_ids[index]).astype(np.int32)
         arrays["derived"] = np.ascontiguousarray(derived[index])
     return arrays
 

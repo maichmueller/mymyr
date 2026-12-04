@@ -277,7 +277,7 @@ void set_history_execution(HistoryExecution execution) noexcept;
 [[nodiscard]] HistoryExecution history_execution() noexcept;
 
 /// Throws std::invalid_argument for a custom schema (EncodingSchema::custom) on an executor without relation definitions
-/// (`executor`: the CUDA or the JAX one; the CPU encoder executes them). The message names the executor and the
+/// (`executor`: the JAX one; the CPU and CUDA encoders execute them). The message names the executor and the
 /// schema's first custom relation.
 void require_executor(const EncodingSchema& schema, std::string_view executor);
 

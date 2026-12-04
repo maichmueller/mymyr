@@ -1149,15 +1149,16 @@ MYMYR_HD void fill_tuple_targets(u32 n, u64 first, u64 at, u32 group, u32 role, 
 /// targets) counts the custom tuples before it. Graph-major (RelationMajor false), the segments g * R + r get their
 /// counts, offsets from `tuple_base` and `arg_base` and the gaps between cells, as fill_graph writes them;
 /// relation-major, each cell's arguments go to relation_arg_offsets of its segment, scanned beforehand, as
-/// fill_graph_positioned does. `native_counts` and `custom_counts` are the graph's counts from count_graph and
+/// fill_graph_positioned does, at `cell_positions.args(segment, relation)` (ArrayArgPositions reads them from
+/// relation_arg_offsets). `native_counts` and `custom_counts` are the graph's counts from count_graph and
 /// count_custom_graph; `positions` the graph's first entry in each collection's arrays (advanced past its entries);
 /// `collection_base` is scratch of one word per collection.
-template<class I, bool Layered, bool RelationMajor>
+template<class I, bool Layered, bool RelationMajor, class Positions>
 MYMYR_HD void fill_graph_custom(const InstanceView& v, const RowInput& in, const SpecCall& call, u32 instance, u64 g,
                                 u64 tuple_base, u64 arg_base, u64 entity_base, const GraphTotals& totals,
                                 const GraphOut<I>& out, const CollectionOut<I>* collections, u64* positions,
                                 u64* collection_base, u64 target_base, u32* virtual_scratch, const u32* native_counts,
-                                const u32* custom_counts, u64 history_base)
+                                const u32* custom_counts, u64 history_base, const Positions& cell_positions)
 {
     // the virtual entities follow the ranks of the predicates over both kinds of cells
     FillCursor cursor = begin_graph<I, Layered>(v, in, g, entity_base, totals, out, target_base, native_counts,
@@ -1199,7 +1200,7 @@ MYMYR_HD void fill_graph_custom(const InstanceView& v, const RowInput& in, const
                 counts[r] = static_cast<I>(0);
         }
         if constexpr (RelationMajor)
-            return out.relation_args + out.relation_arg_offsets[cell_segment(true, g, relation, out.graphs, R)];
+            return out.relation_args + cell_positions.args(cell_segment(true, g, relation, out.graphs, R), relation);
         offsets[relation] = static_cast<I>(tuples);
         arg_offsets[relation] = static_cast<I>(args);
         return out.relation_args + args;

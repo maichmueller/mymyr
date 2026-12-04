@@ -1,9 +1,25 @@
 #include "mymyr/encoding/signature.hpp"
 
+#include <algorithm>
+#include <array>
 #include <stdexcept>
 
 namespace mymyr::encoding
 {
+namespace
+{
+constexpr std::array<std::string_view, 25> k_core_operands = {
+    "states", "task_ids", "derived", "goal_pos", "goal_neg", "goal_derived_pos", "goal_derived_neg", "subgoal_pos",
+    "subgoal_neg", "subgoal_derived_pos", "subgoal_derived_neg", "history_pos", "history_neg", "history_dt",
+    "history_count", "history_derived_pos", "history_derived_neg", "history_action_schema", "history_action_binding",
+    "action_offsets", "action_schema", "action_binding", "action_parent", "action_index", "action_status"};
+}  // namespace
+
+bool is_core_operand(std::string_view name) noexcept
+{
+    return std::ranges::find(k_core_operands, name) != k_core_operands.end();
+}
+
 LogicalSignature logical_signature(const EncodingSchema& schema)
 {
     if (schema.has_horizon())
@@ -46,6 +62,15 @@ LogicalSignature logical_signature(const EncodingSchema& schema)
             operand("history_action_schema", "int32", {"G", "H"}, true);
             operand("history_action_binding", "int32", {"G", "H", "B"}, true);
         }
+    }
+    if (o.include_actions)
+    {
+        operand("action_offsets", "int32", {"G+1"}, true);
+        operand("action_schema", "int32", {"X"}, true);
+        operand("action_binding", "int32", {"X", "Bx"}, true);
+        operand("action_parent", "int32", {"X"}, true);
+        operand("action_index", "int32", {"X"}, true);
+        operand("action_status", "int32", {"1"}, true);
     }
     if (schema.spec())
         for (const SpecProgram::Input& in : schema.spec()->inputs)
@@ -125,6 +150,8 @@ LogicalSignature logical_signature(const EncodingSchema& schema)
                 result(c.name + "_" + f.name, std::string(to_string(in.fields[f.field].type)), {"C[" + c.name + "]"});
             s.size_words.push_back(c.name);
         }
+    if (schema.shared_statics())
+        result("static_sizes", "uint64", {"3"});
     result("sizes", "uint64", {std::to_string(s.size_words.size())});
     return s;
 }

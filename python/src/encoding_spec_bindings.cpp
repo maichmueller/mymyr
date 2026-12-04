@@ -510,7 +510,11 @@ void bind_encoding_spec(nb::module_& module)
         .def_ro("action", &encoding::EventRelations::action,
                 "The actions, one relation per action family (None without `taken`).");
 
-    nb::class_<SpecInputs>(module, "SpecInputs", "The inputs of a definition (EncodingSpec.input).")
+    nb::class_<SpecInputs>(module, "SpecInputs",
+                           "The inputs of a definition (EncodingSpec.input). An input's name is an identifier, unique "
+                           "among the inputs, other than 'state' and the names of the core operands of an encode call "
+                           "(states, task_ids, derived and the goal, subgoal, history and action arrays of "
+                           "schema.signature).")
         .def(
             "state_words", [](SpecInputs& self, std::string_view name, bool optional)
             { return self.spec.state_words(name, optional); },

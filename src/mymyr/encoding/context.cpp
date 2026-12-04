@@ -1434,14 +1434,44 @@ std::shared_ptr<const EncodingContext> EncodingContext::create(rl::TaskTablePtr 
         builder.add("custom_cells", rl::DType::U32, {static_cast<i64>(custom_cells.size() / 8), 8}, custom_cells);
         builder.add("custom_slots", rl::DType::U32, {static_cast<i64>(slots.size() / 4), 4}, slots);
         builder.add("custom_traversal", rl::DType::U32, {static_cast<i64>(traversal.size())}, traversal);
-        builder.add("custom_schemas", rl::DType::U32, {static_cast<i64>(custom_schemas.size())}, custom_schemas);
-        builder.add("custom_cell_info", rl::DType::U32, {static_cast<i64>(cell_info.size() / 4), 4}, cell_info);
         context->m_program = bound ? bound->spec() : history_program;
         context->m_collections = std::move(collections);
         context->m_declares_history = declares;
         context->m_history_blocks =
             declares || std::ranges::any_of(context->m_program->relations,
                                             [](const SpecProgram::Relation& r) { return r.target == "history"; });
+        // the definition's inputs and collections, as a device executor reads them
+        const SpecProgram& program = *context->m_program;
+        std::vector<u32> input_table, collection_table, field_table;
+        for (const SpecProgram::Input& input : program.inputs)
+        {
+            u32 masks = detail::k_no_field, binding = detail::k_no_field;
+            for (usize f = 0; f < input.fields.size(); ++f)
+                if (input.fields[f].type == FieldType::SignedMasks)
+                    masks = static_cast<u32>(f);
+                else if (input.fields[f].type == FieldType::TaggedBinding)
+                    binding = static_cast<u32>(f);
+            input_table.insert(input_table.end(), {static_cast<u32>(input.kind), input.arity, input.keep_last,
+                                                   static_cast<u32>(input.fields.size()), masks, binding});
+        }
+        for (usize k = 0; k < program.collections.size(); ++k)
+        {
+            const SpecProgram::Collection& collection = program.collections[k];
+            collection_table.insert(collection_table.end(),
+                                    {collection.input, context->m_collections[k].entity_role,
+                                     static_cast<u32>(collection.fields.size()), static_cast<u32>(field_table.size()),
+                                     collection.history ? 1u : 0u});
+            for (const SpecProgram::CollectionField& field : collection.fields)
+                field_table.push_back(field.field);
+        }
+        builder.add("custom_inputs", rl::DType::U32,
+                    {static_cast<i64>(program.inputs.size()), static_cast<i64>(detail::k_input_columns)}, input_table);
+        builder.add("custom_collections", rl::DType::U32,
+                    {static_cast<i64>(program.collections.size()), static_cast<i64>(detail::k_collection_columns)},
+                    collection_table);
+        builder.add("custom_fields", rl::DType::U32, {static_cast<i64>(field_table.size())}, field_table);
+        builder.add("custom_schemas", rl::DType::U32, {static_cast<i64>(custom_schemas.size())}, custom_schemas);
+        builder.add("custom_cell_info", rl::DType::U32, {static_cast<i64>(cell_info.size() / 4), 4}, cell_info);
     }
     context->m_num_virtual = static_cast<u32>(virtual_relation.size());
     context->m_arrays = builder.build();
@@ -1463,9 +1493,14 @@ detail::CustomView EncodingContext::custom_view(const std::byte* block) const no
     v.cells = reinterpret_cast<const detail::CustomCell*>(at(16));
     v.slots = reinterpret_cast<const detail::CustomSlot*>(at(17));
     v.traversal = reinterpret_cast<const u32*>(at(18));
+    v.inputs = reinterpret_cast<const u32*>(at(19));
+    v.collections = reinterpret_cast<const u32*>(at(20));
+    v.fields = reinterpret_cast<const u32*>(at(21));
     v.num_instances = m_table->size();
-    v.schemas = reinterpret_cast<const u32*>(at(19));
-    v.info = reinterpret_cast<const detail::CustomCellInfo*>(at(20));
+    v.num_inputs = static_cast<u32>(arrays[19].elements() / detail::k_input_columns);
+    v.num_collections = static_cast<u32>(arrays[20].elements() / detail::k_collection_columns);
+    v.schemas = reinterpret_cast<const u32*>(at(22));
+    v.info = reinterpret_cast<const detail::CustomCellInfo*>(at(23));
     return v;
 }
 

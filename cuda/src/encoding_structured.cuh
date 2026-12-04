@@ -14,7 +14,7 @@ __device__ bool structured_row(const EncodeParams& p, u64 g, RowView& r, ed::Hor
         const auto& a = p.actions;
         const i32 first = a.offsets[g], last = a.offsets[g + 1];
         if (a.offsets[0] != 0 || first < 0 || last < first || u64(last) > a.capacity ||
-            (a.overflow && *a.overflow))
+            (a.status && *a.status))
             return false;
         r.in.actions = {a.schema ? a.schema + first : nullptr,
                         a.binding ? a.binding + u64(first) * a.label_width : a.schema,
@@ -83,16 +83,151 @@ __device__ bool structured_row(const EncodeParams& p, u64 g, RowView& r, ed::Hor
     return !(ed::has_row_constants<true>(r.in) && ed::has_bad_constants<true>(r.v, r.in));
 }
 
+/// The views of a custom launch's inputs and collections (a SpecCall and the collections' outputs), which thread 0 of a
+/// block builds in the block's shared memory (custom_shared_bytes of it) from the launch's fixed parameters and
+/// address block (CustomBlock): every thread of the block takes part, and none reads them before the block's barrier.
+template<class I>
+struct CustomCall
+{
+    ed::SpecCall call;
+    const ed::CollectionOut<I>* collections;
+};
+
+template<class I>
+__device__ CustomCall<I> custom_call(const CustomBlock& c, unsigned char* shared)
+{
+    const ed::CustomView& d = c.fixed.custom;
+    auto* inputs = reinterpret_cast<ed::InputView*>(shared);
+    auto* collections = reinterpret_cast<ed::CollectionView*>(inputs + d.num_inputs);
+    auto* outs = reinterpret_cast<ed::CollectionOut<I>*>(collections + d.num_collections);
+    auto* input_fields = reinterpret_cast<const i32**>(outs + d.num_collections);
+    if (threadIdx.x == 0)
+    {
+        u32 at = 0, field = 0;
+        for (u32 k = 0; k < d.num_inputs; ++k)
+        {
+            const u32* row = d.inputs + u64{k} * ed::k_input_columns;
+            ed::InputView v{};
+            v.kind = row[ed::k_input_kind];
+            v.arity = row[ed::k_input_arity];
+            v.keep_last = row[ed::k_input_keep_last];
+            v.num_fields = row[ed::k_input_fields];
+            v.extent = c.fixed.extent[k];
+            v.stride = c.fixed.stride[k];
+            if (v.kind == ed::k_input_words)
+                v.words = static_cast<const u64*>(c.address[at++]);
+            else
+            {
+                v.count = static_cast<const i32*>(c.address[at++]);
+                if (v.kind == ed::k_input_rows)
+                    v.objects = static_cast<const i32*>(c.address[at++]);
+                else
+                {
+                    v.head = static_cast<const i32*>(c.address[at++]);
+                    v.fields = input_fields + field;
+                    for (u32 f = 0; f < v.num_fields; ++f)
+                        input_fields[field++] = static_cast<const i32*>(c.address[at++]);
+                }
+            }
+            inputs[k] = v;
+        }
+        auto* output_fields = static_cast<i32**>(static_cast<void*>(input_fields + field));
+        u32 output = 0;
+        for (u32 k = 0; k < d.num_collections; ++k)
+        {
+            const u32* row = d.collections + u64{k} * ed::k_collection_columns;
+            const u32 fields = row[ed::k_collection_fields];
+            collections[k] = {row[ed::k_collection_input], row[ed::k_collection_role], fields,
+                              d.fields + row[ed::k_collection_first]};
+            ed::CollectionOut<I> o;
+            o.offsets = static_cast<I*>(const_cast<void*>(c.address[at++]));
+            o.entity = static_cast<I*>(const_cast<void*>(c.address[at++]));
+            o.fields = output_fields + output;
+            for (u32 f = 0; f < fields; ++f)
+                output_fields[output++] = static_cast<i32*>(const_cast<void*>(c.address[at++]));
+            outs[k] = o;
+        }
+    }
+    __syncthreads();
+    return {{d, inputs, d.num_inputs, collections, d.num_collections}, outs};
+}
+
+/// The first entry of the collection rows of a custom launch's scanned array, for its (live) graphs (scan_rows).
+__device__ u64 collection_rows(const EncodeParams& p, const CustomFixed& c)
+{
+    return scan_rows(p.graphs, p.relation_major, p.context.num_relations, p.history_at != 0, p.numeric_at != 0,
+                     c.custom.num_collections)
+        .collection_at;
+}
+
+/// Whether every input of a custom launch can be read in graph g of instance `v` (encoding::detail::input_fault): the
+/// counts, the objects of live rows, the ring heads and the words, before any address is computed from them.
+__device__ bool inputs_valid(const ed::SpecCall& call, const ed::InstanceView& v, u64 g)
+{
+    u64 row = 0;
+    u32 column = 0;
+    for (u32 k = 0; k < call.num_inputs; ++k)
+        if (ed::input_fault(call.inputs[k], v, g, row, column) != ed::InputFault::Valid)
+            return false;
+    return true;
+}
+
+/// The entities of each collection of a custom launch, from its scanned rows: the capacity and index flags of their
+/// arrays into `sizes`, and (`words`) the entities into the size words after the FlatSizes.
+__device__ void collection_sizes(const EncodeParams& p, const CustomFixed& c, const Totals& totals, u64 collection_at,
+                                 enc::FlatSizes& sizes, u64* words)
+{
+    const u64 row = p.graphs + 1;
+    const u64 limit = p.index64 ? u64{0x7fffffffffffffffull} : u64{0x7fffffffu};
+    for (u32 k = 0; k < c.custom.num_collections; ++k)
+    {
+        const u64 at = collection_at + k * row;
+        const u64 n = totals.get(at + p.graphs) - totals.get(at);
+        if (n > c.capacity[k])
+            sizes.overflow |= enc::k_overflow_capacity;
+        if (n > limit)
+            sizes.overflow |= enc::k_overflow_index;
+        if (words)
+            words[k] = n;
+    }
+}
+
+/// The unused entries of the collections' arrays: past a live batch's graphs the offsets, and with zero_unused the
+/// entity and field arrays past each collection's entities; on overflow every entry, as zero_unused clears the base
+/// arrays.
+template<class I>
+__device__ void zero_collections(const EncodeParams& p, const CustomFixed& c, const CustomCall<I>& custom,
+                                 const enc::FlatSizes& sizes, const u64* words, u64 stride)
+{
+    const bool overflow = sizes.overflow != 0;
+    const u64 cap = p.capacities.graphs;
+    for (u32 k = 0; k < c.custom.num_collections; ++k)
+    {
+        const ed::CollectionOut<I>& o = custom.collections[k];
+        if (p.graphs_device || overflow)
+            zero_range(o.offsets, overflow ? 0 : p.graphs + 1, cap + 1, stride);
+        if (!p.zero_unused)
+            continue;
+        const u64 used = overflow ? 0 : words[k];
+        zero_range(o.entity, used, c.capacity[k], stride);
+        for (u32 f = 0; f < custom.call.collections[k].num_fields; ++f)
+            zero_range(o.fields[f], used, c.capacity[k], stride);
+    }
+}
+
 /// The cells of a horizon graph: a fixed list for a graph with constant literals.
 __device__ ed::CellList horizon_cells(const RowView& r)
 {
     return ed::cell_list(r.v, r.in.goal_pos != nullptr, true, false, false, ed::has_row_constants<true>(r.in));
 }
 
-__global__ void structured_count_kernel(const EncodeParams params)
+/// The count of the structured kernels. `Custom`: a custom launch, whose graphs also count their inputs' validity, their
+/// custom cells (after the native ones in the graph's cell counts, at CustomFixed::custom_counts) and their collections'
+/// entities (the collection rows from `collection_at`).
+template<bool Custom>
+__device__ __forceinline__ void structured_count(const EncodeParams& p, const CustomFixed* c, const ed::SpecCall* call,
+                                                 u64 collection_at, unsigned char* shared_bytes)
 {
-    const EncodeParams p = live_params(params);
-    extern __shared__ __align__(8) unsigned char shared_bytes[];
     if (blockIdx.x == 0 && threadIdx.x == 0)
     {
         if ((p.actions.offsets && p.actions.offsets[0] != 0) ||
@@ -117,6 +252,9 @@ __global__ void structured_count_kernel(const EncodeParams params)
     ed::GraphTotals t = ed::empty_totals();
     bool ok = structured_row(p, g, r, h);
     u32* counts = p.cell_counts + g * p.cell_stride;
+    ed::CustomTotals custom{0, 0, 0};
+    if constexpr (Custom)
+        ok = ok && inputs_valid(*call, r.v, g);
     if (ok)
     {
         if (p.horizon_mode)
@@ -153,41 +291,85 @@ __global__ void structured_count_kernel(const EncodeParams params)
                                                                                  p.graphs, r.v.num_relations), counts[i]);
             }
             ok = (t.flags & ~ed::k_graph_auxiliary) == 0;
+            if constexpr (Custom)
+                if (ok)
+                {
+                    u32* custom_counts = counts + c->custom_counts;
+                    custom = ed::count_custom_cells(*call, r.instance, r.in, g, custom_counts);
+                    if (p.relation_major)
+                    {
+                        const ed::CustomCells cells = ed::custom_cells(call->custom, r.instance);
+                        for (u32 i = 0; i < cells.count; ++i)
+                            Totals{p.totals, p.wide}.set(p.segments + 1 + ed::cell_segment(true, g, cells.cells[i].relation,
+                                                                                         p.graphs, r.v.num_relations),
+                                                         custom_counts[i]);
+                    }
+                }
         }
     }
     if (!ok)
     {
         atomicOr(p.flags, 1u);
         t = ed::empty_totals();
+        custom = {0, 0, 0};
     }
     const Totals totals{p.totals, p.wide};
     const u64 row = p.graphs + 1;
-    totals.set(1 + g, t.entities);
+    totals.set(1 + g, t.entities + custom.entities);
     totals.set(row + 1 + g, t.targets);
     if (!p.relation_major)
     {
-        totals.set(2 * row + 1 + g, t.tuples);
-        totals.set(3 * row + 1 + g, t.args);
+        totals.set(2 * row + 1 + g, t.tuples + custom.tuples);
+        totals.set(3 * row + 1 + g, t.args + custom.args);
     }
     if (p.history_at)
         totals.set(p.history_at + 1 + g, t.history_steps);
     if (p.numeric_at)
         totals.set(p.numeric_at + 1 + g, ok ? ed::numeric_slot_count(r.v) : 0);
+    if constexpr (Custom)
+        for (u32 k = 0; k < call->num_collections; ++k)
+            totals.set(collection_at + k * row + 1 + g,
+                       ok ? ed::sequence_window(call->inputs[call->collections[k].input], g).used : 0u);
 }
 
-template<class I>
-__global__ void structured_fill_kernel(const EncodeParams params)
+__global__ void structured_count_kernel(const EncodeParams params)
 {
-    const EncodeParams p = live_params(params);
     extern __shared__ __align__(8) unsigned char shared_bytes[];
+    structured_count<false>(live_params(params), nullptr, nullptr, 0, shared_bytes);
+}
+
+/// The count of a custom launch: the views of its inputs first, in the block's shared memory before the predicate
+/// scratch.
+__global__ void custom_count_kernel(const EncodeParams params, const __grid_constant__ CustomBlock c)
+{
+    extern __shared__ __align__(8) unsigned char shared_bytes[];
+    const CustomCall<i32> custom = custom_call<i32>(c, shared_bytes);
+    const EncodeParams p = live_params(params);
+    structured_count<true>(p, &c.fixed, &custom.call, collection_rows(p, c.fixed), shared_bytes + c.fixed.shared_bytes);
+}
+
+/// The fill of the structured kernels: the sizes (with the rows a live launch's ring dropped before it), the tails, and
+/// the graphs. `Custom`: a custom launch, whose graphs are written with their custom cells in one traversal in
+/// relation order (encoding::detail::fill_graph_custom) and whose collections' entities, arrays and size words are
+/// written beside.
+template<class I, bool Custom>
+__device__ __forceinline__ void structured_fill(const EncodeParams& p, const CustomFixed* c, const CustomCall<I>* custom,
+                                                u64 collection_at, unsigned char* shared_bytes)
+{
     const Totals totals{p.totals, p.wide};
     u64 base = 0;
     auto* first = reinterpret_cast<u64*>(shared_bytes);
-    const enc::FlatSizes sizes = p.relation_major ? batch_sizes<true, false>(p, totals, first, base)
-                                                 : batch_sizes<false, false>(p, totals, first, base);
+    enc::FlatSizes sizes = p.relation_major ? batch_sizes<true, true>(p, totals, first, base)
+                                            : batch_sizes<false, true>(p, totals, first, base);
+    u64 words[Custom ? k_custom_collections : 1];
+    if constexpr (Custom)
+        collection_sizes(p, *c, totals, collection_at, sizes, words);
     if (!blockIdx.x && !threadIdx.x)
     {
         *p.sizes = sizes;
+        if constexpr (Custom)
+            for (u32 k = 0; k < c->custom.num_collections; ++k)
+                reinterpret_cast<u64*>(p.sizes)[6 + k] = words[k];
         if (p.output_graphs)
             *p.output_graphs = p.graphs;
         if (p.numeric_size)
@@ -197,6 +379,8 @@ __global__ void structured_fill_kernel(const EncodeParams params)
         zero_unused_live<I>(p, sizes, u64(gridDim.x) * blockDim.x);
     else if (p.zero_unused)
         zero_unused<I>(p, sizes);
+    if constexpr (Custom)
+        zero_collections<I>(p, *c, *custom, sizes, words, u64(gridDim.x) * blockDim.x);
     if (sizes.overflow)
         return;
     const ed::GraphOut<I> out = graph_out<I>(p);
@@ -217,6 +401,9 @@ __global__ void structured_fill_kernel(const EncodeParams params)
             static_cast<I*>(p.out.node_offsets)[G] = I(sizes.entities + sizes.tuples);
             static_cast<I*>(p.out.edge_offsets)[G] = I(2 * sizes.args);
         }
+        if constexpr (Custom)
+            for (u32 k = 0; k < c->custom.num_collections; ++k)
+                custom->collections[k].offsets[G] = I(words[k]);
     }
     if (p.relation_major)
         for (u64 s = u64(blockIdx.x) * k_block + threadIdx.x; s < G * R; s += u64(gridDim.x) * k_block)
@@ -243,6 +430,33 @@ __global__ void structured_fill_kernel(const EncodeParams params)
     entity_offsets[g] = I(entity);
     const u64 tuple = p.relation_major ? 0 : totals.get(2 * row + g) - totals.get(2 * row);
     const u64 arg = p.relation_major ? 0 : totals.get(3 * row + g) - totals.get(3 * row);
+    if constexpr (Custom)
+    {
+        // the graph's first entry in each collection's arrays: its collection row less the row's sentinel
+        u64 collection_positions[k_custom_collections], collection_base[k_custom_collections];
+        u64 collection_entities = 0;
+        for (u32 k = 0; k < c->custom.num_collections; ++k)
+        {
+            const u64 at = collection_at + k * row;
+            collection_positions[k] = totals.get(at + g) - totals.get(at);
+            collection_entities += totals.get(at + g + 1) - totals.get(at + g);
+        }
+        fill_levels(p, r, g);
+        ed::GraphTotals t = ed::totals_from_counts<true>(r.v, r.in, [&](u32 i, const ed::Cell&) { return counts[i]; });
+        // the graph's own entities, before its collections' (the entity row counts both)
+        t.entities = totals.get(g + 1) - entity - collection_entities;
+        const u64 history = p.history_at ? totals.get(p.history_at + g) - totals.get(p.history_at) : 0;
+        const u32* custom_counts = counts + c->custom_counts;
+        if (p.relation_major)
+            ed::fill_graph_custom<I, true, true>(r.v, r.in, custom->call, r.instance, g, 0, 0, entity, t, out,
+                                                 custom->collections, collection_positions, collection_base, target,
+                                                 rank, counts, custom_counts, history, positions);
+        else
+            ed::fill_graph_custom<I, true, false>(r.v, r.in, custom->call, r.instance, g, tuple, arg, entity, t, out,
+                                                  custom->collections, collection_positions, collection_base, target,
+                                                  rank, counts, custom_counts, history, ed::ArrayArgPositions<I>{out});
+        return;
+    }
     if (!p.horizon_mode)
     {
         fill_levels(p, r, g);
@@ -301,6 +515,46 @@ __global__ void structured_fill_kernel(const EncodeParams params)
         }
         if (out.relation_counts)
             out.relation_counts[g * R + relation] = I(n);
+    }
+}
+
+template<class I>
+__global__ void structured_fill_kernel(const EncodeParams params)
+{
+    extern __shared__ __align__(8) unsigned char shared_bytes[];
+    structured_fill<I, false>(live_params(params), nullptr, nullptr, 0, shared_bytes);
+}
+
+/// The fill of a custom launch: the views of its inputs and collections first, in the block's shared memory before the
+/// argument table and the predicate scratch.
+template<class I>
+__global__ void custom_fill_kernel(const EncodeParams params, const __grid_constant__ CustomBlock c)
+{
+    extern __shared__ __align__(8) unsigned char shared_bytes[];
+    const CustomCall<I> custom = custom_call<I>(c, shared_bytes);
+    const EncodeParams p = live_params(params);
+    structured_fill<I, true>(p, &c.fixed, &custom, collection_rows(p, c.fixed), shared_bytes + c.fixed.shared_bytes);
+}
+
+/// The sizes of a counted custom launch (launch_count_sizes): its FlatSizes and the entities of its collections.
+template<bool RelationMajor>
+__global__ void __launch_bounds__(k_block) custom_sizes_kernel(const EncodeParams params,
+                                                               const __grid_constant__ CustomBlock c)
+{
+    extern __shared__ __align__(8) unsigned char shared_bytes[];
+    const EncodeParams p = live_params(params);
+    const Totals totals{p.totals, p.wide};
+    u64 base = 0;
+    enc::FlatSizes sizes = batch_sizes<RelationMajor, true>(p, totals, reinterpret_cast<u64*>(shared_bytes), base);
+    u64 words[k_custom_collections];
+    collection_sizes(p, c.fixed, totals, collection_rows(p, c.fixed), sizes, words);
+    if (threadIdx.x == 0)
+    {
+        *p.sizes = sizes;
+        for (u32 k = 0; k < c.fixed.custom.num_collections; ++k)
+            reinterpret_cast<u64*>(p.sizes)[6 + k] = words[k];
+        if (p.output_graphs)
+            *p.output_graphs = p.graphs;
     }
 }
 

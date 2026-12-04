@@ -77,12 +77,14 @@ void fill_custom_range(const FlatPass& p, const FlatBuffers& b, const std::vecto
             detail::fill_graph_custom<I, Layered, true>(v, row, p.call, instance, g, tuple, arg, entity, totals, out,
                                                         collections.data(), m.collection_run.data(),
                                                         m.collection_base.data(), target, virtual_scratch,
-                                                        native_counts, custom_counts, history);
+                                                        native_counts, custom_counts, history,
+                                                        detail::ArrayArgPositions<I>{out});
         else
             detail::fill_graph_custom<I, Layered, false>(v, row, p.call, instance, g, tuple, arg, entity, totals, out,
                                                          collections.data(), m.collection_run.data(),
                                                          m.collection_base.data(), target, virtual_scratch,
-                                                         native_counts, custom_counts, history);
+                                                         native_counts, custom_counts, history,
+                                                         detail::ArrayArgPositions<I>{out});
         entity += totals.entities + sizes.entities;
         tuple += totals.tuples + sizes.tuples;
         arg += totals.args + sizes.args;

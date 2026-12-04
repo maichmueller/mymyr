@@ -99,6 +99,10 @@ TEST(EncodingSpec, DeclarationsAreCheckedWhenTheyAreMade)
     expect_refused([&] { (void)spec.state_words("previous"); }, "already has the input 'previous'");
     expect_refused([&] { (void)spec.state_words("state"); }, "'state' is reserved");
     expect_refused([&] { (void)spec.state_words("not a name"); }, "an input's name is an identifier");
+    // the operands of a state-words input take its name: the names of the core operands stay theirs
+    for (const char* core : {"task_ids", "derived", "history_dt", "action_schema", "action_status"})
+        expect_refused([&] { (void)spec.state_words(core); }, "is the name of a core operand of an encode call");
+    expect_refused([&] { (void)spec.sequence("action_offsets", 2); }, "'action_offsets' is the name of a core operand");
 
     // a handle of another definition, also one at the same node index
     EncodingSpec other;
@@ -525,22 +529,50 @@ TEST(LogicalSignature, TheOperandsAndResultsFollowTheSchemaAndTheDefinition)
         operands.push_back(a.name);
     for (const SignatureArray& a : s.results)
         results.push_back(a.name);
-    EXPECT_EQ(operands, (std::vector<std::string>{"states", "task_ids", "derived", "candidates.count",
-                                                  "candidates.objects", "previous", "trace.count", "trace.head",
-                                                  "trace.dt"}));
+    EXPECT_EQ(operands, (std::vector<std::string>{"states", "task_ids", "derived", "action_offsets", "action_schema",
+                                                  "action_binding", "action_parent", "action_index", "action_status",
+                                                  "candidates.count", "candidates.objects", "previous", "trace.count",
+                                                  "trace.head", "trace.dt"}));
     EXPECT_EQ(results, (std::vector<std::string>{"task_ids", "num_objects", "entity_offsets", "entity_role",
                                                  "entity_ref", "relation_counts", "relation_offsets",
                                                  "relation_arg_offsets", "relation_args", "step_offsets",
                                                  "step_entity", "step_dt", "sizes"}));
     EXPECT_EQ(s.size_words, (std::vector<std::string>{"entities", "tuples", "args", "targets", "history", "status",
                                                       "step"}));
-    const SignatureArray& objects = s.operands[4];
+    const SignatureArray& objects = s.operands[10];
     EXPECT_EQ(objects.dtype, "int32");
     EXPECT_EQ(objects.extents, (std::vector<std::string>{"G", "K[candidates]", "2"}));
     EXPECT_EQ(objects.row_axis, 0u);
     EXPECT_FALSE(objects.optional);
     EXPECT_TRUE(s.operands[1].optional);
     EXPECT_EQ(s.results.back().extents, (std::vector<std::string>{"7"}));
+    // the expansion rows: optional, their offsets one per graph and one more, their labels X rows of Bx objects
+    EXPECT_EQ(s.operands[3].extents, (std::vector<std::string>{"G+1"}));
+    EXPECT_EQ(s.operands[5].extents, (std::vector<std::string>{"X", "Bx"}));
+    EXPECT_EQ(s.operands[8].extents, (std::vector<std::string>{"1"}));
+    for (usize i = 3; i < 9; ++i)
+        EXPECT_TRUE(s.operands[i].optional && s.operands[i].dtype == "int32") << s.operands[i].name;
+    FlatOptions bare = no_goals();
+    bare.include_actions = false;
+    const LogicalSignature without = logical_signature(*EncodingSchema::create(d, EncodingSpec::from_legacy(bare)));
+    EXPECT_EQ(without.operands.size(), 3u);
+
+    // shared statics: the static block arrays after the base arrays, their three size words before the size words
+    FlatOptions shared = no_goals();
+    shared.statics = Statics::Shared;
+    const LogicalSignature statics = logical_signature(*EncodingSchema::create(d, shared));
+    const auto at = [&](const std::string& name)
+    {
+        for (usize i = 0; i < statics.results.size(); ++i)
+            if (statics.results[i].name == name)
+                return i;
+        return statics.results.size();
+    };
+    EXPECT_EQ(at("static_relations") + 3, statics.results.size());
+    EXPECT_EQ(at("static_sizes") + 2, statics.results.size());
+    EXPECT_EQ(statics.results[at("static_sizes")].extents, (std::vector<std::string>{"3"}));
+    EXPECT_EQ(statics.results[at("static_sizes")].dtype, "uint64");
+    EXPECT_EQ(statics.results[at("static_offsets")].extents, (std::vector<std::string>{"I*Rs+1"}));
 
     PhysicalOptions wide;
     wide.index = IndexType::I64;

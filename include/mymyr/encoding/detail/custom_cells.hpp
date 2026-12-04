@@ -151,6 +151,34 @@ enum CustomInstanceColumn : u32
     k_custom_columns = k_custom_traversal + 2 * k_traversal_lists,
 };
 
+/// The columns of one row of the input table (u32 [inputs, k_input_columns]): the definition's inputs
+/// (SpecProgram::inputs order) as a device executor reads them, without the extents and arrays of a call.
+enum CustomInputColumn : u32
+{
+    k_input_kind,       // encoding::InputKind
+    k_input_arity,      // object rows: the objects of a row
+    k_input_keep_last,  // sequence: the newest items retained
+    k_input_fields,     // sequence: its fields
+    k_input_masks,      // sequence: its signed masks field, k_no_field for none
+    k_input_binding,    // sequence: its tagged binding field, k_no_field for none
+    k_input_columns,
+};
+
+inline constexpr u32 k_no_field = ~u32{0};
+
+/// The columns of one row of the collection table (u32 [collections, k_collection_columns]), SpecProgram::collections
+/// order; the exported fields of collection k are the entries [first, first + fields) of the field table (u32: the
+/// input field of each).
+enum CustomCollectionColumn : u32
+{
+    k_collection_input,
+    k_collection_role,    // the entity role of its entities
+    k_collection_fields,  // its exported fields
+    k_collection_first,   // its first entry of the field table
+    k_collection_history,  // 1: the history steps of a preset (CollectionView::history)
+    k_collection_columns,
+};
+
 /// The bound definition of a context, as plain pointers into one block (host or device copy).
 struct CustomView
 {
@@ -158,8 +186,13 @@ struct CustomView
     const CustomCell* cells = nullptr;    // all instances' custom cells
     const CustomSlot* slots = nullptr;    // the slot table
     const u32* traversal = nullptr;       // the traversal entries
+    const u32* inputs = nullptr;          // [num_inputs, k_input_columns]
+    const u32* collections = nullptr;     // [num_collections, k_collection_columns]
+    const u32* fields = nullptr;          // the exported fields of the collections
     u64 num_instances = 0;
-    const u32* schemas = nullptr;         // the action schemas of the ItemActions cells, ascending per cell
+    u32 num_inputs = 0;
+    u32 num_collections = 0;
+    const u32* schemas = nullptr;          // the action schemas of the ItemActions cells, ascending per cell
     const CustomCellInfo* info = nullptr;  // per entry of `cells`, its CustomCellInfo
 };
 }

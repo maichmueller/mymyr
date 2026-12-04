@@ -2168,11 +2168,41 @@ Arg<ann::EncodingBatch> encode(PyFlatEncoder& self, StatesLike state_arg, TaskId
     {
         if (!into.is_none())
             throw nb::value_error("mymyr: encoding: into is for rows in host memory");
+        // the definition's inputs by index (None: not given) and the collections' capacities in definition order
+        const encoding::EncodingSchema& schema = self.encoder->schema();
+        nb::object device_inputs = nb::none();
+        if (schema.custom())
+        {
+            nb::list list;
+            for (usize k = 0; k < schema.spec()->inputs.size(); ++k)
+                list.append(nb::none());
+            if (inputs)
+                for (auto [key, value] : *inputs)
+                {
+                    const u32 k = definition_index(schema, key, false, "inputs");
+                    if (!list[k].is_none())
+                        throw nb::value_error(("mymyr: encoding: inputs gives the input '" +
+                                               schema.spec()->inputs[k].name + "' twice")
+                                                  .c_str());
+                    list[k] = value;
+                }
+            device_inputs = list;
+        }
+        nb::object device_capacities = nb::none();
+        if (capacities_in)
+        {
+            nb::dict copy;
+            for (auto [key, item] : *capacities_in)
+                copy[key] = item;
+            if (schema.custom() && !schema.spec()->collections.empty())
+                copy["collections"] = nb::cast(capacities_of(*capacities_in, schema).collections);
+            device_capacities = copy;
+        }
         return Arg<ann::EncodingBatch>(
             nb::module_::import_("mymyr.encoding._device")
                 .attr("encode")(nb::find(&self), state_arg, task_ids, derived_arg, goals_arg, actions_arg,
-                                subgoals_arg, history_arg, framework, threads_in, pool_in,
-                                capacities_in ? nb::object(*capacities_in) : nb::none()));
+                                subgoals_arg, history_arg, framework, threads_in, pool_in, device_capacities,
+                                nb::arg("inputs") = device_inputs));
     }
     const std::optional<Capacities> capacities =
         capacities_in ? std::optional(capacities_of(*capacities_in, self.encoder->schema()))

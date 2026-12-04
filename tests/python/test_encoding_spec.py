@@ -105,6 +105,9 @@ def test_handles_are_typed_and_belong_to_one_definition():
         spec.relation("wrong", each=on, slots=spec.state.facts("clear", arity=1).objects)
     with pytest.raises(ValueError, match="'state' is reserved"):
         spec.input.state_words("state")
+    for core in ("derived", "action_schema", "action_status"):
+        with pytest.raises(ValueError, match=f"'{core}' is the name of a core operand of an encode call"):
+            spec.input.state_words(core)
     with pytest.raises(ValueError, match="kind is 'fluent', 'derived', 'static' or None"):
         spec.state.facts("on", arity=2, kind="numeric")
     with pytest.raises(TypeError, match="Slots or a sequence of Slots"):
@@ -218,7 +221,7 @@ def test_an_unedited_preset_encodes_as_its_options(blocks):
         EncodingSchema(blocks, spec=EncodingSpec(), horizon_mode="full")
 
 
-def test_a_custom_definition_needs_its_inputs_and_the_device_executors_are_named(blocks):
+def test_a_custom_definition_needs_its_inputs_and_the_jax_executor_is_named(blocks):
     spec, _ = worked_example()
     encoder = FlatRelationEncoder(blocks, spec=spec)
     with pytest.raises(ValueError, match="the input 'candidates' is required"):
@@ -229,10 +232,13 @@ def test_a_custom_definition_needs_its_inputs_and_the_device_executors_are_named
 
     with pytest.raises(ValueError, match="needs its JAX executor"):
         _encoding_jax.register(encoder)
+    # the device path reads the definition's inputs and collections from the signature
     from mymyr.encoding._device import layout_of
 
-    with pytest.raises(ValueError, match="needs its CUDA executor"):
-        layout_of(encoder)
+    layout = layout_of(encoder)
+    assert layout.inputs == (("candidates", "object_rows", 2, ()), ("previous", "state_words", 0, ()),
+                             ("trace", "sequence", 0, ("dt",)))
+    assert layout.collections == (("step", ("dt",)),)
 
 
 def test_explain_shows_the_source_slots_operator_and_bound_of_each_relation(blocks):
@@ -281,6 +287,14 @@ def test_the_signature_lists_the_operands_and_results_of_a_call(blocks):
                        "row_axis": 0, "optional": False}
     assert s["results"][1]["dtype"] == "int64"
     assert EncodingSchema(blocks, horizon_mode="full").signature is None
+    # a preset with action relations takes the expansion rows, one with shared statics writes their size words
+    preset = EncodingSchema(blocks, spec=EncodingSpec.from_legacy(goal_derivations=())).signature
+    assert [a["name"] for a in preset["operands"]] == ["states", "task_ids", "derived", "action_offsets",
+                                                      "action_schema", "action_binding", "action_parent",
+                                                      "action_index", "action_status"]
+    assert preset["operands"][5]["extents"] == ("X", "Bx") and all(a["optional"] for a in preset["operands"][3:])
+    shared = EncodingSchema(blocks, statics="shared").signature
+    assert [a["name"] for a in shared["results"]][-3:] == ["static_relations", "static_sizes", "sizes"]
 
 
 def test_a_custom_schema_record_round_trips_and_restores_the_handles(blocks):
