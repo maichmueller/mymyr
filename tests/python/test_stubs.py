@@ -116,8 +116,8 @@ def test_stubs_parse_and_are_typed():
     history = ("history: bool = False, history_max_steps: int | None = None, history_actions: bool = False, "
                "history_order: bool = False")
     assert sum(history in signature for signature in constructors) >= 3
-    assert ("constant_literals: int = 0, history: int = 0, history_literals: bool = True, history_derived: bool = False)"
-            in encoding)
+    assert ("constant_literals: int = 0, history: int = 0, history_literals: bool = True, history_derived: bool = False, "
+            "input_shapes: dict[" in encoding)
     core = (d / "__init__.pyi").read_text()
     assert "__version__: str" in core
     assert "_C_API: types.CapsuleType" in core

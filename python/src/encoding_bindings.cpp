@@ -2152,6 +2152,30 @@ bool on_device(nb::handle value, bool masks = false)
     return false;
 }
 
+/// The value of each input of a custom schema's definition in `inputs` (by handle or name; null: none), None for one it
+/// does not give, in definition order. `required`: a required input that it does not give raises ValueError.
+nb::list definition_inputs(const encoding::EncodingSchema& schema, const nb::dict* inputs, bool required)
+{
+    const std::vector<encoding::SpecProgram::Input>& program = schema.spec()->inputs;
+    nb::list list;
+    for (usize k = 0; k < program.size(); ++k)
+        list.append(nb::none());
+    if (inputs)
+        for (auto [key, value] : *inputs)
+        {
+            const u32 k = definition_index(schema, key, false, "inputs");
+            if (!list[k].is_none())
+                throw nb::value_error(
+                    ("mymyr: encoding: inputs gives the input '" + program[k].name + "' twice").c_str());
+            list[k] = value;
+        }
+    for (usize k = 0; required && k < program.size(); ++k)
+        if (list[k].is_none() && !program[k].optional)
+            throw nb::value_error(
+                ("mymyr: encoding: the input '" + program[k].name + "' is required: the call does not give it").c_str());
+    return list;
+}
+
 /// The rows of a call that has device arrays are encoded on the device (mymyr.encoding._device).
 Arg<ann::EncodingBatch> encode(PyFlatEncoder& self, StatesLike state_arg, TaskIdsArg task_ids, DerivedArg derived_arg,
                                GoalsArg goals_arg, ActionsArg actions_arg, SubgoalsArg subgoals_arg,
@@ -2173,20 +2197,8 @@ Arg<ann::EncodingBatch> encode(PyFlatEncoder& self, StatesLike state_arg, TaskId
         nb::object device_inputs = nb::none();
         if (schema.custom())
         {
-            nb::list list;
-            for (usize k = 0; k < schema.spec()->inputs.size(); ++k)
-                list.append(nb::none());
-            if (inputs)
-                for (auto [key, value] : *inputs)
-                {
-                    const u32 k = definition_index(schema, key, false, "inputs");
-                    if (!list[k].is_none())
-                        throw nb::value_error(("mymyr: encoding: inputs gives the input '" +
-                                               schema.spec()->inputs[k].name + "' twice")
-                                                  .c_str());
-                    list[k] = value;
-                }
-            device_inputs = list;
+            const nb::dict given = inputs ? nb::dict(*inputs) : nb::dict();
+            device_inputs = definition_inputs(schema, &given, false);
         }
         nb::object device_capacities = nb::none();
         if (capacities_in)
@@ -3759,6 +3771,20 @@ void bind_encoding(nb::module_& parent)
         .value("INVALID", encoding::LiteralKind::Invalid,
                "The task id, the predicate, an object or the -1 padding is out of range.");
     module.def(
+        "_definition_inputs",
+        [](PyFlatEncoder& self, nb::object inputs)
+        {
+            if (!self.encoder->schema().custom())
+                throw nb::value_error("mymyr: encoding: the encoder's schema binds no relation definition with inputs");
+            if (!inputs.is_none() && !nb::isinstance<nb::dict>(inputs))
+                throw nb::type_error("mymyr: encoding: inputs is a dict of each input's value by handle or name");
+            const nb::dict given = inputs.is_none() ? nb::dict() : nb::borrow<nb::dict>(inputs);
+            return definition_inputs(self.encoder->schema(), &given, true);
+        },
+        "encoder"_a, "inputs"_a.none(),
+        "The value of each input of the encoder's definition in `inputs` (by handle or name), None for an optional one "
+        "it does not give, in definition order.");
+    module.def(
         "_constant_width",
         [](LiteralSourceArg source)
         { return encoding::detail::k_constant_objects + literal_source(source).context->max_arity(); },
@@ -4178,21 +4204,25 @@ void bind_encoding(nb::module_& parent)
         .def(
             "device_stream",
             [](nb::handle self, IntArg capacity, Arg<ann::Any> device, bool goals, bool derived, bool derived_goals,
-               IntArg constant_literals, IntArg history, bool history_literals, bool history_derived)
+               IntArg constant_literals, IntArg history, bool history_literals, bool history_derived,
+               const InputShapesArg& input_shapes)
             {
                 return Arg<ann::EncodingDeviceStream>(nb::module_::import_("mymyr.encoding._device").attr("DeviceFlatStream")(
                     self, capacity, "device"_a = device, "goals"_a = goals, "derived"_a = derived,
                     "derived_goals"_a = derived_goals, "constant_literals"_a = constant_literals, "history"_a = history,
-                    "history_literals"_a = history_literals, "history_derived"_a = history_derived));
+                    "history_literals"_a = history_literals, "history_derived"_a = history_derived,
+                    "input_shapes"_a = input_shapes ? nb::object(*input_shapes) : nb::none()));
             },
             "capacity"_a, nb::kw_only(), "device"_a = nb::none(), "goals"_a = false, "derived"_a = false,
             "derived_goals"_a = false, "constant_literals"_a = 0, "history"_a = 0, "history_literals"_a = true,
-            "history_derived"_a = false,
+            "history_derived"_a = false, "input_shapes"_a = nb::none(),
             "A ring of CUDA rows bound to the current torch stream, with capturable append and capacity flush. "
             "constant_literals: the constant literals of its goal each row can hold (needs goals). history: the history "
             "steps each row can hold (needs a schema with history), with their literal masks (history_literals; False: "
             "steps of actions alone, for history_actions), their derived masks (history_derived) and, with "
-            "history_actions, their actions.")
+            "history_actions, their actions. input_shapes: with a custom schema whose definition has inputs, K of each "
+            "object-rows input and H of each sequence that a row can hold, by handle or name; appends then take "
+            "inputs= as encode does.")
         .def(
             "mutable_stream",
             [](PyFlatEncoder& self, Arg<ann::Framework> framework)

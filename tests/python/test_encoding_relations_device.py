@@ -1,6 +1,7 @@
 """Relation definitions on the device: FlatRelationEncoder.encode of rows and inputs in CUDA memory equals the CPU
 executor byte for byte (exact, with capacities, and replayed from a captured CUDA graph after its inputs change in
-place), and the batch's relation and collection views read its device arrays.
+place), collating device batches concatenates their collections, a device stream keeps the inputs of its rows, and
+the batch's relation and collection views read its device arrays.
 
 The tests run only when a GPU is made visible explicitly (conftest.py hides GPUs by default), e.g.
 
@@ -15,7 +16,7 @@ import pytest
 
 import mymyr
 from mymyr import rl
-from mymyr.encoding import EncodingSpec, FlatRelationEncoder, SequenceRing
+from mymyr.encoding import DeviceCollator, EncodingSpec, FlatRelationEncoder, SequenceRing, collate
 
 from conftest import walk
 from test_encoding_cuda import gpu, same_batch, to_device, torch
@@ -170,6 +171,141 @@ def test_a_captured_encode_replays_the_inputs_changed_in_place(table, layout):
     del graph
 
 
+@pytest.mark.parametrize("layout,index", PHYSICAL)
+def test_device_collation_of_slices_equals_one_encode_exact_with_capacities_and_captured(table, layout, index):
+    """Collating the device batches of slices of the rows gives the device batch of all rows, the collections and
+    their fields included: exact, with capacities (the size words hold each collection's entities, one less unit of a
+    collection overflows) and replayed from a captured CUDA graph."""
+    dev = gpu()
+    spec, h = definition()
+    encoder = FlatRelationEncoder(table, spec=spec, layout=layout, index_dtype=index)
+    rows = random_rows(table, random.Random(f"collate-{layout}-{index}"), 9, 4, 2, picks=True)
+    whole = Call(table, h, rows, 4, 2, True, dev)
+    host = whole.host(encoder)
+    parts = [Call(table, h, rows[a:b], 4, 2, True, dev).device(encoder) for a, b in ((0, 2), (2, 3), (3, 9))]
+    same_batch(host, collate(parts))
+    plan = DeviceCollator(parts)
+    caps = exact_capacities(host, 2)
+    bounded = plan.encode(capacities=caps)
+    same_batch(whole.host(encoder, capacities=caps), bounded)
+    assert bounded.sizes["collections"] == {"step": caps["collections"]["step"] // 2}
+    exact = exact_capacities(host)
+    short = plan.encode(capacities={**exact, "collections": {h["step"]: exact["collections"]["step"] - 1}})
+    assert short.sizes["capacity_overflow"] and not short.sizes["invalid_input"]
+    assert not torch.count_nonzero(short.collection("step").offsets).item()
+    stream = torch.cuda.Stream(dev)
+    stream.wait_stream(torch.cuda.current_stream(dev))
+    with torch.cuda.stream(stream):
+        captured_plan = DeviceCollator(parts)
+        captured_plan.encode(capacities=caps)
+        stream.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            captured = captured_plan.encode(capacities=caps)
+        for _ in range(2):
+            graph.replay()
+        stream.synchronize()
+    same_batch(whole.host(encoder, capacities=caps), captured)
+    assert decoded(captured) == oracle(rows)
+    del graph
+
+
+def with_empty_picks(rows):
+    """`rows` with the picks of rows that give none as zero picks: the rows an encode gives without them."""
+    return [dict(r, pick_count=0, pick_objects=[[0], [0]]) if r["pick_count"] is None else r for r in rows]
+
+
+def copy_inputs(old, new):
+    """The device inputs `new` into the arrays of `old`, in place."""
+    for key, value in new.items():
+        if value is None:
+            continue
+        before = old[key]
+        if isinstance(value, SequenceRing):
+            pairs = [(before.count, value.count), (before.head, value.head),
+                     *((before.fields[f], value.fields[f]) for f in value.fields)]
+        elif isinstance(value, dict):
+            pairs = [(before[f], value[f]) for f in value]
+        elif isinstance(value, tuple):
+            pairs = list(zip(before, value))
+        else:
+            pairs = [(before, value)]
+        for a, b in pairs:
+            a.copy_(b)
+
+
+@pytest.mark.parametrize("layout", ["graph", "relation"])
+def test_a_device_stream_flushes_the_batch_of_its_rows_with_their_inputs(table, layout):
+    """Rows appended with their inputs (a ring trace, the plain form, picks left out by some appends) wrap around the
+    device ring: each flush equals the batch of the live rows with their inputs, eagerly and replayed from a captured
+    CUDA graph after the inputs change in place; an append that does not fit is reported until the ring is cleared."""
+    dev = gpu()
+    spec, h = definition()
+    encoder = FlatRelationEncoder(table, spec=spec, layout=layout)
+    rng = random.Random(f"stream-{layout}")
+    H, K = 4, 2
+    shapes = {h["candidates"]: K, "picks": 2, h["trace"]: H}
+    caps = {"graphs": 6, "entities": 6 * 12, "args": 6 * 200, "collections": {"step": 6 * KEEP}}
+
+    def expected(rows):
+        return Call(table, h, with_empty_picks(rows), H, K, False, dev).host(encoder)
+
+    def append(ring, call):
+        ring.append(call.device_words, call.device_ids, inputs=call.device_inputs)
+
+    ring = encoder.device_stream(6, device=dev, input_shapes=shapes)
+    for _ in range(3):  # the rows of the later flushes wrap around the ring
+        a = random_rows(table, rng, 2, H, K, picks=True)
+        b = random_rows(table, rng, 2, H, K, picks=False)
+        append(ring, Call(table, h, a, H, K, True, dev))
+        append(ring, Call(table, h, b, H, K, False, dev))
+        flushed = ring.flush(capacities=caps)
+        same_batch(expected(a + b), flushed)
+        assert decoded(flushed) == oracle(with_empty_picks(a + b))
+    rows = random_rows(table, rng, 5, H, K, picks=True)
+    append(ring, Call(table, h, rows[:2], H, K, True, dev))
+    append(ring, Call(table, h, rows, H, K, True, dev))
+    assert int(ring.device_overflow.item()) == 1 and ring.flush(capacities=caps).sizes["capacity_overflow"]
+    ring.clear()
+    append(ring, Call(table, h, rows, H, K, True, dev))
+    same_batch(expected(rows), ring.flush(capacities=caps))
+    call = Call(table, h, rows, H, K, True, dev)
+    with pytest.raises(ValueError, match="the input 'candidates' is required"):
+        ring.append(call.device_words, call.device_ids, inputs={h["previous"]: call.device_inputs[h["previous"]]})
+    with pytest.raises(ValueError, match=r"has 4 items, the device ring holds 3 \(input_shapes\)"):
+        encoder.device_stream(6, device=dev, input_shapes={**shapes, h["trace"]: 3}).append(
+            call.device_words, call.device_ids, inputs=call.device_inputs)
+
+    stream = torch.cuda.Stream(dev)
+    stream.wait_stream(torch.cuda.current_stream(dev))
+    with torch.cuda.stream(stream):
+        captured = encoder.device_stream(6, device=dev, input_shapes=shapes)
+        append(captured, call)
+        captured.flush(capacities=caps)
+        stream.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            append(captured, call)
+            batch = captured.flush(capacities=caps)
+        graph.replay()
+        stream.synchronize()
+    same_batch(expected(rows), batch)
+    changed = random_rows(table, rng, 5, H, K, picks=True)
+    for row, new in zip(rows, changed):
+        n = row["objects"]
+        new.update(instance=row["instance"], objects=n, state=row["state"],
+                   previous=rng.choice([None, row["state"], row["previous"]]))
+        new["cand_objects"] = [[rng.randrange(n), rng.randrange(n)] for _ in range(K)]
+        new["pick_objects"] = [[rng.randrange(n)], [rng.randrange(n)]]
+    copy_inputs(call.device_inputs, Call(table, h, changed, H, K, True, dev).device_inputs)
+    with torch.cuda.stream(stream):
+        graph.replay()
+        stream.synchronize()
+    same_batch(expected(changed), batch)
+    assert decoded(batch) == oracle(changed)
+    del graph
+
+
 def test_one_less_unit_of_each_capacity_overflows_with_the_true_sizes(table):
     dev = gpu()
     spec, h = definition()
@@ -227,7 +363,7 @@ def test_inputs_are_device_arrays_of_the_rows_device(table):
     wide = {**call.device_inputs, "candidates": tuple(t.to(torch.int64) for t in call.device_inputs["candidates"])}
     with pytest.raises(ValueError, match="'candidates.count' must be int32"):
         encoder.encode(call.device_words, task_ids=call.device_ids, inputs=wide)
-    with pytest.raises(ValueError, match="a stream encodes the rows it is given alone"):
+    with pytest.raises(ValueError, match=r"needs input_shapes\['candidates'\]: K, its rows"):
         encoder.device_stream(4)
 
 

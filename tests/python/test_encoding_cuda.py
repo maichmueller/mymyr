@@ -974,7 +974,7 @@ def test_the_simple_graph_with_numeric_relations_is_refused_by_the_device_before
     from mymyr._core._encoding import DeviceCollator as NativeCollator
 
     with pytest.raises(ValueError, match=message):
-        NativeCollator([encoder], dev.index, 0, [[0] * _POINTER_FIELDS], [[0, 0, 0]])
+        NativeCollator([encoder], dev.index, 0, [[0] * _POINTER_FIELDS], [[0, 0, 0]], [[]])
 
 
 # ------------------------------------------------------------------------------------------------ the op

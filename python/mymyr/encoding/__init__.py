@@ -64,7 +64,8 @@ the CPU for rows in host memory, and on the device for rows and inputs in CUDA m
 64-bit words; exact, with capacities, or captured into a CUDA graph). ``encoder.capacity_bounds(...,
 input_shapes=...)`` bounds its batches, ``batch.relation(handle)`` and ``batch.collection(handle)`` view a relation's
 tuples and a collection's entities (RelationView, CollectionView) in the batch's own arrays, on the device for a device
-batch. Device streams, device collation and the JAX executor do not encode custom schemas.
+batch. Device collation concatenates the collections of device batches, and a device stream (``input_shapes=``) keeps
+the inputs of its rows; the JAX executor does not encode custom schemas.
 """
 
 from mymyr._core._encoding import (

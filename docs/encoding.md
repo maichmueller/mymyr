@@ -1612,7 +1612,7 @@ assert not fixed.sizes["overflow"]                       # explicitly reads devi
 | Supplied action labels and action targets | Yes, relational output on classical tables | Refused |
 | Horizons, rooted horizons, transitions | Yes, classical relational output | Refused |
 | HGraph view | Relation-major batches, created outside capture | View a host or torch batch |
-| Relation definitions (`spec=`), their inputs (`inputs=`) and relation / collection views | Yes: exact, capacity and captured calls; refused by device row streams and collation | Refused |
+| Relation definitions (`spec=`), their inputs (`inputs=`) and relation / collection views | Yes: exact, capacity and captured calls, collation with their collections, and device row streams (`input_shapes=`) | Refused |
 
 [Action inputs](#actions), [subgoals](#subgoals), [history](#history) and [horizons](#horizons-on-the-device) use
 their host forms with device arrays. Missing derived words are evaluated on the encoding stream when needed. Supply
@@ -1758,7 +1758,8 @@ contiguous and zero past `offsets[N]`. Pass the rows to `encode_flat` as `action
 ### Device row streams and collation
 
 `encoder.device_stream(capacity, device=..., goals=False, derived=False, derived_goals=False, constant_literals=0,
-history=0, history_literals=True, history_derived=False)` makes a `DeviceFlatStream` ring on the current stream.
+history=0, history_literals=True, history_derived=False, input_shapes=None)` makes a `DeviceFlatStream` ring on the
+current stream.
 Choose optional columns at construction; every append supplies those columns. The ring copies rows, task ids and
 optional masks. With `constant_literals=K` (it needs `goals`) each row of the ring holds up to `K` constant literals of
 its goal: an append gives them with its masks (`goals.constants`, at most `K` per row), or none. With `history=H` (a
@@ -1767,7 +1768,12 @@ schema with history) each row holds up to `H` [history steps](#history): an appe
 have no steps). The ring holds the steps' literal masks (`history_literals=False`: steps of actions alone, which needs
 `history_actions`), their derived masks with `history_derived=True` and, with `history_actions`, their actions; an
 append's masks are as wide as the table's words and its action bindings `label_width` wide. It accepts shared statics
-and Simple output, but no subgoal layers. Mutable streams are host-only.
+and Simple output, but no subgoal layers. Mutable streams are host-only. With a custom schema (`spec=`) whose definition
+has inputs, `input_shapes` gives `K` of each object-rows input and `H` of each sequence (by handle or name, as for
+`capacity_bounds`), and an append gives the inputs of its rows as `encode` takes them (`inputs=`). The ring keeps each
+row's state words, object rows and a sequence's items in logical order (a `SequenceRing`'s too), so that a flush gives
+the batch of its live rows with their inputs; an optional input that an append does not give is empty in its rows. A
+flush then also takes `capacities['collections']`.
 
 ```python needs-torch skip-if-no-cuda
 ring = encoder.device_stream(16, device=0)

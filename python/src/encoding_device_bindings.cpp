@@ -330,10 +330,28 @@ struct CountedSizes
 /// and fields)
 using ExactAllocation = std::function<std::vector<std::uintptr_t>(u64, u64, u64, u64, u64, u64, u32, u64, u64, u64,
                                                                   std::vector<u64>)>;
-/// allocate(entities, tuples, args, targets, history, numeric, flags, static_instances, static_tuples, static_args) of
-/// a collated batch (collation concatenates no collections)
-using CollatedAllocation =
-    std::function<std::vector<std::uintptr_t>(u64, u64, u64, u64, u64, u64, u32, u64, u64, u64)>;
+/// The arrays of each collection of `program` (none: no collections) in `outputs` from entry `at` on: per collection
+/// its offsets, entity and fields.
+std::vector<std::vector<std::uintptr_t>> collection_arrays(const encoding::SpecProgram* program,
+                                                           const std::vector<std::uintptr_t>& outputs, usize at)
+{
+    std::vector<std::vector<std::uintptr_t>> collections;
+    for (usize k = 0; program && k < program->collections.size(); ++k)
+    {
+        const usize width = 2 + program->collections[k].fields.size();
+        if (outputs.size() < at + width)
+            refuse("expected the arrays of every collection of the definition");
+        collections.emplace_back(outputs.begin() + static_cast<std::ptrdiff_t>(at),
+                                 outputs.begin() + static_cast<std::ptrdiff_t>(at + width));
+        at += width;
+    }
+    return collections;
+}
+/// The definition of a custom schema whose definition has collections, else null.
+const encoding::SpecProgram* collections_program(const encoding::EncodingSchema& schema)
+{
+    return schema.custom() && !schema.spec()->collections.empty() ? schema.spec().get() : nullptr;
+}
 
 cuda::DeviceOutput output_of(const std::vector<std::uintptr_t>& v, const encoding::BatchShape& capacities,
                               bool numeric = false, const encoding::StaticShape& statics = {})
@@ -478,11 +496,19 @@ public:
         cuda::clear_rows(ptr<u64>(status), capacity, cuda_stream(stream));
     }
 
+    /// `inputs`: the ring's arrays of the inputs of a custom schema's definition, read at each live row's ring row;
+    /// `collections` and the capacities after the eight: the output arrays and capacity of each of its collections.
     void flush(std::intptr_t stream, const std::vector<std::uintptr_t>& ring, std::uintptr_t status,
                const std::vector<std::uintptr_t>& outputs, const std::vector<u64>& capacities,
-               std::uintptr_t graphs, std::uintptr_t scratch, u64 bytes, bool zero_unused)
+               std::uintptr_t graphs, std::uintptr_t scratch, u64 bytes, bool zero_unused,
+               const std::vector<std::vector<std::uintptr_t>>& inputs,
+               const std::vector<std::vector<std::uintptr_t>>& collections)
     {
-        if (capacities.size() != 8) refuse("expected eight capacities");
+        if (capacities.size() != 8 + collections.size())
+            refuse("expected eight capacities and one per collection");
+        const SpecInputs spec_inputs = spec_inputs_of(m_encoder->schema().spec().get(), inputs);
+        const SpecCollections spec_collections =
+            spec_collections_of(collections, std::vector<u64>(capacities.begin() + 8, capacities.end()));
         auto in = input_of(rows_of(ring), m_encoder->table().numeric_words());
         in.graphs_device = ptr<const u64>(status) + 1;
         in.row_start = ptr<const u64>(status);
@@ -492,6 +518,7 @@ public:
                              numeric(), {capacities[6], capacities[7]});
         out.graphs = ptr<u64>(graphs);
         out.zero_unused = zero_unused;
+        bind_spec(in, out, spec_inputs, &spec_collections);
         nb::gil_scoped_release release;
         const auto slot = slot_of(stream);
         std::lock_guard lock(slot->mutex);
@@ -681,21 +708,8 @@ public:
             if (outputs.size() < k_output_fields + 1)
                 refuse("expected the output graph extent and " + std::to_string(k_output_fields) + " output fields");
             const encoding::BatchShape caps{outputs.front(), sizes.entities, sizes.args, sizes.targets, sizes.history, n};
-            std::vector<std::vector<std::uintptr_t>> collections;
-            if (K)
-            {
-                const encoding::SpecProgram& program = *m_device_encoder->schema().spec();
-                usize at = 1 + k_output_fields;
-                for (usize k = 0; k < K; ++k)
-                {
-                    const usize width = 2 + program.collections[k].fields.size();
-                    if (outputs.size() < at + width)
-                        refuse("expected the arrays of every collection of the definition");
-                    collections.emplace_back(outputs.begin() + static_cast<std::ptrdiff_t>(at),
-                                             outputs.begin() + static_cast<std::ptrdiff_t>(at + width));
-                    at += width;
-                }
-            }
+            const std::vector<std::vector<std::uintptr_t>> collections =
+                collection_arrays(K ? m_device_encoder->schema().spec().get() : nullptr, outputs, 1 + k_output_fields);
             outputs.resize(1 + k_output_fields);
             outputs.erase(outputs.begin());
             cuda::DeviceOutput out = output_of(outputs, caps, numeric(), {statics.instances, statics.args});
@@ -761,15 +775,22 @@ private:
 class DeviceCollatorHandle
 {
 public:
+    /// `collections`: per batch the arrays of each collection of the definition (offsets, entity, fields), empty for a
+    /// schema without collections.
     DeviceCollatorHandle(const std::vector<nb::handle>& encoders, int device, std::intptr_t stream,
-                         const std::vector<std::vector<std::uintptr_t>>& inputs, const std::vector<std::vector<u64>>& shapes)
+                         const std::vector<std::vector<std::uintptr_t>>& inputs, const std::vector<std::vector<u64>>& shapes,
+                         const std::vector<std::vector<std::vector<std::uintptr_t>>>& collections)
         : m_device(device), m_stream(cuda_stream(stream))
     {
-        if (inputs.size() != shapes.size() || inputs.size() != encoders.size() || encoders.empty())
-            refuse("collation needs one encoder and one graph count per batch");
+        if (inputs.size() != shapes.size() || inputs.size() != encoders.size() || inputs.size() != collections.size() ||
+            encoders.empty())
+            refuse("collation needs one encoder, one graph count and the collections of each batch");
         m_context = table_device_context(nb::getattr(encoders.front(), "table"), nb::none(), device);
         m_numeric = flat_encoder_of(encoders.front())->schema().stores_numeric_values();
+        m_program = collections_program(flat_encoder_of(encoders.front())->schema());
         std::vector<cuda::DeviceCollationBatch> batches;
+        std::vector<SpecCollections> sources;  // the collection arrays of each batch, read by the construction
+        sources.reserve(inputs.size());
         for (usize i = 0; i < inputs.size(); ++i)
         {
             const auto output = output_of(inputs[i], {}, m_numeric);
@@ -777,6 +798,16 @@ public:
             auto batch = cuda::collation_batch(*flat_encoder_of(encoders[i]), output.arrays, output.sizes, shapes[i][0]);
             batch.static_capacities = {shapes[i][1], shapes[i][2]};
             batch.static_sizes = output.static_sizes;
+            if (batch.program)
+            {
+                if (collections[i].size() != batch.program->collections.size())
+                    refuse("expected the arrays of every collection of the definition");
+                for (usize k = 0; k < collections[i].size(); ++k)
+                    if (collections[i][k].size() != 2 + batch.program->collections[k].fields.size())
+                        refuse("expected the offsets, entity and fields of every collection of the definition");
+                sources.push_back(spec_collections_of(collections[i], std::vector<u64>(collections[i].size(), 0)));
+                batch.arrays.collections = sources.back().buffers.data();
+            }
             batches.push_back(batch);
         }
         m_shared = batches.front().shared_statics;
@@ -784,46 +815,76 @@ public:
         m_collator = std::make_unique<cuda::DeviceCollator>(m_context, std::move(batches), m_stream);
     }
     u64 scratch_bytes() const { return m_collator->scratch_bytes(); }
+    /// `capacities`: the eight of a batch, then one per collection of the definition; `collections`: the output arrays
+    /// of each collection (offsets, entity, fields).
     void encode(const std::vector<std::uintptr_t>& outputs, const std::vector<u64>& capacities,
-                std::uintptr_t scratch, u64 bytes)
+                std::uintptr_t scratch, u64 bytes, const std::vector<std::vector<std::uintptr_t>>& collections)
     {
-        if (capacities.size() != 8) refuse("expected eight capacities");
+        const usize K = collections_of();
+        if (capacities.size() != 8 + K) refuse("expected eight capacities and one per collection");
         auto out = output_of(outputs, {capacities[0], capacities[1], capacities[2], capacities[3], capacities[4], capacities[5]},
                              numeric(), {capacities[6], capacities[7]});
         out.zero_unused = true;
+        const SpecCollections spec_collections =
+            spec_collections_of(collections, std::vector<u64>(capacities.begin() + 8, capacities.end()));
+        bind_spec_collections(out, spec_collections);
         nb::gil_scoped_release release;
         m_collator->encode(ptr<void>(scratch), bytes, out);
     }
-    void encode_exact(std::uintptr_t scratch, u64 bytes, const CollatedAllocation& allocate)
+    /// Counts, waits once for the sizes, and calls `allocate` (ExactAllocation) for the output pointers and the arrays
+    /// of each collection, then fills them.
+    void encode_exact(std::uintptr_t scratch, u64 bytes, const ExactAllocation& allocate)
     {
         nb::gil_scoped_release release;
         std::lock_guard lock(m_mutex);
         cuda::DeviceGuard guard(m_device);
         if (capturing(m_device, m_stream)) refuse("exact collation cannot be captured: pass capacities");
+        // the size words of a count: the batch's, one per collection, the numeric size and the static sizes
+        const usize K = collections_of();
+        const u64 counted_bytes = sizeof(CountedSizes) + 8 * K;
         if (!m_sizes)
         {
-            m_sizes = std::make_unique<cuda::DeviceBuffer>(m_context, sizeof(CountedSizes), m_stream);
-            m_staging = m_context->lease_pinned(1, sizeof(CountedSizes));
+            m_sizes = std::make_unique<cuda::DeviceBuffer>(m_context, counted_bytes, m_stream);
+            m_staging = m_context->lease_pinned(1, counted_bytes);
         }
         auto* sizes = static_cast<encoding::FlatSizes*>(m_sizes->data());
-        m_collator->count(ptr<void>(scratch), bytes, sizes, reinterpret_cast<u64*>(sizes + 1),
-                          m_shared ? &static_cast<CountedSizes*>(m_sizes->data())->statics : nullptr);
-        cuda::check(cudaMemcpyAsync(m_staging.data(0), sizes, sizeof(CountedSizes), cudaMemcpyDeviceToHost, m_stream), "copy collated sizes");
+        auto* words = reinterpret_cast<u64*>(sizes);
+        m_collator->count(ptr<void>(scratch), bytes, sizes, words + 6 + K,
+                          m_shared ? reinterpret_cast<encoding::StaticSizes*>(words + 7 + K) : nullptr);
+        cuda::check(cudaMemcpyAsync(m_staging.data(0), sizes, counted_bytes, cudaMemcpyDeviceToHost, m_stream),
+                    "copy collated sizes");
         cuda::check(cudaStreamSynchronize(m_stream), "wait for collated sizes");
-        const auto& counts = *static_cast<const CountedSizes*>(m_staging.data(0));
-        const auto counted = counts.flat;
-        const u64 n = counts.numeric;
-        const auto statics = m_shared ? counts.statics : encoding::StaticSizes{};
-        const auto outputs = allocate(counted.entities, counted.tuples, counted.args, counted.targets, counted.history, n,
-                                      counted.overflow, statics.instances, statics.tuples, statics.args);
+        const auto* counts = static_cast<const u64*>(m_staging.data(0));
+        const auto counted = *static_cast<const encoding::FlatSizes*>(m_staging.data(0));
+        const u64 n = counts[6 + K];
+        const auto statics =
+            m_shared ? encoding::StaticSizes{counts[7 + K], counts[8 + K], counts[9 + K]} : encoding::StaticSizes{};
+        std::vector<u64> entities(counts + 6, counts + 6 + K);
+        std::vector<std::uintptr_t> outputs =
+            allocate(counted.entities, counted.tuples, counted.args, counted.targets, counted.history, n,
+                     counted.overflow, statics.instances, statics.tuples, statics.args, entities);
+        const std::vector<std::vector<std::uintptr_t>> collections =
+            collection_arrays(m_program, outputs, k_output_fields);
+        outputs.resize(std::min<usize>(outputs.size(), k_output_fields));
         auto out = output_of(outputs, {m_collator->graphs(), counted.entities, counted.args, counted.targets,
                                        counted.history, n}, m_numeric, {statics.instances, statics.args});
         out.sizes = sizes;
+        const SpecCollections spec_collections = spec_collections_of(collections, entities);
+        bind_spec_collections(out, spec_collections);
         m_collator->fill(ptr<void>(scratch), bytes, out);
     }
 private:
     bool numeric() const { return m_numeric; }
+    usize collections_of() const { return m_program ? m_program->collections.size() : 0; }
+    static void bind_spec_collections(cuda::DeviceOutput& out, const SpecCollections& collections)
+    {
+        if (collections.buffers.empty())
+            return;
+        out.arrays.collections = collections.buffers.data();
+        out.collection_capacities = collections.capacities.data();
+    }
     bool m_numeric = false;
+    const encoding::SpecProgram* m_program = nullptr;  // the definition, if it has collections
     int m_device;
     bool m_shared = false;
     cudaStream_t m_stream;
@@ -873,7 +934,10 @@ void bind_encoding_device(nb::module_& parent)
              "Empties the ring and clears its overflow flag on the stream.")
         .def("flush", &DeviceEncoderHandle::flush, "stream"_a, "ring"_a, "status"_a, "outputs"_a,
              "capacities"_a, "graphs"_a, "scratch"_a, "bytes"_a, "zero_unused"_a = false,
-             "Encodes the live ring and empties it on the stream.")
+             "inputs"_a = std::vector<std::vector<std::uintptr_t>>{},
+             "collections"_a = std::vector<std::vector<std::uintptr_t>>{},
+             "Encodes the live ring and empties it on the stream (`inputs`: the ring's arrays of a definition's inputs; "
+             "`collections`: the output arrays of its collections, whose capacities follow the eight).")
         .def("reserve", &DeviceEncoderHandle::reserve, "stream"_a, "graphs"_a,
              "Makes the workspace of `stream` (a cudaStream_t, 0: the default stream) hold at least `graphs` graphs. "
              "Not during a capture.")
@@ -908,11 +972,13 @@ void bind_encoding_device(nb::module_& parent)
 
     nb::class_<DeviceCollatorHandle>(module, "DeviceCollator", "An uploaded list of device batch views.")
         .def("__init__", [](DeviceCollatorHandle* self, const std::vector<nb::handle>& encoders, int device, std::intptr_t stream,
-                            const std::vector<std::vector<std::uintptr_t>>& inputs, const std::vector<std::vector<u64>>& shapes)
-             { new (self) DeviceCollatorHandle(encoders, device, stream, inputs, shapes); },
-             "encoders"_a, "device"_a, "stream"_a, "inputs"_a, "shapes"_a)
+                            const std::vector<std::vector<std::uintptr_t>>& inputs, const std::vector<std::vector<u64>>& shapes,
+                            const std::vector<std::vector<std::vector<std::uintptr_t>>>& collections)
+             { new (self) DeviceCollatorHandle(encoders, device, stream, inputs, shapes, collections); },
+             "encoders"_a, "device"_a, "stream"_a, "inputs"_a, "shapes"_a, "collections"_a)
         .def_prop_ro("scratch_bytes", &DeviceCollatorHandle::scratch_bytes)
-        .def("encode", &DeviceCollatorHandle::encode, "outputs"_a, "capacities"_a, "scratch"_a, "bytes"_a)
+        .def("encode", &DeviceCollatorHandle::encode, "outputs"_a, "capacities"_a, "scratch"_a, "bytes"_a,
+             "collections"_a)
         .def("encode_exact", &DeviceCollatorHandle::encode_exact, "scratch"_a, "bytes"_a, "allocate"_a);
 }
 }  // namespace mymyr::python
