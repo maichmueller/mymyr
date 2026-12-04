@@ -1,0 +1,391 @@
+#pragma once
+
+// The two passes of a flat call over the graphs of a pool member, shared by the encoder of native schemas
+// (encoder.cpp) and the executor of a schema's relation definition (encode_custom.cpp). The executor lives in its own
+// translation unit, so that the passes of native schemas are compiled without its code. Not part of the interface.
+
+#include "encode_pass.hpp"
+
+#include "mymyr/core/bitset.hpp"
+#include "mymyr/task/workspace.hpp"
+
+#include <algorithm>
+#include <string>
+#include <vector>
+
+namespace mymyr::encoding::detail
+{
+/// What the two passes of a flat call share.
+struct FlatPass
+{
+    const EncodeInput& in;
+    EncodeScratch::Impl& s;
+    const EncodingContext& context;
+    detail::ContextView view;
+    u64 graphs;
+    u32 members;
+    u32 R;
+    bool relation_major;
+    bool evaluate;  // the derived words of the rows are evaluated here, into s.derived
+    u64 starts_stride;  // the words of run starts of one graph: num_schemas + 1 with expansion rows, else 0
+    // the subgoal layers and history of the call, as the lanes read them
+    detail::LayerSource source = {in.subgoals, in.history, context.schema().options().history_max_steps.value_or(0),
+                                  in.subgoal_constants};
+    // some row may have subgoal layers or history steps
+    bool layered = source.layered();
+    // the batch stores the Simple graph, which follows the fill of each graph with its cells' counts
+    bool simple = context.schema().emits_simple();
+    // some lane beyond the relation arrays is present: the Simple graph or numeric rows. The passes are instantiated
+    // without these lanes for the batches without them, which are the hot ones.
+    bool lanes = simple || in.states.numeric_words != 0;
+    // the dtype of the batch's numeric values
+    NumericDtype numeric_dtype = context.schema().options().numeric_dtype;
+    detail::SimpleParams simple_params{R, context.schema().simple_max_arity(), context.schema().simple_constants()};
+    // a custom schema: its definition's cells, inputs and collections
+    bool custom = context.schema().custom();
+    const detail::SpecCall& call = s.call;
+
+    [[nodiscard]] u32 instance_of(u64 g) const noexcept { return in.task_ids ? static_cast<u32>(in.task_ids[g]) : 0; }
+
+    [[nodiscard]] SlotMapView map_of(u64 g) const noexcept
+    {
+        return in.slot_maps ? in.slot_maps[g] : SlotMapView{in.slot_map, in.slot_map_size};
+    }
+
+    [[nodiscard]] const u64* derived_of(u64 g, const detail::InstanceView& v) const noexcept
+    {
+        if (!detail::reads_derived(v, in.goal_pos != nullptr, in.goal_derived_pos != nullptr,
+                                   in.subgoals.layers != 0 && in.subgoals.derived_pos != nullptr))
+            return nullptr;
+        return in.derived ? in.derived + g * s.derived_stride : s.derived.get() + g * s.derived_stride;
+    }
+
+    /// What the lanes read for graph g of `instance`: the state row, its derived words (null if not needed) and the
+    /// goal masks of the row (null: the instance's goal).
+    /// Whether graph g has expansion rows.
+    [[nodiscard]] bool has_actions(u64 g) const noexcept
+    {
+        return in.actions && in.actions->offsets[g + 1] > in.actions->offsets[g];
+    }
+
+    /// The valid history steps of graph g, and how many of the newest of them are encoded.
+    [[nodiscard]] u32 history_used(u64 g) const noexcept { return detail::history_used(source, g); }
+
+    /// Whether graph g has constant literals (of its own goal, of its subgoal layers): its cells are a fixed list.
+    template<bool Layered>
+    [[nodiscard]] bool has_constants(u64 g) const noexcept
+    {
+        return (in.goal_pos && in.goal_constants.rows && detail::constant_rows(in.goal_constants, g).count != 0) ||
+               (Layered && in.subgoals.layers != 0 && in.subgoal_constants.rows &&
+                detail::constant_rows(in.subgoal_constants, g).count != 0);
+    }
+
+    /// The cells of graph g of `v`'s instance (detail::cell_list of its row).
+    template<bool Layered>
+    [[nodiscard]] detail::CellList cells_of(const detail::InstanceView& v, u64 g) const noexcept
+    {
+        if (!Layered)
+            return has_constants<false>(g) ? detail::cell_list(v, true, has_actions(g), false, false, true)
+                                           : detail::cell_list(v, in.goal_pos != nullptr, has_actions(g));
+        return detail::cell_list(v, in.goal_pos != nullptr, has_actions(g), in.subgoals.layers != 0,
+                                 history_used(g) != 0, has_constants<true>(g));
+    }
+
+    /// Gives `row` the subgoal layers and history steps of graph g, stored in `layers`, when it has any. Out of line:
+    /// rows without layers are the hot ones.
+    [[gnu::noinline]] void attach_layers(u64 g, detail::RowLayers& layers, detail::RowInput& row) const noexcept
+    {
+        if (detail::bind_layers(source, g, layers))
+            row.layers = &layers;
+    }
+
+    /// Computes the subgoal levels of a row that has subgoal layers, into `storage`; the state words, and so the
+    /// derived words of the row, are final. Out of line, like attach_layers.
+    [[gnu::noinline]] void bind_levels(const detail::InstanceView& v, const detail::RowInput& row,
+                                       detail::RowLayers& layers, std::vector<u64>& storage) const noexcept
+    {
+        if (layers.subgoals.layers == 0)
+            return;
+        storage.resize(detail::effective_layer_words(v, layers.subgoals));
+        detail::bind_levels(detail::SoloGroup{}, v, row, layers, storage.data());
+    }
+
+    /// The input of graph g; `layers` is the storage of its subgoal layers and history steps (the row refers to it iff
+    /// it has any). `Lanes`: the batch has numeric rows.
+    template<bool Layered, bool Lanes>
+    [[nodiscard]] detail::RowInput row_input(u64 g, const detail::InstanceView& v, u32* starts, u32* cursors,
+                                             detail::RowLayers& layers, std::vector<u64>& mapped) const
+    {
+        detail::RowInput row{in.states.row(g), derived_of(g, v)};
+        if (const SlotMapView map = map_of(g); map.data)
+        {
+            mapped.resize(v.words);
+            map_fluent_words(map, {row.atoms, in.states.words}, mapped,
+                             context.table().task(instance_of(g))->atoms().fluent_slots());
+            row.atoms = mapped.data();
+        }
+        if constexpr (Lanes)
+            if (in.states.numeric_words != 0)
+                row.numeric = in.states.row(g) + in.states.words;
+        if (in.goal_pos)
+        {
+            row.goal_pos = in.goal_pos + g * in.goal_stride;
+            row.goal_neg = in.goal_neg + g * in.goal_stride;
+        }
+        if (in.goal_derived_pos)
+        {
+            row.goal_derived_pos = in.goal_derived_pos + g * in.goal_derived_stride;
+            row.goal_derived_neg = in.goal_derived_neg + g * in.goal_derived_stride;
+        }
+        if (in.goal_pos && in.goal_constants.rows)
+            row.goal_constants = detail::constant_rows(in.goal_constants, g);
+        if (in.actions)
+        {
+            const rl::Expansion& x = *in.actions;
+            const u64 first = static_cast<u64>(x.offsets[g]);
+            row.actions = {x.schema + first,
+                           x.binding + first * x.label_width,
+                           x.parent ? x.parent + first : nullptr,
+                           x.label_width,
+                           static_cast<u32>(x.offsets[g + 1] - x.offsets[g]),
+                           g,
+                           starts,
+                           cursors,
+                           x.index ? x.index + first : nullptr};
+        }
+        if constexpr (Layered)
+            attach_layers(g, layers, row);
+        return row;
+    }
+
+    /// Whether the expansion rows of graph g are a slice of the expansion: ascending offsets inside the rows written.
+    [[nodiscard]] bool action_slice_valid(u64 g) const noexcept
+    {
+        const rl::Expansion& x = *in.actions;
+        return x.offsets[g] >= 0 && x.offsets[g] <= x.offsets[g + 1] && static_cast<u64>(x.offsets[g + 1]) <= x.capacity;
+    }
+};
+
+/// Whether the subgoal layers or history steps of graph g cannot be encoded for its instance (`v`): a history count
+/// outside [0, H], or masks narrower than the instance. The first graph of each kind is recorded in the member.
+[[gnu::noinline]] inline bool refuse_layers(const FlatPass& p, Member& m, const detail::InstanceView& v, u64 g)
+{
+    switch (detail::layer_validity(v, p.source, g))
+    {
+        case detail::LayerValidity::Valid: return false;
+        case detail::LayerValidity::BadHistoryCount: m.bad_history_count = std::min(m.bad_history_count, g); break;
+        case detail::LayerValidity::NarrowSubgoals: m.narrow_subgoals = std::min(m.narrow_subgoals, g); break;
+        case detail::LayerValidity::NarrowHistory: m.narrow_history = std::min(m.narrow_history, g); break;
+        case detail::LayerValidity::BadHistoryAction:
+            m.bad_history_action = std::min(m.bad_history_action, g);
+            break;
+    }
+    return true;
+}
+
+/// The view of one instance, kept across the graphs of a range: consecutive graphs mostly share their instance.
+class InstanceViews
+{
+public:
+    explicit InstanceViews(const detail::ContextView& view) noexcept : m_view(view) {}
+
+    [[nodiscard]] const detail::InstanceView& of(u32 instance) noexcept
+    {
+        if (instance != m_instance)
+        {
+            m_v = detail::instance_view(m_view, instance);
+            m_instance = instance;
+        }
+        return m_v;
+    }
+
+private:
+    const detail::ContextView& m_view;
+    u32 m_instance = ~u32{0};
+    detail::InstanceView m_v{};
+};
+
+/// Whether an input of the call's definition cannot be read in graph g of instance `v` (detail::input_fault).
+inline bool refuse_inputs(const detail::SpecCall& call, const detail::InstanceView& v, u64 g)
+{
+    u64 row = 0;
+    u32 column = 0;
+    for (u32 k = 0; k < call.num_inputs; ++k)
+        if (detail::input_fault(call.inputs[k], v, g, row, column) != detail::InputFault::Valid)
+            return true;
+    return false;
+}
+
+/// Pass one of a member: validates its graphs, evaluates their derived words, counts them, and (relation-major) tallies
+/// the tuples per relation. An invalid graph is recorded by kind and counts as empty. `Custom`: the schema binds a
+/// definition, whose inputs are checked before anything is read from them and whose custom cells and collections are
+/// counted beside the native cells.
+template<bool Layered, bool Lanes, bool Custom = false>
+void count_range(const FlatPass& p, u32 t)
+{
+    const auto [lo, hi] = ThreadPool::slice(p.graphs, t, p.members);
+    const rl::TaskTable& table = p.context.table();
+    Member& m = p.s.members[t];
+    m.totals.assign(hi - lo, detail::GraphTotals{});
+    m.entities = m.tuples = m.args = m.targets = m.history = m.numeric = 0;
+    m.bad_id = m.narrow = m.bad_bits = m.narrow_goal = m.bad_goal_bits = m.bad_constants = k_none;
+    m.narrow_subgoals = m.bad_subgoal_bits = m.narrow_history = m.bad_history_bits = m.bad_history_count = k_none;
+    m.bad_history_action = k_none;
+    m.bad_slice = m.bad_action_order = m.bad_action_label = m.omitted = k_none;
+    m.virtual_scratch.resize(p.view.num_virtual);
+    const bool keep_counts = Custom || p.relation_major || p.view.num_virtual != 0 || p.layered || p.simple;
+    if constexpr (Custom)
+    {
+        m.custom_counts.clear();
+        m.custom_totals.assign(hi - lo, detail::CustomTotals{0, 0, 0});
+        m.collection_totals.assign(p.call.num_collections, 0);
+        m.bad_input = k_none;
+    }
+    if (p.starts_stride)
+    {
+        m.action_starts.resize((hi - lo) * p.starts_stride);
+        m.action_cursors.resize(p.view.num_schemas);
+    }
+    if (p.relation_major)
+        m.tally.assign(p.R, 0);
+    m.cell_counts.clear();
+    InstanceViews views(p.view);
+    for (u64 g = lo; g < hi; ++g)
+    {
+        const i32 id = p.in.task_ids ? p.in.task_ids[g] : 0;
+        if (id < 0 || static_cast<u32>(id) >= p.view.num_instances)
+        {
+            m.bad_id = std::min(m.bad_id, g);
+            continue;
+        }
+        const u32 instance = static_cast<u32>(id);
+        const detail::InstanceView& v = views.of(instance);
+        if (const auto validity = detail::row_validity(v, p.map_of(g).data ? v.words : p.in.states.words,
+                                                       p.in.goal_pos != nullptr, p.in.goal_words,
+                                                       p.in.goal_derived_pos != nullptr, p.in.goal_derived_words);
+            validity != detail::RowValidity::Valid)
+        {
+            u64& bad = validity == detail::RowValidity::NarrowState ? m.narrow : m.narrow_goal;
+            bad = std::min(bad, g);
+            continue;
+        }
+        if (p.in.actions && !p.action_slice_valid(g))
+        {
+            m.bad_slice = std::min(m.bad_slice, g);
+            continue;
+        }
+        if (Layered && refuse_layers(p, m, v, g))
+            continue;
+        if constexpr (Custom)
+            if (refuse_inputs(p.call, v, g))
+            {
+                m.bad_input = std::min(m.bad_input, g);
+                continue;
+            }
+        detail::RowLayers layers;
+        const detail::RowInput input = p.row_input<Layered, Lanes>(
+            g, v, p.starts_stride ? m.action_starts.data() + (g - lo) * p.starts_stride : nullptr,
+            m.action_cursors.data(), layers, m.mapped_state);
+        const u64* row = input.atoms;
+        const u64* derived = input.derived;
+        if (derived && p.evaluate)
+        {
+            u64* dst = p.s.derived.get() + g * p.s.derived_stride;
+            std::fill_n(dst, p.s.derived_stride, u64{0});
+            if (!detail::has_foreign_atom_bits(v, row))  // the row is refused after the pass
+            {
+                const Task& task = *table.instance(instance).task;
+                const WorkspaceLease workspace = task.workspace();
+                auto& engine = workspace->engine();
+                engine.set_state(row, v.words);
+                engine.set_numeric(input.numeric);
+                engine.build_view();
+                workspace->axioms().evaluate();
+                std::copy_n(engine.derived(), bits::words_for(task.atoms().derived_slots()), dst);
+            }
+        }
+        if (Layered && input.layers)
+            p.bind_levels(v, input, layers, m.effective);
+        const detail::CellList cells = detail::cell_list<Layered>(v, input);
+        u32* cell_counts = nullptr;
+        if (keep_counts)
+        {
+            const usize at = m.cell_counts.size();
+            m.cell_counts.resize(at + cells.count);
+            cell_counts = m.cell_counts.data() + at;
+        }
+        detail::GraphTotals& totals = m.totals[g - lo];
+        totals = detail::count_graph<Layered>(v, input, cell_counts, m.virtual_scratch.data());
+        if (totals.flags & (detail::k_graph_bad_row | detail::k_graph_bad_goal | detail::k_graph_bad_action_order |
+                            detail::k_graph_bad_action_label | detail::k_graph_bad_layers |
+                            detail::k_graph_bad_history | detail::k_graph_bad_constants |
+                            detail::k_graph_omitted_literal))
+        {
+            if (totals.flags & detail::k_graph_bad_row)
+                m.bad_bits = std::min(m.bad_bits, g);
+            else if (totals.flags & detail::k_graph_bad_goal)
+                m.bad_goal_bits = std::min(m.bad_goal_bits, g);
+            else if (totals.flags & detail::k_graph_bad_constants)
+                m.bad_constants = std::min(m.bad_constants, g);
+            else if (totals.flags & detail::k_graph_bad_layers)
+                m.bad_subgoal_bits = std::min(m.bad_subgoal_bits, g);
+            else if (totals.flags & detail::k_graph_bad_history)
+                m.bad_history_bits = std::min(m.bad_history_bits, g);
+            else if (totals.flags & detail::k_graph_bad_action_label)
+                m.bad_action_label = std::min(m.bad_action_label, g);
+            else if (totals.flags & detail::k_graph_omitted_literal)
+            {
+                if (g < m.omitted)
+                {
+                    m.omitted = g;
+                    m.omitted_fault = detail::omitted_input_fault(p.context, instance, input, "row " + std::to_string(g));
+                }
+            }
+            else
+                m.bad_action_order = std::min(m.bad_action_order, g);
+            continue;
+        }
+        m.entities += totals.entities;
+        m.tuples += totals.tuples;
+        m.args += totals.args;
+        m.targets += totals.targets;
+        m.history += totals.history_steps;
+        if constexpr (Lanes)
+            m.numeric += detail::numeric_slot_count(v);
+        if (p.relation_major)
+            for (u32 i = 0; i < cells.count; ++i)
+                m.tally[cells.cells[i].relation] += cell_counts[i];
+        if constexpr (Custom)
+        {
+            const detail::CustomCells custom = detail::custom_cells(p.call.custom, instance);
+            const usize at = m.custom_counts.size();
+            m.custom_counts.resize(at + custom.count);
+            const detail::CustomTotals sizes =
+                detail::count_custom_cells(p.call, instance, input, g, m.custom_counts.data() + at);
+            m.custom_totals[g - lo] = sizes;
+            m.entities = detail::add_saturated(m.entities, sizes.entities);
+            m.tuples = detail::add_saturated(m.tuples, sizes.tuples);
+            m.args = detail::add_saturated(m.args, sizes.args);
+            for (u32 k = 0; k < p.call.num_collections; ++k)
+                m.collection_totals[k] += detail::sequence_window(p.call.inputs[p.call.collections[k].input], g).used;
+            if (p.relation_major)
+                for (u32 i = 0; i < custom.count; ++i)
+                    m.tally[custom.cells[i].relation] += m.custom_counts[at + i];
+        }
+    }
+}
+
+/// The views of a custom schema's inputs and collections for a call (s.inputs, s.collections, s.call). Throws for an
+/// input list that is not the definition's, a missing required input and arrays that do not fit their input's kind.
+void bind_inputs(const EncodingContext& context, const EncodeInput& in, EncodeScratch::Impl& s);
+
+/// Why the inputs of graph g (of instance `v`) cannot be read: the first fault (input_fault) of the first input.
+std::string input_fault_text(const SpecProgram& program, const SpecCall& call, const InstanceView& v, u64 g);
+
+/// Pass one of member t for a custom schema: count_range with the definition's inputs, cells and collections.
+void count_custom_range(const FlatPass& p, u32 t);
+
+/// Pass two of a custom schema over the members of `pool`: each graph's native and custom cells in one traversal into
+/// the relation arrays of `work`, and the collections' entities and arrays of `out`.
+void fill_custom(const FlatPass& p, const FlatBuffers& work, const FlatBuffers& out, IndexType index, ThreadPool& pool);
+}  // namespace mymyr::encoding::detail
