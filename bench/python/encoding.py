@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 TASKS = {
     "blocks3": ("pddl/blocks", "smedium"),
     "blocks8": ("pddl/blocks", "probBLOCKS-8-0"),
+    "visitall": ("pddl/visitall", "test_problem"),
     "logistics6": ("pddl/logistics00", "probLOGISTICS-6-1"),
     "rovers-p05m": ("ipc/rovers-ipc/test", "p05-medium"),
     "childsnack-p05m": ("ipc/childsnack-ipc/test", "p05-medium"),

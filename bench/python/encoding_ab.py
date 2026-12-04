@@ -160,8 +160,9 @@ def _walk_rows(source, count, seed, depth=64, patience=100):
 def make_inputs(workload, context):
     """The arrays of a legacy workload: `rows` u64 [N, W] (distinct walk states of every task of the table, interleaved
     and shuffled, tiled to N), `task_ids`, and as asked a history of H steps per row (masks of atoms of other walk
-    states, dt counting down to 0, counts H, H-1 and H-2 in turn, actions from the rows' expansions), row goals and
-    the rows' derived words."""
+    states: the atoms two states share and those of a third that they lack, or with `"history_masks": "dense"` the
+    atoms of one state and those of another that it lacks; dt counting down to 0, counts H, H-1 and H-2 in turn,
+    actions from the rows' expansions), row goals and the rows' derived words."""
     import numpy as np
     from mymyr import rl
 
@@ -186,8 +187,12 @@ def make_inputs(workload, context):
         other = lambda shift: base[(pick[:, None] + shift[None, :]) % len(base)]
         same_task = lambda shift: base_ids[(pick[:, None] + shift[None, :]) % len(base)] == base_ids[pick][:, None]
         h = np.arange(steps)
-        pos = other(h + 1) & other(h + 2)
-        neg = other(2 * h + 3) & ~pos
+        if workload.get("history_masks", "sparse") == "dense":
+            pos = other(h + 1)
+            neg = other(h + 2) & ~pos
+        else:
+            pos = other(h + 1) & other(h + 2)
+            neg = other(2 * h + 3) & ~pos
         keep = same_task(h + 1) & same_task(h + 2) & same_task(2 * h + 3)
         pos[~keep] = 0
         neg[~keep] = 0
@@ -690,8 +695,8 @@ class Run:
         """The inputs of `workload`, made once and read by both sides. A process of the baseline's environment of
         its own makes them, so that the two timed workers have the same history (making the inputs grows a
         process's heap, and a worker that made them times large batches faster than one that did not)."""
-        fields = {k: workload.get(k) for k in ("task", "rows", "distinct", "seed", "history", "goals", "derived",
-                                               "inputs")}
+        fields = {k: workload.get(k) for k in ("task", "rows", "distinct", "seed", "history", "history_masks",
+                                               "goals", "derived", "inputs")}
         fields["history_actions"] = bool(workload.get("options", {}).get("history_actions"))
         key = json.dumps(fields, sort_keys=True)
         if key not in self.inputs:
