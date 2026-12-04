@@ -271,6 +271,80 @@ def test_host_rollout_across_domains(suite):
     assert seen["done"] and seen["wrapped"], seen
 
 
+# ---------------------------------------------------------------------------------------------- encoding
+
+
+def explicit_inputs(spec, snapshot, capacity, words):
+    """The oracle's ``snapshot`` as plain arrays of the definition's inputs: the previous words uint64 [N, words] and
+    the trace oldest first (``{'count': count, field: [N, capacity]}``, no head)."""
+    n = len(snapshot)
+    previous = np.zeros((n, words), np.uint64)
+    count = np.zeros(n, np.int32)
+    fields = {name: np.zeros((n, capacity), np.int32) for name in ("age", "clock", "stamp")}
+    for k, (prev, items, executed) in enumerate(snapshot):
+        previous[k, : len(prev)] = prev
+        count[k] = len(items)
+        for j, item in enumerate(items):
+            fields["clock"][k, j] = item.clock
+            fields["age"][k, j] = executed - item.clock
+            fields["stamp"][k, j] = item.timestamp
+    return {spec.input["previous"]: previous, spec.input["trace"]: {"count": count, **fields}}
+
+
+def assert_same_batch(got, want):
+    """Two FlatBatches hold the same scalars and arrays (on the host)."""
+    a, b = got.as_dict(framework="numpy"), want.as_dict(framework="numpy")
+    assert a.keys() == b.keys()
+    for key, value in a.items():
+        if isinstance(value, np.ndarray):
+            np.testing.assert_array_equal(value, b[key], err_msg=key)
+        else:
+            assert value == b[key], key
+
+
+def encode_rollout(table, providers, steps, capacity, seed, observe):
+    """A CpuEnvPool rollout with HostInputs that hands every observation (the final ones too) to ``observe(arrays,
+    snapshot, rows, task_ids)``: the providers' arrays and the oracle's snapshot of the same window."""
+    n = 6
+    pool = rl.CpuEnvPool(table, n, seed=seed, max_steps=7, sampler=None)
+    inputs = rl.HostInputs(providers, num_envs=n, words=table.words, label_width=pool.label_width, autoreset=True)
+    oracle = Oracle(n, capacity, True)
+    rng = np.random.default_rng(seed)
+    batch = pool.reset(task_ids=rng.integers(0, len(table), n).astype(np.int32))
+    inputs.reset(batch)
+    words = lambda b: np.asarray(b.states)[:, : table.words].copy()  # noqa: E731
+    oracle.reset(range(n), words(batch))
+    observe(inputs.arrays(), oracle.snapshot(range(n)), words(batch), np.asarray(batch.task_ids))
+    for _ in range(steps):
+        pre, pre_steps = words(batch), np.asarray(batch.steps).copy()
+        batch = pool.step(actions=rng.integers(-1, 6, n))
+        final = inputs.step(batch)
+        done = np.asarray(batch.terminated) | np.asarray(batch.truncated)
+        expected = oracle.step(list(range(n)), pre, pre_steps, np.asarray(batch.schema), np.asarray(batch.binding),
+                               done, words(batch))
+        observe(final, expected, words(batch), np.asarray(batch.task_ids))
+        observe(inputs.arrays(), oracle.snapshot(range(n)), words(batch), np.asarray(batch.task_ids))
+
+
+def test_host_providers_encode_like_explicit_arrays(table):
+    """An encoder reads the providers' arrays (the previous words, the trace's ring as a SequenceRing) as it reads the
+    oracle's plain arrays of the same window, oldest first: every observation and every final one, with rings that
+    wrap and windows longer than the definition's keep_last."""
+    spec, providers = definition(capacity=3)
+    encoder = encoding.FlatRelationEncoder(table, spec=spec)
+    seen = dict(wrapped=0, items=0)
+
+    def observe(arrays, snapshot, rows, task_ids):
+        got = encoder.encode(rows, task_ids, inputs=rl._inputs.encoder_inputs(encoder, arrays))
+        want = encoder.encode(rows, task_ids, inputs=explicit_inputs(spec, snapshot, 3, table.words))
+        assert_same_batch(got, want)
+        seen["wrapped"] += int((np.asarray(arrays["trace"].head) > 0).sum())
+        seen["items"] += sum(len(graph["entity"]) for graph in got.collection("step").decode())
+
+    encode_rollout(table, providers, 30, 3, 5, observe)
+    assert seen["wrapped"] and seen["items"], seen
+
+
 def test_host_external_inputs_are_the_callers_arrays(table):
     spec, providers = definition(external=True)
     candidates = spec.input["candidates"]

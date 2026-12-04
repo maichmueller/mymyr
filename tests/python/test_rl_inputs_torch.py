@@ -146,6 +146,43 @@ def test_refusals(table):
         rt.BatchedEnv(table, 2, obs_inputs=candidate_providers)
 
 
+def test_cpu_observations_encode_the_providers_arrays(table):
+    """A CPU BatchedEnv with an observation encoder of the providers' definition: every observation and every final
+    observation equals the encoding of the same rows with the oracle's plain arrays of the window (oldest first), with
+    rings that wrap past the definition's keep_last."""
+    from mymyr import encoding
+    from test_rl_inputs import assert_same_batch, explicit_inputs
+
+    capacity, n = 3, 8
+    spec, providers = definition(capacity=capacity)
+    encoder = encoding.FlatRelationEncoder(table, spec=spec)
+    # the instances whose initial states are not goals
+    env = rt.BatchedEnv(table, n, device=torch.device("cpu"), seed=4, sampler=None, max_steps=8, observation=encoder,
+                        obs_inputs=providers, task_ids=np.arange(n, dtype=np.int32) % 2)
+    oracle = Oracle(n, capacity, True)
+    oracle.reset(range(n), words_of(env, env.states))
+
+    def explicit(snapshot, states, task_ids):
+        return encoder.encode(states, task_ids, inputs=explicit_inputs(spec, snapshot, capacity, env.words))
+
+    obs = env.observation()
+    assert_same_batch(obs.encoding, explicit(oracle.snapshot(range(n)), obs.states, obs.task_ids))
+    rng = np.random.default_rng(4)
+    wrapped = items = 0
+    for _ in range(40):
+        pre, pre_steps = words_of(env, env.states), env.steps.numpy().copy()
+        task_ids = env.task_ids.clone()
+        r = env.step(torch.as_tensor(rng.integers(-1, 6, n)))
+        done = (r.terminated | r.truncated).numpy()
+        expected = oracle.step(list(range(n)), pre, pre_steps, r.schema.numpy(), r.binding.numpy(), done,
+                               words_of(env, env.states))
+        assert_same_batch(r.final_obs, explicit(expected, r.final_states, task_ids))
+        assert_same_batch(r.obs, explicit(oracle.snapshot(range(n)), r.states, r.task_ids))
+        wrapped += int((r.inputs["trace"].head > 0).sum())
+        items += sum(len(graph["entity"]) for graph in r.obs.collection("step").decode())
+    assert wrapped and items
+
+
 def windows(inputs):
     """The providers' arrays on the host with each ring's live items in logical order (what an encoder reads)."""
     host = lambda t: t.cpu().numpy()  # noqa: E731

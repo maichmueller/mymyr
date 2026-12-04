@@ -940,7 +940,10 @@ The graph mode builds observations with the native encoder (with `goal_derivatio
 `emit_counts=False` and `entity_arrays="auto"` by default; `graph_options=` passes other encoder options), so the
 arrays are the ones that [native encoding](encoding.md) documents. The space is a `Dict` of `Box` for the arrays of
 fixed length and of `Sequence(..., stack=True)` for the arrays whose length depends on the state, such as
-`relation_args`. A Gymnasium `Graph` space has nodes and binary edges, while the encoder's relations have any arity. It
+`relation_args`. With a relation definition (`graph_options={"spec": spec}`) it also holds each collection's
+`<name>_offsets` (a `Box`), `<name>_entity` (batch-global entity ids up to the encoder's `capacity_bounds` for the
+providers' capacities) and `<name>_<field>` (int32 values), and the batch's size words `sizes`. A Gymnasium `Graph`
+space has nodes and binary edges, while the encoder's relations have any arity. It
 supports the classical tasks of one domain. The bits mode gives a fixed-size vector for standard networks; slot `i` is
 atom slot `i` of the current instance, and the instances of a table number their atoms independently.
 
@@ -1411,6 +1414,18 @@ ring = inputs.arrays()["trace"]
 assert ring.count.tolist() == [3, 3, 0, 3]
 assert ring.logical(ring.fields["age"])[0, :3].tolist() == [3, 2, 1]
 assert inputs.nbytes_per_env == rl.bytes_per_env(inputs.attachments, walk.words, pool.label_width)
+
+# the encoder reads the ring as a SequenceRing, like the plain arrays of the window, oldest first
+encoder = encoding.FlatRelationEncoder(walk, spec=spec)
+rows, task_ids = np.asarray(batch.states)[:, : walk.words], np.asarray(batch.task_ids)
+words = inputs.arrays()["previous"]
+from_ring = encoder.encode(rows, task_ids, inputs={
+    previous: words, trace: encoding.SequenceRing(ring.count, ring.head, **ring.fields)})
+plain = encoder.encode(rows, task_ids, inputs={
+    previous: words, trace: {"count": ring.count, "age": ring.logical(ring.fields["age"])}})
+windows = from_ring.collection(step).decode()
+assert [g["age"].tolist() for g in windows] == [[3, 2, 1], [3, 2, 1], [], [3, 2, 1]]
+assert all((a["entity"] == b["entity"]).all() for a, b in zip(windows, plain.collection(step).decode()))
 ```
 
 ## A learning smoke example

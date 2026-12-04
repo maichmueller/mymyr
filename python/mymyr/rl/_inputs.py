@@ -508,12 +508,15 @@ def take_rows(inputs: Mapping[str, Any], rows: Any) -> dict[str, Any]:
 
 def encoder_inputs(encoder: Any, inputs: Mapping[str, Any]) -> dict[Any, Any]:
     """``inputs`` ({input name: arrays}, as the providers give them) in the form an encode call of ``encoder`` takes:
-    keyed by the input handles of its definition; a recorder's Trace as the ring form of its sequence."""
+    keyed by the input handles of its definition; a recorder's Trace as a ``mymyr.encoding.SequenceRing`` of its
+    count, head and fields (the encoder reads the logical window, oldest first)."""
+    from mymyr.encoding import SequenceRing
+
     spec = encoder.spec
     out: dict[Any, Any] = {}
     for name, value in inputs.items():
         if isinstance(value, Trace):
-            value = (value.count, value.fields, value.head)
+            value = SequenceRing(value.count, value.head, **value.fields)
         out[spec.input[name]] = value
     return out
 
