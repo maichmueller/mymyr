@@ -80,6 +80,12 @@ struct DeviceOutput
     /// remain on the device. FlatSizes::overflow also reports a static capacity or index overflow.
     encoding::StaticShape static_capacities{};
     encoding::StaticSizes* static_sizes = nullptr;
+    /// A custom schema with collections (EncodingSchema::custom): `arrays.collections` (a host array of one
+    /// CollectionBuffers per collection of its definition, with device arrays) and the capacity of each collection's
+    /// entity and field arrays (`collection_capacities`, host, one per collection). `sizes` then points at the
+    /// 6 + collections size words of encoding::write_size_words: the FlatSizes, then each collection's entities. A
+    /// collection past its capacity sets k_overflow_capacity.
+    const u64* collection_capacities = nullptr;
 };
 /// Device expansion labels. The offsets delimit one canonical (schema, binding) run per parent row; capacity bounds
 /// every label array, including unused capacity tails. Overflow is a device uint64 status word: bit 0 reports
@@ -205,6 +211,13 @@ struct DeviceEncodeInput
     const u64* dropped = nullptr;
     /// Numeric words following the atom words in each state row, at the table-wide atom width.
     u32 numeric_words = 0;
+    /// The inputs of a custom schema's definition, with the layouts and rules of encoding::EncodeInput::inputs: a host
+    /// array of one encoding::InputArrays per input (SpecProgram::inputs order) whose arrays are device memory. A
+    /// count outside [0, rows] or [0, items], an object outside its instance, a ring head outside [0, items) or words
+    /// narrower than the instance's or with a bit it does not have make the row invalid (k_overflow_input); the
+    /// device checks them on the stream before it computes an address from them. Not with a circular row view.
+    const encoding::InputArrays* inputs = nullptr;
+    u32 num_inputs = 0;
 };
 
 /// One valid batch to concatenate (cuda::collation_batch fills it from its encoder). Pointers name arrays in device

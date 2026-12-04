@@ -18,6 +18,7 @@
 #include "mymyr/core/types.hpp"
 #include "mymyr/encoding/buffers.hpp"
 #include "mymyr/cuda/encoding_types.hpp"
+#include "mymyr/encoding/detail/custom_cells.hpp"
 #include "mymyr/encoding/detail/lanes.hpp"
 
 #include <cuda_runtime_api.h>
@@ -117,6 +118,92 @@ struct EncodeParams
     u64 scan_tiles = 0;
 };
 
+/// The rows of the scanned array of a batch of `graphs` graphs, each opened by a zero: graph-major the entity, target,
+/// tuple and argument rows (G + 1 each), relation-major the entity and target rows and the cell row (G * R + 1); then
+/// with history the history row, with numeric relations the numeric row, and one row per collection of a definition
+/// (G + 1 each, its zero the collection's sentinel). The same rule sizes the scratch for the graph capacity on the host
+/// and places the rows of a live launch's live graphs on the device.
+struct ScanRows
+{
+    u64 history_at = 0;     // the first entry of the history row (0: none)
+    u64 numeric_at = 0;     // the first entry of the numeric row (0: none)
+    u64 collection_at = 0;  // the first entry of the first collection row (0: none)
+    u64 length = 0;         // the entries of the array
+};
+__host__ __device__ inline ScanRows scan_rows(u64 graphs, bool relation_major, u64 relations, bool history,
+                                              bool numeric, u64 collections)
+{
+    ScanRows rows;
+    u64 at = relation_major ? 2 * (graphs + 1) + graphs * relations + 1 : 4 * (graphs + 1);
+    if (history)
+    {
+        rows.history_at = at;
+        at += graphs + 1;
+    }
+    if (numeric)
+    {
+        rows.numeric_at = at;
+        at += graphs + 1;
+    }
+    if (collections)
+    {
+        rows.collection_at = at;
+        at += collections * (graphs + 1);
+    }
+    rows.length = at;
+    return rows;
+}
+
+/// The most inputs and collections a launch of a definition describes in its fixed parameters (every input has at
+/// least one array, every collection two).
+inline constexpr u32 k_custom_inputs = 64;
+inline constexpr u32 k_custom_collections = k_custom_inputs / 2;
+
+/// The fixed parameters of a launch of a custom schema (EncodingSchema::custom), beside EncodeParams: the bound
+/// definition on the device generation, the physical extents of the call's inputs, the capacities of its collections
+/// and where its arrays are in the address block (CustomBlock::address). The definition's inputs and collections are
+/// described by the generation (CustomView::inputs, ::collections); the block of each launch carries only the
+/// addresses, in this order: per input (definition order) a state-words input's words, an object-rows input's count
+/// and objects, a sequence's count, ring head and fields (in its field order); then per collection its offsets, entity
+/// ids and exported fields (in its field order). A missing optional input has null addresses.
+struct CustomFixed
+{
+    encoding::detail::CustomView custom;
+    u64 extent[k_custom_inputs]{};    // per input: its words W, rows K or items H
+    u64 stride[k_custom_inputs]{};    // per state-words input: the words from one row to the next
+    u64 capacity[k_custom_collections]{};  // per collection: the entries of its entity and field arrays
+    u64 shared_bytes = 0;             // the dynamic shared memory of the views a block builds (custom_shared_bytes)
+    u32 custom_counts = 0;            // the first entry of a graph's custom cell counts in the cell count scratch
+    u32 addresses = 0;                // the entries of CustomBlock::address in use
+};
+
+/// The extra addresses one launch passes by value: L = min(64, floor((4096 - align_up(sizeof fixed, alignof(void*))) /
+/// sizeof(void*))), the fixed part being the largest fixed parameters of a custom kernel (EncodeParams and
+/// CustomFixed). A definition with more input and collection arrays than L is refused (DeviceEncoder::check_schema).
+inline constexpr u64 k_parameter_budget = 4096;
+inline constexpr u64 k_custom_fixed_bytes =
+    (sizeof(EncodeParams) + sizeof(CustomFixed) + alignof(void*) - 1) / alignof(void*) * alignof(void*);
+inline constexpr u64 k_custom_address_room = (k_parameter_budget - k_custom_fixed_bytes) / sizeof(void*);
+inline constexpr u32 k_custom_addresses = static_cast<u32>(k_custom_address_room < 64 ? k_custom_address_room : 64);
+
+/// The address block of a custom launch, passed by value with its fixed parameters.
+struct CustomBlock
+{
+    CustomFixed fixed;
+    const void* address[k_custom_addresses]{};
+};
+static_assert(sizeof(EncodeParams) + sizeof(CustomBlock) <= k_parameter_budget,
+              "the parameters of a custom launch must fit the portable 4 KiB parameter budget");
+
+/// The dynamic shared memory of the views of a definition with `inputs` inputs (their `input_fields` fields) and
+/// `collections` collections (their `collection_fields` exported fields), which every block of a custom launch builds
+/// from its fixed parameters and addresses.
+[[nodiscard]] u64 custom_shared_bytes(u32 inputs, u32 input_fields, u32 collections, u32 collection_fields);
+
+/// Whether the kernels of a custom launch fit a block's shared memory (k_shared_limit) with the views of its inputs and
+/// collections (`views`: custom_shared_bytes) and a warp per graph.
+[[nodiscard]] bool custom_launch_fits(u32 virtual_nodes, u32 relations, bool relation_major, bool index64, u64 views);
+
 /// How a batch is launched.
 struct LaunchShape
 {
@@ -189,10 +276,15 @@ cudaError_t launch_horizon_instances(const EncodeParams& params, i32* instances,
 /// the input flag before the count (the axiom evaluation) enqueues it first and sets LaunchShape::cleared.
 cudaError_t launch_clear(const LaunchShape& shape, cudaStream_t stream);
 /// Enqueues the encoding on `stream`: a clear of the flags (and cell row), the count kernel, the scan and the fill kernel.
-cudaError_t launch_encode(const EncodeParams& params, const LaunchShape& shape, cudaStream_t stream);
+/// `custom` (a custom schema's launch, else null) runs the structured kernels with the definition's cells and
+/// collections.
+cudaError_t launch_encode(const EncodeParams& params, const LaunchShape& shape, cudaStream_t stream,
+                          const CustomBlock* custom = nullptr);
 /// The first half of the encoding: the clear, the count kernel and the scan, then a one-block kernel that writes the true
 /// sizes of the batch to `params.sizes` (the capacity flag against `params.capacities`).
-cudaError_t launch_count_sizes(const EncodeParams& params, const LaunchShape& shape, cudaStream_t stream);
+cudaError_t launch_count_sizes(const EncodeParams& params, const LaunchShape& shape, cudaStream_t stream,
+                               const CustomBlock* custom = nullptr);
 /// The second half: the fill kernel, over the scratch that launch_count_sizes left for the same rows.
-cudaError_t launch_fill(const EncodeParams& params, const LaunchShape& shape, cudaStream_t stream);
+cudaError_t launch_fill(const EncodeParams& params, const LaunchShape& shape, cudaStream_t stream,
+                        const CustomBlock* custom = nullptr);
 }  // namespace mymyr::cuda::detail

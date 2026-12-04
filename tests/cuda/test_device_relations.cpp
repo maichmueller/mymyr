@@ -1,0 +1,1259 @@
+// The device executor of relation definitions against the host executor, byte for byte: the worked row and randomized
+// batches of mixed instances with native and custom relations interleaved, in both layouts and index types, eager and
+// prepared; captured encodes replayed after in-place changes of their inputs; the capacity, index and input statuses;
+// collections of live row counts; the address limit of a launch; refreshes across the 32-bit totals; and definitions
+// over derived atoms. Every device array has slack after it, so a read past an input stays inside its buffer.
+
+#include "../cpp/encoding/matrix.hpp"
+#include "../cpp/encoding/relations_support.hpp"
+#include "../../cuda/src/encoding_kernels.hpp"
+#include "../../cuda/src/encoding_scratch.hpp"
+#include "mymyr/cuda/encoding.hpp"
+#include "mymyr/encoding/encoder.hpp"
+#include "mymyr/encoding/signature.hpp"
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <cstring>
+#include <exception>
+#include <map>
+#include <memory>
+#include <random>
+#include <string>
+#include <vector>
+
+using namespace mymyr;
+using namespace mymyr::test::relations;
+
+#define SKIP_WITHOUT_GPU()                                                                                             \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        if (cuda::device_count() == 0)                                                                                 \
+            GTEST_SKIP() << "no CUDA device";                                                                          \
+    } while (0)
+
+namespace
+{
+cuda::ContextPtr device_context()
+{
+    cuda::ContextOptions o;
+    o.max_bytes = u64{1} << 30;  // the GPU is shared
+    return cuda::DeviceContext::create(0, o);
+}
+
+/// The bytes after every device array.
+constexpr u64 k_slack = u64{1} << 16;
+
+// ------------------------------------------------------------------------------------------------ host calls
+
+/// One operand of a call: its bytes and its extents along the axes of its signature entry.
+struct Operand
+{
+    std::vector<std::byte> bytes;
+    std::vector<u64> extents;
+};
+using Operands = std::map<std::string, Operand>;
+
+template<class T>
+Operand operand(const T* data, std::vector<u64> extents)
+{
+    u64 n = 1;
+    for (const u64 e : extents)
+        n *= e;
+    Operand o;
+    o.extents = std::move(extents);
+    o.bytes.resize(n * sizeof(T));
+    if (n)
+        std::memcpy(o.bytes.data(), data, n * sizeof(T));
+    return o;
+}
+
+/// The operands of a host call by signature name: the states, task ids and derived words, and the definition's inputs.
+Operands operands_of(const EncodingSchema& schema, const EncodeInput& in)
+{
+    Operands out;
+    const u64 G = in.states.rows;
+    out["states"] = operand(in.states.data, {G, u64{in.states.words} + in.states.numeric_words});
+    if (in.task_ids)
+        out["task_ids"] = operand(in.task_ids, {G});
+    if (in.derived)
+        out["derived"] = operand(in.derived, {G, in.derived_stride});
+    if (!schema.spec())
+        return out;
+    const std::vector<SpecProgram::Input>& inputs = schema.spec()->inputs;
+    for (usize k = 0; k < inputs.size(); ++k)
+    {
+        const SpecProgram::Input& input = inputs[k];
+        const InputArrays& a = in.inputs[k];
+        switch (input.kind)
+        {
+        case InputKind::StateWords:
+            if (a.words)
+                out[input.name] = operand(a.words, {G, a.width});
+            break;
+        case InputKind::ObjectRows:
+            if (a.count)
+            {
+                out[input.name + ".count"] = operand(a.count, {G});
+                out[input.name + ".objects"] = operand(a.objects, {G, a.rows, input.arity});
+            }
+            break;
+        case InputKind::Sequence:
+            if (a.count)
+            {
+                out[input.name + ".count"] = operand(a.count, {G});
+                if (a.head)
+                    out[input.name + ".head"] = operand(a.head, {G});
+                for (usize f = 0; f < input.fields.size(); ++f)
+                    out[input.name + "." + input.fields[f].name] = operand(a.fields[f], {G, a.items});
+            }
+            break;
+        }
+    }
+    return out;
+}
+
+/// The capacities of the results: the batch's and each collection's.
+struct Capacities
+{
+    BatchShape shape;
+    std::vector<u64> collections;
+};
+
+/// The capacities of a host batch's true sizes (its size words), plus `extra` entries each.
+Capacities capacities_of(const rl::ArrayBundle& host, u64 extra = 0)
+{
+    const rl::ArrayInfo* info = host.find("sizes");
+    const auto* words = static_cast<const u64*>(host.data(*info));
+    Capacities c;
+    c.shape = {static_cast<u64>(host.scalar("num_graphs")), words[0] + extra, words[2] + extra, words[3] + extra,
+               words[4] + extra, 0};
+    for (u64 k = 6; k < info->elements(); ++k)
+        c.collections.push_back(words[k] + extra);
+    return c;
+}
+
+u64 dtype_bytes(const std::string& dtype)
+{
+    return dtype == "uint64" || dtype == "int64" || dtype == "float64" ? 8 : dtype == "uint8" ? 1 : 4;
+}
+
+/// The value of a symbolic result extent (a sum of products of symbols and constants) for capacities `c`.
+u64 extent_of(const std::string& symbol, const EncodingSchema& schema, const Capacities& c)
+{
+    u64 sum = 0;
+    usize at = 0;
+    while (at <= symbol.size())
+    {
+        const usize plus = std::min(symbol.find('+', at), symbol.size());
+        const std::string term = symbol.substr(at, plus - at);
+        u64 product = 1;
+        usize f = 0;
+        while (f <= term.size())
+        {
+            const usize star = std::min(term.find('*', f), term.size());
+            const std::string factor = term.substr(f, star - f);
+            u64 v = 0;
+            if (factor.find_first_not_of("0123456789") == std::string::npos)
+                v = std::stoull(factor);
+            else if (factor == "G")
+                v = c.shape.graphs;
+            else if (factor == "R")
+                v = schema.num_relations();
+            else if (factor == "E")
+                v = c.shape.entities;
+            else if (factor == "A")
+                v = c.shape.args;
+            else if (factor == "T")
+                v = c.shape.targets;
+            else if (factor == "S")
+                v = c.shape.history;
+            else if (factor == "N")
+                v = c.shape.numeric;
+            else if (factor.rfind("C[", 0) == 0)
+            {
+                const std::string name = factor.substr(2, factor.size() - 3);
+                for (usize k = 0; k < schema.spec()->collections.size(); ++k)
+                    if (schema.spec()->collections[k].name == name)
+                        v = c.collections[k];
+            }
+            else
+                ADD_FAILURE() << "the extent " << symbol;
+            product *= v;
+            f = star + 1;
+        }
+        sum += product;
+        at = plus + 1;
+    }
+    return sum;
+}
+
+// ------------------------------------------------------------------------------------------------ device calls
+
+cuda::DeviceBuffer upload(const cuda::ContextPtr& ctx, cudaStream_t stream, const std::vector<std::byte>& bytes)
+{
+    cuda::DeviceBuffer buffer(ctx, bytes.size() + k_slack, stream);
+    cuda::check(cudaMemsetAsync(buffer.data(), 0, buffer.size(), stream), "clear an operand");
+    if (!bytes.empty())
+        cuda::check(cudaMemcpyAsync(buffer.data(), bytes.data(), bytes.size(), cudaMemcpyHostToDevice, stream),
+                    "upload an operand");
+    return buffer;
+}
+
+/// The device arrays of one call in signature order: the operands uploaded (null: absent) and the results allocated
+/// for the capacities and cleared.
+struct Call
+{
+    std::vector<std::shared_ptr<cuda::DeviceBuffer>> operands, results;
+    std::vector<const void*> in;
+    std::vector<void*> out;
+    std::vector<u64> result_bytes;
+};
+
+Call device_call(const cuda::ContextPtr& ctx, cudaStream_t stream, const EncodingSchema& schema,
+                 const LogicalSignature& signature, const Operands& operands, const Capacities& caps)
+{
+    Call call;
+    for (const SignatureArray& a : signature.operands)
+    {
+        const auto it = operands.find(a.name);
+        if (it == operands.end())
+        {
+            call.operands.push_back(nullptr);
+            call.in.push_back(nullptr);
+            continue;
+        }
+        call.operands.push_back(std::make_shared<cuda::DeviceBuffer>(upload(ctx, stream, it->second.bytes)));
+        call.in.push_back(call.operands.back()->data());
+    }
+    for (const SignatureArray& r : signature.results)
+    {
+        u64 n = 1;
+        for (const std::string& e : r.extents)
+            n *= extent_of(e, schema, caps);
+        call.result_bytes.push_back(n * dtype_bytes(r.dtype));
+        call.results.push_back(std::make_shared<cuda::DeviceBuffer>(ctx, call.result_bytes.back() + k_slack, stream));
+        cuda::check(cudaMemsetAsync(call.results.back()->data(), 0, call.results.back()->size(), stream),
+                    "clear a result");
+        call.out.push_back(call.results.back()->data());
+    }
+    return call;
+}
+
+/// Writes new bytes into the operand `name` of a call in place.
+void rewrite(const Call& call, const LogicalSignature& signature, cudaStream_t stream, const std::string& name,
+             const Operand& o)
+{
+    for (usize i = 0; i < signature.operands.size(); ++i)
+        if (signature.operands[i].name == name)
+        {
+            ASSERT_LE(o.bytes.size(), call.operands[i]->size() - k_slack) << name;
+            cuda::check(cudaMemcpyAsync(call.operands[i]->data(), o.bytes.data(), o.bytes.size(),
+                                        cudaMemcpyHostToDevice, stream),
+                        "rewrite an operand");
+            return;
+        }
+    ADD_FAILURE() << "no operand " << name;
+}
+
+using Results = std::map<std::string, std::vector<std::byte>>;
+
+Results download(const Call& call, const LogicalSignature& signature, cudaStream_t stream)
+{
+    Results out;
+    for (usize i = 0; i < signature.results.size(); ++i)
+    {
+        std::vector<std::byte>& bytes = out[signature.results[i].name];
+        bytes.resize(call.result_bytes[i]);
+        if (!bytes.empty())
+            cuda::check(cudaMemcpyAsync(bytes.data(), call.out[i], bytes.size(), cudaMemcpyDeviceToHost, stream),
+                        "download a result");
+    }
+    cuda::check(cudaStreamSynchronize(stream), "download the results");
+    return out;
+}
+
+const u64* size_words(const Results& r) { return reinterpret_cast<const u64*>(r.at("sizes").data()); }
+
+/// Every array of the host batch equals the first bytes of the device result of its name.
+void expect_host_bytes(const rl::ArrayBundle& host, const Results& device)
+{
+    for (const rl::ArrayInfo& info : host.arrays())
+    {
+        const auto it = device.find(info.name.str());
+        ASSERT_NE(it, device.end()) << info.name;
+        const u64 bytes = info.elements() * rl::dtype_bytes(info.dtype);
+        ASSERT_LE(bytes, it->second.size()) << info.name;
+        EXPECT_EQ(std::memcmp(it->second.data(), host.data(info), bytes), 0) << info.name;
+    }
+}
+
+cuda::PreparedShape prepared_shape(const LogicalSignature& signature, const Operands& operands, u64 graphs,
+                                   const Capacities& caps)
+{
+    cuda::PreparedShape shape;
+    shape.graphs = graphs;
+    shape.capacities = caps.shape;
+    shape.collections = caps.collections;
+    for (const SignatureArray& a : signature.operands)
+    {
+        const auto it = operands.find(a.name);
+        shape.operands.push_back(it == operands.end() ? cuda::OperandShape{} : cuda::OperandShape{true, it->second.extents});
+    }
+    return shape;
+}
+
+/// The eager form of a call: its arrays bound by name to a DeviceEncodeInput and a DeviceOutput.
+struct Eager
+{
+    cuda::DeviceEncodeInput in;
+    cuda::DeviceOutput out;
+    std::vector<InputArrays> inputs;
+    std::vector<std::vector<const i32*>> input_fields;
+    std::vector<CollectionBuffers> collections;
+    std::vector<std::vector<i32*>> collection_fields;
+    std::vector<u64> capacities;
+};
+
+std::unique_ptr<Eager> eager_of(const EncodingSchema& schema, const LogicalSignature& signature,
+                                const Operands& operands, const Call& call, const Capacities& caps, u64 graphs,
+                                u32 numeric_words = 0)
+{
+    auto e = std::make_unique<Eager>();
+    const SpecProgram* program = schema.spec().get();
+    const usize n = program ? program->inputs.size() : 0, C = program ? program->collections.size() : 0;
+    e->inputs.resize(n);
+    e->input_fields.resize(n);
+    for (usize k = 0; k < n; ++k)
+        e->input_fields[k].resize(program->inputs[k].fields.size());
+    e->collections.resize(C);
+    e->collection_fields.resize(C);
+    for (usize k = 0; k < C; ++k)
+        e->collection_fields[k].resize(program->collections[k].fields.size());
+    cuda::DeviceEncodeInput& in = e->in;
+    in.graphs = graphs;
+    in.numeric_words = numeric_words;
+    for (usize i = 0; i < signature.operands.size(); ++i)
+    {
+        const std::string& name = signature.operands[i].name;
+        const void* p = call.in[i];
+        if (!p)
+            continue;
+        const std::vector<u64>& x = operands.at(name).extents;
+        const auto* words = static_cast<const u64*>(p);
+        const auto* ints = static_cast<const i32*>(p);
+        if (name == "states")
+        {
+            in.states = words;
+            in.state_stride = x[1];
+            in.state_words = static_cast<u32>(x[1] - numeric_words);
+        }
+        else if (name == "task_ids")
+            in.task_ids = ints;
+        else if (name == "derived")
+        {
+            in.derived = words;
+            in.derived_stride = x[1];
+        }
+        else
+            for (usize k = 0; k < n; ++k)
+            {
+                const SpecProgram::Input& input = program->inputs[k];
+                InputArrays& a = e->inputs[k];
+                if (name == input.name)
+                {
+                    a.words = words;
+                    a.width = static_cast<u32>(x[1]);
+                    a.stride = x[1];
+                }
+                else if (name == input.name + ".count")
+                    a.count = ints;
+                else if (name == input.name + ".objects")
+                {
+                    a.objects = ints;
+                    a.rows = x[1];
+                }
+                else if (name == input.name + ".head")
+                    a.head = ints;
+                else
+                    for (usize f = 0; f < input.fields.size(); ++f)
+                        if (name == input.name + "." + input.fields[f].name)
+                        {
+                            e->input_fields[k][f] = ints;
+                            a.fields = e->input_fields[k].data();
+                            a.items = x[1];
+                        }
+            }
+    }
+    for (usize k = 0; k < n; ++k)
+        if (program->inputs[k].kind == InputKind::Sequence && program->inputs[k].fields.empty() && e->inputs[k].count)
+            e->inputs[k].items = 0x7fffffffu;
+    if (n)
+    {
+        in.inputs = e->inputs.data();
+        in.num_inputs = static_cast<u32>(n);
+    }
+    cuda::DeviceOutput& out = e->out;
+    out.capacities = caps.shape;
+    FlatBuffers& o = out.arrays;
+    for (usize i = 0; i < signature.results.size(); ++i)
+    {
+        const std::string& name = signature.results[i].name;
+        void* p = call.out[i];
+#define MYMYR_BIND(field, type)                                                                                        \
+    if (name == #field)                                                                                                \
+    {                                                                                                                  \
+        o.field = static_cast<type>(p);                                                                                \
+        continue;                                                                                                      \
+    }
+        MYMYR_BIND(task_ids, i32*)
+        MYMYR_BIND(num_objects, void*)
+        MYMYR_BIND(entity_offsets, void*)
+        MYMYR_BIND(entity_role, u8*)
+        MYMYR_BIND(entity_ref, void*)
+        MYMYR_BIND(relation_counts, void*)
+        MYMYR_BIND(relation_offsets, void*)
+        MYMYR_BIND(relation_arg_offsets, void*)
+        MYMYR_BIND(relation_args, void*)
+        MYMYR_BIND(goal_complete, u8*)
+        MYMYR_BIND(target_offsets, void*)
+        MYMYR_BIND(target_entity, void*)
+        MYMYR_BIND(target_group, u8*)
+        MYMYR_BIND(history_offsets, void*)
+        MYMYR_BIND(history_entity, void*)
+        MYMYR_BIND(history_dt, i32*)
+        MYMYR_BIND(numeric_values, void*)
+#undef MYMYR_BIND
+        if (name == "sizes")
+        {
+            out.sizes = static_cast<FlatSizes*>(p);
+            continue;
+        }
+        for (usize k = 0; k < C; ++k)
+        {
+            const SpecProgram::Collection& c = program->collections[k];
+            if (name == c.name + "_offsets")
+                e->collections[k].offsets = p;
+            else if (name == c.name + "_entity")
+                e->collections[k].entity = p;
+            else
+                for (usize f = 0; f < c.fields.size(); ++f)
+                    if (name == c.name + "_" + c.fields[f].name)
+                        e->collection_fields[k][f] = static_cast<i32*>(p);
+        }
+    }
+    for (usize k = 0; k < C; ++k)
+        e->collections[k].fields = e->collection_fields[k].data();
+    e->capacities = caps.collections;
+    if (C)
+    {
+        o.collections = e->collections.data();
+        out.collection_capacities = e->capacities.data();
+    }
+    return e;
+}
+
+/// The prepared and eager encodes of the operands on the device equal the host batch, with exact capacities.
+void expect_device_equals_host(const cuda::ContextPtr& ctx, cudaStream_t stream, const cuda::DeviceEncoder& device,
+                               const rl::ArrayBundle& host, const Operands& operands)
+{
+    const EncodingSchema& schema = device.schema();
+    const LogicalSignature signature = logical_signature(schema);
+    const u64 G = static_cast<u64>(host.scalar("num_graphs"));
+    const Capacities caps = capacities_of(host);
+    {
+        SCOPED_TRACE("prepared");
+        const cuda::PreparedEncode prepared = device.prepare(prepared_shape(signature, operands, G, caps));
+        const Call call = device_call(ctx, stream, schema, signature, operands, caps);
+        cuda::DeviceBuffer scratch(ctx, std::max<u64>(prepared.scratch_bytes(), 256), stream);
+        const cuda::EncodingAcquisition context = device.context().acquire(stream);
+        prepared.encode(context, stream, scratch.data(), scratch.size(), call.in, call.out);
+        expect_host_bytes(host, download(call, signature, stream));
+    }
+    {
+        SCOPED_TRACE("eager");
+        const Call call = device_call(ctx, stream, schema, signature, operands, caps);
+        const auto eager = eager_of(schema, signature, operands, call, caps, G);
+        device.encode(eager->in, eager->out, stream);
+        expect_host_bytes(host, download(call, signature, stream));
+    }
+}
+
+struct NodeCounts
+{
+    u32 kernels = 0, memsets = 0, copies = 0, others = 0;
+};
+NodeCounts count_nodes(cudaGraph_t graph)
+{
+    size_t count = 0;
+    cuda::check(cudaGraphGetNodes(graph, nullptr, &count), "cudaGraphGetNodes");
+    std::vector<cudaGraphNode_t> nodes(count);
+    cuda::check(cudaGraphGetNodes(graph, nodes.data(), &count), "cudaGraphGetNodes");
+    NodeCounts counts;
+    for (const cudaGraphNode_t node : nodes)
+    {
+        cudaGraphNodeType type;
+        cuda::check(cudaGraphNodeGetType(node, &type), "cudaGraphNodeGetType");
+        (type == cudaGraphNodeTypeKernel   ? counts.kernels
+         : type == cudaGraphNodeTypeMemset ? counts.memsets
+         : type == cudaGraphNodeTypeMemcpy ? counts.copies
+                                           : counts.others) += 1;
+    }
+    return counts;
+}
+
+/// A captured stream: the graph of what `enqueue` enqueues on `stream`, instantiated.
+struct Captured
+{
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    NodeCounts nodes;
+    ~Captured()
+    {
+        if (exec)
+            (void)cudaGraphExecDestroy(exec);
+        if (graph)
+            (void)cudaGraphDestroy(graph);
+    }
+};
+template<class F>
+std::unique_ptr<Captured> capture(cudaStream_t stream, F&& enqueue)
+{
+    auto c = std::make_unique<Captured>();
+    cuda::check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "begin capture");
+    std::exception_ptr error;
+    try
+    {
+        enqueue();
+    }
+    catch (...)
+    {
+        error = std::current_exception();
+    }
+    cuda::check(cudaStreamEndCapture(stream, &c->graph), "end capture");
+    if (error)
+        std::rethrow_exception(error);
+    c->nodes = count_nodes(c->graph);
+    cuda::check(cudaGraphInstantiate(&c->exec, c->graph, 0), "instantiate");
+    return c;
+}
+
+std::vector<std::pair<Layout, IndexType>> physical_modes()
+{
+    return {{Layout::Graph, IndexType::I32},
+            {Layout::Graph, IndexType::I64},
+            {Layout::Relation, IndexType::I32},
+            {Layout::Relation, IndexType::I64}};
+}
+
+PhysicalOptions physical_of(Layout layout, IndexType index)
+{
+    PhysicalOptions p;
+    p.layout = layout;
+    p.index = index;
+    return p;
+}
+
+// ------------------------------------------------------------------------------------------------ randomized rows
+
+/// A definition with native and custom relations interleaved: the legacy relations with goal targets, a relation
+/// sorted before them over an optional object-rows input, one between them over state words, and two after them over a
+/// sequence with a collection.
+EncodingSpec interleaved_definition()
+{
+    FlatOptions options = test::encoder_options();
+    options.goal_derivations = {GoalDerivation::Plain};
+    options.targets = {TargetSource::Goal};
+    options.include_actions = false;  // expansion rows are no operands of a prepared encode
+    EncodingSpec spec = EncodingSpec::from_legacy(options);
+    const ObjectRows extra = spec.object_rows("extra", 1, true);
+    spec.relation("A_first", extra, extra.objects());
+    const StateWords previous = spec.state_words("previous");
+    const Facts on = spec.facts("on", 2);
+    const Facts new_on = on - previous.facts("on", 2);
+    spec.relation("on_new", new_on, new_on.objects());
+    const Sequence trace = spec.sequence("trace", 3);
+    const Collection step = spec.entities("step", trace, trace.source_index(), {{"dt", trace.field("dt")}});
+    spec.relation("zzz_steps", trace, step[trace.item()]);
+    const Pairs pair = trace.pairs(0, 1);
+    spec.relation("zzz_next", pair, step[pair.left()] + step[pair.right()]);
+    return spec;
+}
+
+/// Randomized rows of the interleaved definition: a walk over mixed instances, each row's previous words those of an
+/// earlier row of its instance, random extra rows (`extra`: the optional input given), and a trace of random length
+/// and dt (`ring`: in the ring layout with random heads).
+struct RandomRows
+{
+    test::encoding_matrix::Batch batch;
+    std::vector<u64> previous;
+    std::vector<i32> extra_count, extra_objects, trace_count, dt, head;
+    const i32* fields[1] = {nullptr};
+    InputArrays inputs[3];
+    EncodeInput in;
+};
+
+std::unique_ptr<RandomRows> random_rows(const rl::TaskTablePtr& table, u64 G, u64 seed, bool extra, bool ring)
+{
+    auto r = std::make_unique<RandomRows>();
+    r->batch = test::encoding_matrix::make_batch(table, G, true, seed);
+    const test::encoding_matrix::Batch& b = r->batch;
+    std::mt19937_64 rng(seed);
+    const u32 W = b.words;
+    r->previous.assign(G * W, 0);
+    for (u64 g = 0; g < G; ++g)
+        for (u64 h = g; h-- > 0;)
+            if (b.task_ids[h] == b.task_ids[g])
+            {
+                if (rng() % 4)
+                    std::copy_n(b.states.begin() + h * W, W, r->previous.begin() + g * W);
+                break;
+            }
+    const u64 K = 3, H = 5;
+    r->extra_count.resize(G);
+    r->extra_objects.assign(G * K, -77);
+    r->trace_count.resize(G);
+    r->dt.assign(G * H, -77);
+    r->head.resize(G);
+    for (u64 g = 0; g < G; ++g)
+    {
+        const u64 objects = table->task(static_cast<u32>(b.task_ids[g]))->data().objects.size();
+        r->extra_count[g] = static_cast<i32>(rng() % (K + 1));
+        for (i32 k = 0; k < r->extra_count[g]; ++k)
+            r->extra_objects[g * K + k] = static_cast<i32>(rng() % objects);
+        r->trace_count[g] = static_cast<i32>(rng() % (H + 1));
+        r->head[g] = ring ? static_cast<i32>(rng() % H) : 0;
+        for (i32 p = 0; p < r->trace_count[g]; ++p)
+            r->dt[g * H + (r->head[g] + p) % H] = static_cast<i32>(rng() % 1000);
+    }
+    r->fields[0] = r->dt.data();
+    if (extra)
+    {
+        r->inputs[0].count = r->extra_count.data();
+        r->inputs[0].objects = r->extra_objects.data();
+        r->inputs[0].rows = K;
+    }
+    r->inputs[1].words = r->previous.data();
+    r->inputs[1].width = W;
+    r->inputs[1].stride = W;
+    r->inputs[2].count = r->trace_count.data();
+    r->inputs[2].fields = r->fields;
+    r->inputs[2].items = H;
+    r->inputs[2].head = ring ? r->head.data() : nullptr;
+    r->in.states = {b.states.data(), G, W, 0, 0};
+    r->in.task_ids = b.task_ids.data();
+    r->in.inputs = r->inputs;
+    r->in.num_inputs = 3;
+    return r;
+}
+
+// ------------------------------------------------------------------------------------------------ tests
+
+TEST(DeviceRelations, TheWorkedRowEqualsTheHostInEveryLayoutIndexTypeAndRingLayoutEagerAndPrepared)
+{
+    SKIP_WITHOUT_GPU();
+    const auto ctx = device_context();
+    cuda::Stream stream;
+    const auto table = eight_blocks();
+    const Worked def = worked_definition();
+    for (const auto& [layout, index] : physical_modes())
+        for (const bool ring : {false, true})
+        {
+            SCOPED_TRACE(std::string(layout == Layout::Graph ? "graph-major " : "relation-major ") +
+                         (index == IndexType::I32 ? "int32" : "int64") + (ring ? " ring" : ""));
+            const auto encoder = FlatEncoder::create(table, def.spec, physical_of(layout, index));
+            cuda::DeviceEncoder device(ctx, encoder);
+            device.reserve(cuda::BatchShape{3, 0, 0, 0}, stream);
+            WorkedRows w;
+            make_worked_rows(*table, w, ring);
+            const EncodeInput in = input_of(w);
+            expect_device_equals_host(ctx, stream, device, *encoder->encode(in), operands_of(encoder->schema(), in));
+        }
+}
+
+TEST(DeviceRelations, InterleavedNativeAndCustomRelationsEqualTheHostOnRandomizedMixedBatches)
+{
+    SKIP_WITHOUT_GPU();
+    const auto ctx = device_context();
+    cuda::Stream stream;
+    const auto table = test::encoding_matrix::table_of("blocks", {"smedium", "probBLOCKS-8-0"});
+    const EncodingSpec spec = interleaved_definition();
+    u64 seed = 11;
+    for (const auto& [layout, index] : physical_modes())
+    {
+        const auto encoder = FlatEncoder::create(table, spec, physical_of(layout, index));
+        const EncodingSchema& schema = encoder->schema();
+        ASSERT_EQ(schema.find("A_first"), std::optional<u32>(0u));
+        ASSERT_EQ(schema.find("zzz_steps"), std::optional<u32>(schema.num_relations() - 1));
+        ASSERT_TRUE(schema.has_targets());
+        cuda::DeviceEncoder device(ctx, encoder);
+        device.reserve(cuda::BatchShape{300, 0, 0, 0}, stream);
+        for (const u64 G : {1u, 37u, 300u})
+            for (const bool ring : {false, true})
+            {
+                const bool extra = (seed % 3) != 0;
+                SCOPED_TRACE(std::string(layout == Layout::Graph ? "graph-major " : "relation-major ") +
+                             (index == IndexType::I32 ? "int32 " : "int64 ") + std::to_string(G) + " rows" +
+                             (ring ? " ring" : "") + (extra ? " with extra rows" : ""));
+                const auto rows = random_rows(table, G, ++seed, extra, ring);
+                expect_device_equals_host(ctx, stream, device, *encoder->encode(rows->in),
+                                          operands_of(schema, rows->in));
+                if (::testing::Test::HasFailure())
+                    return;
+            }
+    }
+}
+
+TEST(DeviceRelations, ACapturedPreparedEncodeReplaysChangesOfItsInputsInPlace)
+{
+    SKIP_WITHOUT_GPU();
+    const auto ctx = device_context();
+    cuda::Stream stream;
+    const auto table = eight_blocks();
+    const Worked def = worked_definition();
+    for (const Layout layout : {Layout::Graph, Layout::Relation})
+    {
+        const auto encoder = FlatEncoder::create(table, def.spec, physical_of(layout, IndexType::I32));
+        const EncodingSchema& schema = encoder->schema();
+        const LogicalSignature signature = logical_signature(schema);
+        cuda::DeviceEncoder device(ctx, encoder);
+        WorkedRows w;
+        make_worked_rows(*table, w, true);
+        Operands operands = operands_of(schema, input_of(w));
+        // room for every change below
+        const Capacities caps = capacities_of(*encoder->encode(input_of(w)), 32);
+        const cuda::PreparedEncode prepared = device.prepare(prepared_shape(signature, operands, 3, caps));
+        EXPECT_EQ(prepared.addresses(), 1u + 2u + 3u + 3u);
+        const Call call = device_call(ctx, stream, schema, signature, operands, caps);
+        cuda::DeviceBuffer scratch(ctx, prepared.scratch_bytes(), stream);
+        const cuda::EncodingAcquisition context = device.context().acquire(stream);
+        const auto graph = capture(stream, [&]
+                                   { prepared.encode(context, stream, scratch.data(), scratch.size(), call.in, call.out); });
+        EXPECT_EQ(graph->nodes.copies, 0u) << "a copy between the host and the device";
+        EXPECT_EQ(graph->nodes.others, 0u) << "an allocation or another node";
+        const auto replay = [&](const char* what)
+        {
+            SCOPED_TRACE(what);
+            const Operands now = operands_of(schema, input_of(w));
+            for (const auto& [name, o] : now)
+                rewrite(call, signature, stream, name, o);
+            cuda::check(cudaGraphLaunch(graph->exec, stream), "replay");
+            expect_host_bytes(*encoder->encode(input_of(w)), download(call, signature, stream));
+        };
+        replay("as captured");
+        auto& o = w.object;
+        // masks: a fact of on in row 2 and none of row 0's previous words
+        const Task& task = *table->task(0);
+        const u32 slot = test::atom_slot(task, AtomKind::Fluent, "on", {o["c"], o["d"]});
+        w.rows.data[2 * w.rows.words + (slot >> 6)] |= u64{1} << (slot & 63);
+        std::fill(w.previous.begin(), w.previous.begin() + w.rows.words, 0);
+        replay("masks");
+        w.candidate_count = {3, 1, 0};
+        w.candidate_objects[4] = static_cast<i32>(o["c"]);
+        w.candidate_objects[5] = static_cast<i32>(o["d"]);
+        w.candidate_objects[6] = static_cast<i32>(o["b"]);
+        w.candidate_objects[7] = static_cast<i32>(o["a"]);
+        replay("counts");
+        w.candidate_objects[0] = static_cast<i32>(o["h"]);
+        w.candidate_objects[6] = static_cast<i32>(o["g"]);
+        replay("object ids");
+        w.trace_count = {6, 2, 0};
+        for (u64 g = 0; g < 3; ++g)
+            for (i32 p = 0; p < w.trace_count[g]; ++p)
+                w.ring_dt[g * 6 + (w.head[g] + p) % 6] = 100 * static_cast<i32>(g) + p;
+        replay("window lengths");
+        std::vector<i32> logical(18);
+        for (u64 g = 0; g < 3; ++g)
+            for (i32 p = 0; p < 6; ++p)
+                logical[g * 6 + p] = w.ring_dt[g * 6 + (w.head[g] + p) % 6];
+        w.head = {0, 2, 5};
+        for (u64 g = 0; g < 3; ++g)
+            for (i32 p = 0; p < 6; ++p)
+                w.ring_dt[g * 6 + (w.head[g] + p) % 6] = logical[g * 6 + p];
+        replay("ring heads");
+    }
+}
+
+TEST(DeviceRelations, OneLessUnitOfEachCapacityIsACapacityOverflowWithTheTrueSizes)
+{
+    SKIP_WITHOUT_GPU();
+    const auto ctx = device_context();
+    cuda::Stream stream;
+    const auto table = eight_blocks();
+    const Worked def = worked_definition();
+    for (const auto& [layout, index] : physical_modes())
+    {
+        const auto encoder = FlatEncoder::create(table, def.spec, physical_of(layout, index));
+        const EncodingSchema& schema = encoder->schema();
+        const LogicalSignature signature = logical_signature(schema);
+        cuda::DeviceEncoder device(ctx, encoder);
+        device.reserve(cuda::BatchShape{3, 0, 0, 0}, stream);
+        WorkedRows w;
+        make_worked_rows(*table, w, false);
+        const Operands operands = operands_of(schema, input_of(w));
+        const auto host = encoder->encode(input_of(w));
+        const Capacities exact = capacities_of(*host);
+        const u64* want = static_cast<const u64*>(host->data(*host->find("sizes")));
+        const auto refused = [&](Capacities caps, const char* what)
+        {
+            SCOPED_TRACE(what);
+            const cuda::PreparedEncode prepared = device.prepare(prepared_shape(signature, operands, 3, caps));
+            const Call call = device_call(ctx, stream, schema, signature, operands, caps);
+            cuda::DeviceBuffer scratch(ctx, prepared.scratch_bytes(), stream);
+            const cuda::EncodingAcquisition context = device.context().acquire(stream);
+            prepared.encode(context, stream, scratch.data(), scratch.size(), call.in, call.out);
+            const Results got = download(call, signature, stream);
+            const u64* words = size_words(got);
+            EXPECT_EQ(words[5], u64{k_overflow_capacity});
+            for (const u32 k : {0u, 1u, 2u, 6u})
+                EXPECT_EQ(words[k], want[k]) << "size word " << k;
+            const Call eager_call = device_call(ctx, stream, schema, signature, operands, caps);
+            const auto eager = eager_of(schema, signature, operands, eager_call, caps, 3);
+            device.encode(eager->in, eager->out, stream);
+            EXPECT_EQ(std::memcmp(size_words(download(eager_call, signature, stream)), words, 7 * sizeof(u64)), 0);
+        };
+        Capacities less = exact;
+        --less.shape.entities;
+        refused(less, "entities");
+        less = exact;
+        --less.shape.args;
+        refused(less, "args");
+        less = exact;
+        --less.collections[0];
+        refused(less, "collection");
+    }
+}
+
+TEST(DeviceRelations, MalformedInputsSetTheInputStatusAndWriteNothing)
+{
+    SKIP_WITHOUT_GPU();
+    const auto ctx = device_context();
+    cuda::Stream stream;
+    const auto table = eight_blocks();
+    const Worked def = worked_definition();
+    for (const Layout layout : {Layout::Graph, Layout::Relation})
+    {
+        const auto encoder = FlatEncoder::create(table, def.spec, physical_of(layout, IndexType::I32));
+        const EncodingSchema& schema = encoder->schema();
+        const LogicalSignature signature = logical_signature(schema);
+        cuda::DeviceEncoder device(ctx, encoder);
+        device.reserve(cuda::BatchShape{3, 0, 0, 0}, stream);
+        WorkedRows valid;
+        make_worked_rows(*table, valid, true);
+        const Capacities caps = capacities_of(*encoder->encode(input_of(valid)), 8);
+        const auto malformed = [&](auto edit, const char* what)
+        {
+            SCOPED_TRACE(what);
+            WorkedRows w;
+            make_worked_rows(*table, w, true);
+            edit(w);
+            const Operands operands = operands_of(schema, input_of(w));
+            for (const bool prepared_form : {true, false})
+            {
+                const Call call = device_call(ctx, stream, schema, signature, operands, caps);
+                if (prepared_form)
+                {
+                    const cuda::PreparedEncode prepared = device.prepare(prepared_shape(signature, operands, 3, caps));
+                    cuda::DeviceBuffer scratch(ctx, prepared.scratch_bytes(), stream);
+                    const cuda::EncodingAcquisition context = device.context().acquire(stream);
+                    prepared.encode(context, stream, scratch.data(), scratch.size(), call.in, call.out);
+                }
+                else
+                {
+                    const auto eager = eager_of(schema, signature, operands, call, caps, 3);
+                    device.encode(eager->in, eager->out, stream);
+                }
+                const Results got = download(call, signature, stream);
+                EXPECT_NE(size_words(got)[5] & k_overflow_input, 0u);
+                for (const char* name : {"relation_args", "entity_role", "step_entity", "step_dt"})
+                    for (const std::byte b : got.at(name))
+                        ASSERT_EQ(b, std::byte{0}) << name;
+            }
+        };
+        malformed([](WorkedRows& w) { w.trace_count[1] = -1; }, "a negative count");
+        malformed([](WorkedRows& w) { w.trace_count[2] = 7; }, "a count past the items");
+        malformed([](WorkedRows& w) { w.candidate_count[0] = 4; }, "a count past the rows");
+        malformed([](WorkedRows& w) { w.candidate_objects[3] = 8; }, "an object past the instance");
+        malformed([](WorkedRows& w) { w.candidate_objects[12] = -1; }, "a negative object");
+        malformed([](WorkedRows& w) { w.head[0] = 6; }, "a ring head past the items");
+        malformed([](WorkedRows& w) { w.head[1] = -2; }, "a negative ring head");
+    }
+}
+
+/// Two sequences, each with a collection, and relations over both.
+EncodingSpec two_collections()
+{
+    EncodingSpec spec;
+    const Sequence alpha = spec.sequence("alpha", 3);
+    const Sequence beta = spec.sequence("beta", 2);
+    const Collection a = spec.entities("a", alpha, alpha.source_index(), {{"value", alpha.field("value")}});
+    const Collection b = spec.entities("b", beta, beta.source_index(), {});
+    spec.relation("alpha_items", alpha, a[alpha.item()]);
+    const Pairs pair = beta.pairs(0, 1);
+    spec.relation("beta_next", pair, b[pair.left()] + b[pair.right()]);
+    return spec;
+}
+
+TEST(DeviceRelations, TwoCollectionsOfLiveRowCountsEqualTheHostAndFollowSwappedInputsOnReplay)
+{
+    SKIP_WITHOUT_GPU();
+    const auto ctx = device_context();
+    cuda::Stream stream;
+    const auto table = eight_blocks();
+    const EncodingSpec spec = two_collections();
+    const u64 G = 40, H = 4;
+    const test::Rows rows = test::random_walk(*table, 0, G, 5);
+    std::mt19937_64 rng(17);
+    std::vector<i32> alpha_count(G), beta_count(G), value(G * H);
+    for (u64 g = 0; g < G; ++g)
+    {
+        alpha_count[g] = static_cast<i32>(rng() % (H + 1));
+        beta_count[g] = static_cast<i32>(rng() % (H + 1));
+        for (u64 j = 0; j < H; ++j)
+            value[g * H + j] = static_cast<i32>(rng() % 100);
+    }
+    const i32* fields[1] = {value.data()};
+    InputArrays inputs[2];
+    inputs[0].count = alpha_count.data();
+    inputs[0].fields = fields;
+    inputs[0].items = H;
+    inputs[1].count = beta_count.data();
+    inputs[1].items = H;
+    EncodeInput in;
+    in.states = rows.view();
+    in.task_ids = rows.task_ids.data();
+    in.inputs = inputs;
+    in.num_inputs = 2;
+    // the host batch of the first `live` rows
+    const auto host_of = [&](const FlatEncoder& encoder, u64 live)
+    {
+        EncodeInput first = in;
+        first.states.rows = live;
+        return encoder.encode(first);
+    };
+    for (const auto& [layout, index] : physical_modes())
+    {
+        SCOPED_TRACE(std::string(layout == Layout::Graph ? "graph-major " : "relation-major ") +
+                     (index == IndexType::I32 ? "int32" : "int64"));
+        const auto encoder = FlatEncoder::create(table, spec, physical_of(layout, index));
+        const EncodingSchema& schema = encoder->schema();
+        const LogicalSignature signature = logical_signature(schema);
+        cuda::DeviceEncoder device(ctx, encoder);
+        const Capacities caps = capacities_of(*host_of(*encoder, G));
+        const Operands operands = operands_of(schema, in);
+        const Call call = device_call(ctx, stream, schema, signature, operands, caps);
+        const auto eager = eager_of(schema, signature, operands, call, caps, G);
+        cuda::DeviceBuffer live(ctx, sizeof(u64), stream);
+        eager->in.graphs_device = static_cast<const u64*>(live.data());
+        const cuda::BatchShape shape{G, 0, 0, 0};
+        cuda::DeviceBuffer scratch(ctx, device.scratch_bytes(shape), stream);
+        const cuda::EncodingAcquisition context = device.context().acquire(stream);
+        const auto graph = capture(stream, [&]
+                                   { device.encode(context, stream, scratch.data(), scratch.size(), shape, eager->in,
+                                                   eager->out); });
+        EXPECT_EQ(graph->nodes.copies, 0u);
+        const auto replay = [&](u64 n)
+        {
+            SCOPED_TRACE(std::to_string(n) + " live rows");
+            cuda::check(cudaMemcpyAsync(live.data(), &n, sizeof n, cudaMemcpyHostToDevice, stream), "the live rows");
+            cuda::check(cudaGraphLaunch(graph->exec, stream), "replay");
+            const Results got = download(call, signature, stream);
+            const auto host = host_of(*encoder, n);
+            const u64* want = static_cast<const u64*>(host->data(*host->find("sizes")));
+            EXPECT_EQ(std::memcmp(size_words(got), want, 8 * sizeof(u64)), 0);
+            for (const char* name : {"entity_offsets", "entity_role", "entity_ref", "relation_args", "a_offsets",
+                                     "a_entity", "a_value", "b_offsets", "b_entity"})
+            {
+                const rl::ArrayInfo& info = *host->find(name);
+                const u64 bytes = info.elements() * rl::dtype_bytes(info.dtype);
+                EXPECT_EQ(std::memcmp(got.at(name).data(), host->data(info), bytes), 0) << name;
+            }
+        };
+        replay(0);
+        replay(G / 3);
+        replay(G);
+        // the inputs swapped in place: the counts of alpha and beta exchanged
+        std::swap_ranges(alpha_count.begin(), alpha_count.end(), beta_count.begin());
+        rewrite(call, signature, stream, "alpha.count", operand(alpha_count.data(), {G}));
+        rewrite(call, signature, stream, "beta.count", operand(beta_count.data(), {G}));
+        replay(G / 2);
+        std::swap_ranges(alpha_count.begin(), alpha_count.end(), beta_count.begin());
+        if (::testing::Test::HasFailure())
+            return;
+    }
+}
+
+TEST(DeviceRelations, SizesPastThirtyTwoBitsAreCountedExactlyWithoutTheirArrays)
+{
+    SKIP_WITHOUT_GPU();
+    const auto ctx = device_context();
+    cuda::Stream stream;
+    // two collections of 2^31 - 1 retained items per graph: their entities, and the arguments of an arity-4 relation
+    // over their pairs, are past 2^32; only the counts are read
+    const auto table = eight_blocks();
+    EncodingSpec spec;
+    const u32 big = 0x7fffffffu;
+    const Sequence left = spec.sequence("left", big);
+    const Sequence right = spec.sequence("right", big);
+    const Collection l = spec.entities("l", left, left.source_index(), {});
+    spec.entities("r", right, right.source_index(), {});
+    const Pairs pair = left.pairs(0, 1);
+    spec.relation("quad", pair, l[pair.left()] + l[pair.right()] + l[pair.left()] + l[pair.right()]);
+    for (const IndexType index : {IndexType::I32, IndexType::I64})
+    {
+        const auto encoder = FlatEncoder::create(table, spec, physical_of(Layout::Graph, index));
+        const EncodingSchema& schema = encoder->schema();
+        const LogicalSignature signature = logical_signature(schema);
+        cuda::DeviceEncoder device(ctx, encoder);
+        test::Rows rows = test::random_walk(*table, 0, 2, 3);
+        std::vector<i32> count{static_cast<i32>(big), static_cast<i32>(big)};
+        Operands operands;
+        operands["states"] = operand(rows.data.data(), {2, rows.words});
+        operands["left.count"] = operand(count.data(), {2});
+        operands["right.count"] = operand(count.data(), {2});
+        Capacities caps{{2, 64, 64, 0, 0, 0}, {16, 16}};
+        const cuda::PreparedEncode prepared = device.prepare(prepared_shape(signature, operands, 2, caps));
+        EXPECT_TRUE(prepared.wide());
+        const Call call = device_call(ctx, stream, schema, signature, operands, caps);
+        cuda::DeviceBuffer scratch(ctx, prepared.scratch_bytes(), stream);
+        const cuda::EncodingAcquisition context = device.context().acquire(stream);
+        prepared.encode(context, stream, scratch.data(), scratch.size(), call.in, call.out);
+        const Results got = download(call, signature, stream);
+        const u64* words = size_words(got);
+        EXPECT_EQ(words[0], 2 * (8 + 2 * u64{big}));
+        EXPECT_EQ(words[1], 2 * (u64{big} - 1));
+        EXPECT_EQ(words[2], 8 * (u64{big} - 1));
+        EXPECT_EQ(words[5], k_overflow_capacity | (index == IndexType::I32 ? k_overflow_index : 0u));
+        EXPECT_EQ(words[6], 2 * u64{big});
+        EXPECT_EQ(words[7], 2 * u64{big});
+    }
+}
+
+TEST(DeviceRelations, TheTotalsAreNarrowExactlyWhereEveryIntermediateFitsAndPrepareRefusesWhatOverflows)
+{
+    SKIP_WITHOUT_GPU();
+    // the bounds of a batch at the 32-bit limit of its scanned totals, and one graph past it
+    cuda::GraphBounds bounds;
+    bounds.entities = 10;
+    bounds.tuples = 20;
+    bounds.args = 30;
+    bounds.custom = true;
+    bounds.collections = 2;
+    const cuda::detail::CustomGraphBound part{5, 7, 3};
+    const u64 per_graph = 10 + 20 + 30 + 5 + 2 * 3 + 7;
+    const u64 fits = std::numeric_limits<u32>::max() / per_graph;
+    const auto layout = [&](u64 graphs, Layout l)
+    { return cuda::detail::scratch_layout(cuda::BatchShape{graphs, 0, 0, 0}, bounds, l, 4, &part); };
+    EXPECT_FALSE(layout(fits, Layout::Graph).wide);
+    EXPECT_TRUE(layout(fits + 1, Layout::Graph).wide);
+    // the collection rows: G + 1 entries each, after the base rows
+    const cuda::detail::ScratchLayout rows = layout(7, Layout::Graph);
+    EXPECT_EQ(rows.collection_at(7), 4 * 8u);
+    EXPECT_EQ(rows.scanned(7), 4 * 8u + 2 * 8u);
+    const cuda::detail::ScratchLayout major = layout(7, Layout::Relation);
+    EXPECT_EQ(major.collection_at(7), 2 * 8u + 7 * 4 + 1);
+    EXPECT_EQ(major.scanned(7), 2 * 8u + 7 * 4 + 1 + 2 * 8u);
+    // a scanned array past 64 bits refuses the layout
+    EXPECT_THROW((void)layout(u64{1} << 62, Layout::Relation), std::overflow_error);
+
+    // a prepared encode whose inputs' bounds pass 64 bits is refused when it is prepared
+    const auto ctx = device_context();
+    const auto table = eight_blocks();
+    EncodingSpec spec;
+    const ObjectRows wide = spec.object_rows("wide", 3);
+    spec.relation("rows", wide, wide.objects());
+    const auto encoder = FlatEncoder::create(table, spec);
+    cuda::DeviceEncoder device(ctx, encoder);
+    const LogicalSignature signature = logical_signature(encoder->schema());
+    Operands operands;
+    operands["states"] = Operand{{}, {4, table->words()}};
+    operands["wide.count"] = Operand{{}, {4}};
+    operands["wide.objects"] = Operand{{}, {4, u64{1} << 61, 3}};
+    EXPECT_THROW((void)device.prepare(prepared_shape(signature, operands, 4, Capacities{{4, 1, 1, 0, 0, 0}, {}})),
+                 std::overflow_error);
+    operands["wide.objects"] = Operand{{}, {4, u64{1} << 30, 3}};
+    const cuda::PreparedEncode wider = device.prepare(prepared_shape(signature, operands, 4, Capacities{{4, 1, 1, 0, 0, 0}, {}}));
+    EXPECT_TRUE(wider.wide());
+    operands["wide.objects"] = Operand{{}, {4, 5, 3}};
+    EXPECT_FALSE(device.prepare(prepared_shape(signature, operands, 4, Capacities{{4, 1, 1, 0, 0, 0}, {}})).wide());
+}
+
+/// A definition of `addresses` launch addresses: a sequence of (addresses - 4) / 2 fields and a collection exporting
+/// them, and for an odd count state words.
+EncodingSpec addresses_definition(u32 addresses)
+{
+    EncodingSpec spec;
+    const Sequence s = spec.sequence("s", 2);
+    std::vector<std::pair<std::string, Field>> fields;
+    for (u32 f = 0; f < (addresses - 4) / 2; ++f)
+    {
+        const std::string name = "f" + std::string(f < 10 ? "0" : "") + std::to_string(f);
+        fields.emplace_back(name, s.field(name));
+    }
+    const Collection c = spec.entities("c", s, s.source_index(), fields);
+    spec.relation("items", s, c[s.item()]);
+    if (addresses % 2)
+    {
+        const StateWords words = spec.state_words("words");
+        const Facts on = spec.facts("on", 2);
+        const Facts kept = on - words.facts("on", 2);
+        spec.relation("kept", kept, kept.objects());
+    }
+    return spec;
+}
+
+TEST(DeviceRelations, ADefinitionOfTheAddressLimitEncodesAndOneMoreAddressIsRefused)
+{
+    SKIP_WITHOUT_GPU();
+    const auto ctx = device_context();
+    cuda::Stream stream;
+    const auto table = eight_blocks();
+    const u32 L = cuda::DeviceEncoder::address_limit();
+    const u64 fixed = sizeof(cuda::detail::EncodeParams) + sizeof(cuda::detail::CustomFixed);
+    EXPECT_EQ(L, std::min<u64>(64, (4096 - (fixed + alignof(void*) - 1) / alignof(void*) * alignof(void*)) /
+                                       sizeof(void*)));
+    ASSERT_EQ(L % 2, 0u);
+    static_assert(sizeof(cuda::detail::EncodeParams) + sizeof(cuda::detail::CustomBlock) <= 4096);
+    const auto at_limit = FlatEncoder::create(table, addresses_definition(L));
+    cuda::DeviceEncoder device(ctx, at_limit);
+    device.reserve(cuda::BatchShape{4, 0, 0, 0}, stream);
+    const EncodingSchema& schema = at_limit->schema();
+    const SpecProgram& program = *schema.spec();
+    ASSERT_EQ(2 + program.inputs[0].fields.size() + 2 + program.collections[0].fields.size(), L);
+    const u64 G = 4, H = 2, F = program.inputs[0].fields.size();
+    const test::Rows rows = test::random_walk(*table, 0, G, 9);
+    std::vector<i32> count{0, 1, 2, 2}, values(F * G * H);
+    for (u64 k = 0; k < values.size(); ++k)
+        values[k] = static_cast<i32>(k);
+    std::vector<const i32*> fields(F);
+    for (u64 f = 0; f < F; ++f)
+        fields[f] = values.data() + f * G * H;
+    InputArrays input;
+    input.count = count.data();
+    input.fields = fields.data();
+    input.items = H;
+    EncodeInput in;
+    in.states = rows.view();
+    in.task_ids = rows.task_ids.data();
+    in.inputs = &input;
+    in.num_inputs = 1;
+    expect_device_equals_host(ctx, stream, device, *at_limit->encode(in), operands_of(schema, in));
+    const auto past = FlatEncoder::create(table, addresses_definition(L + 1));
+    EXPECT_THROW(cuda::DeviceEncoder(ctx, past), std::invalid_argument);
+}
+
+TEST(DeviceRelations, ARefreshAcrossThe32BitTotalsKeepsTheGenerationOfAnOldReplay)
+{
+    SKIP_WITHOUT_GPU();
+    const auto ctx = device_context();
+    cuda::Stream stream;
+    const auto small = test::encoding_matrix::table_of("blocks", {"smedium"});
+    const auto grown = test::encoding_matrix::table_of("blocks", {"smedium", "probBLOCKS-8-0"});
+    const EncodingSpec spec = interleaved_definition();
+    const auto before = FlatEncoder::create(small, spec);
+    const auto after = FlatEncoder::create(grown, spec);
+    cuda::DeviceEncoder device(ctx, before);
+    const LogicalSignature signature = logical_signature(before->schema());
+    const auto rows = random_rows(small, 24, 3, true, true);
+    const Operands operands = operands_of(before->schema(), rows->in);
+    const auto old_host = before->encode(rows->in);
+    const Capacities caps = capacities_of(*old_host, 16);
+    // the graphs at which the totals of the old generation become 64-bit (prepared, never allocated)
+    const auto wide_at = [&](u64 graphs)
+    {
+        Operands big;
+        for (const auto& [name, o] : operands)
+        {
+            big[name].extents = o.extents;
+            big[name].extents[0] = graphs;
+        }
+        Capacities c = caps;
+        c.shape.graphs = graphs;
+        return device.prepare(prepared_shape(signature, big, graphs, c)).wide();
+    };
+    u64 lo = 1, hi = u64{1} << 26;  // wide well before the scratch sizes leave 64 bits
+    ASSERT_TRUE(wide_at(hi));
+    while (lo + 1 < hi)
+        (wide_at((lo + hi) / 2) ? hi : lo) = (lo + hi) / 2;
+    const u64 narrow_graphs = lo;
+    EXPECT_FALSE(wide_at(narrow_graphs));
+    EXPECT_TRUE(wide_at(narrow_graphs + 1));
+
+    // an encode prepared and captured on the old generation
+    const cuda::PreparedEncode prepared = device.prepare(prepared_shape(signature, operands, 24, caps));
+    EXPECT_FALSE(prepared.wide());
+    const Call call = device_call(ctx, stream, before->schema(), signature, operands, caps);
+    cuda::DeviceBuffer scratch(ctx, prepared.scratch_bytes(), stream);
+    const cuda::EncodingAcquisition old_context = device.context().acquire(stream);
+    const auto graph = capture(stream, [&]
+                               { prepared.encode(old_context, stream, scratch.data(), scratch.size(), call.in,
+                                                 call.out); });
+    ASSERT_TRUE(device.refresh(after));
+    // the grown table's bounds make the same shape 64-bit
+    EXPECT_TRUE(wide_at(narrow_graphs));
+    cuda::check(cudaGraphLaunch(graph->exec, stream), "replay");
+    expect_host_bytes(*old_host, download(call, signature, stream));
+    {
+        const cuda::EncodingAcquisition new_context = device.context().acquire(stream);
+        EXPECT_THROW(prepared.encode(new_context, stream, scratch.data(), scratch.size(), call.in, call.out),
+                     std::invalid_argument);
+    }
+    device.reserve(cuda::BatchShape{24, 0, 0, 0}, stream);
+    expect_device_equals_host(ctx, stream, device, *after->encode(rows->in), operands);
+}
+
+TEST(DeviceRelations, DerivedRelationsAreEqualSuppliedOrEvaluatedAndAFluentDefinitionEvaluatesNothing)
+{
+    SKIP_WITHOUT_GPU();
+    const auto ctx = device_context();
+    cuda::Stream stream;
+    const auto c = test::encoding_matrix::corpus()[1];  // features: available is derived
+    ASSERT_GT(c.table->derived_words(), 0u);
+    const u64 G = 16;
+    const test::encoding_matrix::Batch batch = test::encoding_matrix::make_batch(c.table, G, true, 31);
+    // kernel nodes of the captured eager encode without and with supplied derived words
+    const auto kernels = [&](const cuda::DeviceEncoder& device, const Operands& operands, const Capacities& caps)
+    {
+        const EncodingSchema& schema = device.schema();
+        const LogicalSignature signature = logical_signature(schema);
+        const Call call = device_call(ctx, stream, schema, signature, operands, caps);
+        const auto eager = eager_of(schema, signature, operands, call, caps, G);
+        const cuda::BatchShape shape{G, 0, 0, 0};
+        cuda::DeviceBuffer scratch(ctx, device.scratch_bytes(shape), stream);
+        const cuda::EncodingAcquisition context = device.context().acquire(stream);
+        const auto graph = capture(stream, [&]
+                                   { device.encode(context, stream, scratch.data(), scratch.size(), shape,
+                                                   eager->in, eager->out); });
+        return graph->nodes.kernels;
+    };
+    for (const bool derived : {true, false})
+    {
+        SCOPED_TRACE(derived ? "derived" : "fluent");
+        EncodingSpec spec;
+        const Facts facts = derived ? spec.facts("available", 1, PredicateKind::Derived)
+                                    : spec.facts("flag", 1, PredicateKind::Fluent);
+        spec.relation("chosen", facts, facts.objects());
+        const auto encoder = FlatEncoder::create(c.table, spec);
+        cuda::DeviceEncoder device(ctx, encoder);
+        device.reserve(cuda::BatchShape{G, 0, 0, 0}, stream);
+        EncodeInput in;
+        in.states = {batch.states.data(), G, batch.words, 0, 0};
+        in.task_ids = batch.task_ids.data();
+        const auto host = encoder->encode(in);
+        const Operands evaluated = operands_of(encoder->schema(), in);
+        expect_device_equals_host(ctx, stream, device, *host, evaluated);
+        EncodeInput supplied_in = in;
+        supplied_in.derived = batch.derived.data();
+        supplied_in.derived_stride = batch.derived_words;
+        const Operands supplied = operands_of(encoder->schema(), supplied_in);
+        expect_device_equals_host(ctx, stream, device, *encoder->encode(supplied_in), supplied);
+        const Capacities caps = capacities_of(*host);
+        const u32 without = kernels(device, evaluated, caps), with = kernels(device, supplied, caps);
+        if (derived)
+            EXPECT_GT(without, with) << "the evaluation of the axioms";
+        else
+            EXPECT_EQ(without, with) << "an evaluation of the axioms that nothing reads";
+    }
+}
+}  // namespace

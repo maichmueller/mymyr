@@ -2180,6 +2180,19 @@ derived words, and an encode that would evaluate them in such scratch is refused
 device encoder sizes its scratch that way when `derived=` is given. Split count/fill reuses the derived rows produced
 by count. Acquired generations retain their axiom tables and scratch requirements across refreshes.
 
+An encoder with relation definitions (`EncodingSchema::custom()`) takes the definition's inputs in
+`DeviceEncodeInput::inputs` (`num_inputs` `encoding::InputArrays` over device arrays, with the layouts of the host
+`EncodeInput::inputs`) and its collections in `DeviceOutput::arrays.collections`, their capacities in
+`collection_capacities`; `sizes` then receives the 6 + collections size words. A count, object, ring head or state word
+outside its bounds makes its row invalid (`k_overflow_input`), checked on the stream before any address is computed from
+it. `DeviceEncoder::prepare(PreparedShape{graphs, operands, capacities, collections})` settles the checks, the scratch
+layout and the launches of one shape on the current context generation, and
+`PreparedEncode::encode(acquisition, stream, scratch, bytes, operands, results)` takes the device addresses of the
+arrays of `encoding::logical_signature(schema)` in its order. Each launch passes the inputs' and collections' addresses
+by value (at most `DeviceEncoder::address_limit()`; the device encoder refuses a definition with more), so a call reads
+nothing back to the host, allocates nothing and may be captured. `prepare` refuses horizons, expansion rows and shared
+statics.
+
 Automatic device launches choose a width class from each instance's own word count, cell count and argument bound.
 A graph-major row uses a thread up to 8 words, 128 cells and 128 arguments; relation-major uses the same word and cell
 limits and up to 1,024 arguments. Wider work uses a warp. Count starts with four lanes and tries eight or 32 if its

@@ -1352,6 +1352,27 @@ std::shared_ptr<const EncodingContext> EncodingContext::create(rl::TaskTablePtr 
         builder.add("custom_cells", rl::DType::U32, {static_cast<i64>(custom_cells.size() / 8), 8}, custom_cells);
         builder.add("custom_slots", rl::DType::U32, {static_cast<i64>(slots.size() / 4), 4}, slots);
         builder.add("custom_traversal", rl::DType::U32, {static_cast<i64>(traversal.size())}, traversal);
+        // the definition's inputs and collections, as a device executor reads them
+        const SpecProgram& program = *bound->spec();
+        std::vector<u32> inputs, collections, fields;
+        for (const SpecProgram::Input& input : program.inputs)
+            inputs.insert(inputs.end(), {static_cast<u32>(input.kind), input.arity, input.keep_last,
+                                         static_cast<u32>(input.fields.size())});
+        for (usize k = 0; k < program.collections.size(); ++k)
+        {
+            const SpecProgram::Collection& collection = program.collections[k];
+            collections.insert(collections.end(), {collection.input, bound->custom_collections()[k].entity_role,
+                                                   static_cast<u32>(collection.fields.size()),
+                                                   static_cast<u32>(fields.size())});
+            for (const SpecProgram::CollectionField& field : collection.fields)
+                fields.push_back(field.field);
+        }
+        builder.add("custom_inputs", rl::DType::U32,
+                    {static_cast<i64>(program.inputs.size()), static_cast<i64>(detail::k_input_columns)}, inputs);
+        builder.add("custom_collections", rl::DType::U32,
+                    {static_cast<i64>(program.collections.size()), static_cast<i64>(detail::k_collection_columns)},
+                    collections);
+        builder.add("custom_fields", rl::DType::U32, {static_cast<i64>(fields.size())}, fields);
     }
     context->m_num_virtual = static_cast<u32>(virtual_relation.size());
     context->m_arrays = builder.build();
@@ -1373,7 +1394,12 @@ detail::CustomView EncodingContext::custom_view(const std::byte* block) const no
     v.cells = reinterpret_cast<const detail::CustomCell*>(at(16));
     v.slots = reinterpret_cast<const detail::CustomSlot*>(at(17));
     v.traversal = reinterpret_cast<const u32*>(at(18));
+    v.inputs = reinterpret_cast<const u32*>(at(19));
+    v.collections = reinterpret_cast<const u32*>(at(20));
+    v.fields = reinterpret_cast<const u32*>(at(21));
     v.num_instances = m_table->size();
+    v.num_inputs = static_cast<u32>(arrays[19].elements() / detail::k_input_columns);
+    v.num_collections = static_cast<u32>(arrays[20].elements() / detail::k_collection_columns);
     return v;
 }
 

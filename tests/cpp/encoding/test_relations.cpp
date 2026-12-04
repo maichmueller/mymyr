@@ -1,3 +1,4 @@
+#include "relations_support.hpp"
 #include "support.hpp"
 
 #include "mymyr/encoding/capacity.hpp"
@@ -13,6 +14,7 @@
 
 using namespace mymyr;
 using namespace mymyr::encoding;
+using namespace mymyr::test::relations;
 
 namespace
 {
@@ -28,15 +30,6 @@ void expect_refused(F&& run, std::string_view part)
     {
         EXPECT_NE(std::string_view(x.what()).find(part), std::string_view::npos) << x.what();
     }
-}
-
-u32 object_id(const Task& task, std::string_view name)
-{
-    for (u32 o = 0; o < task.data().objects.size(); ++o)
-        if (task.object_name(ObjectId{o}) == name)
-            return o;
-    ADD_FAILURE() << "no object " << name;
-    return 0;
 }
 
 /// A batch decoded per graph with graph-local entity ids: the entities' roles and refs, each relation's tuples by name
@@ -123,120 +116,6 @@ std::vector<Graph> decode(const rl::ArrayBundle& b, const EncodingSchema& schema
 {
     return b.scalar("index_dtype") == 1 ? decode_as<i64>(b, schema) : decode_as<i32>(b, schema);
 }
-
-/// The definition of the worked row: the facts of on that the previous words do not have, candidate rows, and a trace
-/// of four retained steps linked to their successors and to the steps two back.
-struct Worked
-{
-    EncodingSpec spec;
-    RelationHandle added_on, proposed_support, next_step, two_steps_back;
-};
-
-Worked worked_definition()
-{
-    Worked w{EncodingSpec(), {}, {}, {}, {}};
-    EncodingSpec& spec = w.spec;
-    const StateWords previous = spec.state_words("previous");
-    const Facts on = spec.facts("on", 2);
-    const Facts new_on = on - previous.facts("on", 2);
-    w.added_on = spec.relation("added_on", new_on, new_on.objects());
-    const ObjectRows candidates = spec.object_rows("candidates", 2);
-    w.proposed_support = spec.relation("proposed_support", candidates, candidates.objects());
-    const Sequence trace = spec.sequence("trace", 4);
-    const Collection step = spec.entities("step", trace, trace.source_index(), {{"dt", trace.field("dt")}});
-    const Pairs pair = trace.pairs(0, 1);
-    w.next_step = spec.relation("next_step", pair, step[pair.left()] + step[pair.right()]);
-    const Pairs back = trace.pairs(2, 0);
-    w.two_steps_back = spec.relation("two_steps_back", back, step[back.left()] + step[back.right()]);
-    return w;
-}
-
-/// The rows of the worked row and two more: graph 0 the worked row (a live count of five in a trace of six), graph 1
-/// unchanged facts with no candidate and an empty trace, graph 2 duplicate candidates and two steps. Padding (rows past
-/// a count, items past a count) holds values that no encoding may read.
-struct WorkedRows
-{
-    test::Rows rows;
-    std::vector<u64> previous;
-    std::vector<i32> candidate_count{2, 0, 3};
-    std::vector<i32> candidate_objects;
-    std::vector<i32> trace_count{5, 0, 2};
-    std::vector<i32> dt;    // [3, 6], oldest first
-    std::vector<i32> head;  // the ring layout of the same trace
-    std::vector<i32> ring_dt;
-    const i32* fields[1] = {nullptr};
-    const i32* ring_fields[1] = {nullptr};
-    InputArrays inputs[3];
-
-    std::map<std::string, u32> object;
-};
-
-void make_worked_rows(const rl::TaskTable& table, WorkedRows& w, bool ring)
-{
-    const Task& task = *table.task(0);
-    for (const char* name : {"a", "b", "c", "d", "g", "h"})
-        w.object[name] = object_id(task, name);
-    auto& o = w.object;
-    const u32 words = table.words();
-    w.rows.words = words;
-    w.rows.data.assign(3 * words, 0);
-    w.rows.task_ids = {0, 0, 0};
-    w.previous.assign(3 * words, 0);
-    auto set = [&](std::vector<u64>& rows, u64 g, const char* x, const char* y)
-    {
-        std::vector<u64> row(words, 0);
-        test::set_bit(row, test::atom_slot(task, AtomKind::Fluent, "on", {o[x], o[y]}));
-        for (u32 k = 0; k < words; ++k)
-            rows[g * words + k] |= row[k];
-    };
-    set(w.previous, 0, "a", "b");
-    set(w.previous, 0, "c", "d");
-    set(w.rows.data, 0, "b", "c");
-    set(w.rows.data, 0, "c", "d");
-    set(w.previous, 1, "b", "c");
-    set(w.rows.data, 1, "b", "c");
-    set(w.rows.data, 2, "a", "b");
-    const i32 poison = -77;
-    w.candidate_objects = {i32(o["d"]), i32(o["a"]), i32(o["a"]), i32(o["b"]), poison, 999,  // graph 0: 2 live rows
-                           poison, poison, poison, poison, poison, poison,                    // graph 1: none
-                           i32(o["h"]), i32(o["g"]), i32(o["g"]), i32(o["h"]), i32(o["h"]), i32(o["g"])};
-    w.dt = {10, 11, 12, 13, 14, poison, poison, poison, poison, poison, poison, poison, 20, 21, poison, poison, poison,
-            poison};
-    // the ring layout: the oldest item of graph g at slot head[g], logical position p at (head[g] + p) mod 6
-    w.head = {3, 5, 4};
-    w.ring_dt.assign(18, poison);
-    for (u64 g = 0; g < 3; ++g)
-        for (i32 p = 0; p < w.trace_count[g]; ++p)
-            w.ring_dt[g * 6 + (w.head[g] + p) % 6] = w.dt[g * 6 + p];
-    w.fields[0] = w.dt.data();
-    w.ring_fields[0] = w.ring_dt.data();
-    // the inputs in definition order: candidates, previous, trace (by name)
-    w.inputs[0] = {};
-    w.inputs[0].count = w.candidate_count.data();
-    w.inputs[0].objects = w.candidate_objects.data();
-    w.inputs[0].rows = 3;
-    w.inputs[1] = {};
-    w.inputs[1].words = w.previous.data();
-    w.inputs[1].stride = words;
-    w.inputs[1].width = words;
-    w.inputs[2] = {};
-    w.inputs[2].count = w.trace_count.data();
-    w.inputs[2].fields = ring ? w.ring_fields : w.fields;
-    w.inputs[2].head = ring ? w.head.data() : nullptr;
-    w.inputs[2].items = 6;
-}
-
-EncodeInput input_of(const WorkedRows& w)
-{
-    EncodeInput in;
-    in.states = w.rows.view();
-    in.task_ids = w.rows.task_ids.data();
-    in.inputs = w.inputs;
-    in.num_inputs = 3;
-    return in;
-}
-
-rl::TaskTablePtr eight_blocks() { return rl::TaskTable::single(test::pddl_task("blocks", "probBLOCKS-8-0")); }
 
 TEST(EncodingRelations, TheWorkedRowHasItsTuplesEntitiesAndFieldsInEveryLayoutIndexTypeAndRingLayout)
 {

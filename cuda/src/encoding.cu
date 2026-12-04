@@ -4,6 +4,7 @@
 
 #include "encoding_kernels.hpp"
 #include "mymyr/encoding/detail/horizon.hpp"
+#include "mymyr/encoding/detail/relations.hpp"
 #include "live_scan.cuh"
 
 #include <algorithm>
@@ -112,11 +113,10 @@ __device__ EncodeParams live_params(const EncodeParams& params)
         p.graphs = live < p.graphs ? live : p.graphs;
     }
     p.segments = 2 * (p.graphs + 1);
-    const u64 extra = p.relation_major ? p.segments + p.graphs * p.context.num_relations + 1 : 4 * (p.graphs + 1);
-    if (p.history_at)
-        p.history_at = extra;
-    if (p.numeric_at)
-        p.numeric_at = extra + (p.history_at ? p.graphs + 1 : 0);
+    const ScanRows rows = scan_rows(p.graphs, p.relation_major, p.context.num_relations, p.history_at != 0,
+                                    p.numeric_at != 0, 0);
+    p.history_at = rows.history_at;
+    p.numeric_at = rows.numeric_at;
     return p;
 }
 
@@ -1206,6 +1206,15 @@ u64 count_shared_bytes(u32 virtual_nodes, u32 lanes)
     return u64{k_block / lanes} * virtual_nodes * sizeof(u32);
 }
 
+u64 custom_shared_bytes(u32 inputs, u32 input_fields, u32 collections, u32 collection_fields)
+{
+    static_assert(sizeof(ed::InputView) % 8 == 0 && sizeof(ed::CollectionView) % 8 == 0 &&
+                  sizeof(ed::CollectionOut<i32>) == sizeof(ed::CollectionOut<i64>));
+    return u64{inputs} * sizeof(ed::InputView) +
+           u64{collections} * (sizeof(ed::CollectionView) + sizeof(ed::CollectionOut<i64>)) +
+           (u64{input_fields} + collection_fields) * sizeof(void*);
+}
+
 u64 fill_shared_bytes(u32 virtual_nodes, u32 relations, u32 lanes, bool relation_major)
 {
     const u64 graphs_in_flight = k_block / lanes;
@@ -1261,6 +1270,16 @@ u64 fill_shared_required(u32 virtual_nodes, u32 relations, u32 lanes, bool relat
     return fill_shared_bytes(virtual_nodes, relations, lanes, relation) + bytes;
 }
 
+bool custom_launch_fits(u32 virtual_nodes, u32 relations, bool relation_major, bool index64, u64 views)
+{
+    // the fewest graphs per block: a warp per graph
+    const u64 predicates = count_shared_bytes(virtual_nodes, k_warp);
+    const u64 count = views + predicates + static_shared(custom_count_kernel);
+    const u64 fill = views + (relation_major ? align8(u64{relations} * 8) : 0) + predicates +
+                     (index64 ? static_shared(custom_fill_kernel<i64>) : static_shared(custom_fill_kernel<i32>));
+    return count <= k_shared_limit && fill <= k_shared_limit;
+}
+
 cudaError_t launch_horizon_instances(const EncodeParams& p, i32* instances, cudaStream_t stream)
 {
     cudaError_t error = cudaMemsetAsync(instances, 0xff, p.horizon.nodes * sizeof(i32), stream);
@@ -1278,13 +1297,15 @@ cudaError_t launch_clear(const LaunchShape& shape, cudaStream_t stream)
 namespace
 {
 /// The clear, the count kernel and the scan: what both the whole encoding and the counting alone start with.
+/// A custom launch (`custom` non-null) runs the structured kernels, whose blocks build the views of its inputs first.
 template<bool Live>
-cudaError_t launch_counts(const EncodeParams& p, const LaunchShape& shape, cudaStream_t stream)
+cudaError_t launch_counts(const EncodeParams& p, const LaunchShape& shape, cudaStream_t stream,
+                          const CustomBlock* custom)
 {
     cudaError_t error = shape.cleared ? cudaSuccess : launch_clear(shape, stream);
     if (error != cudaSuccess)
         return error;
-    const bool structured = p.actions.offsets || p.horizon_mode || (Live && (p.layered || p.history_at));
+    const bool structured = custom || p.actions.offsets || p.horizon_mode || (Live && (p.layered || p.history_at));
     if (structured)
     {
         if constexpr (Live)
@@ -1295,9 +1316,14 @@ cudaError_t launch_counts(const EncodeParams& p, const LaunchShape& shape, cudaS
                 return error;
         }
         EncodeParams q = p;
-        q.structured_lanes = structured_lanes_for(p, 0);
-        structured_count_kernel<<<std::max<u32>(1, blocks_for(p.graphs * q.structured_lanes)), k_block,
-                                  count_shared_bytes(p.context.num_virtual, q.structured_lanes), stream>>>(q);
+        const u64 views = custom ? custom->fixed.shared_bytes : 0;
+        q.structured_lanes = structured_lanes_for(p, views);
+        const u32 blocks = std::max<u32>(1, blocks_for(p.graphs * q.structured_lanes));
+        const u64 shared = views + count_shared_bytes(p.context.num_virtual, q.structured_lanes);
+        if (custom)
+            custom_count_kernel<<<blocks, k_block, shared, stream>>>(q, *custom);
+        else
+            structured_count_kernel<<<blocks, k_block, shared, stream>>>(q);
         error = cudaPeekAtLastError();
         if (error != cudaSuccess)
             return error;
@@ -1344,19 +1370,28 @@ cudaError_t launch_counts(const EncodeParams& p, const LaunchShape& shape, cudaS
 }
 
 template<bool Live>
-cudaError_t launch_fills(const EncodeParams& p, const LaunchShape& shape, cudaStream_t stream)
+cudaError_t launch_fills(const EncodeParams& p, const LaunchShape& shape, cudaStream_t stream,
+                         const CustomBlock* custom)
 {
-    if (p.actions.offsets || p.horizon_mode || (Live && (p.layered || p.history_at)))
+    if (custom || p.actions.offsets || p.horizon_mode || (Live && (p.layered || p.history_at)))
     {
         EncodeParams q = p;
         const u64 table = p.relation_major ? align8(u64{p.context.num_relations} * 8) : 0;
-        q.structured_lanes = structured_lanes_for(p, table + (p.index64 ? static_shared(structured_fill_kernel<i64>)
-                                                                       : static_shared(structured_fill_kernel<i32>)));
+        const u64 views = custom ? custom->fixed.shared_bytes : 0;
+        const u64 fixed = custom ? (p.index64 ? static_shared(custom_fill_kernel<i64>)
+                                              : static_shared(custom_fill_kernel<i32>))
+                                 : (p.index64 ? static_shared(structured_fill_kernel<i64>)
+                                              : static_shared(structured_fill_kernel<i32>));
+        q.structured_lanes = structured_lanes_for(p, views + table + fixed);
         const u32 blocks = std::max<u32>(1, blocks_for(p.graphs * q.structured_lanes));
-        const u64 shared = fill_shared_bytes(p.context.num_virtual, p.context.num_relations, q.structured_lanes,
-                                             p.relation_major);
-        p.index64 ? structured_fill_kernel<i64><<<blocks, k_block, shared, stream>>>(q)
-                  : structured_fill_kernel<i32><<<blocks, k_block, shared, stream>>>(q);
+        const u64 shared = views + fill_shared_bytes(p.context.num_virtual, p.context.num_relations,
+                                                     q.structured_lanes, p.relation_major);
+        if (custom)
+            p.index64 ? custom_fill_kernel<i64><<<blocks, k_block, shared, stream>>>(q, *custom)
+                      : custom_fill_kernel<i32><<<blocks, k_block, shared, stream>>>(q, *custom);
+        else
+            p.index64 ? structured_fill_kernel<i64><<<blocks, k_block, shared, stream>>>(q)
+                      : structured_fill_kernel<i32><<<blocks, k_block, shared, stream>>>(q);
         const cudaError_t error = cudaPeekAtLastError();
         if (error != cudaSuccess)
             return error;
@@ -1399,9 +1434,11 @@ cudaError_t launch_fills(const EncodeParams& p, const LaunchShape& shape, cudaSt
 }
 }  // namespace
 
-cudaError_t launch_encode(const EncodeParams& p, const LaunchShape& shape, cudaStream_t stream)
+cudaError_t launch_encode(const EncodeParams& p, const LaunchShape& shape, cudaStream_t stream,
+                          const CustomBlock* custom)
 {
-    const cudaError_t error = shape.live ? launch_counts<true>(p, shape, stream) : launch_counts<false>(p, shape, stream);
+    const cudaError_t error = shape.live ? launch_counts<true>(p, shape, stream, custom)
+                                         : launch_counts<false>(p, shape, stream, custom);
     if (error != cudaSuccess)
         return error;
     if (p.shared_statics)
@@ -1409,12 +1446,14 @@ cudaError_t launch_encode(const EncodeParams& p, const LaunchShape& shape, cudaS
         count_statics_kernel<<<1, 1, 0, stream>>>(p);
         if (const auto e = cudaPeekAtLastError(); e != cudaSuccess) return e;
     }
-    return launch_fill(p, shape, stream);
+    return launch_fill(p, shape, stream, custom);
 }
 
-cudaError_t launch_count_sizes(const EncodeParams& p, const LaunchShape& shape, cudaStream_t stream)
+cudaError_t launch_count_sizes(const EncodeParams& p, const LaunchShape& shape, cudaStream_t stream,
+                               const CustomBlock* custom)
 {
-    const cudaError_t error = shape.live ? launch_counts<true>(p, shape, stream) : launch_counts<false>(p, shape, stream);
+    const cudaError_t error = shape.live ? launch_counts<true>(p, shape, stream, custom)
+                                         : launch_counts<false>(p, shape, stream, custom);
     if (error != cudaSuccess)
         return error;
     if (p.shared_statics)
@@ -1423,7 +1462,10 @@ cudaError_t launch_count_sizes(const EncodeParams& p, const LaunchShape& shape, 
         if (const auto e = cudaPeekAtLastError(); e != cudaSuccess) return e;
     }
     const u64 shared = p.relation_major ? align8(u64{p.context.num_relations} * 8) : 0;
-    if (shape.live)
+    if (custom)
+        p.relation_major ? custom_sizes_kernel<true><<<1, k_block, shared, stream>>>(p, *custom)
+                         : custom_sizes_kernel<false><<<1, k_block, shared, stream>>>(p, *custom);
+    else if (shape.live)
         p.relation_major ? sizes_kernel<true, true><<<1, k_block, shared, stream>>>(p)
                          : sizes_kernel<false, true><<<1, k_block, shared, stream>>>(p);
     else
@@ -1432,9 +1474,10 @@ cudaError_t launch_count_sizes(const EncodeParams& p, const LaunchShape& shape, 
     return cudaPeekAtLastError();
 }
 
-cudaError_t launch_fill(const EncodeParams& p, const LaunchShape& shape, cudaStream_t stream)
+cudaError_t launch_fill(const EncodeParams& p, const LaunchShape& shape, cudaStream_t stream, const CustomBlock* custom)
 {
-    const auto error = shape.live ? launch_fills<true>(p, shape, stream) : launch_fills<false>(p, shape, stream);
+    const auto error = shape.live ? launch_fills<true>(p, shape, stream, custom)
+                                  : launch_fills<false>(p, shape, stream, custom);
     if (error != cudaSuccess || !p.shared_statics) return error;
     if (p.index64) fill_statics_kernel<i64><<<1, 1, 0, stream>>>(p);
     else fill_statics_kernel<i32><<<1, 1, 0, stream>>>(p);

@@ -1,6 +1,7 @@
 #pragma once
 #include "mymyr/cuda/encoding.hpp"
 #include "mymyr/cuda/device_task.hpp"
+#include "mymyr/encoding/detail/relations.hpp"
 
 #include <string>
 
@@ -27,21 +28,33 @@ struct ScratchLayout
     u64 derived = 0, axiom_views = 0;
     u64 action_storage = 0, action_stride = 0;
     u64 relations = 0;
+    u64 collections = 0;  // the collection rows of a custom schema's definition
     bool wide = false;
     bool relation_major = false;
     bool history = false;  // the totals have the history row
     bool numeric = false;
     [[nodiscard]] u64 numeric_at(u64 graphs) const;
+    /// The index of the first entry of the first collection row (0: none).
+    [[nodiscard]] u64 collection_at(u64 graphs) const;
     [[nodiscard]] friend bool operator==(const ScratchLayout&, const ScratchLayout&) noexcept = default;
     /// The entries of the scanned array for a batch of `graphs` graphs.
     [[nodiscard]] u64 scanned(u64 graphs) const;
     /// The index of the first entry of the history row in the scanned array (0: the totals have none).
     [[nodiscard]] u64 history_at(u64 graphs) const;
 };
+/// The most custom tuples, arguments and collection entities of one graph of a custom schema (its cells over the facts
+/// of an instance and over the inputs, and its collections) for the extents of a call's inputs (custom_graph_bound).
+struct CustomGraphBound
+{
+    u64 tuples = 0, args = 0, entities = 0;
+};
+
 /// Uses the current CUDA device for the CUB query; throws CudaError or std::overflow_error. The width of the totals
-/// follows the bounds only, never the capacities of the outputs.
+/// follows the bounds only, never the capacities of the outputs: the totals are u32 only when the largest value of the
+/// scan, the sum over every row of the scanned array, fits u32. A custom schema whose cells or collections read rows or
+/// items of its inputs is bounded by the extents of the call's inputs (`custom`); without them its totals are u64.
 [[nodiscard]] ScratchLayout scratch_layout(const BatchShape& shape, const GraphBounds& bounds, encoding::Layout layout,
-                                           u64 relations = 0);
+                                           u64 relations = 0, const CustomGraphBound* custom = nullptr);
 
 /// The scratch of a held workspace as device pointers.
 struct ScratchView
@@ -97,13 +110,26 @@ struct EncodingFacts
     std::array<std::vector<u32>, k_evaluation_modes> class_ow;
     std::array<std::vector<u8>, k_evaluation_modes> class_fc;
     const i32* schema_relations = nullptr;
+    /// A custom schema: its bound definition on the generation, the cells over inputs (every instance has the same) and
+    /// the inputs (kind, arity and keep_last) and collections (their inputs) of its definition.
+    encoding::detail::CustomView custom{};
+    std::vector<encoding::detail::CustomCell> input_cells;
+    std::vector<encoding::detail::InputView> inputs;
+    std::vector<u32> collection_inputs;
 };
+
+/// The bound of one graph's custom part for a call whose inputs have the extents `extents` (one per input of the
+/// definition: the words W, rows K or items H), in checked 64-bit arithmetic (std::overflow_error past u64).
+[[nodiscard]] CustomGraphBound custom_graph_bound(const EncodingFacts& facts, const u64* extents);
+/// The addresses of a call's inputs and collections that one launch of a custom schema passes (CustomBlock).
+[[nodiscard]] u32 custom_addresses(const encoding::SpecProgram& program);
 
 /// The scratch of a batch: scratch_layout(shape, facts.bounds, ...), followed, when an instance's graphs read derived
 /// atoms, by the derived rows and views of an evaluation of its axioms (ScratchLayout::derived, ::axiom_views). An
 /// encode that passes its derived words needs only the part before ScratchLayout::derived.
 [[nodiscard]] ScratchLayout encoding_scratch_layout(const BatchShape& shape, const EncodingFacts& facts,
-                                                    encoding::Layout layout, u64 relations);
+                                                    encoding::Layout layout, u64 relations,
+                                                    const CustomGraphBound* custom = nullptr);
 /// The bytes an encode needs: the whole layout, or with supplied derived words only the part before the derived rows.
 [[nodiscard]] u64 required_bytes(const ScratchLayout& layout, bool evaluate) noexcept;
 
@@ -115,6 +141,7 @@ struct EncodingExecution
     const BatchShape& shape;
     const ScratchLayout& layout;
     cudaStream_t stream;
+    bool prepared = false;  // `layout` is laid out for the extents of the call's inputs (a prepared encode)
 };
 
 struct EncodingWorkspaceState

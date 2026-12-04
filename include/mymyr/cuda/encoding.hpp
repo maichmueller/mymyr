@@ -16,17 +16,19 @@
 #include "mymyr/cuda/encoding_types.hpp"
 #include "mymyr/encoding/buffers.hpp"
 #include "mymyr/encoding/encoder.hpp"
+#include "mymyr/encoding/signature.hpp"
 
 #include <array>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
+#include <span>
 #include <unordered_map>
 #include <vector>
 
 namespace mymyr::cuda
 {
-namespace detail { struct EncodingExecution; struct EncodingFacts; struct EncodingWorkspaceState; }
+namespace detail { struct EncodingExecution; struct EncodingFacts; struct EncodingWorkspaceState; struct PreparedState; }
 class DeviceEncodingContext;
 /// A device view and its owning generation, acquired together. Keep the stream alive until this object is released.
 /// Acquisitions on the same stream may overlap; callers order work on that stream. Move-only.
@@ -157,6 +159,14 @@ struct GraphBounds
     bool history = false;
     bool variable_inputs = false;  // expansion rows and horizon nodes have no per-graph schema bound
     u32 schemas = 0;
+    /// A custom schema (EncodingSchema::custom): the most custom cells of an instance, the most tuples and arguments of
+    /// its cells over the facts of an instance (their slot ranges and static rows), and the collections of its
+    /// definition. Its cells over inputs and its collections (`custom_inputs`) are bounded by the extents of a call's
+    /// inputs, not by the table.
+    bool custom = false;
+    u64 custom_cells = 0, custom_tuples = 0, custom_args = 0;
+    u32 collections = 0;
+    bool custom_inputs = false;
 };
 
 [[nodiscard]] OutputArrays output_arrays(const encoding::EncodingSchema& schema);
@@ -269,6 +279,69 @@ private:
     std::shared_ptr<const detail::EncodingWorkspaceState> m_state;
 };
 
+/// One operand of a prepared encode: whether the call gives it, and its extent along each axis of its signature entry
+/// (encoding::logical_signature: G, W, K[name], ... resolved). A present operand may have extent 0 along an axis.
+struct OperandShape
+{
+    bool present = false;
+    std::vector<u64> extents;
+};
+
+/// What a prepared encode is specialized on beside its encoder and context generation: the graphs of its operands and
+/// results, the presence and extents of every operand (logical_signature(schema).operands order), and the capacities
+/// of the outputs (`capacities.graphs` is the graph capacity of the per-graph results, at least `graphs`;
+/// `collections` the capacity of each collection's entity and field arrays, SpecProgram::collections order).
+/// A sequence without fields has no extent H among the operands: it takes any count in [0, 2^31).
+struct PreparedShape
+{
+    u64 graphs = 0;
+    std::vector<OperandShape> operands;
+    BatchShape capacities;
+    std::vector<u64> collections;
+    bool zero_unused = false;
+};
+
+class DeviceEncoder;
+
+/// An encode prepared for one PreparedShape on one context generation (DeviceEncoder::prepare): the operands and
+/// results of each call are the device addresses of the arrays of the schema's logical signature, in its order, with
+/// the extents and capacities of the shape (row-major and contiguous). The shape's checks, its scratch layout (with the
+/// narrow 32-bit totals where every intermediate of the scan fits them) and the launch feasibility are settled when it
+/// is prepared; a call checks the addresses only and enqueues the launches of DeviceEncoder::encode, with the inputs'
+/// and collections' addresses passed by value with each launch (no device-side table, upload or size read). A call
+/// may be captured in a CUDA graph; keep the acquisition, scratch, operands and results alive through its last replay.
+/// The size words (result `sizes`) are written on the device.
+class PreparedEncode
+{
+public:
+    [[nodiscard]] const encoding::LogicalSignature& signature() const noexcept { return *m_signature; }
+    [[nodiscard]] const PreparedShape& shape() const noexcept { return m_shape; }
+    /// The context generation it was prepared on (DeviceEncodingContext::generation): a call takes an acquisition of it.
+    [[nodiscard]] u64 generation() const noexcept { return m_generation; }
+    /// The bytes of scratch a call needs (aligned to 256 bytes); `wide`: whether its scan's totals are 64-bit.
+    [[nodiscard]] u64 scratch_bytes() const noexcept { return m_scratch_bytes; }
+    [[nodiscard]] bool wide() const noexcept;
+    /// The arrays of the definition's inputs and collections, which each launch passes by value (at most
+    /// DeviceEncoder::address_limit()).
+    [[nodiscard]] u32 addresses() const noexcept { return m_addresses; }
+    /// Enqueues the encode on `stream` (operands and results in signature order; null for an absent operand).
+    /// Throws std::invalid_argument for an acquisition of another generation or encoder, too little or misaligned
+    /// scratch, a null address of a present operand or of a result with entries, or a misaligned address.
+    void encode(const EncodingAcquisition& context, cudaStream_t stream, void* scratch, u64 bytes,
+                std::span<const void* const> operands, std::span<void* const> results) const;
+
+private:
+    friend class DeviceEncoder;
+    PreparedEncode() = default;
+    const DeviceEncoder* m_encoder = nullptr;
+    std::shared_ptr<const encoding::LogicalSignature> m_signature;
+    std::shared_ptr<const detail::PreparedState> m_state;  // the generation's facts, the layout and the bindings
+    PreparedShape m_shape;
+    u64 m_generation = 0;
+    u64 m_scratch_bytes = 0;
+    u32 m_addresses = 0;
+};
+
 class DeviceEncoder
 {
 public:
@@ -279,6 +352,12 @@ public:
     /// predicate virtual nodes or relations need more shared memory than a block has for the default launch. Computed on the host, without uploading a context (without a CUDA device the shared
     /// memory is not checked).
     static void check_encoder(const encoding::FlatEncoder& encoder);
+    /// The most arrays of a definition's inputs and collections that one encode of a custom schema passes (L): an
+    /// encode passes their addresses by value with each launch, beside its fixed parameters, within a portable 4 KiB
+    /// parameter budget, so it needs no device-side table of them. A state-words input has one array, object rows two
+    /// (count, objects), a sequence two plus its fields (count, ring head, fields), a collection two plus its exported
+    /// fields (offsets, entity ids, fields). A definition with more is refused before any device work.
+    [[nodiscard]] static u32 address_limit() noexcept;
 
     /// Each stream has its own scratch.
     DeviceEncoder(ContextPtr ctx, std::shared_ptr<const encoding::FlatEncoder> encoder);
@@ -389,7 +468,16 @@ public:
     void fill(const EncodingAcquisition& context, void* scratch, u64 bytes, const BatchShape& shape,
               const DeviceEncodeInput& in, const DeviceOutput& out, const LaunchConfig& launch = {}) const;
 
+    /// Prepares an encode of `shape` on the current context generation (PreparedEncode), with its checks done now:
+    /// the operands' presence and extents against the signature, the outputs' capacities, the scratch layout and
+    /// whether the launches fit. Throws std::invalid_argument for a shape it cannot encode: a horizon or a schema
+    /// with expansion rows or shared statics (their arrays are not operands of the signature), a missing required
+    /// operand, an extent that differs from the table's or the shape's, or more input and collection arrays than
+    /// address_limit().
+    [[nodiscard]] PreparedEncode prepare(const PreparedShape& shape) const;
+
 private:
+    friend class PreparedEncode;
     enum class Phase : u8
     {
         Whole,

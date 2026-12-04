@@ -224,8 +224,8 @@ TEST(EncodingSpecContext, ACustomDefinitionNeedsItsInputsAndTheExecutorsWithoutI
     expect_refused([&] { FlatStream stream(encoder); }, "a stream encodes the rows it is given alone");
     expect_refused([&] { FlatMutableStream stream(encoder); }, "a stream encodes the rows it is given alone");
     expect_refused([&] { (void)capacity_bounds(encoder->context(), {.graphs = 4}); }, "3 inputs, 0 extents are given");
-    expect_refused([&] { require_executor(encoder->schema(), "CUDA"); }, "needs its CUDA executor");
-    expect_refused([&] { require_executor(encoder->schema(), "CUDA"); }, "the schema's first custom relation is 'added_on'");
+    expect_refused([&] { require_executor(encoder->schema(), "JAX"); }, "needs its JAX executor");
+    expect_refused([&] { require_executor(encoder->schema(), "JAX"); }, "the schema's first custom relation is 'added_on'");
 
     // an unedited preset encodes as its options do
     const auto preset = FlatEncoder::create(table, EncodingSpec::from_legacy(test::encoder_options()));

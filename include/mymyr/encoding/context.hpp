@@ -42,10 +42,12 @@ public:
     /// detail/custom_cells.hpp): custom_inst (u32 [instances, detail::k_custom_columns]: per instance its custom cells
     /// and, for each native cell list, the traversal of that list merged with them in relation order), custom_cells (u32
     /// [cells, 8], detail::CustomCell), custom_slots (u32 [rows, 4], detail::CustomSlot: the slots of each custom
-    /// relation) and custom_traversal (u32). An instance has a custom cell for each custom relation over the facts of a
-    /// predicate it has slots (or static rows) of, and one for each custom relation over an input. A custom cell that
-    /// reads the derived words of the row adds the instance's need for them (needs_derived), so the derived evaluator
-    /// runs once for every consumer.
+    /// relation) and custom_traversal (u32); three more describe its inputs and collections for a device executor:
+    /// custom_inputs (u32 [inputs, detail::k_input_columns]), custom_collections (u32 [collections,
+    /// detail::k_collection_columns]) and custom_fields (u32: the input field of each exported field). An instance has
+    /// a custom cell for each custom relation over the facts of a predicate it has slots (or static rows) of, and one
+    /// for each custom relation over an input. A custom cell that reads the derived words of the row adds the
+    /// instance's need for them (needs_derived), so the derived evaluator runs once for every consumer.
     [[nodiscard]] static std::shared_ptr<const EncodingContext> create(rl::TaskTablePtr table,
                                                                        std::shared_ptr<const EncodingSchema> schema);
 
