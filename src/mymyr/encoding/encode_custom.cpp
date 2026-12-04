@@ -203,29 +203,29 @@ void bind_input_views(const SpecProgram& program, const EncodeInput& in, std::ve
         const SpecProgram::Input& input = program.inputs[k];
         const InputArrays& a = in.inputs[k];
         detail::InputView& v = views[k];
-        const std::string name = "the input '" + input.name + "'";
+        const auto name = [&input] { return "the input '" + input.name + "'"; };  // built for a message only
         v.kind = static_cast<u32>(input.kind);
         const bool present = input.kind == InputKind::StateWords ? a.words != nullptr : a.count != nullptr;
         if (!present && !input.optional)
-            invalid(name + " is required: the call does not give it");
+            invalid(name() + " is required: the call does not give it");
         switch (input.kind)
         {
         case InputKind::StateWords:
             if (a.count || a.objects || a.head || a.fields)
-                invalid(name + " is state words: it takes words, not counts, objects, heads or fields");
+                invalid(name() + " is state words: it takes words, not counts, objects, heads or fields");
             if (present && a.stride < a.width)
-                invalid("the row stride of " + name + " is smaller than its width");
+                invalid("the row stride of " + name() + " is smaller than its width");
             v.words = a.words;
             v.stride = a.stride;
             v.extent = a.width;
             break;
         case InputKind::ObjectRows:
             if (a.words || a.head || a.fields)
-                invalid(name + " is object rows: it takes a count and objects");
+                invalid(name() + " is object rows: it takes a count and objects");
             if (!present && a.objects)
-                invalid(name + " has objects but no count");
+                invalid(name() + " has objects but no count");
             if (present && a.rows != 0 && !a.objects)
-                invalid(name + " has " + std::to_string(a.rows) + " rows but no objects");
+                invalid(name() + " has " + std::to_string(a.rows) + " rows but no objects");
             v.arity = input.arity;
             v.count = a.count;
             v.objects = a.objects;
@@ -233,35 +233,35 @@ void bind_input_views(const SpecProgram& program, const EncodeInput& in, std::ve
             break;
         case InputKind::Sequence:
             if (a.words || a.objects)
-                invalid(name + " is a sequence: it takes a count, its fields and optionally ring heads");
+                invalid(name() + " is a sequence: it takes a count, its fields and optionally ring heads");
             if (!present && (a.head || a.fields))
-                invalid(name + " has fields or heads but no count");
+                invalid(name() + " has fields or heads but no count");
             if (present && a.items != 0 && !input.fields.empty())
             {
                 const auto i32_field = [](const SpecProgram::Field& f) { return f.type == FieldType::I32; };
                 if (!a.fields && std::ranges::any_of(input.fields, i32_field))
-                    invalid(name + " has " + std::to_string(a.items) + " items but no fields");
+                    invalid(name() + " has " + std::to_string(a.items) + " items but no fields");
                 for (usize f = 0; f < input.fields.size(); ++f)
                 {
-                    const std::string field = "the field '" + input.fields[f].name + "' of " + name;
+                    const auto field = [&] { return "the field '" + input.fields[f].name + "' of " + name(); };
                     switch (input.fields[f].type)
                     {
                     case FieldType::I32:
                         if (!a.fields[f])
-                            invalid(field + " is null");
+                            invalid(field() + " is null");
                         break;
                     case FieldType::SignedMasks:
                         if (!a.masks.pos || !a.masks.neg)
-                            invalid(field + " needs its positive and negative masks");
+                            invalid(field() + " needs its positive and negative masks");
                         if ((a.masks.derived_pos == nullptr) != (a.masks.derived_neg == nullptr))
-                            invalid(field + " needs both derived masks or neither");
+                            invalid(field() + " needs both derived masks or neither");
                         if (a.masks.stride < a.items * a.masks.words ||
                             (a.masks.derived_pos && a.masks.derived_stride < a.items * a.masks.derived_words))
-                            invalid("the row stride of " + field + " is smaller than its items' words");
+                            invalid("the row stride of " + field() + " is smaller than its items' words");
                         break;
                     case FieldType::TaggedBinding:
                         if (!a.schema || (!a.binding && a.binding_width != 0))
-                            invalid(field + " needs its schemas and bindings");
+                            invalid(field() + " needs its schemas and bindings");
                         break;
                     }
                 }

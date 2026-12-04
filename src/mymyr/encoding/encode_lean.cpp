@@ -63,27 +63,51 @@ u32 count_general(const LeanCell& c, const LeanGraph& x)
 /// the N <= k_lean_columns columns c.columns, 0 the column slots[k].column of each of the cell's slots.
 inline constexpr u32 k_columns = 16;
 
-/// Writes one tuple of the objects `row` (instance-local ids) of cell `c` in layout K and returns the position after it.
+/// The layout K of a cell's tuples as the routines read it once per cell and graph: the slot columns of layout
+/// k_columns + N, the slots of layout 0. Held in locals, the columns stay in registers while the tuples are written.
+template<u32 K>
+struct Layout
+{
+    u32 columns[K > k_columns ? K - k_columns : 1];
+    u32 arity;
+    const CustomSlot* slots;
+
+    Layout(const LeanCell& c, const CustomSlot* cell_slots) : columns{}, arity(c.arity), slots(cell_slots)
+    {
+        if constexpr (K > k_columns)
+            for (u32 k = 0; k < K - k_columns; ++k)
+                columns[k] = c.columns[k];
+    }
+};
+
+/// Writes one tuple of the objects `row` (instance-local ids) in layout K and returns the position after it. The
+/// objects are read before the first write: the destination may alias the rows.
 template<class I, u32 K>
-inline I* put_objects(I* dst, const i32* row, u64 base, const LeanCell& c, const CustomSlot* slots)
+inline I* put_objects(I* dst, const i32* row, u64 base, const Layout<K>& l)
 {
     if constexpr (K > k_columns)
     {
+        I tuple[K - k_columns];
         for (u32 k = 0; k < K - k_columns; ++k)
-            dst[k] = static_cast<I>(base + static_cast<u64>(row[c.columns[k]]));
+            tuple[k] = static_cast<I>(base + static_cast<u64>(row[l.columns[k]]));
+        for (u32 k = 0; k < K - k_columns; ++k)
+            dst[k] = tuple[k];
         return dst + (K - k_columns);
     }
     else if constexpr (K != 0)
     {
+        I tuple[K];
         for (u32 k = 0; k < K; ++k)
-            dst[k] = static_cast<I>(base + static_cast<u64>(row[k]));
+            tuple[k] = static_cast<I>(base + static_cast<u64>(row[k]));
+        for (u32 k = 0; k < K; ++k)
+            dst[k] = tuple[k];
         return dst + K;
     }
     else
     {
-        for (u32 k = 0; k < c.arity; ++k)
-            dst[k] = static_cast<I>(base + static_cast<u64>(row[slots[k].column]));
-        return dst + c.arity;
+        for (u32 k = 0; k < l.arity; ++k)
+            dst[k] = static_cast<I>(base + static_cast<u64>(row[l.slots[k].column]));
+        return dst + l.arity;
     }
 }
 
@@ -93,14 +117,14 @@ void fill_mask(const LeanCell& c, const LeanGraph& x, u32, I* dst)
     const InstanceView& v = *x.v;
     const u64 A = v.max_arity, base = x.entity_base;
     const i32* table = c.source == k_words_derived ? v.derived_args : v.slot_args;
-    const CustomSlot* slots = x.call->custom.slots + c.projection;
+    const Layout<K> layout(c, x.call->custom.slots + c.projection);
     const u64* a = x.sources[c.source];
     const u64* b = x.sources[c.source2];
     const auto emit = [&](u64 bits, u32 w)
     {
         const i32* rows = table + static_cast<u64>(w) * 64u * A;
         for (; bits; bits &= bits - 1u)
-            dst = put_objects<I, K>(dst, rows + lowest_bit64(bits) * A, base, c, slots);
+            dst = put_objects<I, K>(dst, rows + lowest_bit64(bits) * A, base, layout);
     };
     emit(mask_word<Op>(a, b, c.w0) & c.m0, c.w0);
     if (c.w1 == c.w0)
@@ -114,20 +138,20 @@ template<class I, u32 K>
 void fill_static(const LeanCell& c, const LeanGraph& x, u32 n, I* dst)
 {
     const u64 A = x.v->max_arity;
-    const CustomSlot* slots = x.call->custom.slots + c.projection;
+    const Layout<K> layout(c, x.call->custom.slots + c.projection);
     const i32* rows = x.v->static_args + static_cast<u64>(c.a) * A;
     for (u32 s = 0; s < n; ++s, rows += A)
-        dst = put_objects<I, K>(dst, rows, x.entity_base, c, slots);
+        dst = put_objects<I, K>(dst, rows, x.entity_base, layout);
 }
 
 template<class I, u32 K>
 void fill_rows(const LeanCell& c, const LeanGraph& x, u32 n, I* dst)
 {
     const InputView& in = x.call->inputs[c.operand];
-    const CustomSlot* slots = x.call->custom.slots + c.projection;
+    const Layout<K> layout(c, x.call->custom.slots + c.projection);
     const i32* objects = in.objects + x.g * in.extent * in.arity;
     for (u32 r = 0; r < n; ++r, objects += in.arity)
-        dst = put_objects<I, K>(dst, objects, x.entity_base, c, slots);
+        dst = put_objects<I, K>(dst, objects, x.entity_base, layout);
 }
 
 template<class I>
@@ -339,10 +363,10 @@ bool lean_inputs_valid(const SpecCall& call, const Member& m, const InstanceView
             return false;
         const i32* objects = in.objects + g * in.extent * in.arity;
         const u64 n = static_cast<u64>(count) * in.arity;
-        bool outside = false;
+        u32 largest = 0;  // a negative id reads as a large one
         for (u64 j = 0; j < n; ++j)
-            outside |= static_cast<u32>(objects[j]) >= v.num_objects;
-        if (outside)
+            largest = std::max(largest, static_cast<u32>(objects[j]));
+        if (n != 0u && largest >= v.num_objects)
             return false;
     }
     return true;
