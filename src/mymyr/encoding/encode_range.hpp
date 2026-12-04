@@ -81,19 +81,6 @@ struct FlatPass
     /// How many of the newest valid history steps of graph g its native cells encode.
     [[nodiscard]] u32 history_used(u64 g) const noexcept { return detail::history_used(rows, g); }
 
-    /// The flags count_graph gives graph g of `v` for its history steps (k_graph_bad_history, k_graph_omitted_literal)
-    /// when the history runs as declarations, `row` the graph's input without them.
-    [[nodiscard]] u32 history_flags(const detail::InstanceView& v, const detail::RowInput& row, u64 g) const noexcept
-    {
-        detail::RowLayers layers;
-        if (!detail::bind_layers(source, g, layers))
-            return 0;
-        u32 flags = detail::has_foreign_layer_bits(v, layers.history.masks) ? detail::k_graph_bad_history : 0u;
-        if (detail::has_omitted_bits(v, row, nullptr, &layers.history.masks))
-            flags |= detail::k_graph_omitted_literal;
-        return flags;
-    }
-
     /// Whether graph g has constant literals (of its own goal, of its subgoal layers): its cells are a fixed list.
     template<bool Layered>
     [[nodiscard]] bool has_constants(u64 g) const noexcept
@@ -260,7 +247,7 @@ void count_range(const FlatPass& p, u32 t)
     if constexpr (Custom)
     {
         m.custom_counts.clear();
-        m.custom_totals.assign(hi - lo, detail::CustomTotals{0, 0, 0, 0});
+        m.custom_totals.assign(hi - lo, detail::CustomTotals{0, 0, 0, 0, 0});
         m.collection_totals.assign(p.call.num_collections, 0);
         m.bad_input = k_none;
     }
@@ -351,11 +338,14 @@ void count_range(const FlatPass& p, u32 t)
                 custom_at = m.custom_counts.size();
                 m.custom_counts.resize(custom_at + detail::custom_cells(p.call.custom, instance).count);
                 u32* counts = m.custom_counts.data() + custom_at;
-                m.custom_totals[g - lo] = detail::count_custom_cells(p.call, instance, input, g, counts);
-                detail::merge_custom_totals<Layered>(totals, p.call, instance, v, g, counts, m.virtual_scratch.data());
+                detail::BoundItems bound;
+                bound.input = detail::k_unbound;
+                m.custom_totals[g - lo] = detail::count_custom_graph<Layered>(totals, p.call, instance, v, input, g,
+                                                                              counts, m.virtual_scratch.data(), bound);
+                // the steps of a declared history (its only input) are checked like the built-in ones
+                if (p.declared)
+                    totals.flags |= detail::item_mask_flags(v, detail::bound_items(bound, p.call.inputs[0], 0, g));
             }
-            if (p.declared_steps)
-                totals.flags |= p.history_flags(v, input, g);
         }
         if (totals.flags & (detail::k_graph_bad_row | detail::k_graph_bad_goal | detail::k_graph_bad_action_order |
                             detail::k_graph_bad_action_label | detail::k_graph_bad_layers |

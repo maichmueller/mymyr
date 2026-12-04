@@ -96,18 +96,18 @@ void fill_custom_range(const FlatPass& p, const FlatBuffers& b, const std::vecto
     const auto native_cells = [&](u64 g) { return p.cells_of<Layered>(list_views.of(p.instance_of(g)), g); };
     const auto custom_cells = [&](u64 g)
     {
-        return detail::custom_graph_empty(p.call, g) ? detail::CustomCells{nullptr, 0u, 0u}
-                                                     : detail::custom_cells(p.call.custom, p.instance_of(g));
+        return m.custom_totals[g - lo].present ? detail::custom_cells(p.call.custom, p.instance_of(g))
+                                               : detail::CustomCells{nullptr, 0u, 0u};
     };
     // fills graph g and moves past its counts
     const u32* native_counts = m.cell_counts.data();
     const u32* custom_counts = m.custom_counts.data();
     const auto fill_next = [&](u64 g)
     {
-        const bool empty = detail::custom_graph_empty(p.call, g);
-        fill_one(g, native_counts, empty ? nullptr : custom_counts);
+        const bool present = m.custom_totals[g - lo].present != 0u;
+        fill_one(g, native_counts, present ? custom_counts : nullptr);
         native_counts += native_cells(g).count;
-        if (!empty)
+        if (present)
             custom_counts += detail::custom_cells(p.call.custom, p.instance_of(g)).count;
     };
     if (!p.relation_major)
