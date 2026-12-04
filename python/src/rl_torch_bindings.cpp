@@ -406,11 +406,11 @@ public:
         if (!m_dev)
             throw nb::value_error("mymyr: native rollout inputs run on a device environment");
         check_ptrs(env, 6);
-        if (rings.size() > cuda::envk::k_input_rings)
+        if (rings.size() > rl::k_input_rings)
             throw nb::value_error("mymyr: a device environment records at most 4 sequence inputs");
         if (words != m_W || label_width != m_L)
             throw nb::value_error("mymyr: the rollout inputs' widths differ from the environment's");
-        cuda::envk::Inputs in;
+        rl::Inputs in;
         in.rows = rows;
         in.words = words;
         in.row_words = row_words;
@@ -427,7 +427,7 @@ public:
         {
             const Ptrs& q = rings[r];
             check_ptrs(q, 12);
-            cuda::envk::InputRing& R = in.rings[r];
+            rl::InputRing& R = in.rings[r];
             R.capacity = static_cast<u32>(q[0]);
             R.count = ptr<i32>(q[1]);
             R.head = ptr<i32>(q[2]);
@@ -589,7 +589,7 @@ private:
             throw nb::value_error("mymyr: a step with rollout inputs steps all of the registered environments");
         if (o.binding && o.label_width != m_inputs->label_width)
             throw nb::value_error("mymyr: the step's label width differs from the rollout inputs'");
-        cuda::envk::Inputs in = *m_inputs;
+        rl::Inputs in = *m_inputs;
         in.states = b.states;
         in.steps = b.steps;
         in.schema = o.schema;
@@ -794,7 +794,7 @@ private:
     std::deque<Pending> m_pending;  // declared before m_dev: destroyed after it (its destructor synchronizes)
     std::vector<std::shared_ptr<void>> m_captured;  // the imports of captured calls
     std::unique_ptr<cuda::DeviceEnv> m_dev;
-    std::optional<cuda::envk::Inputs> m_inputs;  // set_inputs (each step fills in its own pointers)
+    std::optional<rl::Inputs> m_inputs;  // set_inputs (each step fills in its own pointers)
 #endif
     std::unique_ptr<rl::HostEnv> m_host;
     std::unique_ptr<ThreadPool> m_pool;

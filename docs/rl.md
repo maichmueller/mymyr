@@ -1367,10 +1367,14 @@ old tasks; the next observation from the live buffers on its own task. On the CP
 operations around the step (snapshot, commit, final views, clear). Either way nothing synchronizes with the host and
 every buffer keeps its address, so `capture`, `torch.cuda.graph` and `torch.compile` record the updates with the step
 and a replay equals the eager steps byte for byte. `StepResult.final_inputs`, like `inputs`, is owned with `copy=True`;
-with `copy=False` the device environment lends its buffers until the next step, reset or refresh. In JAX the previous words,
-rings, heads, counts and clocks are array leaves of `EnvState.inputs` (`rl.jax.InputState`): a step returns new
-leaves, so `jit`, `lax.scan`, `vmap`, buffer donation and branching rollouts from a saved state treat them like the
-environment's own state; the CPU and the CUDA backend apply the same updates in the same order.
+with `copy=False` the device environment lends its buffers until the next step, reset or refresh. In JAX the staged pre-step
+columns, previous words, rings, heads, counts and clocks are array leaves of `EnvState.inputs` (`rl.jax.InputState`).
+The step's own FFI call updates them in place, as operands with aliased results (on the CPU one loop over the rows
+after the step, on CUDA the device kernel above, captured with the step into XLA's command buffers), and returns the
+final observation's views as further results; resets and refreshes update them with array operations. A step returns
+new leaves, so `jit`, `lax.scan`, `vmap`, buffer donation and branching rollouts from a saved state treat them like
+the environment's own state; both backends run the same row update. A JAX or device environment records at most four
+sequence inputs.
 
 **Bytes per environment.** A recorder keeps `12 + H * (8 * words [words=True] + 4 * (1 + label_width)
 [action=True] + 4 [a clock or age field] + 4 [a timestamp field])` bytes (`TransitionRecorder.bytes_per_env`); the
@@ -1378,8 +1382,9 @@ environment adds 4 for the task its providers' state is numbered by, `8 * words`
 `PreviousObservation` or a recorder of words) and 4 for the pre-step step counter (with a timestamp field).
 `rl.bytes_per_env(attachments, words, label_width)` gives the total; external arrays are the caller's. A torch
 environment on a GPU keeps in addition the staged pre-step words, the final observation's previous words and ring
-counters and an age column in place of an unread clock column; `env.input_bytes_per_env` reports the bytes an
-environment keeps. Without providers an environment keeps nothing and its step does no extra work.
+counters and an age column in place of an unread clock column; a JAX environment's `InputState` keeps the staged
+pre-step words beside the previous words and the age column in place of an unread clock column.
+`env.input_bytes_per_env` reports the bytes an environment keeps. Without providers an environment keeps nothing and its step does no extra work.
 
 ```python
 import numpy as np

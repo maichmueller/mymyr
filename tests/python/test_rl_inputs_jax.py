@@ -201,7 +201,10 @@ def test_labels_are_emitted_for_a_recorder_of_actions(table):
     _, obs, *_, info = env.step(jax.random.key(1), state, jnp.zeros(2, jnp.int32))
     assert "binding" not in info  # the caller's choice stands; the recorder still has the bindings
     assert np.asarray(obs.inputs["trace"].binding).shape == (2, 2, env.label_width)
-    assert env.input_bytes_per_env == rl.bytes_per_env(env.input_attachments, env.words, env.label_width)
+    # the leaves of the state: the generic count, the staged words and an age column beside the clock column
+    assert env.input_bytes_per_env == sum(x.nbytes for x in jax.tree.leaves(state.inputs)) // 2
+    assert env.input_bytes_per_env == rl.bytes_per_env(env.input_attachments, env.words, env.label_width) + \
+        8 * env.words + 4 * 2
 
 
 def test_external_inputs_come_with_each_call(table):
@@ -216,3 +219,18 @@ def test_external_inputs_come_with_each_call(table):
     providers[spec.input["candidates"]] = rl.ExternalInput(arrays)
     with pytest.raises(ValueError, match="with each call"):
         rj.Env(table, device="cpu", obs_inputs=providers)
+
+
+@pytest.mark.parametrize("dev", devices())
+def test_the_step_updates_the_providers_in_its_own_call(table, dev):
+    """The jitted step with providers is one environment call that takes the providers' leaves in place: no scatter,
+    gather or second custom call, and with donation no copy of a ring column."""
+    env = make(table, dev, 3, max_steps=5)
+    state, _ = env.reset(jax.random.key(0), ids_of(table, 8, 5))
+    hlo = jax.jit(lambda s: env.step(jax.random.key(1), s)[0], donate_argnums=0).lower(state).compile().as_text()
+    assert hlo.count("custom_call_target=\"mymyr_env_step") == 1
+    assert "scatter" not in hlo and "gather" not in hlo
+    trace = state.inputs.rings[0]
+    for column in (trace.words, trace.binding):
+        dims = ",".join(str(d) for d in column.shape)
+        assert "copy(" not in "\n".join(line for line in hlo.splitlines() if f"[{dims}]" in line), dims

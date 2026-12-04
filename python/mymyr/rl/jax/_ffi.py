@@ -16,6 +16,7 @@ others), which XLA runs outside command buffers.
 """
 
 import threading
+from collections.abc import Sequence
 from typing import Any, Optional
 
 import jax
@@ -151,9 +152,12 @@ def env_refresh(handle: int, states, task_ids, counts, views, goal_pos, goal_neg
 def env_step(
     handle: int, states, task_ids, steps, draws, count, counts, views, goal_pos, goal_neg, at_goal, visited, visited_count, visited_status,
     reset_counts, env_id, seed, sampling_seed, action, next_task_ids, label_width: Optional[int], final: bool,
+    provided: Sequence[Any] = (), capacities: Optional[np.ndarray] = None, provided_results: Sequence[Any] = (),
 ):  # fmt: skip
     """The state arrays (reset_counts included) and transition outputs of mymyr_env_step; ``label_width`` None: no
-    binding labels (an empty [0, 1] output), else their columns (0 when every schema is nullary)."""
+    binding labels (an empty [0, 1] output), else their columns (0 when every schema is nullary). ``provided``: the
+    input providers' operands (updated in place: aliased results follow the step's own), ``capacities`` their
+    recorders' capacities and ``provided_results`` the shapes of their further results."""
     n = states.shape[:-1]
     same = tuple(
         jax.ShapeDtypeStruct(x.shape, x.dtype)
@@ -171,15 +175,18 @@ def env_step(
         _u32((*n, states.shape[-1]) if final else (0, states.shape[-1])),
         _bool(n),
     )
+    outs += tuple(jax.ShapeDtypeStruct(x.shape, x.dtype) for x in provided) + tuple(provided_results)
+    aliases = {i: i for i in range(14)} | {19 + k: len(same) + 9 + k for k in range(len(provided))}
     call = jax.ffi.ffi_call(
         "mymyr_env_step" if _fast(counts) else "mymyr_env_step_sync",
         outs,
-        input_output_aliases={i: i for i in range(14)},
+        input_output_aliases=aliases,
         vmap_method="broadcast_all",
     )
     return call(
         states, task_ids, steps, draws, count, counts, views, goal_pos, goal_neg, at_goal, visited, visited_count, visited_status, reset_counts,
-        env_id, seed, sampling_seed, action, next_task_ids, handle=np.int64(handle),
+        env_id, seed, sampling_seed, action, next_task_ids, *provided, handle=np.int64(handle),
+        capacities=np.zeros(0, np.int64) if capacities is None else capacities,
     )  # fmt: skip
 
 

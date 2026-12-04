@@ -36,8 +36,9 @@ class EnvState(NamedTuple):
         visited: uint32 [N, 2H], low/high halves of the per-episode hash table ([N, 0] when disabled).
         visited_count: int32 [N], stored hashes per row; H denotes overflow.
         visited_status: int32 [N], sticky bit 0 once a row's table overflowed ([N, 0] when disabled).
-        inputs: the state of the input providers attached with ``obs_inputs`` (an ``InputState``: the previous
-            observations' words, the recorders' rings, heads, counts and clocks; ``()`` without providers).
+        inputs: the state of the input providers attached with ``obs_inputs`` (an ``InputState``: the current
+            states' staged words and step counters, the previous observations' words, the recorders' rings, heads,
+            counts and clocks; ``()`` without providers).
 
     Every array leads with the environment rows, so a state can be split and joined by rows (``x[idx]``,
     ``jnp.concatenate``).
@@ -351,7 +352,8 @@ class Env:
         from ._inputs import JaxInputs
 
         attachments = attach(obs_inputs, self.observation_encoders, device=str(self.device), words_dtype="uint32")
-        self._inputs = JaxInputs(attachments, self.words, self.label_width) if attachments else None
+        self._inputs = (JaxInputs(attachments, self.words, self.label_width, self.native.autoreset and final_state)
+                        if attachments else None)
         if self._inputs is not None and self.observation_encoders is not None and len(self.observation_encoders) > 1:
             raise ValueError("mymyr: obs_inputs with an observation encoder per domain: definition inputs are encoded "
                              "over a table here")
@@ -424,14 +426,14 @@ class Env:
         return Observation(state.states, state.count, state.task_id, state.goal_pos, state.goal_neg, state.at_goal,
                            self.encode(state.states, state.task_id, state.goal_pos, state.goal_neg, arrays), arrays)
 
-    def _input_arrays(self, provided: Any, inputs: Optional[Any]) -> Optional[dict]:
+    def _input_arrays(self, provided: Any, inputs: Optional[Any], final: Any = None) -> Optional[dict]:
         if self._inputs is None:
             if inputs:
                 raise ValueError("mymyr: inputs= are the arrays of external inputs attached with obs_inputs")
             return None
         from ._inputs import external_inputs
 
-        return self._inputs.arrays(provided, external_inputs(inputs))
+        return self._inputs.arrays(provided, external_inputs(inputs), final)
 
     def encode(self, states: Any, task_ids: Any, goal_pos: Any = None, goal_neg: Any = None,
                inputs: Optional[dict] = None) -> Any:
@@ -559,7 +561,7 @@ class Env:
             )
         if self._inputs is not None:
             with self._dev():
-                state = state._replace(inputs=self._inputs.init(state.states, state.task_id))
+                state = state._replace(inputs=self._inputs.init(state.states, state.steps, state.task_id))
         return state, self.observation(state, inputs=inputs)
 
     def reset_where(
@@ -604,7 +606,7 @@ class Env:
         )
         if self._inputs is not None:
             with self._dev():
-                s = s._replace(inputs=self._inputs.clear(state.inputs, m, states, ids))
+                s = s._replace(inputs=self._inputs.clear(state.inputs, m, states, steps, ids))
         return s, self.observation(s, inputs=inputs)
 
     def clear_visited(self, state: EnvState, mask: Any = None) -> EnvState:
@@ -636,7 +638,7 @@ class Env:
         s = state._replace(count=count, counts=counts, views=views, at_goal=at_goal)
         if self._inputs is not None:
             with self._dev():
-                s = s._replace(inputs=self._inputs.refresh(state.inputs, state.states, state.task_id))
+                s = s._replace(inputs=self._inputs.refresh(state.inputs, state.states, state.steps, state.task_id))
         return s
 
     def step(
@@ -656,8 +658,9 @@ class Env:
         Input providers (``obs_inputs``): the step's executed transitions (``schema`` >= 0) are appended to the rings
         and the pre-step states become the previous observations; ``info["final_inputs"]`` (final_state=True) holds
         the arrays of the final observation, which include the transition; then the autoreset rows start over, so the
-        observation after an autoreset has empty rings and previous = its state. ``inputs`` gives the arrays of
-        external inputs for both observations."""
+        observation after an autoreset has empty rings and previous = its state. The step's own FFI call updates them
+        (its pre-step columns are the states staged by the step, reset or refresh before). ``inputs`` gives the arrays
+        of external inputs for both observations."""
         n = state.states.shape[:-1]
         with self._dev():
             seed = jnp.broadcast_to(key_seed(key), (*n, 2))
@@ -688,9 +691,11 @@ class Env:
                 nxt,
                 self.label_width if self._labels else None,
                 self.final_state,
+                *(() if self._inputs is None else (
+                    self._inputs.operands(state.inputs), self._inputs.capacities, self._inputs.results(n))),
             )
         (states, task_id, steps, draws, count, counts, views, gpos, gneg, at_goal, visited, visited_count, visited_status,
-         reset_counts, reward, terminated, truncated, goal, invalid, schema, binding, final, revisited) = outs  # fmt: skip
+         reset_counts, reward, terminated, truncated, goal, invalid, schema, binding, final, revisited) = outs[:23]  # fmt: skip
         s = state._replace(
             states=states, task_id=task_id, steps=steps, draws=draws, count=count, counts=counts, views=views,
             goal_pos=gpos, goal_neg=gneg, reset_counts=reset_counts, at_goal=at_goal,
@@ -705,12 +710,9 @@ class Env:
             info["no_autoreset"] = ()
         final_inputs = None
         if self._inputs is not None:
-            with self._dev():
-                provided = self._inputs.commit(state.inputs, state.states, state.steps, schema, binding)
-                if self.native.autoreset:
-                    if self.final_state:
-                        final_inputs = self._input_arrays(provided, inputs)
-                    provided = self._inputs.clear(provided, terminated | truncated, states, task_id)
+            provided, final_views = self._inputs.unpack(state.inputs, outs[23:])
+            if final_views is not None:
+                final_inputs = self._input_arrays(provided, inputs, final_views)
             s = s._replace(inputs=provided)
         obs = self.observation(s, inputs=inputs)
         if self.final_state and self._inputs is not None:

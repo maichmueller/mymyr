@@ -7,6 +7,7 @@
 //
 // Device-code subset: included by .cu files compiled by nvcc as C++23; POD, raw pointers and cudaStream_t.
 
+#include "mymyr/rl/inputs.hpp"
 #include "mymyr/rl/task_arrays_view.hpp"
 
 #include <cuda_runtime_api.h>
@@ -304,59 +305,8 @@ cudaError_t launch_copy_words(u64* dst, u64 dst_stride, const u64* src, u64 src_
 /// *dst = value, stream-ordered (the value is the launch's parameter: a later host change does not reach it).
 cudaError_t launch_store(u64* dst, u64 value, cudaStream_t s);
 
-/// One executed-transition recorder of the rollout inputs (mymyr.rl.TransitionRecorder): a ring of `capacity` items per
-/// environment. `count`, `head` (the physical slot of the oldest item) and `executed` (the episode's executed
-/// transitions) are [rows]; each recorded column is [rows, capacity, ...] (null: not recorded); logical item j of row
-/// i is at slot (head[i] + j) % capacity.
-struct InputRing
-{
-    u32 capacity = 0;
-    i32* count = nullptr;
-    i32* head = nullptr;
-    i32* executed = nullptr;
-    i32* final_count = nullptr;  // [rows] count and head as the final observation sees them (null: autoreset off)
-    i32* final_head = nullptr;
-    i32* clock = nullptr;      // [rows, capacity] the item's index among the episode's executed transitions
-    i32* age = nullptr;        // [rows, capacity] the executed transitions from the item to the observation (1: newest)
-    i32* timestamp = nullptr;  // [rows, capacity] the episode's step counter before the item's step
-    u64* words = nullptr;      // [rows, capacity, words] the pre-step state words
-    i32* schema = nullptr;     // [rows, capacity] the item's label
-    i32* binding = nullptr;    // [rows, capacity, label_width]
-};
-
-/// The most recorders one launch_inputs serves.
-inline constexpr u32 k_input_rings = 4;
-
-/// The rollout inputs of every environment after its step: the step's executed transitions (schema >= 0) are appended
-/// from the staged pre-step words and step counters; `final_*` receive what the final observation sees (the
-/// transition appended, previous = the pre-step words); the rows that autoreset (`autoreset`, terminated or
-/// truncated) start over (empty rings, previous = the reached initial state); then the current rows are staged as the
-/// next step's pre-step columns and `task` takes the rows' task ids. One thread per environment.
-struct Inputs
-{
-    u64 rows = 0;
-    u32 words = 0;        // atom words of a state
-    u32 row_words = 0;    // the stride of `states`
-    u32 label_width = 0;  // binding columns of the step's labels and of the rings
-    u8 autoreset = 0;
-    // the step (its in-place state after the autoreset, and its outputs)
-    const u64* states = nullptr;   // [rows, row_words]
-    const i32* steps = nullptr;    // [rows]
-    const i32* task_ids = nullptr; // [rows]
-    const i32* schema = nullptr;   // [rows] -1: no move
-    const i32* binding = nullptr;  // [rows, label_width]
-    const u8* terminated = nullptr;
-    const u8* truncated = nullptr;
-    // per environment
-    i32* task = nullptr;            // [rows] the task the provider state is numbered by
-    u64* stage = nullptr;           // [rows, words] the next step's pre-step words (null: not needed)
-    i32* stage_steps = nullptr;     // [rows] the next step's pre-step counters (null: no timestamp)
-    u64* previous = nullptr;        // [rows, words] the next observation's previous words (null: none attached)
-    u64* final_previous = nullptr;  // [rows, words] the final observation's (null: none attached or autoreset off)
-    u32 num_rings = 0;
-    InputRing rings[k_input_rings];
-};
-cudaError_t launch_inputs(const Inputs& p, cudaStream_t s);
+/// The rollout inputs of every environment after its step (rl::Inputs; rl::inputs_row by a warp per environment).
+cudaError_t launch_inputs(const rl::Inputs& p, cudaStream_t s);
 
 /// The Philox-4x32-10 block of each counter (tests: cuRAND and the host agree with rl/rng.hpp).
 cudaError_t launch_philox(const u32* counters, const u32* keys, u64 n, u32* out, cudaStream_t s);
