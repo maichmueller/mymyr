@@ -120,6 +120,8 @@ def decoded(batch):
     offsets = np.asarray(arrays["entity_offsets"]).astype(np.int64)
     refs = np.asarray(arrays["entity_ref"]).astype(np.int64)
     views = {name: batch.relation(name).decode() for name in CUSTOM}
+    for name in CUSTOM:
+        assert batch.relation(name).counts().tolist() == [len(t) for t in views[name]]
     step = batch.collection("step").decode()
     out = []
     for g in range(len(offsets) - 1):
