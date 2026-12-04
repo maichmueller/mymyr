@@ -27,7 +27,10 @@ def _rows_where(mask: Tensor, new: Tensor, old: Tensor) -> None:
 
 class _Ring:
     """One recorder's ring over N environments (see TransitionRecorder): count, head and the episode's executed
-    transitions [N], and the declared columns [N, H, ...]."""
+    transitions [N], and the declared columns [N, H, ...].
+
+    Each column is the first N * H rows of a buffer of N * H + 1 rows (``cells``); an append writes every
+    environment's item with one ``index_copy_`` per column, the rows that do not move into the spare last row."""
 
     def __init__(self, recorder: TransitionRecorder, n: int, words: int, label_width: int, device: torch.device) -> None:
         H = recorder.capacity
@@ -36,37 +39,37 @@ class _Ring:
         self.count = torch.zeros(n, **i32)
         self.head = torch.zeros(n, **i32)
         self.executed = torch.zeros(n, **i32)
-        self.clock = torch.zeros((n, H), **i32) if recorder.clock else None
-        self.timestamp = torch.zeros((n, H), **i32) if recorder.timestamp else None
-        self.words = torch.zeros((n, H, words), dtype=torch.int64, device=device) if recorder.words else None
-        self.schema = torch.zeros((n, H), **i32) if recorder.action else None
-        self.binding = torch.zeros((n, H, label_width), **i32) if recorder.action else None
-        # the flat index of row i's slot 0 in the columns viewed as [N * H, ...]
+        self.cells: dict[str, Tensor] = {}
+
+        def column(name: str, wanted: bool, *shape: int, dtype: torch.dtype = torch.int32) -> Optional[Tensor]:
+            if not wanted:
+                return None
+            self.cells[name] = torch.zeros((n * H + 1, *shape), dtype=dtype, device=device)
+            return self.cells[name][: n * H].view(n, H, *shape)
+
+        self.clock = column("clock", recorder.clock)
+        self.timestamp = column("timestamp", recorder.timestamp)
+        self.words = column("words", recorder.words, words, dtype=torch.int64)
+        self.schema = column("schema", recorder.action)
+        self.binding = column("binding", recorder.action, label_width)
+        # the flat index of row i's slot 0 in ``cells``, and the spare row
         self.base = torch.arange(n, dtype=torch.int64, device=device) * H
+        self.spare = n * H
 
     def tensors(self) -> list[Tensor]:
-        return [t for t in (self.count, self.head, self.executed, self.clock, self.timestamp, self.words, self.schema,
-                            self.binding) if t is not None]
+        return [self.count, self.head, self.executed, *self.cells.values()]
 
     def append(self, moved: Tensor, pre_words: Optional[Tensor], pre_steps: Optional[Tensor], schema: Tensor,
                binding: Tensor) -> None:
         """Appends the transitions of the rows with ``moved`` (the others keep their rings)."""
         H = self.recorder.capacity
-        n = moved.shape[0]
-        slot = (self.head + self.count).remainder_(H)
-        flat = self.base + slot
-        columns = ((self.clock, self.executed), (self.timestamp, pre_steps), (self.words, pre_words),
-                   (self.schema, schema), (self.binding, binding))
-        for column, value in columns:
-            if column is None:
-                continue
-            cells = column.view(n * H, *column.shape[2:])
-            old = cells.index_select(0, flat)
-            cells.index_copy_(0, flat, torch.where(moved.reshape((n,) + (1,) * (old.dim() - 1)), value, old))
-        full = self.count == H
-        _rows_where(moved & full, (self.head + 1).remainder_(H), self.head)
-        self.count.add_((moved & ~full).to(torch.int32))
-        self.executed.add_(moved.to(torch.int32))
+        flat = torch.where(moved, self.base + (self.head + self.count).remainder_(H), self.spare)
+        values = dict(clock=self.executed, timestamp=pre_steps, words=pre_words, schema=schema, binding=binding)
+        for name, cells in self.cells.items():
+            cells.index_copy_(0, flat, values[name])
+        self.head.add_(moved & (self.count == H)).remainder_(H)
+        self.count.add_(moved).clamp_(max=H)
+        self.executed.add_(moved)
 
     def clear(self, mask: Optional[Tensor]) -> None:
         for t in (self.count, self.head, self.executed):
