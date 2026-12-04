@@ -132,6 +132,9 @@ encoding::HandleKind handle_kind(const std::string& kind)
 }
 
 /// A relation's name: a str, or a NameTemplate of a family's members.
+/// A relation's name: a str or a NameTemplate.
+using NameArg = Arg<std::variant<encoding::NameTemplate, std::string>>;
+
 encoding::NameTemplate name_template(nb::handle name)
 {
     if (nb::isinstance<nb::str>(name))
@@ -318,8 +321,10 @@ void bind_encoding_spec(nb::module_& module)
         "ActionFamily.qualified_name, ...), concatenated with `+` (a str on either side is literal text). A relation "
         "over a family's view is named by a template: one relation per member.")
         .def(nb::init<const std::string&>(), "text"_a, "The literal name `text`.")
-        .def("__add__", [](const encoding::NameTemplate& a, nb::handle b) { return a + name_template(b); }, "other"_a)
-        .def("__radd__", [](const encoding::NameTemplate& a, nb::handle b) { return name_template(b) + a; }, "other"_a)
+        .def("__add__", [](const encoding::NameTemplate& a, const NameArg& b) { return a + name_template(b); },
+             "other"_a)
+        .def("__radd__", [](const encoding::NameTemplate& a, const NameArg& b) { return name_template(b) + a; },
+             "other"_a)
         .def_prop_ro("text", &encoding::NameTemplate::text,
                      "The template with its tokens written {name}, {qualified_name} and {arity}.")
         .def_prop_ro(
@@ -399,7 +404,9 @@ void bind_encoding_spec(nb::module_& module)
         "`<field>.derived_neg` uint64 [G, H, D].")
         .def(
             "facts",
-            [](const encoding::SignedMasks& self, nb::handle predicate, i32 sign, std::optional<u32> arity)
+            [](const encoding::SignedMasks& self,
+               const Arg<std::variant<std::string, encoding::PredicateFamily>>& predicate, i32 sign,
+               std::optional<u32> arity)
             {
                 if (nb::isinstance<encoding::PredicateFamily>(predicate))
                 {
@@ -423,7 +430,8 @@ void bind_encoding_spec(nb::module_& module)
         "for none, and `<field>.binding` int32 [G, H, B], its normalized parameters (objects of the row's task).")
         .def(
             "bindings",
-            [](const encoding::TaggedBindings& self, nb::handle action, std::optional<u32> arity)
+            [](const encoding::TaggedBindings& self,
+               const Arg<std::variant<std::string, encoding::ActionFamily>>& action, std::optional<u32> arity)
             {
                 if (nb::isinstance<encoding::ActionFamily>(action))
                 {
