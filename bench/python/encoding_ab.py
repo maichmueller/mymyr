@@ -989,7 +989,7 @@ def _gpu_name(device):
     try:
         done = subprocess.run(["nvidia-smi", f"--id={device}", "--query-gpu=name,driver_version",
                                "--format=csv,noheader"], capture_output=True, text=True, check=False)
-        return done.stdout.strip() or None
+        return (done.stdout.strip() or None) if done.returncode == 0 else None
     except OSError:
         return None
 
