@@ -1,6 +1,7 @@
 #include "mymyr/encoding/validate.hpp"
 
 #include "mymyr/encoding/detail/lanes.hpp"
+#include "mymyr/encoding/spec.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -246,8 +247,12 @@ StaticBlocks check_static_blocks(const rl::ArrayBundle& batch, const EncodingSch
 static void validate_relations(const rl::ArrayBundle& batch, const EncodingSchema& schema, BatchForm form)
 {
     const i64 version = batch.scalar("version");
-    if (version != 1)
+    if (version != 1 && version != 2)
         fail("unknown batch version " + std::to_string(version));
+    // a custom schema's batches (version 2) have its collections' arrays and per-tuple targets of its own groups
+    const SpecProgram* program = schema.custom() ? schema.spec().get() : nullptr;
+    if (version != (program ? 2 : 1))
+        fail("the batch version " + std::to_string(version) + " is not the version of the schema's batches");
     const i64 graphs_scalar = batch.scalar("num_graphs");
     if (graphs_scalar < 0)
         fail("num_graphs is missing");
@@ -354,6 +359,45 @@ static void validate_relations(const rl::ArrayBundle& batch, const EncodingSchem
     StaticBlocks blocks;
     if (shared)
         blocks = check_static_blocks(batch, schema, task_ids, num_objects, G, itype, wide, form);
+
+    // The entity role each slot role holds: the built-in ones, a collection's role for its slot role, a target
+    // group's entity role for its slot role.
+    std::vector<i32> slot_entity(schema.slot_role_names().size(), -1);
+    for (usize s = 0; s < k_slot_role_names.size(); ++s)
+        slot_entity[s] = static_cast<i32>(entity_role_of(static_cast<SlotRole>(s)));
+    // the collections of the definition outside the history steps, with their arrays
+    struct OwnCollection
+    {
+        std::string name;
+        u8 entity_role = 0;
+        Ints offsets, entity;
+    };
+    std::vector<OwnCollection> own_collections;
+    for (const CustomCollection& c : schema.custom_collections())
+    {
+        slot_entity[c.slot_role] = c.entity_role;
+        const SpecProgram::Collection& collection = program->collections[c.collection];
+        if (collection.history)
+            continue;
+        OwnCollection own{collection.name, c.entity_role, {}, {}};
+        own.offsets = ints(*array(batch, (collection.name + "_offsets").c_str(), itype, {g_i64 + 1}));
+        const u64 C = static_cast<u64>(own.offsets[G]);
+        check_offsets(own.offsets, C, (collection.name + "_offsets").c_str());
+        own.entity = ints(*padded_array(batch, (collection.name + "_entity").c_str(), itype, C, wide));
+        for (const SpecProgram::CollectionField& f : collection.fields)
+            padded_array(batch, (collection.name + "_" + f.name).c_str(), rl::DType::I32, C, false);
+        own_collections.push_back(std::move(own));
+    }
+    // the target groups of the definition: the group of each slot role and entity role of their targets
+    std::vector<i32> group_of_slot(schema.slot_role_names().size(), -1);
+    std::vector<u8> own_target_role(256, 0);  // by entity role code
+    for (usize group = k_target_group_names.size(); group < schema.target_group_names().size(); ++group)
+    {
+        const auto [entity, slot] = schema.target_roles(static_cast<u8>(group));
+        slot_entity[slot] = entity;
+        group_of_slot[slot] = static_cast<i32>(group);
+        own_target_role[entity] = 1;
+    }
     constexpr u8 k_object = static_cast<u8>(EntityRole::Object);
     constexpr u8 k_auxiliary = static_cast<u8>(EntityRole::Auxiliary);
     constexpr u8 k_goal = static_cast<u8>(EntityRole::Goal);
@@ -390,7 +434,8 @@ static void validate_relations(const rl::ArrayBundle& batch, const EncodingSchem
         }
         u32 auxiliaries = 0;
         i64 goal_entities = 0, subgoal_entities = 0, action_entities = 0, history_entities = 0, history_targets = 0,
-            state_entities = 0, virtual_entities = 0;
+            state_entities = 0, virtual_entities = 0, own_targets = 0;
+        std::vector<i64> collection_entities(own_collections.size(), 0);
         for (i64 e = first; e < last; ++e)
         {
             const u8 role = role_of(e);
@@ -402,14 +447,20 @@ static void validate_relations(const rl::ArrayBundle& batch, const EncodingSchem
             history_targets += role == k_history_target;
             state_entities += role == k_state;
             virtual_entities += role == k_virtual;
+            own_targets += own_target_role[role];
+            for (usize k = 0; k < own_collections.size(); ++k)
+                collection_entities[k] += role == own_collections[k].entity_role;
         }
         if (auxiliaries > 1)
             fail("graph " + std::to_string(g) + " has more than one auxiliary entity");
+        i64 own_entities = own_targets;
+        for (const i64 n : collection_entities)
+            own_entities += n;
         if (last - first != objects + auxiliaries + goal_entities + subgoal_entities + action_entities +
-                                history_entities + history_targets + state_entities + virtual_entities)
+                                history_entities + history_targets + state_entities + virtual_entities + own_entities)
             fail("graph " + std::to_string(g) +
                  " has entities that are neither objects, auxiliary, goal, subgoal, action, history step, history "
-                 "target, state nor predicate virtual entities");
+                 "target, state, predicate virtual entities nor entities of the definition's collections and targets");
         if (state_entities != 0 && !horizon)
             fail("graph " + std::to_string(g) + " has state entities, the schema has no horizon");
         // The entities past the objects: the auxiliary entity, the goal entities, the subgoal entities, the action
@@ -421,7 +472,36 @@ static void validate_relations(const rl::ArrayBundle& batch, const EncodingSchem
         const i64 history_target_start = history_start + history_entities;
         const i64 state_start = history_target_start + history_targets;
         const i64 virtual_start = state_start + state_entities;
-        for (i64 e = goal_start; e < last; ++e)
+        // the definition's collections follow, one block each in definition order, then the targets of its groups
+        const i64 own_start = virtual_start + virtual_entities;
+        i64 block = own_start;
+        for (usize k = 0; k < own_collections.size(); ++k)
+        {
+            const OwnCollection& c = own_collections[k];
+            const i64 n = collection_entities[k];
+            if (c.offsets[g + 1] - c.offsets[g] != n)
+                fail("graph " + std::to_string(g) + " has " + c.name + "_offsets that do not count its entities of '" +
+                     c.name + "'");
+            for (i64 j = 0; j < n; ++j)
+            {
+                if (role_of(block + j) != c.entity_role)
+                    fail("the entities of the collection '" + c.name + "' of graph " + std::to_string(g) +
+                         " are not one block after the built-in entities and the collections before it");
+                if (c.entity[static_cast<u64>(c.offsets[g] + j)] != block + j)
+                    fail(c.name + "_entity of graph " + std::to_string(g) + " does not list its entities in order");
+                if (entity_role &&
+                    (entity_ref[block + j] < 0 || (j > 0 && entity_ref[block + j] <= entity_ref[block + j - 1])))
+                    fail("the entities of the collection '" + c.name + "' of graph " + std::to_string(g) +
+                         " do not have ascending source indices");
+            }
+            block += n;
+        }
+        const i64 own_target_start = block;
+        for (i64 e = own_target_start; e < last; ++e)
+            if (!own_target_role[role_of(e)])
+                fail("the entities of graph " + std::to_string(g) +
+                     " past its collections are not the targets of the definition's groups");
+        for (i64 e = goal_start; e < own_start; ++e)
         {
             const u8 expected = e < subgoal_start          ? k_goal
                                 : e < action_start         ? k_subgoal
@@ -459,7 +539,12 @@ static void validate_relations(const rl::ArrayBundle& batch, const EncodingSchem
         // goal target, numbered in the order of those relations and of their tuples; each refers to its tuple, by the
         // index of the tuple among the graph's tuples in graph-major order. The action entities follow them, one per
         // tuple of an action relation, numbered the same way.
-        i64 goals = 0, subgoals = 0, actions = 0, history_target_count = 0, graph_tuples = 0;
+        i64 goals = 0, subgoals = 0, actions = 0, history_target_count = 0, own_target_count = 0, graph_tuples = 0;
+        const i64 candidates =
+            root_target ? state_entities : (state_entities > 0 ? state_entities - (root_entity ? 1 : 0) : 0);
+        // the built-in targets, then those of the definition's groups in relation order, then tuple order
+        const i64 builtin_targets =
+            goal_entities + subgoal_entities + (action_targets ? action_entities : 0) + history_targets + candidates;
         const i64 target_start = stored_targets ? static_cast<i64>(target_offsets[g]) : 0;
         bool auxiliary_used = false;
         std::vector<bool> virtual_used(static_cast<usize>(virtual_entities), false);
@@ -482,10 +567,14 @@ static void validate_relations(const rl::ArrayBundle& batch, const EncodingSchem
             const bool subgoal_target = first_role == SlotRole::SubgoalTarget;
             const bool history_target = first_role == SlotRole::HistoryTarget;
             const bool action = first_role == SlotRole::Action;
-            const bool leading = goal_target || subgoal_target || history_target || action;
+            const i32 own_group = group_of_slot[static_cast<u8>(first_role)];
+            const bool own_target = own_group >= 0;
+            const bool leading = goal_target || subgoal_target || history_target || action || own_target;
             // the tuples of a target or action relation start with their own entity, which is ascending by
             // construction, so that the tuples are compared past it
             const u32 lead = leading ? 1u : 0u;
+            // a definition's relations keep the order and multiplicity of their sources
+            const bool ordered = schema.relation(static_cast<u32>(r)).lane != Lane::Custom;
             // checks that the target entry at `position` lists `entity` in `group`
             auto check_target = [&](i64 position, i64 entity, TargetGroup group, const char* what)
             {
@@ -533,6 +622,21 @@ static void validate_relations(const rl::ArrayBundle& batch, const EncodingSchem
                                  entity, TargetGroup::History, "history target");
                     ++history_target_count;
                 }
+                if (own_target)
+                {
+                    const i64 entity = args[at];
+                    if (own_target_count >= own_targets || entity != own_target_start + own_target_count)
+                        fail("a tuple of " + where + " does not have the next target entity of the definition");
+                    if (entity_role && entity_ref[entity] != graph_tuples + static_cast<i64>(t))
+                        fail("the target entity of a tuple of " + where + " does not refer to the tuple");
+                    const i64 position = target_start + builtin_targets + own_target_count;
+                    if (stored_targets && (position >= target_offsets[g + 1] ||
+                                           target_entity[static_cast<u64>(position)] != entity ||
+                                           target_group[position] != static_cast<u8>(own_group)))
+                        fail("the targets of graph " + std::to_string(g) +
+                             " do not list the definition's target entities in order");
+                    ++own_target_count;
+                }
                 if (action)
                 {
                     const i64 entity = args[at];
@@ -551,7 +655,7 @@ static void validate_relations(const rl::ArrayBundle& batch, const EncodingSchem
                     const i64 id = args[at + k];
                     if (id < first || id >= last)
                         fail("a tuple of " + where + " has an entity outside its graph");
-                    if (role_of(id) != static_cast<u8>(entity_role_of(roles[k])))
+                    if (static_cast<i32>(role_of(id)) != slot_entity[static_cast<u8>(roles[k])])
                         fail("a tuple of " + where + " has an entity of the wrong role at position " + std::to_string(k));
                     if (roles[k] == SlotRole::Auxiliary)
                         auxiliary_used = true;
@@ -562,7 +666,7 @@ static void validate_relations(const rl::ArrayBundle& batch, const EncodingSchem
                         virtual_used[static_cast<usize>(id - virtual_start)] = true;
                     }
                 }
-                if (t > 0)
+                if (t > 0 && ordered)
                 {
                     u32 k = lead;
                     while (k < arity && args[at + k] == args[at - arity + k])
@@ -575,9 +679,7 @@ static void validate_relations(const rl::ArrayBundle& batch, const EncodingSchem
             }
             graph_tuples += static_cast<i64>(n);
         }
-        const i64 candidates = root_target ? state_entities : (state_entities > 0 ? state_entities - (root_entity ? 1 : 0) : 0);
-        const i64 expected_targets =
-            goal_entities + subgoal_entities + (action_targets ? action_entities : 0) + history_targets + candidates;
+        const i64 expected_targets = builtin_targets + own_targets;
         // the state targets: the candidate nodes' entities in order, the root's only with the root policy `include`
         if (stored_targets && horizon)
             for (i64 j = 0; j < candidates; ++j)
@@ -600,6 +702,8 @@ static void validate_relations(const rl::ArrayBundle& batch, const EncodingSchem
             fail("graph " + std::to_string(g) + " has history target entities that no history tuple starts with");
         if (actions != action_entities)
             fail("graph " + std::to_string(g) + " has action entities that no action tuple starts with");
+        if (own_target_count != own_targets)
+            fail("graph " + std::to_string(g) + " has target entities of the definition that no tuple starts with");
         if (shared)
         {
             // the static tuples of the graph's instance are among its tuples: they use the entities they name
@@ -903,6 +1007,9 @@ void validate(const rl::ArrayBundle& batch, const EncodingSchema& schema, BatchF
     if (form == BatchForm::Overflowed)
         for (const rl::ArrayInfo& info : batch.arrays())
         {
+            // a custom schema's size words hold the status and the sizes of the encoding that did not fit
+            if (schema.custom() && info.name.view() == "sizes")
+                continue;
             const auto* bytes = static_cast<const u8*>(batch.data(info));
             const u64 size = info.elements() * rl::dtype_bytes(info.dtype);
             if (std::any_of(bytes, bytes + size, [](u8 b) { return b != 0; }))

@@ -370,3 +370,66 @@ def test_a_suite_binds_one_definition_to_each_domain():
     FlatRelationEncoder(blocks, spec=reads)
     with pytest.raises(ValueError, match="the domain has no predicate 'clear'"):
         FlatRelationEncoder(gripper, spec=reads)
+
+
+def test_families_expand_per_domain_member_and_their_names_must_not_collide(blocks):
+    """A relation over a family is one relation per member, named by its template; a generated name that is also a
+    user's name, or a preset's, is refused when the definition binds, and a per-tuple target needs a relation over
+    the items of a sequence."""
+    from mymyr.encoding import NameTemplate
+
+    def events(spec):
+        trace = spec.input.sequence("trace", keep_last=2)
+        step = spec.entities("step", each=trace, ref=trace.source_index)
+        return trace.signed_atom_masks("seen"), trace.tagged_bindings("did"), step
+
+    spec = EncodingSpec()
+    seen, did, step = events(spec)
+    fluent = spec.each_domain_predicate(static=False, derived=False)
+    assert fluent.filter == {"static": False, "fluent": True, "derived": False, "equality": False, "compiled": True,
+                             "types": False}
+    name = "now+" + fluent.name
+    assert isinstance(name, NameTemplate) and name.parameterized and name.text == "now+{name}"
+    rows = seen.facts(fluent, +1)
+    spec.relation(name, each=rows, slots=(step[rows.item], spec.predicate_slots(rows)))
+    family = spec.each_normalized_action_family()
+    actions = did.bindings(family)
+    acted = spec.relation(family.qualified_name + "!", each=actions,
+                          slots=(step[actions.item], spec.binding_slots(actions)))
+    acted.prepend_tuple_target("acted")
+    schema = FlatRelationEncoder(blocks, spec=spec).schema
+    assert {"now+on", "now+clear", "now+holding", "now+handempty", "now+ontable", "stack!", "pick-up!"} <= set(
+        schema.relation_names)
+    assert "acted" in schema.target_group_names and "acted_target" in schema.entity_role_names
+
+    clash = EncodingSpec()
+    seen, _, step = events(clash)
+    rows = seen.facts(clash.each_domain_predicate(), -1)
+    clash.relation("gone_" + clash.each_domain_predicate().name, each=rows,
+                   slots=(step[rows.item], clash.predicate_slots(rows)))
+    on = clash.state.facts("on", arity=2)
+    clash.relation("gone_on", each=on, slots=on.objects)
+    with pytest.raises(ValueError, match="two relations are named 'gone_on'"):
+        FlatRelationEncoder(blocks, spec=clash)
+
+    preset = EncodingSpec.from_legacy(history=True)
+    seen, _, step = events(preset)
+    rows = seen.facts(preset.each_domain_predicate(), +1)
+    preset.relation("[+]" + preset.each_domain_predicate().name + "[hist]", each=rows,
+                    slots=(step[rows.item], preset.predicate_slots(rows)))
+    with pytest.raises(ValueError, match=r"the relation name '\[\+\][a-z-]+\[hist\]' of the definition is also"):
+        FlatRelationEncoder(blocks, spec=preset)
+
+    plain = EncodingSpec()
+    clear = plain.state.facts("clear", arity=1)
+    with pytest.raises(ValueError, match="per-tuple targets"):
+        plain.relation("c", each=clear, slots=clear.objects).prepend_tuple_target("mark")
+
+    roles = EncodingSpec()
+    trace = roles.input.sequence("trace", keep_last=2)
+    marked = roles.entities("mark_target", each=trace, ref=trace.source_index)
+    rows = trace.signed_atom_masks("seen").facts("clear", +1, arity=1)
+    seen_clear = roles.relation("seen_clear", each=rows, slots=(marked[rows.item], roles.predicate_slots(rows)))
+    seen_clear.prepend_tuple_target("mark")
+    with pytest.raises(ValueError, match="the collection 'mark_target' has the entity role of the targets"):
+        FlatRelationEncoder(blocks, spec=roles)

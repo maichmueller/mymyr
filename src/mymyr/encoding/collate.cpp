@@ -1,6 +1,7 @@
 #include "mymyr/encoding/collate.hpp"
 
 #include "mymyr/encoding/encoder.hpp"
+#include "mymyr/encoding/spec.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -65,6 +66,14 @@ struct Slice
     u64 graph, graphs, entity, entities, args, targets, history;
     u64 numeric, nodes, edges;  // its numeric values and, with the Simple graph, its nodes and edges
     u64 edge_stride;            // the distance of the rows of its edge_index (its capacity of edges)
+    std::vector<u64> collections;  // the entities of each collection of a custom schema's definition
+};
+
+/// The arrays of a collection of a custom schema's definition.
+struct CollectionArrays
+{
+    std::string offsets, entity;
+    std::vector<std::string> fields;
 };
 
 /// The static block of an instance in a batch with shared statics: block `block` of `batch`.
@@ -149,9 +158,19 @@ template<class I> std::vector<StaticSource> static_sources(const std::vector<Sli
 }
 
 template<class I> std::shared_ptr<const rl::ArrayBundle> concatenate(
-    std::span<const std::shared_ptr<const rl::ArrayBundle>> batches)
+    std::span<const std::shared_ptr<const rl::ArrayBundle>> batches, const SpecProgram* program)
 {
     const auto& first = *batches.front();
+    std::vector<CollectionArrays> owned;
+    if (program)
+        for (const SpecProgram::Collection& c : program->collections)
+        {
+            CollectionArrays a{c.name + "_offsets", c.name + "_entity", {}};
+            for (const SpecProgram::CollectionField& f : c.fields)
+                a.fields.push_back(c.name + "_" + f.name);
+            owned.push_back(std::move(a));
+        }
+    std::vector<u64> collection_totals(owned.size(), 0);
     const u64 relations = static_cast<u64>(first.scalar("num_relations"));
     const bool relation_major = first.scalar("layout") == 1;
     const bool targets = first.find("target_offsets"), history = first.find("history_offsets");
@@ -221,12 +240,31 @@ template<class I> std::shared_ptr<const rl::ArrayBundle> concatenate(
         need(*b, "edge_label", edges);
         if (stride < edges)
             invalid("a collated array is too short: edge_index");
-        slices.push_back({b.get(), G, static_cast<u64>(graphs), E, entities, args, t, h, values, nodes, edges, stride});
+        std::vector<u64> collections(owned.size(), 0);
+        for (usize k = 0; k < owned.size(); ++k)
+        {
+            const CollectionArrays& c = owned[k];
+            array(*b, c.offsets.c_str());
+            need(*b, c.offsets, add(n, 1));
+            collections[k] = closing<I>(*b, c.offsets.c_str(), n);
+            array(*b, c.entity.c_str());
+            need(*b, c.entity, collections[k]);
+            for (const std::string& field : c.fields)
+            {
+                array(*b, field.c_str());
+                need(*b, field, collections[k]);
+            }
+            collection_totals[k] = add(collection_totals[k], collections[k]);
+        }
+        slices.push_back({b.get(), G, static_cast<u64>(graphs), E, entities, args, t, h, values, nodes, edges, stride,
+                          std::move(collections)});
         G = add(G, static_cast<u64>(graphs)); E = add(E, entities); A = add(A, args); T = add(T, t); H = add(H, h);
         N = add(N, values); V = add(V, nodes); D = add(D, edges);
     }
     const u64 cells = relation_arrays ? mul(G, relations) : 0;
     for (const u64 value : {add(G, 1), add(cells, 1), E, A, T, H, V, D})
+        detail::check_index_range(value, index, "collated total");
+    for (const u64 value : collection_totals)
         detail::check_index_range(value, index, "collated total");
 
     // With shared statics: the blocks, their segments (block b, static relation k: b * static_relations + k) and sizes.
@@ -298,11 +336,23 @@ template<class I> std::shared_ptr<const rl::ArrayBundle> concatenate(
     rl::ArrayBundle::Builder builder;
     for (const auto& [key, value] : first.scalars())
         builder.scalar(key, key == "num_graphs" ? static_cast<i64>(G) : value);
+    // the collection whose offsets (`offsets` true) or entities and fields an array holds, if any
+    const auto collection_of = [&](std::string_view name, bool offsets) -> i64
+    {
+        for (usize k = 0; k < owned.size(); ++k)
+            if (offsets ? name == owned[k].offsets
+                        : name == owned[k].entity || std::ranges::find(owned[k].fields, name) != owned[k].fields.end())
+                return static_cast<i64>(k);
+        return -1;
+    };
     for (const auto& a : first.arrays())
     {
         const auto name = a.name.view();
         u64 n = G;
-        if (name == "entity_role" || name == "entity_ref") n = E;
+        if (const i64 k = collection_of(name, false); k >= 0) n = collection_totals[static_cast<usize>(k)];
+        else if (collection_of(name, true) >= 0) n = G + 1;
+        else if (program && name == "sizes") n = 6 + owned.size();
+        else if (name == "entity_role" || name == "entity_ref") n = E;
         else if (name == "entity_offsets" || name == "target_offsets" || name == "history_offsets") n = G + 1;
         else if (name == "relation_offsets" || name == "relation_arg_offsets") n = cells + 1;
         else if (name == "relation_args") n = A;
@@ -331,8 +381,27 @@ template<class I> std::shared_ptr<const rl::ArrayBundle> concatenate(
         data<I>(*result, "relation_arg_offsets")[c] = static_cast<I>(arguments[c]);
     }
     u64 target_base = 0, history_base = 0, node_base = 0, edge_base = 0;
+    std::vector<u64> collection_base(owned.size(), 0);
     for (const auto& s : slices)
     {
+        for (usize k = 0; k < owned.size(); ++k)
+        {
+            // a collection's offsets index its arrays; its entities are batch-global ids
+            const CollectionArrays& c = owned[k];
+            const I* src = data<I>(*s.batch, c.offsets.c_str());
+            I* dst = data<I>(*result, c.offsets.c_str());
+            for (u64 g = 0; g <= s.graphs; ++g)
+                dst[s.graph + g] = static_cast<I>(collection_base[k] + static_cast<u64>(src[g]));
+            const I* entity = data<I>(*s.batch, c.entity.c_str());
+            I* entity_out = data<I>(*result, c.entity.c_str());
+            for (u64 j = 0; j < s.collections[k]; ++j)
+                entity_out[collection_base[k] + j] = static_cast<I>(s.entity + static_cast<u64>(entity[j]));
+            for (const std::string& field : c.fields)
+                if (s.collections[k])
+                    std::memcpy(data<i32>(*result, field.c_str()) + collection_base[k],
+                                data<i32>(*s.batch, field.c_str()), s.collections[k] * sizeof(i32));
+            collection_base[k] += s.collections[k];
+        }
         for (const auto& a : first.arrays())
         {
             const auto name = a.name.view();
@@ -419,6 +488,19 @@ template<class I> std::shared_ptr<const rl::ArrayBundle> concatenate(
         }
         target_base += s.targets; history_base += s.history; node_base += s.nodes; edge_base += s.edges;
     }
+    if (program)
+    {
+        // the size words: entities, tuples, arguments, targets, history steps, the status, each collection's entities
+        u64* words = data<u64>(*result, "sizes");
+        words[0] = E;
+        words[1] = relation_arrays ? tuples[cells] : 0;
+        words[2] = A;
+        words[3] = T;
+        words[4] = H;
+        words[5] = 0;
+        for (usize k = 0; k < owned.size(); ++k)
+            words[6 + k] = collection_totals[k];
+    }
     if (shared)
     {
         // the ids of a static tuple are graph-local: the blocks are copied as they are
@@ -456,7 +538,8 @@ template<class I> std::shared_ptr<const rl::ArrayBundle> concatenate(
 }
 }
 
-std::shared_ptr<const rl::ArrayBundle> collate(std::span<const std::shared_ptr<const rl::ArrayBundle>> batches)
+std::shared_ptr<const rl::ArrayBundle> collate(std::span<const std::shared_ptr<const rl::ArrayBundle>> batches,
+                                               const SpecProgram* program)
 {
     if (batches.empty()) invalid("collate needs at least one batch");
     for (const auto& b : batches)
@@ -477,8 +560,11 @@ std::shared_ptr<const rl::ArrayBundle> collate(std::span<const std::shared_ptr<c
     }
     if (first.scalar("statics") != 0 && first.scalar("statics") != 1) invalid("collate received an invalid statics form");
     if (first.scalar("num_relations") < 0) invalid("collate received no relation count");
-    if (first.scalar("index_dtype") == 0) return concatenate<i32>(batches);
-    if (first.scalar("index_dtype") == 1) return concatenate<i64>(batches);
+    if (first.scalar("version") != (program ? 2 : 1))
+        invalid(program ? "collate received batches that are not of a custom schema's definition"
+                        : "collate received the batches of a custom schema without its definition");
+    if (first.scalar("index_dtype") == 0) return concatenate<i32>(batches, program);
+    if (first.scalar("index_dtype") == 1) return concatenate<i64>(batches, program);
     invalid("collate received an invalid index type");
 }
 }

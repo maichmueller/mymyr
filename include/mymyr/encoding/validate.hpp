@@ -51,6 +51,14 @@ enum class BatchForm : u8
 ///   position, then the reverse edges with the label K + position, each between the atom and the entity at that
 ///   position, an entity of the position's slot role; and, when the batch stores the relation arrays, the atoms and
 ///   edges are exactly the tuples of the relations in graph-major tuple order.
+/// - a custom schema's batch has version 2 and, per collection of its definition, `<name>_offsets` (a valid offset
+///   array counting each graph's entities of the collection), `<name>_entity` (listing them in order) and one int32
+///   array per field; the entities of a graph past its built-in ones are its collections' entities, one block per
+///   collection in definition order with ascending, non-negative source indices as entity_ref, then the targets of the
+///   definition's target groups, one per tuple of a relation with such a target, numbered in relation and tuple order,
+///   each the first argument of its tuple, referring to the tuple by its graph-major index and listed in the target
+///   arrays after the built-in targets with its group; a slot of a collection or target role holds an entity of that
+///   collection or group; the tuples of the definition's relations keep the order and multiplicity of their sources;
 /// - numeric_values is present iff the schema stores numeric values (a float32 or float64 array by numeric_dtype, which
 ///   the scalar numeric_dtype repeats), holds one entry per tuple of the numeric relations in the order of their
 ///   segments, and is zero past them; node_value is present iff the schema stores node values, is zero for every node
@@ -60,6 +68,7 @@ enum class BatchForm : u8
 ///
 /// `form` Overflowed checks the batch of an encoding that did not fit its capacities (FlatSizes::overflowed): the same
 /// contract for its zero contents, except that static_relations is zero like every other array instead of listing the
-/// schema's static relations, and then that every array is zero.
+/// schema's static relations, and then that every array is zero, apart from a custom schema's size words (they hold
+/// the status and sizes of the encoding).
 void validate(const rl::ArrayBundle& batch, const EncodingSchema& schema, BatchForm form = BatchForm::Encoded);
 }

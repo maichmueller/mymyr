@@ -1117,6 +1117,7 @@ std::shared_ptr<const EncodingSchema> SchemaBuilder::bind(const DomainSignature&
     }
     // every entity of a graph is an object or the auxiliary entity only without collections and per-tuple targets and
     // under the preset's rule
+    schema->m_own_targets = targets;
     schema->m_implicit_entities = o.entity_arrays == EntityArrays::Auto && program->collections.empty() && !targets &&
                                   o.targets.empty() && !o.predicate_virtual_nodes && !o.include_actions && !o.history;
 

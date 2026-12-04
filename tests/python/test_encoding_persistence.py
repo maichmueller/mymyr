@@ -265,8 +265,10 @@ def test_a_batch_of_another_schema_or_version_is_refused_at_load():
         encoding.FlatBatch.from_arrays(relation, arrays)
     with pytest.raises(ValueError, match="schema_fingerprint does not match"):
         encoding.FlatBatch.from_arrays(encoder.schema, dict(arrays, schema_fingerprint=arrays["schema_fingerprint"] ^ 1))
-    with pytest.raises(ValueError, match="unknown batch version 2"):
+    with pytest.raises(ValueError, match="the batch version 2 is not the version of the schema's batches"):
         encoding.FlatBatch.from_arrays(encoder.schema, dict(arrays, version=2))
+    with pytest.raises(ValueError, match="unknown batch version 3"):
+        encoding.FlatBatch.from_arrays(encoder.schema, dict(arrays, version=3))
 
 
 def test_corrupt_arrays_are_refused_at_load():
@@ -306,7 +308,7 @@ def test_the_arrays_of_a_batch_are_checked_before_they_are_read():
         encoding.FlatBatch.from_arrays(encoder.schema, {k: v for k, v in arrays.items() if k in SCALARS})
     with pytest.raises(TypeError, match="mapping"):
         encoding.FlatBatch.from_arrays(encoder.schema, [1, 2])
-    with pytest.raises(TypeError, match="int32, int64, uint8, float32 or float64"):
+    with pytest.raises(TypeError, match="int32, int64, uint8, uint64, float32 or float64"):
         encoding.FlatBatch.from_arrays(encoder.schema, dict(arrays, task_ids=np.zeros(2, np.float16)))
     with pytest.raises(ValueError, match="task_ids has the wrong dtype"):
         encoding.FlatBatch.from_arrays(encoder.schema, dict(arrays, task_ids=np.zeros(2, np.float32)))

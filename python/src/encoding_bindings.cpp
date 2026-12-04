@@ -2902,11 +2902,14 @@ void add_batch_array(rl::ArrayBundle::Builder& builder, const std::string& name,
         dtype = rl::DType::U8;
     else if (array.dtype() == nb::dtype<f32>())
         dtype = rl::DType::F32;
+    else if (array.dtype() == nb::dtype<u64>())
+        dtype = rl::DType::U64;
     else if (array.dtype() == nb::dtype<f64>())
         dtype = rl::DType::F64;
     else
         throw nb::type_error(
-            ("mymyr: encoding: the batch's '" + name + "' must be an int32, int64, uint8, float32 or float64 array").c_str());
+            ("mymyr: encoding: the batch's '" + name + "' must be an int32, int64, uint8, uint64, float32 or float64 "
+             "array").c_str());
     if (array.ndim() < 1 || array.ndim() > 2)
         throw nb::value_error(("mymyr: encoding: the batch's '" + name + "' must have one or two dimensions").c_str());
     const usize item = array.dtype().bits / 8;
@@ -2992,9 +2995,20 @@ PyFlatBatch batch_from_arrays(const PyEncodingSchema& schema, nb::handle arrays,
 {
     if (!PyMapping_Check(arrays.ptr()) || !nb::hasattr(arrays, "keys"))
         throw nb::type_error("mymyr: encoding: the arrays of a batch must be a mapping of names to arrays (as as_dict gives them)");
-    if (schema.schema->custom())
-        throw nb::value_error("mymyr: encoding: from_arrays reads the batches of a preset schema; a custom schema's batch "
-                              "(schema.custom: its collections and size words) is not read back");
+    // a custom schema's batch has its collections' arrays and its size words after the arrays of the contract
+    const encoding::SpecProgram* program = schema.schema->custom() ? schema.schema->spec().get() : nullptr;
+    std::vector<std::string> own_arrays;
+    if (program)
+    {
+        for (const encoding::SpecProgram::Collection& c : program->collections)
+        {
+            own_arrays.push_back(c.name + "_offsets");
+            own_arrays.push_back(c.name + "_entity");
+            for (const encoding::SpecProgram::CollectionField& f : c.fields)
+                own_arrays.push_back(c.name + "_" + f.name);
+        }
+        own_arrays.emplace_back("sizes");
+    }
     rl::ArrayBundle::Builder builder;
     std::map<std::string, i64> scalars;
     bool any_array = false;
@@ -3018,7 +3032,7 @@ PyFlatBatch batch_from_arrays(const PyEncodingSchema& schema, nb::handle arrays,
                     ("mymyr: encoding: the batch has '" + name + "', which a batch of its schema does not have").c_str());
             scalars[name] = batch_scalar_value(value, name);
         }
-        else if (is_batch_array_name(name))
+        else if (is_batch_array_name(name) || std::ranges::find(own_arrays, name) != own_arrays.end())
             found.emplace_back(name, std::move(value));
         else
             throw nb::value_error(("mymyr: encoding: unknown batch array '" + name + "'").c_str());
@@ -3030,6 +3044,13 @@ PyFlatBatch batch_from_arrays(const PyEncodingSchema& schema, nb::handle arrays,
                 add_batch_array(builder, name, value);
                 any_array = true;
             }
+    for (const std::string& own : own_arrays)
+    {
+        const auto at = std::ranges::find(found, own, [](const auto& entry) { return entry.first; });
+        if (at == found.end())
+            throw nb::value_error(("mymyr: encoding: the batch of a custom schema has no '" + own + "'").c_str());
+        add_batch_array(builder, own, at->second);
+    }
     for (const char* name : k_batch_scalars)
     {
         if (!schema_has_scalar(*schema.schema, name))
@@ -3053,6 +3074,37 @@ PyFlatBatch batch_from_arrays(const PyEncodingSchema& schema, nb::handle arrays,
     const bool overflowed = given && given->overflowed();
     encoding::validate(*bundle, *schema.schema,
                        overflowed ? encoding::BatchForm::Overflowed : encoding::BatchForm::Encoded);
+    if (program)
+    {
+        // the size words: the batch's entities, tuples, arguments, targets and history steps, its status, and the
+        // entities of each collection
+        const rl::ArrayInfo& info = *bundle->find("sizes");
+        const usize C = program->collections.size();
+        if (info.dtype != rl::DType::U64 || info.shape != std::vector<i64>{static_cast<i64>(6 + C)})
+            throw nb::value_error(("mymyr: encoding: the batch's 'sizes' must be a uint64 array of " +
+                                   std::to_string(6 + C) + " words")
+                                      .c_str());
+        const u64* words = static_cast<const u64*>(bundle->data(info));
+        const bool wide = bundle->scalar("index_dtype") == 1;
+        const auto last = [&](const std::string& name) -> u64
+        {
+            const rl::ArrayInfo* a = bundle->find(name);
+            if (!a)
+                return 0;
+            const auto* p = static_cast<const std::byte*>(bundle->data(*a));
+            const u64 at = a->elements() - 1;
+            return wide ? static_cast<u64>(reinterpret_cast<const i64*>(p)[at])
+                        : static_cast<u64>(reinterpret_cast<const i32*>(p)[at]);
+        };
+        bool agree = words[0] == last("entity_offsets") && words[1] == last("relation_offsets") &&
+                     words[2] == last("relation_arg_offsets") && words[3] == last("target_offsets") &&
+                     words[4] == last("history_offsets") && (overflowed || words[5] == 0);
+        out.extra.collections.assign(words + 6, words + 6 + C);
+        for (usize k = 0; k < C; ++k)
+            agree = agree && words[6 + k] == last(program->collections[k].name + "_offsets");
+        if (!overflowed && !agree)
+            throw nb::value_error("mymyr: encoding: the size words of the batch ('sizes') do not match its arrays");
+    }
     if (given)
     {
         const encoding::FlatSizes& sizes = *given;
@@ -3682,10 +3734,7 @@ void bind_encoding(nb::module_& parent)
     {
         if (batches.empty())
             throw nb::value_error("mymyr: encoding: collate needs at least one batch");
-        if (batches.front().schema->custom())
-            throw nb::value_error("mymyr: encoding: collate concatenates the batches of a preset schema; a custom "
-                                  "schema's batches (schema.custom: their collections and size words) are encoded in "
-                                  "one call instead");
+        const encoding::EncodingSchema& schema = *batches.front().schema;
         std::vector<std::shared_ptr<const rl::ArrayBundle>> arrays;
         arrays.reserve(batches.size());
         for (const auto& b : batches)
@@ -3697,10 +3746,12 @@ void bind_encoding(nb::module_& parent)
         std::shared_ptr<const rl::ArrayBundle> result;
         {
             nb::gil_scoped_release release;
-            result = encoding::collate(arrays);
+            result = encoding::collate(arrays, schema.custom() ? schema.spec().get() : nullptr);
         }
         return PyFlatBatch{std::move(result), batches.front().schema, batches.front().framework, std::nullopt, {}};
-    }, "batches"_a, "Concatenates host batches of one schema and layout, shifting offsets and entity ids.");
+    }, "batches"_a,
+       "Concatenates host batches of one schema, table and layout, shifting offsets and entity ids (also those of the "
+       "collections of a relation definition; entity references stay graph-local).");
 
     nb::class_<PyEncodingSchema> schema_class(
         module, "EncodingSchema",

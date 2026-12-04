@@ -402,10 +402,11 @@ public:
     /// Whether a batch stores `goal_complete`: the schema has goal relations (of any level or derivation).
     [[nodiscard]] bool has_goal_complete() const noexcept { return m_goal_complete; }
     /// Whether a batch stores the target arrays `target_offsets`, `target_entity` and `target_group`: the options name
-    /// at least one target source, or a horizon mode (its candidate state nodes are the targets).
+    /// at least one target source, a horizon mode (its candidate state nodes are the targets), or relations of a
+    /// definition give their tuples targets.
     [[nodiscard]] bool has_targets() const noexcept
     {
-        return !m_options.targets.empty() || m_options.horizon.mode != HorizonMode::None;
+        return !m_options.targets.empty() || m_options.horizon.mode != HorizonMode::None || m_own_targets;
     }
     /// Whether the schema is that of a horizon: batches then hold state entities (see FlatHorizonEncoder).
     [[nodiscard]] bool has_horizon() const noexcept { return m_options.horizon.mode != HorizonMode::None; }
@@ -498,6 +499,7 @@ private:
     u32 m_first_numeric = 0;
     std::vector<std::string> m_constants;
     bool m_implicit_entities = false;
+    bool m_own_targets = false;  // relations of the definition have per-tuple targets
     bool m_goal_complete = false;
     bool m_subgoals = false;
     u64 m_fingerprint = 0;

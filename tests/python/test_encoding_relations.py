@@ -184,7 +184,7 @@ def call_inputs(h, rows, H, K, ring, width):
             slot = (row["head"] + p) % H if ring else p
             dt[g, slot], act[g, slot] = row["trace_items"][p]
     inputs = {h["previous"]: previous, "candidates": (cand_count, cand_objects)}
-    if rows[0]["pick_count"] is not None:
+    if rows and rows[0]["pick_count"] is not None:
         inputs["picks"] = {"count": np.array([r["pick_count"] for r in rows], np.int32),
                            "objects": np.array([r["pick_objects"] for r in rows], np.int32)}
     else:
@@ -337,17 +337,38 @@ def test_malformed_inputs_raise_naming_the_row_and_the_input(table):
         FlatRelationEncoder(table).encode(states, task_ids=ids, inputs={"trace": None})
 
 
-def test_collate_and_from_arrays_refuse_the_batches_of_a_definition(table):
+@pytest.mark.parametrize("ring", [False, True])
+def test_partial_batches_collate_to_one_encode_and_read_back(table, ring):
+    """Collating the batches of slices of the rows gives the batch of all rows, collections and their fields
+    included; from_arrays reads a batch back, checked against the schema's contract and size words."""
     spec, h = definition()
     encoder = FlatRelationEncoder(table, spec=spec)
-    rows = random_rows(table, random.Random(4), 3, 2, 1, picks=False)
-    ids = np.array([r["instance"] for r in rows], np.int32)
-    batch = encoder.encode([r["state"] for r in rows], task_ids=ids,
-                           inputs=call_inputs(h, rows, 2, 1, False, table.words))
-    with pytest.raises(ValueError, match="collate concatenates the batches of a preset schema"):
-        collate([batch, batch])
-    with pytest.raises(ValueError, match="from_arrays reads the batches of a preset schema"):
-        FlatBatch.from_arrays(encoder.schema, batch.as_dict())
+    rows = random_rows(table, random.Random(4), 7, 4, 2, picks=False)
+    states, ids = [r["state"] for r in rows], np.array([r["instance"] for r in rows], np.int32)
+
+    def encode(a, b):
+        return encoder.encode(states[a:b], task_ids=ids[a:b], inputs=call_inputs(h, rows[a:b], 4, 2, ring, table.words))
+
+    whole = encode(0, 7)
+    joined = collate([encode(0, 2), encode(2, 3), encode(3, 7)])
+    expected, got = whole.as_dict(), joined.as_dict()
+    assert sorted(expected) == sorted(got)
+    for key, value in expected.items():
+        assert np.array_equal(np.asarray(got[key]), np.asarray(value)), key
+    assert decoded(joined) == oracle(rows)
+    back = FlatBatch.from_arrays(encoder.schema, expected)
+    for key, value in back.as_dict().items():
+        assert np.array_equal(np.asarray(value), np.asarray(expected[key])), key
+    changed = dict(expected, sizes=np.asarray(expected["sizes"]).copy())
+    changed["sizes"][6] += 1
+    with pytest.raises(ValueError, match="size words of the batch"):
+        FlatBatch.from_arrays(encoder.schema, changed)
+    shuffled = dict(expected, step_entity=np.asarray(expected["step_entity"])[::-1].copy())
+    with pytest.raises(ValueError, match="step_entity of graph 0 does not list its entities in order"):
+        FlatBatch.from_arrays(encoder.schema, shuffled)
+    missing = {k: v for k, v in expected.items() if k != "step_dt"}
+    with pytest.raises(ValueError, match="has no 'step_dt'"):
+        FlatBatch.from_arrays(encoder.schema, missing)
 
 
 def test_derived_and_static_facts_are_the_tuples_of_their_predicates():

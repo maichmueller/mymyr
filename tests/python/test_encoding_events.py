@@ -1,0 +1,166 @@
+"""An event log declared with the public recipe of the history relations (event_relations) under names of its own,
+beside a preset's history in one batch: its relations are the history's over the same steps, a replay into the same
+batch follows a changed stream, its definition round-trips through a record, and it binds to a domain with another
+vocabulary in a fresh process."""
+
+import json
+import re
+
+import numpy as np
+
+from mymyr import encoding
+from mymyr.encoding import EncodingSpec, EventNames, FlatBatch, FlatRelationEncoder, collate, event_relations
+
+import encoding_fixtures as fixtures
+from conftest import ROOT
+from python_children import run_python
+
+OPTIONS = dict(history=True, history_actions=True, history_order=True, target_sources=("history",))
+
+
+def names():
+    return EventNames(literal=lambda p, sign: ("seen+" if sign > 0 else "seen-") + p.name,
+                      action=lambda a: "did:" + a.qualified_name, group="event")
+
+
+def declare(spec, keep_last):
+    """The events: signed masks `seen`, tagged bindings `did` and a field `at` per item; a collection `moment` of the
+    retained items and the event relations over it, each tuple with a target of the group `event`."""
+    events = spec.input.sequence("events", keep_last=keep_last)
+    seen, did = events.signed_atom_masks("seen"), events.tagged_bindings("did")
+    moment = spec.entities("moment", each=events, ref=events.source_index, fields={"at": events.field("at")})
+    return event_relations(spec, moment, seen, did, names=names(), targets=True)
+
+
+def walked(seed, steps):
+    source = fixtures.task("blocks__probBLOCKS-8-0")
+    rows, histories = fixtures.history_walk(source, seed=seed, steps=steps, with_actions=True)
+    history = encoding.history_masks(FlatRelationEncoder(source, **OPTIONS), histories)
+    return source, rows, history
+
+
+def events_of(history):
+    # copies: the events change apart from the history
+    pos, neg, dt, count, derived_pos, derived_neg, schema, binding = (None if x is None else np.array(x) for x in history)
+    return {"count": count, "at": dt,
+            "seen": {"pos": pos, "neg": neg, "derived_pos": derived_pos, "derived_neg": derived_neg},
+            "did": {"schema": schema, "binding": binding}}
+
+
+def as_events(description):
+    """The history relations of a description under the event names, their steps named as the moments."""
+    renamed = {}
+    for relation, tuples in description.relations.items():
+        literal = re.fullmatch(r"\[([+-])\](.+)\[hist\]", relation)
+        action = re.fullmatch(r"(.+)\[hist\]", relation)
+        if literal:
+            relation = f"seen{literal.group(1)}{literal.group(2)}"
+        elif action:
+            relation = f"did:{action.group(1)}"
+        else:
+            continue
+        renamed[relation] = tuple(tuple(re.sub(r"history:-?\d+#(\d+)", r"moment#\1", n) for n in t) for t in tuples)
+    return renamed
+
+
+def event_relations_of(description):
+    return {r: t for r, t in description.relations.items() if r.startswith(("seen+", "seen-", "did:"))}
+
+
+def same_arrays(a, b):
+    a, b = a.as_dict(), b.as_dict()
+    assert sorted(a) == sorted(b)
+    for key in a:
+        assert np.array_equal(np.asarray(a[key]), np.asarray(b[key])), key
+        assert np.asarray(a[key]).dtype == np.asarray(b[key]).dtype, key
+
+
+def test_the_events_are_the_history_under_their_own_names():
+    source, rows, history = walked(5, (4, 0, 2, 6))
+    spec = EncodingSpec.from_legacy(**OPTIONS)
+    relations = declare(spec, keep_last=history[0].shape[1])
+    encoder = FlatRelationEncoder(source, spec=spec)
+    assert relations.action is not None and "seen+clear" in encoder.schema.relation_names
+    batch = encoder.encode(rows, history=history, inputs={"events": events_of(history)})
+    tuples = 0
+    for g in range(len(rows)):
+        description = encoder.describe(batch, g)
+        events = event_relations_of(description)
+        assert events == as_events(description)
+        tuples += sum(len(t) for t in events.values())
+    assert tuples > 10
+    moments = batch.collection("moment").decode()
+    assert [list(m["at"]) for m in moments] == [list(history[2][g, :history[3][g]]) for g in range(len(rows))]
+    # a batch of the definition reads back from its arrays (checked against the schema's contract), and collating
+    # the batches of slices of the rows gives the batch of all of them
+    same_arrays(FlatBatch.from_arrays(encoder.schema, batch.as_dict()), batch)
+    parts = [encoder.encode(rows[a:b], history=tuple(None if x is None else x[a:b] for x in history),
+                            inputs={"events": events_of(tuple(None if x is None else x[a:b] for x in history))})
+             for a, b in ((0, 1), (1, 1), (1, 4))]
+    same_arrays(collate(parts), batch)
+
+
+def test_a_replay_into_the_batch_follows_a_changed_event_stream():
+    source, rows, history = walked(7, (5, 3, 6))
+    spec = EncodingSpec.from_legacy(**OPTIONS)
+    declare(spec, keep_last=4)
+    encoder = FlatRelationEncoder(source, spec=spec)
+    events = events_of(history)
+    caps = {"graphs": 3, "entities": 400, "args": 4000, "targets": 400, "history": 64, "collections": {"moment": 32}}
+    batch = encoder.encode(rows, history=history, inputs={"events": events}, capacities=caps)
+    before = [encoder.describe(batch, g) for g in range(3)]
+    # the stream changes in place: the newest item of row 0 observes and does nothing, row 1 drops its newest item,
+    # and row 2 takes no action at its oldest retained item
+    newest = int(events["count"][0]) - 1
+    events["seen"]["pos"][0, newest] = 0
+    events["seen"]["neg"][0, newest] = 0
+    events["did"]["schema"][0, newest] = -1
+    events["count"][1] -= 1
+    events["did"]["schema"][2, int(events["count"][2]) - 4] = -1
+    assert encoder.encode(rows, history=history, inputs={"events": events}, capacities=caps, into=batch) is batch
+    fresh = encoder.encode(rows, history=history, inputs={"events": events}, capacities=caps)
+    for g in range(3):
+        after = encoder.describe(batch, g)
+        assert after == encoder.describe(fresh, g)
+        assert as_events(after) == as_events(before[g])  # the history is the same
+        assert event_relations_of(after) != event_relations_of(before[g])
+    assert batch.sizes["collections"] == fresh.sizes["collections"]
+
+
+CHILD = """
+import json, sys
+import numpy as np
+import mymyr
+from mymyr.encoding import EncodingSpec, FlatRelationEncoder
+
+spec = EncodingSpec.from_dict(json.loads(open(sys.argv[1]).read()))
+task = mymyr.Task.from_text(sys.argv[2])
+encoder = FlatRelationEncoder(task, spec=spec)
+masks = np.zeros((1, 1, task.words), np.uint64)
+events = {"count": np.zeros(1, np.int32), "at": np.zeros((1, 1), np.int32), "seen": (masks, masks),
+          "did": (np.full((1, 1), -1, np.int32), np.zeros((1, 1, 3), np.int32))}
+batch = encoder.encode([task.initial_state], inputs={"events": events})
+print(json.dumps({"fingerprint": spec.fingerprint, "names": encoder.schema.relation_names,
+                  "graphs": int(batch.num_graphs)}))
+"""
+
+
+def test_the_recipe_round_trips_through_a_record_and_binds_to_another_vocabulary(tmp_path):
+    spec = EncodingSpec()
+    declare(spec, keep_last=3)
+    record = json.loads(json.dumps(spec.to_dict()))
+    restored = EncodingSpec.from_dict(record)
+    assert restored.fingerprint == spec.fingerprint and restored.canonical == spec.canonical
+    source, rows, history = walked(3, (3, 1))
+    one, two = FlatRelationEncoder(source, spec=spec), FlatRelationEncoder(source, spec=restored)
+    assert one.schema.schema_fingerprint == two.schema.schema_fingerprint
+    same_arrays(one.encode(rows, inputs={"events": events_of(history)}),
+                two.encode(rows, inputs={"events": events_of(history)}))
+    (tmp_path / "spec.json").write_text(json.dumps(record))
+    (tmp_path / "child.py").write_text(CHILD)
+    gripper = ROOT / "tests" / "data" / "tasks" / "gripper__prob05.txt"
+    child = run_python(tmp_path / "child.py", str(tmp_path / "spec.json"), str(gripper), capture_output=True)
+    out = json.loads(child.stdout.strip().splitlines()[-1])
+    assert out["fingerprint"] == spec.fingerprint and out["graphs"] == 1
+    assert {"seen+at-robby", "seen-carry", "did:move", "did:pick"} <= set(out["names"])
+    assert not any("clear" in name or "stack" in name for name in out["names"])
