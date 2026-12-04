@@ -3566,6 +3566,18 @@ void bind_encoding(nb::module_& parent)
 {
     nb::module_ module = parent.def_submodule("_encoding", "Native classical relational encodings");
     bind_encoding_spec(module);
+    bind_encoding_call(module);
+    module.def(
+        "definition_index",
+        [](nb::handle encoder, nb::handle key, bool collection)
+        {
+            const encoding::EncodingSchema& schema = flat_encoder_of(encoder)->schema();
+            if (!schema.custom())
+                throw nb::value_error("mymyr: encoding: the encoder's schema binds no relation definition");
+            return definition_index(schema, key, collection, collection ? "collections" : "inputs");
+        },
+        "encoder"_a, "key"_a, "collection"_a = false,
+        "The index of an input (or collection) of the encoder's definition, by handle or name.");
     define_spec_from_legacy(module);
 
     nb::enum_<encoding::LiteralKind>(module, "LiteralKind", nb::is_arithmetic(),

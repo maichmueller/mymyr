@@ -1,0 +1,298 @@
+"""The framework calls of an encoder: the operands of an encode as one positional list and its arrays as one result
+list (the call signature, version 2), shared by the torch operator ``mymyr::encode_flat_v2`` (``mymyr.rl.torch``) and
+the XLA FFI target ``mymyr_encode_flat_v2`` (``mymyr.encoding.jax``).
+
+The positional list has one slot per operand of the encoder's logical signature (``encoder.signature["operands"]``:
+the states, task ids, derived words, the goal, subgoal, history and expansion arrays the schema has, then the
+definition's inputs by name: state words as one array, object rows as ``<name>.count`` and ``<name>.objects``, a
+sequence as ``<name>.count``, ``<name>.head`` and one ``<name>.<field>`` per field by name), then one slot for the live
+rows; None marks an absent operand. Which slots are given (the presence bitmap) selects the variant: a present operand
+may be empty (extent 0), and changing the bitmap selects another variant. The results are the arrays the schema stores
+in the order of the flat batch, then each collection's offsets, entity ids and fields, then ``sizes``.
+
+:func:`operands` binds the arguments of ``FlatRelationEncoder.encode`` to the slots by input handle or name once per
+call; a :class:`CallBinding` binds a fixed set of them once and places positional arrays in a tight loop.
+"""
+
+from __future__ import annotations
+
+import threading
+import weakref
+from collections.abc import Mapping
+from typing import Any, Optional
+
+from mymyr._core import _encoding
+
+__all__ = ["CallBinding", "Template", "capacities_of", "operands", "template"]
+
+
+def _error(message: str) -> ValueError:
+    return ValueError(f"mymyr: encoding: {message}")
+
+
+def _eval(extent: str, values: Mapping[str, int]) -> int:
+    """The value of a symbolic extent: a sum of products of decimal constants and symbols."""
+    total = 0
+    for term in extent.split("+"):
+        value = 1
+        for factor in term.split("*"):
+            value *= int(factor) if factor.isdigit() else values[factor]
+        total += value
+    return total
+
+
+class Variant:
+    """One variant of an encoder's call: its operands (the present slots) and results with dtypes and symbolic
+    extents (``signature``), for a word form."""
+
+    __slots__ = ("signature", "slots", "results", "names", "words", "live")
+
+    def __init__(self, signature: dict, live: bool) -> None:
+        self.signature = signature
+        # the slot of each passed operand (the live rows: the last slot)
+        self.slots = tuple(op["logical"] if op["logical"] >= 0 else -1 for op in signature["operands"])
+        self.results = tuple((r["name"], r["dtype"], r["extents"]) for r in signature["results"])
+        self.names = tuple(r["name"] for r in signature["results"])
+        self.words = tuple(bool(w) for w in signature["words"])
+        self.live = live
+
+    def result_shapes(self, values: Mapping[str, int]) -> list[tuple[int, ...]]:
+        return [tuple(_eval(e, values) for e in extents) for _, _, extents in self.results]
+
+
+class Template:
+    """What the calls of an encoder share: its logical operands, the slots of its inputs and collections, and its
+    variants by presence bitmap and form."""
+
+    __slots__ = ("encoder", "names", "index", "inputs", "collections", "relations", "variants", "lock",
+                 "__weakref__")
+
+    def __init__(self, encoder: Any) -> None:
+        signature = encoder.signature
+        if signature is None:
+            raise _error("a horizon schema has no call signature")
+        self.encoder = weakref.ref(encoder)
+        self.names = tuple(op["name"] for op in signature["operands"])
+        self.index = {name: k for k, name in enumerate(self.names)}
+        from mymyr.encoding._device import _definition
+
+        if encoder.custom:
+            self.inputs, self.collections = _definition(signature)
+        else:
+            self.inputs, self.collections = (), ()
+        self.relations = encoder.num_relations
+        self.variants: dict = {}
+        self.lock = threading.Lock()
+
+    def variant(self, present: tuple[bool, ...], words: str = "words", sizes: str = "words",
+                scratch: bool = False) -> Variant:
+        """The variant of the slots `present` (one per logical operand, then the live rows)."""
+        key = (present, words, sizes, scratch)
+        v = self.variants.get(key)
+        if v is None:
+            encoder = self.encoder()
+            signature = _encoding.call_signature(encoder, list(present[:-1]), words, sizes, present[-1], scratch)
+            v = Variant(signature, present[-1])
+            with self.lock:
+                self.variants.setdefault(key, v)
+        return v
+
+    def values(self, graphs: int, capacities: tuple[int, ...]) -> dict[str, int]:
+        """The values of the result symbols for `graphs` rows and the capacities (entities, args, targets, history,
+        then one per collection)."""
+        values = {"G": graphs, "R": self.relations, "E": capacities[0], "A": capacities[1], "T": capacities[2],
+                  "S": capacities[3], "Z": 0}
+        for (name, _), c in zip(self.collections, capacities[4:], strict=True):
+            values[f"C[{name}]"] = c
+        return values
+
+
+_templates: "weakref.WeakKeyDictionary[Any, Template]" = weakref.WeakKeyDictionary()
+_lock = threading.Lock()
+
+
+def template(encoder: Any) -> Template:
+    with _lock:
+        t = _templates.get(encoder)
+        if t is None:
+            t = _templates[encoder] = Template(encoder)
+        return t
+
+
+def capacities_of(encoder: Any, capacities: Mapping[str, Any]) -> tuple[int, ...]:
+    """The capacities of a call: (entities, args, targets, history, then one per collection of the definition in its
+    order) from a ``capacities`` dict (``collections``: a dict by collection name or handle, or a sequence in
+    definition order)."""
+    t = template(encoder)
+    if not isinstance(capacities, Mapping):
+        raise _error(f"capacities must be a dict, not {type(capacities).__name__}")
+    unknown = set(capacities) - {"graphs", "entities", "args", "targets", "history", "collections"}
+    if unknown:
+        raise _error(f"capacities of a call take 'graphs', 'entities', 'args', 'targets', 'history' and "
+                     f"'collections', not '{sorted(unknown, key=str)[0]}'")
+    out = []
+    for key in ("entities", "args", "targets", "history"):
+        n = capacities.get(key, 0)
+        if isinstance(n, bool) or not hasattr(n, "__index__") or n.__index__() < 0:
+            raise _error(f"capacities['{key}'] must be an int of at least 0, not {n!r}")
+        out.append(n.__index__())
+    given = capacities.get("collections")
+    if not t.collections:
+        if given:
+            raise _error("the schema has no collections: capacities takes no 'collections'")
+        return tuple(out)
+    if given is None:
+        raise _error("the definition has collections: capacities needs 'collections', each collection's capacity by "
+                     "name or handle")
+    per = [None] * len(t.collections)
+    if isinstance(given, Mapping):
+        encoder = t.encoder()
+        for key, n in given.items():
+            per[_encoding.definition_index(encoder, key, True)] = n
+    else:
+        per = list(given)
+    if len(per) != len(t.collections) or any(n is None for n in per):
+        raise _error(f"capacities['collections'] needs the capacity of each of the {len(t.collections)} collections")
+    return (*out, *(int(n) for n in per))
+
+
+def _input_parts(name: str, kind: str, fields: tuple, value: Any) -> dict[str, Any]:
+    """The arrays of one input's value by part: ``{"": words}``, ``{"count", "objects"}`` or ``{"count", "head",
+    <field>...}``."""
+    if kind == "state_words":
+        return {"": value}
+    if kind == "object_rows":
+        if isinstance(value, Mapping) and set(value) <= {"count", "objects"}:
+            return {"count": value.get("count"), "objects": value.get("objects")}
+        if isinstance(value, (tuple, list)) and len(value) == 2:
+            return {"count": value[0], "objects": value[1]}
+        raise _error(f"the input '{name}' is object rows: (count, objects) or {{'count': count, 'objects': "
+                     "objects}, count int32 [N] and objects int32 [N, K, arity]")
+    if hasattr(value, "count") and hasattr(value, "head") and hasattr(value, "fields") and not isinstance(
+            value, (Mapping, tuple, list)):
+        count, head, named = value.count, value.head, dict(value.fields)
+    elif isinstance(value, Mapping):
+        count, head = value.get("count"), value.get("head")
+        named = {k: v for k, v in value.items() if k not in ("count", "head")}
+    elif isinstance(value, (tuple, list)) and len(value) == 1 + len(fields):
+        count, head, named = value[0], None, dict(zip(fields, value[1:], strict=True))
+    else:
+        raise _error(f"the input '{name}' is a sequence: (count, *fields) with its fields in name order, "
+                     "{'count': count, '<field>': values, ...} with an optional 'head', or a "
+                     "mymyr.encoding.SequenceRing; count int32 [N], fields int32 [N, H]")
+    unknown = set(named) - set(fields)
+    if unknown:
+        raise _error(f"the input '{name}' has no field {sorted(unknown, key=str)[0]!r}")
+    missing = [f for f in fields if f not in named]
+    if missing:
+        raise _error(f"the field '{missing[0]}' of the input '{name}' is missing")
+    return {"count": count, "head": head, **named}
+
+
+_GOALS = ("goal_pos", "goal_neg", "goal_derived_pos", "goal_derived_neg")
+_SUBGOALS = ("subgoal_pos", "subgoal_neg", "subgoal_derived_pos", "subgoal_derived_neg")
+_HISTORY = ("history_pos", "history_neg", "history_dt", "history_count", "history_derived_pos", "history_derived_neg",
+            "history_action_schema", "history_action_binding")
+
+
+def operands(encoder: Any, states: Any, task_ids: Any = None, *, derived: Any = None, goals: Any = None,
+             subgoals: Any = None, history: Any = None, actions: Any = None, inputs: Any = None,
+             live: Any = None) -> list:
+    """The positional slots of one call: the arguments of ``FlatRelationEncoder.encode`` placed in the encoder's
+    logical operand order (None: absent), the live rows last. ``goals`` (pos, neg) or all four masks; ``subgoals``
+    likewise; ``history`` the 3-, 4-, 6- or 8-array forms; ``actions`` an expansion (offsets, schema, binding and
+    optional parent, index, status); ``inputs`` {input handle or name: value}."""
+    t = template(encoder)
+    slots: list = [None] * (len(t.names) + 1)
+
+    def put(name: str, value: Any) -> None:
+        if value is None:
+            return
+        k = t.index.get(name)
+        if k is None:
+            raise _error(f"the schema has no operand '{name}'")
+        slots[k] = value
+
+    put("states", states)
+    put("task_ids", task_ids)
+    put("derived", derived)
+    for names, given, what in ((_GOALS, goals, "goals"), (_SUBGOALS, subgoals, "subgoals")):
+        if given is None:
+            continue
+        if getattr(given, "constants", None) is not None:
+            raise _error(f"the constant literals of {what} are not operands of the call signature: encode them with "
+                         "FlatRelationEncoder.encode or encode_flat")
+        if isinstance(given, str) or not hasattr(given, "__len__") or len(given) not in (2, 4):
+            raise _error(f"{what} must be (pos, neg) or (pos, neg, derived_pos, derived_neg)")
+        for name, value in zip(names, given):
+            put(name, value)
+    if history is not None:
+        if isinstance(history, str) or not hasattr(history, "__len__") or len(history) not in (3, 4, 6, 8):
+            raise _error("history must be (pos, neg, dt), (pos, neg, dt, count), (pos, neg, dt, count, derived_pos, "
+                         "derived_neg) or (pos, neg, dt, count, derived_pos, derived_neg, action_schema, "
+                         "action_binding)")
+        for name, value in zip(_HISTORY, history):
+            put(name, value)
+    if actions is not None:
+        for part in ("offsets", "schema", "binding", "parent", "index", "status"):
+            put(f"action_{part}", getattr(actions, part, None))
+    if inputs:
+        if not t.inputs:
+            raise _error("inputs are given, but the encoder's schema binds no relation definition with inputs")
+        given_inputs = set()
+        for key, value in inputs.items():
+            k = _encoding.definition_index(encoder, key, False)
+            if k in given_inputs:
+                raise _error(f"inputs gives the input '{t.inputs[k][0]}' twice")
+            given_inputs.add(k)
+            if value is None:
+                continue
+            name, kind, _, fields = t.inputs[k]
+            for part, array in _input_parts(name, kind, fields, value).items():
+                put(f"{name}.{part}" if part else name, array)
+    slots[-1] = live
+    return slots
+
+
+class CallBinding:
+    """A prepared positional binding: the slots of a fixed set of operands, resolved once, for calls that pass their
+    arrays positionally in a tight loop (``place``). ``names`` are logical operand names (``"states"``,
+    ``"task_ids"``, ``"<input>.count"``, ...) or input handles / names (all of an input's arrays, in its signature
+    order); ``live`` adds the live rows last."""
+
+    __slots__ = ("size", "slots", "names")
+
+    def __init__(self, encoder: Any, names: Any, live: bool = False) -> None:
+        t = template(encoder)
+        slots: list[int] = []
+        resolved: list[str] = []
+        for key in names:
+            if isinstance(key, str) and key in t.index:
+                slots.append(t.index[key])
+                resolved.append(key)
+                continue
+            k = _encoding.definition_index(encoder, key, False)
+            name, kind, _, fields = t.inputs[k]
+            parts = [name] if kind == "state_words" else (
+                [f"{name}.count", f"{name}.objects"] if kind == "object_rows"
+                else [f"{name}.count", f"{name}.head", *(f"{name}.{f}" for f in fields)])
+            for part in parts:
+                slots.append(t.index[part])
+                resolved.append(part)
+        if live:
+            slots.append(len(t.names))
+            resolved.append("live")
+        if len(set(slots)) != len(slots):
+            raise _error("a call binding names an operand twice")
+        self.size = len(t.names) + 1
+        self.slots = tuple(slots)
+        self.names = tuple(resolved)
+
+    def place(self, *arrays: Any) -> list:
+        """The slots of a call whose arrays are ``arrays``, in the binding's order (None: absent)."""
+        if len(arrays) != len(self.slots):
+            raise _error(f"the binding takes {len(self.slots)} arrays ({', '.join(self.names)}), not {len(arrays)}")
+        out: list = [None] * self.size
+        for k, a in zip(self.slots, arrays):
+            out[k] = a
+        return out
