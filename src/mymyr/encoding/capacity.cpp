@@ -204,13 +204,13 @@ CapacityBounds capacity_bounds(const EncodingContext& context, const CapacityBou
                     inexact[cell.relation] = inexact[cell.relation] || cell.op != static_cast<u32>(ed::CustomOp::StaticFacts);
                     graph_args = sat_add(graph_args, sat_mul(n, cell.arity));
                     // a per-tuple target is an entity and an entry of the target arrays
-                    const ed::CustomSlot* slots = custom.slots + cell.projection;
-                    if (ed::cell_target_group(slots, cell.arity) != ed::k_no_target_group)
+                    const ed::CustomCellInfo& info = ed::cell_info(custom, cell);
+                    if (info.target_group != ed::k_no_target_group)
                     {
                         graph_entities = sat_add(graph_entities, n);
                         graph_targets = sat_add(graph_targets, n);
                     }
-                    if (!auxiliary && n != 0 && ed::cell_uses_auxiliary(slots, cell.arity))
+                    if (!auxiliary && n != 0 && (info.flags & ed::k_cell_auxiliary) != 0u)
                     {
                         auxiliary = true;
                         graph_entities = sat_add(graph_entities, 1);

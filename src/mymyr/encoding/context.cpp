@@ -1404,7 +1404,7 @@ std::shared_ptr<const EncodingContext> EncodingContext::create(rl::TaskTablePtr 
                 literal_ranges);
     if (executed.program)
     {
-        std::vector<u32> custom_inst, custom_cells, traversal;
+        std::vector<u32> custom_inst, custom_cells, cell_info, traversal;
         for (const CustomRows& rows : custom)
         {
             const u64 first = custom_cells.size() / 8;
@@ -1417,8 +1417,13 @@ std::shared_ptr<const EncodingContext> EncodingContext::create(rl::TaskTablePtr 
                 custom_inst.push_back(count);
             }
             for (const detail::CustomCell& cell : rows.cells)
+            {
                 custom_cells.insert(custom_cells.end(), {cell.relation, cell.op, cell.operand, cell.operand2, cell.a,
                                                          cell.b, cell.projection, cell.arity});
+                const detail::CustomCellInfo info =
+                    detail::custom_cell_info(custom_slots.data() + cell.projection, cell.arity);
+                cell_info.insert(cell_info.end(), {info.target_group, info.flags, info.collection, info.objects});
+            }
             traversal.insert(traversal.end(), rows.traversal.begin(), rows.traversal.end());
         }
         std::vector<u32> slots;
@@ -1430,6 +1435,7 @@ std::shared_ptr<const EncodingContext> EncodingContext::create(rl::TaskTablePtr 
         builder.add("custom_slots", rl::DType::U32, {static_cast<i64>(slots.size() / 4), 4}, slots);
         builder.add("custom_traversal", rl::DType::U32, {static_cast<i64>(traversal.size())}, traversal);
         builder.add("custom_schemas", rl::DType::U32, {static_cast<i64>(custom_schemas.size())}, custom_schemas);
+        builder.add("custom_cell_info", rl::DType::U32, {static_cast<i64>(cell_info.size() / 4), 4}, cell_info);
         context->m_program = bound ? bound->spec() : history_program;
         context->m_collections = std::move(collections);
         context->m_declares_history = declares;
@@ -1459,6 +1465,7 @@ detail::CustomView EncodingContext::custom_view(const std::byte* block) const no
     v.traversal = reinterpret_cast<const u32*>(at(18));
     v.num_instances = m_table->size();
     v.schemas = reinterpret_cast<const u32*>(at(19));
+    v.info = reinterpret_cast<const detail::CustomCellInfo*>(at(20));
     return v;
 }
 

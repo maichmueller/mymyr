@@ -34,10 +34,13 @@ struct FlatPass
     // the schema's history runs as declarations: the call's history is the definition's sequence `history`, checked
     // here like the built-in history's, and the rows' layers (`rows`) have no history steps
     bool declared = context.declares_history();
+    // ... and the call gives a history, whose steps are checked
+    bool declared_steps = declared && (in.history.masks.layers != 0 || in.history.count != nullptr);
     detail::LayerSource rows =
         declared ? detail::LayerSource{in.subgoals, HistoryInput{}, 0, in.subgoal_constants} : source;
-    // some row may have subgoal layers or history steps, or the definition uses their blocks
-    bool layered = source.layered() || context.history_blocks();
+    // some row may have subgoal layers or history steps, or a definition with its own history targets uses their blocks
+    // (a declared history has steps only from the call's history)
+    bool layered = source.layered() || (context.history_blocks() && !declared);
     // the batch stores the Simple graph, which follows the fill of each graph with its cells' counts
     bool simple = context.schema().emits_simple();
     // some lane beyond the relation arrays is present: the Simple graph or numeric rows. The passes are instantiated
@@ -46,8 +49,10 @@ struct FlatPass
     // the dtype of the batch's numeric values
     NumericDtype numeric_dtype = context.schema().options().numeric_dtype;
     detail::SimpleParams simple_params{R, context.schema().simple_max_arity(), context.schema().simple_constants()};
-    // a custom schema, or a schema whose history runs as declarations: the definition's cells, inputs and collections
-    bool custom = context.program() != nullptr;
+    // a custom schema, or a schema whose history runs as declarations with a history in the call: the definition's
+    // cells, inputs and collections (without a history, the declarations of the history have no tuples and a graph has
+    // the native cells only)
+    bool custom = context.program() != nullptr && (!declared || declared_steps);
     const detail::SpecCall& call = s.call;
 
     [[nodiscard]] u32 instance_of(u64 g) const noexcept { return in.task_ids ? static_cast<u32>(in.task_ids[g]) : 0; }
@@ -335,15 +340,21 @@ void count_range(const FlatPass& p, u32 t)
         detail::GraphTotals& totals = m.totals[g - lo];
         totals = detail::count_graph<Layered>(v, input, cell_counts, m.virtual_scratch.data());
         [[maybe_unused]] usize custom_at = 0;
+        [[maybe_unused]] bool custom_empty = false;
         if constexpr (Custom)
         {
-            // the custom cells and collections, and what they add to the native blocks
-            custom_at = m.custom_counts.size();
-            m.custom_counts.resize(custom_at + detail::custom_cells(p.call.custom, instance).count);
-            u32* counts = m.custom_counts.data() + custom_at;
-            m.custom_totals[g - lo] = detail::count_custom_cells(p.call, instance, input, g, counts);
-            detail::merge_custom_totals<Layered>(totals, p.call, instance, v, g, counts, m.virtual_scratch.data());
-            if (p.declared)
+            // the custom cells and collections, and what they add to the native blocks (nothing with empty inputs: such
+            // a graph has no custom counts)
+            custom_empty = detail::custom_graph_empty(p.call, g);
+            if (!custom_empty)
+            {
+                custom_at = m.custom_counts.size();
+                m.custom_counts.resize(custom_at + detail::custom_cells(p.call.custom, instance).count);
+                u32* counts = m.custom_counts.data() + custom_at;
+                m.custom_totals[g - lo] = detail::count_custom_cells(p.call, instance, input, g, counts);
+                detail::merge_custom_totals<Layered>(totals, p.call, instance, v, g, counts, m.virtual_scratch.data());
+            }
+            if (p.declared_steps)
                 totals.flags |= p.history_flags(v, input, g);
         }
         if (totals.flags & (detail::k_graph_bad_row | detail::k_graph_bad_goal | detail::k_graph_bad_action_order |
@@ -395,6 +406,8 @@ void count_range(const FlatPass& p, u32 t)
                 m.tally[cells.cells[i].relation] += cell_counts[i];
         if constexpr (Custom)
         {
+            if (custom_empty)
+                continue;
             const detail::CustomCells custom = detail::custom_cells(p.call.custom, instance);
             const detail::CustomTotals& sizes = m.custom_totals[g - lo];
             m.entities = detail::add_saturated(m.entities, sizes.entities);

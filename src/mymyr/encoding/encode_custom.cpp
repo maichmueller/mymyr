@@ -61,7 +61,19 @@ void fill_custom_range(const FlatPass& p, const FlatBuffers& b, const std::vecto
             p.bind_levels(v, row, layers, m.effective);
         entity_offsets[g] = static_cast<I>(entity);
         b.task_ids[g] = p.in.task_ids ? p.in.task_ids[g] : 0;
-        if (p.relation_major)
+        if (!custom_counts)
+        {
+            // no custom tuple and no collection entity: the native cells alone, and the collections' offsets
+            if (p.relation_major)
+                detail::fill_graph_relation_major<I, Layered>(v, row, g, entity, totals, out, target, virtual_scratch,
+                                                              native_counts, history);
+            else
+                detail::fill_graph<I, Layered>(v, row, g, tuple, arg, entity, totals, out, target, virtual_scratch,
+                                               native_counts, history);
+            for (u32 k = 0; k < p.call.num_collections; ++k)
+                collections[k].offsets[g] = static_cast<I>(m.collection_run[k]);
+        }
+        else if (p.relation_major)
             detail::fill_graph_custom<I, Layered, true>(v, row, p.call, instance, g, tuple, arg, entity, totals, out,
                                                         collections.data(), m.collection_run.data(),
                                                         m.collection_base.data(), target, virtual_scratch,
@@ -78,19 +90,30 @@ void fill_custom_range(const FlatPass& p, const FlatBuffers& b, const std::vecto
         if constexpr (Layered)
             history += totals.history_steps;
     };
-    const auto native_cells = [&](u64 g)
-    { return p.cells_of<Layered>(detail::instance_view(p.view, p.instance_of(g)), g); };
-    const auto custom_cells = [&](u64 g) { return detail::custom_cells(p.call.custom, p.instance_of(g)); };
+    // the cells of graph g: its native cell list and its custom cells, none when the graph's custom part is empty (the
+    // count pass stores no custom counts for it)
+    InstanceViews list_views(p.view);
+    const auto native_cells = [&](u64 g) { return p.cells_of<Layered>(list_views.of(p.instance_of(g)), g); };
+    const auto custom_cells = [&](u64 g)
+    {
+        return detail::custom_graph_empty(p.call, g) ? detail::CustomCells{nullptr, 0u, 0u}
+                                                     : detail::custom_cells(p.call.custom, p.instance_of(g));
+    };
+    // fills graph g and moves past its counts
     const u32* native_counts = m.cell_counts.data();
     const u32* custom_counts = m.custom_counts.data();
+    const auto fill_next = [&](u64 g)
+    {
+        const bool empty = detail::custom_graph_empty(p.call, g);
+        fill_one(g, native_counts, empty ? nullptr : custom_counts);
+        native_counts += native_cells(g).count;
+        if (!empty)
+            custom_counts += detail::custom_cells(p.call.custom, p.instance_of(g)).count;
+    };
     if (!p.relation_major)
     {
         for (u64 g = lo; g < hi; ++g)
-        {
-            fill_one(g, native_counts, custom_counts);
-            native_counts += native_cells(g).count;
-            custom_counts += custom_cells(g).count;
-        }
+            fill_next(g);
         return;
     }
     const u32 R = p.R;
@@ -137,11 +160,7 @@ void fill_custom_range(const FlatPass& p, const FlatBuffers& b, const std::vecto
             m.run_args[r] = args;
         }
         for (u64 j = 0; j < width; ++j)
-        {
-            fill_one(first + j, native_counts, custom_counts);
-            native_counts += native_cells(first + j).count;
-            custom_counts += custom_cells(first + j).count;
-        }
+            fill_next(first + j);
     }
 }
 }  // namespace
@@ -295,7 +314,14 @@ void bind_inputs(const EncodingContext& context, const EncodeInput& in, EncodeSc
                             collection.history ? 1u : 0u};
         at += static_cast<u32>(collection.fields.size());
     }
-    s.call = {context.custom_view(), s.inputs.data(), n, s.collections.data(), c};
+    const auto input_driven = [&program](const SpecProgram::Relation& relation)
+    {
+        const SpecOp op = program.operators[relation.producer].op;
+        return op == SpecOp::Rows || op == SpecOp::Items || op == SpecOp::Pairs || op == SpecOp::ItemLiterals ||
+               op == SpecOp::ItemActions;
+    };
+    s.call = {context.custom_view(), s.inputs.data(), n, s.collections.data(), c,
+              std::ranges::all_of(program.relations, input_driven) ? 1u : 0u};
 }
 
 std::string input_fault_text(const SpecProgram& program, const detail::SpecCall& call, const detail::InstanceView& v,

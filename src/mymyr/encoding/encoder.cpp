@@ -594,7 +594,7 @@ FlatSizes FlatEncoder::count(const EncodeInput& in, ThreadPool& pool, EncodeScra
     s.static_sizes = statics;
     // the collections of the executed definition: where each member starts in each, and their sizes (a declared
     // history's steps are the history arrays, which the batch sizes count)
-    s.collection_sizes.assign(context.program() ? s.call.num_collections : 0u, 0);
+    s.collection_sizes.assign(pass.custom ? s.call.num_collections : 0u, 0);
     for (Member& m : s.members)
     {
         m.collection_start.assign(s.collection_sizes.size(), 0);
@@ -745,7 +745,7 @@ void FlatEncoder::fill(const EncodeInput& in, const FlatSizes& sizes, const Flat
                         options.layout == Layout::Relation,
                         evaluate,
                         in.actions ? u64{view.num_schemas} + 1 : 0};
-        if (m_context->program())
+        if (pass.custom)
             detail::fill_custom(pass, work, out, options.index, pool);
         else
             run(pool, members,

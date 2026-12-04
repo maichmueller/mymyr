@@ -76,6 +76,64 @@ inline constexpr u32 k_slot_predicate = 2;
 inline constexpr u32 k_slot_auxiliary = 3;
 inline constexpr u32 k_slot_target = 4;
 
+/// What the executor reads of a custom cell's slots, resolved when the context is built (one per CustomCell, at the
+/// same index): the target group of its per-tuple targets and the layout of its tuples. An item cell (ItemLiterals,
+/// ItemActions) of the plain layout writes its tuples without a projection per slot: [per-tuple target]? + the entity
+/// of the item in collection `collection` + [predicate]? + the objects 0 ... objects - 1 in order + [auxiliary]?.
+struct CustomCellInfo
+{
+    u32 target_group;  // the group code of the tuples' own targets (a first slot k_slot_target), or k_no_target_group
+    u32 flags;         // k_cell_*
+    u32 collection;    // the plain layout: the collection of the item's entity
+    u32 objects;       // the plain layout: the objects
+};
+static_assert(sizeof(CustomCellInfo) == 16);
+
+inline constexpr u32 k_no_target_group = ~u32{0};
+inline constexpr u32 k_cell_auxiliary = 1;  // a slot is the auxiliary entity
+inline constexpr u32 k_cell_plain = 2;      // the tuples have the plain layout of an item cell
+inline constexpr u32 k_cell_target = 4;     // the plain layout: the per-tuple target first
+inline constexpr u32 k_cell_predicate = 8;  // the plain layout: the predicate after the item
+inline constexpr u32 k_cell_trailing_auxiliary = 16;  // the plain layout: the auxiliary entity last
+
+/// The CustomCellInfo of a cell with the `arity` slots `slots`.
+MYMYR_HD CustomCellInfo custom_cell_info(const CustomSlot* slots, u32 arity)
+{
+    CustomCellInfo info{k_no_target_group, 0u, 0u, 0u};
+    for (u32 k = 0; k < arity; ++k)
+        if (slots[k].kind == k_slot_auxiliary)
+            info.flags |= k_cell_auxiliary;
+    u32 s = 0;
+    u32 layout = 0;
+    if (s < arity && slots[s].kind == k_slot_target)
+    {
+        info.target_group = slots[s].column;
+        layout |= k_cell_target;
+        ++s;
+    }
+    if (s >= arity || slots[s].kind != k_slot_entity || slots[s].position != 0u)
+        return info;
+    info.collection = slots[s++].collection;
+    if (s < arity && slots[s].kind == k_slot_predicate)
+    {
+        layout |= k_cell_predicate;
+        ++s;
+    }
+    while (s < arity && slots[s].kind == k_slot_object && slots[s].column == info.objects)
+    {
+        ++info.objects;
+        ++s;
+    }
+    if (s < arity && slots[s].kind == k_slot_auxiliary)
+    {
+        layout |= k_cell_trailing_auxiliary;
+        ++s;
+    }
+    if (s == arity)
+        info.flags |= k_cell_plain | layout;
+    return info;
+}
+
 /// A traversal entry with this bit set is a custom cell (the rest: its index among the instance's custom cells);
 /// without it, the index of a native cell in the list the traversal belongs to.
 inline constexpr u32 k_custom_ref = 0x80000000u;
@@ -102,5 +160,6 @@ struct CustomView
     const u32* traversal = nullptr;       // the traversal entries
     u64 num_instances = 0;
     const u32* schemas = nullptr;         // the action schemas of the ItemActions cells, ascending per cell
+    const CustomCellInfo* info = nullptr;  // per entry of `cells`, its CustomCellInfo
 };
 }

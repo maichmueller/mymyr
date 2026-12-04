@@ -90,7 +90,8 @@ public:
     [[nodiscard]] detail::ContextView view(const std::byte* block = nullptr) const noexcept;
     /// The bound definition of a custom schema, or of a preset's history run as declarations (program()), as a POD view
     /// on the copy of the block at `block` (empty for any other schema). Its fifth array, custom_schemas (u32), lists
-    /// the action schemas of each ItemActions cell.
+    /// the action schemas of each ItemActions cell; its sixth, custom_cell_info (u32 [cells, 4]), holds the
+    /// detail::CustomCellInfo of each custom cell.
     [[nodiscard]] detail::CustomView custom_view(const std::byte* block = nullptr) const noexcept;
     /// The definition this context executes: a custom schema's, or for a schema whose history runs as declarations
     /// (HistoryExecution::Declarations) EncodingSpec::preset_history of its options; null for neither.

@@ -150,7 +150,8 @@ struct alignas(k_cache_line) Member
     std::vector<u32> tile_counts;           // [R, k_scan_tile] the counts of the tile being scanned
     std::unique_ptr<KinStore> kin;          // horizon: the kinship of the slice's graphs, made when the schema needs it
     // a custom schema (its definition's cells and collections)
-    std::vector<u32> custom_counts;           // the slice's custom cells, graph after graph, in custom_cells order
+    std::vector<u32> custom_counts;  // the slice's custom cells, graph after graph, in custom_cells order (none for a
+                                     // graph whose custom part is empty: custom_graph_empty)
     std::vector<CustomTotals> custom_totals;  // the slice's graphs
     std::vector<u64> collection_totals;       // [collections] the slice's entities of each collection
     std::vector<u64> collection_start;        // [collections] where the slice starts in each collection
