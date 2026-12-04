@@ -10,13 +10,13 @@ compared), unless the workload says otherwise. Backends:
   graph-major; eight_threads_us; single_cpp_us: single-row calls; relation_us; actions_us: with expansion rows;
   reused_derived_us: supplied derived words; without_derived_us; simple_us). Both sides must report the same N and
   batch hash.
-- ``cuda-native``: each build's ``mymyr_device_encoding_bench`` on rows written once by the driver, N fixed per run
-  (``--n``): captured replay graph- and relation-major (``graph``, ``relation``: microseconds per replay) and the eager
-  capacity call (``eager``). The bench is one process per run; a round is one run per side with ``device_rounds``
-  rounds of its own, whose median is the round's sample. Both sides must report the requested N, the same number of
-  samples, matching device and host sizes, the same fill paths and scan width, and the same output sizes, and the
-  workload hash (rows, task files and arguments) is recorded; otherwise the workload is not compared. Kernel and memset
-  counts of the captured graphs are recorded, and a difference is flagged.
+- ``cuda-native``: each build's ``mymyr_device_encoding_bench`` on rows written once by the driver, N (the
+  workload's ``rows``) fixed per run: captured replay graph- and relation-major (``graph``, ``relation``: microseconds
+  per replay) and the eager capacity call (``eager``). The bench is one process per run; a round is one run per side
+  with ``device_rounds`` rounds of its own, whose median is the round's sample. Both sides must report the requested
+  N, the same number of samples, matching device and host sizes, the same fill paths and scan width, and the same
+  output sizes, and the workload hash (rows, task files and arguments) is recorded; otherwise the workload is not
+  compared. Kernel and memset counts of the captured graphs are recorded, and a difference is flagged.
 - ``python``: ``FlatRelationEncoder.encode`` on the CPU through each build's Python environment, input binding
   included: rows, task ids, history, goals, derived words and expansion rows as the workload asks.
 - ``python-device``: the same on CUDA device rows (torch, ``--device``): ``exact`` (an eager call that sizes its
@@ -39,15 +39,15 @@ both sides read (``function(workload, context)`` returns a dict of arrays). ``"s
 Decision per workload and metric, with at least 15 paired warm rounds: the paired ratio candidate / baseline of every
 round, its median, and the 95% bootstrap interval of that median (``--bootstrap`` resamples, seeded). The upper bound at
 most 1.05 passes, a lower bound above 1.05 fails, anything else is inconclusive (repeat on an idle GPU or a pinned
-CPU). A workload that was skipped, fell back to another backend, lacks a trace or whose sides disagree on N, hash,
+CPU). A workload that is skipped, falls back to another backend, lacks a trace or whose sides disagree on N, hash,
 status, backend or outputs is invalid, never a pass. A p95 of the candidate more than 10% above the baseline's is
 flagged. The summary (``--summary``) holds the environment, both builds, and per workload the medians, p95s, ratio
 interval, verdict and flags; ``--raw`` holds every round of every side.
 
-    python bench/python/encoding_ab.py --baseline BASE_ROOT --candidate CAND_ROOT --select 'cpu-native/*' \\
+    python bench/python/encoding_ab.py run --baseline BASE_ROOT --candidate CAND_ROOT --select 'cpu-native/*' \\
         --data DATA --rounds 15 --raw ab.jsonl --summary ab.json
 
-A build root holds ``build/dev/mymyr_encoding_bench``, ``build/cuda/mymyr_device_encoding_bench``, ``.venv`` (CPU
+A build root holds ``build/dev/mymyr_encoding_bench``, ``build/cuda/cuda/mymyr_device_encoding_bench``, ``.venv`` (CPU
 Python) and ``.venv-rl`` (CUDA Python); ``--baseline-*`` and ``--candidate-*`` options name other paths. ``DATA``
 contains ``pddl/`` and ``ipc/`` (tasks missing there are read from tests/data). ``--cpus`` pins both sides to the same
 CPUs. The same root on both sides is an A/A run.
@@ -524,7 +524,7 @@ class Side:
         self.root = root
         pick = lambda option, default: Path(getattr(args, f"{name}_{option}") or default)
         self.cpu_bench = pick("cpu_bench", root / "build/dev/mymyr_encoding_bench")
-        self.device_bench = pick("device_bench", root / "build/cuda/mymyr_device_encoding_bench")
+        self.device_bench = pick("device_bench", root / "build/cuda/cuda/mymyr_device_encoding_bench")
         self.python = pick("python", root / ".venv/bin/python")
         self.python_rl = pick("python_rl", root / ".venv-rl/bin/python")
         self.label = getattr(args, f"{name}_label") or str(root)
@@ -767,7 +767,7 @@ class Run:
                     checks["hash"].setdefault(side, set()).add(reports[side]["hash"])
                 if reports["baseline"]["N"] != n or reports["candidate"]["N"] != n:
                     raise WorkloadError(f"the servers report N {reports['baseline']['N']} and "
-                                        f"{reports['candidate']['N']}, {n} was asked for")
+                                        f"{reports['candidate']['N']}, the run asks for {n}")
                 if reports["baseline"]["hash"] != reports["candidate"]["hash"]:
                     raise WorkloadError("the two sides encode different batches (hash "
                                         f"{reports['baseline']['hash']} != {reports['candidate']['hash']})")
@@ -878,10 +878,10 @@ class Run:
         """What both sides of a device run must agree on, and the launch counts of their captured graphs."""
         if result["n"] != n or result["replays"] != replays:
             raise WorkloadError(f"the device bench ran N {result['n']}, {result['replays']} replays; "
-                                f"{n}, {replays} were asked for")
+                                f"the run asks for {n}, {replays}")
         counts = {m: len(result["times_us"].get(m, [])) for m in metrics}
         if any(c != rounds for c in counts.values()):
-            raise WorkloadError(f"the device bench returned {counts} samples, {rounds} each were asked for")
+            raise WorkloadError(f"the device bench gives {counts} samples; the run asks for {rounds} each")
         layouts = [k for k in ("graph", "relation", "graph_given", "relation_given") if k in result]
         if not all(result[k]["sizes_match"] for k in layouts):
             raise WorkloadError("the device's sizes differ from the host encoder's")
