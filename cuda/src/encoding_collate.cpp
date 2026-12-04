@@ -1,7 +1,7 @@
 #include "capture_scope.hpp"
 #include "encoding_collate.hpp"
 #include "mymyr/cuda/encoding.hpp"
-
+#include "mymyr/encoding/spec.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -34,11 +34,11 @@ struct DeviceCollator::Impl
     cudaStream_t stream;
     detail::CollationParams params;
     OutputArrays stored;
-    DeviceBuffer slices;
+    DeviceBuffer slices;  // the slices, then each slice's group of collection arrays
     PinnedLease staging;
     Event uploaded;
     bool has_upload = false;
-    u64 total_bytes = 0, cell_offset = 0, bad_offset = 0, temp_offset = 0;
+    u64 total_bytes = 0, cell_offset = 0, bad_offset = 0, base_offset = 0, temp_offset = 0;
 
     Impl(ContextPtr ctx, std::vector<DeviceCollationBatch> batches, cudaStream_t s)
         : context(std::move(ctx)), stream(s ? s : context->stream())
@@ -64,8 +64,27 @@ struct DeviceCollator::Impl
         params.shared_statics = first.shared_statics;
         params.static_relations = first.static_relations;
         params.instances = first.instances;
-        staging = context->lease_pinned(1, mul(batches.size(), sizeof(detail::CollationSlice)));
+        u32 width = 0;  // the arrays of a group of collection arrays
+        if (first.program)
+        {
+            const auto& collections = first.program->collections;
+            if (collections.size() > detail::k_collation_collections)
+                invalid("collation passes at most 32 collections of a definition");
+            params.collections = static_cast<u32>(collections.size());
+            for (u32 k = 0; k < params.collections; ++k)
+            {
+                params.collection_first[k] = width;
+                width += 2 + static_cast<u32>(std::min<usize>(collections[k].fields.size(), detail::k_collation_arrays));
+                if (width > detail::k_collation_arrays)
+                    invalid("collation passes at most 64 arrays of a definition's collections");
+            }
+            params.collection_first[params.collections] = width;
+        }
+        const u64 slice_bytes = aligned(mul(batches.size(), sizeof(detail::CollationSlice)));
+        const u64 upload_bytes = add(slice_bytes, mul(mul(batches.size(), width), sizeof(const void*)));
+        staging = context->lease_pinned(1, upload_bytes);
         auto* host = static_cast<detail::CollationSlice*>(staging.data(0));
+        auto* sources = reinterpret_cast<const void**>(static_cast<std::byte*>(staging.data(0)) + slice_bytes);
         for (u64 i = 0; i < batches.size(); ++i)
         {
             const auto& b = batches[i];
@@ -93,6 +112,20 @@ struct DeviceCollator::Impl
             if (!b.stored.history && (b.arrays.history_offsets || b.arrays.history_entity || b.arrays.history_dt))
                 invalid("collation history arrays do not match the schema");
             if (b.relations != first.relations || b.stored != first.stored) invalid("collate received different stored arrays");
+            if ((b.program != nullptr) != (first.program != nullptr)) invalid("collate received mixed schemas");
+            if (b.program && !b.arrays.collections)
+                invalid("collation needs the source arrays of the definition's collections");
+            for (u32 k = 0; k < params.collections; ++k)
+            {
+                const encoding::CollectionBuffers& c = b.arrays.collections[k];
+                const u32 at = params.collection_first[k], fields = params.collection_first[k + 1] - at - 2;
+                if (!c.offsets || (fields && !c.fields))
+                    invalid("collation needs the source offsets and fields of every collection of the definition");
+                sources[i * width + at] = c.offsets;
+                sources[i * width + at + 1] = c.entity;
+                for (u32 f = 0; f < fields; ++f)
+                    sources[i * width + at + 2 + f] = c.fields[f];
+            }
             host[i] = {b, params.graphs};
             params.graphs = add(params.graphs, b.graphs);
         }
@@ -100,11 +133,15 @@ struct DeviceCollator::Impl
         (void)add(params.cells, 1);
         cell_offset = aligned(mul(add(params.graphs, 1), sizeof(detail::GraphCounts)));
         bad_offset = add(cell_offset, aligned(mul(add(params.cells, 1), sizeof(detail::CellCounts))));
-        temp_offset = add(bad_offset, aligned(sizeof(u64)));
+        base_offset = add(bad_offset, aligned(sizeof(u64) + sizeof(encoding::StaticSizes)));
+        temp_offset = add(base_offset, aligned(mul(mul(params.collections, add(batches.size(), 1)), sizeof(u64))));
         params.temp_bytes = detail::collation_scan_bytes(params.graphs, params.cells);
         total_bytes = add(temp_offset, params.temp_bytes);
-        slices = DeviceBuffer(context, mul(batches.size(), sizeof(detail::CollationSlice)), stream);
+        slices = DeviceBuffer(context, upload_bytes, stream);
         params.slices = static_cast<const detail::CollationSlice*>(slices.data());
+        if (width)
+            params.collection_sources =
+                reinterpret_cast<const void* const*>(static_cast<std::byte*>(slices.data()) + slice_bytes);
         try
         {
             check(cudaMemcpyAsync(slices.data(), host, slices.size(), cudaMemcpyHostToDevice, stream),
@@ -178,6 +215,10 @@ struct DeviceCollator::Impl
                 (stored.history ? (output.capacities.history && (!a.history_entity || !a.history_dt))
                                 : (a.history_entity || a.history_dt)))
                 invalid("collation history arrays do not match the schema");
+            if (params.collections && (!a.collections || !output.collection_capacities))
+                invalid("collating a definition's collections needs their output arrays and capacities");
+            if (!params.collections && (a.collections || output.collection_capacities))
+                invalid("the schema's definition has no collections: collation takes no collection arrays");
         }
         auto p = params;
         auto* base = static_cast<std::byte*>(scratch);
@@ -185,8 +226,28 @@ struct DeviceCollator::Impl
         p.cell_counts = reinterpret_cast<detail::CellCounts*>(base + cell_offset);
         p.bad = reinterpret_cast<u64*>(base + bad_offset);
         p.static_totals = reinterpret_cast<encoding::StaticSizes*>(base + bad_offset + sizeof(u64));
+        p.collection_base = reinterpret_cast<u64*>(base + base_offset);
         p.temp = base + temp_offset;
         p.output = output;
+        for (u32 k = 0; k < p.collections; ++k)
+        {
+            p.collection_capacity[k] = ~u64{0};
+            if (phase == 1)
+                continue;
+            const encoding::CollectionBuffers& c = output.arrays.collections[k];
+            const u32 at = p.collection_first[k], fields = p.collection_first[k + 1] - at - 2;
+            p.collection_capacity[k] = output.collection_capacities[k];
+            if (!c.offsets || (p.collection_capacity[k] && (!c.entity || (fields && !c.fields))))
+                invalid("collation collection arrays do not hold the capacities");
+            p.collection_out[at] = c.offsets;
+            p.collection_out[at + 1] = c.entity;
+            for (u32 f = 0; f < fields; ++f)
+            {
+                p.collection_out[at + 2 + f] = c.fields ? c.fields[f] : nullptr;
+                if (p.collection_capacity[k] && !c.fields[f])
+                    invalid("collation collection arrays do not hold the capacities");
+            }
+        }
         p.node_capacity = encoding::simple_node_capacity(output.capacities.graphs, output.capacities,
                                                          stored.argumentless_relations);
         check(detail::launch_collation(p, phase, stream), "device collation kernels");

@@ -21,8 +21,12 @@ struct CellCounts
 {
     u64 tuples = 0, args = 0, numeric = 0;
 };
+/// The most arrays of a definition's collections that a collation passes by value (a collection has at least two: its
+/// offsets and entity), and so the most collections.
+inline constexpr u32 k_collation_arrays = 64, k_collation_collections = k_collation_arrays / 2;
 /// Scratch: graph counts [graphs + 1], cell counts [cells + 1], the source overflow word followed by the shared static
-/// totals, then the scan's temporary storage, each part 256-byte aligned.
+/// totals, the first item of each slice in each collection [collections, batches + 1] (the last entry its total), then
+/// the scan's temporary storage, each part 256-byte aligned.
 struct CollationParams
 {
     const CollationSlice* slices = nullptr;
@@ -39,6 +43,15 @@ struct CollationParams
     u64 temp_bytes = 0;
     DeviceOutput output;
     u64 node_capacity = 0;  // the Simple nodes within the output's capacities (encoding::simple_node_capacity)
+    /// A custom schema's collections: a group of collection arrays holds per collection its offsets, its entity and
+    /// its fields, collection k's from entry collection_first[k] (entry `collections` the group's width). Each slice's
+    /// group (device, [batches, width]), the output's group and each collection's capacity.
+    u32 collections = 0;
+    u32 collection_first[k_collation_collections + 1] = {};
+    const void* const* collection_sources = nullptr;
+    void* collection_out[k_collation_arrays] = {};
+    u64 collection_capacity[k_collation_collections] = {};
+    u64* collection_base = nullptr;
 };
 /// The temporary storage of both scans.
 u64 collation_scan_bytes(u64 graphs, u64 cells);

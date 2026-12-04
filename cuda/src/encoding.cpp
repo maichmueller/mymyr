@@ -661,6 +661,8 @@ DeviceCollationBatch collation_batch(const encoding::FlatEncoder& encoder, const
     batch.max_goal_level = schema.options().max_goal_level;
     batch.history = schema.options().history;
     batch.numeric_relations = schema.has_numeric() ? schema.num_relations() - schema.first_numeric_relation() : 0;
+    if (schema.custom() && !schema.spec()->collections.empty())
+        batch.program = schema.spec().get();
     return batch;
 }
 

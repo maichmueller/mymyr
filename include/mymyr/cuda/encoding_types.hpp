@@ -4,6 +4,11 @@
 #include "mymyr/encoding/layers.hpp"
 #include "mymyr/encoding/options.hpp"
 
+namespace mymyr::encoding
+{
+struct SpecProgram;
+}
+
 namespace mymyr::cuda
 {
 /// Contiguous device arrays of N atoms: table domain predicate ids and instance-local objects, padded with -1.
@@ -225,7 +230,8 @@ struct DeviceEncodeInput
 /// memory and remain live through all uses of a collator, including graph replays. Capacity tails are ignored; sizes,
 /// when supplied, reports input overflow. table_fingerprint is rl::TaskTable::fingerprint of the encoder's table: the
 /// task ids of batches with different ones name different instances. max_goal_level and history are the schema's
-/// options.
+/// options. A custom schema whose definition has collections names its definition (`program`, host, read while a
+/// collator is constructed) and their arrays (`arrays.collections`, a host array of device arrays).
 struct DeviceCollationBatch
 {
     encoding::FlatBuffers arrays;
@@ -241,6 +247,7 @@ struct DeviceCollationBatch
     u32 max_goal_level = 0;
     bool history = false;
     u32 numeric_relations = 0;
+    const encoding::SpecProgram* program = nullptr;
 };
 
 }

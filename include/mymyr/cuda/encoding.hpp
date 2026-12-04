@@ -552,7 +552,10 @@ private:
 
 /// An uploaded list of batch views, bound to one stream. Construction validates common schema, table, layout, index
 /// type, statics and stored arrays; empty slices are accepted. The history arrays of a schema with history are
-/// concatenated like the target arrays (DeviceOutput::capacities.history bounds the steps). Construct outside capture.
+/// concatenated like the target arrays (DeviceOutput::capacities.history bounds the steps), and so are the collections
+/// of a custom schema's definition: their offsets rebuilt, entity ids shifted and fields copied into
+/// DeviceOutput::arrays.collections, each bounded by its DeviceOutput::collection_capacities entry, with the size
+/// words of each collection after the FlatSizes (count: after `sizes`, before `numeric_size`). Construct outside capture.
 /// encode/count/fill only launch count, scan and fill kernels, with caller-owned 256-byte-aligned scratch, and may be
 /// captured. Keep the collator, source arrays, scratch, output and stream alive through the final replay. No host loop
 /// visits individual graphs.

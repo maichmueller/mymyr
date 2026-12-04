@@ -124,6 +124,28 @@ template<class I> __global__ void __launch_bounds__(k_block) count_kernel(Collat
         }
     }
 }
+/// The first item of slice b in collection k of the output; b == batches: the collection's total.
+__device__ u64 collection_base(const CollationParams& p, u32 k, u64 b)
+{
+    return p.collection_base[u64{k} * (p.batches + 1) + b];
+}
+/// The first output item of each slice in each collection and each collection's total (one thread).
+template<class I> __global__ void collection_base_kernel(CollationParams p)
+{
+    const u32 width = p.collection_first[p.collections];
+    for (u32 k = 0; k < p.collections; ++k)
+    {
+        u64* base = p.collection_base + u64{k} * (p.batches + 1);
+        u64 total = 0;
+        for (u64 b = 0; b < p.batches; ++b)
+        {
+            base[b] = total;
+            const I* offsets = as<I>(p.collection_sources[b * width + p.collection_first[k]]);
+            total = saturating(total, static_cast<u64>(offsets[p.slices[b].batch.graphs] - offsets[0]));
+        }
+        base[p.batches] = total;
+    }
+}
 __device__ encoding::FlatSizes sizes_of(const CollationParams& p)
 {
     const GraphCounts graphs = p.graph_counts[p.graphs];
@@ -151,14 +173,24 @@ __device__ encoding::FlatSizes sizes_of(const CollationParams& p)
         if (s.instances * p.static_relations >= limit || s.tuples > limit || s.args > limit)
             sizes.overflow |= encoding::k_overflow_index;
     }
+    for (u32 k = 0; k < p.collections; ++k)
+    {
+        const u64 items = collection_base(p, k, p.batches);
+        if (items > limit) sizes.overflow |= encoding::k_overflow_index;
+        if (items > p.collection_capacity[k]) sizes.overflow |= encoding::k_overflow_capacity;
+    }
     if (*p.bad) sizes.overflow |= encoding::k_overflow_input;
     return sizes;
 }
-__global__ void sizes_kernel(CollationParams p)
+/// The size words: the FlatSizes, then the entities of each collection, and the numeric values.
+__device__ void write_sizes(const CollationParams& p, const encoding::FlatSizes& sizes)
 {
-    *p.output.sizes = sizes_of(p);
+    *p.output.sizes = sizes;
+    for (u32 k = 0; k < p.collections; ++k)
+        reinterpret_cast<u64*>(p.output.sizes + 1)[k] = collection_base(p, k, p.batches);
     if (p.output.numeric_size) *p.output.numeric_size = p.cell_counts[p.cells].numeric;
 }
+__global__ void sizes_kernel(CollationParams p) { write_sizes(p, sizes_of(p)); }
 
 template<class T> __device__ void zero(T* dst, u64 begin, u64 end)
 {
@@ -205,8 +237,7 @@ template<class I> __global__ void __launch_bounds__(k_block) fill_kernel(Collati
     const u64 thread = u64{blockIdx.x} * blockDim.x + threadIdx.x, step = u64{gridDim.x} * blockDim.x;
     if (thread == 0)
     {
-        *p.output.sizes = sizes;
-        if (p.output.numeric_size) *p.output.numeric_size = p.cell_counts[p.cells].numeric;
+        write_sizes(p, sizes);
         if (p.output.graphs) *p.output.graphs = p.graphs;
     }
     if (p.output.zero_unused)
@@ -243,8 +274,53 @@ template<class I> __global__ void __launch_bounds__(k_block) fill_kernel(Collati
         zero(as<I>(out.relation_counts), cells, capacity_cells);
         zero(as<I>(out.relation_offsets), cells + closing, capacity_cells + 1);
         zero(as<I>(out.relation_arg_offsets), cells + closing, capacity_cells + 1);
+        for (u32 k = 0; k < p.collections; ++k)
+        {
+            const u32 at = p.collection_first[k];
+            const u64 items = bad ? 0 : collection_base(p, k, p.batches);
+            zero(as<I>(p.collection_out[at]), graphs + closing, capacities.graphs + 1);
+            zero(as<I>(p.collection_out[at + 1]), items, p.collection_capacity[k]);
+            for (u32 f = at + 2; f < p.collection_first[k + 1]; ++f)
+                zero(static_cast<i32*>(p.collection_out[f]), items, p.collection_capacity[k]);
+        }
     }
     if (sizes.overflow) return;
+    // the collections: offsets rebuilt per graph, entity ids shifted by their slice's first entity, fields copied
+    const u32 width = p.collection_first[p.collections];
+    for (u32 k = 0; k < p.collections; ++k)
+    {
+        const u32 at = p.collection_first[k];
+        I* offsets = as<I>(p.collection_out[at]);
+        for (u64 g = thread; g <= p.graphs; g += step)
+        {
+            if (g == p.graphs)
+            {
+                offsets[g] = static_cast<I>(collection_base(p, k, p.batches));
+                continue;
+            }
+            const auto& s = slice_of(p, g);
+            const u64 b = static_cast<u64>(&s - p.slices);
+            const I* source = as<I>(p.collection_sources[b * width + at]);
+            offsets[g] = static_cast<I>(collection_base(p, k, b) + static_cast<u64>(source[g - s.first] - source[0]));
+        }
+        for (u64 b = 0; b < p.batches; ++b)
+        {
+            const u64 first = collection_base(p, k, b), items = collection_base(p, k, b + 1) - first;
+            if (!items)
+                continue;
+            const auto& s = p.slices[b];
+            const void* const* group = p.collection_sources + b * width;
+            const u64 from = static_cast<u64>(as<I>(group[at])[0]);
+            const I shift = static_cast<I>(p.graph_counts[s.first].entities -
+                                           static_cast<u64>(as<I>(s.batch.arrays.entity_offsets)[0]));
+            for (u64 j = thread; j < items; j += step)
+            {
+                as<I>(p.collection_out[at + 1])[first + j] = static_cast<I>(as<I>(group[at + 1])[from + j] + shift);
+                for (u32 f = at + 2; f < p.collection_first[k + 1]; ++f)
+                    static_cast<i32*>(p.collection_out[f])[first + j] = static_cast<const i32*>(group[f])[from + j];
+            }
+        }
+    }
     for (u64 g = thread; g <= p.graphs; g += step)
     {
         const GraphCounts before = p.graph_counts[g];
@@ -396,6 +472,12 @@ cudaError_t launch_collation(const CollationParams& p, int phase, cudaStream_t s
                 cub::DeviceScan::InclusiveScan(p.temp, bytes, p.cell_counts, AddCells{}, length(p.cells + 1), stream);
             e != cudaSuccess)
             return e;
+        if (p.collections)
+        {
+            if (p.index64) collection_base_kernel<i64><<<1, 1, 0, stream>>>(p);
+            else collection_base_kernel<i32><<<1, 1, 0, stream>>>(p);
+            if (const auto e = cudaGetLastError(); e != cudaSuccess) return e;
+        }
     }
     if (phase != 2 && p.shared_statics)
     {
