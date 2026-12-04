@@ -482,7 +482,8 @@ public:
     /// `kind`, if given, must be the predicate's kind in the domain.
     [[nodiscard]] Facts facts(std::string_view predicate, u32 arity, std::optional<PredicateKind> kind = std::nullopt);
 
-    // Inputs. Names are unique among the inputs; an optional input may be missing from a call.
+    // Inputs. Names are identifiers, unique among the inputs, other than "state" and the names of the core operands of
+    // an encode call (encoding::is_core_operand); an optional input may be missing from a call.
     [[nodiscard]] StateWords state_words(std::string_view name, bool optional = false);
     [[nodiscard]] ObjectRows object_rows(std::string_view name, u32 arity, bool optional = false);
     /// `keep_last` at least 1.

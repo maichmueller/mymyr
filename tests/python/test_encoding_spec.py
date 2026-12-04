@@ -105,6 +105,9 @@ def test_handles_are_typed_and_belong_to_one_definition():
         spec.relation("wrong", each=on, slots=spec.state.facts("clear", arity=1).objects)
     with pytest.raises(ValueError, match="'state' is reserved"):
         spec.input.state_words("state")
+    for core in ("derived", "action_schema", "action_status"):
+        with pytest.raises(ValueError, match=f"'{core}' is the name of a core operand of an encode call"):
+            spec.input.state_words(core)
     with pytest.raises(ValueError, match="kind is 'fluent', 'derived', 'static' or None"):
         spec.state.facts("on", arity=2, kind="numeric")
     with pytest.raises(TypeError, match="Slots or a sequence of Slots"):
@@ -288,6 +291,14 @@ def test_the_signature_lists_the_operands_and_results_of_a_call(blocks):
                        "row_axis": 0, "optional": False}
     assert s["results"][1]["dtype"] == "int64"
     assert EncodingSchema(blocks, horizon_mode="full").signature is None
+    # a preset with action relations takes the expansion rows, one with shared statics writes their size words
+    preset = EncodingSchema(blocks, spec=EncodingSpec.from_legacy(goal_derivations=())).signature
+    assert [a["name"] for a in preset["operands"]] == ["states", "task_ids", "derived", "action_offsets",
+                                                      "action_schema", "action_binding", "action_parent",
+                                                      "action_index", "action_status"]
+    assert preset["operands"][5]["extents"] == ("X", "Bx") and all(a["optional"] for a in preset["operands"][3:])
+    shared = EncodingSchema(blocks, statics="shared").signature
+    assert [a["name"] for a in shared["results"]][-3:] == ["static_relations", "static_sizes", "sizes"]
 
 
 def test_a_custom_schema_record_round_trips_and_restores_the_handles(blocks):

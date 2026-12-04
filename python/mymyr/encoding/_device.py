@@ -92,11 +92,12 @@ _ROW_HISTORY_ACTIONS = 63
 _ROW_FIELDS = 66
 _GOAL_LANES = {"goal", "goal_derivation", "goal_satisfaction"}
 _SIZE_FIELDS = ("entities", "tuples", "args", "targets", "history", "overflow")
-# The operands of every schema's signature before a definition's inputs.
+# The operands of every schema's signature before a definition's inputs (no input takes their names).
 _CORE_OPERANDS = frozenset((
     "states", "task_ids", "derived", "goal_pos", "goal_neg", "goal_derived_pos", "goal_derived_neg", "subgoal_pos",
     "subgoal_neg", "subgoal_derived_pos", "subgoal_derived_neg", "history_pos", "history_neg", "history_dt",
     "history_count", "history_derived_pos", "history_derived_neg", "history_action_schema", "history_action_binding",
+    "action_offsets", "action_schema", "action_binding", "action_parent", "action_index", "action_status",
 ))
 # The items of a sequence without fields, whose count only int32 bounds.
 _FIELDLESS_ITEMS = 0x7FFFFFFF

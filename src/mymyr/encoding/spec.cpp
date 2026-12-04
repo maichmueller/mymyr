@@ -1,6 +1,7 @@
 #include "mymyr/encoding/spec.hpp"
 
 #include "mymyr/encoding/schema.hpp"
+#include "mymyr/encoding/signature.hpp"
 
 #include "fnv.hpp"
 #include "spec_json.hpp"
@@ -491,6 +492,8 @@ SpecNode input_node(std::string_view name, InputKind kind, bool optional)
         invalid("an input's name is an identifier, not " + quoted(name));
     if (name == "state")
         invalid("the input name 'state' is reserved for the encoded state");
+    if (is_core_operand(name))
+        invalid("the input name " + quoted(name) + " is the name of a core operand of an encode call");
     SpecNode node;
     node.kind = HandleKind::Input;
     node.input_kind = kind;
