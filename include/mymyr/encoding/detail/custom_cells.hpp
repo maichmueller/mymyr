@@ -27,7 +27,15 @@ enum class CustomOp : u32
     Rows = 6,          // the first count[g] rows of object-rows input `operand`, in input order
     Items = 7,         // the retained items of sequence input `operand`, oldest first
     Pairs = 8,         // the pairs (j + a, j + b) of the retained positions of sequence input `operand`
+    ItemLiterals = 9,  // per retained item of sequence input `operand`, oldest first, the set bits of its signed masks
+                       // (mask `operand2`, k_item_mask_*) in slots [a, b), ascending
+    ItemActions = 10,  // the retained items of sequence input `operand` whose action schema is one of the entries
+                       // [a, b) of CustomView::schemas, oldest first
 };
+
+/// The mask of an item that an ItemLiterals cell reads: bit 0 the negative literals, bit 1 the derived slots.
+inline constexpr u32 k_item_mask_negative = 1;
+inline constexpr u32 k_item_mask_derived = 2;
 
 /// The word sources of the mask operators: the row's fluent words (the states), its derived words, and the state-words
 /// input k as k_words_input + k (SpecProgram::inputs index).
@@ -60,6 +68,13 @@ static_assert(sizeof(CustomSlot) == 16);
 
 inline constexpr u32 k_slot_object = 0;
 inline constexpr u32 k_slot_entity = 1;
+/// The slots of literals and actions (ItemLiterals, ItemActions) and of per-tuple targets: the virtual entity of the
+/// relation's predicate, the auxiliary entity, and the tuple's own target entity (first slot; `column` its target group
+/// code, `collection` its entity role code). An object slot of an item cell is column `column` of the literal's slot
+/// row or of the action's binding.
+inline constexpr u32 k_slot_predicate = 2;
+inline constexpr u32 k_slot_auxiliary = 3;
+inline constexpr u32 k_slot_target = 4;
 
 /// A traversal entry with this bit set is a custom cell (the rest: its index among the instance's custom cells);
 /// without it, the index of a native cell in the list the traversal belongs to.
@@ -86,5 +101,6 @@ struct CustomView
     const CustomSlot* slots = nullptr;    // the slot table
     const u32* traversal = nullptr;       // the traversal entries
     u64 num_instances = 0;
+    const u32* schemas = nullptr;         // the action schemas of the ItemActions cells, ascending per cell
 };
 }

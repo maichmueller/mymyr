@@ -33,6 +33,7 @@
 #include "mymyr/core/types.hpp"
 #include "mymyr/encoding/options.hpp"
 
+#include <functional>
 #include <initializer_list>
 #include <memory>
 #include <optional>
@@ -56,12 +57,21 @@ enum class InputKind : u8
     Sequence,    // count i32 [G] and one array [G, H] per field: the first count[g] items of graph g, oldest first
 };
 
-/// The types of the fields of a sequence's items. The per-item sources of later kinds are further enumerators with
-/// their array forms: signed literal masks over a step's fluent and derived slots, and tagged action bindings (a schema
-/// id or -1 and its normalized binding).
+/// The types of the fields of a sequence's items, with their array forms (G rows, H items each):
+///   I32            i32 [G, H]: one value per item;
+///   SignedMasks    the literals observed at each item, masks over the slots of the row's instance: `<field>.pos` and
+///                  `<field>.neg` u64 [G, H, W] over the fluent slots, `<field>.derived_pos` and `<field>.derived_neg`
+///                  u64 [G, H, D] over the derived slots, each optional (a missing mask has no set bit); the absence
+///                  of a positive bit is no negative observation;
+///   TaggedBinding  the action at each item: `<field>.schema` i32 [G, H], a schema id of the table or -1 for none, and
+///                  `<field>.binding` i32 [G, H, B], its instance-local objects through the schema's arity and -1 past
+///                  it (B at least the table's label width).
+/// A sequence has at most one field of each of the two kinds.
 enum class FieldType : u8
 {
     I32,
+    SignedMasks,
+    TaggedBinding,
 };
 
 /// The operators of a normalized definition: how the items of a relation's source are extracted. Further sources are
@@ -78,6 +88,10 @@ enum class SpecOp : u8
     Rows,          // the first count[g] rows of an object-rows input, in input order, duplicates kept
     Items,         // the retained items of a sequence: the last min(count, keep_last), oldest first
     Pairs,         // the pairs (j + left, j + right) of retained positions for increasing j, both positions retained
+    ItemLiterals,  // the literals of one sign of a predicate in the signed masks of the retained items: item order,
+                   // then ascending slot; at most used x (slots of the predicate)
+    ItemActions,   // the actions of one normalized action family in the tagged bindings of the retained items: item
+                   // order; at most one per item across the family
 };
 
 /// Which item of a source's tuple an entity slot refers to: the item itself (Items) or a side of a pair (Pairs).
@@ -92,8 +106,13 @@ enum class Position : u8
 /// target group, one per tuple) is a further kind, with its group's code allocated like the collections' roles.
 enum class ProjectionKind : u8
 {
-    Object,  // object `column` of the item: a predicate argument of a fact, a column of an object row
-    Entity,  // the entity of a collection that the item's position refers to
+    Object,          // object `column` of the item: a predicate argument of a fact, a column of an object row
+    Entity,          // the entity of a collection that the item's position refers to
+    PredicateSlots,  // the slots of a literal of ItemLiterals, resolved per predicate at binding: the predicate's
+                     // virtual node (under the preset's predicate_virtual_nodes), then its arguments, or for a nullary
+                     // predicate the auxiliary entity (Nullary::Auxiliary), nothing (Arity0) or no relation (Omit)
+    BindingSlots,    // the slots of an action of ItemActions, resolved per action family at binding: the objects of
+                     // its normalized binding, or for a family without parameters what the nullary policy gives
 };
 
 /// How a collection maps an item to its entity reference (entity_ref): further mappings are further enumerators.
@@ -102,10 +121,9 @@ enum class EntityKey : u8
     SourceIndex,  // the item's index in its input sequence (before the retained window drops older items)
 };
 
-/// The kinds of handles; a handle's symbolic key is unique among the handles of its kind in one definition. A
-/// declaration made once per member of a domain family (every fluent predicate, every action family), whose relation
-/// names are templates expanded at binding, is a further kind: its expansion runs where the catalog is built
-/// (EncodingSchema::create) and gives relations of lane Custom like the others.
+/// The kinds of handles; a handle's symbolic key is unique among the handles of its kind in one definition. A relation
+/// over a family's view is declared once for every member of the family, with a name template: the binder expands it
+/// over the domain (EncodingSchema::create) into one relation of lane Custom per member.
 enum class HandleKind : u8
 {
     Input,
@@ -113,13 +131,54 @@ enum class HandleKind : u8
     View,  // a mask, the items of a sequence or object-rows input, or pairs of a sequence's positions
     Collection,
     Relation,
+    Family,  // the members of a domain family: every domain predicate, every normalized action family
 };
+
+/// The domain families a declaration can range over; their members are found when the definition is bound.
+enum class FamilyKind : u8
+{
+    Predicates,  // the domain predicates that pass a PredicateFilter, in declaration order
+    Actions,     // the normalized action families: the action schemas of one name and arity (split schemas share one)
+};
+
+/// Which domain predicates a predicate family has.
+struct PredicateFilter
+{
+    bool static_predicates = true;
+    bool fluent = true;
+    bool derived = true;
+    bool equality = false;  // the equality predicate `=`
+    bool compiled = true;   // the derived predicates that normalization introduced (DomainSignature::Predicate::compiled)
+    bool types = false;     // the predicates of the top types `object` and `number`
+
+    [[nodiscard]] friend bool operator==(const PredicateFilter&, const PredicateFilter&) noexcept = default;
+};
+
+/// One token of a relation name template: literal text, or the member's domain name, qualified name or arity.
+struct NameToken
+{
+    enum class Kind : u8
+    {
+        Text,
+        Name,           // the predicate's or the action schema's name
+        QualifiedName,  // of an action family: its name, `name#arity` when the domain has the name with several arities
+        Arity,          // the member's arity, in decimal
+    };
+    Kind kind = Kind::Text;
+    std::string text;  // Text: the text
+
+    [[nodiscard]] friend bool operator==(const NameToken&, const NameToken&) noexcept = default;
+};
+
+/// The keep_last of a sequence that retains every item.
+inline constexpr u32 k_keep_all = ~u32{0};
 
 [[nodiscard]] std::string_view to_string(InputKind kind) noexcept;
 [[nodiscard]] std::string_view to_string(FieldType type) noexcept;
 [[nodiscard]] std::string_view to_string(SpecOp op) noexcept;
 [[nodiscard]] std::string_view to_string(Position position) noexcept;
 [[nodiscard]] std::string_view to_string(HandleKind kind) noexcept;
+[[nodiscard]] std::string_view to_string(FamilyKind kind) noexcept;
 
 /// The normalized, immutable form of a frozen definition. Inputs, collections and relations are sorted by name;
 /// operators are deduplicated and listed operands first (a post-order walk from the collections and relations in name
@@ -140,18 +199,30 @@ struct SpecProgram
         InputKind kind = InputKind::StateWords;
         bool optional = false;   // a missing optional input is empty: no rows, no items, no set bit
         u32 arity = 0;           // ObjectRows: the objects of a row
-        u32 keep_last = 0;       // Sequence: the newest items retained
+        u32 keep_last = 0;       // Sequence: the newest items retained (k_keep_all: every item)
         std::vector<Field> fields;  // Sequence: by name
+    };
+    /// A domain family that operators range over (sorted by key).
+    struct Family
+    {
+        FamilyKind kind = FamilyKind::Predicates;
+        PredicateFilter filter;  // Predicates
+        std::string key;
     };
     struct Operator
     {
         SpecOp op = SpecOp::StateFacts;
-        std::string predicate;                // StateFacts, InputFacts: the predicate's name
-        u32 arity = 0;                        // StateFacts, InputFacts: its declared arity; Rows: the row width
+        std::string predicate;                // StateFacts, InputFacts, ItemLiterals: the predicate's name; ItemActions:
+                                              // the action schema's name (empty with a family)
+        u32 arity = 0;                        // StateFacts, InputFacts, ItemLiterals, ItemActions: the declared arity;
+                                              // Rows: the row width
         std::optional<PredicateKind> kind;    // StateFacts: the declared kind, if any
-        u32 input = k_none;                   // InputFacts, Rows, Items, Pairs: the input
+        u32 input = k_none;                   // InputFacts, Rows, Items, Pairs, ItemLiterals, ItemActions: the input
         u32 a = k_none, b = k_none;           // Difference, Intersection: the operand operators
         u32 left = 0, right = 0;              // Pairs: the constant offsets
+        u32 field = k_none;                   // ItemLiterals, ItemActions: the input's field
+        u32 family = k_none;                  // ItemLiterals, ItemActions: the family the operator ranges over, if any
+        i32 sign = 0;                         // ItemLiterals: +1 or -1
         std::string key;                      // the symbolic key of the view (handles find the operator by it)
     };
     struct CollectionField
@@ -165,6 +236,9 @@ struct SpecProgram
         u32 input = 0;  // a sequence: one entity per retained item, oldest first
         EntityKey ref = EntityKey::SourceIndex;
         std::vector<CollectionField> fields;  // by exported name
+        /// The history steps of a preset: entity role history, the block of the history steps, and the outputs
+        /// history_offsets, history_entity and history_dt (preset_history alone declares it).
+        bool history = false;
     };
     struct Projection
     {
@@ -175,16 +249,20 @@ struct SpecProgram
     };
     struct Relation
     {
-        std::string name;
+        std::string name;          // with a template: its text, the tokens of the member written {name},
+                                   // {qualified_name} and {arity}
         u32 producer = 0;          // the operator whose items become tuples
         u32 first_projection = 0;  // the slots: projections [first_projection, first_projection + slots)
         u32 slots = 0;
+        std::vector<NameToken> name_template;  // a relation over a family: the name of each member; empty otherwise
+        std::string target;  // the target group of the entity each tuple starts with (empty: none)
     };
 
     /// The keyword options this definition extends (only their logical fields; the physical ones are at their defaults),
     /// or none for a definition that starts from an empty catalog.
     std::optional<FlatOptions> preset;
     std::vector<Input> inputs;
+    std::vector<Family> families;
     std::vector<Operator> operators;
     std::vector<Collection> collections;
     std::vector<Projection> projections;
@@ -245,6 +323,14 @@ class ObjectRows;
 class Sequence;
 class Pairs;
 class Collection;
+class PredicateFamily;
+class ActionFamily;
+class SignedMasks;
+class TaggedBindings;
+class ItemFacts;
+class ItemBindings;
+class NameTemplate;
+class RelationHandle;
 class SpecHandle;
 [[nodiscard]] u64 definition_fingerprint(const SpecHandle& handle);
 [[nodiscard]] u32 program_index(const SpecHandle& handle);
@@ -284,6 +370,14 @@ protected:
     friend class Sequence;
     friend class Pairs;
     friend class Collection;
+    friend class PredicateFamily;
+    friend class ActionFamily;
+    friend class SignedMasks;
+    friend class TaggedBindings;
+    friend class ItemFacts;
+    friend class ItemBindings;
+    friend class NameTemplate;
+    friend class RelationHandle;
     friend struct detail::SpecState;
     friend u64 definition_fingerprint(const SpecHandle& handle);
     friend u32 program_index(const SpecHandle& handle);
@@ -304,6 +398,9 @@ private:
     friend class Sequence;
     friend class Pairs;
     friend class Collection;
+    friend class ItemFacts;
+    friend class ItemBindings;
+    friend class EncodingSpec;
 };
 
 /// The slots of a relation's tuples, in order: `a + b` concatenates.
@@ -428,8 +525,12 @@ public:
     [[nodiscard]] u32 keep_last() const;
     /// Declares the field `name` of the items (or returns it when it is declared with the same type).
     [[nodiscard]] Field field(std::string_view name, FieldType type = FieldType::I32) const;
+    /// Declares the signed atom masks `name` of the items (FieldType::SignedMasks), or returns them when declared.
+    [[nodiscard]] SignedMasks signed_atom_masks(std::string_view name) const;
+    /// Declares the tagged action bindings `name` of the items (FieldType::TaggedBinding), or returns them.
+    [[nodiscard]] TaggedBindings tagged_bindings(std::string_view name) const;
     /// The pairs of retained positions (j + left, j + right) for increasing j: exactly max(used - max(left, right), 0)
-    /// of them for `used` retained items.
+    /// of them for `used` retained items (none when keep_last is at most max(left, right)).
     [[nodiscard]] Pairs pairs(u32 left, u32 right) const;
     /// The retained item itself, for a relation over the items.
     [[nodiscard]] PositionRef item() const;
@@ -438,6 +539,122 @@ public:
 
 private:
     using SpecHandle::SpecHandle;
+    friend class EncodingSpec;
+};
+
+/// A relation name: literal text and the tokens of a family member (PredicateFamily::name, ActionFamily::
+/// qualified_name, ...), concatenated with `+`. A name without tokens is a plain relation name.
+class NameTemplate
+{
+public:
+    NameTemplate() = default;
+    NameTemplate(std::string_view text);  // NOLINT(google-explicit-constructor): text is a plain name
+    NameTemplate(const char* text) : NameTemplate(std::string_view(text)) {}  // NOLINT(google-explicit-constructor)
+    NameTemplate(const std::string& text) : NameTemplate(std::string_view(text)) {}  // NOLINT(google-explicit-constructor)
+    [[nodiscard]] NameTemplate operator+(const NameTemplate& other) const;
+    [[nodiscard]] friend NameTemplate operator+(std::string_view text, const NameTemplate& name)
+    {
+        return NameTemplate(text) + name;
+    }
+    [[nodiscard]] const std::vector<NameToken>& tokens() const noexcept { return m_tokens; }
+    /// Whether the template has a token of a member (a name, qualified name or arity).
+    [[nodiscard]] bool parameterized() const noexcept;
+    /// The text, the tokens written {name}, {qualified_name} and {arity}.
+    [[nodiscard]] std::string text() const;
+
+private:
+    NameTemplate(std::shared_ptr<detail::SpecState> state, u32 family, NameToken::Kind kind);
+    std::shared_ptr<detail::SpecState> m_state;
+    u32 m_family = SpecProgram::k_none;
+    std::vector<NameToken> m_tokens;
+    friend class PredicateFamily;
+    friend class ActionFamily;
+    friend class EncodingSpec;
+};
+
+/// Every domain predicate that passes a filter, as one handle: the views and relations made with it are declared once
+/// and bound for each member.
+class PredicateFamily : public SpecHandle
+{
+public:
+    [[nodiscard]] NameTemplate name() const;
+    [[nodiscard]] NameTemplate arity() const;
+    [[nodiscard]] const PredicateFilter& filter() const;
+
+private:
+    using SpecHandle::SpecHandle;
+    friend class EncodingSpec;
+};
+
+/// Every normalized action family of the domain (the action schemas of one name and arity), as one handle.
+class ActionFamily : public SpecHandle
+{
+public:
+    [[nodiscard]] NameTemplate name() const;
+    /// The family's action relation name: the schema name, `name#arity` when the domain has it with several arities.
+    [[nodiscard]] NameTemplate qualified_name() const;
+    [[nodiscard]] NameTemplate arity() const;
+
+private:
+    using SpecHandle::SpecHandle;
+    friend class EncodingSpec;
+};
+
+/// The literals of one sign of a predicate (or of each member of a predicate family) in the signed masks of a
+/// sequence's retained items.
+class ItemFacts : public SpecHandle
+{
+public:
+    /// The item a literal was observed at, for a collection over the sequence (`step[rows.item()]`).
+    [[nodiscard]] PositionRef item() const;
+    [[nodiscard]] i32 sign() const;
+
+private:
+    using SpecHandle::SpecHandle;
+    friend class SignedMasks;
+    friend class EncodingSpec;
+};
+
+/// The actions of one normalized action family (or of each family) in the tagged bindings of a sequence's items.
+class ItemBindings : public SpecHandle
+{
+public:
+    [[nodiscard]] PositionRef item() const;
+
+private:
+    using SpecHandle::SpecHandle;
+    friend class TaggedBindings;
+    friend class EncodingSpec;
+};
+
+/// The signed atom masks of a sequence's items (FieldType::SignedMasks).
+class SignedMasks : public SpecHandle
+{
+public:
+    /// The literals of sign `sign` (+1 or -1) of each member of `predicates`.
+    [[nodiscard]] ItemFacts facts(const PredicateFamily& predicates, i32 sign) const;
+    /// The literals of sign `sign` of the predicate `predicate` of arity `arity` (its fluent or derived slots; a static
+    /// predicate has none).
+    [[nodiscard]] ItemFacts facts(std::string_view predicate, u32 arity, i32 sign) const;
+
+private:
+    using SpecHandle::SpecHandle;
+    friend class Sequence;
+    friend class EncodingSpec;
+};
+
+/// The tagged action bindings of a sequence's items (FieldType::TaggedBinding).
+class TaggedBindings : public SpecHandle
+{
+public:
+    /// The actions of each member of `actions`.
+    [[nodiscard]] ItemBindings bindings(const ActionFamily& actions) const;
+    /// The actions of the schemas named `action` with `arity` normalized parameters.
+    [[nodiscard]] ItemBindings bindings(std::string_view action, u32 arity) const;
+
+private:
+    using SpecHandle::SpecHandle;
+    friend class Sequence;
     friend class EncodingSpec;
 };
 
@@ -453,9 +670,18 @@ private:
     friend class EncodingSpec;
 };
 
-/// A relation of the definition. A bound schema maps it to its relation id (EncodingSchema::find).
+/// A relation of the definition. A bound schema maps it to its relation id (EncodingSchema::find); a relation over a
+/// family is one relation per member (EncodingSchema::find(name) by the member's name).
 class RelationHandle : public SpecHandle
 {
+public:
+    /// Gives every tuple an entity of its own in front: a target of the target group `group`, whose entity_ref is the
+    /// tuple's graph-major ordinal in its graph (`ref` "graph_major_tuple", the only reference). The group `history` is
+    /// the built-in group of the history targets (their entity block and role); any other identifier, apart from the
+    /// built-in group names, is a group of the definition, whose targets follow the collections' entities, in relation
+    /// order, then tuple order, with the role `<group>_target`. Before freezing, once per relation.
+    void prepend_tuple_target(std::string_view group, std::string_view ref = "graph_major_tuple") const;
+
 private:
     using SpecHandle::SpecHandle;
     friend class EncodingSpec;
@@ -492,9 +718,32 @@ public:
     /// `fields` (exported name, field of `each`).
     Collection entities(std::string_view name, const Sequence& each, const EntityRefOf& ref,
                         const std::vector<std::pair<std::string, Field>>& fields = {});
-    /// A relation with one tuple per item of `each` (a Facts mask, an ObjectRows or Sequence input, or Pairs), whose
-    /// slots are `slots`: objects of `each`'s items and entities that its positions refer to.
-    RelationHandle relation(std::string_view name, const SpecHandle& each, const Slots& slots);
+    /// A relation with one tuple per item of `each` (a Facts mask, an ObjectRows or Sequence input, Pairs, ItemFacts or
+    /// ItemBindings), whose slots are `slots`: objects of `each`'s items, entities that its positions refer to, and the
+    /// slot groups of a literal or an action (predicate_slots, binding_slots). Over a family's view the name is a
+    /// template with a token of the family: one relation per member, named by the template.
+    RelationHandle relation(const NameTemplate& name, const SpecHandle& each, const Slots& slots);
+
+    // Domain families and their slots.
+    /// Every domain predicate that passes `filter`, in declaration order.
+    [[nodiscard]] PredicateFamily each_domain_predicate(const PredicateFilter& filter = {});
+    /// Every normalized action family of the domain.
+    [[nodiscard]] ActionFamily each_normalized_action_family();
+    /// The slots of the literals of `rows` (ProjectionKind::PredicateSlots).
+    [[nodiscard]] Slots predicate_slots(const ItemFacts& rows) const;
+    /// The slots of the actions of `rows` (ProjectionKind::BindingSlots).
+    [[nodiscard]] Slots binding_slots(const ItemBindings& rows) const;
+    /// `fixed` followed by `group`.
+    [[nodiscard]] static Slots slots(const Slots& fixed, const Slots& group) { return fixed + group; }
+
+    /// The definition of a preset's history relations, frozen, which a binder executes in place of the built-in
+    /// history cells when the preset's history runs as declarations: the sequence `history` (keep_last the
+    /// history_max_steps, or every step) with the fields `dt`, `observed` (SignedMasks) and, with history_actions,
+    /// `taken` (TaggedBinding); the collection `history` of its steps (the built-in history steps and arrays); the
+    /// relations of event_relations with EventNames::history() (history targets with "history" target sources); and
+    /// with history_order `_hist_next_` over the pairs (0, 1). Throws std::invalid_argument for options without
+    /// history.
+    [[nodiscard]] static EncodingSpec preset_history(const FlatOptions& options);
 
     /// Seals the definition and normalizes it (SpecProgram); declaring afterwards throws std::invalid_argument.
     /// Idempotent.
@@ -513,7 +762,8 @@ public:
     /// The handle of kind `kind` with symbolic key `key` (SpecHandle::key).
     [[nodiscard]] SpecHandle handle(HandleKind kind, std::string_view key) const;
     /// `handle`, a handle of this definition, as its typed class H: Facts (a mask view), StateWords, ObjectRows or
-    /// Sequence (an input of that kind), Field, Pairs, Collection or RelationHandle. Throws std::invalid_argument for a
+    /// Sequence (an input of that kind), Field, SignedMasks or TaggedBindings (a field of that type), Pairs, ItemFacts,
+    /// ItemBindings, PredicateFamily, ActionFamily, Collection or RelationHandle. Throws std::invalid_argument for a
     /// handle of another definition or class.
     template<class H>
     [[nodiscard]] H typed(const SpecHandle& handle) const;
@@ -529,6 +779,34 @@ private:
     std::shared_ptr<detail::SpecState> m_state;
     friend class SpecHandle;
 };
+
+/// The names an event log's relations get from event_relations: per sign the name template of a predicate's literals,
+/// the name template of an action family's actions, and the target group of their per-tuple targets.
+struct EventNames
+{
+    std::function<NameTemplate(const PredicateFamily&, i32 sign)> literal;
+    std::function<NameTemplate(const ActionFamily&)> action;
+    std::string group;
+    /// The names of the history relations: `[+]p[hist]` and `[-]p[hist]`, `name[hist]` (`name#arity[hist]` for a name
+    /// of several arities), the target group `history`.
+    [[nodiscard]] static EventNames history();
+};
+
+/// The relations event_relations declares.
+struct EventRelations
+{
+    RelationHandle positive, negative;    // the literals of each sign, one relation per predicate
+    std::optional<RelationHandle> action;  // the actions, one relation per action family (with `taken` only)
+};
+
+/// The relations of an event log, the one recipe of a rollout's history and of a caller's events: for every predicate
+/// of `predicates` and each sign the literals that `observed` holds at a retained item, `(step, predicate slots...)`;
+/// with `taken` for every normalized action family the action of an item, `(step, binding slots...)`; `step` the
+/// collection over the sequence of the items. With `targets` each tuple starts with a target of `names.group`. The
+/// names come from `names`.
+EventRelations event_relations(EncodingSpec& spec, const Collection& step, const SignedMasks& observed,
+                               const std::optional<TaggedBindings>& taken, const EventNames& names, bool targets,
+                               const PredicateFilter& predicates = {});
 
 /// The identity of the definition a handle belongs to, once frozen: its fingerprint (0 before freezing). A bound
 /// schema accepts the handles of definitions with its fingerprint.

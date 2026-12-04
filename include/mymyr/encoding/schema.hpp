@@ -22,6 +22,7 @@
 // `<collection>_slot` for each collection of the definition, after the built-in codes, in bytewise name order within
 // each namespace. Binding an unchanged preset gives the preset's built-in schema.
 
+#include "mymyr/encoding/detail/custom_cells.hpp"
 #include "mymyr/encoding/options.hpp"
 #include "mymyr/encoding/spec.hpp"
 #include "mymyr/rl/task_table.hpp"
@@ -181,11 +182,16 @@ inline constexpr std::array<std::string_view, 5> k_target_group_names = {"goal",
 /// The most codes of each role namespace (entity roles, slot roles, target groups): their codes are u8.
 inline constexpr u32 k_max_role_codes = 256;
 
-/// How a custom relation's tuples are made, resolved against a domain.
+/// How a custom relation's tuples are made, resolved against a domain. A relation over a family is one custom relation
+/// per member, each with the member's predicate or action schemas.
 struct CustomRelation
 {
     u32 relation = 0;  // SpecProgram::relations index
     u32 producer = 0;  // SpecProgram::operators index of its source
+    i32 predicate = -1;                          // ItemLiterals: the domain predicate (DomainSignature::predicates id)
+    PredicateKind kind = PredicateKind::Fluent;  // ItemLiterals: its kind
+    std::vector<u32> schemas;  // ItemActions: the domain's action schemas of the family member, ascending
+    std::vector<detail::CustomSlot> slots;  // its encoded slots in order: the rows of the context's slot table
 };
 
 /// A domain's resolution of an operator of a definition that reads facts (SpecOp::StateFacts, InputFacts, and the
@@ -203,6 +209,19 @@ struct CustomCollection
     u8 entity_role = 0;  // the role of its entities (EncodingSchema::entity_role_names)
     u8 slot_role = 0;    // the role of a slot that refers to one of them (EncodingSchema::slot_role_names)
 };
+
+/// The slots a relation over the literals of `predicate_arity`-ary predicates (ProjectionKind::PredicateSlots) or over
+/// the actions of a `predicate_arity`-ary action family (BindingSlots) gets under `options`: the predicate slot (with
+/// predicate virtual nodes; literals only), then the arguments, or for arity 0 the auxiliary slot (Nullary::Auxiliary)
+/// or none (Arity0); none at all under Nullary::Omit for arity 0, which has no relation (`omitted` then true).
+struct SlotGroup
+{
+    bool predicate = false;
+    u32 arguments = 0;
+    bool auxiliary = false;
+    bool omitted = false;
+};
+[[nodiscard]] SlotGroup slot_group(const FlatOptions& options, ProjectionKind kind, u32 arity);
 
 /// One relation of the catalog.
 struct Relation
@@ -225,6 +244,25 @@ struct Relation
 };
 
 class EncodingSchema;
+
+/// A relation of a definition bound to a domain (a relation over a family: one per member whose slot group is not
+/// omitted): its catalog entry (lane Custom, with the sign, predicate, action schema and arguments of its member), its
+/// slot roles and how its tuples are made.
+struct BoundRelation
+{
+    Relation relation;
+    std::vector<SlotRole> roles;
+    CustomRelation custom;
+};
+
+/// The relations of `program` bound to `domain` under `options` (the slot groups of literals and actions follow them):
+/// families expanded in their members' order, names from the templates, the codes of the collections (`collections`,
+/// one per program collection) and of the target groups from `schema`'s role names. Throws std::invalid_argument for
+/// a definition that does not bind: a predicate or action the domain lacks or has with another arity, and two of its
+/// relations of one name.
+[[nodiscard]] std::vector<BoundRelation> bind_relations(const DomainSignature& domain, const SpecProgram& program,
+                                                        const FlatOptions& options, const EncodingSchema& schema,
+                                                        std::span<const CustomCollection> collections);
 
 /// Throws std::invalid_argument for a custom schema (EncodingSchema::custom) on an executor without relation definitions
 /// (`executor`: the CUDA or the JAX one; the CPU encoder executes them). The message names the executor and the

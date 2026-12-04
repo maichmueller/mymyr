@@ -67,8 +67,41 @@ std::pair<std::string_view, std::string_view> order_of(SpecOp op)
     case SpecOp::Rows: return {"input", "list"};
     case SpecOp::Items:
     case SpecOp::Pairs: return {"time", "list"};
+    case SpecOp::ItemLiterals: return {"time_then_slot", "list"};
+    case SpecOp::ItemActions: return {"time", "list"};
     }
     return {};
+}
+
+std::string_view token_text(NameToken::Kind kind)
+{
+    switch (kind)
+    {
+    case NameToken::Kind::Text: return "text";
+    case NameToken::Kind::Name: return "name";
+    case NameToken::Kind::QualifiedName: return "qualified_name";
+    case NameToken::Kind::Arity: return "arity";
+    }
+    return "";
+}
+
+/// The key of a predicate family: the filter's choices.
+std::string family_key(FamilyKind kind, const PredicateFilter& f)
+{
+    if (kind == FamilyKind::Actions)
+        return "each_normalized_action_family()";
+    std::string key = "each_domain_predicate(";
+    bool first = true;
+    for (const auto& [on, name] : {std::pair{f.static_predicates, "static"}, std::pair{f.fluent, "fluent"},
+                                   std::pair{f.derived, "derived"}, std::pair{f.equality, "equality"},
+                                   std::pair{f.compiled, "compiled"}, std::pair{f.types, "types"}})
+        if (on)
+        {
+            key += first ? "" : ",";
+            key += name;
+            first = false;
+        }
+    return key + ")";
 }
 }  // namespace
 
@@ -88,6 +121,8 @@ std::string_view to_string(FieldType type) noexcept
     switch (type)
     {
     case FieldType::I32: return "int32";
+    case FieldType::SignedMasks: return "signed_atom_masks";
+    case FieldType::TaggedBinding: return "tagged_binding";
     }
     return "";
 }
@@ -103,6 +138,8 @@ std::string_view to_string(SpecOp op) noexcept
     case SpecOp::Rows: return "rows";
     case SpecOp::Items: return "items";
     case SpecOp::Pairs: return "pairs";
+    case SpecOp::ItemLiterals: return "item_literals";
+    case SpecOp::ItemActions: return "item_actions";
     }
     return "";
 }
@@ -127,8 +164,14 @@ std::string_view to_string(HandleKind kind) noexcept
     case HandleKind::View: return "view";
     case HandleKind::Collection: return "collection";
     case HandleKind::Relation: return "relation";
+    case HandleKind::Family: return "family";
     }
     return "";
+}
+
+std::string_view to_string(FamilyKind kind) noexcept
+{
+    return kind == FamilyKind::Predicates ? "predicates" : "actions";
 }
 
 // ------------------------------------------------------------------------------------------------ options
@@ -179,6 +222,14 @@ struct SpecNode
     std::vector<std::pair<std::string, u32>> fields;  // collections: exported name, field node
     u32 each = k_none;                       // collections, relations
     std::vector<Slots::Term> slots;          // relations
+    u32 field = k_none;                      // item views: the field node
+    u32 family = k_none;                     // item views: the family node, if any
+    i32 sign = 0;                            // item literals
+    FamilyKind family_kind = FamilyKind::Predicates;  // families
+    PredicateFilter filter;                  // predicate families
+    std::vector<NameToken> name_template;    // relations over a family
+    std::string target;                      // relations: the target group of their per-tuple targets
+    bool history = false;                    // the collection of a preset's history steps
 };
 
 struct SpecState
@@ -241,6 +292,12 @@ bool is_mask(const SpecNode& node)
     return node.kind == HandleKind::View &&
            (node.op == SpecOp::StateFacts || node.op == SpecOp::InputFacts || node.op == SpecOp::Difference ||
             node.op == SpecOp::Intersection);
+}
+
+/// Whether the node is a view over the items of a sequence's field (ItemLiterals, ItemActions).
+bool is_item_view(const SpecNode& node)
+{
+    return node.kind == HandleKind::View && (node.op == SpecOp::ItemLiterals || node.op == SpecOp::ItemActions);
 }
 
 /// The declared kind a facts mask's slot universe must have (fluent for an input), if it is known before binding.
@@ -405,6 +462,11 @@ Field Sequence::field(std::string_view name, FieldType type) const
             invalid("the field " + quoted(key) + " is declared with another type");
         return Field(m_state, found->second);
     }
+    if (type != FieldType::I32)
+        for (const SpecNode& other : m_state->nodes)
+            if (other.kind == HandleKind::Field && other.input == m_node && other.type == type)
+                invalid("the sequence " + quoted(m_state->at(m_node).name) + " already has the " +
+                        std::string(to_string(type)) + " field " + quoted(other.name) + ": one per sequence");
     SpecNode node;
     node.kind = HandleKind::Field;
     node.name = name;
@@ -414,12 +476,21 @@ Field Sequence::field(std::string_view name, FieldType type) const
     return Field(m_state, m_state->add(std::move(node), true));
 }
 
+SignedMasks Sequence::signed_atom_masks(std::string_view name) const
+{
+    const Field f = field(name, FieldType::SignedMasks);
+    return SignedMasks(f.m_state, f.m_node);
+}
+
+TaggedBindings Sequence::tagged_bindings(std::string_view name) const
+{
+    const Field f = field(name, FieldType::TaggedBinding);
+    return TaggedBindings(f.m_state, f.m_node);
+}
+
 Pairs Sequence::pairs(u32 left, u32 right) const
 {
     const SpecNode& sequence = m_state->at(m_node);
-    if (std::max(left, right) >= sequence.keep_last)
-        invalid("the pairs (" + std::to_string(left) + ", " + std::to_string(right) + ") of " + quoted(sequence.name) +
-                " need positions below keep_last = " + std::to_string(sequence.keep_last));
     if (left == right)
         invalid("the pairs of a sequence relate two different positions, not (" + std::to_string(left) + ", " +
                 std::to_string(right) + ")");
@@ -437,12 +508,171 @@ Pairs Sequence::pairs(u32 left, u32 right) const
 PositionRef Sequence::item() const { return PositionRef(m_state, m_node, Position::Item); }
 EntityRefOf Sequence::source_index() const { return EntityRefOf(m_state, m_node, EntityKey::SourceIndex); }
 
+// ------------------------------------------------------------------------------------------------ name templates
+
+NameTemplate::NameTemplate(std::string_view text)
+{
+    if (!text.empty())
+        m_tokens.push_back({NameToken::Kind::Text, std::string(text)});
+}
+
+NameTemplate::NameTemplate(std::shared_ptr<detail::SpecState> state, u32 family, NameToken::Kind kind)
+    : m_state(std::move(state)), m_family(family), m_tokens{{kind, {}}}
+{
+}
+
+NameTemplate NameTemplate::operator+(const NameTemplate& other) const
+{
+    if (m_state && other.m_state && (m_state != other.m_state || m_family != other.m_family))
+        invalid("a name template has the tokens of one family of one definition");
+    NameTemplate out = *this;
+    if (!out.m_state)
+    {
+        out.m_state = other.m_state;
+        out.m_family = other.m_family;
+    }
+    for (const NameToken& token : other.m_tokens)
+        if (token.kind == NameToken::Kind::Text && !out.m_tokens.empty() &&
+            out.m_tokens.back().kind == NameToken::Kind::Text)
+            out.m_tokens.back().text += token.text;
+        else
+            out.m_tokens.push_back(token);
+    return out;
+}
+
+bool NameTemplate::parameterized() const noexcept
+{
+    return std::ranges::any_of(m_tokens, [](const NameToken& t) { return t.kind != NameToken::Kind::Text; });
+}
+
+std::string NameTemplate::text() const
+{
+    std::string out;
+    for (const NameToken& token : m_tokens)
+        out += token.kind == NameToken::Kind::Text ? token.text : "{" + std::string(token_text(token.kind)) + "}";
+    return out;
+}
+
+NameTemplate PredicateFamily::name() const { return NameTemplate(m_state, m_node, NameToken::Kind::Name); }
+NameTemplate PredicateFamily::arity() const { return NameTemplate(m_state, m_node, NameToken::Kind::Arity); }
+const PredicateFilter& PredicateFamily::filter() const { return m_state->at(m_node).filter; }
+NameTemplate ActionFamily::name() const { return NameTemplate(m_state, m_node, NameToken::Kind::Name); }
+NameTemplate ActionFamily::qualified_name() const
+{
+    return NameTemplate(m_state, m_node, NameToken::Kind::QualifiedName);
+}
+NameTemplate ActionFamily::arity() const { return NameTemplate(m_state, m_node, NameToken::Kind::Arity); }
+
+// ------------------------------------------------------------------------------------------------ item views
+
+namespace
+{
+std::string sign_text(i32 sign) { return sign > 0 ? "+" : "-"; }
+}  // namespace
+
+ItemFacts SignedMasks::facts(const PredicateFamily& predicates, i32 sign) const
+{
+    same_definition(m_state, predicates.m_state, "the predicate family");
+    if (sign != 1 && sign != -1)
+        invalid("the sign of a literal is +1 or -1, not " + std::to_string(sign));
+    const SpecNode& field = m_state->at(m_node);
+    SpecNode node;
+    node.kind = HandleKind::View;
+    node.op = SpecOp::ItemLiterals;
+    node.input = field.input;
+    node.field = m_node;
+    node.family = predicates.m_node;
+    node.sign = sign;
+    node.key = field.key + ".facts(" + m_state->at(predicates.m_node).key + ", " + sign_text(sign) + ")";
+    std::lock_guard lock(m_state->mutex);
+    return ItemFacts(m_state, m_state->add(std::move(node), false));
+}
+
+ItemFacts SignedMasks::facts(std::string_view predicate, u32 arity, i32 sign) const
+{
+    if (predicate.empty())
+        invalid("a predicate name is not empty");
+    if (sign != 1 && sign != -1)
+        invalid("the sign of a literal is +1 or -1, not " + std::to_string(sign));
+    const SpecNode& field = m_state->at(m_node);
+    SpecNode node;
+    node.kind = HandleKind::View;
+    node.op = SpecOp::ItemLiterals;
+    node.input = field.input;
+    node.field = m_node;
+    node.name = predicate;
+    node.arity = arity;
+    node.sign = sign;
+    node.key = field.key + ".facts(" + std::string(predicate) + "/" + std::to_string(arity) + ", " + sign_text(sign) +
+               ")";
+    std::lock_guard lock(m_state->mutex);
+    return ItemFacts(m_state, m_state->add(std::move(node), false));
+}
+
+ItemBindings TaggedBindings::bindings(const ActionFamily& actions) const
+{
+    same_definition(m_state, actions.m_state, "the action family");
+    const SpecNode& field = m_state->at(m_node);
+    SpecNode node;
+    node.kind = HandleKind::View;
+    node.op = SpecOp::ItemActions;
+    node.input = field.input;
+    node.field = m_node;
+    node.family = actions.m_node;
+    node.key = field.key + ".bindings(" + m_state->at(actions.m_node).key + ")";
+    std::lock_guard lock(m_state->mutex);
+    return ItemBindings(m_state, m_state->add(std::move(node), false));
+}
+
+ItemBindings TaggedBindings::bindings(std::string_view action, u32 arity) const
+{
+    if (action.empty())
+        invalid("an action schema name is not empty");
+    const SpecNode& field = m_state->at(m_node);
+    SpecNode node;
+    node.kind = HandleKind::View;
+    node.op = SpecOp::ItemActions;
+    node.input = field.input;
+    node.field = m_node;
+    node.name = action;
+    node.arity = arity;
+    node.key = field.key + ".bindings(" + std::string(action) + "/" + std::to_string(arity) + ")";
+    std::lock_guard lock(m_state->mutex);
+    return ItemBindings(m_state, m_state->add(std::move(node), false));
+}
+
+PositionRef ItemFacts::item() const { return PositionRef(m_state, m_node, Position::Item); }
+i32 ItemFacts::sign() const { return m_state->at(m_node).sign; }
+PositionRef ItemBindings::item() const { return PositionRef(m_state, m_node, Position::Item); }
+
+void RelationHandle::prepend_tuple_target(std::string_view group, std::string_view ref) const
+{
+    if (ref != "graph_major_tuple")
+        invalid("a per-tuple target refers to its tuple by its graph-major ordinal: ref 'graph_major_tuple', not " +
+                quoted(ref));
+    if (!is_identifier(group))
+        invalid("a target group's name is an identifier, not " + quoted(group));
+    for (std::string_view builtin : k_target_group_names)
+        if (group == builtin && group != "history")
+            invalid("the target group " + quoted(group) + " is a built-in group of the preset: per-tuple targets "
+                    "take 'history' or a group of the definition");
+    std::lock_guard lock(m_state->mutex);
+    m_state->require_open();
+    SpecNode& node = m_state->nodes.at(m_node);
+    if (!node.target.empty())
+        invalid("the relation " + quoted(node.name) + " already has per-tuple targets (group " + quoted(node.target) +
+                ")");
+    node.target = group;
+}
+
 Slots Collection::operator[](const PositionRef& position) const
 {
     same_definition(m_state, position.m_state, "the position");
     const SpecNode& collection = m_state->at(m_node);
     const SpecNode& at = m_state->at(position.m_node);
-    const u32 sequence = position.position() == Position::Item ? position.m_node : at.input;
+    // the item of a sequence is the sequence itself; a pair's side and an item view's item are of the view's input
+    const u32 sequence =
+        position.position() == Position::Item && at.kind == HandleKind::Input ? position.m_node : at.input;
     if (sequence != collection.each)
         invalid("the collection " + quoted(collection.name) + " has the entities of the items of " +
                 quoted(m_state->at(collection.each).name) + ", not of " + quoted(m_state->at(sequence).name) +
@@ -562,23 +792,97 @@ Collection EncodingSpec::entities(std::string_view name, const Sequence& each, c
     return Collection(m_state, m_state->add(std::move(node), true));
 }
 
-RelationHandle EncodingSpec::relation(std::string_view name, const SpecHandle& each, const Slots& slots)
+PredicateFamily EncodingSpec::each_domain_predicate(const PredicateFilter& filter)
 {
+    SpecNode node;
+    node.kind = HandleKind::Family;
+    node.family_kind = FamilyKind::Predicates;
+    node.filter = filter;
+    node.key = family_key(FamilyKind::Predicates, filter);
+    std::lock_guard lock(m_state->mutex);
+    return PredicateFamily(m_state, m_state->add(std::move(node), false));
+}
+
+ActionFamily EncodingSpec::each_normalized_action_family()
+{
+    SpecNode node;
+    node.kind = HandleKind::Family;
+    node.family_kind = FamilyKind::Actions;
+    node.key = family_key(FamilyKind::Actions, {});
+    std::lock_guard lock(m_state->mutex);
+    return ActionFamily(m_state, m_state->add(std::move(node), false));
+}
+
+Slots EncodingSpec::predicate_slots(const ItemFacts& rows) const
+{
+    same_definition(m_state, rows.m_state, "the literals of the predicate slots");
+    return Slots(m_state, {{ProjectionKind::PredicateSlots, rows.m_node, 0, 0, Position::Item}});
+}
+
+Slots EncodingSpec::binding_slots(const ItemBindings& rows) const
+{
+    same_definition(m_state, rows.m_state, "the actions of the binding slots");
+    return Slots(m_state, {{ProjectionKind::BindingSlots, rows.m_node, 0, 0, Position::Item}});
+}
+
+RelationHandle EncodingSpec::relation(const NameTemplate& name_template, const SpecHandle& each, const Slots& slots)
+{
+    const std::string name = name_template.text();
     same_definition(m_state, each.m_state, "the source of relation " + quoted(name));
     if (slots.m_state)
         same_definition(m_state, slots.m_state, "a slot of relation " + quoted(name));
+    if (name_template.m_state)
+        same_definition(m_state, name_template.m_state, "the name template of relation " + quoted(name));
     if (name.empty())
         invalid("a relation's name is not empty");
     const SpecNode& source = m_state->at(each.m_node);
     const bool rows = source.kind == HandleKind::Input && source.input_kind == InputKind::ObjectRows;
     const bool items = source.kind == HandleKind::Input && source.input_kind == InputKind::Sequence;
     const bool pairs = source.kind == HandleKind::View && source.op == SpecOp::Pairs;
-    if (!is_mask(source) && !rows && !items && !pairs)
+    const bool item_view = is_item_view(source);
+    if (!is_mask(source) && !rows && !items && !pairs && !item_view)
         invalid("the source of relation " + quoted(name) +
-                " is a mask of facts, an object-rows input, a sequence or pairs of a sequence, not " + source.key);
+                " is a mask of facts, an object-rows input, a sequence, pairs of a sequence, or the literals or "
+                "actions of a sequence's items, not " + source.key);
+    const bool family = item_view && source.family != k_none;
+    if (family && (!name_template.parameterized() || name_template.m_family != source.family))
+        invalid("relation " + quoted(name) + " is declared for every member of " + m_state->at(source.family).key +
+                ": its name is a template with a token of that family (its name or qualified name)");
+    if (!family && name_template.parameterized())
+        invalid("relation " + quoted(name) + " has a name template, but its source " + source.key +
+                " is not a family's view");
+    if (family)
+    {
+        const bool named = std::ranges::any_of(name_template.tokens(), [](const NameToken& t)
+                                               { return t.kind == NameToken::Kind::Name ||
+                                                        t.kind == NameToken::Kind::QualifiedName; });
+        const bool qualified = std::ranges::any_of(
+            name_template.tokens(), [](const NameToken& t) { return t.kind == NameToken::Kind::QualifiedName; });
+        if (!named)
+            invalid("relation " + quoted(name) + " names the members of " + m_state->at(source.family).key +
+                    " without their names: its template needs {name} or {qualified_name}");
+        if (qualified && m_state->at(source.family).family_kind != FamilyKind::Actions)
+            invalid("relation " + quoted(name) + ": a qualified name is a token of an action family");
+    }
+    u32 groups = 0;
     for (const Slots::Term& term : slots.terms())
     {
         const SpecNode& of = m_state->at(term.source);
+        if (term.kind == ProjectionKind::PredicateSlots || term.kind == ProjectionKind::BindingSlots)
+        {
+            const SpecOp want = term.kind == ProjectionKind::PredicateSlots ? SpecOp::ItemLiterals : SpecOp::ItemActions;
+            if (term.source != each.m_node || source.op != want)
+                invalid("relation " + quoted(name) + ": the " +
+                        (want == SpecOp::ItemLiterals ? "predicate slots of " : "binding slots of ") + of.key +
+                        " are slots of a relation over those " +
+                        (want == SpecOp::ItemLiterals ? "literals" : "actions") + ", not over " + source.key +
+                        ": an invalid projection");
+            ++groups;
+            continue;
+        }
+        if (item_view && term.kind == ProjectionKind::Object)
+            invalid("relation " + quoted(name) + ": the objects of a literal or an action of " + source.key +
+                    " are its predicate or binding slots (predicate_slots, binding_slots): an invalid projection");
         if (term.kind == ProjectionKind::Object)
         {
             const bool aligned = is_mask(source) && is_mask(of) && of.name == source.name && of.arity == source.arity;
@@ -590,6 +894,12 @@ RelationHandle EncodingSpec::relation(std::string_view name, const SpecHandle& e
             invalid("relation " + quoted(name) + ": an entity slot refers to a position of " + of.key +
                     ", the relation's items are " + source.key + ": an invalid projection");
     }
+    if (groups > 1)
+        invalid("relation " + quoted(name) + " has the predicate or binding slots of its items twice");
+    if (item_view && groups == 0)
+        invalid("relation " + quoted(name) + " over " + source.key + " needs the " +
+                (source.op == SpecOp::ItemLiterals ? "predicate slots (predicate_slots)" : "binding slots (binding_slots)") +
+                " of its items");
     if (slots.terms().empty() && !(is_mask(source) && source.arity == 0))
         invalid("relation " + quoted(name) + " has no slot: only the facts of a nullary predicate (at most one tuple "
                 "per graph) make a relation without slots");
@@ -599,6 +909,8 @@ RelationHandle EncodingSpec::relation(std::string_view name, const SpecHandle& e
     node.key = name;
     node.each = each.m_node;
     node.slots = slots.terms();
+    if (family)
+        node.name_template = name_template.tokens();
     std::lock_guard lock(m_state->mutex);
     return RelationHandle(m_state, m_state->add(std::move(node), true));
 }
@@ -630,6 +942,21 @@ void detail::SpecState::freeze()
             collections.push_back(id);
         else if (kind == HandleKind::Relation)
             relations.push_back(id);
+    }
+    // the families the relations' sources range over, by key
+    std::vector<u32> families;
+    for (u32 id : relations)
+    {
+        const SpecNode& source = nodes[nodes[id].each];
+        if (is_item_view(source) && source.family != k_none &&
+            std::ranges::find(families, source.family) == families.end())
+            families.push_back(source.family);
+    }
+    std::ranges::sort(families, [&](u32 x, u32 y) { return nodes[x].key < nodes[y].key; });
+    for (u32 id : families)
+    {
+        program_index[id] = static_cast<u32>(out->families.size());
+        out->families.push_back({nodes[id].family_kind, nodes[id].filter, nodes[id].key});
     }
     const auto by_name = [&](u32 x, u32 y) { return nodes[x].name < nodes[y].name; };
     std::ranges::sort(inputs, by_name);
@@ -682,6 +1009,11 @@ void detail::SpecState::freeze()
             op.left = node.left;
             op.right = node.right;
             op.key = node.key;
+            op.sign = node.sign;
+            if (node.field != k_none)
+                op.field = program_index[node.field];
+            if (node.family != k_none)
+                op.family = program_index[node.family];
             if (node.input != k_none)
                 op.input = program_index[node.input];
             if (node.a != k_none)
@@ -705,6 +1037,7 @@ void detail::SpecState::freeze()
         SpecProgram::Collection collection;
         collection.name = node.name;
         collection.input = program_index[node.each];
+        collection.history = node.history;
         std::vector<std::pair<std::string, u32>> fields = node.fields;
         std::ranges::sort(fields);
         for (const auto& [name, field] : fields)
@@ -722,6 +1055,8 @@ void detail::SpecState::freeze()
         relation.producer = lower(lower, node.each);
         relation.first_projection = static_cast<u32>(out->projections.size());
         relation.slots = static_cast<u32>(node.slots.size());
+        relation.name_template = node.name_template;
+        relation.target = node.target;
         std::set<u32> used;
         for (const Slots::Term& term : node.slots)
         {
@@ -826,6 +1161,19 @@ H EncodingSpec::typed(const SpecHandle& handle) const
         fits = input(InputKind::Sequence), name = "a sequence input";
     else if constexpr (std::is_same_v<H, Field>)
         fits = node.kind == HandleKind::Field, name = "a field";
+    else if constexpr (std::is_same_v<H, SignedMasks>)
+        fits = node.kind == HandleKind::Field && node.type == FieldType::SignedMasks, name = "signed atom masks";
+    else if constexpr (std::is_same_v<H, TaggedBindings>)
+        fits = node.kind == HandleKind::Field && node.type == FieldType::TaggedBinding, name = "tagged bindings";
+    else if constexpr (std::is_same_v<H, ItemFacts>)
+        fits = node.kind == HandleKind::View && node.op == SpecOp::ItemLiterals, name = "the literals of items";
+    else if constexpr (std::is_same_v<H, ItemBindings>)
+        fits = node.kind == HandleKind::View && node.op == SpecOp::ItemActions, name = "the actions of items";
+    else if constexpr (std::is_same_v<H, PredicateFamily>)
+        fits = node.kind == HandleKind::Family && node.family_kind == FamilyKind::Predicates,
+        name = "a predicate family";
+    else if constexpr (std::is_same_v<H, ActionFamily>)
+        fits = node.kind == HandleKind::Family && node.family_kind == FamilyKind::Actions, name = "an action family";
     else if constexpr (std::is_same_v<H, Pairs>)
         fits = node.kind == HandleKind::View && node.op == SpecOp::Pairs, name = "the pairs of a sequence";
     else if constexpr (std::is_same_v<H, Collection>)
@@ -848,6 +1196,97 @@ template Field EncodingSpec::typed<Field>(const SpecHandle&) const;
 template Pairs EncodingSpec::typed<Pairs>(const SpecHandle&) const;
 template Collection EncodingSpec::typed<Collection>(const SpecHandle&) const;
 template RelationHandle EncodingSpec::typed<RelationHandle>(const SpecHandle&) const;
+template SignedMasks EncodingSpec::typed<SignedMasks>(const SpecHandle&) const;
+template TaggedBindings EncodingSpec::typed<TaggedBindings>(const SpecHandle&) const;
+template ItemFacts EncodingSpec::typed<ItemFacts>(const SpecHandle&) const;
+template ItemBindings EncodingSpec::typed<ItemBindings>(const SpecHandle&) const;
+template PredicateFamily EncodingSpec::typed<PredicateFamily>(const SpecHandle&) const;
+template ActionFamily EncodingSpec::typed<ActionFamily>(const SpecHandle&) const;
+
+// ------------------------------------------------------------------------------------------------ event logs
+
+EventNames EventNames::history()
+{
+    EventNames names;
+    names.literal = [](const PredicateFamily& p, i32 sign) { return (sign > 0 ? "[+]" : "[-]") + p.name() + "[hist]"; };
+    names.action = [](const ActionFamily& a) { return a.qualified_name() + "[hist]"; };
+    names.group = "history";
+    return names;
+}
+
+EventRelations event_relations(EncodingSpec& spec, const Collection& step, const SignedMasks& observed,
+                               const std::optional<TaggedBindings>& taken, const EventNames& names, bool targets,
+                               const PredicateFilter& predicates)
+{
+    const PredicateFamily pred = spec.each_domain_predicate(predicates);
+    std::optional<RelationHandle> literal[2];
+    for (const i32 sign : {1, -1})
+    {
+        const ItemFacts rows = observed.facts(pred, sign);
+        const RelationHandle rel = spec.relation(names.literal(pred, sign), rows,
+                                                 EncodingSpec::slots(step[rows.item()], spec.predicate_slots(rows)));
+        if (targets)
+            rel.prepend_tuple_target(names.group);
+        literal[sign > 0 ? 0 : 1] = rel;
+    }
+    EventRelations out{*literal[0], *literal[1], std::nullopt};
+    if (taken)
+    {
+        const ActionFamily action = spec.each_normalized_action_family();
+        const ItemBindings rows = taken->bindings(action);
+        const RelationHandle rel = spec.relation(names.action(action), rows,
+                                                 EncodingSpec::slots(step[rows.item()], spec.binding_slots(rows)));
+        if (targets)
+            rel.prepend_tuple_target(names.group);
+        out.action = rel;
+    }
+    return out;
+}
+
+EncodingSpec EncodingSpec::preset_history(const FlatOptions& given)
+{
+    const FlatOptions options = normalized(given);
+    if (!options.history)
+        invalid("the options have no history: a preset declares history relations only with history=True");
+    EncodingSpec spec;
+    const u32 keep = options.history_max_steps.value_or(0);
+    const Sequence steps = spec.sequence("history", keep == 0 ? k_keep_all : keep);
+    const Field dt = steps.field("dt");
+    const SignedMasks observed = steps.signed_atom_masks("observed");
+    std::optional<TaggedBindings> taken;
+    if (options.history_actions)
+        taken = steps.tagged_bindings("taken");
+    // the collection of the steps is the built-in one: its name is the built-in entity role's, which a definition's own
+    // collection cannot take
+    SpecNode node;
+    node.kind = HandleKind::Collection;
+    node.name = "history";
+    node.key = "history";
+    node.each = steps.m_node;
+    node.fields.emplace_back("dt", dt.m_node);
+    node.history = true;
+    const Collection step = [&]
+    {
+        std::lock_guard lock(spec.m_state->mutex);
+        return Collection(spec.m_state, spec.m_state->add(std::move(node), true));
+    }();
+    // every predicate has history relations, the top types' included
+    PredicateFilter filter;
+    filter.equality = options.equality;
+    filter.compiled = options.include_derived != DerivedRelations::Domain;
+    filter.types = true;
+    event_relations(spec, step, observed, taken, EventNames::history(), options.targets.contains(TargetSource::History),
+                    filter);
+    if (options.history_order)
+    {
+        const Pairs next = steps.pairs(0, 1);
+        spec.relation("_hist_next_", next, step[next.left()] + step[next.right()]);
+    }
+    // the preset's nullary policy and predicate virtual nodes decide the predicate and binding slots
+    spec.m_state->preset = options;
+    spec.freeze();
+    return spec;
+}
 
 // ------------------------------------------------------------------------------------------------ lookup
 
@@ -931,12 +1370,38 @@ std::string canonical_text(const SpecProgram& p)
             w.end_object();
         }
         w.end_array();
+        if (c.history)
+            w.key("history").boolean(true);
         w.key("input").string(p.inputs[c.input].name);
         w.key("name").string(c.name);
         w.key("ref").string("source_index");
         w.end_object();
     }
     w.end_array();
+    if (!p.families.empty())
+    {
+        w.key("families").begin_array();
+        for (const SpecProgram::Family& f : p.families)
+        {
+            w.begin_object();
+            const bool predicates = f.kind == FamilyKind::Predicates;
+            if (predicates)
+            {
+                w.key("compiled").boolean(f.filter.compiled);
+                w.key("derived").boolean(f.filter.derived);
+                w.key("equality").boolean(f.filter.equality);
+                w.key("fluent").boolean(f.filter.fluent);
+            }
+            w.key("kind").string(to_string(f.kind));
+            if (predicates)
+            {
+                w.key("static").boolean(f.filter.static_predicates);
+                w.key("types").boolean(f.filter.types);
+            }
+            w.end_object();
+        }
+        w.end_array();
+    }
     w.key("format").integer(k_spec_format);
     w.key("inputs").begin_array();
     for (const SpecProgram::Input& in : p.inputs)
@@ -958,7 +1423,11 @@ std::string canonical_text(const SpecProgram& p)
                 w.end_object();
             }
             w.end_array();
-            w.key("keep_last").integer(in.keep_last);
+            w.key("keep_last");
+            if (in.keep_last == k_keep_all)
+                w.null();
+            else
+                w.integer(in.keep_last);
         }
         w.key("kind").string(to_string(in.kind));
         w.key("name").string(in.name);
@@ -972,12 +1441,20 @@ std::string canonical_text(const SpecProgram& p)
     for (const SpecProgram::Operator& op : p.operators)
     {
         w.begin_object();
+        const bool item = op.op == SpecOp::ItemLiterals || op.op == SpecOp::ItemActions;
+        const bool concrete = item && op.family == k_none;
         if (op.a != k_none)
             w.key("a").integer(op.a);
-        if (op.op == SpecOp::StateFacts || op.op == SpecOp::InputFacts)
+        if (op.op == SpecOp::ItemActions && concrete)
+            w.key("action").string(op.predicate);
+        if (op.op == SpecOp::StateFacts || op.op == SpecOp::InputFacts || concrete)
             w.key("arity").integer(op.arity);
         if (op.b != k_none)
             w.key("b").integer(op.b);
+        if (item && !concrete)
+            w.key("family").integer(op.family);
+        if (item)
+            w.key("field").string(p.inputs[op.input].fields[op.field].name);
         if (op.input != k_none)
             w.key("input").string(p.inputs[op.input].name);
         if (op.op == SpecOp::StateFacts)
@@ -994,10 +1471,12 @@ std::string canonical_text(const SpecProgram& p)
         w.key("multiplicity").string(multiplicity);
         w.key("op").string(to_string(op.op));
         w.key("order").string(order);
-        if (op.op == SpecOp::StateFacts || op.op == SpecOp::InputFacts)
+        if (op.op == SpecOp::StateFacts || op.op == SpecOp::InputFacts || (concrete && op.op == SpecOp::ItemLiterals))
             w.key("predicate").string(op.predicate);
         if (op.op == SpecOp::Pairs)
             w.key("right").integer(op.right);
+        if (op.op == SpecOp::ItemLiterals)
+            w.key("sign").integer(op.sign);
         w.end_object();
     }
     w.end_array();
@@ -1022,15 +1501,32 @@ std::string canonical_text(const SpecProgram& p)
                 w.key("column").integer(s.column);
                 w.key("kind").string("object");
             }
-            else
+            else if (s.kind == ProjectionKind::Entity)
             {
                 w.key("collection").string(p.collections[s.collection].name);
                 w.key("kind").string("entity");
                 w.key("position").string(to_string(s.position));
             }
+            else
+                w.key("kind").string(s.kind == ProjectionKind::PredicateSlots ? "predicate_slots" : "binding_slots");
             w.end_object();
         }
         w.end_array();
+        if (!r.target.empty())
+            w.key("target").string(r.target);
+        if (!r.name_template.empty())
+        {
+            w.key("template").begin_array();
+            for (const NameToken& token : r.name_template)
+            {
+                w.begin_object();
+                w.key("kind").string(token_text(token.kind));
+                if (token.kind == NameToken::Kind::Text)
+                    w.key("text").string(token.text);
+                w.end_object();
+            }
+            w.end_array();
+        }
         w.end_object();
     }
     w.end_array();
@@ -1129,7 +1625,8 @@ FlatOptions read_preset(const Value& v)
 EncodingSpec EncodingSpec::from_canonical(std::string_view canonical)
 {
     const Value root = json::parse(canonical);
-    only_keys(root, {"collections", "format", "inputs", "operators", "preset", "relations"}, "the definition");
+    only_keys(root, {"collections", "families", "format", "inputs", "operators", "preset", "relations"},
+              "the definition");
     if (int_of(root, "format") != k_spec_format)
         bad("is of format " + std::to_string(int_of(root, "format")) + ", this build reads format " +
             std::to_string(k_spec_format));
@@ -1160,13 +1657,21 @@ EncodingSpec EncodingSpec::from_canonical(std::string_view canonical)
         }
         else if (kind == "sequence")
         {
-            const Sequence sequence = spec.sequence(name, u32_of(in, "keep_last"), optional);
+            const Value* keep = in.get("keep_last");
+            if (!keep)
+                bad("has a sequence without 'keep_last'");
+            const Sequence sequence =
+                spec.sequence(name, keep->type == json::Type::Null ? k_keep_all : u32_of(in, "keep_last"), optional);
             for (const Value& f : member(in, "fields", json::Type::Array).items)
             {
                 only_keys(f, {"name", "type"}, "a field");
-                if (text_of(f, "type") != "int32")
+                std::optional<FieldType> type;
+                for (FieldType t : {FieldType::I32, FieldType::SignedMasks, FieldType::TaggedBinding})
+                    if (to_string(t) == text_of(f, "type"))
+                        type = t;
+                if (!type)
                     bad("has a field of an unknown type");
-                fields.emplace(name + "." + text_of(f, "name"), sequence.field(text_of(f, "name")));
+                fields.emplace(name + "." + text_of(f, "name"), sequence.field(text_of(f, "name"), *type));
             }
             inputs.emplace(name, sequence);
         }
@@ -1180,13 +1685,63 @@ EncodingSpec EncodingSpec::from_canonical(std::string_view canonical)
             bad("refers to an undeclared input '" + name + "'");
         return it->second;
     };
+    std::vector<SpecHandle> families;
+    if (const Value* listed = root.get("families"))
+    {
+        if (listed->type != json::Type::Array)
+            bad("has 'families' of the wrong type");
+        for (const Value& f : listed->items)
+        {
+            const std::string kind = text_of(f, "kind");
+            if (kind == "actions")
+            {
+                only_keys(f, {"kind"}, "an action family");
+                families.push_back(spec.each_normalized_action_family());
+            }
+            else if (kind == "predicates")
+            {
+                only_keys(f, {"compiled", "derived", "equality", "fluent", "kind", "static", "types"},
+                          "a predicate family");
+                PredicateFilter filter;
+                filter.compiled = bool_of(f, "compiled");
+                filter.derived = bool_of(f, "derived");
+                filter.equality = bool_of(f, "equality");
+                filter.fluent = bool_of(f, "fluent");
+                filter.static_predicates = bool_of(f, "static");
+                filter.types = bool_of(f, "types");
+                families.push_back(spec.each_domain_predicate(filter));
+            }
+            else
+                bad("has a family of unknown kind '" + kind + "'");
+        }
+    }
+    // the field of an item operator, of the type the operator reads
+    const auto field_of = [&](const Value& op, FieldType type) -> SpecHandle
+    {
+        const std::string input = text_of(op, "input");
+        const auto it = fields.find(input + "." + text_of(op, "field"));
+        if (it == fields.end() || it->second.m_state->at(it->second.m_node).type != type)
+            bad("reads the undeclared " + std::string(to_string(type)) + " field '" + text_of(op, "field") + "' of '" +
+                input + "'");
+        return it->second;
+    };
+    const auto family_of = [&](const Value& op, FamilyKind kind) -> std::optional<SpecHandle>
+    {
+        if (!op.get("family"))
+            return std::nullopt;
+        const u32 at = u32_of(op, "family");
+        if (at >= families.size() || families[at].m_state->at(families[at].m_node).family_kind != kind)
+            bad("has an item operator over a family it does not declare");
+        return families[at];
+    };
     // operators refer only to earlier ones: a reference to a later operator is cyclic or dangling
     std::vector<SpecHandle> operators;
     const Value& ops = member(root, "operators", json::Type::Array);
     for (u32 k = 0; k < ops.items.size(); ++k)
     {
         const Value& op = ops.items[k];
-        only_keys(op, {"a", "arity", "b", "input", "kind", "left", "multiplicity", "op", "order", "predicate", "right"},
+        only_keys(op, {"a", "action", "arity", "b", "family", "field", "input", "kind", "left", "multiplicity", "op",
+                       "order", "predicate", "right", "sign"},
                   "an operator");
         const auto earlier = [&](std::string_view key) -> const SpecHandle&
         {
@@ -1199,7 +1754,7 @@ EncodingSpec EncodingSpec::from_canonical(std::string_view canonical)
         const std::string name = text_of(op, "op");
         std::optional<SpecOp> code;
         for (SpecOp candidate : {SpecOp::StateFacts, SpecOp::InputFacts, SpecOp::Difference, SpecOp::Intersection,
-                                 SpecOp::Rows, SpecOp::Items, SpecOp::Pairs})
+                                 SpecOp::Rows, SpecOp::Items, SpecOp::Pairs, SpecOp::ItemLiterals, SpecOp::ItemActions})
             if (to_string(candidate) == name)
                 code = candidate;
         if (!code)
@@ -1264,6 +1819,29 @@ EncodingSpec EncodingSpec::from_canonical(std::string_view canonical)
             operators.push_back(Sequence(in.m_state, in.m_node).pairs(u32_of(op, "left"), u32_of(op, "right")));
             break;
         }
+        case SpecOp::ItemLiterals:
+        {
+            const SpecHandle f = field_of(op, FieldType::SignedMasks);
+            const SignedMasks masks(f.m_state, f.m_node);
+            const i64 sign = int_of(op, "sign");
+            if (sign != 1 && sign != -1)
+                bad("has item literals of a sign other than +1 and -1");
+            if (const auto family = family_of(op, FamilyKind::Predicates))
+                operators.push_back(masks.facts(PredicateFamily(family->m_state, family->m_node), static_cast<i32>(sign)));
+            else
+                operators.push_back(masks.facts(text_of(op, "predicate"), u32_of(op, "arity"), static_cast<i32>(sign)));
+            break;
+        }
+        case SpecOp::ItemActions:
+        {
+            const SpecHandle f = field_of(op, FieldType::TaggedBinding);
+            const TaggedBindings taken(f.m_state, f.m_node);
+            if (const auto family = family_of(op, FamilyKind::Actions))
+                operators.push_back(taken.bindings(ActionFamily(family->m_state, family->m_node)));
+            else
+                operators.push_back(taken.bindings(text_of(op, "action"), u32_of(op, "arity")));
+            break;
+        }
         }
     }
     std::map<std::string, Collection, std::less<>> collections;
@@ -1291,7 +1869,7 @@ EncodingSpec EncodingSpec::from_canonical(std::string_view canonical)
     }
     for (const Value& r : member(root, "relations", json::Type::Array).items)
     {
-        only_keys(r, {"name", "producer", "slots"}, "a relation");
+        only_keys(r, {"name", "producer", "slots", "target", "template"}, "a relation");
         const u32 producer = u32_of(r, "producer");
         if (producer >= operators.size())
             bad("has a relation whose producer is not an operator");
@@ -1302,7 +1880,15 @@ EncodingSpec EncodingSpec::from_canonical(std::string_view canonical)
         {
             only_keys(s, {"collection", "column", "kind", "position"}, "a slot");
             const std::string kind = text_of(s, "kind");
-            if (kind == "object")
+            if (kind == "predicate_slots" || kind == "binding_slots")
+            {
+                const bool literals = kind == "predicate_slots";
+                if (!is_item_view(source) || (source.op == SpecOp::ItemLiterals) != literals)
+                    bad("has " + kind + " of a source that has none");
+                slots = slots + (literals ? spec.predicate_slots(ItemFacts(each.m_state, each.m_node))
+                                          : spec.binding_slots(ItemBindings(each.m_state, each.m_node)));
+            }
+            else if (kind == "object")
             {
                 const u32 column = u32_of(s, "column");
                 if (column >= source.arity)
@@ -1318,6 +1904,8 @@ EncodingSpec EncodingSpec::from_canonical(std::string_view canonical)
                 std::optional<PositionRef> at;
                 if (position == "item" && source.kind == HandleKind::Input)
                     at = Sequence(each.m_state, each.m_node).item();
+                else if (position == "item" && is_item_view(source))
+                    at = PositionRef(each.m_state, each.m_node, Position::Item);
                 else if ((position == "left" || position == "right") && source.kind == HandleKind::View &&
                          source.op == SpecOp::Pairs)
                 {
@@ -1331,7 +1919,36 @@ EncodingSpec EncodingSpec::from_canonical(std::string_view canonical)
             else
                 bad("has a slot of unknown kind '" + kind + "'");
         }
-        spec.relation(text_of(r, "name"), each, slots);
+        NameTemplate name(text_of(r, "name"));
+        if (const Value* tokens = r.get("template"))
+        {
+            if (tokens->type != json::Type::Array || !is_item_view(source) || source.family == k_none)
+                bad("has a name template for a relation that is not over a family");
+            const bool actions = source.op == SpecOp::ItemActions;
+            const PredicateFamily predicates(each.m_state, source.family);
+            const ActionFamily families(each.m_state, source.family);
+            name = NameTemplate();
+            for (const Value& token : tokens->items)
+            {
+                const std::string kind = text_of(token, "kind");
+                only_keys(token, {"kind", "text"}, "a name token");
+                if (kind == "text")
+                    name = name + NameTemplate(text_of(token, "text"));
+                else if (kind == "name")
+                    name = name + (actions ? families.name() : predicates.name());
+                else if (kind == "qualified_name" && actions)
+                    name = name + families.qualified_name();
+                else if (kind == "arity")
+                    name = name + (actions ? families.arity() : predicates.arity());
+                else
+                    bad("has a name token of unknown kind '" + kind + "'");
+            }
+            if (name.text() != text_of(r, "name"))
+                bad("has a relation whose name is not its template's text");
+        }
+        const RelationHandle relation = spec.relation(name, each, slots);
+        if (r.get("target"))
+            relation.prepend_tuple_target(text_of(r, "target"));
     }
     spec.freeze();
     return spec;
