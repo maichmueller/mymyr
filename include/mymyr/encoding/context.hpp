@@ -20,6 +20,11 @@
 
 namespace mymyr::encoding
 {
+namespace detail
+{
+struct LeanProgram;
+}
+
 static_assert(detail::k_role_object == static_cast<u8>(EntityRole::Object));
 static_assert(detail::k_role_auxiliary == static_cast<u8>(EntityRole::Auxiliary));
 
@@ -106,6 +111,9 @@ public:
     /// Whether program() uses the native blocks of history steps or history targets (a graph's entity layout with
     /// history).
     [[nodiscard]] bool history_blocks() const noexcept { return m_history_blocks; }
+    /// The definition's cells resolved for the CPU passes of graphs with no native part beyond their objects, null for
+    /// a schema whose graphs have one (internal: src/mymyr/encoding/lean.hpp).
+    [[nodiscard]] const detail::LeanProgram* lean_program() const noexcept { return m_lean.get(); }
 
     [[nodiscard]] const rl::TaskTable& table() const noexcept { return *m_table; }
     [[nodiscard]] const rl::TaskTablePtr& table_ptr() const noexcept { return m_table; }
@@ -135,5 +143,6 @@ private:
     std::vector<CustomCollection> m_collections;
     bool m_declares_history = false;
     bool m_history_blocks = false;
+    std::shared_ptr<const detail::LeanProgram> m_lean;
 };
 }

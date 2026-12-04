@@ -5,6 +5,7 @@
 // translation unit, so that the passes of native schemas are compiled without its code. Not part of the interface.
 
 #include "encode_pass.hpp"
+#include "lean.hpp"
 
 #include "mymyr/core/bitset.hpp"
 #include "mymyr/task/workspace.hpp"
@@ -54,9 +55,10 @@ struct FlatPass
     // the native cells only)
     bool custom = context.program() != nullptr && (!declared || declared_steps);
     const detail::SpecCall& call = s.call;
-    // a custom schema whose graphs have no native part beyond their objects (lean_custom): the passes count and fill
-    // each graph's objects, collections and custom cells alone (count_lean_range, fill_custom_range<..., true>)
-    bool lean = custom && lean_custom(*this);
+    // a custom schema whose graphs have no native part beyond their objects (EncodingContext::lean_program) in a call
+    // that gives them none (lean_custom): the passes count and fill each graph's objects, collections and custom cells
+    // alone, by the cells of the lean program (count_lean_range, fill_lean_range)
+    const detail::LeanProgram* lean = custom && lean_custom(*this) ? context.lean_program() : nullptr;
     [[nodiscard]] static bool lean_custom(const FlatPass& p);
 
     [[nodiscard]] u32 instance_of(u64 g) const noexcept { return in.task_ids ? static_cast<u32>(in.task_ids[g]) : 0; }
@@ -425,9 +427,13 @@ void bind_inputs(const EncodingContext& context, const EncodeInput& in, EncodeSc
 
 /// Pass one of member t for a custom schema: count_range with the definition's inputs, cells and collections.
 void count_custom_range(const FlatPass& p, u32 t);
-/// The count pass of a lean custom schema (FlatPass::lean): per graph the checks of count_range, the custom cells'
-/// counts and the totals of the objects; the Member arrays it leaves are those count_range leaves.
+/// The passes of a lean custom schema (FlatPass::lean, encode_lean.cpp). The count: per graph the checks of
+/// count_range, the custom cells' counts and the sizes of the custom part (CustomTotals), with the Member's custom
+/// counts and tallies; the native totals are not kept, a graph's native part being its objects. The fill: the objects,
+/// collections and custom cells of each graph, and the empty segments between them.
 void count_lean_range(const FlatPass& p, u32 t);
+template<class I>
+void fill_lean_range(const FlatPass& p, const FlatBuffers& b, const std::vector<CollectionOut<I>>& collections, u32 t);
 
 /// Pass two of a custom schema over the members of `pool`: each graph's native and custom cells in one traversal into
 /// the relation arrays of `work`, and the collections' entities and arrays of `out`.

@@ -158,6 +158,14 @@ struct alignas(k_cache_line) Member
     std::vector<u64> collection_run;          // [collections] the running positions of the fill
     std::vector<u64> collection_base;         // [collections] the first entity of each in the graph being filled
     u64 bad_input = k_none;                   // the first graph with an input that input_fault refuses
+    // the lean passes (lean.hpp): the word sources of the graph being counted or filled (k_words_*), the live rows of
+    // each object-rows input and the retained items of each sequence in it, and the inputs these change with the graph
+    // (the state-words inputs given and the object-rows and sequence inputs with counts)
+    std::vector<const u64*> lean_sources;
+    std::vector<u32> lean_items;
+    std::vector<u32> lean_words, lean_counted;
+    std::vector<const i32*> lean_fields_in;  // the exported fields of the collections, in collection order: the input
+    std::vector<i32*> lean_fields_out;       // field each reads and the batch array it writes
 };
 }  // namespace detail
 

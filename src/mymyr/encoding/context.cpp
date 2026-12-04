@@ -1,5 +1,7 @@
 #include "mymyr/encoding/context.hpp"
 
+#include "lean.hpp"
+
 #include "mymyr/core/bitset.hpp"
 #include "mymyr/encoding/detail/horizon.hpp"
 #include "mymyr/encoding/detail/literals.hpp"
@@ -1477,6 +1479,8 @@ std::shared_ptr<const EncodingContext> EncodingContext::create(rl::TaskTablePtr 
     context->m_arrays = builder.build();
     context->m_table = std::move(table);
     context->m_schema = std::move(schema);
+    if (context->m_program)
+        context->m_lean = detail::build_lean_program(*context);
     return context;
 }
 
