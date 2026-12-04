@@ -2191,8 +2191,14 @@ layout and the launches of one shape on the current context generation, and
 `PreparedEncode::encode(acquisition, stream, scratch, bytes, operands, results)` takes the device addresses of the
 arrays of `encoding::logical_signature(schema)` in its order. Each launch passes the inputs' and collections' addresses
 by value (at most `DeviceEncoder::address_limit()`; the device encoder refuses a definition with more), so a call reads
-nothing back to the host, allocates nothing and may be captured. `prepare` refuses horizons, expansion rows and shared
-statics.
+nothing back to the host, allocates nothing and may be captured. With action relations, presets and definitions alike,
+the signature's operands include the expansion rows of a device expansion (`DeviceActionInput`): `action_offsets`
+`[G+1]`, `action_schema` `[X]` and `action_binding` `[X, Bx]` together, and optionally `action_parent` and
+`action_index` `[X]` and the expansion's int32 status word `action_status` `[1]`, whose capacity and invalid-row bits
+the batch reports. Without them the graphs have no action entities; their row capacity X is part of the prepared shape,
+and the offsets delimit each graph's rows within it. With shared statics the results include the static block arrays,
+whose capacities are `PreparedShape::statics`, and before `sizes` their three size words `static_sizes` (instances,
+tuples, args). `prepare` refuses horizons: their graphs are not operands of a signature.
 
 Automatic device launches choose a width class from each instance's own word count, cell count and argument bound.
 A graph-major row uses a thread up to 8 words, 128 cells and 128 arguments; relation-major uses the same word and cell

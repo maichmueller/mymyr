@@ -290,14 +290,18 @@ struct OperandShape
 /// What a prepared encode is specialized on beside its encoder and context generation: the graphs of its operands and
 /// results, the presence and extents of every operand (logical_signature(schema).operands order), and the capacities
 /// of the outputs (`capacities.graphs` is the graph capacity of the per-graph results, at least `graphs`;
-/// `collections` the capacity of each collection's entity and field arrays, SpecProgram::collections order).
-/// A sequence without fields has no extent H among the operands: it takes any count in [0, 2^31).
+/// `collections` the capacity of each collection's entity and field arrays, SpecProgram::collections order;
+/// `statics` the capacities of the static blocks of a schema with shared statics, zero for any other).
+/// A sequence without fields has no extent H among the operands: it takes any count in [0, 2^31). The expansion rows
+/// (action_offsets, action_schema and action_binding) are given together or not at all; their row count X is the
+/// capacity of the expansion, of which the offsets delimit the rows of each graph.
 struct PreparedShape
 {
     u64 graphs = 0;
     std::vector<OperandShape> operands;
     BatchShape capacities;
     std::vector<u64> collections;
+    encoding::StaticShape statics{};
     bool zero_unused = false;
 };
 
@@ -470,10 +474,11 @@ public:
 
     /// Prepares an encode of `shape` on the current context generation (PreparedEncode), with its checks done now:
     /// the operands' presence and extents against the signature, the outputs' capacities, the scratch layout and
-    /// whether the launches fit. Throws std::invalid_argument for a shape it cannot encode: a horizon or a schema
-    /// with expansion rows or shared statics (their arrays are not operands of the signature), a missing required
-    /// operand, an extent that differs from the table's or the shape's, or more input and collection arrays than
-    /// address_limit().
+    /// whether the launches fit. Throws std::invalid_argument for a shape it cannot encode: a horizon schema (its
+    /// graphs are not operands of a signature), a missing required operand, an extent that differs from the table's or
+    /// the shape's, expansion rows given in part, with output other than the relations, of a numeric table or with
+    /// bindings narrower than the table's labels, static block capacities of a schema that repeats its statics, or
+    /// more input and collection arrays than address_limit().
     [[nodiscard]] PreparedEncode prepare(const PreparedShape& shape) const;
 
 private:

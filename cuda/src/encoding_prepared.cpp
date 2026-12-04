@@ -43,6 +43,12 @@ struct Binding
         HistoryDerivedNeg,
         HistoryActionSchema,
         HistoryActionBinding,
+        ActionOffsets,
+        ActionSchema,
+        ActionBinding,
+        ActionParent,
+        ActionIndex,
+        ActionStatus,
         InputWords,
         InputCount,
         InputObjects,
@@ -70,9 +76,15 @@ struct Binding
         EdgeIndex,
         EdgeLabel,
         NumericValues,
+        StaticTaskIds,
+        StaticOffsets,
+        StaticArgOffsets,
+        StaticArgs,
+        StaticRelations,
         CollectionOffsets,
         CollectionEntity,
         CollectionField,
+        StaticSizes,
         Sizes,
     };
     Role role = States;
@@ -133,6 +145,12 @@ detail::Binding::Role operand_role(const std::string& name)
         {"history_derived_neg", B::HistoryDerivedNeg},
         {"history_action_schema", B::HistoryActionSchema},
         {"history_action_binding", B::HistoryActionBinding},
+        {"action_offsets", B::ActionOffsets},
+        {"action_schema", B::ActionSchema},
+        {"action_binding", B::ActionBinding},
+        {"action_parent", B::ActionParent},
+        {"action_index", B::ActionIndex},
+        {"action_status", B::ActionStatus},
     };
     const auto it = roles.find(name);
     if (it == roles.end())
@@ -166,6 +184,11 @@ detail::Binding::Role result_role(const std::string& name)
         {"edge_index", B::EdgeIndex},
         {"edge_label", B::EdgeLabel},
         {"numeric_values", B::NumericValues},
+        {"static_task_ids", B::StaticTaskIds},
+        {"static_offsets", B::StaticOffsets},
+        {"static_arg_offsets", B::StaticArgOffsets},
+        {"static_args", B::StaticArgs},
+        {"static_relations", B::StaticRelations},
     };
     const auto it = roles.find(name);
     if (it == roles.end())
@@ -208,11 +231,6 @@ PreparedEncode DeviceEncoder::prepare(const PreparedShape& shape) const
     const encoding::FlatOptions& opts = schema.options();
     if (schema.has_horizon())
         invalid("a horizon schema has no prepared encode: its graphs are not operands of a signature");
-    if (opts.include_actions)
-        invalid("a schema with action relations has no prepared encode: its expansion rows are not operands of a "
-                "signature");
-    if (schema.shared_statics())
-        invalid("a schema with shared statics has no prepared encode");
     auto signature = std::make_shared<const encoding::LogicalSignature>(encoding::logical_signature(schema));
     const std::vector<encoding::SignatureArray>& operands = signature->operands;
     const std::vector<encoding::SignatureArray>& results = signature->results;
@@ -228,6 +246,8 @@ PreparedEncode DeviceEncoder::prepare(const PreparedShape& shape) const
     if (shape.collections.size() != num_collections)
         invalid("the shape has " + std::to_string(shape.collections.size()) +
                 " collection capacities, the definition " + std::to_string(num_collections) + " collections");
+    if (!schema.shared_statics() && shape.statics != encoding::StaticShape{})
+        invalid("the schema repeats its static tuples in every graph: it has no static block capacities");
 
     auto state = std::make_shared<detail::PreparedState>();
     state->facts = m_context->facts();
@@ -237,7 +257,7 @@ PreparedEncode DeviceEncoder::prepare(const PreparedShape& shape) const
     const auto& extent = [&](usize i, usize axis) { return shape.operands[i].extents[axis]; };
 
     // every operand: its presence and its extents, a symbol the same extent wherever it appears (the words of a mask
-    // pair alike); the extents of the graphs G and of an arity are given
+    // pair alike); the extents of the graphs G (G + 1) and of an arity are given
     std::map<std::string, u64> symbols;
     for (usize i = 0; i < operands.size(); ++i)
     {
@@ -260,6 +280,8 @@ PreparedEncode DeviceEncoder::prepare(const PreparedShape& shape) const
             u64 want = o.extents[axis];
             if (symbol == "G")
                 want = G;
+            else if (symbol == "G+1")
+                want = G + 1;
             else if (symbol.find_first_not_of("0123456789") == std::string::npos)
                 want = std::stoull(symbol);
             else if (symbol != "W" && symbol != "D")
@@ -269,7 +291,7 @@ PreparedEncode DeviceEncoder::prepare(const PreparedShape& shape) const
                         symbol + ", which is " + std::to_string(want));
         }
     }
-    const auto partner = [&](const std::string& name) -> usize
+    const auto at = [&](const std::string& name) -> usize
     {
         for (usize i = 0; i < operands.size(); ++i)
             if (operands[i].name == name)
@@ -281,7 +303,7 @@ PreparedEncode DeviceEncoder::prepare(const PreparedShape& shape) const
         const std::string& name = operands[i].name;
         if (name.size() < 4 || name.compare(name.size() - 4, 4, "_pos") != 0)
             continue;
-        const usize j = partner(name.substr(0, name.size() - 4) + "_neg");
+        const usize j = at(name.substr(0, name.size() - 4) + "_neg");
         if (j < operands.size() &&
             (present(i) != present(j) || shape.operands[i].extents != shape.operands[j].extents))
             invalid("the operands '" + name + "' and '" + operands[j].name + "' differ in presence or extents");
@@ -350,10 +372,32 @@ PreparedEncode DeviceEncoder::prepare(const PreparedShape& shape) const
                 in.history.masks.layers = narrow(extent(i, 1), name);
                 in.history.action_width = narrow(extent(i, 2), name);
                 break;
+            case detail::Binding::ActionSchema: in.actions.capacity = extent(i, 0); break;
+            case detail::Binding::ActionBinding:
+                in.actions.capacity = extent(i, 0);
+                in.actions.label_width = narrow(extent(i, 1), name);
+                break;
             default: break;
             }
         }
         state->operands.push_back(b);
+    }
+    // the expansion rows: their offsets and labels together, the parent, index and status with them
+    if (opts.include_actions)
+    {
+        const bool rows = present(at("action_offsets"));
+        if (present(at("action_schema")) != rows || present(at("action_binding")) != rows)
+            invalid("the expansion rows are given with their offsets, schema and binding together");
+        for (const char* name : {"action_parent", "action_index", "action_status"})
+            if (present(at(name)) && !rows)
+                invalid("the operand '" + std::string(name) + "' is given without the expansion rows");
+        if (rows && opts.outputs != encoding::Outputs{encoding::Output::Relations})
+            invalid("expansion rows require relational output");
+        if (rows && facts.numeric_table)
+            invalid("expansion rows do not encode numeric state rows");
+        if (rows && in.actions.label_width < facts.label_width)
+            invalid("the expansion rows have bindings of " + std::to_string(in.actions.label_width) +
+                    " objects, fewer than the table's label width " + std::to_string(facts.label_width));
     }
     state->inputs.assign(num_inputs, encoding::InputArrays{});
     std::vector<u64> extents(num_inputs, 0);
@@ -415,15 +459,17 @@ PreparedEncode DeviceEncoder::prepare(const PreparedShape& shape) const
         }
     }
 
-    // the results: the core arrays, each collection's, then the size words (logical_signature order)
+    // the results: the core arrays, each collection's, the static blocks' sizes, then the size words (logical_signature
+    // order)
     DeviceOutput& out = state->out;
     out.capacities = shape.capacities;
     out.zero_unused = shape.zero_unused;
+    out.static_capacities = shape.statics;
     const BatchShape& c = shape.capacities;
     usize collection_results = 0;
     for (usize k = 0; k < num_collections; ++k)
         collection_results += 2 + program->collections[k].fields.size();
-    const usize core_results = results.size() - 1 - collection_results;
+    const usize core_results = results.size() - 1 - (schema.shared_statics() ? 1 : 0) - collection_results;
     for (usize i = 0; i < core_results; ++i)
     {
         detail::Binding b;
@@ -446,6 +492,9 @@ PreparedEncode DeviceEncoder::prepare(const PreparedShape& shape) const
         case detail::Binding::NumObjects:
         case detail::Binding::GoalComplete: b.empty = c.graphs == 0; break;
         case detail::Binding::RelationCounts: b.empty = c.graphs == 0 || schema.num_relations() == 0; break;
+        case detail::Binding::StaticTaskIds: b.empty = shape.statics.instances == 0; break;
+        case detail::Binding::StaticArgs: b.empty = shape.statics.args == 0; break;
+        case detail::Binding::StaticRelations: b.empty = schema.static_relations().empty(); break;
         default: break;
         }
         state->results.push_back(b);
@@ -473,9 +522,12 @@ PreparedEncode DeviceEncoder::prepare(const PreparedShape& shape) const
             bind(detail::Binding::CollectionField, static_cast<u32>(f));
         collection_fields += static_cast<u32>(collection.fields.size());
     }
+    for (const auto role : {detail::Binding::StaticSizes, detail::Binding::Sizes})
     {
+        if (role == detail::Binding::StaticSizes && !schema.shared_statics())
+            continue;
         detail::Binding b;
-        b.role = detail::Binding::Sizes;
+        b.role = role;
         b.bytes = 8;
         state->results.push_back(b);
     }
@@ -587,6 +639,12 @@ void PreparedEncode::encode(const EncodingAcquisition& context, cudaStream_t str
         case detail::Binding::HistoryDerivedNeg: in.history.masks.derived_neg = words; break;
         case detail::Binding::HistoryActionSchema: in.history.action_schema = ints; break;
         case detail::Binding::HistoryActionBinding: in.history.action_binding = ints; break;
+        case detail::Binding::ActionOffsets: in.actions.offsets = ints; break;
+        case detail::Binding::ActionSchema: in.actions.schema = ints; break;
+        case detail::Binding::ActionBinding: in.actions.binding = ints; break;
+        case detail::Binding::ActionParent: in.actions.parent = ints; break;
+        case detail::Binding::ActionIndex: in.actions.index = ints; break;
+        case detail::Binding::ActionStatus: in.actions.status = static_cast<const u32*>(a); break;
         case detail::Binding::InputWords: inputs[b.index].words = words; break;
         case detail::Binding::InputCount: inputs[b.index].count = ints; break;
         case detail::Binding::InputObjects: inputs[b.index].objects = ints; break;
@@ -625,11 +683,17 @@ void PreparedEncode::encode(const EncodingAcquisition& context, cudaStream_t str
         case detail::Binding::EdgeIndex: o.edge_index = a; break;
         case detail::Binding::EdgeLabel: o.edge_label = static_cast<i32*>(a); break;
         case detail::Binding::NumericValues: o.numeric_values = a; break;
+        case detail::Binding::StaticTaskIds: o.static_task_ids = static_cast<i32*>(a); break;
+        case detail::Binding::StaticOffsets: o.static_offsets = a; break;
+        case detail::Binding::StaticArgOffsets: o.static_arg_offsets = a; break;
+        case detail::Binding::StaticArgs: o.static_args = a; break;
+        case detail::Binding::StaticRelations: o.static_relations = a; break;
         case detail::Binding::CollectionOffsets: collections[b.index].offsets = a; break;
         case detail::Binding::CollectionEntity: collections[b.index].entity = a; break;
         case detail::Binding::CollectionField:
             collection_fields[s.collection_fields[b.index] + b.field] = static_cast<i32*>(a);
             break;
+        case detail::Binding::StaticSizes: out.static_sizes = static_cast<encoding::StaticSizes*>(a); break;
         case detail::Binding::Sizes: out.sizes = static_cast<encoding::FlatSizes*>(a); break;
         default: break;
         }
