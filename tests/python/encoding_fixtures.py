@@ -28,12 +28,15 @@ area. The header maps each case to its inputs and outputs; an array is ``{"a": [
 dtype string, C order), bytes are ``{"b": [offset, length]}``, a value of JSON types is ``{"v": value}``, and inputs
 nest tuples ``{"t": [...]}``, lists ``{"l": [...]}``, dicts ``{"d": {...}}`` and literal masks
 ``{"m": [class, [pos, neg, derived_pos, derived_neg, unsatisfiable, constants]]}``. Encoders pickle with protocol 5;
-the pickle of a task holds its texts, not its path, so the bytes are the same in every process and checkout.
+the pickle of a task holds its texts, not its path. A pickle is compared by the object tree it describes (each call
+of a global as ``{"call": "module.name", "args": [...]}``), which does not depend on how an interpreter memoizes equal
+strings; its stored bytes are an input, and checking loads them and encodes with the encoder they give.
 """
 
 import argparse
 import contextlib
 import hashlib
+import io
 import json
 import lzma
 import os
@@ -130,7 +133,7 @@ def literal(atom, positive=True):
 
 def walked_history(source, rng, steps, with_actions, action_share=0.8):
     """One row: a walk of `steps` transitions from the initial state and its steps (dt, literals[, action]), dt counting
-    down to 0 at the newest step, literals up to two atoms of the state the step was taken in (some negated), the action
+    down to 0 at the newest step, literals up to two atoms of the state the step leaves (some negated), the action
     as text in `action_share` of the steps. Returns (state, steps)."""
     state, out = source.initial_state, []
     for k in range(steps):
@@ -174,9 +177,8 @@ def _encode_tree(value, blobs):
 
 
 def _encode_array(array, blobs):
-    array = np.ascontiguousarray(array)
     offset = len(blobs)
-    blobs += array.tobytes()
+    blobs += array.tobytes()  # C order
     return {"a": [array.dtype.str, list(array.shape), offset]}
 
 
@@ -221,9 +223,8 @@ def dump(cases, path):
     header = {"format": FORMAT, "cases": {}}
     for name in sorted(cases):
         record = cases[name]
-        header["cases"][name] = {
-            part: {key: _encode_tree(value, blobs) for key, value in record[part].items()} for part in ("inputs", "outputs")
-        }
+        header["cases"][name] = {part: {key: _encode_tree(value, blobs) for key, value in record[part].items()}
+                                 for part in ("inputs", "outputs")}
     text = json.dumps(header, sort_keys=True, separators=(",", ":")).encode()
     payload = struct.pack("<Q", len(text)) + text + bytes(blobs)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -336,10 +337,6 @@ class Recorder:
             raise KeyError(f"output {key} recorded twice")
         self.outputs[key] = _normalized(value)
 
-    def stored_output(self, key, default):
-        """The stored value of an output when checking, `default` when writing."""
-        return default if self.stored is None else self.stored["outputs"].get(key, default)
-
 
 def _normalized(value):
     """Inputs and outputs as they are stored: tuples of arrays stay tuples, NumPy scalars become Python numbers."""
@@ -445,17 +442,40 @@ def record_schema(rec, key, encoder):
     rec.out(f"{key}/encoder_fingerprint", encoder.schema_fingerprint)
 
 
+class _TreeUnpickler(pickle.Unpickler):
+    def find_class(self, module, name):
+        return lambda *args: {"call": f"{module}.{name}", "args": list(args)}
+
+
+def _tree(value):
+    if isinstance(value, bytes):
+        return {"bytes": value.hex()}
+    if isinstance(value, (list, tuple)):
+        return [_tree(v) for v in value]
+    if isinstance(value, dict):
+        if all(isinstance(k, str) for k in value):
+            return {k: _tree(v) for k, v in value.items()}
+        return {"items": [[_tree(k), _tree(v)] for k, v in value.items()]}
+    return value
+
+
+def pickle_tree(data):
+    """The object tree of a pickle, read without importing what it names: each call of a global is
+    ``{"call": "module.name", "args": [...]}``, bytes are ``{"bytes": hex}`` and tuples are lists."""
+    return _tree(_TreeUnpickler(io.BytesIO(data)).load())
+
+
 def record_pickle(rec, key, encoder, encode):
-    """The encoder's pickle bytes, the schema fingerprint of the encoder they load as and whether it encodes as the
-    original does (`encode(encoder)` gives a batch); checking, also whether the stored pickle loads as an encoder that
-    encodes the same."""
+    """The object tree of the encoder's pickle, the schema fingerprint of the encoder it loads as and whether that
+    encodes as the original does (`encode(encoder)` gives a batch), and whether the stored pickle bytes load as an
+    encoder that encodes the same."""
     data = pickle.dumps(encoder, protocol=PICKLE_PROTOCOL)
-    rec.out(f"{key}/bytes", data)
+    rec.out(f"{key}/tree", pickle_tree(data))
     expected = digest(batch_arrays(encode(encoder)))
     loaded = pickle.loads(data)
     rec.out(f"{key}/loaded_fingerprint", loaded.schema_fingerprint)
     rec.out(f"{key}/loaded_encodes_alike", digest(batch_arrays(encode(loaded))) == expected)
-    stored = rec.stored_output(f"{key}/bytes", data)
+    stored = rec.input(f"{key}/bytes", lambda: data)
     restored = attempt(rec, f"{key}/stored_loads_alike", lambda: pickle.loads(stored))
     if restored is not None:
         rec.out(f"{key}/stored_loads_alike", digest(batch_arrays(encode(restored))) == expected)
@@ -534,7 +554,8 @@ def walk_rows(rec, name, source, count, seed):
 OPTION_CASES = {
     "default": {},
     "no-static-no-derived-omit": {"include_static": False, "include_derived": False, "nullary": "omit"},
-    "goal-derivations-targets": {"goal_derivations": ("plain", "satisfied", "unsatisfied"), "target_sources": ("goal",)},
+    "goal-derivations-targets": {"goal_derivations": ("plain", "satisfied", "unsatisfied"),
+                                 "target_sources": ("goal",)},
     "predicate-virtual-nodes": {"predicate_virtual_nodes": True, "target_sources": ("goal",)},
     "nullary-arity0": {"nullary": "arity0", "goal_derivations": ("plain",)},
     "no-counts-auto-entities": {"emit_counts": False, "entity_arrays": "auto", "goal_derivations": ()},
@@ -743,7 +764,8 @@ def history_order_case(rec):
     rows, steps = rec.input("walk", lambda: history_walk(source, seed=44, steps=(3, 2), with_actions=False))
     layers = rec.input("layer_literals",
                        lambda: [_goal_literals(source, random.Random(44 + r), 1, 2) for r in range(2)])
-    for label, targets in (("none", ()), ("history", ("history",)), ("subgoal-history", ("goal", "subgoal", "history"))):
+    choices = (("none", ()), ("history", ("history",)), ("subgoal-history", ("goal", "subgoal", "history")))
+    for label, targets in choices:
         encoder = history_encoder(source, history_order=True, max_goal_level=1, target_sources=targets)
         history = rec.input(f"history/{label}", lambda: encoding.history_masks(encoder, steps), rebuilt=True)
         subgoals = rec.input(f"subgoals/{label}", lambda: encoding.subgoal_masks(encoder, layers), rebuilt=True)
@@ -876,7 +898,7 @@ def no_graphs_case(rec):
 @case("cpu", "batches/invalid-rows")
 def invalid_rows_case(rec):
     """Rows the host refuses (a task id out of range, an atom bit the instance does not have, a row narrower than its
-    instance), and rows given as u32 halves."""
+    instance), rows given as u32 halves, and a batch that repeats a row."""
     source = task("gripper__prob05")
     encoder = encoder_of(source)
     rows = walk_rows(rec, "rows", source, 2, seed=71)
@@ -887,6 +909,7 @@ def invalid_rows_case(rec):
     record_encode(rec, "narrow", encoder, lambda: encoder.encode(np.ascontiguousarray(rows[:, :-1])))
     halves = np.ascontiguousarray(rows.view(np.uint32))
     record_encode(rec, "u32_halves", encoder, lambda: encoder.encode(halves))
+    record_encode(rec, "repeated_row", encoder, lambda: encoder.encode(np.ascontiguousarray(rows[[0, 0, 1, 0]])))
 
 
 @case("cpu", "batches/two-instances", frontend=True)
@@ -1062,18 +1085,24 @@ def device_eager_case(rec):
     a call of no rows, and the status of each failure (a capacity too small, an action on a padding step, a task id
     out of range): every array zero, the status word set."""
     source = task("blocks__probBLOCKS-8-0")
+    options = dict(history_actions=True, history_order=True, target_sources=("goal", "history"))
+    encoder = history_encoder(source, **options)
+    rows, history, caps = acting_inputs(rec, source, encoder, seed=301, steps=(3, 0, 2, 4))
+    d_rows, d_history = on_device(rows), on_device(history)
     for layout in ("graph", "relation"):
         for index_dtype in ("int32", "int64"):
-            encoder = history_encoder(source, layout=layout, index_dtype=index_dtype, history_actions=True,
-                                      history_order=True, target_sources=("goal", "history"))
-            if layout == "graph" and index_dtype == "int32":
-                rows, history, caps = acting_inputs(rec, source, encoder, seed=301, steps=(3, 0, 2, 4))
-                d_rows, d_history = on_device(rows), on_device(history)
+            other = history_encoder(source, layout=layout, index_dtype=index_dtype, **options)
             prefix = f"{layout}/{index_dtype}"
-            device_encode(rec, f"{prefix}/exact", encoder, lambda: encoder.encode(d_rows, history=d_history))
-            device_encode(rec, f"{prefix}/capacity", encoder,
-                          lambda: encoder.encode(d_rows, history=d_history, capacities=caps))
+            device_encode(rec, f"{prefix}/exact", other, lambda: other.encode(d_rows, history=d_history))
+            device_encode(rec, f"{prefix}/capacity", other,
+                          lambda: other.encode(d_rows, history=d_history, capacities=caps))
     device_encode(rec, "plain_exact", encoder, lambda: encoder.encode(d_rows))
+    over = list(history)
+    over[3] = over[3].copy()
+    over[3][1] = over[2].shape[1] + 1
+    over = on_device(tuple(over))
+    device_encode(rec, "count_past_steps", encoder, lambda: encoder.encode(d_rows, history=over, capacities=caps),
+                  names=False)
     short = dict(caps, entities=1)
     device_encode(rec, "short_entities", encoder, lambda: encoder.encode(d_rows, history=d_history, capacities=short),
                   names=False)
@@ -1145,7 +1174,7 @@ def device_replay_case(rec):
 
 def record_ring(rec, key, encoder, ring, batch):
     """A flushed ring batch: its live arrays (the variable tails of a ring are unwritten), only the per-graph arrays
-    after an overflow, its sizes words and the ring's status words."""
+    after an overflow, its sizes words, and the ring's status words after the flush."""
     rec.out(f"{key}/ring_status", host(ring.device_status))
     rec.out(f"{key}/device_sizes", host(batch.device_sizes))
     sizes = batch.sizes
@@ -1157,8 +1186,10 @@ def record_ring(rec, key, encoder, ring, batch):
 
 @case("cuda", "cuda/ring")
 def device_ring_case(rec):
-    """A device ring with history steps: two appends and a flush, a second flush of a refilled ring, an append past
-    the ring's capacity (sticky overflow) and its flush, clear, and a row of a task id out of range."""
+    """Device rings. With history steps: two appends and a flush, a second flush of a refilled ring, an append past
+    the ring's capacity (a sticky overflow, which the flushes of a ring with history steps leave out of their status
+    word) and two flushes, clear, and a row of a task id out of range. Without history: an append past the capacity,
+    two flushes that report it, clear and a flush."""
     import torch
 
     source = task("blocks__probBLOCKS-8-0")
@@ -1178,11 +1209,23 @@ def device_ring_case(rec):
     ring.append(d_rows, history=d_history)
     rec.out("overflowed_status", host(ring.device_status))
     record_ring(rec, "overflow", encoder, ring, ring.flush(capacities=caps))
+    record_ring(rec, "overflow_again", encoder, ring, ring.flush(capacities=caps))
     ring.clear()
     rec.out("cleared_status", host(ring.device_status))
     ids = torch.tensor([0, 2], dtype=torch.int32, device="cuda:0")
     ring.append(d_rows[:2], ids, history=cut(d_history, 0, 2))
     record_ring(rec, "task_id", encoder, ring, ring.flush(capacities=caps))
+    plain = encoder_of(source)
+    plain_caps = dict(graphs=6, entities=caps["entities"], args=caps["args"])
+    ring = plain.device_stream(6, device=0)
+    ring.append(d_rows)
+    ring.append(d_rows)
+    rec.out("plain/overflowed_status", host(ring.device_status))
+    record_ring(rec, "plain/overflow", plain, ring, ring.flush(capacities=plain_caps))
+    record_ring(rec, "plain/overflow_again", plain, ring, ring.flush(capacities=plain_caps))
+    ring.clear()
+    ring.append(d_rows[:2])
+    record_ring(rec, "plain/cleared", plain, ring, ring.flush(capacities=plain_caps))
     torch.cuda.synchronize()
 
 
@@ -1229,27 +1272,28 @@ def to_jax(value, device):
     return jax.device_put(value, device)
 
 
-def record_jax_batch(rec, key, encoder, batch, *, names=True):
-    """Every array of a JaxFlatBatch at its full (capacity) extent, its size words, flags and sizes."""
+def record_jax_batch(rec, key, batch):
+    """Every array of a JaxFlatBatch at its full (capacity) extent and, encoded with capacities, its size words, live
+    graph count, overflow flag and sizes."""
     for name in ARRAY_NAMES:
         try:
             value = getattr(batch, name)
         except AttributeError:
             continue
         rec.out(f"{key}/array/{name}", np.asarray(value))
-    rec.out(f"{key}/device_sizes", np.asarray(batch.device_sizes))
-    rec.out(f"{key}/overflow", int(np.asarray(batch.overflow)))
-    rec.out(f"{key}/sizes", dict(batch.sizes))
-    if names:
-        description = attempt(rec, f"{key}/describe/0", lambda: encoder.describe(batch, 0))
-        if description is not None:
-            rec.out(f"{key}/describe/0", [[n, [list(t) for t in tuples]] for n, tuples in description.relations.items()])
+    rec.out(f"{key}/num_graphs", batch.num_graphs)
+    if batch.device_sizes is not None:
+        rec.out(f"{key}/device_sizes", np.asarray(batch.device_sizes))
+        rec.out(f"{key}/overflow", int(np.asarray(batch.overflow)))
+        rec.out(f"{key}/sizes", dict(batch.sizes))
+    if batch.device_graphs is not None:
+        rec.out(f"{key}/device_graphs", np.asarray(batch.device_graphs))
 
 
-def jax_encode(rec, key, encoder, call, *, names=False):
+def jax_encode(rec, key, call):
     batch = attempt(rec, f"{key}/error", call)
     if batch is not None:
-        record_jax_batch(rec, key, encoder, batch, names=names)
+        record_jax_batch(rec, key, batch)
     return batch
 
 
@@ -1268,25 +1312,24 @@ def jax_case(rec, platform):
     four = j_history[:4]
     alone = (None, None, *j_history[2:4], None, None, *j_history[6:])
     jitted = jax.jit(lambda r, h: ej.encode(encoder, r, history=h, capacities=caps))
-    jax_encode(rec, "jit/eight", encoder, lambda: jitted(j_rows, j_history), names=True)
-    jax_encode(rec, "jit/four", encoder, lambda: jitted(j_rows, four))
-    jax_encode(rec, "jit/actions_alone", encoder, lambda: jitted(j_rows, alone))
+    jax_encode(rec, "jit/eight", lambda: jitted(j_rows, j_history))
+    jax_encode(rec, "jit/four", lambda: jitted(j_rows, four))
+    jax_encode(rec, "jit/actions_alone", lambda: jitted(j_rows, alone))
     plain = jax.jit(lambda r: ej.encode(encoder, r, capacities=caps))
-    jax_encode(rec, "jit/no_history", encoder, lambda: plain(j_rows))
+    jax_encode(rec, "jit/no_history", lambda: plain(j_rows))
     padded = to_jax(with_padding_action(history), device)
     reversed_rows = to_jax(np.ascontiguousarray(rows[::-1]), device)
     reversed_padded = to_jax(tuple(None if x is None else np.ascontiguousarray(x[::-1])
                                    for x in with_padding_action(history)), device)
     live = jax.jit(lambda r, h, n: ej.encode(encoder, r, history=h, capacities=caps, live=n))
-    jax_encode(rec, "jit/live2", encoder, lambda: live(j_rows, j_history, 2))
-    jax_encode(rec, "jit/live3_invalid_past", encoder, lambda: live(reversed_rows, reversed_padded, 3))
-    jax_encode(rec, "jit/invalid_live_row", encoder, lambda: jitted(j_rows, padded))
+    jax_encode(rec, "jit/live2", lambda: live(j_rows, j_history, 2))
+    jax_encode(rec, "jit/live3_invalid_past", lambda: live(reversed_rows, reversed_padded, 3))
+    jax_encode(rec, "jit/invalid_live_row", lambda: jitted(j_rows, padded))
     short = jax.jit(lambda r, h: ej.encode(encoder, r, history=h, capacities=dict(caps, args=4)))
-    jax_encode(rec, "jit/short_args", encoder, lambda: short(j_rows, j_history))
-    jax_encode(rec, "eager/exact", encoder, lambda: ej.encode(encoder, j_rows, history=j_history), names=True)
-    jax_encode(rec, "eager/exact_invalid", encoder, lambda: ej.encode(encoder, j_rows, history=padded))
-    jax_encode(rec, "eager/capacity", encoder, lambda: ej.encode(encoder, j_rows, history=j_history,
-                                                                 capacities=caps))
+    jax_encode(rec, "jit/short_args", lambda: short(j_rows, j_history))
+    jax_encode(rec, "eager/exact", lambda: ej.encode(encoder, j_rows, history=j_history))
+    jax_encode(rec, "eager/exact_invalid", lambda: ej.encode(encoder, j_rows, history=padded))
+    jax_encode(rec, "eager/capacity", lambda: ej.encode(encoder, j_rows, history=j_history, capacities=caps))
 
 
 register("jax", "jax/history", lambda rec: jax_case(rec, "cpu"))
@@ -1307,12 +1350,12 @@ def unavailable(group):
         except ImportError:
             return "JAX is not installed"
         if not _rl_jax.has_ffi():
-            return "mymyr was built without the XLA FFI headers"
+            return "this mymyr build has no XLA FFI target"
     if group in ("cuda", "jax-cuda"):
         try:
             import mymyr.cuda as mc
         except ImportError:
-            return "mymyr was built without the CUDA backend"
+            return "this mymyr build has no CUDA backend"
         if not mc.available():
             return "mymyr sees no CUDA device"
     if group == "cuda":
@@ -1356,7 +1399,7 @@ def write(directory=DIRECTORY, groups=GROUPS):
     """Runs every case of `groups` and stores the fixtures; returns {group: path} of the written files."""
     written = {}
     for group in groups:
-        reason = unavailable(group) or (without_frontend() and "mymyr was built without the PDDL front end")
+        reason = unavailable(group) or (without_frontend() and "this mymyr build has no PDDL front end")
         if reason:
             raise RuntimeError(f"cannot write the {group} fixtures: {reason}")
         records = {}
@@ -1372,7 +1415,7 @@ def write(directory=DIRECTORY, groups=GROUPS):
 
 
 def check_round_trip(records, path):
-    """Loading a written file gives back what was written."""
+    """Loading a written file gives back the records it stores."""
     loaded = load(path)
     lines = []
     for name, record in records.items():
@@ -1403,7 +1446,7 @@ def check(directory=DIRECTORY, groups=GROUPS, *, cases=None, stored=None):
                 lines.append(f"{name}: no stored fixture")
                 continue
             if CASES[name][2] and frontend_missing:
-                skipped[name] = "mymyr was built without the PDDL front end"
+                skipped[name] = "this mymyr build has no PDDL front end"
                 continue
             try:
                 rec = run_case(name, fixtures[name])
