@@ -244,6 +244,7 @@ struct RowView
     ed::RowInput in;
     ed::RowLayers layers;
     u32 instance;
+    u64 source;  // the row of the inputs: g, or (*row_start + g) mod row_capacity of a circular row view
 };
 
 template<bool Live, bool Layered>
@@ -262,6 +263,7 @@ __device__ bool row_of(const EncodeParams& p, u64 g, RowView& r)
                          p.goal_derived_pos != nullptr, p.goal_derived_words) != ed::RowValidity::Valid)
         return false;
     r.instance = static_cast<u32>(id);
+    r.source = source;
     r.v = ed::instance_view(p.context, r.instance);
     r.in = ed::RowInput{p.states + source * p.state_stride, nullptr};
     if (p.numeric_words)

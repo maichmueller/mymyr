@@ -60,6 +60,9 @@ struct EncodeParams
     // the subgoal layers and history of the rows (with the constant literals of the layers), and the scratch their
     // levels are computed into
     encoding::detail::LayerSource layers;
+    // a preset's history run as declarations: the call's history, checked like the built-in history's (`layers` has no
+    // history steps then: they are the sequence `history` of the definition)
+    encoding::HistoryInput declared_history{};
     u64* level_storage = nullptr;  // [graphs, level_stride] words
     u64 level_stride = 0;
     DeviceActionInput actions;
@@ -158,6 +161,18 @@ __host__ __device__ inline ScanRows scan_rows(u64 graphs, bool relation_major, u
 /// least one array, every collection two).
 inline constexpr u32 k_custom_inputs = 64;
 inline constexpr u32 k_custom_collections = k_custom_inputs / 2;
+/// The most sequences with signed masks or a tagged binding a launch describes (CustomFixed::items).
+inline constexpr u32 k_custom_item_inputs = 8;
+
+/// What a launch knows of the signed masks and tagged binding of one sequence beside their addresses: the words of an
+/// item's fluent and derived masks, the row stride of the derived masks and the width of a binding.
+struct CustomItemInput
+{
+    u64 derived_stride = 0;
+    u32 words = 0;
+    u32 derived_words = 0;
+    u32 binding_width = 0;
+};
 
 /// The fixed parameters of a launch of a custom schema (EncodingSchema::custom), beside EncodeParams: the bound
 /// definition on the device generation, the physical extents of the call's inputs, the capacities of its collections
@@ -170,11 +185,15 @@ struct CustomFixed
 {
     encoding::detail::CustomView custom;
     u64 extent[k_custom_inputs]{};    // per input: its words W, rows K or items H
-    u64 stride[k_custom_inputs]{};    // per state-words input: the words from one row to the next
+    u64 stride[k_custom_inputs]{};    // per state-words input: the words from one row to the next; per sequence with
+                                      // signed masks: the words of their rows
+    CustomItemInput items[k_custom_item_inputs]{};  // per sequence with signed masks or a tagged binding, in input order
     u64 capacity[k_custom_collections]{};  // per collection: the entries of its entity and field arrays
     u64 shared_bytes = 0;             // the dynamic shared memory of the views a block builds (custom_shared_bytes)
     u32 custom_counts = 0;            // the first entry of a graph's custom cell counts in the cell count scratch
     u32 addresses = 0;                // the entries of CustomBlock::address in use
+    u32 declared = 0;                 // a preset's history run as declarations: its steps are the sequence `history`,
+                                      // checked like the built-in steps (the rows' layers have none)
 };
 
 /// The extra addresses one launch passes by value: L = min(64, floor((4096 - align_up(sizeof fixed, alignof(void*))) /

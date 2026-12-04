@@ -110,10 +110,14 @@ struct EncodingFacts
     std::array<std::vector<u32>, k_evaluation_modes> class_ow;
     std::array<std::vector<u8>, k_evaluation_modes> class_fc;
     const i32* schema_relations = nullptr;
-    /// A custom schema: its bound definition on the generation, the cells over inputs (every instance has the same) and
-    /// the inputs (kind, arity and keep_last) and collections (their inputs) of its definition.
+    /// A custom schema: its bound definition on the generation, the cells over object rows and the items of sequences
+    /// (every instance has the same), per input the most tuples, arguments and per-tuple targets of the item cells
+    /// (ItemLiterals, ItemActions) of an instance per retained item, the inputs (kind, arity and keep_last) and
+    /// collections (their inputs) of its definition.
     encoding::detail::CustomView custom{};
+    bool declared = false;  // the definition is a preset's history run as declarations (EncodingContext::declares_history)
     std::vector<encoding::detail::CustomCell> input_cells;
+    std::vector<u64> item_tuples, item_args, item_targets;
     std::vector<encoding::detail::InputView> inputs;
     std::vector<u32> collection_inputs;
 };
@@ -123,6 +127,14 @@ struct EncodingFacts
 [[nodiscard]] CustomGraphBound custom_graph_bound(const EncodingFacts& facts, const u64* extents);
 /// The addresses of a call's inputs and collections that one launch of a custom schema passes (CustomBlock).
 [[nodiscard]] u32 custom_addresses(const encoding::SpecProgram& program);
+/// The addresses of a sequence's field of type `type`: an int32 field's array, the four arrays of signed masks
+/// (positive, negative, derived positive, derived negative), the schemas and bindings of a tagged binding.
+[[nodiscard]] constexpr u32 field_addresses(encoding::FieldType type)
+{
+    return type == encoding::FieldType::I32 ? 1u : type == encoding::FieldType::SignedMasks ? 4u : 2u;
+}
+/// The sequences of a definition with signed masks or a tagged binding (CustomFixed::items).
+[[nodiscard]] u32 item_inputs(const encoding::SpecProgram& program);
 
 /// The scratch of a batch: scratch_layout(shape, facts.bounds, ...), followed, when an instance's graphs read derived
 /// atoms, by the derived rows and views of an evaluation of its axioms (ScratchLayout::derived, ::axiom_views). An

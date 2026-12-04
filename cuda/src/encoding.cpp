@@ -248,18 +248,27 @@ std::shared_ptr<detail::EncodingFacts> context_facts(const encoding::EncodingCon
             }
         }
     }
-    // a custom schema's definition: its cells over the facts of an instance are bounded by the instance's slot ranges
-    // and static rows, its cells over inputs (every instance has the same) and its collections by a call's inputs
-    if (schema.custom())
+    // a custom schema's definition, or a preset's history run as declarations: its cells over the facts of an instance
+    // are bounded by the instance's slot ranges and static rows, its cells over inputs and its collections by a call's
+    // inputs
+    if (host.program())
     {
         const ed::CustomView custom = host.custom_view();
+        facts.declared = host.declares_history();
         bounds.custom = true;
         bounds.collections = custom.num_collections;
+        facts.item_tuples.assign(custom.num_inputs, 0);
+        facts.item_args.assign(custom.num_inputs, 0);
+        facts.item_targets.assign(custom.num_inputs, 0);
+        std::vector<u64> item_tuples(custom.num_inputs), item_args(custom.num_inputs), item_targets(custom.num_inputs);
         for (u32 i = 0; i < instances; ++i)
         {
             const ed::CustomCells cells = ed::custom_cells(custom, i);
             bounds.custom_cells = std::max<u64>(bounds.custom_cells, cells.count);
             u64 tuples = 0, args = 0;
+            std::ranges::fill(item_tuples, 0);
+            std::ranges::fill(item_args, 0);
+            std::ranges::fill(item_targets, 0);
             for (u32 c = 0; c < cells.count; ++c)
             {
                 const ed::CustomCell& cell = cells.cells[c];
@@ -270,8 +279,24 @@ std::shared_ptr<detail::EncodingFacts> context_facts(const encoding::EncodingCon
                         facts.input_cells.push_back(cell);
                     continue;
                 }
+                if (ed::is_item_op(cell.op))
+                {
+                    // per retained item: the literals of the cell's slot range, or one action
+                    const u64 n = op == ed::CustomOp::ItemLiterals ? cell.b - cell.a : 1u;
+                    item_tuples[cell.operand] = add(item_tuples[cell.operand], n);
+                    item_args[cell.operand] = add(item_args[cell.operand], mul(n, cell.arity));
+                    if (ed::cell_info(custom, cell).target_group != ed::k_no_target_group)
+                        item_targets[cell.operand] = add(item_targets[cell.operand], n);
+                    continue;
+                }
                 tuples = add(tuples, cell.b - cell.a);
                 args = add(args, mul(cell.b - cell.a, cell.arity));
+            }
+            for (u32 k = 0; k < custom.num_inputs; ++k)
+            {
+                facts.item_tuples[k] = std::max(facts.item_tuples[k], item_tuples[k]);
+                facts.item_args[k] = std::max(facts.item_args[k], item_args[k]);
+                facts.item_targets[k] = std::max(facts.item_targets[k], item_targets[k]);
             }
             bounds.custom_tuples = std::max(bounds.custom_tuples, tuples);
             bounds.custom_args = std::max(bounds.custom_args, args);
@@ -289,7 +314,8 @@ std::shared_ptr<detail::EncodingFacts> context_facts(const encoding::EncodingCon
         for (u32 k = 0; k < custom.num_collections; ++k)
             facts.collection_inputs.push_back(
                 custom.collections[u64{k} * ed::k_collection_columns + ed::k_collection_input]);
-        bounds.custom_inputs = !facts.input_cells.empty() || custom.num_collections != 0;
+        bounds.custom_inputs = !facts.input_cells.empty() || custom.num_collections != 0 ||
+                               std::ranges::any_of(facts.item_tuples, [](u64 n) { return n != 0; });
     }
     if (!facts.derived_words ||
         !(facts.reads_derived[0] || facts.reads_derived[1] || facts.reads_derived[2] || facts.reads_derived_layers))
@@ -774,11 +800,28 @@ u32 custom_addresses(const encoding::SpecProgram& program)
 {
     u32 n = 0;
     for (const encoding::SpecProgram::Input& input : program.inputs)
-        n += input.kind == encoding::InputKind::StateWords   ? 1u
-             : input.kind == encoding::InputKind::ObjectRows ? 2u
-                                                              : 2u + static_cast<u32>(input.fields.size());
+        if (input.kind == encoding::InputKind::StateWords)
+            n += 1u;
+        else if (input.kind == encoding::InputKind::ObjectRows)
+            n += 2u;
+        else
+        {
+            n += 2u;
+            for (const encoding::SpecProgram::Field& field : input.fields)
+                n += field_addresses(field.type);
+        }
     for (const encoding::SpecProgram::Collection& collection : program.collections)
         n += 2u + static_cast<u32>(collection.fields.size());
+    return n;
+}
+
+u32 item_inputs(const encoding::SpecProgram& program)
+{
+    u32 n = 0;
+    for (const encoding::SpecProgram::Input& input : program.inputs)
+        if (std::ranges::any_of(input.fields,
+                                [](const encoding::SpecProgram::Field& f) { return f.type != encoding::FieldType::I32; }))
+            ++n;
     return n;
 }
 
@@ -848,6 +891,14 @@ CustomGraphBound custom_graph_bound(const EncodingFacts& facts, const u64* exten
     }
     for (const u32 input : facts.collection_inputs)
         out.entities = add(out.entities, std::min<u64>(extents[input], inputs[input].keep_last));
+    // the item cells per retained item, their per-tuple targets with the entities (they are entities and targets)
+    for (usize k = 0; k < inputs.size(); ++k)
+    {
+        const u64 used = std::min<u64>(extents[k], inputs[k].keep_last);
+        out.tuples = add(out.tuples, mul(used, facts.item_tuples[k]));
+        out.args = add(out.args, mul(used, facts.item_args[k]));
+        out.entities = add(out.entities, mul(used, facts.item_targets[k]));
+    }
     return out;
 }
 
@@ -912,11 +963,17 @@ void DeviceEncoder::check_schema(const encoding::EncodingSchema& schema)
     // the nodes and edges of a horizon are encoded into relations only
     if (schema.has_horizon() && schema.emits_simple()) refuse("Simple horizons");
     if (schema.custom())
+    {
         if (const u32 n = detail::custom_addresses(*schema.spec()); n > detail::k_custom_addresses)
             throw std::invalid_argument("mymyr: encoding: the inputs and collections of the definition have " +
                                         std::to_string(n) + " arrays, more than the " +
                                         std::to_string(detail::k_custom_addresses) +
                                         " one device launch passes (DeviceEncoder::address_limit)");
+        if (const u32 n = detail::item_inputs(*schema.spec()); n > detail::k_custom_item_inputs)
+            throw std::invalid_argument("mymyr: encoding: the definition has " + std::to_string(n) +
+                                        " sequences with signed masks or tagged bindings, more than the " +
+                                        std::to_string(detail::k_custom_item_inputs) + " one device launch passes");
+    }
 }
 
 DeviceEncoder::DeviceEncoder(ContextPtr ctx, std::shared_ptr<const encoding::FlatEncoder> encoder)
@@ -1208,13 +1265,74 @@ std::vector<u64> input_extents(const encoding::SpecProgram& program, const Devic
     return extents;
 }
 
-/// The launch parameters of the inputs and collections of a call of a custom schema (`count_only`: a count, which
-/// writes no collection and checks no capacity). Throws std::invalid_argument for arrays that do not match the
-/// definition, a circular row view, or more addresses than one launch passes (k_custom_addresses).
-detail::CustomBlock custom_block(const encoding::EncodingSchema& schema, const detail::EncodingFacts& facts,
-                                 const DeviceEncodeInput& in, const DeviceOutput& out, bool count_only)
+/// The launch parameters of a preset's history run as declarations (`program`: EncodingSpec::preset_history): its
+/// sequence `history` over the call's history steps (every step valid without counts), its collection of the steps
+/// the batch's history arrays. The steps are checked in the count like the built-in steps.
+detail::CustomBlock declared_block(const encoding::SpecProgram& program, const detail::EncodingFacts& facts,
+                                   const DeviceEncodeInput& in, const DeviceOutput& out, bool count_only)
 {
-    const encoding::SpecProgram& program = *schema.spec();
+    if (in.inputs || in.num_inputs)
+        invalid("inputs are given, but the schema binds no relation definition with inputs");
+    if (out.arrays.collections || out.collection_capacities)
+        invalid("the schema has no definition with collections: the output takes no collection arrays");
+    const encoding::HistoryInput& h = in.history;
+    detail::CustomBlock block;
+    detail::CustomFixed& f = block.fixed;
+    f.custom = facts.custom;
+    f.custom_counts = static_cast<u32>(facts.bounds.cells);
+    f.addresses = detail::custom_addresses(program);
+    f.declared = 1;
+    f.extent[0] = h.masks.layers;
+    f.stride[0] = h.masks.stride;
+    f.items[0] = {h.masks.derived_stride, h.masks.words, h.masks.derived_words, h.action_width};
+    u32 at = 0, input_fields = 0;
+    block.address[at++] = h.count;
+    block.address[at++] = nullptr;
+    for (const encoding::SpecProgram::Field& field : program.inputs.front().fields)
+    {
+        switch (field.type)
+        {
+        case encoding::FieldType::I32: block.address[at++] = h.dt; break;
+        case encoding::FieldType::SignedMasks:
+            block.address[at++] = h.masks.pos;
+            block.address[at++] = h.masks.neg;
+            block.address[at++] = h.masks.derived_pos;
+            block.address[at++] = h.masks.derived_neg;
+            break;
+        case encoding::FieldType::TaggedBinding:
+            block.address[at++] = h.action_schema;
+            block.address[at++] = h.action_binding;
+            break;
+        }
+        ++input_fields;
+    }
+    // the steps' collection: the history arrays, whose sizes the batch's sizes hold
+    const u32 C = static_cast<u32>(program.collections.size());
+    u32 collection_fields = 0;
+    for (u32 k = 0; k < C; ++k)
+    {
+        const u32 fields = static_cast<u32>(program.collections[k].fields.size());
+        collection_fields += fields;
+        f.capacity[k] = count_only ? std::numeric_limits<u64>::max() : out.capacities.history;
+        block.address[at++] = count_only ? nullptr : out.arrays.history_offsets;
+        block.address[at++] = count_only ? nullptr : out.arrays.history_entity;
+        for (u32 j = 0; j < fields; ++j)
+            block.address[at++] = count_only ? nullptr : out.arrays.history_dt;
+    }
+    f.shared_bytes = detail::custom_shared_bytes(static_cast<u32>(program.inputs.size()), input_fields, C,
+                                                 collection_fields);
+    return block;
+}
+
+/// The launch parameters of the inputs and collections of a call of a definition (`count_only`: a count, which writes
+/// no collection and checks no capacity), a custom schema's or (`declared`) a preset's history run as declarations
+/// (declared_block). Throws std::invalid_argument for arrays that do not match the definition, a circular row view,
+/// or more addresses than one launch passes (k_custom_addresses).
+detail::CustomBlock custom_block(const encoding::SpecProgram& program, const detail::EncodingFacts& facts,
+                                 const DeviceEncodeInput& in, const DeviceOutput& out, bool count_only, bool declared)
+{
+    if (declared)
+        return declared_block(program, facts, in, out, count_only);
     const u32 n = static_cast<u32>(program.inputs.size());
     const u32 C = static_cast<u32>(program.collections.size());
     const u32 addresses = detail::custom_addresses(program);
@@ -1223,15 +1341,16 @@ detail::CustomBlock custom_block(const encoding::EncodingSchema& schema, const d
                 " arrays, more than the " + std::to_string(detail::k_custom_addresses) + " one launch passes");
     if (in.num_inputs != n || (n != 0 && !in.inputs))
         invalid("the definition has " + std::to_string(n) + " inputs, the call gives " + std::to_string(in.num_inputs));
-    if (in.row_start)
-        invalid("a circular row view carries no inputs of a definition");
     const bool rows = in.graphs != 0;
     detail::CustomBlock block;
     detail::CustomFixed& f = block.fixed;
     f.custom = facts.custom;
     f.custom_counts = static_cast<u32>(facts.bounds.cells);
     f.addresses = addresses;
-    u32 at = 0, input_fields = 0, collection_fields = 0;
+    if (const u32 items = detail::item_inputs(program); items > detail::k_custom_item_inputs)
+        invalid("the definition has " + std::to_string(items) + " sequences with signed masks or tagged bindings, more "
+                "than the " + std::to_string(detail::k_custom_item_inputs) + " one launch passes");
+    u32 at = 0, item = 0, input_fields = 0, collection_fields = 0;
     for (u32 k = 0; k < n; ++k)
     {
         const encoding::SpecProgram::Input& input = program.inputs[k];
@@ -1262,22 +1381,70 @@ detail::CustomBlock custom_block(const encoding::EncodingSchema& schema, const d
             block.address[at++] = present ? a.objects : nullptr;
             break;
         case encoding::InputKind::Sequence:
+        {
             if (a.words || a.objects)
                 invalid(name + " is a sequence: it takes a count, its fields and optionally ring heads");
-            if (present && rows && a.items != 0 && !input.fields.empty() && !a.fields)
+            const auto i32_field = [](const encoding::SpecProgram::Field& field)
+            { return field.type == encoding::FieldType::I32; };
+            // the items of a batch with rows are read
+            const bool live = present && rows && a.items != 0;
+            if (live && !a.fields && std::ranges::any_of(input.fields, i32_field))
                 invalid(name + " has " + std::to_string(a.items) + " items but no fields");
             f.extent[k] = a.items;
             block.address[at++] = present ? a.count : nullptr;
             block.address[at++] = present ? a.head : nullptr;
+            detail::CustomItemInput* items = std::ranges::all_of(input.fields, i32_field) ? nullptr : &f.items[item++];
             for (usize j = 0; j < input.fields.size(); ++j)
             {
-                const i32* field = present && a.fields ? a.fields[j] : nullptr;
-                if (present && rows && a.items != 0 && !field)
-                    invalid("the field '" + input.fields[j].name + "' of " + name + " is null");
-                block.address[at++] = field;
+                const std::string field = "the field '" + input.fields[j].name + "' of " + name;
+                switch (input.fields[j].type)
+                {
+                case encoding::FieldType::I32:
+                {
+                    const i32* array = present && a.fields ? a.fields[j] : nullptr;
+                    if (live && !array)
+                        invalid(field + " is null");
+                    block.address[at++] = array;
+                    break;
+                }
+                case encoding::FieldType::SignedMasks:
+                {
+                    const encoding::LayerInput& m = a.masks;
+                    if (live)
+                    {
+                        if (!m.pos || !m.neg)
+                            invalid(field + " needs its positive and negative masks");
+                        if ((m.derived_pos == nullptr) != (m.derived_neg == nullptr))
+                            invalid(field + " needs both derived masks or neither");
+                        if (m.stride < a.items * m.words || (m.derived_pos && m.derived_stride < a.items * m.derived_words))
+                            invalid("the row stride of " + field + " is smaller than its items' words");
+                    }
+                    block.address[at++] = live ? m.pos : nullptr;
+                    block.address[at++] = live ? m.neg : nullptr;
+                    block.address[at++] = live ? m.derived_pos : nullptr;
+                    block.address[at++] = live ? m.derived_neg : nullptr;
+                    if (live)
+                    {
+                        f.stride[k] = m.stride;
+                        items->words = m.words;
+                        items->derived_words = m.derived_words;
+                        items->derived_stride = m.derived_stride;
+                    }
+                    break;
+                }
+                case encoding::FieldType::TaggedBinding:
+                    if (live && (!a.schema || (!a.binding && a.binding_width != 0)))
+                        invalid(field + " needs its schemas and bindings");
+                    block.address[at++] = live ? a.schema : nullptr;
+                    block.address[at++] = live ? a.binding : nullptr;
+                    if (live)
+                        items->binding_width = a.binding_width;
+                    break;
+                }
             }
             input_fields += static_cast<u32>(input.fields.size());
             break;
+        }
         }
     }
     if (C && !count_only && (!out.arrays.collections || !out.collection_capacities))
@@ -1343,20 +1510,27 @@ void DeviceEncoder::run(Phase phase, const detail::EncodingExecution& execution,
     // bytes of a layout without them, whose totals are 64-bit, hold it)
     std::optional<detail::CustomBlock> custom;
     std::optional<detail::ScratchLayout> call_layout;
-    if (schema.custom())
+    // a preset's history runs as declarations when the call gives a history (without one, the declarations of the
+    // history have no tuples and a graph has the native cells only)
+    const bool declared = facts.declared && (in.history.masks.layers != 0 || in.history.count != nullptr);
+    const encoding::SpecProgram* program = schema.custom() ? schema.spec().get()
+                                           : declared      ? m_encoder->context().program().get()
+                                                           : nullptr;
+    if (program)
     {
-        custom = custom_block(schema, facts, in, out, phase == Phase::Count);
+        custom = custom_block(*program, facts, in, out, phase == Phase::Count, declared);
         if (!detail::custom_launch_fits(context.view.num_virtual, static_cast<u32>(schema.num_relations()),
                                         opts.layout == encoding::Layout::Relation,
                                         opts.index == encoding::IndexType::I64, custom->fixed.shared_bytes))
-            invalid("the definition's " + std::to_string(schema.spec()->inputs.size()) + " inputs and " +
-                    std::to_string(schema.spec()->collections.size()) + " collections, " +
+            invalid("the definition's " + std::to_string(program->inputs.size()) + " inputs and " +
+                    std::to_string(program->collections.size()) + " collections, " +
                     std::to_string(schema.num_relations()) + " relations and " +
                     std::to_string(context.view.num_virtual) +
                     " predicate virtual nodes need more shared memory than a block has");
         if (!prepared && facts.bounds.custom_inputs)
         {
-            const std::vector<u64> extents = input_extents(*schema.spec(), in);
+            const std::vector<u64> extents =
+                declared ? std::vector<u64>{in.history.masks.layers} : input_extents(*program, in);
             const detail::CustomGraphBound bound = detail::custom_graph_bound(facts, extents.data());
             call_layout = detail::encoding_scratch_layout(scratch_shape, facts, opts.layout, schema.num_relations(),
                                                           &bound);
@@ -1681,6 +1855,12 @@ void DeviceEncoder::run(Phase phase, const detail::EncodingExecution& execution,
     p.horizon_root_target = opts.horizon.root == encoding::RootPolicy::Include;
     p.layers = layers;
     p.layered = layers.layered();
+    if (declared)
+    {
+        // the rows have no history steps: they are the definition's sequence `history`
+        p.declared_history = hist;
+        p.layers.history = {};
+    }
     p.fill_floor = fill_floor;
     p.level_storage = scratch.level_storage;
     p.level_stride = scratch.level_stride;

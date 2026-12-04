@@ -199,14 +199,17 @@ cuda::DeviceEncodeInput input_of(const Rows& r, u32 numeric_words = 0)
 /// numeric values the sizes are followed by the numeric value count.
 constexpr usize k_output_fields = 33;
 
-/// The inputs of a custom schema's definition from the device arrays of a call, one list per input: its words, width,
-/// count, objects, rows, head and items, then the addresses of its fields.
+/// The inputs of a custom schema's definition (`program`) from the device arrays of a call, one list per input: its
+/// words, width, count, objects, rows, head and items, then per field of a sequence its parts: an int32 field's
+/// array, signed masks as their positive, negative, derived positive and derived negative masks (0: none) and the words
+/// of an item's masks and derived masks, a tagged binding as its schemas, bindings and binding width. An input that is
+/// not given has its seven entries alone.
 struct SpecInputs
 {
     std::vector<encoding::InputArrays> inputs;
     std::vector<std::vector<const i32*>> fields;
 };
-SpecInputs spec_inputs_of(const std::vector<std::vector<std::uintptr_t>>& v)
+SpecInputs spec_inputs_of(const encoding::SpecProgram* program, const std::vector<std::vector<std::uintptr_t>>& v)
 {
     SpecInputs out;
     out.inputs.resize(v.size());
@@ -225,8 +228,42 @@ SpecInputs spec_inputs_of(const std::vector<std::vector<std::uintptr_t>>& v)
         a.rows = f[4];
         a.head = ptr<const i32>(f[5]);
         a.items = f[6];
-        for (usize j = 7; j < f.size(); ++j)
-            out.fields[k].push_back(ptr<const i32>(f[j]));
+        if (f.size() == 7)
+            continue;
+        if (!program || k >= program->inputs.size())
+            refuse("expected the fields of a sequence of the definition");
+        usize at = 7;
+        const auto next = [&]
+        {
+            if (at >= f.size())
+                refuse("expected the parts of every field of a sequence of the definition");
+            return f[at++];
+        };
+        for (const encoding::SpecProgram::Field& field : program->inputs[k].fields)
+            switch (field.type)
+            {
+            case encoding::FieldType::I32: out.fields[k].push_back(ptr<const i32>(next())); break;
+            case encoding::FieldType::SignedMasks:
+                out.fields[k].push_back(nullptr);
+                a.masks.pos = ptr<const u64>(next());
+                a.masks.neg = ptr<const u64>(next());
+                a.masks.derived_pos = ptr<const u64>(next());
+                a.masks.derived_neg = ptr<const u64>(next());
+                a.masks.words = static_cast<u32>(next());
+                a.masks.derived_words = static_cast<u32>(next());
+                a.masks.layers = static_cast<u32>(a.items);
+                a.masks.stride = a.items * a.masks.words;
+                a.masks.derived_stride = a.items * a.masks.derived_words;
+                break;
+            case encoding::FieldType::TaggedBinding:
+                out.fields[k].push_back(nullptr);
+                a.schema = ptr<const i32>(next());
+                a.binding = ptr<const i32>(next());
+                a.binding_width = static_cast<u32>(next());
+                break;
+            }
+        if (at != f.size())
+            refuse("expected the parts of every field of a sequence of the definition");
         if (!out.fields[k].empty())
             a.fields = out.fields[k].data();
     }
@@ -574,7 +611,7 @@ public:
         out.graphs = ptr<u64>(graph_count);
         auto in = input_of(rows, m_encoder->table().numeric_words());
         in.graphs_device = ptr<const u64>(graph_count);
-        const SpecInputs spec_inputs = spec_inputs_of(inputs);
+        const SpecInputs spec_inputs = spec_inputs_of(m_encoder->schema().spec().get(), inputs);
         const SpecCollections spec_collections =
             spec_collections_of(collections, std::vector<u64>(capacities.begin() + 8, capacities.end()));
         bind_spec(in, out, spec_inputs, &spec_collections);
@@ -595,7 +632,7 @@ public:
                       const ExactAllocation& allocate, const std::vector<std::vector<std::uintptr_t>>& inputs)
     {
         const Rows rows = rows_of(row_fields);
-        const SpecInputs spec_inputs = spec_inputs_of(inputs);
+        const SpecInputs spec_inputs = spec_inputs_of(m_encoder->schema().spec().get(), inputs);
         // the size words of a count: the batch's, one per collection, the numeric size and the static sizes
         const usize K = m_device_encoder->schema().custom() ? m_device_encoder->schema().spec()->collections.size() : 0;
         const u64 counted_bytes = sizeof(CountedSizes) + 8 * K;

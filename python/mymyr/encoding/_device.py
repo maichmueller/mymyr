@@ -237,8 +237,8 @@ class _Layout:
 
 
 def _definition(signature: dict) -> tuple[tuple, tuple]:
-    """The inputs (name, kind, arity, fields) and collections (name, fields) of a schema's definition, in definition
-    order, from its logical signature."""
+    """The inputs (name, kind, arity, fields: per field its name and the dtype of its array) and collections (name,
+    fields) of a schema's definition, in definition order, from its logical signature."""
     inputs: dict[str, list] = {}
     for array in signature["operands"]:
         name = array["name"]
@@ -251,7 +251,7 @@ def _definition(signature: dict) -> tuple[tuple, tuple]:
         elif part == "head":
             entry[1] = "sequence"
         elif part and part != "count":
-            entry[3].append(part)
+            entry[3].append((part, array["dtype"]))
     names = [array["name"] for array in signature["results"]]
     collections = []
     for c in signature["size_words"][len(_SIZE_FIELDS):]:
@@ -356,6 +356,39 @@ def _ints(torch: Any, x: Any, name: str, shape: tuple, keep: list) -> Any:
     return t
 
 
+def _field_parts(value: Any, name: str, field: str, keys: tuple, required: int) -> list:
+    """The parts of a field of signed masks or a tagged binding: a dict of them, or a tuple in the order of ``keys``
+    with at least ``required`` of them."""
+    out = [None] * len(keys)
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key not in keys:
+                raise _error(f"the field '{field}' of the input '{name}' has no part {key!r}")
+            out[keys.index(key)] = item
+    elif isinstance(value, (tuple, list)) and required <= len(value) <= len(keys):
+        out[:len(value)] = value
+    for key, item in zip(keys[:required], out):
+        if item is None:
+            raise _error(f"the field '{field}' of the input '{name}' is missing its '{key}' array")
+    return out
+
+
+def _item_words(torch: Any, x: Any, name: str, graphs: int, items: Optional[int], keep: list) -> Any:
+    """The masks of a sequence's items as contiguous 64-bit words [N, H, W]."""
+    t = _cuda_tensor(torch, x, name, keep)
+    if t.dtype == torch.uint64:
+        t = t.view(torch.int64)
+    if t.dtype != torch.int64:
+        raise _error(f"'{name}' must hold 64-bit words, not {t.dtype}")
+    if t.ndim != 3 or t.shape[0] != graphs or (items is not None and t.shape[1] != items):
+        raise _error(f"'{name}' must have the shape [{graphs}, {'*' if items is None else items}, W], "
+                     f"not {list(t.shape)}")
+    if not t.is_contiguous():
+        t = t.contiguous()
+        keep.append(t)
+    return t
+
+
 def _spec_inputs(torch: Any, layout: _Layout, inputs: Any, graphs: int, device: Any, keep: list) -> list[list[int]]:
     """The device arrays of a definition's inputs (``inputs``: per input of the definition its value, None when not
     given), for the native encoder: per input its words, width, count, objects, rows, head, items and fields."""
@@ -396,27 +429,52 @@ def _spec_inputs(torch: Any, layout: _Layout, inputs: Any, graphs: int, device: 
                 count, head = value.get("count"), value.get("head")
                 named = {key: item for key, item in value.items() if key not in ("count", "head")}
             elif isinstance(value, (tuple, list)) and len(value) == 1 + len(fields):
-                count, named = value[0], dict(zip(fields, value[1:], strict=True))
+                count, named = value[0], dict(zip((field for field, _ in fields), value[1:], strict=True))
             else:
                 raise _error(f"the input '{name}' is a sequence: (count, *fields) with its fields in name order, "
                              "{'count': count, '<field>': values, ...} with an optional 'head', or a "
                              "mymyr.encoding.SequenceRing; count int32 [N], fields int32 [N, H]")
-            unknown = set(named) - set(fields)
+            unknown = set(named) - {field for field, _ in fields}
             if unknown:
                 raise _error(f"the input '{name}' has no field {sorted(unknown, key=str)[0]!r}")
             c = _ints(torch, count, f"{name}.count", (graphs,), keep)
             h = None if head is None else _ints(torch, head, f"{name}.head", (graphs,), keep)
-            arrays = []
+            tensors = [c, *([] if h is None else [h])]
+            parts: list[int] = []
             items = None
-            for field in fields:
+            for field, dtype in fields:
                 if field not in named:
                     raise _error(f"the field '{field}' of the input '{name}' is missing")
-                a = _ints(torch, named[field], f"{name}.{field}", (graphs, items), keep)
-                items = a.shape[1]
-                arrays.append(a)
+                value = named[field]
+                if dtype == "signed_atom_masks":
+                    pos, neg, dpos, dneg = _field_parts(value, name, field, ("pos", "neg", "derived_pos", "derived_neg"), 2)
+                    masks = [_item_words(torch, m, f"{name}.{field}.{part}", graphs, items, keep) if m is not None
+                             else None for m, part in zip((pos, neg, dpos, dneg), ("pos", "neg", "derived_pos", "derived_neg"))]
+                    if (masks[2] is None) != (masks[3] is None):
+                        raise _error(f"the field '{field}' of the input '{name}' needs both derived masks or neither")
+                    for a, b, what in ((masks[0], masks[1], "masks"), (masks[2], masks[3], "derived masks")):
+                        if a is not None and a.shape != b.shape:
+                            raise _error(f"the {what} of the field '{field}' of the input '{name}' have different shapes")
+                    if masks[2] is not None and masks[2].shape[1] != masks[0].shape[1]:
+                        raise _error(f"the field '{field}' of the input '{name}' has derived masks of other items")
+                    items = masks[0].shape[1]
+                    parts += [0 if m is None else m.data_ptr() for m in masks]
+                    parts += [masks[0].shape[2], 0 if masks[2] is None else masks[2].shape[2]]
+                    tensors += [m for m in masks if m is not None]
+                elif dtype == "tagged_binding":
+                    schema, binding = _field_parts(value, name, field, ("schema", "binding"), 2)
+                    s = _ints(torch, schema, f"{name}.{field}.schema", (graphs, items), keep)
+                    items = s.shape[1]
+                    b = _ints(torch, binding, f"{name}.{field}.binding", (graphs, items, None), keep)
+                    parts += [s.data_ptr(), b.data_ptr(), b.shape[2]]
+                    tensors += [s, b]
+                else:
+                    a = _ints(torch, value, f"{name}.{field}", (graphs, items), keep)
+                    items = a.shape[1]
+                    parts.append(a.data_ptr())
+                    tensors.append(a)
             out.append([0, 0, c.data_ptr(), 0, 0, 0 if h is None else h.data_ptr(),
-                        _FIELDLESS_ITEMS if items is None else items, *(a.data_ptr() for a in arrays)])
-            tensors = [c, *([] if h is None else [h]), *arrays]
+                        _FIELDLESS_ITEMS if items is None else items, *parts])
         for t in tensors:
             if t.device != device:
                 raise _error(f"the input '{name}' is on {t.device}, the rows on {device}")

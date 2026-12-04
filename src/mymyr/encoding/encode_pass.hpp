@@ -190,9 +190,7 @@ struct EncodeScratch::Impl
     std::vector<u32> collection_fields;
     detail::SpecCall call{};
     std::vector<u64> collection_sizes;
-    // a history run as declarations: the counts of the rows (every step valid without the call's counts) and the
-    // fields of the sequence `history`
-    std::vector<i32> history_count;
+    // a history run as declarations: the fields of the sequence `history`
     std::vector<const i32*> history_fields;
 };
 

@@ -241,6 +241,9 @@ PreparedEncode DeviceEncoder::prepare(const PreparedShape& shape) const
         invalid("the graph capacity " + std::to_string(shape.capacities.graphs) + " is below the shape's " +
                 std::to_string(shape.graphs) + " graphs");
     const encoding::SpecProgram* program = schema.custom() ? schema.spec().get() : nullptr;
+    if (program && detail::item_inputs(*program) != 0)
+        invalid("a sequence with signed masks or a tagged binding has no prepared encode: its fields are not operands "
+                "of a signature");
     const usize num_inputs = program ? program->inputs.size() : 0;
     const usize num_collections = program ? program->collections.size() : 0;
     if (shape.collections.size() != num_collections)

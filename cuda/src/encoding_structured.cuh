@@ -103,7 +103,9 @@ __device__ CustomCall<I> custom_call(const CustomBlock& c, unsigned char* shared
     auto* input_fields = reinterpret_cast<const i32**>(outs + d.num_collections);
     if (threadIdx.x == 0)
     {
-        u32 at = 0, field = 0;
+        u32 at = 0, field = 0, item = 0;
+        const auto words = [&] { return static_cast<const u64*>(c.address[at++]); };
+        const auto ints = [&] { return static_cast<const i32*>(c.address[at++]); };
         for (u32 k = 0; k < d.num_inputs; ++k)
         {
             const u32* row = d.inputs + u64{k} * ed::k_input_columns;
@@ -115,18 +117,49 @@ __device__ CustomCall<I> custom_call(const CustomBlock& c, unsigned char* shared
             v.extent = c.fixed.extent[k];
             v.stride = c.fixed.stride[k];
             if (v.kind == ed::k_input_words)
-                v.words = static_cast<const u64*>(c.address[at++]);
+                v.words = words();
             else
             {
-                v.count = static_cast<const i32*>(c.address[at++]);
+                v.count = ints();
                 if (v.kind == ed::k_input_rows)
-                    v.objects = static_cast<const i32*>(c.address[at++]);
+                    v.objects = ints();
                 else
                 {
-                    v.head = static_cast<const i32*>(c.address[at++]);
+                    v.head = ints();
+                    v.all_items = c.fixed.declared && k == 0 && !v.count ? 1u : 0u;
+                    // the int32 fields by field index; the signed masks and the tagged binding have arrays of their own
+                    const u32 masks = row[ed::k_input_masks], binding = row[ed::k_input_binding];
                     v.fields = input_fields + field;
                     for (u32 f = 0; f < v.num_fields; ++f)
-                        input_fields[field++] = static_cast<const i32*>(c.address[at++]);
+                    {
+                        const i32* array = nullptr;
+                        if (f == masks)
+                        {
+                            v.masks.pos = words();
+                            v.masks.neg = words();
+                            v.masks.derived_pos = words();
+                            v.masks.derived_neg = words();
+                        }
+                        else if (f == binding)
+                        {
+                            v.schema = ints();
+                            v.binding = ints();
+                        }
+                        else
+                            array = ints();
+                        input_fields[field++] = array;
+                    }
+                    if (masks != ed::k_no_field || binding != ed::k_no_field)
+                    {
+                        const CustomItemInput& items = c.fixed.items[item++];
+                        v.masks.stride = v.stride;
+                        v.masks.layers = static_cast<u32>(v.extent);
+                        v.masks.words = items.words;
+                        v.masks.derived_words = items.derived_words;
+                        v.masks.derived_stride = items.derived_stride;
+                        v.binding_width = items.binding_width;
+                        v.stride = 0;
+                    }
                 }
             }
             inputs[k] = v;
@@ -138,7 +171,7 @@ __device__ CustomCall<I> custom_call(const CustomBlock& c, unsigned char* shared
             const u32* row = d.collections + u64{k} * ed::k_collection_columns;
             const u32 fields = row[ed::k_collection_fields];
             collections[k] = {row[ed::k_collection_input], row[ed::k_collection_role], fields,
-                              d.fields + row[ed::k_collection_first]};
+                              d.fields + row[ed::k_collection_first], row[ed::k_collection_history]};
             ed::CollectionOut<I> o;
             o.offsets = static_cast<I*>(const_cast<void*>(c.address[at++]));
             o.entity = static_cast<I*>(const_cast<void*>(c.address[at++]));
@@ -149,7 +182,8 @@ __device__ CustomCall<I> custom_call(const CustomBlock& c, unsigned char* shared
         }
     }
     __syncthreads();
-    return {{d, inputs, d.num_inputs, collections, d.num_collections}, outs};
+    // a graph whose inputs are empty is written like any other, with no custom tuple: input_driven stays 0
+    return {{d, inputs, d.num_inputs, collections, d.num_collections, 0u}, outs};
 }
 
 /// The first entry of the collection rows of a custom launch's scanned array, for its (live) graphs (scan_rows).
@@ -181,6 +215,8 @@ __device__ void collection_sizes(const EncodeParams& p, const CustomFixed& c, co
     const u64 limit = p.index64 ? u64{0x7fffffffffffffffull} : u64{0x7fffffffu};
     for (u32 k = 0; k < c.custom.num_collections; ++k)
     {
+        if (c.declared)
+            continue;
         const u64 at = collection_at + k * row;
         const u64 n = totals.get(at + p.graphs) - totals.get(at);
         if (n > c.capacity[k])
@@ -201,7 +237,7 @@ __device__ void zero_collections(const EncodeParams& p, const CustomFixed& c, co
 {
     const bool overflow = sizes.overflow != 0;
     const u64 cap = p.capacities.graphs;
-    for (u32 k = 0; k < c.custom.num_collections; ++k)
+    for (u32 k = 0; k < c.custom.num_collections && !c.declared; ++k)
     {
         const ed::CollectionOut<I>& o = custom.collections[k];
         if (p.graphs_device || overflow)
@@ -252,9 +288,16 @@ __device__ __forceinline__ void structured_count(const EncodeParams& p, const Cu
     ed::GraphTotals t = ed::empty_totals();
     bool ok = structured_row(p, g, r, h);
     u32* counts = p.cell_counts + g * p.cell_stride;
-    ed::CustomTotals custom{0, 0, 0};
+    ed::CustomTotals custom{0, 0, 0, 0, 0};
     if constexpr (Custom)
-        ok = ok && inputs_valid(*call, r.v, g);
+    {
+        // a declared history's steps are checked like the built-in ones (their bits after the count)
+        if (c->declared)
+            ok = ok && ed::layer_validity(r.v, ed::LayerSource{{}, p.declared_history, p.layers.history_max_steps, {}},
+                                          r.source) == ed::LayerValidity::Valid;
+        else
+            ok = ok && inputs_valid(*call, r.v, r.source);
+    }
     if (ok)
     {
         if (p.horizon_mode)
@@ -295,7 +338,14 @@ __device__ __forceinline__ void structured_count(const EncodeParams& p, const Cu
                 if (ok)
                 {
                     u32* custom_counts = counts + c->custom_counts;
-                    custom = ed::count_custom_cells(*call, r.instance, r.in, g, custom_counts);
+                    ed::BoundItems bound;
+                    bound.input = ed::k_unbound;
+                    custom = ed::count_custom_graph<true>(t, *call, r.instance, r.v, r.in, r.source, custom_counts, rank,
+                                                         bound);
+                    // the steps of a declared history (its only input) are checked like the built-in ones
+                    if (c->declared)
+                        t.flags |= ed::item_mask_flags(r.v, ed::bound_items(bound, call->inputs[0], 0, r.source));
+                    ok = (t.flags & ~ed::k_graph_auxiliary) == 0;
                     if (p.relation_major)
                     {
                         const ed::CustomCells cells = ed::custom_cells(call->custom, r.instance);
@@ -311,12 +361,12 @@ __device__ __forceinline__ void structured_count(const EncodeParams& p, const Cu
     {
         atomicOr(p.flags, 1u);
         t = ed::empty_totals();
-        custom = {0, 0, 0};
+        custom = {0, 0, 0, 0, 0};
     }
     const Totals totals{p.totals, p.wide};
     const u64 row = p.graphs + 1;
     totals.set(1 + g, t.entities + custom.entities);
-    totals.set(row + 1 + g, t.targets);
+    totals.set(row + 1 + g, t.targets + custom.targets);
     if (!p.relation_major)
     {
         totals.set(2 * row + 1 + g, t.tuples + custom.tuples);
@@ -329,7 +379,7 @@ __device__ __forceinline__ void structured_count(const EncodeParams& p, const Cu
     if constexpr (Custom)
         for (u32 k = 0; k < call->num_collections; ++k)
             totals.set(collection_at + k * row + 1 + g,
-                       ok ? ed::sequence_window(call->inputs[call->collections[k].input], g).used : 0u);
+                       ok ? ed::sequence_window(call->inputs[call->collections[k].input], r.source).used : 0u);
 }
 
 __global__ void structured_count_kernel(const EncodeParams params)
@@ -368,7 +418,7 @@ __device__ __forceinline__ void structured_fill(const EncodeParams& p, const Cus
     {
         *p.sizes = sizes;
         if constexpr (Custom)
-            for (u32 k = 0; k < c->custom.num_collections; ++k)
+            for (u32 k = 0; k < c->custom.num_collections && !c->declared; ++k)
                 reinterpret_cast<u64*>(p.sizes)[6 + k] = words[k];
         if (p.output_graphs)
             *p.output_graphs = p.graphs;
@@ -402,7 +452,7 @@ __device__ __forceinline__ void structured_fill(const EncodeParams& p, const Cus
             static_cast<I*>(p.out.edge_offsets)[G] = I(2 * sizes.args);
         }
         if constexpr (Custom)
-            for (u32 k = 0; k < c->custom.num_collections; ++k)
+            for (u32 k = 0; k < c->custom.num_collections && !c->declared; ++k)
                 custom->collections[k].offsets[G] = I(words[k]);
     }
     if (p.relation_major)
@@ -434,25 +484,24 @@ __device__ __forceinline__ void structured_fill(const EncodeParams& p, const Cus
     {
         // the graph's first entry in each collection's arrays: its collection row less the row's sentinel
         u64 collection_positions[k_custom_collections], collection_base[k_custom_collections];
-        u64 collection_entities = 0;
         for (u32 k = 0; k < c->custom.num_collections; ++k)
         {
             const u64 at = collection_at + k * row;
             collection_positions[k] = totals.get(at + g) - totals.get(at);
-            collection_entities += totals.get(at + g + 1) - totals.get(at + g);
         }
         fill_levels(p, r, g);
-        ed::GraphTotals t = ed::totals_from_counts<true>(r.v, r.in, [&](u32 i, const ed::Cell&) { return counts[i]; });
-        // the graph's own entities, before its collections' (the entity row counts both)
-        t.entities = totals.get(g + 1) - entity - collection_entities;
-        const u64 history = p.history_at ? totals.get(p.history_at + g) - totals.get(p.history_at) : 0;
         const u32* custom_counts = counts + c->custom_counts;
+        ed::GraphTotals t = ed::totals_from_counts<true>(r.v, r.in, [&](u32 i, const ed::Cell&) { return counts[i]; });
+        const ed::CustomTotals own = ed::custom_totals_from_counts(t, custom->call, r.instance, r.source, custom_counts);
+        // the graph's native entities, before its collections' and own targets (the entity row counts all of them)
+        t.entities = totals.get(g + 1) - entity - own.entities;
+        const u64 history = p.history_at ? totals.get(p.history_at + g) - totals.get(p.history_at) : 0;
         if (p.relation_major)
-            ed::fill_graph_custom<I, true, true>(r.v, r.in, custom->call, r.instance, g, 0, 0, entity, t, out,
+            ed::fill_graph_custom<I, true, true>(r.v, r.in, custom->call, r.instance, g, r.source, 0, 0, entity, t, out,
                                                  custom->collections, collection_positions, collection_base, target,
                                                  rank, counts, custom_counts, history, positions);
         else
-            ed::fill_graph_custom<I, true, false>(r.v, r.in, custom->call, r.instance, g, tuple, arg, entity, t, out,
+            ed::fill_graph_custom<I, true, false>(r.v, r.in, custom->call, r.instance, g, r.source, tuple, arg, entity, t, out,
                                                   custom->collections, collection_positions, collection_base, target,
                                                   rank, counts, custom_counts, history, ed::ArrayArgPositions<I>{out});
         return;
@@ -551,7 +600,7 @@ __global__ void __launch_bounds__(k_block) custom_sizes_kernel(const EncodeParam
     if (threadIdx.x == 0)
     {
         *p.sizes = sizes;
-        for (u32 k = 0; k < c.fixed.custom.num_collections; ++k)
+        for (u32 k = 0; k < c.fixed.custom.num_collections && !c.fixed.declared; ++k)
             reinterpret_cast<u64*>(p.sizes)[6 + k] = words[k];
         if (p.output_graphs)
             *p.output_graphs = p.graphs;

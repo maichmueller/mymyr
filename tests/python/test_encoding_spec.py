@@ -237,7 +237,7 @@ def test_a_custom_definition_needs_its_inputs_and_the_jax_executor_is_named(bloc
 
     layout = layout_of(encoder)
     assert layout.inputs == (("candidates", "object_rows", 2, ()), ("previous", "state_words", 0, ()),
-                             ("trace", "sequence", 0, ("dt",)))
+                             ("trace", "sequence", 0, (("dt", "int32"),)))
     assert layout.collections == (("step", ("dt",)),)
 
 

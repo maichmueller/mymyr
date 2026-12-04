@@ -74,13 +74,13 @@ void fill_custom_range(const FlatPass& p, const FlatBuffers& b, const std::vecto
                 collections[k].offsets[g] = static_cast<I>(m.collection_run[k]);
         }
         else if (p.relation_major)
-            detail::fill_graph_custom<I, Layered, true>(v, row, p.call, instance, g, tuple, arg, entity, totals, out,
+            detail::fill_graph_custom<I, Layered, true>(v, row, p.call, instance, g, g, tuple, arg, entity, totals, out,
                                                         collections.data(), m.collection_run.data(),
                                                         m.collection_base.data(), target, virtual_scratch,
                                                         native_counts, custom_counts, history,
                                                         detail::ArrayArgPositions<I>{out});
         else
-            detail::fill_graph_custom<I, Layered, false>(v, row, p.call, instance, g, tuple, arg, entity, totals, out,
+            detail::fill_graph_custom<I, Layered, false>(v, row, p.call, instance, g, g, tuple, arg, entity, totals, out,
                                                          collections.data(), m.collection_run.data(),
                                                          m.collection_base.data(), target, virtual_scratch,
                                                          native_counts, custom_counts, history,
@@ -177,13 +177,8 @@ void bind_history(const SpecProgram& program, const EncodeInput& in, EncodeScrat
     v.keep_last = input.keep_last;
     v.num_fields = static_cast<u32>(input.fields.size());
     v.extent = h.masks.layers;
-    if (h.count)
-        v.count = h.count;
-    else
-    {
-        s.history_count.assign(in.states.rows, static_cast<i32>(h.masks.layers));
-        v.count = s.history_count.data();
-    }
+    v.count = h.count;
+    v.all_items = h.count ? 0u : 1u;
     s.history_fields.assign(input.fields.size(), nullptr);
     for (usize f = 0; f < input.fields.size(); ++f)
         if (input.fields[f].name == "dt")

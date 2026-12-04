@@ -68,6 +68,7 @@ struct InputView
     const i32* schema;
     const i32* binding;
     u32 binding_width;
+    u32 all_items;  // sequence without counts: every row has its `extent` items (a preset's history without counts)
 };
 
 /// One collection of a definition: the sequence it is over, the entity role of its entities, and the input field of
@@ -248,11 +249,15 @@ struct SequenceWindow
     u32 start;
 };
 
+/// The live items (rows) of an object-rows or sequence input in graph g: its count, none for a missing optional input.
+MYMYR_HD u32 input_items(const InputView& in, u64 g)
+{
+    return in.count ? static_cast<u32>(in.count[g]) : in.all_items ? static_cast<u32>(in.extent) : 0u;
+}
+
 MYMYR_HD SequenceWindow sequence_window(const InputView& in, u64 g)
 {
-    if (!in.count)
-        return {0u, 0u};
-    const u32 count = static_cast<u32>(in.count[g]);
+    const u32 count = input_items(in, g);
     const u32 used = count < in.keep_last ? count : in.keep_last;
     return {used, count - used};
 }
@@ -310,7 +315,7 @@ MYMYR_HD_HOT bool custom_graph_empty(const SpecCall& call, u64 g)
     for (u32 k = 0; k < call.num_inputs; ++k)
     {
         const InputView& in = call.inputs[k];
-        if (in.kind != k_input_words && in.count && in.count[g] != 0)
+        if (in.kind != k_input_words && input_items(in, g) != 0)
             return false;
     }
     return true;
@@ -997,7 +1002,8 @@ struct CustomTotals
 /// of its entities to its native totals `t` (count_graph's): a preset's history steps, the history targets (also
 /// entries of the target arrays), the auxiliary entity when a cell with a tuple refers to it, and the predicates with a
 /// tuple (with predicate virtual nodes: `virtual_scratch` holds count_graph's flags), then the entity count. The item
-/// cells bind their sequences in `bound` (bound_items), which the caller may read on.
+/// cells bind their sequences in `bound` (bound_items), which the caller may read on. `g` is the graph's row of the
+/// call's inputs (the source row of a circular row view).
 template<bool Layered>
 MYMYR_HD CustomTotals count_custom_graph(GraphTotals& t, const SpecCall& call, u32 instance, const InstanceView& v,
                                          const RowInput& in, u64 g, u32* counts, u32* virtual_scratch,
@@ -1054,6 +1060,42 @@ MYMYR_HD CustomTotals count_custom_graph(GraphTotals& t, const SpecCall& call, u
     return own;
 }
 
+/// What count_custom_graph gives graph g of `instance` from its custom cells' counts `counts`, without counting them
+/// again: the history steps, history targets and auxiliary flag it adds to the native totals `t` (of totals_from_counts,
+/// whose entities and virtuals stay unset), and the graph's custom part. `g` is the graph's row of the call's inputs.
+MYMYR_HD CustomTotals custom_totals_from_counts(GraphTotals& t, const SpecCall& call, u32 instance, u64 g,
+                                                const u32* counts)
+{
+    const CustomCells cells = custom_cells(call.custom, instance);
+    const CustomCellInfo* infos = call.custom.info + (cells.cells - call.custom.cells);
+    CustomTotals own{0u, 0u, 0u, 0u, 1u};
+    for (u32 i = 0; i < cells.count; ++i)
+    {
+        const u32 n = counts[i];
+        own.tuples += n;
+        own.args += static_cast<u64>(n) * cells.cells[i].arity;
+        if (infos[i].target_group == k_target_group_history)
+        {
+            t.history_targets += n;
+            t.targets += n;
+        }
+        else if (infos[i].target_group != k_no_target_group)
+            own.targets += n;
+        if ((infos[i].flags & k_cell_auxiliary) != 0u && n != 0u)
+            t.flags |= k_graph_auxiliary;
+    }
+    own.entities = own.targets;
+    for (u32 k = 0; k < call.num_collections; ++k)
+    {
+        const u32 used = sequence_window(call.inputs[call.collections[k].input], g).used;
+        if (call.collections[k].history)
+            t.history_steps += used;
+        else
+            own.entities += used;
+    }
+    return own;
+}
+
 /// virtual_ranks over the native cells of graph g (their counts `native_counts`, in list order) and its custom cells
 /// (`custom_counts`): `rank[p]` the number of used predicates below p if p has a tuple in either, else k_no_virtual.
 template<bool Layered>
@@ -1098,10 +1140,10 @@ struct CollectionOut
 /// Writes the entities of graph g's collections and their outputs: the block of collection k starts at entity
 /// `custom_base` plus the blocks before it (a preset's history steps at `history_step`, the native block of history
 /// steps) (written to collection_base[k], which the custom cells read) and at entry positions[k] of the collection's
-/// arrays (written to its offsets[g]; positions[k] advances past the graph's entries). Returns the entity after the
-/// blocks from `custom_base` on.
+/// arrays (written to its offsets[g]; positions[k] advances past the graph's entries). The items are those of the
+/// call's inputs at row `source`. Returns the entity after the blocks from `custom_base` on.
 template<class I>
-MYMYR_HD u64 fill_collections(const SpecCall& call, u64 g, u64 custom_base, u64 history_step,
+MYMYR_HD u64 fill_collections(const SpecCall& call, u64 g, u64 source, u64 custom_base, u64 history_step,
                               const CollectionOut<I>* collections, u64* positions, u64* collection_base,
                               const GraphOut<I>& out)
 {
@@ -1114,7 +1156,8 @@ MYMYR_HD u64 fill_collections(const SpecCall& call, u64 g, u64 custom_base, u64 
         const CollectionOut<I>& c = collections[k];
         c.offsets[g] = static_cast<I>(positions[k]);
         const u32 n =
-            fill_collection<I>(call, k, g, first, positions[k], out.entity_role, out.entity_ref, c.entity, c.fields);
+            fill_collection<I>(call, k, source, first, positions[k], out.entity_role, out.entity_ref, c.entity,
+                               c.fields);
         positions[k] += n;
         if (!history)
             base += n;
@@ -1151,11 +1194,12 @@ MYMYR_HD void fill_tuple_targets(u32 n, u64 first, u64 at, u32 group, u32 role, 
 /// relation-major, each cell's arguments go to relation_arg_offsets of its segment, scanned beforehand, as
 /// fill_graph_positioned does, at `cell_positions.args(segment, relation)` (ArrayArgPositions reads them from
 /// relation_arg_offsets). `native_counts` and `custom_counts` are the graph's counts from count_graph and
-/// count_custom_graph; `positions` the graph's first entry in each collection's arrays (advanced past its entries);
+/// count_custom_graph; `source` the graph's row of the call's inputs (g, or the source row of a circular row view);
+/// `positions` the graph's first entry in each collection's arrays (advanced past its entries);
 /// `collection_base` is scratch of one word per collection.
 template<class I, bool Layered, bool RelationMajor, class Positions>
 MYMYR_HD void fill_graph_custom(const InstanceView& v, const RowInput& in, const SpecCall& call, u32 instance, u64 g,
-                                u64 tuple_base, u64 arg_base, u64 entity_base, const GraphTotals& totals,
+                                u64 source, u64 tuple_base, u64 arg_base, u64 entity_base, const GraphTotals& totals,
                                 const GraphOut<I>& out, const CollectionOut<I>* collections, u64* positions,
                                 u64* collection_base, u64 target_base, u32* virtual_scratch, const u32* native_counts,
                                 const u32* custom_counts, u64 history_base, const Positions& cell_positions)
@@ -1170,7 +1214,7 @@ MYMYR_HD void fill_graph_custom(const InstanceView& v, const RowInput& in, const
         fill_virtual_entities<I>(v, cursor.blocks, virtual_scratch, out);
     }
     // the targets of the definition's own groups follow its collections' entities and the native targets
-    const u64 own_targets = fill_collections<I>(call, g, entity_base + totals.entities, cursor.blocks.history_step,
+    const u64 own_targets = fill_collections<I>(call, g, source, entity_base + totals.entities, cursor.blocks.history_step,
                                                 collections, positions, collection_base, out);
     u64 own_written = 0;
     const u64 auxiliary = auxiliary_entity(v, entity_base);
@@ -1239,7 +1283,7 @@ MYMYR_HD void fill_graph_custom(const InstanceView& v, const RowInput& in, const
         I* dst = open(c.relation);
         u32 n;
         if (!is_item_op(c.op))
-            n = fill_custom_cell<I>(c, call.custom.slots + c.projection, v, in, call.inputs, g, entity_base,
+            n = fill_custom_cell<I>(c, call.custom.slots + c.projection, v, in, call.inputs, source, entity_base,
                                     collection_base, dst);
         else
         {
@@ -1251,7 +1295,7 @@ MYMYR_HD void fill_graph_custom(const InstanceView& v, const RowInput& in, const
                                   collection_base};
             const CustomSlot* slots = call.custom.slots + c.projection;
             n = fill_item_cell<I>(c, info, slots, v, call.custom,
-                                  bound_items(bound, call.inputs[c.operand], c.operand, g), ie, dst);
+                                  bound_items(bound, call.inputs[c.operand], c.operand, source), ie, dst);
             if (group != k_no_target_group)
             {
                 const u64 at = history ? cursor.history_target_at + cursor.history_written
