@@ -61,6 +61,11 @@
    "task": ["blocks-p01e", "childsnack-p16e"], "rows": [1024, 8192], "history": [0, 1, 4, 16, 64],
    "mode": ["capacity", "replay"],
    "options": {"history": true, "history_actions": true, "history_order": true, "target_sources": ["history"]}},
+  {"name": "python-device/{task}/b{rows}/history{history}/declared/{mode}", "backend": "python-device",
+   "task": ["blocks-p01e", "childsnack-p16e"], "rows": [1024, 8192], "history": [0, 1, 4, 16, 64],
+   "mode": ["capacity", "replay"],
+   "options": {"history": true, "history_actions": true, "history_order": true, "target_sources": ["history"]},
+   "sides": {"candidate": {"setup": "encoding_ab_history.py:declared"}}},
 
   {"name": "python/relations/{definition}/b{rows}/{layout}", "backend": "python",
    "task": "blocks8", "rows": [1, 256, 8192], "layout": ["graph", "relation"], "window": 16, "candidates": 8,
