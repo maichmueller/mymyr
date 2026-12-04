@@ -343,6 +343,39 @@ class JaxFlatBatch:
             return {**scalars, **{name: np.asarray(a) for name, a in arrays.items()}}
         raise _error(f"a JAX batch exports to 'jax', 'dlpack' or 'numpy', not {framework!r}")
 
+    def relation(self, relation: Any) -> Any:
+        """The tuples of one relation (a RelationHandle of the schema's definition or a relation name): a
+        ``mymyr.encoding.RelationView`` of the batch's JAX arrays, without a copy; its ``counts()`` and ``decode()``
+        read them on the host. A view takes a batch that ``lax.scan`` or ``jax.vmap`` did not stack."""
+        from mymyr.encoding._spec import RelationView
+
+        schema = self.schema
+        try:
+            relation_id = schema.relation_id(relation)
+        except (KeyError, ValueError):
+            raise _error(f"the schema has no relation {relation!r}") from None
+        return RelationView(self, relation_id, schema.relation_names[relation_id],
+                            int(schema.relation_arities[relation_id]))
+
+    def collection(self, collection: Any) -> Any:
+        """The entities of one collection of the schema's definition (a handle or its name): a
+        ``mymyr.encoding.CollectionView`` of the batch's JAX arrays, without a copy; its ``decode()`` reads them on the
+        host. A view takes a batch that ``lax.scan`` or ``jax.vmap`` did not stack."""
+        from mymyr.encoding._spec import CollectionView
+
+        names = self._collections
+        if not names:
+            raise _error("the batch's schema has no collections")
+        name = collection if isinstance(collection, str) else getattr(collection, "key", None)
+        if name not in names:
+            raise _error(f"the definition has no collection {name!r} ({', '.join(map(repr, names))})")
+        # the exported fields: the arrays `<name>_<field>` that no collection of a longer name owns
+        others = [f"{c}_" for c in names if c != name and c.startswith(f"{name}_")]
+        fields = tuple(a[len(name) + 1:] for a in self._static[0]
+                       if a.startswith(f"{name}_") and a not in (f"{name}_offsets", f"{name}_entity")
+                       and not any(a.startswith(o) for o in others))
+        return CollectionView(self, names.index(name), name, fields)
+
     def __getattr__(self, name: str) -> Any:
         if not name.startswith("_") and name in self._arrays:
             return self._arrays[name]  # an array of a collection of the schema's definition
