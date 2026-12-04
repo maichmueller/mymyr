@@ -167,6 +167,7 @@ nb::dict explanation_dict(const encoding::EncodingContext& context)
         d["source"] = r.source;
         d["slots"] = nb::tuple(nb::cast(r.slots));
         d["op"] = r.op;
+        d["kernel"] = r.kernel;
         d["bound"] = r.bound;
         d["max_tuples"] = r.max_tuples ? nb::object(nb::int_(*r.max_tuples)) : nb::none();
         relations.append(d);

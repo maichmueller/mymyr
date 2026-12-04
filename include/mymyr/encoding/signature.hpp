@@ -6,7 +6,9 @@
 //
 // Operands: the core arrays in a fixed order (states, task_ids, derived; the row goals with goal relations; the subgoal
 // layers with subgoal relations; the history steps with history), then the definition's inputs sorted by name: state
-// words as one array, object rows as their count and objects, a sequence as its count and then its fields by name.
+// words as one array, object rows as their count and objects, a sequence as its count, its ring head and then its
+// fields by name. The head is optional: without it a row's items are oldest first; with it, the field arrays are a ring
+// of width H[name] whose oldest live item of row g is at slot head[g] and logical item j at (head[g] + j) % H[name].
 // Results: the schema's base arrays in the order of the flat batch (task_ids, num_objects, the entity arrays, the
 // relation arrays, goal_complete, the target and history arrays, the Simple, numeric and static block arrays), then per
 // collection of the definition by name its offsets, entities and fields by name, then the size words: entities,

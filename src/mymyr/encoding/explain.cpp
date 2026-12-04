@@ -1,5 +1,7 @@
 #include "mymyr/encoding/explain.hpp"
 
+#include "mymyr/encoding/detail/relations.hpp"
+
 #include <algorithm>
 
 namespace mymyr::encoding
@@ -19,6 +21,22 @@ std::string_view custom_op_name(SpecOp op, PredicateKind kind)
     case SpecOp::Rows: return "object_rows";
     case SpecOp::Items: return "sequence_items";
     case SpecOp::Pairs: return "sequence_pairs";
+    }
+    return "";
+}
+
+std::string_view kernel_name(detail::CustomKernel kernel)
+{
+    switch (kernel)
+    {
+    case detail::CustomKernel::Objects1: return "objects1";
+    case detail::CustomKernel::Objects2: return "objects2";
+    case detail::CustomKernel::Objects3: return "objects3";
+    case detail::CustomKernel::Objects4: return "objects4";
+    case detail::CustomKernel::Item: return "item";
+    case detail::CustomKernel::LeftRight: return "left_right";
+    case detail::CustomKernel::Projection: return "projection";
+    case detail::CustomKernel::Empty: return "empty";
     }
     return "";
 }
@@ -83,6 +101,23 @@ Explanation explain(const EncodingContext& context)
     for (u32 i = 0; i < table.size(); ++i)
         out.derived_instances += context.needs_derived(i) ? 1u : 0u;
     const SpecProgram* program = schema.spec().get();
+    // the kernel of each custom relation, from its cells (an instance's cells of one relation share their operator and
+    // slots)
+    std::vector<std::string_view> kernels(schema.num_relations());
+    if (program)
+    {
+        const detail::CustomView custom = context.custom_view();
+        for (u32 i = 0; i < table.size(); ++i)
+        {
+            const detail::CustomCells cells = detail::custom_cells(custom, i);
+            for (u32 c = 0; c < cells.count; ++c)
+            {
+                const detail::CustomCell& cell = cells.cells[c];
+                kernels[cell.relation] =
+                    kernel_name(detail::custom_kernel(cell.op, custom.slots + cell.projection, cell.arity));
+            }
+        }
+    }
     for (u32 id = 0; id < schema.num_relations(); ++id)
     {
         const Relation& r = local->relation(id);
@@ -98,6 +133,7 @@ Explanation explain(const EncodingContext& context)
             const ResolvedFacts& resolved = local->resolved_operators()[custom->producer];
             plan.source = op.key;
             plan.op = std::string(custom_op_name(op.op, resolved.kind));
+            plan.kernel = std::string(kernels[id]);
             for (u32 k = 0; k < relation.slots; ++k)
             {
                 const SpecProgram::Projection& p = program->projections[relation.first_projection + k];
@@ -184,7 +220,8 @@ std::string Explanation::text() const
     std::string out;
     for (const RelationPlan& r : relations)
     {
-        out += std::to_string(r.id) + " " + r.name + " [" + r.lane + "] " + r.op + " <- " + r.source + "; slots (";
+        out += std::to_string(r.id) + " " + r.name + " [" + r.lane + "] " + r.op + (r.kernel.empty() ? "" : "/" + r.kernel) +
+               " <- " + r.source + "; slots (";
         for (usize k = 0; k < r.slots.size(); ++k)
             out += (k ? ", " : "") + r.slots[k];
         out += "); tuples <= " + r.bound;
@@ -200,7 +237,7 @@ std::string Explanation::text() const
             out += " " + a.name + " " + a.dtype + "[";
             for (usize k = 0; k < a.extents.size(); ++k)
                 out += (k ? ", " : "") + a.extents[k];
-            out += "]";
+            out += a.optional && !in.optional ? "] (optional)" : "]";
         }
         out += "\n";
     }

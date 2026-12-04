@@ -1,0 +1,342 @@
+"""The CPU executor of relation definitions: encode(inputs=...), capacities, batch views, against an oracle.
+
+The oracle below is written from the definition's semantics alone: the facts of a predicate in ascending slot order
+(a difference or intersection of two snapshots the same), object rows in input order with duplicates, and per
+sequence the newest min(count, keep_last) items of its logical window (oldest first), their pairs (j + left,
+j + right) and their entities after the graph's objects.
+"""
+
+import random
+
+import numpy as np
+import pytest
+
+import mymyr
+from mymyr import rl
+from mymyr.encoding import EncodingSpec, FlatBatch, FlatRelationEncoder, SequenceRing, collate
+
+from conftest import ROOT
+
+BLOCKS = ROOT / "tests" / "data" / "pddl" / "blocks"
+KEEP = 3
+
+
+def five_blocks_problem(path):
+    path.write_text("(define (problem five) (:domain BLOCKS) (:objects e d c b a)\n"
+                    "(:init (clear a) (ontable e) (on a b) (on b c) (on c d) (on d e) (handempty))\n"
+                    "(:goal (and (on e a))))\n")
+    return path
+
+
+@pytest.fixture(scope="module")
+def table(tmp_path_factory):
+    problems = [BLOCKS / "smedium.pddl", BLOCKS / "probBLOCKS-8-0.pddl",
+                five_blocks_problem(tmp_path_factory.mktemp("blocks") / "five.pddl")]
+    return rl.TaskTable([mymyr.Task.from_pddl(BLOCKS / "domain.pddl", p).frozen() for p in problems])
+
+
+def definition(spec=None):
+    """Snapshot differences and intersections, object rows (one optional), and a trace whose retained items are
+    entities with two fields, read by several relations."""
+    spec = EncodingSpec() if spec is None else spec
+    h = {}
+    previous = h["previous"] = spec.input.state_words("previous")
+    on = spec.state.facts("on", arity=2)
+    new_on = on - previous.facts("on", arity=2)
+    kept_on = on & previous.facts("on", arity=2)
+    h["added_on"] = spec.relation("added_on", each=new_on, slots=new_on.objects)
+    h["kept_on"] = spec.relation("kept_on", each=kept_on, slots=kept_on.objects)
+    clear = spec.state.facts("clear", arity=1)
+    h["clear_now"] = spec.relation("clear_now", each=clear, slots=clear.objects)
+    candidates = h["candidates"] = spec.input.object_rows("candidates", arity=2)
+    h["proposed"] = spec.relation("proposed", each=candidates, slots=candidates.objects)
+    h["proposed_twice"] = spec.relation("proposed_twice", each=candidates, slots=(candidates.objects, candidates.objects))
+    picks = h["picks"] = spec.input.object_rows("picks", arity=1, optional=True)
+    h["picked"] = spec.relation("picked", each=picks, slots=picks.objects)
+    trace = h["trace"] = spec.input.sequence("trace", keep_last=KEEP)
+    step = h["step"] = spec.entities("step", each=trace, ref=trace.source_index,
+                                     fields={"dt": trace.field("dt"), "act": trace.field("act")})
+    h["step_item"] = spec.relation("step_item", each=trace, slots=step[trace.item])
+    pair = trace.pairs(0, 1)
+    h["next_step"] = spec.relation("next_step", each=pair, slots=(step[pair.left], step[pair.right]))
+    back = trace.pairs(2, 0)
+    h["skip_back"] = spec.relation("skip_back", each=back, slots=(step[back.left], step[back.right]))
+    wide = trace.pairs(0, 2)
+    h["triple"] = spec.relation("triple", each=wide, slots=(step[wide.left], step[wide.right], step[wide.left]))
+    return spec, h
+
+
+CUSTOM = ("added_on", "kept_on", "clear_now", "proposed", "proposed_twice", "picked", "step_item", "next_step",
+          "skip_back", "triple")
+
+
+def facts(state, predicate):
+    """The facts of `predicate` in `state`, in ascending slot order, as object index tuples."""
+    atoms = [a for a in state.atoms() if a.predicate.name == predicate]
+    return [tuple(a.object_indices) for a in sorted(atoms, key=lambda a: a.slot)]
+
+
+def oracle(rows, natives=None):
+    """Per graph: its entity count, the step entities' refs and fields, and each custom relation's tuples
+    (graph-local entity ids). The collection's entities follow the graph's native ones (`natives`, its objects unless
+    given)."""
+    out = []
+    for g, row in enumerate(rows):
+        n = row["objects"] if natives is None else natives[g]
+        previous = set(facts(row["previous"], "on")) if row["previous"] is not None else set()
+        on = facts(row["state"], "on")
+        count, items = row["trace_count"], row["trace_items"]
+        used = min(count, KEEP)
+        start = count - used
+        retained = items[start:count]
+        ids = [n + j for j in range(used)]
+        pairs = lambda l, r: [(j + l, j + r) for j in range(max(used - max(l, r), 0))]  # noqa: E731
+        rows_of = lambda c, objects: [tuple(objects[k]) for k in range(c)]  # noqa: E731
+        candidates = rows_of(row["cand_count"], row["cand_objects"])
+        tuples = {
+            "added_on": [f for f in on if f not in previous],
+            "kept_on": [f for f in on if f in previous],
+            "clear_now": facts(row["state"], "clear"),
+            "proposed": candidates,
+            "proposed_twice": [c + c for c in candidates],
+            "picked": rows_of(row["pick_count"], row["pick_objects"]) if row["pick_count"] is not None else [],
+            "step_item": [(i,) for i in ids],
+            "next_step": [(ids[a], ids[b]) for a, b in pairs(0, 1)],
+            "skip_back": [(ids[a], ids[b]) for a, b in pairs(2, 0)],
+            "triple": [(ids[a], ids[b], ids[a]) for a, b in pairs(0, 2)],
+        }
+        out.append({"entities": n + used, "refs": list(range(start, count)), "step": ids,
+                    "dt": [it[0] for it in retained], "act": [it[1] for it in retained], "tuples": tuples})
+    return out
+
+
+def decoded(batch):
+    """The batch per graph, decoded through its views, with graph-local entity ids."""
+    arrays = batch.as_dict()
+    offsets = np.asarray(arrays["entity_offsets"]).astype(np.int64)
+    refs = np.asarray(arrays["entity_ref"]).astype(np.int64)
+    views = {name: batch.relation(name).decode() for name in CUSTOM}
+    step = batch.collection("step").decode()
+    out = []
+    for g in range(len(offsets) - 1):
+        base, end = offsets[g], offsets[g + 1]
+        ids = (step[g]["entity"] - base).tolist()
+        out.append({"entities": int(end - base), "refs": refs[step[g]["entity"]].tolist(), "step": ids,
+                    "dt": step[g]["dt"].tolist(), "act": step[g]["act"].tolist(),
+                    "tuples": {name: [tuple((t - base).tolist()) for t in views[name][g]] for name in CUSTOM}})
+    return out
+
+
+def random_rows(table, rng, graphs, H, K, picks):
+    """Rows over the table's instances in random order, each with a random reachable state, a previous state (or
+    none), candidate rows (padding poisoned), picks (or none at all) and a trace window of H items."""
+    tasks = [table[i] for i in range(len(table))]
+    rows = []
+    for _ in range(graphs):
+        instance = rng.randrange(len(tasks))
+        task = tasks[instance]
+        n = len(task.objects)
+        walk = [task.initial_state]
+        for _ in range(rng.randrange(6)):
+            successors = walk[-1].successors()
+            if successors:
+                walk.append(rng.choice(successors)[1])
+        count = rng.randint(0, K)
+        objects = [[rng.randrange(n), rng.randrange(n)] if k < count else [-5, 1 << 20] for k in range(K)]
+        if count and rng.random() < 0.3:
+            objects[count - 1] = list(objects[0])  # a duplicate row
+        pick_count = rng.randint(0, 2) if picks else None
+        trace_count = rng.randint(0, H)
+        rows.append({
+            "instance": instance, "objects": n, "state": walk[-1],
+            "previous": rng.choice(walk) if rng.random() < 0.8 else None,
+            "cand_count": count, "cand_objects": objects,
+            "pick_count": pick_count, "pick_objects": [[rng.randrange(n)], [rng.randrange(n)]],
+            "trace_count": trace_count,
+            "trace_items": [(rng.randrange(-100, 100), rng.randrange(1000)) for _ in range(H)],
+            "head": rng.randrange(H) if H else 0,
+        })
+    return rows
+
+
+def call_inputs(h, rows, H, K, ring, width):
+    """The `inputs` of encode for `rows`: handles and names mixed, the trace oldest first or in the ring layout."""
+    G = len(rows)
+    previous = np.zeros((G, width), np.uint64)
+    for g, row in enumerate(rows):
+        if row["previous"] is not None:
+            words = np.asarray(row["previous"].words)
+            previous[g, :len(words)] = words
+    cand_count = np.array([r["cand_count"] for r in rows], np.int32)
+    cand_objects = np.array([r["cand_objects"] for r in rows], np.int64).reshape(G, K, 2)  # converted to int32
+    count = np.array([r["trace_count"] for r in rows], np.int32)
+    head = np.array([r["head"] for r in rows], np.int32)
+    dt = np.full((G, H), -7, np.int32)
+    act = np.full((G, H), -7, np.int32)
+    for g, row in enumerate(rows):
+        for p in range(row["trace_count"]):
+            slot = (row["head"] + p) % H if ring else p
+            dt[g, slot], act[g, slot] = row["trace_items"][p]
+    inputs = {h["previous"]: previous, "candidates": (cand_count, cand_objects)}
+    if rows[0]["pick_count"] is not None:
+        inputs["picks"] = {"count": np.array([r["pick_count"] for r in rows], np.int32),
+                           "objects": np.array([r["pick_objects"] for r in rows], np.int32)}
+    else:
+        inputs["picks"] = None
+    if ring:
+        inputs[h["trace"]] = SequenceRing(count, head, dt=dt, act=act)
+    else:
+        inputs["trace"] = (count, act, dt)  # the fields in name order
+    return inputs
+
+
+@pytest.mark.parametrize("physical", [{}, {"layout": "relation", "index_dtype": "int64"}])
+@pytest.mark.parametrize("seed", range(4))
+def test_randomized_batches_match_the_oracle(table, physical, seed):
+    spec, h = definition()
+    encoder = FlatRelationEncoder(table, spec=spec, **physical)
+    width = table.words
+    rng = random.Random(seed)
+    for H, K in ((0, 0), (1, 1), (2, 3), (5, 2)):
+        for ring in (False, True):
+            rows = random_rows(table, rng, 9, H, K, picks=rng.random() < 0.5)
+            ids = np.array([r["instance"] for r in rows], np.int32)
+            batch = encoder.encode([r["state"] for r in rows], task_ids=ids,
+                                   inputs=call_inputs(h, rows, H, K, ring, width))
+            assert decoded(batch) == oracle(rows), (H, K, ring)
+
+
+def test_the_relations_of_a_preset_keep_their_tuples_beside_the_definitions(table):
+    from_legacy = EncodingSpec.from_legacy(goal_derivations=())
+    spec, h = definition(from_legacy)
+    custom = FlatRelationEncoder(table, spec=spec)
+    native = FlatRelationEncoder(table, goal_derivations=())
+    width = table.words
+    rows = random_rows(table, random.Random(11), 12, 4, 2, picks=True)
+    states, ids = [r["state"] for r in rows], np.array([r["instance"] for r in rows], np.int32)
+    batch = custom.encode(states, task_ids=ids, inputs=call_inputs(h, rows, 4, 2, False, width))
+    plain = native.encode(states, task_ids=ids)
+    got_offsets = np.asarray(batch.entity_offsets).astype(np.int64)
+    want_offsets = np.asarray(plain.entity_offsets).astype(np.int64)
+    assert decoded(batch) == oracle(rows, natives=np.diff(want_offsets).tolist())
+    for name in native.relation_names:
+        got, want = batch.relation(name).decode(), plain.relation(name).decode()
+        for g in range(len(rows)):
+            assert np.array_equal(got[g] - got_offsets[g], want[g] - want_offsets[g]), (name, g)
+
+
+def test_capacities_bound_the_batch_and_one_less_unit_overflows(table):
+    spec, h = definition()
+    encoder = FlatRelationEncoder(table, spec=spec)
+    width = table.words
+    rng = random.Random(5)
+    rows = random_rows(table, rng, 6, 5, 3, picks=True)
+    for row in rows:  # every row at its bound
+        n = row["objects"]
+        row["trace_count"], row["cand_count"] = 5, 3
+        row["cand_objects"] = [[rng.randrange(n), rng.randrange(n)] for _ in range(3)]
+    states, ids = [r["state"] for r in rows], np.array([r["instance"] for r in rows], np.int32)
+    inputs = call_inputs(h, rows, 5, 3, False, width)
+    bounds = encoder.capacity_bounds(table, 6, actions=False,
+                                     input_shapes={"candidates": 3, h["picks"]: (6, 2, 1), h["trace"]: (6, 5)})
+    assert bounds["collections"] == {"step": 6 * KEEP} and bounds.exact["collections"]
+    caps = {k: v for k, v in bounds.items() if k in ("graphs", "entities", "args", "collections")}
+    bounded = encoder.encode(states, task_ids=ids, inputs=inputs, capacities=caps)
+    assert not bounded.sizes["overflow"] and decoded(bounded) == oracle(rows)
+    words = np.asarray(bounded.as_dict()["sizes"])
+    assert words.tolist()[5:] == [0, 6 * KEEP] and bounded.sizes["collections"] == {"step": 6 * KEEP}
+    exact = {"graphs": 6, "entities": int(words[0]), "args": int(words[2]), "collections": {"step": 6 * KEEP}}
+    assert decoded(encoder.encode(states, task_ids=ids, inputs=inputs, capacities=exact)) == oracle(rows)
+    for less in ({"entities": exact["entities"] - 1}, {"args": exact["args"] - 1},
+                 {"collections": {h["step"]: 6 * KEEP - 1}}):
+        batch = encoder.encode(states, task_ids=ids, inputs=inputs, capacities={**exact, **less})
+        assert batch.sizes["capacity_overflow"] and batch.sizes["overflow"], less
+        arrays = batch.as_dict()
+        assert np.asarray(arrays["sizes"]).tolist() == words.tolist()[:5] + [1, 6 * KEEP]
+        assert all(not np.asarray(v).any() for k, v in arrays.items() if k != "sizes" and np.ndim(v) > 0), less
+    with pytest.raises(ValueError, match="needs the key 'collections'"):
+        encoder.encode(states, task_ids=ids, inputs=inputs, capacities={k: exact[k] for k in ("graphs", "entities", "args")})
+
+
+def test_a_batch_encoded_into_again_has_the_changed_inputs(table):
+    """Capture once, change masks, counts, object ids and window lengths in place, encode into the same batch."""
+    spec, h = definition()
+    encoder = FlatRelationEncoder(table, spec=spec)
+    width = table.words
+    rng = random.Random(3)
+    rows = random_rows(table, rng, 5, 4, 2, picks=False)
+    states, ids = [r["state"] for r in rows], np.array([r["instance"] for r in rows], np.int32)
+    inputs = call_inputs(h, rows, 4, 2, True, width)
+    caps = {"graphs": 5, "entities": 5 * 12, "args": 5 * 200, "collections": {"step": 5 * KEEP}}
+    batch = encoder.encode(states, task_ids=ids, inputs=inputs, capacities=caps)
+    assert decoded(batch) == oracle(rows)
+    changed = random_rows(table, rng, 5, 4, 2, picks=False)
+    for row, new in zip(rows, changed):
+        n = row["objects"]
+        new.update(instance=row["instance"], objects=n, state=row["state"],
+                   previous=rng.choice([None, row["state"], row["previous"]]))
+        new["cand_objects"] = [[rng.randrange(n), rng.randrange(n)] if k < new["cand_count"] else [-5, 1 << 20]
+                               for k in range(2)]
+    again = call_inputs(h, changed, 4, 2, True, width)
+    for key, value in again.items():  # write the new values into the captured arrays
+        if value is None:
+            continue
+        old = inputs[key]
+        if isinstance(value, SequenceRing):
+            for a, b in ((old.count, value.count), (old.head, value.head), (old.fields["dt"], value.fields["dt"]),
+                         (old.fields["act"], value.fields["act"])):
+                a[...] = b
+        elif isinstance(value, tuple):
+            for a, b in zip(old, value):
+                a[...] = b
+        else:
+            old[...] = value
+    assert encoder.encode(states, task_ids=ids, inputs=inputs, capacities=caps, into=batch) is batch
+    assert decoded(batch) == oracle(changed)
+
+
+def test_malformed_inputs_raise_naming_the_row_and_the_input(table):
+    spec, h = definition()
+    encoder = FlatRelationEncoder(table, spec=spec)
+    width = table.words
+    rows = random_rows(table, random.Random(2), 3, 4, 2, picks=False)
+    states, ids = [r["state"] for r in rows], np.array([r["instance"] for r in rows], np.int32)
+
+    def refused(edit, message, error=ValueError):
+        inputs = call_inputs(h, rows, 4, 2, True, width)
+        edit(inputs)
+        with pytest.raises(error, match=message):
+            encoder.encode(states, task_ids=ids, inputs=inputs)
+
+    refused(lambda i: i[h["trace"]].count.__setitem__(1, 5), r"the input 'trace' of row 1 has the count 5, outside \[0, 4\]")
+    refused(lambda i: i[h["trace"]].count.__setitem__(0, -1), "the count -1")
+    refused(lambda i: i[h["trace"]].head.__setitem__(2, 4), r"the input 'trace' of row 2 has the ring head 4, outside \[0, 4\)")
+    refused(lambda i: i["candidates"][0].__setitem__(0, 3), "the input 'candidates' of row 0 has the count 3")
+    n0 = rows[0]["objects"]
+
+    def bad_object(i):
+        i["candidates"][0][0] = 1
+        i["candidates"][1][0, 0] = (0, n0)
+
+    refused(bad_object, f"has the object {n0} in column 1 of its live row 0")
+    refused(lambda i: i[h["trace"]].fields.pop("act"), "the field 'act' of the input 'trace' is missing")
+    refused(lambda i: i.pop(h["previous"]), "the input 'previous' is required")
+    refused(lambda i: i.update(unknown=None), "the definition has no input 'unknown'")
+    refused(lambda i: i.update({h["step"]: None}), "is an input of the definition, not 'step'", TypeError)
+    other, oh = definition()
+    refused(lambda i: i.update({oh["candidates"]: i.pop("candidates")}), "belongs to another definition")
+    with pytest.raises(ValueError, match="binds no relation definition with inputs"):
+        FlatRelationEncoder(table).encode(states, task_ids=ids, inputs={"trace": None})
+
+
+def test_collate_and_from_arrays_refuse_the_batches_of_a_definition(table):
+    spec, h = definition()
+    encoder = FlatRelationEncoder(table, spec=spec)
+    rows = random_rows(table, random.Random(4), 3, 2, 1, picks=False)
+    ids = np.array([r["instance"] for r in rows], np.int32)
+    batch = encoder.encode([r["state"] for r in rows], task_ids=ids,
+                           inputs=call_inputs(h, rows, 2, 1, False, table.words))
+    with pytest.raises(ValueError, match="collate concatenates the batches of a preset schema"):
+        collate([batch, batch])
+    with pytest.raises(ValueError, match="from_arrays reads the batches of a preset schema"):
+        FlatBatch.from_arrays(encoder.schema, batch.as_dict())

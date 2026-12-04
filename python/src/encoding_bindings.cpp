@@ -28,6 +28,7 @@
 #include <bit>
 #include <charconv>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -117,6 +118,27 @@ struct EncodingBoundsSource
 {
 };
 struct EncodingTableSource
+{
+};
+struct EncodingRelationKey
+{
+};
+struct EncodingCollectionKey
+{
+};
+struct EncodingInputKey
+{
+};
+struct EncodingInputShape
+{
+};
+struct EncodingCapacity
+{
+};
+struct EncodingRelationView
+{
+};
+struct EncodingCollectionView
 {
 };
 }
@@ -258,6 +280,41 @@ template<>
 struct type_caster<mymyr::python::ann::EncodingTableSource>
 {
     static constexpr auto Name = const_name("mymyr._core._rl.TaskTable | mymyr._core.Task | mymyr._core.TaskHandle");
+};
+template<>
+struct type_caster<mymyr::python::ann::EncodingRelationKey>
+{
+    static constexpr auto Name = const_name("RelationHandle | str");
+};
+template<>
+struct type_caster<mymyr::python::ann::EncodingCollectionKey>
+{
+    static constexpr auto Name = const_name("Collection | str");
+};
+template<>
+struct type_caster<mymyr::python::ann::EncodingInputKey>
+{
+    static constexpr auto Name = const_name("StateWords | ObjectRows | SequenceInput | str");
+};
+template<>
+struct type_caster<mymyr::python::ann::EncodingInputShape>
+{
+    static constexpr auto Name = const_name("int | collections.abc.Sequence[int]");
+};
+template<>
+struct type_caster<mymyr::python::ann::EncodingCapacity>
+{
+    static constexpr auto Name = const_name("int | dict[Collection | str, int]");
+};
+template<>
+struct type_caster<mymyr::python::ann::EncodingRelationView>
+{
+    static constexpr auto Name = const_name("mymyr._typing.RelationView");
+};
+template<>
+struct type_caster<mymyr::python::ann::EncodingCollectionView>
+{
+    static constexpr auto Name = const_name("mymyr._typing.BatchCollectionView");
 };
 template<>
 struct type_caster<mymyr::python::ann::EncodingRootPolicy>
@@ -1081,14 +1138,100 @@ nb::object batch_array(const PyFlatBatch& batch, const char* name)
 }
 
 using PoolArg = Arg<PyPool>;
-using CapacitiesArg = std::optional<nb::typed<nb::dict, std::string, std::uint64_t>>;
+using CapacitiesArg = std::optional<nb::typed<nb::dict, std::string, ann::EncodingCapacity>>;
+/// encode's `inputs`: the arrays of each input of a custom schema's definition, by handle or name.
+using InputsArg = std::optional<nb::typed<nb::dict, ann::EncodingInputKey, ann::Any>>;
+/// capacity_bounds' `input_shapes`: the extent of each input of a custom schema's definition, by handle or name.
+using InputShapesArg = std::optional<nb::typed<nb::dict, ann::EncodingInputKey, ann::EncodingInputShape>>;
 
 /// The capacities of a call: the batch's and, with shared statics, those of the static blocks.
 struct Capacities
 {
     encoding::BatchShape batch;
     std::optional<encoding::StaticShape> statics;
+    std::vector<u64> collections;  // a custom schema: the capacity of each collection of its definition
 };
+
+/// The index of the input (`collection` false) or the collection of `schema`'s definition that `key` names: a handle of
+/// the definition (its fingerprint) or a name. `what` names the argument in errors.
+u32 definition_index(const encoding::EncodingSchema& schema, nb::handle key, bool collection, const std::string& what)
+{
+    const encoding::SpecProgram& program = *schema.spec();
+    const u32 n = static_cast<u32>(collection ? program.collections.size() : program.inputs.size());
+    const auto name_of = [&](u32 k) -> const std::string&
+    { return collection ? program.collections[k].name : program.inputs[k].name; };
+    const char* kind = collection ? "collection" : "input";
+    if (nb::isinstance<encoding::SpecHandle>(key))
+    {
+        const auto& handle = nb::cast<const encoding::SpecHandle&>(key);
+        if (handle.kind() != (collection ? encoding::HandleKind::Collection : encoding::HandleKind::Input))
+            throw nb::type_error(("mymyr: encoding: a key of " + what + " is an " + kind + " of the definition, not '" +
+                                  handle.key() + "'")
+                                     .c_str());
+        if (encoding::definition_fingerprint(handle) != program.fingerprint)
+            throw nb::value_error(("mymyr: encoding: the " + std::string(kind) + " '" + handle.key() + "' of " + what +
+                                   " belongs to another definition than the schema's")
+                                      .c_str());
+        return encoding::program_index(handle);
+    }
+    if (nb::isinstance<nb::str>(key))
+    {
+        const std::string name = nb::cast<std::string>(key);
+        std::string names;
+        for (u32 k = 0; k < n; ++k)
+        {
+            if (name_of(k) == name)
+                return k;
+            names += (k ? ", '" : "'") + name_of(k) + "'";
+        }
+        throw nb::value_error(("mymyr: encoding: the definition has no " + std::string(kind) + " '" + name + "' (" +
+                               what + "); its " + kind + "s are " + (n ? names : std::string("none")))
+                                  .c_str());
+    }
+    throw nb::type_error(("mymyr: encoding: a key of " + what + " is a handle of the definition or a name, not " +
+                          nb::cast<std::string>(nb::repr(key)))
+                             .c_str());
+}
+
+/// The declared extent of each input of a custom schema's definition (capacity_bounds' input_shapes): K of object rows,
+/// H of a sequence, from an int or a shape whose second entry it is; empty for another schema.
+std::vector<u64> input_extents(const encoding::EncodingSchema& schema, const InputShapesArg& shapes)
+{
+    if (!schema.custom())
+    {
+        if (shapes && shapes->size() != 0)
+            throw nb::value_error(
+                "mymyr: encoding: input_shapes are given, but the schema binds no relation definition with inputs");
+        return {};
+    }
+    const encoding::SpecProgram& program = *schema.spec();
+    std::vector<u64> out(program.inputs.size(), 0);
+    std::vector<u8> seen(out.size(), 0);
+    if (shapes)
+        for (auto [key, value] : *shapes)
+        {
+            const u32 k = definition_index(schema, key, false, "input_shapes");
+            const std::string what = "input_shapes['" + program.inputs[k].name + "']";
+            seen[k] = 1;
+            if ((nb::isinstance<nb::tuple>(value) || nb::isinstance<nb::list>(value)) && nb::len(value) >= 2)
+                out[k] = int_arg<u64>(value[1], what.c_str());
+            else if (nb::isinstance<nb::int_>(value) && !PyBool_Check(value.ptr()))
+                out[k] = int_arg<u64>(value, what.c_str());
+            else
+                throw nb::type_error(("mymyr: encoding: " + what +
+                                      " is K (object rows) or H (a sequence), or the shape of the input's objects "
+                                      "[N, K, arity] or fields [N, H]")
+                                         .c_str());
+        }
+    for (usize k = 0; k < out.size(); ++k)
+        if (!seen[k] && program.inputs[k].kind != encoding::InputKind::StateWords)
+            throw nb::value_error(("mymyr: encoding: the bounds of the definition need input_shapes['" +
+                                   program.inputs[k].name + "']: " +
+                                   (program.inputs[k].kind == encoding::InputKind::ObjectRows ? "K, its rows"
+                                                                                              : "H, its items"))
+                                      .c_str());
+    return out;
+}
 
 Capacities capacities_of(const nb::dict& value, const encoding::EncodingSchema& schema)
 {
@@ -1097,10 +1240,13 @@ Capacities capacities_of(const nb::dict& value, const encoding::EncodingSchema& 
     encoding::StaticShape static_out;
     bool entities = false, graphs = false, args = false, targets = false, history = false, numeric = false,
          static_instances = false, static_args = false;
+    nb::handle collections_in;
     for (auto [key, item] : value)
     {
         const std::string name = text_of(key, "capacities key");
-        if (name == "entities")
+        if (name == "collections")
+            collections_in = item;
+        else if (name == "entities")
             out.entities = int_arg<u64>(item, "capacities['entities']"), entities = true;
         else if (name == "graphs")
             out.graphs = int_arg<u64>(item, "capacities['graphs']"), graphs = true;
@@ -1119,7 +1265,7 @@ Capacities capacities_of(const nb::dict& value, const encoding::EncodingSchema& 
         else
             throw nb::value_error(("mymyr: encoding: capacities has the unknown key '" + name +
                                    "'; the keys are 'graphs', 'entities', 'args', 'targets', 'history', 'numeric', "
-                                   "'static_instances' and 'static_args'")
+                                   "'static_instances', 'static_args' and 'collections'")
                                       .c_str());
     }
     if (!(entities && graphs && args))
@@ -1137,7 +1283,34 @@ Capacities capacities_of(const nb::dict& value, const encoding::EncodingSchema& 
     if (!shared && (static_instances || static_args))
         throw nb::value_error(
             "mymyr: encoding: the schema repeats its statics: capacities takes no 'static_instances' or 'static_args'");
-    return {out, shared ? std::optional(static_out) : std::nullopt};
+    // a custom schema: the capacity of each collection, by name or handle
+    const usize C = schema.spec() ? schema.spec()->collections.size() : 0;
+    std::vector<u64> collections(C, 0);
+    if (C == 0 && collections_in.is_valid())
+        throw nb::value_error("mymyr: encoding: the schema has no collections: capacities takes no 'collections'");
+    if (C != 0)
+    {
+        if (!collections_in.is_valid() || !nb::isinstance<nb::dict>(collections_in))
+            throw nb::value_error(
+                "mymyr: encoding: the schema's definition has collections: capacities needs the key 'collections', a "
+                "dict of each collection's capacity (its entities in the batch) by name or handle");
+        std::vector<u8> seen(C, 0);
+        for (auto [key, item] : nb::borrow<nb::dict>(collections_in))
+        {
+            const u32 k = definition_index(schema, key, true, "capacities['collections']");
+            if (seen[k]++)
+                throw nb::value_error(("mymyr: encoding: capacities['collections'] gives the collection '" +
+                                       schema.spec()->collections[k].name + "' twice")
+                                          .c_str());
+            collections[k] = int_arg<u64>(item, "capacities['collections']");
+        }
+        for (usize k = 0; k < C; ++k)
+            if (!seen[k])
+                throw nb::value_error(("mymyr: encoding: capacities['collections'] needs the collection '" +
+                                       schema.spec()->collections[k].name + "'")
+                                          .c_str());
+    }
+    return {out, shared ? std::optional(static_out) : std::nullopt, std::move(collections)};
 }
 
 /// The constant literals of the rows from the `constants` attribute of `masks` (a GoalMasks or LayerMasks; none: no
@@ -1372,6 +1545,9 @@ struct ImportedRows
     std::shared_ptr<void> ids_keep;
     rlimp::Imports imports{-1, dl::k_stream_default, false};
     ExpansionBuffers actions;
+    std::vector<encoding::InputArrays> spec_inputs;    // a custom schema: the inputs of its definition
+    std::vector<std::vector<const i32*>> spec_fields;  // the field arrays of each sequence input
+    std::deque<std::vector<i32>> spec_copies;          // inputs converted to int32
     encoding::EncodeInput input;
 };
 
@@ -1517,6 +1693,162 @@ void run_on_pool(PyFlatEncoder& self, u32 threads, PoolArg pool_in, Work&& work)
     work(held ? *held->pool : *own);
 }
 
+/// Whether `value` is a mymyr.encoding.SequenceRing (a sequence input in the ring layout).
+bool is_sequence_ring(nb::handle value)
+{
+    static const nb::handle ring =
+        nb::object(nb::module_::import_("mymyr.encoding._spec").attr("SequenceRing")).release();
+    return PyObject_IsInstance(value.ptr(), ring.ptr()) == 1;
+}
+
+/// The arrays of input `k` of the definition (`input`) from its value in encode's `inputs`, into rows.spec_inputs[k].
+void import_spec_input(ImportedRows& rows, const encoding::SpecProgram::Input& input, u32 k, nb::handle value, u64 G)
+{
+    encoding::InputArrays& a = rows.spec_inputs[k];
+    const i64 g = static_cast<i64>(G);
+    const std::string& name = input.name;
+    const auto ints = [&](nb::handle array, const std::string& what, std::initializer_list<i64> shape,
+                          std::vector<i64>* extents = nullptr)
+    { return rows.imports.ints32(array, what.c_str(), shape, rows.spec_copies.emplace_back(), extents); };
+    const auto refuse = [&](const std::string& forms)
+    { throw nb::type_error(("mymyr: encoding: the input '" + name + "' is " + forms).c_str()); };
+    const auto entry = [&](const nb::dict& d, const char* key) -> nb::object
+    { return d.contains(key) ? nb::borrow(d[key]) : nb::none(); };
+    const bool sequence_like = nb::isinstance<nb::tuple>(value) || nb::isinstance<nb::list>(value);
+    switch (input.kind)
+    {
+    case encoding::InputKind::StateWords:
+    {
+        std::vector<i64> lead;
+        u32 words = 0;
+        a.words = rows.imports.words_nd(value, name.c_str(), {g}, false, lead, words);
+        a.stride = words;
+        a.width = words;
+        return;
+    }
+    case encoding::InputKind::ObjectRows:
+    {
+        constexpr const char* forms = "object rows: (count, objects) or {'count': count, 'objects': objects}, count "
+                                      "int32 [N] and objects int32 [N, K, arity]";
+        nb::object count, objects;
+        if (nb::isinstance<nb::dict>(value))
+        {
+            const nb::dict d = nb::borrow<nb::dict>(value);
+            for (auto [key, item] : d)
+                if (!nb::isinstance<nb::str>(key) || (nb::cast<std::string>(key) != "count" &&
+                                                     nb::cast<std::string>(key) != "objects"))
+                    refuse(forms);
+            count = entry(d, "count");
+            objects = entry(d, "objects");
+        }
+        else if (sequence_like && nb::len(value) == 2)
+        {
+            count = nb::borrow(value[0]);
+            objects = nb::borrow(value[1]);
+        }
+        if (!count.is_valid() || count.is_none() || objects.is_none())
+            refuse(forms);
+        std::vector<i64> extents;
+        a.count = ints(count, name + ".count", {g});
+        a.objects = ints(objects, name + ".objects", {g, -1, static_cast<i64>(input.arity)}, &extents);
+        a.rows = static_cast<u64>(extents[1]);
+        return;
+    }
+    case encoding::InputKind::Sequence:
+    {
+        constexpr const char* forms =
+            "a sequence: (count, *fields) with its fields in name order, {'count': count, '<field>': values, ...} "
+            "with an optional 'head', or a mymyr.encoding.SequenceRing; count int32 [N], fields int32 [N, H]";
+        const usize F = input.fields.size();
+        nb::object count, head = nb::none();
+        std::vector<nb::object> fields(F, nb::none());
+        const auto named = [&](const nb::dict& d, bool keys_are_fields)
+        {
+            for (auto [key, item] : d)
+            {
+                const std::string field = nb::isinstance<nb::str>(key) ? nb::cast<std::string>(key) : std::string();
+                if (!keys_are_fields && (field == "count" || field == "head"))
+                    continue;
+                usize f = 0;
+                while (f < F && input.fields[f].name != field)
+                    ++f;
+                if (f == F)
+                    throw nb::value_error(("mymyr: encoding: the input '" + name + "' has no field " +
+                                           nb::cast<std::string>(nb::repr(key)))
+                                              .c_str());
+                fields[f] = nb::borrow(item);
+            }
+        };
+        if (is_sequence_ring(value))
+        {
+            count = value.attr("count");
+            head = value.attr("head");
+            named(nb::borrow<nb::dict>(value.attr("fields")), true);
+        }
+        else if (nb::isinstance<nb::dict>(value))
+        {
+            const nb::dict d = nb::borrow<nb::dict>(value);
+            count = entry(d, "count");
+            head = entry(d, "head");
+            named(d, false);
+        }
+        else if (sequence_like && nb::len(value) == 1 + F)
+        {
+            count = nb::borrow(value[0]);
+            for (usize f = 0; f < F; ++f)
+                fields[f] = nb::borrow(value[1 + f]);
+        }
+        if (!count.is_valid() || count.is_none())
+            refuse(forms);
+        a.count = ints(count, name + ".count", {g});
+        if (!head.is_none())
+            a.head = ints(head, name + ".head", {g});
+        std::vector<const i32*>& arrays = rows.spec_fields[k];
+        arrays.assign(F, nullptr);
+        i64 H = -1;
+        for (usize f = 0; f < F; ++f)
+        {
+            if (fields[f].is_none())
+                throw nb::value_error(("mymyr: encoding: the field '" + input.fields[f].name + "' of the input '" +
+                                       name + "' is missing")
+                                          .c_str());
+            std::vector<i64> extents;
+            arrays[f] = ints(fields[f], name + "." + input.fields[f].name, {g, H}, &extents);
+            H = extents[1];
+        }
+        // a sequence without fields has no physical items: its counts are bounded by int32 alone
+        a.items = F == 0 ? static_cast<u64>(std::numeric_limits<i32>::max()) : static_cast<u64>(H);
+        a.fields = F == 0 ? nullptr : arrays.data();
+        return;
+    }
+    }
+}
+
+/// The inputs of a custom schema's definition from encode's `inputs` (a dict from an input handle or name to its arrays)
+/// into rows.input; nothing for another schema (encode refuses inputs given to it).
+void import_spec_inputs(ImportedRows& rows, const encoding::EncodingSchema& schema, const InputsArg& inputs)
+{
+    if (!schema.custom())
+        return;
+    const encoding::SpecProgram& program = *schema.spec();
+    const u32 n = static_cast<u32>(program.inputs.size());
+    rows.spec_inputs.assign(n, encoding::InputArrays{});
+    rows.spec_fields.assign(n, {});
+    std::vector<u8> seen(n, 0);
+    if (inputs)
+        for (auto [key, value] : *inputs)
+        {
+            const u32 k = definition_index(schema, key, false, "inputs");
+            if (seen[k]++)
+                throw nb::value_error(
+                    ("mymyr: encoding: inputs gives the input '" + program.inputs[k].name + "' twice").c_str());
+            if (!value.is_none())
+                import_spec_input(rows, program.inputs[k], k, value, rows.input.states.rows);
+        }
+    rows.input.inputs = n ? rows.spec_inputs.data() : nullptr;
+    rows.input.num_inputs = n;
+}
+
 /// Encodes the imported rows on the pool of the call; `prepare(pool)` runs first (it may complete rows.input).
 template<class Prepare>
 PyFlatBatch run_encoding(PyFlatEncoder& self, ImportedRows& rows, Framework framework, u32 threads, PoolArg pool_in,
@@ -1536,7 +1868,8 @@ PyFlatBatch run_encoding(PyFlatEncoder& self, ImportedRows& rows, Framework fram
                         const encoding::StaticShape* static_caps =
                             capacities->statics ? &*capacities->statics : nullptr;
                         output.arrays = self.encoder->encode_capacity(rows.input, capacities->batch, pool, scratch,
-                                                                      sizes, static_caps, &output.extra);
+                                                                      sizes, static_caps, &output.extra,
+                                                                      capacities->collections);
                         output.sizes = sizes;
                     }
                     else
@@ -1551,11 +1884,19 @@ PyFlatBatch run_encoding(PyFlatEncoder& self, ImportedRows& rows, Framework fram
     return run_encoding(self, rows, framework, threads, pool_in, capacities, [](ThreadPool&) {});
 }
 
+/// What FlatBuffers::collections of reused buffers points at, and the size words of a custom schema's batch.
+struct ReusedCollections
+{
+    std::vector<encoding::CollectionBuffers> buffers;
+    std::vector<i32*> fields;
+    u64* size_words = nullptr;
+};
+
 /// The destination arrays inside the bundle of `batch`, which must have been made by an encoder of `encoder`'s schema
 /// and table for `caps` and `graphs` rows (ValueError otherwise). The bundle is written in place: the batch was handed
-/// out as const, but its memory is the encoder's own block.
+/// out as const, but its memory is the encoder's own block. A custom schema's collections go to `kept`.
 encoding::FlatBuffers reusable_buffers(const encoding::FlatEncoder& encoder, const PyFlatBatch& batch,
-                                       const Capacities& caps, u64 graphs)
+                                       const Capacities& caps, u64 graphs, ReusedCollections& kept)
 {
     const encoding::EncodingSchema& schema = encoder.schema();
     auto refuse = [](const std::string& why) { throw nb::value_error(("mymyr: encoding: into " + why).c_str()); };
@@ -1613,6 +1954,28 @@ encoding::FlatBuffers reusable_buffers(const encoding::FlatEncoder& encoder, con
     out.edge_label = static_cast<i32*>(at("edge_label", 2 * shape.args));
     out.numeric_values = at("numeric_values", shape.numeric);
     out.node_value = static_cast<f32*>(at("node_value", nodes));
+    if (const encoding::SpecProgram* program = schema.custom() ? schema.spec().get() : nullptr)
+    {
+        const usize C = program->collections.size();
+        usize fields = 0;
+        for (const encoding::SpecProgram::Collection& c : program->collections)
+            fields += c.fields.size();
+        kept.buffers.assign(C, encoding::CollectionBuffers{});
+        kept.fields.assign(fields, nullptr);
+        usize f = 0;
+        for (usize k = 0; k < C; ++k)
+        {
+            const encoding::SpecProgram::Collection& c = program->collections[k];
+            encoding::CollectionBuffers& buffers = kept.buffers[k];
+            buffers.offsets = at((c.name + "_offsets").c_str(), graphs + 1);
+            buffers.entity = at((c.name + "_entity").c_str(), caps.collections[k]);
+            buffers.fields = kept.fields.data() + f;
+            for (const encoding::SpecProgram::CollectionField& field : c.fields)
+                kept.fields[f++] = static_cast<i32*>(at((c.name + "_" + field.name).c_str(), caps.collections[k]));
+        }
+        out.collections = C ? kept.buffers.data() : nullptr;
+        kept.size_words = static_cast<u64*>(at("sizes", 6 + C));
+    }
     return out;
 }
 
@@ -1622,20 +1985,26 @@ void encode_into_batch(PyFlatEncoder& self, ImportedRows& rows, u32 threads, Poo
                        PyFlatBatch& batch)
 {
     const encoding::FlatEncoder& encoder = *self.encoder;
-    const encoding::FlatBuffers out = reusable_buffers(encoder, batch, caps, rows.input.states.rows);
+    ReusedCollections kept;
+    const encoding::FlatBuffers out = reusable_buffers(encoder, batch, caps, rows.input.states.rows, kept);
     const encoding::StaticShape* static_caps = caps.statics ? &*caps.statics : nullptr;
     encoding::EncodeScratch& scratch = encoding::EncodeScratch::of_this_thread();
     encoding::FlatSizes sizes;
     encoding::ExtraSizes extra;
     run_on_pool(self, threads, pool_in,
                 [&](ThreadPool& pool)
-                { sizes = encoder.encode_into(rows.input, caps.batch, out, pool, scratch, static_caps, &extra); });
+                {
+                    sizes = encoder.encode_into(rows.input, caps.batch, out, pool, scratch, static_caps, &extra,
+                                                caps.collections);
+                });
     if (sizes.overflowed())
         for (const rl::ArrayInfo& info : batch.arrays->arrays())
             std::memset(const_cast<void*>(batch.arrays->data(info)), 0, info.elements() * rl::dtype_bytes(info.dtype));
     else
         encoder.clear_capacity_tails(out, sizes, extra, rows.input.states.rows, caps.batch,
-                                     caps.statics.value_or(encoding::StaticShape{}));
+                                     caps.statics.value_or(encoding::StaticShape{}), caps.collections);
+    if (kept.size_words)
+        encoding::write_size_words(kept.size_words, sizes, extra);
     batch.sizes = sizes;
     batch.extra = extra;
 }
@@ -1678,9 +2047,13 @@ bool on_device(nb::handle value, bool masks = false)
 Arg<ann::EncodingBatch> encode(PyFlatEncoder& self, StatesLike state_arg, TaskIdsArg task_ids, DerivedArg derived_arg,
                                GoalsArg goals_arg, ActionsArg actions_arg, SubgoalsArg subgoals_arg,
                                HistoryArg history_arg, Arg<ann::Framework> framework, IntArg threads_in,
-                               PoolArg pool_in, CapacitiesArg capacities_in, Arg<PyFlatBatch> into)
+                               PoolArg pool_in, CapacitiesArg capacities_in, Arg<PyFlatBatch> into,
+                               const InputsArg& inputs)
 {
     const u32 threads = threads_arg(threads_in);
+    if (inputs && inputs->size() != 0 && !self.encoder->schema().custom())
+        throw nb::value_error(
+            "mymyr: encoding: inputs are given, but the encoder's schema binds no relation definition with inputs");
     if (on_device(state_arg) || on_device(task_ids) || on_device(derived_arg) || on_device(goals_arg, true) ||
         on_device(subgoals_arg, true) || on_device(history_arg, true))
     {
@@ -1698,6 +2071,7 @@ Arg<ann::EncodingBatch> encode(PyFlatEncoder& self, StatesLike state_arg, TaskId
     ImportedRows rows;
     import_rows(rows, *self.encoder, state_arg, task_ids, derived_arg, goals_arg, actions_arg, subgoals_arg,
                 history_arg);
+    import_spec_inputs(rows, self.encoder->schema(), inputs);
     if (!into.is_none())
     {
         if (!nb::isinstance<PyFlatBatch>(into))
@@ -2509,6 +2883,9 @@ PyFlatBatch batch_from_arrays(const PyEncodingSchema& schema, nb::handle arrays,
 {
     if (!PyMapping_Check(arrays.ptr()) || !nb::hasattr(arrays, "keys"))
         throw nb::type_error("mymyr: encoding: the arrays of a batch must be a mapping of names to arrays (as as_dict gives them)");
+    if (schema.schema->custom())
+        throw nb::value_error("mymyr: encoding: from_arrays reads the batches of a preset schema; a custom schema's batch "
+                              "(schema.custom: its collections and size words) is not read back");
     rl::ArrayBundle::Builder builder;
     std::map<std::string, i64> scalars;
     bool any_array = false;
@@ -3196,6 +3573,10 @@ void bind_encoding(nb::module_& parent)
     {
         if (batches.empty())
             throw nb::value_error("mymyr: encoding: collate needs at least one batch");
+        if (batches.front().schema->custom())
+            throw nb::value_error("mymyr: encoding: collate concatenates the batches of a preset schema; a custom "
+                                  "schema's batches (schema.custom: their collections and size words) are encoded in "
+                                  "one call instead");
         std::vector<std::shared_ptr<const rl::ArrayBundle>> arrays;
         arrays.reserve(batches.size());
         for (const auto& b : batches)
@@ -3279,13 +3660,23 @@ void bind_encoding(nb::module_& parent)
                 out["capacity_overflow"] = (self.sizes->overflow & encoding::k_overflow_capacity) != 0;
                 out["index_overflow"] = (self.sizes->overflow & encoding::k_overflow_index) != 0;
                 out["invalid_input"] = false;
+                if (self.schema->custom())
+                {
+                    nb::dict collections;
+                    const auto& program = *self.schema->spec();
+                    for (usize k = 0; k < program.collections.size() && k < self.extra.collections.size(); ++k)
+                        collections[nb::str(program.collections[k].name.c_str())] = self.extra.collections[k];
+                    out["collections"] = collections;
+                }
                 return out;
             },
             "After an encoding with capacities: the true entities, tuples, args and targets of the batch (and its "
             "history steps, if the schema has history, its numeric tuples, if it has numeric values, and with shared "
             "statics its static_instances, static_tuples and static_args) and whether it overflowed (`overflow`: the "
             "batch is all zero), "
-            "because of the capacities (`capacity_overflow`) or the index type (`index_overflow`); None otherwise.")
+            "because of the capacities (`capacity_overflow`) or the index type (`index_overflow`), and for a schema "
+            "bound to a relation definition the entities of each collection (`collections`, by name); None "
+            "otherwise.")
         .def(
             "as_dict",
             [](const PyFlatBatch& self, Arg<ann::Framework> framework)
@@ -3300,6 +3691,54 @@ void bind_encoding(nb::module_& parent)
             "in the framework (default: the batch's).");
     for (const auto& [name, doc] : k_batch_arrays)
         batch.def_prop_ro(name, [name = name](const PyFlatBatch& self) { return ArrayOut(batch_array(self, name)); }, doc);
+    batch.def(
+        "relation",
+        [](nb::handle self, Arg<ann::EncodingRelationKey> relation) -> Arg<ann::EncodingRelationView>
+        {
+            const PyFlatBatch& b = nb::cast<const PyFlatBatch&>(self);
+            u32 id = 0;
+            if (nb::isinstance<encoding::RelationHandle>(relation))
+                id = b.schema->find(nb::cast<const encoding::RelationHandle&>(relation));
+            else if (nb::isinstance<nb::str>(relation))
+            {
+                const std::optional<u32> found = b.schema->find(nb::cast<std::string>(relation));
+                if (!found)
+                    throw nb::value_error(("mymyr: encoding: the schema has no relation '" +
+                                           nb::cast<std::string>(relation) + "'")
+                                              .c_str());
+                id = *found;
+            }
+            else
+                throw nb::type_error("mymyr: encoding: relation is a RelationHandle of the schema's definition or a "
+                                     "relation name");
+            const encoding::Relation& r = b.schema->relation(id);
+            return Arg<ann::EncodingRelationView>(
+                nb::module_::import_("mymyr.encoding._spec").attr("RelationView")(self, id, r.name, r.arity));
+        },
+        "relation"_a,
+        "The tuples of one relation (a RelationHandle of the schema's definition or a relation name): a "
+        "mymyr.encoding.RelationView with its schema id, the batch's resident arrays and the segment of each graph "
+        "(graph-major, a relation spans one segment per graph, apart from each other); its decode() copies the "
+        "tuples to the host for inspection.");
+    batch.def(
+        "collection",
+        [](nb::handle self, Arg<ann::EncodingCollectionKey> collection) -> Arg<ann::EncodingCollectionView>
+        {
+            const PyFlatBatch& b = nb::cast<const PyFlatBatch&>(self);
+            if (!b.schema->custom() || b.schema->spec()->collections.empty())
+                throw nb::value_error("mymyr: encoding: the batch's schema has no collections");
+            const u32 k = definition_index(*b.schema, collection, true, "collection");
+            const encoding::SpecProgram::Collection& c = b.schema->spec()->collections[k];
+            std::vector<std::string> fields;
+            for (const encoding::SpecProgram::CollectionField& f : c.fields)
+                fields.push_back(f.name);
+            return Arg<ann::EncodingCollectionView>(nb::module_::import_("mymyr.encoding._spec")
+                                                         .attr("CollectionView")(self, k, c.name, nb::tuple(nb::cast(fields))));
+        },
+        "collection"_a,
+        "The entities of one collection of the schema's definition (a handle or its name): a "
+        "mymyr.encoding.CollectionView with the batch's resident offsets, entity and field arrays; its decode() "
+        "copies them to the host per graph.");
     batch.def_static(
         "from_arrays",
         [](const PyEncodingSchema& schema, BatchArraysArg arrays, SizesArg sizes, Arg<ann::Framework> framework)
@@ -3346,8 +3785,9 @@ void bind_encoding(nb::module_& parent)
     module.def(
         "_capacity_counts",
         [](const PyFlatEncoder& self, Arg<ann::EncodingTableSource> table, u64 graphs, bool actions,
-           u64 history) -> ResultDict
+           u64 history, const InputShapesArg& input_shapes) -> ResultDict
         {
+            const std::vector<u64> extents = input_extents(self.encoder->schema(), input_shapes);
             nb::object source = nb::borrow(table);
             if ((nb::isinstance<PyTask>(source) || nb::isinstance<PyHandle>(source)) &&
                 !owner_of(source).core->task->atoms().frozen())
@@ -3361,7 +3801,7 @@ void bind_encoding(nb::module_& parent)
                 const auto context = reference.table.get() == &encoder.table()
                                          ? encoder.context_ptr()
                                          : encoding::EncodingContext::create(reference.table, encoder.schema_ptr());
-                b = encoding::capacity_bounds(*context, {graphs, actions, history});
+                b = encoding::capacity_bounds(*context, {graphs, actions, history, extents});
             }
             const encoding::EncodingSchema& schema = encoder.schema();
             auto value = [](u64 v) { return v == encoding::k_unbounded ? nb::none() : nb::object(nb::int_(v)); };
@@ -3387,34 +3827,46 @@ void bind_encoding(nb::module_& parent)
                 tuples.append(value(v));
             out["relation_tuples"] = tuples;
             out["relation_exact"] = std::vector<bool>(b.relation_exact.begin(), b.relation_exact.end());
+            if (schema.custom() && !b.collections.empty())
+            {
+                nb::dict collections;
+                for (usize k = 0; k < b.collections.size(); ++k)
+                    collections[nb::str(schema.spec()->collections[k].name.c_str())] = value(b.collections[k]);
+                out["collections"] = collections;
+            }
             out["reason"] = b.unbounded_reason;
             return nb::borrow<ResultDict>(out);
         },
-        "encoder"_a, "table"_a, "graphs"_a, "actions"_a, "history"_a,
+        "encoder"_a, "table"_a, "graphs"_a, "actions"_a, "history"_a, "input_shapes"_a = nb::none(),
         "The bounds of encoding::capacity_bounds for `encoder`'s schema over `table` (None: unbounded); "
         "encoding.FlatRelationEncoder.capacity_bounds wraps them.");
     encoder_class.def(
         "capacity_bounds",
         [](nb::handle self, Arg<ann::EncodingBoundsSource> table_or_suite, IntArg graphs, bool actions,
-           bool drop_noops, IntArg history) -> ResultDict
+           bool drop_noops, IntArg history, const InputShapesArg& input_shapes) -> ResultDict
         {
-            return nb::borrow<ResultDict>(nb::module_::import_("mymyr.encoding._capacity")
-                                              .attr("capacity_bounds")(self, table_or_suite, graphs, actions,
-                                                                       drop_noops, history));
+            return nb::borrow<ResultDict>(
+                nb::module_::import_("mymyr.encoding._capacity")
+                    .attr("capacity_bounds")(self, table_or_suite, graphs, actions, drop_noops, history,
+                                             input_shapes ? nb::object(*input_shapes) : nb::none()));
         },
         "table_or_suite"_a, "graphs"_a, nb::kw_only(), "actions"_a = true, "drop_noops"_a = false, "history"_a = 0,
+        "input_shapes"_a = nb::none(),
         "Capacities that no batch of `graphs` rows over `table_or_suite` (a Task, TaskHandle or TaskTable of this "
         "encoder's domain, or a TaskSuite: its tables of this domain) exceeds, computed from the instances and the "
         "schema alone: a mymyr.encoding.CapacityBounds, a dict usable as `capacities` of encode and as "
         "BatchedEnv(obs_capacities=...), with the tuples of each relation in `relation_tuples` and which bounds are "
         "exact in `exact`. actions: the rows bring expansion rows (obs_actions=True): the action relations get the "
         "ground actions that the delete relaxation reaches, and the dict 'successors' with drop_noops "
-        "(obs_drop_noops=True). history: with history relations, the most steps of a row (0: history_max_steps).");
+        "(obs_drop_noops=True). history: with history relations, the most steps of a row (0: history_max_steps). "
+        "input_shapes: for a schema bound to a relation definition, the extent of each object-rows and sequence "
+        "input, by handle or name: K rows or H items, or the shape of the input's objects [N, K, arity] or fields "
+        "[N, H]; the dict then has 'collections', the entities of each collection by name, for capacities.");
     encoder_class
         .def("encode", &encode, "states"_a, "task_ids"_a = nb::none(), nb::kw_only(), "derived"_a = nb::none(),
              "goals"_a = nb::none(), "actions"_a = nb::none(), "subgoals"_a = nb::none(), "history"_a = nb::none(),
              "framework"_a = nb::none(), "threads"_a = 1, "pool"_a = nb::none(),
-             "capacities"_a = nb::none(), "into"_a = nb::none(),
+             "capacities"_a = nb::none(), "into"_a = nb::none(), "inputs"_a = nb::none(),
              "Encodes the rows `states` (an array of state words [N, W] of any DLPack framework, u64 words or u32 halves "
              "[N, 2W], or a State or list of States) into one graph each. task_ids: the instance of each row (required "
              "for a table of several instances). derived: the derived atom words of each row [N, D] (default: evaluated "
@@ -3474,7 +3926,17 @@ void bind_encoding(nb::module_& parent)
              "or tensor exported from that batch changes with it and nothing waits for readers, so use it only once the "
              "batch's previous contents are no longer read. Rows (and task_ids, derived, goals, subgoals, history) in "
              "CUDA memory are encoded on the device into torch tensors: a DeviceFlatBatch is returned, actions and "
-             "into are refused, threads has no effect and pool is refused.")
+             "into are refused, threads has no effect and pool is refused. inputs: the inputs of a schema bound to a "
+             "relation definition (FlatRelationEncoder(table, spec=...)), a dict from an input handle or name to its "
+             "arrays (int32 counts and objects; other integer types are converted): state words [N, W] like the "
+             "states; object rows (count [N], objects [N, K, arity]) or {'count': ..., 'objects': ...}; a sequence "
+             "(count [N], *fields [N, H] in field name order), {'count': ..., '<field>': ..., 'head': ...} or "
+             "mymyr.encoding.SequenceRing(count, head, **fields) for the ring layout. A missing optional input (absent "
+             "or None) is empty. Counts outside [0, K] / [0, H], objects of live rows outside the row's instance and "
+             "ring heads outside [0, H) raise ValueError naming the row and the input; rows and items past a count are "
+             "never read. The batch then has each collection's <name>_offsets, <name>_entity and <name>_<field> "
+             "arrays and the size words `sizes` (FlatBatch.relation and FlatBatch.collection view them); with "
+             "capacities, capacities['collections'] gives the entities of each collection by name or handle.")
         .def(
             "reserve_device",
             [](nb::handle self, IntArg graphs, Arg<ann::Any> device, StreamArg stream)
