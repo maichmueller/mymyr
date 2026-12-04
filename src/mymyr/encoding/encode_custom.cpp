@@ -75,15 +75,17 @@ void fill_custom_range(const FlatPass& p, const FlatBuffers& b, const std::vecto
                 collections[k].offsets[g] = static_cast<I>(m.collection_run[k]);
         }
         else if (p.relation_major)
-            detail::fill_graph_custom<I, Layered, true>(v, row, p.call, instance, g, g, tuple, arg, entity, totals, out,
-                                                        collections.data(), m.collection_run.data(),
-                                                        m.collection_base.data(), target, virtual_scratch,
+            detail::fill_graph_custom<I, Layered, true>(detail::SoloGroup{}, v, row, p.call, instance, g, g,
+                                                        tuple, arg, entity, totals, out, collections.data(),
+                                                        m.collection_run.data(), m.collection_base.data(), target,
+                                                        virtual_scratch,
                                                         native_counts, custom_counts, history,
                                                         detail::ArrayArgPositions<I>{out});
         else
-            detail::fill_graph_custom<I, Layered, false>(v, row, p.call, instance, g, g, tuple, arg, entity, totals, out,
-                                                         collections.data(), m.collection_run.data(),
-                                                         m.collection_base.data(), target, virtual_scratch,
+            detail::fill_graph_custom<I, Layered, false>(detail::SoloGroup{}, v, row, p.call, instance, g, g,
+                                                         tuple, arg, entity, totals, out, collections.data(),
+                                                         m.collection_run.data(), m.collection_base.data(), target,
+                                                         virtual_scratch,
                                                          native_counts, custom_counts, history,
                                                          detail::ArrayArgPositions<I>{out});
         entity += totals.entities + sizes.entities;

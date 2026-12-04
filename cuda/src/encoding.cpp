@@ -1907,6 +1907,9 @@ void DeviceEncoder::run(Phase phase, const detail::EncodingExecution& execution,
     shape.scan_temp_bytes = scratch.scan_temp_bytes;
     shape.zero_begin = scratch.flags;
     shape.live = live;
+    if (custom)
+        shape.custom_lanes =
+            detail::custom_fill_lanes(graphs, detail::custom_graph_bound(facts, custom->fixed.extent).tuples);
     // An unassigned graph in an invalid launch order contributes zero totals. A live count writes all of its totals.
     const u64 entry = layout.wide ? 8 : 4;
     shape.zero_bytes = live ? k_flag_bytes : add(k_flag_bytes, mul(entry, shape.scan_length));
