@@ -22,6 +22,14 @@ namespace ann
 struct EncodingExplanation
 {
 };
+/// The encoder of a framework call: a flat relation, horizon, transition or effects encoder.
+struct EncodingCallEncoder
+{
+};
+/// An input or collection of a definition: its handle or name.
+struct EncodingDefinitionKey
+{
+};
 }
 
 /// A dict of plain values: the records of a definition and of a call signature.
@@ -52,5 +60,16 @@ template<>
 struct type_caster<mymyr::python::ann::EncodingExplanation>
 {
     static constexpr auto Name = const_name("mymyr._typing.Explanation");
+};
+template<>
+struct type_caster<mymyr::python::ann::EncodingCallEncoder>
+{
+    static constexpr auto Name = const_name(
+        "FlatRelationEncoder | FlatHorizonEncoder | FlatTransitionEncoder | FlatTransitionEffectsEncoder");
+};
+template<>
+struct type_caster<mymyr::python::ann::EncodingDefinitionKey>
+{
+    static constexpr auto Name = const_name("StateWords | ObjectRows | SequenceInput | Collection | str");
 };
 }

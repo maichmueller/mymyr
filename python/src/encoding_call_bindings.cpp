@@ -6,6 +6,7 @@
 //       .encode(operands, results, threads)   host addresses (ints) in signature order, on a pool of `threads` workers
 //                                        (0: one per hardware thread), without the interpreter
 
+#include "encoding_spec.hpp"
 #include "typing.hpp"
 
 #include "mymyr/core/thread_pool.hpp"
@@ -52,7 +53,7 @@ nb::dict array_dict(const encoding::SignatureArray& a, i64 logical)
     return out;
 }
 
-nb::dict call_dict(const encoding::CallSignature& s)
+RecordDict call_dict(const encoding::CallSignature& s)
 {
     nb::list operands, results;
     for (usize i = 0; i < s.operands.size(); ++i)
@@ -65,7 +66,7 @@ nb::dict call_dict(const encoding::CallSignature& s)
     out["results"] = results;
     out["size_words"] = nb::tuple(nb::cast(s.logical.size_words));
     out["words"] = nb::tuple(nb::cast(s.words));
-    return out;
+    return nb::borrow<RecordDict>(out);
 }
 
 encoding::CallSignature signature_of(const encoding::FlatEncoder& encoder, const std::vector<bool>& present,
@@ -84,8 +85,8 @@ encoding::CallSignature signature_of(const encoding::FlatEncoder& encoder, const
 class HostCallHandle
 {
 public:
-    HostCallHandle(nb::handle encoder, const std::vector<bool>& present, const std::string& words, bool live,
-                   const std::vector<std::vector<u64>>& extents, const std::vector<u64>& capacities,
+    HostCallHandle(Arg<ann::EncodingCallEncoder> encoder, const std::vector<bool>& present, const std::string& words,
+                   bool live, const std::vector<std::vector<u64>>& extents, const std::vector<u64>& capacities,
                    const std::vector<u64>& collections)
     {
         if (capacities.size() != 4)
@@ -134,8 +135,8 @@ void bind_encoding_call(nb::module_& module)
 {
     module.def(
         "call_signature",
-        [](nb::handle encoder, const std::vector<bool>& present, const std::string& words, const std::string& sizes,
-           bool live, bool scratch)
+        [](Arg<ann::EncodingCallEncoder> encoder, const std::vector<bool>& present, const std::string& words,
+           const std::string& sizes, bool live, bool scratch)
         { return call_dict(signature_of(*flat_encoder_of(encoder), present, words, sizes, live, scratch)); },
         "encoder"_a, "present"_a, "words"_a = "words", "sizes"_a = "words", "live"_a = false, "scratch"_a = false,
         "The call signature (version 2) of an encoder's variant: `present` marks the operands of its logical signature "
@@ -145,7 +146,7 @@ void bind_encoding_call(nb::module_& module)
     nb::class_<HostCallHandle>(module, "HostCall",
                                "A variant of an encoder's call bound for one shape on the CPU encoder (encode_flat_v2 "
                                "on CPU tensors).")
-        .def(nb::init<nb::handle, const std::vector<bool>&, const std::string&, bool,
+        .def(nb::init<Arg<ann::EncodingCallEncoder>, const std::vector<bool>&, const std::string&, bool,
                       const std::vector<std::vector<u64>>&, const std::vector<u64>&, const std::vector<u64>&>(),
              "encoder"_a, "present"_a, "words"_a, "live"_a, "extents"_a, "capacities"_a, "collections"_a)
         .def_prop_ro("results", &HostCallHandle::results, "The extents of each result.")
