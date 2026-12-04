@@ -1405,6 +1405,41 @@ class DeviceFlatBatch:
         batch._entity_capacity = entity_capacity
         return batch
 
+    @classmethod
+    def from_call(cls, encoder: Any, outputs: Any, entity_capacity: Optional[int] = None,
+                  live: Any = None) -> "DeviceFlatBatch":
+        """The capacity batch of the results of ``torch.ops.mymyr.encode_flat_v2`` (``encoder``'s call signature, in
+        its order; on CPU or CUDA tensors). ``entity_capacity``: the call's entity capacity; ``live``: the live rows
+        the call was given (int64 [1]), which ``device_graphs`` then is."""
+        return cls._of_call(cls._call_template(encoder), outputs, entity_capacity, live)
+
+    @staticmethod
+    def _call_template(encoder: Any) -> tuple:
+        """What every call batch of ``encoder`` shares, for :meth:`_of_call`."""
+        names = tuple(r["name"] for r in encoder.signature["results"])
+        return (*DeviceFlatBatch._template(encoder)[:6], names)
+
+    @classmethod
+    def _of_call(cls, template: tuple, outputs: Any, entity_capacity: Optional[int] = None,
+                 live: Any = None) -> "DeviceFlatBatch":
+        """The batch of the results of a call for a :meth:`_call_template`, made with attribute writes only (so
+        that torch.compile traces it without a break)."""
+        names = template[6]
+        if len(outputs) != len(names):
+            raise _error(f"the call of the encoder returns {len(names)} results, not {len(outputs)}")
+        batch = object.__new__(cls)
+        batch._encoder, batch._schema, batch._fingerprint, batch._table_fingerprint, batch._options, batch._layout = (
+            template[:6]
+        )
+        batch._device_graphs = live
+        batch._arrays = dict(zip(names[:-1], outputs[:-1]))
+        batch._static_sizes = None
+        batch._sizes = outputs[-1]
+        batch._size_words = None
+        batch._graphs = batch._arrays["task_ids"].shape[0]
+        batch._entity_capacity = entity_capacity
+        return batch
+
 
 def _array_property(name: str) -> property:
     def get(self: DeviceFlatBatch) -> Any:
