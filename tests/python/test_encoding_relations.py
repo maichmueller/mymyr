@@ -371,6 +371,39 @@ def test_partial_batches_collate_to_one_encode_and_read_back(table, ring):
         FlatBatch.from_arrays(encoder.schema, missing)
 
 
+@pytest.mark.parametrize("physical", [{}, {"layout": "relation", "index_dtype": "int64"}])
+@pytest.mark.parametrize("ring", [False, True])
+def test_a_definition_of_a_collection_alone_writes_its_entities_and_fields(table, physical, ring):
+    """A definition without relations, its trace's retained items the entities of a collection: each graph has its
+    objects and the collection's entities after them, with their fields, eagerly and within capacities."""
+    spec = EncodingSpec()
+    trace = spec.input.sequence("trace", keep_last=KEEP)
+    spec.entities("step", each=trace, ref=trace.source_index, fields={"dt": trace.field("dt"), "act": trace.field("act")})
+    custom = FlatRelationEncoder(table, spec=spec, **physical)
+    rows = random_rows(table, random.Random(f"alone-{ring}"), 7, 5, 1, picks=False)
+    words = np.zeros((len(rows), table.words), np.uint64)
+    for g, row in enumerate(rows):
+        state = np.asarray(row["state"].words)
+        words[g, :len(state)] = state
+    ids = np.array([r["instance"] for r in rows], np.int32)
+    trace_input = call_inputs({"previous": None, "trace": trace}, rows, 5, 1, ring, table.words)[
+        trace if ring else "trace"]
+    expected = [{key: graph[key] for key in ("entities", "refs", "step", "dt", "act")} for graph in oracle(rows)]
+    eager = custom.encode(words, ids, inputs={trace: trace_input})
+    bounded = custom.encode(words, ids, inputs={trace: trace_input},
+                            capacities={"graphs": 8, "entities": 400, "args": 4000, "collections": {"step": 30}})
+    for batch in (eager, bounded):
+        arrays = batch.as_dict("numpy")
+        offsets = np.asarray(arrays["entity_offsets"]).astype(np.int64)
+        refs = np.asarray(arrays["entity_ref"]).astype(np.int64)
+        step = batch.collection("step").decode()
+        got = [{"entities": int(offsets[g + 1] - offsets[g]), "refs": refs[step[g]["entity"]].tolist(),
+                "step": (step[g]["entity"] - offsets[g]).tolist(), "dt": step[g]["dt"].tolist(),
+                "act": step[g]["act"].tolist()} for g in range(len(rows))]
+        assert got == expected
+    assert any(graph["step"] for graph in expected)
+
+
 def test_derived_and_static_facts_are_the_tuples_of_their_predicates():
     """The facts of a derived predicate (evaluated once per row, or the words a call supplies) and of static ones (the
     instance's rows, of arity four too) equal the tuples of the predicate's relation in the preset."""

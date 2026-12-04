@@ -46,8 +46,9 @@ void fill_custom_range(const FlatPass& p, const FlatBuffers& b, const std::vecto
     m.collection_base.resize(p.call.num_collections);
     u32* virtual_scratch = m.virtual_scratch.empty() ? nullptr : m.virtual_scratch.data();
     InstanceViews views(p.view);
-    // fills graph g from its native and custom cell counts
-    auto fill_one = [&](u64 g, const u32* native_counts, const u32* custom_counts)
+    // fills graph g from its native and custom cell counts; `custom`: the graph has a custom part (CustomTotals::present;
+    // the counts may be null when no graph of the call has a cell)
+    auto fill_one = [&](u64 g, const u32* native_counts, const u32* custom_counts, bool custom)
     {
         const u32 instance = p.instance_of(g);
         const detail::InstanceView& v = views.of(instance);
@@ -61,7 +62,7 @@ void fill_custom_range(const FlatPass& p, const FlatBuffers& b, const std::vecto
             p.bind_levels(v, row, layers, m.effective);
         entity_offsets[g] = static_cast<I>(entity);
         b.task_ids[g] = p.in.task_ids ? p.in.task_ids[g] : 0;
-        if (!custom_counts)
+        if (!custom)
         {
             // no custom tuple and no collection entity: the native cells alone, and the collections' offsets
             if (p.relation_major)
@@ -106,8 +107,7 @@ void fill_custom_range(const FlatPass& p, const FlatBuffers& b, const std::vecto
     const auto fill_next = [&](u64 g)
     {
         const u32 native = native_cells(g).count;
-        const bool present = m.custom_totals[g - lo].present != 0u;
-        fill_one(g, counts, present ? counts + native : nullptr);
+        fill_one(g, counts, counts + native, m.custom_totals[g - lo].present != 0u);
         counts += native + custom_cells(g).count;
     };
     if (!p.relation_major)
