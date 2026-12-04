@@ -167,7 +167,8 @@ def reassign(torch, rt, env, rng, initial=None):
     return initial
 
 
-@pytest.mark.parametrize("compiled", [False, pytest.param(True, marks=pytest.mark.torch_compile)],
+@pytest.mark.parametrize("compiled", [False, pytest.param(True, marks=[pytest.mark.needs_gil,
+                                                                       pytest.mark.torch_compile])],
                          ids=["eager", "compiled"])
 @pytest.mark.parametrize("dev", ["cpu", "cuda"])
 def test_torch_observations_equal_the_cpu_executor(table, dev, compiled):

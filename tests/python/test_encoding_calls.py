@@ -219,10 +219,13 @@ def torch_operands(torch, encoder, states, ids, inputs, device, live=None):
     return [None if s is None else tensor(s) for s in slots]
 
 
-@pytest.mark.parametrize("compiled", [False, pytest.param(True, marks=pytest.mark.torch_compile)],
+@pytest.mark.parametrize("compiled", [False, pytest.param(True, marks=[pytest.mark.needs_gil,
+                                                                       pytest.mark.torch_compile])],
                          ids=["eager", "compiled"])
 @pytest.mark.parametrize("dev", torch_devices())
 def test_the_torch_operator_equals_the_cpu_executor(table, dev, compiled):
+    """The eager entry point (which keeps torch's compiler modules unloaded) and the registered op compiled into one
+    graph equal the CPU executor."""
     torch = pytest.importorskip("torch")
     rt = pytest.importorskip("mymyr.rl.torch")
     from mymyr.encoding import DeviceFlatBatch
@@ -232,10 +235,12 @@ def test_the_torch_operator_equals_the_cpu_executor(table, dev, compiled):
     encoder = FlatRelationEncoder(table, spec=spec, layout="relation", index_dtype="int64")
     handle = rt.register(encoder)
     capacities = list(_call.capacities_of(encoder, CAPS))
-    torch._dynamo.reset()
-    op = torch.ops.mymyr.encode_flat_v2
-    call = torch.compile(lambda ops: op(handle, ops, capacities), fullgraph=True, backend="aot_eager") \
-        if compiled else (lambda ops: op(handle, ops, capacities))
+    if compiled:
+        torch._dynamo.reset()
+        call = torch.compile(lambda ops: torch.ops.mymyr.encode_flat_v2(handle, ops, capacities), fullgraph=True,
+                             backend="aot_eager")
+    else:
+        call = lambda ops: rt.encode_flat_v2(handle, ops, capacities)  # noqa: E731
     try:
         for seed in range(3):
             h, rows, ids, states, inputs = make_batch(table, seed, graphs=6, H=4, K=2, ring=bool(seed % 2))
@@ -245,9 +250,11 @@ def test_the_torch_operator_equals_the_cpu_executor(table, dev, compiled):
             assert_same(batch.as_dict("numpy"), host(encoder, rows, ids, inputs), seed)
     finally:
         rt.unregister(handle)
-        torch._dynamo.reset()
+        if compiled:
+            torch._dynamo.reset()
 
 
+@pytest.mark.needs_gil
 @pytest.mark.torch_compile
 @pytest.mark.parametrize("dev", torch_devices())
 def test_compiled_calls_of_equal_graphs_with_other_extents_and_capacities(table, dev):
@@ -301,10 +308,10 @@ def test_a_cuda_graph_replays_the_operator_with_changed_values_and_live_rows(tab
     side = torch.cuda.Stream(device)  # a non-default stream
     side.wait_stream(torch.cuda.current_stream(device))
     with torch.cuda.stream(side):
-        torch.ops.mymyr.encode_flat_v2(handle, static, capacities)  # binds the shape outside the capture
+        rt.encode_flat_v2(handle, static, capacities)  # binds the shape outside the capture
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=side):
-            out = torch.ops.mymyr.encode_flat_v2(handle, static, capacities)
+            out = rt.encode_flat_v2(handle, static, capacities)
     torch.cuda.current_stream(device).wait_stream(side)
     try:
         for seed, n in ((4, 6), (5, 6), (6, 3), (7, 0)):
@@ -356,7 +363,7 @@ def test_concurrent_streams_with_their_own_arrays(table):
             outs.clear()
             for s, ops in zip(streams, operands, strict=True):
                 with torch.cuda.stream(s):
-                    outs.append(torch.ops.mymyr.encode_flat_v2(handle, ops, capacities))
+                    outs.append(rt.encode_flat_v2(handle, ops, capacities))
             torch.cuda.synchronize(device)
             for b, out in zip(batches, outs, strict=True):
                 h, rows, ids, _, inputs = b
@@ -396,7 +403,7 @@ def test_signatures_at_the_address_limit_and_one_past_it(table):
     caps = {"entities": 64, "args": 256, "collections": {"item": 16}}
     handle = rt.register(at_limit)
     try:
-        out = torch.ops.mymyr.encode_flat_v2(
+        out = rt.encode_flat_v2(
             handle, torch_operands(torch, at_limit, words_of(table, rows), ids, inputs, device),
             list(_call.capacities_of(at_limit, caps)))
         torch.cuda.synchronize(device)
@@ -408,7 +415,7 @@ def test_signatures_at_the_address_limit_and_one_past_it(table):
     previous = words_of(table, rows)
     try:
         with pytest.raises(ValueError, match="65 arrays, more than the 64"):
-            torch.ops.mymyr.encode_flat_v2(
+            rt.encode_flat_v2(
                 handle, torch_operands(torch, past, previous, ids, {**inputs, "previous": previous}, device),
                 list(_call.capacities_of(past, caps)))
     finally:
@@ -430,7 +437,7 @@ def test_an_operator_call_runs_no_python_per_row(table, dev):
     def python_calls(graphs):
         _, _, ids, states, inputs = make_batch(table, graphs, graphs=graphs)
         ops = torch_operands(torch, encoder, states, ids, inputs, device)
-        torch.ops.mymyr.encode_flat_v2(handle, ops, capacities)  # binds the shape
+        rt.encode_flat_v2(handle, ops, capacities)  # binds the shape
         calls = [0]
 
         def profile(frame, event, arg):
@@ -439,7 +446,7 @@ def test_an_operator_call_runs_no_python_per_row(table, dev):
 
         sys.setprofile(profile)
         try:
-            torch.ops.mymyr.encode_flat_v2(handle, ops, capacities)
+            rt.encode_flat_v2(handle, ops, capacities)
         finally:
             sys.setprofile(None)
         return calls[0]

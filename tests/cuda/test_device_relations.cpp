@@ -1067,7 +1067,7 @@ TEST(DeviceRelations, TwoCollectionsOfLiveRowCountsEqualTheHostAndFollowSwappedI
     }
 }
 
-TEST(DeviceRelations, APreparedEncodeOfLiveRowsEqualsTheHostOfTheirPrefixWithZeroOffsetsPastIt)
+TEST(DeviceRelations, APreparedEncodeOfLiveRowsEqualsTheEagerEncodeAndZerosItsTailsAsIt)
 {
     SKIP_WITHOUT_GPU();
     const auto ctx = device_context();
@@ -1113,41 +1113,67 @@ TEST(DeviceRelations, APreparedEncodeOfLiveRowsEqualsTheHostOfTheirPrefixWithZer
         cuda::DeviceEncoder device(ctx, encoder);
         const Capacities caps = capacities_of(*host_of(*encoder, G));
         const Operands operands = operands_of(schema, in);
-        const cuda::PreparedEncode prepared = device.prepare(prepared_shape(signature, operands, G, caps));
-        const Call call = device_call(ctx, stream, schema, signature, operands, caps);
         cuda::DeviceBuffer live(ctx, 2 * sizeof(u64), stream);
-        cuda::DeviceBuffer scratch(ctx, std::max<u64>(prepared.scratch_bytes(), 256), stream);
-        const cuda::EncodingAcquisition context = device.context().acquire(stream);
         const auto* live_rows = static_cast<const u64*>(live.data());
-        EXPECT_THROW(prepared.encode(context, stream, scratch.data(), scratch.size(), call.in, call.out,
-                                     reinterpret_cast<const u64*>(reinterpret_cast<const std::byte*>(live_rows) + 4)),
-                     std::invalid_argument);
-        const auto graph = capture(stream, [&]
-                                   { prepared.encode(context, stream, scratch.data(), scratch.size(), call.in,
-                                                     call.out, live_rows); });
-        EXPECT_EQ(graph->nodes.copies, 0u);
-        for (const u64 n : {G, u64{0}, G / 3, G - 1, G})
+        const cuda::EncodingAcquisition context = device.context().acquire(stream);
+        for (const bool zero_unused : {false, true})
         {
-            SCOPED_TRACE(std::to_string(n) + " live rows");
-            cuda::check(cudaMemcpyAsync(live.data(), &n, sizeof n, cudaMemcpyHostToDevice, stream), "the live rows");
-            cuda::check(cudaGraphLaunch(graph->exec, stream), "replay");
-            const Results got = download(call, signature, stream);
-            const auto host = host_of(*encoder, n);
-            for (const char* name : {"sizes", "entity_offsets", "entity_role", "entity_ref", "relation_args",
-                                     "a_offsets", "a_entity", "a_value", "b_offsets", "b_entity"})
+            SCOPED_TRACE(zero_unused ? "zero_unused" : "tails unwritten");
+            cuda::PreparedShape shape = prepared_shape(signature, operands, G, caps);
+            shape.zero_unused = zero_unused;
+            const cuda::PreparedEncode prepared = device.prepare(shape);
+            const Call call = device_call(ctx, stream, schema, signature, operands, caps);
+            cuda::DeviceBuffer scratch(ctx, std::max<u64>(prepared.scratch_bytes(), 256), stream);
+            EXPECT_THROW(prepared.encode(context, stream, scratch.data(), scratch.size(), call.in, call.out,
+                                         reinterpret_cast<const u64*>(reinterpret_cast<const std::byte*>(live_rows) + 4)),
+                         std::invalid_argument);
+            const auto graph = capture(stream, [&]
+                                       { prepared.encode(context, stream, scratch.data(), scratch.size(), call.in,
+                                                         call.out, live_rows); });
+            EXPECT_EQ(graph->nodes.copies, 0u);
+            // the eager encode of the same live rows into results of its own
+            const Call eager_call = device_call(ctx, stream, schema, signature, operands, caps);
+            const auto eager = eager_of(schema, signature, operands, eager_call, caps, G);
+            eager->in.graphs_device = live_rows;
+            eager->out.zero_unused = zero_unused;
+            const cuda::BatchShape eager_shape{G, 0, 0, 0};
+            cuda::DeviceBuffer eager_scratch(ctx, device.scratch_bytes(eager_shape), stream);
+            for (const u64 n : {G, u64{0}, G / 3, G - 1, G})
             {
-                const rl::ArrayInfo& info = *host->find(name);
-                const std::vector<std::byte>& bytes = got.at(name);
-                const u64 size = info.elements() * rl::dtype_bytes(info.dtype);
-                ASSERT_LE(size, bytes.size()) << info.name;
-                EXPECT_TRUE(size == 0 || std::memcmp(bytes.data(), host->data(info), size) == 0) << info.name;
-                // the per-graph arrays are zero past the live rows; the variable arrays past their sizes are not
-                // written
-                if (std::string_view(name).ends_with("_offsets"))
+                SCOPED_TRACE(std::to_string(n) + " live rows");
+                cuda::check(cudaMemcpyAsync(live.data(), &n, sizeof n, cudaMemcpyHostToDevice, stream),
+                            "the live rows");
+                cuda::check(cudaGraphLaunch(graph->exec, stream), "replay");
+                device.encode(context, stream, eager_scratch.data(), eager_scratch.size(), eager_shape, eager->in,
+                              eager->out);
+                const Results got = download(call, signature, stream);
+                const Results eager_got = download(eager_call, signature, stream);
+                const auto host = host_of(*encoder, n);
+                for (const char* name : {"sizes", "entity_offsets", "entity_role", "entity_ref", "relation_args",
+                                         "a_offsets", "a_entity", "a_value", "b_offsets", "b_entity"})
                 {
-                    EXPECT_TRUE(std::all_of(bytes.begin() + static_cast<std::ptrdiff_t>(size), bytes.end(),
-                                            [](std::byte b) { return b == std::byte{0}; }))
-                        << info.name << " past the live rows";
+                    const rl::ArrayInfo& info = *host->find(name);
+                    const u64 size = info.elements() * rl::dtype_bytes(info.dtype);
+                    for (const Results* r : {&got, &eager_got})
+                    {
+                        const std::vector<std::byte>& bytes = r->at(name);
+                        ASSERT_LE(size, bytes.size()) << info.name;
+                        EXPECT_TRUE(size == 0 || std::memcmp(bytes.data(), host->data(info), size) == 0)
+                            << info.name << (r == &got ? " prepared" : " eager");
+                        // the per-graph arrays are zero past the live rows; the variable arrays past their sizes
+                        // with zero_unused (else not written)
+                        if (zero_unused || std::string_view(name).ends_with("_offsets"))
+                        {
+                            EXPECT_TRUE(std::all_of(bytes.begin() + static_cast<std::ptrdiff_t>(size), bytes.end(),
+                                                    [](std::byte b) { return b == std::byte{0}; }))
+                                << info.name << " past the batch" << (r == &got ? " prepared" : " eager");
+                        }
+                    }
+                }
+                if (zero_unused)
+                {
+                    for (const auto& [name, bytes] : got)
+                        EXPECT_TRUE(bytes == eager_got.at(name)) << "the prepared and eager " << name << " differ";
                 }
             }
         }

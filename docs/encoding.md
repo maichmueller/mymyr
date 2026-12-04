@@ -1766,6 +1766,10 @@ the encoder's call as one list, on CPU or CUDA tensors:
 torch.ops.mymyr.encode_flat_v2(encoder, operands, capacities, threads=1) -> list[Tensor]
 ```
 
+`mymyr.rl.torch.encode_flat_v2` is its Python entry point: an eager call with plain tensors runs the implementation
+directly and keeps torch's compiler modules unloaded (on a free-threaded interpreter, loading them through a call of the
+registered op enables the GIL), while compiled functions, fake and meta tensors go through the registered op.
+
 `operands` holds one tensor or `None` per operand of `encoder.signature["operands"]` (the states, task ids, derived
 words, goal, subgoal and history masks and expansion rows, then the definition's inputs by name: the state words of a
 `state_words` input, an object rows' `count` and `objects`, a sequence's `count`, ring `head` and fields), then the
@@ -1807,7 +1811,7 @@ operands[names.index("states")] = torch.from_numpy(words.view(np.int64))
 operands[names.index("trace.count")] = torch.from_numpy(count)
 operands[names.index("trace.dt")] = torch.from_numpy(dt)
 handle = rt.register(spec_encoder)
-outputs = torch.ops.mymyr.encode_flat_v2(handle, operands, [64, 256, 0, 0, 8])  # entities, args, targets, history, step
+outputs = rt.encode_flat_v2(handle, operands, [64, 256, 0, 0, 8])  # entities, args, targets, history, step
 call_batch = encoding.DeviceFlatBatch.from_call(spec_encoder, outputs)
 host_batch = spec_encoder.encode(words, inputs={trace: {"count": count, "dt": dt}},
                                  capacities=dict(graphs=1, entities=64, args=256, collections={step: 8}))

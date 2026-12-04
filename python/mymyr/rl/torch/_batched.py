@@ -10,7 +10,7 @@ from mymyr.rl._sampling import _env_range, _instance_sampler, _num_instances
 
 from . import _ops
 from ._graph import CapturedRollout
-from ._inputs import NativeInputs, TorchInputs
+from ._inputs import TorchInputs
 from ._observation import ActionRows, Observer, SuiteObservation
 
 __all__ = ["ActionRows", "BatchedEnv", "Observation", "StepResult", "SuiteObservation"]
@@ -282,13 +282,10 @@ class BatchedEnv:
         attachments = attach(obs_inputs, None if self._observer is None else self._observer.encoders,
                              device=str(self.device), words_dtype="int64")
         self._inputs = None
-        if attachments and index is not None:
-            # updated by the step's own native kernel (registered with the environment)
-            self._inputs = NativeInputs(attachments, n, self.core.words, self.core.label_width, d, self.core,
-                                        self.core.row_words, self._autoreset, self.task_ids)
-        elif attachments:
-            self._inputs = TorchInputs(attachments, n, self.core.words, self.core.label_width, d)
-        if self._inputs is not None:
+        if attachments:
+            # updated by the step itself (registered with the environment)
+            self._inputs = TorchInputs(attachments, n, self.core.words, self.core.label_width, d, self.core,
+                                       self.core.row_words, self._autoreset, self.task_ids)
             if index is not None:
                 for t in self._inputs.tensors():
                     _mark_static(t)
@@ -380,35 +377,26 @@ class BatchedEnv:
 
     def _before_step(self, final: bool) -> Optional[tuple]:
         """What the final observation needs of the rows before an autoresetting step: their task ids and goals; the
-        providers' pre-step columns go to their reserved storage."""
-        if self._inputs is not None:
-            self._inputs.before_step(self.states, self.steps)
+        providers' pre-step columns are staged already."""
         if self._observer is None or not final or not self._autoreset:
             return None
         goals = self._goal_masks()
         return self.task_ids.clone(), None if goals is None else (goals[0].clone(), goals[1].clone())
 
-    def _after_step(self, before: Optional[tuple], schema: Tensor, binding: Tensor, terminated: Tensor,
-                    truncated: Tensor, final_states: Tensor, final: bool, owned: bool = True,
+    def _after_step(self, before: Optional[tuple], final_states: Tensor, final: bool, owned: bool = True,
                     returned: bool = True) -> tuple[Any, Any]:
-        """After the mutating step: the providers append the executed transitions; with autoreset the final
-        observation is encoded from the reached states, their old tasks and the appended rings before the reset rows
-        start over. Returns the final observation's encoding and inputs (None, None without autoreset: the next
-        observation is the final one); ``owned=False`` lends the native providers' final views (until the next
-        step); the others' are owned, as the reset rows start over below. ``returned=False``: the inputs serve the
-        final encoding only."""
+        """After the step (which appended the providers' executed transitions and started the autoreset rows over):
+        with autoreset the final observation is encoded from the reached states, their old tasks and the providers'
+        final views. Returns the final observation's encoding and inputs (None, None without autoreset: the next
+        observation is the final one); ``owned=False`` lends the providers' final views (until the next step).
+        ``returned=False``: the inputs serve the final encoding only."""
         inputs = self._inputs
-        if inputs is not None:
-            inputs.commit(schema, binding)
         final_obs, final_inputs = None, None
         if final and self._autoreset:
             if inputs is not None and (returned or before is not None):
-                # the native providers' final views stay apart from the reset rows; the others start over below
-                final_inputs = inputs.arrays(owned or not inputs.native, final=True)
+                final_inputs = inputs.arrays(owned, final=True)
             if before is not None:
                 final_obs = self._observer.encode(final_states, before[0], before[1], final_inputs)[0]
-        if inputs is not None and not inputs.native:  # the native kernel finished the rows
-            inputs.finish(terminated | truncated if self._autoreset else None, self.states, self.task_ids)
         return final_obs, final_inputs
     def encode_transitions(self, encoder: Any, *, actions: Any = None, capacities: Any = None) -> Any:
         """Encode the current rows and successors with a transition or transition-effects encoder on this device.
@@ -526,7 +514,7 @@ class BatchedEnv:
         args = self._step_args(action, next_task_ids, final)
         before = self._before_step(final)
         r = (_ops.step if self.capturable else _ops.step_sync)(*args)
-        final_obs, final_inputs = self._after_step(before, r[5], r[6], r[1], r[2], r[7], final, owned=copy)
+        final_obs, final_inputs = self._after_step(before, r[7], final, owned=copy)
         observation = self.observation(copy=copy)
         if final and not self._autoreset:  # without autoreset the reached states are the next observation
             final_obs, final_inputs = observation.encoding, observation.inputs
@@ -587,8 +575,7 @@ class BatchedEnv:
         if self.goals:
             out.goal_pos.copy_(self.goal_pos)
             out.goal_neg.copy_(self.goal_neg)
-        final_obs, _ = self._after_step(before, out.schema, out.binding, out.terminated, out.truncated,
-                                        out.final_states, final, owned=False, returned=False)
+        final_obs, _ = self._after_step(before, out.final_states, final, owned=False, returned=False)
         obs, actions = self._observe(None if self._inputs is None else self._inputs.arrays(False))
         if final and not self._autoreset:
             final_obs = obs
@@ -644,8 +631,8 @@ class BatchedEnv:
 
     def close(self) -> None:
         """Releases the op handles (the tensors stay); also done when the BatchedEnv is collected."""
-        if getattr(self, "_inputs", None) is not None and self._inputs.native:
-            self.core._clear_inputs()
+        if getattr(self, "_inputs", None) is not None:
+            self._inputs.close()
         _ops.unregister(self.handle)
         if getattr(self, "_observer", None) is not None:
             self._observer.close()

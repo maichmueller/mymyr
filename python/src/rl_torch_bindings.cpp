@@ -27,6 +27,7 @@
 
 #include "mymyr/core/thread_pool.hpp"
 #include "mymyr/rl/env.hpp"
+#include "mymyr/rl/inputs.hpp"
 #include "mymyr/rl/rng.hpp"
 
 #if defined(MYMYR_HAS_CUDA)
@@ -394,20 +395,17 @@ public:
         });
     }
 
-    /// Registers the rollout inputs of a device environment (mymyr.rl.torch's providers): every later step launches
-    /// envk::launch_inputs after itself on its stream. `env` holds the data pointers of task, stage, stage_steps,
+    /// Registers the rollout inputs of the environment (mymyr.rl.torch's providers): every later step updates them
+    /// after itself (rl::apply_inputs on the CPU; envk::launch_inputs on its stream on CUDA). `env` holds the data pointers of task, stage, stage_steps,
     /// previous, final_previous and the environments' task ids; each of `rings` the capacity, then count, head,
     /// executed, final_count, final_head, clock, age, timestamp, words, schema and binding (0: None). The tensors stay
     /// alive and in place while registered; clear_inputs() unregisters them.
     void set_inputs(u64 rows, u32 words, u32 row_words, u32 label_width, bool autoreset, const Ptrs& env,
                     const std::vector<Ptrs>& rings)
     {
-#if defined(MYMYR_HAS_CUDA)
-        if (!m_dev)
-            throw nb::value_error("mymyr: native rollout inputs run on a device environment");
         check_ptrs(env, 6);
         if (rings.size() > rl::k_input_rings)
-            throw nb::value_error("mymyr: a device environment records at most 4 sequence inputs");
+            throw nb::value_error("mymyr: an environment records at most 4 sequence inputs");
         if (words != m_W || label_width != m_L)
             throw nb::value_error("mymyr: the rollout inputs' widths differ from the environment's");
         rl::Inputs in;
@@ -443,18 +441,12 @@ public:
         }
         std::lock_guard lock(m_mutex);
         m_inputs = in;
-#else
-        (void)rows, (void)words, (void)row_words, (void)label_width, (void)autoreset, (void)env, (void)rings;
-        throw nb::value_error("mymyr: native rollout inputs run on a device environment");
-#endif
     }
 
     void clear_inputs()
     {
-#if defined(MYMYR_HAS_CUDA)
         std::lock_guard lock(m_mutex);
         m_inputs.reset();
-#endif
     }
 
     /// The random policy's next choices (rl::rng::successor_index at the current draw counters), limited to
@@ -579,11 +571,11 @@ private:
             return m_host->step(b, o, *labels, next_task_ids, m_pool.get());
         m_host->step(b, o, rl::Actions{action, nullptr}, next_task_ids, m_pool.get());
     }
-    /// The registered rollout inputs after a step of all rows (set_inputs), on the step's stream.
+    /// The registered rollout inputs after a step of all rows (set_inputs): on the CPU in place, on CUDA on the
+    /// step's stream.
     void run_inputs(const rl::EnvBatch& b, const rl::StepOutputs& o)
     {
-#if defined(MYMYR_HAS_CUDA)
-        if (!m_dev || !m_inputs || b.rows == 0)
+        if (!m_inputs || b.rows == 0)
             return;
         if (b.rows != m_inputs->rows)
             throw nb::value_error("mymyr: a step with rollout inputs steps all of the registered environments");
@@ -596,10 +588,16 @@ private:
         in.binding = o.binding;
         in.terminated = o.terminated;
         in.truncated = o.truncated;
-        cuda::check(cuda::envk::launch_inputs(in, m_dev->stream()), "launch_inputs");
-#else
-        (void)b, (void)o;
+#if defined(MYMYR_HAS_CUDA)
+        if (m_dev)
+        {
+            cuda::check(cuda::envk::launch_inputs(in, m_dev->stream()), "launch_inputs");
+            return;
+        }
 #endif
+        if (!rl::inputs_valid(in))
+            throw nb::value_error("mymyr: the rollout inputs miss an array that their columns need");
+        rl::apply_inputs(in);
     }
     void run_clear_visited(rl::EnvBatch& b, const u8* mask)
     {
@@ -794,8 +792,8 @@ private:
     std::deque<Pending> m_pending;  // declared before m_dev: destroyed after it (its destructor synchronizes)
     std::vector<std::shared_ptr<void>> m_captured;  // the imports of captured calls
     std::unique_ptr<cuda::DeviceEnv> m_dev;
-    std::optional<rl::Inputs> m_inputs;  // set_inputs (each step fills in its own pointers)
 #endif
+    std::optional<rl::Inputs> m_inputs;  // set_inputs (each step fills in its own pointers)
     std::unique_ptr<rl::HostEnv> m_host;
     std::unique_ptr<ThreadPool> m_pool;
     std::mutex m_mutex;  // one call at a time (the Env's scratch); held only while detached from Python
@@ -1002,7 +1000,7 @@ void bind_rl_torch(nb::module_& parent)
              "None) of checked tensors; binding_stride is the input binding width.")
         .def("_set_inputs", &PyEnv::set_inputs, "rows"_a, "words"_a, "row_words"_a, "label_width"_a, "autoreset"_a,
              "env"_a, "rings"_a,
-             "Registers the rollout inputs a device environment's steps update natively: data pointers of task, stage, "
+             "Registers the rollout inputs the environment's steps update natively: data pointers of task, stage, "
              "stage_steps, previous, final_previous and the task ids, and per ring its capacity, then count, head, "
              "executed, final_count, final_head, clock, age, timestamp, words, schema and binding (0: None).")
         .def("_clear_inputs", &PyEnv::clear_inputs, "Unregisters the rollout inputs (_set_inputs).")

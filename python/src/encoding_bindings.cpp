@@ -3759,7 +3759,7 @@ void bind_encoding(nb::module_& parent)
     bind_encoding_call(module);
     module.def(
         "definition_index",
-        [](nb::handle encoder, nb::handle key, bool collection)
+        [](Arg<ann::EncodingCallEncoder> encoder, Arg<ann::EncodingDefinitionKey> key, bool collection)
         {
             const encoding::EncodingSchema& schema = flat_encoder_of(encoder)->schema();
             if (!schema.custom())
