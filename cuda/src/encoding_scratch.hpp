@@ -3,6 +3,7 @@
 #include "mymyr/cuda/device_task.hpp"
 #include "mymyr/encoding/detail/relations.hpp"
 
+#include <span>
 #include <string>
 
 namespace mymyr::cuda::detail
@@ -29,6 +30,9 @@ struct ScratchLayout
     u64 action_storage = 0, action_stride = 0;
     u64 relations = 0;
     u64 collections = 0;  // the collection rows of a custom schema's definition
+    /// The largest sum of one graph's totals over every segment of the scanned array (the native rows and the custom
+    /// part): the narrow totals hold the batch's sum, graphs * graph_scan, and what a call adds to it.
+    u64 graph_scan = 0;
     bool wide = false;
     bool relation_major = false;
     bool history = false;  // the totals have the history row
@@ -135,6 +139,16 @@ struct EncodingFacts
 }
 /// The sequences of a definition with signed masks or a tagged binding (CustomFixed::items).
 [[nodiscard]] u32 item_inputs(const encoding::SpecProgram& program);
+/// Refuses a call whose graphs could count past a 32-bit counter (EncodingContext::check_counters of `host`, the
+/// context the device executes): the history steps, constant literals and expansion rows of `in`, and the items that
+/// the inputs of host.program() retain with the extents `extents` (one per input; empty without a program).
+void check_counters(const encoding::EncodingContext& host, const EncodingFacts& facts,
+                    const encoding::FlatOptions& options, const DeviceEncodeInput& in, std::span<const u64> extents);
+
+/// Whether `literals` constant literals per row of a batch of `graphs` graphs keep the totals of `layout` within 32
+/// bits: per graph its sum over every segment of the scan (ScratchLayout::graph_scan) and the targets, tuples and
+/// arguments of the literals (always for wide totals). Throws std::overflow_error past 64 bits.
+[[nodiscard]] bool constants_fit(const GraphBounds& bounds, const ScratchLayout& layout, u64 graphs, u64 literals);
 
 /// The scratch of a batch: scratch_layout(shape, facts.bounds, ...), followed, when an instance's graphs read derived
 /// atoms, by the derived rows and views of an evaluation of its axioms (ScratchLayout::derived, ::axiom_views). An

@@ -827,6 +827,31 @@ u32 item_inputs(const encoding::SpecProgram& program)
     return n;
 }
 
+void check_counters(const encoding::EncodingContext& host, const EncodingFacts& facts,
+                    const encoding::FlatOptions& options, const DeviceEncodeInput& in, std::span<const u64> extents)
+{
+    const u32 keep = options.history_max_steps.value_or(0);
+    const u64 layers = in.history.masks.layers;
+    const u64 literals = u64{in.goal_constants.rows ? in.goal_constants.capacity : 0u} +
+                         (in.subgoal_constants.rows ? in.subgoal_constants.capacity : 0u);
+    std::vector<u64> items(extents.size());
+    for (usize k = 0; k < extents.size() && k < facts.inputs.size(); ++k)
+        items[k] = std::min<u64>(extents[k], facts.inputs[k].keep_last);
+    host.check_counters(keep != 0 ? std::min<u64>(layers, keep) : layers, literals,
+                        in.actions.capacity, items);
+}
+
+bool constants_fit(const GraphBounds& bounds, const ScratchLayout& layout, u64 graphs, u64 literals)
+{
+    if (layout.wide)
+        return true;
+    u64 literal = add(mul(2, bounds.constant_targets), bounds.constant_tuples);
+    if (!layout.relation_major)
+        literal = add(literal, bounds.constant_args);
+    return mul(graphs, add(add(layout.graph_scan, mul(literals, literal)), bounds.constant_auxiliary ? 1 : 0)) <=
+           std::numeric_limits<u32>::max();
+}
+
 u64 ScratchLayout::history_at(u64 graphs) const { return rows_of(*this, graphs).history_at; }
 u64 ScratchLayout::numeric_at(u64 graphs) const { return rows_of(*this, graphs).numeric_at; }
 u64 ScratchLayout::collection_at(u64 graphs) const { return rows_of(*this, graphs).collection_at; }
@@ -841,21 +866,24 @@ ScratchLayout scratch_layout(const BatchShape& shape, const GraphBounds& bounds,
     out.numeric = bounds.numeric != 0;
     out.collections = bounds.collections;
     const u64 G = shape.graphs;
-    // the largest value of the scan: the sum of the totals of every row (the argument row only graph-major)
-    u64 scanned = add(add(mul(G, bounds.entities), mul(G, bounds.targets)), mul(G, bounds.tuples));
+    // the largest value of the scan: the sum of the totals of every row (the argument row only graph-major), of one
+    // graph and then of the batch
+    u64 graph = add(add(bounds.entities, bounds.targets), bounds.tuples);
     if (!out.relation_major)
-        scanned = add(scanned, mul(G, bounds.args));
-    scanned = add(scanned, mul(G, bounds.numeric));
+        graph = add(graph, bounds.args);
+    graph = add(graph, bounds.numeric);
     // a definition's tuples and arguments, and its collections' entities, in the entity row and in their own rows
     bool unbounded = false;
     if (bounds.custom)
     {
         const CustomGraphBound part = custom ? *custom : CustomGraphBound{bounds.custom_tuples, bounds.custom_args, 0};
-        scanned = add(scanned, mul(G, add(part.tuples, mul(2, part.entities))));
+        graph = add(graph, add(part.tuples, mul(2, part.entities)));
         if (!out.relation_major)
-            scanned = add(scanned, mul(G, part.args));
+            graph = add(graph, part.args);
         unbounded = bounds.custom_inputs && !custom;
     }
+    out.graph_scan = graph;
+    const u64 scanned = mul(G, graph);
     // the steps of a history are not bounded by the schema
     out.wide = bounds.variable_inputs || bounds.history || unbounded || scanned > std::numeric_limits<u32>::max();
     out.scan_length = out.scanned(G);
@@ -1532,17 +1560,24 @@ void DeviceEncoder::run(Phase phase, const detail::EncodingExecution& execution,
                     std::to_string(schema.num_relations()) + " relations and " +
                     std::to_string(context.view.num_virtual) +
                     " predicate virtual nodes need more shared memory than a block has");
-        if (!prepared && facts.bounds.custom_inputs)
+        if (!prepared)
         {
+            // a prepared encode checked the extents it is laid out for when it was prepared
             const std::vector<u64> extents =
                 declared ? std::vector<u64>{in.history.masks.layers} : input_extents(*program, in);
-            const detail::CustomGraphBound bound = detail::custom_graph_bound(facts, extents.data());
-            call_layout = detail::encoding_scratch_layout(scratch_shape, facts, opts.layout, schema.num_relations(),
-                                                          &bound);
+            detail::check_counters(*m_context->host(), facts, opts, in, extents);
+            if (facts.bounds.custom_inputs)
+            {
+                const detail::CustomGraphBound bound = detail::custom_graph_bound(facts, extents.data());
+                call_layout = detail::encoding_scratch_layout(scratch_shape, facts, opts.layout,
+                                                              schema.num_relations(), &bound);
+            }
         }
     }
     else if (in.inputs || in.num_inputs || out.arrays.collections || out.collection_capacities)
         invalid("the schema has no definition: the call takes no inputs and the output no collections");
+    else if (!prepared)
+        detail::check_counters(*m_context->host(), facts, opts, in, {});
     const detail::ScratchLayout& layout = call_layout ? *call_layout : given_layout;
     const u64 graphs = in.graphs;
     const u64 R = schema.num_relations();
@@ -1656,22 +1691,9 @@ void DeviceEncoder::run(Phase phase, const detail::EncodingExecution& execution,
     check_constants(in.subgoal_constants, "subgoal layers", sub.layers != 0);
     if (const u64 literals = add(in.goal_constants.rows ? in.goal_constants.capacity : 0u,
                                  in.subgoal_constants.rows ? in.subgoal_constants.capacity : 0u);
-        literals && !layout.wide)
-    {
-        // the totals of the scan are 32 bits wide unless the bounds need more: the constant literals must not either
-        const GraphBounds& b = facts.bounds;
-        u64 graph = add(add(b.entities, b.targets), add(b.tuples, b.numeric));
-        u64 literal = add(mul(2, b.constant_targets), b.constant_tuples);
-        if (!relation_major)
-        {
-            graph = add(graph, b.args);
-            literal = add(literal, b.constant_args);
-        }
-        if (mul(graphs, add(add(graph, mul(literals, literal)), b.constant_auxiliary ? 1 : 0)) >
-            std::numeric_limits<u32>::max())
-            invalid("the constant literals of the rows could take the sizes past the 32-bit totals of the scratch: "
-                    "give fewer literals per row or fewer rows");
-    }
+        literals && !detail::constants_fit(facts.bounds, layout, graphs, literals))
+        invalid("the constant literals of the rows could take the sizes past the 32-bit totals of the scratch: "
+                "give fewer literals per row or fewer rows");
     if (in.row_start && in.subgoal_constants.rows)
         invalid("a circular row view carries no subgoal layers");
     // the masks of an empty batch may be null (an empty tensor has no data pointer), but not only one of them

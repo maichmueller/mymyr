@@ -563,6 +563,8 @@ PreparedEncode DeviceEncoder::prepare(const PreparedShape& shape) const
     }
     state->collection_capacities = shape.collections;
 
+    // the 32-bit counters of a graph, which the extents bound
+    detail::check_counters(*m_context->host(), facts, opts, in, extents);
     // the scratch, laid out for the inputs' extents
     state->scratch_shape.graphs = G;
     std::optional<detail::CustomGraphBound> bound;

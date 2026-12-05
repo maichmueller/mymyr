@@ -448,6 +448,18 @@ FlatSizes FlatEncoder::count(const EncodeInput& in, ThreadPool& pool, EncodeScra
         throw std::overflow_error("mymyr: encoding: the batch has too many cells");
     if (m_schema->custom())
         detail::bind_inputs(context, in, s);
+    {
+        // the 32-bit counters of a graph: its entities and the tuples of each cell, which the inputs' extents bound
+        const u32 keep = m_schema->options().history_max_steps.value_or(0);
+        const u64 steps = keep != 0 ? std::min<u64>(in.history.masks.layers, keep) : in.history.masks.layers;
+        const u64 literals = u64{in.goal_constants.rows ? in.goal_constants.capacity : 0u} +
+                             (in.subgoal_constants.rows ? in.subgoal_constants.capacity : 0u);
+        std::vector<u64> items;
+        if (m_schema->custom())
+            for (const detail::InputView& v : s.inputs)
+                items.push_back(std::min<u64>(v.extent, v.keep_last));
+        context.check_counters(steps, literals, in.actions ? in.actions->capacity : 0, items);
+    }
     const bool evaluate = !in.derived && context.max_derived_words() > 0;
     s.derived_stride = in.derived ? in.derived_stride : context.max_derived_words();
     if (evaluate && graphs * s.derived_stride > s.derived_capacity)
