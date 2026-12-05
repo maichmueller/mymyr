@@ -6,7 +6,6 @@ reachability API against the searches and BrFS, and 8 Python threads running the
 """
 
 import json
-import os
 import threading
 
 import pytest
@@ -15,7 +14,7 @@ import mymyr
 from mymyr import search
 from mymyr.search import ActionOrdering, Status, TransitionOutcome
 
-from conftest import ROOT, gil_stays_off, text_task
+from conftest import ROOT, ThreadMeeting, gil_stays_off, text_task
 
 NUMERIC = ROOT / "tests/data/numeric_tasks"
 
@@ -324,23 +323,27 @@ def test_make_worker_protocol(blocks):
     """An observer with make_worker(k) runs the batch on several threads, each worker's hot events on its own object;
     without it the batch runs on the calling thread alone."""
     class Worker:
-        def __init__(self):
+        def __init__(self, meeting):
             self.expand = 0
             self.threads = set()
+            self.meeting = meeting
 
         def on_expand(self, i, state):
             self.expand += 1
             self.threads.add(threading.get_ident())
+            if self.meeting:
+                self.meeting.arrive()
 
     class Root:
-        def __init__(self):
+        def __init__(self, meeting=None):
             self.workers = {}
             self.expand = 0
             self.passes = 0
             self.ended = 0
+            self.meeting = meeting
 
         def make_worker(self, k):
-            self.workers[k] = Worker()
+            self.workers[k] = Worker(self.meeting)
             return self.workers[k]
 
         def on_expand(self, i, state):
@@ -352,14 +355,18 @@ def test_make_worker_protocol(blocks):
         def on_end(self, status, stats):
             self.ended += 1
 
+    # each of the 4 threads waits in its first expansion until all of them are in one: the rollouts run on 4 threads
+    # however the OS schedules them (a thread that waits holds one rollout, and every rollout expands a state)
     seeds = list(range(8))
-    root = Root()
+    meeting = ThreadMeeting(4)
+    root = Root(meeting)
     b = search.find_rollouts_parallel(blocks, seeds, max_width=1, threads=4, observer=root)
     assert b.threads_used == 4 and sorted(root.workers) == seeds and root.expand == 0 and root.ended == 1
     for k, r in enumerate(b):
-        assert root.workers[k].expand == sum(p.expanded for p in r.passes)
+        assert root.workers[k].expand == sum(p.expanded for p in r.passes) > 0
+        assert len(root.workers[k].threads) == 1  # a rollout runs on one thread
     assert root.passes == sum(len(r.passes) for r in b)
-    assert len(set().union(*(w.threads for w in root.workers.values()))) > 1 or os.cpu_count() == 1
+    assert set().union(*(w.threads for w in root.workers.values())) == meeting.threads and len(meeting.threads) == 4
 
     class Plain:
         def __init__(self):

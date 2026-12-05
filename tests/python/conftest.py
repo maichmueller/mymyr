@@ -65,6 +65,33 @@ def walk(task, steps=20, seed=0, walks=2):
     return out
 
 
+class ThreadMeeting:
+    """Shows that callbacks run on several threads without depending on the OS scheduler: arrive() holds the first
+    call on each thread until `parties` distinct threads have arrived, so one fast thread cannot drain the work before
+    the others start. It raises TimeoutError if they do not arrive within `timeout` seconds, which is the failure of
+    work that runs on fewer threads. Call it only where every waiting thread leaves work the others can take."""
+
+    def __init__(self, parties=2, timeout=60):
+        import threading
+
+        self.parties = parties
+        self.timeout = timeout
+        self.threads = set()
+        self._changed = threading.Condition()
+
+    def arrive(self):
+        import threading
+
+        ident = threading.get_ident()
+        with self._changed:
+            if ident in self.threads:
+                return
+            self.threads.add(ident)
+            self._changed.notify_all()
+            if not self._changed.wait_for(lambda: len(self.threads) >= self.parties, self.timeout):
+                raise TimeoutError(f"{len(self.threads)} of {self.parties} threads arrived in {self.timeout} s")
+
+
 def python_lines(file_suffix, call):
     """The number of Python lines of the source file whose path ends in `file_suffix` that `call()` executes (line
     events of the tracer): a call whose count does not grow with its input runs no Python code of that file per item."""
