@@ -192,6 +192,46 @@ TEST(EncodingRelations, TheWorkedRowHasItsTuplesEntitiesAndFieldsInEveryLayoutIn
     EXPECT_EQ(decode(*wide->encode(input_of(w)), wide->schema()), graphs);
 }
 
+TEST(EncodingRelations, EveryLayoutHoldsTheSameGraphsWithFewOrManyRelations)
+{
+    const auto table = eight_blocks();
+    WorkedRows w;
+    make_worked_rows(*table, w, true);
+    // `copies` of each relation over each source of the worked row, interleaved by name: 4 to 112 relations
+    for (const u32 copies : {1u, 9u, 28u})
+    {
+        EncodingSpec spec;
+        const StateWords previous = spec.state_words("previous");
+        const Facts on = spec.facts("on", 2);
+        const Facts new_on = on - previous.facts("on", 2);
+        const ObjectRows candidates = spec.object_rows("candidates", 2);
+        const Sequence trace = spec.sequence("trace", 4);
+        const Collection step = spec.entities("step", trace, trace.source_index(), {{"dt", trace.field("dt")}});
+        const Pairs pair = trace.pairs(0, 1);
+        for (u32 k = 0; k < copies; ++k)
+        {
+            const std::string n = std::to_string(100 + k);
+            spec.relation("r" + n + "_added_on", new_on, new_on.objects());
+            spec.relation("r" + n + "_proposed", candidates, candidates.objects() + candidates.objects());
+            spec.relation("r" + n + "_next_step", pair, step[pair.left()] + step[pair.right()]);
+            spec.relation("r" + n + "_step", trace, step[trace.item()]);
+        }
+        const auto graph_major = FlatEncoder::create(table, spec);
+        const std::vector<Graph> graphs = decode(*graph_major->encode(input_of(w)), graph_major->schema());
+        ASSERT_EQ(graphs.size(), 3u);
+        EXPECT_EQ(graphs[0].tuples.at("r100_proposed").size(), 2u);
+        EXPECT_EQ(graphs[0].tuples.at("r100_step").size(), 4u);
+        for (const IndexType index : {IndexType::I32, IndexType::I64})
+        {
+            PhysicalOptions physical;
+            physical.layout = Layout::Relation;
+            physical.index = index;
+            const auto relation_major = FlatEncoder::create(table, spec, physical);
+            EXPECT_EQ(decode(*relation_major->encode(input_of(w)), relation_major->schema()), graphs) << copies;
+        }
+    }
+}
+
 TEST(EncodingRelations, CustomCellsInterleaveWithTheNativeOnesAndShiftTheTargetOrdinals)
 {
     const auto table = eight_blocks();

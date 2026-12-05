@@ -407,8 +407,8 @@ void bind_inputs(const EncodingContext& context, const EncodeInput& in, EncodeSc
 /// Pass one of member t for a custom schema: count_range with the definition's inputs, cells and collections.
 void count_custom_range(const FlatPass& p, u32 t);
 /// The passes of a lean custom schema (FlatPass::lean, encode_lean.cpp). The count: per graph the checks of
-/// count_range, the custom cells' counts and the sizes of the custom part (CustomTotals), with the Member's custom
-/// counts and tallies; the native totals are not kept, a graph's native part being its objects. The fill: the objects,
+/// count_range, the custom cells' counts and whether it has a custom part (Member::lean_present), with the Member's
+/// totals and tallies; the native totals are not kept, a graph's native part being its objects. The fill: the objects,
 /// collections and custom cells of each graph, and the empty segments between them.
 void count_lean_range(const FlatPass& p, u32 t);
 template<class I>
@@ -468,6 +468,7 @@ private:
     u32 m_local[k_counts];
     const u64* m_sources[k_words_input + k_inputs];  // the word sources (LeanGraph::sources)
     u32 m_items[k_inputs];                            // LeanGraph::items
+    const i32* m_rows[k_inputs];                      // LeanGraph::rows
     u64 m_collection_sizes[k_collections];
 };
 }  // namespace mymyr::encoding::detail

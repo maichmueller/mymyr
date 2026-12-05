@@ -34,30 +34,46 @@ inline u64 mask_word(const u64* a, const u64* b, u32 w)
         return a[w] & b[w];
 }
 
+/// The bits of a range of more than one word (count_mask).
 template<MaskOp Op>
-u32 count_mask(const LeanCell& c, const LeanGraph& x)
+[[gnu::noinline]] u32 count_mask_words(const LeanCell& c, const u64* a, const u64* b)
 {
-    const u64* a = x.sources[c.source];
-    const u64* b = x.sources[c.source2];
     u32 n = popcount64(mask_word<Op>(a, b, c.w0) & c.m0);
-    if (c.w1 == c.w0)
-        return n;
     for (u32 w = c.w0 + 1u; w < c.w1; ++w)
         n += popcount64(mask_word<Op>(a, b, w));
     return n + popcount64(mask_word<Op>(a, b, c.w1) & c.m1);
 }
 
-u32 count_static(const LeanCell& c, const LeanGraph&) { return c.b - c.a; }
+template<MaskOp Op>
+[[gnu::always_inline]] inline u32 count_mask(const LeanCell& c, const u64* const* sources)
+{
+    const u64* a = sources[c.source];
+    const u64* b = sources[c.source2];
+    if (c.w1 != c.w0)
+        return count_mask_words<Op>(c, a, b);
+    return popcount64(mask_word<Op>(a, b, c.w0) & c.m0);
+}
 
-/// Rows and Items: the input's live rows or retained items.
-u32 count_items(const LeanCell& c, const LeanGraph& x) { return x.items[c.operand]; }
-
-u32 count_pairs(const LeanCell& c, const LeanGraph& x) { return pair_count(x.items[c.operand], c.a, c.b); }
-
-u32 count_general(const LeanCell& c, const LeanGraph& x)
+[[gnu::noinline]] u32 count_general(const LeanCell& c, const LeanGraph& x)
 {
     const RowInput row{x.atoms, x.derived};
     return custom_cell_count(x.call->custom.cells[c.cell], row, x.call->inputs, x.g);
+}
+
+/// The tuples of lean cell `c` in graph `x`.
+[[gnu::always_inline]] inline u32 count_cell(const LeanCell& c, const LeanGraph& x)
+{
+    switch (c.kind)
+    {
+    case LeanKind::Facts: return count_mask<MaskOp::Facts>(c, x.sources);
+    case LeanKind::Difference: return count_mask<MaskOp::Difference>(c, x.sources);
+    case LeanKind::Intersection: return count_mask<MaskOp::Intersection>(c, x.sources);
+    case LeanKind::Static: return c.b - c.a;
+    case LeanKind::Rows:
+    case LeanKind::Items: return x.items[c.operand];
+    case LeanKind::Pairs: return pair_count(x.items[c.operand], c.a, c.b);
+    default: return count_general(c, x);
+    }
 }
 
 /// The layouts of an object cell's tuples: K = 1 ... 4 the first K objects of the row in column order, k_columns + N
@@ -148,10 +164,10 @@ void fill_static(const LeanCell& c, const LeanGraph& x, u32 n, I* dst)
 template<class I, u32 K>
 void fill_rows(const LeanCell& c, const LeanGraph& x, u32 n, I* dst)
 {
-    const InputView& in = x.call->inputs[c.operand];
     const Layout<K> layout(c, x.call->custom.slots + c.projection);
-    const i32* objects = in.objects + x.g * in.extent * in.arity;
-    for (u32 r = 0; r < n; ++r, objects += in.arity)
+    const u32 stride = c.stride;
+    const i32* objects = x.rows[c.operand];
+    for (u32 r = 0; r < n; ++r, objects += stride)
         dst = put_objects<I, K>(dst, objects, x.entity_base, layout);
 }
 
@@ -220,11 +236,12 @@ LeanFill<I> object_fill(CustomOp op, u32 K)
     }
 }
 
-/// The lean cell of custom cell `c` (index `index` of the view's cells) with the slots `slots`.
-LeanCell lean_cell(const CustomCell& c, const CustomSlot* slots, u32 index)
+/// The lean cell of custom cell `c` (index `index` of the view's cells) with the slots `slots`; `stride`: the objects
+/// of a row of its input (object rows).
+LeanCell lean_cell(const CustomCell& c, const CustomSlot* slots, u32 index, u32 stride)
 {
     LeanCell l{};
-    l.count = &count_general;
+    l.kind = LeanKind::General;
     l.fill32 = &fill_general<i32>;
     l.fill64 = &fill_general<i64>;
     l.relation = c.relation;
@@ -235,6 +252,7 @@ LeanCell lean_cell(const CustomCell& c, const CustomSlot* slots, u32 index)
     l.a = c.a;
     l.b = c.b;
     l.operand = c.operand;
+    l.stride = stride;
     const CustomKernel kernel = custom_kernel(c.op, slots, c.arity);
     u32 objects = kernel <= CustomKernel::Objects4 ? static_cast<u32>(kernel) + 1u : 0u;
     if (kernel == CustomKernel::Projection && c.arity <= k_lean_columns &&
@@ -246,9 +264,9 @@ LeanCell lean_cell(const CustomCell& c, const CustomSlot* slots, u32 index)
     }
     const bool written = kernel != CustomKernel::Empty;
     const CustomOp op = static_cast<CustomOp>(c.op);
-    const auto object_cell = [&](LeanCount count)
+    const auto object_cell = [&](LeanKind kind)
     {
-        l.count = count;
+        l.kind = kind;
         l.fill32 = object_fill<i32>(op, objects);
         l.fill64 = object_fill<i64>(op, objects);
     };
@@ -270,23 +288,23 @@ LeanCell lean_cell(const CustomCell& c, const CustomSlot* slots, u32 index)
         l.m1 = ~u64{0} >> (63u - ((c.b - 1u) & 63u));
         if (l.w0 == l.w1)
             l.m0 = l.m1 = l.m0 & l.m1;
-        object_cell(op == CustomOp::Difference     ? &count_mask<MaskOp::Difference>
-                    : op == CustomOp::Intersection ? &count_mask<MaskOp::Intersection>
-                                                   : &count_mask<MaskOp::Facts>);
+        object_cell(op == CustomOp::Difference     ? LeanKind::Difference
+                    : op == CustomOp::Intersection ? LeanKind::Intersection
+                                                   : LeanKind::Facts);
         break;
     case CustomOp::StaticFacts:
         if (written)
-            object_cell(&count_static);
+            object_cell(LeanKind::Static);
         break;
     case CustomOp::Rows:
         if (written)
-            object_cell(&count_items);
+            object_cell(LeanKind::Rows);
         break;
     case CustomOp::Items:
         if (kernel == CustomKernel::Item)
         {
             l.collection = slots[0].collection;
-            l.count = &count_items;
+            l.kind = LeanKind::Items;
             l.fill32 = &fill_items<i32>;
             l.fill64 = &fill_items<i64>;
         }
@@ -295,7 +313,7 @@ LeanCell lean_cell(const CustomCell& c, const CustomSlot* slots, u32 index)
         if (kernel == CustomKernel::LeftRight)
         {
             l.collection = slots[0].collection;
-            l.count = &count_pairs;
+            l.kind = LeanKind::Pairs;
             l.fill32 = &fill_pairs<i32>;
             l.fill64 = &fill_pairs<i64>;
         }
@@ -315,6 +333,7 @@ bool bind_lean_call(const FlatPass& p, Member& m)
     const SpecCall& call = p.call;
     m.lean_sources.assign(k_words_input + call.num_inputs, p.lean->zeros.data());
     m.lean_items.assign(call.num_inputs, 0u);
+    m.lean_rows.assign(call.num_inputs, nullptr);
     m.lean_words.clear();
     m.lean_counted.clear();
     bool live = false;
@@ -324,12 +343,20 @@ bool bind_lean_call(const FlatPass& p, Member& m)
         if (in.kind == k_input_words)
         {
             if (in.words)
-                m.lean_words.push_back(k);
+                m.lean_words.push_back(LeanWords{in.words, in.stride, in.extent, k});
         }
         else if (in.count)
-            m.lean_counted.push_back(k);
+        {
+            const bool rows = in.kind == k_input_rows;
+            const bool checked = !rows && (in.masks.pos || in.masks.neg || in.masks.derived_pos ||
+                                           in.masks.derived_neg || in.schema);
+            m.lean_counted.push_back(LeanCounted{&in, in.count, rows ? in.objects : nullptr, rows ? nullptr : in.head,
+                                                 in.extent, in.extent * in.arity, in.arity,
+                                                 rows ? ~u32{0} : in.keep_last, k, checked ? 1u : 0u});
+        }
         else
         {
+            // object rows without counts have no live row (input_items): their rows are never read
             const u32 n = input_items(in, 0);
             live = live || n != 0u;
             m.lean_items[k] = in.kind == k_input_rows ? n : std::min(n, in.keep_last);
@@ -338,110 +365,153 @@ bool bind_lean_call(const FlatPass& p, Member& m)
     return live;
 }
 
-/// Whether the inputs of graph g can be read for its instance `v`: input_fault finds none of them invalid. The state
-/// words and object rows are checked inline, the objects of the live rows as one run.
-bool lean_inputs_valid(const SpecCall& call, const Member& m, const InstanceView& v, u64 g)
+/// Whether the `n` objects `objects` are ids below `num_objects`: none has the sign bit in it or in its distance to
+/// the last id (an id past it), the bits of all of them gathered in one word.
+inline bool objects_valid(const i32* objects, u64 n, u32 num_objects)
 {
-    for (const u32 k : m.lean_words)
+    if (num_objects == 0u)
+        return n == 0u;
+    const u32 last = std::min(num_objects - 1u, 0x7fffffffu);
+    u32 bits = 0;
+    for (u64 j = 0; j < n; ++j)
     {
-        const InputView& in = call.inputs[k];
-        if (in.extent < v.words || any_bit_from(in.words + g * in.stride, v.words, v.fluent_slots))
-            return false;
+        const u32 o = static_cast<u32>(objects[j]);
+        bits |= o | (last - o);
     }
-    for (const u32 k : m.lean_counted)
+    return (bits & 0x80000000u) == 0u;
+}
+
+/// The inputs of a member's call that change with the graph, held in locals by the passes.
+struct LeanBound
+{
+    const LeanWords* words;
+    const LeanCounted* counted;
+    u32 num_words;
+    u32 num_counted;
+    u32* items;
+    const i32** rows;
+    const u64** sources;
+
+    explicit LeanBound(Member& m) noexcept
+        : words(m.lean_words.data()), counted(m.lean_counted.data()),
+          num_words(static_cast<u32>(m.lean_words.size())), num_counted(static_cast<u32>(m.lean_counted.size())),
+          items(m.lean_items.data()), rows(m.lean_rows.data()), sources(m.lean_sources.data())
     {
-        const InputView& in = call.inputs[k];
-        if (in.kind != k_input_rows)
+    }
+
+    /// Checks the inputs of graph g for its instance `v` as input_fault does, the state words and object rows inline
+    /// (the objects of the live rows as one run), and binds their items and rows: false for an input input_fault
+    /// refuses. `live`: whether one with counts has a live row or item in the graph.
+    bool check(const InstanceView& v, u64 g, bool& live) const
+    {
+        for (u32 i = 0; i < num_words; ++i)
         {
-            u64 row = 0;
-            u32 column = 0;
-            if (input_fault(in, v, g, row, column) != InputFault::Valid)
+            const LeanWords& in = words[i];
+            if (in.extent < v.words || any_bit_from(in.words + g * in.stride, v.words, v.fluent_slots))
                 return false;
-            continue;
         }
-        const i32 count = in.count[g];
-        if (count < 0 || static_cast<u64>(count) > in.extent)
-            return false;
-        const i32* objects = in.objects + g * in.extent * in.arity;
-        const u64 n = static_cast<u64>(count) * in.arity;
-        u32 largest = 0;  // a negative id reads as a large one
-        for (u64 j = 0; j < n; ++j)
-            largest = std::max(largest, static_cast<u32>(objects[j]));
-        if (n != 0u && largest >= v.num_objects)
-            return false;
+        bool any = false;
+        for (u32 i = 0; i < num_counted; ++i)
+        {
+            const LeanCounted& in = counted[i];
+            const i32 count = in.count[g];
+            if (count < 0 || static_cast<u64>(count) > in.extent)
+                return false;
+            if (in.objects)
+            {
+                const i32* objects = in.objects + g * in.row;
+                if (!objects_valid(objects, static_cast<u64>(count) * in.arity, v.num_objects))
+                    return false;
+                rows[in.input] = objects;
+            }
+            else if (in.checked)
+            {
+                u64 row = 0;
+                u32 column = 0;
+                if (input_fault(*in.in, v, g, row, column) != InputFault::Valid)
+                    return false;
+            }
+            else if (in.head && in.extent > 0 && (in.head[g] < 0 || static_cast<u64>(in.head[g]) >= in.extent))
+                return false;
+            any = any || count != 0;
+            items[in.input] = std::min(static_cast<u32>(count), in.keep);
+        }
+        live = any;
+        return true;
     }
-    return true;
-}
 
-/// The word sources of graph g: its fluent and derived words and the rows of the state-words inputs given.
-inline void bind_lean_sources(const SpecCall& call, Member& m, const u64* atoms, const u64* derived,
-                              const u64* zeros, u64 g)
-{
-    const u64** sources = m.lean_sources.data();
-    sources[k_words_fluent] = atoms;
-    sources[k_words_derived] = derived ? derived : zeros;
-    for (const u32 k : m.lean_words)
+    /// Binds the items and rows of graph g, whose inputs check found valid.
+    void bind(u64 g) const
     {
-        const InputView& in = call.inputs[k];
-        sources[k_words_input + k] = in.words + g * in.stride;
+        for (u32 i = 0; i < num_counted; ++i)
+        {
+            const LeanCounted& in = counted[i];
+            if (in.objects)
+                rows[in.input] = in.objects + g * in.row;
+            items[in.input] = std::min(static_cast<u32>(in.count[g]), in.keep);
+        }
     }
-}
 
-/// The items of graph g of the inputs with counts (valid); returns whether one of them has a live row or item.
-inline bool bind_lean_items(const SpecCall& call, Member& m, u64 g)
-{
-    bool live = false;
-    for (const u32 k : m.lean_counted)
+    /// Binds the word sources of graph g: its fluent and derived words and the rows of the state-words inputs given.
+    void bind_sources(const u64* atoms, const u64* derived, const u64* zeros, u64 g) const
     {
-        const InputView& in = call.inputs[k];
-        const u32 count = static_cast<u32>(in.count[g]);
-        live = live || count != 0u;
-        m.lean_items[k] = in.kind == k_input_rows ? count : std::min(count, in.keep_last);
+        sources[k_words_fluent] = atoms;
+        sources[k_words_derived] = derived ? derived : zeros;
+        for (u32 i = 0; i < num_words; ++i)
+            sources[k_words_input + words[i].input] = words[i].words + g * words[i].stride;
     }
-    return live;
-}
+};
 
-/// Writes the entities of graph g's collections (their items bound: bind_lean_items) from entity `base` on, like
-/// fill_collections: per collection its offsets, entities and fields, each field copied as the one or two runs of
-/// slots its retained items occupy.
+/// Writes the entities of graph g's collections (their items bound) from entity `base` on, like fill_collections: per
+/// collection its offsets, entities and fields, each field copied as the one or two runs of slots its retained items
+/// occupy. `position` holds the running position of each collection, `first` receives the first entity of each.
 template<class I>
-void fill_lean_collections(const SpecCall& call, Member& m, u64 g, u64 base,
-                           const CollectionOut<I>* collections, const GraphOut<I>& out)
+inline u64 fill_lean_collections(const SpecCall& call, const u32* items, u64* position, u64* first,
+                                  const i32* const* fields_in, i32* const* fields_out, u64 g, u64 base,
+                                  const CollectionOut<I>* collections, u8* entity_role, I* entity_ref)
 {
-    const i32* const* fields_in = m.lean_fields_in.data();
-    i32* const* fields_out = m.lean_fields_out.data();
     for (u32 k = 0; k < call.num_collections; ++k)
     {
         const CollectionView& collection = call.collections[k];
         const InputView& in = call.inputs[collection.input];
         const CollectionOut<I>& c = collections[k];
-        const u64 position = m.collection_run[k];
-        const u32 used = m.lean_items[collection.input];
+        const u64 at = position[k];
+        const u32 used = items[collection.input];
         const SequenceWindow w{used, input_items(in, g) - used};
-        m.collection_base[k] = base;
-        c.offsets[g] = static_cast<I>(position);
-        if (out.entity_role)
+        first[k] = base;
+        c.offsets[g] = static_cast<I>(at);
+        if (entity_role)
         {
-            std::fill_n(out.entity_role + base, used, static_cast<u8>(collection.role));
+            std::fill_n(entity_role + base, used, static_cast<u8>(collection.role));
             for (u32 j = 0; j < used; ++j)
-                out.entity_ref[base + j] = static_cast<I>(w.start + j);
+                entity_ref[base + j] = static_cast<I>(w.start + j);
         }
         for (u32 j = 0; j < used; ++j)
-            c.entity[position + j] = static_cast<I>(base + j);
+            c.entity[at + j] = static_cast<I>(base + j);
         const ItemRun run = item_run(in, g, w);
         for (u32 f = 0; f < collection.num_fields; ++f)
         {
-            const i32* items = fields_in[f] + g * in.extent;
-            i32* dst = fields_out[f] + position;
-            std::copy_n(items + run.first, run.wrap, dst);
-            std::copy_n(items, used - run.wrap, dst + run.wrap);
+            const i32* source = fields_in[f] + g * in.extent;
+            i32* dst = fields_out[f] + at;
+            std::copy_n(source + run.first, run.wrap, dst);
+            std::copy_n(source, used - run.wrap, dst + run.wrap);
         }
         fields_in += collection.num_fields;
         fields_out += collection.num_fields;
-        m.collection_run[k] = position + used;
+        position[k] = at + used;
         base += used;
     }
+    return base;
 }
+
+/// The layouts of the fill pass: graph-major, and relation-major with the offsets of a tile of graphs scanned before
+/// they are filled or written by the running position of each relation as each graph is filled (at most
+/// k_cursor_relations relations: the graph's segments are as many writes into the offsets).
+inline constexpr u32 k_graph_major = 0, k_tiles = 1, k_cursors = 2;
+inline constexpr u32 k_cursor_relations = 64;
+
+/// Keeps g as the first graph of the slice with the fault `kind`, unless an earlier one has it.
+[[gnu::cold, gnu::noinline]] void refuse_graph(u64& kind, u64 g) { kind = std::min(kind, g); }
 }  // namespace
 
 // ------------------------------------------------------------------------------------------------ the program
@@ -464,6 +534,7 @@ std::shared_ptr<const LeanProgram> build_lean_program(const EncodingContext& con
     if (view.num_virtual != 0)
         return nullptr;
     const CustomView custom = context.custom_view();
+    const std::vector<SpecProgram::Input>& inputs = context.program()->inputs;
     auto lean = std::make_shared<LeanProgram>();
     lean->first.reserve(view.num_instances + 1u);
     lean->first.push_back(0);
@@ -482,7 +553,12 @@ std::shared_ptr<const LeanProgram> build_lean_program(const EncodingContext& con
             const CustomCellInfo& info = cell_info(custom, c);
             if (is_item_op(c.op) || info.target_group != k_no_target_group || (info.flags & k_cell_auxiliary) != 0u)
                 return nullptr;
-            lean->cells.push_back(lean_cell(c, custom.slots + c.projection, static_cast<u32>(&c - custom.cells)));
+            const u32 stride = static_cast<CustomOp>(c.op) == CustomOp::Rows ? inputs[c.operand].arity : 0u;
+            const LeanCell& cell = lean->cells.emplace_back(
+                lean_cell(c, custom.slots + c.projection, static_cast<u32>(&c - custom.cells), stride));
+            const LeanKind kind = cell.kind;
+            lean->reads_sources = lean->reads_sources || kind == LeanKind::General || kind == LeanKind::Facts ||
+                                  kind == LeanKind::Difference || kind == LeanKind::Intersection;
         }
         lean->first.push_back(static_cast<u32>(lean->cells.size()));
         lean->derived.push_back(reads_derived(v, false, false) ? 1u : 0u);
@@ -500,86 +576,103 @@ void count_lean_range(const FlatPass& p, u32 t)
     Member& m = p.s.members[t];
     const LeanProgram& lean = *p.lean;
     m.entities = m.tuples = m.args = m.targets = m.history = m.numeric = 0;
-    m.bad_id = m.narrow = m.bad_bits = m.narrow_goal = m.bad_goal_bits = m.bad_constants = k_none;
+    m.bad_id = m.narrow = m.bad_bits = m.bad_input = k_none;
+    m.narrow_goal = m.bad_goal_bits = m.bad_constants = k_none;
     m.narrow_subgoals = m.bad_subgoal_bits = m.narrow_history = m.bad_history_bits = m.bad_history_count = k_none;
     m.bad_history_action = k_none;
     m.bad_slice = m.bad_action_order = m.bad_action_label = m.omitted = k_none;
-    m.custom_totals.assign(hi - lo, CustomTotals{0, 0, 0, 0, 0});
+    m.lean_present.resize(hi - lo);
     m.collection_totals.assign(p.call.num_collections, 0);
-    m.bad_input = k_none;
     if (p.relation_major)
         m.tally.assign(p.R, 0);
     // a graph is empty when the definition is input driven and none of its inputs has a row or item in it
     const bool always = bind_lean_call(p, m) || !p.call.input_driven;
     // room for the custom counts of every graph, cut to the used entries at the end
     m.cell_counts.resize((hi - lo) * lean.most_cells);
-    u64 used = 0;
-    LeanGraph x{m.lean_sources.data(), m.lean_items.data(), nullptr, &p.call, 0, nullptr, nullptr, 0, nullptr};
+    const LeanBound bound(m);
+    const LeanCell* program = lean.cells.data();
+    const u32* first = lean.first.data();
+    const u8* reads_derived = lean.derived.data();
+    const u64* zeros = lean.zeros.data();
+    u8* present = m.lean_present.data();
+    u64* collection_totals = m.collection_totals.data();
+    u64* tally = p.relation_major ? m.tally.data() : nullptr;
+    u32* counts = m.cell_counts.data();
+    const i32* task_ids = p.in.task_ids;
+    const rl::StateBatchView states = p.in.states;
+    const u32 instances = p.view.num_instances, width = states.words;
+    const SpecCall& call = p.call;
+    u64 entities = 0, tuples = 0, args = 0;
+    bool saturated = false;  // a sum passed 64 bits: every sum saturates
+    LeanGraph x{bound.sources, bound.items, bound.rows, nullptr, &call, 0, nullptr, nullptr, 0, nullptr};
     InstanceViews views(p.view);
     for (u64 g = lo; g < hi; ++g)
     {
-        const i32 id = p.in.task_ids ? p.in.task_ids[g] : 0;
-        if (id < 0 || static_cast<u32>(id) >= p.view.num_instances)
+        present[g - lo] = 0;
+        const i32 id = task_ids ? task_ids[g] : 0;
+        if (id < 0 || static_cast<u32>(id) >= instances) [[unlikely]]
         {
-            m.bad_id = std::min(m.bad_id, g);
+            refuse_graph(m.bad_id, g);
             continue;
         }
         const u32 instance = static_cast<u32>(id);
         const InstanceView& v = views.of(instance);
-        if (p.in.states.words < v.words)
+        if (width < v.words) [[unlikely]]
         {
-            m.narrow = std::min(m.narrow, g);
+            refuse_graph(m.narrow, g);
             continue;
         }
-        if (!lean_inputs_valid(p.call, m, v, g))
+        bool live = false;
+        if (!bound.check(v, g, live)) [[unlikely]]
         {
-            m.bad_input = std::min(m.bad_input, g);
+            refuse_graph(m.bad_input, g);
             continue;
         }
-        const u64* atoms = p.in.states.row(g);
-        const u64* derived = lean.derived[instance] ? p.derived_of(g, v) : nullptr;
+        const u64* atoms = states.row(g);
+        const u64* derived = reads_derived[instance] ? p.derived_of(g, v) : nullptr;
         if (any_bit_from(atoms, v.words, v.fluent_slots) ||
-            (derived && any_bit_from(derived, v.derived_words, v.derived_slots)))
+            (derived && any_bit_from(derived, v.derived_words, v.derived_slots))) [[unlikely]]
         {
-            m.bad_bits = std::min(m.bad_bits, g);
+            refuse_graph(m.bad_bits, g);
             continue;
         }
-        m.entities += v.num_objects;
-        if (!bind_lean_items(p.call, m, g) && !always)
+        entities += v.num_objects;
+        if (!live && !always)
             continue;
-        bind_lean_sources(p.call, m, atoms, derived, lean.zeros.data(), g);
+        present[g - lo] = 1;
+        if (lean.reads_sources)
+            bound.bind_sources(atoms, derived, zeros, g);
         x.v = &v;
         x.g = g;
         x.atoms = atoms;
         x.derived = derived;
-        const LeanCell* cells = lean.cells.data() + lean.first[instance];
-        const u32 count = lean.first[instance + 1] - lean.first[instance];
-        u32* counts = m.cell_counts.data() + used;
-        used += count;
-        u64 tuples = 0, args = 0;
+        const LeanCell* cells = program + first[instance];
+        const u32 count = first[instance + 1] - first[instance];
+        u64 graph_tuples = 0, graph_args = 0;
         for (u32 i = 0; i < count; ++i)
         {
-            const u32 n = cells[i].count(cells[i], x);
+            const u32 n = count_cell(cells[i], x);
             counts[i] = n;
-            tuples += n;
-            args += static_cast<u64>(n) * cells[i].arity;
+            graph_tuples += n;
+            graph_args += static_cast<u64>(n) * cells[i].arity;
         }
-        u64 entities = 0;
-        for (u32 k = 0; k < p.call.num_collections; ++k)
+        for (u32 k = 0; k < call.num_collections; ++k)
         {
-            const u32 n = m.lean_items[p.call.collections[k].input];
-            entities += n;
-            m.collection_totals[k] += n;
+            const u32 n = bound.items[call.collections[k].input];
+            entities += n;  // each item is a row of an input in memory: the sum stays far below 64 bits
+            collection_totals[k] += n;
         }
-        m.custom_totals[g - lo] = CustomTotals{tuples, args, entities, 0, 1u};
-        m.entities = add_saturated(m.entities, entities);
-        m.tuples = add_saturated(m.tuples, tuples);
-        m.args = add_saturated(m.args, args);
-        if (p.relation_major)
+        saturated |= __builtin_add_overflow(tuples, graph_tuples, &tuples);
+        saturated |= __builtin_add_overflow(args, graph_args, &args);
+        if (tally)
             for (u32 i = 0; i < count; ++i)
-                m.tally[cells[i].relation] += counts[i];
+                tally[cells[i].relation] += counts[i];
+        counts += count;
     }
-    m.cell_counts.resize(used);
+    m.entities = entities;
+    m.tuples = saturated ? ~u64{0} : tuples;
+    m.args = saturated ? ~u64{0} : args;
+    m.cell_counts.resize(static_cast<u64>(counts - m.cell_counts.data()));
 }
 
 template<class I>
@@ -605,13 +698,11 @@ void fill_lean_range(const FlatPass& p, const FlatBuffers& b, const CollectionOu
                           nullptr,
                           nullptr,
                           0};
-    I* entity_offsets = static_cast<I*>(b.entity_offsets);
     Member& m = p.s.members[t];
     u64 entity = m.entity_start, tuple = m.tuple_start, arg = m.arg_start;
-    const u64 target = m.target_start;  // a lean graph has no target
     m.collection_run = m.collection_start;
     m.collection_base.resize(p.call.num_collections);
-    // the count pass of this call bound the member's sources and items; a graph rebinds only what it changes
+    // the count pass of this call bound the member's inputs; a graph rebinds only what it changes
     if (m.lean_sources.size() != k_words_input + p.call.num_inputs)
         (void)bind_lean_call(p, m);
     m.lean_fields_in.clear();
@@ -625,30 +716,50 @@ void fill_lean_range(const FlatPass& p, const FlatBuffers& b, const CollectionOu
             m.lean_fields_out.push_back(collections[k].fields[f]);
         }
     }
-    LeanGraph x{m.lean_sources.data(), m.lean_items.data(), nullptr, &p.call, 0, nullptr, nullptr, 0,
-                m.collection_base.data()};
+    // what the graphs read and write, held in locals
+    const LeanBound bound(m);
+    const LeanCell* program = lean.cells.data();
+    const u32* first = lean.first.data();
+    const u8* reads_derived = lean.derived.data();
+    const u64* zeros = lean.zeros.data();
+    const u8* present = m.lean_present.data();
+    u64* collection_run = m.collection_run.data();
+    u64* collection_base = m.collection_base.data();
+    const i32* const* fields_in = m.lean_fields_in.data();
+    i32* const* fields_out = m.lean_fields_out.data();
+    const SpecCall& call = p.call;
+    const u32 num_collections = call.num_collections;
+    const i32* task_ids = p.in.task_ids;
+    const rl::StateBatchView states = p.in.states;
+    I* entity_offsets = static_cast<I*>(b.entity_offsets);
+    I* relation_counts = out.relation_counts;
+    I* relation_args = out.relation_args;
+    const u64 graphs = p.graphs;
+    LeanGraph x{bound.sources, bound.items, bound.rows, nullptr, &call, 0, nullptr, nullptr, 0, collection_base};
     InstanceViews views(p.view);
     const u32 R = p.R;
     const u32* counts = m.cell_counts.data();
     // fills graph g and moves past its counts
-    const auto fill = [&]<bool RelationMajor>(u64 g)
+    // the relation-major layout with few relations: the running position of each relation (cursors) gives the offsets
+    // of each graph's segments as it is filled; with more, a tile of graphs is scanned relation by relation first
+    m.run_tuples = m.start_tuples;
+    m.run_args = m.start_args;
+    u64* run_tuples = m.run_tuples.data();
+    u64* run_args = m.run_args.data();
+    // fills graph g in layout L (k_graph_major, k_tiles, k_cursors) and moves past its counts
+    const auto fill = [&]<u32 L> [[gnu::always_inline]] (u64 g)
     {
-        const u32 instance = p.instance_of(g);
+        const u32 instance = task_ids ? static_cast<u32>(task_ids[g]) : 0u;
         const InstanceView& v = views.of(instance);
-        const CustomTotals& sizes = m.custom_totals[g - lo];
-        const u64* atoms = p.in.states.row(g);
-        const u64* derived = lean.derived[instance] ? p.derived_of(g, v) : nullptr;
         entity_offsets[g] = static_cast<I>(entity);
-        b.task_ids[g] = p.in.task_ids ? p.in.task_ids[g] : 0;
+        b.task_ids[g] = task_ids ? task_ids[g] : 0;
         out.num_objects[g] = static_cast<I>(v.num_objects);
-        if (out.goal_complete)
-            out.goal_complete[g] = static_cast<u8>(goal_is_complete(v, RowInput{atoms, derived}));
-        if (out.target_offsets)
-            out.target_offsets[g] = static_cast<I>(target);
         fill_objects<I>(0, v.num_objects, entity, out);
-        I* relation_counts = out.relation_counts ? out.relation_counts + g * R : nullptr;
-        I* offsets = out.relation_offsets + g * R;
-        I* arg_offsets = out.relation_arg_offsets + g * R;
+        I* graph_counts = relation_counts ? relation_counts + g * R : nullptr;
+        // the offsets of segment (r, g) at offsets[r * step]
+        const u64 step = L == k_cursors ? graphs : 1u;
+        I* offsets = out.relation_offsets + (L == k_cursors ? g : g * R);
+        I* arg_offsets = out.relation_arg_offsets + (L == k_cursors ? g : g * R);
         u32 r = 0;
         u64 tuples = tuple, args = arg;  // graph-major: the next cell's first tuple and argument
         // the segments from r up to `relation` are empty
@@ -656,33 +767,41 @@ void fill_lean_range(const FlatPass& p, const FlatBuffers& b, const CollectionOu
         {
             for (; r < relation; ++r)
             {
-                if constexpr (!RelationMajor)
+                if constexpr (L == k_graph_major)
                 {
                     offsets[r] = static_cast<I>(tuples);
                     arg_offsets[r] = static_cast<I>(args);
                 }
-                if (relation_counts)
-                    relation_counts[r] = static_cast<I>(0);
+                else if constexpr (L == k_cursors)
+                {
+                    offsets[r * step] = static_cast<I>(run_tuples[r]);
+                    arg_offsets[r * step] = static_cast<I>(run_args[r]);
+                }
+                if (graph_counts)
+                    graph_counts[r] = static_cast<I>(0);
             }
         };
-        if (!sizes.present)
-            for (u32 k = 0; k < p.call.num_collections; ++k)
-                collections[k].offsets[g] = static_cast<I>(m.collection_run[k]);
+        u64 next = entity + v.num_objects;  // the graph's collections follow its objects
+        if (!present[g - lo])
+            for (u32 k = 0; k < num_collections; ++k)
+                collections[k].offsets[g] = static_cast<I>(collection_run[k]);
         else
         {
-            if (p.call.num_collections)
+            bound.bind(g);
+            if (num_collections)
+                next = fill_lean_collections<I>(call, bound.items, collection_run, collection_base, fields_in,
+                                                fields_out, g, next, collections, out.entity_role, out.entity_ref);
+            if (lean.reads_sources)
             {
-                (void)bind_lean_items(p.call, m, g);
-                fill_lean_collections<I>(p.call, m, g, entity + v.num_objects, collections, out);
+                x.atoms = states.row(g);
+                x.derived = reads_derived[instance] ? p.derived_of(g, v) : nullptr;
+                bound.bind_sources(x.atoms, x.derived, zeros, g);
             }
-            bind_lean_sources(p.call, m, atoms, derived, lean.zeros.data(), g);
             x.v = &v;
             x.g = g;
-            x.atoms = atoms;
-            x.derived = derived;
             x.entity_base = entity;
-            const LeanCell* cells = lean.cells.data() + lean.first[instance];
-            const u32 count = lean.first[instance + 1] - lean.first[instance];
+            const LeanCell* cells = program + first[instance];
+            const u32 count = first[instance + 1] - first[instance];
             for (u32 i = 0; i < count; ++i)
             {
                 const u32 n = counts[i];
@@ -691,21 +810,30 @@ void fill_lean_range(const FlatPass& p, const FlatBuffers& b, const CollectionOu
                 const LeanCell& c = cells[i];
                 gap(c.relation);
                 I* dst;
-                if constexpr (RelationMajor)
-                    dst = out.relation_args +
-                          static_cast<u64>(out.relation_arg_offsets[static_cast<u64>(c.relation) * p.graphs + g]);
+                if constexpr (L == k_tiles)
+                    dst = relation_args +
+                          static_cast<u64>(out.relation_arg_offsets[static_cast<u64>(c.relation) * graphs + g]);
+                else if constexpr (L == k_cursors)
+                {
+                    const u32 rc = c.relation;
+                    offsets[rc * step] = static_cast<I>(run_tuples[rc]);
+                    arg_offsets[rc * step] = static_cast<I>(run_args[rc]);
+                    dst = relation_args + run_args[rc];
+                    run_tuples[rc] += n;
+                    run_args[rc] += static_cast<u64>(n) * c.arity;
+                }
                 else
                 {
                     offsets[c.relation] = static_cast<I>(tuples);
                     arg_offsets[c.relation] = static_cast<I>(args);
-                    dst = out.relation_args + args;
+                    dst = relation_args + args;
                 }
                 if constexpr (std::is_same_v<I, i32>)
                     c.fill32(c, x, n, dst);
                 else
                     c.fill64(c, x, n, dst);
-                if (relation_counts)
-                    relation_counts[c.relation] = static_cast<I>(n);
+                if (graph_counts)
+                    graph_counts[c.relation] = static_cast<I>(n);
                 tuples += n;
                 args += static_cast<u64>(n) * c.arity;
                 r = c.relation + 1u;
@@ -713,59 +841,63 @@ void fill_lean_range(const FlatPass& p, const FlatBuffers& b, const CollectionOu
             counts += count;
         }
         gap(R);
-        entity += v.num_objects + sizes.entities;
-        tuple += sizes.tuples;
-        arg += sizes.args;
+        entity = next;
+        tuple = tuples;
+        arg = args;
     };
     if (!p.relation_major)
     {
         for (u64 g = lo; g < hi; ++g)
-            fill.template operator()<false>(g);
+            fill.template operator()<k_graph_major>(g);
         return;
     }
-    m.run_tuples = m.start_tuples;
-    m.run_args = m.start_args;
-    m.tile_counts.resize(R * k_scan_tile);
-    for (u64 first = lo; first < hi; first += k_scan_tile)
+    if (R <= k_cursor_relations)
     {
-        const u64 width = std::min(k_scan_tile, hi - first);
+        for (u64 g = lo; g < hi; ++g)
+            fill.template operator()<k_cursors>(g);
+        return;
+    }
+    m.tile_counts.resize(R * k_scan_tile);
+    for (u64 tile = lo; tile < hi; tile += k_scan_tile)
+    {
+        const u64 tile_width = std::min(k_scan_tile, hi - tile);
         // the tile's counts, relation by relation (a relation without a cell in a graph has count 0): the first
-        // `width` of each relation's run
+        // `tile_width` of each relation's run
         for (u32 r = 0; r < R; ++r)
-            std::fill_n(m.tile_counts.data() + r * k_scan_tile, width, 0u);
+            std::fill_n(m.tile_counts.data() + r * k_scan_tile, tile_width, 0u);
         const u32* next = counts;
-        for (u64 j = 0; j < width; ++j)
+        for (u64 j = 0; j < tile_width; ++j)
         {
-            if (!m.custom_totals[first + j - lo].present)
+            if (!present[tile + j - lo])
                 continue;
-            const u32 instance = p.instance_of(first + j);
-            const LeanCell* cells = lean.cells.data() + lean.first[instance];
-            const u32 count = lean.first[instance + 1] - lean.first[instance];
+            const u32 instance = p.instance_of(tile + j);
+            const LeanCell* cells = program + first[instance];
+            const u32 count = first[instance + 1] - first[instance];
             for (u32 i = 0; i < count; ++i)
                 m.tile_counts[cells[i].relation * k_scan_tile + j] = next[i];
             next += count;
         }
-        // the exclusive scan in segment order r * G + g, written in runs of `width` per relation
+        // the exclusive scan in segment order r * G + g, written in runs of `tile_width` per relation
         for (u32 r = 0; r < R; ++r)
         {
-            I* offsets = out.relation_offsets + r * p.graphs + first;
-            I* arg_offsets = out.relation_arg_offsets + r * p.graphs + first;
-            const u32* tile = m.tile_counts.data() + r * k_scan_tile;
+            I* offsets = out.relation_offsets + r * graphs + tile;
+            I* arg_offsets = out.relation_arg_offsets + r * graphs + tile;
+            const u32* run = m.tile_counts.data() + r * k_scan_tile;
             const u64 arity = p.s.arity[r];
-            u64 tuples = m.run_tuples[r];
-            u64 args = m.run_args[r];
-            for (u64 j = 0; j < width; ++j)
+            u64 tuples = run_tuples[r];
+            u64 args = run_args[r];
+            for (u64 j = 0; j < tile_width; ++j)
             {
                 offsets[j] = static_cast<I>(tuples);
                 arg_offsets[j] = static_cast<I>(args);
-                tuples += tile[j];
-                args += tile[j] * arity;
+                tuples += run[j];
+                args += run[j] * arity;
             }
-            m.run_tuples[r] = tuples;
-            m.run_args[r] = args;
+            run_tuples[r] = tuples;
+            run_args[r] = args;
         }
-        for (u64 j = 0; j < width; ++j)
-            fill.template operator()<true>(first + j);
+        for (u64 j = 0; j < tile_width; ++j)
+            fill.template operator()<k_tiles>(tile + j);
     }
 }
 
@@ -835,6 +967,7 @@ bool LeanSingle::count()
         const InputView& in = call.inputs[k];
         m_sources[k_words_input + k] = zeros;
         m_items[k] = 0;
+        m_rows[k] = in.kind == k_input_rows ? in.objects : nullptr;
         if (in.kind == k_input_words)
         {
             if (!in.words)
@@ -889,11 +1022,11 @@ bool LeanSingle::count()
             m_s.single_counts.resize(cells);
             m_counts = m_s.single_counts.data();
         }
-        const LeanGraph x{m_sources, m_items, &v, &call, 0, m_atoms, m_derived, 0, nullptr};
+        const LeanGraph x{m_sources, m_items, m_rows, &v, &call, 0, m_atoms, m_derived, 0, nullptr};
         const LeanCell* c = m_lean.cells.data() + first;
         for (u32 i = 0; i < cells; ++i)
         {
-            const u32 n = c[i].count(c[i], x);
+            const u32 n = count_cell(c[i], x);
             m_counts[i] = n;
             tuples += n;
             args += static_cast<u64>(n) * c[i].arity;
@@ -986,7 +1119,7 @@ void LeanSingle::fill(const FlatBuffers& b) const
     };
     if (m_present)
     {
-        const LeanGraph x{m_sources, m_items, &v, &call, 0, m_atoms, m_derived, 0, collection_base};
+        const LeanGraph x{m_sources, m_items, m_rows, &v, &call, 0, m_atoms, m_derived, 0, collection_base};
         const u32 first = m_lean.first[m_instance], cells = m_lean.first[m_instance + 1] - first;
         const LeanCell* c = m_lean.cells.data() + first;
         for (u32 i = 0; i < cells; ++i)
