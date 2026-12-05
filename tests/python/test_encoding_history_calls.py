@@ -124,22 +124,21 @@ def torch_operands(torch, encoder, batch, device):
                           inputs=tensors(torch, batch.inputs, device))
 
 
-@pytest.mark.parametrize("compiled", [False, pytest.param(True, marks=[pytest.mark.needs_gil,
-                                                                       pytest.mark.torch_compile])],
-                         ids=["eager", "compiled"])
+@pytest.mark.parametrize("mode", ["eager", pytest.param("fake", marks=pytest.mark.needs_gil),
+                                  pytest.param("compiled", marks=[pytest.mark.needs_gil, pytest.mark.torch_compile])])
 @pytest.mark.parametrize("kind, dev", cases())
-def test_the_torch_operator_of_history_declarations_equals_the_cpu_executor(kind, dev, compiled, declared_history):
-    """The eager entry point and the registered op compiled into one graph; fake tensors give the results' shapes."""
+def test_the_torch_operator_of_history_declarations_equals_the_cpu_executor(kind, dev, mode, declared_history):
+    """The eager entry point, with fake tensors giving the results' shapes ("fake"), and the registered op compiled
+    into one graph."""
     torch = pytest.importorskip("torch")
     rt = pytest.importorskip("mymyr.rl.torch")
-    from torch._subclasses.fake_tensor import FakeTensorMode
-
     from mymyr.encoding import DeviceFlatBatch
 
     device = torch.device("cuda", 0) if dev == "cuda" else torch.device("cpu")
     encoder = make(kind, layout="relation", index_dtype="int64")
     handle = rt.register(encoder)
     caps = capacities(encoder, kind)
+    compiled = mode == "compiled"
     if compiled:
         torch._dynamo.reset()
         call = torch.compile(lambda ops: torch.ops.mymyr.encode_flat_v2(handle, ops, caps), fullgraph=True,
@@ -153,10 +152,12 @@ def test_the_torch_operator_of_history_declarations_equals_the_cpu_executor(kind
             out = call(ops)
             assert all(t.device == device for t in out)
             same(DeviceFlatBatch.from_call(encoder, out, caps[0]), batch.host(encoder), (kind, k))
-            if not compiled:
-                with FakeTensorMode() as mode:
+            if mode == "fake":
+                from torch._subclasses.fake_tensor import FakeTensorMode
+
+                with FakeTensorMode() as fake_mode:
                     fake = torch.ops.mymyr.encode_flat_v2(
-                        handle, [None if t is None else mode.from_tensor(t) for t in ops], caps)
+                        handle, [None if t is None else fake_mode.from_tensor(t) for t in ops], caps)
                 assert [(t.shape, t.dtype) for t in fake] == [(t.shape, t.dtype) for t in out]
     finally:
         rt.unregister(handle)
