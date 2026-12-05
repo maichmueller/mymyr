@@ -1428,13 +1428,15 @@ MYMYR_HD void fill_graph_custom(const Group& grp, const InstanceView& v, const R
     constexpr bool solo = std::is_same_v<Group, SoloGroup>;
     const u32 lane = grp.lane(), lanes = grp.size();
     // the virtual entities follow the ranks of the predicates over both kinds of cells
-    FillCursor cursor;
-    if constexpr (solo)
-        cursor = begin_graph<I, Layered>(v, in, g, entity_base, totals, out, target_base, native_counts, nullptr,
-                                         history_base);
-    else
-        cursor = begin_graph_group<I, Layered>(grp, v, in, g, entity_base, totals, out, target_base, native_counts,
-                                               nullptr, history_base);
+    FillCursor cursor = [&]
+    {
+        if constexpr (solo)
+            return begin_graph<I, Layered>(v, in, g, entity_base, totals, out, target_base, native_counts, nullptr,
+                                           history_base);
+        else
+            return begin_graph_group<I, Layered>(grp, v, in, g, entity_base, totals, out, target_base, native_counts,
+                                                 nullptr, history_base);
+    }();
     if (has_virtual_nodes(v) && virtual_scratch)
     {
         grp.sync();

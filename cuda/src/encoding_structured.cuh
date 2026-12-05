@@ -401,8 +401,9 @@ __global__ void custom_count_kernel(const EncodeParams params, const __grid_cons
 
 /// The fill of the structured kernels: the sizes (with the rows a live launch's ring dropped before it), the tails, and
 /// the graphs. `Custom`: a custom launch, whose graphs are written with their custom cells in one traversal in
-/// relation order (encoding::detail::fill_graph_custom) by a group of `Lanes` lanes (p.structured_lanes) and whose
-/// collections' entities, arrays and size words are written beside; any other graph is written by one lane.
+/// relation order (encoding::detail::fill_graph_custom) by a group of `Lanes` lanes (p.structured_lanes; never with
+/// expansion rows) or by the first of its lanes (Lanes 1), and whose collections' entities, arrays and size words are
+/// written beside; any other graph is written by its first lane.
 template<class I, bool Custom, u32 Lanes = 1>
 __device__ __forceinline__ void structured_fill(const EncodeParams& p, const CustomFixed* c, const CustomCall<I>* custom,
                                                 u64 collection_at, unsigned char* shared_bytes)
@@ -464,7 +465,7 @@ __device__ __forceinline__ void structured_fill(const EncodeParams& p, const Cus
         }
     const u32 lanes = p.structured_lanes;
     const bool first_lane = threadIdx.x % lanes == 0;
-    if (!Custom && !first_lane)
+    if ((!Custom || Lanes == 1) && !first_lane)
         return;
     const u64 gi = (u64(blockIdx.x) * k_block + threadIdx.x) / lanes;
     if (gi >= G)
@@ -501,29 +502,18 @@ __device__ __forceinline__ void structured_fill(const EncodeParams& p, const Cus
         // the graph's native entities, before its collections' and own targets (the entity row counts all of them)
         t.entities = totals.get(g + 1) - entity - own.entities;
         const u64 history = p.history_at ? totals.get(p.history_at + g) - totals.get(p.history_at) : 0;
-        const auto fill = [&](const auto& grp)
-        {
-            if (p.relation_major)
-                ed::fill_graph_custom<I, true, true>(grp, r.v, r.in, custom->call, r.instance, g, r.source, 0, 0,
-                                                     entity, t, out, custom->collections, collection_positions,
-                                                     collection_base, target, rank, counts, custom_counts, history,
-                                                     positions);
-            else
-                ed::fill_graph_custom<I, true, false>(grp, r.v, r.in, custom->call, r.instance, g, r.source, tuple, arg,
-                                                      entity, t, out, custom->collections, collection_positions,
-                                                      collection_base, target, rank, counts, custom_counts, history,
-                                                      ed::ArrayArgPositions<I>{out});
-        };
-        // a graph with expansion rows is written by its first lane
-        if constexpr (Lanes > 1)
-        {
-            if (!r.in.actions.schema)
-                fill(LaneGroup<Lanes>{});
-            else if (first_lane)
-                fill(ed::SoloGroup{});
-        }
+        // direct calls: a generic lambda around them keeps the frames of both layouts apart (twice the stack)
+        using Group = std::conditional_t<(Lanes > 1), LaneGroup<Lanes>, ed::SoloGroup>;
+        if (p.relation_major)
+            ed::fill_graph_custom<I, true, true>(Group{}, r.v, r.in, custom->call, r.instance, g, r.source, 0, 0,
+                                                 entity, t, out, custom->collections, collection_positions,
+                                                 collection_base, target, rank, counts, custom_counts, history,
+                                                 positions);
         else
-            fill(ed::SoloGroup{});
+            ed::fill_graph_custom<I, true, false>(Group{}, r.v, r.in, custom->call, r.instance, g, r.source, tuple,
+                                                  arg, entity, t, out, custom->collections, collection_positions,
+                                                  collection_base, target, rank, counts, custom_counts, history,
+                                                  ed::ArrayArgPositions<I>{out});
         return;
     }
     if (!p.horizon_mode)

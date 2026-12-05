@@ -1396,15 +1396,15 @@ cudaError_t launch_fills(const EncodeParams& p, const LaunchShape& shape, cudaSt
                                  : (p.index64 ? static_shared(structured_fill_kernel<i64>)
                                               : static_shared(structured_fill_kernel<i32>));
         q.structured_lanes = structured_lanes_for(p, views + table + fixed);
-        // a custom graph is written by the launch's lanes, or a group as large as its scratch needs
-        if (custom)
-            q.structured_lanes = q.structured_lanes > k_custom_lanes ? k_warp
-                                 : q.structured_lanes > 1          ? k_custom_lanes
-                                                                   : shape.custom_lanes;
+        // a custom graph is written by its first lane (the others space the graphs for their scratch), or by a group
+        // of its lanes, at least k_custom_lanes of them; a graph with expansion rows by one lane
+        const bool group = custom && shape.custom_lanes > 1 && !p.actions.offsets;
+        if (group)
+            q.structured_lanes = q.structured_lanes > k_custom_lanes ? k_warp : k_custom_lanes;
         const u32 blocks = std::max<u32>(1, blocks_for(p.graphs * q.structured_lanes));
         const u64 shared = views + fill_shared_bytes(p.context.num_virtual, p.context.num_relations,
                                                      q.structured_lanes, p.relation_major);
-        if (custom && q.structured_lanes == 1)
+        if (custom && !group)
             p.index64 ? custom_fill_kernel<i64, 1><<<blocks, k_block, shared, stream>>>(q, *custom)
                       : custom_fill_kernel<i32, 1><<<blocks, k_block, shared, stream>>>(q, *custom);
         else if (custom && q.structured_lanes == k_custom_lanes)
