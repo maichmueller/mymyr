@@ -1,8 +1,8 @@
 """The framework calls of history declarations, byte for byte against the eager CPU executor (encode with capacities):
-an event log declared with the recipe of the history relations (signed masks and tagged bindings per item) and a
-preset's history run as declarations, through the torch operator mymyr::encode_flat_v2 (eager, on fake tensors,
-compiled into one graph, replayed from a CUDA graph after its arrays change in place) and through JAX (jit, lax.scan
-and vmap), on the CPU and, with a visible GPU, on CUDA.
+an event log declared with the recipe of the history relations (signed masks and tagged bindings per item), on the
+CPU and on CUDA, and a preset's history on CUDA, where the device encoders run it as declarations, through the torch
+operator mymyr::encode_flat_v2 (eager, on fake tensors, compiled into one graph, replayed from a CUDA graph after its
+arrays change in place), through JAX (jit, lax.scan and vmap) and in the rollouts of the CUDA environments.
 
     env CUDA_VISIBLE_DEVICES=0 JAX_PLATFORMS=cuda,cpu XLA_PYTHON_CLIENT_PREALLOCATE=false \\
         .venv-rl/bin/python -m pytest tests/python/test_encoding_history_calls.py
@@ -17,6 +17,8 @@ from mymyr._core import _encoding
 from mymyr.encoding import EncodingSpec, FlatRelationEncoder, _call
 
 from test_encoding_events import OPTIONS, declare, events_of, walked
+from test_rl_inputs import table  # noqa: F401
+from test_rl_inputs_compiled import assert_padded, jax_or_skip, on_host, words64
 
 CAPS = {"entities": 400, "args": 4000, "targets": 400, "history": 64, "collections": {"moment": 32}}
 WALKS = ((5, (4, 0, 2, 6)), (7, (5, 3, 6, 1)), (9, (2, 6, 6, 3)))
@@ -28,14 +30,18 @@ def gpu_visible():
 
 @pytest.fixture
 def declared_history():
-    """The presets' history runs as declarations while the test runs (the choice is read when an encoding context
-    is made)."""
+    """Where a build has a process-wide choice of how a preset's history runs, the test selects declarations (read
+    when an encoding context is made); the device encoders of a preset declare its history either way."""
+    choose = getattr(_encoding, "_set_history_execution", None)
+    if choose is None:
+        yield
+        return
     before = _encoding._history_execution()
-    _encoding._set_history_execution("declarations")
+    choose("declarations")
     try:
         yield
     finally:
-        _encoding._set_history_execution(before)
+        choose(before)
 
 
 def events_encoder(source, **options):
@@ -89,9 +95,14 @@ def same(got, want, where=None):
 # ------------------------------------------------------------------------------------------------ torch
 
 
-def torch_devices():
-    return ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not gpu_visible(), reason="no visible CUDA device "
-                                                                                           "(set CUDA_VISIBLE_DEVICES)"))]
+NO_GPU = pytest.mark.skipif(not gpu_visible(), reason="no visible CUDA device (set CUDA_VISIBLE_DEVICES)")
+
+
+def cases(gpu="cuda"):
+    """The event log on the CPU and on CUDA, the preset on CUDA (on the host a preset's history runs its own cells)."""
+    return [pytest.param("events", "cpu", id="events-cpu"),
+            pytest.param("events", gpu, marks=NO_GPU, id=f"events-{gpu}"),
+            pytest.param("preset", gpu, marks=NO_GPU, id=f"preset-{gpu}")]
 
 
 def tensors(torch, value, device):
@@ -116,8 +127,7 @@ def torch_operands(torch, encoder, batch, device):
 @pytest.mark.parametrize("compiled", [False, pytest.param(True, marks=[pytest.mark.needs_gil,
                                                                        pytest.mark.torch_compile])],
                          ids=["eager", "compiled"])
-@pytest.mark.parametrize("dev", torch_devices())
-@pytest.mark.parametrize("kind", ["events", "preset"])
+@pytest.mark.parametrize("kind, dev", cases())
 def test_the_torch_operator_of_history_declarations_equals_the_cpu_executor(kind, dev, compiled, declared_history):
     """The eager entry point and the registered op compiled into one graph; fake tensors give the results' shapes."""
     torch = pytest.importorskip("torch")
@@ -236,8 +246,7 @@ def halves(value):
     return a.view(np.uint32) if a.dtype == np.uint64 else a
 
 
-@pytest.mark.parametrize("platform", ["cpu", "cuda"])
-@pytest.mark.parametrize("kind", ["events", "preset"])
+@pytest.mark.parametrize("kind, platform", cases())
 def test_jax_jit_scan_and_vmap_of_history_declarations_equal_the_cpu_executor(kind, platform, declared_history):
     jax, device = jax_device(platform)
     import jax.numpy as jnp
@@ -270,3 +279,65 @@ def test_jax_jit_scan_and_vmap_of_history_declarations_equal_the_cpu_executor(ki
             assert {"relation_args", "entity_offsets", "history_dt"} <= compared, (how, sorted(compared))
             if "sizes" in want:
                 assert np.asarray(got.device_sizes[k]).tobytes() == np.ascontiguousarray(want["sizes"]).tobytes(), how
+
+
+# ------------------------------------------------------------------------------------------------ rollouts
+
+ROLLOUT_CAPS = {"entities": 256, "args": 2048, "history": 8}
+
+
+def preset_executor(encoder, states, task_ids, words, n):
+    """The CPU executor's batch of an environment's rows (an environment gives a preset no history steps)."""
+    return encoder.encode(words64(states, words), np.asarray(on_host(task_ids), np.int32),
+                          capacities={"graphs": n, **ROLLOUT_CAPS})
+
+
+def test_cuda_torch_rollouts_of_a_history_preset_equal_the_cpu_executor(table, declared_history):
+    """Eager steps and a captured rollout of the CUDA BatchedEnv observe the preset through its declared history."""
+    torch = pytest.importorskip("torch")
+    rt = pytest.importorskip("mymyr.rl.torch")
+    if not gpu_visible() or not torch.cuda.is_available():
+        pytest.skip("no visible CUDA device (set CUDA_VISIBLE_DEVICES)")
+    n, K = 6, 3
+    encoder = FlatRelationEncoder(table, history=True, history_actions=True)
+    ids = np.arange(n, dtype=np.int32) % len(table)
+    eager, captured = [rt.BatchedEnv(table, n, device=torch.device("cuda", 0), seed=3, sampler=None, max_steps=5,
+                                     observation=encoder, obs_capacities=ROLLOUT_CAPS, task_ids=ids)
+                       for _ in range(2)]
+    policy = lambda env: torch.remainder(env.draws, 5) - 1  # noqa: E731
+    rollout = captured.capture(K, policy, final=True)
+    for replay in range(2):
+        want = []
+        for k in range(K):
+            before = eager.task_ids.clone()
+            r = eager.step(policy(eager), final=True)
+            assert_padded(r.obs, preset_executor(encoder, r.states, r.task_ids, eager.words, n), (replay, k))
+            assert_padded(r.final_obs, preset_executor(encoder, r.final_states, before, eager.words, n),
+                          (replay, k, "final"))
+            want.append(r.obs.as_dict("numpy"))
+        out = rollout.replay()
+        torch.cuda.synchronize()
+        for k, ref in enumerate(want):
+            got = out.obs[k].as_dict("numpy")
+            for key, value in ref.items():
+                if np.ndim(value):
+                    assert np.asarray(got[key]).tobytes() == np.asarray(value).tobytes(), (replay, k, key)
+
+
+def test_cuda_jax_rollouts_of_a_history_preset_equal_the_cpu_executor(table, declared_history):
+    if not gpu_visible():
+        pytest.skip("no visible CUDA device (set CUDA_VISIBLE_DEVICES)")
+    jax, rj = jax_or_skip("cuda")
+    import jax.numpy as jnp
+
+    n = 6
+    encoder = FlatRelationEncoder(table, history=True, history_actions=True)
+    env = rj.Env(table, device="cuda", sampler=None, max_steps=5, observation=encoder, obs_capacities=ROLLOUT_CAPS)
+    state, obs = env.reset(jax.random.key(2), jnp.arange(n, dtype=jnp.int32) % len(table))
+    step = jax.jit(env.step)
+    for t in range(6):
+        before = state
+        state, obs, _, _, _, info = step(jax.random.key(t), state)
+        assert_padded(obs.encoding, preset_executor(encoder, obs.state, obs.task_id, env.words, n), ("obs", t))
+        assert_padded(info["final_obs"], preset_executor(encoder, info["final_state"], before.task_id, env.words, n),
+                      ("final", t))
