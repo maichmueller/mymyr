@@ -7,7 +7,7 @@
 // beside the states (state words aligned with the row's task, bounded lists of object rows, sequences of steps with
 // int32 fields) and the views over them (aligned mask differences and intersections, the retained items of a sequence
 // and pairs of its positions). Relations name a source and the slots of each tuple: objects of the source's items and
-// entities of declared collections. EncodingSpec::from_legacy(options) is the definition of the built-in catalog that the
+// entities of declared collections. EncodingSpec::preset(options) is the definition of the built-in catalog that the
 // options give; declarations added to it extend that catalog.
 //
 //     EncodingSpec spec;
@@ -74,10 +74,9 @@ enum class FieldType : u8
     TaggedBinding,
 };
 
-/// The operators of a normalized definition: how the items of a relation's source are extracted. Further sources are
-/// further operators, each with its operands in SpecProgram::Operator and its own canonical form: the positive or
-/// negative literals of a step's signed masks, the action of a step's tagged binding, and the complement of a mask
-/// within a declared slot range.
+/// The operators of a normalized definition: how the items of a relation's source are extracted, each with its operands
+/// in SpecProgram::Operator and its own canonical form. A further source (such as the complement of a mask within a
+/// declared slot range) would be a further operator.
 enum class SpecOp : u8
 {
     StateFacts,    // the facts of a predicate: the set bits of the row's fluent or derived slots, or the instance's
@@ -287,7 +286,7 @@ struct SpecProgram
     u64 fingerprint = 0;
 
     /// Whether the program is a preset without declarations: binding it gives the preset's built-in schema.
-    [[nodiscard]] bool legacy() const noexcept
+    [[nodiscard]] bool is_preset() const noexcept
     {
         return preset && inputs.empty() && collections.empty() && relations.empty();
     }
@@ -363,11 +362,9 @@ public:
     [[nodiscard]] const std::string& key() const;
     /// The definition of the handle.
     [[nodiscard]] EncodingSpec spec() const;
-    /// Whether two handles are the same node of the same definition.
-    [[nodiscard]] friend bool operator==(const SpecHandle& a, const SpecHandle& b) noexcept
-    {
-        return a.m_state == b.m_state && a.m_node == b.m_node;
-    }
+    /// Whether two handles are the same declaration: the same node of one definition, or the declarations of the same
+    /// kind and key of two equal definitions (EncodingSpec's operator==), such as a definition and its restored copy.
+    friend bool operator==(const SpecHandle& a, const SpecHandle& b) noexcept;
 
 protected:
     SpecHandle() = default;
@@ -711,7 +708,7 @@ public:
     /// gives for the options (same relations, ids and fingerprint). Throws std::invalid_argument for invalid options,
     /// a horizon (a horizon has no definition form), and physical options that differ from their defaults (they are
     /// the encoder's: see PhysicalOptions).
-    [[nodiscard]] static EncodingSpec from_legacy(const FlatOptions& options);
+    [[nodiscard]] static EncodingSpec preset(const FlatOptions& options);
     /// The definition that `canonical` (SpecProgram::canonical) serializes, frozen. Throws std::invalid_argument for a
     /// malformed text, another format version and a definition that the builder would refuse (including cyclic or
     /// dangling references).
@@ -783,11 +780,10 @@ public:
     template<class H>
     [[nodiscard]] H typed(const SpecHandle& handle) const;
 
-    /// Whether two specs are the same definition (not merely equal ones: compare fingerprints for that).
-    [[nodiscard]] friend bool operator==(const EncodingSpec& a, const EncodingSpec& b) noexcept
-    {
-        return a.m_state == b.m_state;
-    }
+    /// Whether two specs are equal definitions: the same definition, or two frozen ones with the same canonical form
+    /// (and so the same fingerprint), such as a definition and its copy restored from its canonical form. A definition
+    /// that is not frozen equals only itself; comparing freezes nothing.
+    friend bool operator==(const EncodingSpec& a, const EncodingSpec& b) noexcept;
 
 private:
     explicit EncodingSpec(std::shared_ptr<detail::SpecState> state) : m_state(std::move(state)) {}

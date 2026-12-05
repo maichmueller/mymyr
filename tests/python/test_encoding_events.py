@@ -77,9 +77,45 @@ def same_arrays(a, b):
         assert np.asarray(a[key]).dtype == np.asarray(b[key]).dtype, key
 
 
+def test_a_recipe_written_out_takes_its_names_from_event_names():
+    """EventNames.literal and EventNames.action give the name templates of event_relations: the recipe written out with
+    the names of EventNames.history() or of a caller's EventNames declares the definition event_relations declares."""
+    source = fixtures.task("blocks__probBLOCKS-8-0")
+    for event_names, targets in ((EventNames.history(), False), (names(), True)):
+        recipe, by_hand = EncodingSpec(), EncodingSpec()
+        handles = []
+        for spec in (recipe, by_hand):
+            events = spec.input.sequence("events", keep_last=3)
+            moment = spec.entities("moment", each=events, ref=events.source_index)
+            handles.append((events.signed_atom_masks("seen"), events.tagged_bindings("did"), moment))
+        seen, did, moment = handles[0]
+        event_relations(recipe, moment, seen, did, names=event_names, targets=targets)
+        seen, did, moment = handles[1]
+        predicates = by_hand.each_domain_predicate()
+        declared = []
+        for sign in (+1, -1):
+            rows = seen.facts(predicates, sign)
+            declared.append(by_hand.relation(event_names.literal(predicates, sign), each=rows,
+                                             slots=by_hand.slots(moment[rows.item], by_hand.predicate_slots(rows))))
+        actions = by_hand.each_normalized_action_family()
+        rows = did.bindings(actions)
+        declared.append(by_hand.relation(event_names.action(actions), each=rows,
+                                         slots=by_hand.slots(moment[rows.item], by_hand.binding_slots(rows))))
+        if targets:
+            for relation in declared:
+                relation.prepend_tuple_target(event_names.group)
+        assert by_hand.canonical == recipe.canonical and by_hand == recipe
+        schema = FlatRelationEncoder(source, spec=by_hand).schema
+        assert schema.relation_names == FlatRelationEncoder(source, spec=recipe).schema.relation_names
+        assert ("[+]clear[hist]" if event_names.group == "history" else "seen+clear") in schema.relation_names
+    assert isinstance(EventNames.history().literal(predicates, -1), encoding.NameTemplate)
+    with pytest.raises(ValueError, match="a literal's sign is \\+1 or -1, not 0"):
+        EventNames.history().literal(predicates, 0)
+
+
 def test_the_events_are_the_history_under_their_own_names():
     source, rows, history = walked(5, (4, 0, 2, 6))
-    spec = EncodingSpec.from_legacy(**OPTIONS)
+    spec = EncodingSpec.preset(**OPTIONS)
     relations = declare(spec, keep_last=history[0].shape[1])
     encoder = FlatRelationEncoder(source, spec=spec)
     assert relations.action is not None and "seen+clear" in encoder.schema.relation_names
@@ -104,7 +140,7 @@ def test_the_events_are_the_history_under_their_own_names():
 
 def test_a_replay_into_the_batch_follows_a_changed_event_stream():
     source, rows, history = walked(7, (5, 3, 6))
-    spec = EncodingSpec.from_legacy(**OPTIONS)
+    spec = EncodingSpec.preset(**OPTIONS)
     declare(spec, keep_last=4)
     encoder = FlatRelationEncoder(source, spec=spec)
     events = events_of(history)
@@ -170,7 +206,7 @@ def same_call(got, want):
 @pytest.mark.parametrize("layout,index", [("graph", "int32"), ("relation", "int64")])
 def test_the_call_of_the_events_takes_their_masks_and_bindings_as_operands_and_equals_the_executor(layout, index):
     source, rows, history = walked(5, (4, 0, 2, 6))
-    spec = EncodingSpec.from_legacy(**OPTIONS)
+    spec = EncodingSpec.preset(**OPTIONS)
     declare(spec, keep_last=3)
     encoder = FlatRelationEncoder(source, spec=spec, layout=layout, index_dtype=index)
     operands = {op["name"]: op for op in encoder.signature["operands"]}
@@ -214,7 +250,7 @@ def test_a_jitted_jax_encode_of_the_events_equals_the_executor(platform):
     except RuntimeError:
         pytest.skip(f"no {platform} device for JAX")
     source, rows, history = walked(5, (4, 0, 2, 6))
-    spec = EncodingSpec.from_legacy(**OPTIONS)
+    spec = EncodingSpec.preset(**OPTIONS)
     declare(spec, keep_last=3)
     encoder = FlatRelationEncoder(source, spec=spec)
     caps = {"graphs": len(rows), "entities": 400, "args": 4000, "targets": 400, "history": 64,
@@ -296,7 +332,7 @@ def poison(events):
 
 def test_streams_own_the_events_of_their_rows_and_capture_rings_in_logical_order():
     source, rows, history = walked(9, (5, 0, 3, 6, 2))
-    spec = EncodingSpec.from_legacy(**OPTIONS)
+    spec = EncodingSpec.preset(**OPTIONS)
     declare(spec, keep_last=4)
     encoder = FlatRelationEncoder(source, spec=spec)
     events = events_of(history)

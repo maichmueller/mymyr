@@ -215,8 +215,8 @@ def test_randomized_batches_match_the_oracle(table, physical, seed):
 
 
 def test_the_relations_of_a_preset_keep_their_tuples_beside_the_definitions(table):
-    from_legacy = EncodingSpec.from_legacy(goal_derivations=())
-    spec, h = definition(from_legacy)
+    preset = EncodingSpec.preset(goal_derivations=())
+    spec, h = definition(preset)
     custom = FlatRelationEncoder(table, spec=spec)
     native = FlatRelationEncoder(table, goal_derivations=())
     width = table.words

@@ -275,7 +275,7 @@ TEST(EncodingSpec, TheProgramSeparatesTheOutputOrderFromTheDependencies)
 
 TEST(EncodingSpec, TheCanonicalFormRoundTripsAndRestoresTheHandles)
 {
-    const Example e = worked_example(EncodingSpec::from_legacy(no_goals()));
+    const Example e = worked_example(EncodingSpec::preset(no_goals()));
     const std::string& text = e.spec.program()->canonical;
     const EncodingSpec restored = EncodingSpec::from_canonical(text);
     EXPECT_TRUE(restored.frozen());
@@ -283,6 +283,24 @@ TEST(EncodingSpec, TheCanonicalFormRoundTripsAndRestoresTheHandles)
     EXPECT_EQ(restored.fingerprint(), e.spec.fingerprint());
     ASSERT_TRUE(restored.program()->preset.has_value());
     EXPECT_TRUE(restored.program()->preset->goal_derivations.empty());
+
+    // equal definitions, equal handles; an open definition equals only itself
+    EXPECT_TRUE(restored == e.spec);
+    EXPECT_TRUE(restored.relation("next_step") == e.next_step);
+    EXPECT_FALSE(restored.relation("next_step") == e.added_on);
+    EXPECT_TRUE(restored.collection("step") == e.spec.collection("step"));
+    Example open = worked_example(EncodingSpec::preset(no_goals()));
+    EXPECT_TRUE(open.spec == open.spec);
+    EXPECT_FALSE(open.spec == e.spec);
+    EXPECT_FALSE(open.next_step == e.next_step);
+    EXPECT_FALSE(open.spec.frozen());
+    open.spec.freeze();
+    EXPECT_TRUE(open.spec == e.spec);
+    EXPECT_TRUE(open.next_step == restored.relation("next_step"));
+    Example other = worked_example();  // without the preset
+    other.spec.freeze();
+    EXPECT_FALSE(other.spec == e.spec);
+    EXPECT_FALSE(other.next_step == e.next_step);
 
     // handles by name and kind
     const RelationHandle next = restored.relation("next_step");
@@ -340,41 +358,41 @@ TEST(EncodingSpec, AnUneditedPresetBindsToTheSchemaOfItsOptions)
     });
     for (const FlatOptions& o : variants)
     {
-        const auto legacy = EncodingSchema::create(d, o);
-        const EncodingSpec spec = EncodingSpec::from_legacy(logical_options(o));
-        EXPECT_TRUE(spec.program()->legacy());
+        const auto builtin = EncodingSchema::create(d, o);
+        const EncodingSpec spec = EncodingSpec::preset(logical_options(o));
+        EXPECT_TRUE(spec.program()->is_preset());
         const auto bound = EncodingSchema::create(d, spec, physical_options(o));
         EXPECT_FALSE(bound->custom());
-        EXPECT_EQ(bound->fingerprint(), legacy->fingerprint());
-        EXPECT_EQ(names(*bound), names(*legacy));
-        for (u32 id = 0; id < legacy->num_relations(); ++id)
-            EXPECT_EQ(roles(*bound, id), roles(*legacy, id));
+        EXPECT_EQ(bound->fingerprint(), builtin->fingerprint());
+        EXPECT_EQ(names(*bound), names(*builtin));
+        for (u32 id = 0; id < builtin->num_relations(); ++id)
+            EXPECT_EQ(roles(*bound, id), roles(*builtin, id));
         // a restored preset is the same preset
         const auto restored = EncodingSchema::create(d, EncodingSpec::from_canonical(spec.program()->canonical),
                                                      physical_options(o));
-        EXPECT_EQ(restored->fingerprint(), legacy->fingerprint());
+        EXPECT_EQ(restored->fingerprint(), builtin->fingerprint());
     }
     FlatOptions horizon;
     horizon.horizon.mode = HorizonMode::Full;
-    expect_refused([&] { (void)EncodingSpec::from_legacy(horizon); }, "a horizon encoding has no definition form");
+    expect_refused([&] { (void)EncodingSpec::preset(horizon); }, "a horizon encoding has no definition form");
     FlatOptions physical;
     physical.layout = Layout::Relation;
-    expect_refused([&] { (void)EncodingSpec::from_legacy(physical); }, "are options of the encoder");
+    expect_refused([&] { (void)EncodingSpec::preset(physical); }, "are options of the encoder");
 }
 
 TEST(EncodingSchema, ACustomSchemaExtendsItsPresetCatalog)
 {
     const DomainSignature d = blocks();
-    const auto legacy = EncodingSchema::create(d, no_goals());
-    const Example e = worked_example(EncodingSpec::from_legacy(no_goals()));
+    const auto builtin = EncodingSchema::create(d, no_goals());
+    const Example e = worked_example(EncodingSpec::preset(no_goals()));
     const auto schema = EncodingSchema::create(d, e.spec);
     EXPECT_TRUE(schema->custom());
     EXPECT_TRUE(schema->has_preset());
-    EXPECT_NE(schema->fingerprint(), legacy->fingerprint());
+    EXPECT_NE(schema->fingerprint(), builtin->fingerprint());
     const auto all = names(*schema);
     EXPECT_TRUE(std::ranges::is_sorted(all));
-    EXPECT_EQ(all.size(), legacy->num_relations() + 4);
-    for (const std::string& name : names(*legacy))
+    EXPECT_EQ(all.size(), builtin->num_relations() + 4);
+    for (const std::string& name : names(*builtin))
         EXPECT_TRUE(schema->find(name).has_value()) << name;
 
     // the definition's relations by handle and by name
@@ -404,7 +422,7 @@ TEST(EncodingSchema, ACustomSchemaExtendsItsPresetCatalog)
     EXPECT_EQ(schema->relation(next).logical_arity, 0u);
     EXPECT_EQ(schema->relation(next).arity, 2u);
     // the built-in schema keeps its names
-    EXPECT_EQ(legacy->entity_role_names().size(), k_entity_role_names.size());
+    EXPECT_EQ(builtin->entity_role_names().size(), k_entity_role_names.size());
 
     // without a preset the catalog holds the definition's relations alone
     const Example alone = worked_example();
@@ -417,7 +435,7 @@ TEST(EncodingSchema, ACustomSchemaExtendsItsPresetCatalog)
 TEST(EncodingSchema, ReorderedDomainsBindACustomDefinitionToTheSameCatalog)
 {
     const DomainSignature d = blocks();
-    const Example e = worked_example(EncodingSpec::from_legacy(no_goals()));
+    const Example e = worked_example(EncodingSpec::preset(no_goals()));
     const auto reference = EncodingSchema::create(d, e.spec);
     std::mt19937 rng(11);
     for (int round = 0; round < 6; ++round)
@@ -447,7 +465,7 @@ TEST(EncodingSchema, ACustomDefinitionThatDoesNotBindIsRefused)
     const DomainSignature d = blocks();
     const auto bind = [&](auto&& declare, const PhysicalOptions& physical = {})
     {
-        EncodingSpec spec = EncodingSpec::from_legacy(no_goals());
+        EncodingSpec spec = EncodingSpec::preset(no_goals());
         declare(spec);
         return EncodingSchema::create(d, spec, physical);
     };
@@ -493,7 +511,7 @@ TEST(EncodingSchema, ACustomDefinitionThatDoesNotBindIsRefused)
     const Example e = worked_example();
     Example twin = worked_example();
     twin.spec.freeze();  // a handle carries its definition's identity once the definition is frozen
-    const Example changed = worked_example(EncodingSpec::from_legacy(no_goals()));
+    const Example changed = worked_example(EncodingSpec::preset(no_goals()));
     const auto schema = EncodingSchema::create(d, e.spec);
     EXPECT_EQ(schema->find(twin.next_step), schema->find(e.next_step));  // an equal definition: the same identity
     (void)EncodingSchema::create(d, changed.spec);
@@ -523,7 +541,7 @@ TEST(EncodingSchema, RoleCodesOfCollectionsFitAByte)
 TEST(LogicalSignature, TheOperandsAndResultsFollowTheSchemaAndTheDefinition)
 {
     const DomainSignature d = blocks();
-    const Example e = worked_example(EncodingSpec::from_legacy(no_goals()));
+    const Example e = worked_example(EncodingSpec::preset(no_goals()));
     const LogicalSignature s = logical_signature(*EncodingSchema::create(d, e.spec));
     std::vector<std::string> operands, results;
     for (const SignatureArray& a : s.operands)
@@ -555,7 +573,7 @@ TEST(LogicalSignature, TheOperandsAndResultsFollowTheSchemaAndTheDefinition)
         EXPECT_TRUE(s.operands[i].optional && s.operands[i].dtype == "int32") << s.operands[i].name;
     FlatOptions bare = no_goals();
     bare.include_actions = false;
-    const LogicalSignature without = logical_signature(*EncodingSchema::create(d, EncodingSpec::from_legacy(bare)));
+    const LogicalSignature without = logical_signature(*EncodingSchema::create(d, EncodingSpec::preset(bare)));
     EXPECT_EQ(without.operands.size(), 3u);
 
     // shared statics: the static block arrays after the base arrays, their three size words before the size words
@@ -632,7 +650,7 @@ TEST(EncodingSpec, EveryArrayOfACollectionHasANameNoOtherArrayHas)
 TEST(LogicalSignature, ACollectionsResultsAreAtThePositionsItsSignatureGives)
 {
     const DomainSignature d = blocks();
-    EncodingSpec spec = EncodingSpec::from_legacy(no_goals());
+    EncodingSpec spec = EncodingSpec::preset(no_goals());
     const Sequence s1 = spec.sequence("s1", 3);
     const Sequence s2 = spec.sequence("s2", 3);
     const Collection a = spec.entities("a", s1, s1.source_index(), {{"b_x", s1.field("x")}});

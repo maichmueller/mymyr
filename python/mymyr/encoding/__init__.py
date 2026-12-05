@@ -54,7 +54,7 @@ arities, lanes and slot roles, and a fingerprint. It is a function of the domain
 
 EncodingSpec is a relation definition: what an encoding's relations are made of, declared once from typed handles (the
 facts of the encoded state, inputs passed beside the states, and views over them such as mask differences and the
-pairs of a sequence) and bound to a table by ``FlatRelationEncoder(table, spec=spec)``. ``EncodingSpec.from_legacy(
+pairs of a sequence) and bound to a table by ``FlatRelationEncoder(table, spec=spec)``. ``EncodingSpec.preset(
 **options)`` is the catalog of the keyword options; declarations added to it extend that catalog into a custom schema
 (``schema.custom``). ``schema.relation_id(handle)`` maps a relation handle to its id, ``schema.signature`` gives the
 ordered operands and results of an encode call, ``call_signature(encoder, present, ...)`` those of a framework call

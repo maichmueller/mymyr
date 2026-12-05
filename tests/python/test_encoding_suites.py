@@ -98,7 +98,7 @@ def test_inputs_per_row_are_split_by_domain(sets):  # noqa: F811
 
 def suite_definition():
     """A definition that binds to every domain: candidate objects and a trace of steps linked to their successors."""
-    spec = encoding.EncodingSpec.from_legacy(**OPTIONS)
+    spec = encoding.EncodingSpec.preset(**OPTIONS)
     candidates = spec.input.object_rows("candidates", arity=1)
     spec.relation("candidate", each=candidates, slots=candidates.objects)
     trace = spec.input.sequence("trace", keep_last=3)

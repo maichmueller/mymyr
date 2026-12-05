@@ -13,6 +13,7 @@
 #include "mymyr/cuda/encoding.hpp"
 #include "mymyr/encoding/encoder.hpp"
 #include "mymyr/encoding/signature.hpp"
+#include "mymyr/frontend/domain.hpp"
 #include "mymyr/rl/expand.hpp"
 
 #include <gtest/gtest.h>
@@ -639,7 +640,7 @@ PhysicalOptions physical_of(Layout layout, IndexType index)
 
 // ------------------------------------------------------------------------------------------------ randomized rows
 
-/// A definition with native and custom relations interleaved: the legacy relations with goal targets (and with
+/// A definition with native and custom relations interleaved: the preset relations with goal targets (and with
 /// `actions` the action relations and action targets), a relation sorted before them over an optional object-rows
 /// input, one between them over state words, and two after them over a sequence with a collection.
 EncodingSpec interleaved_definition(bool actions = false)
@@ -650,7 +651,7 @@ EncodingSpec interleaved_definition(bool actions = false)
     if (actions)
         options.targets = {TargetSource::Goal, TargetSource::Action};
     options.include_actions = actions;
-    EncodingSpec spec = EncodingSpec::from_legacy(options);
+    EncodingSpec spec = EncodingSpec::preset(options);
     const ObjectRows extra = spec.object_rows("extra", 1, true);
     spec.relation("A_first", extra, extra.objects());
     const StateWords previous = spec.state_words("previous");
@@ -1567,6 +1568,76 @@ TEST(DeviceRelations, DerivedRelationsAreEqualSuppliedOrEvaluatedAndAFluentDefin
             EXPECT_GT(without, with) << "the evaluation of the axioms";
         else
             EXPECT_EQ(without, with) << "an evaluation of the axioms that nothing reads";
+    }
+}
+
+/// An instance of `objects` objects of a domain with one axiom (`q` holds where `p` does).
+TaskPtr gated_task(u32 objects)
+{
+    static const auto domain = frontend::Domain::from_string(
+        "(define (domain gated) (:requirements :strips :derived-predicates) (:predicates (p ?x) (q ?x))"
+        " (:derived (q ?x) (p ?x))"
+        " (:action set :parameters (?x) :precondition (and) :effect (p ?x)))");
+    std::string names;
+    for (u32 i = 0; i < objects; ++i)
+        names += " o" + std::to_string(i);
+    const std::string problem = "(define (problem g" + std::to_string(objects) + ") (:domain gated) (:objects" + names +
+                                ") (:init (p o0)) (:goal (and (q o1))))";
+    return Task::create(*domain->instantiate_string(problem));
+}
+
+TEST(DeviceRelations, ADerivedRelationOfAnInstanceTheDeviceCannotEvaluateTakesTheSuppliedDerivedWords)
+{
+    SKIP_WITHOUT_GPU();
+    const auto ctx = device_context();
+    cuda::Stream stream;
+    // 2100 objects need more object words than the device evaluates the axioms with
+    const auto table = rl::TaskTable::create({gated_task(3), gated_task(2100)});
+    EncodingSpec spec;
+    const Facts held = spec.facts("q", 1, PredicateKind::Derived);
+    spec.relation("held", held, held.objects());
+    const auto encoder = FlatEncoder::create(table, spec);
+    EXPECT_TRUE(cuda::DeviceEncoder::needs_derived(*encoder, false, false, false));
+    const EncodingSchema& schema = encoder->schema();
+    const LogicalSignature signature = logical_signature(schema);
+    cuda::DeviceEncoder device(ctx, encoder);
+    const u64 G = 16;
+    device.reserve(cuda::BatchShape{G, 0, 0, 0}, stream);
+    const test::encoding_matrix::Batch batch = test::encoding_matrix::make_batch(table, G, true, 47);
+    ASSERT_TRUE(std::ranges::count(batch.task_ids, 1) > 0);
+    EncodeInput in;
+    in.states = {batch.states.data(), G, batch.words, 0, 0};
+    in.task_ids = batch.task_ids.data();
+    in.derived = batch.derived.data();
+    in.derived_stride = batch.derived_words;
+    const auto host = encoder->encode(in);
+    ASSERT_GT(host->scalar("num_graphs"), 0);
+    // with the derived words, prepared and eager encodes equal the host
+    expect_device_equals_host(ctx, stream, device, *host, operands_of(schema, in));
+    // without them the rows of that instance are invalid input
+    EncodeInput evaluated = in;
+    evaluated.derived = nullptr;
+    evaluated.derived_stride = 0;
+    const Operands operands = operands_of(schema, evaluated);
+    const Capacities caps = capacities_of(*host, 8);
+    for (const bool prepared_form : {true, false})
+    {
+        SCOPED_TRACE(prepared_form ? "prepared" : "eager");
+        const Call call = device_call(ctx, stream, schema, signature, operands, caps);
+        if (prepared_form)
+        {
+            const cuda::PreparedEncode prepared = device.prepare(prepared_shape(signature, operands, G, caps));
+            cuda::DeviceBuffer scratch(ctx, std::max<u64>(prepared.scratch_bytes(), 256), stream);
+            const cuda::EncodingAcquisition context = device.context().acquire(stream);
+            prepared.encode(context, stream, scratch.data(), scratch.size(), call.in, call.out);
+        }
+        else
+        {
+            const auto eager = eager_of(schema, signature, operands, call, caps, G);
+            device.encode(eager->in, eager->out, stream);
+        }
+        const Results got = download(call, signature, stream);
+        EXPECT_NE(size_words(got)[5] & k_overflow_input, 0u);
     }
 }
 

@@ -1592,7 +1592,10 @@ assert defined_batch.relation("next_step").counts().tolist() == [0, 2]
   (`counts()`, `decode()`). Without a preset the relation ids are the relation names in sorted order.
 
 A call passes `inputs={handle or name: arrays}`: state words as an array, object rows as `(count, objects)` or
-`{"count": ..., "objects": ...}`, a sequence as `{"count": ..., field: ...}` or a `SequenceRing`. An input declared
+`{"count": ..., "objects": ...}`, a sequence as `{"count": ..., field: ...}` (with an optional `"head"`), a
+`SequenceRing`, or positionally as `(count, *fields)`: the count, then one array per field in ascending order of the
+field names (`(count, act, dt)` for the fields `dt` and `act`), oldest item first, with no head. Declaring another
+field moves the positions of the fields after it, so the named forms are the ones to keep in code. An input declared
 with `optional=True` may be left out or `None`: missing object rows and sequences have no items, missing state words
 no set bit. Every input of a row is checked before it is read: words narrower than the instance or with a bit it does
 not have, a count outside `[0, K]` or `[0, H]`, an object outside the instance's objects or a ring head outside
@@ -1606,7 +1609,10 @@ definitions](rl.md#rollout-inputs-of-relation-definitions).
 Binding freezes a definition. Its canonical form names every logical choice and no physical one:
 `definition.fingerprint` is its 64-bit hash, `definition.to_dict()` a plain dict that `json` writes and reads back and
 `EncodingSpec.from_dict(record)` rebuilds, and a definition pickles as its canonical form. Equal definitions have equal
-fingerprints whatever the layout or index type of their encoders.
+fingerprints whatever the layout or index type of their encoders. Frozen definitions compare and hash by their
+canonical form: a definition equals its copies restored by `pickle` or `from_dict`, and their handles of one kind and
+key are equal, so either keys the same `inputs=` entry or dict (hashing a definition freezes it; an open definition
+equals only itself).
 
 `encoder.explain()` tells what the bound encoder does with its definition: per relation a `RelationPlan` (`id`,
 `name`, `lane`, `source`, `slots`, the operator `op`, the `kernel` that writes its tuples, and `bound` / `max_tuples`,
@@ -1626,7 +1632,7 @@ assert encoding.EncodingSpec.from_dict(record).fingerprint == definition.fingerp
 |---|---|---|
 | Tables | a `Task` or `TaskTable` of one domain; `SuiteEncoder(suite, spec=definition)` binds it to every domain of a suite | |
 | Outputs | the relation arrays and the collections, both layouts, int32 and int64 indices, with or without counts and entity arrays | the Simple graph and the HGraph view (`outputs=('relations',)` only), shared statics (`statics='repeat'` only) |
-| Options | the physical options of the encoder | the logical options beside `spec=`: a preset goes into the definition (`EncodingSpec.from_legacy(...)`) |
+| Options | the physical options of the encoder | the logical options beside `spec=`: a preset goes into the definition (`EncodingSpec.preset(...)`) |
 | Encoders | `FlatRelationEncoder`, `SuiteEncoder` | horizons, transitions and the Simple encoder (they take no definition) |
 | Backends | the CPU encoder; on CUDA exact, capacity and captured calls, streams and collation; the torch op `mymyr::encode_flat_v2`; the JAX target `mymyr_encode_flat_v2` | expansion rows through JAX; on CUDA a definition with more than 64 input and collection arrays |
 
@@ -1705,7 +1711,7 @@ assert np.asarray(step_offsets).tolist() == [[0, 1, 3], [0, 2, 5], [0, 3, 6]]
 
 ### The history preset as declarations
 
-`EncodingSpec.from_legacy(**options)` is the catalog of keyword options as a definition: unchanged
+`EncodingSpec.preset(**options)` is the catalog of keyword options as a definition: unchanged
 (`definition.is_preset`) it binds to that preset's schema with its relation ids and fingerprint, and declarations
 extend it, their relations numbered after the preset's. The history of a preset (`history=True`, with
 `history_actions` and `history_order`) is itself a definition: the sequence `history` of the steps of a call's
@@ -1734,6 +1740,10 @@ plain_encoder = encoding.FlatRelationEncoder(blocks)
 on_counts = plain_encoder.encode(rows).relation_counts[:, plain_encoder.relation_id("on")]
 assert log_batch.relation("seen+on").counts().tolist() == (on_counts * [2, 1]).tolist()
 ```
+
+A variant of the recipe that declares its relations itself takes their names from `names.literal(predicates, sign)`
+and `names.action(actions)`, the name templates of a predicate family's literals of a sign and of an action family's
+actions, also from `EventNames.history()`; `names.group` is the target group of their per-tuple targets.
 
 ## Encoding on the device
 

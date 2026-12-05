@@ -570,6 +570,43 @@ def test_jax_reports_an_invalid_row_by_the_valid_rows_sizes(table, platform):
     assert got.sizes["invalid_input"] and got.sizes["entities"] > 0
 
 
+@pytest.mark.parametrize("platform", ["cpu", "cuda"])
+def test_jax_live_rows_of_a_definition_without_relations(table, platform):
+    """A definition of a collection alone, encoded with live rows: as_dict, collection() and relation() read the live
+    rows of a batch with no relations, as the host encode of those rows does."""
+    jax = jax_or_skip(platform)
+    from mymyr.encoding import jax as ej
+
+    spec = EncodingSpec()
+    trace = spec.input.sequence("trace", keep_last=KEEP)
+    spec.entities("step", each=trace, ref=trace.source_index, fields={"dt": trace.field("dt")})
+    encoder = FlatRelationEncoder(table, spec=spec)
+    rows = random_rows(table, random.Random("live-alone"), 7, 5, 1, picks=False)
+    ids = np.array([r["instance"] for r in rows], np.int32)
+    states = words_of(table, rows)
+    count = np.array([r["trace_count"] for r in rows], np.int32)
+    dt = np.array([[r["trace_items"][p][0] if p < r["trace_count"] else 0 for p in range(5)] for r in rows], np.int32)
+    caps = {"graphs": len(rows), "entities": 400, "args": 64, "collections": {"step": 40}}
+    live = 4
+    with jax.default_device(jax.devices(platform if platform == "cpu" else "gpu")[0]):
+        batch = ej.encode(encoder, states.view(np.uint32), ids, inputs={"trace": {"count": count, "dt": dt}},
+                          capacities=caps, live=live)
+    want = encoder.encode(states[:live], ids[:live], inputs={trace: {"count": count[:live], "dt": dt[:live]}})
+    arrays = batch.as_dict("numpy")
+    assert arrays["num_graphs"] == live and arrays["num_relations"] == 0
+    assert arrays["relation_counts"].shape == (live, 0)
+    expected = want.as_dict("numpy")
+    for name in ("task_ids", "num_objects", "entity_offsets", "step_offsets"):
+        assert np.array_equal(arrays[name], expected[name]), name
+    got, wanted = batch.collection("step").decode(), want.collection("step").decode()
+    assert len(got) == live and any(len(g["entity"]) for g in wanted)
+    for g in range(live):
+        for field in ("entity", "dt"):
+            assert np.array_equal(got[g][field], wanted[g][field]), (g, field)
+    with pytest.raises(ValueError, match="has no relation 'x'"):
+        batch.relation("x")
+
+
 def test_a_jitted_call_runs_no_python(table):
     jax = jax_or_skip("cpu")
     from mymyr.encoding import jax as ej

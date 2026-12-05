@@ -1154,7 +1154,7 @@ std::shared_ptr<const EncodingSchema> EncodingSchema::create(const DomainSignatu
                                                              const PhysicalOptions& physical)
 {
     const std::shared_ptr<const SpecProgram>& program = spec.program();
-    if (program->legacy())
+    if (program->is_preset())
         return create(domain, with_physical(*program->preset, physical));
     return SchemaBuilder::bind(domain, program, physical);
 }

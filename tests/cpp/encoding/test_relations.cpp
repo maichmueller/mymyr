@@ -200,7 +200,7 @@ TEST(EncodingRelations, CustomCellsInterleaveWithTheNativeOnesAndShiftTheTargetO
     options.targets = {TargetSource::Goal};
     for (const Layout layout : {Layout::Graph, Layout::Relation})
     {
-        EncodingSpec spec = EncodingSpec::from_legacy(options);
+        EncodingSpec spec = EncodingSpec::preset(options);
         PhysicalOptions physical;
         physical.layout = layout;
         // a relation before every native one over an optional input that is missing, one between the native ones,

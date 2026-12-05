@@ -65,13 +65,13 @@ def test_the_worked_example_binds_to_a_table(blocks):
     assert schema.relation_slot_roles[0] == [0, 0]  # argument slots
 
     # a preset extended by declarations: the preset's relations and the definition's, sorted together
-    extended, _ = worked_example(EncodingSpec.from_legacy(goal_derivations=()))
+    extended, _ = worked_example(EncodingSpec.preset(goal_derivations=()))
     custom = EncodingSchema(blocks, spec=extended)
-    legacy = EncodingSchema(blocks, goal_derivations=())
-    assert custom.custom and not legacy.custom
+    builtin = EncodingSchema(blocks, goal_derivations=())
+    assert custom.custom and not builtin.custom
     assert sorted(custom.relation_names) == custom.relation_names
-    assert set(custom.relation_names) == set(legacy.relation_names) | set(schema.relation_names)
-    assert custom.schema_fingerprint != legacy.schema_fingerprint
+    assert set(custom.relation_names) == set(builtin.relation_names) | set(schema.relation_names)
+    assert custom.schema_fingerprint != builtin.schema_fingerprint
 
 
 def test_handles_are_typed_and_belong_to_one_definition():
@@ -157,19 +157,44 @@ def test_the_fingerprint_is_the_logical_identity_of_a_definition():
     assert swapped.fingerprint != straight.fingerprint
 
 
+def test_equal_definitions_and_their_handles_compare_and_hash_by_value():
+    """A frozen definition equals its copies restored by pickle and from_dict, and another one with the same
+    declarations; its handles equal theirs of the same kind and key, so either keys a dict. An open definition equals
+    only itself, and comparing does not freeze it."""
+    spec, _ = worked_example(EncodingSpec.preset(goal_derivations=("plain",)))
+    twin, _ = worked_example(EncodingSpec.preset(goal_derivations=("plain",)))
+    assert not spec.frozen and spec == spec and spec != twin and not spec.frozen and not twin.frozen
+    spec.freeze()
+    assert spec != twin and not twin.frozen  # the open twin equals only itself
+    restored = EncodingSpec.from_dict(json.loads(json.dumps(spec.to_dict())))
+    loaded = pickle.loads(pickle.dumps(spec))
+    assert hash(twin) == hash(spec) and twin.frozen  # hashing freezes a definition
+    for other in (restored, loaded, twin):
+        assert other == spec and spec == other and hash(other) == hash(spec)
+        for name in ("next_step", "added_on"):
+            assert other.relation(name) == spec.relation(name)
+            assert hash(other.relation(name)) == hash(spec.relation(name))
+        assert other.collection("step") == spec.collection("step") and other.input["trace"] == spec.input["trace"]
+        assert other.relation("next_step") != spec.relation("added_on")
+    assert len({spec, restored, loaded, twin}) == 1
+    assert {spec.relation("next_step"): 1}[restored.relation("next_step")] == 1
+    other, _ = worked_example(EncodingSpec.preset(goal_derivations=()))
+    assert other != spec and other.relation("next_step") != spec.relation("next_step")
+    assert spec != "spec" and spec.relation("next_step") != "next_step"
+    with pytest.raises(ValueError, match="frozen"):
+        twin.input.sequence("late", keep_last=1)
+
+
 def test_a_definition_round_trips_through_its_dict_json_and_pickle():
-    spec, _ = worked_example(EncodingSpec.from_legacy(goal_derivations=("plain",)))
+    spec, _ = worked_example(EncodingSpec.preset(goal_derivations=("plain",)))
     record = spec.to_dict()
     assert record["format"] == 1 and record["preset"]["goal_derivations"] == ["plain"]
     assert json.loads(json.dumps(record)) == record
     restored = EncodingSpec.from_dict(json.loads(json.dumps(record)))
     assert restored.frozen and restored.canonical == spec.canonical and restored.fingerprint == spec.fingerprint
-    assert restored != spec  # an equal definition, not the same one
     loaded = pickle.loads(pickle.dumps(spec))
     assert loaded.fingerprint == spec.fingerprint
     assert loaded.relation("next_step").key == "next_step"
-    with pytest.raises(TypeError):
-        hash(spec)
     broken = json.loads(json.dumps(record))
     broken["format"] = 7
     with pytest.raises(ValueError, match="the serialized definition"):
@@ -185,32 +210,32 @@ def test_an_unedited_preset_is_the_schema_of_its_options():
             continue
         logical = {k: v for k, v in options.items() if k not in PHYSICAL}
         physical = {k: v for k, v in options.items() if k in PHYSICAL}
-        spec = EncodingSpec.from_legacy(**logical)
+        spec = EncodingSpec.preset(**logical)
         assert spec.is_preset, name
         bound = EncodingSchema(task, spec=spec, **physical)
-        legacy = EncodingSchema(task, **options)
+        builtin = EncodingSchema(task, **options)
         assert not bound.custom, name
-        assert bound.schema_fingerprint == legacy.schema_fingerprint, name
-        assert bound.relation_names == legacy.relation_names, name
-        assert bound.relation_slot_roles == legacy.relation_slot_roles, name
-        assert encoding.schema_to_dict(bound) == encoding.schema_to_dict(legacy), name
+        assert bound.schema_fingerprint == builtin.schema_fingerprint, name
+        assert bound.relation_names == builtin.relation_names, name
+        assert bound.relation_slot_roles == builtin.relation_slot_roles, name
+        assert encoding.schema_to_dict(bound) == encoding.schema_to_dict(builtin), name
         # the preset of a flat schema is its definition
-        assert legacy.spec.fingerprint == spec.fingerprint, name
+        assert builtin.spec.fingerprint == spec.fingerprint, name
     with pytest.raises(ValueError, match="a horizon encoding has no definition form"):
-        EncodingSpec.from_legacy(horizon_mode="full")
+        EncodingSpec.preset(horizon_mode="full")
     with pytest.raises(ValueError, match="are options of the encoder"):
-        EncodingSpec.from_legacy(layout="relation")
+        EncodingSpec.preset(layout="relation")
     with pytest.raises(TypeError):
-        EncodingSpec.from_legacy(no_such_option=True)
+        EncodingSpec.preset(no_such_option=True)
     assert EncodingSchema(task, horizon_mode="full").spec is None
 
 
 def test_an_unedited_preset_encodes_as_its_options(blocks):
     states = [blocks.initial_state]
-    legacy = FlatRelationEncoder(blocks, goal_derivations=(), layout="relation")
-    preset = FlatRelationEncoder(blocks, spec=EncodingSpec.from_legacy(goal_derivations=()), layout="relation")
-    assert preset.schema_fingerprint == legacy.schema_fingerprint and not preset.schema.custom
-    a, b = legacy.encode(states).as_dict(), preset.encode(states).as_dict()
+    builtin = FlatRelationEncoder(blocks, goal_derivations=(), layout="relation")
+    preset = FlatRelationEncoder(blocks, spec=EncodingSpec.preset(goal_derivations=()), layout="relation")
+    assert preset.schema_fingerprint == builtin.schema_fingerprint and not preset.schema.custom
+    a, b = builtin.encode(states).as_dict(), preset.encode(states).as_dict()
     assert a.keys() == b.keys()
     for key in a:
         assert np.array_equal(np.asarray(a[key]), np.asarray(b[key])), key
@@ -239,7 +264,7 @@ def test_a_custom_definition_needs_its_inputs(blocks):
 
 
 def test_explain_shows_the_source_slots_operator_and_bound_of_each_relation(blocks):
-    spec, _ = worked_example(EncodingSpec.from_legacy(goal_derivations=()))
+    spec, _ = worked_example(EncodingSpec.preset(goal_derivations=()))
     encoder = FlatRelationEncoder(blocks, spec=spec)
     x = encoder.explain()
     assert isinstance(x, encoding.Explanation)
@@ -265,7 +290,7 @@ def test_explain_shows_the_source_slots_operator_and_bound_of_each_relation(bloc
     assert "added_on [custom] mask_difference/objects2 <- (state.facts(on/2) - previous.facts(on/2))" in str(x)
     with pytest.raises(KeyError):
         x.relation("missing")
-    # a legacy encoder explains its built-in relations
+    # an encoder of keyword options explains its built-in relations
     plain = FlatRelationEncoder(blocks).explain()
     assert plain.inputs == () and plain.relation("on").op == "fluent_slots"
 
@@ -285,7 +310,7 @@ def test_the_signature_lists_the_operands_and_results_of_a_call(blocks):
     assert s["results"][1]["dtype"] == "int64"
     assert EncodingSchema(blocks, horizon_mode="full").signature is None
     # a preset with action relations takes the expansion rows, one with shared statics writes their size words
-    preset = EncodingSchema(blocks, spec=EncodingSpec.from_legacy(goal_derivations=())).signature
+    preset = EncodingSchema(blocks, spec=EncodingSpec.preset(goal_derivations=())).signature
     assert [a["name"] for a in preset["operands"]] == ["states", "task_ids", "derived", "action_offsets",
                                                       "action_schema", "action_binding", "action_parent",
                                                       "action_index", "action_status"]
@@ -295,7 +320,7 @@ def test_the_signature_lists_the_operands_and_results_of_a_call(blocks):
 
 
 def test_a_custom_schema_record_round_trips_and_restores_the_handles(blocks):
-    spec, added = worked_example(EncodingSpec.from_legacy(goal_derivations=()))
+    spec, added = worked_example(EncodingSpec.preset(goal_derivations=()))
     schema = EncodingSchema(blocks, spec=spec, layout="relation")
     record = encoding.schema_to_dict(schema)
     assert set(record) == {"version", "spec", "physical", "fingerprint", "catalog", "roles", "signature", "fields"}
@@ -320,7 +345,7 @@ def test_a_custom_schema_record_round_trips_and_restores_the_handles(blocks):
         encoding.schema_from_dict({k: v for k, v in record.items() if k != "signature"}, blocks)
     # the physical options are the encoder's: they leave the fingerprint alone
     assert EncodingSchema(blocks, spec=spec).schema_fingerprint == schema.schema_fingerprint
-    # a legacy record keeps its members
+    # a record of keyword options keeps its members
     assert set(encoding.schema_to_dict(EncodingSchema(blocks))) == {"version", "options", "fingerprint", "catalog"}
 
 
@@ -332,7 +357,7 @@ def test_a_custom_encoder_pickles_as_its_definition_and_physical_options(blocks)
     assert loaded.options["index_dtype"] == "int64"
     assert loaded.spec.fingerprint == spec.fingerprint
     assert loaded.schema.relation_id(added) == encoder.schema.relation_id(added)
-    # a legacy encoder's pickle holds its options, as before
+    # the pickle of an encoder of keyword options holds its options
     reduced = FlatRelationEncoder(blocks).__reduce__()
     assert "spec" not in reduced[1][2]
 
@@ -347,7 +372,7 @@ def test_a_reordered_domain_binds_to_the_same_ids_and_fingerprint(tmp_path):
     reordered.write_text(text.replace(declared, "(:predicates (holding ?x) (handempty) (clear ?x) (ontable ?x) (on ?x ?y))"))
     a = mymyr.Task.from_pddl(directory / "domain.pddl", directory / "smedium.pddl")
     b = mymyr.Task.from_pddl(reordered, directory / "smedium.pddl")
-    spec, added = worked_example(EncodingSpec.from_legacy(goal_derivations=()))
+    spec, added = worked_example(EncodingSpec.preset(goal_derivations=()))
     x, y = FlatRelationEncoder(a, spec=spec), FlatRelationEncoder(b, spec=spec)
     assert x.schema_fingerprint == y.schema_fingerprint
     assert x.relation_names == y.relation_names
@@ -356,7 +381,7 @@ def test_a_reordered_domain_binds_to_the_same_ids_and_fingerprint(tmp_path):
 
 
 def test_a_suite_binds_one_definition_to_each_domain():
-    spec = EncodingSpec.from_legacy(goal_derivations=())
+    spec = EncodingSpec.preset(goal_derivations=())
     trace = spec.input.sequence("trace", keep_last=3)
     step = spec.entities("step", each=trace, ref=trace.source_index)
     pair = trace.pairs(0, 1)
@@ -367,8 +392,8 @@ def test_a_suite_binds_one_definition_to_each_domain():
     assert all(encoder.spec == spec for encoder in suite.encoders)
     # each domain's catalog holds its own relations and the definition's, with ids of its own
     for schema, task in zip(suite.schemas, (blocks, gripper)):
-        legacy = EncodingSchema(task, goal_derivations=())
-        assert schema.relation_names == sorted([*legacy.relation_names, "next_step"])
+        builtin = EncodingSchema(task, goal_derivations=())
+        assert schema.relation_names == sorted([*builtin.relation_names, "next_step"])
         assert schema.relation_id(link) == schema.relation_names.index("next_step")
     # a definition that reads a predicate binds only where the domain has it
     reads = EncodingSpec()
@@ -419,7 +444,7 @@ def test_families_expand_per_domain_member_and_their_names_must_not_collide(bloc
     with pytest.raises(ValueError, match="two relations are named 'gone_on'"):
         FlatRelationEncoder(blocks, spec=clash)
 
-    preset = EncodingSpec.from_legacy(history=True)
+    preset = EncodingSpec.preset(history=True)
     seen, _, step = events(preset)
     rows = seen.facts(preset.each_domain_predicate(), +1)
     preset.relation("[+]" + preset.each_domain_predicate().name + "[hist]", each=rows,
@@ -482,3 +507,29 @@ def test_every_array_of_a_collection_has_a_name_no_other_array_has():
     with pytest.raises(ValueError, match="the field 'objects' of collection 'num' gives the output num_objects, an "
                                          "array of every batch"):
         spec.entities("num", each=s1, ref=s1.source_index, fields={"objects": s1.field("x")})
+
+
+def test_a_collection_array_cannot_take_the_name_of_an_attribute_of_a_batch():
+    """No collection array takes the name of an attribute of the host, device or JAX batch (such as device_sizes, the
+    size words of a batch encoded with capacities): the attribute would shadow the array or the array the attribute."""
+    spec = EncodingSpec()
+    s = spec.input.sequence("s", keep_last=3)
+    with pytest.raises(ValueError, match="two arrays are named 'device_sizes': the field 'sizes' of collection "
+                                         "'device' and the batch's own device_sizes; rename the collection or its "
+                                         "field"):
+        spec.entities("device", each=s, ref=s.source_index, fields={"sizes": s.field("x")})
+    with pytest.raises(ValueError, match="two arrays are named 'as_dict'"):
+        spec.entities("as", each=s, ref=s.source_index, fields={"dict": s.field("x")})
+    classes = [encoding.FlatBatch, encoding.DeviceFlatBatch]
+    try:
+        from mymyr.encoding.jax import JaxFlatBatch
+        classes.append(JaxFlatBatch)
+    except ImportError:
+        pass
+    names = {n for c in classes for n in dir(c) if not n.startswith("_") and "_" in n}
+    assert {"device_sizes", "device_graphs", "device_static_sizes", "nbytes_by_array"} <= names
+    for name in sorted(names):
+        collection, field = name.split("_", 1)
+        with pytest.raises(ValueError):
+            spec.entities(collection, each=s, ref=s.source_index, fields={field: s.field("x")})
+    spec.entities("device", each=s, ref=s.source_index, fields={"size": s.field("x")})  # the name of no attribute

@@ -294,7 +294,7 @@ std::shared_ptr<const FlatEncoder> FlatEncoder::create(rl::TaskTablePtr table, c
     if (!table)
         invalid("an encoder needs a task table");
     const std::shared_ptr<const SpecProgram>& program = spec.program();
-    if (program->legacy())
+    if (program->is_preset())
         return create(std::move(table), with_physical(*program->preset, physical));
     auto encoder = std::shared_ptr<FlatEncoder>(new FlatEncoder());
     encoder->m_schema = EncodingSchema::create(*table, spec, physical);

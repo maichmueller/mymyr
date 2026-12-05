@@ -248,7 +248,7 @@ nb::typed<nb::object, std::optional<EncodingSpec>> spec_of(const encoding::Encod
         return Out(nb::cast(EncodingSpec::from_canonical(schema.spec()->canonical)));
     if (schema.has_horizon())
         return Out(nb::none());
-    return Out(nb::cast(EncodingSpec::from_legacy(encoding::logical_options(schema.options()))));
+    return Out(nb::cast(EncodingSpec::preset(encoding::logical_options(schema.options()))));
 }
 
 void bind_encoding_spec(nb::module_& module)
@@ -267,7 +267,9 @@ void bind_encoding_spec(nb::module_& module)
         module, "SpecHandle",
         "A declaration of an EncodingSpec: an input, a field, a view (facts, a mask difference or intersection, pairs "
         "of a sequence), a collection or a relation. Handles are immutable and belong to one definition; using one "
-        "with another definition raises ValueError. Equal handles are the same declaration of the same definition.")
+        "with another definition raises ValueError. Equal handles are the same declaration: the declarations of one "
+        "kind and key of equal definitions (EncodingSpec.__eq__), so a definition restored by pickle or from_dict "
+        "gives handles equal to the original's.")
         .def_prop_ro("kind", [](const SpecHandle& h) { return std::string(encoding::to_string(h.kind())); },
                      "'input', 'field', 'view', 'collection', 'relation' or 'family'.")
         .def_prop_ro("key", &SpecHandle::key,
@@ -469,7 +471,9 @@ void bind_encoding_spec(nb::module_& module)
             "name"_a, "dtype"_a = "int32",
             "Declares the field `name` of the items (or returns it when it is declared with the same dtype).")
         .def("pairs", &encoding::Sequence::pairs, "left"_a, "right"_a,
-             "The pairs (j + left, j + right) of the retained positions (two different offsets below keep_last).")
+             "The pairs (j + left, j + right) of the retained positions for increasing j, at two different offsets: "
+             "max(used - max(left, right), 0) of them for `used` retained items. An offset may reach keep_last or "
+             "past it; such pairs never have both positions retained, so there are none.")
         .def("signed_atom_masks", &encoding::Sequence::signed_atom_masks, "name"_a,
              "Declares the signed atom masks `name` of the items (or returns them when they are declared).")
         .def("tagged_bindings", &encoding::Sequence::tagged_bindings, "name"_a,
@@ -500,10 +504,17 @@ void bind_encoding_spec(nb::module_& module)
         module, "EventNames",
         "The names an event log's relations get from event_relations: `literal(predicates, sign)` gives the name "
         "template of a predicate family's literals of a sign, `action(actions)` that of an action family's actions, "
-        "and `group` is the target group of their per-tuple targets.")
+        "and `group` is the target group of their per-tuple targets. EventNames(literal=, action=, group=) takes the "
+        "two as callables (each returning a NameTemplate or a str); a variant of the event_relations recipe calls "
+        "them, also those of EventNames.history().")
         .def(
             "__init__",
-            [](encoding::EventNames* self, nb::callable literal, nb::callable action, std::string group)
+            [](encoding::EventNames* self,
+               nb::typed<nb::callable, std::variant<encoding::NameTemplate, std::string>(
+                                           const encoding::PredicateFamily&, i32)> literal,
+               nb::typed<nb::callable, std::variant<encoding::NameTemplate, std::string>(
+                                           const encoding::ActionFamily&)> action,
+               std::string group)
             {
                 new (self) encoding::EventNames{
                     [literal](const encoding::PredicateFamily& p, i32 sign)
@@ -517,7 +528,18 @@ void bind_encoding_spec(nb::module_& module)
                     std::move(group)};
             },
             nb::kw_only(), "literal"_a, "action"_a, "group"_a)
-        .def_prop_ro("group", [](const encoding::EventNames& self) { return self.group; })
+        .def(
+            "literal",
+            [](const encoding::EventNames& self, const encoding::PredicateFamily& predicates, i32 sign)
+            { return self.literal(predicates, literal_sign(sign)); },
+            "predicates"_a, "sign"_a,
+            "The name template of the literals of sign `sign` (+1 or -1) of the predicate family `predicates`.")
+        .def(
+            "action", [](const encoding::EventNames& self, const encoding::ActionFamily& actions)
+            { return self.action(actions); }, "actions"_a,
+            "The name template of the actions of the action family `actions`.")
+        .def_prop_ro("group", [](const encoding::EventNames& self) { return self.group; },
+                     "The target group of the per-tuple targets.")
         .def_static("history", &encoding::EventNames::history,
                     "The names of the history relations: `[+]p[hist]` and `[-]p[hist]`, `name[hist]` "
                     "(`name#arity[hist]` for a name of several arities), the target group 'history'.");
@@ -574,7 +596,7 @@ void bind_encoding_spec(nb::module_& module)
         "sequences of steps) and views over them (mask differences and intersections, the pairs of a sequence). "
         "spec.relation(name, each=, slots=) declares a relation with a tuple per item of `each`; spec.entities "
         "declares a collection of entities, one per retained item of a sequence.\n\n"
-        "EncodingSpec() starts from an empty catalog; EncodingSpec.from_legacy(**options) is the catalog of the "
+        "EncodingSpec() starts from an empty catalog; EncodingSpec.preset(**options) is the catalog of the "
         "keyword options (an unchanged preset gives that schema, with its ids and fingerprint), and declarations "
         "extend it. Every declaration is checked when it is made; the checks against a domain run when the definition "
         "is bound. Binding freezes it: the definition is then immutable, and its fingerprint covers every logical "
@@ -582,11 +604,11 @@ void bind_encoding_spec(nb::module_& module)
         "dict that json writes and reads back unchanged.")
         .def(nb::init<>())
         .def_static(
-            "from_legacy",
+            "preset",
             [](nb::kwargs options)
             {
                 return nb::cast<EncodingSpec>(
-                    nb::module_::import_("mymyr._core._encoding").attr("_spec_from_legacy")(**options));
+                    nb::module_::import_("mymyr._core._encoding").attr("_spec_preset")(**options));
             },
             "The definition of the catalog that the keyword options give (the options of EncodingSchema without a "
             "table, at their defaults when left out). The physical options (layout, index_dtype, numeric_dtype, "
@@ -674,7 +696,7 @@ void bind_encoding_spec(nb::module_& module)
             "canonical", [](const EncodingSpec& self) { return self.program()->canonical; },
             "The canonical form: compact JSON with sorted keys (freezes the definition).")
         .def_prop_ro(
-            "is_preset", [](const EncodingSpec& self) { return self.program()->legacy(); },
+            "is_preset", [](const EncodingSpec& self) { return self.program()->is_preset(); },
             "Whether the definition is a preset without declarations: binding it gives the preset's built-in schema "
             "(freezes the definition).")
         .def(
@@ -686,7 +708,13 @@ void bind_encoding_spec(nb::module_& module)
             "__eq__",
             [](const EncodingSpec& self, nb::handle other)
             { return nb::isinstance<EncodingSpec>(other) && self == nb::cast<const EncodingSpec&>(other); },
-            "other"_a, "Whether both are the same definition (equal definitions have equal fingerprints).")
+            "other"_a,
+            "Whether both are equal definitions: the same definition, or two frozen ones with the same canonical form "
+            "(and fingerprint), such as a definition and its copy restored by pickle or from_dict. A definition that "
+            "is not frozen equals only itself; comparing freezes nothing.")
+        .def(
+            "__hash__", [](const EncodingSpec& self) { return std::hash<u64>{}(self.fingerprint()); },
+            "The hash of the fingerprint (freezes the definition, so that its hash and equality stay fixed).")
         .def(
             "__reduce__",
             [](const EncodingSpec& self)
@@ -703,8 +731,6 @@ void bind_encoding_spec(nb::module_& module)
                  std::snprintf(hex, sizeof hex, "%016llx", static_cast<unsigned long long>(self.fingerprint()));
                  return "<EncodingSpec " + std::string(hex) + ">";
              });
-    // a definition is mutable until it is frozen, and equal definitions are different objects: it is no dict key
-    nb::type<EncodingSpec>().attr("__hash__") = nb::none();
     module.def(
         "_spec_from_canonical", [](const std::string& canonical) { return EncodingSpec::from_canonical(canonical); },
         "canonical"_a);

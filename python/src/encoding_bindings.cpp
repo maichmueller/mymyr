@@ -754,7 +754,7 @@ void define_init(nb::class_<Py, Extra...>& cls, Make make, const char* doc)
             if (spec && !(encoding::logical_options(options) == encoding::logical_options(encoding::FlatOptions{})))
                 throw nb::value_error(("mymyr: encoding: with spec=, the definition gives the relations: pass only "
                                        "the physical options (" + std::string(k_physical_option_names) +
-                                       "), and extend EncodingSpec.from_legacy(...) for the catalog of other options")
+                                       "), and extend EncodingSpec.preset(...) for the catalog of other options")
                                           .c_str());
             make(self, reference, options, spec);
         }
@@ -868,11 +868,11 @@ void define_init(nb::class_<Py, Extra...>& cls, Make make, const char* doc)
             doc);
     }
 }
-/// EncodingSpec.from_legacy: the definition of the catalog of the keyword options of EncodingSchema (without a table).
-void define_spec_from_legacy(nb::module_& module)
+/// EncodingSpec.preset: the definition of the catalog of the keyword options of EncodingSchema (without a table).
+void define_spec_preset(nb::module_& module)
 {
     module.def(
-        "_spec_from_legacy",
+        "_spec_preset",
         [](TextSequenceArg goal_derivations, IntArg max_goal_level, Arg<ann::EncodingRepeatedLiterals> repeated_literals,
            bool include_static, Arg<ann::EncodingIncludeDerived> include_derived, bool include_numeric,
            Arg<ann::EncodingNullary> nullary, bool equality, bool predicate_virtual_nodes, bool include_actions,
@@ -883,7 +883,7 @@ void define_spec_from_legacy(nb::module_& module)
            bool sibling_relation, bool cousin_relation, bool history, IntArg history_max_steps, bool history_actions,
            bool history_order)
         {
-            return encoding::EncodingSpec::from_legacy(schema_options(
+            return encoding::EncodingSpec::preset(schema_options(
                 max_goal_level, repeated_literals, include_static, include_derived, include_numeric, nullary, equality,
                 predicate_virtual_nodes, include_actions, goal_derivations, target_sources, layout, index_dtype,
                 numeric_dtype, emit_counts, entity_arrays, statics, outputs, constant_labels, horizon_mode, root_policy,
@@ -893,7 +893,7 @@ void define_spec_from_legacy(nb::module_& module)
         nb::kw_only(), MYMYR_ENCODING_DEFAULTS, "horizon_mode"_a = nb::none(), "root_policy"_a = nb::none(),
         "parent_relation"_a = false, "sibling_relation"_a = false, "cousin_relation"_a = false, "history"_a = false,
         "history_max_steps"_a.none() = nb::none(), "history_actions"_a = false, "history_order"_a = false,
-        "The definition of the catalog of the keyword options (EncodingSpec.from_legacy).");
+        "The definition of the catalog of the keyword options (EncodingSpec.preset).");
 }
 
 #undef MYMYR_ENCODING_ARGS_BASE
@@ -3781,7 +3781,7 @@ void bind_encoding(nb::module_& parent)
         },
         "encoder"_a, "key"_a, "collection"_a = false,
         "The index of an input (or collection) of the encoder's definition, by handle or name.");
-    define_spec_from_legacy(module);
+    define_spec_preset(module);
 
     nb::enum_<encoding::LiteralKind>(module, "LiteralKind", nb::is_arithmetic(),
                                      "What decides the truth of a ground atom in an instance's states (literal_slots).")

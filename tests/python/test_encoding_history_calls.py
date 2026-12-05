@@ -28,7 +28,7 @@ def gpu_visible():
 
 
 def events_encoder(source, **options):
-    spec = EncodingSpec.from_legacy(**OPTIONS)
+    spec = EncodingSpec.preset(**OPTIONS)
     declare(spec, keep_last=4)
     return FlatRelationEncoder(source, spec=spec, **options)
 
