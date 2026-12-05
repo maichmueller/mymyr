@@ -221,7 +221,8 @@ struct DeviceEncodeInput
     /// array of one encoding::InputArrays per input (SpecProgram::inputs order) whose arrays are device memory. A
     /// count outside [0, rows] or [0, items], an object outside its instance, a ring head outside [0, items) or words
     /// narrower than the instance's or with a bit it does not have make the row invalid (k_overflow_input); the
-    /// device checks them on the stream before it computes an address from them. Not with a circular row view.
+    /// device checks them on the stream before it computes an address from them. A circular row view reads each row's
+    /// inputs at its slot of the ring.
     const encoding::InputArrays* inputs = nullptr;
     u32 num_inputs = 0;
 };

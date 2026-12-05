@@ -39,6 +39,8 @@
 #include "mymyr/encoding/detail/custom_cells.hpp"
 #include "mymyr/encoding/detail/lanes.hpp"
 
+#include <type_traits>
+
 namespace mymyr::encoding::detail
 {
 /// The kinds of inputs (encoding::InputKind) as the views store them.
@@ -911,6 +913,62 @@ MYMYR_HD_HOT void for_each_item_tuple(const CustomCell& c, const InstanceView& v
     }
 }
 
+/// The slot of retained item j of `run` in its input's row (the items run from slot run.first and wrap to slot 0).
+MYMYR_HD u64 item_slot(const ItemRun& run, u32 j)
+{
+    return j < run.wrap ? u64{run.first} + j : u64{j - run.wrap};
+}
+
+/// Calls `emit(objects)` for each tuple of retained item j alone of ItemLiterals or ItemActions cell `c` over the items
+/// `bound`, in the order of for_each_item_tuple.
+template<class Emit>
+MYMYR_HD void for_item_tuples(const CustomCell& c, const InstanceView& v, const CustomView& view,
+                              const BoundItems& bound, u32 j, const Emit& emit)
+{
+    const u64 slot = item_slot(bound.run, j);
+    if (c.op == static_cast<u32>(CustomOp::ItemActions))
+    {
+        if (bound.schema && schema_in(view.schemas + c.a, c.b - c.a, bound.schema[slot]))
+            emit(bound.binding + slot * bound.binding_width);
+        return;
+    }
+    const bool derived = (c.operand2 & k_item_mask_derived) != 0u;
+    const u64* base = bound.masks[c.operand2 & 3u];
+    if (!base || c.a >= c.b)
+        return;
+    const u64* item = base + slot * bound.strides[derived ? 1 : 0];
+    const u64 A = v.max_arity;
+    const i32* table = derived ? v.derived_args : v.slot_args;
+    for (u32 w = c.a >> 6; w <= ((c.b - 1u) >> 6); ++w)
+    {
+        u64 bits = range_word(item, w, c.a, c.b);
+        const i32* rows = table + static_cast<u64>(w) * 64u * A;
+        while (bits)
+        {
+            const u64 s = lowest_bit64(bits);
+            bits &= bits - 1u;
+            emit(rows + s * A);
+        }
+    }
+}
+
+/// The number of tuples of retained item j of ItemLiterals or ItemActions cell `c` (for_item_tuples's).
+MYMYR_HD u32 item_tuple_count(const CustomCell& c, const CustomView& view, const BoundItems& bound, u32 j)
+{
+    const u64 slot = item_slot(bound.run, j);
+    if (c.op == static_cast<u32>(CustomOp::ItemActions))
+        return bound.schema && schema_in(view.schemas + c.a, c.b - c.a, bound.schema[slot]) ? 1u : 0u;
+    const bool derived = (c.operand2 & k_item_mask_derived) != 0u;
+    const u64* base = bound.masks[c.operand2 & 3u];
+    if (!base || c.a >= c.b)
+        return 0u;
+    const u64* item = base + slot * bound.strides[derived ? 1 : 0];
+    u32 n = 0;
+    for (u32 w = c.a >> 6; w <= ((c.b - 1u) >> 6); ++w)
+        n += popcount64(range_word(item, w, c.a, c.b));
+    return n;
+}
+
 /// Writes the tuples of ItemLiterals or ItemActions cell `c` (its CustomCellInfo `info`, its `c.arity` slots `slots`)
 /// over the items `bound` of its input to `dst`, in the order of for_each_item_tuple. Returns the number of tuples
 /// (item_cell_count); writes count * c.arity entries.
@@ -943,13 +1001,167 @@ MYMYR_HD u32 fill_item_cell(const CustomCell& c, const CustomCellInfo& info, con
     return n;
 }
 
+/// fill_item_cell for the lanes of a group: the lanes take the retained items in turns, and a scan over their items'
+/// tuple counts places each item's tuples; the same tuples at the same places.
+template<class I, class Group>
+MYMYR_HD void fill_item_cell_group(const Group& grp, const CustomCell& c, const CustomCellInfo& info,
+                                   const CustomSlot* slots, const InstanceView& v, const CustomView& view,
+                                   const BoundItems& bound, const ItemEntities& e, I* dst)
+{
+    if constexpr (std::is_same_v<Group, SoloGroup>)
+        fill_item_cell<I>(c, info, slots, v, view, bound, e, dst);
+    else
+    {
+        const u32 lane = grp.lane(), lanes = grp.size(), used = bound.run.used, arity = c.arity;
+        const bool plain = (info.flags & k_cell_plain) != 0u;
+        const ItemPlainWriter<I> write = item_plain_writer<I>(info, e);
+        const u64 item_base = e.collection_base[info.collection];
+        u64 written = 0;  // the cell's tuples before this round of items
+        for (u32 first = 0; first < used; first += lanes)
+        {
+            const u32 j = first + lane;
+            const u32 mine = j < used ? item_tuple_count(c, view, bound, j) : 0u;
+            u32 total = 0;
+            u64 k = written + grp.exclusive_scan(mine, total);
+            if (mine != 0u)
+            {
+                I* at = dst + k * arity;
+                for_item_tuples(c, v, view, bound, j,
+                                [&](const i32* objects)
+                                {
+                                    at = plain ? write(at, objects, item_base + j, e.first_target + k)
+                                               : write_item_tuple<I>(at, slots, arity, objects, j,
+                                                                     static_cast<u32>(k), e);
+                                    ++k;
+                                });
+            }
+            written += total;
+        }
+    }
+}
+
+/// fill_object_cell for the lanes of a group, for a cell of `arity` arguments: the lanes take the rows or the words of
+/// the slot range in turns, and a scan over a round's word tuple counts places each word's tuples.
+template<class I, class Write, class Group>
+MYMYR_HD void fill_object_cell_group(const Group& grp, const Write& write, const CustomCell& c, const InstanceView& v,
+                                     const RowInput& row, const InputView* inputs, u64 g, u32 arity, I* dst)
+{
+    const u32 lane = grp.lane(), lanes = grp.size();
+    const u64 A = v.max_arity;
+    switch (static_cast<CustomOp>(c.op))
+    {
+    case CustomOp::StaticFacts:
+        for (u32 s = lane; s < c.b - c.a; s += lanes)
+            write(dst + static_cast<u64>(s) * arity, v.static_args + static_cast<u64>(c.a + s) * A);
+        return;
+    case CustomOp::Rows:
+    {
+        const InputView& in = inputs[c.operand];
+        if (!in.count)
+            return;
+        const u32 n = static_cast<u32>(in.count[g]);
+        const i32* objects = in.objects + g * in.extent * in.arity;
+        for (u32 r = lane; r < n; r += lanes)
+            write(dst + static_cast<u64>(r) * arity, objects + static_cast<u64>(r) * in.arity);
+        return;
+    }
+    default:
+    {
+        const bool pair = c.op == static_cast<u32>(CustomOp::Difference) ||
+                          c.op == static_cast<u32>(CustomOp::Intersection);
+        const bool negate = c.op == static_cast<u32>(CustomOp::Difference);
+        const u64* a = source_words(c.operand, row, inputs, g);
+        const u64* b = pair ? source_words(c.operand2, row, inputs, g) : nullptr;
+        if (!a || c.a >= c.b || (pair && !b && !negate))
+            return;
+        const i32* table = c.operand == k_words_derived ? v.derived_args : v.slot_args;
+        const u32 last = (c.b - 1u) >> 6;
+        u64 written = 0;  // the cell's tuples before this round of words
+        for (u32 first = c.a >> 6; first <= last; first += lanes)
+        {
+            const u32 w = first + lane;
+            u64 bits = w > last                ? u64{0}
+                       : pair && b ? pair_range_word(a, b, negate, w, c.a, c.b)
+                                   : range_word(a, w, c.a, c.b);
+            u32 total = 0;
+            I* at = dst + (written + grp.exclusive_scan(popcount64(bits), total)) * arity;
+            while (bits)
+            {
+                const u64 s = static_cast<u64>(w) * 64u + lowest_bit64(bits);
+                bits &= bits - 1u;
+                at = write(at, table + s * A);
+            }
+            written += total;
+        }
+    }
+    }
+}
+
+/// fill_custom_cell for the lanes of a group, for a cell with its tuples: the same tuples at the same places, the items
+/// and pairs of a sequence taken by the lanes in turns, the rows and facts by fill_object_cell_group.
+template<class I, class Group>
+MYMYR_HD void fill_custom_cell_group(const Group& grp, const CustomCell& c, const CustomSlot* slots,
+                                     const InstanceView& v, const RowInput& row, const InputView* inputs, u64 g,
+                                     u64 entity_base, const u64* collection_base, I* dst)
+{
+    if constexpr (std::is_same_v<Group, SoloGroup>)
+        fill_custom_cell<I>(c, slots, v, row, inputs, g, entity_base, collection_base, dst);
+    else
+    {
+        const CustomKernel kernel = custom_kernel(c.op, slots, c.arity);
+        const u32 lane = grp.lane(), lanes = grp.size(), arity = c.arity;
+        if (c.op == static_cast<u32>(CustomOp::Items) || c.op == static_cast<u32>(CustomOp::Pairs))
+        {
+            const bool pairs = c.op == static_cast<u32>(CustomOp::Pairs);
+            const u32 used = sequence_window(inputs[c.operand], g).used;
+            const u32 n = pairs ? pair_count(used, c.a, c.b) : used;
+            const u32 left = pairs ? c.a : 0u, right = pairs ? c.b : 0u;
+            for (u32 j = lane; j < n; j += lanes)
+            {
+                I* at = dst + static_cast<u64>(j) * arity;
+                if (kernel == CustomKernel::LeftRight)
+                {
+                    const u64 base = collection_base[slots[0].collection];
+                    at[0] = static_cast<I>(base + j + left);
+                    at[1] = static_cast<I>(base + j + right);
+                }
+                else if (kernel == CustomKernel::Item)
+                    at[0] = static_cast<I>(collection_base[slots[0].collection] + j);
+                else if (kernel == CustomKernel::Projection)
+                    for (u32 k = 0; k < arity; ++k)
+                        at[k] = static_cast<I>(slot_entity(slots[k], collection_base, j, left, right));
+            }
+            return;
+        }
+        switch (kernel)
+        {
+        case CustomKernel::Objects1:
+            return fill_object_cell_group<I>(grp, ObjectTupleWriter<I, 1>{entity_base, slots, 1}, c, v, row, inputs, g,
+                                             arity, dst);
+        case CustomKernel::Objects2:
+            return fill_object_cell_group<I>(grp, ObjectTupleWriter<I, 2>{entity_base, slots, 2}, c, v, row, inputs, g,
+                                             arity, dst);
+        case CustomKernel::Objects3:
+            return fill_object_cell_group<I>(grp, ObjectTupleWriter<I, 3>{entity_base, slots, 3}, c, v, row, inputs, g,
+                                             arity, dst);
+        case CustomKernel::Objects4:
+            return fill_object_cell_group<I>(grp, ObjectTupleWriter<I, 4>{entity_base, slots, 4}, c, v, row, inputs, g,
+                                             arity, dst);
+        default:
+            return fill_object_cell_group<I>(grp, ObjectTupleWriter<I, 0>{entity_base, slots, arity}, c, v, row,
+                                             inputs, g, arity, dst);
+        }
+    }
+}
+
 /// Writes the entities of collection `k` in graph g: for each retained item j (oldest first), entity base + j with the
 /// collection's role and its source index as entity_ref (unless the entity arrays are not stored: `entity_role`
 /// null), its id at `position` + j of `entity_out`, and each exported field's value at `position` + j of its array
-/// (`field_out`, in the collection's field order). Returns the entities written.
-template<class I>
-MYMYR_HD u32 fill_collection(const SpecCall& call, u32 k, u64 g, u64 base, u64 position, u8* entity_role,
-                             I* entity_ref, I* entity_out, i32* const* field_out)
+/// (`field_out`, in the collection's field order). Returns the entities written. The lanes of `grp` take the items in
+/// turns.
+template<class I, class Group>
+MYMYR_HD u32 fill_collection(const Group& grp, const SpecCall& call, u32 k, u64 g, u64 base, u64 position,
+                             u8* entity_role, I* entity_ref, I* entity_out, i32* const* field_out)
 {
     const CollectionView& collection = call.collections[k];
     const InputView& in = call.inputs[collection.input];
@@ -958,7 +1170,7 @@ MYMYR_HD u32 fill_collection(const SpecCall& call, u32 k, u64 g, u64 base, u64 p
     const u8 role = static_cast<u8>(collection.role);
     const u64 row = g * in.extent;
     // one loop over the few items of a sequence, which writes all of an item's outputs
-    for (u32 j = 0; j < w.used; ++j)
+    for (u32 j = grp.lane(); j < w.used; j += grp.size())
     {
         if (entity_role)
         {
@@ -1130,9 +1342,11 @@ struct CollectionOut
 /// `custom_base` plus the blocks before it (a preset's history steps at `history_step`, the native block of history
 /// steps) (written to collection_base[k], which the custom cells read) and at entry positions[k] of the collection's
 /// arrays (written to its offsets[g]; positions[k] advances past the graph's entries). The items are those of the
-/// call's inputs at row `source`. Returns the entity after the blocks from `custom_base` on.
-template<class I>
-MYMYR_HD u64 fill_collections(const SpecCall& call, u64 g, u64 source, u64 custom_base, u64 history_step,
+/// call's inputs at row `source`. Returns the entity after the blocks from `custom_base` on. The lanes of `grp` share
+/// the items; each lane gets the positions and bases.
+template<class I, class Group>
+MYMYR_HD u64 fill_collections(const Group& grp, const SpecCall& call, u64 g, u64 source, u64 custom_base,
+                              u64 history_step,
                               const CollectionOut<I>* collections, u64* positions, u64* collection_base,
                               const GraphOut<I>& out)
 {
@@ -1143,10 +1357,10 @@ MYMYR_HD u64 fill_collections(const SpecCall& call, u64 g, u64 source, u64 custo
         const u64 first = history ? history_step : base;
         collection_base[k] = first;
         const CollectionOut<I>& c = collections[k];
-        c.offsets[g] = static_cast<I>(positions[k]);
-        const u32 n =
-            fill_collection<I>(call, k, source, first, positions[k], out.entity_role, out.entity_ref, c.entity,
-                               c.fields);
+        if (grp.lane() == 0)
+            c.offsets[g] = static_cast<I>(positions[k]);
+        const u32 n = fill_collection<I>(grp, call, k, source, first, positions[k], out.entity_role, out.entity_ref,
+                                         c.entity, c.fields);
         positions[k] += n;
         if (!history)
             base += n;
@@ -1156,11 +1370,12 @@ MYMYR_HD u64 fill_collections(const SpecCall& call, u64 g, u64 source, u64 custo
 
 /// Writes the per-tuple target entities of the `n` tuples of a custom cell (target group `group`, entity role `role`)
 /// from entity `first` on, with the graph-major ordinal of each tuple (`graph_tuple` the first's) as entity_ref, and
-/// their entries of the target arrays from `at` on.
-template<class I>
-MYMYR_HD void fill_tuple_targets(u32 n, u64 first, u64 at, u32 group, u32 role, u64 graph_tuple, const GraphOut<I>& out)
+/// their entries of the target arrays from `at` on. The lanes of `grp` take the tuples in turns.
+template<class I, class Group>
+MYMYR_HD void fill_tuple_targets(const Group& grp, u32 n, u64 first, u64 at, u32 group, u32 role, u64 graph_tuple,
+                                 const GraphOut<I>& out)
 {
-    for (u32 k = 0; k < n; ++k)
+    for (u32 k = grp.lane(); k < n; k += grp.size())
     {
         if (out.entity_role)
         {
@@ -1186,25 +1401,48 @@ MYMYR_HD void fill_tuple_targets(u32 n, u64 first, u64 at, u32 group, u32 role, 
 /// count_custom_graph; `source` the graph's row of the call's inputs (g, or the source row of a circular row view);
 /// `positions` the graph's first entry in each collection's arrays (advanced past its entries);
 /// `collection_base` is scratch of one word per collection.
-template<class I, bool Layered, bool RelationMajor, class Positions>
-MYMYR_HD void fill_graph_custom(const InstanceView& v, const RowInput& in, const SpecCall& call, u32 instance, u64 g,
-                                u64 source, u64 tuple_base, u64 arg_base, u64 entity_base, const GraphTotals& totals,
-                                const GraphOut<I>& out, const CollectionOut<I>* collections, u64* positions,
-                                u64* collection_base, u64 target_base, u32* virtual_scratch, const u32* native_counts,
-                                const u32* custom_counts, u64 history_base, const Positions& cell_positions)
+///
+/// The lanes of `grp` write the graph together (SoloGroup: one lane): they share the entities, the collections' items,
+/// the tuples of the fluent, derived and static native cells, of the item cells (their items in turns) and of the
+/// other custom cells, and the per-tuple targets; lane 0 writes the goal and action cells. `virtual_scratch` is shared
+/// by the lanes. A graph with expansion rows is written by one lane.
+template<class I, bool Layered, bool RelationMajor, class Positions, class Group>
+MYMYR_HD void fill_graph_custom(const Group& grp, const InstanceView& v, const RowInput& in, const SpecCall& call,
+                                u32 instance, u64 g, u64 source, u64 tuple_base, u64 arg_base, u64 entity_base,
+                                const GraphTotals& totals, const GraphOut<I>& out, const CollectionOut<I>* collections,
+                                u64* positions, u64* collection_base, u64 target_base, u32* virtual_scratch,
+                                const u32* native_counts, const u32* custom_counts, u64 history_base,
+                                const Positions& cell_positions)
 {
+    constexpr bool solo = std::is_same_v<Group, SoloGroup>;
+    const u32 lane = grp.lane(), lanes = grp.size();
     // the virtual entities follow the ranks of the predicates over both kinds of cells
-    FillCursor cursor = begin_graph<I, Layered>(v, in, g, entity_base, totals, out, target_base, native_counts,
-                                                nullptr, history_base);
+    FillCursor cursor = [&]
+    {
+        if constexpr (solo)
+            return begin_graph<I, Layered>(v, in, g, entity_base, totals, out, target_base, native_counts, nullptr,
+                                           history_base);
+        else
+            return begin_graph_group<I, Layered>(grp, v, in, g, entity_base, totals, out, target_base, native_counts,
+                                                 nullptr, history_base);
+    }();
     if (has_virtual_nodes(v) && virtual_scratch)
     {
-        custom_virtual_ranks<Layered>(v, in, call, instance, native_counts, custom_counts, virtual_scratch);
+        grp.sync();
+        if (lane == 0)
+            custom_virtual_ranks<Layered>(v, in, call, instance, native_counts, custom_counts, virtual_scratch);
+        grp.sync();
         cursor.rank = virtual_scratch;
-        fill_virtual_entities<I>(v, cursor.blocks, virtual_scratch, out);
+        if constexpr (solo)
+            fill_virtual_entities<I>(v, cursor.blocks, virtual_scratch, out);
+        else
+            for (u32 q = lane; q < v.num_virtual; q += lanes)
+                fill_virtual_entity<I>(v, cursor.blocks, virtual_scratch, q, out);
     }
     // the targets of the definition's own groups follow its collections' entities and the native targets
-    const u64 own_targets = fill_collections<I>(call, g, source, entity_base + totals.entities, cursor.blocks.history_step,
-                                                collections, positions, collection_base, out);
+    const u64 own_targets = fill_collections<I>(grp, call, g, source, entity_base + totals.entities,
+                                                cursor.blocks.history_step, collections, positions, collection_base,
+                                                out);
     u64 own_written = 0;
     const u64 auxiliary = auxiliary_entity(v, entity_base);
     const u32 R = v.num_relations;
@@ -1219,28 +1457,37 @@ MYMYR_HD void fill_graph_custom(const InstanceView& v, const RowInput& in, const
     BoundItems bound;     // the items of the sequence the item cells read
     bound.input = k_unbound;
     u32 r = 0;
-    // the segments from r up to the cell's relation are empty; returns where the cell's arguments go
-    const auto open = [&](u32 relation) -> I*
+    // the segments from r up to `to` are empty
+    const auto gaps = [&](u32 to)
     {
-        for (; r < relation; ++r)
+        for (u32 q = r + lane; q < to; q += lanes)
         {
             if constexpr (!RelationMajor)
             {
-                offsets[r] = static_cast<I>(tuples);
-                arg_offsets[r] = static_cast<I>(args);
+                offsets[q] = static_cast<I>(tuples);
+                arg_offsets[q] = static_cast<I>(args);
             }
             if (counts)
-                counts[r] = static_cast<I>(0);
+                counts[q] = static_cast<I>(0);
         }
+        r = to > r ? to : r;
+    };
+    // the segments before the cell's relation are empty; returns where the cell's arguments go
+    const auto open = [&](u32 relation) -> I*
+    {
+        gaps(relation);
         if constexpr (RelationMajor)
             return out.relation_args + cell_positions.args(cell_segment(true, g, relation, out.graphs, R), relation);
-        offsets[relation] = static_cast<I>(tuples);
-        arg_offsets[relation] = static_cast<I>(args);
+        if (lane == 0)
+        {
+            offsets[relation] = static_cast<I>(tuples);
+            arg_offsets[relation] = static_cast<I>(args);
+        }
         return out.relation_args + args;
     };
     const auto close = [&](u32 relation, u32 n, u32 arity)
     {
-        if (counts)
+        if (counts && lane == 0)
             counts[relation] = static_cast<I>(n);
         tuples += n;
         args += static_cast<u64>(n) * arity;
@@ -1256,24 +1503,40 @@ MYMYR_HD void fill_graph_custom(const InstanceView& v, const RowInput& in, const
         {
             const Cell& c = list.cells[entry];
             const bool action = is_action_op(c.op);
-            if (!action && native_counts[entry] == 0u)
+            const u32 n = native_counts[entry];
+            if (!action && n == 0u)
                 continue;
             I* dst = open(c.relation);
-            const u32 n = action ? fill_action_cell<I>(v, c, in, entity_base, cursor, out, dst)
-                                 : fill_cell_at<I, Layered>(v, c, in, entity_base, auxiliary, graph_tuple, cursor, out,
-                                                            dst);
+            if constexpr (solo)
+            {
+                if (action)
+                    fill_action_cell<I>(v, c, in, entity_base, cursor, out, dst);
+                else
+                    fill_cell_at<I, Layered>(v, c, in, entity_base, auxiliary, graph_tuple, cursor, out, dst);
+            }
+            else if (action)
+            {
+                if (lane == 0)
+                {
+                    FillCursor mine = cursor;
+                    fill_action_cell<I>(v, c, in, entity_base, mine, out, dst);
+                }
+                advance_cursor(cursor, c, n);
+            }
+            else
+                fill_cell_group<I, Layered>(grp, v, c, in, entity_base, auxiliary, graph_tuple, cursor, out, dst, n);
             close(c.relation, n, c.arity);
             continue;
         }
         const u32 i = custom_entry_index(entry);
-        if (custom_counts[i] == 0u)
+        const u32 n = custom_counts[i];
+        if (n == 0u)
             continue;
         const CustomCell& c = cells.cells[i];
         I* dst = open(c.relation);
-        u32 n;
+        const CustomSlot* slots = call.custom.slots + c.projection;
         if (!is_item_op(c.op))
-            n = fill_custom_cell<I>(c, call.custom.slots + c.projection, v, in, call.inputs, source, entity_base,
-                                    collection_base, dst);
+            fill_custom_cell_group<I>(grp, c, slots, v, in, call.inputs, source, entity_base, collection_base, dst);
         else
         {
             const CustomCellInfo& info = infos[i];
@@ -1282,28 +1545,18 @@ MYMYR_HD void fill_graph_custom(const InstanceView& v, const RowInput& in, const
             const u64 first = history ? cursor.blocks.history_target + cursor.history_written : own_targets + own_written;
             const ItemEntities ie{entity_base, auxiliary, predicate_entity(v, cursor, c.relation), first,
                                   collection_base};
-            const CustomSlot* slots = call.custom.slots + c.projection;
-            n = fill_item_cell<I>(c, info, slots, v, call.custom,
-                                  bound_items(bound, call.inputs[c.operand], c.operand, source), ie, dst);
+            fill_item_cell_group<I>(grp, c, info, slots, v, call.custom,
+                                    bound_items(bound, call.inputs[c.operand], c.operand, source), ie, dst);
             if (group != k_no_target_group)
             {
                 const u64 at = history ? cursor.history_target_at + cursor.history_written
                                        : target_base + totals.targets + own_written;
-                fill_tuple_targets<I>(n, first, at, group, slots[0].collection, graph_tuple, out);
+                fill_tuple_targets<I>(grp, n, first, at, group, slots[0].collection, graph_tuple, out);
                 (history ? cursor.history_written : own_written) += n;
             }
         }
         close(c.relation, n, c.arity);
     }
-    for (; r < R; ++r)
-    {
-        if constexpr (!RelationMajor)
-        {
-            offsets[r] = static_cast<I>(tuples);
-            arg_offsets[r] = static_cast<I>(args);
-        }
-        if (counts)
-            counts[r] = static_cast<I>(0);
-    }
+    gaps(R);
 }
 }  // namespace mymyr::encoding::detail

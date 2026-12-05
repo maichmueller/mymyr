@@ -1328,8 +1328,8 @@ detail::CustomBlock declared_block(const encoding::SpecProgram& program, const d
 
 /// The launch parameters of the inputs and collections of a call of a definition (`count_only`: a count, which writes
 /// no collection and checks no capacity), a custom schema's or (`declared`) a preset's history run as declarations
-/// (declared_block). Throws std::invalid_argument for arrays that do not match the definition, a circular row view,
-/// or more addresses than one launch passes (k_custom_addresses).
+/// (declared_block). Throws std::invalid_argument for arrays that do not match the definition or more addresses than one
+/// launch passes (k_custom_addresses).
 detail::CustomBlock custom_block(const encoding::SpecProgram& program, const detail::EncodingFacts& facts,
                                  const DeviceEncodeInput& in, const DeviceOutput& out, bool count_only, bool declared)
 {
@@ -1907,6 +1907,9 @@ void DeviceEncoder::run(Phase phase, const detail::EncodingExecution& execution,
     shape.scan_temp_bytes = scratch.scan_temp_bytes;
     shape.zero_begin = scratch.flags;
     shape.live = live;
+    if (custom)
+        shape.custom_lanes =
+            detail::custom_fill_lanes(graphs, detail::custom_graph_bound(facts, custom->fixed.extent).tuples);
     // An unassigned graph in an invalid launch order contributes zero totals. A live count writes all of its totals.
     const u64 entry = layout.wide ? 8 : 4;
     shape.zero_bytes = live ? k_flag_bytes : add(k_flag_bytes, mul(entry, shape.scan_length));

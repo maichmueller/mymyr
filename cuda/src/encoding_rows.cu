@@ -135,6 +135,72 @@ __global__ void __launch_bounds__(k_append_threads) append_copy_kernel(DeviceEnc
     }
 }
 
+/// Whether a count and ring head are taken (RingColumn): a count in [0, src_items] and a head in [0, src_items); for
+/// a column whose ring holds no items or rows (dst_items 0: a sequence without fields) a count of at least 0.
+__device__ bool taken(const RingColumn& c, u64 row)
+{
+    const i32 n = c.count[row];
+    if (c.src_items == 0)
+        return c.dst_items == 0 ? n >= 0 : n == 0;
+    const i32 h = c.head ? c.head[row] : 0;
+    return n >= 0 && static_cast<u32>(n) <= c.src_items && h >= 0 && static_cast<u32>(h) < c.src_items;
+}
+
+/// The copy of the input columns of an append that fits: a warp per row, its lanes over the row's units.
+__global__ void __launch_bounds__(k_append_threads) append_inputs_kernel(RingColumns columns, u64 rows, u64 capacity,
+                                                                         const u64* status)
+{
+    if (!fits(status, rows, capacity))
+        return;
+    u64 first = status[0] % capacity + status[1] % capacity;
+    if (first >= capacity)
+        first -= capacity;
+    const u32 lane = threadIdx.x & 31u;
+    const u64 warps = u64{gridDim.x} * k_append_warps;
+    for (u64 row = u64{blockIdx.x} * k_append_warps + (threadIdx.x >> 5); row < rows; row += warps)
+    {
+        u64 at = first + row;
+        if (at >= capacity)
+            at -= capacity;
+        for (u32 k = 0; k < columns.count; ++k)
+        {
+            const RingColumn& c = columns.column[k];
+            u32* dst = c.dst + at * c.dst_row;
+            switch (c.kind)
+            {
+            case RingColumnKind::Row:
+                for (u32 u = lane; u < c.units; u += 32)
+                    dst[u] = c.src ? c.src[row * c.src_row + u] : 0u;
+                break;
+            case RingColumnKind::Count:
+                if (lane == 0)
+                    dst[0] = !c.count ? 0u : taken(c, row) ? static_cast<u32>(c.count[row]) : ~0u;
+                break;
+            case RingColumnKind::Head:
+                if (lane == 0)
+                    dst[0] = 0u;
+                break;
+            case RingColumnKind::Items:
+            {
+                const bool valid = c.src && c.count && taken(c, row);
+                const u32 n = valid ? static_cast<u32>(c.count[row]) : 0u;
+                const u32 h = valid && c.head ? static_cast<u32>(c.head[row]) : 0u;
+                const u64 units = u64{c.dst_items} * c.units;
+                for (u64 i = lane; i < units; i += 32)
+                {
+                    const u32 p = static_cast<u32>(i / c.units), u = static_cast<u32>(i % c.units);
+                    u32 item = h + p;
+                    if (item >= c.src_items)
+                        item -= c.src_items;
+                    dst[i] = p < n ? c.src[row * c.src_row + item * c.src_item + u] : 0u;
+                }
+                break;
+            }
+            }
+        }
+    }
+}
+
 /// One thread after the copy: the new tail, or the sticky overflow flag for an append that did not fit.
 __global__ void append_commit_kernel(u64 rows, u64 capacity, u64* status)
 {
@@ -160,6 +226,14 @@ cudaError_t launch_append_rows(const DeviceEncodeInput& in, const DeviceEncodeIn
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         return e;
     append_commit_kernel<<<1, 1, 0, stream>>>(in.graphs, ring.graphs, status);
+    return cudaGetLastError();
+}
+cudaError_t launch_append_inputs(const RingColumns& columns, u64 rows, u64 capacity, const u64* status,
+                                 cudaStream_t stream)
+{
+    const u64 wanted = (rows + k_append_warps - 1) / k_append_warps;
+    const unsigned blocks = static_cast<unsigned>(wanted < k_append_blocks ? wanted : k_append_blocks);
+    append_inputs_kernel<<<blocks, k_append_threads, 0, stream>>>(columns, rows, capacity, status);
     return cudaGetLastError();
 }
 cudaError_t launch_clear_rows(u64* status, u64 capacity, bool overflow, cudaStream_t stream)

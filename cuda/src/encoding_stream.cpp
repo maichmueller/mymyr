@@ -167,15 +167,208 @@ struct DeviceRowStream::Impl
         }
     }
 
+    /// The ring arrays of the definition's inputs (`extents`: per input its rows or items), as the flush passes them.
+    template<class Table, class Allocate>
+    void allocate_inputs(const encoding::SpecProgram& program, const std::vector<u64>& extents, u64 capacity,
+                         const Table& table, Allocate& allocate)
+    {
+        const usize n = program.inputs.size();
+        if (extents.size() != n)
+            throw std::invalid_argument("mymyr: encoding: a device stream of a definition with " + std::to_string(n) +
+                                        " inputs needs input_extents: per input the rows of object rows or the items "
+                                        "of a sequence (0 for state words), not " + std::to_string(extents.size()));
+        inputs.assign(n, encoding::InputArrays{});
+        input_fields.assign(n, {});
+        const u32 W = table.words(), D = table.derived_words(), B = table.label_width();
+        const auto ints = [&](u64 width)
+        {
+            auto* p = static_cast<i32*>(allocate(capacity, width * sizeof(i32)));
+            check(cudaMemsetAsync(p, 0, capacity * width * sizeof(i32), stream), "initialize a device stream input");
+            return p;
+        };
+        const auto words = [&](u64 width) { return static_cast<u64*>(allocate(capacity, width * sizeof(u64))); };
+        for (usize k = 0; k < n; ++k)
+        {
+            const encoding::SpecProgram::Input& input = program.inputs[k];
+            encoding::InputArrays& a = inputs[k];
+            const u64 extent = extents[k];
+            if (extent > std::numeric_limits<u32>::max())
+                throw std::invalid_argument("mymyr: encoding: the input_extents entry of the input '" + input.name +
+                                            "' is past 32 bits");
+            switch (input.kind)
+            {
+            case encoding::InputKind::StateWords:
+                a.words = words(W);
+                a.width = W;
+                a.stride = W;
+                break;
+            case encoding::InputKind::ObjectRows:
+                a.count = ints(1);
+                a.rows = extent;
+                a.objects = ints(std::max<u64>(1, extent * input.arity));
+                break;
+            case encoding::InputKind::Sequence:
+                a.count = ints(1);
+                a.head = ints(1);
+                a.items = input.fields.empty() ? k_fieldless_items : extent;
+                input_fields[k].assign(input.fields.size(), nullptr);
+                for (usize j = 0; j < input.fields.size(); ++j)
+                    switch (input.fields[j].type)
+                    {
+                    case encoding::FieldType::I32: input_fields[k][j] = ints(std::max<u64>(1, extent)); break;
+                    case encoding::FieldType::SignedMasks:
+                        a.masks.pos = words(std::max<u64>(1, extent * W));
+                        a.masks.neg = words(std::max<u64>(1, extent * W));
+                        a.masks.words = W;
+                        a.masks.stride = extent * W;
+                        if (D)
+                        {
+                            a.masks.derived_pos = words(std::max<u64>(1, extent * D));
+                            a.masks.derived_neg = words(std::max<u64>(1, extent * D));
+                            a.masks.derived_words = D;
+                            a.masks.derived_stride = extent * D;
+                        }
+                        break;
+                    case encoding::FieldType::TaggedBinding:
+                        a.schema = ints(std::max<u64>(1, extent));
+                        a.binding = B ? ints(extent * B) : nullptr;
+                        a.binding_width = B;
+                        break;
+                    }
+                a.fields = input_fields[k].data();
+                break;
+            }
+        }
+        ring.inputs = inputs.data();
+        ring.num_inputs = static_cast<u32>(n);
+    }
+
+    /// The columns that copy the inputs `given` of `rows` appended rows into the ring. Throws std::invalid_argument for
+    /// inputs that are not the definition's, a missing required input, and more rows or items, or other widths, than
+    /// the ring holds.
+    std::vector<RingColumn> input_columns(const encoding::SpecProgram& program, const encoding::InputArrays* given,
+                                          u32 num_given, u64 rows) const
+    {
+        const usize n = program.inputs.size();
+        if (num_given != n || (n != 0 && !given))
+            throw std::invalid_argument("mymyr: encoding: the definition has " + std::to_string(n) +
+                                        " inputs, the append gives " + std::to_string(num_given));
+        std::vector<RingColumn> out;
+        const auto units = [](const auto* p) { return reinterpret_cast<const u32*>(p); };
+        const auto ring_units = [](const auto* p) { return const_cast<u32*>(reinterpret_cast<const u32*>(p)); };
+        for (usize k = 0; k < n; ++k)
+        {
+            const encoding::SpecProgram::Input& input = program.inputs[k];
+            const encoding::InputArrays& a = given[k];
+            const encoding::InputArrays& r = inputs[k];
+            const std::string name = "mymyr: encoding: the input '" + input.name + "'";
+            const bool present = input.kind == encoding::InputKind::StateWords ? a.words != nullptr : a.count != nullptr;
+            if (!present && !input.optional && rows)
+                throw std::invalid_argument(name + " is required: the append does not give it");
+            switch (input.kind)
+            {
+            case encoding::InputKind::StateWords:
+                if (present && (a.width != r.width || a.stride < a.width))
+                    throw std::invalid_argument(name + " has " + std::to_string(a.width) +
+                                                " words, the device ring holds " + std::to_string(r.width));
+                out.push_back({present ? units(a.words) : nullptr, ring_units(r.words), a.stride * 2, 0, u64{r.width} * 2,
+                               nullptr, nullptr, r.width * 2u, 0, 0, RingColumnKind::Row});
+                break;
+            case encoding::InputKind::ObjectRows:
+            {
+                if (present && a.rows > r.rows)
+                    throw std::invalid_argument(name + " has " + std::to_string(a.rows) +
+                                                " rows, the device ring holds " + std::to_string(r.rows) +
+                                                " (input_extents)");
+                const u32 given_rows = present ? static_cast<u32>(a.rows) : 0u;
+                out.push_back({nullptr, ring_units(r.count), 0, 0, 1, present ? a.count : nullptr, nullptr, 1,
+                               given_rows, static_cast<u32>(r.rows), RingColumnKind::Count});
+                if (given_rows)
+                    out.push_back({units(a.objects), ring_units(r.objects), u64{given_rows} * input.arity, 0,
+                                   r.rows * input.arity, nullptr, nullptr, given_rows * input.arity, 0, 0,
+                                   RingColumnKind::Row});
+                break;
+            }
+            case encoding::InputKind::Sequence:
+            {
+                const bool fieldless = input.fields.empty();
+                if (present && !fieldless && a.items > r.items)
+                    throw std::invalid_argument(name + " has " + std::to_string(a.items) +
+                                                " items, the device ring holds " + std::to_string(r.items) +
+                                                " (input_extents)");
+                const u32 items = present && !fieldless ? static_cast<u32>(a.items) : 0u;
+                const u32 H = fieldless ? 0u : static_cast<u32>(r.items);
+                const i32* count = present ? a.count : nullptr;
+                const i32* head = present ? a.head : nullptr;
+                out.push_back({nullptr, ring_units(r.count), 0, 0, 1, count, head, 1, items, H, RingColumnKind::Count});
+                out.push_back({nullptr, ring_units(r.head), 0, 0, 1, nullptr, nullptr, 1, 0, 0, RingColumnKind::Head});
+                const auto item_column = [&](const void* src, const void* dst, u64 src_row, u64 src_item, u32 per_item)
+                {
+                    out.push_back({present ? units(static_cast<const u32*>(src)) : nullptr,
+                                   ring_units(static_cast<const u32*>(dst)), src_row, src_item, u64{H} * per_item,
+                                   count, head, per_item, items, H, RingColumnKind::Items});
+                };
+                for (usize j = 0; j < input.fields.size(); ++j)
+                {
+                    const std::string field = name + ", field '" + input.fields[j].name + "',";
+                    switch (input.fields[j].type)
+                    {
+                    case encoding::FieldType::I32:
+                        if (present && items && (!a.fields || !a.fields[j]))
+                            throw std::invalid_argument(field + " is null");
+                        item_column(present && a.fields ? a.fields[j] : nullptr, r.fields[j], a.items, 1, 1);
+                        break;
+                    case encoding::FieldType::SignedMasks:
+                    {
+                        const encoding::LayerInput& m = a.masks;
+                        if (present && items &&
+                            (!m.pos || !m.neg || m.words != r.masks.words || m.stride < u64{items} * m.words ||
+                             (m.derived_pos && (m.derived_words != r.masks.derived_words ||
+                                                m.derived_stride < u64{items} * m.derived_words))))
+                            throw std::invalid_argument(field + " needs its masks over the table's words (and its "
+                                                                "derived masks over the table's derived words)");
+                        const u32 w = r.masks.words * 2u, d = r.masks.derived_words * 2u;
+                        item_column(m.pos, r.masks.pos, m.stride * 2, w, w);
+                        item_column(m.neg, r.masks.neg, m.stride * 2, w, w);
+                        if (r.masks.derived_pos)
+                        {
+                            item_column(m.derived_pos, r.masks.derived_pos, m.derived_stride * 2, d, d);
+                            item_column(m.derived_neg, r.masks.derived_neg, m.derived_stride * 2, d, d);
+                        }
+                        break;
+                    }
+                    case encoding::FieldType::TaggedBinding:
+                        if (present && items && (!a.schema || a.binding_width != r.binding_width ||
+                                                 (r.binding_width && !a.binding)))
+                            throw std::invalid_argument(field + " needs its schemas and bindings of " +
+                                                        std::to_string(r.binding_width) + " objects");
+                        item_column(a.schema, r.schema, a.items, 1, 1);
+                        if (r.binding_width)
+                            item_column(a.binding, r.binding, a.items * r.binding_width, r.binding_width,
+                                        r.binding_width);
+                        break;
+                    }
+                }
+                break;
+            }
+            }
+        }
+        return out;
+    }
+
     ContextPtr context;
     DeviceEncoder encoder;
     cudaStream_t stream;
     DeviceEncodeInput ring;
     std::vector<DeviceBuffer> columns;
     std::optional<EncodingWorkspace> workspace;
+    const encoding::SpecProgram* program = nullptr;  // the definition of a custom schema with inputs
+    std::vector<encoding::InputArrays> inputs;
+    std::vector<std::vector<const i32*>> input_fields;
 
     Impl(ContextPtr ctx, std::shared_ptr<const encoding::FlatEncoder> host, u64 capacity, cudaStream_t s,
-         bool goals, bool derived, bool derived_goals, u32 constant_literals, const RingHistory& history)
+         bool goals, bool derived, bool derived_goals, u32 constant_literals, const RingHistory& history,
+         const std::vector<u64>& input_extents)
         : context(std::move(ctx)), encoder(checked(context, host), host), stream(s ? s : context->stream())
     {
         if (!capacity || (derived_goals && !goals))
@@ -200,7 +393,12 @@ struct DeviceRowStream::Impl
         ring.goal_stride = ring.state_words;
         ring.goal_derived_words = host->table().derived_words();
         ring.goal_derived_stride = ring.goal_derived_words;
-        columns.reserve(18);
+        const encoding::EncodingSchema& schema = host->schema();
+        if (schema.custom() && !schema.spec()->inputs.empty())
+            program = schema.spec().get();
+        else if (!input_extents.empty())
+            throw std::invalid_argument("mymyr: encoding: input_extents are for a definition with inputs");
+        columns.reserve(18 + (program ? 8 * program->inputs.size() : 0));
         auto allocate = [&](u64 count, u64 width) -> void*
         {
             if (width && count > std::numeric_limits<u64>::max() / width)
@@ -236,6 +434,8 @@ struct DeviceRowStream::Impl
         }
         if (history.steps)
             allocate_history(capacity, history, options.history_actions, host->table(), allocate);
+        if (program)
+            allocate_inputs(*program, input_extents, capacity, host->table(), allocate);
         encoder.reserve(BatchShape{capacity, 0, 0, 0}, stream);
         workspace.emplace(encoder.acquire(stream));
     }
@@ -243,9 +443,10 @@ struct DeviceRowStream::Impl
 
 DeviceRowStream::DeviceRowStream(ContextPtr ctx, std::shared_ptr<const encoding::FlatEncoder> encoder, u64 capacity,
                                  cudaStream_t stream, bool goals, bool derived, bool derived_goals,
-                                 u32 constant_literals, const RingHistory& history)
+                                 u32 constant_literals, const RingHistory& history,
+                                 const std::vector<u64>& input_extents)
     : m_impl(std::make_unique<Impl>(std::move(ctx), std::move(encoder), capacity, stream, goals, derived, derived_goals,
-                                    constant_literals, history))
+                                    constant_literals, history, input_extents))
 {
 }
 DeviceRowStream::~DeviceRowStream() = default;
@@ -255,7 +456,24 @@ const u64* DeviceRowStream::status() const noexcept { return m_impl->ring.row_st
 void DeviceRowStream::append(const DeviceEncodeInput& in)
 {
     DeviceGuard guard(m_impl->context->device());
-    append_rows(in, m_impl->ring, const_cast<u64*>(status()), stream());
+    if (m_impl->program)
+    {
+        // the rows' inputs go to the slots the rows take, before the append commits them
+        const std::vector<RingColumn> all = m_impl->input_columns(*m_impl->program, in.inputs, in.num_inputs, in.graphs);
+        for (usize first = 0; in.graphs && first < all.size(); first += k_ring_columns)
+        {
+            RingColumns chunk;
+            chunk.count = static_cast<u32>(std::min<usize>(k_ring_columns, all.size() - first));
+            std::copy_n(all.begin() + static_cast<std::ptrdiff_t>(first), chunk.count, chunk.column);
+            check(launch_append_inputs(chunk, in.graphs, capacity(), status(), stream()), "append the rows' inputs");
+        }
+    }
+    else if (in.inputs || in.num_inputs)
+        throw std::invalid_argument("mymyr: encoding: the device ring's schema has no definition inputs");
+    DeviceEncodeInput rows = in;
+    rows.inputs = nullptr;
+    rows.num_inputs = 0;
+    append_rows(rows, m_impl->ring, const_cast<u64*>(status()), stream());
 }
 void DeviceRowStream::flush(const DeviceOutput& output)
 {

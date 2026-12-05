@@ -5,6 +5,7 @@
 #include "mymyr/cuda/encoding.hpp"
 
 #include "encoding_kernels.hpp"
+#include "encoding_rows.hpp"
 #include "encoding_scratch.hpp"
 
 #include <array>
@@ -54,6 +55,12 @@ struct Binding
         InputObjects,
         InputHead,
         InputField,
+        InputMaskPos,
+        InputMaskNeg,
+        InputMaskDerivedPos,
+        InputMaskDerivedNeg,
+        InputSchema,
+        InputBinding,
         OutTaskIds,
         NumObjects,
         EntityOffsets,
@@ -196,14 +203,6 @@ detail::Binding::Role result_role(const std::string& name)
     return it->second;
 }
 
-/// The operands of one input of a definition in its signature (logical_signature).
-usize input_operands(const encoding::SpecProgram::Input& input)
-{
-    return input.kind == encoding::InputKind::StateWords   ? 1
-           : input.kind == encoding::InputKind::ObjectRows ? 2
-                                                           : 2 + input.fields.size();
-}
-
 u32 narrow(u64 extent, const std::string& name)
 {
     if (extent > std::numeric_limits<u32>::max())
@@ -219,7 +218,6 @@ u64 mul(u64 a, u64 b, const std::string& name)
 }
 
 /// The items of a present sequence without fields: no operand has its extent, any count of an int32 is in range.
-constexpr u64 k_fieldless_items = 0x7fffffffu;
 }  // namespace
 
 bool PreparedEncode::wide() const noexcept { return m_state->layout.wide; }
@@ -241,9 +239,6 @@ PreparedEncode DeviceEncoder::prepare(const PreparedShape& shape) const
         invalid("the graph capacity " + std::to_string(shape.capacities.graphs) + " is below the shape's " +
                 std::to_string(shape.graphs) + " graphs");
     const encoding::SpecProgram* program = schema.custom() ? schema.spec().get() : nullptr;
-    if (program && detail::item_inputs(*program) != 0)
-        invalid("a sequence with signed masks or a tagged binding has no prepared encode: its fields are not operands "
-                "of a signature");
     const usize num_inputs = program ? program->inputs.size() : 0;
     const usize num_collections = program ? program->collections.size() : 0;
     if (shape.collections.size() != num_collections)
@@ -304,9 +299,10 @@ PreparedEncode DeviceEncoder::prepare(const PreparedShape& shape) const
     for (usize i = 0; i < operands.size(); ++i)
     {
         const std::string& name = operands[i].name;
-        if (name.size() < 4 || name.compare(name.size() - 4, 4, "_pos") != 0)
+        const std::string neg = encoding::negative_mask_operand(name);
+        if (neg.empty())
             continue;
-        const usize j = at(name.substr(0, name.size() - 4) + "_neg");
+        const usize j = at(neg);
         if (j < operands.size() &&
             (present(i) != present(j) || shape.operands[i].extents != shape.operands[j].extents))
             invalid("the operands '" + name + "' and '" + operands[j].name + "' differ in presence or extents");
@@ -315,7 +311,7 @@ PreparedEncode DeviceEncoder::prepare(const PreparedShape& shape) const
     // the core operands, then each input's (logical_signature order)
     usize custom_operands = 0;
     for (usize k = 0; k < num_inputs; ++k)
-        custom_operands += input_operands(program->inputs[k]);
+        custom_operands += encoding::input_operand_count(program->inputs[k]);
     const usize core = operands.size() - custom_operands;
     DeviceEncodeInput& in = state->in;
     in.graphs = G;
@@ -411,9 +407,10 @@ PreparedEncode DeviceEncoder::prepare(const PreparedShape& shape) const
         encoding::InputArrays& arrays = state->inputs[k];
         state->input_fields.push_back(input_fields);
         const usize first = i;
-        // the arrays of an input are given together; a sequence's ring head may be left out
-        for (usize j = first; j < first + input_operands(input); ++j)
-            if (present(j) != present(first) && !(input.kind == encoding::InputKind::Sequence && j == first + 1))
+        // the arrays of an input are given together; a sequence's ring head and derived masks may be left out
+        for (usize j = first; j < first + encoding::input_operand_count(input); ++j)
+            if (present(j) != present(first) && !(input.kind == encoding::InputKind::Sequence && j == first + 1) &&
+                !(encoding::is_derived_mask_operand(operands[j].name) && present(first)))
                 invalid("the operands of the input '" + input.name + "' are given in part");
         if (input.kind == encoding::InputKind::Sequence && present(first + 1) && !present(first))
             invalid("the ring head of the input '" + input.name + "' is given without its count");
@@ -456,7 +453,37 @@ PreparedEncode DeviceEncoder::prepare(const PreparedShape& shape) const
             bind(detail::Binding::InputCount, 0);
             bind(detail::Binding::InputHead, 0);
             for (usize f = 0; f < input.fields.size(); ++f)
-                bind(detail::Binding::InputField, static_cast<u32>(f));
+            {
+                const u32 field = static_cast<u32>(f);
+                encoding::LayerInput& masks = arrays.masks;
+                switch (input.fields[f].type)
+                {
+                case encoding::FieldType::I32: bind(detail::Binding::InputField, field); break;
+                case encoding::FieldType::SignedMasks:
+                    if (present(i))
+                    {
+                        masks.layers = narrow(extent(i, 1), operands[i].name);
+                        masks.words = narrow(extent(i, 2), operands[i].name);
+                        masks.stride = mul(extent(i, 1), extent(i, 2), operands[i].name);
+                    }
+                    bind(detail::Binding::InputMaskPos, field);
+                    bind(detail::Binding::InputMaskNeg, field);
+                    if (present(i))
+                    {
+                        masks.derived_words = narrow(extent(i, 2), operands[i].name);
+                        masks.derived_stride = mul(extent(i, 1), extent(i, 2), operands[i].name);
+                    }
+                    bind(detail::Binding::InputMaskDerivedPos, field);
+                    bind(detail::Binding::InputMaskDerivedNeg, field);
+                    break;
+                case encoding::FieldType::TaggedBinding:
+                    bind(detail::Binding::InputSchema, field);
+                    if (present(i))
+                        arrays.binding_width = narrow(extent(i, 2), operands[i].name);
+                    bind(detail::Binding::InputBinding, field);
+                    break;
+                }
+            }
             input_fields += static_cast<u32>(input.fields.size());
             break;
         }
@@ -654,6 +681,12 @@ void PreparedEncode::encode(const EncodingAcquisition& context, cudaStream_t str
         case detail::Binding::InputObjects: inputs[b.index].objects = ints; break;
         case detail::Binding::InputHead: inputs[b.index].head = ints; break;
         case detail::Binding::InputField: input_fields[s.input_fields[b.index] + b.field] = ints; break;
+        case detail::Binding::InputMaskPos: inputs[b.index].masks.pos = words; break;
+        case detail::Binding::InputMaskNeg: inputs[b.index].masks.neg = words; break;
+        case detail::Binding::InputMaskDerivedPos: inputs[b.index].masks.derived_pos = words; break;
+        case detail::Binding::InputMaskDerivedNeg: inputs[b.index].masks.derived_neg = words; break;
+        case detail::Binding::InputSchema: inputs[b.index].schema = ints; break;
+        case detail::Binding::InputBinding: inputs[b.index].binding = ints; break;
         default: break;
         }
     }

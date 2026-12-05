@@ -22,6 +22,7 @@ from collections.abc import Mapping
 from typing import Any, Optional
 
 from mymyr._core import _encoding
+from mymyr.encoding._device import _BINDING_PARTS, _MASK_PARTS, _definition, _field_parts
 
 __all__ = ["CallBinding", "Template", "capacities_of", "operands", "template"]
 
@@ -74,12 +75,10 @@ class Template:
         self.encoder = weakref.ref(encoder)
         self.names = tuple(op["name"] for op in signature["operands"])
         self.index = {name: k for k, name in enumerate(self.names)}
-        from mymyr.encoding._device import _definition
-
         if encoder.custom:
             inputs, self.collections = _definition(signature)
-            # per input its name, kind, arity and the names of its fields
-            self.inputs = tuple((n, kind, arity, tuple(f for f, _ in fields)) for n, kind, arity, fields in inputs)
+            # per input its name, kind, arity and its fields (name, dtype)
+            self.inputs = inputs
         else:
             self.inputs, self.collections = (), ()
         self.input_index = {entry[0]: k for k, entry in enumerate(self.inputs)}
@@ -159,9 +158,24 @@ def capacities_of(encoder: Any, capacities: Mapping[str, Any]) -> tuple[int, ...
     return (*out, *(int(n) for n in per))
 
 
+def _field_names(name: str, kind: str, fields: tuple) -> list[str]:
+    """The operand names of one input: its words, its count and objects, or its count, head and the arrays of its
+    fields (``<field>.pos`` ... of signed masks, ``<field>.schema`` and ``<field>.binding`` of a tagged binding)."""
+    if kind == "state_words":
+        return [name]
+    if kind == "object_rows":
+        return [f"{name}.count", f"{name}.objects"]
+    out = [f"{name}.count", f"{name}.head"]
+    for field, dtype in fields:
+        parts = _MASK_PARTS if dtype == "signed_atom_masks" else _BINDING_PARTS if dtype == "tagged_binding" else ("",)
+        out += [f"{name}.{field}.{p}" if p else f"{name}.{field}" for p in parts]
+    return out
+
+
 def _input_parts(name: str, kind: str, fields: tuple, value: Any) -> dict[str, Any]:
     """The arrays of one input's value by part: ``{"": words}``, ``{"count", "objects"}`` or ``{"count", "head",
-    <field>...}``."""
+    <field>...}``, with ``<field>.pos`` ... for signed masks and ``<field>.schema``, ``<field>.binding`` for a tagged
+    binding."""
     if kind == "state_words":
         return {"": value}
     if kind == "object_rows":
@@ -177,18 +191,25 @@ def _input_parts(name: str, kind: str, fields: tuple, value: Any) -> dict[str, A
         count, head = value.get("count"), value.get("head")
         named = {k: v for k, v in value.items() if k not in ("count", "head")}
     elif isinstance(value, (tuple, list)) and len(value) == 1 + len(fields):
-        count, head, named = value[0], None, dict(zip(fields, value[1:], strict=True))
+        count, head, named = value[0], None, dict(zip((f for f, _ in fields), value[1:], strict=True))
     else:
         raise _error(f"the input '{name}' is a sequence: (count, *fields) with its fields in name order, "
                      "{'count': count, '<field>': values, ...} with an optional 'head', or a "
                      "mymyr.encoding.SequenceRing; count int32 [N], fields int32 [N, H]")
-    unknown = set(named) - set(fields)
+    unknown = set(named) - {f for f, _ in fields}
     if unknown:
         raise _error(f"the input '{name}' has no field {sorted(unknown, key=str)[0]!r}")
-    missing = [f for f in fields if f not in named]
+    missing = [f for f, _ in fields if f not in named]
     if missing:
         raise _error(f"the field '{missing[0]}' of the input '{name}' is missing")
-    return {"count": count, "head": head, **named}
+    out = {"count": count, "head": head}
+    for field, dtype in fields:
+        if dtype in ("signed_atom_masks", "tagged_binding"):
+            parts = _MASK_PARTS if dtype == "signed_atom_masks" else _BINDING_PARTS
+            out.update(zip((f"{field}.{p}" for p in parts), _field_parts(named[field], name, field, parts, 2)))
+        else:
+            out[field] = named[field]
+    return out
 
 
 _GOALS = ("goal_pos", "goal_neg", "goal_derived_pos", "goal_derived_neg")
@@ -278,10 +299,7 @@ class CallBinding:
                 continue
             k = _encoding.definition_index(encoder, key, False)
             name, kind, _, fields = t.inputs[k]
-            parts = [name] if kind == "state_words" else (
-                [f"{name}.count", f"{name}.objects"] if kind == "object_rows"
-                else [f"{name}.count", f"{name}.head", *(f"{name}.{f}" for f in fields)])
-            for part in parts:
+            for part in _field_names(name, kind, fields):
                 slots.append(t.index[part])
                 resolved.append(part)
         if live:

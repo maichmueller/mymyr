@@ -20,6 +20,28 @@ bool is_core_operand(std::string_view name) noexcept
     return std::ranges::find(k_core_operands, name) != k_core_operands.end();
 }
 
+usize input_operand_count(const SpecProgram::Input& input) noexcept
+{
+    if (input.kind != InputKind::Sequence)
+        return input.kind == InputKind::StateWords ? 1 : 2;
+    usize n = 2;
+    for (const SpecProgram::Field& field : input.fields)
+        n += field.type == FieldType::I32 ? 1 : field.type == FieldType::SignedMasks ? 4 : 2;
+    return n;
+}
+
+bool is_derived_mask_operand(std::string_view name) noexcept
+{
+    return name.ends_with(".derived_pos") || name.ends_with(".derived_neg");
+}
+
+std::string negative_mask_operand(std::string_view name)
+{
+    if (name.size() < 4 || !name.ends_with("pos") || (name[name.size() - 4] != '_' && name[name.size() - 4] != '.'))
+        return {};
+    return std::string(name.substr(0, name.size() - 3)) + "neg";
+}
+
 LogicalSignature logical_signature(const EncodingSchema& schema)
 {
     if (schema.has_horizon())
@@ -86,8 +108,23 @@ LogicalSignature logical_signature(const EncodingSchema& schema)
                 operand(in.name + ".count", "int32", {"G"}, in.optional);
                 operand(in.name + ".head", "int32", {"G"}, true);
                 for (const SpecProgram::Field& field : in.fields)
-                    operand(in.name + "." + field.name, std::string(to_string(field.type)), {"G", "H[" + in.name + "]"},
-                            in.optional);
+                {
+                    const std::string base = in.name + "." + field.name, items = "H[" + in.name + "]";
+                    switch (field.type)
+                    {
+                    case FieldType::I32: operand(base, "int32", {"G", items}, in.optional); break;
+                    case FieldType::SignedMasks:
+                        operand(base + ".pos", "uint64", {"G", items, "W"}, in.optional);
+                        operand(base + ".neg", "uint64", {"G", items, "W"}, in.optional);
+                        operand(base + ".derived_pos", "uint64", {"G", items, "D"}, true);
+                        operand(base + ".derived_neg", "uint64", {"G", items, "D"}, true);
+                        break;
+                    case FieldType::TaggedBinding:
+                        operand(base + ".schema", "int32", {"G", items}, in.optional);
+                        operand(base + ".binding", "int32", {"G", items, "B[" + base + "]"}, in.optional);
+                        break;
+                    }
+                }
                 break;
             }
 

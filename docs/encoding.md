@@ -1974,7 +1974,9 @@ registered op enables the GIL), while compiled functions, fake and meta tensors 
 
 `operands` holds one tensor or `None` per operand of `encoder.signature["operands"]` (the states, task ids, derived
 words, goal, subgoal and history masks and expansion rows, then the definition's inputs by name: the state words of a
-`state_words` input, an object rows' `count` and `objects`, a sequence's `count`, ring `head` and fields), then the
+`state_words` input, an object rows' `count` and `objects`, a sequence's `count`, ring `head` and fields: an int32
+field as one array, signed masks as `<field>.pos`, `<field>.neg` and the optional `<field>.derived_pos`,
+`<field>.derived_neg`, a tagged binding as `<field>.schema` and `<field>.binding`), then the
 live rows (int64 `[1]`, or `None` for all rows). Which operands are given selects the variant of the call, and a given
 operand may be empty; `encoding.call_signature(encoder, present)` lists a variant's operands and results with their
 dtypes and symbolic extents (the version 2 call signature that the JAX target shares). Word operands are the int64 bit
@@ -2509,8 +2511,11 @@ both small and wide instances. The C++ driver accepts `--secondary-problem PATH`
 captured thread and warp fill launches.
 
 The device row streams and collation are `cuda::DeviceRowStream(context, encoder, capacity, stream, goals, derived,
-derived_goals, constant_literals, history)` with `append`, `flush(DeviceOutput)`, `clear`, and `status()`, its
-history steps a `cuda::RingHistory{steps, literals, derived}`; and `cuda::DeviceCollator(context, batch_views, stream)`
+derived_goals, constant_literals, history, input_extents)` with `append`, `flush(DeviceOutput)`, `clear`, and
+`status()`, its history steps a `cuda::RingHistory{steps, literals, derived}` and, for a definition with inputs,
+`input_extents` the rows of each object-rows input and the items of each sequence (0 for state words): an append gives
+the rows' inputs in `DeviceEncodeInput::inputs`, and the ring keeps them with their rows (a sequence's items in logical
+order); and `cuda::DeviceCollator(context, batch_views, stream)`
 with caller scratch sized by `scratch_bytes()`. The batch views come from
 `cuda::collation_batch(encoder, arrays, sizes, graphs)`, which refuses an encoder that the device does not encode.
 `DeviceOutput::graphs` optionally receives a live graph count.
