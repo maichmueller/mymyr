@@ -819,10 +819,9 @@ FlatSizes FlatEncoder::encode_into(const EncodeInput& in, const BatchShape& capa
     check_collection_capacities(*m_schema, collection_capacities);
     if (graphs_of(in) > capacities.graphs)
         invalid("the batch has more graphs than the output capacity");
-    ExtraSizes true_extra;
+    ExtraSizes own;
+    ExtraSizes& true_extra = extra ? *extra : own;
     FlatSizes sizes = count(in, pool, scratch, &true_extra);
-    if (extra)
-        *extra = true_extra;
     if (exceeds_capacity(*m_schema, sizes, true_extra, capacities, static_capacities, collection_capacities))
         sizes.overflow |= k_overflow_capacity;
     if (!sizes.overflowed())

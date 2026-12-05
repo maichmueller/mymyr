@@ -405,7 +405,7 @@ inline bool bind_lean_items(const SpecCall& call, Member& m, u64 g)
 /// slots its retained items occupy.
 template<class I>
 void fill_lean_collections(const SpecCall& call, Member& m, u64 g, u64 base,
-                           const std::vector<CollectionOut<I>>& collections, const GraphOut<I>& out)
+                           const CollectionOut<I>* collections, const GraphOut<I>& out)
 {
     const i32* const* fields_in = m.lean_fields_in.data();
     i32* const* fields_out = m.lean_fields_out.data();
@@ -582,7 +582,7 @@ void count_lean_range(const FlatPass& p, u32 t)
 }
 
 template<class I>
-void fill_lean_range(const FlatPass& p, const FlatBuffers& b, const std::vector<CollectionOut<I>>& collections, u32 t)
+void fill_lean_range(const FlatPass& p, const FlatBuffers& b, const CollectionOut<I>* collections, u32 t)
 {
     const auto [lo, hi] = ThreadPool::slice(p.graphs, t, p.members);
     const LeanProgram& lean = *p.lean;
@@ -728,8 +728,10 @@ void fill_lean_range(const FlatPass& p, const FlatBuffers& b, const std::vector<
     for (u64 first = lo; first < hi; first += k_scan_tile)
     {
         const u64 width = std::min(k_scan_tile, hi - first);
-        // the tile's counts, relation by relation (a relation without a cell in a graph has count 0)
-        std::fill(m.tile_counts.begin(), m.tile_counts.end(), 0u);
+        // the tile's counts, relation by relation (a relation without a cell in a graph has count 0): the first
+        // `width` of each relation's run
+        for (u32 r = 0; r < R; ++r)
+            std::fill_n(m.tile_counts.data() + r * k_scan_tile, width, 0u);
         const u32* next = counts;
         for (u64 j = 0; j < width; ++j)
         {
@@ -766,6 +768,6 @@ void fill_lean_range(const FlatPass& p, const FlatBuffers& b, const std::vector<
     }
 }
 
-template void fill_lean_range<i32>(const FlatPass&, const FlatBuffers&, const std::vector<CollectionOut<i32>>&, u32);
-template void fill_lean_range<i64>(const FlatPass&, const FlatBuffers&, const std::vector<CollectionOut<i64>>&, u32);
+template void fill_lean_range<i32>(const FlatPass&, const FlatBuffers&, const CollectionOut<i32>*, u32);
+template void fill_lean_range<i64>(const FlatPass&, const FlatBuffers&, const CollectionOut<i64>*, u32);
 }  // namespace mymyr::encoding::detail

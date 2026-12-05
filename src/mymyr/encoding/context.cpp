@@ -1472,6 +1472,23 @@ std::shared_ptr<const EncodingContext> EncodingContext::create(rl::TaskTablePtr 
                     {static_cast<i64>(program.collections.size()), static_cast<i64>(detail::k_collection_columns)},
                     collection_table);
         builder.add("custom_fields", rl::DType::U32, {static_cast<i64>(field_table.size())}, field_table);
+        // ... and as the CPU passes read them
+        context->m_collection_fields = field_table;
+        for (usize k = 0, at = 0; k < program.collections.size(); ++k)
+        {
+            const SpecProgram::Collection& collection = program.collections[k];
+            context->m_collection_views.push_back({collection.input, context->m_collections[k].entity_role,
+                                                   static_cast<u32>(collection.fields.size()),
+                                                   context->m_collection_fields.data() + at,
+                                                   collection.history ? 1u : 0u});
+            at += collection.fields.size();
+        }
+        context->m_input_driven = std::ranges::all_of(program.relations, [&program](const SpecProgram::Relation& r)
+        {
+            const SpecOp op = program.operators[r.producer].op;
+            return op == SpecOp::Rows || op == SpecOp::Items || op == SpecOp::Pairs || op == SpecOp::ItemLiterals ||
+                   op == SpecOp::ItemActions;
+        });
         builder.add("custom_schemas", rl::DType::U32, {static_cast<i64>(custom_schemas.size())}, custom_schemas);
         builder.add("custom_cell_info", rl::DType::U32, {static_cast<i64>(cell_info.size() / 4), 4}, cell_info);
     }

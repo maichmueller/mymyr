@@ -111,6 +111,13 @@ public:
     [[nodiscard]] const std::shared_ptr<const SpecProgram>& program() const noexcept { return m_program; }
     /// The codes of program()'s collections, one per collection.
     [[nodiscard]] std::span<const CustomCollection> custom_collections() const noexcept { return m_collections; }
+    /// program()'s collections as the CPU passes read them (detail::SpecCall::collections), in its order.
+    [[nodiscard]] std::span<const detail::CollectionView> collection_views() const noexcept
+    {
+        return m_collection_views;
+    }
+    /// Whether every relation of program() takes its tuples from the call's inputs (detail::SpecCall::input_driven).
+    [[nodiscard]] bool input_driven() const noexcept { return m_input_driven; }
     /// Whether the history relations of the schema's preset run as declarations: the history inputs of a call are the
     /// sequence `history` of program(), its steps the collection `history`.
     [[nodiscard]] bool declares_history() const noexcept { return m_declares_history; }
@@ -149,6 +156,9 @@ private:
     bool m_omits_derived = false;  // detail::ContextView::omits_derived
     std::shared_ptr<const SpecProgram> m_program;
     std::vector<CustomCollection> m_collections;
+    std::vector<u32> m_collection_fields;  // the exported fields of every collection, which m_collection_views list
+    std::vector<detail::CollectionView> m_collection_views;
+    bool m_input_driven = false;
     bool m_declares_history = false;
     bool m_history_blocks = false;
     std::shared_ptr<const detail::LeanProgram> m_lean;

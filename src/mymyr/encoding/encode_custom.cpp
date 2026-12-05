@@ -17,7 +17,7 @@ namespace
 /// traversal (fill_graph_custom) and its collections' entities and arrays. Relation-major, the offsets of a tile's
 /// segments are scanned from the counts of both kinds of cells before the tile's graphs are filled.
 template<class I, bool Layered, bool Lanes>
-void fill_custom_range(const FlatPass& p, const FlatBuffers& b, const std::vector<CollectionOut<I>>& collections, u32 t)
+void fill_custom_range(const FlatPass& p, const FlatBuffers& b, const CollectionOut<I>* collections, u32 t)
 {
     const auto [lo, hi] = ThreadPool::slice(p.graphs, t, p.members);
     const detail::GraphOut<I> out{p.graphs,
@@ -76,13 +76,13 @@ void fill_custom_range(const FlatPass& p, const FlatBuffers& b, const std::vecto
         }
         else if (p.relation_major)
             detail::fill_graph_custom<I, Layered, true>(v, row, p.call, instance, g, g, tuple, arg, entity, totals, out,
-                                                        collections.data(), m.collection_run.data(),
+                                                        collections, m.collection_run.data(),
                                                         m.collection_base.data(), target, virtual_scratch,
                                                         native_counts, custom_counts, history,
                                                         detail::ArrayArgPositions<I>{out});
         else
             detail::fill_graph_custom<I, Layered, false>(v, row, p.call, instance, g, g, tuple, arg, entity, totals, out,
-                                                         collections.data(), m.collection_run.data(),
+                                                         collections, m.collection_run.data(),
                                                          m.collection_base.data(), target, virtual_scratch,
                                                          native_counts, custom_counts, history,
                                                          detail::ArrayArgPositions<I>{out});
@@ -125,8 +125,10 @@ void fill_custom_range(const FlatPass& p, const FlatBuffers& b, const std::vecto
     for (u64 first = lo; first < hi; first += detail::k_scan_tile)
     {
         const u64 width = std::min(detail::k_scan_tile, hi - first);
-        // the tile's counts, relation by relation (a relation without a cell in a graph has count 0)
-        std::fill(m.tile_counts.begin(), m.tile_counts.end(), 0u);
+        // the tile's counts, relation by relation (a relation without a cell in a graph has count 0): the first
+        // `width` of each relation's run
+        for (u32 r = 0; r < R; ++r)
+            std::fill_n(m.tile_counts.data() + r * detail::k_scan_tile, width, 0u);
         const u32* next = counts;
         for (u64 j = 0; j < width; ++j)
         {
@@ -297,29 +299,9 @@ void bind_inputs(const EncodingContext& context, const EncodeInput& in, EncodeSc
     }
     else
         bind_input_views(program, in, s.inputs);
-    const u32 c = static_cast<u32>(program.collections.size());
-    s.collections.assign(c, detail::CollectionView{});
-    s.collection_fields.clear();
-    for (const SpecProgram::Collection& collection : program.collections)
-        for (const SpecProgram::CollectionField& field : collection.fields)
-            s.collection_fields.push_back(field.field);
-    u32 at = 0;
-    for (u32 k = 0; k < c; ++k)
-    {
-        const SpecProgram::Collection& collection = program.collections[k];
-        s.collections[k] = {collection.input, context.custom_collections()[k].entity_role,
-                            static_cast<u32>(collection.fields.size()), s.collection_fields.data() + at,
-                            collection.history ? 1u : 0u};
-        at += static_cast<u32>(collection.fields.size());
-    }
-    const auto input_driven = [&program](const SpecProgram::Relation& relation)
-    {
-        const SpecOp op = program.operators[relation.producer].op;
-        return op == SpecOp::Rows || op == SpecOp::Items || op == SpecOp::Pairs || op == SpecOp::ItemLiterals ||
-               op == SpecOp::ItemActions;
-    };
-    s.call = {context.custom_view(), s.inputs.data(), n, s.collections.data(), c,
-              std::ranges::all_of(program.relations, input_driven) ? 1u : 0u};
+    const std::span<const detail::CollectionView> collections = context.collection_views();
+    s.call = {context.custom_view(), s.inputs.data(), n, collections.data(), static_cast<u32>(collections.size()),
+              context.input_driven() ? 1u : 0u};
 }
 
 std::string input_fault_text(const SpecProgram& program, const detail::SpecCall& call, const detail::InstanceView& v,
@@ -382,8 +364,12 @@ void fill_custom(const FlatPass& p, const FlatBuffers& work, const FlatBuffers& 
 {
     const auto fill = [&]<class I>(I)
     {
-        // a preset's history steps write the history arrays, the definition's collections their own
-        std::vector<CollectionOut<I>> collections(p.call.num_collections);
+        // a preset's history steps write the history arrays, the definition's collections their own (in a local
+        // array for the usual few collections)
+        constexpr u32 k_local = 8;
+        CollectionOut<I> local[k_local]{};
+        std::vector<CollectionOut<I>> spilled(p.call.num_collections > k_local ? p.call.num_collections : 0u);
+        CollectionOut<I>* collections = p.call.num_collections > k_local ? spilled.data() : local;
         i32* const history_dt[1] = {out.history_dt};
         for (u32 k = 0, own = 0; k < p.call.num_collections; ++k)
             if (p.call.collections[k].history)
@@ -396,7 +382,7 @@ void fill_custom(const FlatPass& p, const FlatBuffers& work, const FlatBuffers& 
                 ++own;
             }
         run(pool, p.members,
-            [&p, &work, &collections](u32 t)
+            [&p, &work, collections](u32 t)
             {
                 if (p.lean)
                     fill_lean_range<I>(p, work, collections, t);

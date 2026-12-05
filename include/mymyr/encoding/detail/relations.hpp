@@ -71,17 +71,6 @@ struct InputView
     u32 all_items;  // sequence without counts: every row has its `extent` items (a preset's history without counts)
 };
 
-/// One collection of a definition: the sequence it is over, the entity role of its entities, and the input field of
-/// each exported field (`fields`: num_fields entries, in the collection's field order).
-struct CollectionView
-{
-    u32 input;
-    u32 role;
-    u32 num_fields;
-    const u32* fields;
-    u32 history;  // 1: the history steps of a preset, the block of a graph's history steps (EntityBlocks::history_step)
-};
-
 /// What the custom cells of a call read beside the context: the bound definition (custom_view), the inputs and the
 /// collections, in the definition's order. `input_driven` is 1 when every relation of the definition takes its tuples
 /// from an object-rows or sequence input (Rows, Items, Pairs, ItemLiterals, ItemActions): a graph whose such inputs

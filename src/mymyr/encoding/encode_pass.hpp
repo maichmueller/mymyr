@@ -191,11 +191,9 @@ struct EncodeScratch::Impl
     std::vector<u64> bounds;  // horizon: the first graph of each member, and the graphs (members + 1 entries)
     std::vector<u32> edge_order;  // horizon: the canonical edge lists of every graph (horizon_order_words per graph)
     std::vector<detail::Member> members;
-    // a custom schema: the call's inputs and collections as the custom cells read them (SpecCall), and the entities of
-    // each collection in the counted batch
+    // a custom schema: the call's inputs as the custom cells read them (SpecCall, with the context's collections), and
+    // the entities of each collection in the counted batch
     std::vector<detail::InputView> inputs;
-    std::vector<detail::CollectionView> collections;
-    std::vector<u32> collection_fields;
     detail::SpecCall call{};
     std::vector<u64> collection_sizes;
     // a history run as declarations: the fields of the sequence `history`

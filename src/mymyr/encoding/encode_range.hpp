@@ -421,7 +421,7 @@ void count_range(const FlatPass& p, u32 t)
     }
 }
 
-/// The views of a custom schema's inputs and collections for a call (s.inputs, s.collections, s.call). Throws for an
+/// The views of a custom schema's inputs for a call (s.inputs) and the call (s.call). Throws for an
 /// input list that is not the definition's, a missing required input and arrays that do not fit their input's kind.
 void bind_inputs(const EncodingContext& context, const EncodeInput& in, EncodeScratch::Impl& s);
 
@@ -433,7 +433,7 @@ void count_custom_range(const FlatPass& p, u32 t);
 /// collections and custom cells of each graph, and the empty segments between them.
 void count_lean_range(const FlatPass& p, u32 t);
 template<class I>
-void fill_lean_range(const FlatPass& p, const FlatBuffers& b, const std::vector<CollectionOut<I>>& collections, u32 t);
+void fill_lean_range(const FlatPass& p, const FlatBuffers& b, const CollectionOut<I>* collections, u32 t);
 
 /// Pass two of a custom schema over the members of `pool`: each graph's native and custom cells in one traversal into
 /// the relation arrays of `work`, and the collections' entities and arrays of `out`.

@@ -179,6 +179,17 @@ enum CustomCollectionColumn : u32
     k_collection_columns,
 };
 
+/// One collection of a definition: the sequence it is over, the entity role of its entities, and the input field of
+/// each exported field (`fields`: num_fields entries, in the collection's field order).
+struct CollectionView
+{
+    u32 input;
+    u32 role;
+    u32 num_fields;
+    const u32* fields;
+    u32 history;  // 1: the history steps of a preset, the block of a graph's history steps (EntityBlocks::history_step)
+};
+
 /// The bound definition of a context, as plain pointers into one block (host or device copy).
 struct CustomView
 {
