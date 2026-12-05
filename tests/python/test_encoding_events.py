@@ -203,6 +203,35 @@ def test_the_call_of_the_events_takes_their_masks_and_bindings_as_operands_and_e
         host_call(encoder, slots[:neg] + [np.concatenate([slots[neg], slots[neg]], axis=-1)] + slots[neg + 1:], caps)
 
 
+@pytest.mark.parametrize("platform", ["cpu", "cuda"])
+def test_a_jitted_jax_encode_of_the_events_equals_the_executor(platform):
+    jax = pytest.importorskip("jax")
+    pytest.importorskip("mymyr.encoding.jax")
+    from mymyr.encoding import jax as ej
+
+    try:
+        device = jax.devices("cpu" if platform == "cpu" else "gpu")[0]
+    except RuntimeError:
+        pytest.skip(f"no {platform} device for JAX")
+    source, rows, history = walked(5, (4, 0, 2, 6))
+    spec = EncodingSpec.from_legacy(**OPTIONS)
+    declare(spec, keep_last=3)
+    encoder = FlatRelationEncoder(source, spec=spec)
+    caps = {"graphs": len(rows), "entities": 400, "args": 4000, "targets": 400, "history": 64,
+            "collections": {"moment": 32}}
+    events = events_of(history)
+    want = encoder.encode(rows, history=history, inputs={"events": events}, capacities=caps)
+
+    def halves(a):  # u64 words as uint32 halves
+        return None if a is None else (a.view(np.uint32) if a.dtype == np.uint64 else a)
+
+    with jax.default_device(device):
+        encode = jax.jit(lambda r, h, e: ej.encode(encoder, r, history=h, inputs={"events": e}, capacities=caps))
+        got = encode(halves(rows), tuple(halves(a) for a in history),
+                     jax.tree_util.tree_map(halves, events, is_leaf=lambda x: x is None))
+    same_call(got.as_dict("numpy"), want)
+
+
 CHILD = """
 import json, sys
 import numpy as np
