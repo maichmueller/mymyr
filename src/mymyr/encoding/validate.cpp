@@ -380,12 +380,13 @@ static void validate_relations(const rl::ArrayBundle& batch, const EncodingSchem
         if (collection.history)
             continue;
         OwnCollection own{collection.name, c.entity_role, {}, {}};
-        own.offsets = ints(*array(batch, (collection.name + "_offsets").c_str(), itype, {g_i64 + 1}));
+        const SpecProgram::CollectionArrays arrays = collection.arrays();
+        own.offsets = ints(*array(batch, arrays.offsets.c_str(), itype, {g_i64 + 1}));
         const u64 C = static_cast<u64>(own.offsets[G]);
-        check_offsets(own.offsets, C, (collection.name + "_offsets").c_str());
-        own.entity = ints(*padded_array(batch, (collection.name + "_entity").c_str(), itype, C, wide));
-        for (const SpecProgram::CollectionField& f : collection.fields)
-            padded_array(batch, (collection.name + "_" + f.name).c_str(), rl::DType::I32, C, false);
+        check_offsets(own.offsets, C, arrays.offsets.c_str());
+        own.entity = ints(*padded_array(batch, arrays.entity.c_str(), itype, C, wide));
+        for (const std::string& f : arrays.fields)
+            padded_array(batch, f.c_str(), rl::DType::I32, C, false);
         own_collections.push_back(std::move(own));
     }
     // the target groups of the definition: the group of each slot role and entity role of their targets

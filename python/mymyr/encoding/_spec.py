@@ -227,16 +227,22 @@ class CollectionView:
     """The entities of one collection of a definition in a FlatBatch (``batch.collection(handle_or_name)``), without a
     copy: ``offsets`` [G + 1] (graph g's entries are [offsets[g], offsets[g + 1])), ``entity`` [C] (their batch-global
     entity ids, in the order of their items, oldest first) and ``fields`` (a dict of each exported field's int32 [C]
-    values), the batch's resident arrays in its framework. ``decode()`` copies them to the host per graph."""
+    values), the batch's resident arrays in its framework. ``decode()`` copies them to the host per graph.
 
-    def __init__(self, batch: Any, index: int, name: str, fields: tuple[str, ...]) -> None:
+    ``arrays`` names the collection's arrays in the batch: its offsets, its entity ids, then one per field (in the
+    order of ``fields``), as the schema's signature lists them."""
+
+    def __init__(self, batch: Any, index: int, name: str, fields: tuple[str, ...], arrays: tuple[str, ...]) -> None:
+        if len(arrays) != 2 + len(fields):
+            raise ValueError(f"mymyr: encoding: the collection '{name}' has {2 + len(fields)} arrays, not "
+                             f"{len(arrays)}")
         self.batch = batch
         self.index = index
         self.name = name
-        arrays = batch.as_dict()
-        self.offsets = arrays[f"{name}_offsets"]
-        self.entity = arrays[f"{name}_entity"]
-        self.fields = {field: arrays[f"{name}_{field}"] for field in fields}
+        resident = batch.as_dict()
+        self.offsets = resident[arrays[0]]
+        self.entity = resident[arrays[1]]
+        self.fields = {field: resident[array] for field, array in zip(fields, arrays[2:], strict=True)}
 
     def decode(self) -> list[dict[str, np.ndarray]]:
         """Per graph a dict of its entity ids (``"entity"``) and each field's values, int64 NumPy arrays on the host."""

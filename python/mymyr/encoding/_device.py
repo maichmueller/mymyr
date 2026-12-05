@@ -36,11 +36,11 @@ from __future__ import annotations
 
 import threading
 import weakref
-from typing import Any, Optional
+from typing import Any, NamedTuple, Optional
 
 import numpy as np
 
-from mymyr._core._encoding import FlatBatch
+from mymyr._core._encoding import FlatBatch, definition_index
 
 __all__ = ["DeviceFlatBatch"]
 
@@ -164,7 +164,7 @@ class _Layout:
 
     def collection_arrays(self) -> list[str]:
         """The arrays of the definition's collections, in their order: offsets, entity and fields of each."""
-        return [f"{name}_{part}" for name, fields in self.collections for part in ("offsets", "entity", *fields)]
+        return [array for c in self.collections for array in c.arrays]
 
     def present(self, name: str) -> bool:
         if name in ("entity_role", "entity_ref"):
@@ -227,18 +227,40 @@ class _Layout:
             "static_sizes": ((3,), torch.int64),
         }
         specs = {name: (shape if self.present(name) else (0,), dtype) for name, (shape, dtype) in shapes.items()}
-        for (name, fields), capacity in zip(self.collections, collections, strict=True):
-            specs[f"{name}_offsets"] = ((g + 1,), index)
-            specs[f"{name}_entity"] = ((capacity,), index)
-            for field in fields:
-                specs[f"{name}_{field}"] = ((capacity,), torch.int32)
+        for c, capacity in zip(self.collections, collections, strict=True):
+            specs[c.offsets] = ((g + 1,), index)
+            for array in c.arrays[1:]:
+                specs[array] = ((capacity,), index if array == c.entity else torch.int32)
         specs["sizes"] = ((len(_SIZE_FIELDS) + len(self.collections) + int(self.numeric),), torch.int64)
         return specs
 
 
-def _definition(signature: dict) -> tuple[tuple, tuple]:
-    """The inputs (name, kind, arity, fields: per field its name and the dtype of its array) and collections (name,
-    fields) of a schema's definition, in definition order, from its logical signature."""
+class Collection(NamedTuple):
+    """A collection of a schema's definition: its name, its exported fields and the names of its arrays (its offsets,
+    its entity ids, then one per field, in field order), as the schema's signature lists them."""
+
+    name: str
+    fields: tuple[str, ...]
+    arrays: tuple[str, ...]
+
+    @property
+    def offsets(self) -> str:
+        return self.arrays[0]
+
+    @property
+    def entity(self) -> str:
+        return self.arrays[1]
+
+    @property
+    def values(self) -> dict[str, str]:
+        """The array of each exported field, by field name."""
+        return dict(zip(self.fields, self.arrays[2:], strict=True))
+
+
+def _definition(signature: dict) -> tuple[tuple, tuple[Collection, ...]]:
+    """The inputs (name, kind, arity, fields: per field its name and the dtype of its array) and collections of a
+    schema's definition, in definition order, from its logical signature: a collection's arrays are the results at its
+    positions, never found by their names."""
     inputs: dict[str, list] = {}
     for array in signature["operands"]:
         name = array["name"]
@@ -257,16 +279,11 @@ def _definition(signature: dict) -> tuple[tuple, tuple]:
             if not entry[3] or entry[3][-1][0] != field:
                 entry[3].append((field, dtype))
     names = [array["name"] for array in signature["results"]]
-    collections = []
-    for c in signature["size_words"][len(_SIZE_FIELDS):]:
-        at = names.index(f"{c}_entity") + 1
-        fields = []
-        while names[at] != "sizes" and not (names[at].endswith("_offsets") and names[at][:-8] in
-                                            signature["size_words"][len(_SIZE_FIELDS):]):
-            fields.append(names[at][len(c) + 1:])
-            at += 1
-        collections.append((c, tuple(fields)))
-    return tuple((n, kind, arity, tuple(fields)) for n, kind, arity, fields in inputs.values()), tuple(collections)
+    collections = tuple(
+        Collection(c["name"], tuple(c["fields"]),
+                   tuple(names[c["first_result"]:c["first_result"] + 2 + len(c["fields"])]))
+        for c in signature["collections"])
+    return tuple((n, kind, arity, tuple(fields)) for n, kind, arity, fields in inputs.values()), collections
 
 
 _layouts: "weakref.WeakKeyDictionary[Any, _Layout]" = weakref.WeakKeyDictionary()
@@ -529,24 +546,22 @@ def _spec_inputs(torch: Any, layout: _Layout, inputs: Any, graphs: int, device: 
     return _input_pointers(layout, _input_tensors(torch, layout, inputs, graphs, device, keep))
 
 
-def _input_extents(layout: _Layout, shapes: Any) -> list:
-    """K of each object-rows input and H of each sequence of a definition (``input_shapes``, by handle or name), in
-    definition order; None for state words."""
-    names = [name for name, *_ in layout.inputs]
+def _input_extents(layout: _Layout, shapes: Any, encoder: Any) -> list:
+    """K of each object-rows input and H of each sequence of a definition (``input_shapes``, by handle or name of
+    ``encoder``'s definition), in definition order; None for state words."""
     given = dict(shapes or {})
-    out: list = [None] * len(names)
+    out: list = [None] * len(layout.inputs)
     for key, value in given.items():
-        name = key if isinstance(key, str) else getattr(key, "key", None)
-        if name not in names:
-            raise _error(f"input_shapes names no input of the definition: {key!r}")
-        if layout.inputs[names.index(name)][1] == "state_words":
+        k = definition_index(encoder, key, False)
+        name = layout.inputs[k][0]
+        if layout.inputs[k][1] == "state_words":
             raise _error(f"input_shapes['{name}']: the input is state words, a row's own width")
         if isinstance(value, (tuple, list)) and len(value) >= 2:  # the shape of the input's objects or a field
             value = value[1]
         if isinstance(value, bool) or not hasattr(value, "__index__") or value.__index__() < 0:
             raise _error(f"input_shapes['{name}'] is K (object rows) or H (a sequence), an int of at least 0, or the "
                          f"shape of the input's objects or of a field, got {value!r}")
-        out[names.index(name)] = value.__index__()
+        out[k] = value.__index__()
     for (name, kind, *_), extent in zip(layout.inputs, out, strict=True):
         if kind != "state_words" and extent is None:
             raise _error(f"a device stream of the definition needs input_shapes['{name}']: "
@@ -689,8 +704,7 @@ class _InputRing:
 def _collection_pointers(out: dict, layout: _Layout) -> list[list[int]]:
     """The device arrays of the definition's collections, for the native encoder: per collection its offsets, entity
     and fields."""
-    return [[out[f"{name}_{part}"].data_ptr() if out[f"{name}_{part}"].numel() else 0
-             for part in ("offsets", "entity", *fields)] for name, fields in layout.collections]
+    return [[out[array].data_ptr() if out[array].numel() else 0 for array in c.arrays] for c in layout.collections]
 
 
 def _cuda_tuple(torch: Any, items: Any, name: str, keep: list) -> Optional[tuple]:
@@ -1011,8 +1025,9 @@ def _capacities(value: Any, layout: _Layout) -> tuple[int, int, int, int, int, i
     return tuple(out)
 
 
-def _collection_capacities(value: Any, layout: _Layout) -> tuple[int, ...]:
-    """The capacity of each collection of the definition (``capacities['collections']``, in definition order)."""
+def _collection_capacities(value: Any, layout: _Layout, encoder: Any) -> tuple[int, ...]:
+    """The capacity of each collection of the definition (``capacities['collections']``, in definition order): a dict
+    by name or handle of ``encoder``'s definition, or a sequence in definition order."""
     given = value.get("collections") if isinstance(value, dict) else None
     if not layout.collections:
         if given:
@@ -1023,17 +1038,15 @@ def _collection_capacities(value: Any, layout: _Layout) -> tuple[int, ...]:
                      "collection's capacity by name or handle")
     if not isinstance(given, dict):  # in definition order (the encoder's capacities)
         return tuple(int(n) for n in given)
-    names = [name for name, _ in layout.collections]
-    out: list = [None] * len(names)
+    out: list = [None] * len(layout.collections)
     for key, n in given.items():
-        name = key if isinstance(key, str) else getattr(key, "key", None)
-        if name not in names:
-            raise _error(f"capacities['collections'] names no collection of the definition: {key!r}")
-        if out[names.index(name)] is not None:
+        k = definition_index(encoder, key, True)
+        name = layout.collections[k].name
+        if out[k] is not None:
             raise _error(f"capacities['collections'] gives the collection '{name}' twice")
         if isinstance(n, bool) or not hasattr(n, "__index__") or n.__index__() < 0:
             raise _error(f"capacities['collections']['{name}'] must be an int of at least 0, got {n!r}")
-        out[names.index(name)] = n.__index__()
+        out[k] = n.__index__()
     return tuple(out)
 
 
@@ -1289,7 +1302,7 @@ def encode(
         raise _error(f"device rows are encoded into torch tensors: framework must be 'torch' or None, got {framework!r}")
     layout = layout_of(encoder)
     caps = _capacities(capacities, layout) if capacities is not None else None
-    collections = _collection_capacities(capacities, layout) if capacities is not None else ()
+    collections = _collection_capacities(capacities, layout, encoder) if capacities is not None else ()
     _drain(torch)
     keep: list = []
     if not (hasattr(states, "__dlpack__") or hasattr(states, "__cuda_array_interface__")):
@@ -1525,16 +1538,22 @@ class DeviceFlatBatch:
         ``device_sizes`` on the host, which waits for the device."""
         if self._sizes is None:
             return None
-        collections = [name for name, _ in self._layout.collections]
-        fields = (*_SIZE_FIELDS, *collections, *(("numeric",) if self._layout.numeric else ()))
+        collections = self._layout.collections
         words = self._sizes
         if self._layout.shared:
-            # one transfer for both counts
-            fields = (*fields, "static_instances", "static_tuples", "static_args")
-            words = _torch().cat((words, self._static_sizes))
-        values = dict(zip(fields, words.tolist(), strict=True))
+            words = _torch().cat((words, self._static_sizes))  # one transfer for both counts
+        words = words.tolist()
+        # the base words, each collection's (by position: a collection may take the name of a size word), the numeric
+        # count, then the static blocks' sizes
+        values = dict(zip(_SIZE_FIELDS, words, strict=False))
+        at = len(_SIZE_FIELDS) + len(collections)
+        if self._layout.numeric:
+            values["numeric"] = words[at]
+            at += 1
+        if self._layout.shared:
+            values.update(zip(("static_instances", "static_tuples", "static_args"), words[at:], strict=True))
         if collections:
-            values["collections"] = {name: values.pop(name) for name in collections}
+            values["collections"] = {c.name: words[len(_SIZE_FIELDS) + k] for k, c in enumerate(collections)}
         if not self._layout.history:
             del values["history"]  # a schema without history has the keys of a batch without it
         flags = values["overflow"]
@@ -1585,11 +1604,10 @@ class DeviceFlatBatch:
                 extents.update(static_task_ids=sizes["static_instances"], static_offsets=blocks,
                                static_arg_offsets=blocks, static_args=sizes["static_args"],
                                static_relations=self._layout.static_relations)
-            for name, _ in self._layout.collections:
-                extents[f"{name}_offsets"] = g + 1
-                for array in self._layout.collection_arrays():
-                    if array.startswith(f"{name}_") and array != f"{name}_offsets":
-                        extents.setdefault(array, sizes["collections"][name])
+            for c in self._layout.collections:
+                extents[c.offsets] = g + 1
+                for array in c.arrays[1:]:
+                    extents[array] = sizes["collections"][c.name]
             arrays = {key: (value[:g] if key == "relation_counts" else
                             value[:, :2 * sizes["args"]] if key == "edge_index" else value[:extents[key]])
                       for key, value in arrays.items()}
@@ -1628,12 +1646,9 @@ class DeviceFlatBatch:
 
         if not self._layout.collections:
             raise _error("the batch's schema has no collections")
-        name = collection if isinstance(collection, str) else getattr(collection, "key", None)
-        names = [c for c, _ in self._layout.collections]
-        if name not in names:
-            raise _error(f"the definition has no collection {name!r} ({', '.join(map(repr, names))})")
-        k = names.index(name)
-        return CollectionView(self, k, name, self._layout.collections[k][1])
+        k = definition_index(self._encoder, collection, True)
+        c = self._layout.collections[k]
+        return CollectionView(self, k, c.name, c.fields, c.arrays)
 
     def __getattr__(self, name: str) -> Any:
         if name in _ARRAYS:
@@ -1826,7 +1841,7 @@ class DeviceFlatStream:
         self._rows = _Rows(torch, self._states, self._ids, self._derived, self._goals, history=self._history)
         self._layout = layout_of(encoder)
         self._inputs = (_InputRing(torch, encoder, self._layout, capacity,
-                                   _input_extents(self._layout, input_shapes), self.device)
+                                   _input_extents(self._layout, input_shapes, encoder), self.device)
                         if self._layout.inputs else None)
         if input_shapes and not self._layout.inputs:
             raise _error("input_shapes are given, but the schema binds no relation definition with inputs")
@@ -1906,7 +1921,7 @@ class DeviceFlatStream:
                                       self.encoder, self.capacity, caps, self.device, self._derived is not None,
                                       inputs=None if self._inputs is None else
                                       _input_pointers(self._layout, self._inputs.views()),
-                                      collections=_collection_capacities(capacities, layout))
+                                      collections=_collection_capacities(capacities, layout, self.encoder))
         result._keepalive = (self, scratch)
         return result
 
@@ -2023,7 +2038,7 @@ class DeviceCollator:
         else:
             if caps[0] < graphs:
                 raise _error("collated graphs exceed the output capacity")
-            collections = _collection_capacities(capacities, layout)
+            collections = _collection_capacities(capacities, layout, encoder)
             out = _outputs(torch, layout.specs(torch, graphs, *caps[1:5], numeric=caps[5], static_instances=caps[6],
                                                static_args=caps[7], collections=collections), first.device)
             out["_entity_capacity"] = caps[1]

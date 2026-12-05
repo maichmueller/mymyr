@@ -446,3 +446,77 @@ def test_derived_and_static_facts_are_the_tuples_of_their_predicates():
     cleared = custom.encode(succ, task_ids=succ_ids, derived=np.zeros_like(derived))
     assert not any(local(cleared, "x_blocked")) and not any(local(cleared, "x_blocked-trans"))
     assert any(local(cleared, "x_trans")) and local(cleared, "x_trans") == local(plain, "trans")
+
+
+def prefixed(table, seed=11):
+    """A definition of the collections `a` (its field `b_x`) and `a_b` (its field `y`), whose names prefix each
+    other's arrays (a_b_x, a_b_offsets), and a call of four rows: (spec, (s1, s2), rows, inputs by handle, what each
+    collection holds per graph)."""
+    spec = EncodingSpec()
+    s1, s2 = spec.input.sequence("s1", keep_last=3), spec.input.sequence("s2", keep_last=3)
+    a = spec.entities("a", each=s1, ref=s1.source_index, fields={"b_x": s1.field("x")})
+    ab = spec.entities("a_b", each=s2, ref=s2.source_index, fields={"y": s2.field("y")})
+    spec.relation("r1", each=s1, slots=a[s1.item])
+    spec.relation("r2", each=s2, slots=ab[s2.item])
+    rows = random_rows(table, random.Random(seed), 4, 0, 0, picks=False)
+    count1, x = np.array([1, 3, 0, 2], np.int32), np.array([[7, 8, 9], [1, 2, 3], [5, 5, 5], [6, 4, 0]], np.int32)
+    count2, y = np.array([3, 0, 2, 1], np.int32), np.array([[4, 5, 6], [9, 9, 9], [10, 11, 12], [13, 0, 0]], np.int32)
+    expected = {"a": {"b_x": [[7], [1, 2, 3], [], [6, 4]]}, "a_b": {"y": [[4, 5, 6], [], [10, 11], [13]]}}
+    return spec, (s1, s2), rows, {s1: (count1, x), s2: (count2, y)}, expected
+
+
+PREFIXED_ARRAYS = {"a_offsets", "a_entity", "a_b_x", "a_b_offsets", "a_b_entity", "a_b_y"}
+
+
+def check_prefixed(batch, expected):
+    """Each collection of `prefixed` reads its own arrays in `batch`: its entities and its field per graph, the
+    entities in order after the graph's objects."""
+    arrays = batch.as_dict()
+    assert {k for k in arrays if k.startswith("a_")} == PREFIXED_ARRAYS
+    offsets = np.asarray(arrays["entity_offsets"].cpu() if hasattr(arrays["entity_offsets"], "cpu")
+                         else arrays["entity_offsets"]).astype(np.int64)
+    for name, fields in expected.items():
+        view = batch.collection(name)
+        assert view.name == name and list(view.fields) == list(fields)
+        graphs = view.decode()
+        assert len(graphs) == len(offsets) - 1
+        for field, values in fields.items():
+            assert [graph[field].tolist() for graph in graphs] == values, (name, field)
+            for g, graph in enumerate(graphs):
+                entity = graph["entity"].tolist()
+                assert len(entity) == len(values[g]) and all(offsets[g] <= e < offsets[g + 1] for e in entity)
+                assert entity == sorted(entity)
+
+
+def test_collections_whose_names_prefix_each_other_read_their_own_arrays(table):
+    """The collections `a` (field `b_x`) and `a_b` (field `y`): eagerly, within capacities, collated and read back,
+    each collection has its own entities and field, and the relation over each refers to its entities."""
+    spec, (s1, s2), rows, inputs, expected = prefixed(table)
+    encoder = FlatRelationEncoder(table, spec=spec)
+    states, ids = [r["state"] for r in rows], np.array([r["instance"] for r in rows], np.int32)
+    eager = encoder.encode(states, task_ids=ids, inputs=inputs)
+    check_prefixed(eager, expected)
+    caps = {"graphs": 6, "entities": 400, "args": 400, "collections": {"a": 9, "a_b": 8}}
+    bounded = encoder.encode(states, task_ids=ids, inputs=inputs, capacities=caps)
+    assert bounded.sizes["collections"] == {"a": 6, "a_b": 6} and not bounded.sizes["overflow"]
+    for name in ("a", "a_b"):
+        assert [g["entity"].tolist() for g in bounded.collection(name).decode()[:4]] == \
+            [g["entity"].tolist() for g in eager.collection(name).decode()]
+    for relation, collection in (("r1", "a"), ("r2", "a_b")):
+        tuples = [t.reshape(-1).tolist() for t in eager.relation(relation).decode()]
+        assert tuples == [g["entity"].tolist() for g in eager.collection(collection).decode()], relation
+
+    def part(a, b):
+        return encoder.encode(states[a:b], task_ids=ids[a:b],
+                              inputs={k: tuple(v[a:b] for v in value) for k, value in inputs.items()})
+
+    joined = collate([part(0, 1), part(1, 3), part(3, 4)])
+    check_prefixed(joined, expected)
+    whole = eager.as_dict()
+    for key, value in joined.as_dict().items():
+        assert np.array_equal(np.asarray(value), np.asarray(whole[key])), key
+    back = FlatBatch.from_arrays(encoder.schema, whole)
+    check_prefixed(back, expected)
+    shuffled = dict(whole, a_b_entity=np.asarray(whole["a_b_entity"])[::-1].copy())
+    with pytest.raises(ValueError, match="a_b_entity"):
+        FlatBatch.from_arrays(encoder.schema, shuffled)

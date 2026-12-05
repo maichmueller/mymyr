@@ -70,11 +70,7 @@ struct Slice
 };
 
 /// The arrays of a collection of a custom schema's definition.
-struct CollectionArrays
-{
-    std::string offsets, entity;
-    std::vector<std::string> fields;
-};
+using CollectionArrays = SpecProgram::CollectionArrays;
 
 /// The static block of an instance in a batch with shared statics: block `block` of `batch`.
 struct StaticSource
@@ -164,12 +160,7 @@ template<class I> std::shared_ptr<const rl::ArrayBundle> concatenate(
     std::vector<CollectionArrays> owned;
     if (program)
         for (const SpecProgram::Collection& c : program->collections)
-        {
-            CollectionArrays a{c.name + "_offsets", c.name + "_entity", {}};
-            for (const SpecProgram::CollectionField& f : c.fields)
-                a.fields.push_back(c.name + "_" + f.name);
-            owned.push_back(std::move(a));
-        }
+            owned.push_back(c.arrays());
     std::vector<u64> collection_totals(owned.size(), 0);
     const u64 relations = static_cast<u64>(first.scalar("num_relations"));
     const bool relation_major = first.scalar("layout") == 1;

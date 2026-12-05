@@ -1119,11 +1119,13 @@ void define_schema_properties(nb::class_<Py>& cls, SchemaOf schema_of)
             "preset of the options of any other flat schema, None for a horizon schema.")
         .def_prop_ro(
             "signature", [schema_of](const Py& self) { return signature_dict(schema_of(self)); },
-            "The logical call signature of the schema: {'operands': [...], 'results': [...], 'size_words': [...]}, "
-            "one dict per array (name, dtype, extents as symbols, row_axis, optional) in call order: the operands an "
-            "encode call reads (the states, task ids, derived words, the row goals, subgoal layers and history steps "
-            "the schema has, then the definition's inputs by name) and the results it writes (the batch arrays, then "
-            "per collection its offsets, entities and fields, then the size words). None for a horizon schema.")
+            "The logical call signature of the schema: {'operands': [...], 'results': [...], 'size_words': [...], "
+            "'collections': [...]}, one dict per array (name, dtype, extents as symbols, row_axis, optional) in call "
+            "order: the operands an encode call reads (the states, task ids, derived words, the row goals, subgoal "
+            "layers and history steps the schema has, then the definition's inputs by name) and the results it writes "
+            "(the batch arrays, then per collection its offsets, entities and fields, then the size words); per "
+            "collection of the definition its name, first_result (the index of its offsets among the results, its "
+            "entities and then its fields after them) and fields (the exported names). None for a horizon schema.")
         .def_prop_ro(
             "schema_fingerprint", [schema_of](const Py& self) { return schema_of(self).fingerprint(); },
             "A 64-bit hash of the catalog and the options that shape the output; stable across processes and builds.")
@@ -1193,7 +1195,7 @@ u32 definition_index(const encoding::EncodingSchema& schema, nb::handle key, boo
     {
         const auto& handle = nb::cast<const encoding::SpecHandle&>(key);
         if (handle.kind() != (collection ? encoding::HandleKind::Collection : encoding::HandleKind::Input))
-            throw nb::type_error(("mymyr: encoding: a key of " + what + " is an " + kind + " of the definition, not '" +
+            throw nb::type_error(("mymyr: encoding: a key of " + what + (collection ? " is a " : " is an ") + kind + " of the definition, not '" +
                                   handle.key() + "'")
                                      .c_str());
         if (encoding::definition_fingerprint(handle) != program.fingerprint)
@@ -2074,13 +2076,13 @@ encoding::FlatBuffers reusable_buffers(const encoding::FlatEncoder& encoder, con
         usize f = 0;
         for (usize k = 0; k < C; ++k)
         {
-            const encoding::SpecProgram::Collection& c = program->collections[k];
+            const encoding::SpecProgram::CollectionArrays arrays = program->collections[k].arrays();
             encoding::CollectionBuffers& buffers = kept.buffers[k];
-            buffers.offsets = at((c.name + "_offsets").c_str(), graphs + 1);
-            buffers.entity = at((c.name + "_entity").c_str(), caps.collections[k]);
+            buffers.offsets = at(arrays.offsets.c_str(), graphs + 1);
+            buffers.entity = at(arrays.entity.c_str(), caps.collections[k]);
             buffers.fields = kept.fields.data() + f;
-            for (const encoding::SpecProgram::CollectionField& field : c.fields)
-                kept.fields[f++] = static_cast<i32*>(at((c.name + "_" + field.name).c_str(), caps.collections[k]));
+            for (const std::string& field : arrays.fields)
+                kept.fields[f++] = static_cast<i32*>(at(field.c_str(), caps.collections[k]));
         }
         out.collections = C ? kept.buffers.data() : nullptr;
         kept.size_words = static_cast<u64*>(at("sizes", 6 + C));
@@ -3061,10 +3063,11 @@ PyFlatBatch batch_from_arrays(const PyEncodingSchema& schema, nb::handle arrays,
     {
         for (const encoding::SpecProgram::Collection& c : program->collections)
         {
-            own_arrays.push_back(c.name + "_offsets");
-            own_arrays.push_back(c.name + "_entity");
-            for (const encoding::SpecProgram::CollectionField& f : c.fields)
-                own_arrays.push_back(c.name + "_" + f.name);
+            encoding::SpecProgram::CollectionArrays arrays = c.arrays();
+            own_arrays.push_back(std::move(arrays.offsets));
+            own_arrays.push_back(std::move(arrays.entity));
+            for (std::string& f : arrays.fields)
+                own_arrays.push_back(std::move(f));
         }
         own_arrays.emplace_back("sizes");
     }
@@ -3160,7 +3163,7 @@ PyFlatBatch batch_from_arrays(const PyEncodingSchema& schema, nb::handle arrays,
                      words[4] == last("history_offsets") && (overflowed || words[5] == 0);
         out.extra.collections.assign(words + 6, words + 6 + C);
         for (usize k = 0; k < C; ++k)
-            agree = agree && words[6 + k] == last(program->collections[k].name + "_offsets");
+            agree = agree && words[6 + k] == last(program->collections[k].arrays().offsets);
         if (!overflowed && !agree)
             throw nb::value_error("mymyr: encoding: the size words of the batch ('sizes') do not match its arrays");
     }
@@ -3759,6 +3762,16 @@ void bind_encoding(nb::module_& parent)
     bind_encoding_call(module);
     module.def(
         "definition_index",
+        [](const PyEncodingSchema& schema, Arg<ann::EncodingDefinitionKey> key, bool collection)
+        {
+            if (!schema.schema->custom())
+                throw nb::value_error("mymyr: encoding: the schema binds no relation definition");
+            return definition_index(*schema.schema, key, collection, collection ? "collections" : "inputs");
+        },
+        "schema"_a, "key"_a, "collection"_a = false,
+        "The index of an input (or collection) of the schema's definition, by handle or name.");
+    module.def(
+        "definition_index",
         [](Arg<ann::EncodingCallEncoder> encoder, Arg<ann::EncodingDefinitionKey> key, bool collection)
         {
             const encoding::EncodingSchema& schema = flat_encoder_of(encoder)->schema();
@@ -3975,8 +3988,13 @@ void bind_encoding(nb::module_& parent)
             std::vector<std::string> fields;
             for (const encoding::SpecProgram::CollectionField& f : c.fields)
                 fields.push_back(f.name);
-            return Arg<ann::EncodingCollectionView>(nb::module_::import_("mymyr.encoding._spec")
-                                                         .attr("CollectionView")(self, k, c.name, nb::tuple(nb::cast(fields))));
+            encoding::SpecProgram::CollectionArrays own = c.arrays();
+            std::vector<std::string> arrays{std::move(own.offsets), std::move(own.entity)};
+            arrays.insert(arrays.end(), std::make_move_iterator(own.fields.begin()),
+                          std::make_move_iterator(own.fields.end()));
+            return Arg<ann::EncodingCollectionView>(
+                nb::module_::import_("mymyr.encoding._spec")
+                    .attr("CollectionView")(self, k, c.name, nb::tuple(nb::cast(fields)), nb::tuple(nb::cast(arrays))));
         },
         "collection"_a,
         "The entities of one collection of the schema's definition (a handle or its name): a "

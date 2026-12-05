@@ -48,11 +48,23 @@ struct SignatureArray
     bool optional = false;             // an operand a call may leave out; a result the schema may omit is not listed
 };
 
+/// A collection of a definition among the results of a signature: its offsets at result `first_result`, its entity ids
+/// after them, then one result per exported field (`fields`, the exported names, in the collection's field order).
+struct SignatureCollection
+{
+    std::string name;
+    u32 first_result = 0;
+    std::vector<std::string> fields;
+};
+
 struct LogicalSignature
 {
     std::vector<SignatureArray> operands;
     std::vector<SignatureArray> results;
     std::vector<std::string> size_words;  // the words of the `sizes` result, in order
+    /// The collections of a custom schema's definition, in its order (their live counts are the size words after the
+    /// first six): a consumer finds a collection's results at these positions, never by parsing result names.
+    std::vector<SignatureCollection> collections;
 };
 
 /// The signature of `schema` (a flat schema: horizons have no signature). Index arrays have the schema's index dtype.

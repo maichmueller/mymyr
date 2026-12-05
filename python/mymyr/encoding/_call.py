@@ -104,8 +104,8 @@ class Template:
         then one per collection)."""
         values = {"G": graphs, "R": self.relations, "E": capacities[0], "A": capacities[1], "T": capacities[2],
                   "S": capacities[3], "Z": 0}
-        for (name, _), c in zip(self.collections, capacities[4:], strict=True):
-            values[f"C[{name}]"] = c
+        for collection, c in zip(self.collections, capacities[4:], strict=True):
+            values[f"C[{collection.name}]"] = c
         return values
 
 

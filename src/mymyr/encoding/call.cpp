@@ -617,6 +617,15 @@ void HostCall::encode(std::span<const void* const> operands, std::span<void* con
     std::vector<std::vector<i32*>> collection_fields(num_collections);
     for (usize k = 0; k < num_collections; ++k)
         collection_fields[k].assign(program->collections[k].fields.size(), nullptr);
+    // the results of each collection, by their positions in the signature: (collection, part) of a result, the part 0
+    // for the offsets, 1 for the entity ids and 2 + f for field f
+    std::vector<std::pair<u32, u32>> collection_part(s.results.size(), {~u32{0}, 0});
+    for (usize k = 0; k < s.logical.collections.size(); ++k)
+    {
+        const SignatureCollection& c = s.logical.collections[k];
+        for (u32 part = 0; part < 2 + c.fields.size(); ++part)
+            collection_part[c.first_result + part] = {static_cast<u32>(k), part};
+    }
     u64* size_words = nullptr;
     std::vector<std::pair<void*, u64>> written;  // every result but the size words and the scratch: address, bytes
     for (usize i = 0; i < results.size(); ++i)
@@ -639,7 +648,16 @@ void HostCall::encode(std::span<const void* const> operands, std::span<void* con
         if (!p)
             p = g_empty;
         const std::string& n = r.name;
-        if (n == "task_ids") out.task_ids = static_cast<i32*>(p);
+        if (const auto [k, part] = collection_part[i]; k < num_collections)
+        {
+            if (part == 0)
+                collections[k].offsets = p;
+            else if (part == 1)
+                collections[k].entity = p;
+            else
+                collection_fields[k][part - 2] = static_cast<i32*>(p);
+        }
+        else if (n == "task_ids") out.task_ids = static_cast<i32*>(p);
         else if (n == "num_objects") out.num_objects = p;
         else if (n == "entity_offsets") out.entity_offsets = p;
         else if (n == "entity_role") out.entity_role = static_cast<u8*>(p);
@@ -656,22 +674,7 @@ void HostCall::encode(std::span<const void* const> operands, std::span<void* con
         else if (n == "history_entity") out.history_entity = p;
         else if (n == "history_dt") out.history_dt = static_cast<i32*>(p);
         else
-        {
-            bool bound = false;
-            for (usize k = 0; k < num_collections && !bound; ++k)
-            {
-                const SpecProgram::Collection& c = program->collections[k];
-                if (n == c.name + "_offsets")
-                    collections[k].offsets = p, bound = true;
-                else if (n == c.name + "_entity")
-                    collections[k].entity = p, bound = true;
-                for (usize f = 0; f < c.fields.size() && !bound; ++f)
-                    if (n == c.name + "_" + c.fields[f].name)
-                        collection_fields[k][f] = static_cast<i32*>(p), bound = true;
-            }
-            if (!bound)
-                invalid("the result '" + n + "' has no host binding");
-        }
+            invalid("the result '" + n + "' has no host binding");
     }
     for (usize k = 0; k < num_collections; ++k)
         collections[k].fields = collection_fields[k].data();

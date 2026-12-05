@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <functional>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -579,5 +580,76 @@ TEST(LogicalSignature, TheOperandsAndResultsFollowTheSchemaAndTheDefinition)
     const LogicalSignature w = logical_signature(*EncodingSchema::create(d, e.spec, wide));
     EXPECT_EQ(w.results[1].dtype, "int64");
     EXPECT_EQ(w.operands[0].dtype, "uint64");
+}
+
+TEST(EncodingSpec, EveryArrayOfACollectionHasANameNoOtherArrayHas)
+{
+    // `a` exporting the field `b_offsets` and the collection `a_b` would both write a_b_offsets: whichever is declared
+    // second is refused, naming both arrays
+    for (const bool field_first : {true, false})
+    {
+        EncodingSpec spec;
+        const Sequence s1 = spec.sequence("s1", 3);
+        const Sequence s2 = spec.sequence("s2", 3);
+        const std::function<void()> a = [&]
+        { (void)spec.entities("a", s1, s1.source_index(), {{"b_offsets", s1.field("x")}}); };
+        const std::function<void()> ab = [&] { (void)spec.entities("a_b", s2, s2.source_index()); };
+        (field_first ? a : ab)();
+        expect_refused(field_first ? ab : a,
+                       field_first ? "two arrays are named 'a_b_offsets': the offsets of collection 'a_b' and the "
+                                     "field 'b_offsets' of collection 'a'"
+                                   : "two arrays are named 'a_b_offsets': the field 'b_offsets' of collection 'a' and "
+                                     "the offsets of collection 'a_b'");
+    }
+    // the entity ids and the fields alike
+    EncodingSpec spec;
+    const Sequence s1 = spec.sequence("s1", 3);
+    const Sequence s2 = spec.sequence("s2", 3);
+    (void)spec.entities("a_b", s2, s2.source_index(), {{"y", s2.field("y")}});
+    expect_refused([&] { (void)spec.entities("a", s1, s1.source_index(), {{"b_entity", s1.field("x")}}); },
+                   "two arrays are named 'a_b_entity'");
+    expect_refused([&] { (void)spec.entities("a", s1, s1.source_index(), {{"b_y", s1.field("x")}}); },
+                   "two arrays are named 'a_b_y': the field 'b_y' of collection 'a' and the field 'y' of collection "
+                   "'a_b'");
+    // names that are prefixes of each other are no collision
+    const Collection a = spec.entities("a", s1, s1.source_index(), {{"b_x", s1.field("x")}});
+    spec.relation("r1", s1, a[s1.item()]);
+    spec.freeze();
+    const SpecProgram& program = *spec.program();
+    const SpecProgram::CollectionArrays arrays = program.collections[program.find_collection("a")].arrays();
+    EXPECT_EQ(arrays.offsets, "a_offsets");
+    EXPECT_EQ(arrays.entity, "a_entity");
+    EXPECT_EQ(arrays.fields, (std::vector<std::string>{"a_b_x"}));
+    // a field may not take the name of an array of every batch either
+    EncodingSpec batch;
+    const Sequence h = batch.sequence("h", 3);
+    expect_refused([&] { (void)batch.entities("history", h, h.source_index()); }, "built-in entity role");
+    expect_refused([&] { (void)batch.entities("relation", h, h.source_index()); }, "gives the output");
+    expect_refused([&] { (void)batch.entities("num", h, h.source_index(), {{"objects", h.field("x")}}); },
+                   "the field 'objects' of collection 'num' gives the output num_objects, an array of every batch");
+}
+
+TEST(LogicalSignature, ACollectionsResultsAreAtThePositionsItsSignatureGives)
+{
+    const DomainSignature d = blocks();
+    EncodingSpec spec = EncodingSpec::from_legacy(no_goals());
+    const Sequence s1 = spec.sequence("s1", 3);
+    const Sequence s2 = spec.sequence("s2", 3);
+    const Collection a = spec.entities("a", s1, s1.source_index(), {{"b_x", s1.field("x")}});
+    const Collection ab = spec.entities("a_b", s2, s2.source_index(), {{"y", s2.field("y")}});
+    spec.relation("r1", s1, a[s1.item()]);
+    spec.relation("r2", s2, ab[s2.item()]);
+    const LogicalSignature s = logical_signature(*EncodingSchema::create(d, spec));
+    ASSERT_EQ(s.collections.size(), 2u);
+    const std::vector<std::pair<std::string, std::vector<std::string>>> want{
+        {"a", {"a_offsets", "a_entity", "a_b_x"}}, {"a_b", {"a_b_offsets", "a_b_entity", "a_b_y"}}};
+    for (usize k = 0; k < 2; ++k)
+    {
+        const SignatureCollection& c = s.collections[k];
+        EXPECT_EQ(c.name, want[k].first);
+        EXPECT_EQ(c.fields.size(), 1u);
+        for (usize part = 0; part < 3; ++part)
+            EXPECT_EQ(s.results[c.first_result + part].name, want[k].second[part]);
+    }
 }
 }

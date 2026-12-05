@@ -21,7 +21,7 @@ from mymyr.encoding import DeviceCollator, EncodingSpec, FlatRelationEncoder, Se
 from conftest import walk
 from test_encoding_cuda import gpu, same_batch, to_device, torch
 from test_encoding_relations import (  # noqa: F401 (table is a fixture)
-    CUSTOM, KEEP, PHILOSOPHERS, call_inputs, decoded, definition, oracle, random_rows, table,
+    CUSTOM, KEEP, PHILOSOPHERS, call_inputs, check_prefixed, decoded, definition, oracle, prefixed, random_rows, table,
 )
 
 PHYSICAL = [("graph", "int32"), ("graph", "int64"), ("relation", "int32"), ("relation", "int64")]
@@ -397,3 +397,108 @@ def test_derived_facts_are_equal_supplied_or_evaluated_on_the_device():
     cleared = np.zeros_like(derived)
     same_batch(encoder.encode(succ, task_ids=succ_ids, derived=cleared),
                encoder.encode(d_succ, task_ids=d_ids, derived=to_device(cleared, dev)))
+
+
+def other_definition(table):
+    """Another definition with a collection `a` and a relation `r1`: (its collection, its relation)."""
+    spec = EncodingSpec()
+    s1 = spec.input.sequence("s1", keep_last=3)
+    a = spec.entities("a", each=s1, ref=s1.source_index)
+    r1 = spec.relation("r1", each=s1, slots=a[s1.item])
+    FlatRelationEncoder(table, spec=spec)
+    return a, r1
+
+
+@pytest.mark.parametrize("layout", ["graph", "relation"])
+def test_collections_whose_names_prefix_each_other_read_their_own_device_arrays(table, layout):
+    """The collections `a` (field `b_x`) and `a_b` (field `y`) on the device: eagerly exact and within capacities,
+    replayed from a captured CUDA graph, flushed from a device stream and collated, each equals the host and each
+    collection reads its own arrays."""
+    dev = gpu()
+    spec, (s1, s2), rows, inputs, expected = prefixed(table)
+    encoder = FlatRelationEncoder(table, spec=spec, layout=layout)
+    words, ids = state_words(rows, table.words), np.array([r["instance"] for r in rows], np.int32)
+    device_words, device_ids = to_device(words, dev), to_device(ids, dev)
+    device_in = {k: tuple(int32(a, dev) for a in value) for k, value in inputs.items()}
+
+    def host(**kwargs):
+        return encoder.encode(words, task_ids=ids, inputs=inputs, **kwargs)
+
+    def device(a=0, b=len(rows), **kwargs):
+        return encoder.encode(device_words[a:b], task_ids=device_ids[a:b],
+                              inputs={k: tuple(t[a:b] for t in value) for k, value in device_in.items()}, **kwargs)
+
+    exact = device()
+    same_batch(host(), exact)
+    check_prefixed(exact, expected)
+    caps = {"graphs": 6, "entities": 400, "args": 400, "collections": {"a": 9, spec.collection("a_b"): 8}}
+    with pytest.raises(TypeError, match="a key of capacities\\['collections'\\] is a collection of the definition, "
+                                        "not 's2'"):
+        device(capacities={**caps, "collections": {"a": 9, s2: 8}})
+    bounded = device(capacities=caps)
+    same_batch(host(capacities=caps), bounded)
+    assert bounded.sizes["collections"] == {"a": 6, "a_b": 6} and not bounded.sizes["overflow"]
+
+    stream = torch.cuda.Stream(dev)
+    stream.wait_stream(torch.cuda.current_stream(dev))
+    with torch.cuda.stream(stream):
+        device(capacities=caps)
+        stream.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            captured = device(capacities=caps)
+        graph.replay()
+        stream.synchronize()
+    same_batch(host(capacities=caps), captured)
+    del graph
+
+    ring = encoder.device_stream(6, device=dev, input_shapes={s1: 3, s2: 3})
+    ring.append(device_words, device_ids, inputs=device_in)
+    same_batch(host(), ring.flush(capacities=caps))  # a flush cuts its batch to the rows
+
+    joined = collate([device(0, 1), device(1, 3), device(3, 4)])
+    same_batch(host(), joined)
+    check_prefixed(joined, expected)
+
+
+def test_a_device_batch_refuses_the_handles_of_another_definition(table):
+    """A collection or relation handle of another definition is refused by a device batch's views and capacities, as
+    by a host batch's; its own handles and names are taken."""
+    dev = gpu()
+    spec, (s1, s2), rows, inputs, expected = prefixed(table)
+    encoder = FlatRelationEncoder(table, spec=spec)
+    words, ids = state_words(rows, table.words), np.array([r["instance"] for r in rows], np.int32)
+    device_in = {k: tuple(int32(a, dev) for a in value) for k, value in inputs.items()}
+    host = encoder.encode(words, task_ids=ids, inputs=inputs)
+    device = encoder.encode(to_device(words, dev), task_ids=to_device(ids, dev), inputs=device_in)
+    collection, relation = other_definition(table)
+    for batch in (host, device):
+        with pytest.raises(ValueError, match="belongs to another definition"):
+            batch.collection(collection)
+        with pytest.raises(ValueError, match="belongs to another definition"):
+            batch.relation(relation)
+        assert batch.collection("a").name == "a" and batch.relation("r1").name == "r1"
+    with pytest.raises(ValueError, match="belongs to another definition"):
+        encoder.encode(to_device(words, dev), task_ids=to_device(ids, dev), inputs=device_in,
+                       capacities={"graphs": 6, "entities": 400, "args": 400, "collections": {collection: 9, "a_b": 8}})
+
+
+def test_a_collection_may_take_the_name_of_a_size_word(table):
+    """A collection named `entities` (a size word of every batch) has its own entry in the device sizes."""
+    dev = gpu()
+    spec = EncodingSpec()
+    s = spec.input.sequence("s", keep_last=3)
+    c = spec.entities("entities", each=s, ref=s.source_index, fields={"x": s.field("x")})
+    spec.relation("r", each=s, slots=c[s.item])
+    encoder = FlatRelationEncoder(table, spec=spec)
+    rows = random_rows(table, random.Random(5), 3, 0, 0, picks=False)
+    words, ids = state_words(rows, table.words), np.array([r["instance"] for r in rows], np.int32)
+    count, x = np.array([2, 0, 3], np.int32), np.array([[1, 2, 3], [0, 0, 0], [4, 5, 6]], np.int32)
+    caps = {"graphs": 4, "entities": 400, "args": 400, "collections": {"entities": 7}}
+    host = encoder.encode(words, task_ids=ids, inputs={s: (count, x)}, capacities=caps)
+    device = encoder.encode(to_device(words, dev), task_ids=to_device(ids, dev),
+                            inputs={s: (int32(count, dev), int32(x, dev))}, capacities=caps)
+    same_batch(host, device)
+    assert device.sizes["collections"] == {"entities": 5}
+    assert device.sizes["entities"] == host.sizes["entities"] > 5
+    assert [g["x"].tolist() for g in device.collection(c).decode()[:3]] == [[1, 2], [], [4, 5, 6]]

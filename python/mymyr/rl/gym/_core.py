@@ -11,6 +11,7 @@ from gymnasium import spaces
 from mymyr._core import Action, State, Task, TaskHandle
 from mymyr._core._formalism import GroundAtom, GroundCondition
 from mymyr._core._rl import TaskSuite, TaskTable, successor_bounds
+from mymyr.encoding._device import _definition
 from mymyr.rl import decode
 from mymyr.rl._sampling import InstanceSampler, _instance_sampler
 
@@ -486,11 +487,10 @@ class GraphObserver:
                                                      input_shapes=extents).get("entities")  # fmt: skip
             self.max_entities = _INT32_MAX if bound is None else max(int(bound), self.max_entities)
             self.max_ref = _INT32_MAX - 1 if bound is None else max([self.max_ref, *(h - 1 for h in extents.values())])
-            for collection in definition["collections"]:
-                name = collection["name"]
-                self.collection_offsets.add(f"{name}_offsets")
-                self.collection_entity.add(f"{name}_entity")
-                self.collection_values.update(f"{name}_{field['name']}" for field in collection["fields"])
+            for collection in _definition(self.encoder.signature)[1]:
+                self.collection_offsets.add(collection.offsets)
+                self.collection_entity.add(collection.entity)
+                self.collection_values.update(collection.arrays[2:])
 
     def _shape(self, key: str, n: int) -> tuple:
         if key == "relation_counts":

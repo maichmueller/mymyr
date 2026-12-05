@@ -181,10 +181,16 @@ LogicalSignature logical_signature(const EncodingSchema& schema)
         for (const SpecProgram::Collection& c : schema.spec()->collections)
         {
             const SpecProgram::Input& in = schema.spec()->inputs[c.input];
-            result(c.name + "_offsets", index, {"G+1"});
-            result(c.name + "_entity", index, {"C[" + c.name + "]"});
-            for (const SpecProgram::CollectionField& f : c.fields)
-                result(c.name + "_" + f.name, std::string(to_string(in.fields[f.field].type)), {"C[" + c.name + "]"});
+            SpecProgram::CollectionArrays arrays = c.arrays();
+            s.collections.push_back({c.name, static_cast<u32>(s.results.size()), {}});
+            result(arrays.offsets, index, {"G+1"});
+            result(arrays.entity, index, {"C[" + c.name + "]"});
+            for (usize f = 0; f < c.fields.size(); ++f)
+            {
+                s.collections.back().fields.push_back(c.fields[f].name);
+                result(std::move(arrays.fields[f]), std::string(to_string(in.fields[c.fields[f].field].type)),
+                       {"C[" + c.name + "]"});
+            }
             s.size_words.push_back(c.name);
         }
     if (schema.shared_statics())
