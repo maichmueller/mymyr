@@ -398,8 +398,8 @@ public:
     /// Registers the rollout inputs of the environment (mymyr.rl.torch's providers): every later step updates them
     /// after itself (rl::apply_inputs on the CPU; envk::launch_inputs on its stream on CUDA). `env` holds the data pointers of task, stage, stage_steps,
     /// previous, final_previous and the environments' task ids; each of `rings` the capacity, then count, head,
-    /// executed, final_count, final_head, clock, age, timestamp, words, schema and binding (0: None). The tensors stay
-    /// alive and in place while registered; clear_inputs() unregisters them.
+    /// executed, final_count, final_head, clock, age, timestamp, words, schema, binding, added and removed (0: None).
+    /// The tensors stay alive and in place while registered; clear_inputs() unregisters them.
     void set_inputs(u64 rows, u32 words, u32 row_words, u32 label_width, bool autoreset, const Ptrs& env,
                     const std::vector<Ptrs>& rings)
     {
@@ -424,7 +424,7 @@ public:
         for (usize r = 0; r < rings.size(); ++r)
         {
             const Ptrs& q = rings[r];
-            check_ptrs(q, 12);
+            check_ptrs(q, 14);
             rl::InputRing& R = in.rings[r];
             R.capacity = static_cast<u32>(q[0]);
             R.count = ptr<i32>(q[1]);
@@ -438,6 +438,8 @@ public:
             R.words = ptr<u64>(q[9]);
             R.schema = ptr<i32>(q[10]);
             R.binding = ptr<i32>(q[11]);
+            R.added = ptr<u64>(q[12]);
+            R.removed = ptr<u64>(q[13]);
         }
         std::lock_guard lock(m_mutex);
         m_inputs = in;
@@ -588,6 +590,7 @@ private:
         in.binding = o.binding;
         in.terminated = o.terminated;
         in.truncated = o.truncated;
+        in.final_states = o.final_states;
 #if defined(MYMYR_HAS_CUDA)
         if (m_dev)
         {
@@ -1002,7 +1005,8 @@ void bind_rl_torch(nb::module_& parent)
              "env"_a, "rings"_a,
              "Registers the rollout inputs the environment's steps update natively: data pointers of task, stage, "
              "stage_steps, previous, final_previous and the task ids, and per ring its capacity, then count, head, "
-             "executed, final_count, final_head, clock, age, timestamp, words, schema and binding (0: None).")
+             "executed, final_count, final_head, clock, age, timestamp, words, schema, binding, added and removed (0: "
+             "None).")
         .def("_clear_inputs", &PyEnv::clear_inputs, "Unregisters the rollout inputs (_set_inputs).")
         .def("_random_actions_ptrs", &PyEnv::random_actions_ptrs, "rows"_a, "ptrs"_a, "first_env"_a = 0,
              "max_actions"_a = nb::none(), "stream"_a = nb::none(),

@@ -1346,10 +1346,14 @@ row mapping `"env"`, the task mapping `"row"`, the dtypes, the device and the ti
   an invalid action, a stuck state and an absorbing goal or dead end leave the ring as it is. For the transition from
   `s_t` to `s_{t+1}` the pre-step state and the chosen action are appended, then `s_{t+1}` is encoded against the
   resulting window: a terminal observation (`final_obs`) sees its terminal transition, and the observation after an
-  autoreset sees an empty ring, also when both come from one step. `fields` maps the sequence's int32 fields to the
-  recorder's clocks: `"clock"` (the transition's index among the episode's executed transitions, the default age
-  clock), `"age"` (executed transitions from it to the observation, 1 for the newest) and `"timestamp"` (the episode's
-  step counter when it was taken, invalid actions included). `words=True` stores the pre-step state words and
+  autoreset sees an empty ring, also when both come from one step. `fields` maps each field of the sequence to a
+  column of the recorder. An int32 field takes a clock: `"clock"` (the transition's index among the episode's executed
+  transitions, the default age clock), `"age"` (executed transitions from it to the observation, 1 for the newest) or
+  `"timestamp"` (the episode's step counter when it was taken, invalid actions included). A field of signed atom masks
+  (`signed_atom_masks`) takes `"effects"`: `pos` the atoms the transition made true and `neg` those it made false, in
+  the state words of the environment's task (no derived masks). A field of tagged bindings (`tagged_bindings`) takes
+  `"action"`: the transition's label. With both, a recorder feeds an event log declared by `event_relations`, under
+  names of its own or the history relations' (`EventNames.history()`). `words=True` stores the pre-step state words and
   `action=True` the label (schema id and binding, `-1` past the arity) that the step emitted; the JAX environment then
   emits the bindings even with `labels=False`. The arrays are in the ring layout: `count` [N], `head` [N] (the
   physical slot of the oldest item) and per column `[N, H, ...]`, logical item `j` at slot `(head + j) % H`; a full
@@ -1381,10 +1385,11 @@ from a saved state treat them like the environment's own state; both backends ru
 that does not donate its state (`donate_argnums`) leaves the old leaves alive, so XLA copies the aliased ones before
 the call; inside `lax.scan` the carry is updated in place. An environment records at most four sequence inputs.
 
-**Bytes per environment.** A recorder keeps `12 + H * (8 * words [words=True] + 4 * (1 + label_width)
-[action=True] + 4 [a clock or age field] + 4 [a timestamp field])` bytes (`TransitionRecorder.bytes_per_env`); the
-environment adds 4 for the task its providers' state is numbered by, `8 * words` for the previous words (with a
-`PreviousObservation` or a recorder of words) and 4 for the pre-step step counter (with a timestamp field).
+**Bytes per environment.** A recorder keeps `12 + H * (8 * words [words=True] + 16 * words [an effects field] +
+4 * (1 + label_width) [action=True or an action field] + 4 [a clock or age field] + 4 [a timestamp field])` bytes
+(`TransitionRecorder.bytes_per_env`); the environment adds 4 for the task its providers' state is numbered by,
+`8 * words` for the previous words (with a `PreviousObservation` or a recorder of words or effects) and 4 for the
+pre-step step counter (with a timestamp field).
 `rl.bytes_per_env(attachments, words, label_width)` gives the total; external arrays are the caller's. A torch
 environment keeps in addition the staged pre-step words, the final observation's previous words and ring
 counters and an age column in place of an unread clock column; a JAX environment's `InputState` keeps the staged

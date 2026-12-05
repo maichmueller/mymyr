@@ -763,14 +763,14 @@ struct StepCall
 
 /// The rollout inputs of a step's input providers (mymyr.rl.jax's InputState): the operands after next_task_ids are
 /// task, stage, stage_steps, previous, then per recorder count, head, executed, clock, age, timestamp, words, schema,
-/// binding (an empty array: not kept); the results after the step's own alias them in this order (an operand reaches
+/// binding, added, removed (an empty array: not kept); the results after the step's own alias them in this order (an operand reaches
 /// its result through `copy`) and then take the final observation's final_previous and per recorder final_count,
 /// final_head (empty: not wanted). `capacities` are the recorders' capacities. Words are uint32 halves.
 template<class Copy>
 std::optional<rl::Inputs> step_providers(const Entry& e, const StepCall& c, ffi::Span<const i64> capacities,
                                          const ffi::RemainingArgs& args, const ffi::RemainingRets& rets, Copy copy)
 {
-    constexpr usize env_leaves = 4, ring_leaves = 9;
+    constexpr usize env_leaves = 4, ring_leaves = 11;
     const usize R = capacities.size();
     if (args.size() == 0 && rets.size() == 0 && R == 0)
         return std::nullopt;
@@ -833,6 +833,7 @@ std::optional<rl::Inputs> step_providers(const Entry& e, const StepCall& c, ffi:
     p.binding = L ? c.o.binding.as<i32>() : nullptr;
     p.terminated = c.o.terminated.as<u8>();
     p.truncated = c.o.truncated.as<u8>();
+    p.final_states = c.o.final_states.as<u64>();
     p.task = static_cast<i32*>(leaf("task", ffi::DataType::S32, 1, true));
     p.stage = static_cast<u64*>(leaf("stage", ffi::DataType::U32, W2));
     p.stage_steps = static_cast<i32*>(leaf("stage_steps", ffi::DataType::S32, 1));
@@ -856,12 +857,15 @@ std::optional<rl::Inputs> step_providers(const Entry& e, const StepCall& c, ffi:
         g.words = static_cast<u64*>(leaf("words", ffi::DataType::U32, H * W2));
         g.schema = static_cast<i32*>(leaf("schema", ffi::DataType::S32, H));
         g.binding = static_cast<i32*>(leaf("binding", ffi::DataType::S32, H * L));
+        g.added = static_cast<u64*>(leaf("added", ffi::DataType::U32, H * W2));
+        g.removed = static_cast<u64*>(leaf("removed", ffi::DataType::U32, H * W2));
         g.final_count = static_cast<i32*>(result(f++, "final_count", ffi::DataType::S32, 1));
         g.final_head = static_cast<i32*>(result(f++, "final_head", ffi::DataType::S32, 1));
     }
     if (!rl::inputs_valid(p))
-        fail("the input providers' arrays are incomplete (stage with words or previous observations, stage_steps with "
-             "timestamps, final_count with final_head, the step's binding labels with a binding column)");
+        fail("the input providers' arrays are incomplete (stage with words, effects or previous observations, "
+             "stage_steps with timestamps, final_count with final_head, added with removed, the step's binding labels "
+             "with a binding column)");
     return p;
 }
 

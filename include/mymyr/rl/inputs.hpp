@@ -26,16 +26,20 @@ struct InputRing
     u64* words = nullptr;      // [rows, capacity, words] the pre-step state words
     i32* schema = nullptr;     // [rows, capacity] the item's label
     i32* binding = nullptr;    // [rows, capacity, label_width]
+    u64* added = nullptr;      // [rows, capacity, words] the atoms the transition made true (with `removed`)
+    u64* removed = nullptr;    // [rows, capacity, words] the atoms it made false
 };
 
 /// The most recorders one update serves.
 inline constexpr u32 k_input_rings = 4;
 
 /// The rollout inputs of every environment after its step: the step's executed transitions (schema >= 0) are appended
-/// from the staged pre-step words and step counters; `final_*` receive what the final observation sees (the
-/// transition appended, previous = the pre-step words); the rows that autoreset (`autoreset`, terminated or
-/// truncated) start over (empty rings, previous = the reached initial state); then the current rows are staged as the
-/// next step's pre-step columns and `task` takes the rows' task ids.
+/// from the staged pre-step words and step counters, their effects from the pre-step words and the reached ones
+/// (`final_states` for the rows that autoreset; without them an autoreset row's appended item, which no observation
+/// sees, keeps its effects columns as they are); `final_*` receive what the final observation sees (the transition
+/// appended, previous = the pre-step words); the rows that autoreset (`autoreset`, terminated or truncated) start over
+/// (empty rings, previous = the reached initial state); then the current rows are staged as the next step's pre-step
+/// columns and `task` takes the rows' task ids.
 struct Inputs
 {
     u64 rows = 0;
@@ -51,6 +55,7 @@ struct Inputs
     const i32* binding = nullptr;  // [rows, label_width]
     const u8* terminated = nullptr;
     const u8* truncated = nullptr;
+    const u64* final_states = nullptr;  // [rows, row_words] the reached states before the autoreset (null: not given)
     // per environment
     i32* task = nullptr;            // [rows] the task the provider state is numbered by
     u64* stage = nullptr;           // [rows, words] the next step's pre-step words (null: not needed)
@@ -70,10 +75,10 @@ struct Inputs
     for (u32 r = 0; ok && r < p.num_rings; ++r)
     {
         const InputRing& R = p.rings[r];
-        words = words || R.words;
+        words = words || R.words || R.added;
         timestamp = timestamp || R.timestamp;
         ok = R.capacity && R.count && R.head && R.executed && !R.final_count == !R.final_head &&
-             (!R.binding || p.binding) && (!R.timestamp || p.steps);
+             !R.added == !R.removed && (!R.binding || p.binding) && (!R.timestamp || p.steps);
     }
     return ok && !((words || p.previous || p.final_previous) && !p.stage) && !(timestamp && !p.stage_steps) &&
            !(p.stage_steps && !p.steps);
@@ -82,8 +87,9 @@ struct Inputs
 /// x mod H for x in [0, 2H).
 [[nodiscard]] MYMYR_HD i32 ring_slot(i32 x, i32 H) noexcept { return x < H ? x : x - H; }
 
-/// Row i of `p` by `lanes` cooperating threads (this one is `lane`): the lanes take the live items' ages, the words and
-/// the binding columns, lane 0 a ring's scalars after `sync()` (every lane has then read the counters lane 0 writes).
+/// Row i of `p` by `lanes` cooperating threads (this one is `lane`): the lanes take the live items' ages, the words,
+/// effects and binding columns, lane 0 a ring's scalars after `sync()` (every lane has then read the counters lane 0
+/// writes).
 /// Each staged word is read and then overwritten by the same lane. Counters outside a ring (count in [0, H], head in
 /// [0, H)) are taken as an empty ring, so that no slot leaves the row's columns.
 template<class Sync>
@@ -94,6 +100,8 @@ MYMYR_HD void inputs_row(const Inputs& p, u64 i, u32 lane, u32 lanes, Sync sync)
     const i32 schema = p.schema[i];
     const bool moved = schema >= 0;
     const bool done = p.autoreset && (p.terminated[i] || p.truncated[i]);
+    // the state the transition reached: before the autoreset of a done row (null: not given)
+    const u64* after = done ? (p.final_states ? p.final_states + i * p.row_words : nullptr) : reached;
     for (u32 r = 0; r < p.num_rings; ++r)
     {
         const InputRing& R = p.rings[r];
@@ -115,6 +123,11 @@ MYMYR_HD void inputs_row(const Inputs& p, u64 i, u32 lane, u32 lanes, Sync sync)
                 R.words[at * p.words + w] = pre[w];
             for (u32 w = lane; R.binding && w < p.label_width; w += lanes)
                 R.binding[at * p.label_width + w] = p.binding[i * p.label_width + w];
+            for (u32 w = lane; R.added && after && w < p.words; w += lanes)
+            {
+                R.added[at * p.words + w] = after[w] & ~pre[w];
+                R.removed[at * p.words + w] = pre[w] & ~after[w];
+            }
         }
         sync();
         if (lane != 0)
