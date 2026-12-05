@@ -7,9 +7,13 @@
 // Operands: the core arrays in a fixed order (states, task_ids, derived; the row goals with goal relations; the subgoal
 // layers with subgoal relations; the history steps with history; the expansion rows with action relations), then the
 // definition's inputs sorted by name: state words as one array, object rows as their count and objects, a sequence as
-// its count, its ring head and then its fields by name. The head is optional: without it a row's items are oldest
-// first; with it, the field arrays are a ring of width H[name] whose oldest live item of row g is at slot head[g] and
-// logical item j at (head[g] + j) % H[name]. The expansion rows are an rl::Expansion's arrays (EncodeInput::actions):
+// its count, its ring head and then its fields by name, each as the arrays of its type (FieldType): an int32 field as
+// `name.field` [G, H[name]], signed masks as `name.field.pos` and `name.field.neg` [G, H[name], W] and the optional
+// `name.field.derived_pos` and `name.field.derived_neg` [G, H[name], D], a tagged binding as `name.field.schema`
+// [G, H[name]] and `name.field.binding` [G, H[name], B[name.field]]. The arrays of an input are given together, but for
+// the ring head and the derived masks. The head is optional: without it a row's items are oldest first; with it, the
+// field arrays are a ring of width H[name] whose oldest live item of row g is at slot head[g] and logical item j at
+// (head[g] + j) % H[name]. The expansion rows are an rl::Expansion's arrays (EncodeInput::actions):
 // action_offsets delimit the rows of each graph, action_schema and action_binding are their labels, action_parent and
 // action_index the optional parent and canonical index of each row, and action_status the expansion's status word (bit
 // 0: more successors than rows, bit 1: an invalid row), which the size words' status reports. Without them a graph
@@ -24,8 +28,8 @@
 // steps), B (the history binding width), X (expansion rows), Bx (their binding width), R (relations), E (entities), A
 // (arguments), T (targets), S (history steps of the batch), N (numeric values), I (instances of the static blocks), Rs
 // (static relations), As (static block arguments), K[name] and H[name] (the rows of an object-rows input, the items of
-// a sequence) and C[name] (a collection's entities), products and sums of them (`G*R+1`), and decimal constants (an
-// arity).
+// a sequence), B[name.field] (the binding width of a tagged binding) and C[name] (a collection's entities), products
+// and sums of them (`G*R+1`), and decimal constants (an arity). The masks of a pair have the same extents.
 
 #include "mymyr/encoding/schema.hpp"
 
@@ -57,4 +61,15 @@ struct LogicalSignature
 /// Whether `name` names a core operand of a signature (the states, task ids, derived words, goal, subgoal, history and
 /// expansion arrays): an input of a definition does not take it, so that every operand name is unique.
 [[nodiscard]] bool is_core_operand(std::string_view name) noexcept;
+
+/// The operands of `input` in a signature: one for state words, two for object rows, and for a sequence its count, its
+/// head and the arrays of its fields.
+[[nodiscard]] usize input_operand_count(const SpecProgram::Input& input) noexcept;
+
+/// Whether `name` names the derived masks of a signed-masks field: optional within a given input.
+[[nodiscard]] bool is_derived_mask_operand(std::string_view name) noexcept;
+
+/// The negative mask of the positive mask operand `name` (`goal_pos`, `history_derived_pos`, `trace.observed.pos`):
+/// the pair is given together, with the same extents. Empty for an operand that is no positive mask.
+[[nodiscard]] std::string negative_mask_operand(std::string_view name);
 }

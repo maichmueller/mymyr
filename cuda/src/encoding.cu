@@ -1255,6 +1255,18 @@ template<class I, bool Relation> u64 fill_static_of(u32 lanes)
     return lanes == 1 ? fill_static<I, 1, Relation>() : lanes == 8 ? fill_static<I, 8, Relation>() : fill_static<I, 32, Relation>();
 }
 }
+/// The static shared memory of the custom fill kernels.
+u64 custom_fill_static(bool index64)
+{
+    static const u64 wide = std::max({static_shared(custom_fill_kernel<i64, 1>),
+                                      static_shared(custom_fill_kernel<i64, k_custom_lanes>),
+                                      static_shared(custom_fill_kernel<i64, k_warp>)});
+    static const u64 narrow = std::max({static_shared(custom_fill_kernel<i32, 1>),
+                                        static_shared(custom_fill_kernel<i32, k_custom_lanes>),
+                                        static_shared(custom_fill_kernel<i32, k_warp>)});
+    return index64 ? wide : narrow;
+}
+
 u64 count_shared_required(u32 virtual_nodes, u32 lanes)
 {
     static const u64 a = std::max({static_shared(count_kernel<4, false, false>), static_shared(count_kernel<4, false, true>),
@@ -1278,7 +1290,7 @@ bool custom_launch_fits(u32 virtual_nodes, u32 relations, bool relation_major, b
     const u64 predicates = count_shared_bytes(virtual_nodes, k_warp);
     const u64 count = views + predicates + static_shared(custom_count_kernel);
     const u64 fill = views + (relation_major ? align8(u64{relations} * 8) : 0) + predicates +
-                     (index64 ? static_shared(custom_fill_kernel<i64>) : static_shared(custom_fill_kernel<i32>));
+                     custom_fill_static(index64);
     return count <= k_shared_limit && fill <= k_shared_limit;
 }
 
@@ -1380,17 +1392,27 @@ cudaError_t launch_fills(const EncodeParams& p, const LaunchShape& shape, cudaSt
         EncodeParams q = p;
         const u64 table = p.relation_major ? align8(u64{p.context.num_relations} * 8) : 0;
         const u64 views = custom ? custom->fixed.shared_bytes : 0;
-        const u64 fixed = custom ? (p.index64 ? static_shared(custom_fill_kernel<i64>)
-                                              : static_shared(custom_fill_kernel<i32>))
+        const u64 fixed = custom ? custom_fill_static(p.index64)
                                  : (p.index64 ? static_shared(structured_fill_kernel<i64>)
                                               : static_shared(structured_fill_kernel<i32>));
         q.structured_lanes = structured_lanes_for(p, views + table + fixed);
+        // a custom graph is written by its first lane (the others space the graphs for their scratch), or by a group
+        // of its lanes, at least k_custom_lanes of them; a graph with expansion rows by one lane
+        const bool group = custom && shape.custom_lanes > 1 && !p.actions.offsets;
+        if (group)
+            q.structured_lanes = q.structured_lanes > k_custom_lanes ? k_warp : k_custom_lanes;
         const u32 blocks = std::max<u32>(1, blocks_for(p.graphs * q.structured_lanes));
         const u64 shared = views + fill_shared_bytes(p.context.num_virtual, p.context.num_relations,
                                                      q.structured_lanes, p.relation_major);
-        if (custom)
-            p.index64 ? custom_fill_kernel<i64><<<blocks, k_block, shared, stream>>>(q, *custom)
-                      : custom_fill_kernel<i32><<<blocks, k_block, shared, stream>>>(q, *custom);
+        if (custom && !group)
+            p.index64 ? custom_fill_kernel<i64, 1><<<blocks, k_block, shared, stream>>>(q, *custom)
+                      : custom_fill_kernel<i32, 1><<<blocks, k_block, shared, stream>>>(q, *custom);
+        else if (custom && q.structured_lanes == k_custom_lanes)
+            p.index64 ? custom_fill_kernel<i64, k_custom_lanes><<<blocks, k_block, shared, stream>>>(q, *custom)
+                      : custom_fill_kernel<i32, k_custom_lanes><<<blocks, k_block, shared, stream>>>(q, *custom);
+        else if (custom)
+            p.index64 ? custom_fill_kernel<i64, k_warp><<<blocks, k_block, shared, stream>>>(q, *custom)
+                      : custom_fill_kernel<i32, k_warp><<<blocks, k_block, shared, stream>>>(q, *custom);
         else
             p.index64 ? structured_fill_kernel<i64><<<blocks, k_block, shared, stream>>>(q)
                       : structured_fill_kernel<i32><<<blocks, k_block, shared, stream>>>(q);

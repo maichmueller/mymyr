@@ -229,6 +229,7 @@ struct LaunchShape
     u32 lanes = 4;            // lanes per graph of the count kernel: 4, 8 or 32
     u32 fill_mask = 1;         // the fill classes: bit 0 a thread per graph, bit 1 eight lanes, bit 2 a warp
     u32 fill_lanes = 1;        // the lanes per graph of one fill launch: 1, 8 or 32
+    u32 custom_lanes = 1;      // the lanes that write a graph of a custom launch: 1 or k_custom_lanes (custom_fill_lanes)
     u64 scan_length = 0;      // entries of the scanned array
     void* scan_temp = nullptr;
     u64 scan_temp_bytes = 0;
@@ -241,6 +242,24 @@ struct LaunchShape
     bool live = false;
     bool cleared = false;  // launch_clear ran already on the stream
 };
+
+/// The lanes of a group that writes a graph of a custom launch together, and when a launch uses them: graphs of at
+/// least k_custom_group_tuples custom tuples (a bound from the extents of the call's inputs), or of at least
+/// k_custom_small_tuples in a batch of at most k_custom_group_graphs graphs, whose graphs alone keep too few threads
+/// busy. Any other custom graph is written by one thread: a small graph costs a group more in synchronization than its
+/// lanes save, and one thread per graph keeps more graphs in flight.
+inline constexpr u32 k_custom_lanes = 8;
+inline constexpr u64 k_custom_group_graphs = 2048;
+inline constexpr u64 k_custom_group_tuples = 2048;
+inline constexpr u64 k_custom_small_tuples = 128;
+
+/// The lanes that write a graph of a custom launch of `graphs` graphs with at most `graph_tuples` custom tuples each.
+inline u32 custom_fill_lanes(u64 graphs, u64 graph_tuples)
+{
+    const bool group = graph_tuples >= k_custom_group_tuples ||
+                       (graphs <= k_custom_group_graphs && graph_tuples >= k_custom_small_tuples);
+    return group ? k_custom_lanes : 1u;
+}
 
 /// The threads of the launches' blocks.
 inline constexpr u32 k_encode_block = 128;
