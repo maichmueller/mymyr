@@ -1,5 +1,6 @@
 #include "../cpp/encoding/support.hpp"
 #include "mymyr/cuda/encoding.hpp"
+#include "mymyr/encoding/context.hpp"
 
 #include <gtest/gtest.h>
 
@@ -61,21 +62,67 @@ TEST(DeviceEncodingNumeric, AllArraysMatchHostForBothStoragesLayoutsAndWidths)
         input.numeric_words = rows.numeric_words;
         input.state_stride = table->row_words();
         input.task_ids = static_cast<const i32*>(ids.data());
+        // two history steps per row: its own state's atoms as the positive literals of each step
+        constexpr u32 steps = 2;
+        const u64 G = rows.size(), W = rows.words;
+        std::vector<u64> pos(G * steps * W), neg(G * steps * W, 0);
+        std::vector<i32> dt(G * steps);
+        for (u64 g = 0; g < G; ++g)
+            for (u32 k = 0; k < steps; ++k)
+            {
+                std::copy_n(rows.data.data() + g * table->row_words(), W, pos.data() + (g * steps + k) * W);
+                dt[g * steps + k] = static_cast<i32>(g % 5 + k);
+            }
+        cuda::DeviceBuffer device_pos(context, pos.size() * sizeof(u64), stream);
+        cuda::DeviceBuffer device_neg(context, neg.size() * sizeof(u64), stream);
+        cuda::DeviceBuffer device_dt(context, dt.size() * sizeof(i32), stream);
+        cuda::check(cudaMemcpyAsync(device_pos.data(), pos.data(), device_pos.size(), cudaMemcpyHostToDevice, stream),
+                    "pos");
+        cuda::check(cudaMemcpyAsync(device_neg.data(), neg.data(), device_neg.size(), cudaMemcpyHostToDevice, stream),
+                    "neg");
+        cuda::check(cudaMemcpyAsync(device_dt.data(), dt.data(), device_dt.size(), cudaMemcpyHostToDevice, stream),
+                    "dt");
+        const auto history_of = [&](const u64* p, const u64* n, const i32* d)
+        {
+            encoding::HistoryInput h;
+            h.masks.pos = p;
+            h.masks.neg = n;
+            h.masks.stride = steps * W;
+            h.masks.layers = steps;
+            h.masks.words = static_cast<u32>(W);
+            h.dt = d;
+            return h;
+        };
+        for (const bool history : {false, true})
         for (const auto layout : {encoding::Layout::Graph, encoding::Layout::Relation})
             for (const auto index : {encoding::IndexType::I32, encoding::IndexType::I64})
                 for (const auto dtype : {encoding::NumericDtype::F32, encoding::NumericDtype::F64})
                 {
+                    SCOPED_TRACE(history ? "history" : "no history");
                     auto options = test::encoder_options();
                     options.layout = layout;
                     options.index = index;
                     options.numeric_dtype = dtype;
+                    options.history = history;
                     const auto host = encoding::FlatEncoder::create(table, options);
+                    // a schema with numeric relations keeps the built-in history cells on the device too
+                    EXPECT_EQ(encoding::EncodingContext::for_device(host->context_ptr()), host->context_ptr());
                     encoding::EncodeInput host_input;
                     host_input.states = rows.view();
                     host_input.task_ids = rows.task_ids.data();
+                    input.history = {};
+                    if (history)
+                    {
+                        host_input.history = history_of(pos.data(), neg.data(), dt.data());
+                        input.history = history_of(static_cast<const u64*>(device_pos.data()),
+                                                   static_cast<const u64*>(device_neg.data()),
+                                                   static_cast<const i32*>(device_dt.data()));
+                    }
                     const auto expected = host->encode(host_input);
+                    if (history)
+                        ASSERT_EQ(expected->find("history_entity")->elements(), G * steps);
                     cuda::DeviceEncoder encoder(context, host);
-                    const auto shape = encoder.worst_case(rows.size());
+                    const auto shape = encoder.worst_case(rows.size(), history ? steps : 0);
                     encoder.reserve(shape, stream);
                     const auto offsets = encoder.output_layout(shape);
                     cuda::DeviceBuffer block(context, offsets.bytes, stream);
@@ -86,7 +133,9 @@ TEST(DeviceEncodingNumeric, AllArraysMatchHostForBothStoragesLayoutsAndWidths)
                         {"entity_offsets", offsets.entity_offsets}, {"entity_role", offsets.entity_role},
                         {"entity_ref", offsets.entity_ref}, {"relation_counts", offsets.relation_counts},
                         {"relation_offsets", offsets.relation_offsets}, {"relation_arg_offsets", offsets.relation_arg_offsets},
-                        {"relation_args", offsets.relation_args}, {"numeric_values", offsets.numeric_values}};
+                        {"relation_args", offsets.relation_args}, {"numeric_values", offsets.numeric_values},
+                        {"history_offsets", offsets.history_offsets}, {"history_entity", offsets.history_entity},
+                        {"history_dt", offsets.history_dt}};
                     for (const auto fill : {cuda::FillMode::Thread, cuda::FillMode::Group, cuda::FillMode::Warp})
                     {
                         cuda::LaunchConfig launch;

@@ -1118,7 +1118,9 @@ TEST(DeviceEncoder, GrowsWithItsTable)
     EXPECT_EQ(device.context().num_instances(), 2u);
     EXPECT_GE(device.bounds().entities, entities);
     EXPECT_FALSE(device.refresh(grown));
-    EXPECT_TRUE(device.context().download() == host_bytes(grown->context()));
+    // the device holds the context it executes (EncodingContext::for_device)
+    EXPECT_TRUE(device.context().download() ==
+                host_bytes(*encoding::EncodingContext::for_device(grown->context_ptr())));
     // other options
     encoding::FlatOptions other = options;
     other.nullary = encoding::Nullary::Omit;
@@ -1216,7 +1218,8 @@ TEST(DeviceEncoder, RefusesWhatTheDeviceDoesNotEncode)
             accepted.predicate_virtual_nodes = true;
             const cuda::DeviceEncoder device(ctx, encoding::FlatEncoder::create(t, accepted));
             EXPECT_EQ(device.context().num_instances(), 1u);
-            EXPECT_TRUE(device.context().download() == host_bytes(device.encoder()->context()));
+            EXPECT_TRUE(device.context().download() ==
+                        host_bytes(*encoding::EncodingContext::for_device(device.encoder()->context_ptr())));
         }
 }
 }  // namespace

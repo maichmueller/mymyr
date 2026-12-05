@@ -1023,9 +1023,10 @@ std::shared_ptr<const EncodingSchema> SchemaBuilder::bind(const DomainSignature&
         invalid("a custom schema encodes single states: extend a preset without a horizon");
     for (const SpecProgram::Collection& c : program->collections)
     {
-        usize longest = c.name.size() + sizeof("_offsets") - 1;
-        for (const SpecProgram::CollectionField& f : c.fields)
-            longest = std::max(longest, c.name.size() + 1 + f.name.size());
+        const SpecProgram::CollectionArrays arrays = c.arrays();
+        usize longest = std::max(arrays.offsets.size(), arrays.entity.size());
+        for (const std::string& f : arrays.fields)
+            longest = std::max(longest, f.size());
         if (longest > rl::ArrayName::k_capacity)
             invalid("the arrays of the collection '" + c.name + "' are named '" + c.name +
                     "_<output>', and a batch's array names have at most " +

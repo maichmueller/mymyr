@@ -11,6 +11,7 @@
 #include <bit>
 #include <cstring>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <optional>
 #include <span>
@@ -1519,7 +1520,138 @@ std::shared_ptr<const EncodingContext> EncodingContext::build(rl::TaskTablePtr t
     context->m_custom_view = context->make_custom_view(context->m_arrays.block());
     if (context->m_program)
         context->m_lean = detail::build_lean_program(*context);
+    context->m_counter_bounds = counter_bounds_of(*context);
     return context;
+}
+
+namespace
+{
+u64 saturated_add(u64 a, u64 b) { return a > ~u64{0} - b ? ~u64{0} : a + b; }
+u64 saturated_mul(u64 a, u64 b) { return a != 0 && b > ~u64{0} / a ? ~u64{0} : a * b; }
+}  // namespace
+
+detail::CounterBounds EncodingContext::counter_bounds_of(const EncodingContext& context)
+{
+    namespace ed = detail;
+    ed::CounterBounds out;
+    const ed::ContextView v = context.view();
+    const EncodingSchema& schema = context.schema();
+    if (schema.has_horizon())
+        return out;
+    const bool levels = schema.has_subgoals(), history = schema.has_history();
+    const bool actions = schema.options().include_actions;
+    for (u32 i = 0; i < context.table().size(); ++i)
+    {
+        const ed::InstanceView inst = ed::instance_view(v, i);
+        // every list a graph of the instance may use: with the instance's goal or its row's, with or without constant
+        // literals of the row
+        for (const bool row_goals : {false, true})
+            for (const bool fixed : {false, true})
+            {
+                const ed::CellList list = ed::cell_list(inst, row_goals, actions, levels, history, fixed);
+                u64 targets = 0, step_targets = 0;
+                bool action_targets = false;
+                for (u32 c = 0; c < list.count; ++c)
+                {
+                    const ed::Cell& cell = list.cells[c];
+                    if (ed::is_history_action_op(cell.op))
+                    {
+                        // a step has at most one action: one tuple of one of the cells
+                        action_targets = action_targets || (cell.a < cell.b && ed::history_cell_target(cell));
+                        out.step_cell = std::max<u64>(out.step_cell, 1);
+                        continue;
+                    }
+                    if (ed::is_history_order_op(cell.op))
+                    {
+                        out.step_cell = std::max<u64>(out.step_cell, 1);
+                        continue;
+                    }
+                    if (ed::is_history_op(cell.op))
+                    {
+                        // a tuple per slot of the cell and step
+                        const u64 n = cell.b - cell.a;
+                        out.step_cell = std::max(out.step_cell, n);
+                        if (ed::history_op_target(cell.op))
+                            step_targets += n;
+                        continue;
+                    }
+                    if (ed::is_action_op(cell.op) || ed::is_horizon_op(cell.op) || !ed::is_goal_op(cell.op) ||
+                        ed::goal_op_mode(cell.op) != ed::GoalMode::PlainTarget)
+                        continue;
+                    // a goal cell of the instance's goal also holds the rows of the constant literals it lists
+                    const bool instance_goal = !row_goals && ed::goal_op_level(cell.op) == 0;
+                    targets += u64{cell.b - cell.a} + (instance_goal ? cell.d - cell.c : 0u);
+                    // a constant literal of the row goes to the goal cells of its predicate, sign and level: one target
+                    // each with goal targets
+                    if (instance_goal)
+                        continue;
+                    u64 literal_targets = 0;
+                    for (u32 other = 0; other < list.count; ++other)
+                    {
+                        const ed::Cell& o = list.cells[other];
+                        literal_targets += ed::is_goal_op(o.op) && !ed::is_history_op(o.op) && !ed::is_action_op(o.op) &&
+                                                   !ed::is_horizon_op(o.op) && o.c == cell.c &&
+                                                   ed::goal_op_negative(o.op) == ed::goal_op_negative(cell.op) &&
+                                                   ed::goal_op_level(o.op) == ed::goal_op_level(cell.op) &&
+                                                   ed::goal_op_mode(o.op) == ed::GoalMode::PlainTarget
+                                               ? 1u
+                                               : 0u;
+                    }
+                    out.constant_entities = std::max(out.constant_entities, literal_targets);
+                }
+                // the objects, the auxiliary entity (counted whether or not a graph has a nullary tuple), the targets
+                // and the predicate virtual nodes
+                out.entities = std::max(out.entities, u64{inst.num_objects} + 1u + targets + inst.num_virtual);
+                if (history)
+                    out.step_entities = std::max(out.step_entities, 1u + step_targets + (action_targets ? 1u : 0u));
+            }
+    }
+    // the item cells of a definition: the slots of an ItemLiterals cell, one action of an ItemActions cell, per item
+    const ed::CustomView custom = context.custom_view();
+    out.item_cell.assign(custom.num_inputs, 0);
+    for (u32 i = 0; context.program() && i < context.table().size(); ++i)
+    {
+        const ed::CustomCells cells = ed::custom_cells(custom, i);
+        for (u32 c = 0; c < cells.count; ++c)
+        {
+            const ed::CustomCell& cell = cells.cells[c];
+            if (cell.op == static_cast<u32>(ed::CustomOp::ItemLiterals))
+                out.item_cell[cell.operand] = std::max<u64>(out.item_cell[cell.operand], cell.b - cell.a);
+            else if (cell.op == static_cast<u32>(ed::CustomOp::ItemActions))
+                out.item_cell[cell.operand] = std::max<u64>(out.item_cell[cell.operand], 1);
+        }
+    }
+    return out;
+}
+
+void EncodingContext::check_counters(u64 steps, u64 literals, u64 actions, std::span<const u64> items) const
+{
+    constexpr u64 limit = std::numeric_limits<u32>::max();
+    const detail::CounterBounds& b = m_counter_bounds;
+    const std::string bits = " than 32 bits count";
+    if (steps != 0 && saturated_mul(steps, b.step_cell) > limit)
+        throw std::invalid_argument("mymyr: encoding: " + std::to_string(steps) + " history steps of up to " +
+                                    std::to_string(b.step_cell) + " tuples of one relation each give a graph more "
+                                    "tuples of that relation" + bits + ": give fewer steps (history_max_steps)");
+    for (usize k = 0; k < items.size() && k < b.item_cell.size(); ++k)
+        if (items[k] != 0 && saturated_mul(items[k], b.item_cell[k]) > limit)
+            throw std::invalid_argument("mymyr: encoding: the input '" + m_program->inputs[k].name + "' retains up to " +
+                                        std::to_string(items[k]) + " items of up to " +
+                                        std::to_string(b.item_cell[k]) + " tuples of one relation each, more tuples of "
+                                        "that relation in a graph" + bits + ": give fewer items or a smaller "
+                                        "keep_last");
+    // the expansion rows of a graph: its offsets are int32
+    const u64 rows = std::min<u64>(actions, std::numeric_limits<i32>::max());
+    const u64 entities = saturated_add(saturated_add(saturated_add(b.entities, rows),
+                                                     saturated_mul(literals, b.constant_entities)),
+                                       saturated_mul(steps, b.step_entities));
+    if (entities > limit)
+        throw std::invalid_argument(
+            "mymyr: encoding: a graph could have more entities" + bits + ": " + std::to_string(b.entities) +
+            " of its instance, " + std::to_string(rows) + " expansion rows, " + std::to_string(literals) +
+            " constant literals of up to " + std::to_string(b.constant_entities) + " targets each and " +
+            std::to_string(steps) + " history steps of up to " + std::to_string(b.step_entities) +
+            " entities each: give fewer steps, literals or rows");
 }
 
 detail::CustomView EncodingContext::make_custom_view(const std::byte* block) const noexcept

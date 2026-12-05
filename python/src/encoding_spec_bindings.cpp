@@ -187,6 +187,16 @@ nb::typed<nb::object, std::optional<RecordDict>> signature_dict(const encoding::
     out["operands"] = arrays_list(s.operands);
     out["results"] = arrays_list(s.results);
     out["size_words"] = nb::tuple(nb::cast(s.size_words));
+    nb::list collections;
+    for (const encoding::SignatureCollection& c : s.collections)
+    {
+        nb::dict d;
+        d["name"] = c.name;
+        d["first_result"] = c.first_result;
+        d["fields"] = nb::tuple(nb::cast(c.fields));
+        collections.append(d);
+    }
+    out["collections"] = collections;
     return nb::typed<nb::object, std::optional<RecordDict>>(out);
 }
 

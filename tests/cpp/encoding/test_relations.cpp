@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -429,6 +430,69 @@ TEST(EncodingRelations, SizesPastThirtyTwoBitsAreCountedExactlyWithoutTheirArray
             }
         }
     }
+}
+
+TEST(EncodingRelations, AGraphThatCouldCountPastThirtyTwoBitsInOneCounterIsRefusedBeforeItIsCounted)
+{
+    constexpr u64 limit = std::numeric_limits<u32>::max();
+    const auto table = eight_blocks();
+    // the literals of `on` observed at each retained item: one tuple per slot and item, in one relation
+    EncodingSpec spec;
+    const Sequence seen = spec.sequence("seen", 0x7fffffffu);
+    const ItemFacts on = seen.signed_atom_masks("observed").facts("on", 2, +1);
+    const Collection step = spec.entities("step", seen, seen.source_index());
+    spec.relation("seen_on", on, step[on.item()] + spec.predicate_slots(on));
+    const auto encoder = FlatEncoder::create(table, spec);
+    const EncodingContext& context = encoder->context();
+    ASSERT_EQ(context.counter_bounds().item_cell.size(), 1u);
+    const u64 cell = context.counter_bounds().item_cell[0];
+    EXPECT_GT(cell, 1u);
+    const u64 fits = limit / cell;
+    context.check_counters(0, 0, 0, std::vector<u64>{fits});
+    expect_refused([&] { context.check_counters(0, 0, 0, std::vector<u64>{fits + 1}); },
+                   "the input 'seen' retains up to " + std::to_string(fits + 1) + " items of up to " +
+                       std::to_string(cell) + " tuples of one relation each");
+
+    // a call of that many items is refused when it is counted, before an item is read
+    test::Rows rows = test::random_walk(*table, 0, 1, 3);
+    const i32 count = static_cast<i32>(fits + 1);
+    const std::vector<u64> masks(1, 0);
+    InputArrays input;
+    input.count = &count;
+    input.items = fits + 1;
+    input.masks.pos = masks.data();
+    input.masks.neg = masks.data();
+    input.masks.words = table->words();
+    input.masks.stride = input.items * table->words();
+    EncodeInput in;
+    in.states = rows.view();
+    in.task_ids = rows.task_ids.data();
+    in.inputs = &input;
+    in.num_inputs = 1;
+    ThreadPool pool(1);
+    EncodeScratch scratch;
+    expect_refused([&] { (void)encoder->count(in, pool, scratch); }, "the input 'seen' retains up to");
+
+    // the history steps of a preset: the tuples of a history relation per step, and the entities of a graph with a
+    // step's targets; the constant literals of a row with their goal targets
+    FlatOptions options;
+    options.history = true;
+    options.targets = {TargetSource::Goal, TargetSource::History};
+    options.goal_derivations = {GoalDerivation::Plain};
+    const auto history = FlatEncoder::create(table, options);
+    const encoding::detail::CounterBounds& b = history->context().counter_bounds();
+    EXPECT_GT(b.step_cell, 1u);
+    EXPECT_GT(b.step_entities, 1u);
+    EXPECT_GT(b.constant_entities, 0u);
+    const u64 steps = std::min(limit / b.step_cell, (limit - b.entities) / b.step_entities);
+    history->context().check_counters(steps, 0, 0, {});
+    expect_refused([&] { history->context().check_counters(steps + 1, 0, 0, {}); }, "history steps");
+    const u64 literals = (limit - b.entities) / b.constant_entities;
+    history->context().check_counters(0, literals, 0, {});
+    expect_refused([&] { history->context().check_counters(0, literals + 1, 0, {}); },
+                   "a graph could have more entities than 32 bits count");
+    // an expansion row is one entity of each graph at most, and a graph has at most 2^31 - 1 of them
+    history->context().check_counters(0, 0, ~u64{0}, {});
 }
 
 TEST(EncodingRelations, CapacityBoundsCoverTheDefinitionAndSaturate)

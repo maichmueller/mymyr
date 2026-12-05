@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cstring>
 #include <exception>
+#include <limits>
 #include <map>
 #include <memory>
 #include <random>
@@ -1275,6 +1276,120 @@ TEST(DeviceRelations, TheTotalsAreNarrowExactlyWhereEveryIntermediateFitsAndPrep
     EXPECT_TRUE(wider.wide());
     operands["wide.objects"] = Operand{{}, {4, 5, 3}};
     EXPECT_FALSE(device.prepare(prepared_shape(signature, operands, 4, Capacities{{4, 1, 1, 0, 0, 0}, {}})).wide());
+}
+
+/// Runs `run`, which must throw std::invalid_argument whose message has `part`.
+template<class F>
+void expect_invalid(F&& run, std::string_view part)
+{
+    try
+    {
+        run();
+        ADD_FAILURE() << "no exception, expected one with: " << part;
+    }
+    catch (const std::invalid_argument& x)
+    {
+        EXPECT_NE(std::string_view(x.what()).find(part), std::string_view::npos) << x.what();
+    }
+}
+
+TEST(DeviceRelations, ACallWhoseItemsCouldCountPastThirtyTwoBitsInOneRelationIsRefusedPreparedAndEager)
+{
+    SKIP_WITHOUT_GPU();
+    const auto ctx = device_context();
+    cuda::Stream stream;
+    // the literals of `on` observed at each retained item: one tuple per slot and item, in one relation, whose count
+    // is 32 bits wide
+    const auto table = eight_blocks();
+    EncodingSpec spec;
+    const Sequence seen = spec.sequence("seen", 0x7fffffffu);
+    const ItemFacts on = seen.signed_atom_masks("observed").facts("on", 2, +1);
+    const Collection step = spec.entities("step", seen, seen.source_index());
+    spec.relation("seen_on", on, step[on.item()] + spec.predicate_slots(on));
+    const auto encoder = FlatEncoder::create(table, spec);
+    cuda::DeviceEncoder device(ctx, encoder);
+    const EncodingSchema& schema = encoder->schema();
+    const LogicalSignature signature = logical_signature(schema);
+    const u64 cell = encoder->context().counter_bounds().item_cell.at(0);
+    const u64 fits = std::numeric_limits<u32>::max() / cell;
+    const u64 W = table->words();
+    // prepared: only the extents, no arrays
+    Operands shapes;
+    shapes["states"] = Operand{{}, {2, W}};
+    shapes["seen.count"] = Operand{{}, {2}};
+    const auto prepare = [&](u64 items)
+    {
+        shapes["seen.observed.pos"] = Operand{{}, {2, items, W}};
+        shapes["seen.observed.neg"] = Operand{{}, {2, items, W}};
+        return device.prepare(prepared_shape(signature, shapes, 2, Capacities{{2, 64, 64, 0, 0, 0}, {16}}));
+    };
+    EXPECT_TRUE(prepare(fits).wide());
+    expect_invalid([&] { (void)prepare(fits + 1); },
+                   "the input 'seen' retains up to " + std::to_string(fits + 1) + " items of up to " +
+                       std::to_string(cell) + " tuples of one relation each");
+
+    // eager: a call that claims that many items is refused before anything is launched
+    test::Rows rows = test::random_walk(*table, 0, 1, 3);
+    const std::vector<i32> count{1};
+    const std::vector<u64> masks(W, 0);
+    Operands operands;
+    operands["states"] = operand(rows.data.data(), {1, rows.words});
+    operands["seen.count"] = operand(count.data(), {1});
+    operands["seen.observed.pos"] = operand(masks.data(), {1, 1, W});
+    operands["seen.observed.neg"] = operand(masks.data(), {1, 1, W});
+    const Capacities caps{{1, 64, 64, 0, 0, 0}, {16}};
+    const Call call = device_call(ctx, stream, schema, signature, operands, caps);
+    const auto eager = eager_of(schema, signature, operands, call, caps, 1);
+    InputArrays& input = eager->inputs.at(0);
+    for (usize i = 0; i < signature.operands.size(); ++i)
+        if (signature.operands[i].name == "seen.observed.pos")
+            input.masks.pos = static_cast<const u64*>(call.in[i]);
+        else if (signature.operands[i].name == "seen.observed.neg")
+            input.masks.neg = static_cast<const u64*>(call.in[i]);
+    input.masks.words = static_cast<u32>(W);
+    input.items = fits + 1;
+    input.masks.stride = input.items * W;
+    device.reserve(cuda::BatchShape{1, 0, 0, 0}, stream);
+    expect_invalid([&] { device.encode(eager->in, eager->out, stream); }, "the input 'seen' retains up to");
+    cuda::check(cudaStreamSynchronize(stream), "the refused call");
+}
+
+TEST(DeviceRelations, TheConstantLiteralsOfARowKeepEverySegmentOfTheScanWithin32Bits)
+{
+    SKIP_WITHOUT_GPU();
+    // a graph's native rows, its definition's custom part (rows of an input) and its constant literals: the narrow
+    // totals hold the sum of all three
+    cuda::GraphBounds bounds;
+    bounds.entities = 10;
+    bounds.tuples = 20;
+    bounds.args = 30;
+    bounds.custom = true;
+    bounds.constant_targets = 1;
+    bounds.constant_tuples = 2;
+    bounds.constant_args = 3;
+    const cuda::detail::CustomGraphBound part{1000, 3000, 0}, none{};
+    const auto layout = [&](Layout l, const cuda::detail::CustomGraphBound& p)
+    { return cuda::detail::scratch_layout(cuda::BatchShape{1, 0, 0, 0}, bounds, l, 4, &p); };
+    constexpr u64 limit = std::numeric_limits<u32>::max();
+    for (const Layout l : {Layout::Graph, Layout::Relation})
+    {
+        const bool graph_major = l == Layout::Graph;
+        const cuda::detail::ScratchLayout native = layout(l, none), custom = layout(l, part);
+        ASSERT_FALSE(custom.wide);
+        EXPECT_EQ(native.graph_scan, graph_major ? 60u : 30u);
+        EXPECT_EQ(custom.graph_scan, graph_major ? 60u + 4000 : 30u + 1000);
+        // a literal: two targets (an entity and a target each), its tuples and, graph-major, its arguments
+        const u64 literal = graph_major ? 7 : 4;
+        const u64 literals = (limit - native.graph_scan) / literal;
+        EXPECT_TRUE(cuda::detail::constants_fit(bounds, native, 1, literals));
+        EXPECT_FALSE(cuda::detail::constants_fit(bounds, native, 1, literals + 1));
+        EXPECT_FALSE(cuda::detail::constants_fit(bounds, custom, 1, literals));
+        EXPECT_TRUE(cuda::detail::constants_fit(bounds, custom, 1, (limit - custom.graph_scan) / literal));
+        EXPECT_FALSE(cuda::detail::constants_fit(bounds, custom, 2, (limit - custom.graph_scan) / literal));
+    }
+    // wide totals hold any count
+    bounds.history = true;
+    EXPECT_TRUE(cuda::detail::constants_fit(bounds, layout(Layout::Graph, part), 1, limit));
 }
 
 /// A definition of `addresses` launch addresses: a sequence of (addresses - 4) / 2 fields and a collection exporting

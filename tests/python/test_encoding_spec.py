@@ -234,7 +234,8 @@ def test_a_custom_definition_needs_its_inputs(blocks):
     layout = layout_of(encoder)
     assert layout.inputs == (("candidates", "object_rows", 2, ()), ("previous", "state_words", 0, ()),
                              ("trace", "sequence", 0, (("dt", "int32"),)))
-    assert layout.collections == (("step", ("dt",)),)
+    assert layout.collections == (("step", ("dt",), ("step_offsets", "step_entity", "step_dt")),)
+    assert layout.collections[0].offsets == "step_offsets" and layout.collections[0].values == {"dt": "step_dt"}
 
 
 def test_explain_shows_the_source_slots_operator_and_bound_of_each_relation(blocks):
@@ -439,3 +440,45 @@ def test_families_expand_per_domain_member_and_their_names_must_not_collide(bloc
     seen_clear.prepend_tuple_target("mark")
     with pytest.raises(ValueError, match="the collection 'mark_target' has the entity role of the targets"):
         FlatRelationEncoder(blocks, spec=roles)
+
+    # two templates that give members of their families the same name: on + "table" and ontable
+    twice = EncodingSpec()
+    seen, _, step = events(twice)
+    family = twice.each_domain_predicate(static=False)
+    for sign, name in ((+1, family.name + "table"), (-1, family.name)):
+        rows = seen.facts(family, sign)
+        twice.relation(name, each=rows, slots=(step[rows.item], twice.predicate_slots(rows)))
+    with pytest.raises(ValueError, match="two relations are named 'ontable'"):
+        FlatRelationEncoder(blocks, spec=twice)
+
+
+def test_every_array_of_a_collection_has_a_name_no_other_array_has():
+    """A collection's arrays are named by the collection and its fields: two that give one name are refused when the
+    second is declared, naming both; names that merely prefix each other are fine."""
+    for field_first in (True, False):
+        spec = EncodingSpec()
+        s1, s2 = spec.input.sequence("s1", keep_last=3), spec.input.sequence("s2", keep_last=3)
+
+        def a():
+            spec.entities("a", each=s1, ref=s1.source_index, fields={"b_offsets": s1.field("x")})
+
+        def ab():
+            spec.entities("a_b", each=s2, ref=s2.source_index)
+
+        (a if field_first else ab)()
+        owners = ("the offsets of collection 'a_b' and the field 'b_offsets' of collection 'a'" if field_first else
+                  "the field 'b_offsets' of collection 'a' and the offsets of collection 'a_b'")
+        with pytest.raises(ValueError, match=f"two arrays are named 'a_b_offsets': {owners}; rename one of them"):
+            (ab if field_first else a)()
+    spec = EncodingSpec()
+    s1, s2 = spec.input.sequence("s1", keep_last=3), spec.input.sequence("s2", keep_last=3)
+    spec.entities("a_b", each=s2, ref=s2.source_index, fields={"y": s2.field("y")})
+    with pytest.raises(ValueError, match="two arrays are named 'a_b_entity': the field 'b_entity' of collection 'a' "
+                                         "and the entity ids of collection 'a_b'"):
+        spec.entities("a", each=s1, ref=s1.source_index, fields={"b_entity": s1.field("x")})
+    with pytest.raises(ValueError, match="two arrays are named 'a_b_y'"):
+        spec.entities("a", each=s1, ref=s1.source_index, fields={"b_y": s1.field("x")})
+    spec.entities("a", each=s1, ref=s1.source_index, fields={"b_x": s1.field("x")})
+    with pytest.raises(ValueError, match="the field 'objects' of collection 'num' gives the output num_objects, an "
+                                         "array of every batch"):
+        spec.entities("num", each=s1, ref=s1.source_index, fields={"objects": s1.field("x")})

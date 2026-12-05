@@ -91,7 +91,7 @@ def _definition(encoder: Any, inputs: Any, caps: Mapping, rows: int, device: Any
     if not layout.inputs and not layout.collections:
         if inputs:
             raise d._error("inputs are given, but the encoder's schema binds no relation definition with inputs")
-        return [], d._collection_capacities(caps, layout)
+        return [], d._collection_capacities(caps, layout, encoder)
     ordered: list = [None] * len(layout.inputs)
     for key, value in (inputs or {}).items():
         k = _encoding.definition_index(encoder, key, False)
@@ -104,7 +104,7 @@ def _definition(encoder: Any, inputs: Any, caps: Mapping, rows: int, device: Any
         for key, value in given.items():
             per[_encoding.definition_index(encoder, key, True)] = value
         given = per
-    collections = d._collection_capacities({} if given is None else {"collections": given}, layout)
+    collections = d._collection_capacities({} if given is None else {"collections": given}, layout, encoder)
     return d._spec_inputs(d._torch(), layout, ordered, rows, device, keep), collections
 
 

@@ -53,6 +53,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from mymyr._core import _encoding_jax
+from mymyr._core._encoding import definition_index
 from mymyr.encoding import _device
 from mymyr.encoding._literals import GoalMasks, LayerMasks
 from mymyr.rl.jax import _ffi
@@ -301,11 +302,13 @@ class JaxFlatBatch:
         array over the stacked axes."""
         if self._sizes is None:
             return None
-        return _host_sizes(np.asarray(self._sizes), "history_offsets" in self._static[0], self._collections)
+        return _host_sizes(np.asarray(self._sizes), "history_offsets" in self._static[0],
+                           tuple(c.name for c in self._collections))
 
     @property
     def _collections(self) -> tuple:
-        """The collections of the schema's definition, in their order (a batch of a custom schema)."""
+        """The collections of the schema's definition (``_device.Collection``), in their order (a batch of a custom
+        schema)."""
         return self._static[8] if len(self._static) > 8 else ()
 
     def as_dict(self, framework: Optional[str] = None) -> dict[str, Any]:
@@ -332,7 +335,7 @@ class JaxFlatBatch:
             extents = {"task_ids": g, "num_objects": g, "entity_offsets": g + 1, "relation_counts": g * r,
                        "relation_offsets": g * r + 1, "relation_arg_offsets": g * r + 1, "goal_complete": g,
                        "target_offsets": g + 1, "history_offsets": g + 1,
-                       **{f"{c}_offsets": g + 1 for c in self._collections}}
+                       **{c.offsets: g + 1 for c in self._collections}}
             arrays = {name: a.reshape(-1)[: extents[name]].reshape((-1, r) if name == "relation_counts" else (-1,))
                       if name in extents else a for name, a in arrays.items()}
         if custom and self._sizes is not None:
@@ -352,7 +355,7 @@ class JaxFlatBatch:
         schema = self.schema
         try:
             relation_id = schema.relation_id(relation)
-        except (KeyError, ValueError):
+        except KeyError:
             raise _error(f"the schema has no relation {relation!r}") from None
         return RelationView(self, relation_id, schema.relation_names[relation_id],
                             int(schema.relation_arities[relation_id]))
@@ -363,18 +366,11 @@ class JaxFlatBatch:
         host. A view takes a batch that ``lax.scan`` or ``jax.vmap`` did not stack."""
         from mymyr.encoding._spec import CollectionView
 
-        names = self._collections
-        if not names:
+        if not self._collections:
             raise _error("the batch's schema has no collections")
-        name = collection if isinstance(collection, str) else getattr(collection, "key", None)
-        if name not in names:
-            raise _error(f"the definition has no collection {name!r} ({', '.join(map(repr, names))})")
-        # the exported fields: the arrays `<name>_<field>` that no collection of a longer name owns
-        others = [f"{c}_" for c in names if c != name and c.startswith(f"{name}_")]
-        fields = tuple(a[len(name) + 1:] for a in self._static[0]
-                       if a.startswith(f"{name}_") and a not in (f"{name}_offsets", f"{name}_entity")
-                       and not any(a.startswith(o) for o in others))
-        return CollectionView(self, names.index(name), name, fields)
+        k = definition_index(self.schema, collection, True)
+        c = self._collections[k]
+        return CollectionView(self, k, c.name, c.fields, c.arrays)
 
     def __getattr__(self, name: str) -> Any:
         if not name.startswith("_") and name in self._arrays:
@@ -888,7 +884,7 @@ def _encode_call(handle: int, reg: _Registration, states: Any, task_ids: Any, de
         else:
             operands.append(_call_ints(value, op["name"]))
     names = v.names[:-1]
-    collections = tuple(name for name, _ in reg.template.collections)
+    collections = reg.template.collections
     static = (names, reg.layout.relations, 1 if reg.options["layout"] == "relation" else 0,
               1 if reg.options["index_dtype"] == "int64" else 0, _signed(reg.fingerprint),
               bool(not reg.layout.entity_arrays), _SchemaRef(reg.schema, handle), _signed(reg.table_fingerprint),
@@ -911,9 +907,9 @@ def _encode_call(handle: int, reg: _Registration, states: Any, task_ids: Any, de
     for name in names:
         if name in extents:
             cut[name] = sizes[extents[name]]
-    for (c, fields) in reg.template.collections:
-        for part in ("entity", *fields):
-            cut[f"{c}_{part}"] = sizes["collections"][c]
+    for c in reg.template.collections:
+        for array in c.arrays[1:]:
+            cut[array] = sizes["collections"][c.name]
     arrays = {name: a[: cut[name]] if name in cut else a for name, a in arrays.items()}
     arrays["sizes"] = words  # the size words of the exact batch, as as_dict exports them
     return JaxFlatBatch(arrays, None, (names + ("sizes",), *static[1:]), entity_capacity=sizes["entities"])
@@ -925,7 +921,7 @@ def _eager_capacities(handle: int, reg: _Registration, present: tuple, operands:
     count the batch (its size words are the true sizes), then at the counted ones rounded up to powers of two, held
     per number of rows so that batches of similar sizes reuse one compiled call."""
     history = reg.layout.history
-    collections = tuple(name for name, _ in reg.template.collections)
+    collections = tuple(c.name for c in reg.template.collections)
     zero = (0,) * (4 + len(collections))
     _, words = _call_v2(handle, reg, present, operands, graphs, zero, threads)
     sizes = _host_sizes(np.asarray(words), history, collections)

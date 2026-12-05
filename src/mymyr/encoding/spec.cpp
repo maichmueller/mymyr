@@ -332,6 +332,37 @@ void check_collection_name(std::string_view name)
             invalid("the collection name " + quoted(name) + " gives the output " + std::string(name) +
                     std::string(suffix) + ", an array of every batch");
 }
+
+/// The arrays of the collection node `node` (SpecProgram::Collection::arrays), each with what writes it.
+std::vector<std::pair<std::string, std::string>> collection_outputs(const SpecNode& node)
+{
+    const std::string c = "collection " + quoted(node.name);
+    std::vector<std::pair<std::string, std::string>> out{{node.name + "_offsets", "the offsets of " + c},
+                                                         {node.name + "_entity", "the entity ids of " + c}};
+    for (const auto& [field, id] : node.fields)
+        out.emplace_back(node.name + "_" + field, "the field " + quoted(field) + " of " + c);
+    return out;
+}
+
+/// Refuses the collection node `node` if one of its arrays has the name of an array of every batch or of an array of
+/// another collection of `state`: every array of a batch has a name of its own.
+void check_collection_outputs(const SpecState& state, const SpecNode& node)
+{
+    const std::vector<std::pair<std::string, std::string>> mine = collection_outputs(node);
+    for (const auto& [array, owner] : mine)
+        if (std::ranges::find(k_batch_names, array) != k_batch_names.end())
+            invalid(owner + " gives the output " + array + ", an array of every batch");
+    for (const SpecNode& other : state.nodes)
+    {
+        if (other.kind != HandleKind::Collection)
+            continue;
+        for (const auto& [array, owner] : collection_outputs(other))
+            for (const auto& [own, own_owner] : mine)
+                if (array == own)
+                    invalid("two arrays are named " + quoted(array) + ": " + own_owner + " and " + owner +
+                            "; rename one of them");
+    }
+}
 }  // namespace
 
 // ------------------------------------------------------------------------------------------------ handles
@@ -799,12 +830,13 @@ Collection EncodingSpec::entities(std::string_view name, const Sequence& each, c
                     quoted(m_state->at(each.m_node).name));
         if (!exported.insert(field_name).second)
             invalid("the collection " + quoted(name) + " exports two fields named " + quoted(field_name));
-        if (std::ranges::find(k_batch_names, std::string(name) + "_" + field_name) != k_batch_names.end())
-            invalid("the field " + quoted(field_name) + " of collection " + quoted(name) + " gives the output " +
-                    std::string(name) + "_" + field_name + ", an array of every batch");
         node.fields.emplace_back(field_name, field.m_node);
     }
     std::lock_guard lock(m_state->mutex);
+    m_state->require_open();
+    if (m_state->by_key.contains(std::pair{HandleKind::Collection, node.key}))
+        invalid("the definition already has the collection " + quoted(node.key));
+    check_collection_outputs(*m_state, node);
     return Collection(m_state, m_state->add(std::move(node), true));
 }
 
@@ -1315,6 +1347,15 @@ u32 find_named(const Items& items, std::string_view name) noexcept
     return it != items.end() && it->name == name ? static_cast<u32>(it - items.begin()) : k_none;
 }
 }  // namespace
+
+SpecProgram::CollectionArrays SpecProgram::Collection::arrays() const
+{
+    CollectionArrays out{name + "_offsets", name + "_entity", {}};
+    out.fields.reserve(fields.size());
+    for (const CollectionField& f : fields)
+        out.fields.push_back(name + "_" + f.name);
+    return out;
+}
 
 u32 SpecProgram::find_input(std::string_view name) const noexcept { return find_named(inputs, name); }
 u32 SpecProgram::find_collection(std::string_view name) const noexcept { return find_named(collections, name); }

@@ -24,6 +24,22 @@ namespace mymyr::encoding
 namespace detail
 {
 struct LeanProgram;
+
+/// What bounds the 32-bit counters of a graph that a call's inputs size: its entity count (GraphTotals::entities) and
+/// the tuples of each of its cells. A graph has at most `entities` entities (its objects, the auxiliary entity, the
+/// targets of its goal and subgoal cells, its predicate virtual nodes) plus one per expansion row, `constant_entities`
+/// per constant literal of its row and `step_entities` per history step it uses (the step and its history targets).
+/// One cell has at most `step_cell` tuples per history step (a history cell, built in or declared), `item_cell[k]` per
+/// retained item of input k of the context's program() (an item cell), and otherwise a bound of the context's own
+/// (the slots of a mask, an int32 count of rows or items).
+struct CounterBounds
+{
+    u64 entities = 0;
+    u64 constant_entities = 0;
+    u64 step_entities = 0;
+    u64 step_cell = 0;
+    std::vector<u64> item_cell;
+};
 }
 
 static_assert(detail::k_role_object == static_cast<u8>(EntityRole::Object));
@@ -132,6 +148,13 @@ public:
     /// Whether a custom schema's program() uses the native blocks of history steps or history targets (a graph's
     /// entity layout with history).
     [[nodiscard]] bool history_blocks() const noexcept { return m_history_blocks; }
+    /// The bounds of a graph's 32-bit counters per unit of a call's inputs (check_counters reads them).
+    [[nodiscard]] const detail::CounterBounds& counter_bounds() const noexcept { return m_counter_bounds; }
+    /// Refuses (std::invalid_argument) the inputs of a call whose graphs could count past a 32-bit counter
+    /// (detail::CounterBounds), before anything is counted: `steps` history steps a graph uses, `literals` constant
+    /// literals of a row (of its goal and its subgoal layers), `actions` expansion rows of a graph and `items[k]`
+    /// retained items of input k of program() (min(extent, keep_last); empty without program() or for none).
+    void check_counters(u64 steps, u64 literals, u64 actions, std::span<const u64> items) const;
     /// The definition's cells resolved for the CPU passes of graphs with no native part beyond their objects, null for
     /// a schema whose graphs have one (internal: src/mymyr/encoding/lean.hpp).
     [[nodiscard]] const detail::LeanProgram* lean_program() const noexcept { return m_lean.get(); }
@@ -156,6 +179,7 @@ private:
     [[nodiscard]] static std::shared_ptr<const EncodingContext> build(rl::TaskTablePtr table,
                                                                       std::shared_ptr<const EncodingSchema> schema,
                                                                       bool declare);
+    [[nodiscard]] static detail::CounterBounds counter_bounds_of(const EncodingContext& context);
     [[nodiscard]] detail::ContextView make_view(const std::byte* block) const noexcept;
     [[nodiscard]] detail::CustomView make_custom_view(const std::byte* block) const noexcept;
 
@@ -177,6 +201,7 @@ private:
     mutable std::once_flag m_device_once;  // for_device: the context that declares the history, made once
     mutable std::shared_ptr<const EncodingContext> m_device;
     std::shared_ptr<const detail::LeanProgram> m_lean;
+    detail::CounterBounds m_counter_bounds;
     detail::ContextView m_view{};      // view() and custom_view() of the host block, made once
     detail::CustomView m_custom_view{};
 };

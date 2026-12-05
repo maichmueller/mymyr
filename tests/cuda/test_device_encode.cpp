@@ -305,7 +305,7 @@ TEST(DeviceEncode, EqualsTheHostEncoderBitForBit)
     cuda::Stream stream;
     const std::vector<u64> sizes = batch_sizes();
     const u64 max_n = *std::max_element(sizes.begin(), sizes.end());
-    u64 compared = 0, capped = 0;
+    u64 compared = 0, capped = 0, declared = 0;
     for (const Corpus& c : corpus())
     {
         SCOPED_TRACE(c.name);
@@ -321,9 +321,16 @@ TEST(DeviceEncode, EqualsTheHostEncoderBitForBit)
                                  (index == encoding::IndexType::I32 ? "int32" : "int64"));
                     const auto encoder = encoding::FlatEncoder::create(c.table, with(config.options, layout, index));
                     cuda::DeviceEncoder device(ctx, encoder);
+                    // the device holds the context it executes: with a history, the one that declares the preset's
+                    // history (every history configuration of the matrix is flat, relations only, repeated statics);
+                    // its batches still equal the host's built-in history cells byte for byte
+                    const auto executed = encoding::EncodingContext::for_device(encoder->context_ptr());
+                    ASSERT_EQ(executed->declares_history(), config.options.history);
+                    ASSERT_EQ(executed == encoder->context_ptr(), !config.options.history);
+                    declared += config.options.history ? 1 : 0;
                     const auto host_bytes = device.context().download();
-                    ASSERT_EQ(host_bytes.size(), encoder->context().arrays().bytes());
-                    ASSERT_EQ(std::memcmp(host_bytes.data(), encoder->context().arrays().block(), host_bytes.size()), 0);
+                    ASSERT_EQ(host_bytes.size(), executed->arrays().bytes());
+                    ASSERT_EQ(std::memcmp(host_bytes.data(), executed->arrays().block(), host_bytes.size()), 0);
                     const u64 cap = matrix_batch_cap(c, config);
                     device.reserve(cuda::BatchShape{std::min(max_n, cap), 0, 0, 0}, stream);
                     for (const u64 n : sizes)
@@ -348,6 +355,7 @@ TEST(DeviceEncode, EqualsTheHostEncoderBitForBit)
         }
     }
     EXPECT_GT(compared, 0u);
+    EXPECT_GT(declared, 0u);
     std::printf("[ batches  ] %llu compared, %llu above the batch cap of their corpus entry not encoded\n",
                 static_cast<unsigned long long>(compared), static_cast<unsigned long long>(capped));
     RecordProperty("compared", static_cast<int>(compared));

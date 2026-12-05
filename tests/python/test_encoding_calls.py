@@ -18,7 +18,9 @@ import mymyr
 from mymyr._core import _encoding
 from mymyr.encoding import EncodingSpec, FlatRelationEncoder, SequenceRing, _call
 
-from test_encoding_relations import KEEP, call_inputs, definition, random_rows, table  # noqa: F401
+from test_encoding_relations import (  # noqa: F401 (table is a fixture)
+    KEEP, PREFIXED_ARRAYS, call_inputs, check_prefixed, definition, prefixed, random_rows, table,
+)
 
 if not hasattr(mymyr, "Domain"):
     pytest.skip("built without the PDDL front end", allow_module_level=True)
@@ -592,3 +594,69 @@ def test_a_jitted_call_runs_no_python(table):
     # only the batch's pytree is rebuilt from the executable's leaves: nothing of the call runs in Python
     assert {name for name, _ in calls} <= {"jax.py"}, calls
     assert not {fn for _, fn in calls} & {"encode", "_encode_call", "_call_v2", "operands"}, calls
+
+
+# ------------------------------------------------------------------------------------------------ collection arrays
+
+PREFIXED_CAPS = {"entities": 400, "args": 400, "collections": {"a": 9, "a_b": 8}}
+
+
+def prefixed_call(table):
+    """The `prefixed` definition's encoder and call: (encoder, rows, ids, state words, inputs by name, expected)."""
+    spec, _, rows, inputs, expected = prefixed(table)
+    encoder = FlatRelationEncoder(table, spec=spec)
+    return encoder, rows, np.array([r["instance"] for r in rows], np.int32), words_of(table, rows), named(inputs), \
+        expected
+
+
+def test_the_host_call_of_collections_whose_names_prefix_each_other(table):
+    encoder, rows, ids, states, inputs, expected = prefixed_call(table)
+    got = host_call(encoder, states, ids, inputs, caps=PREFIXED_CAPS)
+    assert_same(got, host(encoder, rows, ids, inputs, PREFIXED_CAPS))
+    assert {k for k in got if k.startswith("a_")} == PREFIXED_ARRAYS
+
+
+@pytest.mark.parametrize("dev", torch_devices())
+def test_the_torch_operator_reads_collections_whose_names_prefix_each_other(table, dev):
+    torch = pytest.importorskip("torch")
+    rt = pytest.importorskip("mymyr.rl.torch")
+    from mymyr.encoding import DeviceFlatBatch
+
+    device = torch.device("cuda", 0) if dev == "cuda" else torch.device("cpu")
+    encoder, rows, ids, states, inputs, expected = prefixed_call(table)
+    handle = rt.register(encoder)
+    try:
+        capacities = list(_call.capacities_of(encoder, PREFIXED_CAPS))
+        out = rt.encode_flat_v2(handle, torch_operands(torch, encoder, states, ids, inputs, device), capacities)
+        batch = DeviceFlatBatch.from_call(encoder, out, capacities[0])
+        assert_same(batch.as_dict("numpy"), host(encoder, rows, ids, inputs, PREFIXED_CAPS))
+        check_prefixed(batch, expected)
+    finally:
+        rt.unregister(handle)
+
+
+@pytest.mark.parametrize("platform", ["cpu", "cuda"])
+def test_jax_collections_whose_names_prefix_each_other_and_handles_of_another_definition(table, platform):
+    """A JAX batch's collection() reads each collection's own arrays, eagerly and from a jitted call, and refuses a
+    collection or relation handle of another definition."""
+    jax = jax_or_skip(platform)
+    from mymyr.encoding import jax as ej
+
+    encoder, rows, ids, states, inputs, expected = prefixed_call(table)
+    device = jax.devices(platform if platform == "cpu" else "gpu")[0]
+    other = EncodingSpec()
+    s1 = other.input.sequence("s1", keep_last=3)
+    collection = other.entities("a", each=s1, ref=s1.source_index)
+    relation = other.relation("r1", each=s1, slots=collection[s1.item])
+    with jax.default_device(device):
+        eager = ej.encode(encoder, states.view(np.uint32), ids, inputs=inputs)
+        caps = {"graphs": len(rows), **PREFIXED_CAPS}
+        jitted = jax.jit(lambda s, i, x: ej.encode(encoder, s, i, inputs=x, capacities=caps))(
+            states.view(np.uint32), ids, inputs)
+    assert_same(jitted.as_dict("numpy"), host(encoder, rows, ids, inputs, PREFIXED_CAPS))
+    for batch in (eager, jitted):
+        check_prefixed(batch, expected)
+        with pytest.raises(ValueError, match="belongs to another definition"):
+            batch.collection(collection)
+        with pytest.raises(ValueError, match="belongs to another definition"):
+            batch.relation(relation)

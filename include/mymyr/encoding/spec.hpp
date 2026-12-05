@@ -230,6 +230,15 @@ struct SpecProgram
         std::string name;  // the exported name
         u32 field = 0;     // the index of the input's field
     };
+    /// The names of the arrays a collection writes: `<name>_offsets`, `<name>_entity` and `<name>_<field>` per exported
+    /// field, in the collection's field order. A definition's array names are unique: every consumer finds a
+    /// collection's arrays by these names, never by parsing a name.
+    struct CollectionArrays
+    {
+        std::string offsets;
+        std::string entity;
+        std::vector<std::string> fields;
+    };
     struct Collection
     {
         std::string name;
@@ -239,6 +248,8 @@ struct SpecProgram
         /// The history steps of a preset: entity role history, the block of the history steps, and the outputs
         /// history_offsets, history_entity and history_dt (preset_history alone declares it).
         bool history = false;
+
+        [[nodiscard]] CollectionArrays arrays() const;
     };
     struct Projection
     {
