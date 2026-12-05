@@ -191,7 +191,7 @@ def test_attachment_refusals(table):
         rl.TransitionRecorder(0)
     with pytest.raises(ValueError, match="maps sequence fields"):
         rl.TransitionRecorder(2, fields={"dt": "steps"})
-    # a legacy encoder has no inputs: handles of a definition do not belong to it
+    # an encoder of keyword options has no inputs: handles of a definition do not belong to it
     with pytest.raises(ValueError, match="another definition"):
         rl._inputs.attach(providers, [encoding.FlatRelationEncoder(table)])
 

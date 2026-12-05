@@ -79,7 +79,7 @@ def same_arrays(a, b):
 
 def test_the_events_are_the_history_under_their_own_names():
     source, rows, history = walked(5, (4, 0, 2, 6))
-    spec = EncodingSpec.from_legacy(**OPTIONS)
+    spec = EncodingSpec.preset(**OPTIONS)
     relations = declare(spec, keep_last=history[0].shape[1])
     encoder = FlatRelationEncoder(source, spec=spec)
     assert relations.action is not None and "seen+clear" in encoder.schema.relation_names
@@ -104,7 +104,7 @@ def test_the_events_are_the_history_under_their_own_names():
 
 def test_a_replay_into_the_batch_follows_a_changed_event_stream():
     source, rows, history = walked(7, (5, 3, 6))
-    spec = EncodingSpec.from_legacy(**OPTIONS)
+    spec = EncodingSpec.preset(**OPTIONS)
     declare(spec, keep_last=4)
     encoder = FlatRelationEncoder(source, spec=spec)
     events = events_of(history)
@@ -170,7 +170,7 @@ def same_call(got, want):
 @pytest.mark.parametrize("layout,index", [("graph", "int32"), ("relation", "int64")])
 def test_the_call_of_the_events_takes_their_masks_and_bindings_as_operands_and_equals_the_executor(layout, index):
     source, rows, history = walked(5, (4, 0, 2, 6))
-    spec = EncodingSpec.from_legacy(**OPTIONS)
+    spec = EncodingSpec.preset(**OPTIONS)
     declare(spec, keep_last=3)
     encoder = FlatRelationEncoder(source, spec=spec, layout=layout, index_dtype=index)
     operands = {op["name"]: op for op in encoder.signature["operands"]}
@@ -214,7 +214,7 @@ def test_a_jitted_jax_encode_of_the_events_equals_the_executor(platform):
     except RuntimeError:
         pytest.skip(f"no {platform} device for JAX")
     source, rows, history = walked(5, (4, 0, 2, 6))
-    spec = EncodingSpec.from_legacy(**OPTIONS)
+    spec = EncodingSpec.preset(**OPTIONS)
     declare(spec, keep_last=3)
     encoder = FlatRelationEncoder(source, spec=spec)
     caps = {"graphs": len(rows), "entities": 400, "args": 4000, "targets": 400, "history": 64,
@@ -296,7 +296,7 @@ def poison(events):
 
 def test_streams_own_the_events_of_their_rows_and_capture_rings_in_logical_order():
     source, rows, history = walked(9, (5, 0, 3, 6, 2))
-    spec = EncodingSpec.from_legacy(**OPTIONS)
+    spec = EncodingSpec.preset(**OPTIONS)
     declare(spec, keep_last=4)
     encoder = FlatRelationEncoder(source, spec=spec)
     events = events_of(history)

@@ -7,7 +7,7 @@
 // beside the states (state words aligned with the row's task, bounded lists of object rows, sequences of steps with
 // int32 fields) and the views over them (aligned mask differences and intersections, the retained items of a sequence
 // and pairs of its positions). Relations name a source and the slots of each tuple: objects of the source's items and
-// entities of declared collections. EncodingSpec::from_legacy(options) is the definition of the built-in catalog that the
+// entities of declared collections. EncodingSpec::preset(options) is the definition of the built-in catalog that the
 // options give; declarations added to it extend that catalog.
 //
 //     EncodingSpec spec;
@@ -287,7 +287,7 @@ struct SpecProgram
     u64 fingerprint = 0;
 
     /// Whether the program is a preset without declarations: binding it gives the preset's built-in schema.
-    [[nodiscard]] bool legacy() const noexcept
+    [[nodiscard]] bool is_preset() const noexcept
     {
         return preset && inputs.empty() && collections.empty() && relations.empty();
     }
@@ -711,7 +711,7 @@ public:
     /// gives for the options (same relations, ids and fingerprint). Throws std::invalid_argument for invalid options,
     /// a horizon (a horizon has no definition form), and physical options that differ from their defaults (they are
     /// the encoder's: see PhysicalOptions).
-    [[nodiscard]] static EncodingSpec from_legacy(const FlatOptions& options);
+    [[nodiscard]] static EncodingSpec preset(const FlatOptions& options);
     /// The definition that `canonical` (SpecProgram::canonical) serializes, frozen. Throws std::invalid_argument for a
     /// malformed text, another format version and a definition that the builder would refuse (including cyclic or
     /// dangling references).

@@ -1626,7 +1626,7 @@ assert encoding.EncodingSpec.from_dict(record).fingerprint == definition.fingerp
 |---|---|---|
 | Tables | a `Task` or `TaskTable` of one domain; `SuiteEncoder(suite, spec=definition)` binds it to every domain of a suite | |
 | Outputs | the relation arrays and the collections, both layouts, int32 and int64 indices, with or without counts and entity arrays | the Simple graph and the HGraph view (`outputs=('relations',)` only), shared statics (`statics='repeat'` only) |
-| Options | the physical options of the encoder | the logical options beside `spec=`: a preset goes into the definition (`EncodingSpec.from_legacy(...)`) |
+| Options | the physical options of the encoder | the logical options beside `spec=`: a preset goes into the definition (`EncodingSpec.preset(...)`) |
 | Encoders | `FlatRelationEncoder`, `SuiteEncoder` | horizons, transitions and the Simple encoder (they take no definition) |
 | Backends | the CPU encoder; on CUDA exact, capacity and captured calls, streams and collation; the torch op `mymyr::encode_flat_v2`; the JAX target `mymyr_encode_flat_v2` | expansion rows through JAX; on CUDA a definition with more than 64 input and collection arrays |
 
@@ -1705,7 +1705,7 @@ assert np.asarray(step_offsets).tolist() == [[0, 1, 3], [0, 2, 5], [0, 3, 6]]
 
 ### The history preset as declarations
 
-`EncodingSpec.from_legacy(**options)` is the catalog of keyword options as a definition: unchanged
+`EncodingSpec.preset(**options)` is the catalog of keyword options as a definition: unchanged
 (`definition.is_preset`) it binds to that preset's schema with its relation ids and fingerprint, and declarations
 extend it, their relations numbered after the preset's. The history of a preset (`history=True`, with
 `history_actions` and `history_order`) is itself a definition: the sequence `history` of the steps of a call's

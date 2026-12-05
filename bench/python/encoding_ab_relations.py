@@ -37,7 +37,7 @@ def definition(name):
 
     if name not in DEFINITIONS:
         raise ValueError(f"unknown definition {name!r} (one of {', '.join(DEFINITIONS)})")
-    spec = EncodingSpec.from_legacy(goal_derivations=()) if name == "preset-and-worked" else EncodingSpec()
+    spec = EncodingSpec.preset(goal_derivations=()) if name == "preset-and-worked" else EncodingSpec()
     inputs = {}
     worked = name in ("worked", "preset-and-worked")
     if worked or name == "facts":

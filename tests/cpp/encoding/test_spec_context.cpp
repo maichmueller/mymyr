@@ -98,17 +98,17 @@ std::vector<lanes::CustomCell> custom_cells(const EncodingContext& context, u32 
 TEST(EncodingSpecContext, CustomCellsAndTheTraversalFollowThePublicRelationIds)
 {
     const auto table = rl::TaskTable::single(test::pddl_task("blocks", "smedium"));
-    const Example e = worked_example(EncodingSpec::from_legacy(test::encoder_options()));
+    const Example e = worked_example(EncodingSpec::preset(test::encoder_options()));
     const auto encoder = FlatEncoder::create(table, e.spec);
     const EncodingSchema& schema = encoder->schema();
     const EncodingContext& context = encoder->context();
     ASSERT_TRUE(schema.custom());
     EXPECT_NE(context.arrays().find("custom_cells"), nullptr);
-    const auto legacy = FlatEncoder::create(table, test::encoder_options());
-    EXPECT_EQ(legacy->context().arrays().find("custom_cells"), nullptr);
+    const auto builtin = FlatEncoder::create(table, test::encoder_options());
+    EXPECT_EQ(builtin->context().arrays().find("custom_cells"), nullptr);
     // custom_inst, custom_cells, custom_slots, custom_traversal, custom_inputs, custom_collections, custom_fields,
     // custom_schemas and custom_cell_info
-    EXPECT_EQ(legacy->context().arrays().arrays().size() + 9, context.arrays().arrays().size());
+    EXPECT_EQ(builtin->context().arrays().arrays().size() + 9, context.arrays().arrays().size());
 
     const std::vector<lanes::CustomCell> cells = custom_cells(context, 0);
     ASSERT_EQ(cells.size(), 4u);
@@ -145,11 +145,11 @@ TEST(EncodingSpecContext, CustomCellsAndTheTraversalFollowThePublicRelationIds)
     // the native cells keep the relations of the preset under their public ids, and every traversal walks native and
     // custom cells in ascending relation id
     const lanes::InstanceView native = lanes::instance_view(context.view(), 0);
-    const lanes::InstanceView reference = lanes::instance_view(legacy->context().view(), 0);
+    const lanes::InstanceView reference = lanes::instance_view(builtin->context().view(), 0);
     ASSERT_EQ(native.num_cells, reference.num_cells);
     for (u32 k = 0; k < native.num_cells; ++k)
         EXPECT_EQ(schema.relation(native.cells[k].relation).name,
-                  legacy->schema().relation(reference.cells[k].relation).name);
+                  builtin->schema().relation(reference.cells[k].relation).name);
     const u32* row = v.inst;
     const u32 offset = row[lanes::k_custom_traversal], count = row[lanes::k_custom_traversal + 1];
     ASSERT_EQ(count, native.num_cells + cells.size());
@@ -170,7 +170,7 @@ TEST(EncodingSpecContext, AReorderedDomainBindsToTheSameIdsAndCells)
     const auto table = rl::TaskTable::single(test::pddl_task("blocks", "smedium"));
     const auto reordered = reordered_blocks();
     ASSERT_NE(table->predicate_names(), reordered->predicate_names());
-    const Example e = worked_example(EncodingSpec::from_legacy(test::encoder_options()));
+    const Example e = worked_example(EncodingSpec::preset(test::encoder_options()));
     const auto a = FlatEncoder::create(table, e.spec);
     const auto b = FlatEncoder::create(reordered, e.spec);
     EXPECT_EQ(a->schema().fingerprint(), b->schema().fingerprint());
@@ -200,12 +200,12 @@ TEST(EncodingSpecContext, RelationsOverDerivedFactsAddTheNeedForDerivedWords)
     const auto table = rl::TaskTable::single(test::pddl_task("features", "p01"));
     FlatOptions options = test::encoder_options();
     options.include_derived = DerivedRelations::None;
-    EncodingSpec spec = EncodingSpec::from_legacy(options);
+    EncodingSpec spec = EncodingSpec::preset(options);
     const Facts available = spec.facts("available", 1);
     spec.relation("available_now", available, available.objects());
-    const auto legacy = FlatEncoder::create(table, options);
+    const auto builtin = FlatEncoder::create(table, options);
     const auto custom = FlatEncoder::create(table, spec);
-    EXPECT_FALSE(legacy->context().needs_derived(0));
+    EXPECT_FALSE(builtin->context().needs_derived(0));
     EXPECT_TRUE(custom->context().needs_derived(0));
     const auto cells = custom_cells(custom->context(), 0);
     ASSERT_EQ(cells.size(), 1u);
@@ -272,14 +272,14 @@ TEST(EncodingSpecContext, TheDeviceContextOfAHistoryPresetBindsItsDeclarationsWi
         const auto host = FlatEncoder::create(table, options)->context_ptr();
         EXPECT_EQ(EncodingContext::for_device(host), host);
     }
-    const auto custom = FlatEncoder::create(table, worked_example(EncodingSpec::from_legacy(plain)).spec)->context_ptr();
+    const auto custom = FlatEncoder::create(table, worked_example(EncodingSpec::preset(plain)).spec)->context_ptr();
     EXPECT_EQ(EncodingContext::for_device(custom), custom);
 }
 
 TEST(EncodingSpecContext, ACustomDefinitionNeedsItsInputs)
 {
     const auto table = rl::TaskTable::single(test::pddl_task("blocks", "smedium"));
-    const Example e = worked_example(EncodingSpec::from_legacy(test::encoder_options()));
+    const Example e = worked_example(EncodingSpec::preset(test::encoder_options()));
     const auto encoder = FlatEncoder::create(table, e.spec);
     const test::Rows rows = test::random_walk(*table, 0, 4, 3);
     EncodeInput in;
@@ -292,7 +292,7 @@ TEST(EncodingSpecContext, ACustomDefinitionNeedsItsInputs)
     expect_refused([&] { (void)capacity_bounds(encoder->context(), {.graphs = 4}); }, "3 inputs, 0 extents are given");
 
     // an unedited preset encodes as its options do
-    const auto preset = FlatEncoder::create(table, EncodingSpec::from_legacy(test::encoder_options()));
+    const auto preset = FlatEncoder::create(table, EncodingSpec::preset(test::encoder_options()));
     const auto options = FlatEncoder::create(table, test::encoder_options());
     EXPECT_FALSE(preset->schema().custom());
     EXPECT_EQ(preset->schema().fingerprint(), options->schema().fingerprint());
@@ -310,14 +310,16 @@ TEST(EncodingSpecContext, ACustomDefinitionNeedsItsInputs)
     physical.layout = Layout::Relation;
     FlatOptions relation_major = test::encoder_options();
     relation_major.layout = Layout::Relation;
-    EXPECT_EQ(FlatEncoder::create(table, EncodingSpec::from_legacy(test::encoder_options()), physical)->schema().fingerprint(),
+    EXPECT_EQ(FlatEncoder::create(table, EncodingSpec::preset(test::encoder_options()), physical)
+                  ->schema()
+                  .fingerprint(),
               FlatEncoder::create(table, relation_major)->schema().fingerprint());
 }
 
 TEST(EncodingSpecContext, ExplainShowsTheSourceSlotsOperatorAndBoundOfEachRelation)
 {
     const auto table = rl::TaskTable::single(test::pddl_task("blocks", "smedium"));
-    const Example e = worked_example(EncodingSpec::from_legacy(test::encoder_options()));
+    const Example e = worked_example(EncodingSpec::preset(test::encoder_options()));
     const auto encoder = FlatEncoder::create(table, e.spec);
     const Explanation x = explain(encoder->context());
     ASSERT_EQ(x.relations.size(), encoder->schema().num_relations());

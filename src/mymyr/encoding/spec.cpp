@@ -729,7 +729,7 @@ Slots Collection::operator[](const PositionRef& position) const
 
 EncodingSpec::EncodingSpec() : m_state(std::make_shared<SpecState>()) {}
 
-EncodingSpec EncodingSpec::from_legacy(const FlatOptions& options)
+EncodingSpec EncodingSpec::preset(const FlatOptions& options)
 {
     if (options.horizon.mode != HorizonMode::None || !(options.horizon == HorizonOptions{}))
         invalid("a horizon encoding has no definition form: build it with its encoder's options");
@@ -1690,7 +1690,7 @@ EncodingSpec EncodingSpec::from_canonical(std::string_view canonical)
     const Value* preset = root.get("preset");
     if (!preset)
         bad("has no 'preset'");
-    EncodingSpec spec = preset->type == json::Type::Null ? EncodingSpec() : from_legacy(read_preset(*preset));
+    EncodingSpec spec = preset->type == json::Type::Null ? EncodingSpec() : EncodingSpec::preset(read_preset(*preset));
 
     std::map<std::string, SpecHandle, std::less<>> inputs;
     std::map<std::string, Field, std::less<>> fields;  // "<input>.<field>"

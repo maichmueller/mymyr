@@ -62,7 +62,7 @@ def test_device_event_batches_equal_the_cpu_executor_exact_and_with_capacities(l
     dev = gpu()
     source, rows, history = walked(5, (4, 0, 2, 6))
     for keep_last in (2, history[0].shape[1]):
-        spec = EncodingSpec.from_legacy(**OPTIONS)
+        spec = EncodingSpec.preset(**OPTIONS)
         declare(spec, keep_last=keep_last)
         encoder = FlatRelationEncoder(source, spec=spec, layout=layout, index_dtype=index)
         call = Call(rows, history, dev)
@@ -78,7 +78,7 @@ def test_device_event_batches_equal_the_cpu_executor_exact_and_with_capacities(l
 def test_a_captured_encode_replays_the_events_changed_in_place(layout):
     dev = gpu()
     source, rows, history = walked(7, (5, 3, 6))
-    spec = EncodingSpec.from_legacy(**OPTIONS)
+    spec = EncodingSpec.preset(**OPTIONS)
     declare(spec, keep_last=4)
     encoder = FlatRelationEncoder(source, spec=spec, layout=layout)
     call = Call(rows, history, dev)
@@ -136,7 +136,7 @@ def test_the_prepared_operator_of_the_events_equals_the_eager_encode_and_the_hos
     from mymyr.encoding import DeviceFlatBatch, _call
 
     source, rows, history = walked(7, (5, 3, 6))
-    spec = EncodingSpec.from_legacy(**OPTIONS)
+    spec = EncodingSpec.preset(**OPTIONS)
     declare(spec, keep_last=4)
     encoder = FlatRelationEncoder(source, spec=spec, layout=layout, index_dtype=index)
     call = Call(rows, history, dev)

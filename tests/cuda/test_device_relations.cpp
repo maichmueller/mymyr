@@ -639,7 +639,7 @@ PhysicalOptions physical_of(Layout layout, IndexType index)
 
 // ------------------------------------------------------------------------------------------------ randomized rows
 
-/// A definition with native and custom relations interleaved: the legacy relations with goal targets (and with
+/// A definition with native and custom relations interleaved: the preset relations with goal targets (and with
 /// `actions` the action relations and action targets), a relation sorted before them over an optional object-rows
 /// input, one between them over state words, and two after them over a sequence with a collection.
 EncodingSpec interleaved_definition(bool actions = false)
@@ -650,7 +650,7 @@ EncodingSpec interleaved_definition(bool actions = false)
     if (actions)
         options.targets = {TargetSource::Goal, TargetSource::Action};
     options.include_actions = actions;
-    EncodingSpec spec = EncodingSpec::from_legacy(options);
+    EncodingSpec spec = EncodingSpec::preset(options);
     const ObjectRows extra = spec.object_rows("extra", 1, true);
     spec.relation("A_first", extra, extra.objects());
     const StateWords previous = spec.state_words("previous");

@@ -248,7 +248,7 @@ nb::typed<nb::object, std::optional<EncodingSpec>> spec_of(const encoding::Encod
         return Out(nb::cast(EncodingSpec::from_canonical(schema.spec()->canonical)));
     if (schema.has_horizon())
         return Out(nb::none());
-    return Out(nb::cast(EncodingSpec::from_legacy(encoding::logical_options(schema.options()))));
+    return Out(nb::cast(EncodingSpec::preset(encoding::logical_options(schema.options()))));
 }
 
 void bind_encoding_spec(nb::module_& module)
@@ -574,7 +574,7 @@ void bind_encoding_spec(nb::module_& module)
         "sequences of steps) and views over them (mask differences and intersections, the pairs of a sequence). "
         "spec.relation(name, each=, slots=) declares a relation with a tuple per item of `each`; spec.entities "
         "declares a collection of entities, one per retained item of a sequence.\n\n"
-        "EncodingSpec() starts from an empty catalog; EncodingSpec.from_legacy(**options) is the catalog of the "
+        "EncodingSpec() starts from an empty catalog; EncodingSpec.preset(**options) is the catalog of the "
         "keyword options (an unchanged preset gives that schema, with its ids and fingerprint), and declarations "
         "extend it. Every declaration is checked when it is made; the checks against a domain run when the definition "
         "is bound. Binding freezes it: the definition is then immutable, and its fingerprint covers every logical "
@@ -582,11 +582,11 @@ void bind_encoding_spec(nb::module_& module)
         "dict that json writes and reads back unchanged.")
         .def(nb::init<>())
         .def_static(
-            "from_legacy",
+            "preset",
             [](nb::kwargs options)
             {
                 return nb::cast<EncodingSpec>(
-                    nb::module_::import_("mymyr._core._encoding").attr("_spec_from_legacy")(**options));
+                    nb::module_::import_("mymyr._core._encoding").attr("_spec_preset")(**options));
             },
             "The definition of the catalog that the keyword options give (the options of EncodingSchema without a "
             "table, at their defaults when left out). The physical options (layout, index_dtype, numeric_dtype, "
@@ -674,7 +674,7 @@ void bind_encoding_spec(nb::module_& module)
             "canonical", [](const EncodingSpec& self) { return self.program()->canonical; },
             "The canonical form: compact JSON with sorted keys (freezes the definition).")
         .def_prop_ro(
-            "is_preset", [](const EncodingSpec& self) { return self.program()->legacy(); },
+            "is_preset", [](const EncodingSpec& self) { return self.program()->is_preset(); },
             "Whether the definition is a preset without declarations: binding it gives the preset's built-in schema "
             "(freezes the definition).")
         .def(
