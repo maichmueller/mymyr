@@ -454,7 +454,7 @@ bool FlatPass::lean_custom(const FlatPass& p)
 std::shared_ptr<const LeanProgram> build_lean_program(const EncodingContext& context)
 {
     const EncodingSchema& schema = context.schema();
-    if (context.declares_history() || schema.has_goal_complete() || schema.has_targets() || schema.has_history())
+    if (schema.has_goal_complete() || schema.has_targets() || schema.has_history())
         return nullptr;
     for (const SpecProgram::Collection& collection : context.program()->collections)
         if (collection.history)

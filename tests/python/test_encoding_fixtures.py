@@ -23,9 +23,9 @@ from python_children import run_python
 NOT_RUNNABLE = 3  # the exit status of `check --require` for a group that cannot run in the child
 
 
-def check_in_child(group, env=None, history="native"):
-    child = run_python(fixtures.__file__, "check", "--groups", group, "--require", "--history", history,
-                       capture_output=True, check=False, env=env, timeout=None)
+def check_in_child(group, env=None):
+    child = run_python(fixtures.__file__, "check", "--groups", group, "--require", capture_output=True, check=False,
+                       env=env, timeout=None)
     if child.returncode == NOT_RUNNABLE:
         pytest.skip(child.stdout.strip().splitlines()[0])
     assert child.returncode == 0, f"{child.stdout[-6000:]}\n{child.stderr[-3000:]}"
@@ -40,10 +40,6 @@ def test_the_host_encoder_gives_the_fixtures_in_a_fresh_process():
     check_in_child("cpu")
 
 
-def test_the_host_encoder_gives_the_fixtures_with_the_history_as_declarations():
-    check_in_child("cpu", history="declarations")
-
-
 def test_jax_on_the_cpu_gives_the_fixtures_in_a_fresh_process():
     if importlib.util.find_spec("jax") is None:
         pytest.skip("JAX is not installed")
@@ -54,12 +50,6 @@ def test_the_device_encoder_gives_the_fixtures_in_a_fresh_process():
     if not gpu_visible() or importlib.util.find_spec("torch") is None:
         pytest.skip("no visible CUDA device (set CUDA_VISIBLE_DEVICES) or no torch")
     check_in_child("cuda", env={**os.environ, "JAX_PLATFORMS": "cpu"})
-
-
-def test_the_device_encoder_gives_the_fixtures_with_the_history_as_declarations():
-    if not gpu_visible() or importlib.util.find_spec("torch") is None:
-        pytest.skip("no visible CUDA device (set CUDA_VISIBLE_DEVICES) or no torch")
-    check_in_child("cuda", env={**os.environ, "JAX_PLATFORMS": "cpu"}, history="declarations")
 
 
 def test_jax_on_the_gpu_gives_the_fixtures_in_a_fresh_process():

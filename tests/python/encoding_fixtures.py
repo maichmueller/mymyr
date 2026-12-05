@@ -3,7 +3,6 @@ comparison with what the build that imports ``mymyr`` gives, byte for byte.
 
     python tests/python/encoding_fixtures.py write [--groups G,...] [--directory DIR]
     python tests/python/encoding_fixtures.py check [--groups G,...] [--directory DIR] [--cases SUBSTRING] [--require]
-                                                   [--history native|declarations]
     python tests/python/encoding_fixtures.py list
 
 A case encodes small tasks of tests/data with some options and inputs and records every output: each array of each
@@ -24,8 +23,6 @@ Groups, one file each under tests/data/encoding-fixtures (``<group>.fixtures.xz`
 ``check`` prints one line per difference and exits 1 if there is any, 0 otherwise; a group that cannot run here (no
 JAX, no visible GPU, a build without the CUDA backend or the XLA FFI target) is named as skipped, and with ``--require``
 a skipped group exits 3. Rings leave variable output tails unwritten, so their batches record the live arrays only.
-``--history declarations`` encodes the history of the presets as declarations of relation definitions instead of the
-built-in history cells; the outputs are the same.
 
 File format: an xz stream of an 8-byte little-endian header length, the header (UTF-8 JSON, sorted keys) and a blob
 area. The header maps each case to its inputs and outputs; an array is ``{"a": [dtype, shape, offset]}`` (a NumPy
@@ -1468,12 +1465,7 @@ def main(argv=None):
     parser.add_argument("--directory", type=Path, default=DIRECTORY)
     parser.add_argument("--cases", help="check only the cases whose name contains this text")
     parser.add_argument("--require", action="store_true", help="a group that cannot run here is an error (exit 3)")
-    parser.add_argument("--history", choices=("native", "declarations"), default="native",
-                        help="how the presets' history runs: the built-in cells or declarations (default: native)")
     args = parser.parse_args(argv)
-    from mymyr._core import _encoding
-
-    _encoding._set_history_execution(args.history)
     groups = [g for g in args.groups.split(",") if g]
     if unknown := sorted(set(groups) - set(GROUPS)):
         parser.error(f"unknown groups {unknown}; choose from {list(GROUPS)}")

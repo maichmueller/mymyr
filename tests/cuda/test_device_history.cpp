@@ -1,7 +1,7 @@
 // History steps on the device: steps that carry an action (FlatOptions::history_actions) and the order of the steps
 // (FlatOptions::history_order) in the device batch against the host encoder, invalid actions as invalid input, and the
 // history steps of a device ring (DeviceRowStream with RingHistory) and of device collation against one host encode,
-// eager and captured; each with the built-in history cells and with the history run as declarations.
+// eager and captured.
 
 #include "../cpp/encoding/support.hpp"
 #include "mymyr/core/thread_pool.hpp"
@@ -418,21 +418,11 @@ std::vector<Form> forms_of(const HistoryOptions& o)
         return {{true, false}};
     return {{true, true}, {false, true}, {true, false}};
 }
-
-/// The history of the encoders a scope creates runs as declarations (encoding::set_history_execution), and natively
-/// again after it.
-struct AsDeclarations
-{
-    AsDeclarations() { encoding::set_history_execution(encoding::HistoryExecution::Declarations); }
-    ~AsDeclarations() { encoding::set_history_execution(encoding::HistoryExecution::Native); }
-    AsDeclarations(const AsDeclarations&) = delete;
-    AsDeclarations& operator=(const AsDeclarations&) = delete;
-};
 }  // namespace
 
 // ------------------------------------------------------------------------------------------------ the device batch
 
-static void steps_with_actions_equal_the_host()
+TEST(DeviceHistory, StepsWithActionsAndTheirOrderEqualTheHost)
 {
     SKIP_WITHOUT_GPU();
     const auto ctx = device_context();
@@ -474,7 +464,40 @@ static void steps_with_actions_equal_the_host()
     }
 }
 
-static void invalid_actions_are_invalid_input()
+// The options above run the history as declarations on the device (encoding::EncodingContext::for_device); with
+// shared statics it runs by the built-in history cells.
+TEST(DeviceHistory, TheBuiltInHistoryCellsWithSharedStaticsEqualTheHost)
+{
+    SKIP_WITHOUT_GPU();
+    const auto ctx = device_context();
+    cuda::Stream stream;
+    for (const auto& table : tables())
+    {
+        const HistoryRows rows = make_rows(*table, 24, 5, 17);
+        const DeviceRows device_rows(ctx, stream, rows);
+        const u64 n = rows.size();
+        for (const HistoryOptions& o : {kOptionSets[1], kOptionSets[2]})
+        {
+            SCOPED_TRACE(o.name);
+            encoding::FlatOptions options = options_of(o);
+            options.statics = encoding::Statics::Shared;
+            const auto encoder = encoding::FlatEncoder::create(table, options);
+            EXPECT_EQ(encoding::EncodingContext::for_device(encoder->context_ptr()), encoder->context_ptr());
+            cuda::DeviceEncoder device(ctx, encoder);
+            for (const Form& form : forms_of(o))
+            {
+                SCOPED_TRACE(testing::Message() << "literals " << form.literals << " actions " << form.actions);
+                const Reference host = host_reference(*encoder, host_input(rows, 0, n, form));
+                const DeviceResult exact =
+                    run_device(device, ctx, stream, device_rows.input(rows, 0, n, form), shape_of(n, host.sizes));
+                expect_sizes(host.sizes, exact.sizes);
+                expect_same_arrays(*host.bundle, exact);
+            }
+        }
+    }
+}
+
+TEST(DeviceHistory, InvalidActionsAreInvalidInputAndTheCallRefusesActionsItCannotRead)
 {
     SKIP_WITHOUT_GPU();
     const auto ctx = device_context();
@@ -575,7 +598,7 @@ TEST(DeviceRowStream, RefusesSubgoalLayersAndHistoryStepsItHasNoRoomFor)
                  std::invalid_argument);
 }
 
-static void ring_steps_equal_the_host()
+TEST(DeviceRowStream, HistoryStepsEqualTheHostAcrossWrapsAndReplays)
 {
     SKIP_WITHOUT_GPU();
     const auto ctx = device_context();
@@ -626,7 +649,7 @@ static void ring_steps_equal_the_host()
     }
 }
 
-static void captured_ring_reads_each_replay()
+TEST(DeviceRowStream, ACapturedAppendAndFlushOfHistoryStepsReadsTheRowsOfEachReplay)
 {
     SKIP_WITHOUT_GPU();
     const auto ctx = device_context();
@@ -674,7 +697,7 @@ static void captured_ring_reads_each_replay()
 
 // ------------------------------------------------------------------------------------------------ device collation
 
-static void collated_slices_equal_one_encode()
+TEST(DeviceCollate, HistorySlicesEqualOneEncodeEagerAndCaptured)
 {
     SKIP_WITHOUT_GPU();
     const auto ctx = device_context();
@@ -763,38 +786,4 @@ static void collated_slices_equal_one_encode()
             EXPECT_THROW((void)cuda::DeviceCollator(ctx, mixed, stream), std::invalid_argument);
         }
     }
-}
-
-// ------------------------------------------------------------------------------------------------ the tests
-
-// each with the built-in history cells, and with the history run as declarations by the executor of definitions
-TEST(DeviceHistory, StepsWithActionsAndTheirOrderEqualTheHost) { steps_with_actions_equal_the_host(); }
-TEST(DeviceHistory, StepsWithActionsAndTheirOrderEqualTheHostAsDeclarations)
-{
-    const AsDeclarations declarations;
-    steps_with_actions_equal_the_host();
-}
-TEST(DeviceHistory, InvalidActionsAreInvalidInputAndTheCallRefusesActionsItCannotRead) { invalid_actions_are_invalid_input(); }
-TEST(DeviceHistory, InvalidActionsAreInvalidInputAndTheCallRefusesActionsItCannotReadAsDeclarations)
-{
-    const AsDeclarations declarations;
-    invalid_actions_are_invalid_input();
-}
-TEST(DeviceRowStream, HistoryStepsEqualTheHostAcrossWrapsAndReplays) { ring_steps_equal_the_host(); }
-TEST(DeviceRowStream, HistoryStepsEqualTheHostAcrossWrapsAndReplaysAsDeclarations)
-{
-    const AsDeclarations declarations;
-    ring_steps_equal_the_host();
-}
-TEST(DeviceRowStream, ACapturedAppendAndFlushOfHistoryStepsReadsTheRowsOfEachReplay) { captured_ring_reads_each_replay(); }
-TEST(DeviceRowStream, ACapturedAppendAndFlushOfHistoryStepsReadsTheRowsOfEachReplayAsDeclarations)
-{
-    const AsDeclarations declarations;
-    captured_ring_reads_each_replay();
-}
-TEST(DeviceCollate, HistorySlicesEqualOneEncodeEagerAndCaptured) { collated_slices_equal_one_encode(); }
-TEST(DeviceCollate, HistorySlicesEqualOneEncodeEagerAndCapturedAsDeclarations)
-{
-    const AsDeclarations declarations;
-    collated_slices_equal_one_encode();
 }

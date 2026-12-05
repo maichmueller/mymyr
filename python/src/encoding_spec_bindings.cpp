@@ -731,21 +731,5 @@ void bind_encoding_spec(nb::module_& module)
         "item, `(step, predicate slots...)`; with `taken` for every normalized action family the action of an item, "
         "`(step, binding slots...)`. `step` is the collection over the items' sequence. With `targets` each tuple "
         "starts with a target of `names.group`. Returns the EventRelations.");
-    module.def(
-        "_set_history_execution",
-        [](const std::string& execution)
-        {
-            if (execution != "native" && execution != "declarations")
-                throw nb::value_error("mymyr: encoding: a history runs 'native' or as 'declarations'");
-            encoding::set_history_execution(execution == "native" ? encoding::HistoryExecution::Native
-                                                                  : encoding::HistoryExecution::Declarations);
-        },
-        "execution"_a);
-    module.def("_history_execution",
-               []
-               {
-                   const bool native = encoding::history_execution() == encoding::HistoryExecution::Native;
-                   return std::string(native ? "native" : "declarations");
-               });
 }
 }

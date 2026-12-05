@@ -14,6 +14,7 @@
 #include "mymyr/rl/task_table.hpp"
 
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
 #include <vector>
@@ -106,8 +107,8 @@ public:
     {
         return block ? make_custom_view(block) : m_custom_view;
     }
-    /// The definition this context executes: a custom schema's, or for a schema whose history runs as declarations
-    /// (HistoryExecution::Declarations) EncodingSpec::preset_history of its options; null for neither.
+    /// The definition this context executes: a custom schema's, or for a context that declares the history
+    /// (declares_history) EncodingSpec::preset_history of its options; null for neither.
     [[nodiscard]] const std::shared_ptr<const SpecProgram>& program() const noexcept { return m_program; }
     /// The codes of program()'s collections, one per collection.
     [[nodiscard]] std::span<const CustomCollection> custom_collections() const noexcept { return m_collections; }
@@ -118,11 +119,18 @@ public:
     }
     /// Whether every relation of program() takes its tuples from the call's inputs (detail::SpecCall::input_driven).
     [[nodiscard]] bool input_driven() const noexcept { return m_input_driven; }
-    /// Whether the history relations of the schema's preset run as declarations: the history inputs of a call are the
-    /// sequence `history` of program(), its steps the collection `history`.
+    /// Whether the history relations of the schema's preset run as declarations (a context of for_device): the
+    /// history inputs of a call are the sequence `history` of program(), its steps the collection `history`.
     [[nodiscard]] bool declares_history() const noexcept { return m_declares_history; }
-    /// Whether program() uses the native blocks of history steps or history targets (a graph's entity layout with
-    /// history).
+    /// The context of `context`'s table and schema that the device encoders execute. The history of a preset with
+    /// the relation arrays as its only output, repeated statics and no numeric relation runs there as declarations:
+    /// a context made once, on the first call, with EncodingSpec::preset_history bound as its program() and the
+    /// built-in history cells beside it (declares_history). For any other schema it is `context`. The host passes
+    /// encode the built-in history cells of `context`; both give the same bytes.
+    [[nodiscard]] static std::shared_ptr<const EncodingContext> for_device(
+        const std::shared_ptr<const EncodingContext>& context);
+    /// Whether a custom schema's program() uses the native blocks of history steps or history targets (a graph's
+    /// entity layout with history).
     [[nodiscard]] bool history_blocks() const noexcept { return m_history_blocks; }
     /// The definition's cells resolved for the CPU passes of graphs with no native part beyond their objects, null for
     /// a schema whose graphs have one (internal: src/mymyr/encoding/lean.hpp).
@@ -144,6 +152,10 @@ public:
 
 private:
     EncodingContext() = default;
+    /// create, with the preset's history as declarations when `declare` and the schema allows it (for_device).
+    [[nodiscard]] static std::shared_ptr<const EncodingContext> build(rl::TaskTablePtr table,
+                                                                      std::shared_ptr<const EncodingSchema> schema,
+                                                                      bool declare);
     [[nodiscard]] detail::ContextView make_view(const std::byte* block) const noexcept;
     [[nodiscard]] detail::CustomView make_custom_view(const std::byte* block) const noexcept;
 
@@ -160,7 +172,10 @@ private:
     std::vector<detail::CollectionView> m_collection_views;
     bool m_input_driven = false;
     bool m_declares_history = false;
+    bool m_declarable = false;  // the device runs the preset's history as declarations (for_device)
     bool m_history_blocks = false;
+    mutable std::once_flag m_device_once;  // for_device: the context that declares the history, made once
+    mutable std::shared_ptr<const EncodingContext> m_device;
     std::shared_ptr<const detail::LeanProgram> m_lean;
     detail::ContextView m_view{};      // view() and custom_view() of the host block, made once
     detail::CustomView m_custom_view{};

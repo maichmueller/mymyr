@@ -985,7 +985,8 @@ DeviceEncoder::DeviceEncoder(ContextPtr ctx, std::shared_ptr<const encoding::Fla
         throw std::invalid_argument("mymyr: encoding: a device encoder needs a device context and an encoder");
     m_schema = m_encoder->schema_ptr();
     check_encodes(*m_encoder);
-    m_context = DeviceEncodingContext::create(m_ctx, m_encoder->context_ptr(), true, nullptr);
+    m_context = DeviceEncodingContext::create(
+        m_ctx, encoding::EncodingContext::for_device(m_encoder->context_ptr()), true, nullptr);
     m_bounds = m_context->m_facts->bounds;
 }
 std::shared_ptr<const encoding::FlatEncoder> DeviceEncoder::encoder() const
@@ -1026,7 +1027,7 @@ u64 DeviceEncoder::scratch_bytes(const BatchShape& shape, DerivedWords derived) 
 }
 u64 DeviceEncoder::scratch_bytes(const encoding::FlatEncoder& encoder, const BatchShape& shape, DerivedWords derived)
 {
-    const auto facts = context_facts(encoder.context());
+    const auto facts = context_facts(*encoding::EncodingContext::for_device(encoder.context_ptr()));
     return detail::required_bytes(detail::encoding_scratch_layout(shape, *facts, encoder.schema().options().layout,
                                                                   encoder.schema().num_relations()),
                                   derived == DerivedWords::Evaluated);
@@ -1188,7 +1189,7 @@ bool DeviceEncoder::refresh(std::shared_ptr<const encoding::FlatEncoder> grown, 
     if (grown->schema().fingerprint() != m_schema->fingerprint())
         throw std::invalid_argument("mymyr: encoding: the grown encoder has another schema or options");
     check_encoder(*grown);
-    const bool copied = m_context->refresh(grown->context_ptr(), stream);
+    const bool copied = m_context->refresh(encoding::EncodingContext::for_device(grown->context_ptr()), stream);
     m_encoder = std::move(grown);
     m_bounds = m_context->facts()->bounds;
     std::vector<std::shared_ptr<Workspace>> workspaces;
@@ -1491,9 +1492,10 @@ void DeviceEncoder::check_encoder(const encoding::FlatEncoder& encoder)
     check_encodes(encoder);
     if (device_count() == 0)  // the shared memory of the kernels is read from the device
         return;
-    const auto facts = context_facts(encoder.context());
+    const auto host = encoding::EncodingContext::for_device(encoder.context_ptr());
+    const auto facts = context_facts(*host);
     const auto& options = encoder.schema().options();
-    (void)plan_launch(encoder.context().view().num_virtual, encoder.schema().num_relations(),
+    (void)plan_launch(host->view().num_virtual, encoder.schema().num_relations(),
                       options.layout == encoding::Layout::Relation, options.index == encoding::IndexType::I64, false,
                       facts->widths, facts->widths.size(), {});
 }
@@ -1515,8 +1517,9 @@ void DeviceEncoder::run(Phase phase, const detail::EncodingExecution& execution,
     // a preset's history runs as declarations when the call gives a history (without one, the declarations of the
     // history have no tuples and a graph has the native cells only)
     const bool declared = facts.declared && (in.history.masks.layers != 0 || in.history.count != nullptr);
+    const std::shared_ptr<const encoding::EncodingContext> host = declared ? m_context->host() : nullptr;
     const encoding::SpecProgram* program = schema.custom() ? schema.spec().get()
-                                           : declared      ? m_encoder->context().program().get()
+                                           : declared      ? host->program().get()
                                                            : nullptr;
     if (program)
     {

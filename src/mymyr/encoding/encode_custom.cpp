@@ -168,33 +168,6 @@ void fill_custom_range(const FlatPass& p, const FlatBuffers& b, const Collection
 }
 }  // namespace
 
-namespace
-{
-/// The sequence `history` of a declared history (EncodingSpec::preset_history) over the call's history: its steps are
-/// the items, all of them valid without counts, with the fields dt, observed (the masks) and taken (the actions).
-void bind_history(const SpecProgram& program, const EncodeInput& in, EncodeScratch::Impl& s)
-{
-    const HistoryInput& h = in.history;
-    const SpecProgram::Input& input = program.inputs.front();
-    detail::InputView& v = s.inputs.front();
-    v.kind = detail::k_input_sequence;
-    v.keep_last = input.keep_last;
-    v.num_fields = static_cast<u32>(input.fields.size());
-    v.extent = h.masks.layers;
-    v.count = h.count;
-    v.all_items = h.count ? 0u : 1u;
-    s.history_fields.assign(input.fields.size(), nullptr);
-    for (usize f = 0; f < input.fields.size(); ++f)
-        if (input.fields[f].name == "dt")
-            s.history_fields[f] = h.dt;
-    v.fields = s.history_fields.data();
-    v.masks = h.masks;
-    v.schema = h.action_schema;
-    v.binding = h.action_binding;
-    v.binding_width = h.action_width;
-}
-}  // namespace
-
 void bind_input_views(const SpecProgram& program, const EncodeInput& in, std::vector<detail::InputView>& views)
 {
     const u32 n = static_cast<u32>(program.inputs.size());
@@ -292,15 +265,7 @@ void bind_inputs(const EncodingContext& context, const EncodeInput& in, EncodeSc
 {
     const SpecProgram& program = *context.program();
     const u32 n = static_cast<u32>(program.inputs.size());
-    if (context.declares_history())
-    {
-        if (in.inputs || in.num_inputs)
-            invalid("inputs are given, but the schema binds no relation definition with inputs");
-        s.inputs.assign(n, detail::InputView{});
-        bind_history(program, in, s);
-    }
-    else
-        bind_input_views(program, in, s.inputs);
+    bind_input_views(program, in, s.inputs);
     const std::span<const detail::CollectionView> collections = context.collection_views();
     s.call = {context.custom_view(), s.inputs.data(), n, collections.data(), static_cast<u32>(collections.size()),
               context.input_driven() ? 1u : 0u};

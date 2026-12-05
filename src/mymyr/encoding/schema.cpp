@@ -5,7 +5,6 @@
 #include "mymyr/task/task.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
@@ -1184,14 +1183,6 @@ std::shared_ptr<const EncodingSchema> EncodingSchema::empty(const DomainSignatur
     schema->m_fingerprint = hasher.value();
     return schema;
 }
-
-namespace
-{
-std::atomic<HistoryExecution> g_history_execution{HistoryExecution::Native};
-}
-
-void set_history_execution(HistoryExecution execution) noexcept { g_history_execution.store(execution); }
-HistoryExecution history_execution() noexcept { return g_history_execution.load(); }
 
 const CustomRelation* EncodingSchema::custom_relation(u32 id) const
 {

@@ -971,6 +971,24 @@ CustomRows build_custom(const Executed& executed, const InstanceRows& rows,
 std::shared_ptr<const EncodingContext> EncodingContext::create(rl::TaskTablePtr table,
                                                               std::shared_ptr<const EncodingSchema> schema)
 {
+    return build(std::move(table), std::move(schema), false);
+}
+
+std::shared_ptr<const EncodingContext> EncodingContext::for_device(const std::shared_ptr<const EncodingContext>& context)
+{
+    if (!context)
+        throw std::invalid_argument("mymyr: encoding: a device context needs a host context");
+    if (!context->m_declarable || context->m_declares_history)
+        return context;
+    std::call_once(context->m_device_once,
+                   [&] { context->m_device = build(context->m_table, context->m_schema, true); });
+    return context->m_device;
+}
+
+std::shared_ptr<const EncodingContext> EncodingContext::build(rl::TaskTablePtr table,
+                                                             std::shared_ptr<const EncodingSchema> schema,
+                                                             bool declare)
+{
     if (!table || !schema)
         throw std::invalid_argument("mymyr: encoding: a context needs a table and a schema");
     // The schema of the table's own domain. Relation ids follow the sorted names, so they agree with the passed schema
@@ -1068,13 +1086,13 @@ std::shared_ptr<const EncodingContext> EncodingContext::create(rl::TaskTablePtr 
     }
     // The relations of a horizon: what each lists, and the cells of the edge relations (every instance has them).
     const bool horizon = own->options().horizon.mode != HorizonMode::None;
-    // The preset's history as declarations, where the executor of relation definitions encodes the schema's batches:
-    // flat, the relation arrays only, repeated statics and no numeric relation.
-    bool declares = !schema->custom() && own->options().history && !horizon &&
-                    history_execution() == HistoryExecution::Declarations &&
-                    own->options().outputs == Outputs{Output::Relations} && own->options().statics == Statics::Repeat;
-    for (u32 id = 0; id < own->num_relations() && declares; ++id)
-        declares = own->relation(id).lane != Lane::Numeric;
+    // The preset's history as declarations, where the device's executor of relation definitions encodes the schema's
+    // batches (for_device): flat, the relation arrays only, repeated statics and no numeric relation.
+    bool declarable = !schema->custom() && own->options().history && !horizon &&
+                      own->options().outputs == Outputs{Output::Relations} && own->options().statics == Statics::Repeat;
+    for (u32 id = 0; id < own->num_relations() && declarable; ++id)
+        declarable = own->relation(id).lane != Lane::Numeric;
+    const bool declares = declare && declarable;
     HorizonRelations horizon_relations;
     if (horizon)
     {
@@ -1280,6 +1298,7 @@ std::shared_ptr<const EncodingContext> EncodingContext::create(rl::TaskTablePtr 
 
     auto context = std::shared_ptr<EncodingContext>(new EncodingContext());
     context->m_max_arity = max_arity;
+    context->m_declarable = declarable;
     std::vector<u64> inst;
     std::vector<u32> cells;
     std::vector<i32> slot_args, derived_args, static_args, goal_constants, numeric_args;
@@ -1440,8 +1459,8 @@ std::shared_ptr<const EncodingContext> EncodingContext::create(rl::TaskTablePtr 
         context->m_collections = std::move(collections);
         context->m_declares_history = declares;
         context->m_history_blocks =
-            declares || std::ranges::any_of(context->m_program->relations,
-                                            [](const SpecProgram::Relation& r) { return r.target == "history"; });
+            !declares && std::ranges::any_of(context->m_program->relations,
+                                             [](const SpecProgram::Relation& r) { return r.target == "history"; });
         // the definition's inputs and collections, as a device executor reads them
         const SpecProgram& program = *context->m_program;
         std::vector<u32> input_table, collection_table, field_table;

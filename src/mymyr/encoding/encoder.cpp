@@ -446,7 +446,7 @@ FlatSizes FlatEncoder::count(const EncodeInput& in, ThreadPool& pool, EncodeScra
     }
     if (R && graphs > std::numeric_limits<u64>::max() / R - 1)
         throw std::overflow_error("mymyr: encoding: the batch has too many cells");
-    if (context.program())
+    if (m_schema->custom())
         detail::bind_inputs(context, in, s);
     const bool evaluate = !in.derived && context.max_derived_words() > 0;
     s.derived_stride = in.derived ? in.derived_stride : context.max_derived_words();
@@ -592,8 +592,8 @@ FlatSizes FlatEncoder::count(const EncodeInput& in, ThreadPool& pool, EncodeScra
             sizes.overflow |= k_overflow_index;
     }
     s.static_sizes = statics;
-    // the collections of the executed definition: where each member starts in each, and their sizes (a declared
-    // history's steps are the history arrays, which the batch sizes count); a schema without a definition has none
+    // the collections of a custom schema: where each member starts in each, and their sizes; a schema without a
+    // definition has none
     if (pass.custom)
     {
         s.collection_sizes.assign(s.call.num_collections, 0);
@@ -616,10 +616,7 @@ FlatSizes FlatEncoder::count(const EncodeInput& in, ThreadPool& pool, EncodeScra
     {
         extra->numeric = s.numeric_total;
         extra->statics = statics;
-        if (m_schema->custom())
-            extra->collections = s.collection_sizes;
-        else
-            extra->collections.clear();
+        extra->collections = s.collection_sizes;
     }
 
     s.sizes = sizes;

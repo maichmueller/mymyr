@@ -264,18 +264,6 @@ struct BoundRelation
                                                         const FlatOptions& options, const EncodingSchema& schema,
                                                         std::span<const CustomCollection> collections);
 
-/// How the history relations of a schema without a definition of its own run: the built-in history cells, or the
-/// declarations of EncodingSpec::preset_history on the executors of relation definitions (for flat batches of the
-/// relation arrays with repeated statics and no numeric relations; other schemas keep the built-in cells). Both
-/// give the same batches. The choice is process-wide and read when an encoding context is created.
-enum class HistoryExecution : u8
-{
-    Native,
-    Declarations,
-};
-void set_history_execution(HistoryExecution execution) noexcept;
-[[nodiscard]] HistoryExecution history_execution() noexcept;
-
 class EncodingSchema
 {
 public:

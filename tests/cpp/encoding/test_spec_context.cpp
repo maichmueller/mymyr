@@ -9,6 +9,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -211,6 +212,68 @@ TEST(EncodingSpecContext, RelationsOverDerivedFactsAddTheNeedForDerivedWords)
     EXPECT_EQ(cells[0].op, static_cast<u32>(lanes::CustomOp::DerivedFacts));
     EXPECT_EQ(cells[0].operand, lanes::k_words_derived);
     EXPECT_EQ(custom->context().custom_view().inst[lanes::k_custom_needs], 1u);
+}
+
+TEST(EncodingSpecContext, TheDeviceContextOfAHistoryPresetBindsItsDeclarationsWithTheBuiltInBounds)
+{
+    std::mt19937_64 rng(2026);
+    CapacityBoundsOptions bounds;
+    bounds.graphs = 3;
+    bounds.history_steps = 5;
+    bounds.actions = false;
+    for (const auto& [name, problem] : {std::pair{"blocks", "smedium"}, std::pair{"features", "p01"}})
+    {
+        const auto table = rl::TaskTable::single(test::pddl_task(name, problem)->frozen());
+        for (u32 round = 0; round < 24; ++round)
+        {
+            FlatOptions options;
+            options.goal_derivations = {};
+            options.history = true;
+            options.history_actions = rng() % 3 != 0;
+            options.history_order = rng() % 2 == 0;
+            if (rng() % 2 == 0)
+                options.history_max_steps = static_cast<u32>(1 + rng() % 3);
+            options.targets = {};
+            if (rng() % 2 == 0)
+                options.targets.insert(TargetSource::History);
+            options.nullary = static_cast<Nullary>(rng() % 3);
+            options.predicate_virtual_nodes = rng() % 3 == 0;
+            options.include_derived = static_cast<DerivedRelations>(rng() % 3);
+            options.equality = rng() % 2 == 0;
+            options.include_actions = rng() % 4 == 0;
+            options.layout = rng() % 2 == 0 ? Layout::Graph : Layout::Relation;
+            options.index = rng() % 2 == 0 ? IndexType::I32 : IndexType::I64;
+            const std::string where = std::string(name) + " round " + std::to_string(round);
+            const auto host = FlatEncoder::create(table, options)->context_ptr();
+            const auto device = EncodingContext::for_device(host);
+            EXPECT_FALSE(host->declares_history()) << where;
+            EXPECT_EQ(host->program(), nullptr) << where;
+            ASSERT_TRUE(device->declares_history()) << where;
+            EXPECT_NE(device->program(), nullptr) << where;
+            EXPECT_EQ(EncodingContext::for_device(host), device) << where;
+            EXPECT_EQ(EncodingContext::for_device(device), device) << where;
+            const CapacityBounds a = capacity_bounds(*host, bounds), b = capacity_bounds(*device, bounds);
+            EXPECT_EQ(a.entities, b.entities) << where;
+            EXPECT_EQ(a.args, b.args) << where;
+            EXPECT_EQ(a.targets, b.targets) << where;
+            EXPECT_EQ(a.history, b.history) << where;
+        }
+    }
+    // the device encodes the built-in cells of other schemas: without history, with the Simple graph or shared
+    // statics, and of a custom schema
+    const auto table = rl::TaskTable::single(test::pddl_task("blocks", "smedium"));
+    FlatOptions plain = test::encoder_options();
+    FlatOptions simple = plain, shared = plain;
+    simple.history = shared.history = true;
+    simple.outputs = {Output::Relations, Output::Simple};
+    shared.statics = Statics::Shared;
+    for (const FlatOptions& options : {plain, simple, shared})
+    {
+        const auto host = FlatEncoder::create(table, options)->context_ptr();
+        EXPECT_EQ(EncodingContext::for_device(host), host);
+    }
+    const auto custom = FlatEncoder::create(table, worked_example(EncodingSpec::from_legacy(plain)).spec)->context_ptr();
+    EXPECT_EQ(EncodingContext::for_device(custom), custom);
 }
 
 TEST(EncodingSpecContext, ACustomDefinitionNeedsItsInputs)

@@ -196,8 +196,6 @@ struct EncodeScratch::Impl
     std::vector<detail::InputView> inputs;
     detail::SpecCall call{};
     std::vector<u64> collection_sizes;
-    // a history run as declarations: the fields of the sequence `history`
-    std::vector<const i32*> history_fields;
 };
 
 namespace detail

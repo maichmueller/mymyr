@@ -1712,8 +1712,10 @@ extend it, their relations numbered after the preset's. The history of a preset 
 `history=` (keep_last `history_max_steps`, or every step) with the fields `dt`, `observed` (signed atom masks) and, with
 actions, `taken` (tagged action bindings); the collection `history` of its steps; the relations `[+]p[hist]` and
 `[-]p[hist]` of every predicate and `name[hist]` of every action family, which `encoding.event_relations` declares;
-and with `history_order` the relation `_hist_next_` over `pairs(0, 1)`. The same recipe declares an event log of a
-definition's own, under names of its own:
+and with `history_order` the relation `_hist_next_` over `pairs(0, 1)`. The device encoder executes these declarations
+for the history of a preset whose batches hold the relation arrays only, with repeated statics and no numeric
+relations; the host encoder, and the device for every other preset, encode the built-in history cells. Both give the
+same bytes. The same recipe declares an event log of a definition's own, under names of its own:
 
 ```python
 log = encoding.EncodingSpec()

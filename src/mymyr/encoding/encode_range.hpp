@@ -32,16 +32,8 @@ struct FlatPass
     // the subgoal layers and history of the call, as the lanes read them
     detail::LayerSource source = {in.subgoals, in.history, context.schema().options().history_max_steps.value_or(0),
                                   in.subgoal_constants};
-    // the schema's history runs as declarations: the call's history is the definition's sequence `history`, checked
-    // here like the built-in history's, and the rows' layers (`rows`) have no history steps
-    bool declared = context.declares_history();
-    // ... and the call gives a history, whose steps are checked
-    bool declared_steps = declared && (in.history.masks.layers != 0 || in.history.count != nullptr);
-    detail::LayerSource rows =
-        declared ? detail::LayerSource{in.subgoals, HistoryInput{}, 0, in.subgoal_constants} : source;
     // some row may have subgoal layers or history steps, or a definition with its own history targets uses their blocks
-    // (a declared history has steps only from the call's history)
-    bool layered = source.layered() || (context.history_blocks() && !declared);
+    bool layered = source.layered() || context.history_blocks();
     // the batch stores the Simple graph, which follows the fill of each graph with its cells' counts
     bool simple = context.schema().emits_simple();
     // some lane beyond the relation arrays is present: the Simple graph or numeric rows. The passes are instantiated
@@ -50,10 +42,8 @@ struct FlatPass
     // the dtype of the batch's numeric values
     NumericDtype numeric_dtype = context.schema().options().numeric_dtype;
     detail::SimpleParams simple_params{R, context.schema().simple_max_arity(), context.schema().simple_constants()};
-    // a custom schema, or a schema whose history runs as declarations with a history in the call: the definition's
-    // cells, inputs and collections (without a history, the declarations of the history have no tuples and a graph has
-    // the native cells only)
-    bool custom = context.program() != nullptr && (!declared || declared_steps);
+    // a custom schema: its definition's cells, inputs and collections
+    bool custom = context.schema().custom();
     const detail::SpecCall& call = s.call;
     // a custom schema whose graphs have no native part beyond their objects (EncodingContext::lean_program) in a call
     // that gives them none (lean_custom): the passes count and fill each graph's objects, collections and custom cells
@@ -85,7 +75,7 @@ struct FlatPass
     }
 
     /// How many of the newest valid history steps of graph g its native cells encode.
-    [[nodiscard]] u32 history_used(u64 g) const noexcept { return detail::history_used(rows, g); }
+    [[nodiscard]] u32 history_used(u64 g) const noexcept { return detail::history_used(source, g); }
 
     /// Whether graph g has constant literals (of its own goal, of its subgoal layers): its cells are a fixed list.
     template<bool Layered>
@@ -111,7 +101,7 @@ struct FlatPass
     /// rows without layers are the hot ones.
     [[gnu::noinline]] void attach_layers(u64 g, detail::RowLayers& layers, detail::RowInput& row) const noexcept
     {
-        if (detail::bind_layers(rows, g, layers))
+        if (detail::bind_layers(source, g, layers))
             row.layers = &layers;
     }
 
@@ -292,7 +282,7 @@ void count_range(const FlatPass& p, u32 t)
         if (Layered && refuse_layers(p, m, v, g))
             continue;
         if constexpr (Custom)
-            if (!p.declared && refuse_inputs(p.call, v, g))
+            if (refuse_inputs(p.call, v, g))
             {
                 m.bad_input = std::min(m.bad_input, g);
                 continue;
@@ -351,9 +341,6 @@ void count_range(const FlatPass& p, u32 t)
                 bound.input = detail::k_unbound;
                 m.custom_totals[g - lo] = detail::count_custom_graph<Layered>(totals, p.call, instance, v, input, g,
                                                                               counts, m.virtual_scratch.data(), bound);
-                // the steps of a declared history (its only input) are checked like the built-in ones
-                if (p.declared)
-                    totals.flags |= detail::item_mask_flags(v, detail::bound_items(bound, p.call.inputs[0], 0, g));
             }
         }
         if (totals.flags & (detail::k_graph_bad_row | detail::k_graph_bad_goal | detail::k_graph_bad_action_order |
@@ -377,16 +364,8 @@ void count_range(const FlatPass& p, u32 t)
             {
                 if (g < m.omitted)
                 {
-                    // the history steps of a declared history are named like the built-in ones
-                    detail::RowInput named = input;
-                    detail::RowLayers full;
-                    if (p.declared && detail::bind_layers(p.source, g, full))
-                    {
-                        named.layers = &full;
-                        p.bind_levels(v, named, full, m.effective);
-                    }
                     m.omitted = g;
-                    m.omitted_fault = detail::omitted_input_fault(p.context, instance, named, "row " + std::to_string(g));
+                    m.omitted_fault = detail::omitted_input_fault(p.context, instance, input, "row " + std::to_string(g));
                 }
             }
             else
