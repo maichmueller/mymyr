@@ -170,6 +170,8 @@ struct alignas(k_cache_line) Member
     std::vector<const i32*> lean_rows;
     std::vector<LeanWords> lean_words;
     std::vector<LeanCounted> lean_counted;
+    std::vector<LeanCell> lean_cells;  // the program without the cells of no tuple in the call (empty: all have)
+    std::vector<u32> lean_first;       // [instances + 1] the first of them of each instance
     std::vector<const i32*> lean_fields_in;  // the exported fields of the collections, in collection order: the input
     std::vector<i32*> lean_fields_out;       // field each reads and the batch array it writes
 };

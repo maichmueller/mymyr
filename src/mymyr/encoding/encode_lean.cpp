@@ -326,8 +326,9 @@ LeanCell lean_cell(const CustomCell& c, const CustomSlot* slots, u32 index, u32 
 // ------------------------------------------------------------------------------------------------ the inputs
 
 /// Binds the call's inputs for member `m`'s graphs: the word sources of a missing state-words input and the items of an
-/// input without counts (the same in every graph), and the inputs whose rows change with the graph (lean_words,
-/// lean_counted). Returns whether an input without counts has items (then no graph is empty).
+/// input without counts (the same in every graph), the inputs whose rows change with the graph (lean_words,
+/// lean_counted), and the program without the cells that have no tuple in the call (lean_cells). Returns whether an
+/// input without counts has items (then no graph is empty).
 bool bind_lean_call(const FlatPass& p, Member& m)
 {
     const SpecCall& call = p.call;
@@ -361,6 +362,28 @@ bool bind_lean_call(const FlatPass& p, Member& m)
             live = live || n != 0u;
             m.lean_items[k] = in.kind == k_input_rows ? n : std::min(n, in.keep_last);
         }
+    }
+    // the cells over an input without counts and without items have no tuple in any graph of the call: when there are
+    // some (an optional input not given), the member's passes run the program without them
+    const LeanProgram& lean = *p.lean;
+    const auto dead = [&](const LeanCell& c)
+    {
+        return (c.kind == LeanKind::Rows || c.kind == LeanKind::Items || c.kind == LeanKind::Pairs) &&
+               !call.inputs[c.operand].count && m.lean_items[c.operand] == 0u;
+    };
+    m.lean_cells.clear();
+    m.lean_first.clear();
+    if (std::any_of(lean.cells.begin(), lean.cells.end(), dead))
+    {
+        m.lean_first.reserve(lean.first.size());
+        for (usize instance = 0; instance + 1 < lean.first.size(); ++instance)
+        {
+            m.lean_first.push_back(static_cast<u32>(m.lean_cells.size()));
+            for (u32 i = lean.first[instance]; i < lean.first[instance + 1]; ++i)
+                if (!dead(lean.cells[i]))
+                    m.lean_cells.push_back(lean.cells[i]);
+        }
+        m.lean_first.push_back(static_cast<u32>(m.lean_cells.size()));
     }
     return live;
 }
@@ -508,7 +531,7 @@ inline u64 fill_lean_collections(const SpecCall& call, const u32* items, u64* po
 /// they are filled or written by the running position of each relation as each graph is filled (at most
 /// k_cursor_relations relations: the graph's segments are as many writes into the offsets).
 inline constexpr u32 k_graph_major = 0, k_tiles = 1, k_cursors = 2;
-inline constexpr u32 k_cursor_relations = 64;
+inline constexpr u32 k_cursor_relations = 16;
 
 /// Keeps g as the first graph of the slice with the fault `kind`, unless an earlier one has it.
 [[gnu::cold, gnu::noinline]] void refuse_graph(u64& kind, u64 g) { kind = std::min(kind, g); }
@@ -590,8 +613,9 @@ void count_lean_range(const FlatPass& p, u32 t)
     // room for the custom counts of every graph, cut to the used entries at the end
     m.cell_counts.resize((hi - lo) * lean.most_cells);
     const LeanBound bound(m);
-    const LeanCell* program = lean.cells.data();
-    const u32* first = lean.first.data();
+    const bool live_cells = !m.lean_first.empty();  // the program without the cells of no tuple in the call
+    const LeanCell* program = live_cells ? m.lean_cells.data() : lean.cells.data();
+    const u32* first = live_cells ? m.lean_first.data() : lean.first.data();
     const u8* reads_derived = lean.derived.data();
     const u64* zeros = lean.zeros.data();
     u8* present = m.lean_present.data();
@@ -718,8 +742,9 @@ void fill_lean_range(const FlatPass& p, const FlatBuffers& b, const CollectionOu
     }
     // what the graphs read and write, held in locals
     const LeanBound bound(m);
-    const LeanCell* program = lean.cells.data();
-    const u32* first = lean.first.data();
+    const bool live_cells = !m.lean_first.empty();  // the program without the cells of no tuple in the call
+    const LeanCell* program = live_cells ? m.lean_cells.data() : lean.cells.data();
+    const u32* first = live_cells ? m.lean_first.data() : lean.first.data();
     const u8* reads_derived = lean.derived.data();
     const u64* zeros = lean.zeros.data();
     const u8* present = m.lean_present.data();
@@ -910,8 +935,8 @@ bool LeanSingle::applies(const EncodingContext& context, const EncodeInput& in) 
 {
     const rl::StateBatchView& states = in.states;
     const LeanProgram* lean = context.lean_program();
-    if (!lean || states.rows != 1 || !states.data || states.numeric_words != 0 || context.table().numeric_words() != 0 ||
-        (states.stride != 0 && states.stride < states.words))
+    if (!lean || states.rows != 1 || !states.data || states.numeric_words != 0 ||
+        context.table().numeric_words() != 0 || (states.stride != 0 && states.stride < states.words))
         return false;
     if (in.derived ? in.derived_stride < context.max_derived_words() : context.max_derived_words() != 0)
         return false;

@@ -197,7 +197,12 @@ TEST(EncodingRelations, EveryLayoutHoldsTheSameGraphsWithFewOrManyRelations)
     const auto table = eight_blocks();
     WorkedRows w;
     make_worked_rows(*table, w, true);
-    // `copies` of each relation over each source of the worked row, interleaved by name: 4 to 112 relations
+    // the inputs of the worked row and an optional one that the call does not give
+    InputArrays inputs[4] = {w.inputs[0], w.inputs[1], w.inputs[2], InputArrays{}};
+    EncodeInput in = input_of(w);
+    in.inputs = inputs;
+    in.num_inputs = 4;
+    // `copies` of each relation over each source, interleaved by name: 5 to 140 relations
     for (const u32 copies : {1u, 9u, 28u})
     {
         EncodingSpec spec;
@@ -208,17 +213,22 @@ TEST(EncodingRelations, EveryLayoutHoldsTheSameGraphsWithFewOrManyRelations)
         const Sequence trace = spec.sequence("trace", 4);
         const Collection step = spec.entities("step", trace, trace.source_index(), {{"dt", trace.field("dt")}});
         const Pairs pair = trace.pairs(0, 1);
+        const ObjectRows absent = spec.object_rows("zz_absent", 1, true);
         for (u32 k = 0; k < copies; ++k)
         {
             const std::string n = std::to_string(100 + k);
+            spec.relation("r" + n + "_absent", absent, absent.objects());
             spec.relation("r" + n + "_added_on", new_on, new_on.objects());
             spec.relation("r" + n + "_proposed", candidates, candidates.objects() + candidates.objects());
             spec.relation("r" + n + "_next_step", pair, step[pair.left()] + step[pair.right()]);
             spec.relation("r" + n + "_step", trace, step[trace.item()]);
         }
         const auto graph_major = FlatEncoder::create(table, spec);
-        const std::vector<Graph> graphs = decode(*graph_major->encode(input_of(w)), graph_major->schema());
+        const std::vector<Graph> graphs = decode(*graph_major->encode(in), graph_major->schema());
         ASSERT_EQ(graphs.size(), 3u);
+        EXPECT_TRUE(graphs[0].tuples.at("r100_absent").empty());
+        const i64 b = w.object["b"], c = w.object["c"];
+        EXPECT_EQ(graphs[0].tuples.at("r100_added_on"), (std::vector<std::vector<i64>>{{b, c}}));
         EXPECT_EQ(graphs[0].tuples.at("r100_proposed").size(), 2u);
         EXPECT_EQ(graphs[0].tuples.at("r100_step").size(), 4u);
         for (const IndexType index : {IndexType::I32, IndexType::I64})
@@ -227,7 +237,7 @@ TEST(EncodingRelations, EveryLayoutHoldsTheSameGraphsWithFewOrManyRelations)
             physical.layout = Layout::Relation;
             physical.index = index;
             const auto relation_major = FlatEncoder::create(table, spec, physical);
-            EXPECT_EQ(decode(*relation_major->encode(input_of(w)), relation_major->schema()), graphs) << copies;
+            EXPECT_EQ(decode(*relation_major->encode(in), relation_major->schema()), graphs) << copies;
         }
     }
 }
@@ -524,8 +534,8 @@ TEST(EncodingRelations, ACallOfOneGraphWritesTheBytesOfTheTwoPassesInEveryCallFo
                         else
                             continue;
                         Arrays untouched(*capacity);
-                        const FlatSizes refused =
-                            encoder->encode_into(one.in, less, untouched.out, pool, scratch, nullptr, nullptr, less_steps);
+                        const FlatSizes refused = encoder->encode_into(one.in, less, untouched.out, pool, scratch,
+                                                                       nullptr, nullptr, less_steps);
                         EXPECT_EQ(refused.overflow, k_overflow_capacity) << what << " unit " << unit;
                         EXPECT_EQ(refused.args, counted.args) << what << " unit " << unit;
                         for (const auto& [name, array] : untouched.bytes)
