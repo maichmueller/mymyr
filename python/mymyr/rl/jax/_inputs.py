@@ -29,7 +29,8 @@ class RingState(NamedTuple):
     transitions ``executed`` int32 [N], and the recorded columns (None when not recorded): ``clock`` int32 [N, H] (a
     field reads the clock), ``age`` int32 [N, H] (a field reads the age: the executed transitions from the item to the
     observation, 1 for the newest), ``timestamp`` int32 [N, H], ``words`` uint32 [N, H, 2 words] (low/high halves),
-    ``schema`` int32 [N, H] and ``binding`` int32 [N, H, L]. Slots outside a row's live items are unspecified."""
+    ``schema`` int32 [N, H], ``binding`` int32 [N, H, L], and the transition's effects ``added`` and ``removed``
+    uint32 [N, H, 2 words]. Slots outside a row's live items are unspecified."""
 
     count: Any
     head: Any
@@ -40,6 +41,8 @@ class RingState(NamedTuple):
     words: Any = None
     schema: Any = None
     binding: Any = None
+    added: Any = None
+    removed: Any = None
 
 
 class InputState(NamedTuple):
@@ -66,7 +69,7 @@ class FinalViews(NamedTuple):
 
 # the FFI operands of an InputState in order, and their dtypes (an absent leaf is an empty array)
 _ENV_DTYPES = (jnp.int32, jnp.uint32, jnp.int32, jnp.uint32)
-_RING_DTYPES = (jnp.int32,) * 6 + (jnp.uint32, jnp.int32, jnp.int32)
+_RING_DTYPES = (jnp.int32,) * 6 + (jnp.uint32, jnp.int32, jnp.int32, jnp.uint32, jnp.uint32)
 
 
 def _where_rows(mask: Any, new: Any, old: Any) -> Any:
@@ -92,7 +95,7 @@ class JaxInputs:
         if len(self.recorders) > _MAX_RINGS:
             raise ValueError(f"mymyr: a JAX environment records at most {_MAX_RINGS} sequence inputs")
         self.previous = any(isinstance(a.provider, PreviousObservation) for a in attachments)
-        self.stage = self.previous or any(a.provider.words for a in self.recorders)
+        self.stage = self.previous or any(a.provider.words or a.provider.effects for a in self.recorders)
         self.stage_steps = any(a.provider.timestamp for a in self.recorders)
         self.capacities = np.array([a.provider.capacity for a in self.recorders], np.int64)
         for a in attachments:
@@ -108,12 +111,12 @@ class JaxInputs:
     def nbytes_per_env(self) -> int:
         """The bytes of an environment's InputState: the task (4), the staged words (``8 * words``) and step counter
         (4), the previous words (``8 * words``) and per recorder ``12 + H * (4 [clock] + 4 [age] + 4 [timestamp] +
-        8 * words [words] + 4 * (1 + label_width) [action])``."""
+        8 * words [words] + 16 * words [effects] + 4 * (1 + label_width) [action])``."""
         w = 8 * self.words
         total = 4 + w * (self.stage + self.previous) + 4 * self.stage_steps
         for a in self.recorders:
             r = a.provider
-            item = 4 * (self._reads(r, "clock") + self._reads(r, "age") + r.timestamp) + w * r.words
+            item = 4 * (self._reads(r, "clock") + self._reads(r, "age") + r.timestamp) + w * (r.words + 2 * r.effects)
             total += 12 + r.capacity * (item + 4 * (1 + self.label_width) * r.action)
         return total
 
@@ -132,6 +135,8 @@ class JaxInputs:
                 zeros(H) if self._reads(r, "age") else None, zeros(H) if r.timestamp else None,
                 zeros(H, 2 * self.words, dtype=jnp.uint32) if r.words else None,
                 zeros(H) if r.action else None, zeros(H, self.label_width) if r.action else None,
+                zeros(H, 2 * self.words, dtype=jnp.uint32) if r.effects else None,
+                zeros(H, 2 * self.words, dtype=jnp.uint32) if r.effects else None,
             ))  # fmt: skip
         return InputState(
             _own(task_ids, jnp.int32), _own(words) if self.stage else None,
@@ -160,7 +165,7 @@ class JaxInputs:
 
     def operands(self, p: InputState) -> list:
         """The step's operands: task, stage, stage_steps, previous, then per ring count, head, executed, clock, age,
-        timestamp, words, schema, binding (an empty array for an absent leaf)."""
+        timestamp, words, schema, binding, added, removed (an empty array for an absent leaf)."""
         leaves = [(p.task, p.stage, p.stage_steps, p.previous), *p.rings]
         out = []
         for group, dtypes in zip(leaves, (_ENV_DTYPES, *([_RING_DTYPES] * len(p.rings))), strict=True):
@@ -207,9 +212,9 @@ class JaxInputs:
                 k = rings[a.name]
                 r = p.rings[k]
                 count, head = (r.count, r.head) if final is None else final.rings[k]
-                columns = dict(clock=r.clock, age=r.age, timestamp=r.timestamp)
-                fields = {name: columns[column] for name, column in a.provider.fields}
-                out[a.name] = Trace(count, head, fields, r.words, r.schema, r.binding)
+                columns = dict(clock=r.clock, age=r.age, timestamp=r.timestamp, added=r.added, removed=r.removed,
+                               schema=r.schema, binding=r.binding)
+                out[a.name] = Trace(count, head, a.provider.trace_fields(columns), r.words, r.schema, r.binding)
             else:
                 value = None if external is None else external.get(a.name)
                 if value is None:

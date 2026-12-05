@@ -61,6 +61,8 @@ class Item(NamedTuple):
     binding: tuple
     clock: int
     timestamp: int
+    added: tuple = ()  # the transition's effects (with the reached words)
+    removed: tuple = ()
 
 
 class Oracle:
@@ -81,12 +83,17 @@ class Oracle:
             self.executed[i] = 0
             self.previous[i] = tuple(int(w) for w in words[k])
 
-    def step(self, rows, pre_words, pre_steps, schema, binding, done, post_words):
+    def step(self, rows, pre_words, pre_steps, schema, binding, done, post_words, reached=None):
+        """``post_words`` the rows after the autoreset; ``reached`` the states the transitions reached (before the
+        autoreset), which give their effects."""
         for k, i in enumerate(rows):
             self.previous[i] = tuple(int(w) for w in pre_words[k])
             if schema[k] >= 0:
+                effects = () if reached is None else (
+                    tuple(int(r) & ~int(p) & 0xFFFFFFFFFFFFFFFF for p, r in zip(pre_words[k], reached[k])),
+                    tuple(int(p) & ~int(r) & 0xFFFFFFFFFFFFFFFF for p, r in zip(pre_words[k], reached[k])))
                 self.items[i].append(Item(self.previous[i], int(schema[k]), tuple(int(b) for b in binding[k]),
-                                          self.executed[i], int(pre_steps[k])))
+                                          self.executed[i], int(pre_steps[k]), *effects))
                 self.executed[i] += 1
                 del self.items[i][: -self.capacity]
         final = self.snapshot(rows)

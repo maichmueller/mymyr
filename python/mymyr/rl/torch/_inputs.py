@@ -32,7 +32,7 @@ class _Ring:
     """One recorder's ring over N environments (see TransitionRecorder): count, head and the episode's executed
     transitions [N], what the final observation sees of count and head (with autoreset), and the recorded columns
     [N, H, ...] (None when not recorded): ``clock`` (a field reads it), ``age`` (a field reads it), ``timestamp``,
-    ``words``, ``schema`` and ``binding``."""
+    ``words``, ``schema``, ``binding``, and the effects ``added`` and ``removed``."""
 
     def __init__(self, recorder: TransitionRecorder, n: int, words: int, label_width: int, autoreset: bool,
                  device: torch.device) -> None:
@@ -51,12 +51,15 @@ class _Ring:
         self.words = torch.zeros((n, H, words), dtype=torch.int64, device=device) if recorder.words else None
         self.schema = torch.zeros((n, H), **i32) if recorder.action else None
         self.binding = torch.zeros((n, H, label_width), **i32) if recorder.action else None
+        masks = lambda: torch.zeros((n, H, words), dtype=torch.int64, device=device)  # noqa: E731
+        self.added = masks() if recorder.effects else None
+        self.removed = masks() if recorder.effects else None
 
     def columns(self) -> list[Optional[Tensor]]:
-        """count, head, executed, final_count, final_head, clock, age, timestamp, words, schema and binding (the
-        environment's registration order)."""
+        """count, head, executed, final_count, final_head, clock, age, timestamp, words, schema, binding, added and
+        removed (the environment's registration order)."""
         return [self.count, self.head, self.executed, self.final_count, self.final_head, self.clock, self.age,
-                self.timestamp, self.words, self.schema, self.binding]
+                self.timestamp, self.words, self.schema, self.binding, self.added, self.removed]
 
     def clear(self, mask: Optional[Tensor]) -> None:
         for t in (self.count, self.head, self.executed):
@@ -65,10 +68,11 @@ class _Ring:
             else:
                 t.masked_fill_(mask, 0)
 
-    def trace(self, fields: list[tuple[str, str]], final: bool) -> Trace:
-        columns = dict(clock=self.clock, age=self.age, timestamp=self.timestamp)
+    def trace(self, final: bool) -> Trace:
+        columns = dict(clock=self.clock, age=self.age, timestamp=self.timestamp, added=self.added,
+                       removed=self.removed, schema=self.schema, binding=self.binding)
         return Trace(self.final_count if final else self.count, self.final_head if final else self.head,
-                     {name: columns[column] for name, column in fields}, self.words, self.schema, self.binding)
+                     self.recorder.trace_fields(columns), self.words, self.schema, self.binding)
 
 
 class TorchInputs:
@@ -94,7 +98,7 @@ class TorchInputs:
         i64 = dict(dtype=torch.int64, device=device)
         self.task = torch.full((n,), -1, dtype=torch.int32, device=device)
         self.stage = (torch.zeros((n, words), **i64)
-                      if has_previous or any(a.provider.words for a in recorders) else None)
+                      if has_previous or any(a.provider.words or a.provider.effects for a in recorders) else None)
         self.pre_steps = (torch.zeros(n, dtype=torch.int32, device=device)
                           if any(a.provider.timestamp for a in recorders) else None)
         self.previous = torch.zeros((n, words), **i64) if has_previous else None
@@ -163,7 +167,7 @@ class TorchInputs:
             if isinstance(a.provider, PreviousObservation):
                 out[a.name] = self.final_previous if final else self.previous
             elif isinstance(a.provider, TransitionRecorder):
-                out[a.name] = self.rings[a.name].trace(a.provider.fields, final)
+                out[a.name] = self.rings[a.name].trace(final)
             else:
                 out[a.name] = a.provider.value
         return out
@@ -182,7 +186,9 @@ class TorchInputs:
             if isinstance(a.provider, PreviousObservation):
                 value = clone(value)
             elif isinstance(a.provider, TransitionRecorder):
-                value = Trace(clone(value.count), clone(value.head), {k: clone(v) for k, v in value.fields.items()},
-                              clone(value.words), clone(value.schema), clone(value.binding))
+                fields = {k: {p: clone(t) for p, t in v.items()} if isinstance(v, dict) else clone(v)
+                          for k, v in value.fields.items()}
+                value = Trace(clone(value.count), clone(value.head), fields, clone(value.words), clone(value.schema),
+                              clone(value.binding))
             out[a.name] = value
         return out
