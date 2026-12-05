@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <random>
 #include <string>
 #include <vector>
@@ -77,21 +78,24 @@ std::vector<rl::TaskTablePtr> tables()
             rl::TaskTable::single(Task::create(*domain->instantiate_string(kLightsProblem, "p.pddl")))};
 }
 
-/// Rows of every instance of a table, each with a history of up to `steps` steps: random dt, a literal or two over
-/// the fluent slots of its instance and, on three steps in four, an action of a random schema over random objects of
-/// the instance (applicable or not). Some rows have no steps.
+/// Rows of every instance of a table (their atom words, then their numeric words), each with a history of up to `steps` steps: random dt, a
+/// literal or two over the fluent slots of its instance and, on three steps in four, an action of a random schema over
+/// random objects of the instance (applicable or not). Some rows have no steps.
 struct HistoryRows
 {
     std::vector<u64> states, pos, neg;
     std::vector<i32> task_ids, dt, count, schema, binding;
-    u32 words = 0, steps = 0, width = 0;
+    u32 words = 0, numeric_words = 0, steps = 0, width = 0;
     [[nodiscard]] u64 size() const noexcept { return task_ids.size(); }
+    /// The words of a state row: its atom words and its numeric words.
+    [[nodiscard]] u64 row_words() const noexcept { return u64{words} + numeric_words; }
 };
 
 HistoryRows make_rows(const rl::TaskTable& table, u64 per_instance, u32 steps, u64 seed)
 {
     HistoryRows r;
     r.words = table.words();
+    r.numeric_words = table.numeric_words();
     r.steps = steps;
     r.width = table.label_width();
     for (u32 i = 0; i < table.size(); ++i)
@@ -226,7 +230,7 @@ Pointers host_pointers(const HistoryRows& r)
 encoding::EncodeInput host_input(const HistoryRows& r, u64 from, u64 to, const Form& form)
 {
     encoding::EncodeInput in;
-    in.states = rl::StateBatchView{r.states.data() + from * r.words, to - from, r.words, 0, 0};
+    in.states = rl::StateBatchView{r.states.data() + from * r.row_words(), to - from, r.words, 0, r.numeric_words};
     in.task_ids = r.task_ids.data() + from;
     in.history = history_of(r, host_pointers(r), from, form);
     return in;
@@ -267,9 +271,10 @@ struct DeviceRows
                          static_cast<const i32*>(schema.data()),  static_cast<const i32*>(binding.data())};
         cuda::DeviceEncodeInput in;
         in.graphs = to - from;
-        in.states = p.states + from * r.words;
-        in.state_stride = r.words;
+        in.states = p.states + from * r.row_words();
+        in.state_stride = r.row_words();
         in.state_words = r.words;
+        in.numeric_words = r.numeric_words;
         in.task_ids = p.task_ids + from;
         if (history)
             in.history = history_of(r, p, from, form);
@@ -497,6 +502,96 @@ TEST(DeviceHistory, TheBuiltInHistoryCellsWithSharedStaticsEqualTheHost)
     }
 }
 
+/// Random preset options with history over the tables, philosophers (derived predicates), gripper and a numeric
+/// domain without numeric relations: the device runs each history as declarations and gives the bytes of the host's
+/// built-in history cells, for every nullary policy, with and without predicate virtual nodes, derived relations,
+/// equality, action relations, goal relations and history targets.
+TEST(DeviceHistory, RandomPresetOptionsDeclareTheHistoryWithTheBytesOfTheBuiltInCells)
+{
+    SKIP_WITHOUT_GPU();
+    const auto ctx = device_context();
+    cuda::Stream stream;
+    std::vector<rl::TaskTablePtr> all = tables();
+    all.push_back(rl::TaskTable::single(test::pddl_task("philosophers", "p03-phil4")));
+    all.push_back(rl::TaskTable::single(test::pddl_task("gripper", "p01")));
+    const auto counters = rl::TaskTable::single(test::pddl_task("counters", "p01"));
+    std::vector<HistoryRows> rows;
+    std::vector<std::unique_ptr<DeviceRows>> device_rows;
+    for (usize t = 0; t <= all.size(); ++t)
+    {
+        rows.push_back(make_rows(t < all.size() ? *all[t] : *counters, 6, 4, 61 + t));
+        device_rows.push_back(std::make_unique<DeviceRows>(ctx, stream, rows.back()));
+    }
+    const auto check = [&](const rl::TaskTablePtr& table, usize t, const encoding::FlatOptions& options)
+    {
+        const auto encoder = encoding::FlatEncoder::create(table, options);
+        ASSERT_TRUE(encoding::EncodingContext::for_device(encoder->context_ptr())->declares_history());
+        cuda::DeviceEncoder device(ctx, encoder);
+        const HistoryRows& r = rows[t];
+        const u64 n = r.size();
+        const std::vector<Form> forms = options.history_actions ? std::vector<Form>{{true, true}, {false, true}}
+                                                                : std::vector<Form>{{true, false}};
+        for (const Form& form : forms)
+        {
+            SCOPED_TRACE(testing::Message() << "literals " << form.literals);
+            const Reference host = host_reference(*encoder, host_input(r, 0, n, form));
+            const auto in = device_rows[t]->input(r, 0, n, form);
+            const DeviceResult exact = run_device(device, ctx, stream, in, shape_of(n, host.sizes));
+            expect_sizes(host.sizes, exact.sizes);
+            expect_same_arrays(*host.bundle, exact);
+            const DeviceResult roomy = run_device(device, ctx, stream, in, device.worst_case(n, r.steps));
+            expect_sizes(host.sizes, roomy.sizes);
+        }
+    };
+    std::mt19937_64 rng(7919);
+    constexpr encoding::Nullary k_nullary[] = {encoding::Nullary::Auxiliary, encoding::Nullary::Arity0,
+                                               encoding::Nullary::Omit};
+    constexpr encoding::DerivedRelations k_derived[] = {
+        encoding::DerivedRelations::All, encoding::DerivedRelations::Domain, encoding::DerivedRelations::None};
+    for (u32 round = 0; round < 48; ++round)
+    {
+        encoding::FlatOptions o;
+        o.history = true;
+        o.history_actions = rng() % 3 != 0;
+        o.history_order = rng() % 2 == 0;
+        if (rng() % 2)
+            o.history_max_steps = 1 + static_cast<u32>(rng() % 3);
+        if (rng() % 2)
+            o.targets.insert(encoding::TargetSource::History);
+        if (rng() % 3 == 0)
+            o.targets.insert(encoding::TargetSource::Goal);
+        else if (rng() % 2)
+            o.goal_derivations = {};
+        o.nullary = k_nullary[rng() % 3];
+        o.predicate_virtual_nodes = rng() % 3 == 0;
+        o.include_derived = k_derived[rng() % 3];
+        o.equality = rng() % 2 == 0;
+        o.include_actions = rng() % 4 == 0;
+        o.include_static = rng() % 5 != 0;
+        o.layout = rng() % 2 ? encoding::Layout::Graph : encoding::Layout::Relation;
+        o.index = rng() % 2 ? encoding::IndexType::I32 : encoding::IndexType::I64;
+        o.emit_counts = rng() % 10 < 7;
+        if (o.targets.empty() && rng() % 3 == 0)
+            o.entity_arrays = encoding::EntityArrays::Auto;
+        const usize t = rng() % all.size();
+        SCOPED_TRACE(testing::Message() << "round " << round << " table " << t);
+        check(all[t], t, o);
+    }
+    // a numeric domain without its numeric relations declares its history too
+    for (const bool actions : {false, true})
+    {
+        SCOPED_TRACE(testing::Message() << "counters, actions " << actions);
+        encoding::FlatOptions o;
+        o.include_numeric = false;
+        o.history = true;
+        o.history_actions = actions;
+        o.history_order = actions;
+        if (actions)
+            o.targets.insert(encoding::TargetSource::History);
+        check(counters, all.size(), o);
+    }
+}
+
 TEST(DeviceHistory, InvalidActionsAreInvalidInputAndTheCallRefusesActionsItCannotRead)
 {
     SKIP_WITHOUT_GPU();
@@ -693,6 +788,76 @@ TEST(DeviceRowStream, ACapturedAppendAndFlushOfHistoryStepsReadsTheRowsOfEachRep
     expect_same_arrays(*two.bundle, result);
     cuda::check(cudaGraphExecDestroy(executable), "destroy executable");
     cuda::check(cudaGraphDestroy(graph), "destroy graph");
+}
+
+/// A device encoder whose context declares the history follows its table as it grows: the refresh uploads the declared
+/// context of the grown table, which encodes the new instance's rows as the host does, and a graph captured before the
+/// refresh replays with the old generation.
+TEST(DeviceHistory, ARefreshDeclaresTheHistoryOfTheGrownTableAndAnOldReplayKeepsItsGeneration)
+{
+    SKIP_WITHOUT_GPU();
+    const auto ctx = device_context();
+    cuda::Stream stream;
+    const TaskPtr smedium = test::pddl_task("blocks", "smedium"), eight = test::pddl_task("blocks", "probBLOCKS-8-0");
+    const auto small = rl::TaskTable::create({smedium});
+    const auto grown = rl::TaskTable::create({smedium, eight});
+    const HistoryOptions& o = kOptionSets[1];
+    const auto before = encoding::FlatEncoder::create(small, options_of(o));
+    const auto after = encoding::FlatEncoder::create(grown, options_of(o));
+    const auto declared = encoding::EncodingContext::for_device(after->context_ptr());
+    ASSERT_TRUE(declared->declares_history());
+    ASSERT_TRUE(encoding::EncodingContext::for_device(before->context_ptr())->declares_history());
+    cuda::DeviceEncoder device(ctx, before);
+    const Form form{};
+
+    // an encode of the small table's rows, captured before the refresh
+    const HistoryRows old_rows = make_rows(*small, 12, 4, 71);
+    const DeviceRows old_device_rows(ctx, stream, old_rows);
+    const u64 n = old_rows.size();
+    const Reference old_host = host_reference(*before, host_input(old_rows, 0, n, form));
+    const cuda::BatchShape shape = shape_of(n, old_host.sizes);
+    const cuda::OutputLayout layout = device.output_layout(shape);
+    cuda::DeviceBuffer block(ctx, layout.bytes, stream);
+    const cuda::DeviceOutput out = cuda::output_of(layout, shape, block.data());
+    const cuda::EncodingAcquisition old_context = device.context().acquire(stream);
+    const u64 bytes = device.scratch_bytes(old_context, shape);
+    cuda::DeviceBuffer scratch(ctx, std::max<u64>(bytes, 256), stream);
+    const auto in = old_device_rows.input(old_rows, 0, n, form);
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t executable = nullptr;
+    cuda::check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "begin capture");
+    device.encode(old_context, stream, scratch.data(), scratch.size(), shape, in, out);
+    cuda::check(cudaStreamEndCapture(stream, &graph), "end capture");
+    cuda::check(cudaGraphInstantiate(&executable, graph, 0), "instantiate");
+
+    EXPECT_TRUE(device.refresh(after, stream));
+    EXPECT_EQ(device.context().generation(), 2u);
+    EXPECT_EQ(device.context().num_instances(), 2u);
+    const rl::ArrayBundle& arrays = declared->arrays();
+    EXPECT_TRUE(device.context().download(stream) ==
+                std::vector<std::byte>(arrays.block(), arrays.block() + arrays.bytes()));
+    // the old graph replays with its generation
+    cuda::check(cudaMemsetAsync(block.data(), 0, block.size(), stream), "clear the output");
+    cuda::check(cudaGraphLaunch(executable, stream), "replay");
+    const DeviceResult replayed = download(stream, layout, block);
+    expect_sizes(old_host.sizes, replayed.sizes);
+    expect_same_arrays(*old_host.bundle, replayed);
+    cuda::check(cudaGraphExecDestroy(executable), "destroy executable");
+    cuda::check(cudaGraphDestroy(graph), "destroy graph");
+
+    // the rows of both instances with the new generation
+    const HistoryRows rows = make_rows(*grown, 8, 4, 73);
+    const DeviceRows device_rows(ctx, stream, rows);
+    const u64 m = rows.size();
+    for (const Form& f : forms_of(o))
+    {
+        SCOPED_TRACE(testing::Message() << "literals " << f.literals << " actions " << f.actions);
+        const Reference host = host_reference(*after, host_input(rows, 0, m, f));
+        const DeviceResult result =
+            run_device(device, ctx, stream, device_rows.input(rows, 0, m, f), shape_of(m, host.sizes));
+        expect_sizes(host.sizes, result.sizes);
+        expect_same_arrays(*host.bundle, result);
+    }
 }
 
 // ------------------------------------------------------------------------------------------------ device collation

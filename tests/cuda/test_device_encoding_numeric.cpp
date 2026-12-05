@@ -120,7 +120,9 @@ TEST(DeviceEncodingNumeric, AllArraysMatchHostForBothStoragesLayoutsAndWidths)
                     }
                     const auto expected = host->encode(host_input);
                     if (history)
+                    {
                         ASSERT_EQ(expected->find("history_entity")->elements(), G * steps);
+                    }
                     cuda::DeviceEncoder encoder(context, host);
                     const auto shape = encoder.worst_case(rows.size(), history ? steps : 0);
                     encoder.reserve(shape, stream);
