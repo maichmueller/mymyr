@@ -391,6 +391,15 @@ private:
     [[nodiscard]] Allocation allocate(u64 graphs, u64 entities, u64 args, u64 targets, u64 history, u64 numeric,
                                       u64 nodes, u64 edges, const StaticShape& statics,
                                       std::span<const u64> collections = {}) const;
+    /// Throws std::invalid_argument unless `out` has every array of the schema that a batch of `sizes` (with `numeric`
+    /// numeric tuples, the static blocks `statics` and `collection_sizes` entities of each collection of a custom
+    /// schema) writes, and no other.
+    void check_buffers(const FlatBuffers& out, const FlatSizes& sizes, u64 numeric, const StaticSizes& statics,
+                       std::span<const u64> collection_sizes) const;
+    /// Throws std::overflow_error for the first size of a batch of `graphs` graphs (`sizes`, `extra`) that does not fit
+    /// the index type.
+    void throw_index_overflow(u64 graphs, const FlatSizes& sizes, const StaticSizes& statics,
+                              std::span<const u64> collections) const;
     /// count() and fill() for a horizon schema (horizon.cpp).
     [[nodiscard]] FlatSizes count_horizon(const EncodeInput& in, ThreadPool& pool, EncodeScratch& scratch) const;
     void fill_horizon(const EncodeInput& in, const FlatSizes& sizes, const FlatBuffers& out, ThreadPool& pool,

@@ -4,6 +4,7 @@
 #include "encode_range.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <memory>
 #include <type_traits>
 #include <vector>
@@ -770,4 +771,248 @@ void fill_lean_range(const FlatPass& p, const FlatBuffers& b, const CollectionOu
 
 template void fill_lean_range<i32>(const FlatPass&, const FlatBuffers&, const CollectionOut<i32>*, u32);
 template void fill_lean_range<i64>(const FlatPass&, const FlatBuffers&, const CollectionOut<i64>*, u32);
+
+// ------------------------------------------------------------------------------------------------ one graph
+
+bool LeanSingle::applies(const EncodingContext& context, const EncodeInput& in) noexcept
+{
+    const rl::StateBatchView& states = in.states;
+    const LeanProgram* lean = context.lean_program();
+    if (!lean || states.rows != 1 || !states.data || states.numeric_words != 0 || context.table().numeric_words() != 0 ||
+        (states.stride != 0 && states.stride < states.words))
+        return false;
+    if (in.derived ? in.derived_stride < context.max_derived_words() : context.max_derived_words() != 0)
+        return false;
+    if (in.goal_pos || in.goal_neg || in.goal_derived_pos || in.goal_derived_neg || in.goal_constants.rows ||
+        in.subgoal_constants.rows || in.subgoals.layers != 0 || in.history.masks.layers != 0 || in.history.count ||
+        in.history.action_schema || in.actions || in.slot_map || in.slot_maps || in.horizon.graphs != 0 ||
+        in.horizon.node_offsets || in.horizon.nodes.rows != 0)
+        return false;
+    const EncodingSchema& schema = context.schema();
+    if (context.history_blocks() || schema.has_horizon() || schema.emits_simple() || !schema.emits_relations())
+        return false;
+    const SpecProgram& program = *context.program();
+    return program.inputs.size() <= k_inputs && program.collections.size() <= k_collections;
+}
+
+LeanSingle::LeanSingle(const EncodingContext& context, const EncodeInput& in, EncodeScratch::Impl& s)
+    : m_context(context), m_in(in), m_s(s), m_lean(*context.lean_program())
+{
+    s.counted = false;
+    bind_inputs(context, in, s);
+    const SpecCall& call = s.call;
+    u64 items[k_inputs];
+    for (u32 k = 0; k < call.num_inputs; ++k)
+        items[k] = std::min<u64>(call.inputs[k].extent, call.inputs[k].keep_last);
+    context.check_counters(0, 0, 0, {items, call.num_inputs});
+    m_num_collections = call.num_collections;
+}
+
+bool LeanSingle::count()
+{
+    const SpecCall& call = m_s.call;
+    const ContextView& view = m_context.view();
+    const i32 id = m_in.task_ids ? m_in.task_ids[0] : 0;
+    if (id < 0 || static_cast<u32>(id) >= view.num_instances)
+        return false;
+    m_instance = static_cast<u32>(id);
+    m_v = instance_view(view, m_instance);
+    const InstanceView& v = m_v;
+    if (m_in.states.words < v.words)
+        return false;
+    m_atoms = m_in.states.data;
+    m_derived = m_lean.derived[m_instance] ? m_in.derived : nullptr;
+    if (any_bit_from(m_atoms, v.words, v.fluent_slots) ||
+        (m_derived && any_bit_from(m_derived, v.derived_words, v.derived_slots)))
+        return false;
+    // the inputs: their word sources and items, each checked as input_fault does
+    const u64* zeros = m_lean.zeros.data();
+    m_sources[k_words_fluent] = m_atoms;
+    m_sources[k_words_derived] = m_derived ? m_derived : zeros;
+    bool live = false;
+    for (u32 k = 0; k < call.num_inputs; ++k)
+    {
+        const InputView& in = call.inputs[k];
+        m_sources[k_words_input + k] = zeros;
+        m_items[k] = 0;
+        if (in.kind == k_input_words)
+        {
+            if (!in.words)
+                continue;
+            if (in.extent < v.words || any_bit_from(in.words, v.words, v.fluent_slots))
+                return false;
+            m_sources[k_words_input + k] = in.words;
+            continue;
+        }
+        if (!in.count)
+        {
+            const u32 n = input_items(in, 0);
+            m_items[k] = in.kind == k_input_rows ? n : std::min(n, in.keep_last);
+            live = live || n != 0u;
+            continue;
+        }
+        const i32 count = in.count[0];
+        if (count < 0 || static_cast<u64>(count) > in.extent)
+            return false;
+        if (in.kind == k_input_rows)
+        {
+            const u64 n = static_cast<u64>(count) * in.arity;
+            u32 largest = 0;  // a negative id reads as a large one
+            for (u64 j = 0; j < n; ++j)
+                largest = std::max(largest, static_cast<u32>(in.objects[j]));
+            if (n != 0u && largest >= v.num_objects)
+                return false;
+            m_items[k] = static_cast<u32>(count);
+        }
+        else
+        {
+            u64 row = 0;
+            u32 column = 0;
+            if (input_fault(in, v, 0, row, column) != InputFault::Valid)
+                return false;
+            m_items[k] = std::min(static_cast<u32>(count), in.keep_last);
+        }
+        live = live || count != 0;
+    }
+    // the cells, the collections and the sizes
+    const u32 first = m_lean.first[m_instance], cells = m_lean.first[m_instance + 1] - first;
+    m_present = live || !call.input_driven;
+    u64 tuples = 0, args = 0, entities = 0;
+    for (u32 k = 0; k < m_num_collections; ++k)
+        m_collection_sizes[k] = 0;
+    if (m_present)
+    {
+        if (cells <= k_counts)
+            m_counts = m_local;
+        else
+        {
+            m_s.single_counts.resize(cells);
+            m_counts = m_s.single_counts.data();
+        }
+        const LeanGraph x{m_sources, m_items, &v, &call, 0, m_atoms, m_derived, 0, nullptr};
+        const LeanCell* c = m_lean.cells.data() + first;
+        for (u32 i = 0; i < cells; ++i)
+        {
+            const u32 n = c[i].count(c[i], x);
+            m_counts[i] = n;
+            tuples += n;
+            args += static_cast<u64>(n) * c[i].arity;
+        }
+        for (u32 k = 0; k < m_num_collections; ++k)
+        {
+            m_collection_sizes[k] = m_items[call.collections[k].input];
+            entities += m_collection_sizes[k];
+        }
+    }
+    m_sizes = FlatSizes{};
+    m_sizes.entities = v.num_objects + entities;
+    m_sizes.tuples = tuples;
+    m_sizes.args = args;
+    const u64 limit = m_context.schema().options().index == IndexType::I64
+                          ? static_cast<u64>(std::numeric_limits<i64>::max())
+                          : static_cast<u64>(std::numeric_limits<i32>::max());
+    if (m_sizes.entities > limit || tuples > limit || args > limit || u64{view.num_relations} + 1 > limit)
+        m_sizes.overflow |= k_overflow_index;
+    return true;
+}
+
+template<class I>
+void LeanSingle::fill(const FlatBuffers& b) const
+{
+    const SpecCall& call = m_s.call;
+    const InstanceView& v = m_v;
+    const u32 R = static_cast<u32>(m_context.schema().num_relations());
+    I* relation_counts = static_cast<I*>(b.relation_counts);
+    I* offsets = static_cast<I*>(b.relation_offsets);
+    I* arg_offsets = static_cast<I*>(b.relation_arg_offsets);
+    I* relation_args = static_cast<I*>(b.relation_args);
+    I* entity_ref = static_cast<I*>(b.entity_ref);
+    static_cast<I*>(b.entity_offsets)[0] = static_cast<I>(0);
+    static_cast<I*>(b.entity_offsets)[1] = static_cast<I>(m_sizes.entities);
+    b.task_ids[0] = m_in.task_ids ? m_in.task_ids[0] : 0;
+    static_cast<I*>(b.num_objects)[0] = static_cast<I>(v.num_objects);
+    if (b.entity_role)
+    {
+        std::fill_n(b.entity_role, v.num_objects, static_cast<u8>(k_role_object));
+        for (u32 o = 0; o < v.num_objects; ++o)
+            entity_ref[o] = static_cast<I>(o);
+    }
+    // the collections: per collection its offsets, entities and fields, after the objects
+    u64 collection_base[k_collections];
+    u64 base = v.num_objects;
+    for (u32 k = 0; k < m_num_collections; ++k)
+    {
+        const CollectionView& collection = call.collections[k];
+        const CollectionBuffers& c = b.collections[k];
+        const u32 used = static_cast<u32>(m_collection_sizes[k]);
+        collection_base[k] = base;
+        static_cast<I*>(c.offsets)[0] = static_cast<I>(0);
+        static_cast<I*>(c.offsets)[1] = static_cast<I>(used);
+        if (used == 0)
+            continue;
+        const InputView& in = call.inputs[collection.input];
+        const SequenceWindow w{used, input_items(in, 0) - used};
+        if (b.entity_role)
+        {
+            std::fill_n(b.entity_role + base, used, static_cast<u8>(collection.role));
+            for (u32 j = 0; j < used; ++j)
+                entity_ref[base + j] = static_cast<I>(w.start + j);
+        }
+        I* entity = static_cast<I*>(c.entity);
+        for (u32 j = 0; j < used; ++j)
+            entity[j] = static_cast<I>(base + j);
+        const ItemRun run = item_run(in, 0, w);
+        for (u32 field = 0; field < collection.num_fields; ++field)
+        {
+            const i32* items = in.fields[collection.fields[field]];
+            i32* dst = c.fields[field];
+            std::copy_n(items + run.first, run.wrap, dst);
+            std::copy_n(items, used - run.wrap, dst + run.wrap);
+        }
+        base += used;
+    }
+    // the cells in relation order, the segments between them empty
+    u32 r = 0;
+    u64 tuples = 0, args = 0;
+    const auto gap = [&](u32 relation)
+    {
+        for (; r < relation; ++r)
+        {
+            offsets[r] = static_cast<I>(tuples);
+            arg_offsets[r] = static_cast<I>(args);
+            if (relation_counts)
+                relation_counts[r] = static_cast<I>(0);
+        }
+    };
+    if (m_present)
+    {
+        const LeanGraph x{m_sources, m_items, &v, &call, 0, m_atoms, m_derived, 0, collection_base};
+        const u32 first = m_lean.first[m_instance], cells = m_lean.first[m_instance + 1] - first;
+        const LeanCell* c = m_lean.cells.data() + first;
+        for (u32 i = 0; i < cells; ++i)
+        {
+            const u32 n = m_counts[i];
+            if (n == 0u)
+                continue;
+            gap(c[i].relation);
+            offsets[r] = static_cast<I>(tuples);
+            arg_offsets[r] = static_cast<I>(args);
+            if (relation_counts)
+                relation_counts[r] = static_cast<I>(n);
+            if constexpr (std::is_same_v<I, i32>)
+                c[i].fill32(c[i], x, n, relation_args + args);
+            else
+                c[i].fill64(c[i], x, n, relation_args + args);
+            tuples += n;
+            args += static_cast<u64>(n) * c[i].arity;
+            r = c[i].relation + 1u;
+        }
+    }
+    gap(R);
+    offsets[R] = static_cast<I>(tuples);
+    arg_offsets[R] = static_cast<I>(args);
+}
+
+template void LeanSingle::fill<i32>(const FlatBuffers&) const;
+template void LeanSingle::fill<i64>(const FlatBuffers&) const;
 }  // namespace mymyr::encoding::detail

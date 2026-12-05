@@ -4,7 +4,8 @@
 // objects, each custom cell of each instance is resolved once, when the context is built, into the routines that count
 // and write its tuples, instantiated for the cell's shape (its operator, the identity layout of its objects) with its
 // constants (word range and edge masks, rows, offsets) at hand. The lean passes (encode_lean.cpp) call them once per
-// cell and graph; a cell of any other shape runs the shared rules of detail/relations.hpp. Not part of the interface.
+// cell and graph, and so does a call of one graph without the passes (LeanSingle, encode_range.hpp); a cell of any
+// other shape runs the shared rules of detail/relations.hpp. Not part of the interface.
 
 #include "mymyr/encoding/detail/relations.hpp"
 

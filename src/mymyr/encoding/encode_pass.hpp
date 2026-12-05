@@ -196,6 +196,7 @@ struct EncodeScratch::Impl
     std::vector<detail::InputView> inputs;
     detail::SpecCall call{};
     std::vector<u64> collection_sizes;
+    std::vector<u32> single_counts;  // the cell counts of a call of one graph (detail::LeanSingle) that has many cells
 };
 
 namespace detail

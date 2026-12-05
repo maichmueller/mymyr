@@ -637,22 +637,11 @@ FlatSizes FlatEncoder::count(const EncodeInput& in, ThreadPool& pool, EncodeScra
     return sizes;
 }
 
-void FlatEncoder::fill(const EncodeInput& in, const FlatSizes& sizes, const FlatBuffers& out, ThreadPool& pool,
-                       EncodeScratch& scratch) const
+void FlatEncoder::check_buffers(const FlatBuffers& out, const FlatSizes& sizes, u64 numeric, const StaticSizes& statics,
+                                std::span<const u64> collection_sizes) const
 {
-    Scratch& s = scratch.impl();
-    if (!s.counted || !same_input(s.counted_input, in) || s.sizes.entities != sizes.entities ||
-        s.sizes.tuples != sizes.tuples || s.sizes.args != sizes.args || s.sizes.targets != sizes.targets ||
-        s.sizes.history != sizes.history)
-        invalid("fill needs the scratch and the sizes of count() on the same input");
-    if (sizes.overflow != 0)
-        invalid("the batch does not fit: its sizes overflow");
-    const u32 members = static_cast<u32>(s.members.size());
-    if (pool.size() < members)
-        invalid("fill needs the thread pool of count()");
     const EncodingSchema& schema = *m_schema;
     const FlatOptions& options = schema.options();
-    const u64 graphs = graphs_of(in);
     const bool relations = schema.emits_relations();
     if (!out.task_ids || !out.num_objects || !out.entity_offsets)
         invalid("a destination array of the batch is null");
@@ -698,7 +687,7 @@ void FlatEncoder::fill(const EncodeInput& in, const FlatSizes& sizes, const Flat
         (sizes.history > 0 && (!out.history_entity || !out.history_dt)))
         invalid(schema.has_history() ? "a history array is null, the schema stores them"
                                      : "the history arrays must be null, the schema has no history");
-    if (schema.stores_numeric_values() ? (s.numeric_total > 0 && !out.numeric_values) : out.numeric_values != nullptr)
+    if (schema.stores_numeric_values() ? (numeric > 0 && !out.numeric_values) : out.numeric_values != nullptr)
         invalid(schema.stores_numeric_values() ? "numeric_values is null, the batch has numeric tuples"
                                                : "numeric_values must be null, the schema does not store it");
     if (schema.stores_node_value() ? (sizes.entities + sizes.tuples > 0 && !out.node_value) : out.node_value != nullptr)
@@ -707,7 +696,6 @@ void FlatEncoder::fill(const EncodeInput& in, const FlatSizes& sizes, const Flat
     const bool shared = schema.shared_statics();
     if (shared)
     {
-        const StaticSizes& statics = s.static_sizes;
         if (!out.static_offsets || !out.static_arg_offsets || (statics.instances > 0 && !out.static_task_ids) ||
             (statics.args > 0 && !out.static_args) || (!schema.static_relations().empty() && !out.static_relations))
             invalid("a static block array is null, the schema shares its statics");
@@ -715,7 +703,7 @@ void FlatEncoder::fill(const EncodeInput& in, const FlatSizes& sizes, const Flat
     else if (out.static_task_ids || out.static_offsets || out.static_arg_offsets || out.static_args ||
              out.static_relations)
         invalid("the static block arrays must be null, the schema repeats its statics");
-    const u32 num_collections = schema.custom() ? s.call.num_collections : 0;
+    const u32 num_collections = static_cast<u32>(collection_sizes.size());
     if (num_collections == 0 ? out.collections != nullptr : out.collections == nullptr)
         invalid(num_collections == 0 ? "the collection arrays must be null, the schema has no collections"
                                      : "the collection arrays are null, the schema's definition has collections");
@@ -725,7 +713,7 @@ void FlatEncoder::fill(const EncodeInput& in, const FlatSizes& sizes, const Flat
         const SpecProgram::Collection& collection = schema.spec()->collections[k];
         if (!c.offsets)
             invalid("the offsets of the collection '" + collection.name + "' are null");
-        if (s.collection_sizes[k] == 0)
+        if (collection_sizes[k] == 0)
             continue;
         if (!c.entity || (!collection.fields.empty() && !c.fields))
             invalid("an array of the collection '" + collection.name + "' is null, the batch has its entities");
@@ -734,6 +722,28 @@ void FlatEncoder::fill(const EncodeInput& in, const FlatSizes& sizes, const Flat
                 invalid("the field '" + field.name + "' of the collection '" + collection.name +
                         "' is null, the batch has its entities");
     }
+}
+
+void FlatEncoder::fill(const EncodeInput& in, const FlatSizes& sizes, const FlatBuffers& out, ThreadPool& pool,
+                       EncodeScratch& scratch) const
+{
+    Scratch& s = scratch.impl();
+    if (!s.counted || !same_input(s.counted_input, in) || s.sizes.entities != sizes.entities ||
+        s.sizes.tuples != sizes.tuples || s.sizes.args != sizes.args || s.sizes.targets != sizes.targets ||
+        s.sizes.history != sizes.history)
+        invalid("fill needs the scratch and the sizes of count() on the same input");
+    if (sizes.overflow != 0)
+        invalid("the batch does not fit: its sizes overflow");
+    const u32 members = static_cast<u32>(s.members.size());
+    if (pool.size() < members)
+        invalid("fill needs the thread pool of count()");
+    const EncodingSchema& schema = *m_schema;
+    const FlatOptions& options = schema.options();
+    const u64 graphs = graphs_of(in);
+    const bool relations = schema.emits_relations();
+    check_buffers(out, sizes, s.numeric_total, s.static_sizes, s.collection_sizes);
+    const bool shared = schema.shared_statics();
+    const u32 num_collections = static_cast<u32>(s.collection_sizes.size());
     const u64 cells = graphs * schema.num_relations();
     // an encoding without the relation arrays writes its tuples into scratch, from which the Simple graph is built
     FlatBuffers work = out;
@@ -828,6 +838,34 @@ FlatSizes FlatEncoder::encode_into(const EncodeInput& in, const BatchShape& capa
     check_collection_capacities(*m_schema, collection_capacities);
     if (graphs_of(in) > capacities.graphs)
         invalid("the batch has more graphs than the output capacity");
+    if (detail::LeanSingle::applies(*m_context, in))
+    {
+        detail::LeanSingle one(*m_context, in, scratch.impl());
+        if (one.count())
+        {
+            FlatSizes sizes = one.sizes();
+            if (extra)
+            {
+                extra->numeric = 0;
+                extra->statics = {};
+                extra->collections.assign(one.collections().begin(), one.collections().end());
+            }
+            if (sizes.entities > capacities.entities || sizes.args > capacities.args)
+                sizes.overflow |= k_overflow_capacity;
+            for (usize k = 0; k < one.collections().size(); ++k)
+                if (one.collections()[k] > collection_capacities[k])
+                    sizes.overflow |= k_overflow_capacity;
+            if (!sizes.overflowed())
+            {
+                check_buffers(out, sizes, 0, {}, one.collections());
+                if (m_schema->options().index == IndexType::I64)
+                    one.fill<i64>(out);
+                else
+                    one.fill<i32>(out);
+            }
+            return sizes;
+        }
+    }
     ExtraSizes own;
     ExtraSizes& true_extra = extra ? *extra : own;
     FlatSizes sizes = count(in, pool, scratch, &true_extra);
@@ -1020,36 +1058,62 @@ FlatEncoder::Allocation FlatEncoder::allocate(u64 graphs, u64 entities, u64 args
     return allocation;
 }
 
+void FlatEncoder::throw_index_overflow(u64 graphs, const FlatSizes& sizes, const StaticSizes& statics,
+                                       std::span<const u64> collections) const
+{
+    const IndexType index = m_schema->options().index;
+    const u64 R = m_schema->num_relations();
+    detail::check_index_range(sizes.entities, index, "entities");
+    detail::check_index_range(sizes.tuples, index, "tuples");
+    detail::check_index_range(sizes.args, index, "tuple arguments");
+    detail::check_index_range(sizes.targets, index, "targets");
+    detail::check_index_range(sizes.history, index, "history steps");
+    detail::check_index_range(graphs * R + 1, index, "relation cells");
+    detail::check_index_range(graphs + 1, index, "graphs");
+    if (m_schema->emits_simple())
+    {
+        detail::check_index_range(sizes.entities + sizes.tuples, index, "nodes");
+        detail::check_index_range(2 * sizes.args, index, "edges");
+    }
+    detail::check_index_range(statics.tuples, index, "static tuples");
+    detail::check_index_range(statics.args, index, "static tuple arguments");
+    detail::check_index_range(statics.instances * m_schema->static_relations().size() + 1, index,
+                              "static block cells");
+    for (const u64 size : collections)
+        detail::check_index_range(size, index, "collection entities");
+}
+
 std::shared_ptr<const rl::ArrayBundle> FlatEncoder::encode(const EncodeInput& in, ThreadPool& pool,
                                                            EncodeScratch& scratch) const
 {
+    if (detail::LeanSingle::applies(*m_context, in))
+    {
+        detail::LeanSingle one(*m_context, in, scratch.impl());
+        if (one.count())
+        {
+            const FlatSizes& sizes = one.sizes();
+            if (sizes.overflow & k_overflow_index)
+                throw_index_overflow(1, sizes, {}, one.collections());
+            Allocation allocation = allocate(1, sizes.entities, sizes.args, 0, 0, 0, sizes.entities + sizes.tuples,
+                                             2 * sizes.args, {}, one.collections());
+            if (m_schema->options().index == IndexType::I64)
+                one.fill<i64>(allocation.buffers);
+            else
+                one.fill<i32>(allocation.buffers);
+            if (allocation.size_words)
+            {
+                ExtraSizes extra;
+                extra.collections.assign(one.collections().begin(), one.collections().end());
+                write_size_words(allocation.size_words, sizes, extra);
+            }
+            return std::move(allocation.bundle);
+        }
+    }
     ExtraSizes extra;
     const FlatSizes sizes = count(in, pool, scratch, &extra);
     const StaticSizes& statics = extra.statics;
     if (sizes.overflow & k_overflow_index)
-    {
-        const IndexType index = m_schema->options().index;
-        const u64 graphs = graphs_of(in);
-        const u64 R = m_schema->num_relations();
-        detail::check_index_range(sizes.entities, index, "entities");
-        detail::check_index_range(sizes.tuples, index, "tuples");
-        detail::check_index_range(sizes.args, index, "tuple arguments");
-        detail::check_index_range(sizes.targets, index, "targets");
-        detail::check_index_range(sizes.history, index, "history steps");
-        detail::check_index_range(graphs * R + 1, index, "relation cells");
-        detail::check_index_range(graphs + 1, index, "graphs");
-        if (m_schema->emits_simple())
-        {
-            detail::check_index_range(sizes.entities + sizes.tuples, index, "nodes");
-            detail::check_index_range(2 * sizes.args, index, "edges");
-        }
-        detail::check_index_range(statics.tuples, index, "static tuples");
-        detail::check_index_range(statics.args, index, "static tuple arguments");
-        detail::check_index_range(statics.instances * m_schema->static_relations().size() + 1, index,
-                                  "static block cells");
-        for (const u64 size : extra.collections)
-            detail::check_index_range(size, index, "collection entities");
-    }
+        throw_index_overflow(graphs_of(in), sizes, statics, extra.collections);
     Allocation allocation = allocate(graphs_of(in), sizes.entities, sizes.args, sizes.targets, sizes.history,
                                      extra.numeric, sizes.entities + sizes.tuples, 2 * sizes.args,
                                      {statics.instances, statics.args}, extra.collections);
@@ -1138,6 +1202,39 @@ std::shared_ptr<const rl::ArrayBundle> FlatEncoder::encode_capacity(const Encode
     check_collection_capacities(*m_schema, collection_capacities);
     if (graphs_of(in) > capacities.graphs)
         invalid("the batch has more graphs than the output capacity");
+    if (detail::LeanSingle::applies(*m_context, in))
+    {
+        detail::LeanSingle one(*m_context, in, scratch.impl());
+        if (one.count())
+        {
+            sizes = one.sizes();
+            ExtraSizes true_extra;
+            true_extra.collections.assign(one.collections().begin(), one.collections().end());
+            if (extra)
+                *extra = true_extra;
+            if (exceeds_capacity(*m_schema, sizes, true_extra, capacities, nullptr, collection_capacities))
+                sizes.overflow |= k_overflow_capacity;
+            Allocation allocation = allocate(1, capacities.entities, capacities.args, capacities.targets,
+                                             capacities.history, capacities.numeric,
+                                             simple_node_capacity(1, capacities, m_schema->argumentless_relations()),
+                                             2 * capacities.args, {}, collection_capacities);
+            const std::shared_ptr<rl::ArrayBundle>& bundle = allocation.bundle;
+            if (!sizes.overflowed())
+            {
+                if (m_schema->options().index == IndexType::I64)
+                    one.fill<i64>(allocation.buffers);
+                else
+                    one.fill<i32>(allocation.buffers);
+                clear_capacity_tails(allocation.buffers, sizes, true_extra, 1, capacities, {}, collection_capacities);
+            }
+            else
+                for (const rl::ArrayInfo& info : bundle->arrays())
+                    std::memset(bundle->mutable_data(info), 0, info.elements() * rl::dtype_bytes(info.dtype));
+            if (allocation.size_words)
+                write_size_words(allocation.size_words, sizes, true_extra);
+            return bundle;
+        }
+    }
     ExtraSizes true_extra;
     sizes = count(in, pool, scratch, &true_extra);
     if (extra)

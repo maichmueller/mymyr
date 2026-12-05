@@ -338,6 +338,196 @@ TEST(EncodingRelations, OneLessUnitOfEachCapacityIsACapacityOverflowWithTheTrueS
                    "1 collections, 0 collection capacities");
 }
 
+/// Row g of the worked rows alone: a call of one graph with its state, task id and inputs.
+struct OneRow
+{
+    InputArrays inputs[3];
+    const i32* fields[1] = {nullptr};
+    EncodeInput in;
+};
+
+void make_one_row(const WorkedRows& w, u64 g, bool ring, OneRow& one)
+{
+    const u64 words = w.rows.words;
+    for (u32 k = 0; k < 3; ++k)
+        one.inputs[k] = w.inputs[k];
+    one.inputs[0].count += g;
+    one.inputs[0].objects += g * 3 * 2;
+    one.inputs[1].words += g * words;
+    one.inputs[2].count += g;
+    one.fields[0] = (ring ? w.ring_dt.data() : w.dt.data()) + g * 6;
+    one.inputs[2].fields = one.fields;
+    if (ring)
+        one.inputs[2].head += g;
+    one.in = input_of(w);
+    one.in.states = {w.rows.data.data() + g * words, 1, w.rows.words, words, 0};
+    one.in.task_ids = w.rows.task_ids.data() + g;
+    one.in.inputs = one.inputs;
+}
+
+/// Zeroed arrays with the names and sizes of the arrays of `like` (but `sizes`), and the buffers over them.
+struct Arrays
+{
+    std::map<std::string, std::vector<std::byte>> bytes;
+    std::vector<i32*> fields;
+    CollectionBuffers collection;
+    FlatBuffers out;
+
+    explicit Arrays(const rl::ArrayBundle& like)
+    {
+        for (const rl::ArrayInfo& info : like.arrays())
+            if (info.name != "sizes")
+                bytes[info.name.str()].assign(info.elements() * rl::dtype_bytes(info.dtype) + 8, std::byte{0});
+        out.task_ids = at<i32>("task_ids");
+        out.num_objects = at<void>("num_objects");
+        out.entity_offsets = at<void>("entity_offsets");
+        out.entity_role = at<u8>("entity_role");
+        out.entity_ref = at<void>("entity_ref");
+        out.relation_counts = at<void>("relation_counts");
+        out.relation_offsets = at<void>("relation_offsets");
+        out.relation_arg_offsets = at<void>("relation_arg_offsets");
+        out.relation_args = at<void>("relation_args");
+        fields.push_back(at<i32>("step_dt"));
+        collection = {at<void>("step_offsets"), at<void>("step_entity"), fields.data()};
+        out.collections = &collection;
+    }
+    template<class T>
+    T* at(const std::string& name)
+    {
+        return bytes.contains(name) ? reinterpret_cast<T*>(bytes[name].data()) : nullptr;
+    }
+    /// Whether every array holds the bytes of the same array of `b`.
+    void expect_bytes_of(const rl::ArrayBundle& b, const std::string& what) const
+    {
+        for (const rl::ArrayInfo& info : b.arrays())
+            if (info.name != "sizes")
+            {
+                const auto* expected = static_cast<const std::byte*>(b.data(info));
+                const std::vector<std::byte>& got = bytes.at(info.name.str());
+                EXPECT_TRUE(std::equal(expected, expected + info.elements() * rl::dtype_bytes(info.dtype), got.begin()))
+                    << what << ": " << info.name;
+            }
+    }
+};
+
+TEST(EncodingRelations, ACallOfOneGraphWritesTheBytesOfTheTwoPassesInEveryCallForm)
+{
+    const auto table = eight_blocks();
+    const Worked def = worked_definition();
+    for (const Layout layout : {Layout::Graph, Layout::Relation})
+        for (const IndexType index : {IndexType::I32, IndexType::I64})
+        {
+            PhysicalOptions physical;
+            physical.layout = layout;
+            physical.index = index;
+            const auto encoder = FlatEncoder::create(table, def.spec, physical);
+            for (const bool ring : {false, true})
+            {
+                WorkedRows w;
+                make_worked_rows(*table, w, ring);
+                const auto batch = decode(*encoder->encode(input_of(w)), encoder->schema());
+                for (u64 g = 0; g < 3; ++g)
+                {
+                    const std::string what = std::string(layout == Layout::Graph ? "graph" : "relation") +
+                                             (index == IndexType::I64 ? " int64" : " int32") +
+                                             (ring ? " ring" : "") + " row " + std::to_string(g);
+                    OneRow one;
+                    make_one_row(w, g, ring, one);
+                    ThreadPool pool(1);
+                    EncodeScratch scratch;
+                    // the call of one graph, and the two passes (count, then fill) of the same row
+                    const auto exact = encoder->encode(one.in, pool, scratch);
+                    EXPECT_EQ(decode(*exact, encoder->schema())[0], batch[g]) << what;
+                    ExtraSizes extra;
+                    const FlatSizes counted = encoder->count(one.in, pool, scratch, &extra);
+                    Arrays passes(*exact);
+                    encoder->fill(one.in, counted, passes.out, pool, scratch);
+                    passes.expect_bytes_of(*exact, what + " encode");
+                    const u64* words = data_of<u64>(*exact, "sizes");
+                    EXPECT_EQ(words[0], counted.entities) << what;
+                    EXPECT_EQ(words[1], counted.tuples) << what;
+                    EXPECT_EQ(words[2], counted.args) << what;
+                    EXPECT_EQ(words[6], extra.collections[0]) << what;
+                    // the capacity forms with room to spare, against the passes into arrays of the same capacities
+                    const BatchShape caps{1, counted.entities + 3, counted.args + 5, 0, 0, 0};
+                    const std::vector<u64> steps{extra.collections[0] + 2};
+                    FlatSizes sizes;
+                    ExtraSizes capacity_extra;
+                    const auto capacity =
+                        encoder->encode_capacity(one.in, caps, pool, scratch, sizes, nullptr, &capacity_extra, steps);
+                    EXPECT_EQ(sizes.overflow, 0u) << what;
+                    EXPECT_EQ(sizes.args, counted.args) << what;
+                    EXPECT_EQ(capacity_extra.collections, extra.collections) << what;
+                    (void)encoder->count(one.in, pool, scratch);
+                    Arrays capacity_passes(*capacity);
+                    encoder->fill(one.in, counted, capacity_passes.out, pool, scratch);
+                    capacity_passes.expect_bytes_of(*capacity, what + " encode_capacity");
+                    Arrays into(*capacity);
+                    ExtraSizes into_extra;
+                    const FlatSizes put =
+                        encoder->encode_into(one.in, caps, into.out, pool, scratch, nullptr, &into_extra, steps);
+                    EXPECT_EQ(put.overflow, 0u) << what;
+                    EXPECT_EQ(put.entities, counted.entities) << what;
+                    EXPECT_EQ(into_extra.collections, extra.collections) << what;
+                    into.expect_bytes_of(*capacity, what + " encode_into");
+                    // one unit less of each capacity: the true sizes, and nothing written
+                    for (u32 unit = 0; unit < 3; ++unit)
+                    {
+                        BatchShape less{1, counted.entities, counted.args, 0, 0, 0};
+                        std::vector<u64> less_steps = extra.collections;
+                        if (unit == 0)
+                            --less.entities;
+                        else if (unit == 1 && counted.args != 0)
+                            --less.args;
+                        else if (unit == 2 && less_steps[0] != 0)
+                            --less_steps[0];
+                        else
+                            continue;
+                        Arrays untouched(*capacity);
+                        const FlatSizes refused =
+                            encoder->encode_into(one.in, less, untouched.out, pool, scratch, nullptr, nullptr, less_steps);
+                        EXPECT_EQ(refused.overflow, k_overflow_capacity) << what << " unit " << unit;
+                        EXPECT_EQ(refused.args, counted.args) << what << " unit " << unit;
+                        for (const auto& [name, array] : untouched.bytes)
+                            EXPECT_TRUE(std::ranges::all_of(array, [](std::byte b) { return b == std::byte{0}; }))
+                                << what << " unit " << unit << ": " << name;
+                    }
+                }
+            }
+        }
+}
+
+TEST(EncodingRelations, AnInvalidRowOfACallOfOneGraphIsRefusedAsInABatch)
+{
+    const auto table = eight_blocks();
+    const Worked def = worked_definition();
+    const auto encoder = FlatEncoder::create(table, def.spec);
+    auto refused = [&](auto edit, std::string_view part)
+    {
+        WorkedRows w;
+        make_worked_rows(*table, w, true);
+        edit(w);
+        OneRow one;
+        make_one_row(w, 0, true, one);
+        expect_refused([&] { (void)encoder->encode(one.in); }, part);
+        ThreadPool pool(1);
+        EncodeScratch scratch;
+        FlatSizes sizes;
+        expect_refused([&] { (void)encoder->encode_capacity(one.in, {1, 64, 64, 0, 0, 0}, pool, scratch, sizes, nullptr,
+                                                            nullptr, std::vector<u64>{8}); },
+                       part);
+    };
+    refused([](WorkedRows& w) { w.trace_count[0] = 7; }, "the input 'trace' of row 0 has the count 7, outside [0, 6]");
+    refused([](WorkedRows& w) { w.candidate_objects[3] = 8; },
+            "the input 'candidates' of row 0 has the object 8 in column 1 of its live row 1, outside its instance's 8");
+    refused([](WorkedRows& w) { w.head[0] = 6; }, "the input 'trace' of row 0 has the ring head 6, outside [0, 6)");
+    refused([](WorkedRows& w) { w.rows.task_ids[0] = 1; }, "task id 1 of row 0 is outside the table's 1 instances");
+    refused([](WorkedRows& w) { w.rows.data[0] = ~u64{0}; w.rows.data[1] = ~u64{0}; },
+            "row 0 sets an atom bit its instance does not have");
+    refused([](WorkedRows& w) { w.previous[1] = ~u64{0}; }, "the input 'previous' of row 0 sets an atom bit");
+    refused([](WorkedRows& w) { w.inputs[1].words = nullptr; }, "the input 'previous' is required");
+}
+
 TEST(EncodingRelations, MalformedInputsAreRefusedNamingTheRowAndTheInput)
 {
     const auto table = eight_blocks();
