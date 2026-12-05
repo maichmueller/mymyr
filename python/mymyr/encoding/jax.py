@@ -336,7 +336,7 @@ class JaxFlatBatch:
                        "relation_offsets": g * r + 1, "relation_arg_offsets": g * r + 1, "goal_complete": g,
                        "target_offsets": g + 1, "history_offsets": g + 1,
                        **{c.offsets: g + 1 for c in self._collections}}
-            arrays = {name: a.reshape(-1)[: extents[name]].reshape((-1, r) if name == "relation_counts" else (-1,))
+            arrays = {name: a.reshape(-1)[: extents[name]].reshape((g, r) if name == "relation_counts" else (-1,))
                       if name in extents else a for name, a in arrays.items()}
         if custom and self._sizes is not None:
             arrays = {**arrays, "sizes": self._sizes}
