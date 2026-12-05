@@ -10,7 +10,8 @@ import numpy as np
 import pytest
 
 from mymyr import encoding
-from mymyr.encoding import EncodingSpec, EventNames, FlatBatch, FlatRelationEncoder, collate, event_relations
+from mymyr._core import _encoding
+from mymyr.encoding import EncodingSpec, EventNames, FlatBatch, FlatRelationEncoder, _call, collate, event_relations
 
 import encoding_fixtures as fixtures
 from conftest import ROOT
@@ -126,6 +127,80 @@ def test_a_replay_into_the_batch_follows_a_changed_event_stream():
         assert as_events(after) == as_events(before[g])  # the history is the same
         assert event_relations_of(after) != event_relations_of(before[g])
     assert batch.sizes["collections"] == fresh.sizes["collections"]
+
+
+def as_ring(events, heads):
+    """The events as a ring: row g's logical item j at slot (heads[g] + j) % H, with the heads."""
+    def roll(a):
+        if a is None:
+            return None
+        out = np.array(a)
+        for g, h in enumerate(heads):
+            out[g] = np.roll(a[g], h, axis=0)
+        return out
+
+    return {"count": events["count"], "head": np.asarray(heads, np.int32), "at": roll(events["at"]),
+            "seen": {k: roll(v) for k, v in events["seen"].items()}, "did": {k: roll(v) for k, v in events["did"].items()}}
+
+
+CALL_DTYPES = {"uint64": np.uint64, "int64": np.int64, "int32": np.int32, "uint8": np.uint8}
+
+
+def host_call(encoder, slots, caps):
+    """The results of the host call of the operands ``slots`` (mymyr.encoding._call.operands) by result name."""
+    present = tuple(s is not None for s in slots)
+    variant = _call.template(encoder).variant(present)
+    arrays = [np.ascontiguousarray(slots[k], CALL_DTYPES[op["dtype"]])
+              for op, k in zip(variant.signature["operands"], variant.slots, strict=True)]
+    capacities = _call.capacities_of(encoder, caps)
+    call = _encoding.HostCall(encoder, list(present[:-1]), "words", present[-1], [list(a.shape) for a in arrays],
+                              list(capacities[:4]), list(capacities[4:]))
+    results = [np.full(tuple(e), 0x5A, CALL_DTYPES[r[1]]) for e, r in zip(call.results, variant.results, strict=True)]
+    call.encode([a.ctypes.data for a in arrays], [r.ctypes.data for r in results], 2)
+    return dict(zip(variant.names, results, strict=True))
+
+
+def same_call(got, want):
+    """Every array of the batch ``want`` (as_dict) has the bytes of the call result ``got``'s entry."""
+    for name, value in want.as_dict().items():
+        if np.ndim(value):
+            assert np.ascontiguousarray(got[name]).tobytes() == np.ascontiguousarray(value).tobytes(), name
+
+
+@pytest.mark.parametrize("layout,index", [("graph", "int32"), ("relation", "int64")])
+def test_the_call_of_the_events_takes_their_masks_and_bindings_as_operands_and_equals_the_executor(layout, index):
+    source, rows, history = walked(5, (4, 0, 2, 6))
+    spec = EncodingSpec.from_legacy(**OPTIONS)
+    declare(spec, keep_last=3)
+    encoder = FlatRelationEncoder(source, spec=spec, layout=layout, index_dtype=index)
+    operands = {op["name"]: op for op in encoder.signature["operands"]}
+    assert {name: (op["dtype"], list(op["extents"]), op["optional"]) for name, op in operands.items()
+            if name.startswith(("events.seen", "events.did"))} == {
+        "events.seen.pos": ("uint64", ["G", "H[events]", "W"], False),
+        "events.seen.neg": ("uint64", ["G", "H[events]", "W"], False),
+        "events.seen.derived_pos": ("uint64", ["G", "H[events]", "D"], True),
+        "events.seen.derived_neg": ("uint64", ["G", "H[events]", "D"], True),
+        "events.did.schema": ("int32", ["G", "H[events]"], False),
+        "events.did.binding": ("int32", ["G", "H[events]", "B[events.did]"], False)}
+    caps = {"entities": 400, "args": 4000, "targets": 400, "history": 64, "collections": {"moment": 32}}
+    events = events_of(history)
+    H = events["at"].shape[1]
+    for given in (events, as_ring(events, [g % H for g in range(len(rows))])):
+        want = encoder.encode(rows, history=history, inputs={"events": given}, capacities={"graphs": len(rows), **caps})
+        slots = _call.operands(encoder, rows, history=history, inputs={"events": given})
+        same_call(host_call(encoder, slots, caps), want)
+        # a binding of the input's arrays places them in the signature's order
+        binding = _call.CallBinding(encoder, ["events"])
+        assert binding.names == ("events.count", "events.head", "events.at", "events.did.schema", "events.did.binding",
+                                 "events.seen.pos", "events.seen.neg", "events.seen.derived_pos",
+                                 "events.seen.derived_neg")
+    # the masks of a pair are given together and alike
+    slots = _call.operands(encoder, rows, history=history, inputs={"events": events})
+    neg = _call.template(encoder).index["events.seen.neg"]
+    with pytest.raises(ValueError, match="are given together"):
+        host_call(encoder, slots[:neg] + [None] + slots[neg + 1:], caps)
+    with pytest.raises(ValueError, match="have different extents"):
+        host_call(encoder, slots[:neg] + [np.concatenate([slots[neg], slots[neg]], axis=-1)] + slots[neg + 1:], caps)
 
 
 CHILD = """

@@ -16,12 +16,6 @@ bool ends_with(const std::string& s, std::string_view suffix)
     return s.size() >= suffix.size() && s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
 
-/// The operands of one input of a definition in its signature (logical_signature).
-usize input_operands(const SpecProgram::Input& input)
-{
-    return input.kind == InputKind::StateWords ? 1 : input.kind == InputKind::ObjectRows ? 2 : 2 + input.fields.size();
-}
-
 /// The items of a present sequence without fields: no operand has its extent, any count of an int32 is in range.
 constexpr u64 k_fieldless_items = 0x7fffffffu;
 
@@ -76,9 +70,9 @@ CallSignature call_signature(const EncodingSchema& schema, std::span<const u8> p
         if (!present[i] && !operands[i].optional)
             invalid("the operand '" + operands[i].name + "' is required");
         // a pair of masks is given together
-        if (ends_with(operands[i].name, "_pos"))
+        if (const std::string neg = negative_mask_operand(operands[i].name); !neg.empty())
         {
-            const usize j = at(operands[i].name.substr(0, operands[i].name.size() - 4) + "_neg");
+            const usize j = at(neg);
             if (j < operands.size() && given(i) != given(j))
                 invalid("the operands '" + operands[i].name + "' and '" + operands[j].name + "' are given together");
         }
@@ -96,15 +90,17 @@ CallSignature call_signature(const EncodingSchema& schema, std::span<const u8> p
     {
         usize first = operands.size();
         for (const SpecProgram::Input& input : schema.spec()->inputs)
-            first -= input_operands(input);
+            first -= input_operand_count(input);
         for (const SpecProgram::Input& input : schema.spec()->inputs)
         {
-            for (usize j = first; j < first + input_operands(input); ++j)
-                if (given(j) != given(first) && !(input.kind == InputKind::Sequence && j == first + 1))
+            // but for the ring head and the derived masks
+            for (usize j = first; j < first + input_operand_count(input); ++j)
+                if (given(j) != given(first) && !(input.kind == InputKind::Sequence && j == first + 1) &&
+                    !(is_derived_mask_operand(operands[j].name) && given(first)))
                     invalid("the operands of the input '" + input.name + "' are given together");
             if (input.kind == InputKind::Sequence && given(first + 1) && !given(first))
                 invalid("the ring head of the input '" + input.name + "' is given without its count");
-            first += input_operands(input);
+            first += input_operand_count(input);
         }
     }
     for (usize i = 0; i < operands.size(); ++i)
@@ -195,6 +191,11 @@ CallExtents::CallExtents(const CallSignature& signature, const EncodingSchema& s
                         ", which is " + std::to_string(want));
         }
     }
+    for (usize i = 0; i < passed.size(); ++i)
+        if (const std::string neg = negative_mask_operand(passed[i].name); !neg.empty())
+            for (usize j = 0; j < passed.size(); ++j)
+                if (passed[j].name == neg && shape.extents[j] != shape.extents[i])
+                    invalid("the operands '" + passed[i].name + "' and '" + neg + "' have different extents");
     const BatchShape& c = shape.capacities;
     m_symbols.emplace_back("R", schema.num_relations());
     m_symbols.emplace_back("E", c.entities);
@@ -334,6 +335,20 @@ EncodeInput row_input(const EncodeInput& in, const SpecProgram* program, u64 g, 
             a.objects += g * a.rows * program->inputs[k].arity;
         if (a.head)
             a.head += g;
+        if (a.masks.pos)
+        {
+            a.masks.pos += g * a.masks.stride;
+            a.masks.neg += g * a.masks.stride;
+        }
+        if (a.masks.derived_pos)
+        {
+            a.masks.derived_pos += g * a.masks.derived_stride;
+            a.masks.derived_neg += g * a.masks.derived_stride;
+        }
+        if (a.schema)
+            a.schema += g * a.items;
+        if (a.binding)
+            a.binding += g * a.items * a.binding_width;
         if (a.fields)
         {
             for (usize f = 0; f < program->inputs[k].fields.size(); ++f)
@@ -552,11 +567,37 @@ void HostCall::encode(std::span<const void* const> operands, std::span<void* con
                 arrays.head = ints;
             else
             {
-                const auto f = std::ranges::find_if(input.fields, [&](const SpecProgram::Field& x) { return x.name == part; });
+                // a field: `field`, or `field.part` for the arrays of signed masks and a tagged binding
+                const usize dot = part.find('.');
+                const std::string field = part.substr(0, dot), array = dot == std::string::npos ? "" : part.substr(dot + 1);
+                const auto f = std::ranges::find_if(input.fields, [&](const SpecProgram::Field& x) { return x.name == field; });
                 if (f == input.fields.end())
                     invalid("the operand '" + n + "' names no field of the input '" + input.name + "'");
-                input_fields[k][static_cast<usize>(f - input.fields.begin())] = ints;
                 arrays.items = e[1];
+                LayerInput& masks = arrays.masks;
+                if (array.empty())
+                    input_fields[k][static_cast<usize>(f - input.fields.begin())] = ints;
+                else if (array == "pos" || array == "neg")
+                {
+                    (array == "pos" ? masks.pos : masks.neg) = words;
+                    masks.layers = static_cast<u32>(e[1]);
+                    masks.words = static_cast<u32>(e[2]);
+                    masks.stride = e[1] * e[2];
+                }
+                else if (array == "derived_pos" || array == "derived_neg")
+                {
+                    (array == "derived_pos" ? masks.derived_pos : masks.derived_neg) = words;
+                    masks.layers = static_cast<u32>(e[1]);
+                    masks.derived_words = static_cast<u32>(e[2]);
+                    masks.derived_stride = e[1] * e[2];
+                }
+                else if (array == "schema")
+                    arrays.schema = ints;
+                else
+                {
+                    arrays.binding = ints;
+                    arrays.binding_width = static_cast<u32>(e[2]);
+                }
             }
         }
     }

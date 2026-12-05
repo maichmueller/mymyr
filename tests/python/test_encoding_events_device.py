@@ -1,7 +1,7 @@
 """Item relations on the device: an event log declared with the recipe of the history relations (signed masks and
 tagged bindings per item, a per-tuple target of each event tuple) and a preset's history run as declarations encode in
 CUDA memory as the CPU does, byte for byte: exact, with capacities and replayed from a captured CUDA graph after the
-events change in place.
+events change in place, eagerly and through the prepared encode of the torch operator.
 
 The tests run only when a GPU is made visible explicitly (conftest.py hides GPUs by default), e.g.
 
@@ -94,8 +94,16 @@ def test_a_captured_encode_replays_the_events_changed_in_place(layout):
     graph.replay()
     torch.cuda.synchronize()
     same_batch(call.host(encoder, capacities=caps), batch)
-    # the events change in place: row 0's newest item observes and does nothing, row 1 drops its newest item, and
-    # row 2 takes no action at its oldest retained item
+    change_in_place(call, dev)
+    graph.replay()
+    torch.cuda.synchronize()
+    same_batch(call.host(encoder, capacities=caps), batch)
+    del graph
+
+
+def change_in_place(call, dev):
+    """Changes the events of a call on the host and in place on the device: row 0's newest item observes and does
+    nothing, row 1 drops its newest item, and row 2 takes no action at its oldest retained item."""
     events = call.events
     newest = int(events["count"][0]) - 1
     events["seen"]["pos"][0, newest] = 0
@@ -109,7 +117,54 @@ def test_a_captured_encode_replays_the_events_changed_in_place(layout):
                      (call.device_events["seen"]["neg"], changed["seen"]["neg"]),
                      (call.device_events["did"]["schema"], changed["did"]["schema"])):
         old.copy_(new)
-    graph.replay()
-    torch.cuda.synchronize()
-    same_batch(call.host(encoder, capacities=caps), batch)
-    del graph
+
+
+def same_arrays(host, results):
+    """Every array of the host batch has the bytes of the call batch's entry."""
+    got = results.as_dict("numpy")
+    for key, value in host.as_dict().items():
+        if np.ndim(value):
+            assert np.ascontiguousarray(got[key]).tobytes() == np.ascontiguousarray(value).tobytes(), key
+
+
+@pytest.mark.parametrize("layout,index", [("graph", "int32"), ("relation", "int64")])
+def test_the_prepared_operator_of_the_events_equals_the_eager_encode_and_the_host_and_replays_captured(layout, index):
+    """The torch operator runs the prepared encode of the events' masks and bindings as operands of its call: its
+    results equal the host's and the eager device encode's, and a captured call replays events changed in place."""
+    dev = gpu()
+    rt = pytest.importorskip("mymyr.rl.torch")
+    from mymyr.encoding import DeviceFlatBatch, _call
+
+    source, rows, history = walked(7, (5, 3, 6))
+    spec = EncodingSpec.from_legacy(**OPTIONS)
+    declare(spec, keep_last=4)
+    encoder = FlatRelationEncoder(source, spec=spec, layout=layout, index_dtype=index)
+    call = Call(rows, history, dev)
+    caps = {"graphs": 3, "entities": 400, "args": 4000, "targets": 400, "history": 64, "collections": {"moment": 32}}
+    capacities = list(_call.capacities_of(encoder, caps))
+    static = _call.operands(encoder, call.words, history=call.device_history, inputs={"events": call.device_events})
+    op = torch.ops.mymyr.encode_flat_v2
+    handle = rt.register(encoder)
+    try:
+        host = call.host(encoder, capacities=caps)
+        same_arrays(host, DeviceFlatBatch.from_call(encoder, op(handle, static, capacities), capacities[0]))
+        same_batch(host, call.device(encoder, capacities=caps))
+        stream = torch.cuda.Stream(dev)
+        stream.wait_stream(torch.cuda.current_stream(dev))
+        with torch.cuda.stream(stream):
+            op(handle, static, capacities)  # binds the shape outside the capture
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                out = op(handle, static, capacities)
+        torch.cuda.current_stream(dev).wait_stream(stream)
+        graph.replay()
+        torch.cuda.synchronize()
+        same_arrays(host, DeviceFlatBatch.from_call(encoder, out, capacities[0]))
+        change_in_place(call, dev)
+        graph.replay()
+        torch.cuda.synchronize()
+        same_arrays(call.host(encoder, capacities=caps), DeviceFlatBatch.from_call(encoder, out, capacities[0]))
+        del graph
+    finally:
+        torch.cuda.synchronize()
+        rt.unregister(handle)

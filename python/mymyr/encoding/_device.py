@@ -251,7 +251,11 @@ def _definition(signature: dict) -> tuple[tuple, tuple]:
         elif part == "head":
             entry[1] = "sequence"
         elif part and part != "count":
-            entry[3].append((part, array["dtype"]))
+            # a field: its one array, or the parts of signed masks or a tagged binding
+            field, _, sub = part.partition(".")
+            dtype = array["dtype"] if not sub else "tagged_binding" if sub in _BINDING_PARTS else "signed_atom_masks"
+            if not entry[3] or entry[3][-1][0] != field:
+                entry[3].append((field, dtype))
     names = [array["name"] for array in signature["results"]]
     collections = []
     for c in signature["size_words"][len(_SIZE_FIELDS):]:
@@ -354,6 +358,10 @@ def _ints(torch: Any, x: Any, name: str, shape: tuple, keep: list) -> Any:
         t = t.contiguous()
         keep.append(t)
     return t
+
+
+_MASK_PARTS = ("pos", "neg", "derived_pos", "derived_neg")
+_BINDING_PARTS = ("schema", "binding")
 
 
 def _field_parts(value: Any, name: str, field: str, keys: tuple, required: int) -> list:

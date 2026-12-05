@@ -1768,7 +1768,9 @@ torch.ops.mymyr.encode_flat_v2(encoder, operands, capacities, threads=1) -> list
 
 `operands` holds one tensor or `None` per operand of `encoder.signature["operands"]` (the states, task ids, derived
 words, goal, subgoal and history masks and expansion rows, then the definition's inputs by name: the state words of a
-`state_words` input, an object rows' `count` and `objects`, a sequence's `count`, ring `head` and fields), then the
+`state_words` input, an object rows' `count` and `objects`, a sequence's `count`, ring `head` and fields: an int32
+field as one array, signed masks as `<field>.pos`, `<field>.neg` and the optional `<field>.derived_pos`,
+`<field>.derived_neg`, a tagged binding as `<field>.schema` and `<field>.binding`), then the
 live rows (int64 `[1]`, or `None` for all rows). Which operands are given selects the variant of the call, and a given
 operand may be empty; `encoding.call_signature(encoder, present)` lists a variant's operands and results with their
 dtypes and symbolic extents (the version 2 call signature that the JAX target shares). Word operands are the int64 bit
