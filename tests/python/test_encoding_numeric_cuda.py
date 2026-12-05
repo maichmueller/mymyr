@@ -5,7 +5,7 @@ import pytest
 
 import mymyr
 from mymyr import encoding, rl
-from conftest import ROOT
+from conftest import ROOT, cuda_graph
 from test_encoding_numeric import Case, MIX_DOMAIN, MIX_PROBLEMS, build_cases
 
 
@@ -135,7 +135,7 @@ def test_numeric_stream_collation_and_capture(numeric_cases, name, layout, index
         for array in overflow._arrays.values():
             assert torch.count_nonzero(array).item() == 0
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
+        with cuda_graph(graph, stream=stream):
             ring.append(device_rows, device_ids)
             captured = ring.flush(capacities=cap)
             collated = prepared.encode(capacities=cap)
@@ -195,7 +195,7 @@ def test_numeric_rounding_undefined_values_and_torch_op(numeric_cases, layout, i
         with torch.cuda.stream(stream):
             encoder.encode(device_rows, device_ids, capacities=cap)
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, stream=stream):
+            with cuda_graph(graph, stream=stream):
                 captured = encode_op(device_rows)
             graph.replay()
             equal(expected, captured)

@@ -19,7 +19,7 @@ import pytest
 
 import mymyr
 from mymyr import rl
-from conftest import ROOT, SMALL_TASKS, text_task, walk
+from conftest import ROOT, SMALL_TASKS, cuda_graph, text_task, walk
 
 torch = pytest.importorskip("torch")
 rt = pytest.importorskip("mymyr.rl.torch")
@@ -232,7 +232,7 @@ def test_mask_ops_compile_and_capture():
         masks(static)
     torch.cuda.current_stream(dev).wait_stream(side)
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
+    with cuda_graph(graph):
         out = masks(static)
     static.copy_(rows.flip(0))
     graph.replay()
@@ -419,6 +419,6 @@ def test_mask_ops_refuse_capturing_the_host_path():
                                                                                 binding.cpu().numpy()))))
     graph = torch.cuda.CUDAGraph()
     with pytest.raises(ValueError, match="runs on the host .*parameters.*cannot be captured"):
-        with torch.cuda.graph(graph):
+        with cuda_graph(graph):
             schema.add_(0)  # captured work before the refused call
             rt.is_applicable(h, rows, schema, binding)

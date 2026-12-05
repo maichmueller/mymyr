@@ -8,7 +8,7 @@ import pytest
 
 import mymyr
 from mymyr import encoding, rl
-from conftest import text_task, walk
+from conftest import cuda_graph, text_task, walk
 from test_rl_table import sets  # noqa: F401
 
 torch = pytest.importorskip("torch")
@@ -210,7 +210,7 @@ def test_torch_op_actions_compile_and_capture():
             call()
         stream.synchronize()
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
+        with cuda_graph(graph, stream=stream):
             arrays = call()
         graph.replay()
         same(expected, encoding.DeviceFlatBatch.from_arrays(encoder, arrays))
@@ -297,7 +297,7 @@ def test_torch_horizon_op_compiles_and_captures_without_a_host_wait(layout):
             call()
         stream.synchronize()
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
+        with cuda_graph(graph, stream=stream):
             output = call()
         graph.replay()
         same(expected, encoding.DeviceFlatBatch.from_arrays(encoder, output))
@@ -413,7 +413,7 @@ def test_transition_op_builds_from_successors_under_compilation_and_capture():
             call()
         stream.synchronize()
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
+        with cuda_graph(graph, stream=stream):
             outputs = call()
         graph.replay()
         same(expected, encoding.DeviceFlatBatch.from_arrays(encoder, outputs))
@@ -646,7 +646,7 @@ def test_row_count_read_at_replay(kind):
     arrays, _ = run_bounded(table, words, ids_t, cnt, cap, device, stream)
     stream.synchronize()
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=stream):
+    with cuda_graph(graph, stream=stream):
         with torch.cuda.stream(stream):
             result = rl.expand_into(table, words, ids_t, **arrays, stream=stream, row_count=cnt)
     for live in (2, 0, n, 1, 5):

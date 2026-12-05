@@ -16,6 +16,7 @@ import numpy as np
 import pytest
 
 from mymyr import encoding
+from conftest import cuda_graph
 from test_encoding_cuda import (  # noqa: F401 (cases is a fixture)
     cases,
     device_encode,
@@ -220,7 +221,7 @@ def test_creating_a_device_view_refuses_cuda_graph_capture(cases, form):
         _, batch = batch_form(sliced(cases["gripper"], 3), dev, "int32", form)
         stream.synchronize()
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
+        with cuda_graph(graph, stream=stream):
             with pytest.raises(ValueError, match="^mymyr: encoding: create a DeviceHGraphView outside capture"):
                 encoding.hgraph(batch)
 

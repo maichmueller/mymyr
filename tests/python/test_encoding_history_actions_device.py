@@ -17,7 +17,7 @@ import pytest
 
 import mymyr
 from mymyr import encoding, rl
-from conftest import ROOT, text_task
+from conftest import ROOT, cuda_graph, text_task
 from test_encoding_history_actions import BLOCKS, LIGHTS, LIGHTS_PROBLEM, walked_histories
 
 torch = pytest.importorskip("torch")
@@ -519,7 +519,7 @@ def test_device_collation_concatenates_the_history_of_its_batches(cases, options
         captured.encode(capacities=caps)
         stream.synchronize()
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
+        with cuda_graph(graph, stream=stream):
             batch = captured.encode(capacities=caps)
         graph.replay()
         stream.synchronize()

@@ -8,7 +8,7 @@ import pytest
 
 import mymyr
 from mymyr import rl
-from conftest import ROOT, walk
+from conftest import ROOT, cuda_graph, walk
 
 
 def reorder_section(text, name):
@@ -232,7 +232,7 @@ def test_device_rows_and_capture(tmp_path, numeric):
     mapping.translate(rows, status=status, stream=stream)
     stream.synchronize()
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=stream):
+    with cuda_graph(graph, stream=stream):
         output = source.translate(rows, target, status=status, stream=stream)
     graph.replay()
     torch.cuda.synchronize()
