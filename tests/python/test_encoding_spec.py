@@ -157,6 +157,34 @@ def test_the_fingerprint_is_the_logical_identity_of_a_definition():
     assert swapped.fingerprint != straight.fingerprint
 
 
+def test_equal_definitions_and_their_handles_compare_and_hash_by_value():
+    """A frozen definition equals its copies restored by pickle and from_dict, and another one with the same
+    declarations; its handles equal theirs of the same kind and key, so either keys a dict. An open definition equals
+    only itself, and comparing does not freeze it."""
+    spec, _ = worked_example(EncodingSpec.preset(goal_derivations=("plain",)))
+    twin, _ = worked_example(EncodingSpec.preset(goal_derivations=("plain",)))
+    assert not spec.frozen and spec == spec and spec != twin and not spec.frozen and not twin.frozen
+    spec.freeze()
+    assert spec != twin and not twin.frozen  # the open twin equals only itself
+    restored = EncodingSpec.from_dict(json.loads(json.dumps(spec.to_dict())))
+    loaded = pickle.loads(pickle.dumps(spec))
+    assert hash(twin) == hash(spec) and twin.frozen  # hashing freezes a definition
+    for other in (restored, loaded, twin):
+        assert other == spec and spec == other and hash(other) == hash(spec)
+        for name in ("next_step", "added_on"):
+            assert other.relation(name) == spec.relation(name)
+            assert hash(other.relation(name)) == hash(spec.relation(name))
+        assert other.collection("step") == spec.collection("step") and other.input["trace"] == spec.input["trace"]
+        assert other.relation("next_step") != spec.relation("added_on")
+    assert len({spec, restored, loaded, twin}) == 1
+    assert {spec.relation("next_step"): 1}[restored.relation("next_step")] == 1
+    other, _ = worked_example(EncodingSpec.preset(goal_derivations=()))
+    assert other != spec and other.relation("next_step") != spec.relation("next_step")
+    assert spec != "spec" and spec.relation("next_step") != "next_step"
+    with pytest.raises(ValueError, match="frozen"):
+        twin.input.sequence("late", keep_last=1)
+
+
 def test_a_definition_round_trips_through_its_dict_json_and_pickle():
     spec, _ = worked_example(EncodingSpec.preset(goal_derivations=("plain",)))
     record = spec.to_dict()
@@ -164,12 +192,9 @@ def test_a_definition_round_trips_through_its_dict_json_and_pickle():
     assert json.loads(json.dumps(record)) == record
     restored = EncodingSpec.from_dict(json.loads(json.dumps(record)))
     assert restored.frozen and restored.canonical == spec.canonical and restored.fingerprint == spec.fingerprint
-    assert restored != spec  # an equal definition, not the same one
     loaded = pickle.loads(pickle.dumps(spec))
     assert loaded.fingerprint == spec.fingerprint
     assert loaded.relation("next_step").key == "next_step"
-    with pytest.raises(TypeError):
-        hash(spec)
     broken = json.loads(json.dumps(record))
     broken["format"] = 7
     with pytest.raises(ValueError, match="the serialized definition"):
@@ -482,3 +507,29 @@ def test_every_array_of_a_collection_has_a_name_no_other_array_has():
     with pytest.raises(ValueError, match="the field 'objects' of collection 'num' gives the output num_objects, an "
                                          "array of every batch"):
         spec.entities("num", each=s1, ref=s1.source_index, fields={"objects": s1.field("x")})
+
+
+def test_a_collection_array_cannot_take_the_name_of_an_attribute_of_a_batch():
+    """No collection array takes the name of an attribute of the host, device or JAX batch (such as device_sizes, the
+    size words of a batch encoded with capacities): the attribute would shadow the array or the array the attribute."""
+    spec = EncodingSpec()
+    s = spec.input.sequence("s", keep_last=3)
+    with pytest.raises(ValueError, match="two arrays are named 'device_sizes': the field 'sizes' of collection "
+                                         "'device' and the batch's own device_sizes; rename the collection or its "
+                                         "field"):
+        spec.entities("device", each=s, ref=s.source_index, fields={"sizes": s.field("x")})
+    with pytest.raises(ValueError, match="two arrays are named 'as_dict'"):
+        spec.entities("as", each=s, ref=s.source_index, fields={"dict": s.field("x")})
+    classes = [encoding.FlatBatch, encoding.DeviceFlatBatch]
+    try:
+        from mymyr.encoding.jax import JaxFlatBatch
+        classes.append(JaxFlatBatch)
+    except ImportError:
+        pass
+    names = {n for c in classes for n in dir(c) if not n.startswith("_") and "_" in n}
+    assert {"device_sizes", "device_graphs", "device_static_sizes", "nbytes_by_array"} <= names
+    for name in sorted(names):
+        collection, field = name.split("_", 1)
+        with pytest.raises(ValueError):
+            spec.entities(collection, each=s, ref=s.source_index, fields={field: s.field("x")})
+    spec.entities("device", each=s, ref=s.source_index, fields={"size": s.field("x")})  # the name of no attribute

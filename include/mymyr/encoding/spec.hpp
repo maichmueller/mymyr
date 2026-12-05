@@ -74,10 +74,9 @@ enum class FieldType : u8
     TaggedBinding,
 };
 
-/// The operators of a normalized definition: how the items of a relation's source are extracted. Further sources are
-/// further operators, each with its operands in SpecProgram::Operator and its own canonical form: the positive or
-/// negative literals of a step's signed masks, the action of a step's tagged binding, and the complement of a mask
-/// within a declared slot range.
+/// The operators of a normalized definition: how the items of a relation's source are extracted, each with its operands
+/// in SpecProgram::Operator and its own canonical form. A further source (such as the complement of a mask within a
+/// declared slot range) would be a further operator.
 enum class SpecOp : u8
 {
     StateFacts,    // the facts of a predicate: the set bits of the row's fluent or derived slots, or the instance's
@@ -363,11 +362,9 @@ public:
     [[nodiscard]] const std::string& key() const;
     /// The definition of the handle.
     [[nodiscard]] EncodingSpec spec() const;
-    /// Whether two handles are the same node of the same definition.
-    [[nodiscard]] friend bool operator==(const SpecHandle& a, const SpecHandle& b) noexcept
-    {
-        return a.m_state == b.m_state && a.m_node == b.m_node;
-    }
+    /// Whether two handles are the same declaration: the same node of one definition, or the declarations of the same
+    /// kind and key of two equal definitions (EncodingSpec's operator==), such as a definition and its restored copy.
+    friend bool operator==(const SpecHandle& a, const SpecHandle& b) noexcept;
 
 protected:
     SpecHandle() = default;
@@ -783,11 +780,10 @@ public:
     template<class H>
     [[nodiscard]] H typed(const SpecHandle& handle) const;
 
-    /// Whether two specs are the same definition (not merely equal ones: compare fingerprints for that).
-    [[nodiscard]] friend bool operator==(const EncodingSpec& a, const EncodingSpec& b) noexcept
-    {
-        return a.m_state == b.m_state;
-    }
+    /// Whether two specs are equal definitions: the same definition, or two frozen ones with the same canonical form
+    /// (and so the same fingerprint), such as a definition and its copy restored from its canonical form. A definition
+    /// that is not frozen equals only itself; comparing freezes nothing.
+    friend bool operator==(const EncodingSpec& a, const EncodingSpec& b) noexcept;
 
 private:
     explicit EncodingSpec(std::shared_ptr<detail::SpecState> state) : m_state(std::move(state)) {}

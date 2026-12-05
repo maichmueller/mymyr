@@ -284,6 +284,24 @@ TEST(EncodingSpec, TheCanonicalFormRoundTripsAndRestoresTheHandles)
     ASSERT_TRUE(restored.program()->preset.has_value());
     EXPECT_TRUE(restored.program()->preset->goal_derivations.empty());
 
+    // equal definitions, equal handles; an open definition equals only itself
+    EXPECT_TRUE(restored == e.spec);
+    EXPECT_TRUE(restored.relation("next_step") == e.next_step);
+    EXPECT_FALSE(restored.relation("next_step") == e.added_on);
+    EXPECT_TRUE(restored.collection("step") == e.spec.collection("step"));
+    Example open = worked_example(EncodingSpec::preset(no_goals()));
+    EXPECT_TRUE(open.spec == open.spec);
+    EXPECT_FALSE(open.spec == e.spec);
+    EXPECT_FALSE(open.next_step == e.next_step);
+    EXPECT_FALSE(open.spec.frozen());
+    open.spec.freeze();
+    EXPECT_TRUE(open.spec == e.spec);
+    EXPECT_TRUE(open.next_step == restored.relation("next_step"));
+    Example other = worked_example();  // without the preset
+    other.spec.freeze();
+    EXPECT_FALSE(other.spec == e.spec);
+    EXPECT_FALSE(other.next_step == e.next_step);
+
     // handles by name and kind
     const RelationHandle next = restored.relation("next_step");
     EXPECT_EQ(next.key(), "next_step");

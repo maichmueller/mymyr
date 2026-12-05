@@ -77,6 +77,42 @@ def same_arrays(a, b):
         assert np.asarray(a[key]).dtype == np.asarray(b[key]).dtype, key
 
 
+def test_a_recipe_written_out_takes_its_names_from_event_names():
+    """EventNames.literal and EventNames.action give the name templates of event_relations: the recipe written out with
+    the names of EventNames.history() or of a caller's EventNames declares the definition event_relations declares."""
+    source = fixtures.task("blocks__probBLOCKS-8-0")
+    for event_names, targets in ((EventNames.history(), False), (names(), True)):
+        recipe, by_hand = EncodingSpec(), EncodingSpec()
+        handles = []
+        for spec in (recipe, by_hand):
+            events = spec.input.sequence("events", keep_last=3)
+            moment = spec.entities("moment", each=events, ref=events.source_index)
+            handles.append((events.signed_atom_masks("seen"), events.tagged_bindings("did"), moment))
+        seen, did, moment = handles[0]
+        event_relations(recipe, moment, seen, did, names=event_names, targets=targets)
+        seen, did, moment = handles[1]
+        predicates = by_hand.each_domain_predicate()
+        declared = []
+        for sign in (+1, -1):
+            rows = seen.facts(predicates, sign)
+            declared.append(by_hand.relation(event_names.literal(predicates, sign), each=rows,
+                                             slots=by_hand.slots(moment[rows.item], by_hand.predicate_slots(rows))))
+        actions = by_hand.each_normalized_action_family()
+        rows = did.bindings(actions)
+        declared.append(by_hand.relation(event_names.action(actions), each=rows,
+                                         slots=by_hand.slots(moment[rows.item], by_hand.binding_slots(rows))))
+        if targets:
+            for relation in declared:
+                relation.prepend_tuple_target(event_names.group)
+        assert by_hand.canonical == recipe.canonical and by_hand == recipe
+        schema = FlatRelationEncoder(source, spec=by_hand).schema
+        assert schema.relation_names == FlatRelationEncoder(source, spec=recipe).schema.relation_names
+        assert ("[+]clear[hist]" if event_names.group == "history" else "seen+clear") in schema.relation_names
+    assert isinstance(EventNames.history().literal(predicates, -1), encoding.NameTemplate)
+    with pytest.raises(ValueError, match="a literal's sign is \\+1 or -1, not 0"):
+        EventNames.history().literal(predicates, 0)
+
+
 def test_the_events_are_the_history_under_their_own_names():
     source, rows, history = walked(5, (4, 0, 2, 6))
     spec = EncodingSpec.preset(**OPTIONS)

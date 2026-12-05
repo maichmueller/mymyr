@@ -317,6 +317,12 @@ constexpr std::array<std::string_view, 42> k_batch_names = {
     "schema_fingerprint", "table_fingerprint", "statics", "numeric_dtype", "numeric_relations", "simple_node_labels",
     "simple_edge_labels", "sizes", "static_sizes"};
 
+/// The attributes of the host, device and JAX batches with a name a collection's array could take (`<a>_<b>`, apart from
+/// k_batch_names): a collection array of that name would be shadowed by the attribute, or would shadow it.
+constexpr std::array<std::string_view, 11> k_batch_attributes = {
+    "array_names", "as_dict",           "device_graphs",   "device_sizes", "device_static_sizes", "from_arrays",
+    "from_call",   "implicit_entities", "nbytes_by_array", "tree_flatten", "tree_unflatten"};
+
 void check_collection_name(std::string_view name)
 {
     if (!is_identifier(name))
@@ -350,8 +356,13 @@ void check_collection_outputs(const SpecState& state, const SpecNode& node)
 {
     const std::vector<std::pair<std::string, std::string>> mine = collection_outputs(node);
     for (const auto& [array, owner] : mine)
+    {
         if (std::ranges::find(k_batch_names, array) != k_batch_names.end())
             invalid(owner + " gives the output " + array + ", an array of every batch");
+        if (std::ranges::find(k_batch_attributes, array) != k_batch_attributes.end())
+            invalid("two arrays are named " + quoted(array) + ": " + owner + " and the batch's own " + array +
+                    "; rename the collection or its field");
+    }
     for (const SpecNode& other : state.nodes)
     {
         if (other.kind != HandleKind::Collection)
@@ -390,6 +401,43 @@ std::optional<FamilyKind> SpecHandle::family_kind() const
 }
 const std::string& SpecHandle::key() const { return m_state->at(m_node).key; }
 EncodingSpec SpecHandle::spec() const { return EncodingSpec(m_state); }
+
+namespace
+{
+/// The program of a frozen definition, null for an open one (or no definition).
+std::shared_ptr<const SpecProgram> frozen_program(const std::shared_ptr<detail::SpecState>& state)
+{
+    if (!state)
+        return nullptr;
+    std::lock_guard lock(state->mutex);
+    return state->program;
+}
+
+/// Whether two definitions are equal: the same one, or two frozen ones with the same canonical form.
+bool equal_definitions(const std::shared_ptr<detail::SpecState>& a, const std::shared_ptr<detail::SpecState>& b)
+{
+    if (a == b)
+        return true;
+    const auto pa = frozen_program(a), pb = frozen_program(b);
+    return pa && pb && pa->fingerprint == pb->fingerprint && pa->canonical == pb->canonical;
+}
+}  // namespace
+
+bool operator==(const SpecHandle& a, const SpecHandle& b) noexcept
+{
+    if (a.m_state == b.m_state)
+        return a.m_node == b.m_node;
+    if (!equal_definitions(a.m_state, b.m_state))
+        return false;
+    const SpecNode& x = a.m_state->at(a.m_node);
+    const SpecNode& y = b.m_state->at(b.m_node);
+    return x.kind == y.kind && x.key == y.key;
+}
+
+bool operator==(const EncodingSpec& a, const EncodingSpec& b) noexcept
+{
+    return equal_definitions(a.m_state, b.m_state);
+}
 
 u64 definition_fingerprint(const SpecHandle& handle)
 {
