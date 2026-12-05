@@ -5,6 +5,7 @@ import pytest
 
 import mymyr
 from mymyr import encoding, rl
+from conftest import cuda_graph
 from test_encoding_literals import GOALS, goals_task, ids, predicate_id
 
 mc = pytest.importorskip("mymyr.cuda", exc_type=ImportError)
@@ -150,7 +151,7 @@ def test_custom_ops_fake_compile_and_cuda_graph_replay(case, layered):
         with torch.cuda.stream(stream):
             run(*inputs)
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, stream=stream):
+            with cuda_graph(graph, stream=stream):
                 captured = run(*inputs)
             graph.replay()
         stream.synchronize()
@@ -283,7 +284,7 @@ def test_public_helpers_capture_with_uint32_halves(case):
         with torch.cuda.stream(stream):
             run()
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, stream=stream):
+            with cuda_graph(graph, stream=stream):
                 slots, result = run()
             ds.logical_not_()
             graph.replay()

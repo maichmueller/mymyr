@@ -15,6 +15,7 @@ import pytest
 
 from mymyr.encoding import EncodingSpec, FlatRelationEncoder, _call
 
+from conftest import cuda_graph
 from test_encoding_events import OPTIONS, declare, events_of, walked
 from test_rl_inputs import table  # noqa: F401
 from test_rl_inputs_compiled import assert_padded, jax_or_skip, on_host, words64
@@ -189,7 +190,7 @@ def test_a_cuda_graph_replays_the_operator_of_history_declarations_changed_in_pl
     with torch.cuda.stream(side):
         rt.encode_flat_v2(handle, static, caps)  # binds the shape outside the capture
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=side):
+        with cuda_graph(graph, stream=side):
             out = rt.encode_flat_v2(handle, static, caps)
     torch.cuda.current_stream(device).wait_stream(side)
     try:

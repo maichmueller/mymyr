@@ -18,7 +18,7 @@ import mymyr
 from mymyr import rl
 from mymyr.encoding import DeviceCollator, EncodingSpec, FlatRelationEncoder, SequenceRing, collate
 
-from conftest import walk
+from conftest import cuda_graph, walk
 from test_encoding_cuda import gpu, same_batch, to_device, torch
 from test_encoding_relations import (  # noqa: F401 (table is a fixture)
     CUSTOM, KEEP, PHILOSOPHERS, call_inputs, check_prefixed, decoded, definition, oracle, prefixed, random_rows, table,
@@ -137,7 +137,7 @@ def test_a_captured_encode_replays_the_inputs_changed_in_place(table, layout):
         call.device(encoder, capacities=caps)
     stream.synchronize()
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=stream):
+    with cuda_graph(graph, stream=stream):
         batch = call.device(encoder, capacities=caps)
     graph.replay()
     torch.cuda.synchronize()
@@ -200,7 +200,7 @@ def test_device_collation_of_slices_equals_one_encode_exact_with_capacities_and_
         captured_plan.encode(capacities=caps)
         stream.synchronize()
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
+        with cuda_graph(graph, stream=stream):
             captured = captured_plan.encode(capacities=caps)
         for _ in range(2):
             graph.replay()
@@ -284,7 +284,7 @@ def test_a_device_stream_flushes_the_batch_of_its_rows_with_their_inputs(table, 
         captured.flush(capacities=caps)
         stream.synchronize()
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
+        with cuda_graph(graph, stream=stream):
             append(captured, call)
             batch = captured.flush(capacities=caps)
         graph.replay()
@@ -445,7 +445,7 @@ def test_collections_whose_names_prefix_each_other_read_their_own_device_arrays(
         device(capacities=caps)
         stream.synchronize()
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
+        with cuda_graph(graph, stream=stream):
             captured = device(capacities=caps)
         graph.replay()
         stream.synchronize()

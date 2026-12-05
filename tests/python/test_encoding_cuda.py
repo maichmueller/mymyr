@@ -19,7 +19,7 @@ import pytest
 import mymyr
 from mymyr import encoding, rl
 from mymyr.encoding._device import _POINTER_FIELDS
-from conftest import ROOT, text_task, walk
+from conftest import ROOT, cuda_graph, text_task, walk
 
 torch = pytest.importorskip("torch")
 rt = pytest.importorskip("mymyr.rl.torch")
@@ -1119,7 +1119,7 @@ def test_a_captured_cuda_graph_replays_to_the_eager_result(cases, layout):
     stream.synchronize()
     reservations = encoding._device.workspace_state(encoder, stream=stream)["reservations"]
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=stream):
+    with cuda_graph(graph, stream=stream):
         captured = call_op(handle, rows, ids, derived, g, caps)
     for _ in range(2):
         graph.replay()
@@ -1150,7 +1150,7 @@ def test_an_encode_without_capacities_cannot_be_captured(cases):
     encoder.reserve_device(case.n, stream=stream)
     graph = torch.cuda.CUDAGraph()
     with pytest.raises(ValueError, match="cannot be captured"):
-        with torch.cuda.graph(graph, stream=stream):
+        with cuda_graph(graph, stream=stream):
             encoder.encode(rows)
 
 
@@ -1346,7 +1346,7 @@ def test_captured_scratch_survives_larger_calls_and_a_second_capture(cases, monk
             stream.synchronize()
             encoder.reserve_device(2 * n, stream=stream)
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, stream=stream):
+            with cuda_graph(graph, stream=stream):
                 batches.append(encode(device_rows, caps))
             graphs.append(graph)
             held.append(pointers[-1])
@@ -1461,7 +1461,7 @@ def test_the_op_with_layers_compiles_and_replays_in_a_cuda_graph(cases, layout):
         fn(rows, ids, subgoals, history)
     stream.synchronize()
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=stream):
+    with cuda_graph(graph, stream=stream):
         captured = fn(rows, ids, subgoals, history)
     for _ in range(2):
         graph.replay()
@@ -1576,7 +1576,7 @@ def test_device_row_stream_append_and_flush_are_capturable(cases):
         ring.flush(capacities=caps)
         stream.synchronize()
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
+        with cuda_graph(graph, stream=stream):
             ring.append(rows)
             batch = ring.flush(capacities=caps)
         for _ in range(4):
@@ -1639,7 +1639,7 @@ def test_device_collation_of_rollout_slices_equals_one_encode(cases, layout, ind
         captured_plan.encode(capacities=caps)
         stream.synchronize()
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
+        with cuda_graph(graph, stream=stream):
             captured = captured_plan.encode(capacities=caps)
         for _ in range(3):
             graph.replay()
@@ -1711,7 +1711,7 @@ def test_prepared_collation_keeps_ring_capacity_when_relations_grow(layout, inde
         ring.flush(capacities=caps)
         stream.synchronize()
         producer = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(producer, stream=stream):
+        with cuda_graph(producer, stream=stream):
             ring.append(rows)
             source = ring.flush(capacities=caps)
         producer.replay()
@@ -1725,7 +1725,7 @@ def test_prepared_collation_keeps_ring_capacity_when_relations_grow(layout, inde
         plan.encode(capacities=caps)
         stream.synchronize()
         consumer = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(consumer, stream=stream):
+        with cuda_graph(consumer, stream=stream):
             result = plan.encode(capacities=caps)
         for values, host_rows in ((populated, populated_rows), (rows, empty_rows), (populated, populated_rows)):
             if values is not rows:

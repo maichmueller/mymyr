@@ -7,7 +7,7 @@ import pytest
 
 import mymyr
 from mymyr import encoding, rl
-from conftest import ROOT, text_task
+from conftest import ROOT, cuda_graph, text_task
 
 FORMS = ("relations", "coo", "implicit", "shared", "simple", "both", "actions", "layers",
          "numeric", "horizon", "horizon_delta", "horizon_action", "rooted", "transition", "effects")
@@ -181,7 +181,7 @@ def test_capacity_byte_reports_do_not_read_device_values(monkeypatch):
         encoder.encode(words, capacities=capacity)
     stream.synchronize()
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=stream):
+    with cuda_graph(graph, stream=stream):
         captured = encoder.encode(words, capacities=capacity)
         size = captured.nbytes
     graph.replay()

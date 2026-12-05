@@ -1882,6 +1882,11 @@ capture. The capacity encoder allocates scratch through torch; the graph's priva
 Exact encodes reuse scratch per stream; `encoder.reserve_device(graphs, device=..., stream=...)` grows it in advance
 and `encoder.release_device(...)` releases it. Reserve/release outside capture with no outstanding uses.
 
+In a process where JAX also uses the GPU, capture with `capture_error_mode="thread_local"`. XLA synchronizes its own
+streams from its own threads at times the program does not control; under torch's default mode, `"global"`, such a
+call during any capture in the process fails, which invalidates the capture and leaves JAX's stream in an error state
+for the rest of the process.
+
 ```python needs-torch skip-if-no-cuda
 capture_stream = torch.cuda.Stream()
 capture_stream.wait_stream(torch.cuda.current_stream())
@@ -1889,7 +1894,7 @@ with torch.cuda.stream(capture_stream):
     encoder.encode(device_rows, capacities=capacities)
 capture_stream.synchronize()
 graph = torch.cuda.CUDAGraph()
-with torch.cuda.graph(graph, stream=capture_stream):
+with torch.cuda.graph(graph, stream=capture_stream, capture_error_mode="thread_local"):
     captured = encoder.encode(device_rows, capacities=capacities)
     captured_bytes = captured.nbytes
 with torch.cuda.stream(capture_stream):

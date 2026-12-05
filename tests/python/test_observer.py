@@ -10,7 +10,7 @@ import mymyr
 from mymyr import search
 from mymyr.search import Observer, Status
 
-from conftest import text_task
+from conftest import ThreadMeeting, text_task
 
 
 @pytest.fixture(scope="module")
@@ -99,7 +99,8 @@ def test_brfs_layers_and_new_states(small, store):
 
 
 class Worker(Observer):
-    def __init__(self):
+    def __init__(self, root):
+        self.root = root
         self.expanded = self.generated = self.new = 0
         self.threads = set()
         self.children = set()
@@ -107,6 +108,9 @@ class Worker(Observer):
     def on_expand(self, id, state):
         self.expanded += 1
         self.threads.add(threading.get_ident())
+        # a layer of several states has a chunk for another thread while this one waits (the first has one state)
+        if self.root.meeting and self.root.passes and self.root.passes[-1][3] > 1:
+            self.root.meeting.arrive()
 
     def on_generate(self, parent, action, child, state, is_new):
         self.generated += 1
@@ -115,26 +119,29 @@ class Worker(Observer):
 
 
 class Root(Counter):
-    def __init__(self):
+    def __init__(self, meeting=None):
         super().__init__()
         self.workers = []
+        self.meeting = meeting
 
     def make_worker(self, k):
-        w = Worker()
+        w = Worker(self)
         self.workers.append(w)
         return w
 
 
 @pytest.mark.parametrize("threads", [2, 4])
 def test_brfs_threads_send_hot_events_to_worker_observers(task, threads):
-    o = Root()
+    o = Root(ThreadMeeting(2))
     r = search.brfs(task, threads=threads, stop_at_goal=False, observer=o)
     assert r.threads_used == threads and len(o.workers) == threads
     assert sum(w.expanded for w in o.workers) == r.stats.expanded
     assert sum(w.generated for w in o.workers) == r.stats.generated
     assert sum(w.new for w in o.workers) == r.stats.states - 1
     assert all(w.children == {None} for w in o.workers if w.generated)  # ids are assigned when a layer ends
-    assert len(set().union(*(w.threads for w in o.workers))) > 1  # called from the worker threads
+    # called from the worker threads: each worker on its own one, two of them met in a layer
+    assert all(len(w.threads) == 1 for w in o.workers if w.expanded) and len(o.meeting.threads) >= 2
+    assert len(set().union(*(w.threads for w in o.workers))) == sum(1 for w in o.workers if w.expanded)
     assert o.expanded == 0 and o.started == 1 and o.ended[0] == Status.SOLVED  # lifecycle on the root
     assert len(o.passes) == r.layers and sum(p[1] for p in o.passes) == r.stats.expanded
 

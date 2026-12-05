@@ -65,6 +65,48 @@ def walk(task, steps=20, seed=0, walks=2):
     return out
 
 
+def cuda_graph(graph, **kwargs):
+    """``torch.cuda.graph(graph, **kwargs)`` in ``capture_error_mode="thread_local"``: the capture of a test.
+
+    Under torch's default mode, "global", a CUDA call that is unsafe during a capture fails on every thread of the
+    process and invalidates the capture. Once a test has used JAX on the GPU, JAX's runtime synchronizes its own streams
+    from its own threads at times no test controls: under a global capture that call fails, the capture is invalidated
+    and JAX's stream stays in an error state for the rest of the process. In "thread_local" mode an unsafe call on the
+    capturing thread, the one that makes the captured mymyr calls, still invalidates the capture. Tests of what other
+    threads do during a capture keep the global mode and run in a child process whose JAX uses only the CPU
+    (``jax_on_cpu``)."""
+    import torch
+
+    return torch.cuda.graph(graph, capture_error_mode="thread_local", **kwargs)
+
+
+class ThreadMeeting:
+    """Shows that callbacks run on several threads without depending on the OS scheduler: arrive() holds the first
+    call on each thread until `parties` distinct threads have arrived, so one fast thread cannot drain the work before
+    the others start. It raises TimeoutError if they do not arrive within `timeout` seconds, which is the failure of
+    work that runs on fewer threads. Call it only where every waiting thread leaves work the others can take."""
+
+    def __init__(self, parties=2, timeout=60):
+        import threading
+
+        self.parties = parties
+        self.timeout = timeout
+        self.threads = set()
+        self._changed = threading.Condition()
+
+    def arrive(self):
+        import threading
+
+        ident = threading.get_ident()
+        with self._changed:
+            if ident in self.threads:
+                return
+            self.threads.add(ident)
+            self._changed.notify_all()
+            if not self._changed.wait_for(lambda: len(self.threads) >= self.parties, self.timeout):
+                raise TimeoutError(f"{len(self.threads)} of {self.parties} threads arrived in {self.timeout} s")
+
+
 def python_lines(file_suffix, call):
     """The number of Python lines of the source file whose path ends in `file_suffix` that `call()` executes (line
     events of the tracer): a call whose count does not grow with its input runs no Python code of that file per item."""

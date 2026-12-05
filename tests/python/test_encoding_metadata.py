@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from mymyr import encoding, rl
-from conftest import text_task, walk
+from conftest import cuda_graph, text_task, walk
 
 HELPERS = (encoding.entity_counts, encoding.tuple_counts, encoding.entity_graph, encoding.entity_roles,
            encoding.object_mask, encoding.object_entities)
@@ -326,7 +326,7 @@ def test_device_stream_metadata_capture(case, layout, implicit):
         for helper in FIXED:
             helper(warm)
         capture = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(capture, stream=stream):
+        with cuda_graph(capture, stream=stream):
             batch = ring.flush(capacities=caps)
             values = tuple(helper(batch) for helper in FIXED)
         for live in (0, 1, len(rows), 0):

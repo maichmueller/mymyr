@@ -6,7 +6,7 @@ import pytest
 import mymyr
 from mymyr import encoding, rl
 from mymyr.datasets import EncodingCollate, StateRows
-from conftest import ROOT
+from conftest import ROOT, cuda_graph
 from test_encoding_cuda import cases, device_encode, exact_capacities, gpu, host_encode, same_batch, to_device
 from test_encoding_statics import OPTION_SETS
 
@@ -83,7 +83,7 @@ def test_shared_stream_collation_and_block_agreement(cases, layout, index):
         captured_collator = encoding.DeviceCollator(pieces)
         captured_collator.encode(capacities=caps)
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=capture_stream):
+        with cuda_graph(graph, stream=capture_stream):
             captured = captured_collator.encode(capacities=caps)
         graph.replay()
     torch.cuda.current_stream().wait_stream(capture_stream)
@@ -295,7 +295,7 @@ def test_shared_static_torch_op_fake_compile_and_capture(cases, layout, index):
         with torch.cuda.stream(stream):
             call(rows, ids)
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, stream=stream):
+            with cuda_graph(graph, stream=stream):
                 captured = call(rows, ids)
             graph.replay()
         torch.cuda.current_stream().wait_stream(stream)

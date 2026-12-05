@@ -18,6 +18,7 @@ import mymyr
 from mymyr._core import _encoding
 from mymyr.encoding import EncodingSpec, FlatRelationEncoder, SequenceRing, _call
 
+from conftest import cuda_graph
 from test_encoding_relations import (  # noqa: F401 (table is a fixture)
     KEEP, PREFIXED_ARRAYS, call_inputs, check_prefixed, definition, prefixed, random_rows, table,
 )
@@ -312,7 +313,7 @@ def test_a_cuda_graph_replays_the_operator_with_changed_values_and_live_rows(tab
     with torch.cuda.stream(side):
         rt.encode_flat_v2(handle, static, capacities)  # binds the shape outside the capture
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=side):
+        with cuda_graph(graph, stream=side):
             out = rt.encode_flat_v2(handle, static, capacities)
     torch.cuda.current_stream(device).wait_stream(side)
     try:

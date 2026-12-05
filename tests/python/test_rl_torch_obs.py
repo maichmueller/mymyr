@@ -15,7 +15,7 @@ import pytest
 
 import mymyr
 from mymyr import encoding, rl
-from conftest import ROOT, text_task
+from conftest import ROOT, cuda_graph, text_task
 from test_rl_table import gpu_device, sets  # noqa: F401
 
 torch = pytest.importorskip("torch")
@@ -397,7 +397,7 @@ def test_obs_under_torch_cuda_graph(gripper):
         env.encode_observation()  # acquires the encoder on the capture stream
     torch.cuda.current_stream(device).wait_stream(stream)
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=stream):
+    with cuda_graph(graph, stream=stream):
         r = env.step(final=False)
     for _ in range(3):
         graph.replay()
@@ -813,7 +813,7 @@ def test_captured_actions_survive_other_stream_steps_expansions_and_captures(gri
                 step(first)
             stream.synchronize()
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, stream=stream):
+            with cuda_graph(graph, stream=stream):
                 compiled_output = step(first)
         else:
             rollout = first.capture(2, final=True)

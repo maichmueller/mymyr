@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from mymyr import encoding, rl
-from conftest import text_task
+from conftest import cuda_graph, text_task
 from test_encoding_device_actions import gpu, tensor, toggle_tasks
 from test_encoding_suites import constant_mask_inputs, definition_inputs, literal_mask_inputs, suite_definition
 from test_rl_table import sets  # noqa: F401
@@ -170,7 +170,7 @@ def test_a_captured_suite_call_reads_the_definition_inputs_written_in_place(sets
     with torch.cuda.stream(stream):
         encoder.encode(words, task_ids, inputs=given, capacities=caps)
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
+        with cuda_graph(graph, stream=stream):
             actual = encoder.encode(words, task_ids, inputs=given, capacities=caps)
     torch.cuda.current_stream(device).wait_stream(stream)
     rng = np.random.default_rng(5)

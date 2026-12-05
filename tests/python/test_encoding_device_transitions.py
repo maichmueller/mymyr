@@ -8,7 +8,7 @@ import pytest
 import mymyr
 from mymyr import encoding, rl
 from mymyr.encoding import _device_horizon
-from conftest import ROOT, text_task, walk
+from conftest import ROOT, cuda_graph, text_task, walk
 from test_encoding_device_actions import caps, gpu, same, tensor
 
 torch = pytest.importorskip("torch")
@@ -162,7 +162,7 @@ def test_an_expansion_warmed_on_the_capture_stream_captures_and_replays(kind):
         encoder.encode(words, actions=expansion, capacities=capacity)
     stream.synchronize()
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=stream):
+    with cuda_graph(graph, stream=stream):
         batch = encoder.encode(words, actions=expansion, capacities=capacity)
     for _ in range(3):
         graph.replay()
@@ -189,7 +189,7 @@ def test_capture_refuses_cold_expansions_and_automatic_successors():
     for actions, message in [(cold, "before the CUDA graph capture"), (None, "outside CUDA graph capture")]:
         graph = torch.cuda.CUDAGraph()
         with pytest.raises(ValueError, match=message):
-            with torch.cuda.graph(graph, stream=stream):
+            with cuda_graph(graph, stream=stream):
                 encoder.encode(words, actions=actions, capacities=capacity)
         del graph
 

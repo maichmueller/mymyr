@@ -14,6 +14,7 @@ import pytest
 
 from mymyr.encoding import EncodingSpec, FlatRelationEncoder
 
+from conftest import cuda_graph
 from test_encoding_cuda import gpu, same_batch, to_device, torch
 from test_encoding_events import OPTIONS, declare, events_of, walked
 
@@ -89,7 +90,7 @@ def test_a_captured_encode_replays_the_events_changed_in_place(layout):
         call.device(encoder, capacities=caps)
     stream.synchronize()
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=stream):
+    with cuda_graph(graph, stream=stream):
         batch = call.device(encoder, capacities=caps)
     graph.replay()
     torch.cuda.synchronize()
@@ -154,7 +155,7 @@ def test_the_prepared_operator_of_the_events_equals_the_eager_encode_and_the_hos
         with torch.cuda.stream(stream):
             op(handle, static, capacities)  # binds the shape outside the capture
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, stream=stream):
+            with cuda_graph(graph, stream=stream):
                 out = op(handle, static, capacities)
         torch.cuda.current_stream(dev).wait_stream(stream)
         graph.replay()

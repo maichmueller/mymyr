@@ -14,6 +14,7 @@ import pytest
 from mymyr import encoding, rl
 from mymyr.encoding import _call
 from mymyr.rl._inputs import encoder_inputs
+from conftest import cuda_graph
 from test_rl_inputs import Oracle
 from test_rl_inputs_compiled import (  # noqa: F401 (blocks_table is a fixture)
     CAPS, KEEP, assert_padded, blocks_table, candidates_of, executor, explicit, jax_devices, jax_or_skip, on_host,
@@ -212,7 +213,7 @@ def test_device_calls_encode_the_changed_declaration_eager_and_captured(blocks_t
         encoder.encode(rows, task_ids, inputs=by_handle(given), capacities=caps)
     stream.synchronize()
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=stream):
+    with cuda_graph(graph, stream=stream):
         captured = encoder.encode(rows, task_ids, inputs=by_handle(given), capacities=caps)
     for seed in (6, 7):
         states, ids, inputs = sample(blocks_table, seed)
@@ -271,7 +272,7 @@ def test_a_captured_cuda_consumer_reads_the_changed_relation_by_name(blocks_tabl
         consume(torch, warm, layout, relation, len(encoder.relation_names), CAPS["entities"])
     stream.synchronize()
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=stream):
+    with cuda_graph(graph, stream=stream):
         batch = encoder.encode(rows, task_ids, inputs=encoder_inputs(encoder, given), capacities=caps)
         degree = consume(torch, batch, layout, relation, len(encoder.relation_names), CAPS["entities"])
     touched = 0

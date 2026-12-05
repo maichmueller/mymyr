@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 
 import mymyr
-from conftest import ROOT, text_task, walk
+from conftest import ROOT, cuda_graph, text_task, walk
 from her_lifted_reference import below, philox4x32_10, subgoals, templates
 from mymyr import rl
 from mymyr._core import _rl_torch
@@ -682,7 +682,7 @@ def test_match_first_device_suite_and_capture(first, via_op):
         for host, gpu in zip(expected, result):
             np.testing.assert_array_equal(host, gpu.cpu().numpy())
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
+        with cuda_graph(graph, stream=stream):
             captured = run()
         graph.replay()
         for host, gpu in zip(expected, captured):
@@ -1522,7 +1522,7 @@ def test_relabel_lifted_torch_host_device_and_capture(via_op):
                 run()
             stream.synchronize()
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, stream=stream):
+            with cuda_graph(graph, stream=stream):
                 captured = run()
             graph.replay()
             assert_lifted_parity(want, captured)

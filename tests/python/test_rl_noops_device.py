@@ -5,7 +5,7 @@ import pytest
 
 import mymyr
 from mymyr import rl
-from conftest import ROOT, text_task, walk
+from conftest import ROOT, cuda_graph, text_task, walk
 from test_rl_noops import DOMAINS, pddl_task
 
 torch = pytest.importorskip("torch")
@@ -155,7 +155,7 @@ def test_capture_replay_drops_noops_and_preserves_canonical_positions(multi):
     with torch.cuda.stream(stream):
         run()
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
+        with cuda_graph(graph, stream=stream):
             run()
     torch.cuda.current_stream().wait_stream(stream)
     goal_state = next(state for _, state in task.successors(task.initial_state) if state.is_goal())
@@ -195,7 +195,7 @@ def test_device_hash_rows_matches_host_and_captures(words, numeric_words):
     with torch.cuda.stream(stream):
         mymyr.hash_rows(source, numeric_words=numeric_words, stream=stream)
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
+        with cuda_graph(graph, stream=stream):
             actual = mymyr.hash_rows(source, numeric_words=numeric_words, stream=stream)
     torch.cuda.current_stream().wait_stream(stream)
     graph.replay()
@@ -240,7 +240,7 @@ def test_consolidated_torch_ops_fullgraph_and_capture(padded, rows):
     with torch.cuda.stream(stream):
         run(source)
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
+        with cuda_graph(graph, stream=stream):
             captured = run(source)
     torch.cuda.current_stream().wait_stream(stream)
     source.zero_()
@@ -472,7 +472,7 @@ def test_captured_noop_filtering_respects_live_parent_count():
     with torch.cuda.stream(stream):
         run()
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
+        with cuda_graph(graph, stream=stream):
             run()
     torch.cuda.current_stream().wait_stream(stream)
     for count in (3, 1, 0, 3):
@@ -502,7 +502,7 @@ def test_bounded_observation_actions_digest_without_successor_rows(drop):
     with torch.cuda.stream(stream):
         bounded_actions(encoder, source, None, 16, hashes=True, noops=True, drop_noops=drop)
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
+        with cuda_graph(graph, stream=stream):
             actual = bounded_actions(encoder, source, None, 16, hashes=True, noops=True, drop_noops=drop)
     torch.cuda.current_stream().wait_stream(stream)
     graph.replay()

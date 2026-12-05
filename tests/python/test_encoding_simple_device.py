@@ -5,7 +5,7 @@ import pytest
 
 import mymyr
 from mymyr import encoding, rl
-from conftest import ROOT, text_task
+from conftest import ROOT, cuda_graph, text_task
 from test_encoding_simple import BOTH, GOALS, TASK_NAMES
 from test_encoding_cuda import (
     Case, call_op, device_encode, fluent_goals, gpu, host_encode, layered_rows,
@@ -140,7 +140,7 @@ def test_simple_op_compiles_and_captured_graph_replays(form, index):
         with torch.cuda.stream(stream):
             run(args[0])
             capture = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(capture, stream=stream):
+            with cuda_graph(capture, stream=stream):
                 outputs = run(args[0])
             capture.replay()
         stream.synchronize()

@@ -1154,7 +1154,9 @@ def device_replay_case(rec):
         encoder.encode(d_rows, history=d_history, capacities=caps)
     stream.synchronize()
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=stream):
+    # thread_local: JAX on the GPU (the jax-cuda group) synchronizes its own streams from its own threads, which a
+    # global capture forbids (tests/python/conftest.py, cuda_graph)
+    with torch.cuda.graph(graph, stream=stream, capture_error_mode="thread_local"):
         captured = encoder.encode(d_rows, history=d_history, capacities=caps)
     with torch.cuda.stream(stream):
         graph.replay()
