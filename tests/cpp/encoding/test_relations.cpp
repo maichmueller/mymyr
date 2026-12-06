@@ -9,8 +9,11 @@
 
 #include <algorithm>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <map>
+#include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -886,5 +889,106 @@ TEST(EncodingRelations, AMutableStreamReplacesAndRemovesTheInputsOfItsRows)
                    "the input 'trace' of row 0 has the ring head 6");
     EXPECT_EQ(mutable_stream.size(), 2u);
     expect_same_bundles(*mutable_stream.flush(one), *expected);
+}
+
+// ------------------------------------------------------------------------------------------------ one scratch
+
+using Call = std::function<std::shared_ptr<const rl::ArrayBundle>(ThreadPool&, EncodeScratch&)>;
+
+TEST(EncodingRelations, OneScratchServesTheCallsOfEverySchemaKindInAnyOrder)
+{
+    // a horizon, a native schema, the worked definition (lean: the passes and the call of one graph), and a preset
+    // with a sequence whose collection exports a field (native cells: the general passes), each in every call form;
+    // every call after every other on one scratch writes the bytes of the call on a fresh scratch
+    const auto table = eight_blocks();
+    const test::Rows roots = test::random_walk(*table, 0, 3, 5);
+    const test::Horizon h = test::horizon_of(*table, roots, 1, 3);
+    FlatOptions horizon_options;
+    horizon_options.include_static = false;
+    horizon_options.horizon.mode = HorizonMode::Full;
+    const auto horizon = FlatEncoder::create(table, horizon_options);
+    const auto native = FlatEncoder::create(table, test::encoder_options());
+    const Worked def = worked_definition();
+    const auto lean = FlatEncoder::create(table, def.spec);
+    EncodingSpec general_spec = EncodingSpec::preset(test::encoder_options());
+    const Sequence trace = general_spec.sequence("trace", 4);
+    const Collection step = general_spec.entities("step", trace, trace.source_index(), {{"dt", trace.field("dt")}});
+    general_spec.relation("zz_step", trace, step[trace.item()]);
+    const auto general = FlatEncoder::create(table, general_spec);
+    ASSERT_NE(lean->context().lean_program(), nullptr);
+    ASSERT_EQ(general->context().lean_program(), nullptr);
+
+    WorkedRows w;
+    make_worked_rows(*table, w, true);
+    OneRow one;
+    make_one_row(w, 0, true, one);
+    const EncodeInput rows = input_of(w);
+    EncodeInput general_rows = rows;
+    general_rows.inputs = w.inputs + 2;
+    general_rows.num_inputs = 1;
+    EncodeInput native_rows = rows;
+    native_rows.inputs = nullptr;
+    native_rows.num_inputs = 0;
+    const BatchShape horizon_room{h.graphs() + 1, 4096, 8192, 1024, 0, 0};
+    const BatchShape lean_room{4, 64, 128, 0, 0, 0};
+    const BatchShape general_room{4, 1024, 8192, 1024, 0, 0};
+    const std::vector<u64> steps{12};
+    const auto capacity = [](const FlatEncoder& e, const EncodeInput& in, const BatchShape& room,
+                             std::span<const u64> collections)
+    {
+        return [&e, in, room, collections](ThreadPool& pool, EncodeScratch& s)
+        {
+            FlatSizes sizes;
+            auto bundle = e.encode_capacity(in, room, pool, s, sizes, nullptr, nullptr, collections);
+            EXPECT_EQ(sizes.overflow, 0u);
+            return bundle;
+        };
+    };
+    const auto exact = [](const FlatEncoder& e, const EncodeInput& in)
+    { return [&e, in](ThreadPool& pool, EncodeScratch& s) { return e.encode(in, pool, s); }; };
+    // count, then fill into arrays like those of a fresh encode
+    const auto passes = [](const FlatEncoder& e, const EncodeInput& in)
+    {
+        return [&e, in](ThreadPool& pool, EncodeScratch& s) -> std::shared_ptr<const rl::ArrayBundle>
+        {
+            EncodeScratch fresh;
+            auto expected = e.encode(in, pool, fresh);
+            const FlatSizes sizes = e.count(in, pool, s);
+            Arrays arrays(*expected);
+            e.fill(in, sizes, arrays.out, pool, s);
+            arrays.expect_bytes_of(*expected, "count and fill");
+            return expected;
+        };
+    };
+    const std::vector<std::pair<std::string, Call>> calls{
+        {"horizon", exact(*horizon, h.input())},
+        {"horizon capacity", capacity(*horizon, h.input(), horizon_room, {})},
+        {"native", exact(*native, native_rows)},
+        {"lean", exact(*lean, rows)},
+        {"lean one graph", exact(*lean, one.in)},
+        {"lean capacity", capacity(*lean, rows, lean_room, steps)},
+        {"lean one graph capacity", capacity(*lean, one.in, lean_room, steps)},
+        {"lean count and fill", passes(*lean, rows)},
+        {"lean one graph count and fill", passes(*lean, one.in)},
+        {"general", exact(*general, general_rows)},
+        {"general capacity", capacity(*general, general_rows, general_room, steps)},
+    };
+    ThreadPool pool(2);
+    std::vector<std::shared_ptr<const rl::ArrayBundle>> expected;
+    for (const auto& [name, call] : calls)
+    {
+        EncodeScratch fresh;
+        expected.push_back(call(pool, fresh));
+    }
+    for (usize i = 0; i < calls.size(); ++i)
+        for (usize j = 0; j < calls.size(); ++j)
+        {
+            SCOPED_TRACE(calls[i].first + ", then " + calls[j].first);
+            EncodeScratch scratch;
+            (void)calls[i].second(pool, scratch);
+            std::shared_ptr<const rl::ArrayBundle> got;
+            ASSERT_NO_THROW(got = calls[j].second(pool, scratch));
+            expect_same_bundles(*got, *expected[j]);
+        }
 }
 }  // namespace

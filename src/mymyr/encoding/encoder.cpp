@@ -391,7 +391,11 @@ FlatSizes FlatEncoder::count(const EncodeInput& in, ThreadPool& pool, EncodeScra
 {
     const EncodingContext& context = *m_context;
     Scratch& s = scratch.impl();
+    // what fill() reads of a count, reset for every schema kind: the counts of an earlier call never outlive this one
     s.counted = false;
+    s.numeric_total = 0;
+    s.static_sizes = {};
+    s.collection_sizes.clear();
     if (extra)
         *extra = {};
     if (m_schema->has_horizon() && (in.slot_map || in.slot_maps))
@@ -622,8 +626,6 @@ FlatSizes FlatEncoder::count(const EncodeInput& in, ThreadPool& pool, EncodeScra
             if (size > index_limit(m_schema->options().index))
                 sizes.overflow |= k_overflow_index;
     }
-    else
-        s.collection_sizes.clear();
     if (extra)
     {
         extra->numeric = s.numeric_total;
