@@ -407,9 +407,9 @@ void bind_inputs(const EncodingContext& context, const EncodeInput& in, EncodeSc
 /// Pass one of member t for a custom schema: count_range with the definition's inputs, cells and collections.
 void count_custom_range(const FlatPass& p, u32 t);
 /// The passes of a lean custom schema (FlatPass::lean, encode_lean.cpp). The count: per graph the checks of
-/// count_range, the custom cells' counts and whether it has a custom part (Member::lean_present), with the Member's
-/// totals and tallies; the native totals are not kept, a graph's native part being its objects. The fill: the objects,
-/// collections and custom cells of each graph, and the empty segments between them.
+/// count_range, its tuples and arguments and the counts of the relations that keep them (LeanRelation::stored), with
+/// the Member's totals and tallies; the native totals are not kept, a graph's native part being its objects. The fill:
+/// the objects and collections of each graph, then each relation over all of them by its routine.
 void count_lean_range(const FlatPass& p, u32 t);
 template<class I>
 void fill_lean_range(const FlatPass& p, const FlatBuffers& b, const CollectionOut<I>* collections, u32 t);

@@ -160,20 +160,23 @@ struct alignas(k_cache_line) Member
     std::vector<u64> collection_run;          // [collections] the running positions of the fill
     std::vector<u64> collection_base;         // [collections] the first entity of each in the graph being filled
     u64 bad_input = k_none;                   // the first graph with an input that input_fault refuses
-    // the lean passes (lean.hpp): the word sources of the graph being counted or filled (k_words_*), the live rows of
-    // each object-rows input and the retained items of each sequence in it, the objects of the rows of each object-rows
+    // the lean passes (lean.hpp): the word sources of the graph being counted (k_words_*), the live rows of each
+    // object-rows input and the retained items of each sequence in it, the objects of the rows of each object-rows
     // input with counts, and the inputs these change with the graph (the state-words inputs given and the object-rows
     // and sequence inputs with counts)
-    std::vector<u8> lean_present;  // [slice graphs] whether each has a custom part (CustomTotals::present)
     std::vector<const u64*> lean_sources;
     std::vector<u32> lean_items;
     std::vector<const i32*> lean_rows;
     std::vector<LeanWords> lean_words;
     std::vector<LeanCounted> lean_counted;
-    std::vector<LeanCell> lean_cells;  // the program without the cells of no tuple in the call (empty: all have)
-    std::vector<u32> lean_first;       // [instances + 1] the first of them of each instance
-    std::vector<const i32*> lean_fields_in;  // the exported fields of the collections, in collection order: the input
-    std::vector<i32*> lean_fields_out;       // field each reads and the batch array it writes
+    // from the count to the fill: the kept counts (LeanProgram::kept, relation after relation over the slice's graphs),
+    // the tuples and arguments of each graph, and the items of each input summed over the slice
+    std::vector<u32> lean_counts;
+    std::vector<u64> lean_tuples, lean_args;
+    std::vector<u64> lean_item_sums;
+    // the fill: the first entity of each graph and of each of its collections, and the next tuple and argument of
+    // each graph (graph-major)
+    std::vector<u64> lean_entity, lean_collection_base, lean_next_tuple, lean_next_arg;
 };
 }  // namespace detail
 
