@@ -13,6 +13,8 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <numeric>
+#include <random>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -1139,5 +1141,264 @@ TEST(EncodingRelations, ASequenceWithoutFieldArraysGivesItsCollectionNoEntities)
                 }
             }
         }
+}
+
+/// A definition with relations of each shape the lean passes write by a routine of their own, over eight blocks: facts
+/// and mask views of 1 to 4 objects (in order and repeated), object rows of 1 to 4 objects (in order and repeated), the
+/// items and pairs of a trace, and with `events` the events of two logs, one with a target before each tuple's step and
+/// one without, the literals of handempty ending with the auxiliary entity.
+EncodingSpec shapes_definition(bool events)
+{
+    EncodingSpec spec;
+    const StateWords previous = spec.state_words("a_previous");
+    const Facts on = spec.facts("on", 2), clear = spec.facts("clear", 1);
+    spec.relation("on", on, on.objects());
+    spec.relation("on_twice", on, on.objects() + on.objects());
+    spec.relation("clear", clear, clear.objects());
+    spec.relation("clear_thrice", clear, clear.objects() + clear.objects() + clear.objects());
+    const Facts gone = previous.facts("on", 2) - on;
+    spec.relation("gone", gone, gone.objects());
+    const Facts kept = previous.facts("clear", 1) & clear;
+    spec.relation("kept", kept, kept.objects() + kept.objects() + kept.objects() + kept.objects());
+    for (u32 arity = 1; arity <= 4; ++arity)
+    {
+        const ObjectRows rows = spec.object_rows("b_rows" + std::to_string(arity), arity);
+        spec.relation("rows" + std::to_string(arity), rows, rows.objects());
+        if (arity == 1)
+            spec.relation("rows1_thrice", rows, rows.objects() + rows.objects() + rows.objects());
+        if (arity == 2)
+            spec.relation("rows2_twice", rows, rows.objects() + rows.objects());
+    }
+    const Sequence trace = spec.sequence("c_trace", 4);
+    const Collection step = spec.entities("step", trace, trace.source_index(), {{"dt", trace.field("dt")}});
+    spec.relation("step", trace, step[trace.item()]);
+    const Pairs pair = trace.pairs(0, 1);
+    spec.relation("next", pair, step[pair.left()] + step[pair.right()]);
+    if (events)
+        for (const bool targets : {true, false})
+        {
+            const std::string tag = targets ? "d" : "e";
+            const Sequence log = spec.sequence(tag + "_log", targets ? 4 : 3);
+            const Collection moment = spec.entities(tag + "_moment", log, log.source_index());
+            EventNames names;
+            names.literal = [targets](const PredicateFamily& p, i32 sign)
+            { return (targets ? (sign > 0 ? "d+" : "d-") : (sign > 0 ? "e+" : "e-")) + p.name(); };
+            names.action = [targets](const ActionFamily& a) { return (targets ? "d:" : "e:") + a.qualified_name(); };
+            names.group = "event";
+            event_relations(spec, moment, log.signed_atom_masks("seen"), log.tagged_bindings("did"), names, targets);
+        }
+    return spec;
+}
+
+/// The inputs of shapes_definition for `n` rows of random walks over eight blocks: other states' words, up to three
+/// object rows, a trace, and two logs (of five slots) whose items hold the literals of other states and the actions of
+/// the table's schemas or none; `ring`: the sequences in the ring layout. `mapped`: the call with the identity slot
+/// map, which takes the shared rules of a graph.
+struct ShapeRows
+{
+    static constexpr u64 k_items = 5, k_rows = 3;
+    test::Rows rows;
+    std::vector<u64> previous;
+    std::vector<i32> count[4], objects[4];
+    std::vector<i32> trace_count, head, dt;
+    std::vector<i32> log_count[2], schema[2], binding[2];
+    std::vector<u64> pos[2], neg[2];
+    u32 width = 0;
+    const i32* trace_fields[1] = {nullptr};
+    const i32* log_fields[2] = {nullptr, nullptr};  // did, seen: neither an int32 field
+    std::vector<InputArrays> inputs;
+    std::vector<u32> identity;
+    EncodeInput in, mapped;
+};
+
+void make_shape_rows(const FlatEncoder& encoder, u64 n, u64 seed, bool ring, ShapeRows& s)
+{
+    const rl::TaskTable& table = encoder.context().table();
+    const Task& task = *table.task(0);
+    const u32 words = table.words(), objects = task.num_objects();
+    std::mt19937_64 rng(seed);
+    const auto below = [&rng](u64 bound) { return static_cast<i32>(rng() % bound); };
+    s.rows = test::random_walk(table, 0, n, seed);
+    s.previous = test::random_walk(table, 0, n, seed + 1).data;
+    for (u32 a = 0; a < 4; ++a)
+    {
+        s.count[a].resize(n);
+        s.objects[a].assign(n * ShapeRows::k_rows * (a + 1), -77);
+        for (u64 g = 0; g < n; ++g)
+        {
+            s.count[a][g] = below(ShapeRows::k_rows + 1);
+            for (u64 k = 0; k < static_cast<u64>(s.count[a][g]) * (a + 1); ++k)
+                s.objects[a][g * ShapeRows::k_rows * (a + 1) + k] = below(objects);
+        }
+    }
+    s.trace_count.resize(n);
+    s.head.resize(n);
+    s.dt.resize(n * ShapeRows::k_items);
+    for (u64 g = 0; g < n; ++g)
+    {
+        s.trace_count[g] = below(ShapeRows::k_items + 1);
+        s.head[g] = below(ShapeRows::k_items);
+        for (u64 h = 0; h < ShapeRows::k_items; ++h)
+            s.dt[g * ShapeRows::k_items + h] = below(100) - 50;
+    }
+    s.trace_fields[0] = s.dt.data();
+    const std::vector<u32>& arity = table.schema_arities();
+    s.width = *std::ranges::max_element(arity);
+    for (u32 l = 0; l < 2; ++l)
+    {
+        const test::Rows seen = test::random_walk(table, 0, n * ShapeRows::k_items, seed + 2 + l);
+        const test::Rows other = test::random_walk(table, 0, n * ShapeRows::k_items, seed + 4 + l);
+        s.pos[l] = seen.data;
+        s.neg[l].resize(other.data.size());
+        for (u64 k = 0; k < other.data.size(); ++k)
+            s.neg[l][k] = other.data[k] & ~seen.data[k];
+        s.log_count[l].resize(n);
+        s.schema[l].assign(n * ShapeRows::k_items, -1);
+        s.binding[l].assign(n * ShapeRows::k_items * s.width, -1);
+        for (u64 g = 0; g < n; ++g)
+        {
+            s.log_count[l][g] = below(ShapeRows::k_items + 1);
+            for (u64 h = 0; h < ShapeRows::k_items; ++h)
+            {
+                const i32 a = below(arity.size() + 1) - 1;
+                s.schema[l][g * ShapeRows::k_items + h] = a;
+                for (u32 k = 0; a >= 0 && k < arity[a]; ++k)
+                    s.binding[l][(g * ShapeRows::k_items + h) * s.width + k] = below(objects);
+            }
+        }
+    }
+    const auto& program = encoder.context().program()->inputs;
+    s.inputs.assign(program.size(), InputArrays{});
+    for (u64 i = 0; i < program.size(); ++i)
+    {
+        const std::string& name = program[i].name;
+        InputArrays& a = s.inputs[i];
+        if (name == "a_previous")
+        {
+            a.words = s.previous.data();
+            a.stride = words;
+            a.width = words;
+        }
+        else if (name.starts_with("b_rows"))
+        {
+            const u32 r = static_cast<u32>(name.back() - '1');
+            a.count = s.count[r].data();
+            a.objects = s.objects[r].data();
+            a.rows = ShapeRows::k_rows;
+        }
+        else
+        {
+            const bool is_trace = name == "c_trace";
+            const u32 l = name == "d_log" ? 0u : 1u;
+            a.count = is_trace ? s.trace_count.data() : s.log_count[l].data();
+            a.head = ring ? s.head.data() : nullptr;
+            a.items = ShapeRows::k_items;
+            a.fields = is_trace ? s.trace_fields : s.log_fields;
+            if (!is_trace)
+            {
+                a.masks.pos = s.pos[l].data();
+                a.masks.neg = s.neg[l].data();
+                a.masks.stride = ShapeRows::k_items * words;
+                a.masks.words = words;
+                a.schema = s.schema[l].data();
+                a.binding = s.binding[l].data();
+                a.binding_width = s.width;
+            }
+        }
+    }
+    s.in = EncodeInput{};
+    s.in.states = s.rows.view();
+    s.in.task_ids = s.rows.task_ids.data();
+    s.in.inputs = s.inputs.data();
+    s.in.num_inputs = s.inputs.size();
+    s.identity.resize(task.atoms().fluent_slots());
+    std::iota(s.identity.begin(), s.identity.end(), 0u);
+    s.mapped = s.in;
+    s.mapped.slot_map = s.identity.data();
+    s.mapped.slot_map_size = static_cast<u32>(s.identity.size());
+}
+
+/// The message of the error `call` throws, or empty.
+std::string error_of(const std::function<void()>& call)
+{
+    try
+    {
+        call();
+    }
+    catch (const std::exception& e)
+    {
+        return e.what();
+    }
+    return {};
+}
+
+TEST(EncodingRelations, EveryShapeOfTheLeanPassesWritesTheBytesOfTheSharedRules)
+{
+    // the routines of each listed shape (the anchors, the objects in order or by column, the auxiliary entity,
+    // per-tuple targets) write the bytes the shared rules of a graph write (the call with the identity slot map), in
+    // every layout, index type and ring layout, exactly and into capacities, for one graph and for several; and refuse
+    // a malformed log with the same message
+    const auto table = eight_blocks();
+    for (const bool events : {false, true})
+        for (const Layout layout : {Layout::Graph, Layout::Relation})
+            for (const IndexType index : {IndexType::I32, IndexType::I64})
+            {
+                PhysicalOptions physical;
+                physical.layout = layout;
+                physical.index = index;
+                const auto encoder = FlatEncoder::create(table, shapes_definition(events), physical);
+                ASSERT_NE(encoder->context().lean_program(), nullptr);
+                for (const bool ring : {false, true})
+                    for (const u64 n : {u64{1}, u64{2}, u64{37}})
+                    {
+                        SCOPED_TRACE(std::string(events ? "events " : "") +
+                                     (layout == Layout::Graph ? "graph" : "relation") +
+                                     (index == IndexType::I64 ? " int64" : " int32") + (ring ? " ring " : " ") +
+                                     std::to_string(n) + " rows");
+                        ShapeRows s;
+                        make_shape_rows(*encoder, n, 11 * n + (ring ? 1 : 0), ring, s);
+                        const auto expected = encoder->encode(s.mapped);
+                        ThreadPool pool(3);
+                        EncodeScratch scratch;
+                        expect_same_bundles(*encoder->encode(s.in, pool, scratch), *expected);
+                        expect_same_bundles(*encoder->encode(s.in), *expected);
+                        ExtraSizes extra;
+                        const FlatSizes counted = encoder->count(s.in, pool, scratch, &extra);
+                        EXPECT_EQ(data_of<u64>(*expected, "sizes")[2], counted.args);
+                        std::vector<u64> steps = extra.collections;
+                        for (u64& c : steps)
+                            c += 2;
+                        const BatchShape caps{n + 1, counted.entities + 3, counted.args + 5, counted.targets + 1, 0, 0};
+                        FlatSizes sizes, expected_sizes;
+                        const auto padded =
+                            encoder->encode_capacity(s.in, caps, pool, scratch, sizes, nullptr, nullptr, steps);
+                        const auto expected_padded = encoder->encode_capacity(s.mapped, caps, pool, scratch,
+                                                                              expected_sizes, nullptr, nullptr, steps);
+                        EXPECT_EQ(sizes.overflow, 0u);
+                        expect_same_bundles(*padded, *expected_padded);
+                        if (!events)
+                            continue;
+                        // a bit past the instance's slots in the literals of the last row's log; then its other log's
+                        // actions of an object outside the instance
+                        const u64 last = n - 1, words = table->words();
+                        s.log_count[0][last] = static_cast<i32>(ShapeRows::k_items);
+                        const std::vector<u64> pos = s.pos[0];
+                        for (u64 h = 0; h < ShapeRows::k_items; ++h)
+                            s.pos[0][(last * ShapeRows::k_items + h) * words + words - 1] |= u64{1} << 63;
+                        const std::string bits = error_of([&] { (void)encoder->encode(s.in); });
+                        EXPECT_NE(bits, "");
+                        EXPECT_EQ(bits, error_of([&] { (void)encoder->encode(s.mapped); }));
+                        std::ranges::copy(pos, s.pos[0].begin());
+                        s.log_count[1][last] = static_cast<i32>(ShapeRows::k_items);
+                        for (u64 h = 0; h < ShapeRows::k_items; ++h)
+                        {
+                            s.schema[1][last * ShapeRows::k_items + h] = 0;
+                            s.binding[1][(last * ShapeRows::k_items + h) * s.width] = -5;
+                        }
+                        const std::string action = error_of([&] { (void)encoder->encode(s.in); });
+                        EXPECT_NE(action, "");
+                        EXPECT_EQ(action, error_of([&] { (void)encoder->encode(s.mapped); }));
+                    }
+            }
 }
 }  // namespace
