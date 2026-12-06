@@ -1628,17 +1628,17 @@ void EncodingContext::check_counters(u64 steps, u64 literals, u64 actions, std::
 {
     constexpr u64 limit = std::numeric_limits<u32>::max();
     const detail::CounterBounds& b = m_counter_bounds;
-    const std::string bits = " than 32 bits count";
+    const auto bits = [] { return std::string(" than 32 bits count"); };  // built for a message only
     if (steps != 0 && saturated_mul(steps, b.step_cell) > limit)
         throw std::invalid_argument("mymyr: encoding: " + std::to_string(steps) + " history steps of up to " +
                                     std::to_string(b.step_cell) + " tuples of one relation each give a graph more "
-                                    "tuples of that relation" + bits + ": give fewer steps (history_max_steps)");
+                                    "tuples of that relation" + bits() + ": give fewer steps (history_max_steps)");
     for (usize k = 0; k < items.size() && k < b.item_cell.size(); ++k)
         if (items[k] != 0 && saturated_mul(items[k], b.item_cell[k]) > limit)
             throw std::invalid_argument("mymyr: encoding: the input '" + m_program->inputs[k].name + "' retains up to " +
                                         std::to_string(items[k]) + " items of up to " +
                                         std::to_string(b.item_cell[k]) + " tuples of one relation each, more tuples of "
-                                        "that relation in a graph" + bits + ": give fewer items or a smaller "
+                                        "that relation in a graph" + bits() + ": give fewer items or a smaller "
                                         "keep_last");
     // the expansion rows of a graph: its offsets are int32
     const u64 rows = std::min<u64>(actions, std::numeric_limits<i32>::max());
@@ -1647,7 +1647,7 @@ void EncodingContext::check_counters(u64 steps, u64 literals, u64 actions, std::
                                        saturated_mul(steps, b.step_entities));
     if (entities > limit)
         throw std::invalid_argument(
-            "mymyr: encoding: a graph could have more entities" + bits + ": " + std::to_string(b.entities) +
+            "mymyr: encoding: a graph could have more entities" + bits() + ": " + std::to_string(b.entities) +
             " of its instance, " + std::to_string(rows) + " expansion rows, " + std::to_string(literals) +
             " constant literals of up to " + std::to_string(b.constant_entities) + " targets each and " +
             std::to_string(steps) + " history steps of up to " + std::to_string(b.step_entities) +

@@ -4,6 +4,8 @@
 // the state of one pool member, the scratch of a call, and the loop of the fill pass over a member's graphs in either
 // layout. Not part of the interface.
 
+#include "lean.hpp"
+
 #include "mymyr/encoding/detail/horizon.hpp"
 #include "mymyr/encoding/detail/relations.hpp"
 #include "mymyr/encoding/encoder.hpp"
@@ -158,14 +160,29 @@ struct alignas(k_cache_line) Member
     std::vector<u64> collection_run;          // [collections] the running positions of the fill
     std::vector<u64> collection_base;         // [collections] the first entity of each in the graph being filled
     u64 bad_input = k_none;                   // the first graph with an input that input_fault refuses
-    // the lean passes (lean.hpp): the word sources of the graph being counted or filled (k_words_*), the live rows of
-    // each object-rows input and the retained items of each sequence in it, and the inputs these change with the graph
-    // (the state-words inputs given and the object-rows and sequence inputs with counts)
+    // the lean passes (lean.hpp): the word sources of the graph being counted (k_words_*), the live rows of each
+    // object-rows input and the retained items of each sequence in it, the objects of the rows of each object-rows
+    // input with counts, and the inputs these change with the graph (the state-words inputs given and the object-rows
+    // and sequence inputs with counts)
     std::vector<const u64*> lean_sources;
     std::vector<u32> lean_items;
-    std::vector<u32> lean_words, lean_counted;
-    std::vector<const i32*> lean_fields_in;  // the exported fields of the collections, in collection order: the input
-    std::vector<i32*> lean_fields_out;       // field each reads and the batch array it writes
+    std::vector<const i32*> lean_rows;
+    std::vector<LeanWords> lean_words;
+    std::vector<LeanCounted> lean_counted;
+    // from the count to the fill: the kept counts (LeanProgram::kept, relation after relation over the slice's graphs),
+    // the tuples and arguments of each graph, and the items of each input summed over the slice
+    std::vector<u32> lean_counts;
+    std::vector<u64> lean_tuples, lean_args;
+    std::vector<u64> lean_item_sums;
+    // per relation with per-tuple targets over the slice's graphs, the graph's tuples and targets before its own
+    // (LeanRelation::target), and the targets of each graph
+    std::vector<u64> lean_ordinals, lean_target_ordinals;
+    std::vector<u64> lean_targets;
+    std::vector<u8> lean_auxiliary;  // [slice] whether each graph has the auxiliary entity
+    // the fill: the first entity of each graph and of each of its collections, the next tuple and argument of each
+    // graph (graph-major), and the entity and position of each graph's first target
+    std::vector<u64> lean_entity, lean_collection_base, lean_next_tuple, lean_next_arg;
+    std::vector<u64> lean_target_entity, lean_target_at;
 };
 }  // namespace detail
 
@@ -196,6 +213,7 @@ struct EncodeScratch::Impl
     std::vector<detail::InputView> inputs;
     detail::SpecCall call{};
     std::vector<u64> collection_sizes;
+    std::vector<u32> single_counts;  // the cell counts of a call of one graph (detail::LeanSingle) that has many cells
 };
 
 namespace detail

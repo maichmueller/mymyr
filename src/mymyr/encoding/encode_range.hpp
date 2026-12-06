@@ -407,9 +407,9 @@ void bind_inputs(const EncodingContext& context, const EncodeInput& in, EncodeSc
 /// Pass one of member t for a custom schema: count_range with the definition's inputs, cells and collections.
 void count_custom_range(const FlatPass& p, u32 t);
 /// The passes of a lean custom schema (FlatPass::lean, encode_lean.cpp). The count: per graph the checks of
-/// count_range, the custom cells' counts and the sizes of the custom part (CustomTotals), with the Member's custom
-/// counts and tallies; the native totals are not kept, a graph's native part being its objects. The fill: the objects,
-/// collections and custom cells of each graph, and the empty segments between them.
+/// count_range, its tuples and arguments and the counts of the relations that keep them (LeanRelation::stored), with
+/// the Member's totals and tallies; the native totals are not kept, a graph's native part being its objects. The fill:
+/// the objects and collections of each graph, then each relation over all of them by its routine.
 void count_lean_range(const FlatPass& p, u32 t);
 template<class I>
 void fill_lean_range(const FlatPass& p, const FlatBuffers& b, const CollectionOut<I>* collections, u32 t);
@@ -417,4 +417,58 @@ void fill_lean_range(const FlatPass& p, const FlatBuffers& b, const CollectionOu
 /// Pass two of a custom schema over the members of `pool`: each graph's native and custom cells in one traversal into
 /// the relation arrays of `work`, and the collections' entities and arrays of `out`.
 void fill_custom(const FlatPass& p, const FlatBuffers& work, const FlatBuffers& out, IndexType index, ThreadPool& pool);
+
+/// A call of one graph that the lean program encodes (applies), without the passes: one setup binds the call, count
+/// validates and counts the graph into the object, and fill writes it from the same bindings and counts. Both layouts
+/// place the cells of one graph alike (segment r). A graph that count finds invalid goes to the passes, whose count
+/// names its fault.
+class LeanSingle
+{
+public:
+    /// The most inputs and collections of a definition that this form binds (more: the passes).
+    static constexpr u32 k_inputs = 16;
+    static constexpr u32 k_collections = 8;
+    /// The cell counts held in the object (more: in the scratch).
+    static constexpr u32 k_counts = 64;
+
+    /// Whether `in` is a call of one graph of `context`'s lean program (FlatPass::lean_custom) that this form binds:
+    /// one state row with no numeric words, the derived words given or not read, and none of the lanes of goals,
+    /// subgoals, history, actions, slot maps or horizons, whose checks in FlatEncoder::count all pass.
+    [[nodiscard]] static bool applies(const EncodingContext& context, const EncodeInput& in) noexcept;
+
+    /// Binds the call: throws for its inputs as FlatEncoder::count does (bind_inputs, check_counters). `s` keeps the
+    /// views of the inputs.
+    LeanSingle(const EncodingContext& context, const EncodeInput& in, EncodeScratch::Impl& s);
+    LeanSingle(const LeanSingle&) = delete;
+    LeanSingle& operator=(const LeanSingle&) = delete;
+
+    /// Validates and counts the graph: false, with nothing counted, for one that FlatEncoder::count refuses.
+    [[nodiscard]] bool count();
+    /// The sizes of the counted graph; k_overflow_index set where one does not fit the index type.
+    [[nodiscard]] const FlatSizes& sizes() const noexcept { return m_sizes; }
+    /// The entities of each collection (SpecProgram::collections order).
+    [[nodiscard]] std::span<const u64> collections() const noexcept { return {m_collection_sizes, m_num_collections}; }
+    /// Writes the counted graph into `out` (arrays with room for its sizes, as FlatEncoder::fill takes them).
+    template<class I>
+    void fill(const FlatBuffers& out) const;
+
+private:
+    const EncodingContext& m_context;
+    const EncodeInput& m_in;
+    EncodeScratch::Impl& m_s;
+    const LeanProgram& m_lean;
+    InstanceView m_v;
+    u32 m_instance = 0;
+    u32 m_num_collections = 0;
+    bool m_present = false;  // the graph has a custom part (CustomTotals::present)
+    FlatSizes m_sizes{};
+    const u64* m_atoms = nullptr;
+    const u64* m_derived = nullptr;
+    u32* m_counts = nullptr;  // [cells of the instance]
+    u32 m_local[k_counts];
+    const u64* m_sources[k_words_input + k_inputs];  // the word sources (LeanGraph::sources)
+    u32 m_items[k_inputs];                            // LeanGraph::items
+    const i32* m_rows[k_inputs];                      // LeanGraph::rows
+    u64 m_collection_sizes[k_collections];
+};
 }  // namespace mymyr::encoding::detail

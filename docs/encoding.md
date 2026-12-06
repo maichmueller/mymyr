@@ -2401,11 +2401,13 @@ above. `mymyr/encoding/validate.hpp` checks a batch against the contract. `encod
 `ThreadPool` (the batch is encoded by up to `ceil(graphs / k_graphs_per_member)` of its members, on the calling thread
 alone for a small batch, byte-identically for any pool) and a reusable `EncodeScratch`. `count(in, pool, scratch)`
 returns the `FlatSizes` of a batch (entities, tuples, args, targets, history); `fill(in, sizes, buffers, pool,
-scratch)` then writes it into caller-provided `FlatBuffers`, and `encode_into(in, capacities, buffers, pool, scratch)`
-does both within `BatchShape{graphs, entities, args, targets, history, numeric}`, reporting `overflow` in the sizes
-when a capacity is too small. `encode_capacity(in, capacities, pool, scratch, sizes)` returns a bundle whose variable
-arrays have the capacity sizes, zero after the batch; `validate` accepts such a bundle. The host encoder runs on the
-CPU. `mymyr/encoding/schema.hpp` is the catalog (`EncodingSchema`), `mymyr/encoding/options.hpp` the options
+scratch)` then writes it into caller-provided `FlatBuffers` (the count of the `count` just before it on the scratch:
+another call on the scratch in between, an `encode`, `encode_into` or `encode_capacity` of any input included, drops
+it, and `fill` refuses), and `encode_into(in, capacities, buffers, pool, scratch)` does both within
+`BatchShape{graphs, entities, args, targets, history, numeric}`, reporting `overflow` in the sizes when a capacity is
+too small. `encode_capacity(in, capacities, pool, scratch, sizes)` returns a bundle whose variable arrays have the
+capacity sizes, zero after the batch; `validate` accepts such a bundle. The host encoder runs on the CPU.
+`mymyr/encoding/schema.hpp` is the catalog (`EncodingSchema`), `mymyr/encoding/options.hpp` the options
 (`FlatOptions`). `HistoryInput` (`mymyr/encoding/layers.hpp`) carries the actions of the history steps with
 `FlatOptions::history_actions` (`action_schema`, `action_binding`, `action_width`), and
 `EncodingSchema::schema_history_relations()` gives the history relation of each action schema (-1 for none).

@@ -260,7 +260,8 @@ struct EncodeInput
 inline constexpr u64 k_graphs_per_member = 1024;
 
 /// Working memory of encoder calls: per-member graph sizes, derived words and tallies. It is reused across calls (grown
-/// as needed). One scratch serves one call at a time, and fill() needs the scratch of the count() before it.
+/// as needed). One scratch serves one call at a time, and fill() needs the scratch of the count() just before it: any
+/// other call on the scratch in between (an encode in any form included) drops that count.
 class EncodeScratch
 {
 public:
@@ -351,9 +352,10 @@ public:
     /// [0, items), state words narrower than the row's instance or with a bit it does not have.
     [[nodiscard]] FlatSizes count(const EncodeInput& in, ThreadPool& pool, EncodeScratch& scratch,
                                   ExtraSizes* extra = nullptr) const;
-    /// Step two: writes the batch counted by the last count() of `scratch` (`in` and `sizes` must be that call's) into
-    /// `out`, the static blocks included. Requires sizes.overflow == 0 and the buffers as described at FlatBuffers;
-    /// throws std::invalid_argument otherwise, and when `scratch` does not hold the count of `in`.
+    /// Step two: writes the batch counted by the count() just before it on `scratch` (`in` and `sizes` must be that
+    /// call's) into `out`, the static blocks included. Requires sizes.overflow == 0 and the buffers as described at
+    /// FlatBuffers; throws std::invalid_argument otherwise, and when `scratch` does not hold the count of `in`: another
+    /// call on `scratch` since that count, an encode, encode_into or encode_capacity of any input included, drops it.
     void fill(const EncodeInput& in, const FlatSizes& sizes, const FlatBuffers& out, ThreadPool& pool,
               EncodeScratch& scratch) const;
     /// Both steps against capacities: counts, and fills `out` iff the sizes fit the index type and `capacities`. The
@@ -391,6 +393,15 @@ private:
     [[nodiscard]] Allocation allocate(u64 graphs, u64 entities, u64 args, u64 targets, u64 history, u64 numeric,
                                       u64 nodes, u64 edges, const StaticShape& statics,
                                       std::span<const u64> collections = {}) const;
+    /// Throws std::invalid_argument unless `out` has every array of the schema that a batch of `sizes` (with `numeric`
+    /// numeric tuples, the static blocks `statics` and `collection_sizes` entities of each collection of a custom
+    /// schema) writes, and no other.
+    void check_buffers(const FlatBuffers& out, const FlatSizes& sizes, u64 numeric, const StaticSizes& statics,
+                       std::span<const u64> collection_sizes) const;
+    /// Throws std::overflow_error for the first size of a batch of `graphs` graphs (`sizes`, `extra`) that does not fit
+    /// the index type.
+    void throw_index_overflow(u64 graphs, const FlatSizes& sizes, const StaticSizes& statics,
+                              std::span<const u64> collections) const;
     /// count() and fill() for a horizon schema (horizon.cpp).
     [[nodiscard]] FlatSizes count_horizon(const EncodeInput& in, ThreadPool& pool, EncodeScratch& scratch) const;
     void fill_horizon(const EncodeInput& in, const FlatSizes& sizes, const FlatBuffers& out, ThreadPool& pool,

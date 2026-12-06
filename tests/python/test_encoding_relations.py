@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 
 import mymyr
-from mymyr import rl
+from mymyr import encoding, rl
 from mymyr.encoding import EncodingSpec, FlatBatch, FlatRelationEncoder, SequenceRing, collate
 
 from conftest import ROOT, walk
@@ -520,3 +520,61 @@ def test_collections_whose_names_prefix_each_other_read_their_own_arrays(table):
     shuffled = dict(whole, a_b_entity=np.asarray(whole["a_b_entity"])[::-1].copy())
     with pytest.raises(ValueError, match="a_b_entity"):
         FlatBatch.from_arrays(encoder.schema, shuffled)
+
+
+def initial_rows(task, graphs):
+    words = np.zeros((graphs, task.words), np.uint64)
+    initial = np.asarray(task.initial_state.words)
+    words[:, :len(initial)] = initial
+    return words
+
+
+def same_arrays(a, b):
+    a, b = a.as_dict("numpy"), b.as_dict("numpy")
+    assert a.keys() == b.keys()
+    for key, value in a.items():
+        assert np.array_equal(np.asarray(value), np.asarray(b[key])), key
+
+
+def test_a_horizon_encodes_alike_after_a_definition_with_a_collection_on_the_same_thread():
+    """The encoders of a thread share its scratch: a horizon encodes the same batch before and after a definition
+    whose sequence has a collection with a field encodes one row, and two."""
+    task = mymyr.Task.from_pddl(BLOCKS / "domain.pddl", BLOCKS / "smedium.pddl").frozen()
+    horizon = encoding.FlatHorizonEncoder(task, horizon_mode="full")
+    view = encoding.horizon(task, [task.initial_state], depth=1)
+    before = horizon.encode(view)
+    spec = EncodingSpec()
+    s = spec.input.sequence("s", keep_last=3)
+    c = spec.entities("c", each=s, ref=s.source_index, fields={"x": s.field("x")})
+    spec.relation("item", each=s, slots=c[s.item])
+    custom = FlatRelationEncoder(task, spec=spec)
+    for graphs in (1, 2, 1):
+        batch = custom.encode(initial_rows(task, graphs),
+                              inputs={s: {"count": np.full(graphs, 2, np.int32),
+                                          "x": np.arange(3 * graphs, dtype=np.int32).reshape(graphs, 3)}})
+        assert batch.as_dict("numpy")["c_offsets"].tolist() == list(range(0, 2 * graphs + 1, 2))
+        same_arrays(horizon.encode(view), before)
+
+
+@pytest.mark.parametrize("graphs", [1, 2])
+@pytest.mark.parametrize("given", ["left out", "None", "without items"])
+def test_a_sequence_without_field_arrays_gives_its_collection_no_entities(given, graphs):
+    """An optional sequence left out, given as None, or given with counts and no items: its collection, whose field
+    reads the sequence, has no entities, as when the sequence is given with counts of 0 and its fields."""
+    task = mymyr.Task.from_pddl(BLOCKS / "domain.pddl", BLOCKS / "smedium.pddl").frozen()
+    spec = EncodingSpec()
+    s = spec.input.sequence("s", keep_last=4, optional=True)
+    c = spec.entities("c", each=s, ref=s.source_index, fields={"x": s.field("dt")})
+    spec.relation("item", each=s, slots=c[s.item])
+    clear = spec.state.facts("clear", arity=1)
+    spec.relation("clear", each=clear, slots=clear.objects)
+    encoder = FlatRelationEncoder(task, spec=spec)
+    rows = initial_rows(task, graphs)
+    zero = np.zeros(graphs, np.int32)
+    expected = encoder.encode(rows, inputs={s: {"count": zero, "dt": np.zeros((graphs, 4), np.int32)}})
+    inputs = {"left out": {}, "None": {s: None},
+              "without items": {s: {"count": zero, "dt": np.zeros((graphs, 0), np.int32)}}}[given]
+    batch = encoder.encode(rows, inputs=inputs)
+    same_arrays(batch, expected)
+    assert batch.as_dict("numpy")["c_offsets"].tolist() == [0] * (graphs + 1)
+    assert batch.relation("clear").counts().tolist() == expected.relation("clear").counts().tolist() != [0] * graphs
