@@ -107,8 +107,8 @@ struct LeanCell
 inline constexpr u32 k_lean_derived = ~u32{0};
 /// No cell of a relation in an instance.
 inline constexpr u32 k_no_lean_cell = ~u32{0};
-/// A relation without per-tuple targets.
-inline constexpr u32 k_no_lean_target = ~u32{0};
+/// A relation that is not a member of an event group.
+inline constexpr u32 k_no_lean_member = ~u32{0};
 
 /// What the routine of a relation reads of a pool member's graphs in the fill pass (encode_lean.cpp).
 struct LeanSweep;
@@ -117,7 +117,8 @@ template<class I>
 using LeanSweepFill = void (*)(const LeanSweep&, const LeanRelation&);
 
 /// One relation of a lean program, as the batch passes write it: the routine bound to its shape writes its segment of
-/// every graph of a member (count, offsets, tuples), the cells of the instances giving the constants.
+/// every graph of a member (count, offsets, tuples), the cells of the instances giving the constants; the relations of
+/// an event group are written by the group (null routines).
 struct LeanRelation
 {
     LeanKind kind;     // the kind of its cells (the same in every instance that has one)
@@ -126,9 +127,101 @@ struct LeanRelation
     u32 stored;        // its row of the counts the count pass keeps (k_lean_derived: the items of its input)
     u32 operand;       // Rows, Items: the input whose items are its tuples
     u32 cell;          // the cell of the first instance that has one (k_no_lean_cell: none in any instance)
-    u32 target;        // its row of the per-tuple target positions the count pass keeps (k_no_lean_target: none)
+    u32 member;        // its index among the members of the event groups (k_no_lean_member: none)
+    u32 other;         // graph-major, a relation with cells in the span of the groups: its index among them
     LeanSweepFill<i32> sweep32;
     LeanSweepFill<i64> sweep64;
+};
+
+/// One relation of an event group (LeanEvents), as the group's passes write its tuples: [per-tuple target]? + the
+/// item's entity + its objects in order + [the auxiliary entity]?.
+struct LeanEventRelation
+{
+    u32 relation;
+    u32 arity;
+    u32 objects;    // the objects after the item's entity
+    u32 auxiliary;  // 1: the auxiliary entity last
+    u32 stored;     // its row of the kept counts
+    u32 role;       // its per-tuple targets: their entity role and target group
+    u32 group;
+    u32 form;       // the routine of its tuples (encode_lean.cpp, EventForm)
+};
+
+/// The literals of one member of an event group in an instance: the bits of the slots [a, b) of its mask, in the words
+/// [w0, w1] of an item, m0 those of word w0 and m1 those of word w1 (w0 == w1: m0 = m1, the range).
+struct LeanEventRange
+{
+    u32 member;  // the member's index in its group
+    u32 w0, w1;
+    u64 m0, m1;
+};
+
+/// One mask of the items (k_item_mask_*) that an event group reads in an instance: the words [w0, w1) its members'
+/// slots are in, the member of slot s at entry s - 64 * w0 of the group's table from `at` on (a slot of no member: the
+/// group's size), and the ranges of its members (LeanEvents::ranges [first_range, first_range + num_ranges)).
+struct LeanEventMask
+{
+    u32 mask;
+    u32 w0, w1;
+    u32 at;
+    u32 first_range;
+    u32 num_ranges;
+};
+
+/// What an event group reads in one instance: its masks (LeanEvents::masks [first_mask, first_mask + num_masks)) and,
+/// with actions, the member of an action of schema a at entry a + 1 of the table from `actions` on (entry 0, an item
+/// without an action, and a schema of no member: the group's size).
+struct LeanEventInstance
+{
+    u32 first_mask;
+    u32 num_masks;
+    u32 actions;
+    u32 num_schemas;
+};
+
+/// The relations of an event log that the batch passes write together: relations whose cells are the literals and
+/// actions of the retained items of one sequence (ItemLiterals, ItemActions) of the plain layout, the item's entity in
+/// one collection, all with per-tuple targets or all without, no two of them taking the literals of one slot of a mask
+/// or the actions of one schema. The count reads each retained item once, counting the member of each set bit and of
+/// the item's action by the instance's table; the fill writes graph by graph, the bits of each member's range and the
+/// actions of each item at the member's cursor, so that the item and slot order holds within each relation.
+struct LeanEvents
+{
+    u32 input;
+    u32 collection;
+    bool targets = false;    // its relations have per-tuple targets
+    bool auxiliary = false;  // one of them ends with the auxiliary entity
+    u32 first = 0;           // its first relation among the members of all groups (LeanProgram::members)
+    std::vector<LeanEventRelation> relations;  // ascending relation id
+    std::vector<LeanEventInstance> instances;  // [instances]
+    std::vector<LeanEventMask> masks;
+    std::vector<LeanEventRange> ranges;
+    std::vector<u16> table;
+};
+
+/// One step of the walk over the relations of a graph that the fill pass of the event groups takes (LeanProgram::
+/// walk_graph, walk_relation), in relation order: a member of a group; graph-major, a relation of the span without a
+/// cell in any instance, whose segment the walk writes, or another relation of the span, whose first tuple and argument
+/// the walk keeps for its own routine; with per-tuple targets, a relation before the span or not in a group, whose
+/// tuples the walk only counts.
+struct LeanWalkStep
+{
+    enum Kind : u32
+    {
+        Member,
+        Empty,
+        Other,
+        Before,
+    };
+    Kind kind;
+    u32 relation;
+    u32 arity;
+    u32 index;    // Member: among all groups' members; Other: among the other relations of the span
+    u32 stored;   // the row of its kept counts (k_lean_derived: the items of input `operand`)
+    u32 operand;
+    u32 target;   // Member: 1 with per-tuple targets, their entity role and target group
+    u32 role;
+    u32 group;
 };
 
 /// A state-words input given to a call, as the lean passes read it per graph.
@@ -174,9 +267,20 @@ struct LeanProgram
     u32 num_kept = 0;                     // the relations whose counts are kept (LeanRelation::stored)
     std::vector<u32> weight;              // [inputs] the relations whose tuples are the items of each input
     std::vector<u32> weight_args;         // [inputs] and their arities, summed
-    u32 num_targets = 0;                  // the relations with per-tuple targets (LeanRelation::target)
+    u32 num_targets = 0;                  // the relations with per-tuple targets (members of event groups)
     bool auxiliary = false;               // whether a cell refers to the auxiliary entity (layout Auxiliary)
     bool single = true;                   // whether a call of one graph runs the cells (LeanSingle): no item cell
+    // the event groups: each relation of the literals or actions of a sequence's items is a member of one (its cells
+    // are not among the kept ones: the count of the group keeps its counts)
+    std::vector<LeanEvents> events;
+    u32 members = 0;  // the members of all groups
+    // graph-major, the relations [span_lo, span_hi) from the first member to the last, whose segments the fill of the
+    // groups writes graph by graph but those of the `span_others` other relations with cells; the walk of each layout
+    // (graph-major from span_lo, or with per-tuple targets from the first relation; relation-major its members, and
+    // with per-tuple targets every relation with a cell before the last member)
+    u32 span_lo = 0, span_hi = 0;
+    u32 span_others = 0;
+    std::vector<LeanWalkStep> walk_graph, walk_relation;
 };
 
 /// The lean program of `context`, null unless its schema binds a definition whose graphs have no native part beyond
