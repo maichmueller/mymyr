@@ -7,6 +7,7 @@
 #include <array>
 #include <limits>
 #include <memory>
+#include <span>
 #include <type_traits>
 #include <vector>
 
@@ -1793,7 +1794,11 @@ std::shared_ptr<const LeanProgram> build_lean_program(const EncodingContext& con
 
 // ------------------------------------------------------------------------------------------------ the passes
 
-void count_lean_range(const FlatPass& p, u32 t)
+namespace
+{
+/// The count pass of graphs `t`'s slice; Events: the program has event groups.
+template<bool Events>
+void count_lean_slice(const FlatPass& p, u32 t)
 {
     const auto [lo, hi] = ThreadPool::slice(p.graphs, t, p.members);
     const u64 slice = hi - lo;
@@ -1877,7 +1882,7 @@ void count_lean_range(const FlatPass& p, u32 t)
         }
         // the event groups count their items; the first of each input checks them, before the others read them
         bool valid = true;
-        for (const LeanEvents& ev : lean.events)
+        for (const LeanEvents& ev : std::span(lean.events.data(), Events ? lean.events.size() : 0u))
         {
             const LeanEventInstance& e = ev.instances[instance];
             const InputView& in = call.inputs[ev.input];
@@ -1890,7 +1895,7 @@ void count_lean_range(const FlatPass& p, u32 t)
             if (!valid)
                 break;
         }
-        if (!valid) [[unlikely]]
+        if (Events && !valid) [[unlikely]]
         {
             clear_event_counts();
             refuse_graph(m.bad_input, g);
@@ -1901,7 +1906,8 @@ void count_lean_range(const FlatPass& p, u32 t)
         if (any_bit_from(atoms, v.words, v.fluent_slots) ||
             (derived && any_bit_from(derived, v.derived_words, v.derived_slots))) [[unlikely]]
         {
-            clear_event_counts();
+            if constexpr (Events)
+                clear_event_counts();
             refuse_graph(m.bad_bits, g);
             continue;
         }
@@ -1942,7 +1948,7 @@ void count_lean_range(const FlatPass& p, u32 t)
         // collections
         bool auxiliary = false;
         u64 graph_target = 0;
-        for (const LeanEvents& ev : lean.events)
+        for (const LeanEvents& ev : std::span(lean.events.data(), Events ? lean.events.size() : 0u))
         {
             u32* group_counts = event_counts + ev.counts;
             const u32 none = static_cast<u32>(ev.relations.size());
@@ -1961,7 +1967,7 @@ void count_lean_range(const FlatPass& p, u32 t)
             gt += group;
             graph_target += ev.targets ? group : 0u;
         }
-        if (auxiliary)
+        if (Events && auxiliary)
         {
             graph_auxiliary[j] = 1u;
             ++entities;
@@ -2014,6 +2020,67 @@ void count_lean_range(const FlatPass& p, u32 t)
         }
     }
 }
+}  // namespace
+
+void count_lean_range(const FlatPass& p, u32 t)
+{
+    if (p.lean->events.empty())
+        count_lean_slice<false>(p, t);
+    else
+        count_lean_slice<true>(p, t);
+}
+
+namespace
+{
+/// Writes the tuples of relation `rel` over the sweep's graphs.
+template<class I>
+void sweep_lean_relation(const LeanSweep& s, const LeanRelation& rel, const Member& m)
+{
+    // a relation over the items of an input without any in the call has no tuple
+    const bool none = rel.stored == k_lean_derived && rel.cell != k_no_lean_cell &&
+                      !s.call->inputs[rel.operand].count && m.lean_items[rel.operand] == 0u;
+    if constexpr (std::is_same_v<I, i32>)
+        (none ? &sweep_empty<i32> : rel.sweep32)(s, rel);
+    else
+        (none ? &sweep_empty<i64> : rel.sweep64)(s, rel);
+}
+
+/// The relations of a program with event groups: the members of the groups graph by graph, graph-major when the
+/// walk reaches the span of the groups (the relations of the span not in a group then take their first tuples from
+/// the walk), relation-major after the other relations.
+template<class I>
+[[gnu::noinline]] void fill_relations_and_events(const LeanSweep& s, Member& m, u64 slice)
+{
+    const LeanProgram& lean = *s.lean;
+    const bool relation_major = s.p->relation_major;
+    m.lean_event_next.resize(lean.members);
+    m.lean_event_target.resize(lean.members);
+    m.lean_other_tuple.resize(relation_major ? 0u : u64{lean.span_others} * slice);
+    m.lean_other_arg.resize(relation_major ? 0u : u64{lean.span_others} * slice);
+    const EventCursors cursors{m.lean_event_next.data(), m.lean_event_target.data(), m.lean_other_tuple.data(),
+                               m.lean_other_arg.data()};
+    LeanSweep spanned = s;  // graph-major, a relation of the span not in a group: its first tuples from the walk
+    for (const LeanRelation& rel : lean.relations)
+    {
+        const LeanSweep* sweep = &s;
+        if (!relation_major && rel.relation >= lean.span_lo && rel.relation < lean.span_hi)
+        {
+            if (rel.relation == lean.span_lo)
+                fill_events<I, false>(s, cursors);
+            if (rel.member != k_no_lean_member || rel.cell == k_no_lean_cell)
+                continue;
+            spanned.next_tuple = m.lean_other_tuple.data() + u64{rel.other} * slice;
+            spanned.next_arg = m.lean_other_arg.data() + u64{rel.other} * slice;
+            sweep = &spanned;
+        }
+        else if (rel.member != k_no_lean_member)
+            continue;
+        sweep_lean_relation<I>(*sweep, rel, m);
+    }
+    if (relation_major)
+        fill_events<I, true>(s, cursors);
+}
+}  // namespace
 
 template<class I>
 void fill_lean_range(const FlatPass& p, const FlatBuffers& b, const CollectionOut<I>* collections, u32 t)
@@ -2148,9 +2215,7 @@ void fill_lean_range(const FlatPass& p, const FlatBuffers& b, const CollectionOu
         fill_graphs.template operator()<true>();
     else
         fill_graphs.template operator()<false>();
-    // the relations, one at a time over the graphs, and the members of the event groups graph by graph: graph-major
-    // when the walk reaches the span of the groups (the relations of the span not in a group then take their first
-    // tuples from the walk), relation-major after the other relations
+    // the relations, one at a time over the graphs, and the members of the event groups graph by graph
     m.run_tuples = m.start_tuples;
     m.run_args = m.start_args;
     const LeanSweep s{&p,
@@ -2186,39 +2251,13 @@ void fill_lean_range(const FlatPass& p, const FlatBuffers& b, const CollectionOu
                       entity_ref,
                       b.target_entity,
                       b.target_group};
-    const bool events = lean.members != 0u;
-    m.lean_event_next.resize(lean.members);
-    m.lean_event_target.resize(lean.members);
-    m.lean_other_tuple.resize(p.relation_major ? 0u : u64{lean.span_others} * slice);
-    m.lean_other_arg.resize(p.relation_major ? 0u : u64{lean.span_others} * slice);
-    const EventCursors cursors{m.lean_event_next.data(), m.lean_event_target.data(), m.lean_other_tuple.data(),
-                               m.lean_other_arg.data()};
-    LeanSweep spanned = s;  // graph-major, a relation of the span not in a group: its first tuples from the walk
-    for (const LeanRelation& rel : lean.relations)
+    if (lean.members != 0u)
     {
-        const LeanSweep* sweep = &s;
-        if (events && !p.relation_major && rel.relation >= lean.span_lo && rel.relation < lean.span_hi)
-        {
-            if (rel.relation == lean.span_lo)
-                fill_events<I, false>(s, cursors);
-            if (rel.member != k_no_lean_member || rel.cell == k_no_lean_cell)
-                continue;
-            spanned.next_tuple = m.lean_other_tuple.data() + u64{rel.other} * slice;
-            spanned.next_arg = m.lean_other_arg.data() + u64{rel.other} * slice;
-            sweep = &spanned;
-        }
-        else if (rel.member != k_no_lean_member)
-            continue;
-        // a relation over the items of an input without any in the call has no tuple
-        const bool none = rel.stored == k_lean_derived && rel.cell != k_no_lean_cell &&
-                          !call.inputs[rel.operand].count && m.lean_items[rel.operand] == 0u;
-        if constexpr (std::is_same_v<I, i32>)
-            (none ? &sweep_empty<i32> : rel.sweep32)(*sweep, rel);
-        else
-            (none ? &sweep_empty<i64> : rel.sweep64)(*sweep, rel);
+        fill_relations_and_events<I>(s, m, slice);
+        return;
     }
-    if (events && p.relation_major)
-        fill_events<I, true>(s, cursors);
+    for (const LeanRelation& rel : lean.relations)
+        sweep_lean_relation<I>(s, rel, m);
 }
 
 template void fill_lean_range<i32>(const FlatPass&, const FlatBuffers&, const CollectionOut<i32>*, u32);
