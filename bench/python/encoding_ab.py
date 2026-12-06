@@ -866,7 +866,7 @@ class Run:
         its own makes them, so that the two timed workers have the same history (making the inputs grows a
         process's heap, and a worker that made them times large batches faster than one that did not)."""
         fields = {k: workload.get(k) for k in ("task", "rows", "distinct", "seed", "history", "history_masks",
-                                               "goals", "derived", "inputs", "window", "candidates")}
+                                               "goals", "derived", "inputs", "window", "candidates", "definition")}
         fields["history_actions"] = bool(workload.get("options", {}).get("history_actions"))
         key = json.dumps(fields, sort_keys=True)
         if key not in self.inputs:
