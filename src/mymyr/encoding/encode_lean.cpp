@@ -1321,6 +1321,7 @@ void count_lean_range(const FlatPass& p, u32 t)
         m.lean_args.resize(slice);
     }
     const u32 num_targets = lean.num_targets;
+    const bool any_auxiliary = lean.auxiliary;
     m.lean_ordinals.resize(u64{num_targets} * slice);
     m.lean_target_ordinals.resize(u64{num_targets} * slice);
     m.lean_targets.assign(num_targets != 0u ? slice : 0u, 0u);
@@ -1413,7 +1414,6 @@ void count_lean_range(const FlatPass& p, u32 t)
             x.g = g;
             x.atoms = atoms;
             x.derived = derived;
-            bool auxiliary = false;  // a tuple refers to the auxiliary entity
             for (u32 i = from; i < to; ++i)
             {
                 const LeanCell& c = cells[kept[i]];
@@ -1421,13 +1421,19 @@ void count_lean_range(const FlatPass& p, u32 t)
                 counts[c.stored * slice + j] = n;
                 gt += n;
                 ga += static_cast<u64>(n) * c.arity;
-                auxiliary |= n != 0u && c.layout == LeanObjects::Auxiliary;
             }
-            if (auxiliary)
-            {
-                graph_auxiliary[j] = 1u;
-                ++entities;
-            }
+            // the graph has an auxiliary entity when a tuple refers to it
+            if (any_auxiliary) [[unlikely]]
+                for (u32 i = from; i < to; ++i)
+                {
+                    const LeanCell& c = cells[kept[i]];
+                    if (c.layout == LeanObjects::Auxiliary && counts[c.stored * slice + j] != 0u)
+                    {
+                        graph_auxiliary[j] = 1u;
+                        ++entities;
+                        break;
+                    }
+                }
         }
         for (u32 k = 0; k < call.num_collections; ++k)
         {
