@@ -67,6 +67,14 @@ using detail::FlatPass;
 using detail::InstanceViews;
 using Scratch = EncodeScratch::Impl;
 
+/// Drops the count of a scratch when a call that counts and writes a batch itself (encode, encode_into,
+/// encode_capacity) returns or throws: fill() takes only the count of the count() call just before it.
+struct DropCount
+{
+    Scratch& s;
+    ~DropCount() { s.counted = false; }
+};
+
 /// Whether two inputs read the same buffers with the same shape: every pointer, stride and width equal.
 bool same_input(const EncodeInput& a, const EncodeInput& b)
 {
@@ -391,7 +399,11 @@ FlatSizes FlatEncoder::count(const EncodeInput& in, ThreadPool& pool, EncodeScra
 {
     const EncodingContext& context = *m_context;
     Scratch& s = scratch.impl();
+    // what fill() reads of a count, reset for every schema kind: the counts of an earlier call never outlive this one
     s.counted = false;
+    s.numeric_total = 0;
+    s.static_sizes = {};
+    s.collection_sizes.clear();
     if (extra)
         *extra = {};
     if (m_schema->has_horizon() && (in.slot_map || in.slot_maps))
@@ -622,8 +634,6 @@ FlatSizes FlatEncoder::count(const EncodeInput& in, ThreadPool& pool, EncodeScra
             if (size > index_limit(m_schema->options().index))
                 sizes.overflow |= k_overflow_index;
     }
-    else
-        s.collection_sizes.clear();
     if (extra)
     {
         extra->numeric = s.numeric_total;
@@ -834,6 +844,7 @@ FlatSizes FlatEncoder::encode_into(const EncodeInput& in, const BatchShape& capa
                                    ThreadPool& pool, EncodeScratch& scratch, const StaticShape* static_capacities,
                                    ExtraSizes* extra, std::span<const u64> collection_capacities) const
 {
+    const DropCount drop{scratch.impl()};
     check_static_arguments(*m_schema, static_capacities, extra);
     check_collection_capacities(*m_schema, collection_capacities);
     if (graphs_of(in) > capacities.graphs)
@@ -1086,6 +1097,7 @@ void FlatEncoder::throw_index_overflow(u64 graphs, const FlatSizes& sizes, const
 std::shared_ptr<const rl::ArrayBundle> FlatEncoder::encode(const EncodeInput& in, ThreadPool& pool,
                                                            EncodeScratch& scratch) const
 {
+    const DropCount drop{scratch.impl()};
     if (detail::LeanSingle::applies(*m_context, in))
     {
         detail::LeanSingle one(*m_context, in, scratch.impl());
@@ -1198,6 +1210,7 @@ std::shared_ptr<const rl::ArrayBundle> FlatEncoder::encode_capacity(const Encode
                                                                     ExtraSizes* extra,
                                                                     std::span<const u64> collection_capacities) const
 {
+    const DropCount drop{scratch.impl()};
     check_static_arguments(*m_schema, static_capacities, extra);
     check_collection_capacities(*m_schema, collection_capacities);
     if (graphs_of(in) > capacities.graphs)

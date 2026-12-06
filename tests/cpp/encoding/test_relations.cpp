@@ -9,8 +9,11 @@
 
 #include <algorithm>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <map>
+#include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -886,5 +889,255 @@ TEST(EncodingRelations, AMutableStreamReplacesAndRemovesTheInputsOfItsRows)
                    "the input 'trace' of row 0 has the ring head 6");
     EXPECT_EQ(mutable_stream.size(), 2u);
     expect_same_bundles(*mutable_stream.flush(one), *expected);
+}
+
+// ------------------------------------------------------------------------------------------------ one scratch
+
+using Call = std::function<std::shared_ptr<const rl::ArrayBundle>(ThreadPool&, EncodeScratch&)>;
+
+TEST(EncodingRelations, OneScratchServesTheCallsOfEverySchemaKindInAnyOrder)
+{
+    // a horizon, a native schema, the worked definition (lean: the passes and the call of one graph), and a preset
+    // with a sequence whose collection exports a field (native cells: the general passes), each in every call form;
+    // every call after every other on one scratch writes the bytes of the call on a fresh scratch
+    const auto table = eight_blocks();
+    const test::Rows roots = test::random_walk(*table, 0, 3, 5);
+    const test::Horizon h = test::horizon_of(*table, roots, 1, 3);
+    FlatOptions horizon_options;
+    horizon_options.include_static = false;
+    horizon_options.horizon.mode = HorizonMode::Full;
+    const auto horizon = FlatEncoder::create(table, horizon_options);
+    const auto native = FlatEncoder::create(table, test::encoder_options());
+    const Worked def = worked_definition();
+    const auto lean = FlatEncoder::create(table, def.spec);
+    EncodingSpec general_spec = EncodingSpec::preset(test::encoder_options());
+    const Sequence trace = general_spec.sequence("trace", 4);
+    const Collection step = general_spec.entities("step", trace, trace.source_index(), {{"dt", trace.field("dt")}});
+    general_spec.relation("zz_step", trace, step[trace.item()]);
+    const auto general = FlatEncoder::create(table, general_spec);
+    ASSERT_NE(lean->context().lean_program(), nullptr);
+    ASSERT_EQ(general->context().lean_program(), nullptr);
+
+    WorkedRows w;
+    make_worked_rows(*table, w, true);
+    OneRow one;
+    make_one_row(w, 0, true, one);
+    const EncodeInput rows = input_of(w);
+    EncodeInput general_rows = rows;
+    general_rows.inputs = w.inputs + 2;
+    general_rows.num_inputs = 1;
+    EncodeInput native_rows = rows;
+    native_rows.inputs = nullptr;
+    native_rows.num_inputs = 0;
+    const BatchShape horizon_room{h.graphs() + 1, 4096, 8192, 1024, 0, 0};
+    const BatchShape lean_room{4, 64, 128, 0, 0, 0};
+    const BatchShape general_room{4, 1024, 8192, 1024, 0, 0};
+    const std::vector<u64> steps{12};
+    const auto capacity = [](const FlatEncoder& e, const EncodeInput& in, const BatchShape& room,
+                             std::span<const u64> collections)
+    {
+        return [&e, in, room, collections](ThreadPool& pool, EncodeScratch& s)
+        {
+            FlatSizes sizes;
+            auto bundle = e.encode_capacity(in, room, pool, s, sizes, nullptr, nullptr, collections);
+            EXPECT_EQ(sizes.overflow, 0u);
+            return bundle;
+        };
+    };
+    const auto exact = [](const FlatEncoder& e, const EncodeInput& in)
+    { return [&e, in](ThreadPool& pool, EncodeScratch& s) { return e.encode(in, pool, s); }; };
+    // count, then fill into arrays like those of a fresh encode
+    const auto passes = [](const FlatEncoder& e, const EncodeInput& in)
+    {
+        return [&e, in](ThreadPool& pool, EncodeScratch& s) -> std::shared_ptr<const rl::ArrayBundle>
+        {
+            EncodeScratch fresh;
+            auto expected = e.encode(in, pool, fresh);
+            const FlatSizes sizes = e.count(in, pool, s);
+            Arrays arrays(*expected);
+            e.fill(in, sizes, arrays.out, pool, s);
+            arrays.expect_bytes_of(*expected, "count and fill");
+            return expected;
+        };
+    };
+    const std::vector<std::pair<std::string, Call>> calls{
+        {"horizon", exact(*horizon, h.input())},
+        {"horizon capacity", capacity(*horizon, h.input(), horizon_room, {})},
+        {"native", exact(*native, native_rows)},
+        {"lean", exact(*lean, rows)},
+        {"lean one graph", exact(*lean, one.in)},
+        {"lean capacity", capacity(*lean, rows, lean_room, steps)},
+        {"lean one graph capacity", capacity(*lean, one.in, lean_room, steps)},
+        {"lean count and fill", passes(*lean, rows)},
+        {"lean one graph count and fill", passes(*lean, one.in)},
+        {"general", exact(*general, general_rows)},
+        {"general capacity", capacity(*general, general_rows, general_room, steps)},
+    };
+    ThreadPool pool(2);
+    std::vector<std::shared_ptr<const rl::ArrayBundle>> expected;
+    for (const auto& [name, call] : calls)
+    {
+        EncodeScratch fresh;
+        expected.push_back(call(pool, fresh));
+    }
+    for (usize i = 0; i < calls.size(); ++i)
+        for (usize j = 0; j < calls.size(); ++j)
+        {
+            SCOPED_TRACE(calls[i].first + ", then " + calls[j].first);
+            EncodeScratch scratch;
+            (void)calls[i].second(pool, scratch);
+            std::shared_ptr<const rl::ArrayBundle> got;
+            ASSERT_NO_THROW(got = calls[j].second(pool, scratch));
+            expect_same_bundles(*got, *expected[j]);
+        }
+}
+
+TEST(EncodingRelations, AnEncodeBetweenCountAndFillTakesTheCountWhateverItsInput)
+{
+    // fill() writes the count of the count() just before it on the scratch; an encode in between, of the same input
+    // or another, in any call form, leaves the scratch without a count
+    const auto table = eight_blocks();
+    const Worked def = worked_definition();
+    const auto encoder = FlatEncoder::create(table, def.spec);
+    WorkedRows w;
+    make_worked_rows(*table, w, false);
+    OneRow a, b;
+    make_one_row(w, 0, false, a);
+    make_one_row(w, 2, false, b);
+    const EncodeInput rows = input_of(w);
+    const BatchShape room{4, 64, 128, 0, 0, 0};
+    const std::vector<u64> steps{12};
+    ThreadPool pool(1);
+    for (const EncodeInput* in : std::initializer_list<const EncodeInput*>{&a.in, &rows})
+    {
+        const auto expected = encoder->encode(*in);
+        const std::vector<std::pair<std::string, std::function<void(EncodeScratch&)>>> between{
+            {"encode of the same input", [&](EncodeScratch& s) { (void)encoder->encode(*in, pool, s); }},
+            {"encode of another input", [&](EncodeScratch& s) { (void)encoder->encode(b.in, pool, s); }},
+            {"encode_capacity",
+             [&](EncodeScratch& s)
+             {
+                 FlatSizes sizes;
+                 (void)encoder->encode_capacity(*in, room, pool, s, sizes, nullptr, nullptr, steps);
+             }},
+            {"encode_into",
+             [&](EncodeScratch& s)
+             {
+                 FlatSizes sizes;
+                 Arrays into(*encoder->encode_capacity(*in, room, pool, s, sizes, nullptr, nullptr, steps));
+                 (void)encoder->encode_into(*in, room, into.out, pool, s, nullptr, nullptr, steps);
+             }},
+            {"refused encode",
+             [&](EncodeScratch& s)
+             {
+                 EncodeInput wrong = *in;
+                 wrong.num_inputs = 2;
+                 EXPECT_THROW((void)encoder->encode(wrong, pool, s), std::invalid_argument);
+             }},
+        };
+        for (const auto& [name, call] : between)
+        {
+            SCOPED_TRACE(std::to_string(in->states.rows) + " rows, " + name);
+            EncodeScratch scratch;
+            const FlatSizes sizes = encoder->count(*in, pool, scratch);
+            call(scratch);
+            Arrays out(*expected);
+            expect_refused([&] { encoder->fill(*in, sizes, out.out, pool, scratch); },
+                           "fill needs the scratch and the sizes of count() on the same input");
+            // counted again, the fill writes the batch
+            EXPECT_EQ(encoder->count(*in, pool, scratch).args, sizes.args);
+            encoder->fill(*in, sizes, out.out, pool, scratch);
+            out.expect_bytes_of(*expected, name);
+        }
+    }
+}
+
+/// Adds an optional sequence `zz_opt` (the last input) to `spec`, whose collection `zz_c` exports a field.
+void add_optional_sequence(EncodingSpec& spec)
+{
+    const Sequence opt = spec.sequence("zz_opt", 3, true);
+    const Collection c = spec.entities("zz_c", opt, opt.source_index(), {{"v", opt.field("v")}});
+    spec.relation("zz_item", opt, c[opt.item()]);
+}
+
+/// The first `graphs` worked rows, with `last` as the input of `zz_opt` after the worked inputs (`worked`) or alone.
+struct OptionalCall
+{
+    InputArrays inputs[4];
+    EncodeInput in;
+};
+
+void make_optional_call(const WorkedRows& w, bool worked, u64 graphs, const InputArrays& last, OptionalCall& call)
+{
+    std::copy_n(w.inputs, 3, call.inputs);
+    call.inputs[3] = last;
+    call.in = input_of(w);
+    call.in.states.rows = graphs;
+    call.in.inputs = worked ? call.inputs : call.inputs + 3;
+    call.in.num_inputs = worked ? 4 : 1;
+}
+
+TEST(EncodingRelations, ASequenceWithoutFieldArraysGivesItsCollectionNoEntities)
+{
+    // an optional sequence left out, and one given with counts but no items and no field arrays: no entity of its
+    // collection, as when it is given with counts of 0 and its fields, in every layout and form of the call
+    const auto table = eight_blocks();
+    Worked def = worked_definition();
+    add_optional_sequence(def.spec);
+    EncodingSpec general_spec = EncodingSpec::preset(test::encoder_options());
+    add_optional_sequence(general_spec);
+    WorkedRows w;
+    make_worked_rows(*table, w, false);
+    const std::vector<i32> zero(3, 0), values(9, -77);
+    const i32* value_fields[1] = {values.data()};
+    InputArrays given{};
+    given.count = zero.data();
+    given.fields = value_fields;
+    given.items = 3;
+    InputArrays left_out{};
+    InputArrays without_items{};
+    without_items.count = zero.data();
+    for (const Layout layout : {Layout::Graph, Layout::Relation})
+        for (const bool lean : {true, false})
+        {
+            PhysicalOptions physical;
+            physical.layout = layout;
+            const auto encoder = FlatEncoder::create(table, lean ? def.spec : general_spec, physical);
+            ASSERT_EQ(encoder->context().lean_program() != nullptr, lean);
+            for (const u64 graphs : {u64{1}, u64{2}, u64{3}})
+            {
+                OptionalCall reference;
+                make_optional_call(w, lean, graphs, given, reference);
+                const auto expected = encoder->encode(reference.in);
+                for (const auto& [name, last] : {std::pair<std::string, const InputArrays*>{"left out", &left_out},
+                                                 {"without items", &without_items}})
+                {
+                    SCOPED_TRACE(std::string(layout == Layout::Graph ? "graph" : "relation") +
+                                 (lean ? " lean " : " general ") + std::to_string(graphs) + " graphs, " + name);
+                    OptionalCall call;
+                    make_optional_call(w, lean, graphs, *last, call);
+                    const EncodeInput& in = call.in;
+                    const auto got = encoder->encode(in);
+                    expect_same_bundles(*got, *expected);
+                    for (const Graph& graph : decode(*got, encoder->schema()))
+                    {
+                        EXPECT_TRUE(graph.collections.at("zz_c").empty());
+                        EXPECT_TRUE(graph.tuples.at("zz_item").empty());
+                    }
+                    ThreadPool pool(2);
+                    EncodeScratch scratch;
+                    FlatSizes sizes, expected_sizes;
+                    const std::vector<u64> room{12, 4};  // step (the worked definition's), zz_c
+                    const std::span<const u64> steps(room.data() + (lean ? 0 : 1), lean ? 2 : 1);
+                    const BatchShape shape{4, 1024, 8192, 1024, 0, 0};
+                    const auto padded =
+                        encoder->encode_capacity(in, shape, pool, scratch, sizes, nullptr, nullptr, steps);
+                    const auto expected_padded = encoder->encode_capacity(reference.in, shape, pool, scratch,
+                                                                          expected_sizes, nullptr, nullptr, steps);
+                    EXPECT_EQ(sizes.overflow, 0u);
+                    expect_same_bundles(*padded, *expected_padded);
+                }
+            }
+        }
 }
 }  // namespace
