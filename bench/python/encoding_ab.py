@@ -1182,7 +1182,8 @@ class Run:
         if not directory.exists():
             directory.mkdir()
             for name, array in arrays.items():
-                kind = np.uint64 if array.dtype in (np.uint64, np.int64) and name in ("rows", "previous") else np.int32
+                words = ("rows", "previous", "log_pos", "log_neg")
+                kind = np.uint64 if array.dtype in (np.uint64, np.int64) and name in words else np.int32
                 np.ascontiguousarray(array, dtype=kind).tofile(directory / name)
         names = workload["task"] if isinstance(workload["task"], list) else workload["task"].split("+")
         files = [task_files(name, self.args.data) for name in names]
@@ -1197,6 +1198,8 @@ class Run:
                       "--index", workload.get("index", "int32"), "--threads", str(int(workload.get("threads", 1))),
                       "--calls", str(int(workload.get("calls", 5))),
                       "--extra-relations", str(int(workload.get("extra_relations", 0)))]
+        if "log_binding" in arrays:
+            arguments += ["--binding-width", str(arrays["log_binding"].shape[2])]
         h = hashlib.sha256()
         for part in (path.read_bytes(), *(Path(f).read_bytes() for pair in files for f in pair),
                      json.dumps(arguments[2:], sort_keys=True).encode()):

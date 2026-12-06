@@ -6,22 +6,28 @@ Workload fields:
 
 - ``definition``: ``worked`` (snapshot difference and intersection of ``on`` with a previous state, ``clear``, object
   rows read by two relations, a sequence window whose retained items are entities with two fields, their items and
-  successive pairs), ``preset-and-worked`` (the same beside the relations of the default preset), or one operator
-  alone: ``facts`` (the snapshot operators), ``object-rows`` or ``sequence``;
+  successive pairs), ``preset-and-worked`` (the same beside the relations of the default preset), one operator
+  alone: ``facts`` (the snapshot operators), ``object-rows`` or ``sequence``, or an event log: ``events`` (the
+  relations of ``event_relations`` over a sequence of signed literal masks and actions, a step collection with a
+  field ``dt``: per sign one relation per domain predicate, (step, objects...), and one per action family, (step,
+  binding...)) or ``events-targets`` (the same with a per-tuple target first in each tuple);
 - ``window``: H, the sequence items per row (the newest ``KEEP`` are retained); ``candidates``: K, the object rows
   per row.
 
 The inputs are those of ``encoding_ab.make_inputs`` (rows of shuffled instances) and the definition's: ``previous``
 (another walk state of the row's instance), ``cand_count`` / ``cand_objects`` (counts cycling over 0..K, empty and
 full lists included) and the ring ``trace_count`` / ``trace_head`` / ``trace_dt`` / ``trace_act`` (counts cycling
-over 0..H, heads random). The domain is Blocks (the definition reads ``on`` and ``clear``).
+over 0..H, heads random). The domain is Blocks (the definition reads ``on`` and ``clear``). The event definitions read
+any domain: their ring ``log_count`` / ``log_head`` / ``log_dt`` (counts cycling over 0..H, heads random) carries per
+item the masks ``log_pos`` / ``log_neg`` and the action ``log_schema`` / ``log_binding`` of ``encoding_ab.make_inputs``'s
+history (literals of other walk states of the row's instance, actions from the rows' expansions).
 """
 
 import importlib.util
 from pathlib import Path
 
 KEEP = 8
-DEFINITIONS = ("worked", "preset-and-worked", "facts", "object-rows", "sequence")
+DEFINITIONS = ("worked", "preset-and-worked", "facts", "object-rows", "sequence", "events", "events-targets")
 
 
 def _harness():
@@ -52,6 +58,15 @@ def definition(name):
         candidates = inputs["candidates"] = spec.input.object_rows("candidates", arity=2)
         spec.relation("proposed", each=candidates, slots=candidates.objects)
         spec.relation("proposed_twice", each=candidates, slots=(candidates.objects, candidates.objects))
+    if name in ("events", "events-targets"):
+        from mymyr.encoding import EventNames, event_relations
+
+        log = inputs["log"] = spec.input.sequence("log", keep_last=KEEP)
+        observed, taken = log.signed_atom_masks("observed"), log.tagged_bindings("taken")
+        step = spec.entities("step", each=log, ref=log.source_index, fields={"dt": log.field("dt")})
+        names = EventNames(literal=lambda p, sign: ("+" if sign > 0 else "-") + p.name + "/" + p.arity,
+                           action=lambda a: "do:" + a.name + "/" + a.arity, group="event")
+        event_relations(spec, step, observed, taken, names=names, targets=name == "events-targets")
     if worked or name == "sequence":
         trace = inputs["trace"] = spec.input.sequence("trace", keep_last=KEEP)
         step = spec.entities("step", each=trace, ref=trace.source_index,
@@ -83,6 +98,13 @@ def make_inputs(workload, context):
                   trace_head=(rng.integers(0, max(H, 1), size=n) if H else np.zeros(n)).astype(np.int32),
                   trace_dt=rng.integers(-64, 64, size=(n, H)).astype(np.int32),
                   trace_act=rng.integers(0, 1000, size=(n, H)).astype(np.int32))
+    if str(workload.get("definition", "")).startswith("events"):
+        log = _harness().make_inputs(dict(workload, history=H, goals=False, options={"history_actions": True}), context)
+        arrays.update(log_count=(np.arange(n) % (H + 1)).astype(np.int32),
+                      log_head=(rng.integers(0, max(H, 1), size=n) if H else np.zeros(n)).astype(np.int32),
+                      log_dt=rng.integers(-64, 64, size=(n, H)).astype(np.int32),
+                      log_pos=log["history_pos"], log_neg=log["history_neg"],
+                      log_schema=log["history_schema"], log_binding=log["history_binding"])
     return arrays
 
 
@@ -114,6 +136,11 @@ def RelationCall(workload, context):  # noqa: N802 (a setup is called like a cla
                 if "trace" in handles:
                     out["trace"] = encoding.SequenceRing(put(arrays["trace_count"]), put(arrays["trace_head"]),
                                                          dt=put(arrays["trace_dt"]), act=put(arrays["trace_act"]))
+                if "log" in handles:
+                    out["log"] = {"count": put(arrays["log_count"]), "head": put(arrays["log_head"]),
+                                  "dt": put(arrays["log_dt"]),
+                                  "observed": {"pos": put(arrays["log_pos"]), "neg": put(arrays["log_neg"])},
+                                  "taken": {"schema": put(arrays["log_schema"]), "binding": put(arrays["log_binding"])}}
                 return out
 
             self.kwargs = {"inputs": inputs(put)}
@@ -123,7 +150,7 @@ def RelationCall(workload, context):  # noqa: N802 (a setup is called like a cla
             if self.mode in ("capacity", "replay"):
                 exact = self.encoder.encode(arrays["rows"], arrays["task_ids"], inputs=inputs(lambda a: a))
                 caps = self._capacities(exact, len(arrays["rows"]))
-                if "trace" in handles:
+                if "trace" in handles or "log" in handles:
                     caps["collections"] = {"step": max(len(exact.collection("step").entity), 1)}
                 self.capacities = caps
             self.graph = self.out = None
