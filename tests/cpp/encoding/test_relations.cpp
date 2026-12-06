@@ -1408,6 +1408,12 @@ void expect_same_log_errors(const FlatEncoder& encoder, ShapeRows& s, bool ring)
     bad_action(1, last, 0);
     refused_alike("foreign bits and bad actions in one row");
     restore();
+    // an action of no schema in the log of several groups, past the tables of the schemas
+    for (u64 h = 0; h < items; ++h)
+        s.schema[0][last * items + h] = h % 2u == 0u ? std::numeric_limits<i32>::max() : -7;
+    s.log_count[0][last] = static_cast<i32>(items);
+    refused_alike("actions of no schema");
+    restore();
     bad_action(0, last, 4);
     foreign(1, last, false);
     s.count[0][last] = 1;

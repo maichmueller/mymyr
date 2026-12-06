@@ -79,7 +79,7 @@ inline ItemWords item_words(const InputView& in, u32 mask, u64 g)
     return {words + g * (derived ? m.derived_stride : m.stride), derived ? m.derived_words : m.words};
 }
 
-/// The tuples of lean cell `c` in graph `x` (the cells of event groups are counted by their group: count_events).
+/// The tuples of lean cell `c` in graph `x` (the cells of event groups are counted by their group: count_items).
 [[gnu::always_inline]] inline u32 count_cell(const LeanCell& c, const LeanGraph& x)
 {
     switch (c.kind)
@@ -97,97 +97,119 @@ inline ItemWords item_words(const InputView& in, u32 mask, u64 g)
 
 // ------------------------------------------------------------------------------------------------ the event groups
 
-/// Counts the tuples of event group `ev` in graph g of instance `e` into `n` (per member, then the entry of none),
-/// whose inputs are valid: each retained item read once, the member of each set bit of a mask the group reads and of
-/// the item's action by the instance's tables.
-inline void count_events(const LeanEvents& ev, const LeanEventInstance& e, const InputView& in, u64 g, u32* n)
+/// The physical slot after `slot` in a sequence of `extent` slots: a ring's retained items wrap to slot 0. One loop
+/// over the retained items, whose number varies less from graph to graph than the parts of a ring's run.
+[[gnu::always_inline]] inline u64 next_item_slot(u64 slot, u64 extent)
 {
-    const ItemRun run = item_run(in, g);
-    if (run.used == 0u)
-        return;
-    const u16* table = ev.table.data();
-    for (u32 k = 0; k < e.num_masks; ++k)
-    {
-        const LeanEventMask& mask = ev.masks[e.first_mask + k];
-        const ItemWords words = item_words(in, mask.mask, g);
-        if (!words.base)
-            continue;
-        const u16* slots = table + mask.at;
-        u32 j = 0;
-        for (u32 part = 0; part < 2u; ++part)
-        {
-            const u64* item = words.base + run_part_slot(run, part) * words.stride;
-            for (const u32 end = run_part_end(run, part); j < end; ++j, item += words.stride)
-                for (u32 w = mask.w0; w < mask.w1; ++w)
-                {
-                    const u16* row = slots + u64{w - mask.w0} * 64u;
-                    for (u64 bits = item[w]; bits; bits &= bits - 1u)
-                        ++n[row[lowest_bit64(bits)]];
-                }
-        }
-    }
-    if (e.num_schemas == 0u || !in.schema)
-        return;
-    // entry 0 of the table of schemas: an item without an action (-1, the only negative schema of a valid item)
-    const u16* of = table + e.actions + 1;
-    const i32* schema = in.schema + g * in.extent;
-    u32 j = 0;
-    for (u32 part = 0; part < 2u; ++part)
-        for (u64 slot = run_part_slot(run, part); j < run_part_end(run, part); ++j, ++slot)
-            ++n[of[schema[slot]]];
+    const u64 next = slot + 1u;
+    return next == extent ? 0u : next;
 }
 
-/// Whether the retained items of sequence `in` in graph g of instance `v` are valid: input_fault finds no fault in
-/// `in`, whose count is within [0, H]. Each item read in one run of its slots.
-bool items_valid(const InputView& in, const InstanceView& v, u64 g)
+/// Whether the retained items of sequence `in` in graph g of instance `v` can be read, its count within [0, H]: its ring
+/// head within [0, H) and, with items, masks as wide as the instance's words (the checks of input_fault before those of
+/// the items themselves).
+bool items_bounded(const InputView& in, const InstanceView& v, u64 g)
 {
     if (in.head && in.extent > 0 && (in.head[g] < 0 || static_cast<u64>(in.head[g]) >= in.extent))
         return false;
+    if (item_run(in, g).used == 0u)
+        return true;
+    const LayerInput& m = in.masks;
+    return !(((m.pos || m.neg) && m.words < v.words) ||
+             ((m.derived_pos || m.derived_neg) && m.derived_words < v.derived_words));
+}
+
+/// Counts the tuples of event group `ev` in graph g of instance `e` (view `v`) into `n` (per member, then the entry of
+/// none): each retained item read once, the member of each set bit of a mask the group reads and of the item's action
+/// by the instance's tables. With Validate it also checks the items as input_fault does after items_bounded (no bit
+/// past the instance's slots in a mask, an action of a table schema bound to the instance's objects) and returns
+/// whether they are valid; without, the items are valid.
+template<bool Validate>
+bool count_items(const LeanEvents& ev, const LeanEventInstance& e, const InputView& in, const InstanceView& v, u64 g,
+                 u32* n)
+{
     const ItemRun run = item_run(in, g);
     if (run.used == 0u)
         return true;
-    const LayerInput& m = in.masks;
-    if (((m.pos || m.neg) && m.words < v.words) ||
-        ((m.derived_pos || m.derived_neg) && m.derived_words < v.derived_words))
-        return false;
-    const u64* masks[4] = {m.pos, m.neg, m.derived_pos, m.derived_neg};
-    const u64 stride[2] = {m.stride, m.derived_stride}, width[2] = {m.words, m.derived_words};
-    const u32 words[2] = {v.words, v.derived_words}, slots[2] = {v.fluent_slots, v.derived_slots};
+    const u16* table = ev.table.data();
+    const LeanEventMask* read[4] = {nullptr, nullptr, nullptr, nullptr};
+    for (u32 k = 0; k < e.num_masks; ++k)
+        read[ev.masks[e.first_mask + k].mask] = &ev.masks[e.first_mask + k];
+    u64 foreign = 0;
     for (u32 k = 0; k < 4u; ++k)
     {
-        if (!masks[k])
+        const LeanEventMask* mask = read[k];
+        const ItemWords words = item_words(in, k, g);
+        if (!words.base || (!Validate && !mask))
             continue;
-        const u32 d = k >> 1;
-        u32 j = 0;
-        for (u32 part = 0; part < 2u; ++part)
+        const bool derived = (k & k_item_mask_derived) != 0u;
+        const u32 slots = derived ? v.derived_slots : v.fluent_slots, vwords = derived ? v.derived_words : v.words;
+        // the words of the instance from the one of its first foreign slot on (any_bit_from)
+        const u32 fw = slots >> 6, shift = slots & 63u;
+        const bool check = Validate && fw < vwords;
+        const u16* slot_member = mask ? table + mask->at : nullptr;
+        const u32 w0 = mask ? mask->w0 : 0u, w1 = mask ? mask->w1 : 0u;
+        u64 slot = run.first;
+        for (u32 j = 0; j < run.used; ++j, slot = next_item_slot(slot, in.extent))
         {
-            const u64* item = masks[k] + g * stride[d] + run_part_slot(run, part) * width[d];
-            for (const u32 end = run_part_end(run, part); j < end; ++j, item += width[d])
-                if (any_bit_from(item, words[d], slots[d]))
-                    return false;
+            const u64* item = words.base + slot * words.stride;
+            if (check)
+            {
+                foreign |= item[fw] >> shift;
+                for (u32 w = fw + 1u; w < vwords; ++w)
+                    foreign |= item[w];
+            }
+            for (u32 w = w0; w < w1; ++w)
+            {
+                const u16* row = slot_member + u64{w - w0} * 64u;
+                for (u64 bits = item[w]; bits; bits &= bits - 1u)
+                    ++n[row[lowest_bit64(bits)]];
+            }
         }
     }
-    if (!in.schema)
-        return true;
+    if (!in.schema || (!Validate && e.num_schemas == 0u))
+        return foreign == 0u;
+    // entry 0 of the table of schemas: an item without an action (-1) or, unless valid, of no schema of the instance
+    const bool actions = e.num_schemas != 0u;
+    const u16* of = actions ? table + e.actions + 1 : nullptr;
     const i32* schema = in.schema + g * in.extent;
     const u64 B = in.binding_width;
     const i32* binding = in.binding + g * in.extent * B;
-    u32 j = 0;
-    for (u32 part = 0; part < 2u; ++part)
-        for (u64 slot = run_part_slot(run, part); j < run_part_end(run, part); ++j, ++slot)
+    u32 bad = 0;
+    u64 slot = run.first;
+    for (u32 j = 0; j < run.used; ++j, slot = next_item_slot(slot, in.extent))
+    {
+        const i32 a = schema[slot];
+        if constexpr (!Validate)
+            ++n[of[a]];
+        else
         {
-            const i32 a = schema[slot];
+            const bool known = a >= 0 && static_cast<u32>(a) < v.num_schemas;
+            if (actions)
+                ++n[of[known ? a : -1]];
             if (a == -1)
                 continue;
-            if (a < 0 || static_cast<u32>(a) >= v.num_schemas || v.schema_arity[a] > B)
-                return false;
-            const u32 arity = v.schema_arity[a];
+            // an action of a table schema of at most B objects, its binding the instance's objects up to its arity
+            // and -1 past it
+            const u32 arity = known ? v.schema_arity[a] : 0u;
+            bad |= static_cast<u32>(!known || arity > B);
             const i32* objects = binding + slot * B;
             for (u32 k = 0; k < B; ++k)
-                if (k < arity ? (objects[k] < 0 || static_cast<u32>(objects[k]) >= v.num_objects) : objects[k] != -1)
-                    return false;
+                bad |= static_cast<u32>(k < arity ? static_cast<u32>(objects[k]) >= v.num_objects : objects[k] != -1);
         }
-    return true;
+    }
+    return foreign == 0u && bad == 0u;
+}
+
+/// Whether the retained items of sequence `in` in graph g of instance `v` are valid: input_fault finds no fault in
+/// `in`, whose count is within [0, H].
+bool items_valid(const InputView& in, const InstanceView& v, u64 g)
+{
+    if (!items_bounded(in, v, g))
+        return false;
+    static const LeanEvents none{};
+    u32 n[1] = {0};
+    return count_items<true>(none, LeanEventInstance{0u, 0u, 0u, 0u}, in, v, g, n);
 }
 
 // ------------------------------------------------------------------------------------------------ the shapes
@@ -712,34 +734,9 @@ template<class I, bool Targets, u32 K, bool Aux>
     return dst;
 }
 
-/// Writes the literals of one member of form (K, Aux) in one item: the bits `bits` of word w of the item's mask, the
-/// objects of slot s in the slot rows `rows` (A per slot).
-template<class I, bool Targets, u32 K, bool Aux>
-[[gnu::always_inline]] inline I* put_bits(I* dst, u64& target, u64 item, u64 bits, u32 w, const i32* rows, u64 A,
-                                          const EventGraph& x, const LeanEventRelation& rel)
-{
-    const i32* word = rows + u64{w} * 64u * A;
-    for (; bits; bits &= bits - 1u)
-        dst = put_event<I, Targets, K, Aux>(dst, target, item, word + lowest_bit64(bits) * A, x, rel);
-    return dst;
-}
-
-/// Writes the literals of range `r` of one item (its mask's words `words`), of form (K, Aux).
-template<class I, bool Targets, u32 K, bool Aux>
-[[gnu::always_inline]] inline I* put_range(I* dst, u64& target, u64 item, const u64* words, const LeanEventRange& r,
-                                           const i32* rows, u64 A, const EventGraph& x, const LeanEventRelation& rel)
-{
-    dst = put_bits<I, Targets, K, Aux>(dst, target, item, words[r.w0] & r.m0, r.w0, rows, A, x, rel);
-    if (r.w1 == r.w0)
-        return dst;
-    for (u32 w = r.w0 + 1u; w < r.w1; ++w)
-        dst = put_bits<I, Targets, K, Aux>(dst, target, item, words[w], w, rows, A, x, rel);
-    return put_bits<I, Targets, K, Aux>(dst, target, item, words[r.w1] & r.m1, r.w1, rows, A, x, rel);
-}
-
 /// Writes the tuples of event group `ev` in graph g of instance `e` (view `v`), each at the next argument of its member
-/// (`next`) and with Targets its next per-tuple target (`target`): per mask, per retained item the bits of each
-/// member's range, then per retained item its action.
+/// (`next`) and with Targets its next per-tuple target (`target`): per mask, per retained item each set bit of the
+/// words the group reads, at the member of its slot by the instance's table; then per retained item its action.
 template<class I, bool Targets>
 void write_events(const LeanEvents& ev, const LeanEventInstance& e, const InputView& in, const InstanceView& v, u64 g,
                   const EventGraph& x, I* args, u64* next, u64* target)
@@ -748,7 +745,7 @@ void write_events(const LeanEvents& ev, const LeanEventInstance& e, const InputV
     if (run.used == 0u)
         return;
     const LeanEventRelation* relations = ev.relations.data();
-    const LeanEventRange* ranges = ev.ranges.data();
+    const u32 members = static_cast<u32>(ev.relations.size());
     const u64 A = v.max_arity;
     u64 none = 0;  // the target of a member without targets
     for (u32 k = 0; k < e.num_masks; ++k)
@@ -758,56 +755,58 @@ void write_events(const LeanEvents& ev, const LeanEventInstance& e, const InputV
         if (!words.base)
             continue;
         const i32* rows = (mask.mask & k_item_mask_derived) != 0u ? v.derived_args : v.slot_args;
-        const LeanEventRange* first = ranges + mask.first_range;
-        u32 j = 0;
-        for (u32 part = 0; part < 2u; ++part)
+        const u16* table = ev.table.data() + mask.at;
+        u64 slot = run.first;
+        for (u32 j = 0; j < run.used; ++j, slot = next_item_slot(slot, in.extent))
         {
-            const u64* item = words.base + run_part_slot(run, part) * words.stride;
-            for (const u32 end = run_part_end(run, part); j < end; ++j, item += words.stride)
-                for (u32 i = 0; i < mask.num_ranges; ++i)
+            const u64* item = words.base + slot * words.stride;
+            const u64 entity = x.step + j;
+            for (u32 w = mask.w0; w < mask.w1; ++w)
+            {
+                const u16* row = table + u64{w - mask.w0} * 64u;
+                const i32* word = rows + u64{w} * 64u * A;
+                for (u64 bits = item[w]; bits; bits &= bits - 1u)
                 {
-                    const LeanEventRange& r = first[i];
-                    if (r.w0 == r.w1 && (item[r.w0] & r.m0) == 0u)
+                    const u32 b = lowest_bit64(bits);
+                    const u32 q = row[b];
+                    if (q == members)
                         continue;
-                    const LeanEventRelation& rel = relations[r.member];
-                    I* dst = args + next[r.member];
-                    u64& t = Targets ? target[r.member] : none;
-                    const u64 entity = x.step + j;
+                    const i32* objects = word + b * A;
+                    const LeanEventRelation& rel = relations[q];
+                    I* dst = args + next[q];
+                    u64& t = Targets ? target[q] : none;
                     switch (rel.form)
                     {
-                    case 0: dst = put_range<I, Targets, 0, false>(dst, t, entity, item, r, rows, A, x, rel); break;
-                    case 1: dst = put_range<I, Targets, 1, false>(dst, t, entity, item, r, rows, A, x, rel); break;
-                    case 2: dst = put_range<I, Targets, 2, false>(dst, t, entity, item, r, rows, A, x, rel); break;
-                    case 3: dst = put_range<I, Targets, 3, false>(dst, t, entity, item, r, rows, A, x, rel); break;
-                    case 4: dst = put_range<I, Targets, 4, false>(dst, t, entity, item, r, rows, A, x, rel); break;
-                    case k_form_auxiliary:
-                        dst = put_range<I, Targets, 0, true>(dst, t, entity, item, r, rows, A, x, rel);
-                        break;
-                    default: dst = put_range<I, Targets, k_any, false>(dst, t, entity, item, r, rows, A, x, rel);
+                    case 0: dst = put_event<I, Targets, 0, false>(dst, t, entity, objects, x, rel); break;
+                    case 1: dst = put_event<I, Targets, 1, false>(dst, t, entity, objects, x, rel); break;
+                    case 2: dst = put_event<I, Targets, 2, false>(dst, t, entity, objects, x, rel); break;
+                    case 3: dst = put_event<I, Targets, 3, false>(dst, t, entity, objects, x, rel); break;
+                    case 4: dst = put_event<I, Targets, 4, false>(dst, t, entity, objects, x, rel); break;
+                    case k_form_auxiliary: dst = put_event<I, Targets, 0, true>(dst, t, entity, objects, x, rel); break;
+                    default: dst = put_event<I, Targets, k_any, false>(dst, t, entity, objects, x, rel);
                     }
-                    next[r.member] = static_cast<u64>(dst - args);
+                    next[q] = static_cast<u64>(dst - args);
                 }
+            }
         }
     }
     if (e.num_schemas == 0u || !in.schema)
         return;
     const u16* of = ev.table.data() + e.actions + 1;
-    const u32 members = static_cast<u32>(ev.relations.size());
     const i32* schema = in.schema + g * in.extent;
     const u64 B = in.binding_width;
     const i32* binding = in.binding + g * in.extent * B;
-    u32 j = 0;
-    for (u32 part = 0; part < 2u; ++part)
-        for (u64 slot = run_part_slot(run, part); j < run_part_end(run, part); ++j, ++slot)
-        {
-            const u32 q = of[schema[slot]];
-            if (q == members)
-                continue;
-            u64& t = Targets ? target[q] : none;
-            I* dst = args + next[q];
-            dst = put_event<I, Targets, k_any, false>(dst, t, x.step + j, binding + slot * B, x, relations[q]);
-            next[q] = static_cast<u64>(dst - args);
-        }
+    u64 slot = run.first;
+    for (u32 j = 0; j < run.used; ++j, slot = next_item_slot(slot, in.extent))
+    {
+        const u32 q = of[schema[slot]];
+        if (q == members)
+            continue;
+        u64& t = Targets ? target[q] : none;
+        I* dst = args + next[q];
+        dst = put_event<I, Targets, k_any, false>(dst, t, x.step + j, binding + slot * B, x, relations[q]);
+        next[q] = static_cast<u64>(dst - args);
+    }
 }
 
 /// Writes the members of the event groups in every graph of the sweep, graph by graph: the walk of the layout gives
@@ -830,10 +829,34 @@ void fill_events(const LeanSweep& s, const EventCursors& cursors)
     I* target_entity = static_cast<I*>(s.targets);
     const u64 rs = s.relation_stride, gs = s.graph_stride, R = s.R, slice = s.hi - s.lo;
     InstanceViews views(s.p->view);
+    if constexpr (RelationMajor)
+    {
+        // the offsets of the members relation by relation, each one's segments in the sweep's graphs in a row
+        for (u64 i = 0; i < num_steps; ++i)
+        {
+            const LeanWalkStep& step = steps[i];
+            if (step.kind != LeanWalkStep::Member)
+                continue;
+            u64 t = s.run_tuples[step.relation], a = s.run_args[step.relation];
+            I* relation_offsets = offsets + u64{step.relation} * rs;
+            I* relation_arg_offsets = arg_offsets + u64{step.relation} * rs;
+            for (u64 g = s.lo, j = 0; g < s.hi; ++g, ++j)
+            {
+                relation_offsets[g * gs] = static_cast<I>(t);
+                relation_arg_offsets[g * gs] = static_cast<I>(a);
+                const u32 n = step_count(s, step, g, j, slice);
+                t += n;
+                a += static_cast<u64>(n) * step.arity;
+            }
+        }
+    }
+    const bool target_run = lean.target_run;
+    const u8 target_role = static_cast<u8>(lean.target_role), target_group = static_cast<u8>(lean.target_group);
     for (u64 g = s.lo, j = 0; g < s.hi; ++g, ++j)
     {
         u64 tuple = RelationMajor ? 0u : s.next_tuple[j], arg = RelationMajor ? 0u : s.next_arg[j];
         u64 ordinal = 0, before = 0, total = 0;  // the graph's tuples and targets before the step, its members' tuples
+        u64 target_ordinal = 0;                  // target_run: the graph's tuple of its first target
         for (u64 i = 0; i < num_steps; ++i)
         {
             const LeanWalkStep& step = steps[i];
@@ -857,12 +880,22 @@ void fill_events(const LeanSweep& s, const EventCursors& cursors)
                     s.run_tuples[r] = t + n;
                     s.run_args[r] = a + static_cast<u64>(n) * step.arity;
                 }
-                offsets[r * rs + g * gs] = static_cast<I>(t);
-                arg_offsets[r * rs + g * gs] = static_cast<I>(a);
+                if constexpr (!RelationMajor)
+                {
+                    offsets[r * rs + g * gs] = static_cast<I>(t);
+                    arg_offsets[r * rs + g * gs] = static_cast<I>(a);
+                }
                 if (counts)
                     counts[g * R + r] = static_cast<I>(n);
                 cursors.next[step.index] = a;
-                if (step.target && n != 0u)
+                if (step.target && n != 0u && target_run)
+                {
+                    // written after the walk, the targets of all members in one run
+                    target_ordinal = before == 0u ? ordinal : target_ordinal;
+                    cursors.target[step.index] = s.target_entity[j] + before;
+                    before += n;
+                }
+                else if (step.target && n != 0u)
                 {
                     // the member's targets: after the graph's targets of the relations before it, entity_ref the
                     // graph's tuple
@@ -900,6 +933,23 @@ void fill_events(const LeanSweep& s, const EventCursors& cursors)
         {
             s.next_tuple[j] = tuple;
             s.next_arg[j] = arg;
+        }
+        if (target_run && before != 0u)
+        {
+            // the graph's targets: entity_ref the graph's tuples from the first target's on
+            const u64 first = s.target_entity[j], at = s.target_at[j];
+            if (s.entity_role)
+                for (u64 k = 0; k < before; ++k)
+                {
+                    s.entity_role[first + k] = target_role;
+                    entity_ref[first + k] = static_cast<I>(target_ordinal + k);
+                }
+            if (target_entity)
+                for (u64 k = 0; k < before; ++k)
+                {
+                    s.target_group[at + k] = target_group;
+                    target_entity[at + k] = static_cast<I>(first + k);
+                }
         }
         if (total == 0u)
             continue;
@@ -1136,9 +1186,11 @@ bool bind_lean_call(const FlatPass& p, Member& m)
             const bool rows = in.kind == k_input_rows;
             const bool checked = !rows && (in.masks.pos || in.masks.neg || in.masks.derived_pos ||
                                            in.masks.derived_neg || in.schema);
+            const bool grouped = std::ranges::any_of(lean.events, [k](const LeanEvents& ev) { return ev.input == k; });
             m.lean_counted.push_back(LeanCounted{&in, in.count, rows ? in.objects : nullptr, rows ? nullptr : in.head,
                                                  in.extent, in.extent * in.arity, in.arity,
-                                                 rows ? ~u32{0} : in.keep_last, k, checked ? 1u : 0u,
+                                                 rows ? ~u32{0} : in.keep_last, k,
+                                                 !checked ? 0u : grouped ? k_checked_by_group : 1u,
                                                  lean.weight[k], lean.weight_args[k]});
         }
         else
@@ -1213,7 +1265,8 @@ struct LeanBound
             }
             else if (in.checked)
             {
-                if (!items_valid(*in.in, v, g))
+                // an event group of the input checks its items as it counts them
+                if (!(in.checked == k_checked_by_group ? items_bounded(*in.in, v, g) : items_valid(*in.in, v, g)))
                     return false;
             }
             else if (in.head && in.extent > 0 && (in.head[g] < 0 || static_cast<u64>(in.head[g]) >= in.extent))
@@ -1428,6 +1481,8 @@ void add_event_groups(LeanProgram& lean, const ContextView& view, const CustomVi
     for (LeanEvents& ev : lean.events)
     {
         const u16 none = static_cast<u16>(ev.relations.size());
+        ev.counts = lean.members + static_cast<u32>(&ev - lean.events.data());
+        ev.checks = std::none_of(lean.events.data(), &ev, [&](const LeanEvents& o) { return o.input == ev.input; });
         ev.first = lean.members;
         lean.members += static_cast<u32>(ev.relations.size());
         for (u32 q = 0; q < ev.relations.size(); ++q)
@@ -1457,17 +1512,12 @@ void add_event_groups(LeanProgram& lean, const ContextView& view, const CustomVi
                     }
                 if (lo >= hi)
                     continue;
-                LeanEventMask m{mask, lo >> 6, ((hi - 1u) >> 6) + 1u, static_cast<u32>(ev.table.size()),
-                                static_cast<u32>(ev.ranges.size()), 0u};
+                const LeanEventMask m{mask, lo >> 6, ((hi - 1u) >> 6) + 1u, static_cast<u32>(ev.table.size())};
                 ev.table.resize(ev.table.size() + u64{m.w1 - m.w0} * 64u, none);
                 for (u16 q = 0; q < none; ++q)
                     if (const LeanCell* c = member_cell(q, i, LeanKind::ItemLiterals, mask))
-                    {
                         std::fill(ev.table.begin() + m.at + (c->a - m.w0 * 64u),
                                   ev.table.begin() + m.at + (c->b - m.w0 * 64u), q);
-                        ev.ranges.push_back(LeanEventRange{q, c->w0, c->w1, c->m0, c->m1});
-                    }
-                m.num_ranges = static_cast<u32>(ev.ranges.size()) - m.first_range;
                 ev.masks.push_back(m);
             }
             e.num_masks = static_cast<u32>(ev.masks.size()) - e.first_mask;
@@ -1499,6 +1549,34 @@ void add_event_groups(LeanProgram& lean, const ContextView& view, const CustomVi
             lean.span_hi = std::max(lean.span_hi, rel.relation + 1u);
         }
     const bool targets = lean.num_targets != 0u;
+    // the targets of a graph in one run: one entity role and target group, and between the first relation with targets
+    // and the last only relations with targets or without cells (the graph's tuples of its targets in a row)
+    if (targets)
+    {
+        u32 lo = R, hi = 0;
+        bool uniform = true;
+        for (u32 r = 0; r < R; ++r)
+        {
+            const LeanRelation& rel = lean.relations[r];
+            if (rel.cell == k_no_lean_cell || lean.cells[rel.cell].group == k_no_target_group)
+                continue;
+            const LeanCell& c = lean.cells[rel.cell];
+            if (lo == R)
+            {
+                lean.target_role = c.role;
+                lean.target_group = c.group;
+            }
+            uniform = uniform && c.role == lean.target_role && c.group == lean.target_group;
+            lo = std::min(lo, r);
+            hi = r + 1u;
+        }
+        for (u32 r = lo; r < hi && uniform; ++r)
+        {
+            const LeanRelation& rel = lean.relations[r];
+            uniform = rel.cell == k_no_lean_cell || lean.cells[rel.cell].group != k_no_target_group;
+        }
+        lean.target_run = uniform;
+    }
     const auto step_of = [&](u32 r, LeanWalkStep::Kind kind)
     {
         const LeanRelation& rel = lean.relations[r];
@@ -1741,12 +1819,11 @@ void count_lean_range(const FlatPass& p, u32 t)
     m.lean_targets.assign(num_targets != 0u ? slice : 0u, 0u);
     m.lean_auxiliary.assign(lean.auxiliary ? slice : 0u, 0u);
     u8* graph_auxiliary = m.lean_auxiliary.data();
-    // the counts of one group in one graph, its relations' and the entry of none, zero between graphs
-    u32 most = 0;
-    for (const LeanEvents& ev : lean.events)
-        most = std::max(most, static_cast<u32>(ev.relations.size()) + 1u);
-    m.lean_event_counts.assign(most, 0u);
+    // the counts of the groups in one graph, per group its relations' and the entry of none (LeanEvents::counts),
+    // zero between graphs
+    m.lean_event_counts.assign(lean.members + lean.events.size(), 0u);
     u32* event_counts = m.lean_event_counts.data();
+    const auto clear_event_counts = [&] { std::fill(m.lean_event_counts.begin(), m.lean_event_counts.end(), 0u); };
     const LeanBound bound(m);
     // the tuples of the relations over the inputs without counts: the same in every graph with a custom part
     u64 fixed_tuples = 0, fixed_args = 0;
@@ -1798,11 +1875,33 @@ void count_lean_range(const FlatPass& p, u32 t)
             refuse_graph(m.bad_input, g);
             continue;
         }
+        // the event groups count their items; the first of each input checks them, before the others read them
+        bool valid = true;
+        for (const LeanEvents& ev : lean.events)
+        {
+            const LeanEventInstance& e = ev.instances[instance];
+            const InputView& in = call.inputs[ev.input];
+            u32* n = event_counts + ev.counts;
+            if (ev.checks && in.count && (in.masks.pos || in.masks.neg || in.masks.derived_pos ||
+                                          in.masks.derived_neg || in.schema))
+                valid = count_items<true>(ev, e, in, v, g, n);
+            else if (e.num_masks != 0u || e.num_schemas != 0u)
+                count_items<false>(ev, e, in, v, g, n);
+            if (!valid)
+                break;
+        }
+        if (!valid) [[unlikely]]
+        {
+            clear_event_counts();
+            refuse_graph(m.bad_input, g);
+            continue;
+        }
         const u64* atoms = states.row(g);
         const u64* derived = reads_derived[instance] ? p.derived_of(g, v) : nullptr;
         if (any_bit_from(atoms, v.words, v.fluent_slots) ||
             (derived && any_bit_from(derived, v.derived_words, v.derived_slots))) [[unlikely]]
         {
+            clear_event_counts();
             refuse_graph(m.bad_bits, g);
             continue;
         }
@@ -1845,23 +1944,20 @@ void count_lean_range(const FlatPass& p, u32 t)
         u64 graph_target = 0;
         for (const LeanEvents& ev : lean.events)
         {
-            const LeanEventInstance& e = ev.instances[instance];
-            if (e.num_masks == 0u && e.num_schemas == 0u)
-                continue;
-            count_events(ev, e, call.inputs[ev.input], g, event_counts);
+            u32* group_counts = event_counts + ev.counts;
             const u32 none = static_cast<u32>(ev.relations.size());
             u64 group = 0;
             for (u32 q = 0; q < none; ++q)
             {
                 const LeanEventRelation& rel = ev.relations[q];
-                const u32 n = event_counts[q];
-                event_counts[q] = 0;
+                const u32 n = group_counts[q];
+                group_counts[q] = 0;
                 counts[rel.stored * slice + j] = n;
                 group += n;
                 ga += static_cast<u64>(n) * rel.arity;
                 auxiliary = auxiliary || (n != 0u && rel.auxiliary != 0u);
             }
-            event_counts[none] = 0;
+            group_counts[none] = 0;
             gt += group;
             graph_target += ev.targets ? group : 0u;
         }

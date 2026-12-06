@@ -147,25 +147,14 @@ struct LeanEventRelation
     u32 form;       // the routine of its tuples (encode_lean.cpp, EventForm)
 };
 
-/// The literals of one member of an event group in an instance: the bits of the slots [a, b) of its mask, in the words
-/// [w0, w1] of an item, m0 those of word w0 and m1 those of word w1 (w0 == w1: m0 = m1, the range).
-struct LeanEventRange
-{
-    u32 member;  // the member's index in its group
-    u32 w0, w1;
-    u64 m0, m1;
-};
-
 /// One mask of the items (k_item_mask_*) that an event group reads in an instance: the words [w0, w1) its members'
-/// slots are in, the member of slot s at entry s - 64 * w0 of the group's table from `at` on (a slot of no member: the
-/// group's size), and the ranges of its members (LeanEvents::ranges [first_range, first_range + num_ranges)).
+/// slots are in, and the member of slot s at entry s - 64 * w0 of the group's table from `at` on (a slot of no member:
+/// the group's size).
 struct LeanEventMask
 {
     u32 mask;
     u32 w0, w1;
     u32 at;
-    u32 first_range;
-    u32 num_ranges;
 };
 
 /// What an event group reads in one instance: its masks (LeanEvents::masks [first_mask, first_mask + num_masks)) and,
@@ -183,8 +172,9 @@ struct LeanEventInstance
 /// actions of the retained items of one sequence (ItemLiterals, ItemActions) of the plain layout, the item's entity in
 /// one collection, all with per-tuple targets or all without, no two of them taking the literals of one slot of a mask
 /// or the actions of one schema. The count reads each retained item once, counting the member of each set bit and of
-/// the item's action by the instance's table; the fill writes graph by graph, the bits of each member's range and the
-/// actions of each item at the member's cursor, so that the item and slot order holds within each relation.
+/// the item's action by the instance's table (the first group of a sequence checks the items as it counts them); the
+/// fill writes graph by graph, item by item each set bit and the action at its member's cursor, so that the item and
+/// slot order holds within each relation.
 struct LeanEvents
 {
     u32 input;
@@ -192,10 +182,11 @@ struct LeanEvents
     bool targets = false;    // its relations have per-tuple targets
     bool auxiliary = false;  // one of them ends with the auxiliary entity
     u32 first = 0;           // its first relation among the members of all groups (LeanProgram::members)
+    u32 counts = 0;          // its counts of one graph in the count pass: first + its index among the groups
+    bool checks = false;     // the first group of its sequence: its count checks the items
     std::vector<LeanEventRelation> relations;  // ascending relation id
     std::vector<LeanEventInstance> instances;  // [instances]
     std::vector<LeanEventMask> masks;
-    std::vector<LeanEventRange> ranges;
     std::vector<u16> table;
 };
 
@@ -245,10 +236,13 @@ struct LeanCounted
     u32 arity;
     u32 keep;            // the items retained of a count: keep_last of a sequence, all rows of object rows
     u32 input;
-    u32 checked;         // a sequence whose items input_fault checks (masks or actions)
+    u32 checked;         // a sequence whose items input_fault checks (masks or actions): 1, or k_checked_by_group
     u32 weight;          // the relations whose tuples are its items (LeanProgram::weight)
     u32 weight_args;     // and their arities, summed
 };
+
+/// LeanCounted::checked of a sequence read by an event group: the group checks its items as it counts them.
+inline constexpr u32 k_checked_by_group = 2;
 
 /// The lean cells of every instance of a context.
 struct LeanProgram
@@ -281,6 +275,10 @@ struct LeanProgram
     u32 span_lo = 0, span_hi = 0;
     u32 span_others = 0;
     std::vector<LeanWalkStep> walk_graph, walk_relation;
+    // whether the fill writes a graph's targets in one run: the relations with per-tuple targets share their entity
+    // role and target group, and no relation with cells but without targets lies between them
+    bool target_run = false;
+    u32 target_role = 0, target_group = 0;
 };
 
 /// The lean program of `context`, null unless its schema binds a definition whose graphs have no native part beyond
