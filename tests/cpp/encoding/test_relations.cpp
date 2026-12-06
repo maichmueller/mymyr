@@ -1146,7 +1146,9 @@ TEST(EncodingRelations, ASequenceWithoutFieldArraysGivesItsCollectionNoEntities)
 /// A definition with relations of each shape the lean passes write by a routine of their own, over eight blocks: facts
 /// and mask views of 1 to 4 objects (in order and repeated), object rows of 1 to 4 objects (in order and repeated), the
 /// items and pairs of a trace, and with `events` the events of two logs, one with a target before each tuple's step and
-/// one without, the literals of handempty ending with the auxiliary entity.
+/// one without, the literals of handempty ending with the auxiliary entity. Between the relations of the first log: its
+/// literals of on and of handempty and its actions of stack once more (each reading what an event relation reads, so
+/// that the passes cannot write it with that one), and a relation of the state.
 EncodingSpec shapes_definition(bool events)
 {
     EncodingSpec spec;
@@ -1185,7 +1187,20 @@ EncodingSpec shapes_definition(bool events)
             { return (targets ? (sign > 0 ? "d+" : "d-") : (sign > 0 ? "e+" : "e-")) + p.name(); };
             names.action = [targets](const ActionFamily& a) { return (targets ? "d:" : "e:") + a.qualified_name(); };
             names.group = "event";
-            event_relations(spec, moment, log.signed_atom_masks("seen"), log.tagged_bindings("did"), names, targets);
+            const SignedMasks seen = log.signed_atom_masks("seen");
+            const TaggedBindings did = log.tagged_bindings("did");
+            event_relations(spec, moment, seen, did, names, targets);
+            if (!targets)
+                continue;
+            const ItemFacts on_seen = seen.facts("on", 2, 1), empty_seen = seen.facts("handempty", 0, -1);
+            spec.relation("d0on", on_seen, EncodingSpec::slots(moment[on_seen.item()], spec.predicate_slots(on_seen)))
+                .prepend_tuple_target("event");
+            spec.relation("d0handempty", empty_seen,
+                          EncodingSpec::slots(moment[empty_seen.item()], spec.predicate_slots(empty_seen)));
+            const ItemBindings stack = did.bindings("stack", 2);
+            spec.relation("d0stack", stack, EncodingSpec::slots(moment[stack.item()], spec.binding_slots(stack)))
+                .prepend_tuple_target("event");
+            spec.relation("d1clear", clear, clear.objects());
         }
     return spec;
 }
@@ -1332,12 +1347,106 @@ std::string error_of(const std::function<void()>& call)
     return {};
 }
 
+/// Faults in the logs of `s` (and an object row), one or several in one row or in two rows: each call refuses `s.in`
+/// with the message it gives `s.mapped`, whose graphs take the shared rules. `s` is as it was after each.
+void expect_same_log_errors(const FlatEncoder& encoder, ShapeRows& s, bool ring)
+{
+    const u64 n = s.log_count[0].size(), last = n - 1, words = encoder.context().table().words();
+    constexpr u64 items = ShapeRows::k_items;
+    const auto refused_alike = [&](const std::string& what)
+    {
+        SCOPED_TRACE(what);
+        ThreadPool pool(3);
+        EncodeScratch scratch;
+        const std::string expected = error_of([&] { (void)encoder.encode(s.mapped); });
+        EXPECT_NE(expected, "");
+        EXPECT_EQ(error_of([&] { (void)encoder.encode(s.in); }), expected);
+        EXPECT_EQ(error_of([&] { (void)encoder.encode(s.in, pool, scratch); }), expected);
+        EXPECT_EQ(error_of([&] { (void)encoder.count(s.in, pool, scratch); }), expected);
+    };
+    const std::vector<u64> pos[2] = {s.pos[0], s.pos[1]}, neg[2] = {s.neg[0], s.neg[1]};
+    const std::vector<i32> log_count[2] = {s.log_count[0], s.log_count[1]};
+    const std::vector<i32> schema[2] = {s.schema[0], s.schema[1]}, binding[2] = {s.binding[0], s.binding[1]};
+    const std::vector<i32> head = s.head, count = s.count[0], objects = s.objects[0];
+    const auto restore = [&]
+    {
+        for (u32 l = 0; l < 2; ++l)
+        {
+            std::ranges::copy(pos[l], s.pos[l].begin());
+            std::ranges::copy(neg[l], s.neg[l].begin());
+            std::ranges::copy(log_count[l], s.log_count[l].begin());
+            std::ranges::copy(schema[l], s.schema[l].begin());
+            std::ranges::copy(binding[l], s.binding[l].begin());
+        }
+        std::ranges::copy(head, s.head.begin());
+        std::ranges::copy(count, s.count[0].begin());
+        std::ranges::copy(objects, s.objects[0].begin());
+    };
+    // a bit past the instance's slots in every item of log l of row g (`negative`: in its negative mask)
+    const auto foreign = [&](u32 l, u64 g, bool negative)
+    {
+        s.log_count[l][g] = static_cast<i32>(items);
+        for (u64 h = 0; h < items; ++h)
+            (negative ? s.neg[l] : s.pos[l])[(g * items + h) * words + words - 1] |= u64{1} << 63;
+    };
+    // the action of schema 0 on an object outside the instance in item h of log l of row g
+    const auto bad_action = [&](u32 l, u64 g, u64 h)
+    {
+        s.log_count[l][g] = static_cast<i32>(items);
+        s.schema[l][g * items + h] = 0;
+        s.binding[l][(g * items + h) * s.width] = -5;
+    };
+    foreign(0, last, false);
+    refused_alike("a foreign bit");
+    restore();
+    for (u64 h = 0; h < items; ++h)
+        bad_action(1, last, h);
+    refused_alike("bad actions");
+    restore();
+    foreign(0, last, true);
+    bad_action(0, last, 3);
+    bad_action(1, last, 0);
+    refused_alike("foreign bits and bad actions in one row");
+    restore();
+    bad_action(0, last, 4);
+    foreign(1, last, false);
+    s.count[0][last] = 1;
+    s.objects[0][last * ShapeRows::k_rows] = 99;
+    refused_alike("a bad action, foreign bits and a bad object in one row");
+    restore();
+    foreign(0, last, false);
+    s.log_count[0][last] = static_cast<i32>(items) + 1;
+    s.log_count[1][last] = -1;
+    refused_alike("foreign bits and bad counts in one row");
+    restore();
+    if (ring)
+    {
+        foreign(1, last, true);
+        s.head[last] = static_cast<i32>(items);
+        refused_alike("foreign bits and a bad ring head in one row");
+        restore();
+    }
+    if (n > 1)
+    {
+        bad_action(1, 0, 1);
+        foreign(0, last, false);
+        refused_alike("faults in two rows");
+        restore();
+        foreign(1, 0, true);
+        bad_action(0, 0, 0);
+        bad_action(0, last, 4);
+        refused_alike("several faults in two rows");
+        restore();
+    }
+}
+
 TEST(EncodingRelations, EveryShapeOfTheLeanPassesWritesTheBytesOfTheSharedRules)
 {
     // the routines of each listed shape (the anchors, the objects in order or by column, the auxiliary entity,
-    // per-tuple targets) write the bytes the shared rules of a graph write (the call with the identity slot map), in
-    // every layout, index type and ring layout, exactly and into capacities, for one graph and for several; and refuse
-    // a malformed log with the same message
+    // per-tuple targets) and those of the events write the bytes the shared rules of a graph write (the call with the
+    // identity slot map), in every layout, index type and ring layout, exactly, into capacities and into one unit less
+    // of each, for one graph and for several; and refuse malformed logs, also with several faults, with the same
+    // message
     const auto table = eight_blocks();
     for (const bool events : {false, true})
         for (const Layout layout : {Layout::Graph, Layout::Relation})
@@ -1376,28 +1485,36 @@ TEST(EncodingRelations, EveryShapeOfTheLeanPassesWritesTheBytesOfTheSharedRules)
                                                                               expected_sizes, nullptr, nullptr, steps);
                         EXPECT_EQ(sizes.overflow, 0u);
                         expect_same_bundles(*padded, *expected_padded);
-                        if (!events)
-                            continue;
-                        // a bit past the instance's slots in the literals of the last row's log; then its other log's
-                        // actions of an object outside the instance
-                        const u64 last = n - 1, words = table->words();
-                        s.log_count[0][last] = static_cast<i32>(ShapeRows::k_items);
-                        const std::vector<u64> pos = s.pos[0];
-                        for (u64 h = 0; h < ShapeRows::k_items; ++h)
-                            s.pos[0][(last * ShapeRows::k_items + h) * words + words - 1] |= u64{1} << 63;
-                        const std::string bits = error_of([&] { (void)encoder->encode(s.in); });
-                        EXPECT_NE(bits, "");
-                        EXPECT_EQ(bits, error_of([&] { (void)encoder->encode(s.mapped); }));
-                        std::ranges::copy(pos, s.pos[0].begin());
-                        s.log_count[1][last] = static_cast<i32>(ShapeRows::k_items);
-                        for (u64 h = 0; h < ShapeRows::k_items; ++h)
+                        // exactly the sizes, and one unit less of each
+                        const auto into = [&](const BatchShape& c, const std::vector<u64>& collections, u64 overflow)
                         {
-                            s.schema[1][last * ShapeRows::k_items + h] = 0;
-                            s.binding[1][(last * ShapeRows::k_items + h) * s.width] = -5;
-                        }
-                        const std::string action = error_of([&] { (void)encoder->encode(s.in); });
-                        EXPECT_NE(action, "");
-                        EXPECT_EQ(action, error_of([&] { (void)encoder->encode(s.mapped); }));
+                            FlatSizes got, want;
+                            const auto batch =
+                                encoder->encode_capacity(s.in, c, pool, scratch, got, nullptr, nullptr, collections);
+                            const auto expected_batch = encoder->encode_capacity(s.mapped, c, pool, scratch, want,
+                                                                                 nullptr, nullptr, collections);
+                            EXPECT_EQ(got.overflow, overflow);
+                            EXPECT_EQ(want.overflow, overflow);
+                            expect_same_bundles(*batch, *expected_batch);
+                        };
+                        const BatchShape exact{n, counted.entities, counted.args, counted.targets, 0, 0};
+                        into(exact, extra.collections, 0u);
+                        for (u64 BatchShape::* unit : {&BatchShape::entities, &BatchShape::args, &BatchShape::targets})
+                            if (exact.*unit != 0u)
+                            {
+                                BatchShape less = exact;
+                                --(less.*unit);
+                                into(less, extra.collections, k_overflow_capacity);
+                            }
+                        for (u64 c = 0; c < extra.collections.size(); ++c)
+                            if (extra.collections[c] != 0u)
+                            {
+                                std::vector<u64> less = extra.collections;
+                                --less[c];
+                                into(exact, less, k_overflow_capacity);
+                            }
+                        if (events)
+                            expect_same_log_errors(*encoder, s, ring);
                     }
             }
 }
