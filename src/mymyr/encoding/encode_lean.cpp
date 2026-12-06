@@ -1277,7 +1277,8 @@ std::shared_ptr<const LeanProgram> build_lean_program(const EncodingContext& con
         rel.sweep32 = derived ? shape->derived32 : shape->sweep32;
         rel.sweep64 = derived ? shape->derived64 : shape->sweep64;
     }
-    lean->single = lean->single && lean->num_targets == 0u;
+    // the call of one graph writes no target arrays: none for a schema with targets, even of relations without cells
+    lean->single = lean->single && lean->num_targets == 0u && !schema.has_targets();
     // the cells whose counts the count pass keeps, per instance
     lean->kept_first.reserve(view.num_instances + 1u);
     for (u32 instance = 0; instance < view.num_instances; ++instance)
