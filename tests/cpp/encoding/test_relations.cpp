@@ -991,4 +991,93 @@ TEST(EncodingRelations, OneScratchServesTheCallsOfEverySchemaKindInAnyOrder)
             expect_same_bundles(*got, *expected[j]);
         }
 }
+
+/// Adds an optional sequence `zz_opt` (the last input) to `spec`, whose collection `zz_c` exports a field.
+void add_optional_sequence(EncodingSpec& spec)
+{
+    const Sequence opt = spec.sequence("zz_opt", 3, true);
+    const Collection c = spec.entities("zz_c", opt, opt.source_index(), {{"v", opt.field("v")}});
+    spec.relation("zz_item", opt, c[opt.item()]);
+}
+
+/// The first `graphs` worked rows, with `last` as the input of `zz_opt` after the worked inputs (`worked`) or alone.
+struct OptionalCall
+{
+    InputArrays inputs[4];
+    EncodeInput in;
+};
+
+void make_optional_call(const WorkedRows& w, bool worked, u64 graphs, const InputArrays& last, OptionalCall& call)
+{
+    std::copy_n(w.inputs, 3, call.inputs);
+    call.inputs[3] = last;
+    call.in = input_of(w);
+    call.in.states.rows = graphs;
+    call.in.inputs = worked ? call.inputs : call.inputs + 3;
+    call.in.num_inputs = worked ? 4 : 1;
+}
+
+TEST(EncodingRelations, ASequenceWithoutFieldArraysGivesItsCollectionNoEntities)
+{
+    // an optional sequence left out, and one given with counts but no items and no field arrays: no entity of its
+    // collection, as when it is given with counts of 0 and its fields, in every layout and form of the call
+    const auto table = eight_blocks();
+    Worked def = worked_definition();
+    add_optional_sequence(def.spec);
+    EncodingSpec general_spec = EncodingSpec::preset(test::encoder_options());
+    add_optional_sequence(general_spec);
+    WorkedRows w;
+    make_worked_rows(*table, w, false);
+    const std::vector<i32> zero(3, 0), values(9, -77);
+    const i32* value_fields[1] = {values.data()};
+    InputArrays given{};
+    given.count = zero.data();
+    given.fields = value_fields;
+    given.items = 3;
+    InputArrays left_out{};
+    InputArrays without_items{};
+    without_items.count = zero.data();
+    for (const Layout layout : {Layout::Graph, Layout::Relation})
+        for (const bool lean : {true, false})
+        {
+            PhysicalOptions physical;
+            physical.layout = layout;
+            const auto encoder = FlatEncoder::create(table, lean ? def.spec : general_spec, physical);
+            ASSERT_EQ(encoder->context().lean_program() != nullptr, lean);
+            for (const u64 graphs : {u64{1}, u64{2}, u64{3}})
+            {
+                OptionalCall reference;
+                make_optional_call(w, lean, graphs, given, reference);
+                const auto expected = encoder->encode(reference.in);
+                for (const auto& [name, last] : {std::pair<std::string, const InputArrays*>{"left out", &left_out},
+                                                 {"without items", &without_items}})
+                {
+                    SCOPED_TRACE(std::string(layout == Layout::Graph ? "graph" : "relation") +
+                                 (lean ? " lean " : " general ") + std::to_string(graphs) + " graphs, " + name);
+                    OptionalCall call;
+                    make_optional_call(w, lean, graphs, *last, call);
+                    const EncodeInput& in = call.in;
+                    const auto got = encoder->encode(in);
+                    expect_same_bundles(*got, *expected);
+                    for (const Graph& graph : decode(*got, encoder->schema()))
+                    {
+                        EXPECT_TRUE(graph.collections.at("zz_c").empty());
+                        EXPECT_TRUE(graph.tuples.at("zz_item").empty());
+                    }
+                    ThreadPool pool(2);
+                    EncodeScratch scratch;
+                    FlatSizes sizes, expected_sizes;
+                    const std::vector<u64> room{12, 4};  // step (the worked definition's), zz_c
+                    const std::span<const u64> steps(room.data() + (lean ? 0 : 1), lean ? 2 : 1);
+                    const BatchShape shape{4, 1024, 8192, 1024, 0, 0};
+                    const auto padded =
+                        encoder->encode_capacity(in, shape, pool, scratch, sizes, nullptr, nullptr, steps);
+                    const auto expected_padded = encoder->encode_capacity(reference.in, shape, pool, scratch,
+                                                                          expected_sizes, nullptr, nullptr, steps);
+                    EXPECT_EQ(sizes.overflow, 0u);
+                    expect_same_bundles(*padded, *expected_padded);
+                }
+            }
+        }
+}
 }  // namespace

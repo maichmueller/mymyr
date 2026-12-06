@@ -511,13 +511,16 @@ inline u64 fill_lean_collections(const SpecCall& call, const u32* items, u64* po
         }
         for (u32 j = 0; j < used; ++j)
             c.entity[at + j] = static_cast<I>(base + j);
-        const ItemRun run = item_run(in, g, w);
-        for (u32 f = 0; f < collection.num_fields; ++f)
+        if (used != 0u)  // the field arrays are read only for items (null for a sequence without any)
         {
-            const i32* source = fields_in[f] + g * in.extent;
-            i32* dst = fields_out[f] + at;
-            std::copy_n(source + run.first, run.wrap, dst);
-            std::copy_n(source, used - run.wrap, dst + run.wrap);
+            const ItemRun run = item_run(in, g, w);
+            for (u32 f = 0; f < collection.num_fields; ++f)
+            {
+                const i32* source = fields_in[f] + g * in.extent;
+                i32* dst = fields_out[f] + at;
+                std::copy_n(source + run.first, run.wrap, dst);
+                std::copy_n(source, used - run.wrap, dst + run.wrap);
+            }
         }
         fields_in += collection.num_fields;
         fields_out += collection.num_fields;
@@ -734,9 +737,11 @@ void fill_lean_range(const FlatPass& p, const FlatBuffers& b, const CollectionOu
     for (u32 k = 0; k < p.call.num_collections; ++k)
     {
         const CollectionView& collection = p.call.collections[k];
+        // a sequence left out, or given without items, has no field arrays: its collection has no entity to read them
+        const i32* const* fields = p.call.inputs[collection.input].fields;
         for (u32 f = 0; f < collection.num_fields; ++f)
         {
-            m.lean_fields_in.push_back(p.call.inputs[collection.input].fields[collection.fields[f]]);
+            m.lean_fields_in.push_back(fields ? fields[collection.fields[f]] : nullptr);
             m.lean_fields_out.push_back(collections[k].fields[f]);
         }
     }
