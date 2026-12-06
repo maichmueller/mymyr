@@ -174,9 +174,15 @@ struct alignas(k_cache_line) Member
     std::vector<u32> lean_counts;
     std::vector<u64> lean_tuples, lean_args;
     std::vector<u64> lean_item_sums;
-    // the fill: the first entity of each graph and of each of its collections, and the next tuple and argument of
-    // each graph (graph-major)
+    // per relation with per-tuple targets over the slice's graphs, the graph's tuples and targets before its own
+    // (LeanRelation::target), and the targets of each graph
+    std::vector<u64> lean_ordinals, lean_target_ordinals;
+    std::vector<u64> lean_targets;
+    std::vector<u8> lean_auxiliary;  // [slice] whether each graph has the auxiliary entity
+    // the fill: the first entity of each graph and of each of its collections, the next tuple and argument of each
+    // graph (graph-major), and the entity and position of each graph's first target
     std::vector<u64> lean_entity, lean_collection_base, lean_next_tuple, lean_next_arg;
+    std::vector<u64> lean_target_entity, lean_target_at;
 };
 }  // namespace detail
 

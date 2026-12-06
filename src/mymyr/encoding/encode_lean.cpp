@@ -4,6 +4,7 @@
 #include "encode_range.hpp"
 
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <memory>
 #include <type_traits>
@@ -13,7 +14,7 @@ namespace mymyr::encoding::detail
 {
 namespace
 {
-// ------------------------------------------------------------------------------------------------ the routines
+// ------------------------------------------------------------------------------------------------ the counts
 
 /// The mask operators: the bits of the first source, those the second does not have, those both have.
 enum class MaskOp : u32
@@ -60,6 +61,69 @@ template<MaskOp Op>
     return custom_cell_count(x.call->custom.cells[c.cell], row, x.call->inputs, x.g);
 }
 
+/// The words of mask `mask` (k_item_mask_*) of the items of sequence `in` in graph g: the item in slot p has its words
+/// at base + p * stride (base null without the mask).
+struct ItemWords
+{
+    const u64* base;
+    u64 stride;
+};
+
+inline ItemWords item_words(const InputView& in, u32 mask, u64 g)
+{
+    const LayerInput& m = in.masks;
+    const bool derived = (mask & k_item_mask_derived) != 0u, negative = (mask & k_item_mask_negative) != 0u;
+    const u64* words = derived ? (negative ? m.derived_neg : m.derived_pos) : (negative ? m.neg : m.pos);
+    if (!words)
+        return {nullptr, 0u};
+    return {words + g * (derived ? m.derived_stride : m.stride), derived ? m.derived_words : m.words};
+}
+
+/// The literals of ItemLiterals cell `c` in graph `x`: the bits of its range in its mask of each retained item.
+[[gnu::noinline]] u32 count_item_literals(const LeanCell& c, const LeanGraph& x)
+{
+    const InputView& in = x.call->inputs[c.operand];
+    const ItemWords words = item_words(in, c.mask, x.g);
+    if (!words.base || c.a >= c.b)
+        return 0u;
+    const ItemRun run = item_run(in, x.g);
+    u32 n = 0, j = 0;
+    for (u32 part = 0; part < 2u; ++part)
+    {
+        const u64* item = words.base + run_part_slot(run, part) * words.stride;
+        const u32 end = run_part_end(run, part);
+        if (c.w0 == c.w1)
+            for (; j < end; ++j, item += words.stride)
+                n += popcount64(item[c.w0] & c.m0);
+        else
+            for (; j < end; ++j, item += words.stride)
+            {
+                n += popcount64(item[c.w0] & c.m0);
+                for (u32 w = c.w0 + 1u; w < c.w1; ++w)
+                    n += popcount64(item[w]);
+                n += popcount64(item[c.w1] & c.m1);
+            }
+    }
+    return n;
+}
+
+/// The retained items of ItemActions cell `c` in graph `x` with an action of one of its schemas.
+[[gnu::noinline]] u32 count_item_actions(const LeanCell& c, const LeanGraph& x)
+{
+    const InputView& in = x.call->inputs[c.operand];
+    if (!in.schema)
+        return 0u;
+    const ItemRun run = item_run(in, x.g);
+    const i32* schema = in.schema + x.g * in.extent;
+    const u32* schemas = x.call->custom.schemas + c.a;
+    const u32 count = c.b - c.a;
+    u32 n = 0, j = 0;
+    for (u32 part = 0; part < 2u; ++part)
+        for (u64 slot = run_part_slot(run, part); j < run_part_end(run, part); ++j, ++slot)
+            n += schema_in(schemas, count, schema[slot]) ? 1u : 0u;
+    return n;
+}
+
 /// The tuples of lean cell `c` in graph `x`.
 [[gnu::always_inline]] inline u32 count_cell(const LeanCell& c, const LeanGraph& x)
 {
@@ -72,268 +136,314 @@ template<MaskOp Op>
     case LeanKind::Rows:
     case LeanKind::Items: return x.items[c.operand];
     case LeanKind::Pairs: return pair_count(x.items[c.operand], c.a, c.b);
+    case LeanKind::ItemLiterals: return count_item_literals(c, x);
+    case LeanKind::ItemActions: return count_item_actions(c, x);
     default: return count_general(c, x);
     }
 }
 
-/// The layouts of an object cell's tuples: K = 1 ... 4 the first K objects of the row in column order, k_columns + N
-/// the N <= k_lean_columns columns c.columns, 0 the column slots[k].column of each of the cell's slots.
-inline constexpr u32 k_columns = 16;
+// ------------------------------------------------------------------------------------------------ the shapes
 
-/// The layout K of a cell's tuples as the routines read it once per cell and graph: the slot columns of layout
-/// k_columns + N, the slots of layout 0. Held in locals, the columns stay in registers while the tuples are written.
-template<u32 K>
-struct Layout
+/// The objects of a shape given at run time: the generic routine of a source reads the cell's (LeanCell::objects).
+inline constexpr u32 k_any = ~u32{0};
+
+/// The shape of a relation's tuples, the parameters of the one routine that writes them (write_tuples): the source S
+/// they come from, the P anchor entities each tuple starts with (an item's for Items, a pair's two for Pairs, an
+/// item's or a per-tuple target and an item's for ItemLiterals and ItemActions, none for the objects of facts, static
+/// rows and object rows), and the K objects after them, at the columns of layout L of the row read. K = k_any is the
+/// generic routine of a source: its loops run over the cell's objects instead of K.
+template<LeanKind S, u32 P, u32 K, LeanObjects L = LeanObjects::Identity>
+struct Shape
 {
-    u32 columns[K > k_columns ? K - k_columns : 1];
-    u32 arity;
+    static constexpr LeanKind source = S;
+    static constexpr u32 anchors = P;
+    static constexpr u32 objects = K;
+    static constexpr LeanObjects layout = L;
+};
+
+template<class... S>
+struct ShapeList
+{
+};
+
+/// The shapes with routines of their own, from which the routine of a cell (LeanSingle) and of a relation (the batch
+/// passes) is picked when the context is built (find_shape): the shape of its kind, anchors, objects and layout if it
+/// is listed here, otherwise the generic routine of its kind and anchors (K = k_any; of the same layout for Auxiliary),
+/// otherwise the shared rules (General). Adding a shape is adding its entry to this list, nothing else: each costs four
+/// routines (the cell's and the relation's, for int32 and int64 batches), and two more for rows and items (whose counts
+/// are their input's items).
+using LeanShapes = ShapeList<
+    // facts of a mask, static rows, rows of an object-rows input: the objects alone, in order (1 to 4), or by column
+    Shape<LeanKind::Facts, 0, 1>, Shape<LeanKind::Facts, 0, 2>, Shape<LeanKind::Facts, 0, 3>,
+    Shape<LeanKind::Facts, 0, 4>, Shape<LeanKind::Facts, 0, k_any, LeanObjects::Slots>,
+    Shape<LeanKind::Difference, 0, 1>, Shape<LeanKind::Difference, 0, 2>, Shape<LeanKind::Difference, 0, 3>,
+    Shape<LeanKind::Difference, 0, 4>, Shape<LeanKind::Difference, 0, k_any, LeanObjects::Slots>,
+    Shape<LeanKind::Intersection, 0, 1>, Shape<LeanKind::Intersection, 0, 2>, Shape<LeanKind::Intersection, 0, 3>,
+    Shape<LeanKind::Intersection, 0, 4>, Shape<LeanKind::Intersection, 0, k_any, LeanObjects::Slots>,
+    Shape<LeanKind::Static, 0, 1>, Shape<LeanKind::Static, 0, 2>, Shape<LeanKind::Static, 0, 3>,
+    Shape<LeanKind::Static, 0, 4>, Shape<LeanKind::Static, 0, k_any, LeanObjects::Slots>,
+    Shape<LeanKind::Rows, 0, 1>, Shape<LeanKind::Rows, 0, 2>, Shape<LeanKind::Rows, 0, 3>, Shape<LeanKind::Rows, 0, 4>,
+    Shape<LeanKind::Rows, 0, 2, LeanObjects::Columns>, Shape<LeanKind::Rows, 0, 3, LeanObjects::Columns>,
+    Shape<LeanKind::Rows, 0, 4, LeanObjects::Columns>, Shape<LeanKind::Rows, 0, k_any, LeanObjects::Slots>,
+    // the entities of a sequence's items and of their pairs
+    Shape<LeanKind::Items, 1, 0>, Shape<LeanKind::Pairs, 2, 0>,
+    // literals and actions of a sequence's items: the item (and a per-tuple target before it), then 1 to 4 objects
+    Shape<LeanKind::ItemLiterals, 1, 1>, Shape<LeanKind::ItemLiterals, 1, 2>, Shape<LeanKind::ItemLiterals, 1, 3>,
+    Shape<LeanKind::ItemLiterals, 1, 4>, Shape<LeanKind::ItemLiterals, 1, k_any>,
+    Shape<LeanKind::ItemLiterals, 2, 1>, Shape<LeanKind::ItemLiterals, 2, 2>, Shape<LeanKind::ItemLiterals, 2, 3>,
+    Shape<LeanKind::ItemLiterals, 2, 4>, Shape<LeanKind::ItemLiterals, 2, k_any>,
+    Shape<LeanKind::ItemActions, 1, 1>, Shape<LeanKind::ItemActions, 1, 2>, Shape<LeanKind::ItemActions, 1, 3>,
+    Shape<LeanKind::ItemActions, 1, 4>, Shape<LeanKind::ItemActions, 1, k_any>,
+    Shape<LeanKind::ItemActions, 2, 1>, Shape<LeanKind::ItemActions, 2, 2>, Shape<LeanKind::ItemActions, 2, 3>,
+    Shape<LeanKind::ItemActions, 2, 4>, Shape<LeanKind::ItemActions, 2, k_any>,
+    // the literals and actions of nullary predicates and actions: the item (and a target), the auxiliary entity
+    Shape<LeanKind::ItemLiterals, 1, k_any, LeanObjects::Auxiliary>,
+    Shape<LeanKind::ItemLiterals, 2, k_any, LeanObjects::Auxiliary>,
+    Shape<LeanKind::ItemActions, 1, k_any, LeanObjects::Auxiliary>,
+    Shape<LeanKind::ItemActions, 2, k_any, LeanObjects::Auxiliary>,
+    // any other cell
+    Shape<LeanKind::General, 0, k_any, LeanObjects::Slots>>;
+
+/// The columns of a tuple's objects in the row it reads, of layout L, as the routines hold them once per cell or
+/// relation: K of them, or the cell's (k_any).
+template<u32 K, LeanObjects L>
+struct ObjectColumns
+{
+    static constexpr bool fixed = K != k_any && K != 0u;
+    static constexpr u32 fixed_size = K;
+    static constexpr bool auxiliary = L == LeanObjects::Auxiliary;
+    u32 n;
+    u32 columns[L == LeanObjects::Columns ? (K == k_any ? k_lean_columns : K) : 1];
     const CustomSlot* slots;
 
-    Layout(const LeanCell& c, const CustomSlot* cell_slots) : columns{}, arity(c.arity), slots(cell_slots)
+    ObjectColumns(const LeanCell& c, const CustomSlot* cell_slots) : n(c.objects), columns{}, slots(cell_slots)
     {
-        if constexpr (K > k_columns)
-            for (u32 k = 0; k < K - k_columns; ++k)
+        if constexpr (L == LeanObjects::Columns)
+            for (u32 k = 0; k < size(); ++k)
                 columns[k] = c.columns[k];
+    }
+    [[nodiscard]] u32 size() const
+    {
+        if constexpr (K == k_any)
+            return n;
+        else
+            return K;
+    }
+    [[nodiscard]] u32 column(u32 k) const
+    {
+        if constexpr (L == LeanObjects::Identity || L == LeanObjects::Auxiliary)
+            return k;
+        else if constexpr (L == LeanObjects::Columns)
+            return columns[k];
+        else
+            return slots[k].column;
     }
 };
 
-/// Writes one tuple of the objects `row` (instance-local ids) in layout K and returns the position after it. The
-/// objects are read before the first write: the destination may alias the rows.
-template<class I, u32 K>
-inline I* put_objects(I* dst, const i32* row, u64 base, const Layout<K>& l)
+/// Writes one tuple, the anchors and then the objects of `row` (instance-local ids, at the columns `o`) after the
+/// graph's first entity `base` (and the auxiliary entity `auxiliary` last, layout Auxiliary), and returns the position
+/// after it. A listed shape's loops have constant bounds.
+template<class I, u32 P, class O>
+[[gnu::always_inline]] inline I* put_tuple(I* dst, const std::array<u64, P>& anchors, const i32* row, u64 base,
+                                           const O& o, u64 auxiliary = 0u)
 {
-    if constexpr (K > k_columns)
+    for (u32 p = 0; p < P; ++p)
+        dst[p] = static_cast<I>(anchors[p]);
+    const u32 n = o.size();
+    if constexpr (O::fixed)
     {
-        I tuple[K - k_columns];
-        for (u32 k = 0; k < K - k_columns; ++k)
-            tuple[k] = static_cast<I>(base + static_cast<u64>(row[l.columns[k]]));
-        for (u32 k = 0; k < K - k_columns; ++k)
-            dst[k] = tuple[k];
-        return dst + (K - k_columns);
-    }
-    else if constexpr (K != 0)
-    {
-        I tuple[K];
-        for (u32 k = 0; k < K; ++k)
-            tuple[k] = static_cast<I>(base + static_cast<u64>(row[k]));
-        for (u32 k = 0; k < K; ++k)
-            dst[k] = tuple[k];
-        return dst + K;
+        // the objects read before the first write: the stores do not make the compiler read the row again
+        I tuple[O::fixed ? O::fixed_size : 1];
+        for (u32 k = 0; k < n; ++k)
+            tuple[k] = static_cast<I>(base + static_cast<u64>(row[o.column(k)]));
+        for (u32 k = 0; k < n; ++k)
+            dst[P + k] = tuple[k];
     }
     else
     {
-        for (u32 k = 0; k < l.arity; ++k)
-            dst[k] = static_cast<I>(base + static_cast<u64>(row[l.slots[k].column]));
-        return dst + l.arity;
+        MYMYR_NOVECTOR
+        for (u32 k = 0; k < n; ++k)
+            dst[P + k] = static_cast<I>(base + static_cast<u64>(row[o.column(k)]));
     }
-}
-
-template<class I, u32 K, MaskOp Op>
-void fill_mask(const LeanCell& c, const LeanGraph& x, u32, I* dst)
-{
-    const InstanceView& v = *x.v;
-    const u64 A = v.max_arity, base = x.entity_base;
-    const i32* table = c.source == k_words_derived ? v.derived_args : v.slot_args;
-    const Layout<K> layout(c, x.call->custom.slots + c.projection);
-    const u64* a = x.sources[c.source];
-    const u64* b = x.sources[c.source2];
-    const auto emit = [&](u64 bits, u32 w)
+    if constexpr (O::auxiliary)
     {
-        const i32* rows = table + static_cast<u64>(w) * 64u * A;
-        for (; bits; bits &= bits - 1u)
-            dst = put_objects<I, K>(dst, rows + lowest_bit64(bits) * A, base, layout);
-    };
-    emit(mask_word<Op>(a, b, c.w0) & c.m0, c.w0);
-    if (c.w1 == c.w0)
-        return;
-    for (u32 w = c.w0 + 1u; w < c.w1; ++w)
-        emit(mask_word<Op>(a, b, w), w);
-    emit(mask_word<Op>(a, b, c.w1) & c.m1, c.w1);
-}
-
-template<class I, u32 K>
-void fill_static(const LeanCell& c, const LeanGraph& x, u32 n, I* dst)
-{
-    const u64 A = x.v->max_arity;
-    const Layout<K> layout(c, x.call->custom.slots + c.projection);
-    const i32* rows = x.v->static_args + static_cast<u64>(c.a) * A;
-    for (u32 s = 0; s < n; ++s, rows += A)
-        dst = put_objects<I, K>(dst, rows, x.entity_base, layout);
-}
-
-template<class I, u32 K>
-void fill_rows(const LeanCell& c, const LeanGraph& x, u32 n, I* dst)
-{
-    const Layout<K> layout(c, x.call->custom.slots + c.projection);
-    const u32 stride = c.stride;
-    const i32* objects = x.rows[c.operand];
-    for (u32 r = 0; r < n; ++r, objects += stride)
-        dst = put_objects<I, K>(dst, objects, x.entity_base, layout);
-}
-
-template<class I>
-void fill_items(const LeanCell& c, const LeanGraph& x, u32 n, I* dst)
-{
-    const u64 first = x.collection_base[c.collection];
-    for (u32 j = 0; j < n; ++j)
-        dst[j] = static_cast<I>(first + j);
-}
-
-template<class I>
-void fill_pairs(const LeanCell& c, const LeanGraph& x, u32 n, I* dst)
-{
-    const u64 left = x.collection_base[c.collection] + c.a, right = x.collection_base[c.collection] + c.b;
-    for (u32 j = 0; j < n; ++j, dst += 2)
-    {
-        dst[0] = static_cast<I>(left + j);
-        dst[1] = static_cast<I>(right + j);
+        dst[P + n] = static_cast<I>(auxiliary);
+        return dst + P + n + 1u;
     }
+    return dst + P + n;
 }
 
-template<class I>
-void fill_general(const LeanCell& c, const LeanGraph& x, u32, I* dst)
-{
-    const RowInput row{x.atoms, x.derived};
-    (void)fill_custom_cell<I>(x.call->custom.cells[c.cell], x.call->custom.slots + c.projection, *x.v, row,
-                              x.call->inputs, x.g, x.entity_base, x.collection_base, dst);
-}
+template<LeanKind S>
+inline constexpr bool k_mask_source = S == LeanKind::Facts || S == LeanKind::Difference || S == LeanKind::Intersection;
 
-/// The fill of an object cell (facts, rows) with operator `op` and layout K (put_objects).
-template<class I, u32 K>
-LeanFill<I> object_fill(CustomOp op)
-{
-    switch (op)
-    {
-    case CustomOp::FluentFacts:
-    case CustomOp::DerivedFacts:
-    case CustomOp::InputFacts: return &fill_mask<I, K, MaskOp::Facts>;
-    case CustomOp::Difference: return &fill_mask<I, K, MaskOp::Difference>;
-    case CustomOp::Intersection: return &fill_mask<I, K, MaskOp::Intersection>;
-    case CustomOp::StaticFacts: return &fill_static<I, K>;
-    case CustomOp::Rows: return &fill_rows<I, K>;
-    default: return &fill_general<I>;
-    }
-}
+template<LeanKind S>
+inline constexpr MaskOp k_mask_op = S == LeanKind::Difference     ? MaskOp::Difference
+                                    : S == LeanKind::Intersection ? MaskOp::Intersection
+                                                                  : MaskOp::Facts;
 
-template<class I>
-LeanFill<I> object_fill(CustomOp op, u32 K)
-{
-    switch (K)
-    {
-    case 1: return object_fill<I, 1>(op);
-    case 2: return object_fill<I, 2>(op);
-    case 3: return object_fill<I, 3>(op);
-    case 4: return object_fill<I, 4>(op);
-    case k_columns + 1: return object_fill<I, k_columns + 1>(op);
-    case k_columns + 2: return object_fill<I, k_columns + 2>(op);
-    case k_columns + 3: return object_fill<I, k_columns + 3>(op);
-    case k_columns + 4: return object_fill<I, k_columns + 4>(op);
-    case k_columns + 5: return object_fill<I, k_columns + 5>(op);
-    case k_columns + 6: return object_fill<I, k_columns + 6>(op);
-    case k_columns + 7: return object_fill<I, k_columns + 7>(op);
-    case k_columns + 8: return object_fill<I, k_columns + 8>(op);
-    default: return object_fill<I, 0>(op);
-    }
-}
+template<LeanKind S>
+inline constexpr bool k_item_source = S == LeanKind::ItemLiterals || S == LeanKind::ItemActions;
 
-/// The lean cell of custom cell `c` (index `index` of the view's cells) with the slots `slots`; `stride`: the objects
-/// of a row of its input (object rows).
-LeanCell lean_cell(const CustomCell& c, const CustomSlot* slots, u32 index, u32 stride)
+/// Writes the `n` tuples of cell `c` of shape S in graph `x` to `dst`, its objects at the columns `o`, in the order of
+/// the shared rules. The graph G gives what a source reads of it (SingleGraph, SweepGraph): its instance's view, its
+/// first entity, the word rows of a mask cell's sources, the rows of an object-rows input, the first entity of a
+/// collection, the entity of the cell's first per-tuple target.
+template<class I, class S, class O, class G>
+[[gnu::always_inline]] inline void write_tuples(const LeanCell& c, const O& o, const G& x, u32 n, I* dst)
 {
-    LeanCell l{};
-    l.kind = LeanKind::General;
-    l.fill32 = &fill_general<i32>;
-    l.fill64 = &fill_general<i64>;
-    l.relation = c.relation;
-    l.arity = c.arity;
-    l.cell = index;
-    l.projection = c.projection;
-    l.source = l.source2 = k_words_fluent;
-    l.a = c.a;
-    l.b = c.b;
-    l.operand = c.operand;
-    l.stride = stride;
-    l.stored = k_lean_derived;
-    const CustomKernel kernel = custom_kernel(c.op, slots, c.arity);
-    u32 objects = kernel <= CustomKernel::Objects4 ? static_cast<u32>(kernel) + 1u : 0u;
-    if (kernel == CustomKernel::Projection && c.arity <= k_lean_columns &&
-        std::all_of(slots, slots + c.arity, [](const CustomSlot& slot) { return slot.kind == k_slot_object && slot.column < 256u; }))
+    constexpr LeanKind source = S::source;
+    constexpr u32 P = S::anchors;
+    if constexpr (k_mask_source<source>)
     {
-        objects = k_columns + c.arity;
-        for (u32 k = 0; k < c.arity; ++k)
-            l.columns[k] = static_cast<u8>(slots[k].column);
-    }
-    l.layout = objects;
-    const bool written = kernel != CustomKernel::Empty;
-    const CustomOp op = static_cast<CustomOp>(c.op);
-    const auto object_cell = [&](LeanKind kind)
-    {
-        l.kind = kind;
-        l.fill32 = object_fill<i32>(op, objects);
-        l.fill64 = object_fill<i64>(op, objects);
-    };
-    switch (op)
-    {
-    case CustomOp::FluentFacts:
-    case CustomOp::DerivedFacts:
-    case CustomOp::InputFacts:
-    case CustomOp::Difference:
-    case CustomOp::Intersection:
-        if (!written || c.a >= c.b)
-            break;
-        l.source = op == CustomOp::FluentFacts ? k_words_fluent : op == CustomOp::DerivedFacts ? k_words_derived
-                                                                                                : c.operand;
-        l.source2 = op == CustomOp::Difference || op == CustomOp::Intersection ? c.operand2 : l.source;
-        l.w0 = c.a >> 6;
-        l.w1 = (c.b - 1u) >> 6;
-        l.m0 = ~u64{0} << (c.a & 63u);
-        l.m1 = ~u64{0} >> (63u - ((c.b - 1u) & 63u));
-        if (l.w0 == l.w1)
-            l.m0 = l.m1 = l.m0 & l.m1;
-        object_cell(op == CustomOp::Difference     ? LeanKind::Difference
-                    : op == CustomOp::Intersection ? LeanKind::Intersection
-                                                   : LeanKind::Facts);
-        break;
-    case CustomOp::StaticFacts:
-        if (written)
-            object_cell(LeanKind::Static);
-        break;
-    case CustomOp::Rows:
-        if (written)
-            object_cell(LeanKind::Rows);
-        break;
-    case CustomOp::Items:
-        if (kernel == CustomKernel::Item)
+        constexpr MaskOp op = k_mask_op<source>;
+        const InstanceView& v = x.view();
+        const u64 A = v.max_arity, base = x.entity_base();
+        const i32* table = c.source == k_words_derived ? v.derived_args : v.slot_args;
+        const u64* a = x.first_words(c);
+        const u64* b = x.second_words(c);
+        const auto emit = [&](u64 bits, u32 w)
         {
-            l.collection = slots[0].collection;
-            l.kind = LeanKind::Items;
-            l.fill32 = &fill_items<i32>;
-            l.fill64 = &fill_items<i64>;
-        }
-        break;
-    case CustomOp::Pairs:
-        if (kernel == CustomKernel::LeftRight)
-        {
-            l.collection = slots[0].collection;
-            l.kind = LeanKind::Pairs;
-            l.fill32 = &fill_pairs<i32>;
-            l.fill64 = &fill_pairs<i64>;
-        }
-        break;
-    default: break;
+            const i32* rows = table + static_cast<u64>(w) * 64u * A;
+            for (; bits; bits &= bits - 1u)
+                dst = put_tuple<I, 0>(dst, {}, rows + lowest_bit64(bits) * A, base, o);
+        };
+        emit(mask_word<op>(a, b, c.w0) & c.m0, c.w0);
+        if (c.w1 == c.w0)
+            return;
+        for (u32 w = c.w0 + 1u; w < c.w1; ++w)
+            emit(mask_word<op>(a, b, w), w);
+        emit(mask_word<op>(a, b, c.w1) & c.m1, c.w1);
     }
-    return l;
+    else if constexpr (source == LeanKind::Static)
+    {
+        const u64 A = x.view().max_arity, base = x.entity_base();
+        const i32* rows = x.view().static_args + static_cast<u64>(c.a) * A;
+        for (u32 k = 0; k < n; ++k, rows += A)
+            dst = put_tuple<I, 0>(dst, {}, rows, base, o);
+    }
+    else if constexpr (source == LeanKind::Rows)
+    {
+        const u64 base = x.entity_base();
+        const u32 stride = c.stride;
+        const i32* rows = x.rows(c);
+        for (u32 k = 0; k < n; ++k, rows += stride)
+            dst = put_tuple<I, 0>(dst, {}, rows, base, o);
+    }
+    else if constexpr (source == LeanKind::Items)
+    {
+        const u64 first = x.collection_base(c.collection);
+        MYMYR_NOVECTOR
+        for (u32 j = 0; j < n; ++j)
+            dst = put_tuple<I, 1>(dst, {first + j}, nullptr, 0u, o);
+    }
+    else if constexpr (source == LeanKind::Pairs)
+    {
+        const u64 first = x.collection_base(c.collection);
+        const u64 left = first + c.a, right = first + c.b;
+        MYMYR_NOVECTOR
+        for (u32 j = 0; j < n; ++j)
+            dst = put_tuple<I, 2>(dst, {left + j, right + j}, nullptr, 0u, o);
+    }
+    else if constexpr (k_item_source<source>)
+    {
+        // per retained item j, oldest first: the literals of its mask in the cell's range (ascending), or its action
+        const InputView& in = x.call().inputs[c.operand];
+        const u64 g = x.graph();
+        const ItemRun run = item_run(in, g);
+        const u64 base = x.entity_base(), step = x.collection_base(c.collection);
+        const u64 auxiliary = O::auxiliary && x.view().nullary_auxiliary ? base + x.view().num_objects : k_no_entity;
+        u64 target = x.first_target();
+        const auto put = [&](u32 j, const i32* row)
+        {
+            if constexpr (P == 2)
+                dst = put_tuple<I, 2>(dst, {target++, step + j}, row, base, o, auxiliary);
+            else
+                dst = put_tuple<I, 1>(dst, {step + j}, row, base, o, auxiliary);
+        };
+        u32 j = 0;
+        if constexpr (source == LeanKind::ItemActions)
+        {
+            const u64 width = in.binding_width;
+            const i32* schema = in.schema + g * in.extent;
+            const i32* binding = in.binding + g * in.extent * width;
+            const u32* schemas = x.call().custom.schemas + c.a;
+            const u32 count = c.b - c.a;
+            for (u32 part = 0; part < 2u; ++part)
+                for (u64 slot = run_part_slot(run, part); j < run_part_end(run, part); ++j, ++slot)
+                    if (schema_in(schemas, count, schema[slot]))
+                        put(j, binding + slot * width);
+        }
+        else
+        {
+            const InstanceView& v = x.view();
+            const ItemWords words = item_words(in, c.mask, g);
+            const u64 A = v.max_arity;
+            const i32* table = (c.mask & k_item_mask_derived) != 0u ? v.derived_args : v.slot_args;
+            const auto emit = [&](u32 item, u64 bits, u32 w)
+            {
+                const i32* rows = table + static_cast<u64>(w) * 64u * A;
+                for (; bits; bits &= bits - 1u)
+                    put(item, rows + lowest_bit64(bits) * A);
+            };
+            for (u32 part = 0; part < 2u; ++part)
+            {
+                const u64* item = words.base + run_part_slot(run, part) * words.stride;
+                for (const u32 end = run_part_end(run, part); j < end; ++j, item += words.stride)
+                {
+                    emit(j, item[c.w0] & c.m0, c.w0);
+                    if (c.w1 == c.w0)
+                        continue;
+                    for (u32 w = c.w0 + 1u; w < c.w1; ++w)
+                        emit(j, item[w], w);
+                    emit(j, item[c.w1] & c.m1, c.w1);
+                }
+            }
+        }
+    }
+    else
+        x.general(c, dst);
 }
+
+/// What the routine of a cell reads of the one graph of a call (LeanSingle): the graph's LeanGraph.
+struct SingleGraph
+{
+    const LeanGraph& x;
+
+    [[nodiscard]] const InstanceView& view() const { return *x.v; }
+    [[nodiscard]] const SpecCall& call() const { return *x.call; }
+    [[nodiscard]] u64 graph() const { return x.g; }
+    [[nodiscard]] u64 entity_base() const { return x.entity_base; }
+    [[nodiscard]] const u64* first_words(const LeanCell& c) const { return x.sources[c.source]; }
+    [[nodiscard]] const u64* second_words(const LeanCell& c) const { return x.sources[c.source2]; }
+    [[nodiscard]] const i32* rows(const LeanCell& c) const { return x.rows[c.operand]; }
+    [[nodiscard]] u64 collection_base(u32 k) const { return x.collection_base[k]; }
+    [[nodiscard]] u64 first_target() const { return 0u; }  // a call of one graph runs no cell with targets
+    template<class I>
+    void general(const LeanCell& c, I* dst) const
+    {
+        const RowInput row{x.atoms, x.derived};
+        (void)fill_custom_cell<I>(x.call->custom.cells[c.cell], x.call->custom.slots + c.projection, *x.v, row,
+                                  x.call->inputs, x.g, x.entity_base, x.collection_base, dst);
+    }
+};
+
+/// The routine of a cell of shape S for a call of one graph.
+template<class I, class S>
+void fill_shape(const LeanCell& c, const LeanGraph& x, u32 n, I* dst)
+{
+    const ObjectColumns<S::objects, S::layout> o(c, x.call->custom.slots + c.projection);
+    write_tuples<I, S>(c, o, SingleGraph{x}, n, dst);
+}
+}  // namespace
 
 // ------------------------------------------------------------------------------------------------ the relations
-
-}  // namespace
 
 /// What the routine of a relation reads and writes over the graphs [lo, hi) of a pool member in the fill pass: segment
 /// (g, r) has its offsets at r * relation_stride + g * graph_stride (graph-major: g * R + r, relation-major: r * G +
 /// g) and its count at g * R + r; its first tuple and argument are the running positions `next_tuple` and `next_arg`
 /// of the graph (graph-major, position_stride 1) or of the relation (relation-major, run_tuples[r] and run_args[r],
-/// position_stride 0).
+/// position_stride 0). A relation with per-tuple targets finds the graph's tuples and targets before its own at its
+/// row of `ordinals` and `target_ordinals`.
 struct LeanSweep
 {
     const FlatPass* p;
@@ -358,6 +468,14 @@ struct LeanSweep
     u32 num_collections;
     const u32* kept;             // [num_kept, slice] the kept counts
     const u32* items;            // per input: the items of an input without counts (the same in every graph)
+    const u64* ordinals;         // [num_targets, slice]
+    const u64* target_ordinals;  // [num_targets, slice]
+    const u64* target_entity;    // [slice] the entity of each graph's first target
+    const u64* target_at;        // [slice] the position of each graph's first target in the target arrays
+    u8* entity_role;             // the entity arrays (null: not stored)
+    void* entity_ref;
+    void* targets;               // the target arrays (null: not stored)
+    u8* target_group;
 };
 
 namespace
@@ -365,10 +483,11 @@ namespace
 /// The items of input `k` (an object-rows or sequence input) in graph g: its live rows or its retained items.
 struct ItemsOf
 {
-    const i32* count;  // null: `fixed` in every graph
-    u32 keep;
-    u32 fixed;
+    const i32* count = nullptr;  // null: `fixed` in every graph
+    u32 keep = 0;
+    u32 fixed = 0;
 
+    ItemsOf() = default;
     ItemsOf(const LeanSweep& s, u32 k)
         : count(s.call->inputs[k].count),
           keep(s.call->inputs[k].kind == k_input_rows ? ~u32{0} : s.call->inputs[k].keep_last), fixed(s.items[k])
@@ -389,7 +508,10 @@ struct CellCursor
     u32 cell = k_no_lean_cell;
     InstanceView v{};
 
-    CellCursor(const LeanSweep& sweep, u32 relation) : s(sweep), cells(sweep.lean->cell_of.data() + u64{relation} * sweep.instances) {}
+    CellCursor(const LeanSweep& sweep, u32 relation)
+        : s(sweep), cells(sweep.lean->cell_of.data() + u64{relation} * sweep.instances)
+    {
+    }
     /// The cell of graph g (null: none), with `v` its instance's view.
     const LeanCell* at(u64 g)
     {
@@ -405,106 +527,13 @@ struct CellCursor
     }
 };
 
-/// The count of a relation whose counts the count pass keeps.
-struct KeptCount
-{
-    const u32* kept;
-    KeptCount(const LeanSweep& s, const LeanRelation& rel) : kept(s.kept + u64{rel.stored} * (s.hi - s.lo)) {}
-    [[nodiscard]] u32 operator()(u64 j) const { return kept[j]; }
-};
-
-/// A relation that has no tuple in any graph of the call.
-template<class I>
-struct NoTuples
-{
-    NoTuples(const LeanSweep&, const LeanRelation&) {}
-    [[nodiscard]] u32 count(u64, u64) const { return 0u; }
-    void write(u64, u64, u32, I*) {}
-};
-
-/// The rows of an object-rows input, in layout K (put_objects).
-template<class I, u32 K>
-struct RowTuples
-{
-    ItemsOf items;
-    const i32* objects;
-    u64 row;
-    u32 stride;
-    const u64* entity;
-    Layout<K> layout;
-
-    RowTuples(const LeanSweep& s, const LeanRelation& rel)
-        : items(s, rel.operand), objects(s.call->inputs[rel.operand].objects),
-          row(s.call->inputs[rel.operand].extent * s.call->inputs[rel.operand].arity),
-          stride(s.call->inputs[rel.operand].arity), entity(s.entity),
-          layout(s.lean->cells[rel.cell], s.call->custom.slots + s.lean->cells[rel.cell].projection)
-    {
-    }
-    [[nodiscard]] u32 count(u64 g, u64) const { return items(g); }
-    void write(u64 g, u64 j, u32 n, I* dst) const
-    {
-        const i32* o = objects + g * row;
-        const u64 base = entity[j];
-        for (u32 r = 0; r < n; ++r, o += stride)
-            dst = put_objects<I, K>(dst, o, base, layout);
-    }
-};
-
-/// The retained items of a sequence: the entity of each in a collection.
-template<class I>
-struct ItemTuples
-{
-    ItemsOf items;
-    const u64* base;
-    u32 stride;
-
-    ItemTuples(const LeanSweep& s, const LeanRelation& rel)
-        : items(s, rel.operand),
-          base(s.collection_base + s.lean->cells[rel.cell].collection), stride(s.num_collections)
-    {
-    }
-    [[nodiscard]] u32 count(u64 g, u64) const { return items(g); }
-    void write(u64, u64 j, u32 n, I* dst) const
-    {
-        const u64 first = base[j * stride];
-        for (u32 k = 0; k < n; ++k)
-            dst[k] = static_cast<I>(first + k);
-    }
-};
-
-/// The pairs of a sequence's retained positions: the entities of their left and right items.
-template<class I>
-struct PairTuples
-{
-    KeptCount n;
-    const u64* base;
-    u32 stride;
-    u32 left, right;
-
-    PairTuples(const LeanSweep& s, const LeanRelation& rel)
-        : n(s, rel), base(s.collection_base + s.lean->cells[rel.cell].collection), stride(s.num_collections),
-          left(s.lean->cells[rel.cell].a), right(s.lean->cells[rel.cell].b)
-    {
-    }
-    [[nodiscard]] u32 count(u64, u64 j) const { return n(j); }
-    void write(u64, u64 j, u32 count, I* dst) const
-    {
-        const u64 first = base[j * stride];
-        const u64 l = first + left, r = first + right;
-        for (u32 k = 0; k < count; ++k, dst += 2)
-        {
-            dst[0] = static_cast<I>(l + k);
-            dst[1] = static_cast<I>(r + k);
-        }
-    }
-};
-
 /// The words of a word source (k_words_*) in each graph: row g at base + g * stride (stride 0: a row without set bits).
 struct SourceRows
 {
-    const u64* base;
-    u64 stride;
+    const u64* base = nullptr;
+    u64 stride = 0;
 
+    SourceRows() = default;
     SourceRows(const LeanSweep& s, u32 source)
     {
         if (source == k_words_fluent)
@@ -527,107 +556,80 @@ struct SourceRows
     [[nodiscard]] const u64* operator()(u64 g) const { return base + g * stride; }
 };
 
-/// The facts of a mask (MaskOp) in the instance's slot range of each graph, in layout K.
-template<class I, u32 K, MaskOp Op>
-struct MaskTuples
-{
-    KeptCount n;
-    CellCursor cells;
-    SourceRows a, b;
-    const u64* entity;
-    Layout<K> layout;
-
-    MaskTuples(const LeanSweep& s, const LeanRelation& rel)
-        : n(s, rel), cells(s, rel.relation), a(s, s.lean->cells[rel.cell].source),
-          b(s, s.lean->cells[rel.cell].source2), entity(s.entity),
-          layout(s.lean->cells[rel.cell], s.call->custom.slots + s.lean->cells[rel.cell].projection)
-    {
-    }
-    [[nodiscard]] u32 count(u64, u64 j) const { return n(j); }
-    void write(u64 g, u64 j, u32, I* dst)
-    {
-        const LeanCell& c = *cells.at(g);
-        const InstanceView& v = cells.v;
-        const u64 A = v.max_arity, base = entity[j];
-        const i32* table = c.source == k_words_derived ? v.derived_args : v.slot_args;
-        const u64* x = a(g);
-        const u64* y = b(g);
-        const auto emit = [&](u64 bits, u32 w)
-        {
-            const i32* rows = table + static_cast<u64>(w) * 64u * A;
-            for (; bits; bits &= bits - 1u)
-                dst = put_objects<I, K>(dst, rows + lowest_bit64(bits) * A, base, layout);
-        };
-        emit(mask_word<Op>(x, y, c.w0) & c.m0, c.w0);
-        if (c.w1 == c.w0)
-            return;
-        for (u32 w = c.w0 + 1u; w < c.w1; ++w)
-            emit(mask_word<Op>(x, y, w), w);
-        emit(mask_word<Op>(x, y, c.w1) & c.m1, c.w1);
-    }
-};
-
-/// The static rows of the instance of each graph, in layout K.
-template<class I, u32 K>
-struct StaticTuples
-{
-    KeptCount n;
-    CellCursor cells;
-    const u64* entity;
-    Layout<K> layout;
-
-    StaticTuples(const LeanSweep& s, const LeanRelation& rel)
-        : n(s, rel), cells(s, rel.relation), entity(s.entity),
-          layout(s.lean->cells[rel.cell], s.call->custom.slots + s.lean->cells[rel.cell].projection)
-    {
-    }
-    [[nodiscard]] u32 count(u64, u64 j) const { return n(j); }
-    void write(u64 g, u64 j, u32 count, I* dst)
-    {
-        const LeanCell& c = *cells.at(g);
-        const u64 A = cells.v.max_arity;
-        const i32* rows = cells.v.static_args + static_cast<u64>(c.a) * A;
-        for (u32 k = 0; k < count; ++k, rows += A)
-            dst = put_objects<I, K>(dst, rows, entity[j], layout);
-    }
-};
-
-/// Any other cell: the shared rules (fill_custom_cell).
-template<class I>
-struct GeneralTuples
+/// What the routine of a relation reads of graph g (the j-th of the sweep).
+struct SweepGraph
 {
     const LeanSweep& s;
-    KeptCount n;
-    CellCursor cells;
+    const InstanceView* v;
+    u64 g, j;
+    const u64* a = nullptr;  // a mask cell: the word rows of its sources
+    const u64* b = nullptr;
+    const i32* objects = nullptr;  // an object-rows cell: the graph's rows
+    u64 target = 0;                // the entity of the first per-tuple target
 
-    GeneralTuples(const LeanSweep& sweep, const LeanRelation& rel) : s(sweep), n(sweep, rel), cells(sweep, rel.relation) {}
-    [[nodiscard]] u32 count(u64, u64 j) const { return n(j); }
-    void write(u64 g, u64 j, u32, I* dst)
+    [[nodiscard]] const InstanceView& view() const { return *v; }
+    [[nodiscard]] const SpecCall& call() const { return *s.call; }
+    [[nodiscard]] u64 graph() const { return g; }
+    [[nodiscard]] u64 entity_base() const { return s.entity[j]; }
+    [[nodiscard]] const u64* first_words(const LeanCell&) const { return a; }
+    [[nodiscard]] const u64* second_words(const LeanCell&) const { return b; }
+    [[nodiscard]] const i32* rows(const LeanCell&) const { return objects; }
+    [[nodiscard]] u64 collection_base(u32 k) const { return s.collection_base[j * s.num_collections + k]; }
+    [[nodiscard]] u64 first_target() const { return target; }
+    template<class I>
+    void general(const LeanCell& c, I* dst) const
     {
-        const LeanCell& c = *cells.at(g);
-        const RowInput row{s.states.row(g), s.p->derived_of(g, cells.v)};
-        (void)fill_custom_cell<I>(s.call->custom.cells[c.cell], s.call->custom.slots + c.projection, cells.v, row,
+        const RowInput row{s.states.row(g), s.p->derived_of(g, *v)};
+        (void)fill_custom_cell<I>(s.call->custom.cells[c.cell], s.call->custom.slots + c.projection, *v, row,
                                   s.call->inputs, g, s.entity[j], s.collection_base + j * s.num_collections, dst);
     }
 };
 
-/// Writes relation `rel` in every graph of the sweep with the tuples T: per graph its count, its offsets and, from its
-/// first argument on, its tuples.
-template<class I, class T>
+/// Writes relation `rel`, its cells of shape S, in every graph of the sweep: per graph its count (the kept one, or with
+/// Derived the items of its input), its offsets, from its first argument on its tuples, and the entities and entries of
+/// its per-tuple targets.
+template<class I, class S, bool Derived = false>
 void sweep_relation(const LeanSweep& s, const LeanRelation& rel)
 {
+    constexpr LeanKind source = S::source;
+    // the cells of rows, items and pairs have the same constants in every instance; the others are read per instance
+    constexpr bool by_instance = source != LeanKind::Rows && source != LeanKind::Items && source != LeanKind::Pairs;
     const u32 r = rel.relation;
     I* offsets = static_cast<I*>(s.offsets) + r * s.relation_stride;
     I* arg_offsets = static_cast<I*>(s.arg_offsets) + r * s.relation_stride;
     I* counts = s.counts ? static_cast<I*>(s.counts) + r : nullptr;
     I* args = static_cast<I*>(s.args);
-    const u64 os = s.graph_stride, ps = s.position_stride, R = s.R, arity = rel.arity;
+    const u64 os = s.graph_stride, ps = s.position_stride, R = s.R, arity = rel.arity, slice = s.hi - s.lo;
     u64* next_tuple = ps ? s.next_tuple : s.run_tuples + r;
     u64* next_arg = ps ? s.next_arg : s.run_args + r;
-    T tuples(s, rel);
+    const LeanCell& cell = s.lean->cells[rel.cell];
+    const ObjectColumns<S::objects, S::layout> o(cell, s.call->custom.slots + cell.projection);
+    CellCursor cells(s, r);
+    // the counts: the items of the relation's input, or the kept ones
+    const u32* kept = Derived ? nullptr : s.kept + u64{rel.stored} * slice;
+    ItemsOf items;
+    if constexpr (Derived)
+        items = ItemsOf(s, rel.operand);
+    SourceRows first, second;
+    if constexpr (k_mask_source<source>)
+    {
+        first = SourceRows(s, cell.source);
+        second = SourceRows(s, cell.source2);
+    }
+    const i32* objects = nullptr;
+    u64 row = 0;
+    if constexpr (source == LeanKind::Rows)
+    {
+        const InputView& in = s.call->inputs[rel.operand];
+        objects = in.objects;
+        row = in.extent * in.arity;
+    }
+    const bool targets = k_item_source<source> && rel.target != k_no_lean_target;
+    const u64* ordinals = targets ? s.ordinals + u64{rel.target} * slice : nullptr;
+    const u64* target_ordinals = targets ? s.target_ordinals + u64{rel.target} * slice : nullptr;
     for (u64 g = s.lo, j = 0; g < s.hi; ++g, ++j)
     {
-        const u32 n = tuples.count(g, j);
+        const u32 n = Derived ? items(g) : kept[j];
         const u64 t = next_tuple[j * ps], a = next_arg[j * ps];
         offsets[g * os] = static_cast<I>(t);
         arg_offsets[g * os] = static_cast<I>(a);
@@ -635,58 +637,252 @@ void sweep_relation(const LeanSweep& s, const LeanRelation& rel)
             counts[g * R] = static_cast<I>(n);
         next_tuple[j * ps] = t + n;
         next_arg[j * ps] = a + static_cast<u64>(n) * arity;
-        if (n != 0u)
-            tuples.write(g, j, n, args + a);
+        if (n == 0u)
+            continue;
+        // a graph with tuples has the relation's cell in its instance
+        const LeanCell* c = by_instance ? cells.at(g) : &cell;
+        SweepGraph x{s, &cells.v, g, j};
+        if constexpr (k_mask_source<source>)
+        {
+            x.a = first(g);
+            x.b = second(g);
+        }
+        if constexpr (source == LeanKind::Rows)
+            x.objects = objects + g * row;
+        if (targets)
+        {
+            const u64 before = target_ordinals[j], at = s.target_at[j] + before, ordinal = ordinals[j];
+            x.target = s.target_entity[j] + before;
+            if (s.entity_role)
+            {
+                u8* role = s.entity_role + x.target;
+                I* ref = static_cast<I*>(s.entity_ref) + x.target;
+                for (u32 k = 0; k < n; ++k)
+                {
+                    role[k] = static_cast<u8>(c->role);
+                    ref[k] = static_cast<I>(ordinal + k);
+                }
+            }
+            if (s.targets)
+            {
+                I* entity = static_cast<I*>(s.targets) + at;
+                u8* group = s.target_group + at;
+                for (u32 k = 0; k < n; ++k)
+                {
+                    entity[k] = static_cast<I>(x.target + k);
+                    group[k] = static_cast<u8>(c->group);
+                }
+            }
+        }
+        write_tuples<I, S>(*c, o, x, n, args + a);
     }
 }
 
-/// The routine of a relation whose cells have the kind `kind` and the object layout `layout` (k_columns), for batches
-/// of index type I. The object layouts instantiated: the identity of 1 to 4 objects (the predicates and rows of
-/// typical domains) and, for object rows, columns of 2 to 4 slots (a row's objects repeated or reordered); any other
-/// layout reads its columns per tuple.
-template<class I, u32 K>
-LeanSweepFill<I> object_sweep(LeanKind kind)
-{
-    switch (kind)
-    {
-    case LeanKind::Facts: return &sweep_relation<I, MaskTuples<I, K, MaskOp::Facts>>;
-    case LeanKind::Difference: return &sweep_relation<I, MaskTuples<I, K, MaskOp::Difference>>;
-    case LeanKind::Intersection: return &sweep_relation<I, MaskTuples<I, K, MaskOp::Intersection>>;
-    case LeanKind::Static: return &sweep_relation<I, StaticTuples<I, K>>;
-    default: return &sweep_relation<I, RowTuples<I, K>>;
-    }
-}
-
+/// Writes a relation without a tuple in any graph of the sweep: per graph its count and offsets.
 template<class I>
-LeanSweepFill<I> relation_sweep(LeanKind kind, u32 layout)
+void sweep_empty(const LeanSweep& s, const LeanRelation& rel)
 {
-    switch (kind)
+    const u32 r = rel.relation;
+    I* offsets = static_cast<I*>(s.offsets) + r * s.relation_stride;
+    I* arg_offsets = static_cast<I*>(s.arg_offsets) + r * s.relation_stride;
+    I* counts = s.counts ? static_cast<I*>(s.counts) + r : nullptr;
+    const u64 os = s.graph_stride, ps = s.position_stride, R = s.R;
+    const u64* next_tuple = ps ? s.next_tuple : s.run_tuples + r;
+    const u64* next_arg = ps ? s.next_arg : s.run_args + r;
+    for (u64 g = s.lo, j = 0; g < s.hi; ++g, ++j)
     {
-    case LeanKind::Items: return &sweep_relation<I, ItemTuples<I>>;
-    case LeanKind::Pairs: return &sweep_relation<I, PairTuples<I>>;
-    case LeanKind::General: return &sweep_relation<I, GeneralTuples<I>>;
-    case LeanKind::Rows:
-        switch (layout)
-        {
-        case 1: return object_sweep<I, 1>(kind);
-        case 2: return object_sweep<I, 2>(kind);
-        case 3: return object_sweep<I, 3>(kind);
-        case 4: return object_sweep<I, 4>(kind);
-        case k_columns + 2: return object_sweep<I, k_columns + 2>(kind);
-        case k_columns + 3: return object_sweep<I, k_columns + 3>(kind);
-        case k_columns + 4: return object_sweep<I, k_columns + 4>(kind);
-        default: return object_sweep<I, 0>(kind);
-        }
-    default:
-        switch (layout)
-        {
-        case 1: return object_sweep<I, 1>(kind);
-        case 2: return object_sweep<I, 2>(kind);
-        case 3: return object_sweep<I, 3>(kind);
-        case 4: return object_sweep<I, 4>(kind);
-        default: return object_sweep<I, 0>(kind);
-        }
+        offsets[g * os] = static_cast<I>(next_tuple[j * ps]);
+        arg_offsets[g * os] = static_cast<I>(next_arg[j * ps]);
+        if (counts)
+            counts[g * R] = static_cast<I>(0);
     }
+}
+
+// ------------------------------------------------------------------------------------------------ the routines
+
+/// The routines of one shape (an entry of LeanShapes).
+struct ShapeRoutines
+{
+    LeanKind source;
+    u32 anchors;
+    u32 objects;
+    LeanObjects layout;
+    LeanFill<i32> fill32;
+    LeanFill<i64> fill64;
+    LeanSweepFill<i32> sweep32;
+    LeanSweepFill<i64> sweep64;
+    LeanSweepFill<i32> derived32;  // the relation's counts are the items of its input (rows, items; null: never)
+    LeanSweepFill<i64> derived64;
+};
+
+template<class S>
+constexpr ShapeRoutines shape_routines()
+{
+    constexpr bool derivable = S::source == LeanKind::Rows || S::source == LeanKind::Items;
+    if constexpr (derivable)
+        return {S::source,
+                S::anchors,
+                S::objects,
+                S::layout,
+                &fill_shape<i32, S>,
+                &fill_shape<i64, S>,
+                &sweep_relation<i32, S>,
+                &sweep_relation<i64, S>,
+                &sweep_relation<i32, S, true>,
+                &sweep_relation<i64, S, true>};
+    else
+        return {S::source,
+                S::anchors,
+                S::objects,
+                S::layout,
+                &fill_shape<i32, S>,
+                &fill_shape<i64, S>,
+                &sweep_relation<i32, S>,
+                &sweep_relation<i64, S>,
+                nullptr,
+                nullptr};
+}
+
+template<class... S>
+constexpr std::array<ShapeRoutines, sizeof...(S)> shape_table(ShapeList<S...>)
+{
+    return {shape_routines<S>()...};
+}
+
+/// The routines of every listed shape.
+constexpr auto k_shapes = shape_table(LeanShapes{});
+
+/// The routines of a cell or relation of kind `kind` with `anchors` anchors and `objects` objects in layout `layout`:
+/// its listed shape, or the generic routine of its kind and anchors (null: none).
+const ShapeRoutines* find_shape(LeanKind kind, u32 anchors, u32 objects, LeanObjects layout)
+{
+    const ShapeRoutines* generic = nullptr;
+    for (const ShapeRoutines& shape : k_shapes)
+    {
+        if (shape.source != kind || shape.anchors != anchors)
+            continue;
+        if (shape.objects == objects && shape.layout == layout)
+            return &shape;
+        if (shape.objects == k_any &&
+            (shape.layout == LeanObjects::Auxiliary) == (layout == LeanObjects::Auxiliary))
+            generic = &shape;
+    }
+    return generic;
+}
+
+/// The lean cell of custom cell `c` (index `index` of the view's cells, CustomCellInfo `info`) with the slots `slots`;
+/// `stride`: the objects of a row of its input (object rows).
+LeanCell lean_cell(const CustomCell& c, const CustomCellInfo& info, const CustomSlot* slots, u32 index, u32 stride)
+{
+    LeanCell l{};
+    l.kind = LeanKind::General;
+    l.relation = c.relation;
+    l.arity = c.arity;
+    l.cell = index;
+    l.projection = c.projection;
+    l.source = l.source2 = k_words_fluent;
+    l.a = c.a;
+    l.b = c.b;
+    l.operand = c.operand;
+    l.stride = stride;
+    l.group = k_no_target_group;
+    l.stored = k_lean_derived;
+    l.objects = c.arity;
+    l.layout = LeanObjects::Slots;
+    // a tuple of objects alone: in order, by up to k_lean_columns columns, or by the slots' columns
+    const bool objects_only =
+        c.arity != 0u && std::all_of(slots, slots + c.arity, [](const CustomSlot& slot) { return slot.kind == k_slot_object; });
+    if (objects_only)
+    {
+        bool identity = true;
+        for (u32 k = 0; k < c.arity; ++k)
+            identity = identity && slots[k].column == k;
+        const bool columns = !identity && c.arity <= k_lean_columns &&
+                             std::all_of(slots, slots + c.arity, [](const CustomSlot& slot) { return slot.column < 256u; });
+        l.layout = identity ? LeanObjects::Identity : columns ? LeanObjects::Columns : LeanObjects::Slots;
+        if (columns)
+            for (u32 k = 0; k < c.arity; ++k)
+                l.columns[k] = static_cast<u8>(slots[k].column);
+    }
+    const auto set_range = [&](u32 a, u32 b)
+    {
+        l.w0 = a >> 6;
+        l.w1 = (b - 1u) >> 6;
+        l.m0 = ~u64{0} << (a & 63u);
+        l.m1 = ~u64{0} >> (63u - ((b - 1u) & 63u));
+        if (l.w0 == l.w1)
+            l.m0 = l.m1 = l.m0 & l.m1;
+    };
+    const CustomKernel kernel = custom_kernel(c.op, slots, c.arity);
+    const CustomOp op = static_cast<CustomOp>(c.op);
+    switch (op)
+    {
+    case CustomOp::FluentFacts:
+    case CustomOp::DerivedFacts:
+    case CustomOp::InputFacts:
+    case CustomOp::Difference:
+    case CustomOp::Intersection:
+        if (!objects_only || c.a >= c.b)
+            break;
+        l.source = op == CustomOp::FluentFacts ? k_words_fluent : op == CustomOp::DerivedFacts ? k_words_derived
+                                                                                                : c.operand;
+        l.source2 = op == CustomOp::Difference || op == CustomOp::Intersection ? c.operand2 : l.source;
+        set_range(c.a, c.b);
+        l.kind = op == CustomOp::Difference     ? LeanKind::Difference
+                 : op == CustomOp::Intersection ? LeanKind::Intersection
+                                                : LeanKind::Facts;
+        break;
+    case CustomOp::StaticFacts:
+        if (objects_only)
+            l.kind = LeanKind::Static;
+        break;
+    case CustomOp::Rows:
+        if (objects_only)
+            l.kind = LeanKind::Rows;
+        break;
+    case CustomOp::Items:
+    case CustomOp::Pairs:
+        if (kernel == (op == CustomOp::Items ? CustomKernel::Item : CustomKernel::LeftRight))
+        {
+            l.kind = op == CustomOp::Items ? LeanKind::Items : LeanKind::Pairs;
+            l.collection = slots[0].collection;
+            l.anchors = op == CustomOp::Items ? 1u : 2u;
+            l.objects = 0;
+            l.layout = LeanObjects::Identity;
+        }
+        break;
+    case CustomOp::ItemLiterals:
+    case CustomOp::ItemActions:
+        // the plain layout without the predicate: [per-tuple target]? + the item + its objects in order +
+        // [auxiliary]?
+        if ((info.flags & (k_cell_plain | k_cell_predicate)) == k_cell_plain &&
+            ((info.flags & k_cell_auxiliary) == 0u || (info.flags & k_cell_trailing_auxiliary) != 0u))
+        {
+            const bool target = (info.flags & k_cell_target) != 0u;
+            l.kind = op == CustomOp::ItemLiterals ? LeanKind::ItemLiterals : LeanKind::ItemActions;
+            l.collection = info.collection;
+            l.anchors = target ? 2u : 1u;
+            l.objects = info.objects;
+            l.layout = (info.flags & k_cell_trailing_auxiliary) != 0u ? LeanObjects::Auxiliary : LeanObjects::Identity;
+            l.group = info.target_group;
+            l.role = target ? slots[0].collection : 0u;
+            l.mask = c.operand2;
+            if (op == CustomOp::ItemLiterals && c.a < c.b)
+                set_range(c.a, c.b);
+        }
+        break;
+    default: break;
+    }
+    if (l.kind == LeanKind::General)
+    {
+        l.anchors = 0;
+        l.objects = c.arity;
+        l.layout = LeanObjects::Slots;
+    }
+    const ShapeRoutines* shape = find_shape(l.kind, l.anchors, l.objects, l.layout);
+    l.fill32 = shape->fill32;
+    l.fill64 = shape->fill64;
+    return l;
 }
 
 // ------------------------------------------------------------------------------------------------ the inputs
@@ -943,14 +1139,18 @@ CollectionWriter<I> collection_writer(u32 fields)
 
 bool FlatPass::lean_custom(const FlatPass& p)
 {
-    return p.context.lean_program() && !p.layered && !p.lanes && !p.simple && !p.evaluate && !p.starts_stride &&
+    // a call of one graph of a program that LeanSingle does not take costs the passes more than the shared rules
+    return p.context.lean_program() && (p.context.lean_program()->single || p.graphs > 1) && !p.layered && !p.lanes &&
+           !p.simple && !p.evaluate && !p.starts_stride &&
            !p.in.actions && !p.in.goal_pos && !p.in.goal_derived_pos && !p.in.slot_map && !p.in.slot_maps;
 }
 
 std::shared_ptr<const LeanProgram> build_lean_program(const EncodingContext& context)
 {
     const EncodingSchema& schema = context.schema();
-    if (schema.has_goal_complete() || schema.has_targets() || schema.has_history())
+    // the targets of the definition's own relations are the only ones
+    if (schema.has_goal_complete() || !schema.options().targets.empty() || schema.has_horizon() ||
+        schema.has_history())
         return nullptr;
     for (const SpecProgram::Collection& collection : context.program()->collections)
         if (collection.history)
@@ -978,13 +1178,19 @@ std::shared_ptr<const LeanProgram> build_lean_program(const EncodingContext& con
         {
             const CustomCell& c = cells.cells[i];
             const CustomCellInfo& info = cell_info(custom, c);
-            if (is_item_op(c.op) || info.target_group != k_no_target_group || (info.flags & k_cell_auxiliary) != 0u)
-                return nullptr;
             const u32 stride = static_cast<CustomOp>(c.op) == CustomOp::Rows ? inputs[c.operand].arity : 0u;
             lean->cell_of[u64{c.relation} * view.num_instances + instance] = static_cast<u32>(lean->cells.size());
             const LeanCell& cell = lean->cells.emplace_back(
-                lean_cell(c, custom.slots + c.projection, static_cast<u32>(&c - custom.cells), stride));
+                lean_cell(c, info, custom.slots + c.projection, static_cast<u32>(&c - custom.cells), stride));
             const LeanKind kind = cell.kind;
+            // an item cell, per-tuple targets or the auxiliary entity in another layout take the shared rules
+            if ((is_item_op(c.op) || info.target_group != k_no_target_group) &&
+                kind != LeanKind::ItemLiterals && kind != LeanKind::ItemActions)
+                return nullptr;
+            if ((info.flags & k_cell_auxiliary) != 0u && cell.layout != LeanObjects::Auxiliary)
+                return nullptr;
+            lean->auxiliary = lean->auxiliary || cell.layout == LeanObjects::Auxiliary;
+            lean->single = lean->single && kind != LeanKind::ItemLiterals && kind != LeanKind::ItemActions;
             lean->reads_sources = lean->reads_sources || kind == LeanKind::General || kind == LeanKind::Facts ||
                                   kind == LeanKind::Difference || kind == LeanKind::Intersection;
         }
@@ -993,11 +1199,24 @@ std::shared_ptr<const LeanProgram> build_lean_program(const EncodingContext& con
         lean->most_cells = std::max(lean->most_cells, cells.count);
     }
     lean->zeros.assign(widest, 0);
-    // the relations: the kind their cells share and the routine of that shape; a relation of rows or items (in every
-    // instance) counts the items of its input, every other one keeps its counts
+    // the relations: the shape their cells share and its routine; a relation of rows or items in every instance counts
+    // the items of its input, every other one keeps its counts
     lean->relations.resize(R);
     lean->weight.assign(inputs.size(), 0u);
     lean->weight_args.assign(inputs.size(), 0u);
+    // whether two cells of a relation read their objects at the same columns
+    const auto same_objects = [&](const LeanCell& a, const LeanCell& b)
+    {
+        if (a.layout != b.layout || a.objects != b.objects)
+            return false;
+        for (u32 k = 0; k < a.objects; ++k)
+            if (a.layout == LeanObjects::Columns ? a.columns[k] != b.columns[k]
+                : a.layout == LeanObjects::Slots
+                    ? custom.slots[a.projection + k].column != custom.slots[b.projection + k].column
+                    : false)
+                return false;
+        return true;
+    };
     for (u32 r = 0; r < R; ++r)
     {
         LeanRelation& rel = lean->relations[r];
@@ -1006,8 +1225,8 @@ std::shared_ptr<const LeanProgram> build_lean_program(const EncodingContext& con
         rel.kind = LeanKind::General;
         rel.stored = k_lean_derived;
         rel.cell = k_no_lean_cell;
+        rel.target = k_no_lean_target;
         bool same = true, everywhere = true;
-        u32 layout = 0;
         for (u32 instance = 0; instance < view.num_instances; ++instance)
         {
             const u32 at = lean->cell_of[u64{r} * view.num_instances + instance];
@@ -1022,33 +1241,43 @@ std::shared_ptr<const LeanProgram> build_lean_program(const EncodingContext& con
                 rel.cell = at;
                 rel.kind = c.kind;
                 rel.operand = c.operand;
-                layout = c.layout;
+                continue;
             }
-            else if (c.kind != rel.kind || c.layout != layout || c.operand != rel.operand)
-                same = false;
+            const LeanCell& first = lean->cells[rel.cell];
+            same = same && c.kind == rel.kind && c.operand == rel.operand && c.anchors == first.anchors &&
+                   c.group == first.group && c.role == first.role && same_objects(c, first);
         }
         if (rel.cell == k_no_lean_cell)
         {
-            rel.sweep32 = &sweep_relation<i32, NoTuples<i32>>;
-            rel.sweep64 = &sweep_relation<i64, NoTuples<i64>>;
+            rel.sweep32 = &sweep_empty<i32>;
+            rel.sweep64 = &sweep_empty<i64>;
             continue;
         }
         if (!same)
+        {
+            // the cells of an item relation share their shape: the definition gives it
+            if (rel.kind == LeanKind::ItemLiterals || rel.kind == LeanKind::ItemActions)
+                return nullptr;
             rel.kind = LeanKind::General;
+        }
         if ((rel.kind == LeanKind::Rows || rel.kind == LeanKind::Items) && everywhere)
         {
             lean->weight[rel.operand] += 1u;
             lean->weight_args[rel.operand] += rel.arity;
         }
         else
-        {
-            if (rel.kind == LeanKind::Rows || rel.kind == LeanKind::Items)
-                rel.kind = LeanKind::General;
             rel.stored = lean->num_kept++;
-        }
-        rel.sweep32 = relation_sweep<i32>(rel.kind, layout);
-        rel.sweep64 = relation_sweep<i64>(rel.kind, layout);
+        if (lean->cells[rel.cell].group != k_no_target_group)
+            rel.target = lean->num_targets++;
+        const LeanCell& first = lean->cells[rel.cell];
+        const ShapeRoutines* shape =
+            rel.kind == LeanKind::General ? find_shape(LeanKind::General, 0u, rel.arity, LeanObjects::Slots)
+                                          : find_shape(rel.kind, first.anchors, first.objects, first.layout);
+        const bool derived = rel.stored == k_lean_derived;
+        rel.sweep32 = derived ? shape->derived32 : shape->sweep32;
+        rel.sweep64 = derived ? shape->derived64 : shape->sweep64;
     }
+    lean->single = lean->single && lean->num_targets == 0u;
     // the cells whose counts the count pass keeps, per instance
     lean->kept_first.reserve(view.num_instances + 1u);
     for (u32 instance = 0; instance < view.num_instances; ++instance)
@@ -1090,6 +1319,12 @@ void count_lean_range(const FlatPass& p, u32 t)
         m.lean_tuples.resize(slice);
         m.lean_args.resize(slice);
     }
+    const u32 num_targets = lean.num_targets;
+    m.lean_ordinals.resize(u64{num_targets} * slice);
+    m.lean_target_ordinals.resize(u64{num_targets} * slice);
+    m.lean_targets.assign(num_targets != 0u ? slice : 0u, 0u);
+    m.lean_auxiliary.assign(lean.auxiliary ? slice : 0u, 0u);
+    u8* graph_auxiliary = m.lean_auxiliary.data();
     const LeanBound bound(m);
     // the tuples of the relations over the inputs without counts: the same in every graph with a custom part
     u64 fixed_tuples = 0, fixed_args = 0;
@@ -1108,11 +1343,16 @@ void count_lean_range(const FlatPass& p, u32 t)
     u32* counts = m.lean_counts.data();
     u64* graph_tuples = p.relation_major ? nullptr : m.lean_tuples.data();
     u64* graph_args = p.relation_major ? nullptr : m.lean_args.data();
+    u64* ordinals = m.lean_ordinals.data();
+    u64* target_ordinals = m.lean_target_ordinals.data();
+    u64* graph_targets = m.lean_targets.data();
+    const LeanRelation* relations = lean.relations.data();
+    const u32 R = p.R;
     const i32* task_ids = p.in.task_ids;
     const rl::StateBatchView states = p.in.states;
     const u32 instances = p.view.num_instances, width = states.words;
     const SpecCall& call = p.call;
-    u64 entities = 0, tuples = 0, args = 0, present = 0;
+    u64 entities = 0, tuples = 0, args = 0, targets = 0, present = 0;
     bool saturated = false;  // a sum passed 64 bits: every sum saturates
     LeanGraph x{bound.sources, bound.items, bound.rows, nullptr, &call, 0, nullptr, nullptr, 0, nullptr};
     InstanceViews views(p.view);
@@ -1172,6 +1412,7 @@ void count_lean_range(const FlatPass& p, u32 t)
             x.g = g;
             x.atoms = atoms;
             x.derived = derived;
+            bool auxiliary = false;  // a tuple refers to the auxiliary entity
             for (u32 i = from; i < to; ++i)
             {
                 const LeanCell& c = cells[kept[i]];
@@ -1179,6 +1420,12 @@ void count_lean_range(const FlatPass& p, u32 t)
                 counts[c.stored * slice + j] = n;
                 gt += n;
                 ga += static_cast<u64>(n) * c.arity;
+                auxiliary |= n != 0u && c.layout == LeanObjects::Auxiliary;
+            }
+            if (auxiliary)
+            {
+                graph_auxiliary[j] = 1u;
+                ++entities;
             }
         }
         for (u32 k = 0; k < call.num_collections; ++k)
@@ -1186,6 +1433,29 @@ void count_lean_range(const FlatPass& p, u32 t)
             const u32 n = bound.items[call.collections[k].input];
             entities += n;  // each item is a row of an input in memory: the sum stays far below 64 bits
             collection_totals[k] += n;
+        }
+        if (num_targets != 0u)
+        {
+            // the per-tuple targets: per relation with targets, the graph's tuples and targets before its own (in
+            // relation order), and the graph's targets, entities after its collections'
+            u64 ordinal = 0, before = 0;
+            for (u32 r = 0; r < R; ++r)
+            {
+                const LeanRelation& rel = relations[r];
+                const u32 n = rel.cell == k_no_lean_cell        ? 0u
+                              : rel.stored != k_lean_derived ? counts[rel.stored * slice + j]
+                                                             : bound.items[rel.operand];
+                if (rel.target != k_no_lean_target)
+                {
+                    ordinals[rel.target * slice + j] = ordinal;
+                    target_ordinals[rel.target * slice + j] = before;
+                    before += n;
+                }
+                ordinal += n;
+            }
+            graph_targets[j] = before;
+            targets += before;
+            entities += before;
         }
         if (graph_tuples)
         {
@@ -1196,6 +1466,7 @@ void count_lean_range(const FlatPass& p, u32 t)
         saturated |= __builtin_add_overflow(args, ga, &args);
     }
     m.entities = entities;
+    m.targets = targets;
     m.tuples = saturated ? ~u64{0} : tuples;
     m.args = saturated ? ~u64{0} : args;
     if (p.relation_major)
@@ -1282,6 +1553,11 @@ void fill_lean_range(const FlatPass& p, const FlatBuffers& b, const CollectionOu
         m.lean_next_tuple.resize(slice);
         m.lean_next_arg.resize(slice);
     }
+    const bool targets = lean.num_targets != 0u;
+    m.lean_target_entity.resize(targets ? slice : 0u);
+    m.lean_target_at.resize(targets ? slice : 0u);
+    I* target_offsets = static_cast<I*>(b.target_offsets);
+    u64 target = m.target_start;
     const i32* task_ids = p.in.task_ids;
     I* entity_offsets = static_cast<I*>(b.entity_offsets);
     I* num_objects = static_cast<I*>(b.num_objects);
@@ -1293,37 +1569,64 @@ void fill_lean_range(const FlatPass& p, const FlatBuffers& b, const CollectionOu
     u64* collection_run = m.collection_run.data();
     u64 entity = m.entity_start, tuple = m.tuple_start, arg = m.arg_start;
     InstanceViews views(p.view);
-    for (u64 g = lo, j = 0; g < hi; ++g, ++j)
+    // `Events`: the graphs may have an auxiliary entity and per-tuple targets
+    const auto fill_graphs = [&]<bool Events>()
     {
-        const u32 instance = task_ids ? static_cast<u32>(task_ids[g]) : 0u;
-        const u32 objects = views.of(instance).num_objects;
-        entity_offsets[g] = static_cast<I>(entity);
-        b.task_ids[g] = task_ids ? task_ids[g] : 0;
-        num_objects[g] = static_cast<I>(objects);
-        if (entity_role)
+        for (u64 g = lo, j = 0; g < hi; ++g, ++j)
         {
-            std::fill_n(entity_role + entity, objects, static_cast<u8>(k_role_object));
-            for (u32 o = 0; o < objects; ++o)
-                entity_ref[entity + o] = static_cast<I>(o);
+            const u32 instance = task_ids ? static_cast<u32>(task_ids[g]) : 0u;
+            const u32 objects = views.of(instance).num_objects;
+            entity_offsets[g] = static_cast<I>(entity);
+            b.task_ids[g] = task_ids ? task_ids[g] : 0;
+            num_objects[g] = static_cast<I>(objects);
+            if (entity_role)
+            {
+                std::fill_n(entity_role + entity, objects, static_cast<u8>(k_role_object));
+                for (u32 o = 0; o < objects; ++o)
+                    entity_ref[entity + o] = static_cast<I>(o);
+            }
+            first_entity[j] = entity;
+            u64 next = entity + objects;  // the graph's collections follow its objects and its auxiliary entity
+            if (Events && lean.auxiliary && m.lean_auxiliary[j])
+            {
+                if (entity_role)
+                {
+                    entity_role[next] = k_role_auxiliary;
+                    entity_ref[next] = static_cast<I>(-1);
+                }
+                ++next;
+            }
+            for (u32 k = 0; k < num_collections; ++k)
+            {
+                collection_base[j * num_collections + k] = next;
+                const u32 n = writers[k](bound[k], g, collection_run[k], next, entity_role, entity_ref);
+                collection_run[k] += n;
+                next += n;
+            }
+            // the graph's per-tuple targets follow its collections
+            if (Events && target_offsets)
+                target_offsets[g] = static_cast<I>(target);
+            if (Events && targets)
+            {
+                m.lean_target_entity[j] = next;
+                m.lean_target_at[j] = target;
+                target += m.lean_targets[j];
+                next += m.lean_targets[j];
+            }
+            if (!p.relation_major)
+            {
+                m.lean_next_tuple[j] = tuple;
+                m.lean_next_arg[j] = arg;
+                tuple += m.lean_tuples[j];
+                arg += m.lean_args[j];
+            }
+            entity = next;
         }
-        first_entity[j] = entity;
-        u64 next = entity + objects;  // the graph's collections follow its objects
-        for (u32 k = 0; k < num_collections; ++k)
-        {
-            collection_base[j * num_collections + k] = next;
-            const u32 n = writers[k](bound[k], g, collection_run[k], next, entity_role, entity_ref);
-            collection_run[k] += n;
-            next += n;
-        }
-        if (!p.relation_major)
-        {
-            m.lean_next_tuple[j] = tuple;
-            m.lean_next_arg[j] = arg;
-            tuple += m.lean_tuples[j];
-            arg += m.lean_args[j];
-        }
-        entity = next;
-    }
+    };
+    if (lean.auxiliary || targets || target_offsets)
+        fill_graphs.template operator()<true>();
+    else
+        fill_graphs.template operator()<false>();
     // the relations, one at a time over the graphs
     m.run_tuples = m.start_tuples;
     m.run_args = m.start_args;
@@ -1353,16 +1656,24 @@ void fill_lean_range(const FlatPass& p, const FlatBuffers& b, const CollectionOu
                       collection_base,
                       num_collections,
                       m.lean_counts.data(),
-                      m.lean_items.data()};
+                      m.lean_items.data(),
+                      m.lean_ordinals.data(),
+                      m.lean_target_ordinals.data(),
+                      m.lean_target_entity.data(),
+                      m.lean_target_at.data(),
+                      entity_role,
+                      entity_ref,
+                      b.target_entity,
+                      b.target_group};
     for (const LeanRelation& rel : lean.relations)
     {
         // a relation over the items of an input without any in the call has no tuple
         const bool none = rel.stored == k_lean_derived && rel.cell != k_no_lean_cell &&
                           !call.inputs[rel.operand].count && m.lean_items[rel.operand] == 0u;
         if constexpr (std::is_same_v<I, i32>)
-            (none ? &sweep_relation<i32, NoTuples<i32>> : rel.sweep32)(s, rel);
+            (none ? &sweep_empty<i32> : rel.sweep32)(s, rel);
         else
-            (none ? &sweep_relation<i64, NoTuples<i64>> : rel.sweep64)(s, rel);
+            (none ? &sweep_empty<i64> : rel.sweep64)(s, rel);
     }
 }
 
@@ -1375,7 +1686,7 @@ bool LeanSingle::applies(const EncodingContext& context, const EncodeInput& in) 
 {
     const rl::StateBatchView& states = in.states;
     const LeanProgram* lean = context.lean_program();
-    if (!lean || states.rows != 1 || !states.data || states.numeric_words != 0 ||
+    if (!lean || !lean->single || states.rows != 1 || !states.data || states.numeric_words != 0 ||
         context.table().numeric_words() != 0 || (states.stride != 0 && states.stride < states.words))
         return false;
     if (in.derived ? in.derived_stride < context.max_derived_words() : context.max_derived_words() != 0)
