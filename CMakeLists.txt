@@ -194,6 +194,15 @@ add_library(mymyr_encoding STATIC src/mymyr/encoding/options.cpp src/mymyr/encod
 add_library(mymyr::encoding ALIAS mymyr_encoding)
 set_target_properties(mymyr_encoding PROPERTIES EXPORT_NAME encoding)
 target_link_libraries(mymyr_encoding PUBLIC mymyr::core PRIVATE $<BUILD_INTERFACE:mymyr_warnings>)
+# The hot loops of the lean passes run at a speed that depends on where their branches land on x86-64 CPUs of the
+# Skylake family, which keep a jump that crosses or ends on a 32-byte boundary out of the decoded-instruction cache.
+# Where the assembler can, it aligns those jumps so that the speed does not depend on the placement of the code.
+include(CheckCXXCompilerFlag)
+check_cxx_compiler_flag("-Wa,-mbranches-within-32B-boundaries" MYMYR_ASM_BRANCH_ALIGN)
+if(MYMYR_ASM_BRANCH_ALIGN)
+    set_source_files_properties(src/mymyr/encoding/encode_lean.cpp PROPERTIES COMPILE_OPTIONS
+        "-Wa,-mbranches-within-32B-boundaries")
+endif()
 
 # ------------------------------------------------------------------------------------------------ PDDL front end
 # loki (unpatched) + abseil + fmt from the dependency superbuild. Its own library so that the boost/hana/spirit

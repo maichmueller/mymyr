@@ -7,6 +7,7 @@
 #include <array>
 #include <limits>
 #include <memory>
+#include <span>
 #include <type_traits>
 #include <vector>
 
@@ -79,52 +80,7 @@ inline ItemWords item_words(const InputView& in, u32 mask, u64 g)
     return {words + g * (derived ? m.derived_stride : m.stride), derived ? m.derived_words : m.words};
 }
 
-/// The literals of ItemLiterals cell `c` in graph `x`: the bits of its range in its mask of each retained item.
-[[gnu::noinline]] u32 count_item_literals(const LeanCell& c, const LeanGraph& x)
-{
-    const InputView& in = x.call->inputs[c.operand];
-    const ItemWords words = item_words(in, c.mask, x.g);
-    if (!words.base || c.a >= c.b)
-        return 0u;
-    const ItemRun run = item_run(in, x.g);
-    u32 n = 0, j = 0;
-    for (u32 part = 0; part < 2u; ++part)
-    {
-        const u64* item = words.base + run_part_slot(run, part) * words.stride;
-        const u32 end = run_part_end(run, part);
-        if (c.w0 == c.w1)
-            for (; j < end; ++j, item += words.stride)
-                n += popcount64(item[c.w0] & c.m0);
-        else
-            for (; j < end; ++j, item += words.stride)
-            {
-                n += popcount64(item[c.w0] & c.m0);
-                for (u32 w = c.w0 + 1u; w < c.w1; ++w)
-                    n += popcount64(item[w]);
-                n += popcount64(item[c.w1] & c.m1);
-            }
-    }
-    return n;
-}
-
-/// The retained items of ItemActions cell `c` in graph `x` with an action of one of its schemas.
-[[gnu::noinline]] u32 count_item_actions(const LeanCell& c, const LeanGraph& x)
-{
-    const InputView& in = x.call->inputs[c.operand];
-    if (!in.schema)
-        return 0u;
-    const ItemRun run = item_run(in, x.g);
-    const i32* schema = in.schema + x.g * in.extent;
-    const u32* schemas = x.call->custom.schemas + c.a;
-    const u32 count = c.b - c.a;
-    u32 n = 0, j = 0;
-    for (u32 part = 0; part < 2u; ++part)
-        for (u64 slot = run_part_slot(run, part); j < run_part_end(run, part); ++j, ++slot)
-            n += schema_in(schemas, count, schema[slot]) ? 1u : 0u;
-    return n;
-}
-
-/// The tuples of lean cell `c` in graph `x`.
+/// The tuples of lean cell `c` in graph `x` (the cells of event groups are counted by their group: count_items).
 [[gnu::always_inline]] inline u32 count_cell(const LeanCell& c, const LeanGraph& x)
 {
     switch (c.kind)
@@ -136,10 +92,125 @@ inline ItemWords item_words(const InputView& in, u32 mask, u64 g)
     case LeanKind::Rows:
     case LeanKind::Items: return x.items[c.operand];
     case LeanKind::Pairs: return pair_count(x.items[c.operand], c.a, c.b);
-    case LeanKind::ItemLiterals: return count_item_literals(c, x);
-    case LeanKind::ItemActions: return count_item_actions(c, x);
     default: return count_general(c, x);
     }
+}
+
+// ------------------------------------------------------------------------------------------------ the event groups
+
+/// The physical slot after `slot` in a sequence of `extent` slots: a ring's retained items wrap to slot 0. One loop
+/// over the retained items, whose number varies less from graph to graph than the parts of a ring's run.
+[[gnu::always_inline]] inline u64 next_item_slot(u64 slot, u64 extent)
+{
+    const u64 next = slot + 1u;
+    return next == extent ? 0u : next;
+}
+
+/// Whether the retained items of sequence `in` in graph g of instance `v` can be read, its count within [0, H]: its ring
+/// head within [0, H) and, with items, masks as wide as the instance's words (the checks of input_fault before those of
+/// the items themselves).
+bool items_bounded(const InputView& in, const InstanceView& v, u64 g)
+{
+    if (in.head && in.extent > 0 && (in.head[g] < 0 || static_cast<u64>(in.head[g]) >= in.extent))
+        return false;
+    if (item_run(in, g).used == 0u)
+        return true;
+    const LayerInput& m = in.masks;
+    return !(((m.pos || m.neg) && m.words < v.words) ||
+             ((m.derived_pos || m.derived_neg) && m.derived_words < v.derived_words));
+}
+
+/// Counts the tuples of event group `ev` in graph g of instance `e` (view `v`) into `n` (per member, then the entry of
+/// none): each retained item read once, the member of each set bit of a mask the group reads and of the item's action
+/// by the instance's tables. With Validate it also checks the items as input_fault does after items_bounded (no bit
+/// past the instance's slots in a mask, an action of a table schema bound to the instance's objects) and returns
+/// whether they are valid; without, the items are valid.
+template<bool Validate>
+bool count_items(const LeanEvents& ev, const LeanEventInstance& e, const InputView& in, const InstanceView& v, u64 g,
+                 u32* n)
+{
+    const ItemRun run = item_run(in, g);
+    if (run.used == 0u)
+        return true;
+    const u16* table = ev.table.data();
+    const LeanEventMask* read[4] = {nullptr, nullptr, nullptr, nullptr};
+    for (u32 k = 0; k < e.num_masks; ++k)
+        read[ev.masks[e.first_mask + k].mask] = &ev.masks[e.first_mask + k];
+    u64 foreign = 0;
+    for (u32 k = 0; k < 4u; ++k)
+    {
+        const LeanEventMask* mask = read[k];
+        const ItemWords words = item_words(in, k, g);
+        if (!words.base || (!Validate && !mask))
+            continue;
+        const bool derived = (k & k_item_mask_derived) != 0u;
+        const u32 slots = derived ? v.derived_slots : v.fluent_slots, vwords = derived ? v.derived_words : v.words;
+        // the words of the instance from the one of its first foreign slot on (any_bit_from)
+        const u32 fw = slots >> 6, shift = slots & 63u;
+        const bool check = Validate && fw < vwords;
+        const u16* slot_member = mask ? table + mask->at : nullptr;
+        const u32 w0 = mask ? mask->w0 : 0u, w1 = mask ? mask->w1 : 0u;
+        u64 slot = run.first;
+        for (u32 j = 0; j < run.used; ++j, slot = next_item_slot(slot, in.extent))
+        {
+            const u64* item = words.base + slot * words.stride;
+            if (check)
+            {
+                foreign |= item[fw] >> shift;
+                for (u32 w = fw + 1u; w < vwords; ++w)
+                    foreign |= item[w];
+            }
+            for (u32 w = w0; w < w1; ++w)
+            {
+                const u16* row = slot_member + u64{w - w0} * 64u;
+                for (u64 bits = item[w]; bits; bits &= bits - 1u)
+                    ++n[row[lowest_bit64(bits)]];
+            }
+        }
+    }
+    if (!in.schema || (!Validate && e.num_schemas == 0u))
+        return foreign == 0u;
+    // entry 0 of the table of schemas: an item without an action (-1) or, unless valid, of no schema of the instance
+    const bool actions = e.num_schemas != 0u;
+    const u16* of = actions ? table + e.actions + 1 : nullptr;
+    const i32* schema = in.schema + g * in.extent;
+    const u64 B = in.binding_width;
+    const i32* binding = in.binding + g * in.extent * B;
+    u32 bad = 0;
+    u64 slot = run.first;
+    for (u32 j = 0; j < run.used; ++j, slot = next_item_slot(slot, in.extent))
+    {
+        const i32 a = schema[slot];
+        if constexpr (!Validate)
+            ++n[of[a]];
+        else
+        {
+            const bool known = a >= 0 && static_cast<u32>(a) < v.num_schemas;
+            if (actions)
+                ++n[of[known ? a : -1]];
+            if (a == -1)
+                continue;
+            // an action of a table schema of at most B objects, its binding the instance's objects up to its arity
+            // and -1 past it
+            const u32 arity = known ? v.schema_arity[a] : 0u;
+            bad |= static_cast<u32>(!known || arity > B);
+            const i32* objects = binding + slot * B;
+            for (u32 k = 0; k < B; ++k)
+                bad |= static_cast<u32>(k < arity ? static_cast<u32>(objects[k]) >= v.num_objects : objects[k] != -1);
+        }
+    }
+    return foreign == 0u && bad == 0u;
+}
+
+/// Whether the retained items of sequence `in` in graph g of instance `v` are valid: input_fault finds no fault in
+/// `in`, whose count is within [0, H].
+bool items_valid(const InputView& in, const InstanceView& v, u64 g)
+{
+    if (!items_bounded(in, v, g))
+        return false;
+    static const LeanEvents none{};
+    u32 n[1] = {0};
+    return count_items<true>(none, LeanEventInstance{0u, 0u, 0u, 0u}, in, v, g, n);
 }
 
 // ------------------------------------------------------------------------------------------------ the shapes
@@ -148,10 +219,10 @@ inline ItemWords item_words(const InputView& in, u32 mask, u64 g)
 inline constexpr u32 k_any = ~u32{0};
 
 /// The shape of a relation's tuples, the parameters of the one routine that writes them (write_tuples): the source S
-/// they come from, the P anchor entities each tuple starts with (an item's for Items, a pair's two for Pairs, an
-/// item's or a per-tuple target and an item's for ItemLiterals and ItemActions, none for the objects of facts, static
-/// rows and object rows), and the K objects after them, at the columns of layout L of the row read. K = k_any is the
-/// generic routine of a source: its loops run over the cell's objects instead of K.
+/// they come from, the P anchor entities each tuple starts with (an item's for Items, a pair's two for Pairs, none for
+/// the objects of facts, static rows and object rows), and the K objects after them, at the columns of layout L of the
+/// row read. K = k_any is the generic routine of a source: its loops run over the cell's objects instead of K. The
+/// literals and actions of a sequence's items are written by their event group (LeanEvents), not by a shape.
 template<LeanKind S, u32 P, u32 K, LeanObjects L = LeanObjects::Identity>
 struct Shape
 {
@@ -168,10 +239,10 @@ struct ShapeList
 
 /// The shapes with routines of their own, from which the routine of a cell (LeanSingle) and of a relation (the batch
 /// passes) is picked when the context is built (find_shape): the shape of its kind, anchors, objects and layout if it
-/// is listed here, otherwise the generic routine of its kind and anchors (K = k_any; of the same layout for Auxiliary),
-/// otherwise the shared rules (General). Adding a shape is adding its entry to this list, nothing else: each costs four
-/// routines (the cell's and the relation's, for int32 and int64 batches), and two more for rows and items (whose counts
-/// are their input's items).
+/// is listed here, otherwise the generic routine of its kind and anchors (K = k_any), otherwise the shared rules
+/// (General). Adding a shape is adding its entry to this list, nothing else: each costs four routines (the cell's and
+/// the relation's, for int32 and int64 batches), and two more for rows and items (whose counts are their input's
+/// items).
 using LeanShapes = ShapeList<
     // facts of a mask, static rows, rows of an object-rows input: the objects alone, in order (1 to 4), or by column
     Shape<LeanKind::Facts, 0, 1>, Shape<LeanKind::Facts, 0, 2>, Shape<LeanKind::Facts, 0, 3>,
@@ -187,20 +258,6 @@ using LeanShapes = ShapeList<
     Shape<LeanKind::Rows, 0, 4, LeanObjects::Columns>, Shape<LeanKind::Rows, 0, k_any, LeanObjects::Slots>,
     // the entities of a sequence's items and of their pairs
     Shape<LeanKind::Items, 1, 0>, Shape<LeanKind::Pairs, 2, 0>,
-    // literals and actions of a sequence's items: the item (and a per-tuple target before it), then 1 to 4 objects
-    Shape<LeanKind::ItemLiterals, 1, 1>, Shape<LeanKind::ItemLiterals, 1, 2>, Shape<LeanKind::ItemLiterals, 1, 3>,
-    Shape<LeanKind::ItemLiterals, 1, 4>, Shape<LeanKind::ItemLiterals, 1, k_any>,
-    Shape<LeanKind::ItemLiterals, 2, 1>, Shape<LeanKind::ItemLiterals, 2, 2>, Shape<LeanKind::ItemLiterals, 2, 3>,
-    Shape<LeanKind::ItemLiterals, 2, 4>, Shape<LeanKind::ItemLiterals, 2, k_any>,
-    Shape<LeanKind::ItemActions, 1, 1>, Shape<LeanKind::ItemActions, 1, 2>, Shape<LeanKind::ItemActions, 1, 3>,
-    Shape<LeanKind::ItemActions, 1, 4>, Shape<LeanKind::ItemActions, 1, k_any>,
-    Shape<LeanKind::ItemActions, 2, 1>, Shape<LeanKind::ItemActions, 2, 2>, Shape<LeanKind::ItemActions, 2, 3>,
-    Shape<LeanKind::ItemActions, 2, 4>, Shape<LeanKind::ItemActions, 2, k_any>,
-    // the literals and actions of nullary predicates and actions: the item (and a target), the auxiliary entity
-    Shape<LeanKind::ItemLiterals, 1, k_any, LeanObjects::Auxiliary>,
-    Shape<LeanKind::ItemLiterals, 2, k_any, LeanObjects::Auxiliary>,
-    Shape<LeanKind::ItemActions, 1, k_any, LeanObjects::Auxiliary>,
-    Shape<LeanKind::ItemActions, 2, k_any, LeanObjects::Auxiliary>,
     // any other cell
     Shape<LeanKind::General, 0, k_any, LeanObjects::Slots>>;
 
@@ -211,7 +268,6 @@ struct ObjectColumns
 {
     static constexpr bool fixed = K != k_any && K != 0u;
     static constexpr u32 fixed_size = K;
-    static constexpr bool auxiliary = L == LeanObjects::Auxiliary;
     u32 n;
     u32 columns[L == LeanObjects::Columns ? (K == k_any ? k_lean_columns : K) : 1];
     const CustomSlot* slots;
@@ -231,7 +287,7 @@ struct ObjectColumns
     }
     [[nodiscard]] u32 column(u32 k) const
     {
-        if constexpr (L == LeanObjects::Identity || L == LeanObjects::Auxiliary)
+        if constexpr (L == LeanObjects::Identity)
             return k;
         else if constexpr (L == LeanObjects::Columns)
             return columns[k];
@@ -241,11 +297,10 @@ struct ObjectColumns
 };
 
 /// Writes one tuple, the anchors and then the objects of `row` (instance-local ids, at the columns `o`) after the
-/// graph's first entity `base` (and the auxiliary entity `auxiliary` last, layout Auxiliary), and returns the position
-/// after it. A listed shape's loops have constant bounds.
+/// graph's first entity `base`, and returns the position after it. A listed shape's loops have constant bounds.
 template<class I, u32 P, class O>
 [[gnu::always_inline]] inline I* put_tuple(I* dst, const std::array<u64, P>& anchors, const i32* row, u64 base,
-                                           const O& o, u64 auxiliary = 0u)
+                                           const O& o)
 {
     for (u32 p = 0; p < P; ++p)
         dst[p] = static_cast<I>(anchors[p]);
@@ -265,11 +320,6 @@ template<class I, u32 P, class O>
         for (u32 k = 0; k < n; ++k)
             dst[P + k] = static_cast<I>(base + static_cast<u64>(row[o.column(k)]));
     }
-    if constexpr (O::auxiliary)
-    {
-        dst[P + n] = static_cast<I>(auxiliary);
-        return dst + P + n + 1u;
-    }
     return dst + P + n;
 }
 
@@ -281,18 +331,14 @@ inline constexpr MaskOp k_mask_op = S == LeanKind::Difference     ? MaskOp::Diff
                                     : S == LeanKind::Intersection ? MaskOp::Intersection
                                                                   : MaskOp::Facts;
 
-template<LeanKind S>
-inline constexpr bool k_item_source = S == LeanKind::ItemLiterals || S == LeanKind::ItemActions;
-
 /// Writes the `n` tuples of cell `c` of shape S in graph `x` to `dst`, its objects at the columns `o`, in the order of
 /// the shared rules. The graph G gives what a source reads of it (SingleGraph, SweepGraph): its instance's view, its
 /// first entity, the word rows of a mask cell's sources, the rows of an object-rows input, the first entity of a
-/// collection, the entity of the cell's first per-tuple target.
+/// collection.
 template<class I, class S, class O, class G>
 [[gnu::always_inline]] inline void write_tuples(const LeanCell& c, const O& o, const G& x, u32 n, I* dst)
 {
     constexpr LeanKind source = S::source;
-    constexpr u32 P = S::anchors;
     if constexpr (k_mask_source<source>)
     {
         constexpr MaskOp op = k_mask_op<source>;
@@ -344,62 +390,6 @@ template<class I, class S, class O, class G>
         for (u32 j = 0; j < n; ++j)
             dst = put_tuple<I, 2>(dst, {left + j, right + j}, nullptr, 0u, o);
     }
-    else if constexpr (k_item_source<source>)
-    {
-        // per retained item j, oldest first: the literals of its mask in the cell's range (ascending), or its action
-        const InputView& in = x.call().inputs[c.operand];
-        const u64 g = x.graph();
-        const ItemRun run = item_run(in, g);
-        const u64 base = x.entity_base(), step = x.collection_base(c.collection);
-        const u64 auxiliary = O::auxiliary && x.view().nullary_auxiliary ? base + x.view().num_objects : k_no_entity;
-        u64 target = x.first_target();
-        const auto put = [&](u32 j, const i32* row)
-        {
-            if constexpr (P == 2)
-                dst = put_tuple<I, 2>(dst, {target++, step + j}, row, base, o, auxiliary);
-            else
-                dst = put_tuple<I, 1>(dst, {step + j}, row, base, o, auxiliary);
-        };
-        u32 j = 0;
-        if constexpr (source == LeanKind::ItemActions)
-        {
-            const u64 width = in.binding_width;
-            const i32* schema = in.schema + g * in.extent;
-            const i32* binding = in.binding + g * in.extent * width;
-            const u32* schemas = x.call().custom.schemas + c.a;
-            const u32 count = c.b - c.a;
-            for (u32 part = 0; part < 2u; ++part)
-                for (u64 slot = run_part_slot(run, part); j < run_part_end(run, part); ++j, ++slot)
-                    if (schema_in(schemas, count, schema[slot]))
-                        put(j, binding + slot * width);
-        }
-        else
-        {
-            const InstanceView& v = x.view();
-            const ItemWords words = item_words(in, c.mask, g);
-            const u64 A = v.max_arity;
-            const i32* table = (c.mask & k_item_mask_derived) != 0u ? v.derived_args : v.slot_args;
-            const auto emit = [&](u32 item, u64 bits, u32 w)
-            {
-                const i32* rows = table + static_cast<u64>(w) * 64u * A;
-                for (; bits; bits &= bits - 1u)
-                    put(item, rows + lowest_bit64(bits) * A);
-            };
-            for (u32 part = 0; part < 2u; ++part)
-            {
-                const u64* item = words.base + run_part_slot(run, part) * words.stride;
-                for (const u32 end = run_part_end(run, part); j < end; ++j, item += words.stride)
-                {
-                    emit(j, item[c.w0] & c.m0, c.w0);
-                    if (c.w1 == c.w0)
-                        continue;
-                    for (u32 w = c.w0 + 1u; w < c.w1; ++w)
-                        emit(j, item[w], w);
-                    emit(j, item[c.w1] & c.m1, c.w1);
-                }
-            }
-        }
-    }
     else
         x.general(c, dst);
 }
@@ -417,7 +407,6 @@ struct SingleGraph
     [[nodiscard]] const u64* second_words(const LeanCell& c) const { return x.sources[c.source2]; }
     [[nodiscard]] const i32* rows(const LeanCell& c) const { return x.rows[c.operand]; }
     [[nodiscard]] u64 collection_base(u32 k) const { return x.collection_base[k]; }
-    [[nodiscard]] u64 first_target() const { return 0u; }  // a call of one graph runs no cell with targets
     template<class I>
     void general(const LeanCell& c, I* dst) const
     {
@@ -442,8 +431,7 @@ void fill_shape(const LeanCell& c, const LeanGraph& x, u32 n, I* dst)
 /// (g, r) has its offsets at r * relation_stride + g * graph_stride (graph-major: g * R + r, relation-major: r * G +
 /// g) and its count at g * R + r; its first tuple and argument are the running positions `next_tuple` and `next_arg`
 /// of the graph (graph-major, position_stride 1) or of the relation (relation-major, run_tuples[r] and run_args[r],
-/// position_stride 0). A relation with per-tuple targets finds the graph's tuples and targets before its own at its
-/// row of `ordinals` and `target_ordinals`.
+/// position_stride 0). The per-tuple targets of a graph (of the members of event groups) follow its collections.
 struct LeanSweep
 {
     const FlatPass* p;
@@ -468,8 +456,6 @@ struct LeanSweep
     u32 num_collections;
     const u32* kept;             // [num_kept, slice] the kept counts
     const u32* items;            // per input: the items of an input without counts (the same in every graph)
-    const u64* ordinals;         // [num_targets, slice]
-    const u64* target_ordinals;  // [num_targets, slice]
     const u64* target_entity;    // [slice] the entity of each graph's first target
     const u64* target_at;        // [slice] the position of each graph's first target in the target arrays
     u8* entity_role;             // the entity arrays (null: not stored)
@@ -565,7 +551,6 @@ struct SweepGraph
     const u64* a = nullptr;  // a mask cell: the word rows of its sources
     const u64* b = nullptr;
     const i32* objects = nullptr;  // an object-rows cell: the graph's rows
-    u64 target = 0;                // the entity of the first per-tuple target
 
     [[nodiscard]] const InstanceView& view() const { return *v; }
     [[nodiscard]] const SpecCall& call() const { return *s.call; }
@@ -575,7 +560,6 @@ struct SweepGraph
     [[nodiscard]] const u64* second_words(const LeanCell&) const { return b; }
     [[nodiscard]] const i32* rows(const LeanCell&) const { return objects; }
     [[nodiscard]] u64 collection_base(u32 k) const { return s.collection_base[j * s.num_collections + k]; }
-    [[nodiscard]] u64 first_target() const { return target; }
     template<class I>
     void general(const LeanCell& c, I* dst) const
     {
@@ -586,8 +570,7 @@ struct SweepGraph
 };
 
 /// Writes relation `rel`, its cells of shape S, in every graph of the sweep: per graph its count (the kept one, or with
-/// Derived the items of its input), its offsets, from its first argument on its tuples, and the entities and entries of
-/// its per-tuple targets.
+/// Derived the items of its input), its offsets, and from its first argument on its tuples.
 template<class I, class S, bool Derived = false>
 void sweep_relation(const LeanSweep& s, const LeanRelation& rel)
 {
@@ -624,9 +607,6 @@ void sweep_relation(const LeanSweep& s, const LeanRelation& rel)
         objects = in.objects;
         row = in.extent * in.arity;
     }
-    const bool targets = k_item_source<source> && rel.target != k_no_lean_target;
-    const u64* ordinals = targets ? s.ordinals + u64{rel.target} * slice : nullptr;
-    const u64* target_ordinals = targets ? s.target_ordinals + u64{rel.target} * slice : nullptr;
     for (u64 g = s.lo, j = 0; g < s.hi; ++g, ++j)
     {
         const u32 n = Derived ? items(g) : kept[j];
@@ -649,31 +629,6 @@ void sweep_relation(const LeanSweep& s, const LeanRelation& rel)
         }
         if constexpr (source == LeanKind::Rows)
             x.objects = objects + g * row;
-        if (targets)
-        {
-            const u64 before = target_ordinals[j], at = s.target_at[j] + before, ordinal = ordinals[j];
-            x.target = s.target_entity[j] + before;
-            if (s.entity_role)
-            {
-                u8* role = s.entity_role + x.target;
-                I* ref = static_cast<I*>(s.entity_ref) + x.target;
-                for (u32 k = 0; k < n; ++k)
-                {
-                    role[k] = static_cast<u8>(c->role);
-                    ref[k] = static_cast<I>(ordinal + k);
-                }
-            }
-            if (s.targets)
-            {
-                I* entity = static_cast<I*>(s.targets) + at;
-                u8* group = s.target_group + at;
-                for (u32 k = 0; k < n; ++k)
-                {
-                    entity[k] = static_cast<I>(x.target + k);
-                    group[k] = static_cast<u8>(c->group);
-                }
-            }
-        }
         write_tuples<I, S>(*c, o, x, n, args + a);
     }
 }
@@ -695,6 +650,325 @@ void sweep_empty(const LeanSweep& s, const LeanRelation& rel)
         arg_offsets[g * os] = static_cast<I>(next_arg[j * ps]);
         if (counts)
             counts[g * R] = static_cast<I>(0);
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ the event groups
+
+/// What the fill of the event groups keeps per graph: the next argument and the next per-tuple target of each member
+/// of a group, and graph-major the first tuple and argument of each other relation of the span in each graph of the
+/// sweep ([span_others, slice]), for its own routine.
+struct EventCursors
+{
+    u64* next;
+    u64* target;
+    u64* other_tuple;
+    u64* other_arg;
+};
+
+/// The tuples of the relation of walk step `step` in graph g, the j-th of the sweep: its kept count, or the items of
+/// its input.
+inline u32 step_count(const LeanSweep& s, const LeanWalkStep& step, u64 g, u64 j, u64 slice)
+{
+    if (step.stored != k_lean_derived)
+        return s.kept[u64{step.stored} * slice + j];
+    const InputView& in = s.call->inputs[step.operand];
+    if (!in.count)
+        return s.items[step.operand];
+    const u32 count = static_cast<u32>(in.count[g]);
+    return in.kind == k_input_rows ? count : std::min(count, in.keep_last);
+}
+
+/// The routine of a member's tuples (LeanEventRelation::form): K objects (0 to 4) without the auxiliary entity, none
+/// and the auxiliary entity (nullary predicates and actions), or any other number read at run time.
+enum EventForm : u32
+{
+    k_form_auxiliary = 5,
+    k_form_any = 6,
+};
+
+inline u32 event_form(u32 objects, bool auxiliary)
+{
+    if (!auxiliary && objects <= 4u)
+        return objects;
+    return auxiliary && objects == 0u ? k_form_auxiliary : k_form_any;
+}
+
+/// What the tuples of one graph's event group share: the graph's first entity, the first entity of the group's
+/// collection, the auxiliary entity.
+struct EventGraph
+{
+    u64 base;
+    u64 step;
+    u64 auxiliary;
+};
+
+/// Writes one tuple of a member of form (K, Aux) at `dst` and returns the position after it: (target)?, the item's
+/// entity `item`, the objects `objects` after the graph's first entity, (the auxiliary entity)?; K = k_any: `rel`'s.
+template<class I, bool Targets, u32 K, bool Aux>
+[[gnu::always_inline]] inline I* put_event(I* dst, u64& target, u64 item, const i32* objects, const EventGraph& x,
+                                           const LeanEventRelation& rel)
+{
+    if constexpr (Targets)
+        *dst++ = static_cast<I>(target++);
+    *dst++ = static_cast<I>(item);
+    if constexpr (K == k_any)
+    {
+        MYMYR_NOVECTOR
+        for (u32 k = 0; k < rel.objects; ++k)
+            dst[k] = static_cast<I>(x.base + static_cast<u64>(objects[k]));
+        dst += rel.objects;
+        if (rel.auxiliary)
+            *dst++ = static_cast<I>(x.auxiliary);
+    }
+    else
+    {
+        I tuple[K == 0u ? 1u : K];
+        for (u32 k = 0; k < K; ++k)
+            tuple[k] = static_cast<I>(x.base + static_cast<u64>(objects[k]));
+        for (u32 k = 0; k < K; ++k)
+            dst[k] = tuple[k];
+        dst += K;
+        if constexpr (Aux)
+            *dst++ = static_cast<I>(x.auxiliary);
+    }
+    return dst;
+}
+
+/// Writes the tuples of event group `ev` in graph g of instance `e` (view `v`), each at the next argument of its member
+/// (`next`) and with Targets its next per-tuple target (`target`): per mask, per retained item each set bit of the
+/// words the group reads, at the member of its slot by the instance's table; then per retained item its action.
+template<class I, bool Targets>
+void write_events(const LeanEvents& ev, const LeanEventInstance& e, const InputView& in, const InstanceView& v, u64 g,
+                  const EventGraph& x, I* args, u64* next, u64* target)
+{
+    const ItemRun run = item_run(in, g);
+    if (run.used == 0u)
+        return;
+    const LeanEventRelation* relations = ev.relations.data();
+    const u32 members = static_cast<u32>(ev.relations.size());
+    const u64 A = v.max_arity;
+    u64 none = 0;  // the target of a member without targets
+    for (u32 k = 0; k < e.num_masks; ++k)
+    {
+        const LeanEventMask& mask = ev.masks[e.first_mask + k];
+        const ItemWords words = item_words(in, mask.mask, g);
+        if (!words.base)
+            continue;
+        const i32* rows = (mask.mask & k_item_mask_derived) != 0u ? v.derived_args : v.slot_args;
+        const u16* table = ev.table.data() + mask.at;
+        u64 slot = run.first;
+        for (u32 j = 0; j < run.used; ++j, slot = next_item_slot(slot, in.extent))
+        {
+            const u64* item = words.base + slot * words.stride;
+            const u64 entity = x.step + j;
+            for (u32 w = mask.w0; w < mask.w1; ++w)
+            {
+                const u16* row = table + u64{w - mask.w0} * 64u;
+                const i32* word = rows + u64{w} * 64u * A;
+                for (u64 bits = item[w]; bits; bits &= bits - 1u)
+                {
+                    const u32 b = lowest_bit64(bits);
+                    const u32 q = row[b];
+                    if (q == members)
+                        continue;
+                    const i32* objects = word + b * A;
+                    const LeanEventRelation& rel = relations[q];
+                    I* dst = args + next[q];
+                    u64& t = Targets ? target[q] : none;
+                    switch (rel.form)
+                    {
+                    case 0: dst = put_event<I, Targets, 0, false>(dst, t, entity, objects, x, rel); break;
+                    case 1: dst = put_event<I, Targets, 1, false>(dst, t, entity, objects, x, rel); break;
+                    case 2: dst = put_event<I, Targets, 2, false>(dst, t, entity, objects, x, rel); break;
+                    case 3: dst = put_event<I, Targets, 3, false>(dst, t, entity, objects, x, rel); break;
+                    case 4: dst = put_event<I, Targets, 4, false>(dst, t, entity, objects, x, rel); break;
+                    case k_form_auxiliary: dst = put_event<I, Targets, 0, true>(dst, t, entity, objects, x, rel); break;
+                    default: dst = put_event<I, Targets, k_any, false>(dst, t, entity, objects, x, rel);
+                    }
+                    next[q] = static_cast<u64>(dst - args);
+                }
+            }
+        }
+    }
+    if (e.num_schemas == 0u || !in.schema)
+        return;
+    const u16* of = ev.table.data() + e.actions + 1;
+    const i32* schema = in.schema + g * in.extent;
+    const u64 B = in.binding_width;
+    const i32* binding = in.binding + g * in.extent * B;
+    u64 slot = run.first;
+    for (u32 j = 0; j < run.used; ++j, slot = next_item_slot(slot, in.extent))
+    {
+        const u32 q = of[schema[slot]];
+        if (q == members)
+            continue;
+        u64& t = Targets ? target[q] : none;
+        I* dst = args + next[q];
+        dst = put_event<I, Targets, k_any, false>(dst, t, x.step + j, binding + slot * B, x, relations[q]);
+        next[q] = static_cast<u64>(dst - args);
+    }
+}
+
+/// Writes the members of the event groups in every graph of the sweep, graph by graph: the walk of the layout gives
+/// each member's count, offsets and first argument (graph-major from the graph's running positions, which it moves past
+/// the span; relation-major from the relation's), the segments of the span's relations without cells and the first
+/// tuples of its other relations, and the entities and entries of the per-tuple targets; then each group writes its
+/// tuples.
+template<class I, bool RelationMajor>
+void fill_events(const LeanSweep& s, const EventCursors& cursors)
+{
+    const LeanProgram& lean = *s.lean;
+    const std::vector<LeanWalkStep>& walk = RelationMajor ? lean.walk_relation : lean.walk_graph;
+    const LeanWalkStep* steps = walk.data();
+    const u64 num_steps = walk.size();
+    I* offsets = static_cast<I*>(s.offsets);
+    I* arg_offsets = static_cast<I*>(s.arg_offsets);
+    I* counts = static_cast<I*>(s.counts);
+    I* args = static_cast<I*>(s.args);
+    I* entity_ref = static_cast<I*>(s.entity_ref);
+    I* target_entity = static_cast<I*>(s.targets);
+    const u64 rs = s.relation_stride, gs = s.graph_stride, R = s.R, slice = s.hi - s.lo;
+    InstanceViews views(s.p->view);
+    if constexpr (RelationMajor)
+    {
+        // the offsets of the members relation by relation, each one's segments in the sweep's graphs in a row
+        for (u64 i = 0; i < num_steps; ++i)
+        {
+            const LeanWalkStep& step = steps[i];
+            if (step.kind != LeanWalkStep::Member)
+                continue;
+            u64 t = s.run_tuples[step.relation], a = s.run_args[step.relation];
+            I* relation_offsets = offsets + u64{step.relation} * rs;
+            I* relation_arg_offsets = arg_offsets + u64{step.relation} * rs;
+            for (u64 g = s.lo, j = 0; g < s.hi; ++g, ++j)
+            {
+                relation_offsets[g * gs] = static_cast<I>(t);
+                relation_arg_offsets[g * gs] = static_cast<I>(a);
+                const u32 n = step_count(s, step, g, j, slice);
+                t += n;
+                a += static_cast<u64>(n) * step.arity;
+            }
+        }
+    }
+    const bool target_run = lean.target_run;
+    const u8 target_role = static_cast<u8>(lean.target_role), target_group = static_cast<u8>(lean.target_group);
+    for (u64 g = s.lo, j = 0; g < s.hi; ++g, ++j)
+    {
+        u64 tuple = RelationMajor ? 0u : s.next_tuple[j], arg = RelationMajor ? 0u : s.next_arg[j];
+        u64 ordinal = 0, before = 0, total = 0;  // the graph's tuples and targets before the step, its members' tuples
+        u64 target_ordinal = 0;                  // target_run: the graph's tuple of its first target
+        for (u64 i = 0; i < num_steps; ++i)
+        {
+            const LeanWalkStep& step = steps[i];
+            const u32 r = step.relation;
+            if (step.kind == LeanWalkStep::Empty)
+            {
+                offsets[r * rs + g * gs] = static_cast<I>(tuple);
+                arg_offsets[r * rs + g * gs] = static_cast<I>(arg);
+                if (counts)
+                    counts[g * R + r] = static_cast<I>(0);
+                continue;
+            }
+            const u32 n = step_count(s, step, g, j, slice);
+            if (step.kind == LeanWalkStep::Member)
+            {
+                u64 t = tuple, a = arg;
+                if constexpr (RelationMajor)
+                {
+                    t = s.run_tuples[r];
+                    a = s.run_args[r];
+                    s.run_tuples[r] = t + n;
+                    s.run_args[r] = a + static_cast<u64>(n) * step.arity;
+                }
+                if constexpr (!RelationMajor)
+                {
+                    offsets[r * rs + g * gs] = static_cast<I>(t);
+                    arg_offsets[r * rs + g * gs] = static_cast<I>(a);
+                }
+                if (counts)
+                    counts[g * R + r] = static_cast<I>(n);
+                cursors.next[step.index] = a;
+                if (step.target && n != 0u && target_run)
+                {
+                    // written after the walk, the targets of all members in one run
+                    target_ordinal = before == 0u ? ordinal : target_ordinal;
+                    cursors.target[step.index] = s.target_entity[j] + before;
+                    before += n;
+                }
+                else if (step.target && n != 0u)
+                {
+                    // the member's targets: after the graph's targets of the relations before it, entity_ref the
+                    // graph's tuple
+                    const u64 first = s.target_entity[j] + before, at = s.target_at[j] + before;
+                    cursors.target[step.index] = first;
+                    if (s.entity_role)
+                    {
+                        std::fill_n(s.entity_role + first, n, static_cast<u8>(step.role));
+                        for (u32 k = 0; k < n; ++k)
+                            entity_ref[first + k] = static_cast<I>(ordinal + k);
+                    }
+                    if (target_entity)
+                    {
+                        std::fill_n(s.target_group + at, n, static_cast<u8>(step.group));
+                        for (u32 k = 0; k < n; ++k)
+                            target_entity[at + k] = static_cast<I>(first + k);
+                    }
+                    before += n;
+                }
+                total += n;
+            }
+            else if (step.kind == LeanWalkStep::Other)
+            {
+                cursors.other_tuple[step.index * slice + j] = tuple;
+                cursors.other_arg[step.index * slice + j] = arg;
+            }
+            ordinal += n;
+            if (!RelationMajor && step.kind != LeanWalkStep::Before)
+            {
+                tuple += n;
+                arg += static_cast<u64>(n) * step.arity;
+            }
+        }
+        if constexpr (!RelationMajor)
+        {
+            s.next_tuple[j] = tuple;
+            s.next_arg[j] = arg;
+        }
+        if (target_run && before != 0u)
+        {
+            // the graph's targets: entity_ref the graph's tuples from the first target's on
+            const u64 first = s.target_entity[j], at = s.target_at[j];
+            if (s.entity_role)
+                for (u64 k = 0; k < before; ++k)
+                {
+                    s.entity_role[first + k] = target_role;
+                    entity_ref[first + k] = static_cast<I>(target_ordinal + k);
+                }
+            if (target_entity)
+                for (u64 k = 0; k < before; ++k)
+                {
+                    s.target_group[at + k] = target_group;
+                    target_entity[at + k] = static_cast<I>(first + k);
+                }
+        }
+        if (total == 0u)
+            continue;
+        const u32 instance = s.task_ids ? static_cast<u32>(s.task_ids[g]) : 0u;
+        const InstanceView& v = views.of(instance);
+        const u64 base = s.entity[j];
+        for (const LeanEvents& ev : lean.events)
+        {
+            const LeanEventInstance& e = ev.instances[instance];
+            const InputView& in = s.call->inputs[ev.input];
+            const EventGraph x{base, s.collection_base[j * s.num_collections + ev.collection],
+                               ev.auxiliary && v.nullary_auxiliary ? base + v.num_objects : k_no_entity};
+            u64* next = cursors.next + ev.first;
+            if (ev.targets)
+                write_events<I, true>(ev, e, in, v, g, x, args, next, cursors.target + ev.first);
+            else
+                write_events<I, false>(ev, e, in, v, g, x, args, next, nullptr);
+        }
     }
 }
 
@@ -753,7 +1027,7 @@ constexpr std::array<ShapeRoutines, sizeof...(S)> shape_table(ShapeList<S...>)
 constexpr auto k_shapes = shape_table(LeanShapes{});
 
 /// The routines of a cell or relation of kind `kind` with `anchors` anchors and `objects` objects in layout `layout`:
-/// its listed shape, or the generic routine of its kind and anchors (null: none).
+/// its listed shape, or the generic routine of its kind and anchors (null: none, the kinds of event groups).
 const ShapeRoutines* find_shape(LeanKind kind, u32 anchors, u32 objects, LeanObjects layout)
 {
     const ShapeRoutines* generic = nullptr;
@@ -763,8 +1037,7 @@ const ShapeRoutines* find_shape(LeanKind kind, u32 anchors, u32 objects, LeanObj
             continue;
         if (shape.objects == objects && shape.layout == layout)
             return &shape;
-        if (shape.objects == k_any &&
-            (shape.layout == LeanObjects::Auxiliary) == (layout == LeanObjects::Auxiliary))
+        if (shape.objects == k_any)
             generic = &shape;
     }
     return generic;
@@ -879,9 +1152,10 @@ LeanCell lean_cell(const CustomCell& c, const CustomCellInfo& info, const Custom
         l.objects = c.arity;
         l.layout = LeanObjects::Slots;
     }
+    // the literals and actions of a sequence's items: written by their event group, never by a cell's routine
     const ShapeRoutines* shape = find_shape(l.kind, l.anchors, l.objects, l.layout);
-    l.fill32 = shape->fill32;
-    l.fill64 = shape->fill64;
+    l.fill32 = shape ? shape->fill32 : nullptr;
+    l.fill64 = shape ? shape->fill64 : nullptr;
     return l;
 }
 
@@ -913,9 +1187,11 @@ bool bind_lean_call(const FlatPass& p, Member& m)
             const bool rows = in.kind == k_input_rows;
             const bool checked = !rows && (in.masks.pos || in.masks.neg || in.masks.derived_pos ||
                                            in.masks.derived_neg || in.schema);
+            const bool grouped = std::ranges::any_of(lean.events, [k](const LeanEvents& ev) { return ev.input == k; });
             m.lean_counted.push_back(LeanCounted{&in, in.count, rows ? in.objects : nullptr, rows ? nullptr : in.head,
                                                  in.extent, in.extent * in.arity, in.arity,
-                                                 rows ? ~u32{0} : in.keep_last, k, checked ? 1u : 0u,
+                                                 rows ? ~u32{0} : in.keep_last, k,
+                                                 !checked ? 0u : grouped ? k_checked_by_group : 1u,
                                                  lean.weight[k], lean.weight_args[k]});
         }
         else
@@ -990,9 +1266,8 @@ struct LeanBound
             }
             else if (in.checked)
             {
-                u64 row = 0;
-                u32 column = 0;
-                if (input_fault(*in.in, v, g, row, column) != InputFault::Valid)
+                // an event group of the input checks its items as it counts them
+                if (!(in.checked == k_checked_by_group ? items_bounded(*in.in, v, g) : items_valid(*in.in, v, g)))
                     return false;
             }
             else if (in.head && in.extent > 0 && (in.head[g] < 0 || static_cast<u64>(in.head[g]) >= in.extent))
@@ -1133,6 +1408,219 @@ CollectionWriter<I> collection_writer(u32 fields)
 
 /// Keeps g as the first graph of the slice with the fault `kind`, unless an earlier one has it.
 [[gnu::cold, gnu::noinline]] void refuse_graph(u64& kind, u64 g) { kind = std::min(kind, g); }
+
+/// Whether two cells of an instance read the literals of one slot of a mask, or the actions of one schema.
+bool events_overlap(const LeanCell& a, const LeanCell& b, const CustomView& custom)
+{
+    if (a.kind != b.kind)
+        return false;
+    if (a.kind == LeanKind::ItemLiterals)
+        return a.mask == b.mask && a.a < b.b && b.a < a.b;
+    // the schemas of each cell ascend
+    for (u32 x = a.a, y = b.a; x < a.b && y < b.b;)
+    {
+        if (custom.schemas[x] == custom.schemas[y])
+            return true;
+        if (custom.schemas[x] < custom.schemas[y])
+            ++x;
+        else
+            ++y;
+    }
+    return false;
+}
+
+/// The event groups of `lean` (LeanEvents), its relations of literals and actions given: each joins the first group of
+/// its sequence and collection, with per-tuple targets or without as it is, that has no relation it overlaps with in an
+/// instance (events_overlap) and room for it in the 16-bit entries of the tables, or starts a group. Then the tables of
+/// each instance, the members' indices and the walks of the fill (LeanProgram::walk_graph, walk_relation).
+void add_event_groups(LeanProgram& lean, const ContextView& view, const CustomView& custom)
+{
+    const u32 R = static_cast<u32>(lean.relations.size()), instances = view.num_instances;
+    const auto cell = [&](u32 r, u32 instance) { return lean.cell_of[u64{r} * instances + instance]; };
+    const auto overlap = [&](u32 r, u32 other)
+    {
+        for (u32 i = 0; i < instances; ++i)
+        {
+            const u32 a = cell(r, i), b = cell(other, i);
+            if (a != k_no_lean_cell && b != k_no_lean_cell && events_overlap(lean.cells[a], lean.cells[b], custom))
+                return true;
+        }
+        return false;
+    };
+    for (u32 r = 0; r < R; ++r)
+    {
+        const LeanRelation& rel = lean.relations[r];
+        if (rel.cell == k_no_lean_cell || (rel.kind != LeanKind::ItemLiterals && rel.kind != LeanKind::ItemActions))
+            continue;
+        const LeanCell& first = lean.cells[rel.cell];
+        const bool targets = first.anchors == 2u;
+        u64 at = 0;
+        for (; at < lean.events.size(); ++at)
+        {
+            const LeanEvents& ev = lean.events[at];
+            if (ev.input == rel.operand && ev.collection == first.collection && ev.targets == targets &&
+                ev.relations.size() + 1u < 0xffffu &&
+                std::none_of(ev.relations.begin(), ev.relations.end(),
+                             [&](const LeanEventRelation& o) { return overlap(r, o.relation); }))
+                break;
+        }
+        if (at == lean.events.size())
+        {
+            LeanEvents& ev = lean.events.emplace_back();
+            ev.input = rel.operand;
+            ev.collection = first.collection;
+            ev.targets = targets;
+        }
+        LeanEvents& ev = lean.events[at];
+        const bool auxiliary = first.layout == LeanObjects::Auxiliary;
+        ev.auxiliary = ev.auxiliary || auxiliary;
+        ev.relations.push_back(LeanEventRelation{r, rel.arity, first.objects, auxiliary ? 1u : 0u, rel.stored,
+                                                 first.role, first.group, event_form(first.objects, auxiliary)});
+    }
+    // the tables: per instance, the words of each mask its members read and the member of each slot, and the member
+    // of each schema
+    for (LeanEvents& ev : lean.events)
+    {
+        const u16 none = static_cast<u16>(ev.relations.size());
+        ev.counts = lean.members + static_cast<u32>(&ev - lean.events.data());
+        ev.checks = std::none_of(lean.events.data(), &ev, [&](const LeanEvents& o) { return o.input == ev.input; });
+        ev.first = lean.members;
+        lean.members += static_cast<u32>(ev.relations.size());
+        for (u32 q = 0; q < ev.relations.size(); ++q)
+            lean.relations[ev.relations[q].relation].member = ev.first + q;
+        // the cell of member q in instance i of `kind` (and of mask `mask` for literals), or null
+        const auto member_cell = [&](u32 q, u32 i, LeanKind kind, u32 mask) -> const LeanCell*
+        {
+            const u32 c = cell(ev.relations[q].relation, i);
+            if (c == k_no_lean_cell || lean.cells[c].kind != kind ||
+                (kind == LeanKind::ItemLiterals && lean.cells[c].mask != mask))
+                return nullptr;
+            return &lean.cells[c];
+        };
+        ev.instances.resize(instances);
+        for (u32 i = 0; i < instances; ++i)
+        {
+            LeanEventInstance& e = ev.instances[i];
+            e.first_mask = static_cast<u32>(ev.masks.size());
+            for (u32 mask = 0; mask < 4u; ++mask)
+            {
+                u32 lo = ~u32{0}, hi = 0;
+                for (u16 q = 0; q < none; ++q)
+                    if (const LeanCell* c = member_cell(q, i, LeanKind::ItemLiterals, mask))
+                    {
+                        lo = std::min(lo, c->a);
+                        hi = std::max(hi, c->b);
+                    }
+                if (lo >= hi)
+                    continue;
+                const LeanEventMask m{mask, lo >> 6, ((hi - 1u) >> 6) + 1u, static_cast<u32>(ev.table.size())};
+                ev.table.resize(ev.table.size() + u64{m.w1 - m.w0} * 64u, none);
+                for (u16 q = 0; q < none; ++q)
+                    if (const LeanCell* c = member_cell(q, i, LeanKind::ItemLiterals, mask))
+                        std::fill(ev.table.begin() + m.at + (c->a - m.w0 * 64u),
+                                  ev.table.begin() + m.at + (c->b - m.w0 * 64u), q);
+                ev.masks.push_back(m);
+            }
+            e.num_masks = static_cast<u32>(ev.masks.size()) - e.first_mask;
+            bool actions = false;
+            for (u16 q = 0; q < none; ++q)
+                actions = actions || member_cell(q, i, LeanKind::ItemActions, 0u) != nullptr;
+            if (!actions)
+                continue;
+            e.num_schemas = instance_view(view, i).num_schemas;
+            e.actions = static_cast<u32>(ev.table.size());
+            ev.table.resize(ev.table.size() + e.num_schemas + 1u, none);
+            for (u16 q = 0; q < none; ++q)
+                if (const LeanCell* c = member_cell(q, i, LeanKind::ItemActions, 0u))
+                    for (u32 k = c->a; k < c->b; ++k)
+                        if (custom.schemas[k] < e.num_schemas)
+                            ev.table[e.actions + 1u + custom.schemas[k]] = q;
+        }
+    }
+    if (lean.members == 0u)
+        return;
+    // the walks: graph-major the span from the first member to the last, from the first relation on with per-tuple
+    // targets (their entity_ref counts the graph's tuples before them); relation-major the members, and with per-tuple
+    // targets the relations with cells before them
+    lean.span_lo = R;
+    for (const LeanEvents& ev : lean.events)
+        for (const LeanEventRelation& rel : ev.relations)
+        {
+            lean.span_lo = std::min(lean.span_lo, rel.relation);
+            lean.span_hi = std::max(lean.span_hi, rel.relation + 1u);
+        }
+    const bool targets = lean.num_targets != 0u;
+    // the targets of a graph in one run: one entity role and target group, and between the first relation with targets
+    // and the last only relations with targets or without cells (the graph's tuples of its targets in a row)
+    if (targets)
+    {
+        u32 lo = R, hi = 0;
+        bool uniform = true;
+        for (u32 r = 0; r < R; ++r)
+        {
+            const LeanRelation& rel = lean.relations[r];
+            if (rel.cell == k_no_lean_cell || lean.cells[rel.cell].group == k_no_target_group)
+                continue;
+            const LeanCell& c = lean.cells[rel.cell];
+            if (lo == R)
+            {
+                lean.target_role = c.role;
+                lean.target_group = c.group;
+            }
+            uniform = uniform && c.role == lean.target_role && c.group == lean.target_group;
+            lo = std::min(lo, r);
+            hi = r + 1u;
+        }
+        for (u32 r = lo; r < hi && uniform; ++r)
+        {
+            const LeanRelation& rel = lean.relations[r];
+            uniform = rel.cell == k_no_lean_cell || lean.cells[rel.cell].group != k_no_target_group;
+        }
+        lean.target_run = uniform;
+    }
+    const auto step_of = [&](u32 r, LeanWalkStep::Kind kind)
+    {
+        const LeanRelation& rel = lean.relations[r];
+        LeanWalkStep step{kind, r, rel.arity, 0u, rel.stored, rel.operand, 0u, 0u, 0u};
+        if (kind == LeanWalkStep::Member)
+        {
+            const LeanCell& c = lean.cells[rel.cell];
+            step.index = rel.member;
+            step.target = c.group != k_no_target_group ? 1u : 0u;
+            step.role = c.role;
+            step.group = c.group;
+        }
+        return step;
+    };
+    for (u32 r = targets ? 0u : lean.span_lo; r < lean.span_hi; ++r)
+    {
+        LeanRelation& rel = lean.relations[r];
+        if (rel.member != k_no_lean_member)
+            lean.walk_graph.push_back(step_of(r, LeanWalkStep::Member));
+        else if (r < lean.span_lo)
+        {
+            if (rel.cell != k_no_lean_cell)
+                lean.walk_graph.push_back(step_of(r, LeanWalkStep::Before));
+        }
+        else if (rel.cell == k_no_lean_cell)
+            lean.walk_graph.push_back(step_of(r, LeanWalkStep::Empty));
+        else
+        {
+            rel.other = lean.span_others++;
+            LeanWalkStep step = step_of(r, LeanWalkStep::Other);
+            step.index = rel.other;
+            lean.walk_graph.push_back(step);
+        }
+    }
+    for (u32 r = 0; r < lean.span_hi; ++r)
+    {
+        const LeanRelation& rel = lean.relations[r];
+        if (rel.member != k_no_lean_member)
+            lean.walk_relation.push_back(step_of(r, LeanWalkStep::Member));
+        else if (targets && rel.cell != k_no_lean_cell)
+            lean.walk_relation.push_back(step_of(r, LeanWalkStep::Before));
+    }
+}
 }  // namespace
 
 // ------------------------------------------------------------------------------------------------ the program
@@ -1225,7 +1713,8 @@ std::shared_ptr<const LeanProgram> build_lean_program(const EncodingContext& con
         rel.kind = LeanKind::General;
         rel.stored = k_lean_derived;
         rel.cell = k_no_lean_cell;
-        rel.target = k_no_lean_target;
+        rel.member = k_no_lean_member;
+        rel.other = 0;
         bool same = true, everywhere = true;
         for (u32 instance = 0; instance < view.num_instances; ++instance)
         {
@@ -1268,7 +1757,13 @@ std::shared_ptr<const LeanProgram> build_lean_program(const EncodingContext& con
         else
             rel.stored = lean->num_kept++;
         if (lean->cells[rel.cell].group != k_no_target_group)
-            rel.target = lean->num_targets++;
+            ++lean->num_targets;
+        if (rel.kind == LeanKind::ItemLiterals || rel.kind == LeanKind::ItemActions)
+        {
+            rel.sweep32 = nullptr;  // a member of an event group (add_event_groups)
+            rel.sweep64 = nullptr;
+            continue;
+        }
         const LeanCell& first = lean->cells[rel.cell];
         const ShapeRoutines* shape =
             rel.kind == LeanKind::General ? find_shape(LeanKind::General, 0u, rel.arity, LeanObjects::Slots)
@@ -1277,6 +1772,7 @@ std::shared_ptr<const LeanProgram> build_lean_program(const EncodingContext& con
         rel.sweep32 = derived ? shape->derived32 : shape->sweep32;
         rel.sweep64 = derived ? shape->derived64 : shape->sweep64;
     }
+    add_event_groups(*lean, view, custom);
     // the call of one graph writes no target arrays: none for a schema with targets, even of relations without cells
     lean->single = lean->single && lean->num_targets == 0u && !schema.has_targets();
     // the cells whose counts the count pass keeps, per instance
@@ -1288,7 +1784,7 @@ std::shared_ptr<const LeanProgram> build_lean_program(const EncodingContext& con
         {
             LeanCell& c = lean->cells[i];
             c.stored = lean->relations[c.relation].stored;
-            if (c.stored != k_lean_derived)
+            if (c.stored != k_lean_derived && lean->relations[c.relation].member == k_no_lean_member)
                 lean->kept.push_back(i);
         }
     }
@@ -1298,7 +1794,11 @@ std::shared_ptr<const LeanProgram> build_lean_program(const EncodingContext& con
 
 // ------------------------------------------------------------------------------------------------ the passes
 
-void count_lean_range(const FlatPass& p, u32 t)
+namespace
+{
+/// The count pass of graphs `t`'s slice; Events: the program has event groups.
+template<bool Events>
+void count_lean_slice(const FlatPass& p, u32 t)
 {
     const auto [lo, hi] = ThreadPool::slice(p.graphs, t, p.members);
     const u64 slice = hi - lo;
@@ -1321,12 +1821,14 @@ void count_lean_range(const FlatPass& p, u32 t)
         m.lean_args.resize(slice);
     }
     const u32 num_targets = lean.num_targets;
-    const bool any_auxiliary = lean.auxiliary;
-    m.lean_ordinals.resize(u64{num_targets} * slice);
-    m.lean_target_ordinals.resize(u64{num_targets} * slice);
     m.lean_targets.assign(num_targets != 0u ? slice : 0u, 0u);
     m.lean_auxiliary.assign(lean.auxiliary ? slice : 0u, 0u);
     u8* graph_auxiliary = m.lean_auxiliary.data();
+    // the counts of the groups in one graph, per group its relations' and the entry of none (LeanEvents::counts),
+    // zero between graphs
+    m.lean_event_counts.assign(lean.members + lean.events.size(), 0u);
+    u32* event_counts = m.lean_event_counts.data();
+    const auto clear_event_counts = [&] { std::fill(m.lean_event_counts.begin(), m.lean_event_counts.end(), 0u); };
     const LeanBound bound(m);
     // the tuples of the relations over the inputs without counts: the same in every graph with a custom part
     u64 fixed_tuples = 0, fixed_args = 0;
@@ -1345,11 +1847,7 @@ void count_lean_range(const FlatPass& p, u32 t)
     u32* counts = m.lean_counts.data();
     u64* graph_tuples = p.relation_major ? nullptr : m.lean_tuples.data();
     u64* graph_args = p.relation_major ? nullptr : m.lean_args.data();
-    u64* ordinals = m.lean_ordinals.data();
-    u64* target_ordinals = m.lean_target_ordinals.data();
     u64* graph_targets = m.lean_targets.data();
-    const LeanRelation* relations = lean.relations.data();
-    const u32 R = p.R;
     const i32* task_ids = p.in.task_ids;
     const rl::StateBatchView states = p.in.states;
     const u32 instances = p.view.num_instances, width = states.words;
@@ -1382,11 +1880,34 @@ void count_lean_range(const FlatPass& p, u32 t)
             refuse_graph(m.bad_input, g);
             continue;
         }
+        // the event groups count their items; the first of each input checks them, before the others read them
+        bool valid = true;
+        for (const LeanEvents& ev : std::span(lean.events.data(), Events ? lean.events.size() : 0u))
+        {
+            const LeanEventInstance& e = ev.instances[instance];
+            const InputView& in = call.inputs[ev.input];
+            u32* n = event_counts + ev.counts;
+            if (ev.checks && in.count && (in.masks.pos || in.masks.neg || in.masks.derived_pos ||
+                                          in.masks.derived_neg || in.schema))
+                valid = count_items<true>(ev, e, in, v, g, n);
+            else if (e.num_masks != 0u || e.num_schemas != 0u)
+                count_items<false>(ev, e, in, v, g, n);
+            if (!valid)
+                break;
+        }
+        if (Events && !valid) [[unlikely]]
+        {
+            clear_event_counts();
+            refuse_graph(m.bad_input, g);
+            continue;
+        }
         const u64* atoms = states.row(g);
         const u64* derived = reads_derived[instance] ? p.derived_of(g, v) : nullptr;
         if (any_bit_from(atoms, v.words, v.fluent_slots) ||
             (derived && any_bit_from(derived, v.derived_words, v.derived_slots))) [[unlikely]]
         {
+            if constexpr (Events)
+                clear_event_counts();
             refuse_graph(m.bad_bits, g);
             continue;
         }
@@ -1422,18 +1943,34 @@ void count_lean_range(const FlatPass& p, u32 t)
                 gt += n;
                 ga += static_cast<u64>(n) * c.arity;
             }
-            // the graph has an auxiliary entity when a tuple refers to it
-            if (any_auxiliary) [[unlikely]]
-                for (u32 i = from; i < to; ++i)
-                {
-                    const LeanCell& c = cells[kept[i]];
-                    if (c.layout == LeanObjects::Auxiliary && counts[c.stored * slice + j] != 0u)
-                    {
-                        graph_auxiliary[j] = 1u;
-                        ++entities;
-                        break;
-                    }
-                }
+        }
+        // the event groups; the graph has an auxiliary entity when a tuple refers to it, and its targets follow its
+        // collections
+        bool auxiliary = false;
+        u64 graph_target = 0;
+        for (const LeanEvents& ev : std::span(lean.events.data(), Events ? lean.events.size() : 0u))
+        {
+            u32* group_counts = event_counts + ev.counts;
+            const u32 none = static_cast<u32>(ev.relations.size());
+            u64 group = 0;
+            for (u32 q = 0; q < none; ++q)
+            {
+                const LeanEventRelation& rel = ev.relations[q];
+                const u32 n = group_counts[q];
+                group_counts[q] = 0;
+                counts[rel.stored * slice + j] = n;
+                group += n;
+                ga += static_cast<u64>(n) * rel.arity;
+                auxiliary = auxiliary || (n != 0u && rel.auxiliary != 0u);
+            }
+            group_counts[none] = 0;
+            gt += group;
+            graph_target += ev.targets ? group : 0u;
+        }
+        if (Events && auxiliary)
+        {
+            graph_auxiliary[j] = 1u;
+            ++entities;
         }
         for (u32 k = 0; k < call.num_collections; ++k)
         {
@@ -1443,26 +1980,9 @@ void count_lean_range(const FlatPass& p, u32 t)
         }
         if (num_targets != 0u)
         {
-            // the per-tuple targets: per relation with targets, the graph's tuples and targets before its own (in
-            // relation order), and the graph's targets, entities after its collections'
-            u64 ordinal = 0, before = 0;
-            for (u32 r = 0; r < R; ++r)
-            {
-                const LeanRelation& rel = relations[r];
-                const u32 n = rel.cell == k_no_lean_cell        ? 0u
-                              : rel.stored != k_lean_derived ? counts[rel.stored * slice + j]
-                                                             : bound.items[rel.operand];
-                if (rel.target != k_no_lean_target)
-                {
-                    ordinals[rel.target * slice + j] = ordinal;
-                    target_ordinals[rel.target * slice + j] = before;
-                    before += n;
-                }
-                ordinal += n;
-            }
-            graph_targets[j] = before;
-            targets += before;
-            entities += before;
+            graph_targets[j] = graph_target;
+            targets += graph_target;
+            entities += graph_target;
         }
         if (graph_tuples)
         {
@@ -1500,6 +2020,67 @@ void count_lean_range(const FlatPass& p, u32 t)
         }
     }
 }
+}  // namespace
+
+void count_lean_range(const FlatPass& p, u32 t)
+{
+    if (p.lean->events.empty())
+        count_lean_slice<false>(p, t);
+    else
+        count_lean_slice<true>(p, t);
+}
+
+namespace
+{
+/// Writes the tuples of relation `rel` over the sweep's graphs.
+template<class I>
+void sweep_lean_relation(const LeanSweep& s, const LeanRelation& rel, const Member& m)
+{
+    // a relation over the items of an input without any in the call has no tuple
+    const bool none = rel.stored == k_lean_derived && rel.cell != k_no_lean_cell &&
+                      !s.call->inputs[rel.operand].count && m.lean_items[rel.operand] == 0u;
+    if constexpr (std::is_same_v<I, i32>)
+        (none ? &sweep_empty<i32> : rel.sweep32)(s, rel);
+    else
+        (none ? &sweep_empty<i64> : rel.sweep64)(s, rel);
+}
+
+/// The relations of a program with event groups: the members of the groups graph by graph, graph-major when the
+/// walk reaches the span of the groups (the relations of the span not in a group then take their first tuples from
+/// the walk), relation-major after the other relations.
+template<class I>
+[[gnu::noinline]] void fill_relations_and_events(const LeanSweep& s, Member& m, u64 slice)
+{
+    const LeanProgram& lean = *s.lean;
+    const bool relation_major = s.p->relation_major;
+    m.lean_event_next.resize(lean.members);
+    m.lean_event_target.resize(lean.members);
+    m.lean_other_tuple.resize(relation_major ? 0u : u64{lean.span_others} * slice);
+    m.lean_other_arg.resize(relation_major ? 0u : u64{lean.span_others} * slice);
+    const EventCursors cursors{m.lean_event_next.data(), m.lean_event_target.data(), m.lean_other_tuple.data(),
+                               m.lean_other_arg.data()};
+    LeanSweep spanned = s;  // graph-major, a relation of the span not in a group: its first tuples from the walk
+    for (const LeanRelation& rel : lean.relations)
+    {
+        const LeanSweep* sweep = &s;
+        if (!relation_major && rel.relation >= lean.span_lo && rel.relation < lean.span_hi)
+        {
+            if (rel.relation == lean.span_lo)
+                fill_events<I, false>(s, cursors);
+            if (rel.member != k_no_lean_member || rel.cell == k_no_lean_cell)
+                continue;
+            spanned.next_tuple = m.lean_other_tuple.data() + u64{rel.other} * slice;
+            spanned.next_arg = m.lean_other_arg.data() + u64{rel.other} * slice;
+            sweep = &spanned;
+        }
+        else if (rel.member != k_no_lean_member)
+            continue;
+        sweep_lean_relation<I>(*sweep, rel, m);
+    }
+    if (relation_major)
+        fill_events<I, true>(s, cursors);
+}
+}  // namespace
 
 template<class I>
 void fill_lean_range(const FlatPass& p, const FlatBuffers& b, const CollectionOut<I>* collections, u32 t)
@@ -1634,7 +2215,7 @@ void fill_lean_range(const FlatPass& p, const FlatBuffers& b, const CollectionOu
         fill_graphs.template operator()<true>();
     else
         fill_graphs.template operator()<false>();
-    // the relations, one at a time over the graphs
+    // the relations, one at a time over the graphs, and the members of the event groups graph by graph
     m.run_tuples = m.start_tuples;
     m.run_args = m.start_args;
     const LeanSweep s{&p,
@@ -1664,24 +2245,19 @@ void fill_lean_range(const FlatPass& p, const FlatBuffers& b, const CollectionOu
                       num_collections,
                       m.lean_counts.data(),
                       m.lean_items.data(),
-                      m.lean_ordinals.data(),
-                      m.lean_target_ordinals.data(),
                       m.lean_target_entity.data(),
                       m.lean_target_at.data(),
                       entity_role,
                       entity_ref,
                       b.target_entity,
                       b.target_group};
-    for (const LeanRelation& rel : lean.relations)
+    if (lean.members != 0u)
     {
-        // a relation over the items of an input without any in the call has no tuple
-        const bool none = rel.stored == k_lean_derived && rel.cell != k_no_lean_cell &&
-                          !call.inputs[rel.operand].count && m.lean_items[rel.operand] == 0u;
-        if constexpr (std::is_same_v<I, i32>)
-            (none ? &sweep_empty<i32> : rel.sweep32)(s, rel);
-        else
-            (none ? &sweep_empty<i64> : rel.sweep64)(s, rel);
+        fill_relations_and_events<I>(s, m, slice);
+        return;
     }
+    for (const LeanRelation& rel : lean.relations)
+        sweep_lean_relation<I>(s, rel, m);
 }
 
 template void fill_lean_range<i32>(const FlatPass&, const FlatBuffers&, const CollectionOut<i32>*, u32);

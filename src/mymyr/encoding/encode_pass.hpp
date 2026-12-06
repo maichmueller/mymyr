@@ -174,15 +174,17 @@ struct alignas(k_cache_line) Member
     std::vector<u32> lean_counts;
     std::vector<u64> lean_tuples, lean_args;
     std::vector<u64> lean_item_sums;
-    // per relation with per-tuple targets over the slice's graphs, the graph's tuples and targets before its own
-    // (LeanRelation::target), and the targets of each graph
-    std::vector<u64> lean_ordinals, lean_target_ordinals;
+    // the targets of each graph, and the counts of one graph's event group (LeanProgram::events)
     std::vector<u64> lean_targets;
+    std::vector<u32> lean_event_counts;
     std::vector<u8> lean_auxiliary;  // [slice] whether each graph has the auxiliary entity
     // the fill: the first entity of each graph and of each of its collections, the next tuple and argument of each
     // graph (graph-major), and the entity and position of each graph's first target
     std::vector<u64> lean_entity, lean_collection_base, lean_next_tuple, lean_next_arg;
     std::vector<u64> lean_target_entity, lean_target_at;
+    // the fill of the event groups (EventCursors): per member its next argument and next target, per other relation
+    // of the span its first tuple and argument in each graph
+    std::vector<u64> lean_event_next, lean_event_target, lean_other_tuple, lean_other_arg;
 };
 }  // namespace detail
 
