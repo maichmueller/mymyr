@@ -992,6 +992,66 @@ TEST(EncodingRelations, OneScratchServesTheCallsOfEverySchemaKindInAnyOrder)
         }
 }
 
+TEST(EncodingRelations, AnEncodeBetweenCountAndFillTakesTheCountWhateverItsInput)
+{
+    // fill() writes the count of the count() just before it on the scratch; an encode in between, of the same input
+    // or another, in any call form, leaves the scratch without a count
+    const auto table = eight_blocks();
+    const Worked def = worked_definition();
+    const auto encoder = FlatEncoder::create(table, def.spec);
+    WorkedRows w;
+    make_worked_rows(*table, w, false);
+    OneRow a, b;
+    make_one_row(w, 0, false, a);
+    make_one_row(w, 2, false, b);
+    const EncodeInput rows = input_of(w);
+    const BatchShape room{4, 64, 128, 0, 0, 0};
+    const std::vector<u64> steps{12};
+    ThreadPool pool(1);
+    for (const EncodeInput* in : std::initializer_list<const EncodeInput*>{&a.in, &rows})
+    {
+        const auto expected = encoder->encode(*in);
+        const std::vector<std::pair<std::string, std::function<void(EncodeScratch&)>>> between{
+            {"encode of the same input", [&](EncodeScratch& s) { (void)encoder->encode(*in, pool, s); }},
+            {"encode of another input", [&](EncodeScratch& s) { (void)encoder->encode(b.in, pool, s); }},
+            {"encode_capacity",
+             [&](EncodeScratch& s)
+             {
+                 FlatSizes sizes;
+                 (void)encoder->encode_capacity(*in, room, pool, s, sizes, nullptr, nullptr, steps);
+             }},
+            {"encode_into",
+             [&](EncodeScratch& s)
+             {
+                 FlatSizes sizes;
+                 Arrays into(*encoder->encode_capacity(*in, room, pool, s, sizes, nullptr, nullptr, steps));
+                 (void)encoder->encode_into(*in, room, into.out, pool, s, nullptr, nullptr, steps);
+             }},
+            {"refused encode",
+             [&](EncodeScratch& s)
+             {
+                 EncodeInput wrong = *in;
+                 wrong.num_inputs = 2;
+                 EXPECT_THROW((void)encoder->encode(wrong, pool, s), std::invalid_argument);
+             }},
+        };
+        for (const auto& [name, call] : between)
+        {
+            SCOPED_TRACE(std::to_string(in->states.rows) + " rows, " + name);
+            EncodeScratch scratch;
+            const FlatSizes sizes = encoder->count(*in, pool, scratch);
+            call(scratch);
+            Arrays out(*expected);
+            expect_refused([&] { encoder->fill(*in, sizes, out.out, pool, scratch); },
+                           "fill needs the scratch and the sizes of count() on the same input");
+            // counted again, the fill writes the batch
+            EXPECT_EQ(encoder->count(*in, pool, scratch).args, sizes.args);
+            encoder->fill(*in, sizes, out.out, pool, scratch);
+            out.expect_bytes_of(*expected, name);
+        }
+    }
+}
+
 /// Adds an optional sequence `zz_opt` (the last input) to `spec`, whose collection `zz_c` exports a field.
 void add_optional_sequence(EncodingSpec& spec)
 {
