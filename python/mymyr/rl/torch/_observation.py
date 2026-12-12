@@ -197,6 +197,10 @@ class Observer:
         # the encoders with relation definitions encode through mymyr::encode_flat_v2 with the providers' arrays (on a
         # device, and on the CPU under torch.compile), at fixed shapes: what a traced call needs is made here
         self.custom = [bool(e.custom) for e in encoders]
+        # the inputs of each domain's definition: its rows are encoded with these of the providers' arrays
+        from mymyr.rl._inputs import _input_records
+
+        self._declared = [frozenset(_input_records(e.spec)) for e in encoders]
         self._env = weakref.ref(env) if any(self.custom) else None  # warm() encodes with its providers
         if any(self.custom) and self.capacities is not None:
             from mymyr.encoding import _call
@@ -420,6 +424,10 @@ class Observer:
         starts = counts.cumsum(0) - counts
         return index, starts[domain] + index, counts
 
+    def _domain_inputs(self, k: int, inputs: dict) -> dict:
+        """The arrays of the inputs that domain k's definition declares."""
+        return {name: value for name, value in inputs.items() if name in self._declared[k]}
+
     def _encode_suite_device(self, states: Tensor, task_ids: Tensor, goals: Optional[tuple],
                              inputs: Optional[dict] = None) -> tuple[SuiteObservation, Any]:
         if torch.compiler.is_compiling():
@@ -453,7 +461,7 @@ class Observer:
                 ids_k = torch.where(mask, self._rows_ids[idx], 0)
                 goals_k = None if goals is None or not self.goals[k] else tuple(g[idx] for g in self._rows_goals)
                 order = torch.empty_like(position).index_copy_(0, position, torch.arange(n, device=self.device))
-                part = None if not inputs else take_rows(inputs, order[idx])
+                part = None if not inputs else take_rows(self._domain_inputs(k, inputs), order[idx])
                 batch, rows_k = self._encode_call(k, states_k, ids_k, goals_k, part, live=live)
                 batches.append(batch)
                 rows.append(rows_k)
@@ -500,7 +508,7 @@ class Observer:
             if inputs:
                 from mymyr.rl._inputs import take_rows
 
-                part = take_rows(inputs, taken)
+                part = take_rows(self._domain_inputs(k, inputs), taken)
             batch, actions = self._encode(k, states[taken], local[taken].contiguous(), g, part)
             batches.append(batch)
             if actions is not None:

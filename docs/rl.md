@@ -1333,7 +1333,8 @@ environment refuses to start without one), and a handle of another definition is
 state per environment, update it with fixed array operations at every reset and step (no callback per fact or step)
 and give the encoder ready arrays; `Observation.inputs` and `StepResult.inputs` / `final_inputs` (JAX:
 `info["final_inputs"]`) hold them as `{input name: arrays}`, so a replay buffer can store them and an offline call
-can pass the same arrays explicitly. `env.input_attachments` lists the resolved attachments (`rl.Attachment`: the
+can pass the same arrays explicitly (an encode call takes them by input name, a recorder's `rl.Trace` as it is, on
+the host and on a device). `env.input_attachments` lists the resolved attachments (`rl.Attachment`: the
 row mapping `"env"`, the task mapping `"row"`, the dtypes, the device and the time of observation).
 
 - **`rl.PreviousObservation()`** (a `state_words` input): each environment's previous observed state words on its
@@ -1363,7 +1364,9 @@ row mapping `"env"`, the task mapping `"row"`, the dtypes, the device and the ti
   environment. The torch and host environments read `value` at every observation: the producer writes into it in
   place before each step (on a device on the environments' stream, so the encoding depends on it in stream order and
   captures with it). The JAX environment is functional and takes them with each call (`inputs=` of `reset`,
-  `reset_where`, `step` and `observation`; attach `ExternalInput()` without arrays).
+  `reset_where`, `step` and `observation`; attach `ExternalInput()` without arrays), keyed by the input's handle (of
+  the observation encoder's definition) or its name; a key of another definition, of an input without an external
+  provider or of no input, and two keys of one input, are refused.
 
 On the in-place torch environment the providers' buffers are registered with the environment, and the step itself
 updates them: after the step's own work (on the CPU one loop over the rows; on a GPU one more kernel on its stream) it
@@ -1373,8 +1376,9 @@ words), starts the reset rows over and stages the reached rows for the next step
 views, the reached states and their old tasks; the next observation from the live buffers on its own task. Nothing
 synchronizes with the host and every buffer keeps its address, so `capture`, `torch.cuda.graph` and `torch.compile`
 record the updates with the step and a replay equals the eager steps byte for byte. `StepResult.final_inputs`, like
-`inputs`, is owned with `copy=True`; with `copy=False` the environment lends its buffers until the next step, reset or
-refresh.
+`inputs`, is owned with `copy=True`, an external input's arrays too (cloned through their tuples, lists and dicts);
+with `copy=False` the environment lends its buffers until the next step, reset or refresh, and the external arrays
+are the caller's.
 
 In JAX the staged pre-step columns, previous words, rings, heads, counts and clocks are array leaves of
 `EnvState.inputs` (`rl.jax.InputState`). The step's own FFI call updates them in place, as operands with aliased
@@ -1390,16 +1394,20 @@ the call; inside `lax.scan` the carry is updated in place. An environment record
 (`TransitionRecorder.bytes_per_env`); the environment adds 4 for the task its providers' state is numbered by,
 `8 * words` for the previous words (with a `PreviousObservation` or a recorder of words or effects) and 4 for the
 pre-step step counter (with a timestamp field).
-`rl.bytes_per_env(attachments, words, label_width)` gives the total; external arrays are the caller's. A torch
-environment keeps in addition the staged pre-step words, the final observation's previous words and ring
-counters and an age column in place of an unread clock column; a JAX environment's `InputState` keeps the staged
-pre-step words beside the previous words and the age column in place of an unread clock column.
-`env.input_bytes_per_env` reports the bytes an environment keeps. Without providers an environment keeps nothing and its step does no extra work.
+`rl.bytes_per_env(attachments, words, label_width)` gives the total; external arrays are the caller's. The
+providers of an environment allocate more than this state: `rl.HostInputs` keeps the current words (that a step
+takes the previous ones from) beside the previous words; a torch environment the staged pre-step words, the final
+observation's previous words and ring counters and an age column in place of an unread clock column; a JAX
+environment's `InputState` the staged pre-step words beside the previous words and the age column in place of an
+unread clock column. `HostInputs.nbytes_per_env` and `env.input_bytes_per_env` report the bytes allocated per
+environment. Without providers an environment keeps nothing and its step does no extra work.
 
 **Where the observation is encoded.** The observation encoder reads the providers' arrays wherever the environment
 encodes it: on the CPU; on a device, eagerly, under `torch.compile(fullgraph=True)` and captured by `env.capture` or
 `torch.cuda.graph`; in JAX under `jit`, `lax.scan` and `vmap`; and over a suite with an encoder per domain (each of
-its own definition), where each domain's rows are encoded with their own arrays. With `obs_capacities` the torch
+its own definition), where each domain's rows are encoded with their own arrays of the inputs its definition
+declares. Definitions that declare an input of one name share its provider, so they declare it alike (its kind,
+fields and arity; their windows may differ), and the input is required when any of them requires it. With `obs_capacities` the torch
 environment encodes on a device (and on the CPU under `torch.compile`) through the op `mymyr::encode_flat_v2`, the
 providers' tensors among its operands, and a suite's domains as the live rows of their calls; the JAX environment
 through the target `mymyr_encode_flat_v2` (see [the call of a relation
@@ -1431,14 +1439,14 @@ for t in range(3):
 ring = inputs.arrays()["trace"]
 assert ring.count.tolist() == [3, 3, 0, 3]
 assert ring.logical(ring.fields["age"])[0, :3].tolist() == [3, 2, 1]
-assert inputs.nbytes_per_env == rl.bytes_per_env(inputs.attachments, walk.words, pool.label_width)
+# the providers' state, and the current words a step takes the previous ones from
+assert inputs.nbytes_per_env == rl.bytes_per_env(inputs.attachments, walk.words, pool.label_width) + 8 * walk.words
 
-# the encoder reads the ring as a SequenceRing, like the plain arrays of the window, oldest first
+# the encoder reads the recorder's ring like the plain arrays of the window, oldest first
 encoder = encoding.FlatRelationEncoder(walk, spec=spec)
 rows, task_ids = np.asarray(batch.states)[:, : walk.words], np.asarray(batch.task_ids)
 words = inputs.arrays()["previous"]
-from_ring = encoder.encode(rows, task_ids, inputs={
-    previous: words, trace: encoding.SequenceRing(ring.count, ring.head, **ring.fields)})
+from_ring = encoder.encode(rows, task_ids, inputs=inputs.arrays())
 plain = encoder.encode(rows, task_ids, inputs={
     previous: words, trace: {"count": ring.count, "age": ring.logical(ring.fields["age"])}})
 windows = from_ring.collection(step).decode()

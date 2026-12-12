@@ -1723,12 +1723,16 @@ void run_on_pool(PyFlatEncoder& self, u32 threads, PoolArg pool_in, Work&& work)
     work(held ? *held->pool : *own);
 }
 
-/// Whether `value` is a mymyr.encoding.SequenceRing (a sequence input in the ring layout).
+/// Whether `value` is a sequence input in the ring layout: a mymyr.encoding.SequenceRing, or an object with its count,
+/// head and dict of fields (a recorder's mymyr.rl.Trace).
 bool is_sequence_ring(nb::handle value)
 {
     static const nb::handle ring =
         nb::object(nb::module_::import_("mymyr.encoding._spec").attr("SequenceRing")).release();
-    return PyObject_IsInstance(value.ptr(), ring.ptr()) == 1;
+    if (PyObject_IsInstance(value.ptr(), ring.ptr()) == 1)
+        return true;
+    return nb::hasattr(value, "count") && nb::hasattr(value, "head") && nb::hasattr(value, "fields") &&
+           nb::isinstance<nb::dict>(value.attr("fields"));
 }
 
 /// The arrays of input `k` of the definition (`input`) from its value in encode's `inputs`, into rows.spec_inputs[k].

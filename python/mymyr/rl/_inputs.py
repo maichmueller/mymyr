@@ -214,6 +214,12 @@ def _input_records(spec: Any) -> dict[str, dict]:
     return {record["name"]: record for record in spec.to_dict()["inputs"]}
 
 
+def _contract(record: dict) -> dict:
+    """What the arrays of an input are: the record without its name, requiredness and window (a provider serves the
+    declarations of one contract, whatever window each of them reads)."""
+    return {key: value for key, value in record.items() if key not in ("name", "optional", "keep_last")}
+
+
 def _dtypes(record: dict, provider: Any, words_dtype: str) -> tuple:
     """The arrays of an input and their dtypes: the operands of its call (``<input>.<field>.pos`` ... of signed
     masks, ``<input>.<field>.schema`` and ``.binding`` of tagged bindings; a recorder gives no derived masks), then a
@@ -247,9 +253,14 @@ def attach(inputs: Optional[Mapping[Any, Any]], encoders: Optional[list], *, dev
     """Resolves ``inputs`` ({input handle: provider}) against the definitions of ``encoders`` (one per domain; None:
     the handles' own definition) into attachments sorted by input name.
 
+    The definitions of several domains may declare an input of one name: one provider serves them when they declare
+    it alike (its kind, fields and their types, arity and dtype; the windows may differ), and the input is required
+    when any of them requires it.
+
     Raises TypeError for a key that is no input handle or a value that is no provider, and ValueError for a handle of
-    another definition, a provider of another input kind, a recorder whose fields do not cover the sequence's fields
-    exactly, and, given encoders, a required input of their definitions without a provider."""
+    another definition, an input that the definitions declare differently, a provider of another input kind, a
+    recorder whose fields do not cover the sequence's fields exactly, and, given encoders, a required input of their
+    definitions without a provider."""
     inputs = {} if inputs is None else inputs
     if not isinstance(inputs, Mapping):
         raise TypeError("mymyr: obs_inputs must be a dict {input handle: provider}")
@@ -258,12 +269,19 @@ def attach(inputs: Optional[Mapping[Any, Any]], encoders: Optional[list], *, dev
     specs = [] if not encoders else [e.spec for e in encoders]
     fingerprints = {s.fingerprint for s in specs}
     declared: dict[str, dict] = {}
+    required: set[str] = set()
     for spec in specs:
         for name, record in _input_records(spec).items():
             other = declared.setdefault(name, record)
             if other["kind"] != record["kind"]:
                 raise ValueError(f"mymyr: the input '{name}' is a {other['kind']} in one domain's definition and a "
                                  f"{record['kind']} in another")
+            if _contract(other) != _contract(record):
+                raise ValueError(f"mymyr: the input '{name}' is declared differently in the definitions of two domains "
+                                 f"({_contract(other)} and {_contract(record)}): one provider cannot serve both "
+                                 "(give the inputs other names)")
+            if not record["optional"]:
+                required.add(name)
     out: dict[str, Attachment] = {}
     own = None
     for handle, provider in inputs.items():
@@ -301,14 +319,26 @@ def attach(inputs: Optional[Mapping[Any, Any]], encoders: Optional[list], *, dev
                     allowed = [c for c, t in ITEM_COLUMNS.items() if t == types[field]] or list(FIELD_COLUMNS)
                     raise ValueError(f"mymyr: the field '{field}' of the sequence '{name}' is {types[field]}: a "
                                      f"recorder gives it {' or '.join(repr(c) for c in allowed)}, not {column!r}")
-        out[name] = Attachment(name, kind, provider, bool(record["optional"]), record, "env", "row",
+        optional = name not in required if specs else bool(record["optional"])
+        out[name] = Attachment(name, kind, provider, optional, record, "env", "row",
                                _dtypes(record, provider, words_dtype), device, _TIME[type(provider)])
-    for name, record in declared.items():
-        if not record["optional"] and name not in out:
+    for name in declared:
+        if name in required and name not in out:
             raise ValueError(f"mymyr: the required input '{name}' of the observation encoder's definition has no "
                              "provider: attach one with obs_inputs={handle: provider} (PreviousObservation, "
                              "TransitionRecorder or ExternalInput)")
     return tuple(out[name] for name in sorted(out))
+
+
+def domain_inputs(attachments: tuple[Attachment, ...], encoders: list) -> tuple[tuple[str, ...], ...]:
+    """Per encoder (one per domain) the names of the attached inputs its definition declares: the inputs its rows
+    are encoded with."""
+    names = [a.name for a in attachments]
+    out = []
+    for encoder in encoders:
+        declared = _input_records(encoder.spec)
+        out.append(tuple(name for name in names if name in declared))
+    return tuple(out)
 
 
 def bytes_per_env(attachments: tuple[Attachment, ...], words: int, label_width: int) -> int:
@@ -455,13 +485,15 @@ class HostInputs:
         self.label_width = int(label_width)
         self.autoreset = bool(autoreset)
         self.task = np.full(n, -1, np.int32)
-        self.current = np.zeros((n, self.words), np.uint64)
-        self.steps = np.zeros(n, np.int32)
         recorders = [a for a in attachments if isinstance(a.provider, TransitionRecorder)]
-        self.previous = None
+        # the previous words, and the current ones a step takes them from, when a provider reads them
+        self.previous = self.current = None
         if any(isinstance(a.provider, PreviousObservation) for a in attachments) or any(
                 a.provider.words or a.provider.effects for a in recorders):
             self.previous = np.zeros((n, self.words), np.uint64)
+            self.current = np.zeros((n, self.words), np.uint64)
+        # the episode step counter of the current observation, when a recorder stamps its items with it
+        self.steps = np.zeros(n, np.int32) if any(a.provider.timestamp for a in recorders) else None
         self.rings = {a.name: _HostRing(a.provider, n, self.words, self.label_width) for a in recorders}
         for a in attachments:
             if isinstance(a.provider, ExternalInput):
@@ -469,8 +501,13 @@ class HostInputs:
 
     @property
     def nbytes_per_env(self) -> int:
-        """The providers' bytes per environment (:func:`bytes_per_env`)."""
-        return bytes_per_env(self.attachments, self.words, self.label_width)
+        """The bytes these providers allocate per environment: the state :func:`bytes_per_env` counts and, beside
+        the previous words, the current ones a step takes them from."""
+        arrays = [self.task, self.current, self.previous, self.steps]
+        for ring in self.rings.values():
+            arrays += [ring.count, ring.head, ring.executed, ring.clock, ring.timestamp, ring.words, ring.schema,
+                       ring.binding, ring.added, ring.removed]
+        return sum(a.nbytes for a in arrays if a is not None) // max(self.num_envs, 1)
 
     def _rows(self, batch: Any) -> tuple[np.ndarray, np.ndarray]:
         ids = np.asarray(batch.env_ids, np.int64)
@@ -486,13 +523,14 @@ class HostInputs:
         self._start(ids, words, np.asarray(batch.task_ids), np.asarray(batch.steps))
 
     def _start(self, ids: np.ndarray, words: np.ndarray, task_ids: np.ndarray, steps: np.ndarray) -> None:
-        self.current[ids] = words
         if self.previous is not None:
+            self.current[ids] = words
             self.previous[ids] = words
         for ring in self.rings.values():
             ring.clear(ids)
         self.task[ids] = task_ids
-        self.steps[ids] = steps
+        if self.steps is not None:
+            self.steps[ids] = steps
 
     def step(self, batch: Any) -> dict[str, Any]:
         """Takes a step's batch and returns the inputs of its final observations (the reached states before the
@@ -500,20 +538,25 @@ class HostInputs:
         if not batch.stepped:
             raise ValueError("mymyr: HostInputs.step takes a step's batch (use reset for a reset's)")
         ids, words = self._rows(batch)
-        pre = self.current[ids]
-        post = np.zeros_like(words)
-        w = min(int(batch.words), self.words)
-        post[:, :w] = np.asarray(batch.final_states)[:, :w]  # the reached states before the autoreset
+        pre = None if self.current is None else self.current[ids]
+        post = None
+        if pre is not None:
+            post = np.zeros_like(words)
+            w = min(int(batch.words), self.words)
+            post[:, :w] = np.asarray(batch.final_states)[:, :w]  # the reached states before the autoreset
         schema = np.asarray(batch.schema)
         moved = schema >= 0
+        pre_steps = None if self.steps is None else self.steps[ids]
         for ring in self.rings.values():
-            ring.append(ids, moved, pre, post, self.steps[ids], schema, np.asarray(batch.binding))
+            ring.append(ids, moved, pre, post, pre_steps, schema, np.asarray(batch.binding))
         if self.previous is not None:
             self.previous[ids] = pre
         final = self.arrays(ids)
         task_ids, steps = np.asarray(batch.task_ids), np.asarray(batch.steps)
-        self.current[ids] = words
-        self.steps[ids] = steps
+        if self.current is not None:
+            self.current[ids] = words
+        if self.steps is not None:
+            self.steps[ids] = steps
         self.task[ids] = task_ids
         if self.autoreset:
             done = np.asarray(batch.terminated) | np.asarray(batch.truncated)
@@ -567,18 +610,11 @@ def take_rows(inputs: Mapping[str, Any], rows: Any) -> dict[str, Any]:
 
 
 def encoder_inputs(encoder: Any, inputs: Mapping[str, Any]) -> dict[Any, Any]:
-    """``inputs`` ({input name: arrays}, as the providers give them) in the form an encode call of ``encoder`` takes:
-    keyed by the input handles of its definition; a recorder's Trace as a ``mymyr.encoding.SequenceRing`` of its
-    count, head and fields (the encoder reads the logical window, oldest first)."""
-    from mymyr.encoding import SequenceRing
-
+    """``inputs`` ({input name: arrays}, as the providers give them) keyed by the input handles of ``encoder``'s
+    definition (an encode call reads a recorder's Trace as it reads a ``SequenceRing``, the logical window oldest
+    first)."""
     spec = encoder.spec
-    out: dict[Any, Any] = {}
-    for name, value in inputs.items():
-        if isinstance(value, Trace):
-            value = SequenceRing(value.count, value.head, **value.fields)
-        out[spec.input[name]] = value
-    return out
+    return {spec.input[name]: value for name, value in inputs.items()}
 
 
 def probe_inputs(attachments: tuple[Attachment, ...], words: np.ndarray) -> dict[str, Any]:

@@ -121,7 +121,8 @@ def assert_suite(suite, encoders, obs, states, task_ids, inputs, words):
     for d, encoder in enumerate(encoders):
         rows = np.flatnonzero(domain == d)
         assert obs.batches[d].num_graphs == len(rows)
-        part = {name: _rows(value, rows) for name, value in host.items()}
+        declared = {record["name"] for record in encoder.spec.to_dict()["inputs"]}
+        part = {name: _rows(value, rows) for name, value in host.items() if name in declared}
         want = executor(encoder, words64(states, words)[rows], local[rows], part, suite.tables[d].words)
         assert_exact(obs.batches[d], want, d)
 
@@ -278,6 +279,63 @@ def test_device_suite_observations_encode_each_domains_inputs(suite, captured):
                     assert got[key].tobytes() == value.tobytes(), (k, d, key)
 
 
+@pytest.mark.parametrize("dev", ["cpu", "cuda"])
+def test_rollout_inputs_encode_offline_as_they_are(table, dev):
+    """The inputs of a torch rollout (the recorder's Trace by input name) go to an ordinary encode call as they are,
+    on the environments' device and copied to the host, and give the CPU executor's batch of the same window."""
+    torch, rt = torch_or_skip(dev)
+    n = 6
+    spec, providers = definition(capacity=3)
+    encoder = encoding.FlatRelationEncoder(table, spec=spec)
+    env = rt.BatchedEnv(table, n, device=torch_device(torch, dev), seed=16, sampler=None, max_steps=5,
+                        obs_inputs=providers, task_ids=np.arange(n, dtype=np.int32) % len(table))
+    rng = np.random.default_rng(16)
+    items = 0
+    for t in range(8):
+        r = env.step(torch.as_tensor(rng.integers(-1, 6, n), device=env.device))
+        assert isinstance(r.inputs["trace"], rl.Trace)
+        want = executor(encoder, r.states, r.task_ids, r.inputs, env.words)
+        host = encoder.encode(words64(r.states, env.words), on_host(r.task_ids), inputs=on_host(r.inputs))
+        assert_exact(host, want, t)
+        if dev == "cuda":
+            assert_exact(encoder.encode(r.states[:, : env.words], r.task_ids, inputs=r.inputs), want, t)
+        items += sum(len(graph["entity"]) for graph in want.collection("step").decode())
+    assert items
+
+
+def split_encoders(suite):
+    """A definition per domain with inputs of its own (the rollout domain's previous words, gripper's trace) and the
+    providers of both."""
+    from test_rl_inputs import gripper_trace, rollout_previous
+
+    a, b = rollout_previous(), gripper_trace()
+    encoders = [encoding.FlatRelationEncoder(suite.tables[0], spec=a),
+                encoding.FlatRelationEncoder(suite.tables[1], spec=b)]
+    providers = {a.input["previous"]: rl.PreviousObservation(),
+                 b.input["trace"]: rl.TransitionRecorder(3, fields={"age": "age"})}
+    return encoders, providers
+
+
+SPLIT_CAPS = [{"entities": 256, "args": 2048}, CAPS]
+
+
+@pytest.mark.parametrize("capacities", [False, True], ids=["exact", "capacities"])
+@pytest.mark.parametrize("dev", ["cpu", "cuda"])
+def test_torch_suite_observations_of_definitions_with_inputs_of_their_own(suite, dev, capacities):
+    """Each domain's rows are encoded with the inputs its definition declares, the other domain's providers left out."""
+    torch, rt = torch_or_skip(dev)
+    n = 10
+    encoders, providers = split_encoders(suite)
+    ids = np.random.default_rng(13).integers(0, len(suite), n).astype(np.int32)
+    env = rt.BatchedEnv(suite, n, device=torch_device(torch, dev), seed=13, max_steps=4, observation=encoders,
+                        obs_inputs=providers, obs_capacities=SPLIT_CAPS if capacities else None, task_ids=ids)
+    next_ids = torch.as_tensor(np.random.default_rng(14).integers(0, len(suite), n).astype(np.int32),
+                               device=env.device)
+    for _ in range(6):
+        r = env.step(next_task_ids=next_ids)
+        assert_suite(suite, encoders, r.obs, r.states, r.task_ids, r.inputs, env.words)
+
+
 # ------------------------------------------------------------------------------------------------ jax
 
 
@@ -395,6 +453,59 @@ def test_jax_suite_observations_encode_each_domains_inputs(suite, dev, capacitie
     for t in range(6):
         state, obs, *_ = step(jax.random.key(t), state)
         assert_suite(suite, encoders, obs.encoding, obs.state, obs.task_id, obs.inputs, env.words)
+
+
+@pytest.mark.parametrize("capacities", [False, True], ids=["exact", "capacities"])
+@pytest.mark.parametrize("dev", jax_devices())
+def test_jax_suite_observations_of_definitions_with_inputs_of_their_own(suite, dev, capacities):
+    jax, rj = jax_or_skip(dev)
+    n = 10
+    encoders, providers = split_encoders(suite)
+    ids = np.random.default_rng(15).integers(0, len(suite), n).astype(np.int32)
+    env = rj.Env(suite, device=dev, max_steps=4, observation=encoders, obs_inputs=providers,
+                 obs_capacities=SPLIT_CAPS if capacities else None)
+    state, obs = env.reset(jax.random.key(15), ids)
+    assert_suite(suite, encoders, obs.encoding, obs.state, obs.task_id, obs.inputs, env.words)
+    step = jax.jit(env.step) if capacities else env.step
+    for t in range(5):
+        state, obs, *_ = step(jax.random.key(t), state)
+        assert_suite(suite, encoders, obs.encoding, obs.state, obs.task_id, obs.inputs, env.words)
+
+
+@pytest.mark.parametrize("dev", jax_devices())
+def test_jax_external_inputs_are_resolved_against_the_attached_ones(table, dev):
+    """A call's external arrays are keyed by the attached input's handle (of the environment's definition) or its
+    name: a handle of another definition or of another kind, an input without an external provider, an unknown name
+    and two keys of one input are refused."""
+    jax, rj = jax_or_skip(dev)
+    import jax.numpy as jnp
+
+    n = 4
+    spec, providers = definition(capacity=3, external=True)
+    candidates = spec.input["candidates"]
+    providers[candidates] = rl.ExternalInput()
+    encoder = encoding.FlatRelationEncoder(table, spec=spec)
+    env = rj.Env(table, device=dev, sampler=None, max_steps=6, observation=encoder, obs_inputs=providers)
+    given = (jnp.ones(n, jnp.int32), jnp.zeros((n, 2, 1), jnp.int32))
+    ids = jnp.arange(n, dtype=jnp.int32) % len(table)
+    for key in (candidates, "candidates"):
+        state, obs = env.reset(jax.random.key(1), ids, inputs={key: given})
+        assert obs.inputs["candidates"] is given and obs.encoding.num_graphs == n
+    other, _ = definition(capacity=3, keep_last=3, external=True)
+    kinds = encoding.EncodingSpec()
+    rows = kinds.input.sequence("rows", keep_last=2)
+    collection = kinds.entities("candidates", each=rows, ref=rows.source_index)
+    refused = (({other.input["candidates"]: given}, "belongs to another definition"),
+               ({collection: given}, "keys are input handles"),
+               ({"previous": given}, "the input 'previous' has no external provider"),
+               ({spec.input["previous"]: given}, "the input 'previous' has no external provider"),
+               ({"nope": given}, "no input 'nope'"),
+               ({"candidates": given, candidates: given}, "two arrays for the input 'candidates'"))
+    for inputs, message in refused:
+        with pytest.raises((TypeError, ValueError), match=message):
+            env.reset(jax.random.key(1), ids, inputs=inputs)
+        with pytest.raises((TypeError, ValueError), match=message):
+            env.step(jax.random.key(2), state, inputs=inputs)
 
 
 # ------------------------------------------------------------------------------------------------ the worked example

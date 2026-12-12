@@ -16,7 +16,7 @@ import pytest
 
 import mymyr
 from mymyr import rl
-from mymyr.encoding import DeviceCollator, EncodingSpec, FlatRelationEncoder, SequenceRing, collate
+from mymyr.encoding import DeviceCollator, EncodingSpec, EventNames, FlatRelationEncoder, SequenceRing, collate
 
 from conftest import cuda_graph, walk
 from test_encoding_cuda import gpu, same_batch, to_device, torch
@@ -304,6 +304,101 @@ def test_a_device_stream_flushes_the_batch_of_its_rows_with_their_inputs(table, 
     same_batch(expected(changed), batch)
     assert decoded(batch) == oracle(changed)
     del graph
+
+
+def masks_definition():
+    """A sequence of signed atom masks per item, whose positive literals are tuples of their item's entity."""
+    spec = EncodingSpec()
+    events = spec.input.sequence("events", keep_last=2)
+    seen = events.signed_atom_masks("seen")
+    moment = spec.entities("moment", each=events, ref=events.source_index)
+    predicates = spec.each_domain_predicate()
+    facts = seen.facts(predicates, +1)
+    spec.relation(EventNames.history().literal(predicates, +1), each=facts,
+                  slots=spec.slots(moment[facts.item], spec.predicate_slots(facts)))
+    return spec
+
+
+def same_arrays(a, b):
+    """Two device batches export the same arrays and scalars (exact ones, or the live rows of a flush)."""
+    x, y = a.as_dict("numpy"), b.as_dict("numpy")
+    assert x.keys() == y.keys()
+    for key in x:
+        assert np.asarray(x[key]).dtype == np.asarray(y[key]).dtype and np.array_equal(x[key], y[key]), key
+
+
+@pytest.mark.parametrize("layout", ["graph", "relation"])
+def test_a_device_stream_checks_an_append_against_its_own_arrays(table, layout):
+    """Appends narrower than the ring: a count past the appended object rows (the rows a reused slot held are not
+    read), state words or item masks narrower than a row's instance make the row invalid at the flush, with the sizes
+    a direct encode of the appended arrays reports; narrow arrays that cover their rows' instances flush as their
+    direct encode."""
+    dev = gpu()
+    spec, h = definition()
+    encoder = FlatRelationEncoder(table, spec=spec, layout=layout)
+    rng = random.Random(f"narrow-{layout}")
+    H, K = 4, 3
+    caps = {"graphs": 6, "entities": 6 * 12, "args": 6 * 200, "collections": {"step": 6 * KEEP}}
+    ring = encoder.device_stream(6, device=dev, input_shapes={h["candidates"]: K, "picks": 2, h["trace"]: H})
+    words = table.instance_words
+    small = next(i for i in range(len(table)) if words[i] == 1)
+    large = next(i for i in range(len(table)) if words[i] > 1)
+
+    def rows_of(instances, k):
+        """Random rows of the given instances with k candidate rows."""
+        out = []
+        while len(out) < len(instances):
+            row = random_rows(table, rng, 1, H, k, picks=True)[0]
+            if row["instance"] == instances[len(out)]:
+                out.append(row)
+        return out
+
+    def check(call, invalid):
+        """The flush of the call's rows appended alone against their direct encode."""
+        ring.append(call.device_words, call.device_ids, inputs=call.device_inputs)
+        flushed = ring.flush(capacities=caps)
+        direct = call.device(encoder, capacities=caps)
+        assert direct.sizes["invalid_input"] == flushed.sizes["invalid_input"] == invalid
+        assert flushed.sizes == direct.sizes
+        if not invalid:
+            same_arrays(call.device(encoder), flushed)
+
+    full = Call(table, h, rows_of([small] * 6, K), H, K, False, dev)
+    full.device_inputs["candidates"][0].fill_(K)  # every slot holds K valid candidate rows
+    full.device_inputs["candidates"][1].fill_(0)
+    check(full, False)
+    for _ in range(4):  # slots that held K rows
+        one = Call(table, h, rows_of([small, small], 1), H, 1, False, dev)
+        one.device_inputs["candidates"][0][1] = 2  # counts 2 of the 1 row given
+        check(one, True)
+        check(Call(table, h, rows_of([small, small], 1), H, 1, False, dev), False)
+    # the previous state words one word wide: enough for the small instance, not for the large one
+    for instances, invalid in (([small, small], False), ([small, large], True), ([large, small], True)):
+        call = Call(table, h, rows_of(instances, 1), H, 1, False, dev)
+        previous = call.device_inputs[h["previous"]]
+        call.device_inputs[h["previous"]] = previous[:, :1].contiguous()
+        check(call, invalid)
+
+    # item masks one word wide, in rows with and without items
+    events = FlatRelationEncoder(table, spec=masks_definition(), layout=layout)
+    caps = {"graphs": 6, "entities": 6 * 40, "args": 6 * 200, "collections": {"moment": 12}}
+    stream = events.device_stream(6, device=dev, input_shapes={"events": H})
+    for instances, counts, invalid in (([small, large], [2, 2], True), ([small, large], [2, 0], False),
+                                       ([large, small], [1, 0], True), ([small, small], [1, 2], False)):
+        states = to_device(state_words([{"state": table[i].initial_state} for i in instances], table.words), dev)
+        ids = to_device(np.asarray(instances, np.int32), dev)
+        pos = np.zeros((2, H, 1), np.uint64)
+        pos[:, :, 0] = 1  # the instance's first atom
+        given = {"events": {"count": int32(counts, dev),
+                            "seen": {"pos": to_device(pos, dev), "neg": to_device(np.zeros_like(pos), dev)}}}
+        stream.append(states, ids, inputs=given)
+        flushed = stream.flush(capacities=caps)
+        direct = events.encode(states, ids, inputs=given, capacities=caps)
+        assert direct.sizes["invalid_input"] == flushed.sizes["invalid_input"] == invalid, (instances, counts)
+        assert flushed.sizes == direct.sizes
+        if not invalid:
+            assert flushed.sizes["tuples"]
+            same_arrays(events.encode(states, ids, inputs=given), flushed)
 
 
 def test_one_less_unit_of_each_capacity_overflows_with_the_true_sizes(table):

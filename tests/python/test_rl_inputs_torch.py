@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 
 from mymyr import rl
-from test_rl_inputs import Oracle, check, definition, suite, table  # noqa: F401
+from test_rl_inputs import Oracle, assert_same_batch, check, definition, suite, table  # noqa: F401
 from test_rl_table import gpu_device
 
 torch = pytest.importorskip("torch")
@@ -129,6 +129,37 @@ def test_input_arrays_are_owned_or_borrowed(table):
     kept = sum(t[0].numel() * t.element_size() for t in env._inputs.tensors())
     assert env.input_bytes_per_env == kept > rl.bytes_per_env(env.input_attachments, env.words, env.label_width)
     assert [a.name for a in env.input_attachments] == ["previous", "trace"]
+
+
+@pytest.mark.parametrize("form", ["tuple", "dict"])
+def test_owned_inputs_copy_the_external_arrays(table, form):
+    """``copy=True`` owns every array of the inputs, the external input's leaves too: a caller who writes its arrays
+    in place for the next step leaves the returned inputs (and final inputs) as they were encoded, so that the stored
+    observation encodes again to its batch. ``copy=False`` lends the caller's arrays."""
+    from mymyr import encoding
+
+    spec, providers = definition(external=True)
+    count = torch.ones(4, dtype=torch.int32)
+    objects = torch.zeros((4, 3, 1), dtype=torch.int32)
+    value = (count, objects) if form == "tuple" else {"count": count, "objects": objects}
+    providers[spec.input["candidates"]] = rl.ExternalInput(value)
+    encoder = encoding.FlatRelationEncoder(table, spec=spec)
+    env = rt.BatchedEnv(table, 4, device=torch.device("cpu"), seed=6, sampler=None, max_steps=3, observation=encoder,
+                        obs_inputs=providers, task_ids=np.zeros(4, np.int32))
+    for t in range(4):
+        r = env.step(copy=True)
+        objects.fill_(t % 2)  # the caller's candidates of the next step, written in place
+        count.fill_(1 + t % 3)
+        for inputs, states, encoded in ((r.inputs, r.states, r.obs), (r.final_inputs, r.final_states, r.final_obs)):
+            got = inputs["candidates"]
+            got_count, got_objects = got if form == "tuple" else (got["count"], got["objects"])
+            assert got_count is not count and got_objects is not objects
+            assert got_count.tolist() == [1 + (t - 1) % 3 if t else 1] * 4
+            again = encoder.encode(states[:, : env.words].numpy().view(np.uint64), r.task_ids.numpy(),
+                                   inputs=rl._inputs.encoder_inputs(encoder, inputs))
+            assert_same_batch(again, encoded)
+    borrowed = env.step(copy=False).inputs["candidates"]
+    assert (borrowed[0] if form == "tuple" else borrowed["count"]) is count
 
 
 def test_refusals(table):

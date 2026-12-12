@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import threading
 import weakref
+from collections.abc import Mapping
 from typing import Any, NamedTuple, Optional
 
 import numpy as np
@@ -450,9 +451,8 @@ def _input_tensors(torch: Any, layout: _Layout, inputs: Any, graphs: int, device
             tensors = [c, o]
         else:
             head = None
-            if hasattr(value, "count") and hasattr(value, "head") and hasattr(value, "fields") and not isinstance(
-                    value, (dict, tuple, list)):
-                count, head, named = value.count, value.head, dict(value.fields)
+            if isinstance(getattr(value, "fields", None), Mapping) and hasattr(value, "count") and hasattr(value, "head"):
+                count, head, named = value.count, value.head, dict(value.fields)  # a SequenceRing or a recorder's Trace
             elif isinstance(value, dict):
                 count, head = value.get("count"), value.get("head")
                 named = {key: item for key, item in value.items() if key not in ("count", "head")}
@@ -581,13 +581,29 @@ class _InputRing:
     rows (the last one takes the inputs of an append that does not fit), with K object rows or H items as
     ``input_shapes`` gives them. A ring row holds its state words, its object rows and the items of a sequence in
     logical order, oldest first, with its count, so that a flush reads them in the plain layout and an item's source
-    index is the one its append gave. An input that an append does not give is stored empty (no word, row or item)."""
+    index is the one its append gave. An input that an append does not give is stored empty (no word, row or item).
+
+    An append is checked against its own arrays, as an encode of them checks them: a count outside its object rows or
+    items, and item masks narrower than the row's instance (with retained items), are stored as the count -1; state
+    words narrower than the row's instance make the row invalid (``append`` returns them)."""
 
     def __init__(self, torch: Any, encoder: Any, layout: _Layout, capacity: int, shapes: list, device: Any):
+        from mymyr import rl
+
         table = encoder.table
         rows = capacity + 1
         self.capacity = capacity
         self.extents = shapes
+        self.table = rl.as_table(table)
+        records = {record["name"]: record for record in encoder.spec.to_dict()["inputs"]}
+        self.keep_last = [records[name].get("keep_last", 0) for name, *_ in layout.inputs]
+        # the atom words and derived words of each instance, which an append's narrower arrays must cover
+        instances = range(len(self.table))
+        self._instance_words = torch.as_tensor(list(self.table.instance_words), dtype=torch.int32, device=device)
+        masks = any(dtype == "signed_atom_masks" for *_, fields in layout.inputs for _, dtype in fields)
+        self._instance_derived = (torch.as_tensor([self.table[i].derived_words for i in instances],
+                                                  dtype=torch.int32, device=device)
+                                  if masks and self.table.derived_words else None)
         self.inputs: list = []
         for (name, kind, arity, fields), extent in zip(layout.inputs, shapes, strict=True):
             if kind == "state_words":
@@ -613,9 +629,21 @@ class _InputRing:
                     parts.append((torch.zeros((rows, extent), dtype=torch.int32, device=device),))
             self.inputs.append(("sequence", count, None, parts))
 
-    def append(self, torch: Any, layout: _Layout, given: list, status: Any, n: int) -> None:
-        """Copies the inputs ``given`` (_input_tensors of ``n`` rows) to the ring rows the append of those rows takes,
-        or to the extra row if they do not fit (``status``: the ring's int64 [first, live, dropped])."""
+    def _instances(self, torch: Any, ids: Any, n: int, derived: bool) -> Any:
+        """The atom words (``derived``: derived words) of the instances of the appended rows' task ids (instance 0
+        for an id outside the table: such a row is invalid anyway)."""
+        words = self._instance_derived if derived else self._instance_words
+        if ids is None:
+            return words[:1].expand(n)
+        index = ids.to(torch.int64)
+        index = torch.where((index >= 0) & (index < words.numel()), index, 0)
+        return words[index]
+
+    def append(self, torch: Any, layout: _Layout, given: list, status: Any, n: int, ids: Any) -> tuple:
+        """Copies the inputs ``given`` (_input_tensors of ``n`` rows of the task ids ``ids``, None for instance 0) to
+        the ring rows the append of those rows takes, or to the extra row if they do not fit (``status``: the ring's
+        int64 [first, live, dropped]). Returns the ring rows of the append [n], whether it fits and the rows whose
+        state words are narrower than their instance (None when none can be)."""
         for (name, kind, arity, fields), ring, extent, entry in zip(layout.inputs, self.inputs, self.extents, given,
                                                                     strict=True):
             if entry is None:
@@ -640,12 +668,18 @@ class _InputRing:
         fits = (live <= capacity) & (live + n <= capacity)
         at = torch.remainder(status[0] + live + torch.arange(n, device=status.device), capacity)
         slots = torch.where(fits, at, torch.full_like(at, capacity))
-        for (name, kind, arity, fields), ring, entry in zip(layout.inputs, self.inputs, given, strict=True):
+        narrow_words = None
+        for (name, kind, arity, fields), ring, entry, keep_last in zip(layout.inputs, self.inputs, given,
+                                                                       self.keep_last, strict=True):
             if kind == "state_words":
                 words = ring[1]
                 words.index_fill_(0, slots, 0)
                 if entry is not None:
-                    words[slots, :entry[1].shape[1]] = entry[1]
+                    w = entry[1].shape[1]
+                    words[slots, :w] = entry[1]
+                    if w < self.table.words:  # zero words past the given ones would hide a row's own words
+                        narrow = self._instances(torch, ids, n, False) > w
+                        narrow_words = narrow if narrow_words is None else narrow_words | narrow
                 continue
             count = ring[1]
             if entry is None:
@@ -654,7 +688,8 @@ class _InputRing:
             c = entry[1]
             if kind == "object_rows":
                 objects, o = ring[2], entry[2]
-                count[slots] = c
+                # a count past the given object rows would read the rows the slot held before: -1, as encode refuses it
+                count[slots] = torch.where((c >= 0) & (c <= o.shape[1]), c, torch.full_like(c, -1))
                 objects[slots, :o.shape[1]] = o
                 continue
             h, parts = entry[2], entry[3]
@@ -666,6 +701,16 @@ class _InputRing:
             valid = (c >= 0) & (c <= items)
             if h is not None:
                 valid &= (h >= 0) & ((h < items) | (items == 0))
+            if keep_last:
+                # masks narrower than the row's instance, where the row retains an item: -1, as encode refuses them
+                for (_, dtype), target, source in zip(fields, ring[3], parts, strict=True):
+                    if dtype != "signed_atom_masks":
+                        continue
+                    for k in range(4):
+                        t, part = target[k], source[k]
+                        if t is not None and part is not None and part.shape[2] < t.shape[2]:
+                            wide = self._instances(torch, ids, n, k >= 2) > part.shape[2]
+                            valid &= ~(wide & (c > 0))
             count[slots] = torch.where(valid, c, torch.full_like(c, -1))
             order = None
             if h is not None and items:
@@ -685,6 +730,7 @@ class _InputRing:
                         t[slots, :items, :part.shape[2]] = part
                     else:
                         t[slots, :items] = part
+        return at, fits, narrow_words
 
     def views(self) -> list:
         """The ring's inputs over its `capacity` rows, as _input_tensors gives them."""
@@ -1701,7 +1747,9 @@ class DeviceFlatBatch:
                   live: Any = None) -> "DeviceFlatBatch":
         """The capacity batch of the results of ``torch.ops.mymyr.encode_flat_v2`` (``encoder``'s call signature, in
         its order; on CPU or CUDA tensors). ``entity_capacity``: the call's entity capacity; ``live``: the live rows
-        the call was given (int64 [1]), which ``device_graphs`` then is."""
+        the call was given (int64 [1]). ``device_graphs`` is the rows the call encoded: ``live``, or every row of
+        the call for a count outside [0, rows] (the call reads the count as unsigned, so a negative one is past the
+        rows too)."""
         return cls._of_call(cls._call_template(encoder), outputs, entity_capacity, live)
 
     @staticmethod
@@ -1722,12 +1770,14 @@ class DeviceFlatBatch:
         batch._encoder, batch._schema, batch._fingerprint, batch._table_fingerprint, batch._options, batch._layout = (
             template[:6]
         )
-        batch._device_graphs = live
         batch._arrays = dict(zip(names[:-1], outputs[:-1]))
+        graphs = batch._arrays["task_ids"].shape[0]
+        # the rows the call encoded: a count outside [0, rows] encodes every row
+        batch._device_graphs = None if live is None else live.masked_fill((live < 0) | (live > graphs), graphs)
         batch._static_sizes = None
         batch._sizes = outputs[-1]
         batch._size_words = None
-        batch._graphs = batch._arrays["task_ids"].shape[0]
+        batch._graphs = graphs
         batch._entity_capacity = entity_capacity
         return batch
 
@@ -1890,9 +1940,14 @@ class DeviceFlatStream:
                                    keep)
         if not rows.graphs:
             return
+        narrow = None
         if given is not None:
-            self._inputs.append(torch, self._layout, given, self.device_status, rows.graphs)
+            at, fits, narrow = self._inputs.append(torch, self._layout, given, self.device_status, rows.graphs, ids)
         self._native.append(self._stream_ptr, rows.fields, self._rows.fields, self.device_status.data_ptr())
+        if narrow is not None:
+            # a row whose state words input is narrower than its instance is invalid, as encode finds it: its task id
+            # in the ring becomes -1
+            self._ids[at] = torch.where(fits & narrow, torch.full_like(self._ids[at], -1), self._ids[at])
         for tensor in rows.tensors:
             tensor.record_stream(self._stream)
         if keep:

@@ -315,7 +315,9 @@ class JaxFlatBatch:
         """The scalars (version, num_graphs, num_relations, layout, index_dtype, schema_fingerprint, table_fingerprint,
         statics) and the arrays
         of the batch. framework: ``"jax"`` (default) or ``"dlpack"`` (the JAX arrays, which speak DLPack) or ``"numpy"``
-        (host copies, which wait for the computation)."""
+        (host copies, which wait for the computation). The size words of a definition's batch are uint32 halves
+        [6 + collections, 2] in the JAX arrays and uint64 [6 + collections] in NumPy, as a host batch exports them
+        (``FlatBatch.from_arrays`` takes them)."""
         relations, layout, index, fingerprint, table_fingerprint = (self._static[k] for k in (1, 2, 3, 4, 7))
         custom = len(self._static) > 8
         graphs = self.num_graphs
@@ -343,7 +345,10 @@ class JaxFlatBatch:
         if framework in (None, "jax", "dlpack"):
             return {**scalars, **arrays}
         if framework == "numpy":
-            return {**scalars, **{name: np.asarray(a) for name, a in arrays.items()}}
+            out = {name: np.asarray(a) for name, a in arrays.items()}
+            if "sizes" in out:
+                out["sizes"] = _packed_words(out["sizes"])
+            return {**scalars, **out}
         raise _error(f"a JAX batch exports to 'jax', 'dlpack' or 'numpy', not {framework!r}")
 
     def relation(self, relation: Any) -> Any:
@@ -400,12 +405,17 @@ for _name in _ARRAYS:
 del _name
 
 
+def _packed_words(halves: np.ndarray) -> np.ndarray:
+    """uint64 words [...] of their uint32 halves [..., 2], low half first."""
+    halves = np.ascontiguousarray(halves, dtype=np.uint32).astype(np.uint64)
+    return halves[..., 0] | (halves[..., 1] << np.uint64(32))
+
+
 def _host_sizes(words: np.ndarray, history: bool, collections: tuple = ()) -> dict[str, Any]:
     """The sizes of ``device_sizes`` words (uint32 [..., S, 2]): Python values for one batch, NumPy arrays over the
     leading axes of a stacked batch. ``history``: the schema has history steps (otherwise the dict has the keys of a
     host batch without them)."""
-    halves = np.ascontiguousarray(words, dtype=np.uint32).astype(np.uint64)
-    packed = halves[..., 0] | (halves[..., 1] << np.uint64(32))  # [..., S]
+    packed = _packed_words(words)  # [..., S]
     values = {name: packed[..., k] for k, name in enumerate(_SIZE_FIELDS) if history or name != "history"}
     if collections:
         values["collections"] = {c: packed[..., len(_SIZE_FIELDS) + k] for k, c in enumerate(collections)}
@@ -464,10 +474,18 @@ def _task_ids(task_ids: Any, graphs: int, instances: int) -> Any:
         if not jnp.issubdtype(task_ids.dtype, jnp.integer):
             raise _error(f"task_ids must be integers, not {task_ids.dtype}")
         ids = task_ids.astype(jnp.int32)
+        if _wider_than_int32(task_ids.dtype):
+            if _traced(task_ids):
+                # a traced id that int32 cannot hold is an invalid id (-1), not its narrowed value
+                ids = jnp.where(_outside_int32_traced(task_ids), jnp.int32(-1), ids)
+            elif _outside_int32(np.asarray(task_ids)):
+                raise ValueError("mymyr: 'task_ids' has a value that int32 cannot hold")
     else:
         a = np.asarray(task_ids)
         if a.size and not np.issubdtype(a.dtype, np.integer):
             raise _error(f"task_ids must be integers, not {a.dtype}")
+        if _outside_int32(a):
+            raise ValueError("mymyr: 'task_ids' has a value that int32 cannot hold")
         ids = jnp.asarray(a.astype(np.int32))
     if ids.ndim == 0:
         ids = ids.reshape(1)
@@ -545,6 +563,12 @@ def _layer_halves(x: Any, name: str) -> Any:
 _INT32_MIN, _INT32_MAX = -(2**31), 2**31 - 1
 
 
+def _wider_than_int32(dtype: Any) -> bool:
+    """Whether an integer dtype has values that int32 cannot hold."""
+    limits = jnp.iinfo(dtype)
+    return limits.min < _INT32_MIN or limits.max > _INT32_MAX
+
+
 def _outside_int32(a: np.ndarray) -> bool:
     """Whether an integer array has an entry that int32 cannot hold."""
     if not a.size:
@@ -552,6 +576,13 @@ def _outside_int32(a: np.ndarray) -> bool:
     if np.issubdtype(a.dtype, np.unsignedinteger):
         return bool(a.max() > _INT32_MAX)
     return bool(a.min() < _INT32_MIN or a.max() > _INT32_MAX)
+
+
+def _outside_int32_traced(x: Any) -> Any:
+    """The mask of the entries of an integer array that int32 cannot hold."""
+    if jnp.iinfo(x.dtype).min >= 0:
+        return x > _INT32_MAX
+    return (x < _INT32_MIN) | (x > _INT32_MAX)
 
 
 def _ints(x: Any, name: str, shape: tuple[int, ...]) -> tuple[Any, Optional[Any]]:
@@ -565,10 +596,9 @@ def _ints(x: Any, name: str, shape: tuple[int, ...]) -> tuple[Any, Optional[Any]
     if isinstance(x, jax.Array):
         if not jnp.issubdtype(x.dtype, jnp.integer):
             raise _error(f"'{name}' must be integers, not {x.dtype}")
-        limits = jnp.iinfo(x.dtype)
-        if limits.min < _INT32_MIN or limits.max > _INT32_MAX:
+        if _wider_than_int32(x.dtype):
             if _traced(x):
-                outside = x > _INT32_MAX if limits.min >= 0 else (x < _INT32_MIN) | (x > _INT32_MAX)
+                outside = _outside_int32_traced(x)
             elif _outside_int32(np.asarray(x)):
                 raise refuse()
         t = x.astype(jnp.int32)
@@ -779,13 +809,17 @@ def _call_words(x: Any, name: str) -> Any:
 
 
 def _call_ints(x: Any, name: str) -> Any:
-    """``x`` as int32: a concrete entry outside int32 raises ValueError, a traced one wraps (the encoder then finds
-    the row invalid where its value matters)."""
+    """``x`` as int32: a concrete entry outside int32 raises ValueError, and so does a traced array of a type wider
+    than int32 (its values cannot be checked before the call narrows them)."""
     if isinstance(x, jax.Array):
         if not jnp.issubdtype(x.dtype, jnp.integer):
             raise _error(f"'{name}' must be integers, not {x.dtype}")
-        if x.dtype != jnp.int32 and not _traced(x) and _outside_int32(np.asarray(x)):
-            raise ValueError(f"mymyr: '{name}' has a value that int32 cannot hold")
+        if _wider_than_int32(x.dtype):
+            if _traced(x):
+                raise ValueError(f"mymyr: '{name}' is a traced {x.dtype} array: pass int32 (a traced value cannot be "
+                                 "checked before it is narrowed to int32)")
+            if _outside_int32(np.asarray(x)):
+                raise ValueError(f"mymyr: '{name}' has a value that int32 cannot hold")
         return x.astype(jnp.int32)
     a = np.asarray(x)
     if a.size and not np.issubdtype(a.dtype, np.integer):
