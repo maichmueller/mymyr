@@ -165,6 +165,16 @@ def random_rows(table, rng, graphs, H, K, picks):
     return rows
 
 
+def snapshot_definition():
+    """The facts of every fluent predicate newly true since a previous state: a definition without collections."""
+    snapshot = EncodingSpec()
+    previous = snapshot.input.state_words("previous")
+    fluent = snapshot.each_domain_predicate(static=False, derived=False)
+    newly = snapshot.state.facts(fluent) - previous.facts(fluent)
+    snapshot.relation("added_" + fluent.name, each=newly, slots=newly.objects)
+    return snapshot
+
+
 def call_inputs(h, rows, H, K, ring, width):
     """The `inputs` of encode for `rows`: handles and names mixed, the trace oldest first or in the ring layout."""
     G = len(rows)

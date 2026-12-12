@@ -1598,7 +1598,7 @@ class DeviceFlatBatch:
             at += 1
         if self._layout.shared:
             values.update(zip(("static_instances", "static_tuples", "static_args"), words[at:], strict=True))
-        if collections:
+        if self._layout.custom:  # each collection by name, as a host batch's sizes (an empty dict for none)
             values["collections"] = {c.name: words[len(_SIZE_FIELDS) + k] for k, c in enumerate(collections)}
         if not self._layout.history:
             del values["history"]  # a schema without history has the keys of a batch without it

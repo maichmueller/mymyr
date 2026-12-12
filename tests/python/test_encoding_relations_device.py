@@ -21,7 +21,8 @@ from mymyr.encoding import DeviceCollator, EncodingSpec, EventNames, FlatRelatio
 from conftest import cuda_graph, walk
 from test_encoding_cuda import gpu, same_batch, to_device, torch
 from test_encoding_relations import (  # noqa: F401 (table is a fixture)
-    CUSTOM, KEEP, PHILOSOPHERS, call_inputs, check_prefixed, decoded, definition, oracle, prefixed, random_rows, table,
+    CUSTOM, KEEP, PHILOSOPHERS, call_inputs, check_prefixed, decoded, definition, oracle, prefixed, random_rows,
+    snapshot_definition, table,
 )
 
 PHYSICAL = [("graph", "int32"), ("graph", "int64"), ("relation", "int32"), ("relation", "int64")]
@@ -417,6 +418,32 @@ def test_one_less_unit_of_each_capacity_overflows_with_the_true_sizes(table):
         assert batch.sizes["capacity_overflow"] and not batch.sizes["invalid_input"], less
         same_batch(call.host(encoder, capacities=caps), batch)
         assert batch.as_dict("numpy")["sizes"].tolist() == [*words[:5].tolist(), 1, *words[6:].tolist()], less
+
+
+@pytest.mark.parametrize("collections", [True, False], ids=["collections", "none"])
+def test_the_numpy_export_of_a_device_batch_rebuilds_with_its_sizes(table, collections):
+    """``FlatBatch.from_arrays`` rebuilds a device batch of capacities from its NumPy export and its sizes, which
+    name each collection as a host batch's do (none: an empty dict)."""
+    from mymyr.encoding import FlatBatch
+
+    dev = gpu()
+    spec, h = definition()
+    rows = random_rows(table, random.Random(17), 6, 4, 2, picks=True)
+    call = Call(table, h, rows, 4, 2, False, dev)
+    caps = {"graphs": 6, "entities": 400, "args": 4000, "collections": {"step": 64}}
+    if not collections:
+        spec = snapshot_definition()
+        call.inputs = {"previous": call.inputs[h["previous"]]}
+        call.device_inputs = {"previous": call.device_inputs[h["previous"]]}
+        del caps["collections"]
+    encoder = FlatRelationEncoder(table, spec=spec)
+    host, device = call.host(encoder, capacities=caps), call.device(encoder, capacities=caps)
+    assert device.sizes == host.sizes and ("collections" in host.sizes)
+    rebuilt = FlatBatch.from_arrays(encoder.schema, device.as_dict("numpy"), sizes=device.sizes)
+    expected = host.as_dict()
+    assert rebuilt.sizes == host.sizes and rebuilt.as_dict().keys() == expected.keys()
+    for name, value in expected.items():
+        assert np.array_equal(np.asarray(rebuilt.as_dict()[name]), np.asarray(value)), name
 
 
 def test_malformed_inputs_set_the_invalid_input_status(table):
