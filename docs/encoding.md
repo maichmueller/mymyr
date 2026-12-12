@@ -1571,7 +1571,8 @@ assert defined_batch.relation("next_step").counts().tolist() == [0, 2]
 
 - **State facts.** `definition.state.facts(predicate, arity=...)`: an item per fact of the predicate in the encoded
   state; for a static predicate the instance's tuples, for a derived one the row's derived words (`derived=`, or
-  evaluated). The objects of an item are its arguments.
+  evaluated). The objects of an item are its arguments. A predicate family in place of the predicate gives the facts
+  of each of its members (see [every predicate of a domain](#every-predicate-of-a-domain)).
 - **State words.** `definition.input.state_words(name)`: uint64 `[G, W]`, one row of words per row on the row's task,
   read like the states; `words.facts(predicate, arity=...)` are the facts they set. `a - b` (the facts of `a` that `b`
   does not have) and `a & b` (those both have) combine two fact sources of one predicate.
@@ -1606,6 +1607,39 @@ not have, a count outside `[0, K]` or `[0, H]`, an object outside the instance's
 target encode the row as an empty graph and set the flag 4 of their sizes (`sizes['invalid_input']`). In a rollout,
 providers attached to the environment produce the inputs at every step: see [rollout inputs of relation
 definitions](rl.md#rollout-inputs-of-relation-definitions).
+
+### Every predicate of a domain
+
+`definition.each_domain_predicate(static=..., fluent=..., derived=..., equality=..., compiled=..., types=...)` is a
+predicate family: the domain's predicates of the selected kinds (by default all but equality and the top types), named
+by no domain in particular. State facts and state words take a family wherever they take a predicate,
+`definition.state.facts(family)` and `words.facts(family)`, and `a - b` and `a & b` combine the facts of one family
+member by member. A relation over them is named by a template of the family's tokens (`"added_" + family.name`, with
+`family.arity`) and binds to one relation per member of the domain it is bound to: the relation the same declaration
+of that predicate alone gives, with the same slots (the member's arguments, none for a nullary predicate) and the
+same tuples, sorted into the catalog like any other relation. Nothing is enumerated per call. State words hold the
+fluent slots of a row, so `words.facts(family)` and the facts that `-` and `&` combine need a family without static
+predicates (`static=False`, and `derived=False` for state words). A generated name that another relation of the
+definition or its preset also has is refused when the definition binds. The record holds the family, not its members,
+so it binds to domains of other vocabularies:
+
+```python
+snapshot = encoding.EncodingSpec()
+seen_before = snapshot.input.state_words("previous")
+fluent = snapshot.each_domain_predicate(static=False, derived=False)
+newly = snapshot.state.facts(fluent) - seen_before.facts(fluent)  # the facts of every fluent predicate newly true
+snapshot.relation("added_" + fluent.name, each=newly, slots=newly.objects)
+snapshot_encoder = encoding.FlatRelationEncoder(blocks, spec=snapshot)
+assert snapshot_encoder.relation_names == ["added_clear", "added_handempty", "added_holding", "added_on",
+                                           "added_ontable"]
+moved = snapshot_encoder.encode(rows, inputs={seen_before: rows[[0, 0]]})  # row 1 picked a block up
+assert moved.relation("added_holding").counts().tolist() == [0, 1]
+gripper = mymyr.Task.from_text("tests/data/tasks/gripper__prob05.txt")
+restored = encoding.EncodingSpec.from_dict(snapshot.to_dict())
+assert restored.fingerprint == snapshot.fingerprint
+assert encoding.FlatRelationEncoder(gripper, spec=restored).relation_names == [
+    "added_at", "added_at-robby", "added_carry", "added_free"]
+```
 
 ### Records, fingerprints and explain
 
