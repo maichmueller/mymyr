@@ -1394,11 +1394,13 @@ the call; inside `lax.scan` the carry is updated in place. An environment record
 (`TransitionRecorder.bytes_per_env`); the environment adds 4 for the task its providers' state is numbered by,
 `8 * words` for the previous words (with a `PreviousObservation` or a recorder of words or effects) and 4 for the
 pre-step step counter (with a timestamp field).
-`rl.bytes_per_env(attachments, words, label_width)` gives the total; external arrays are the caller's. A torch
-environment keeps in addition the staged pre-step words, the final observation's previous words and ring
-counters and an age column in place of an unread clock column; a JAX environment's `InputState` keeps the staged
-pre-step words beside the previous words and the age column in place of an unread clock column.
-`env.input_bytes_per_env` reports the bytes an environment keeps. Without providers an environment keeps nothing and its step does no extra work.
+`rl.bytes_per_env(attachments, words, label_width)` gives the total; external arrays are the caller's. The
+providers of an environment allocate more than this state: `rl.HostInputs` keeps the current words (that a step
+takes the previous ones from) beside the previous words; a torch environment the staged pre-step words, the final
+observation's previous words and ring counters and an age column in place of an unread clock column; a JAX
+environment's `InputState` the staged pre-step words beside the previous words and the age column in place of an
+unread clock column. `HostInputs.nbytes_per_env` and `env.input_bytes_per_env` report the bytes allocated per
+environment. Without providers an environment keeps nothing and its step does no extra work.
 
 **Where the observation is encoded.** The observation encoder reads the providers' arrays wherever the environment
 encodes it: on the CPU; on a device, eagerly, under `torch.compile(fullgraph=True)` and captured by `env.capture` or
@@ -1437,7 +1439,8 @@ for t in range(3):
 ring = inputs.arrays()["trace"]
 assert ring.count.tolist() == [3, 3, 0, 3]
 assert ring.logical(ring.fields["age"])[0, :3].tolist() == [3, 2, 1]
-assert inputs.nbytes_per_env == rl.bytes_per_env(inputs.attachments, walk.words, pool.label_width)
+# the providers' state, and the current words a step takes the previous ones from
+assert inputs.nbytes_per_env == rl.bytes_per_env(inputs.attachments, walk.words, pool.label_width) + 8 * walk.words
 
 # the encoder reads the recorder's ring like the plain arrays of the window, oldest first
 encoder = encoding.FlatRelationEncoder(walk, spec=spec)

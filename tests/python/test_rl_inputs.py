@@ -447,6 +447,30 @@ def test_host_external_inputs_are_the_callers_arrays(table):
         rl.HostInputs(providers, num_envs=4, words=table.words, label_width=2, autoreset=True)
 
 
+def allocated_per_env(inputs):
+    """The bytes per environment of every array a HostInputs holds (its own and its rings')."""
+    arrays = [v for v in vars(inputs).values() if isinstance(v, np.ndarray)]
+    for ring in inputs.rings.values():
+        arrays += [v for v in vars(ring).values() if isinstance(v, np.ndarray)]
+    return sum(a.nbytes for a in arrays) // inputs.num_envs
+
+
+def test_host_inputs_report_the_bytes_they_allocate(table):
+    """``nbytes_per_env`` is the storage the providers allocate per environment, at least the providers' state that
+    ``rl.bytes_per_env`` gives; a recorder of clocks alone keeps its rings and the task."""
+    spec, full = definition(capacity=4)
+    clocks = rl.TransitionRecorder(4, fields={"age": "age", "clock": "clock", "stamp": "clock"})
+    for providers in ({spec.input["trace"]: clocks}, full,
+                      {spec.input["previous"]: rl.PreviousObservation(), spec.input["trace"]: clocks},
+                      {spec.input["previous"]: rl.PreviousObservation()}):
+        inputs = rl.HostInputs(providers, num_envs=5, words=table.words, label_width=2, autoreset=True)
+        assert inputs.nbytes_per_env == allocated_per_env(inputs)
+        assert inputs.nbytes_per_env >= rl.bytes_per_env(inputs.attachments, table.words, 2)
+    inputs = rl.HostInputs({spec.input["trace"]: clocks}, num_envs=5, words=table.words, label_width=2,
+                           autoreset=True)
+    assert inputs.nbytes_per_env == rl.bytes_per_env(inputs.attachments, table.words, 2) == 4 + 12 + 4 * 4
+
+
 def test_saved_host_inputs_encode_offline_as_they_are(table):
     """The ``inputs`` of a host rollout (a recorder's Trace among them, by input name) go to an ordinary encode call as
     they are and give the batch of the oracle's plain arrays of the same window."""

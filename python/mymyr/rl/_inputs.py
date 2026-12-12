@@ -485,13 +485,15 @@ class HostInputs:
         self.label_width = int(label_width)
         self.autoreset = bool(autoreset)
         self.task = np.full(n, -1, np.int32)
-        self.current = np.zeros((n, self.words), np.uint64)
-        self.steps = np.zeros(n, np.int32)
         recorders = [a for a in attachments if isinstance(a.provider, TransitionRecorder)]
-        self.previous = None
+        # the previous words, and the current ones a step takes them from, when a provider reads them
+        self.previous = self.current = None
         if any(isinstance(a.provider, PreviousObservation) for a in attachments) or any(
                 a.provider.words or a.provider.effects for a in recorders):
             self.previous = np.zeros((n, self.words), np.uint64)
+            self.current = np.zeros((n, self.words), np.uint64)
+        # the episode step counter of the current observation, when a recorder stamps its items with it
+        self.steps = np.zeros(n, np.int32) if any(a.provider.timestamp for a in recorders) else None
         self.rings = {a.name: _HostRing(a.provider, n, self.words, self.label_width) for a in recorders}
         for a in attachments:
             if isinstance(a.provider, ExternalInput):
@@ -499,8 +501,13 @@ class HostInputs:
 
     @property
     def nbytes_per_env(self) -> int:
-        """The providers' bytes per environment (:func:`bytes_per_env`)."""
-        return bytes_per_env(self.attachments, self.words, self.label_width)
+        """The bytes these providers allocate per environment: the state :func:`bytes_per_env` counts and, beside
+        the previous words, the current ones a step takes them from."""
+        arrays = [self.task, self.current, self.previous, self.steps]
+        for ring in self.rings.values():
+            arrays += [ring.count, ring.head, ring.executed, ring.clock, ring.timestamp, ring.words, ring.schema,
+                       ring.binding, ring.added, ring.removed]
+        return sum(a.nbytes for a in arrays if a is not None) // max(self.num_envs, 1)
 
     def _rows(self, batch: Any) -> tuple[np.ndarray, np.ndarray]:
         ids = np.asarray(batch.env_ids, np.int64)
@@ -516,13 +523,14 @@ class HostInputs:
         self._start(ids, words, np.asarray(batch.task_ids), np.asarray(batch.steps))
 
     def _start(self, ids: np.ndarray, words: np.ndarray, task_ids: np.ndarray, steps: np.ndarray) -> None:
-        self.current[ids] = words
         if self.previous is not None:
+            self.current[ids] = words
             self.previous[ids] = words
         for ring in self.rings.values():
             ring.clear(ids)
         self.task[ids] = task_ids
-        self.steps[ids] = steps
+        if self.steps is not None:
+            self.steps[ids] = steps
 
     def step(self, batch: Any) -> dict[str, Any]:
         """Takes a step's batch and returns the inputs of its final observations (the reached states before the
@@ -530,20 +538,25 @@ class HostInputs:
         if not batch.stepped:
             raise ValueError("mymyr: HostInputs.step takes a step's batch (use reset for a reset's)")
         ids, words = self._rows(batch)
-        pre = self.current[ids]
-        post = np.zeros_like(words)
-        w = min(int(batch.words), self.words)
-        post[:, :w] = np.asarray(batch.final_states)[:, :w]  # the reached states before the autoreset
+        pre = None if self.current is None else self.current[ids]
+        post = None
+        if pre is not None:
+            post = np.zeros_like(words)
+            w = min(int(batch.words), self.words)
+            post[:, :w] = np.asarray(batch.final_states)[:, :w]  # the reached states before the autoreset
         schema = np.asarray(batch.schema)
         moved = schema >= 0
+        pre_steps = None if self.steps is None else self.steps[ids]
         for ring in self.rings.values():
-            ring.append(ids, moved, pre, post, self.steps[ids], schema, np.asarray(batch.binding))
+            ring.append(ids, moved, pre, post, pre_steps, schema, np.asarray(batch.binding))
         if self.previous is not None:
             self.previous[ids] = pre
         final = self.arrays(ids)
         task_ids, steps = np.asarray(batch.task_ids), np.asarray(batch.steps)
-        self.current[ids] = words
-        self.steps[ids] = steps
+        if self.current is not None:
+            self.current[ids] = words
+        if self.steps is not None:
+            self.steps[ids] = steps
         self.task[ids] = task_ids
         if self.autoreset:
             done = np.asarray(batch.terminated) | np.asarray(batch.truncated)
