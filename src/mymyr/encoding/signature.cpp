@@ -8,6 +8,8 @@ namespace mymyr::encoding
 {
 namespace
 {
+[[noreturn]] void invalid(const std::string& why) { throw std::invalid_argument("mymyr: encoding: " + why); }
+
 constexpr std::array<std::string_view, 25> k_core_operands = {
     "states", "task_ids", "derived", "goal_pos", "goal_neg", "goal_derived_pos", "goal_derived_neg", "subgoal_pos",
     "subgoal_neg", "subgoal_derived_pos", "subgoal_derived_neg", "history_pos", "history_neg", "history_dt",
@@ -20,6 +22,11 @@ bool is_core_operand(std::string_view name) noexcept
     return std::ranges::find(k_core_operands, name) != k_core_operands.end();
 }
 
+bool is_sequence_control_name(std::string_view name) noexcept
+{
+    return name == "count" || name == "head" || name == "objects";
+}
+
 usize input_operand_count(const SpecProgram::Input& input) noexcept
 {
     if (input.kind != InputKind::Sequence)
@@ -30,16 +37,75 @@ usize input_operand_count(const SpecProgram::Input& input) noexcept
     return n;
 }
 
-bool is_derived_mask_operand(std::string_view name) noexcept
+void check_presence(const EncodingSchema& schema, const LogicalSignature& signature, std::span<const u8> present)
 {
-    return name.ends_with(".derived_pos") || name.ends_with(".derived_neg");
-}
-
-std::string negative_mask_operand(std::string_view name)
-{
-    if (name.size() < 4 || !name.ends_with("pos") || (name[name.size() - 4] != '_' && name[name.size() - 4] != '.'))
-        return {};
-    return std::string(name.substr(0, name.size() - 3)) + "neg";
+    using R = OperandRole;
+    const std::vector<SignatureArray>& operands = signature.operands;
+    if (present.size() != operands.size())
+        invalid("the presence bitmap has " + std::to_string(present.size()) + " entries, the signature " +
+                std::to_string(operands.size()) + " operands");
+    // the core operands by role: they come first, at most one of each
+    std::array<usize, static_cast<usize>(R::InputWords)> core;
+    core.fill(operands.size());
+    for (usize i = 0; i < operands.size() && operands[i].role < R::InputWords; ++i)
+        core[static_cast<usize>(operands[i].role)] = i;
+    const auto given = [&](R role)
+    {
+        const usize i = core[static_cast<usize>(role)];
+        return i < operands.size() && present[i] != 0;
+    };
+    for (usize i = 0; i < operands.size(); ++i)
+    {
+        const SignatureArray& a = operands[i];
+        if (!present[i] && !a.optional)
+            invalid("the operand '" + a.name + "' is required");
+        if (a.pair != SignatureArray::k_none && (present[i] != 0) != (present[a.pair] != 0))
+            invalid("the operands '" + a.name + "' and '" + operands[a.pair].name + "' are given together");
+    }
+    if (schema.options().include_actions)
+    {
+        const bool rows = given(R::ActionOffsets);
+        if (given(R::ActionSchema) != rows || given(R::ActionBinding) != rows)
+            invalid("the expansion rows are given with their offsets, schema and binding together");
+        for (const R role : {R::ActionParent, R::ActionIndex, R::ActionStatus})
+            if (given(role) && !rows)
+                invalid("the operand '" + operands[core[static_cast<usize>(role)]].name +
+                        "' is given without the expansion rows");
+    }
+    if (schema.has_history())
+    {
+        const bool masks = given(R::HistoryPos), actions = given(R::HistoryActionSchema);
+        if (given(R::HistoryActionBinding) != actions)
+            invalid("the history action schemas and bindings are given together");
+        if (given(R::HistoryDerivedPos) && !masks)
+            invalid("the history derived masks are given with the history masks");
+        if (given(R::HistoryDt) != (masks || actions))
+            invalid(given(R::HistoryDt) ? "the history dt is given with the history masks or actions"
+                                        : "the history steps are given with their dt");
+    }
+    if (schema.custom())
+    {
+        usize first = operands.size();
+        for (const SpecProgram::Input& input : schema.spec()->inputs)
+            first -= input_operand_count(input);
+        for (const SpecProgram::Input& input : schema.spec()->inputs)
+        {
+            // the arrays of an input are given together, but for the ring head and the derived masks
+            const bool whole = present[first] != 0;
+            for (usize j = first; j < first + input_operand_count(input); ++j)
+            {
+                const R role = operands[j].role;
+                if (role == R::InputHead)
+                    continue;
+                const bool derived = role == R::InputMaskDerivedPos || role == R::InputMaskDerivedNeg;
+                if ((present[j] != 0) != whole && !(derived && whole))
+                    invalid("the operands of the input '" + input.name + "' are given together");
+            }
+            if (input.kind == InputKind::Sequence && present[first + 1] && !whole)
+                invalid("the ring head of the input '" + input.name + "' is given without its count");
+            first += input_operand_count(input);
+        }
+    }
 }
 
 LogicalSignature logical_signature(const EncodingSchema& schema)
@@ -49,84 +115,111 @@ LogicalSignature logical_signature(const EncodingSchema& schema)
     const FlatOptions& o = schema.options();
     const std::string index = o.index == IndexType::I64 ? "int64" : "int32";
     LogicalSignature s;
-    auto operand = [&](std::string name, std::string dtype, std::vector<std::string> extents, bool optional)
-    { s.operands.push_back({std::move(name), std::move(dtype), std::move(extents), 0, optional}); };
+    using R = OperandRole;
+    auto operand = [&](std::string name, std::string dtype, std::vector<std::string> extents, bool optional, R role,
+                       u32 input = SignatureArray::k_none, u32 field = SignatureArray::k_none)
+    {
+        s.operands.push_back({std::move(name), std::move(dtype), std::move(extents), 0, optional, role, input, field,
+                              SignatureArray::k_none});
+    };
+    // the masks of a pair: the operand just added and the one before it
+    auto pair = [&]
+    {
+        const u32 neg = static_cast<u32>(s.operands.size() - 1);
+        s.operands[neg].pair = neg - 1;
+        s.operands[neg - 1].pair = neg;
+    };
     auto result = [&](std::string name, std::string dtype, std::vector<std::string> extents)
     { s.results.push_back({std::move(name), std::move(dtype), std::move(extents), 0, false}); };
 
-    operand("states", "uint64", {"G", "W"}, false);
-    operand("task_ids", "int32", {"G"}, true);
-    operand("derived", "uint64", {"G", "D"}, true);
+    operand("states", "uint64", {"G", "W"}, false, R::States);
+    operand("task_ids", "int32", {"G"}, true, R::TaskIds);
+    operand("derived", "uint64", {"G", "D"}, true, R::Derived);
     if (schema.has_goal_complete())
     {
-        operand("goal_pos", "uint64", {"G", "W"}, true);
-        operand("goal_neg", "uint64", {"G", "W"}, true);
-        operand("goal_derived_pos", "uint64", {"G", "D"}, true);
-        operand("goal_derived_neg", "uint64", {"G", "D"}, true);
+        operand("goal_pos", "uint64", {"G", "W"}, true, R::GoalPos);
+        operand("goal_neg", "uint64", {"G", "W"}, true, R::GoalNeg);
+        pair();
+        operand("goal_derived_pos", "uint64", {"G", "D"}, true, R::GoalDerivedPos);
+        operand("goal_derived_neg", "uint64", {"G", "D"}, true, R::GoalDerivedNeg);
+        pair();
     }
     if (schema.has_subgoals())
     {
-        operand("subgoal_pos", "uint64", {"G", "L", "W"}, true);
-        operand("subgoal_neg", "uint64", {"G", "L", "W"}, true);
-        operand("subgoal_derived_pos", "uint64", {"G", "L", "D"}, true);
-        operand("subgoal_derived_neg", "uint64", {"G", "L", "D"}, true);
+        operand("subgoal_pos", "uint64", {"G", "L", "W"}, true, R::SubgoalPos);
+        operand("subgoal_neg", "uint64", {"G", "L", "W"}, true, R::SubgoalNeg);
+        pair();
+        operand("subgoal_derived_pos", "uint64", {"G", "L", "D"}, true, R::SubgoalDerivedPos);
+        operand("subgoal_derived_neg", "uint64", {"G", "L", "D"}, true, R::SubgoalDerivedNeg);
+        pair();
     }
     if (schema.has_history())
     {
-        operand("history_pos", "uint64", {"G", "H", "W"}, true);
-        operand("history_neg", "uint64", {"G", "H", "W"}, true);
-        operand("history_dt", "int32", {"G", "H"}, true);
-        operand("history_count", "int32", {"G"}, true);
-        operand("history_derived_pos", "uint64", {"G", "H", "D"}, true);
-        operand("history_derived_neg", "uint64", {"G", "H", "D"}, true);
+        operand("history_pos", "uint64", {"G", "H", "W"}, true, R::HistoryPos);
+        operand("history_neg", "uint64", {"G", "H", "W"}, true, R::HistoryNeg);
+        pair();
+        operand("history_dt", "int32", {"G", "H"}, true, R::HistoryDt);
+        operand("history_count", "int32", {"G"}, true, R::HistoryCount);
+        operand("history_derived_pos", "uint64", {"G", "H", "D"}, true, R::HistoryDerivedPos);
+        operand("history_derived_neg", "uint64", {"G", "H", "D"}, true, R::HistoryDerivedNeg);
+        pair();
         if (o.history_actions)
         {
-            operand("history_action_schema", "int32", {"G", "H"}, true);
-            operand("history_action_binding", "int32", {"G", "H", "B"}, true);
+            operand("history_action_schema", "int32", {"G", "H"}, true, R::HistoryActionSchema);
+            operand("history_action_binding", "int32", {"G", "H", "B"}, true, R::HistoryActionBinding);
         }
     }
     if (o.include_actions)
     {
-        operand("action_offsets", "int32", {"G+1"}, true);
-        operand("action_schema", "int32", {"X"}, true);
-        operand("action_binding", "int32", {"X", "Bx"}, true);
-        operand("action_parent", "int32", {"X"}, true);
-        operand("action_index", "int32", {"X"}, true);
-        operand("action_status", "int32", {"1"}, true);
+        operand("action_offsets", "int32", {"G+1"}, true, R::ActionOffsets);
+        operand("action_schema", "int32", {"X"}, true, R::ActionSchema);
+        operand("action_binding", "int32", {"X", "Bx"}, true, R::ActionBinding);
+        operand("action_parent", "int32", {"X"}, true, R::ActionParent);
+        operand("action_index", "int32", {"X"}, true, R::ActionIndex);
+        operand("action_status", "int32", {"1"}, true, R::ActionStatus);
     }
     if (schema.spec())
-        for (const SpecProgram::Input& in : schema.spec()->inputs)
+        for (u32 k = 0; k < schema.spec()->inputs.size(); ++k)
+        {
+            const SpecProgram::Input& in = schema.spec()->inputs[k];
             switch (in.kind)
             {
-            case InputKind::StateWords: operand(in.name, "uint64", {"G", "W"}, in.optional); break;
+            case InputKind::StateWords: operand(in.name, "uint64", {"G", "W"}, in.optional, R::InputWords, k); break;
             case InputKind::ObjectRows:
-                operand(in.name + ".count", "int32", {"G"}, in.optional);
+                operand(in.name + ".count", "int32", {"G"}, in.optional, R::InputCount, k);
                 operand(in.name + ".objects", "int32", {"G", "K[" + in.name + "]", std::to_string(in.arity)},
-                        in.optional);
+                        in.optional, R::InputObjects, k);
                 break;
             case InputKind::Sequence:
-                operand(in.name + ".count", "int32", {"G"}, in.optional);
-                operand(in.name + ".head", "int32", {"G"}, true);
-                for (const SpecProgram::Field& field : in.fields)
+                operand(in.name + ".count", "int32", {"G"}, in.optional, R::InputCount, k);
+                operand(in.name + ".head", "int32", {"G"}, true, R::InputHead, k);
+                for (u32 f = 0; f < in.fields.size(); ++f)
                 {
+                    const SpecProgram::Field& field = in.fields[f];
                     const std::string base = in.name + "." + field.name, items = "H[" + in.name + "]";
                     switch (field.type)
                     {
-                    case FieldType::I32: operand(base, "int32", {"G", items}, in.optional); break;
+                    case FieldType::I32: operand(base, "int32", {"G", items}, in.optional, R::InputField, k, f); break;
                     case FieldType::SignedMasks:
-                        operand(base + ".pos", "uint64", {"G", items, "W"}, in.optional);
-                        operand(base + ".neg", "uint64", {"G", items, "W"}, in.optional);
-                        operand(base + ".derived_pos", "uint64", {"G", items, "D"}, true);
-                        operand(base + ".derived_neg", "uint64", {"G", items, "D"}, true);
+                        operand(base + ".pos", "uint64", {"G", items, "W"}, in.optional, R::InputMaskPos, k, f);
+                        operand(base + ".neg", "uint64", {"G", items, "W"}, in.optional, R::InputMaskNeg, k, f);
+                        pair();
+                        operand(base + ".derived_pos", "uint64", {"G", items, "D"}, true, R::InputMaskDerivedPos, k,
+                                f);
+                        operand(base + ".derived_neg", "uint64", {"G", items, "D"}, true, R::InputMaskDerivedNeg, k,
+                                f);
+                        pair();
                         break;
                     case FieldType::TaggedBinding:
-                        operand(base + ".schema", "int32", {"G", items}, in.optional);
-                        operand(base + ".binding", "int32", {"G", items, "B[" + base + "]"}, in.optional);
+                        operand(base + ".schema", "int32", {"G", items}, in.optional, R::InputSchema, k, f);
+                        operand(base + ".binding", "int32", {"G", items, "B[" + base + "]"}, in.optional,
+                                R::InputBinding, k, f);
                         break;
                     }
                 }
                 break;
             }
+        }
 
     result("task_ids", "int32", {"G"});
     result("num_objects", index, {"G"});

@@ -129,40 +129,20 @@ u64 dtype_bytes(const std::string& dtype)
     return 1;
 }
 
-detail::Binding::Role operand_role(const std::string& name)
+/// The binding of an operand by its role in the signature: the operand roles are the first binding roles, in order.
+detail::Binding::Role operand_role(const encoding::SignatureArray& operand)
 {
     using B = detail::Binding;
-    static const std::map<std::string, B::Role> roles = {
-        {"states", B::States},
-        {"task_ids", B::TaskIds},
-        {"derived", B::Derived},
-        {"goal_pos", B::GoalPos},
-        {"goal_neg", B::GoalNeg},
-        {"goal_derived_pos", B::GoalDerivedPos},
-        {"goal_derived_neg", B::GoalDerivedNeg},
-        {"subgoal_pos", B::SubgoalPos},
-        {"subgoal_neg", B::SubgoalNeg},
-        {"subgoal_derived_pos", B::SubgoalDerivedPos},
-        {"subgoal_derived_neg", B::SubgoalDerivedNeg},
-        {"history_pos", B::HistoryPos},
-        {"history_neg", B::HistoryNeg},
-        {"history_dt", B::HistoryDt},
-        {"history_count", B::HistoryCount},
-        {"history_derived_pos", B::HistoryDerivedPos},
-        {"history_derived_neg", B::HistoryDerivedNeg},
-        {"history_action_schema", B::HistoryActionSchema},
-        {"history_action_binding", B::HistoryActionBinding},
-        {"action_offsets", B::ActionOffsets},
-        {"action_schema", B::ActionSchema},
-        {"action_binding", B::ActionBinding},
-        {"action_parent", B::ActionParent},
-        {"action_index", B::ActionIndex},
-        {"action_status", B::ActionStatus},
-    };
-    const auto it = roles.find(name);
-    if (it == roles.end())
-        invalid("the signature operand '" + name + "' has no device binding");
-    return it->second;
+    using R = encoding::OperandRole;
+    constexpr auto same = [](B::Role b, R r) { return static_cast<int>(b) == static_cast<int>(r); };
+    static_assert(same(B::States, R::States) && same(B::GoalDerivedNeg, R::GoalDerivedNeg) &&
+                  same(B::SubgoalDerivedNeg, R::SubgoalDerivedNeg) && same(B::HistoryCount, R::HistoryCount) &&
+                  same(B::HistoryActionBinding, R::HistoryActionBinding) && same(B::ActionStatus, R::ActionStatus) &&
+                  same(B::InputHead, R::InputHead) && same(B::InputMaskDerivedNeg, R::InputMaskDerivedNeg) &&
+                  same(B::InputBinding, R::InputBinding));
+    if (operand.role > R::InputBinding)
+        invalid("the signature operand '" + operand.name + "' has no device binding");
+    return static_cast<B::Role>(operand.role);
 }
 
 detail::Binding::Role result_role(const std::string& name)
@@ -289,24 +269,25 @@ PreparedEncode DeviceEncoder::prepare(const PreparedShape& shape) const
                         symbol + ", which is " + std::to_string(want));
         }
     }
-    const auto at = [&](const std::string& name) -> usize
+    // the operands given together (encoding::check_presence, as for every call of the signature), the masks of a pair
+    // alike
+    {
+        std::vector<u8> given(operands.size());
+        for (usize i = 0; i < operands.size(); ++i)
+            given[i] = present(i) ? 1 : 0;
+        encoding::check_presence(schema, *signature, given);
+    }
+    for (usize i = 0; i < operands.size(); ++i)
+        if (const u32 j = operands[i].pair; j != encoding::SignatureArray::k_none && present(i) &&
+                                            shape.operands[i].extents != shape.operands[j].extents)
+            invalid("the operands '" + operands[i].name + "' and '" + operands[j].name + "' have different extents");
+    const auto at = [&](encoding::OperandRole role) -> usize
     {
         for (usize i = 0; i < operands.size(); ++i)
-            if (operands[i].name == name)
+            if (operands[i].role == role)
                 return i;
         return operands.size();
     };
-    for (usize i = 0; i < operands.size(); ++i)
-    {
-        const std::string& name = operands[i].name;
-        const std::string neg = encoding::negative_mask_operand(name);
-        if (neg.empty())
-            continue;
-        const usize j = at(neg);
-        if (j < operands.size() &&
-            (present(i) != present(j) || shape.operands[i].extents != shape.operands[j].extents))
-            invalid("the operands '" + name + "' and '" + operands[j].name + "' differ in presence or extents");
-    }
 
     // the core operands, then each input's (logical_signature order)
     usize custom_operands = 0;
@@ -319,7 +300,7 @@ PreparedEncode DeviceEncoder::prepare(const PreparedShape& shape) const
     for (usize i = 0; i < core; ++i)
     {
         detail::Binding b;
-        b.role = operand_role(operands[i].name);
+        b.role = operand_role(operands[i]);
         b.bytes = dtype_bytes(operands[i].dtype);
         if (present(i))
         {
@@ -384,12 +365,7 @@ PreparedEncode DeviceEncoder::prepare(const PreparedShape& shape) const
     // the expansion rows: their offsets and labels together, the parent, index and status with them
     if (opts.include_actions)
     {
-        const bool rows = present(at("action_offsets"));
-        if (present(at("action_schema")) != rows || present(at("action_binding")) != rows)
-            invalid("the expansion rows are given with their offsets, schema and binding together");
-        for (const char* name : {"action_parent", "action_index", "action_status"})
-            if (present(at(name)) && !rows)
-                invalid("the operand '" + std::string(name) + "' is given without the expansion rows");
+        const bool rows = present(at(encoding::OperandRole::ActionOffsets));
         if (rows && opts.outputs != encoding::Outputs{encoding::Output::Relations})
             invalid("expansion rows require relational output");
         if (rows && facts.numeric_table)
@@ -406,14 +382,6 @@ PreparedEncode DeviceEncoder::prepare(const PreparedShape& shape) const
         const encoding::SpecProgram::Input& input = program->inputs[k];
         encoding::InputArrays& arrays = state->inputs[k];
         state->input_fields.push_back(input_fields);
-        const usize first = i;
-        // the arrays of an input are given together; a sequence's ring head and derived masks may be left out
-        for (usize j = first; j < first + encoding::input_operand_count(input); ++j)
-            if (present(j) != present(first) && !(input.kind == encoding::InputKind::Sequence && j == first + 1) &&
-                !(encoding::is_derived_mask_operand(operands[j].name) && present(first)))
-                invalid("the operands of the input '" + input.name + "' are given in part");
-        if (input.kind == encoding::InputKind::Sequence && present(first + 1) && !present(first))
-            invalid("the ring head of the input '" + input.name + "' is given without its count");
         const auto bind = [&](detail::Binding::Role role, u32 field)
         {
             detail::Binding b;
