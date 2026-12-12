@@ -274,6 +274,29 @@ def test_capacities_are_per_domain(sets):  # noqa: F811
         encoder.encode(states, ids, capacities={0: capacities[0]})
 
 
+def test_a_definition_batch_whose_expansion_overflows_is_all_zero_with_consistent_sizes(sets):  # noqa: F811
+    """A definition that extends a preset with actions: an expansion past its successors bound gives each domain an
+    overflowed batch whose sizes (each collection by name) and size words agree, as from_arrays requires."""
+    suite = suite_of(sets, "gripper+blocks")
+    states, ids = suite_batch(suite)
+    spec = suite_definition()
+    encoder = encoding.SuiteEncoder(suite, spec=spec)
+    inputs = definition_inputs(len(ids), ring=False)
+    capacities = {d: dict(graphs=len(ids), entities=20000, args=200000, targets=10000, collections={"step": 64},
+                          successors=1) for d in range(suite.num_domains)}
+    result = encoder.encode(states, ids, inputs=inputs, actions=True, capacities=capacities)
+    for d in result:
+        batch = result[d]
+        sizes = batch.sizes
+        assert sizes["overflow"] and sizes["capacity_overflow"] and not sizes["invalid_input"]
+        assert sizes["collections"] == {"step": 0} and sizes["entities"] == 0
+        arrays = batch.as_dict("numpy")
+        assert arrays["sizes"].tolist() == [0, 0, 0, 0, 0, 1, 0]
+        assert not any(value.any() for name, value in arrays.items() if isinstance(value, np.ndarray) and
+                       name != "sizes")
+        arrays_equal(encoding.FlatBatch.from_arrays(batch.schema, arrays, sizes=sizes), batch)
+
+
 def test_suite_inputs_are_checked(sets):  # noqa: F811
     suite = suite_of(sets, "gripper+blocks")
     states, ids = suite_batch(suite)
