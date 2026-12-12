@@ -7,6 +7,7 @@ visible GPU, on CUDA.
         .venv-rl/bin/python -m pytest tests/python/test_encoding_calls.py
 """
 
+import contextlib
 import os
 import random
 import sys
@@ -698,3 +699,66 @@ def test_jax_collections_whose_names_prefix_each_other_and_handles_of_another_de
             batch.collection(collection)
         with pytest.raises(ValueError, match="belongs to another definition"):
             batch.relation(relation)
+
+
+# ------------------------------------------------------------------------------------------------ integer operands
+
+
+@contextlib.contextmanager
+def x64(jax):
+    """JAX keeps 64-bit integers (jax_enable_x64) in this scope."""
+    old = jax.config.read("jax_enable_x64")
+    jax.config.update("jax_enable_x64", True)
+    try:
+        yield
+    finally:
+        jax.config.update("jax_enable_x64", old)
+
+
+@pytest.mark.parametrize("platform", ["cpu", "cuda"])
+def test_jax_refuses_traced_integers_wider_than_int32(table, platform):
+    """With x64 a traced int64 count, object or task id cannot be checked before the call narrows it to int32: the
+    call refuses it when it is traced, as an eager call refuses a value that int32 cannot hold, instead of encoding
+    the wrapped value (2**32 + n wraps to the valid count n). Traced int32 and narrower integers are taken."""
+    jax = jax_or_skip(platform)
+    import jax.numpy as jnp
+    from mymyr.encoding import jax as ej
+
+    spec, _ = definition()
+    encoder = FlatRelationEncoder(table, spec=spec)
+    h, rows, ids, states, inputs = make_batch(table, 3, graphs=4, ring=False)
+    given = jax_inputs(inputs)
+    count, objects = given["candidates"]
+    caps = {"graphs": 4, **CAPS}
+    words = states.view(np.uint32)
+    want = host(encoder, rows, ids, inputs)
+    wrapped = np.asarray(count, np.int64)
+    wrapped[0] += 2**32  # narrowed to int32 it is the row's own count
+    with x64(jax), jax.default_device(jax.devices(platform if platform == "cpu" else "gpu")[0]):
+        with pytest.raises(ValueError, match="has a value that int32 cannot hold"):
+            ej.encode(encoder, words, ids, inputs={**given, "candidates": (wrapped, objects)}, capacities=caps)
+        with pytest.raises(ValueError, match="has a value that int32 cannot hold"):
+            ej.encode(encoder, words, ids.astype(np.int64) + 2**32, inputs=given, capacities=caps)
+        jitted = jax.jit(lambda c, o, i: ej.encode(encoder, words, i, inputs={**given, "candidates": (c, o)},
+                                                   capacities=caps))
+        for c, o, i, dtype in ((jnp.asarray(wrapped), objects, ids, "int64"),
+                               (jnp.asarray(count, jnp.int64), objects, ids, "int64"),
+                               (jnp.asarray(count, jnp.uint32), objects, ids, "uint32"),
+                               (count, jnp.asarray(objects, jnp.int64), ids, "int64"),
+                               (count, objects, jnp.asarray(ids, jnp.int64), "int64")):
+            with pytest.raises(ValueError, match=f"is a traced {dtype} array"):
+                jitted(c, o, i)
+        for c in (jnp.asarray(count, jnp.int32), jnp.asarray(count, jnp.int16), jnp.asarray(count, jnp.uint16)):
+            assert_same(jitted(c, objects, ids).as_dict("numpy"), want)
+        # an encoder without a definition: a traced task id that int32 cannot hold is an invalid id, not the instance
+        # its low half names
+        plain = FlatRelationEncoder(table)
+        traced = jax.jit(lambda i: ej.encode(plain, words, i, capacities={"graphs": 4, "entities": 400,
+                                                                          "args": 4000}))
+        wide = ids.astype(np.int64)
+        wide[1] += 2**32
+        invalid = ids.copy()
+        invalid[1] = -1
+        got, ref = traced(jnp.asarray(wide)), traced(jnp.asarray(invalid))
+        assert got.sizes["invalid_input"] and got.sizes["entities"] == ref.sizes["entities"]
+        assert_same(got.as_dict("numpy"), ref.as_dict("numpy"))
