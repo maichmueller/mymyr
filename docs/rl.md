@@ -1364,7 +1364,9 @@ row mapping `"env"`, the task mapping `"row"`, the dtypes, the device and the ti
   environment. The torch and host environments read `value` at every observation: the producer writes into it in
   place before each step (on a device on the environments' stream, so the encoding depends on it in stream order and
   captures with it). The JAX environment is functional and takes them with each call (`inputs=` of `reset`,
-  `reset_where`, `step` and `observation`; attach `ExternalInput()` without arrays).
+  `reset_where`, `step` and `observation`; attach `ExternalInput()` without arrays), keyed by the input's handle (of
+  the observation encoder's definition) or its name; a key of another definition, of an input without an external
+  provider or of no input, and two keys of one input, are refused.
 
 On the in-place torch environment the providers' buffers are registered with the environment, and the step itself
 updates them: after the step's own work (on the CPU one loop over the rows; on a GPU one more kernel on its stream) it

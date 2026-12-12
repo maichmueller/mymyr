@@ -470,6 +470,44 @@ def test_jax_suite_observations_of_definitions_with_inputs_of_their_own(suite, d
     for t in range(5):
         state, obs, *_ = step(jax.random.key(t), state)
         assert_suite(suite, encoders, obs.encoding, obs.state, obs.task_id, obs.inputs, env.words)
+
+
+@pytest.mark.parametrize("dev", jax_devices())
+def test_jax_external_inputs_are_resolved_against_the_attached_ones(table, dev):
+    """A call's external arrays are keyed by the attached input's handle (of the environment's definition) or its
+    name: a handle of another definition or of another kind, an input without an external provider, an unknown name
+    and two keys of one input are refused."""
+    jax, rj = jax_or_skip(dev)
+    import jax.numpy as jnp
+
+    n = 4
+    spec, providers = definition(capacity=3, external=True)
+    candidates = spec.input["candidates"]
+    providers[candidates] = rl.ExternalInput()
+    encoder = encoding.FlatRelationEncoder(table, spec=spec)
+    env = rj.Env(table, device=dev, sampler=None, max_steps=6, observation=encoder, obs_inputs=providers)
+    given = (jnp.ones(n, jnp.int32), jnp.zeros((n, 2, 1), jnp.int32))
+    ids = jnp.arange(n, dtype=jnp.int32) % len(table)
+    for key in (candidates, "candidates"):
+        state, obs = env.reset(jax.random.key(1), ids, inputs={key: given})
+        assert obs.inputs["candidates"] is given and obs.encoding.num_graphs == n
+    other, _ = definition(capacity=3, keep_last=3, external=True)
+    kinds = encoding.EncodingSpec()
+    rows = kinds.input.sequence("rows", keep_last=2)
+    collection = kinds.entities("candidates", each=rows, ref=rows.source_index)
+    refused = (({other.input["candidates"]: given}, "belongs to another definition"),
+               ({collection: given}, "keys are input handles"),
+               ({"previous": given}, "the input 'previous' has no external provider"),
+               ({spec.input["previous"]: given}, "the input 'previous' has no external provider"),
+               ({"nope": given}, "no input 'nope'"),
+               ({"candidates": given, candidates: given}, "two arrays for the input 'candidates'"))
+    for inputs, message in refused:
+        with pytest.raises((TypeError, ValueError), match=message):
+            env.reset(jax.random.key(1), ids, inputs=inputs)
+        with pytest.raises((TypeError, ValueError), match=message):
+            env.step(jax.random.key(2), state, inputs=inputs)
+
+
 # ------------------------------------------------------------------------------------------------ the worked example
 
 

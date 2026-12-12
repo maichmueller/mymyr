@@ -349,7 +349,7 @@ class Env:
             self._local_ids = np.asarray(table.local_ids, np.int32)
         from mymyr.rl._inputs import attach, domain_inputs, needs_labels
 
-        from ._inputs import JaxInputs
+        from ._inputs import JaxInputs, external_keys
 
         attachments = attach(obs_inputs, self.observation_encoders, device=str(self.device), words_dtype="uint32")
         self._inputs = (JaxInputs(attachments, self.words, self.label_width, self.native.autoreset and final_state)
@@ -357,6 +357,8 @@ class Env:
         # the attached inputs that each domain's definition declares (its rows are encoded with these)
         self._domain_inputs = (domain_inputs(attachments, self.observation_encoders)
                                if self.observation_encoders is not None else ())
+        # the definitions and inputs that a call's external arrays name
+        self._external_keys = external_keys(obs_inputs, self.observation_encoders)
         # a recorder of actions needs the step's bindings
         self._labels = labels or needs_labels(attachments)
 
@@ -433,7 +435,8 @@ class Env:
             return None
         from ._inputs import external_inputs
 
-        return self._inputs.arrays(provided, external_inputs(inputs), final)
+        return self._inputs.arrays(provided, external_inputs(self._inputs.attachments, *self._external_keys, inputs),
+                                   final)
 
     def encode(self, states: Any, task_ids: Any, goal_pos: Any = None, goal_neg: Any = None,
                inputs: Optional[dict] = None) -> Any:

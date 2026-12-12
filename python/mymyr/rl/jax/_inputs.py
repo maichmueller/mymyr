@@ -4,6 +4,7 @@ its own call (they are operands and aliased results of the step's FFI call: one 
 the step on CUDA); resets and refreshes update them with array operations. Every update returns new arrays, so replay,
 buffer donation, branching from a saved state, ``jit``, ``scan`` and ``vmap`` treat them like the other leaves."""
 
+from collections.abc import Mapping
 from typing import Any, NamedTuple, Optional
 
 import jax
@@ -226,8 +227,46 @@ class JaxInputs:
         return out
 
 
-def external_inputs(inputs: Any) -> Optional[dict]:
-    """A call's ``inputs`` ({input handle or name: arrays}) keyed by input name."""
+def external_keys(obs_inputs: Any, encoders: Optional[list]) -> tuple[frozenset, frozenset]:
+    """The definitions (fingerprints) and the input names that a call's external arrays may name: the observation
+    encoders' definitions, or without encoders the definition of the attached handles."""
+    specs = [e.spec for e in encoders] if encoders else [handle.spec for handle in (obs_inputs or {})][:1]
+    return (frozenset(spec.fingerprint for spec in specs),
+            frozenset(record["name"] for spec in specs for record in spec.to_dict()["inputs"]))
+
+
+def external_inputs(attachments: tuple, definitions: frozenset, declared: frozenset, inputs: Any) -> Optional[dict]:
+    """A call's ``inputs`` ({input handle or name: arrays}) keyed by input name, resolved against the attachments: a
+    key names an input attached with an ExternalInput, by name or by its handle of one of the environment's
+    ``definitions``. Raises TypeError for a key that is neither and ValueError for a handle of another definition, an
+    input without an external provider (``declared``: the definitions' inputs), an unknown name and two keys of one
+    input."""
     if inputs is None:
         return None
-    return {(key if isinstance(key, str) else key.key): value for key, value in dict(inputs).items()}
+    if not isinstance(inputs, Mapping):
+        raise TypeError("mymyr: inputs= is a dict {input handle or name: arrays}")
+    from mymyr.encoding import SpecHandle
+
+    external = {a.name for a in attachments if isinstance(a.provider, ExternalInput)}
+    out: dict[str, Any] = {}
+    for key, value in inputs.items():
+        if isinstance(key, SpecHandle) and key.kind == "input":
+            if key.spec.fingerprint not in definitions:
+                raise ValueError(f"mymyr: the input handle '{key.key}' belongs to another definition than the "
+                                 "observation encoder's")
+            name = key.key
+        elif isinstance(key, str):
+            name = key
+        else:
+            what = f"a handle of a {key.kind}" if isinstance(key, SpecHandle) else type(key).__name__
+            raise TypeError(f"mymyr: inputs= keys are input handles of the observation encoder's definition or input "
+                            f"names, not {what}")
+        if name not in external:
+            if name in declared:
+                raise ValueError(f"mymyr: the input '{name}' has no external provider: inputs= takes the arrays of the "
+                                 "inputs attached with ExternalInput()")
+            raise ValueError(f"mymyr: the observation encoder's definition has no input '{name}'")
+        if name in out:
+            raise ValueError(f"mymyr: inputs= has two arrays for the input '{name}' (by handle and by name)")
+        out[name] = value
+    return out
