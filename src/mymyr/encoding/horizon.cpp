@@ -724,6 +724,7 @@ FlatSizes FlatEncoder::count_horizon(const EncodeInput& in, ThreadPool& pool, En
     const FlatSizes sizes = scan_members(s, *m_schema, graphs);
     s.sizes = sizes;
     s.counted = true;
+    s.counted_by = m_id;
     s.counted_input = in;
     return sizes;
 }
