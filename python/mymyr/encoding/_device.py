@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import threading
 import weakref
+from collections.abc import Mapping
 from typing import Any, NamedTuple, Optional
 
 import numpy as np
@@ -450,9 +451,8 @@ def _input_tensors(torch: Any, layout: _Layout, inputs: Any, graphs: int, device
             tensors = [c, o]
         else:
             head = None
-            if hasattr(value, "count") and hasattr(value, "head") and hasattr(value, "fields") and not isinstance(
-                    value, (dict, tuple, list)):
-                count, head, named = value.count, value.head, dict(value.fields)
+            if isinstance(getattr(value, "fields", None), Mapping) and hasattr(value, "count") and hasattr(value, "head"):
+                count, head, named = value.count, value.head, dict(value.fields)  # a SequenceRing or a recorder's Trace
             elif isinstance(value, dict):
                 count, head = value.get("count"), value.get("head")
                 named = {key: item for key, item in value.items() if key not in ("count", "head")}

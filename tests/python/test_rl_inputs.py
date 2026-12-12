@@ -367,3 +367,20 @@ def test_host_external_inputs_are_the_callers_arrays(table):
     providers[candidates] = rl.ExternalInput()
     with pytest.raises(ValueError, match="needs its arrays"):
         rl.HostInputs(providers, num_envs=4, words=table.words, label_width=2, autoreset=True)
+
+
+def test_saved_host_inputs_encode_offline_as_they_are(table):
+    """The ``inputs`` of a host rollout (a recorder's Trace among them, by input name) go to an ordinary encode call as
+    they are and give the batch of the oracle's plain arrays of the same window."""
+    spec, providers = definition(capacity=3)
+    encoder = encoding.FlatRelationEncoder(table, spec=spec)
+    seen = dict(items=0)
+
+    def observe(arrays, snapshot, rows, task_ids):
+        assert isinstance(arrays["trace"], rl.Trace)
+        got = encoder.encode(rows, task_ids, inputs=arrays)
+        assert_same_batch(got, encoder.encode(rows, task_ids, inputs=explicit_inputs(spec, snapshot, 3, table.words)))
+        seen["items"] += sum(len(graph["entity"]) for graph in got.collection("step").decode())
+
+    encode_rollout(table, providers, 12, 3, 6, observe)
+    assert seen["items"]

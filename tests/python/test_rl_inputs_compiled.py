@@ -278,6 +278,30 @@ def test_device_suite_observations_encode_each_domains_inputs(suite, captured):
                     assert got[key].tobytes() == value.tobytes(), (k, d, key)
 
 
+@pytest.mark.parametrize("dev", ["cpu", "cuda"])
+def test_rollout_inputs_encode_offline_as_they_are(table, dev):
+    """The inputs of a torch rollout (the recorder's Trace by input name) go to an ordinary encode call as they are,
+    on the environments' device and copied to the host, and give the CPU executor's batch of the same window."""
+    torch, rt = torch_or_skip(dev)
+    n = 6
+    spec, providers = definition(capacity=3)
+    encoder = encoding.FlatRelationEncoder(table, spec=spec)
+    env = rt.BatchedEnv(table, n, device=torch_device(torch, dev), seed=16, sampler=None, max_steps=5,
+                        obs_inputs=providers, task_ids=np.arange(n, dtype=np.int32) % len(table))
+    rng = np.random.default_rng(16)
+    items = 0
+    for t in range(8):
+        r = env.step(torch.as_tensor(rng.integers(-1, 6, n), device=env.device))
+        assert isinstance(r.inputs["trace"], rl.Trace)
+        want = executor(encoder, r.states, r.task_ids, r.inputs, env.words)
+        host = encoder.encode(words64(r.states, env.words), on_host(r.task_ids), inputs=on_host(r.inputs))
+        assert_exact(host, want, t)
+        if dev == "cuda":
+            assert_exact(encoder.encode(r.states[:, : env.words], r.task_ids, inputs=r.inputs), want, t)
+        items += sum(len(graph["entity"]) for graph in want.collection("step").decode())
+    assert items
+
+
 # ------------------------------------------------------------------------------------------------ jax
 
 

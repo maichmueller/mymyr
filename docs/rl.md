@@ -1333,7 +1333,8 @@ environment refuses to start without one), and a handle of another definition is
 state per environment, update it with fixed array operations at every reset and step (no callback per fact or step)
 and give the encoder ready arrays; `Observation.inputs` and `StepResult.inputs` / `final_inputs` (JAX:
 `info["final_inputs"]`) hold them as `{input name: arrays}`, so a replay buffer can store them and an offline call
-can pass the same arrays explicitly. `env.input_attachments` lists the resolved attachments (`rl.Attachment`: the
+can pass the same arrays explicitly (an encode call takes them by input name, a recorder's `rl.Trace` as it is, on
+the host and on a device). `env.input_attachments` lists the resolved attachments (`rl.Attachment`: the
 row mapping `"env"`, the task mapping `"row"`, the dtypes, the device and the time of observation).
 
 - **`rl.PreviousObservation()`** (a `state_words` input): each environment's previous observed state words on its
@@ -1433,12 +1434,11 @@ assert ring.count.tolist() == [3, 3, 0, 3]
 assert ring.logical(ring.fields["age"])[0, :3].tolist() == [3, 2, 1]
 assert inputs.nbytes_per_env == rl.bytes_per_env(inputs.attachments, walk.words, pool.label_width)
 
-# the encoder reads the ring as a SequenceRing, like the plain arrays of the window, oldest first
+# the encoder reads the recorder's ring like the plain arrays of the window, oldest first
 encoder = encoding.FlatRelationEncoder(walk, spec=spec)
 rows, task_ids = np.asarray(batch.states)[:, : walk.words], np.asarray(batch.task_ids)
 words = inputs.arrays()["previous"]
-from_ring = encoder.encode(rows, task_ids, inputs={
-    previous: words, trace: encoding.SequenceRing(ring.count, ring.head, **ring.fields)})
+from_ring = encoder.encode(rows, task_ids, inputs=inputs.arrays())
 plain = encoder.encode(rows, task_ids, inputs={
     previous: words, trace: {"count": ring.count, "age": ring.logical(ring.fields["age"])}})
 windows = from_ring.collection(step).decode()

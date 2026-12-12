@@ -567,18 +567,11 @@ def take_rows(inputs: Mapping[str, Any], rows: Any) -> dict[str, Any]:
 
 
 def encoder_inputs(encoder: Any, inputs: Mapping[str, Any]) -> dict[Any, Any]:
-    """``inputs`` ({input name: arrays}, as the providers give them) in the form an encode call of ``encoder`` takes:
-    keyed by the input handles of its definition; a recorder's Trace as a ``mymyr.encoding.SequenceRing`` of its
-    count, head and fields (the encoder reads the logical window, oldest first)."""
-    from mymyr.encoding import SequenceRing
-
+    """``inputs`` ({input name: arrays}, as the providers give them) keyed by the input handles of ``encoder``'s
+    definition (an encode call reads a recorder's Trace as it reads a ``SequenceRing``, the logical window oldest
+    first)."""
     spec = encoder.spec
-    out: dict[Any, Any] = {}
-    for name, value in inputs.items():
-        if isinstance(value, Trace):
-            value = SequenceRing(value.count, value.head, **value.fields)
-        out[spec.input[name]] = value
-    return out
+    return {spec.input[name]: value for name, value in inputs.items()}
 
 
 def probe_inputs(attachments: tuple[Attachment, ...], words: np.ndarray) -> dict[str, Any]:
