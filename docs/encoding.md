@@ -1580,8 +1580,10 @@ assert defined_batch.relation("next_step").counts().tolist() == [0, 2]
   with their duplicates; the rows past the count are never read.
 - **Sequences.** `definition.input.sequence(name, keep_last=...)`: `count` int32 `[G]` and an int32 `[G, H]` array per
   field, the oldest item first. The newest `min(count[g], keep_last)` items are retained: `seq.item` gives one item
-  each, `seq.pairs(a, b)` the pairs `(j + a, j + b)` of retained positions (`max(retained - max(a, b), 0)` of them),
-  `seq.field(name)` a field and `seq.source_index` an item's position in the input. In the ring layout the oldest item
+  each, `seq.pairs(a, b)` the pairs `(j + a, j + b)` of retained positions (`max(retained - max(a, b), 0)` of them;
+  equal offsets pair a position with itself), `seq.field(name)` a field (any identifier but the names of the
+  sequence's arrays: `count`, `head`, `objects`, `offsets`, `entity`) and `seq.source_index` an item's position in the
+  input. In the ring layout the oldest item
   of row `g` is at slot `head[g]` and logical item `p` at `(head[g] + p) % H`, so a full ring overwrites its oldest
   item without moving the others: pass `encoding.SequenceRing(count, head, **fields)`. Positions are always logical.
 - **Entities.** `definition.entities(name, each=seq, ref=seq.source_index, fields={...})` adds an entity per retained

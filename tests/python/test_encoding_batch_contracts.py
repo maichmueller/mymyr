@@ -1,7 +1,7 @@
 """What consumers of a relation definition's batches rely on beyond its logical schema: a batch encoded into again has
 the physical storage of its new encoder, an independent event log with the history's target names reconstructs and
-collates, a description reads the layout and the table of the batch, a nullary relation's view decodes its tuples, and a
-reconstructed batch has one account of its sizes."""
+collates, a description reads the layout and the table of the batch, a nullary relation's view decodes its tuples, a
+reconstructed batch has one account of its sizes, and the pairs of a sequence may relate a position to itself."""
 
 import random
 
@@ -167,3 +167,20 @@ def test_reconstruction_of_an_overflowed_batch_checks_its_two_accounts_of_the_si
     assert FlatBatch.from_arrays(encoder.schema, dict(arrays, sizes=words), sizes=invalid).sizes == invalid
     with pytest.raises(ValueError, match="overflow"):
         FlatBatch.from_arrays(encoder.schema, dict(arrays, sizes=words), sizes=dict(invalid, overflow=False))
+
+
+@pytest.mark.parametrize("offsets,pairs", [((0, 0), 3), ((1, 1), 2), ((0, 2), 1)])
+def test_the_pairs_of_a_sequence_may_relate_a_position_to_itself(table, offsets, pairs):
+    spec = EncodingSpec()
+    trace = spec.input.sequence("trace", keep_last=3)
+    step = spec.entities("step", each=trace, ref=trace.source_index)
+    pair = trace.pairs(*offsets)
+    spec.relation("pair", each=pair, slots=(step[pair.left], step[pair.right]))
+    again = EncodingSpec.from_dict(spec.to_dict())
+    for definition_ in (spec, again):
+        encoder = FlatRelationEncoder(table, spec=definition_)
+        batch = encoder.encode([table[0].initial_state], task_ids=np.zeros(1, np.int32),
+                               inputs={"trace": (np.array([5], np.int32),)})
+        (tuples,) = batch.relation("pair").decode()
+        assert len(tuples) == pairs
+        assert (tuples[:, 1] - tuples[:, 0]).tolist() == [offsets[1] - offsets[0]] * pairs

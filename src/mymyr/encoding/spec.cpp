@@ -582,9 +582,6 @@ TaggedBindings Sequence::tagged_bindings(std::string_view name) const
 Pairs Sequence::pairs(u32 left, u32 right) const
 {
     const SpecNode& sequence = m_state->at(m_node);
-    if (left == right)
-        invalid("the pairs of a sequence relate two different positions, not (" + std::to_string(left) + ", " +
-                std::to_string(right) + ")");
     SpecNode node;
     node.kind = HandleKind::View;
     node.op = SpecOp::Pairs;

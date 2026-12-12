@@ -542,7 +542,8 @@ public:
     /// Declares the tagged action bindings `name` of the items (FieldType::TaggedBinding), or returns them.
     [[nodiscard]] TaggedBindings tagged_bindings(std::string_view name) const;
     /// The pairs of retained positions (j + left, j + right) for increasing j: exactly max(used - max(left, right), 0)
-    /// of them for `used` retained items (none when keep_last is at most max(left, right)).
+    /// of them for `used` retained items (none when keep_last is at most max(left, right)). Equal offsets pair each
+    /// position with itself.
     [[nodiscard]] Pairs pairs(u32 left, u32 right) const;
     /// The retained item itself, for a relation over the items.
     [[nodiscard]] PositionRef item() const;
