@@ -47,8 +47,8 @@ Example worked_example(EncodingSpec spec)
 {
     Example e{spec, {}, {}, {}, {}};
     const StateWords previous = spec.state_words("previous");
-    const Facts on = spec.facts("on", 2);
-    const Facts new_on = on - previous.facts("on", 2);
+    const Facts on = spec.facts({"on", 2});
+    const Facts new_on = on - previous.facts({"on", 2});
     e.added_on = spec.relation("added_on", new_on, new_on.objects());
     const ObjectRows candidates = spec.object_rows("candidates", 2);
     e.proposed_support = spec.relation("proposed_support", candidates, candidates.objects());
@@ -201,7 +201,7 @@ TEST(EncodingSpecContext, RelationsOverDerivedFactsAddTheNeedForDerivedWords)
     FlatOptions options = test::encoder_options();
     options.include_derived = DerivedRelations::None;
     EncodingSpec spec = EncodingSpec::preset(options);
-    const Facts available = spec.facts("available", 1);
+    const Facts available = spec.facts({"available", 1});
     spec.relation("available_now", available, available.objects());
     const auto builtin = FlatEncoder::create(table, options);
     const auto custom = FlatEncoder::create(table, spec);

@@ -865,10 +865,13 @@ CustomRows build_custom(const Executed& executed, const InstanceRows& rows,
                 return {columns[detail::k_literal_derived_begin], columns[detail::k_literal_derived_end]};
             return {columns[detail::k_literal_fluent_begin], columns[detail::k_literal_fluent_end]};
         };
-        const auto range = [&](const SpecProgram::Operator& facts) -> std::pair<u32, u32>
+        // the predicate and kind of facts operator `index`: a family member's are its relation's own, and every
+        // operand of its difference or intersection reads that predicate
+        const auto resolution = [&](u32 index) -> ResolvedFacts
         {
-            const ResolvedFacts& r = executed.resolver->resolved_operators()[&facts - program.operators.data()];
-            return predicate_range(r.predicate, r.kind);
+            if (op.family != SpecProgram::k_none)
+                return {custom->predicate, custom->kind};
+            return executed.resolver->resolved_operators()[index];
         };
         switch (op.op)
         {
@@ -896,9 +899,9 @@ CustomRows build_custom(const Executed& executed, const InstanceRows& rows,
         case SpecOp::Intersection:
         {
             const bool binary = op.op == SpecOp::Difference || op.op == SpecOp::Intersection;
-            const SpecProgram::Operator& first = binary ? program.operators[op.a] : op;
-            const ResolvedFacts& resolved = executed.resolver->resolved_operators()[custom->producer];
-            std::tie(cell.a, cell.b) = range(first);
+            const ResolvedFacts first = resolution(binary ? op.a : custom->producer);
+            const ResolvedFacts resolved = resolution(custom->producer);
+            std::tie(cell.a, cell.b) = predicate_range(first.predicate, first.kind);
             if (cell.a == cell.b)
                 continue;  // the instance has no slot (static row) of the predicate: the relation is empty in it
             if (op.op == SpecOp::StateFacts)
@@ -913,8 +916,8 @@ CustomRows build_custom(const Executed& executed, const InstanceRows& rows,
                 cell.operand = word_source(op, resolved);
             else
             {
-                cell.operand = word_source(program.operators[op.a], executed.resolver->resolved_operators()[op.a]);
-                cell.operand2 = word_source(program.operators[op.b], executed.resolver->resolved_operators()[op.b]);
+                cell.operand = word_source(program.operators[op.a], resolution(op.a));
+                cell.operand2 = word_source(program.operators[op.b], resolution(op.b));
             }
             out.needs_derived = out.needs_derived || cell.operand == detail::k_words_derived ||
                                 (binary && cell.operand2 == detail::k_words_derived);

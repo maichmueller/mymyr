@@ -1,4 +1,5 @@
-"""Relations made from states: the facts of a predicate, and what changed against a previous state given as an input."""
+"""Relations made from states: the facts of a predicate, and what changed against a previous state given as an input,
+for one predicate and for every fluent predicate of the domain at once."""
 
 from pathlib import Path
 
@@ -42,3 +43,19 @@ for name in ("added_on", "kept_on", "clear_now"):
 # every `on` fact of a state is either added or kept
 counts = batch.relation("added_on").counts() + batch.relation("kept_on").counts()
 assert counts.tolist() == [on_facts(second), on_facts(third)]
+
+# every fluent predicate at once: a family declares the relations of all of them, one per predicate of the domain the
+# definition binds to (added_clear, added_handempty, ...), each the relation its own declaration would give
+changes = encoding.EncodingSpec()
+seen = changes.input.state_words("previous")
+fluent = changes.each_domain_predicate(static=False, derived=False)
+now, then = changes.state.facts(fluent), seen.facts(fluent)
+changes.relation("added_" + fluent.name, each=now - then, slots=(now - then).objects)
+changes.relation("removed_" + fluent.name, each=then - now, slots=then.objects)
+every = encoding.FlatRelationEncoder(task, spec=changes)
+print(every.relation_names)
+moved = every.encode(words[1:], inputs={seen: words[:-1]})
+assert moved.relation("added_on").counts().tolist() == batch.relation("added_on").counts().tolist()
+# picking a block up removes handempty, putting it down adds it back
+assert moved.relation("removed_handempty").counts().tolist() == [1, 0]
+assert moved.relation("added_handempty").counts().tolist() == [0, 1]

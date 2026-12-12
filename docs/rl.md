@@ -1454,6 +1454,38 @@ assert [g["age"].tolist() for g in windows] == [[3, 2, 1], [3, 2, 1], [], [3, 2,
 assert all((a["entity"] == b["entity"]).all() for a, b in zip(windows, plain.collection(step).decode()))
 ```
 
+With a predicate family the previous observation gives the facts of every fluent predicate a step made true, one
+relation per predicate of the domain (see [every predicate of a domain](encoding.md#every-predicate-of-a-domain)). The
+first observation of an episode has none:
+
+```python
+newly = encoding.EncodingSpec()
+before = newly.input.state_words("previous")
+fluent = newly.each_domain_predicate(static=False, derived=False)
+added = newly.state.facts(fluent) - before.facts(fluent)
+newly.relation("added_" + fluent.name, each=added, slots=added.objects)
+newly_encoder = encoding.FlatRelationEncoder(walk, spec=newly)
+assert newly_encoder.relation_names == ["added_at", "added_marked"]
+
+pool = rl.CpuEnvPool(walk, 4, seed=0, max_steps=10, sampler=None)
+watched = rl.HostInputs({before: rl.PreviousObservation()}, num_envs=4, words=walk.words,
+                        label_width=pool.label_width, autoreset=True)
+
+
+def added_counts(batch):
+    rows, task_ids = np.asarray(batch.states)[:, : walk.words], np.asarray(batch.task_ids)
+    observed = newly_encoder.encode(rows, task_ids, inputs=watched.arrays())
+    return [observed.relation(name).counts().tolist() for name in newly_encoder.relation_names]
+
+
+batch = pool.reset(task_ids=np.array([0, 1, 0, 1], np.int32))
+watched.reset(batch)
+assert added_counts(batch) == [[0, 0, 0, 0], [0, 0, 0, 0]]
+batch = pool.step(actions=np.array([0, 1, 2, 0]))
+watched.step(batch)
+assert added_counts(batch) == [[1, 0, 0, 1], [0, 0, 1, 0]]  # two moves and a mark
+```
+
 ## A learning smoke example
 
 Run `python examples/rl_learning.py` for a NumPy REINFORCE successor scorer. It scores each applicable action by an

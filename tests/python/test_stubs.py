@@ -118,6 +118,12 @@ def test_stubs_parse_and_are_typed():
     assert sum(history in signature for signature in constructors) >= 3
     assert ("constant_literals: int = 0, history: int = 0, history_literals: bool = True, history_derived: bool = False, "
             "input_shapes: dict[" in encoding)
+    # the fact sources of a definition take a predicate or a predicate family
+    assert "def facts(self, predicate: str | PredicateFamily, *, arity: int | None = None) -> Facts" in encoding
+    assert ("def facts(self, predicate: str | PredicateFamily, *, arity: int | None = None, kind: str | None = None) "
+            "-> Facts" in encoding)
+    assert "def facts(self, predicate: str | PredicateFamily, sign: int, *, arity: int | None = None) -> ItemFacts" in encoding
+    assert "def family(self) -> PredicateFamily | None" in encoding
     core = (d / "__init__.pyi").read_text()
     assert "__version__: str" in core
     assert "_C_API: types.CapsuleType" in core

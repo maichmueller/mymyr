@@ -132,7 +132,10 @@ Explanation explain(const EncodingContext& context)
         {
             const SpecProgram::Relation& relation = program->relations[custom->relation];
             const SpecProgram::Operator& op = program->operators[custom->producer];
-            const ResolvedFacts& resolved = local->resolved_operators()[custom->producer];
+            // a family member's facts resolve to its relation's own predicate
+            const bool member = op.family != SpecProgram::k_none;
+            const ResolvedFacts resolved =
+                member ? ResolvedFacts{custom->predicate, custom->kind} : local->resolved_operators()[custom->producer];
             plan.source = op.key;
             plan.op = std::string(custom_op_name(op.op, resolved.kind));
             plan.kernel = std::string(kernels[id]);
@@ -155,7 +158,8 @@ Explanation explain(const EncodingContext& context)
             case SpecOp::InputFacts:
             case SpecOp::Difference:
             case SpecOp::Intersection:
-                plan.bound = (resolved.kind == PredicateKind::Static ? "static_rows(" : "slots(") + op.predicate + ")";
+                plan.bound = (resolved.kind == PredicateKind::Static ? "static_rows(" : "slots(") +
+                             (member ? std::string(predicate_name(custom->predicate)) : op.predicate) + ")";
                 plan.max_tuples = most(resolved.predicate, resolved.kind);
                 break;
             case SpecOp::Rows: plan.bound = "min(count[" + input + "], K[" + input + "])"; break;

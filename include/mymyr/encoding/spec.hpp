@@ -12,9 +12,12 @@
 //
 //     EncodingSpec spec;
 //     const StateWords previous = spec.state_words("previous");
-//     const Facts on = spec.facts("on", 2);
-//     const Facts added = on - previous.facts("on", 2);
+//     const Facts on = spec.facts({"on", 2});
+//     const Facts added = on - previous.facts({"on", 2});
 //     spec.relation("added_on", added, added.objects());
+//     const PredicateFamily fluent = spec.each_domain_predicate({.static_predicates = false, .derived = false});
+//     const Facts newly = spec.facts(fluent) - previous.facts(fluent);  // for every fluent predicate of the domain
+//     spec.relation("added_" + fluent.name(), newly, newly.objects());
 //     const Sequence trace = spec.sequence("trace", 4);
 //     const Collection step = spec.entities("step", trace, trace.source_index(), {{"dt", trace.field("dt")}});
 //     const Pairs next = trace.pairs(0, 1);
@@ -25,7 +28,9 @@
 // node with the same index. Every declaration is checked when it is made (duplicate names, handles of another
 // definition, a slot that is not about the relation's items, masks over different predicates); the domain-dependent
 // checks (a predicate the domain lacks, a wrong arity or kind, masks of different slot universes) run when the
-// definition is bound to a table (EncodingSchema::create, FlatEncoder::create). Freezing seals the builder and
+// definition is bound to a table (EncodingSchema::create, FlatEncoder::create). A view over a predicate family and the
+// relations over it are declared once and expanded when the definition is bound: one relation per member of the
+// family in the domain, exactly the relation a declaration of that member alone gives. Freezing seals the builder and
 // normalizes the definition into a SpecProgram: a canonical, serializable form whose fingerprint covers every logical
 // choice (sources, operands and their order, slots, retention, optionality) and no physical one (layout, index type,
 // capacities). Two definitions with equal declarations, made in any order, have equal programs.
@@ -106,6 +111,8 @@ enum class Position : u8
 enum class ProjectionKind : u8
 {
     Object,          // object `column` of the item: a predicate argument of a fact, a column of an object row
+    Arguments,       // the arguments of a fact of a predicate family's facts, resolved per member at binding: an Object
+                     // slot per argument of the member, in order (none for a nullary member)
     Entity,          // the entity of a collection that the item's position refers to
     PredicateSlots,  // the slots of a literal of ItemLiterals, resolved per predicate at binding: the predicate's
                      // virtual node (under the preset's predicate_virtual_nodes), then its arguments, or for a nullary
@@ -121,8 +128,9 @@ enum class EntityKey : u8
 };
 
 /// The kinds of handles; a handle's symbolic key is unique among the handles of its kind in one definition. A relation
-/// over a family's view is declared once for every member of the family, with a name template: the binder expands it
-/// over the domain (EncodingSchema::create) into one relation of lane Custom per member.
+/// over a family's view (the facts of a predicate family, its literals, an action family's actions) is declared once
+/// for every member of the family, with a name template: the binder expands it over the domain
+/// (EncodingSchema::create) into one relation of lane Custom per member.
 enum class HandleKind : u8
 {
     Input,
@@ -213,14 +221,16 @@ struct SpecProgram
         SpecOp op = SpecOp::StateFacts;
         std::string predicate;                // StateFacts, InputFacts, ItemLiterals: the predicate's name; ItemActions:
                                               // the action schema's name (empty with a family)
-        u32 arity = 0;                        // StateFacts, InputFacts, ItemLiterals, ItemActions: the declared arity;
-                                              // Rows: the row width
+        u32 arity = 0;                        // StateFacts, InputFacts, ItemLiterals, ItemActions: the declared arity
+                                              // (0 with a family); Rows: the row width
         std::optional<PredicateKind> kind;    // StateFacts: the declared kind, if any
         u32 input = k_none;                   // InputFacts, Rows, Items, Pairs, ItemLiterals, ItemActions: the input
         u32 a = k_none, b = k_none;           // Difference, Intersection: the operand operators
         u32 left = 0, right = 0;              // Pairs: the constant offsets
         u32 field = k_none;                   // ItemLiterals, ItemActions: the input's field
-        u32 family = k_none;                  // ItemLiterals, ItemActions: the family the operator ranges over, if any
+        u32 family = k_none;                  // the family the operator ranges over, if any: the facts operators
+                                              // (StateFacts, InputFacts, Difference, Intersection), ItemLiterals,
+                                              // ItemActions
         i32 sign = 0;                         // ItemLiterals: +1 or -1
         std::string key;                      // the symbolic key of the view (handles find the operator by it)
     };
@@ -340,6 +350,7 @@ class TaggedBindings;
 class ItemFacts;
 class ItemBindings;
 class NameTemplate;
+class PredicateRef;
 class RelationHandle;
 class SpecHandle;
 [[nodiscard]] u64 definition_fingerprint(const SpecHandle& handle);
@@ -388,6 +399,7 @@ protected:
     friend class ItemFacts;
     friend class ItemBindings;
     friend class NameTemplate;
+    friend class PredicateRef;
     friend class RelationHandle;
     friend struct detail::SpecState;
     friend u64 definition_fingerprint(const SpecHandle& handle);
@@ -445,17 +457,45 @@ private:
     friend class Collection;
 };
 
-/// The facts of a predicate: in the encoded state, in a state-words input, or a difference or intersection of two
-/// such masks over the same predicate.
+/// The predicate the facts of a view are of: one predicate by name and arity (`{"on", 2}`), or every member of a
+/// predicate family (EncodingSpec::each_domain_predicate), whose facts are one view declared once and bound per member.
+class PredicateRef
+{
+public:
+    PredicateRef(std::string_view name, u32 arity);
+    PredicateRef(const PredicateFamily& family);  // NOLINT(google-explicit-constructor): a family stands for its members
+    /// Whether the reference is a predicate family.
+    [[nodiscard]] bool is_family() const noexcept { return m_state != nullptr; }
+    /// The predicate's name and arity (empty and 0 for a family).
+    [[nodiscard]] const std::string& name() const noexcept { return m_name; }
+    [[nodiscard]] u32 arity() const noexcept { return m_arity; }
+
+private:
+    std::string m_name;
+    u32 m_arity = 0;
+    std::shared_ptr<detail::SpecState> m_state;  // a family: its definition and node
+    u32 m_family = 0;
+    friend class EncodingSpec;
+    friend class StateWords;
+    friend class SignedMasks;
+};
+
+/// The facts of a predicate, or of each member of a predicate family: in the encoded state, in a state-words input, or
+/// a difference or intersection of two such masks over the same predicate (the same family).
 class Facts : public SpecHandle
 {
 public:
+    /// The predicate's name and arity; empty and 0 for the facts of a family.
     [[nodiscard]] const std::string& predicate() const;
     [[nodiscard]] u32 arity() const;
-    /// The predicate's arguments of each fact, one slot per argument.
+    /// The predicate family whose members' facts these are, if any.
+    [[nodiscard]] std::optional<PredicateFamily> family() const;
+    /// The predicate's arguments of each fact, one slot per argument; for a family's facts the arguments of each member
+    /// (ProjectionKind::Arguments), resolved when the definition is bound.
     [[nodiscard]] Slots objects() const;
     /// The facts of this mask that `other` does not have (a & ~b); both are the facts of the state or of an input (not
-    /// themselves a difference or intersection) and name the same predicate and arity.
+    /// themselves a difference or intersection) and name the same predicate and arity, or the same predicate family
+    /// (member by member: the facts of each member of the family), which has no static predicates.
     [[nodiscard]] Facts operator-(const Facts& other) const;
     /// The facts both masks have (a & b).
     [[nodiscard]] Facts operator&(const Facts& other) const;
@@ -471,8 +511,9 @@ private:
 class StateWords : public SpecHandle
 {
 public:
-    /// The facts of a fluent predicate in these words.
-    [[nodiscard]] Facts facts(std::string_view predicate, u32 arity) const;
+    /// The facts of a fluent predicate in these words, or of each member of a family of fluent predicates (a family
+    /// without static and derived predicates).
+    [[nodiscard]] Facts facts(const PredicateRef& predicate) const;
 
 private:
     using SpecHandle::SpecHandle;
@@ -644,11 +685,9 @@ private:
 class SignedMasks : public SpecHandle
 {
 public:
-    /// The literals of sign `sign` (+1 or -1) of each member of `predicates`.
-    [[nodiscard]] ItemFacts facts(const PredicateFamily& predicates, i32 sign) const;
-    /// The literals of sign `sign` of the predicate `predicate` of arity `arity` (its fluent or derived slots; a static
-    /// predicate has none).
-    [[nodiscard]] ItemFacts facts(std::string_view predicate, u32 arity, i32 sign) const;
+    /// The literals of sign `sign` (+1 or -1) of the predicate `predicate` (its fluent or derived slots; a static
+    /// predicate has none), or of each member of a predicate family.
+    [[nodiscard]] ItemFacts facts(const PredicateRef& predicate, i32 sign) const;
 
 private:
     using SpecHandle::SpecHandle;
@@ -717,9 +756,10 @@ public:
     [[nodiscard]] static EncodingSpec from_canonical(std::string_view canonical);
 
     // The encoded state.
-    /// The facts of the predicate `predicate` of arity `arity` in the row's state (static facts: the instance's);
-    /// `kind`, if given, must be the predicate's kind in the domain.
-    [[nodiscard]] Facts facts(std::string_view predicate, u32 arity, std::optional<PredicateKind> kind = std::nullopt);
+    /// The facts of the predicate `predicate` in the row's state (static facts: the instance's), or of each member of a
+    /// predicate family; `kind`, if given, must be the predicate's kind in the domain (a family's members have the
+    /// kinds its filter selects, and take no `kind`).
+    [[nodiscard]] Facts facts(const PredicateRef& predicate, std::optional<PredicateKind> kind = std::nullopt);
 
     // Inputs. Names are identifiers, unique among the inputs, other than "state" and the names of the core operands of
     // an encode call (encoding::is_core_operand); an optional input may be missing from a call.
@@ -734,8 +774,9 @@ public:
                         const std::vector<std::pair<std::string, Field>>& fields = {});
     /// A relation with one tuple per item of `each` (a Facts mask, an ObjectRows or Sequence input, Pairs, ItemFacts or
     /// ItemBindings), whose slots are `slots`: objects of `each`'s items, entities that its positions refer to, and the
-    /// slot groups of a literal or an action (predicate_slots, binding_slots). Over a family's view the name is a
-    /// template with a token of the family: one relation per member, named by the template.
+    /// slot groups of a literal or an action (predicate_slots, binding_slots). Over a family's view (the facts of a
+    /// predicate family, with their objects among the slots) the name is a template with a token of the family: one
+    /// relation per member, named by the template, which is the relation the member's own view would give.
     RelationHandle relation(const NameTemplate& name, const SpecHandle& each, const Slots& slots);
 
     // Domain families and their slots.
