@@ -1645,13 +1645,21 @@ has `include_numeric=False`.
 
 ### Sizes and capacities
 
-A graph has the entities of its objects (and of its preset's parts), then the retained items of each collection:
-`objects + Σ min(count[g], keep_last)`. A relation has at most its `explain()` bound of tuples per graph: the slots of
-the predicate in the instance for state facts (the tuples of a static one), `count[g] <= K` for object rows,
-`min(count[g], keep_last)` for the items of a sequence and `max(min(count[g], keep_last) - max(a, b), 0)` for its
-pairs; a tuple has as many arguments as the relation has slots. `encoder.capacity_bounds(table, graphs,
-input_shapes={name: extent})` gives capacities that no batch of `graphs` rows exceeds, from `K` of each object-rows
-input and `H` of each sequence (a definition with such inputs needs them); they include `collections={name: ...}`,
+A graph has the entities of its objects, its auxiliary entity (when a tuple has an auxiliary slot), those of its
+preset's parts, one per retained item of each collection (`Σ min(count[g], keep_last)`), one target entity per tuple
+of a relation with per-tuple targets (an event log declared with `targets=True`; each is also one of the call's
+`targets`) and the predicate virtual entities of a preset that has them. A collection's capacity counts its own
+entities only; the entity capacity of a call counts all of them. A relation has at most its `explain()` bound of
+tuples per graph: the slots of the predicate in the instance for state facts (the tuples of a static one),
+`count[g] <= K` for object rows, `min(count[g], keep_last)` for the items of a sequence and
+`max(min(count[g], keep_last) - max(a, b), 0)` for its pairs; per retained item, the literals of a sign of the item's
+signed masks (at most the predicate's slots in the instance per predicate relation) and one action per tagged binding
+(in its action family's relation); a tuple has as many arguments as the relation has slots, its target included. For
+an event log with targets, a graph has at most `objects + 1 + retained + Σ tuples of the log's relations` entities,
+those tuples at most `retained × (2 × Σ slots of the log's predicates + 1)` (the literals of both signs and, with
+actions, the action of each retained event): sizing it from the retained items alone overflows.
+`encoder.capacity_bounds(table, graphs, input_shapes={name: extent})` gives capacities that no batch of `graphs` rows
+exceeds, from `K` of each object-rows input and `H` of each sequence (a definition with such inputs needs them); they include `collections={name: ...}`,
 which `capacities=` of a call takes as well. Relation-major batches keep `G * R + 1` offsets, so the relations of a
 large catalog cost offsets in every graph even where they are empty.
 
@@ -1715,11 +1723,13 @@ assert np.asarray(step_offsets).tolist() == [[0, 1, 3], [0, 2, 5], [0, 3, 6]]
 ### The history preset as declarations
 
 `EncodingSpec.preset(**options)` is the catalog of keyword options as a definition: unchanged
-(`definition.is_preset`) it binds to that preset's schema with its relation ids and fingerprint, and declarations
-extend it, their relations numbered after the preset's. The history of a preset (`history=True`, with
-`history_actions` and `history_order`) is itself a definition: the sequence `history` of the steps of a call's
-`history=` (keep_last `history_max_steps`, or every step) with the fields `dt`, `observed` (signed atom masks) and, with
-actions, `taken` (tagged action bindings); the collection `history` of its steps; the relations `[+]p[hist]` and
+(`definition.is_preset`) it binds to that preset's schema with its relation ids and fingerprint. Declarations extend
+it into a new catalog: the preset's relations and the declared ones are assembled and sorted together, so a declared
+relation may come before a preset relation and the preset's relation ids do not carry over. Resolve relations
+against the bound schema, by handle or name (`encoder.relation_id(handle_or_name)`, `batch.relation(...)`), never by
+the ids of the unchanged preset. The history of a preset (`history=True`, with `history_actions` and `history_order`)
+is itself a definition: the sequence `history` of the steps of a call's `history=` (keep_last `history_max_steps`, or
+every step) with the fields `dt`, `observed` (signed atom masks) and, with actions, `taken` (tagged action bindings); the collection `history` of its steps; the relations `[+]p[hist]` and
 `[-]p[hist]` of every predicate and `name[hist]` of every action family, which `encoding.event_relations` declares;
 and with `history_order` the relation `_hist_next_` over `pairs(0, 1)`. The device encoder executes these declarations
 for the history of a preset whose batches hold the relation arrays only, with repeated statics and no numeric
@@ -2407,12 +2417,12 @@ above. `mymyr/encoding/validate.hpp` checks a batch against the contract. `encod
 `ThreadPool` (the batch is encoded by up to `ceil(graphs / k_graphs_per_member)` of its members, on the calling thread
 alone for a small batch, byte-identically for any pool) and a reusable `EncodeScratch`. `count(in, pool, scratch)`
 returns the `FlatSizes` of a batch (entities, tuples, args, targets, history); `fill(in, sizes, buffers, pool,
-scratch)` then writes it into caller-provided `FlatBuffers` (the count of the `count` just before it on the scratch:
-another call on the scratch in between, an `encode`, `encode_into` or `encode_capacity` of any input included, drops
-it, and `fill` refuses), and `encode_into(in, capacities, buffers, pool, scratch)` does both within
-`BatchShape{graphs, entities, args, targets, history, numeric}`, reporting `overflow` in the sizes when a capacity is
-too small. `encode_capacity(in, capacities, pool, scratch, sizes)` returns a bundle whose variable arrays have the
-capacity sizes, zero after the batch; `validate` accepts such a bundle. The host encoder runs on the CPU.
+scratch)` then writes it into caller-provided `FlatBuffers` (the count of the same encoder's `count` just before it on
+the scratch: the count of another encoder, and another call on the scratch in between, an `encode`, `encode_into` or
+`encode_capacity` of any input included, `fill` refuses), and `encode_into(in, capacities, buffers, pool, scratch)`
+does both within `BatchShape{graphs, entities, args, targets, history, numeric}`, reporting `overflow` in the sizes
+when a capacity is too small. `encode_capacity(in, capacities, pool, scratch, sizes)` returns a bundle whose variable
+arrays have the capacity sizes, zero after the batch; `validate` accepts such a bundle. The host encoder runs on the CPU.
 `mymyr/encoding/schema.hpp` is the catalog (`EncodingSchema`), `mymyr/encoding/options.hpp` the options
 (`FlatOptions`). `HistoryInput` (`mymyr/encoding/layers.hpp`) carries the actions of the history steps with
 `FlatOptions::history_actions` (`action_schema`, `action_binding`, `action_width`), and
