@@ -307,16 +307,21 @@ def test_a_device_stream_flushes_the_batch_of_its_rows_with_their_inputs(table, 
     del graph
 
 
-def masks_definition():
-    """A sequence of signed atom masks per item, whose positive literals are tuples of their item's entity."""
+def masks_definition(keep_last=2):
+    """A sequence of signed atom masks per item, whose positive literals are tuples of their item's entity; a
+    keep_last of None retains every item (the record's form of such a sequence)."""
     spec = EncodingSpec()
-    events = spec.input.sequence("events", keep_last=2)
+    events = spec.input.sequence("events", keep_last=2 if keep_last is None else keep_last)
     seen = events.signed_atom_masks("seen")
     moment = spec.entities("moment", each=events, ref=events.source_index)
     predicates = spec.each_domain_predicate()
     facts = seen.facts(predicates, +1)
     spec.relation(EventNames.history().literal(predicates, +1), each=facts,
                   slots=spec.slots(moment[facts.item], spec.predicate_slots(facts)))
+    if keep_last is None:
+        record = spec.to_dict()
+        record["inputs"][0]["keep_last"] = None
+        return EncodingSpec.from_dict(record)
     return spec
 
 
@@ -380,26 +385,29 @@ def test_a_device_stream_checks_an_append_against_its_own_arrays(table, layout):
         call.device_inputs[h["previous"]] = previous[:, :1].contiguous()
         check(call, invalid)
 
-    # item masks one word wide, in rows with and without items
-    events = FlatRelationEncoder(table, spec=masks_definition(), layout=layout)
+    # item masks one word wide, in rows with and without items, of a sequence that retains its newest two items and
+    # of one that retains every item
     caps = {"graphs": 6, "entities": 6 * 40, "args": 6 * 200, "collections": {"moment": 12}}
-    stream = events.device_stream(6, device=dev, input_shapes={"events": H})
-    for instances, counts, invalid in (([small, large], [2, 2], True), ([small, large], [2, 0], False),
-                                       ([large, small], [1, 0], True), ([small, small], [1, 2], False)):
-        states = to_device(state_words([{"state": table[i].initial_state} for i in instances], table.words), dev)
-        ids = to_device(np.asarray(instances, np.int32), dev)
-        pos = np.zeros((2, H, 1), np.uint64)
-        pos[:, :, 0] = 1  # the instance's first atom
-        given = {"events": {"count": int32(counts, dev),
-                            "seen": {"pos": to_device(pos, dev), "neg": to_device(np.zeros_like(pos), dev)}}}
-        stream.append(states, ids, inputs=given)
-        flushed = stream.flush(capacities=caps)
-        direct = events.encode(states, ids, inputs=given, capacities=caps)
-        assert direct.sizes["invalid_input"] == flushed.sizes["invalid_input"] == invalid, (instances, counts)
-        assert flushed.sizes == direct.sizes
-        if not invalid:
-            assert flushed.sizes["tuples"]
-            same_arrays(events.encode(states, ids, inputs=given), flushed)
+    for keep_last in (2, None):
+        events = FlatRelationEncoder(table, spec=masks_definition(keep_last), layout=layout)
+        stream = events.device_stream(6, device=dev, input_shapes={"events": H})
+        for instances, counts, invalid in (([small, large], [2, 2], True), ([small, large], [2, 0], False),
+                                           ([large, small], [1, 0], True), ([small, small], [1, 2], False)):
+            states = to_device(state_words([{"state": table[i].initial_state} for i in instances], table.words), dev)
+            ids = to_device(np.asarray(instances, np.int32), dev)
+            pos = np.zeros((2, H, 1), np.uint64)
+            pos[:, :, 0] = 1  # the instance's first atom
+            given = {"events": {"count": int32(counts, dev),
+                                "seen": {"pos": to_device(pos, dev), "neg": to_device(np.zeros_like(pos), dev)}}}
+            stream.append(states, ids, inputs=given)
+            flushed = stream.flush(capacities=caps)
+            direct = events.encode(states, ids, inputs=given, capacities=caps)
+            where = (keep_last, instances, counts)
+            assert direct.sizes["invalid_input"] == flushed.sizes["invalid_input"] == invalid, where
+            assert flushed.sizes == direct.sizes
+            if not invalid:
+                assert flushed.sizes["tuples"]
+                same_arrays(events.encode(states, ids, inputs=given), flushed)
 
 
 def test_one_less_unit_of_each_capacity_overflows_with_the_true_sizes(table):
