@@ -1,8 +1,10 @@
 """The operands of a call are known by their positions and roles in the signature, never by their spelling: inputs
-named like core operands, the live rows or a mask pair are inputs like any other; an absent optional sequence stays
-absent; and the history operands a call gives together are checked by the signature, before any row is read. Each
-call is compared with the eager CPU executor."""
+named like core operands, the live rows or a mask pair are inputs like any other; the control names of a sequence
+(its count and ring head) are not field names; an absent optional sequence stays absent; and the history operands a
+call gives together are checked by the signature, before any row is read. Each call is compared with the eager CPU
+executor."""
 
+import json
 import random
 
 import numpy as np
@@ -100,6 +102,24 @@ def test_sequences_and_object_rows_named_like_core_operands_are_inputs(table, na
     want = encoder.encode(states, task_ids=ids, inputs=inputs, capacities={"graphs": G, **caps})
     assert want.sizes["tuples"] > 0
     same(host_call(encoder, _call.operands(encoder, states, ids, inputs=inputs), caps), want)
+
+
+@pytest.mark.parametrize("field", ["count", "head", "objects"])
+def test_the_control_names_of_a_sequence_are_not_field_names(field):
+    spec = EncodingSpec()
+    trace = spec.input.sequence("trace", keep_last=2)
+    with pytest.raises(ValueError, match="field"):
+        trace.field(field)
+    with pytest.raises(ValueError, match="field"):
+        trace.signed_atom_masks(field)
+    # nor in a record
+    spec = EncodingSpec()
+    trace = spec.input.sequence("trace", keep_last=2)
+    step = spec.entities("step", each=trace, ref=trace.source_index, fields={"value": trace.field("value")})
+    spec.relation("step_item", each=trace, slots=step[trace.item])
+    record = json.loads(json.dumps(spec.to_dict()).replace('"value"', f'"{field}"'))
+    with pytest.raises(ValueError, match="field"):
+        EncodingSpec.from_dict(record)
 
 
 def test_inputs_whose_names_end_like_masks_are_independent(table):

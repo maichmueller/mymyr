@@ -541,8 +541,9 @@ u32 Sequence::keep_last() const { return m_state->at(m_node).keep_last; }
 
 Field Sequence::field(std::string_view name, FieldType type) const
 {
-    if (!is_identifier(name) || name == "offsets" || name == "entity")
-        invalid("a field's name is an identifier other than 'offsets' and 'entity', not " + quoted(name));
+    if (!is_identifier(name) || name == "offsets" || name == "entity" || is_sequence_control_name(name))
+        invalid("a field's name is an identifier other than 'offsets', 'entity', 'count', 'head' and 'objects', not " +
+                quoted(name));
     const std::string key = m_state->at(m_node).name + "." + std::string(name);
     std::lock_guard lock(m_state->mutex);
     const auto found = m_state->by_key.find(std::pair{HandleKind::Field, key});

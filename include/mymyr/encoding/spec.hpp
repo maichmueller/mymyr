@@ -534,7 +534,8 @@ class Sequence : public SpecHandle
 {
 public:
     [[nodiscard]] u32 keep_last() const;
-    /// Declares the field `name` of the items (or returns it when it is declared with the same type).
+    /// Declares the field `name` of the items (or returns it when it is declared with the same type). A field's name
+    /// is an identifier other than the names of a sequence's arrays (`offsets`, `entity`, `count`, `head`, `objects`).
     [[nodiscard]] Field field(std::string_view name, FieldType type = FieldType::I32) const;
     /// Declares the signed atom masks `name` of the items (FieldType::SignedMasks), or returns them when declared.
     [[nodiscard]] SignedMasks signed_atom_masks(std::string_view name) const;
