@@ -347,13 +347,16 @@ class Env:
         if self.observation_encoders is not None and len(self.observation_encoders) > 1:
             self._domain_of = np.asarray(table.domain_of, np.int32)
             self._local_ids = np.asarray(table.local_ids, np.int32)
-        from mymyr.rl._inputs import attach, needs_labels
+        from mymyr.rl._inputs import attach, domain_inputs, needs_labels
 
         from ._inputs import JaxInputs
 
         attachments = attach(obs_inputs, self.observation_encoders, device=str(self.device), words_dtype="uint32")
         self._inputs = (JaxInputs(attachments, self.words, self.label_width, self.native.autoreset and final_state)
                         if attachments else None)
+        # the attached inputs that each domain's definition declares (its rows are encoded with these)
+        self._domain_inputs = (domain_inputs(attachments, self.observation_encoders)
+                               if self.observation_encoders is not None else ())
         # a recorder of actions needs the step's bindings
         self._labels = labels or needs_labels(attachments)
 
@@ -472,7 +475,8 @@ class Env:
             encoder = self.observation_encoders[d]
             if not inputs or not encoder.custom:
                 return {}
-            return {"inputs": encoder_inputs(encoder, jax.tree_util.tree_map(take, inputs))}
+            own = {name: inputs[name] for name in self._domain_inputs[d] if name in inputs}
+            return {"inputs": encoder_inputs(encoder, jax.tree_util.tree_map(take, own))}
 
         D = len(self.observation_encoders)
         n = states.shape[0]

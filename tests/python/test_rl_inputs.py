@@ -196,6 +196,84 @@ def test_attachment_refusals(table):
         rl._inputs.attach(providers, [encoding.FlatRelationEncoder(table)])
 
 
+def gripper_trace(fields=("age",), optional=False, keep_last=2):
+    """A definition over gripper's robot with a trace of the int32 fields ``fields`` (and nothing else)."""
+    spec = encoding.EncodingSpec()
+    trace = spec.input.sequence("trace", keep_last=keep_last, optional=optional)
+    step = spec.entities("step", each=trace, ref=trace.source_index,
+                         fields={name: trace.field(name) for name in fields})
+    pair = trace.pairs(0, 1)
+    spec.relation("next_step", each=pair, slots=(step[pair.left], step[pair.right]))
+    spec.freeze()
+    return spec
+
+
+def rollout_previous():
+    """A definition over the rollout domain with the previous words alone."""
+    spec = encoding.EncodingSpec()
+    previous = spec.input.state_words("previous")
+    at = spec.state.facts("at", arity=1)
+    moved = at - previous.facts("at", arity=1)
+    spec.relation("arrived", each=moved, slots=moved.objects)
+    spec.freeze()
+    return spec
+
+
+def test_attachments_over_the_definitions_of_several_domains(suite):
+    """Each domain's definition declares its own inputs: a provider serves every definition that declares its input
+    with the same contract (kind, fields, arity), an input is required if any definition requires it, and the inputs
+    of each domain's encoder are the attached ones its definition declares."""
+    a, b = rollout_previous(), gripper_trace()
+    encoders = [encoding.FlatRelationEncoder(suite.tables[0], spec=a),
+                encoding.FlatRelationEncoder(suite.tables[1], spec=b)]
+    providers = {a.input["previous"]: rl.PreviousObservation(), b.input["trace"]: rl.TransitionRecorder(3, fields={"age": "age"})}
+    attachments = rl._inputs.attach(providers, encoders)
+    assert [x.name for x in attachments] == ["previous", "trace"]
+    # one provider for the trace of two definitions with the same fields (other windows)
+    c = gripper_trace(keep_last=3)
+    shared = [encoding.FlatRelationEncoder(suite.tables[0], spec=gripper_trace()),
+              encoding.FlatRelationEncoder(suite.tables[1], spec=c)]
+    shared_attachments = rl._inputs.attach({c.input["trace"]: rl.TransitionRecorder(2, fields={"age": "age"})},
+                                           shared)
+    # the same name with other fields, kinds or arities: no provider serves both
+    mixed = [encoding.FlatRelationEncoder(suite.tables[1], spec=b),
+             encoding.FlatRelationEncoder(suite.tables[0], spec=gripper_trace(fields=("age", "clock")))]
+    with pytest.raises(ValueError, match="the input 'trace' is declared differently"):
+        rl._inputs.attach({b.input["trace"]: rl.TransitionRecorder(3, fields={"age": "age"})}, mixed)
+    rows = encoding.EncodingSpec()
+    named = rows.input.object_rows("previous", arity=1)
+    rows.relation("named", each=named, slots=named.objects)
+    rows.freeze()
+    mixed = [encoding.FlatRelationEncoder(suite.tables[0], spec=a), encoding.FlatRelationEncoder(suite.tables[1], spec=rows)]
+    with pytest.raises(ValueError, match="'previous' is a state_words in one domain's definition and a object_rows"):
+        rl._inputs.attach({a.input["previous"]: rl.PreviousObservation()}, mixed)
+    pairs = []
+    for arity in (1, 2):
+        spec = encoding.EncodingSpec()
+        candidates = spec.input.object_rows("candidates", arity=arity)
+        spec.relation("candidate", each=candidates, slots=candidates.objects)
+        spec.freeze()
+        pairs.append(spec)
+    mixed = [encoding.FlatRelationEncoder(t, spec=s) for t, s in zip(suite.tables, pairs)]
+    with pytest.raises(ValueError, match="the input 'candidates' is declared differently"):
+        rl._inputs.attach({pairs[0].input["candidates"]: rl.ExternalInput((np.zeros(2, np.int32),
+                                                                          np.zeros((2, 1, 1), np.int32)))}, mixed)
+    # required in either definition: an optional declaration first does not hide the required one
+    for first, second in ((True, False), (False, True)):
+        specs = [gripper_trace(optional=first), gripper_trace(keep_last=3, optional=second)]
+        both = [encoding.FlatRelationEncoder(t, spec=s) for t, s in zip((suite.tables[1], suite.tables[1]), specs)]
+        with pytest.raises(ValueError, match="required input 'trace'"):
+            rl._inputs.attach({}, both)
+        attached = rl._inputs.attach({specs[0].input["trace"]: rl.TransitionRecorder(2, fields={"age": "age"})}, both)
+        assert not attached[0].optional
+    optional = [encoding.FlatRelationEncoder(suite.tables[1], spec=gripper_trace(optional=True)),
+                encoding.FlatRelationEncoder(suite.tables[1], spec=gripper_trace(keep_last=3, optional=True))]
+    assert rl._inputs.attach({}, optional) == ()
+    # each domain's encoder takes the attached inputs its definition declares
+    assert rl._inputs.domain_inputs(attachments, encoders) == (("previous",), ("trace",))
+    assert rl._inputs.domain_inputs(shared_attachments, shared) == (("trace",), ("trace",))
+
+
 def test_recorder_bytes_per_env():
     full = rl.TransitionRecorder(16, fields={"a": "age", "t": "timestamp"}, words=True, action=True)
     assert full.bytes_per_env(words=3, label_width=2) == 12 + 16 * (8 * 3 + 4 * 3 + 4 + 4)

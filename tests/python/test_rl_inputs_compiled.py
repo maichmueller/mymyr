@@ -121,7 +121,8 @@ def assert_suite(suite, encoders, obs, states, task_ids, inputs, words):
     for d, encoder in enumerate(encoders):
         rows = np.flatnonzero(domain == d)
         assert obs.batches[d].num_graphs == len(rows)
-        part = {name: _rows(value, rows) for name, value in host.items()}
+        declared = {record["name"] for record in encoder.spec.to_dict()["inputs"]}
+        part = {name: _rows(value, rows) for name, value in host.items() if name in declared}
         want = executor(encoder, words64(states, words)[rows], local[rows], part, suite.tables[d].words)
         assert_exact(obs.batches[d], want, d)
 
@@ -302,6 +303,39 @@ def test_rollout_inputs_encode_offline_as_they_are(table, dev):
     assert items
 
 
+def split_encoders(suite):
+    """A definition per domain with inputs of its own (the rollout domain's previous words, gripper's trace) and the
+    providers of both."""
+    from test_rl_inputs import gripper_trace, rollout_previous
+
+    a, b = rollout_previous(), gripper_trace()
+    encoders = [encoding.FlatRelationEncoder(suite.tables[0], spec=a),
+                encoding.FlatRelationEncoder(suite.tables[1], spec=b)]
+    providers = {a.input["previous"]: rl.PreviousObservation(),
+                 b.input["trace"]: rl.TransitionRecorder(3, fields={"age": "age"})}
+    return encoders, providers
+
+
+SPLIT_CAPS = [{"entities": 256, "args": 2048}, CAPS]
+
+
+@pytest.mark.parametrize("capacities", [False, True], ids=["exact", "capacities"])
+@pytest.mark.parametrize("dev", ["cpu", "cuda"])
+def test_torch_suite_observations_of_definitions_with_inputs_of_their_own(suite, dev, capacities):
+    """Each domain's rows are encoded with the inputs its definition declares, the other domain's providers left out."""
+    torch, rt = torch_or_skip(dev)
+    n = 10
+    encoders, providers = split_encoders(suite)
+    ids = np.random.default_rng(13).integers(0, len(suite), n).astype(np.int32)
+    env = rt.BatchedEnv(suite, n, device=torch_device(torch, dev), seed=13, max_steps=4, observation=encoders,
+                        obs_inputs=providers, obs_capacities=SPLIT_CAPS if capacities else None, task_ids=ids)
+    next_ids = torch.as_tensor(np.random.default_rng(14).integers(0, len(suite), n).astype(np.int32),
+                               device=env.device)
+    for _ in range(6):
+        r = env.step(next_task_ids=next_ids)
+        assert_suite(suite, encoders, r.obs, r.states, r.task_ids, r.inputs, env.words)
+
+
 # ------------------------------------------------------------------------------------------------ jax
 
 
@@ -421,6 +455,21 @@ def test_jax_suite_observations_encode_each_domains_inputs(suite, dev, capacitie
         assert_suite(suite, encoders, obs.encoding, obs.state, obs.task_id, obs.inputs, env.words)
 
 
+@pytest.mark.parametrize("capacities", [False, True], ids=["exact", "capacities"])
+@pytest.mark.parametrize("dev", jax_devices())
+def test_jax_suite_observations_of_definitions_with_inputs_of_their_own(suite, dev, capacities):
+    jax, rj = jax_or_skip(dev)
+    n = 10
+    encoders, providers = split_encoders(suite)
+    ids = np.random.default_rng(15).integers(0, len(suite), n).astype(np.int32)
+    env = rj.Env(suite, device=dev, max_steps=4, observation=encoders, obs_inputs=providers,
+                 obs_capacities=SPLIT_CAPS if capacities else None)
+    state, obs = env.reset(jax.random.key(15), ids)
+    assert_suite(suite, encoders, obs.encoding, obs.state, obs.task_id, obs.inputs, env.words)
+    step = jax.jit(env.step) if capacities else env.step
+    for t in range(5):
+        state, obs, *_ = step(jax.random.key(t), state)
+        assert_suite(suite, encoders, obs.encoding, obs.state, obs.task_id, obs.inputs, env.words)
 # ------------------------------------------------------------------------------------------------ the worked example
 
 
