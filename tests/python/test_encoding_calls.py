@@ -121,6 +121,23 @@ def test_the_call_signature_orders_the_passed_operands_and_the_results(table):
     assert live == {"name": "live", "dtype": "int64", "extents": ("1",), "optional": True, "logical": -1}
 
 
+def test_the_operands_of_a_template_refuse_an_unknown_input_as_those_of_the_encoder(table):
+    """Placing a call's operands by the encoder's template alone (the path that traces) refuses an input the
+    definition does not have, by name or by a handle of another definition, with the error of the encoder's path."""
+    spec, _ = definition()
+    encoder = FlatRelationEncoder(table, spec=spec)
+    _, rows, ids, states, inputs = make_batch(table, 3, graphs=2)
+    template = _call.template(encoder)
+    other = EncodingSpec().input.sequence("trace", keep_last=2)
+    for key, message in (("nope", "the definition has no input 'nope'"), (other, "belongs to another definition")):
+        errors = []
+        for owner in (encoder, None):
+            with pytest.raises(ValueError, match=message) as error:
+                _call.operands(owner, states, ids, inputs={**inputs, key: inputs["trace"]}, of=template)
+            errors.append(str(error.value))
+        assert errors[0] == errors[1], key
+
+
 @pytest.mark.parametrize("physical", [{}, {"layout": "relation", "index_dtype": "int64"}], ids=["graph", "relation"])
 @pytest.mark.parametrize("seed", range(3))
 def test_the_host_call_equals_the_cpu_executor(table, physical, seed):
