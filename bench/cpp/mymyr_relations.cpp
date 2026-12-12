@@ -178,13 +178,13 @@ EncodingSpec definition_of(const Parts& p, u32 extra)
     if (p.facts)
     {
         const StateWords previous = spec.state_words("previous");
-        const Facts on = spec.facts("on", 2);
-        const Facts before = previous.facts("on", 2);
+        const Facts on = spec.facts({"on", 2});
+        const Facts before = previous.facts({"on", 2});
         const Facts added = on - before;
         const Facts kept = on & before;
         spec.relation("added_on", added, added.objects());
         spec.relation("kept_on", kept, kept.objects());
-        const Facts clear = spec.facts("clear", 1);
+        const Facts clear = spec.facts({"clear", 1});
         spec.relation("clear_now", clear, clear.objects());
     }
     if (p.rows)

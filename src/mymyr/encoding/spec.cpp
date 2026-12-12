@@ -210,9 +210,10 @@ struct SpecNode
     HandleKind kind = HandleKind::View;
     SpecOp op = SpecOp::StateFacts;          // views
     InputKind input_kind = InputKind::StateWords;  // inputs
-    std::string name;                        // inputs, fields, collections, relations; the predicate of a mask
+    std::string name;                        // inputs, fields, collections, relations; the predicate of a mask (empty
+                                             // for a family's)
     std::string key;
-    u32 arity = 0;                           // masks, object rows
+    u32 arity = 0;                           // masks (0 for a family's), object rows
     std::optional<PredicateKind> pkind;      // state facts
     u32 input = k_none;                      // fields, input facts, pairs: the input node
     u32 a = k_none, b = k_none;              // difference, intersection
@@ -224,7 +225,7 @@ struct SpecNode
     u32 each = k_none;                       // collections, relations
     std::vector<Slots::Term> slots;          // relations
     u32 field = k_none;                      // item views: the field node
-    u32 family = k_none;                     // item views: the family node, if any
+    u32 family = k_none;                     // masks and item views: the family node, if any
     i32 sign = 0;                            // item literals
     FamilyKind family_kind = FamilyKind::Predicates;  // families
     PredicateFilter filter;                  // predicate families
@@ -299,6 +300,13 @@ bool is_mask(const SpecNode& node)
 bool is_item_view(const SpecNode& node)
 {
     return node.kind == HandleKind::View && (node.op == SpecOp::ItemLiterals || node.op == SpecOp::ItemActions);
+}
+
+/// Whether the node is a view over the members of a family: the facts of a predicate family, the literals of one, the
+/// actions of an action family.
+bool is_family_view(const SpecNode& node)
+{
+    return (is_mask(node) || is_item_view(node)) && node.family != k_none;
 }
 
 /// The declared kind a facts mask's slot universe must have (fluent for an input), if it is known before binding.
@@ -464,12 +472,32 @@ Slots Slots::operator+(const Slots& other) const
     return Slots(m_state ? m_state : other.m_state, std::move(terms));
 }
 
+PredicateRef::PredicateRef(std::string_view name, u32 arity) : m_name(name), m_arity(arity)
+{
+    if (name.empty())
+        invalid("a predicate name is not empty");
+}
+
+PredicateRef::PredicateRef(const PredicateFamily& family) : m_state(family.m_state), m_family(family.m_node)
+{
+    if (!m_state)
+        invalid("the predicate family is an empty handle");
+}
+
 const std::string& Facts::predicate() const { return m_state->at(m_node).name; }
 u32 Facts::arity() const { return m_state->at(m_node).arity; }
+
+std::optional<PredicateFamily> Facts::family() const
+{
+    const u32 family = m_state->at(m_node).family;
+    return family == k_none ? std::nullopt : std::optional(PredicateFamily(m_state, family));
+}
 
 Slots Facts::objects() const
 {
     std::vector<Slots::Term> terms;
+    if (m_state->at(m_node).family != k_none)
+        terms.push_back({ProjectionKind::Arguments, m_node, 0, 0, Position::Item});
     for (u32 k = 0; k < arity(); ++k)
         terms.push_back({ProjectionKind::Object, m_node, k, 0, Position::Item});
     return Slots(m_state, std::move(terms));
@@ -487,9 +515,16 @@ Facts Facts::combine(const Facts& other, SpecOp op) const
         if (operand->op != SpecOp::StateFacts && operand->op != SpecOp::InputFacts)
             invalid("the operands of a mask difference or intersection are the facts of the state or of an input, not " +
                     operand->key);
+    if (x.family != y.family)
+        invalid("the masks " + x.key + " and " + y.key + " are over different predicates: a mask difference or "
+                "intersection needs the same predicate, slot universe and row instance, and the facts of a predicate "
+                "family combine with the facts of the same family, member by member");
     if (x.name != y.name || x.arity != y.arity)
         invalid("the masks " + x.key + " and " + y.key + " are over different predicates: a mask difference or "
                 "intersection needs the same predicate, slot universe and row instance");
+    if (x.family != k_none && state->at(x.family).filter.static_predicates)
+        invalid("the facts of static predicates are rows, not masks over slots: " + x.key + symbol + y.key +
+                " needs a family without static predicates (each_domain_predicate with static off)");
     const auto ux = declared_universe(x), uy = declared_universe(y);
     if (ux && uy && *ux != *uy)
         invalid("the masks " + x.key + " and " + y.key + " are over different slot universes (" +
@@ -501,6 +536,7 @@ Facts Facts::combine(const Facts& other, SpecOp op) const
     node.op = op;
     node.name = x.name;
     node.arity = x.arity;
+    node.family = x.family;
     node.a = a;
     node.b = b;
     node.key = "(" + x.key + symbol + y.key + ")";
@@ -510,17 +546,35 @@ Facts Facts::combine(const Facts& other, SpecOp op) const
 Facts Facts::operator-(const Facts& other) const { return combine(other, SpecOp::Difference); }
 Facts Facts::operator&(const Facts& other) const { return combine(other, SpecOp::Intersection); }
 
-Facts StateWords::facts(std::string_view predicate, u32 arity) const
+namespace
 {
-    if (predicate.empty())
-        invalid("a predicate name is not empty");
+/// The predicate of a view's key: `name/arity`, or the key of the family `family`.
+std::string predicate_key(const SpecState& state, const PredicateRef& predicate, u32 family)
+{
+    return predicate.is_family() ? state.at(family).key : predicate.name() + "/" + std::to_string(predicate.arity());
+}
+}  // namespace
+
+Facts StateWords::facts(const PredicateRef& predicate) const
+{
     SpecNode node;
     node.kind = HandleKind::View;
     node.op = SpecOp::InputFacts;
-    node.name = predicate;
-    node.arity = arity;
+    node.name = predicate.name();
+    node.arity = predicate.arity();
     node.input = m_node;
-    node.key = m_state->at(m_node).name + ".facts(" + std::string(predicate) + "/" + std::to_string(arity) + ")";
+    if (predicate.is_family())
+    {
+        same_definition(m_state, predicate.m_state, "the predicate family");
+        const PredicateFilter& filter = m_state->at(predicate.m_family).filter;
+        if (filter.static_predicates || filter.derived)
+            invalid("state words hold fluent slots: the facts of a family in " + quoted(m_state->at(m_node).name) +
+                    " are of a family of fluent predicates (each_domain_predicate with static and derived off), not "
+                    "of " + m_state->at(predicate.m_family).key);
+        node.family = predicate.m_family;
+    }
+    node.key = m_state->at(m_node).name + ".facts(" + predicate_key(*m_state, predicate, node.family) + ")";
+    std::lock_guard lock(m_state->mutex);
     return Facts(m_state, m_state->add(std::move(node), false));
 }
 
@@ -658,9 +712,10 @@ namespace
 std::string sign_text(i32 sign) { return sign > 0 ? "+" : "-"; }
 }  // namespace
 
-ItemFacts SignedMasks::facts(const PredicateFamily& predicates, i32 sign) const
+ItemFacts SignedMasks::facts(const PredicateRef& predicate, i32 sign) const
 {
-    same_definition(m_state, predicates.m_state, "the predicate family");
+    if (predicate.is_family())
+        same_definition(m_state, predicate.m_state, "the predicate family");
     if (sign != 1 && sign != -1)
         invalid("the sign of a literal is +1 or -1, not " + std::to_string(sign));
     const SpecNode& field = m_state->at(m_node);
@@ -669,30 +724,12 @@ ItemFacts SignedMasks::facts(const PredicateFamily& predicates, i32 sign) const
     node.op = SpecOp::ItemLiterals;
     node.input = field.input;
     node.field = m_node;
-    node.family = predicates.m_node;
+    node.name = predicate.name();
+    node.arity = predicate.arity();
+    if (predicate.is_family())
+        node.family = predicate.m_family;
     node.sign = sign;
-    node.key = field.key + ".facts(" + m_state->at(predicates.m_node).key + ", " + sign_text(sign) + ")";
-    std::lock_guard lock(m_state->mutex);
-    return ItemFacts(m_state, m_state->add(std::move(node), false));
-}
-
-ItemFacts SignedMasks::facts(std::string_view predicate, u32 arity, i32 sign) const
-{
-    if (predicate.empty())
-        invalid("a predicate name is not empty");
-    if (sign != 1 && sign != -1)
-        invalid("the sign of a literal is +1 or -1, not " + std::to_string(sign));
-    const SpecNode& field = m_state->at(m_node);
-    SpecNode node;
-    node.kind = HandleKind::View;
-    node.op = SpecOp::ItemLiterals;
-    node.input = field.input;
-    node.field = m_node;
-    node.name = predicate;
-    node.arity = arity;
-    node.sign = sign;
-    node.key = field.key + ".facts(" + std::string(predicate) + "/" + std::to_string(arity) + ", " + sign_text(sign) +
-               ")";
+    node.key = field.key + ".facts(" + predicate_key(*m_state, predicate, node.family) + ", " + sign_text(sign) + ")";
     std::lock_guard lock(m_state->mutex);
     return ItemFacts(m_state, m_state->add(std::move(node), false));
 }
@@ -788,17 +825,23 @@ EncodingSpec EncodingSpec::preset(const FlatOptions& options)
     return spec;
 }
 
-Facts EncodingSpec::facts(std::string_view predicate, u32 arity, std::optional<PredicateKind> kind)
+Facts EncodingSpec::facts(const PredicateRef& predicate, std::optional<PredicateKind> kind)
 {
-    if (predicate.empty())
-        invalid("a predicate name is not empty");
     SpecNode node;
     node.kind = HandleKind::View;
     node.op = SpecOp::StateFacts;
-    node.name = predicate;
-    node.arity = arity;
+    node.name = predicate.name();
+    node.arity = predicate.arity();
     node.pkind = kind;
-    node.key = "state.facts(" + std::string(predicate) + "/" + std::to_string(arity) +
+    if (predicate.is_family())
+    {
+        same_definition(m_state, predicate.m_state, "the predicate family");
+        if (kind)
+            invalid("the members of " + m_state->at(predicate.m_family).key + " have the kinds its filter selects: "
+                    "the facts of a family take no kind");
+        node.family = predicate.m_family;
+    }
+    node.key = "state.facts(" + predicate_key(*m_state, predicate, node.family) +
                (kind ? ":" + std::string(kind_text(*kind)) : "") + ")";
     std::lock_guard lock(m_state->mutex);
     return Facts(m_state, m_state->add(std::move(node), false));
@@ -938,7 +981,7 @@ RelationHandle EncodingSpec::relation(const NameTemplate& name_template, const S
         invalid("the source of relation " + quoted(name) +
                 " is a mask of facts, an object-rows input, a sequence, pairs of a sequence, or the literals or "
                 "actions of a sequence's items, not " + source.key);
-    const bool family = item_view && source.family != k_none;
+    const bool family = is_family_view(source);
     if (family && (!name_template.parameterized() || name_template.m_family != source.family))
         invalid("relation " + quoted(name) + " is declared for every member of " + m_state->at(source.family).key +
                 ": its name is a template with a token of that family (its name or qualified name)");
@@ -958,10 +1001,19 @@ RelationHandle EncodingSpec::relation(const NameTemplate& name_template, const S
         if (qualified && m_state->at(source.family).family_kind != FamilyKind::Actions)
             invalid("relation " + quoted(name) + ": a qualified name is a token of an action family");
     }
-    u32 groups = 0;
+    u32 groups = 0, arguments = 0;
     for (const Slots::Term& term : slots.terms())
     {
         const SpecNode& of = m_state->at(term.source);
+        if (term.kind == ProjectionKind::Arguments)
+        {
+            // the facts of a family's member have its arguments: the source's and an aligned mask's (the same family)
+            if (!(is_mask(source) && family && is_mask(of) && of.family == source.family))
+                invalid("relation " + quoted(name) + ": the objects of " + of.key + " are not the objects of its items (" +
+                        source.key + "): an invalid projection");
+            ++arguments;
+            continue;
+        }
         if (term.kind == ProjectionKind::PredicateSlots || term.kind == ProjectionKind::BindingSlots)
         {
             const SpecOp want = term.kind == ProjectionKind::PredicateSlots ? SpecOp::ItemLiterals : SpecOp::ItemActions;
@@ -994,7 +1046,10 @@ RelationHandle EncodingSpec::relation(const NameTemplate& name_template, const S
         invalid("relation " + quoted(name) + " over " + source.key + " needs the " +
                 (source.op == SpecOp::ItemLiterals ? "predicate slots (predicate_slots)" : "binding slots (binding_slots)") +
                 " of its items");
-    if (slots.terms().empty() && !(is_mask(source) && source.arity == 0))
+    if (family && is_mask(source) && arguments == 0)
+        invalid("relation " + quoted(name) + " over the facts of " + m_state->at(source.family).key +
+                " needs the objects of its facts (objects): each member's relation has a slot per argument");
+    if (slots.terms().empty() && !(is_mask(source) && source.arity == 0 && !family))
         invalid("relation " + quoted(name) + " has no slot: only the facts of a nullary predicate (at most one tuple "
                 "per graph) make a relation without slots");
     SpecNode node;
@@ -1042,8 +1097,7 @@ void detail::SpecState::freeze()
     for (u32 id : relations)
     {
         const SpecNode& source = nodes[nodes[id].each];
-        if (is_item_view(source) && source.family != k_none &&
-            std::ranges::find(families, source.family) == families.end())
+        if (is_family_view(source) && std::ranges::find(families, source.family) == families.end())
             families.push_back(source.family);
     }
     std::ranges::sort(families, [&](u32 x, u32 y) { return nodes[x].key < nodes[y].key; });
@@ -1545,16 +1599,19 @@ std::string canonical_text(const SpecProgram& p)
     {
         w.begin_object();
         const bool item = op.op == SpecOp::ItemLiterals || op.op == SpecOp::ItemActions;
-        const bool concrete = item && op.family == k_none;
+        const bool facts = op.op == SpecOp::StateFacts || op.op == SpecOp::InputFacts;
+        // a family's operator names its family; the operands of a difference or intersection name it for both
+        const bool member = (item || facts) && op.family != k_none;
+        const bool concrete = (item || facts) && op.family == k_none;
         if (op.a != k_none)
             w.key("a").integer(op.a);
         if (op.op == SpecOp::ItemActions && concrete)
             w.key("action").string(op.predicate);
-        if (op.op == SpecOp::StateFacts || op.op == SpecOp::InputFacts || concrete)
+        if (concrete)
             w.key("arity").integer(op.arity);
         if (op.b != k_none)
             w.key("b").integer(op.b);
-        if (item && !concrete)
+        if (member)
             w.key("family").integer(op.family);
         if (item)
             w.key("field").string(p.inputs[op.input].fields[op.field].name);
@@ -1574,7 +1631,7 @@ std::string canonical_text(const SpecProgram& p)
         w.key("multiplicity").string(multiplicity);
         w.key("op").string(to_string(op.op));
         w.key("order").string(order);
-        if (op.op == SpecOp::StateFacts || op.op == SpecOp::InputFacts || (concrete && op.op == SpecOp::ItemLiterals))
+        if (concrete && op.op != SpecOp::ItemActions)
             w.key("predicate").string(op.predicate);
         if (op.op == SpecOp::Pairs)
             w.key("right").integer(op.right);
@@ -1604,6 +1661,8 @@ std::string canonical_text(const SpecProgram& p)
                 w.key("column").integer(s.column);
                 w.key("kind").string("object");
             }
+            else if (s.kind == ProjectionKind::Arguments)
+                w.key("kind").string("arguments");
             else if (s.kind == ProjectionKind::Entity)
             {
                 w.key("collection").string(p.collections[s.collection].name);
@@ -1834,7 +1893,7 @@ EncodingSpec EncodingSpec::from_canonical(std::string_view canonical)
             return std::nullopt;
         const u32 at = u32_of(op, "family");
         if (at >= families.size() || families[at].m_state->at(families[at].m_node).family_kind != kind)
-            bad("has an item operator over a family it does not declare");
+            bad("has an operator over a family it does not declare");
         return families[at];
     };
     // operators refer only to earlier ones: a reference to a later operator is cyclic or dangling
@@ -1881,7 +1940,10 @@ EncodingSpec EncodingSpec::from_canonical(std::string_view canonical)
             }
             else if (k->type != json::Type::Null)
                 bad("has a 'kind' of the wrong type");
-            operators.push_back(spec.facts(text_of(op, "predicate"), u32_of(op, "arity"), kind));
+            if (const auto family = family_of(op, FamilyKind::Predicates))
+                operators.push_back(spec.facts(PredicateFamily(family->m_state, family->m_node), kind));
+            else
+                operators.push_back(spec.facts({text_of(op, "predicate"), u32_of(op, "arity")}, kind));
             break;
         }
         case SpecOp::InputFacts:
@@ -1889,7 +1951,11 @@ EncodingSpec EncodingSpec::from_canonical(std::string_view canonical)
             const SpecHandle& in = input_named(text_of(op, "input"));
             if (in.spec().m_state->at(in.m_node).input_kind != InputKind::StateWords)
                 bad("reads the facts of an input that is not state words");
-            operators.push_back(StateWords(in.m_state, in.m_node).facts(text_of(op, "predicate"), u32_of(op, "arity")));
+            const StateWords words(in.m_state, in.m_node);
+            if (const auto family = family_of(op, FamilyKind::Predicates))
+                operators.push_back(words.facts(PredicateFamily(family->m_state, family->m_node)));
+            else
+                operators.push_back(words.facts({text_of(op, "predicate"), u32_of(op, "arity")}));
             break;
         }
         case SpecOp::Difference:
@@ -1932,7 +1998,7 @@ EncodingSpec EncodingSpec::from_canonical(std::string_view canonical)
             if (const auto family = family_of(op, FamilyKind::Predicates))
                 operators.push_back(masks.facts(PredicateFamily(family->m_state, family->m_node), static_cast<i32>(sign)));
             else
-                operators.push_back(masks.facts(text_of(op, "predicate"), u32_of(op, "arity"), static_cast<i32>(sign)));
+                operators.push_back(masks.facts({text_of(op, "predicate"), u32_of(op, "arity")}, static_cast<i32>(sign)));
             break;
         }
         case SpecOp::ItemActions:
@@ -1991,6 +2057,12 @@ EncodingSpec EncodingSpec::from_canonical(std::string_view canonical)
                 slots = slots + (literals ? spec.predicate_slots(ItemFacts(each.m_state, each.m_node))
                                           : spec.binding_slots(ItemBindings(each.m_state, each.m_node)));
             }
+            else if (kind == "arguments")
+            {
+                if (!is_mask(source) || source.family == k_none)
+                    bad("has the arguments of a source that is not the facts of a predicate family");
+                slots = slots + Facts(each.m_state, each.m_node).objects();
+            }
             else if (kind == "object")
             {
                 const u32 column = u32_of(s, "column");
@@ -2025,7 +2097,7 @@ EncodingSpec EncodingSpec::from_canonical(std::string_view canonical)
         NameTemplate name(text_of(r, "name"));
         if (const Value* tokens = r.get("template"))
         {
-            if (tokens->type != json::Type::Array || !is_item_view(source) || source.family == k_none)
+            if (tokens->type != json::Type::Array || !is_family_view(source))
                 bad("has a name template for a relation that is not over a family");
             const bool actions = source.op == SpecOp::ItemActions;
             const PredicateFamily predicates(each.m_state, source.family);

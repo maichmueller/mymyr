@@ -212,8 +212,8 @@ TEST(EncodingRelations, EveryLayoutHoldsTheSameGraphsWithFewOrManyRelations)
     {
         EncodingSpec spec;
         const StateWords previous = spec.state_words("previous");
-        const Facts on = spec.facts("on", 2);
-        const Facts new_on = on - previous.facts("on", 2);
+        const Facts on = spec.facts({"on", 2});
+        const Facts new_on = on - previous.facts({"on", 2});
         const ObjectRows candidates = spec.object_rows("candidates", 2);
         const Sequence trace = spec.sequence("trace", 4);
         const Collection step = spec.entities("step", trace, trace.source_index(), {{"dt", trace.field("dt")}});
@@ -263,8 +263,8 @@ TEST(EncodingRelations, CustomCellsInterleaveWithTheNativeOnesAndShiftTheTargetO
         const ObjectRows extra = spec.object_rows("extra", 1, true);
         spec.relation("A_first", extra, extra.objects());
         const StateWords previous = spec.state_words("previous");
-        const Facts on = spec.facts("on", 2);
-        const Facts new_on = on - previous.facts("on", 2);
+        const Facts on = spec.facts({"on", 2});
+        const Facts new_on = on - previous.facts({"on", 2});
         spec.relation("on_new", new_on, new_on.objects());
         const Sequence trace = spec.sequence("trace", 3);
         const Collection step = spec.entities("step", trace, trace.source_index(), {});
@@ -684,7 +684,7 @@ TEST(EncodingRelations, AGraphThatCouldCountPastThirtyTwoBitsInOneCounterIsRefus
     // the literals of `on` observed at each retained item: one tuple per slot and item, in one relation
     EncodingSpec spec;
     const Sequence seen = spec.sequence("seen", 0x7fffffffu);
-    const ItemFacts on = seen.signed_atom_masks("observed").facts("on", 2, +1);
+    const ItemFacts on = seen.signed_atom_masks("observed").facts({"on", 2}, +1);
     const Collection step = spec.entities("step", seen, seen.source_index());
     spec.relation("seen_on", on, step[on.item()] + spec.predicate_slots(on));
     const auto encoder = FlatEncoder::create(table, spec);
@@ -1059,8 +1059,8 @@ EncodingSpec reversed_worked_definition()
 {
     EncodingSpec spec;
     const StateWords previous = spec.state_words("previous");
-    const Facts on = spec.facts("on", 2);
-    const Facts new_on = on - previous.facts("on", 2);
+    const Facts on = spec.facts({"on", 2});
+    const Facts new_on = on - previous.facts({"on", 2});
     spec.relation("added_on", new_on, new_on.objects());
     const ObjectRows candidates = spec.object_rows("candidates", 2);
     spec.relation("proposed_support", candidates, candidates.objects());
@@ -1207,14 +1207,14 @@ EncodingSpec shapes_definition(bool events)
 {
     EncodingSpec spec;
     const StateWords previous = spec.state_words("a_previous");
-    const Facts on = spec.facts("on", 2), clear = spec.facts("clear", 1);
+    const Facts on = spec.facts({"on", 2}), clear = spec.facts({"clear", 1});
     spec.relation("on", on, on.objects());
     spec.relation("on_twice", on, on.objects() + on.objects());
     spec.relation("clear", clear, clear.objects());
     spec.relation("clear_thrice", clear, clear.objects() + clear.objects() + clear.objects());
-    const Facts gone = previous.facts("on", 2) - on;
+    const Facts gone = previous.facts({"on", 2}) - on;
     spec.relation("gone", gone, gone.objects());
-    const Facts kept = previous.facts("clear", 1) & clear;
+    const Facts kept = previous.facts({"clear", 1}) & clear;
     spec.relation("kept", kept, kept.objects() + kept.objects() + kept.objects() + kept.objects());
     for (u32 arity = 1; arity <= 4; ++arity)
     {
@@ -1246,7 +1246,7 @@ EncodingSpec shapes_definition(bool events)
             event_relations(spec, moment, seen, did, names, targets);
             if (!targets)
                 continue;
-            const ItemFacts on_seen = seen.facts("on", 2, 1), empty_seen = seen.facts("handempty", 0, -1);
+            const ItemFacts on_seen = seen.facts({"on", 2}, 1), empty_seen = seen.facts({"handempty", 0}, -1);
             spec.relation("d0on", on_seen, EncodingSpec::slots(moment[on_seen.item()], spec.predicate_slots(on_seen)))
                 .prepend_tuple_target("event");
             spec.relation("d0handempty", empty_seen,
@@ -1577,5 +1577,92 @@ TEST(EncodingRelations, EveryShapeOfTheLeanPassesWritesTheBytesOfTheSharedRules)
                             expect_same_log_errors(*encoder, s, ring);
                     }
             }
+}
+
+TEST(EncodingRelations, APredicateFamilyEncodesTheBytesOfItsMembersDeclaredOneByOne)
+{
+    // the snapshot definition over predicate families binds to the relations, slots and cells of its members declared
+    // one by one, and both write the same bytes: by the lean passes and by the shared rules (the call with the identity
+    // slot map), alone and beside a preset's relations, in both layouts and index types, for one graph and several, on
+    // domains with nullary, static and derived predicates
+    for (const rl::TaskTablePtr& table : snapshot_tables())
+    {
+        const DomainSignature domain = DomainSignature::of(*table);
+        const u32 words = table->words();
+        for (const bool preset : {false, true})
+            for (const Layout layout : {Layout::Graph, Layout::Relation})
+                for (const IndexType index : {IndexType::I32, IndexType::I64})
+                {
+                    PhysicalOptions physical;
+                    physical.layout = layout;
+                    physical.index = index;
+                    const auto family = FlatEncoder::create(table, snapshot_definition(domain, true, preset), physical);
+                    const auto each = FlatEncoder::create(table, snapshot_definition(domain, false, preset), physical);
+                    const EncodingSchema& fs = family->schema();
+                    const EncodingSchema& es = each->schema();
+                    ASSERT_EQ(fs.num_relations(), es.num_relations());
+                    for (u32 id = 0; id < fs.num_relations(); ++id)
+                    {
+                        EXPECT_EQ(fs.relation(id).name, es.relation(id).name);
+                        EXPECT_EQ(fs.relation(id).arity, es.relation(id).arity);
+                        const auto fr = fs.slot_roles(id), er = es.slot_roles(id);
+                        EXPECT_TRUE(std::ranges::equal(fr, er)) << fs.relation(id).name;
+                    }
+                    EXPECT_NE(fs.fingerprint(), es.fingerprint());
+                    EXPECT_EQ(family->context().lean_program() != nullptr, !preset);
+                    EXPECT_EQ(each->context().lean_program() != nullptr, !preset);
+                    for (const u64 n : {u64{1}, u64{2}, u64{37}})
+                    {
+                        SCOPED_TRACE(domain.predicates.front().name + (preset ? " preset " : " ") +
+                                     (layout == Layout::Graph ? "graph" : "relation") +
+                                     (index == IndexType::I64 ? " int64 " : " int32 ") + std::to_string(n) + " rows");
+                        const test::Rows rows = test::random_walk(*table, 0, n, 7 * n + 1);
+                        const std::vector<u64> previous = test::random_walk(*table, 0, n, 7 * n + 2).data;
+                        InputArrays words_of{};
+                        words_of.words = previous.data();
+                        words_of.stride = words;
+                        words_of.width = words;
+                        EncodeInput in;
+                        in.states = rows.view();
+                        in.task_ids = rows.task_ids.data();
+                        in.inputs = &words_of;
+                        in.num_inputs = 1;
+                        std::vector<u32> identity(table->task(0)->atoms().fluent_slots());
+                        std::iota(identity.begin(), identity.end(), 0u);
+                        EncodeInput mapped = in;
+                        mapped.slot_map = identity.data();
+                        mapped.slot_map_size = static_cast<u32>(identity.size());
+                        const auto expected = each->encode(mapped);
+                        EXPECT_GT(data_of<u64>(*expected, "sizes")[2], 0u);
+                        ThreadPool pool(3);
+                        EncodeScratch scratch;
+                        expect_same_batches(*family->encode(in), *expected);
+                        expect_same_batches(*family->encode(in, pool, scratch), *expected);
+                        expect_same_batches(*family->encode(mapped), *expected);
+                        expect_same_batches(*each->encode(in), *expected);
+                    }
+                }
+    }
+}
+
+TEST(EncodingRelations, APredicateFamilyRecordBindsToEveryDomainWithoutItsDeclaringCode)
+{
+    // the record of a definition over predicate families is the declaration, not its members: restored from its
+    // canonical form it has the same fingerprint, and binds to domains of other vocabularies as their own members
+    const auto tables = snapshot_tables();
+    const EncodingSpec spec = snapshot_definition(DomainSignature::of(*tables[0]), true, false);
+    const EncodingSpec restored = EncodingSpec::from_canonical(spec.program()->canonical);
+    EXPECT_EQ(restored.fingerprint(), spec.fingerprint());
+    EXPECT_EQ(restored.program()->canonical, spec.program()->canonical);
+    EXPECT_EQ(spec.program()->canonical.find("handempty"), std::string::npos);
+    for (const rl::TaskTablePtr& table : tables)
+    {
+        const DomainSignature domain = DomainSignature::of(*table);
+        const auto bound = EncodingSchema::create(*table, restored);
+        const auto each = EncodingSchema::create(*table, snapshot_definition(domain, false, false));
+        ASSERT_EQ(bound->num_relations(), each->num_relations());
+        for (u32 id = 0; id < bound->num_relations(); ++id)
+            EXPECT_EQ(bound->relation(id).name, each->relation(id).name);
+    }
 }
 }  // namespace

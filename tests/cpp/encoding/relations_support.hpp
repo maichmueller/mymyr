@@ -1,6 +1,7 @@
 #pragma once
 // Test support of relation definitions: the worked row (a definition over state words, object rows and a sequence
-// with a collection) and its rows, shared by the tests of the host and device executors.
+// with a collection) and its rows, and the snapshot definition over predicate families with its equivalent declared
+// predicate by predicate, shared by the tests of the host and device executors.
 
 #include "support.hpp"
 
@@ -40,8 +41,8 @@ inline Worked worked_definition()
     Worked w{EncodingSpec(), {}, {}, {}, {}};
     EncodingSpec& spec = w.spec;
     const StateWords previous = spec.state_words("previous");
-    const Facts on = spec.facts("on", 2);
-    const Facts new_on = on - previous.facts("on", 2);
+    const Facts on = spec.facts({"on", 2});
+    const Facts new_on = on - previous.facts({"on", 2});
     w.added_on = spec.relation("added_on", new_on, new_on.objects());
     const ObjectRows candidates = spec.object_rows("candidates", 2);
     w.proposed_support = spec.relation("proposed_support", candidates, candidates.objects());
@@ -140,5 +141,65 @@ inline EncodeInput input_of(const WorkedRows& w)
 }
 
 inline rl::TaskTablePtr eight_blocks() { return rl::TaskTable::single(test::pddl_task("blocks", "probBLOCKS-8-0")); }
+
+/// The snapshot definition: per fluent predicate p the facts newly true against the previous state words `previous`
+/// (`added_p`), kept (`kept_p`, their objects twice) and no longer true (`gone_p`, the objects of the previous words'
+/// facts), and per predicate p of arity k its facts in the state (`now_p/k`: static rows, fluent and derived slots).
+/// With `family` each is declared once over a predicate family; otherwise for each predicate of `domain` one by one,
+/// under the same names and slots. With `preset` the relations extend the preset of the options without goals.
+inline EncodingSpec snapshot_definition(const DomainSignature& domain, bool family, bool preset)
+{
+    EncodingSpec spec = preset ? EncodingSpec::preset(test::encoder_options()) : EncodingSpec();
+    const StateWords previous = spec.state_words("previous");
+    if (family)
+    {
+        const PredicateFamily fluent = spec.each_domain_predicate({.static_predicates = false, .derived = false});
+        const Facts now = spec.facts(fluent), before = previous.facts(fluent);
+        const Facts added = now - before, kept = now & before, gone = before - now;
+        spec.relation("added_" + fluent.name(), added, added.objects());
+        spec.relation("kept_" + fluent.name(), kept, kept.objects() + kept.objects());
+        spec.relation("gone_" + fluent.name(), gone, before.objects());
+        const PredicateFamily every = spec.each_domain_predicate();
+        const Facts all = spec.facts(every);
+        spec.relation("now_" + every.name() + "/" + every.arity(), all, all.objects());
+        return spec;
+    }
+    // the members of the two families: every predicate but equality and the top types' (the default filter)
+    for (const DomainSignature::Predicate& p : domain.predicates)
+    {
+        if (p.name == "=" || p.name == "object" || p.name == "number")
+            continue;
+        const Facts all = spec.facts({p.name, p.arity});
+        spec.relation("now_" + p.name + "/" + std::to_string(p.arity), all, all.objects());
+        if (p.kind != PredicateKind::Fluent)
+            continue;
+        const Facts now = spec.facts({p.name, p.arity}), before = previous.facts({p.name, p.arity});
+        const Facts added = now - before, kept = now & before, gone = before - now;
+        spec.relation("added_" + p.name, added, added.objects());
+        spec.relation("kept_" + p.name, kept, kept.objects() + kept.objects());
+        spec.relation("gone_" + p.name, gone, before.objects());
+    }
+    return spec;
+}
+
+/// The tables of the snapshot definition's domains: eight blocks (the nullary handempty), gripper (the static room,
+/// ball and gripper) and the philosophers (derived predicates).
+inline std::vector<rl::TaskTablePtr> snapshot_tables()
+{
+    return {eight_blocks(), rl::TaskTable::single(test::pddl_task("gripper", "p01")),
+            rl::TaskTable::single(test::pddl_task("philosophers", "p03-phil4"))};
+}
+
+/// Expects two batches of a definition and of its equivalent (snapshot_definition with and without families) to hold
+/// the same bytes: every array and scalar but the schema fingerprint, which covers each definition's own declarations.
+inline void expect_same_batches(const rl::ArrayBundle& a, const rl::ArrayBundle& b)
+{
+    ASSERT_EQ(a.bytes(), b.bytes());
+    EXPECT_EQ(std::memcmp(a.block(), b.block(), a.bytes()), 0);
+    auto x = a.scalars(), y = b.scalars();
+    for (auto* scalars : {&x, &y})
+        std::erase_if(*scalars, [](const auto& s) { return s.first == "schema_fingerprint"; });
+    EXPECT_EQ(x, y);
+}
 
 }  // namespace mymyr::test::relations

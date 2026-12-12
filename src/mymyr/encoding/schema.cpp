@@ -875,9 +875,11 @@ std::vector<BoundRelation> bind_relations(const DomainSignature& domain, const S
         const SpecProgram::Relation& relation = program.relations[r];
         const SpecProgram::Operator& op = program.operators[relation.producer];
         const bool literals = op.op == SpecOp::ItemLiterals, actions = op.op == SpecOp::ItemActions;
+        const bool masks = op.op == SpecOp::StateFacts || op.op == SpecOp::InputFacts || op.op == SpecOp::Difference ||
+                           op.op == SpecOp::Intersection;
         // the members: one per family member, or the one relation of a concrete operator
         std::vector<Member> members;
-        if (literals && op.family != SpecProgram::k_none)
+        if ((literals || masks) && op.family != SpecProgram::k_none)
         {
             const PredicateFilter& filter = program.families[op.family].filter;
             for (u32 p = 0; p < domain.predicates.size(); ++p)
@@ -925,6 +927,12 @@ std::vector<BoundRelation> bind_relations(const DomainSignature& domain, const S
                 b.custom.predicate = m.predicate;
                 b.custom.kind = p.kind;
             }
+            if (masks && op.family != SpecProgram::k_none)
+            {
+                // the member's facts: the executor reads its slots like those of the member's own view
+                b.custom.predicate = m.predicate;
+                b.custom.kind = domain.predicates[static_cast<u32>(m.predicate)].kind;
+            }
             if (actions)
             {
                 b.relation.schema = static_cast<i32>(m.schemas.front());
@@ -946,6 +954,15 @@ std::vector<BoundRelation> bind_relations(const DomainSignature& domain, const S
                     b.roles.push_back(SlotRole::Argument);
                     b.custom.slots.push_back({detail::k_slot_object, p.column, 0, 0});
                     ++b.relation.logical_arity;
+                    break;
+                case ProjectionKind::Arguments:
+                    // the member's arguments: the object slots its own view's objects give
+                    for (u32 a = 0; a < m.arity; ++a)
+                    {
+                        b.roles.push_back(SlotRole::Argument);
+                        b.custom.slots.push_back({detail::k_slot_object, a, 0, 0});
+                        ++b.relation.logical_arity;
+                    }
                     break;
                 case ProjectionKind::Entity:
                     b.roles.push_back(static_cast<SlotRole>(collections[p.collection].slot_role));
@@ -1056,6 +1073,11 @@ std::shared_ptr<const EncodingSchema> SchemaBuilder::bind(const DomainSignature&
     {
         const SpecProgram::Operator& op = program->operators[k];
         ResolvedFacts& out = schema->m_resolved[k];
+        // a family's facts have no single predicate: each member's relation resolves its own (CustomRelation), and
+        // the declaration has refused the members a family's view cannot read (static or derived slots of state
+        // words, the static rows of a difference or intersection)
+        if (op.family != SpecProgram::k_none)
+            continue;
         if (op.op == SpecOp::StateFacts || op.op == SpecOp::InputFacts)
         {
             const auto found = by_name.find(op.predicate);

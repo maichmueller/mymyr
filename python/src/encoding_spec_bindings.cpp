@@ -144,6 +144,22 @@ encoding::NameTemplate name_template(nb::handle name)
     throw nb::type_error("mymyr: encoding: a relation's name is a str or a NameTemplate");
 }
 
+/// A predicate of a facts view: a PredicateFamily (without an arity), or a predicate name with its arity.
+using PredicateArg = Arg<std::variant<std::string, encoding::PredicateFamily>>;
+
+encoding::PredicateRef predicate_ref(const PredicateArg& predicate, std::optional<u32> arity)
+{
+    if (nb::isinstance<encoding::PredicateFamily>(predicate))
+    {
+        if (arity)
+            throw nb::type_error("mymyr: encoding: the arity of a predicate family is its members'");
+        return nb::cast<const encoding::PredicateFamily&>(predicate);
+    }
+    if (!nb::isinstance<nb::str>(predicate) || !arity)
+        throw nb::type_error("mymyr: encoding: the facts are of a PredicateFamily, or of a predicate name with its arity");
+    return {nb::cast<std::string>(predicate), *arity};
+}
+
 /// The sign of a literal: +1 or -1.
 i32 literal_sign(i32 sign)
 {
@@ -287,20 +303,35 @@ void bind_encoding_spec(nb::module_& module)
 
     nb::class_<encoding::Facts, SpecHandle>(
         module, "Facts",
-        "The facts of a predicate: in the encoded state (spec.state.facts), in state words (StateWords.facts), or the "
-        "difference `a - b` (the facts of a that b does not have) or intersection `a & b` of two such masks over the "
-        "same predicate.")
-        .def_prop_ro("predicate", &encoding::Facts::predicate)
-        .def_prop_ro("arity", &encoding::Facts::arity)
-        .def_prop_ro("objects", &encoding::Facts::objects, "The predicate's arguments of each fact, one slot each.")
+        "The facts of a predicate, or of each member of a predicate family: in the encoded state (spec.state.facts), in "
+        "state words (StateWords.facts), or the difference `a - b` (the facts of a that b does not have) or "
+        "intersection `a & b` of two such masks over the same predicate (the same family, member by member). A "
+        "relation over the facts of a family is declared once with a NameTemplate and bound as one relation per "
+        "member, the relation the member's own facts would give.")
+        .def_prop_ro(
+            "predicate",
+            [](const encoding::Facts& self)
+            { return self.family() ? std::nullopt : std::optional<std::string>(self.predicate()); },
+            "The predicate's name (None for the facts of a family).")
+        .def_prop_ro(
+            "arity",
+            [](const encoding::Facts& self) { return self.family() ? std::nullopt : std::optional<u32>(self.arity()); },
+            "The predicate's arity (None for the facts of a family).")
+        .def_prop_ro("family", &encoding::Facts::family, "The PredicateFamily whose members' facts these are, or None.")
+        .def_prop_ro("objects", &encoding::Facts::objects,
+                     "The predicate's arguments of each fact, one slot each (of a family: each member's arguments).")
         .def("__sub__", [](const encoding::Facts& a, const encoding::Facts& b) { return a - b; }, "other"_a)
         .def("__and__", [](const encoding::Facts& a, const encoding::Facts& b) { return a & b; }, "other"_a);
 
     nb::class_<encoding::StateWords, SpecHandle>(
         module, "StateWords",
         "An input of state words, uint64 [G, W]: fluent words numbered by the row's task, like the states.")
-        .def("facts", &encoding::StateWords::facts, "predicate"_a, "arity"_a,
-             "The facts of the fluent predicate `predicate` in these words.");
+        .def(
+            "facts", [](const encoding::StateWords& self, const PredicateArg& predicate, std::optional<u32> arity)
+            { return self.facts(predicate_ref(predicate, arity)); },
+            "predicate"_a, nb::kw_only(), "arity"_a.none() = nb::none(),
+            "The facts of the fluent predicate named `predicate` of arity `arity` in these words, or of each member of a "
+            "PredicateFamily of fluent predicates (each_domain_predicate(static=False, derived=False)).");
 
     nb::class_<encoding::ObjectRows, SpecHandle>(
         module, "ObjectRows",
@@ -416,22 +447,8 @@ void bind_encoding_spec(nb::module_& module)
         "`<field>.derived_neg` uint64 [G, H, D].")
         .def(
             "facts",
-            [](const encoding::SignedMasks& self,
-               const Arg<std::variant<std::string, encoding::PredicateFamily>>& predicate, i32 sign,
-               std::optional<u32> arity)
-            {
-                if (nb::isinstance<encoding::PredicateFamily>(predicate))
-                {
-                    if (arity)
-                        throw nb::type_error("mymyr: encoding: the arity of a predicate family is its members'");
-                    return self.facts(nb::cast<const encoding::PredicateFamily&>(predicate), literal_sign(sign));
-                }
-                if (!nb::isinstance<nb::str>(predicate) || !arity)
-                    throw nb::type_error(
-                        "mymyr: encoding: the literals are of a PredicateFamily, or of a predicate name with its "
-                        "arity");
-                return self.facts(nb::cast<std::string>(predicate), *arity, literal_sign(sign));
-            },
+            [](const encoding::SignedMasks& self, const PredicateArg& predicate, i32 sign, std::optional<u32> arity)
+            { return self.facts(predicate_ref(predicate, arity), literal_sign(sign)); },
             "predicate"_a, "sign"_a, nb::kw_only(), "arity"_a.none() = nb::none(),
             "The literals of sign `sign` (+1 or -1) of each member of a PredicateFamily, or of the predicate named "
             "`predicate` of arity `arity`.");
@@ -584,11 +601,14 @@ void bind_encoding_spec(nb::module_& module)
     nb::class_<SpecState>(module, "SpecState", "The encoded state of a definition (EncodingSpec.state).")
         .def(
             "facts",
-            [](SpecState& self, std::string_view predicate, u32 arity, const std::optional<std::string>& kind)
-            { return self.spec.facts(predicate, arity, predicate_kind(kind)); },
-            "predicate"_a, nb::kw_only(), "arity"_a, "kind"_a.none() = nb::none(),
-            "The facts of `predicate` of arity `arity` in the row's state (static facts: the instance's rows). `kind` "
-            "('fluent', 'derived', 'static'), if given, must be the predicate's kind in the domain.");
+            [](SpecState& self, const PredicateArg& predicate, std::optional<u32> arity,
+               const std::optional<std::string>& kind)
+            { return self.spec.facts(predicate_ref(predicate, arity), predicate_kind(kind)); },
+            "predicate"_a, nb::kw_only(), "arity"_a.none() = nb::none(), "kind"_a.none() = nb::none(),
+            "The facts of the predicate named `predicate` of arity `arity` in the row's state (static facts: the "
+            "instance's rows), or of each member of a PredicateFamily. `kind` ('fluent', 'derived', 'static'), if "
+            "given, must be the predicate's kind in the domain; a family's members have the kinds its filter selects "
+            "and take no kind.");
 
     nb::class_<EncodingSpec>(
         module, "EncodingSpec",
@@ -624,7 +644,7 @@ void bind_encoding_spec(nb::module_& module)
         .def_prop_ro("input", [](const EncodingSpec& self) { return SpecInputs{self}; },
                      "The input declarations: state_words, object_rows, sequence, and inputs by name (`input[name]`).")
         .def_prop_ro("state", [](const EncodingSpec& self) { return SpecState{self}; },
-                     "The encoded state: facts(predicate, arity=...).")
+                     "The encoded state: facts(predicate, arity=...), facts(family).")
         .def(
             "entities",
             [](EncodingSpec& self, std::string_view name, const encoding::Sequence& each,

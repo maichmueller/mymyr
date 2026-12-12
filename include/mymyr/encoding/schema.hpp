@@ -188,14 +188,16 @@ struct CustomRelation
 {
     u32 relation = 0;  // SpecProgram::relations index
     u32 producer = 0;  // SpecProgram::operators index of its source
-    i32 predicate = -1;                          // ItemLiterals: the domain predicate (DomainSignature::predicates id)
-    PredicateKind kind = PredicateKind::Fluent;  // ItemLiterals: its kind
+    i32 predicate = -1;                          // ItemLiterals and the facts of a predicate family's member: the
+                                                 // domain predicate (DomainSignature::predicates id)
+    PredicateKind kind = PredicateKind::Fluent;  // with a predicate: its kind
     std::vector<u32> schemas;  // ItemActions: the domain's action schemas of the family member, ascending
     std::vector<detail::CustomSlot> slots;  // its encoded slots in order: the rows of the context's slot table
 };
 
 /// A domain's resolution of an operator of a definition that reads facts (SpecOp::StateFacts, InputFacts, and the
-/// operands of Difference and Intersection): the domain predicate and its kind.
+/// operands of Difference and Intersection): the domain predicate and its kind. The facts of a predicate family resolve
+/// per member, in each member's CustomRelation (predicate -1 here).
 struct ResolvedFacts
 {
     i32 predicate = -1;  // DomainSignature::predicates id; -1 for an operator that reads no predicate

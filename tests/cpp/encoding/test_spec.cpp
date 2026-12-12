@@ -5,10 +5,12 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cstring>
 #include <functional>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 using namespace mymyr;
@@ -68,8 +70,8 @@ Example worked_example(EncodingSpec spec = EncodingSpec())
 {
     Example e{spec, {}, {}, {}, {}};
     const StateWords previous = spec.state_words("previous");
-    const Facts on = spec.facts("on", 2);
-    const Facts new_on = on - previous.facts("on", 2);
+    const Facts on = spec.facts({"on", 2});
+    const Facts new_on = on - previous.facts({"on", 2});
     e.added_on = spec.relation("added_on", new_on, new_on.objects());
     const ObjectRows candidates = spec.object_rows("candidates", 2);
     e.proposed_support = spec.relation("proposed_support", candidates, candidates.objects());
@@ -94,7 +96,7 @@ TEST(EncodingSpec, DeclarationsAreCheckedWhenTheyAreMade)
 {
     EncodingSpec spec;
     const StateWords previous = spec.state_words("previous");
-    const Facts on = spec.facts("on", 2);
+    const Facts on = spec.facts({"on", 2});
     spec.relation("on_now", on, on.objects());
     expect_refused([&] { spec.relation("on_now", on, on.objects()); }, "already has the relation 'on_now'");
     expect_refused([&] { (void)spec.state_words("previous"); }, "already has the input 'previous'");
@@ -108,22 +110,22 @@ TEST(EncodingSpec, DeclarationsAreCheckedWhenTheyAreMade)
     // a handle of another definition, also one at the same node index
     EncodingSpec other;
     (void)other.state_words("previous");
-    const Facts foreign = other.facts("on", 2);
+    const Facts foreign = other.facts({"on", 2});
     expect_refused([&] { spec.relation("foreign", foreign, foreign.objects()); }, "belongs to another definition");
     expect_refused([&] { (void)(on - foreign); }, "belongs to another definition");
     expect_refused([&] { spec.relation("mixed", on, foreign.objects()); }, "belongs to another definition");
 
     // masks over another predicate or slot universe, and nested mask expressions
-    expect_refused([&] { (void)(on - previous.facts("clear", 1)); }, "over different predicates");
-    expect_refused([&] { (void)(spec.facts("on", 2, PredicateKind::Fluent) - spec.facts("on", 2, PredicateKind::Derived)); },
+    expect_refused([&] { (void)(on - previous.facts({"clear", 1})); }, "over different predicates");
+    expect_refused([&] { (void)(spec.facts({"on", 2}, PredicateKind::Fluent) - spec.facts({"on", 2}, PredicateKind::Derived)); },
                    "different slot universes");
-    expect_refused([&] { (void)(spec.facts("number", 1, PredicateKind::Static) & spec.facts("number", 1)); },
+    expect_refused([&] { (void)(spec.facts({"number", 1}, PredicateKind::Static) & spec.facts({"number", 1})); },
                    "are rows, not a mask over slots");
-    const Facts added = on - previous.facts("on", 2);
+    const Facts added = on - previous.facts({"on", 2});
     expect_refused([&] { (void)(added - on); }, "the facts of the state or of an input");
 
     // slots must be about the relation's items
-    const Facts clear = spec.facts("clear", 1);
+    const Facts clear = spec.facts({"clear", 1});
     expect_refused([&] { spec.relation("bad_objects", on, clear.objects()); }, "an invalid projection");
     expect_refused([&] { spec.relation("no_slots", on, Slots()); }, "has no slot");
     const Sequence trace = spec.sequence("trace", 3);
@@ -152,7 +154,7 @@ TEST(EncodingSpec, DeclarationsAreCheckedWhenTheyAreMade)
     expect_refused([&] { (void)spec.entities("relation", trace, trace.source_index()); }, "gives the output");
 
     // a nullary predicate's facts need no slot
-    const Facts handempty = spec.facts("handempty", 0);
+    const Facts handempty = spec.facts({"handempty", 0});
     EXPECT_NO_THROW(spec.relation("free", handempty, Slots()));
 
     spec.freeze();
@@ -174,9 +176,9 @@ TEST(EncodingSpec, EqualDeclarationsInAnyOrderGiveEqualPrograms)
     b.relation("next_step", pair, step[pair.left()] + step[pair.right()]);
     const ObjectRows candidates = b.object_rows("candidates", 2);
     b.relation("proposed_support", candidates, candidates.objects());
-    const Facts on = b.facts("on", 2);
+    const Facts on = b.facts({"on", 2});
     const StateWords previous = b.state_words("previous");
-    const Facts new_on = on - previous.facts("on", 2);
+    const Facts new_on = on - previous.facts({"on", 2});
     b.relation("added_on", new_on, new_on.objects());
     EXPECT_EQ(a.spec.program()->canonical, b.program()->canonical);
     EXPECT_EQ(a.spec.fingerprint(), b.fingerprint());
@@ -191,33 +193,33 @@ TEST(EncodingSpec, EqualDeclarationsInAnyOrderGiveEqualPrograms)
     };
     const u64 difference = fingerprint_of([](EncodingSpec& s)
     {
-        const Facts x = s.facts("on", 2) - s.state_words("previous").facts("on", 2);
+        const Facts x = s.facts({"on", 2}) - s.state_words("previous").facts({"on", 2});
         s.relation("r", x, x.objects());
     });
     const u64 reversed = fingerprint_of([](EncodingSpec& s)
     {
-        const Facts x = s.state_words("previous").facts("on", 2) - s.facts("on", 2);
+        const Facts x = s.state_words("previous").facts({"on", 2}) - s.facts({"on", 2});
         s.relation("r", x, x.objects());
     });
     const u64 intersection = fingerprint_of([](EncodingSpec& s)
     {
-        const Facts x = s.facts("on", 2) & s.state_words("previous").facts("on", 2);
+        const Facts x = s.facts({"on", 2}) & s.state_words("previous").facts({"on", 2});
         s.relation("r", x, x.objects());
     });
     const u64 extra_input = fingerprint_of([](EncodingSpec& s)
     {
-        const Facts x = s.facts("on", 2) - s.state_words("previous").facts("on", 2);
+        const Facts x = s.facts({"on", 2}) - s.state_words("previous").facts({"on", 2});
         (void)s.object_rows("unused", 1);
         s.relation("r", x, x.objects());
     });
     const u64 optional = fingerprint_of([](EncodingSpec& s)
     {
-        const Facts x = s.facts("on", 2) - s.state_words("previous", true).facts("on", 2);
+        const Facts x = s.facts({"on", 2}) - s.state_words("previous", true).facts({"on", 2});
         s.relation("r", x, x.objects());
     });
     const u64 renamed = fingerprint_of([](EncodingSpec& s)
     {
-        const Facts x = s.facts("on", 2) - s.state_words("earlier").facts("on", 2);
+        const Facts x = s.facts({"on", 2}) - s.state_words("earlier").facts({"on", 2});
         s.relation("r", x, x.objects());
     });
     std::vector<u64> all{difference, reversed, intersection, extra_input, optional, renamed};
@@ -475,7 +477,7 @@ TEST(EncodingSchema, ACustomDefinitionThatDoesNotBindIsRefused)
     {
         return [=](EncodingSpec& s)
         {
-            const Facts f = s.facts(predicate, arity, kind);
+            const Facts f = s.facts({predicate, arity}, kind);
             s.relation("r", f, f.objects());
         };
     };
@@ -484,22 +486,22 @@ TEST(EncodingSchema, ACustomDefinitionThatDoesNotBindIsRefused)
     expect_refused([&] { (void)bind(over("on", 2, PredicateKind::Derived)); }, "the domain's predicate 'on' is");
     expect_refused([&] { (void)bind([](EncodingSpec& s)
     {
-        const Facts f = s.state_words("previous").facts("above", 2);
+        const Facts f = s.state_words("previous").facts({"above", 2});
         s.relation("r", f, f.objects());
     }); }, "state words hold fluent slots");
     expect_refused([&] { (void)bind([](EncodingSpec& s)
     {
-        const Facts f = s.facts("number", 1) - s.facts("object", 1);
+        const Facts f = s.facts({"number", 1}) - s.facts({"object", 1});
         (void)f;
     }); }, "over different predicates");
     expect_refused([&] { (void)bind([](EncodingSpec& s)
     {
-        const Facts f = s.facts("number", 1) & s.state_words("previous").facts("number", 1);
+        const Facts f = s.facts({"number", 1}) & s.state_words("previous").facts({"number", 1});
         s.relation("r", f, f.objects());
     }); }, "state words hold fluent slots");
     expect_refused([&] { (void)bind([](EncodingSpec& s)
     {
-        const Facts f = s.facts("on", 2);
+        const Facts f = s.facts({"on", 2});
         s.relation("on", f, f.objects());
     }); }, "also the name of a relation of its preset");
     PhysicalOptions simple;
@@ -519,6 +521,147 @@ TEST(EncodingSchema, ACustomDefinitionThatDoesNotBindIsRefused)
     (void)EncodingSchema::create(d, changed.spec);
     expect_refused([&] { (void)schema->find(changed.next_step); }, "belongs to another definition");
     expect_refused([&] { (void)EncodingSchema::create(d, no_goals())->find(e.next_step); }, "binds no definition");
+}
+
+TEST(EncodingSpec, TheFactsOfAPredicateFamilyAreCheckedWhenDeclared)
+{
+    EncodingSpec spec;
+    const StateWords previous = spec.state_words("previous");
+    const PredicateFamily fluent = spec.each_domain_predicate({.static_predicates = false, .derived = false});
+    const PredicateFamily every = spec.each_domain_predicate();
+    const PredicateFamily derived = spec.each_domain_predicate({.static_predicates = false, .fluent = false});
+    const Facts now = spec.facts(fluent), before = previous.facts(fluent);
+    const Facts added = now - before;
+    EXPECT_EQ(added.key(), "(state.facts(each_domain_predicate(fluent,compiled)) - "
+                           "previous.facts(each_domain_predicate(fluent,compiled)))");
+    EXPECT_EQ(added.family(), fluent);
+    EXPECT_EQ(added.predicate(), "");
+    EXPECT_FALSE(spec.facts({"on", 2}).family());
+    EXPECT_EQ(spec.facts(fluent), now);  // a view is a value: the same declaration
+    // state words hold fluent slots; a family's members have their own kinds; static facts are rows, not masks
+    expect_refused([&] { (void)previous.facts(every); }, "state words hold fluent slots");
+    expect_refused([&] { (void)previous.facts(derived); }, "state words hold fluent slots");
+    expect_refused([&] { (void)spec.facts(fluent, PredicateKind::Fluent); }, "the facts of a family take no kind");
+    expect_refused([&] { (void)(spec.facts(every) - spec.facts(every)); }, "static predicates are rows");
+    // aligned operands name the same member: a family combines with the same family only
+    expect_refused([&] { (void)(now - previous.facts({"on", 2})); }, "over different predicates");
+    expect_refused([&] { (void)(spec.facts({"on", 2}) & before); }, "over different predicates");
+    expect_refused([&] { (void)(spec.facts(derived) - now); }, "over different predicates");
+    EXPECT_EQ((spec.facts(derived) & spec.facts(derived)).family(), derived);
+    // a relation over them is one per member: a template of the family's names, with the members' objects
+    expect_refused([&] { spec.relation("added", added, added.objects()); }, "its name is a template");
+    expect_refused([&] { spec.relation("added_" + every.name(), added, added.objects()); }, "its name is a template");
+    expect_refused([&] { spec.relation("added_" + fluent.arity(), added, added.objects()); }, "without their names");
+    expect_refused([&] { spec.relation("added_" + fluent.name(), added, Slots()); }, "needs the objects of its facts");
+    expect_refused([&] { spec.relation("added_" + fluent.name(), added, spec.facts(every).objects()); },
+                   "an invalid projection");
+    const Facts on = spec.facts({"on", 2});
+    expect_refused([&] { spec.relation("on_" + fluent.name(), on, added.objects()); }, "has a name template");
+    expect_refused([&] { spec.relation("on", on, added.objects()); }, "an invalid projection");
+    spec.relation("added_" + fluent.name(), added, before.objects() + added.objects());  // aligned: the same members
+    EncodingSpec other;
+    expect_refused([&] { (void)other.facts(fluent); }, "belongs to another definition");
+    expect_refused([&] { (void)other.state_words("w").facts(fluent); }, "belongs to another definition");
+}
+
+TEST(EncodingSchema, AFamilysFactsExpandToTheRelationsOfItsMembers)
+{
+    const DomainSignature d = blocks();
+    // newly true facts of every fluent predicate, and the facts of every predicate, against the declarations of their
+    // members one by one
+    const auto definition = [](bool family, FlatOptions preset)
+    {
+        EncodingSpec spec = EncodingSpec::preset(preset);
+        const StateWords previous = spec.state_words("previous");
+        if (family)
+        {
+            const PredicateFamily fluent = spec.each_domain_predicate({.static_predicates = false, .derived = false});
+            const Facts added = spec.facts(fluent) - previous.facts(fluent);
+            spec.relation("added_" + fluent.name(), added, added.objects());
+            const PredicateFamily every = spec.each_domain_predicate();
+            const Facts all = spec.facts(every);
+            spec.relation("now_" + every.name() + "_" + every.arity(), all, all.objects());
+            return spec;
+        }
+        const std::tuple<const char*, u32, PredicateKind> members[] = {
+            {"on", 2, PredicateKind::Fluent},        {"ontable", 1, PredicateKind::Fluent},
+            {"clear", 1, PredicateKind::Fluent},     {"handempty", 0, PredicateKind::Fluent},
+            {"holding", 1, PredicateKind::Fluent},   {"above", 2, PredicateKind::Derived}};
+        for (const auto& [name, arity, kind] : members)
+        {
+            const Facts all = spec.facts({name, arity});
+            spec.relation(std::string("now_") + name + "_" + std::to_string(arity), all, all.objects());
+            if (kind != PredicateKind::Fluent)
+                continue;
+            const Facts added = spec.facts({name, arity}) - previous.facts({name, arity});
+            spec.relation(std::string("added_") + name, added, added.objects());
+        }
+        return spec;
+    };
+    for (const Nullary nullary : {Nullary::Auxiliary, Nullary::Arity0, Nullary::Omit})
+        for (const bool virtual_nodes : {false, true})
+        {
+            FlatOptions o = no_goals();
+            o.nullary = nullary;
+            o.predicate_virtual_nodes = virtual_nodes;
+            const auto family = EncodingSchema::create(d, definition(true, o));
+            const auto each = EncodingSchema::create(d, definition(false, o));
+            ASSERT_EQ(names(*family), names(*each));
+            for (u32 id = 0; id < family->num_relations(); ++id)
+            {
+                EXPECT_EQ(roles(*family, id), roles(*each, id)) << family->relation(id).name;
+                const CustomRelation* f = family->custom_relation(id);
+                const CustomRelation* e = each->custom_relation(id);
+                ASSERT_EQ(f == nullptr, e == nullptr);
+                if (!f)
+                    continue;
+                EXPECT_EQ(f->slots.size(), e->slots.size());
+                for (usize k = 0; k < f->slots.size() && k < e->slots.size(); ++k)
+                    EXPECT_EQ(std::memcmp(&f->slots[k], &e->slots[k], sizeof(f->slots[k])), 0);
+                EXPECT_GE(f->predicate, 0);
+            }
+            EXPECT_NE(family->fingerprint(), each->fingerprint());
+        }
+    // the members: the preset's filters (no equality, no top types), the nullary handempty without a slot
+    const auto family = EncodingSchema::create(d, definition(true, no_goals()));
+    for (const char* name : {"added_on", "added_handempty", "now_on_2", "now_above_2", "now_handempty_0"})
+        EXPECT_TRUE(family->find(name)) << name;
+    for (const char* name : {"now_object_1", "now_number_1", "added_above"})
+        EXPECT_FALSE(family->find(name)) << name;
+    EXPECT_EQ(family->relation(*family->find("added_handempty")).arity, 0u);
+    // a generated member's name is refused where the definition or its preset has it already
+    expect_refused([&]
+    {
+        EncodingSpec spec = definition(true, no_goals());
+        const Facts on = spec.facts({"on", 2});
+        spec.relation("now_on_2", on, on.objects());
+        (void)EncodingSchema::create(d, spec);
+    }, "two relations are named 'now_on_2'");
+    expect_refused([&]
+    {
+        EncodingSpec spec = EncodingSpec::preset(no_goals());
+        const PredicateFamily fluent = spec.each_domain_predicate({.static_predicates = false, .derived = false});
+        const Facts now = spec.facts(fluent);
+        spec.relation(fluent.name(), now, now.objects());
+        (void)EncodingSchema::create(d, spec);
+    }, "also the name of a relation of its preset");
+    // the record holds the declaration: a fingerprint of its own, the same after a round trip, no member names
+    const EncodingSpec spec = definition(true, no_goals());
+    const EncodingSpec restored = EncodingSpec::from_canonical(spec.program()->canonical);
+    EXPECT_EQ(restored.program()->canonical, spec.program()->canonical);
+    EXPECT_EQ(restored.fingerprint(), spec.fingerprint());
+    EXPECT_EQ(spec.program()->canonical.find("\"on\""), std::string::npos);
+    EXPECT_NE(spec.program()->canonical.find("{\"kind\":\"arguments\"}"), std::string::npos);
+    EXPECT_NE(spec.fingerprint(), definition(false, no_goals()).fingerprint());
+    EXPECT_EQ(names(*EncodingSchema::create(d, restored)), names(*family));
+    EncodingSpec wider = EncodingSpec::preset(no_goals());
+    {
+        const PredicateFamily fluent =
+            wider.each_domain_predicate({.static_predicates = false, .derived = false, .equality = true});
+        const Facts added = wider.facts(fluent) - wider.state_words("previous").facts(fluent);
+        wider.relation("added_" + fluent.name(), added, added.objects());
+    }
+    EXPECT_NE(wider.fingerprint(), spec.fingerprint());
 }
 
 TEST(EncodingSchema, RoleCodesOfCollectionsFitAByte)

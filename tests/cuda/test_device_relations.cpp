@@ -656,8 +656,8 @@ EncodingSpec interleaved_definition(bool actions = false)
     const ObjectRows extra = spec.object_rows("extra", 1, true);
     spec.relation("A_first", extra, extra.objects());
     const StateWords previous = spec.state_words("previous");
-    const Facts on = spec.facts("on", 2);
-    const Facts new_on = on - previous.facts("on", 2);
+    const Facts on = spec.facts({"on", 2});
+    const Facts new_on = on - previous.facts({"on", 2});
     spec.relation("on_new", new_on, new_on.objects());
     const Sequence trace = spec.sequence("trace", 3);
     const Collection step = spec.entities("step", trace, trace.source_index(), {{"dt", trace.field("dt")}});
@@ -756,6 +756,54 @@ TEST(DeviceRelations, TheWorkedRowEqualsTheHostInEveryLayoutIndexTypeAndRingLayo
             const EncodeInput in = input_of(w);
             expect_device_equals_host(ctx, stream, device, *encoder->encode(in), operands_of(encoder->schema(), in));
         }
+}
+
+TEST(DeviceRelations, APredicateFamilyEncodesTheBytesOfItsMembersDeclaredOneByOne)
+{
+    // the snapshot definition over predicate families on the device against the host batch of its members declared
+    // one by one: blocks (a nullary predicate), gripper (static ones) and the philosophers (derived ones), with and
+    // without a preset, in every layout and index type, for one row and for batches, exact and with capacities
+    SKIP_WITHOUT_GPU();
+    const auto ctx = device_context();
+    cuda::Stream stream;
+    for (const rl::TaskTablePtr& table : snapshot_tables())
+    {
+        const DomainSignature domain = DomainSignature::of(*table);
+        const u32 words = table->words();
+        for (const bool preset : {false, true})
+            for (const auto& [layout, index] : physical_modes())
+            {
+                const auto family =
+                    FlatEncoder::create(table, snapshot_definition(domain, true, preset), physical_of(layout, index));
+                const auto each =
+                    FlatEncoder::create(table, snapshot_definition(domain, false, preset), physical_of(layout, index));
+                cuda::DeviceEncoder device(ctx, family);
+                device.reserve(cuda::BatchShape{64, 0, 0, 0}, stream);
+                for (const u64 n : {u64{1}, u64{2}, u64{64}})
+                {
+                    SCOPED_TRACE(domain.predicates.front().name + (preset ? " preset " : " ") +
+                                 (layout == Layout::Graph ? "graph" : "relation") +
+                                 (index == IndexType::I64 ? " int64 " : " int32 ") + std::to_string(n) + " rows");
+                    const test::Rows rows = test::random_walk(*table, 0, n, 5 * n + 3);
+                    const std::vector<u64> previous = test::random_walk(*table, 0, n, 5 * n + 4).data;
+                    InputArrays words_of{};
+                    words_of.words = previous.data();
+                    words_of.stride = words;
+                    words_of.width = words;
+                    EncodeInput in;
+                    in.states = rows.view();
+                    in.task_ids = rows.task_ids.data();
+                    in.inputs = &words_of;
+                    in.num_inputs = 1;
+                    const auto host = each->encode(in);
+                    const Operands operands = operands_of(family->schema(), in);
+                    expect_device_equals_host(ctx, stream, device, *host, operands);
+                    expect_device_equals_host(ctx, stream, device, *host, operands, capacities_of(*host, 5));
+                    if (::testing::Test::HasFailure())
+                        return;
+                }
+            }
+    }
 }
 
 TEST(DeviceRelations, InterleavedNativeAndCustomRelationsEqualTheHostOnRandomizedMixedBatches)
@@ -1305,7 +1353,7 @@ TEST(DeviceRelations, ACallWhoseItemsCouldCountPastThirtyTwoBitsInOneRelationIsR
     const auto table = eight_blocks();
     EncodingSpec spec;
     const Sequence seen = spec.sequence("seen", 0x7fffffffu);
-    const ItemFacts on = seen.signed_atom_masks("observed").facts("on", 2, +1);
+    const ItemFacts on = seen.signed_atom_masks("observed").facts({"on", 2}, +1);
     const Collection step = spec.entities("step", seen, seen.source_index());
     spec.relation("seen_on", on, step[on.item()] + spec.predicate_slots(on));
     const auto encoder = FlatEncoder::create(table, spec);
@@ -1411,8 +1459,8 @@ EncodingSpec addresses_definition(u32 addresses)
     if (addresses % 2)
     {
         const StateWords words = spec.state_words("words");
-        const Facts on = spec.facts("on", 2);
-        const Facts kept = on - words.facts("on", 2);
+        const Facts on = spec.facts({"on", 2});
+        const Facts kept = on - words.facts({"on", 2});
         spec.relation("kept", kept, kept.objects());
     }
     return spec;
@@ -1546,8 +1594,8 @@ TEST(DeviceRelations, DerivedRelationsAreEqualSuppliedOrEvaluatedAndAFluentDefin
     {
         SCOPED_TRACE(derived ? "derived" : "fluent");
         EncodingSpec spec;
-        const Facts facts = derived ? spec.facts("available", 1, PredicateKind::Derived)
-                                    : spec.facts("flag", 1, PredicateKind::Fluent);
+        const Facts facts = derived ? spec.facts({"available", 1}, PredicateKind::Derived)
+                                    : spec.facts({"flag", 1}, PredicateKind::Fluent);
         spec.relation("chosen", facts, facts.objects());
         const auto encoder = FlatEncoder::create(c.table, spec);
         cuda::DeviceEncoder device(ctx, encoder);
@@ -1595,7 +1643,7 @@ TEST(DeviceRelations, ADerivedRelationOfAnInstanceTheDeviceCannotEvaluateTakesTh
     // 2100 objects need more object words than the device evaluates the axioms with
     const auto table = rl::TaskTable::create({gated_task(3), gated_task(2100)});
     EncodingSpec spec;
-    const Facts held = spec.facts("q", 1, PredicateKind::Derived);
+    const Facts held = spec.facts({"q", 1}, PredicateKind::Derived);
     spec.relation("held", held, held.objects());
     const auto encoder = FlatEncoder::create(table, spec);
     EXPECT_TRUE(cuda::DeviceEncoder::needs_derived(*encoder, false, false, false));
@@ -2075,7 +2123,7 @@ TEST(DeviceRelations, InputsNamedLikeCoreOperandsAreBoundByTheirRolesAndAnAbsent
     const ObjectRows candidates = spec.object_rows("action_log", 2);
     (void)spec.relation("proposed_support", candidates, candidates.objects());
     const StateWords previous = spec.state_words("history_previous_pos");
-    const Facts new_on = spec.facts("on", 2) - previous.facts("on", 2);
+    const Facts new_on = spec.facts({"on", 2}) - previous.facts({"on", 2});
     (void)spec.relation("added_on", new_on, new_on.objects());
     const Sequence trace = spec.sequence("live", 4);
     const Collection step = spec.entities("step", trace, trace.source_index(), {{"dt", trace.field("dt")}});
