@@ -3,6 +3,7 @@ the physical storage of its new encoder, an independent event log with the histo
 collates, a description reads the layout and the table of the batch, a nullary relation's view decodes its tuples, a
 reconstructed batch has one account of its sizes, and the pairs of a sequence may relate a position to itself."""
 
+import itertools
 import random
 
 import numpy as np
@@ -28,20 +29,25 @@ def rows_of(table, seed, graphs=4, H=4, K=2):
     return rows, states, ids, {(k if isinstance(k, str) else k.key): v for k, v in inputs.items()}
 
 
-@pytest.mark.parametrize("physical", [{"index_dtype": "int64"}, {"layout": "relation"},
-                                      {"emit_counts": False}, {"entity_arrays": "auto"}])
-def test_a_batch_is_encoded_into_only_by_an_encoder_of_its_physical_options(table, physical):
+PHYSICAL = [dict(zip(("index_dtype", "layout", "emit_counts", "entity_arrays"), values))
+            for values in itertools.product(("int32", "int64"), ("graph", "relation"), (True, False),
+                                            ("always", "auto"))]
+
+
+def test_a_batch_is_encoded_into_only_by_an_encoder_of_its_physical_options(table):
     spec, _ = definition()
-    first = FlatRelationEncoder(table, spec=spec)
-    second = FlatRelationEncoder(table, spec=spec, **physical)
-    assert first.schema_fingerprint == second.schema_fingerprint
+    encoders = [FlatRelationEncoder(table, spec=spec, **physical) for physical in PHYSICAL]
+    assert len({encoder.schema_fingerprint for encoder in encoders}) == 1
     rows, states, ids, inputs = rows_of(table, 1)
     caps = {"graphs": len(rows), "entities": 200, "args": 2000, "collections": {"step": 32}}
-    batch = first.encode(states, task_ids=ids, inputs=inputs, capacities=caps)
-    with pytest.raises(ValueError, match="into"):
-        second.encode(states, task_ids=ids, inputs=inputs, capacities=caps, into=batch)
-    # the batch's own encoder still writes it
-    assert first.encode(states, task_ids=ids, inputs=inputs, capacities=caps, into=batch) is batch
+    batches = [encoder.encode(states, task_ids=ids, inputs=inputs, capacities=caps) for encoder in encoders]
+    for i, batch in enumerate(batches):
+        for j, encoder in enumerate(encoders):
+            if i == j:  # the batch's own encoder writes it
+                assert encoder.encode(states, task_ids=ids, inputs=inputs, capacities=caps, into=batch) is batch
+            else:
+                with pytest.raises(ValueError, match="into"):
+                    encoder.encode(states, task_ids=ids, inputs=inputs, capacities=caps, into=batch)
 
 
 def test_an_independent_event_log_with_the_history_target_names_reconstructs_and_collates():
