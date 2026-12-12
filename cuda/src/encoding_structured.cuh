@@ -299,6 +299,7 @@ __device__ __forceinline__ void structured_count(const EncodeParams& p, const Cu
         else
             ok = ok && inputs_valid(*call, r.v, r.source);
     }
+    const bool counted = ok;  // a relation-major count writes the graph's cell segments
     if (ok)
     {
         if (p.horizon_mode)
@@ -358,13 +359,17 @@ __device__ __forceinline__ void structured_count(const EncodeParams& p, const Cu
                 }
         }
     }
+    const Totals totals{p.totals, p.wide};
     if (!ok)
     {
         atomicOr(p.flags, 1u);
         t = ed::empty_totals();
         custom = {0, 0, 0, 0, 0};
+        // a graph found invalid after its count is an empty graph in the cell segments too
+        if (counted && p.relation_major)
+            for (u32 relation = 0; relation < p.context.num_relations; ++relation)
+                totals.set(p.segments + 1 + ed::cell_segment(true, g, relation, p.graphs, p.context.num_relations), 0);
     }
-    const Totals totals{p.totals, p.wide};
     const u64 row = p.graphs + 1;
     totals.set(1 + g, t.entities + custom.entities);
     totals.set(row + 1 + g, t.targets + custom.targets);

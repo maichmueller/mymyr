@@ -383,6 +383,7 @@ __device__ __forceinline__ void count_graphs(const EncodeParams& p)
                 totals.set(p.segments + ed::cell_segment(true, g, relation, p.graphs, R), 0);
             grp.sync();
         }
+    const bool counted = ok;  // a relation-major count writes the graph's cell segments
     if (ok)
     {
         if constexpr (Layered)
@@ -402,6 +403,14 @@ __device__ __forceinline__ void count_graphs(const EncodeParams& p)
         }
         ok = (t.flags & (ed::k_graph_bad_row | ed::k_graph_bad_goal | ed::k_graph_bad_layers | ed::k_graph_bad_history |
                          ed::k_graph_bad_constants | ed::k_graph_omitted_literal)) == 0;
+    }
+    if (counted && !ok && p.relation_major)
+    {
+        // a graph found invalid after its count is an empty graph in the cell segments too
+        const u32 R = p.context.num_relations;
+        grp.sync();
+        for (u32 relation = grp.lane(); relation < R; relation += Lanes)
+            totals.set(p.segments + 1 - shift + ed::cell_segment(true, g, relation, p.graphs, R), 0);
     }
     if (grp.lane() != 0)
         return;

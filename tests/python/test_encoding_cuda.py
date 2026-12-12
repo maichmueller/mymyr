@@ -572,6 +572,59 @@ def test_invalid_layers_and_history_are_flagged_or_raise(cases):
     assert device_encode(encoder, case, dev, capacities=caps, **kwargs).sizes["overflow"] is False
 
 
+def without_row(case, kwargs, row):
+    """The case and its subgoal and history arguments without row ``row``."""
+    keep = np.arange(case.n) != row
+    out = copy.copy(case)
+    out.rows = case.rows[keep]
+    out.ids = None if case.ids is None else case.ids[keep]
+    out.derived = None if case.derived is None else case.derived[keep]
+    return out, {key: tuple(None if x is None else x[keep] for x in value) for key, value in kwargs.items()}
+
+
+@pytest.mark.parametrize("options", ["history", "history_newest_targets", "levels_history_virtual"])
+def test_an_invalid_row_counts_as_an_empty_graph_in_the_sizes_of_both_layouts(cases, options):
+    """A row whose steps or layers hold literals of its instance and one bit past its slots is invalid once its
+    relations are counted: in either layout the sizes of the flagged batch are those of the other rows, as the host
+    encodes them (the row counts as an empty graph), and the relation-major ones equal the graph-major ones."""
+    dev = gpu()
+    case = cases["blocks_table"] if "blocks_table" in cases else cases["gripper"]
+    options = LAYERED_OPTION_SETS[options]
+    kwargs = layered_kwargs(case, options)
+    table = rl.as_table(case.source) if isinstance(case.source, mymyr.Task) else case.source
+    offsets = np.asarray(table.atom_metadata()["atom_offsets"])
+    ids = np.zeros(case.n, np.int64) if case.ids is None else case.ids
+    slots = lambda r: int(offsets[ids[r] + 1] - offsets[ids[r]])  # noqa: E731
+    keys = ["history"] + (["subgoals"] if "subgoals" in kwargs else [])
+    checked = 0
+    for key in keys:
+        masks = kwargs[key][0]
+        valid = kwargs["history"][3] if key == "history" else np.full(case.n, masks.shape[1])
+        # a row with literals in the steps (layers) it keeps, whose instance has a bit past its slots
+        row = next(r for r in range(case.n)
+                   if valid[r] and masks[r, :valid[r]].any() and slots(r) < 64 * case.rows.shape[1])
+        pos = masks.copy()
+        pos[row, :, slots(row) // 64] |= np.uint64(1) << np.uint64(slots(row) % 64)
+        bad = {**kwargs, key: (pos, *kwargs[key][1:])}
+        rest, rest_kwargs = without_row(case, kwargs, row)
+        want = None
+        for layout in ("graph", "relation"):
+            encoder = encoding.FlatRelationEncoder(case.source, layout=layout, **options)
+            if want is None:
+                host = host_encode(encoder, rest, **rest_kwargs)
+                want = {"entities": int(host.entity_offsets[-1]), "tuples": int(host.relation_offsets[-1]),
+                        "args": int(host.relation_arg_offsets[-1]), "history": int(host.history_offsets[-1]),
+                        "targets": int(host.as_dict()["target_offsets"][-1]) if "target_offsets" in host.as_dict()
+                        else 0}
+                assert want["tuples"] and want["history"]
+            caps = exact_capacities(host_encode(encoder, case, **kwargs), 2)
+            sizes = device_encode(encoder, case, dev, capacities=caps, **bad).sizes
+            assert sizes["invalid_input"] and not sizes["capacity_overflow"], (key, layout)
+            assert {k: sizes[k] for k in want} == want, (key, layout)
+            checked += 1
+    assert checked == 2 * len(keys)
+
+
 def test_the_arguments_are_checked_before_any_launch(cases):
     dev = gpu()
     case = cases["blocks_table"] if "blocks_table" in cases else cases["gripper"]
