@@ -161,15 +161,20 @@ def bound_status(encoder: Any, expansion: Any, entities: int, successors: int | 
 
 def overflowed(batch: Any) -> Any:
     """``batch`` (a host FlatBatch encoded with capacities) as a batch whose bounded expansion overflowed: all arrays
-    and sizes zero, ``capacity_overflow`` set, as a device reports it (its encoding does not run on such rows)."""
+    and sizes zero (each collection's too), ``capacity_overflow`` set, as a device reports it (its encoding does not
+    run on such rows). A definition's size words say the same: zero sizes and the status of the overflow flags."""
     import numpy as np
 
     from mymyr._core._encoding import FlatBatch
 
     arrays = {name: np.zeros_like(value) if isinstance(value, np.ndarray) else value
               for name, value in batch.as_dict("numpy").items()}
-    sizes = {name: value if isinstance(value, bool) else 0 for name, value in batch.sizes.items()}
+    sizes = {name: value if isinstance(value, bool) else dict.fromkeys(value, 0) if isinstance(value, dict) else 0
+             for name, value in batch.sizes.items()}
     sizes.update(overflow=True, capacity_overflow=True)
+    if "sizes" in arrays:  # the size words of a definition's batch: word 5 is its status
+        arrays["sizes"][5] = (d._OVERFLOW_CAPACITY | (d._OVERFLOW_INDEX if sizes.get("index_overflow") else 0)
+                              | (d._OVERFLOW_INPUT if sizes.get("invalid_input") else 0))
     module = type(batch.task_ids).__module__.split(".")[0]
     framework = {"torch": "torch", "jax": "jax", "jaxlib": "jax"}.get(module, "numpy")
     return FlatBatch.from_arrays(batch.schema, arrays, sizes=sizes, framework=framework)

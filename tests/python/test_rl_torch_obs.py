@@ -731,6 +731,27 @@ def test_action_observation_capacity_overflow_zeroes_all_outputs(gripper, suite,
                     assert not value.any()
 
 
+def test_a_definition_observation_whose_expansion_overflows_is_all_zero_on_the_cpu(gripper):
+    """A definition that extends a preset with actions, observed on the CPU with capacities: an expansion past its
+    successors bound gives an overflowed batch whose sizes and size words agree, as a device reports it."""
+    spec = encoding.EncodingSpec.preset(target_sources=("action",))
+    fluent = spec.each_domain_predicate(static=False, derived=False)
+    facts = spec.state.facts(fluent)
+    spec.relation("now_" + fluent.name, each=facts, slots=facts.objects)
+    encoder = encoding.FlatRelationEncoder(gripper, spec=spec)
+    env = rt.BatchedEnv(gripper, 4, device="cpu", observation=encoder, obs_actions=True,
+                        obs_capacities=dict(CAPS, targets=1 << 12, successors=1))
+    result = env.step()
+    for obs in (result.obs, result.final_obs):
+        sizes = obs.sizes
+        assert sizes["capacity_overflow"] and not sizes["invalid_input"] and sizes["collections"] == {}
+        arrays = obs.as_dict("numpy")
+        assert arrays["sizes"].tolist() == [0, 0, 0, 0, 0, 1]
+        for name, value in arrays.items():
+            if isinstance(value, np.ndarray) and name != "sizes":
+                assert not value.any(), name
+
+
 def test_capacity_action_observations_return_before_the_device(gripper):
     from test_encoding_device_transitions import returns_before_the_device
     device = gpu_device()

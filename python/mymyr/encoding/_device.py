@@ -595,8 +595,6 @@ class _InputRing:
         self.capacity = capacity
         self.extents = shapes
         self.table = rl.as_table(table)
-        records = {record["name"]: record for record in encoder.spec.to_dict()["inputs"]}
-        self.keep_last = [records[name].get("keep_last", 0) for name, *_ in layout.inputs]
         # the atom words and derived words of each instance, which an append's narrower arrays must cover
         instances = range(len(self.table))
         self._instance_words = torch.as_tensor(list(self.table.instance_words), dtype=torch.int32, device=device)
@@ -669,8 +667,7 @@ class _InputRing:
         at = torch.remainder(status[0] + live + torch.arange(n, device=status.device), capacity)
         slots = torch.where(fits, at, torch.full_like(at, capacity))
         narrow_words = None
-        for (name, kind, arity, fields), ring, entry, keep_last in zip(layout.inputs, self.inputs, given,
-                                                                       self.keep_last, strict=True):
+        for (name, kind, arity, fields), ring, entry in zip(layout.inputs, self.inputs, given, strict=True):
             if kind == "state_words":
                 words = ring[1]
                 words.index_fill_(0, slots, 0)
@@ -701,16 +698,16 @@ class _InputRing:
             valid = (c >= 0) & (c <= items)
             if h is not None:
                 valid &= (h >= 0) & ((h < items) | (items == 0))
-            if keep_last:
-                # masks narrower than the row's instance, where the row retains an item: -1, as encode refuses them
-                for (_, dtype), target, source in zip(fields, ring[3], parts, strict=True):
-                    if dtype != "signed_atom_masks":
-                        continue
-                    for k in range(4):
-                        t, part = target[k], source[k]
-                        if t is not None and part is not None and part.shape[2] < t.shape[2]:
-                            wide = self._instances(torch, ids, n, k >= 2) > part.shape[2]
-                            valid &= ~(wide & (c > 0))
+            # masks narrower than the row's instance, where the row retains an item (every sequence retains its newest
+            # one): -1, as encode refuses them
+            for (_, dtype), target, source in zip(fields, ring[3], parts, strict=True):
+                if dtype != "signed_atom_masks":
+                    continue
+                for k in range(4):
+                    t, part = target[k], source[k]
+                    if t is not None and part is not None and part.shape[2] < t.shape[2]:
+                        wide = self._instances(torch, ids, n, k >= 2) > part.shape[2]
+                        valid &= ~(wide & (c > 0))
             count[slots] = torch.where(valid, c, torch.full_like(c, -1))
             order = None
             if h is not None and items:
@@ -1598,7 +1595,7 @@ class DeviceFlatBatch:
             at += 1
         if self._layout.shared:
             values.update(zip(("static_instances", "static_tuples", "static_args"), words[at:], strict=True))
-        if collections:
+        if self._layout.custom:  # each collection by name, as a host batch's sizes (an empty dict for none)
             values["collections"] = {c.name: words[len(_SIZE_FIELDS) + k] for k, c in enumerate(collections)}
         if not self._layout.history:
             del values["history"]  # a schema without history has the keys of a batch without it

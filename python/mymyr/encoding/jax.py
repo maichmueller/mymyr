@@ -302,8 +302,9 @@ class JaxFlatBatch:
         array over the stacked axes."""
         if self._sizes is None:
             return None
+        custom = len(self._static) > 8
         return _host_sizes(np.asarray(self._sizes), "history_offsets" in self._static[0],
-                           tuple(c.name for c in self._collections))
+                           tuple(c.name for c in self._collections) if custom else None)
 
     @property
     def _collections(self) -> tuple:
@@ -411,13 +412,14 @@ def _packed_words(halves: np.ndarray) -> np.ndarray:
     return halves[..., 0] | (halves[..., 1] << np.uint64(32))
 
 
-def _host_sizes(words: np.ndarray, history: bool, collections: tuple = ()) -> dict[str, Any]:
+def _host_sizes(words: np.ndarray, history: bool, collections: Optional[tuple] = None) -> dict[str, Any]:
     """The sizes of ``device_sizes`` words (uint32 [..., S, 2]): Python values for one batch, NumPy arrays over the
     leading axes of a stacked batch. ``history``: the schema has history steps (otherwise the dict has the keys of a
-    host batch without them)."""
+    host batch without them). ``collections``: the collection names of a custom schema's definition, whose sizes name
+    them as a host batch's do (an empty dict for none); None for a preset's schema."""
     packed = _packed_words(words)  # [..., S]
     values = {name: packed[..., k] for k, name in enumerate(_SIZE_FIELDS) if history or name != "history"}
-    if collections:
+    if collections is not None:
         values["collections"] = {c: packed[..., len(_SIZE_FIELDS) + k] for k, c in enumerate(collections)}
     flags = values["overflow"]
     values["overflow"] = flags != 0

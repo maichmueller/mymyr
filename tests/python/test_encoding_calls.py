@@ -21,7 +21,8 @@ from mymyr.encoding import EncodingSpec, FlatRelationEncoder, SequenceRing, _cal
 
 from conftest import cuda_graph
 from test_encoding_relations import (  # noqa: F401 (table is a fixture)
-    KEEP, PREFIXED_ARRAYS, call_inputs, check_prefixed, definition, prefixed, random_rows, table,
+    KEEP, PREFIXED_ARRAYS, call_inputs, check_prefixed, definition, prefixed, random_rows, snapshot_definition,
+    table,
 )
 
 if not hasattr(mymyr, "Domain"):
@@ -822,30 +823,37 @@ def test_jax_refuses_traced_integers_wider_than_int32(table, platform):
 
 
 @pytest.mark.parametrize("platform", ["cpu", "cuda"])
-def test_jax_numpy_exports_rebuild_the_batch(table, platform):
+@pytest.mark.parametrize("collections", [True, False], ids=["collections", "none"])
+def test_jax_numpy_exports_rebuild_the_batch(table, platform, collections):
     """``as_dict("numpy")`` of a JAX batch gives its size words as uint64 [6 + collections], as a host batch exports
-    them, so that ``FlatBatch.from_arrays`` rebuilds an exact batch, and with its sizes a batch of capacities; the JAX
-    arrays keep the uint32 halves."""
+    them, so that ``FlatBatch.from_arrays`` rebuilds an exact batch, and with its sizes (``collections`` by name, empty
+    for a definition without collections) a batch of capacities; the JAX arrays keep the uint32 halves."""
     jax = jax_or_skip(platform)
     import jax.numpy as jnp
     from mymyr.encoding import FlatBatch
     from mymyr.encoding import jax as ej
 
-    spec, _ = definition()
-    encoder = FlatRelationEncoder(table, spec=spec)
     h, rows, ids, states, inputs = make_batch(table, 12, graphs=5)
-    given = jax_inputs(inputs)
-    caps = {"graphs": 5, **CAPS}
+    if collections:
+        spec, _ = definition()
+        given, caps, words = jax_inputs(inputs), {"graphs": 5, **CAPS}, 7
+    else:
+        spec = snapshot_definition()
+        inputs = {"previous": inputs["previous"]}
+        given, caps, words = {"previous": inputs["previous"].view(np.uint32)}, {"graphs": 5, **CAPS}, 6
+        del caps["collections"]
+    encoder = FlatRelationEncoder(table, spec=spec)
     with jax.default_device(jax.devices(platform if platform == "cpu" else "gpu")[0]):
         exact = ej.encode(encoder, states.view(np.uint32), ids, inputs=given)
         bounded = jax.jit(lambda s, i, x: ej.encode(encoder, s, i, inputs=x, capacities=caps))(
             states.view(np.uint32), ids, given)
     states_of = [r["state"] for r in rows]
+    host_bounded = encoder.encode(states_of, task_ids=ids, inputs=inputs, capacities=caps)
+    assert bounded.sizes == host_bounded.sizes
     for batch, sizes, want in ((exact, None, encoder.encode(states_of, task_ids=ids, inputs=inputs)),
-                               (bounded, bounded.sizes, encoder.encode(states_of, task_ids=ids, inputs=inputs,
-                                                                       capacities=caps))):
+                               (bounded, bounded.sizes, host_bounded)):
         arrays = batch.as_dict("numpy")
-        assert arrays["sizes"].dtype == np.uint64 and arrays["sizes"].shape == (7,)
+        assert arrays["sizes"].dtype == np.uint64 and arrays["sizes"].shape == (words,)
         assert batch.as_dict()["sizes"].dtype == jnp.uint32
         rebuilt = FlatBatch.from_arrays(encoder.schema, arrays, sizes=sizes).as_dict()
         expected = want.as_dict()
