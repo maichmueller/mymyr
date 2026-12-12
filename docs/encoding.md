@@ -1585,7 +1585,9 @@ assert defined_batch.relation("next_step").counts().tolist() == [0, 2]
   sequence's arrays: `count`, `head`, `objects`, `offsets`, `entity`) and `seq.source_index` an item's position in the
   input. In the ring layout the oldest item
   of row `g` is at slot `head[g]` and logical item `p` at `(head[g] + p) % H`, so a full ring overwrites its oldest
-  item without moving the others: pass `encoding.SequenceRing(count, head, **fields)`. Positions are always logical.
+  item without moving the others: pass `encoding.SequenceRing(count, head, **fields)`, or the `mymyr.rl.Trace` of a
+  `TransitionRecorder` as it is (its count, head and fields; its `words`, `schema` and `binding` columns are not read).
+  Positions are always logical.
 - **Entities.** `definition.entities(name, each=seq, ref=seq.source_index, fields={...})` adds an entity per retained
   item after the objects of the graph. A batch has `<name>_offsets`, `<name>_entity` and `<name>_<field>`, and
   `batch.collection(name)` reads them (`offsets`, `decode()`).
@@ -1596,8 +1598,9 @@ assert defined_batch.relation("next_step").counts().tolist() == [0, 2]
 
 A call passes `inputs={handle or name: arrays}`: state words as an array, object rows as `(count, objects)` or
 `{"count": ..., "objects": ...}`, a sequence as `{"count": ..., field: ...}` (with an optional `"head"`), a
-`SequenceRing`, or positionally as `(count, *fields)`: the count, then one array per field in ascending order of the
-field names (`(count, act, dt)` for the fields `dt` and `act`), oldest item first, with no head. Declaring another
+`SequenceRing` or a `mymyr.rl.Trace`, or positionally as `(count, *fields)`: the count, then one array per field in
+ascending order of the field names (`(count, act, dt)` for the fields `dt` and `act`), oldest item first, with no
+head. Declaring another
 field moves the positions of the fields after it, so the named forms are the ones to keep in code. An input declared
 with `optional=True` may be left out or `None`: missing object rows and sequences have no items, missing state words
 no set bit. Every input of a row is checked before it is read: words narrower than the instance or with a bit it does

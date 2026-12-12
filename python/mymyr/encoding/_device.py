@@ -461,7 +461,7 @@ def _input_tensors(torch: Any, layout: _Layout, inputs: Any, graphs: int, device
             else:
                 raise _error(f"the input '{name}' is a sequence: (count, *fields) with its fields in name order, "
                              "{'count': count, '<field>': values, ...} with an optional 'head', or a "
-                             "mymyr.encoding.SequenceRing; count int32 [N], fields int32 [N, H]")
+                             "mymyr.encoding.SequenceRing or a mymyr.rl.Trace; count int32 [N], fields int32 [N, H]")
             unknown = set(named) - {field for field, _ in fields}
             if unknown:
                 raise _error(f"the input '{name}' has no field {sorted(unknown, key=str)[0]!r}")

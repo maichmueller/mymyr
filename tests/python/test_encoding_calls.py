@@ -138,6 +138,40 @@ def test_the_operands_of_a_template_refuse_an_unknown_input_as_those_of_the_enco
         assert errors[0] == errors[1], key
 
 
+@pytest.mark.parametrize("importer", ["host", "call", "device"])
+def test_a_sequence_that_is_none_of_its_forms_is_refused_with_every_form(table, importer):
+    """The host import, the device import and the call's placement name the same forms of a sequence input, the ring
+    layout as a SequenceRing or a recorder's mymyr.rl.Trace among them."""
+    spec, _ = definition()
+    encoder = FlatRelationEncoder(table, spec=spec)
+    _, rows, ids, states, inputs = make_batch(table, 3, graphs=2)
+    given = {**int32_inputs(inputs), "trace": 5}
+    with pytest.raises((TypeError, ValueError), match="the input 'trace' is a sequence") as error:
+        if importer == "host":
+            encoder.encode(states, ids, inputs=given)
+        elif importer == "call":
+            _call.operands(encoder, states, ids, inputs=given)
+        else:
+            torch = pytest.importorskip("torch")
+            if not gpu_visible() or not torch.cuda.is_available():
+                pytest.skip("no visible CUDA device for torch")
+            device = torch.device("cuda", 0)
+
+            def on_device(a):
+                if isinstance(a, (tuple, list)):
+                    return type(a)(on_device(x) for x in a)
+                if isinstance(a, dict):
+                    return {k: on_device(v) for k, v in a.items()}
+                if isinstance(a, SequenceRing):
+                    return SequenceRing(on_device(a.count), on_device(a.head), **on_device(a.fields))
+                if not isinstance(a, np.ndarray):
+                    return a
+                return torch.from_numpy(a.view(np.int64) if a.dtype == np.uint64 else a).to(device)
+
+            encoder.encode(on_device(states), on_device(ids), inputs={k: on_device(v) for k, v in given.items()})
+    assert "mymyr.encoding.SequenceRing or a mymyr.rl.Trace" in str(error.value)
+
+
 @pytest.mark.parametrize("physical", [{}, {"layout": "relation", "index_dtype": "int64"}], ids=["graph", "relation"])
 @pytest.mark.parametrize("seed", range(3))
 def test_the_host_call_equals_the_cpu_executor(table, physical, seed):
