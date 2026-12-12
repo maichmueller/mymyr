@@ -799,3 +799,36 @@ def test_jax_numpy_exports_rebuild_the_batch(table, platform):
         for name, value in expected.items():
             assert as_bytes(rebuilt[name]) == as_bytes(value), name
             assert np.asarray(rebuilt[name]).dtype == np.asarray(value).dtype, name
+
+
+# ------------------------------------------------------------------------------------------------ live rows
+
+
+@pytest.mark.parametrize("dev", torch_devices())
+def test_the_batch_of_a_torch_call_keeps_the_live_rows_the_call_encoded(table, dev):
+    """The live rows of encode_flat_v2 are read as an unsigned count of at most the N rows: a count past them, a
+    negative one included, encodes all N. ``DeviceFlatBatch.from_call`` keeps the count the call encoded, so that
+    ``num_graphs``, ``as_dict`` and the views stay within the rows."""
+    torch = pytest.importorskip("torch")
+    rt = pytest.importorskip("mymyr.rl.torch")
+    from mymyr.encoding import DeviceFlatBatch
+
+    device = torch.device("cuda", 0) if dev == "cuda" else torch.device("cpu")
+    spec, _ = definition()
+    encoder = FlatRelationEncoder(table, spec=spec)
+    handle = rt.register(encoder)
+    capacities = list(_call.capacities_of(encoder, CAPS))
+    h, rows, ids, states, inputs = make_batch(table, 13, graphs=4)
+    operands = torch_operands(torch, encoder, states, ids, inputs, device, live=np.array([4], np.uint64))
+    try:
+        for live, n in ((2, 2), (4, 4), (5, 4), (-1, 4), (-(2**40), 4)):
+            operands[-1] = torch.tensor([live], dtype=torch.int64, device=device)
+            out = rt.encode_flat_v2(handle, operands, capacities)
+            batch = DeviceFlatBatch.from_call(encoder, out, capacities[0], operands[-1])
+            assert batch.num_graphs == n and int(batch.device_graphs.item()) == n, live
+            prefix = named(call_inputs(h, rows[:n], 4, 2, True, table.words))
+            assert_same(batch.as_dict("numpy"), encoder.encode([r["state"] for r in rows[:n]], task_ids=ids[:n],
+                                                               inputs=prefix).as_dict(), live)
+            assert len(batch.relation("proposed").decode()) == n
+    finally:
+        rt.unregister(handle)

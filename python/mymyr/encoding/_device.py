@@ -1701,7 +1701,9 @@ class DeviceFlatBatch:
                   live: Any = None) -> "DeviceFlatBatch":
         """The capacity batch of the results of ``torch.ops.mymyr.encode_flat_v2`` (``encoder``'s call signature, in
         its order; on CPU or CUDA tensors). ``entity_capacity``: the call's entity capacity; ``live``: the live rows
-        the call was given (int64 [1]), which ``device_graphs`` then is."""
+        the call was given (int64 [1]). ``device_graphs`` is the rows the call encoded: ``live``, or every row of
+        the call for a count outside [0, rows] (the call reads the count as unsigned, so a negative one is past the
+        rows too)."""
         return cls._of_call(cls._call_template(encoder), outputs, entity_capacity, live)
 
     @staticmethod
@@ -1722,12 +1724,14 @@ class DeviceFlatBatch:
         batch._encoder, batch._schema, batch._fingerprint, batch._table_fingerprint, batch._options, batch._layout = (
             template[:6]
         )
-        batch._device_graphs = live
         batch._arrays = dict(zip(names[:-1], outputs[:-1]))
+        graphs = batch._arrays["task_ids"].shape[0]
+        # the rows the call encoded: a count outside [0, rows] encodes every row
+        batch._device_graphs = None if live is None else live.masked_fill((live < 0) | (live > graphs), graphs)
         batch._static_sizes = None
         batch._sizes = outputs[-1]
         batch._size_words = None
-        batch._graphs = batch._arrays["task_ids"].shape[0]
+        batch._graphs = graphs
         batch._entity_capacity = entity_capacity
         return batch
 
