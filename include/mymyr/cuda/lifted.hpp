@@ -272,7 +272,7 @@ struct EncodingAxioms
     u64* derived = nullptr;
     u32 derived_words = 0;
     u32* invalid = nullptr;
-    const u64* live = nullptr;  // the live rows (device; null: rows)
+    const i64* live = nullptr;  // the live rows (device, clamped to [0, rows]; null: rows)
     const u64* row_start = nullptr;
     u64 row_capacity = 0;
     const u32* class_ow = nullptr;  // [launches] (host)

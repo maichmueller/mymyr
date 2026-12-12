@@ -409,7 +409,7 @@ struct DeviceRowStream::Impl
         auto* status = static_cast<u64*>(allocate(3, sizeof(u64)));
         check(cudaMemsetAsync(status, 0, 3 * sizeof(u64), stream), "initialize encoding ring");
         ring.row_start = status;
-        ring.graphs_device = status + 1;
+        ring.graphs_device = reinterpret_cast<const i64*>(status + 1);
         ring.dropped = status + 2;
         ring.states = static_cast<u64*>(allocate(capacity, ring.state_stride * sizeof(u64)));
         ring.task_ids = static_cast<i32*>(allocate(capacity, sizeof(i32)));

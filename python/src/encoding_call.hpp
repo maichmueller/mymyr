@@ -32,13 +32,13 @@ inline cuda::PreparedShape prepared_shape(const encoding::CallSignature& signatu
 /// The operands of a prepared encode (one per logical operand, null when absent) from the passed operands
 /// (CallSignature::operands order); the live rows, when passed, go to `live`.
 inline std::vector<const void*> logical_operands(const encoding::CallSignature& signature,
-                                                 std::span<const void* const> passed, const u64*& live)
+                                                 std::span<const void* const> passed, const i64*& live)
 {
     std::vector<const void*> all(signature.logical.operands.size(), nullptr);
     live = nullptr;
     for (usize i = 0; i < signature.passed.size(); ++i)
         if (signature.passed[i] == ~u32{0})
-            live = static_cast<const u64*>(passed[i]);
+            live = static_cast<const i64*>(passed[i]);
         else
             all[signature.passed[i]] = passed[i];
     return all;

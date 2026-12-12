@@ -2007,7 +2007,10 @@ words, goal, subgoal and history masks and expansion rows, then the definition's
 `state_words` input, an object rows' `count` and `objects`, a sequence's `count`, ring `head` and fields: an int32
 field as one array, signed masks as `<field>.pos`, `<field>.neg` and the optional `<field>.derived_pos`,
 `<field>.derived_neg`, a tagged binding as `<field>.schema` and `<field>.binding`), then the
-live rows (int64 `[1]`, or `None` for all rows). Which operands are given selects the variant of the call, and a given
+live rows (int64 `[1]`, or `None` for all rows). A live count is clamped to `[0, N]`: the call encodes the first
+`min(max(live, 0), N)` rows, so a negative count encodes none and a count past the rows all of them. Every call that
+takes a live count reads it so, here and in JAX, on the CPU and on CUDA, from the host or the device, and a batch's
+`device_graphs` is the clamped count. Which operands are given selects the variant of the call, and a given
 operand may be empty; `encoding.call_signature(encoder, present)` lists a variant's operands and results with their
 dtypes and symbolic extents (the version 2 call signature that the JAX target shares). Word operands are the int64 bit
 patterns of the u64 words, the others int32. `capacities` are entities, args, targets and history, then one per
@@ -2244,7 +2247,8 @@ assert np.array_equal(np.asarray(jax_batch.history_dt), host.history_dt)
   number of rows also counts the batch; later ones reuse the capacities held for it, which only grow) and returns
   exact arrays (`ValueError` for an invalid row, `OverflowError` when `int32` indices do not suffice); a traced call
   without them raises `ValueError`.
-- **Live rows.** With capacities, `live=` is an integer scalar clipped to `[0, N]`. Only its prefix is encoded,
+- **Live rows.** With capacities, `live=` is an integer scalar, eager or traced, clamped to `[0, N]` as every live
+  count is ([the call of a relation definition](#the-call-of-a-relation-definition)). Only its prefix is encoded,
   including subgoal layers and history; per-graph entries beyond it and variable output tails are zero.
   `device_graphs` retains the live scalar. Array properties and byte reports keep capacity shapes without a host
   read; `num_graphs` and compact `as_dict()` read the count.
@@ -2554,9 +2558,10 @@ order); and `cuda::DeviceCollator(context, batch_views, stream)`
 with caller scratch sized by `scratch_bytes()`. The batch views come from
 `cuda::collation_batch(encoder, arrays, sizes, graphs)`, which refuses an encoder that the device does not encode.
 `DeviceOutput::graphs` optionally receives a live graph count.
+`DeviceEncodeInput::graphs_device` and the `live` of `PreparedEncode::encode` are device int64 counts, clamped to
+`[0, graphs]` like every live count ([the call of a relation definition](#the-call-of-a-relation-definition)).
 The native Python encoder handle's `graph_count` pointer is both input and output: it reads an int64 device scalar
-as an unsigned count and writes `min(count, N)` back into the same scalar. Counts above `N`, including negative
-int64 values interpreted as unsigned, become `N`.
+and writes the clamped count back into the same scalar.
 
 For CUDA capacity encoding with shared statics, `DeviceOutput::static_capacities` bounds the instance blocks and their
 arguments, and `static_sizes` points to a device `StaticSizes`. The overflow flag includes these capacities. The free

@@ -300,7 +300,7 @@ void AxiomClosure::run(const u64* states, u64 stride, u32 row_words, u64 n, cons
     a.derived = derived;
     a.derived_words = derived_stride ? derived_stride : words;
     a.invalid = invalid;
-    a.live = live;
+    a.live = reinterpret_cast<const i64*>(live);  // a count of at most n
     a.class_ow = ow.data();
     a.class_fc = fc.data();
     a.launches = static_cast<u32>(ow.size());

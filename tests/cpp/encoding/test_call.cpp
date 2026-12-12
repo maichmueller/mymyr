@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -61,14 +62,14 @@ std::vector<std::string> names_of(const std::vector<SignatureArray>& arrays)
     return out;
 }
 
-/// The operands of a call of the worked rows in the order of `s`, and their extents; `live` the live rows' word.
+/// The operands of a call of the worked rows in the order of `s`, and their extents; `live` the live rows.
 struct Operands
 {
     std::vector<const void*> data;
     std::vector<std::vector<u64>> extents;
 };
 
-Operands operands_of(const CallSignature& s, const WorkedRows& w, const u64* live = nullptr)
+Operands operands_of(const CallSignature& s, const WorkedRows& w, const i64* live = nullptr)
 {
     Operands o;
     const u64 G = w.rows.size(), W = w.rows.words;
@@ -221,6 +222,13 @@ TEST(EncodingCall, TheSignatureOrdersThePresentOperandsAndTheResults)
     EXPECT_EQ(sizes.extents, (std::vector<std::string>{"7", "2"}));
     EXPECT_EQ(halves.results.back().name, "scratch");
     EXPECT_EQ(halves.results.back().dtype, "uint8");
+
+    // the live rows of the word form: a signed count
+    const CallSignature live =
+        call_signature(schema, present_of(schema, false), {WordForm::Words, WordForm::Words, true, false});
+    EXPECT_EQ(live.operands.back().name, "live");
+    EXPECT_EQ(live.operands.back().dtype, "int64");
+    EXPECT_EQ(live.operands.back().extents, std::vector<std::string>{"1"});
 }
 
 TEST(EncodingCall, ABitmapWithoutARequiredOperandAndASchemaWithoutAVariantAreRefused)
@@ -269,7 +277,7 @@ TEST(EncodingCall, TheHostCallIsTheCapacityFormInBothWordFormsAndRingLayouts)
         }
 }
 
-TEST(EncodingCall, LiveRowsEncodeAPrefixAndZeroThePerGraphEntriesPastIt)
+TEST(EncodingCall, LiveRowsEncodeTheirCountClampedToTheRowsAndZeroThePerGraphEntriesPastIt)
 {
     const auto table = eight_blocks();
     const auto encoder = FlatEncoder::create(table, worked_definition().spec);
@@ -279,19 +287,24 @@ TEST(EncodingCall, LiveRowsEncodeAPrefixAndZeroThePerGraphEntriesPastIt)
     {
         const CallSignature s =
             call_signature(encoder->schema(), present_of(encoder->schema(), true), {form, form, true, false});
-        u64 live = 0;
+        i64 live = 0;
         const Operands o = operands_of(s, w, &live);
         const HostCall call(encoder, s, shape_of(o));
-        for (const u64 n : {u64{3}, u64{2}, u64{1}, u64{7}})
+        for (const i64 n : {i64{3}, i64{2}, i64{1}, i64{7}, std::numeric_limits<i64>::max()})
         {
             SCOPED_TRACE(testing::Message() << "live " << n << " halves " << (form == WordForm::Halves));
             live = n;
-            expect_prefixes(call, encode(call, o), *reference(*encoder, w, std::min<u64>(n, 3)));
+            expect_prefixes(call, encode(call, o), *reference(*encoder, w, static_cast<u64>(std::min<i64>(n, 3))));
         }
-        live = 0;
-        for (const auto& r : encode(call, o))
-            for (const std::byte b : r)
-                ASSERT_EQ(b, std::byte{0});
+        // a count of zero or below: no rows
+        for (const i64 n : {i64{0}, i64{-1}, std::numeric_limits<i64>::min()})
+        {
+            SCOPED_TRACE(testing::Message() << "live " << n << " halves " << (form == WordForm::Halves));
+            live = n;
+            for (const auto& r : encode(call, o))
+                for (const std::byte b : r)
+                    ASSERT_EQ(b, std::byte{0});
+        }
     }
 }
 

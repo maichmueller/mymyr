@@ -4,6 +4,7 @@
 // Compiled by nvcc as C++23; includes only the device-code subset.
 
 #include "lifted_device.cuh"
+#include "mymyr/encoding/buffers.hpp"
 
 namespace mymyr::cuda::lifted
 {
@@ -116,12 +117,12 @@ __global__ void __launch_bounds__(k_axiom_block) k_axioms(TaskView t, Parents p,
 template<u32 OW, bool FC>
 __global__ void __launch_bounds__(k_axiom_block)
     k_encoding_axioms(const EncodingAxiomInstance* instances, u32 count, Parents p, Views v, Derived d, u64 rows,
-                      const i32* ids, u32 mode, bool first, u32* invalid, const u64* live, const u64* start, u64 capacity,
+                      const i32* ids, u32 mode, bool first, u32* invalid, const i64* live, const u64* start, u64 capacity,
                       u32 per_block)
 {
     __shared__ u32 block_strata;
-    if (live && *live < rows)
-        rows = *live;
+    if (live)
+        rows = encoding::live_graphs(*live, rows);
     const u64 offset = start ? *start % capacity : 0;
     const u32 workers = k_axiom_block / per_block;
     const u32 lane = threadIdx.x % per_block, worker = threadIdx.x / per_block;

@@ -331,14 +331,15 @@ public:
     /// DeviceEncoder::address_limit()).
     [[nodiscard]] u32 addresses() const noexcept { return m_addresses; }
     /// Enqueues the encode on `stream` (operands and results in signature order; null for an absent operand).
-    /// `live` (optional) is a device u64, the live rows: only the first min(*live, graphs) rows are graphs, the
+    /// `live` (optional) is a device int64, the live rows: only the first encoding::live_graphs(*live, graphs) rows
+    /// (the count clamped to [0, graphs]) are graphs, the
     /// per-graph and per-cell results are zero past them, and the variable results past their sizes follow the shape's
     /// zero_unused, as an eager encode with DeviceEncodeInput::graphs_device does.
     /// Throws std::invalid_argument for an acquisition of another generation or encoder, too little or misaligned
     /// scratch, a null address of a present operand or of a result with entries, or a misaligned address.
     void encode(const EncodingAcquisition& context, cudaStream_t stream, void* scratch, u64 bytes,
                 std::span<const void* const> operands, std::span<void* const> results,
-                const u64* live = nullptr) const;
+                const i64* live = nullptr) const;
 
 private:
     friend class DeviceEncoder;

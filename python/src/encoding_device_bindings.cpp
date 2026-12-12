@@ -512,7 +512,7 @@ public:
         const SpecCollections spec_collections =
             spec_collections_of(collections, std::vector<u64>(capacities.begin() + 8, capacities.end()));
         auto in = input_of(rows_of(ring), m_encoder->table().numeric_words());
-        in.graphs_device = ptr<const u64>(status) + 1;
+        in.graphs_device = ptr<const i64>(status) + 1;
         in.row_start = ptr<const u64>(status);
         in.dropped = ptr<const u64>(status) + 2;
         in.row_capacity = in.graphs;
@@ -639,7 +639,7 @@ public:
         out.zero_unused = true;
         out.graphs = ptr<u64>(graph_count);
         auto in = input_of(rows, m_encoder->table().numeric_words());
-        in.graphs_device = ptr<const u64>(graph_count);
+        in.graphs_device = ptr<const i64>(graph_count);
         const SpecInputs spec_inputs = spec_inputs_of(m_encoder->schema().spec().get(), inputs);
         const SpecCollections spec_collections =
             spec_collections_of(collections, std::vector<u64>(capacities.begin() + 8, capacities.end()));
@@ -728,7 +728,7 @@ public:
     /// Enqueues a prepared encode on `stream` with the stream's context acquisition (acquired on first use, outside
     /// a capture), which must hold the generation it was prepared on.
     void encode_prepared(const cuda::PreparedEncode& prepared, std::intptr_t stream, std::span<const void* const> ops,
-                         std::span<void* const> rets, void* scratch, u64 bytes, const u64* live)
+                         std::span<void* const> rets, void* scratch, u64 bytes, const i64* live)
     {
         const auto slot = slot_of(stream);
         std::lock_guard lock(slot->mutex);
@@ -832,7 +832,7 @@ public:
         std::vector<const void*> passed(operands.size());
         for (usize i = 0; i < operands.size(); ++i)
             passed[i] = reinterpret_cast<const void*>(operands[i]);
-        const u64* live = nullptr;
+        const i64* live = nullptr;
         const std::vector<const void*> all = logical_operands(m_signature, passed, live);
         std::vector<void*> rets(results.size());
         for (usize i = 0; i < results.size(); ++i)
@@ -1038,9 +1038,8 @@ void bind_encoding_device(nb::module_& parent)
              "input of a custom schema's definition its words, width, count, objects, rows, head, items and field "
              "pointers; `collections`: per collection its offsets, entity and field pointers (the size words then hold "
              "one word per collection before the numeric size). Optional graph_count is the pointer to an int64 device "
-             "scalar counting the live prefix, bounded by the row count; the clamped count is written back to that "
-             "scalar. Negative int64 counts are read as unsigned and clamp to the row count. Per-graph tails are "
-             "zeroed. No host wait.")
+             "scalar counting the live prefix, clamped to [0, rows] (a negative count encodes no rows); the clamped "
+             "count is written back to that scalar. Per-graph tails are zeroed. No host wait.")
         .def(
             "prepare_call",
             [](DeviceEncoderHandle& self, const std::vector<bool>& present, bool live,

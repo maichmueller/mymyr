@@ -22,7 +22,8 @@
 // and are zero past its sizes; a batch past a capacity, past its index type or with an invalid row writes only its size
 // words, every other result being zero. An invalid row counts as an empty graph in the size words, which hold the sizes
 // of the batch's valid rows with the status bit 4 (and bit 1 or 2 when those sizes exceed a capacity or the index type).
-// With live rows only the first min(live, G) rows are graphs, and the per-graph and per-cell arrays are zero past them.
+// With live rows only the first live_graphs(live, G) rows are graphs (the count clamped to [0, G]: a negative count gives
+// none), and the per-graph and per-cell arrays are zero past them.
 //
 // Variants cover flat schemas with relational output: a horizon (no signature), numeric relations, the Simple graph and
 // shared static blocks keep their own entry points, which the generator refuses.
@@ -49,7 +50,7 @@ struct CallForm
 {
     WordForm words = WordForm::Words;
     WordForm sizes = WordForm::Words;
-    bool live = false;     // a last operand: the live rows, one u64 word (uint64 [1] or uint32 [2])
+    bool live = false;     // a last operand: the live rows, a signed 64-bit count (int64 [1] or uint32 [2] halves)
     bool scratch = false;  // a last result: uint8 scratch the framework owns (CUDA)
 };
 

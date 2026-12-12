@@ -1031,7 +1031,7 @@ TEST(DeviceRelations, TwoCollectionsOfLiveRowCountsEqualTheHostAndFollowSwappedI
         const Call call = device_call(ctx, stream, schema, signature, operands, caps);
         const auto eager = eager_of(schema, signature, operands, call, caps, G);
         cuda::DeviceBuffer live(ctx, sizeof(u64), stream);
-        eager->in.graphs_device = static_cast<const u64*>(live.data());
+        eager->in.graphs_device = static_cast<const i64*>(live.data());
         const cuda::BatchShape shape{G, 0, 0, 0};
         cuda::DeviceBuffer scratch(ctx, device.scratch_bytes(shape), stream);
         const cuda::EncodingAcquisition context = device.context().acquire(stream);
@@ -1117,7 +1117,7 @@ TEST(DeviceRelations, APreparedEncodeOfLiveRowsEqualsTheEagerEncodeAndZerosItsTa
         const Capacities caps = capacities_of(*host_of(*encoder, G));
         const Operands operands = operands_of(schema, in);
         cuda::DeviceBuffer live(ctx, 2 * sizeof(u64), stream);
-        const auto* live_rows = static_cast<const u64*>(live.data());
+        const auto* live_rows = static_cast<const i64*>(live.data());
         const cuda::EncodingAcquisition context = device.context().acquire(stream);
         for (const bool zero_unused : {false, true})
         {
@@ -1128,7 +1128,7 @@ TEST(DeviceRelations, APreparedEncodeOfLiveRowsEqualsTheEagerEncodeAndZerosItsTa
             const Call call = device_call(ctx, stream, schema, signature, operands, caps);
             cuda::DeviceBuffer scratch(ctx, std::max<u64>(prepared.scratch_bytes(), 256), stream);
             EXPECT_THROW(prepared.encode(context, stream, scratch.data(), scratch.size(), call.in, call.out,
-                                         reinterpret_cast<const u64*>(reinterpret_cast<const std::byte*>(live_rows) + 4)),
+                                         reinterpret_cast<const i64*>(reinterpret_cast<const std::byte*>(live_rows) + 4)),
                          std::invalid_argument);
             const auto graph = capture(stream, [&]
                                        { prepared.encode(context, stream, scratch.data(), scratch.size(), call.in,
@@ -1141,7 +1141,10 @@ TEST(DeviceRelations, APreparedEncodeOfLiveRowsEqualsTheEagerEncodeAndZerosItsTa
             eager->out.zero_unused = zero_unused;
             const cuda::BatchShape eager_shape{G, 0, 0, 0};
             cuda::DeviceBuffer eager_scratch(ctx, device.scratch_bytes(eager_shape), stream);
-            for (const u64 n : {G, u64{0}, G / 3, G - 1, G})
+            // the count clamped to [0, G]: a negative count encodes no rows, one past the rows all of them
+            const i64 rows_count = static_cast<i64>(G);
+            for (const i64 n : {rows_count, i64{0}, i64{-1}, rows_count / 3, std::numeric_limits<i64>::min(),
+                                rows_count - 1, rows_count + 7, rows_count})
             {
                 SCOPED_TRACE(std::to_string(n) + " live rows");
                 cuda::check(cudaMemcpyAsync(live.data(), &n, sizeof n, cudaMemcpyHostToDevice, stream),
@@ -1151,7 +1154,7 @@ TEST(DeviceRelations, APreparedEncodeOfLiveRowsEqualsTheEagerEncodeAndZerosItsTa
                               eager->out);
                 const Results got = download(call, signature, stream);
                 const Results eager_got = download(eager_call, signature, stream);
-                const auto host = host_of(*encoder, n);
+                const auto host = host_of(*encoder, static_cast<u64>(std::clamp<i64>(n, 0, rows_count)));
                 for (const char* name : {"sizes", "entity_offsets", "entity_role", "entity_ref", "relation_args",
                                          "a_offsets", "a_entity", "a_value", "b_offsets", "b_entity"})
                 {

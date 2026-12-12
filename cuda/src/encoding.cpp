@@ -1981,7 +1981,7 @@ void DeviceEncoder::run(Phase phase, const detail::EncodingExecution& execution,
             ax.derived = reinterpret_cast<u64*>(base + layout.derived);
             ax.derived_words = facts.derived_words;
             ax.invalid = scratch.flags;
-            ax.live = horizon ? reinterpret_cast<const u64*>(scratch.action_storage) : in.graphs_device;
+            ax.live = horizon ? reinterpret_cast<const i64*>(scratch.action_storage) : in.graphs_device;
             ax.row_start = in.row_start;
             ax.row_capacity = in.row_capacity;
             ax.class_ow = facts.class_ow[mode].data();

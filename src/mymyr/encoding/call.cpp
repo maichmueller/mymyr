@@ -70,7 +70,7 @@ CallSignature call_signature(const EncodingSchema& schema, std::span<const u8> p
         s.passed.push_back(~u32{0});
         s.operands.push_back(form.sizes == WordForm::Halves || form.words == WordForm::Halves
                                  ? SignatureArray{"live", "uint32", {"2"}, 0, true, OperandRole::Live}
-                                 : SignatureArray{"live", "uint64", {"1"}, 0, true, OperandRole::Live});
+                                 : SignatureArray{"live", "int64", {"1"}, 0, true, OperandRole::Live});
         s.words.push_back(0);
     }
     s.results = s.logical.results;
@@ -444,7 +444,7 @@ void HostCall::encode(std::span<const void* const> operands, std::span<void* con
         using R = OperandRole;
         switch (a.role)
         {
-        case R::Live: graphs = std::min(G, *static_cast<const u64*>(p)); break;
+        case R::Live: graphs = live_graphs(*static_cast<const i64*>(p), G); break;
         case R::States:
         {
             const u32 numeric = m_encoder->table().numeric_words();

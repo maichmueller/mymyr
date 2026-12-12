@@ -17,9 +17,10 @@
 //               of every row); history_pos and history_neg uint32 [N, H, 2 HW], history_dt int32 [N, H],
 //               history_count int32 [N] (or [0]: every step valid) and history_derived_pos and history_derived_neg
 //               uint32 [N, H, 2 HD] (or [0]: none), the H history steps of each row, oldest first (the layouts and
-//               rules of encoding::LayerInput and encoding::HistoryInput); live uint32 [2] (a u64 as halves, low first;
-//               or [0]: every row), the live rows: only the first min(live, N) rows are graphs, the per-graph and
-//               per-cell arrays keep the entries of N graphs and are zero past the live ones; goal_constants and
+//               rules of encoding::LayerInput and encoding::HistoryInput); live uint32 [2] (an int64 as halves, low
+//               first; or [0]: every row), the live rows: only the first live_graphs(live, N) rows (the count clamped
+//               to [0, N]) are graphs, the per-graph and per-cell arrays keep the entries of N graphs and are zero
+//               past the live ones; goal_constants and
 //               subgoal_constants int32 [M, K, C] (or [0]: none), the constant literals of the goals and of the
 //               subgoal layers (encoding::ConstantInput; M = 1: of every row); history_action_schema int32 [N, H] and
 //               history_action_binding int32 [N, H, B] (or [0]: none), the action of each history step (-1: none),
@@ -432,7 +433,7 @@ struct Call
     encoding::LayerInput subgoals{};
     encoding::HistoryInput history{};
     encoding::ConstantInput goal_constants{}, subgoal_constants{};
-    const u64* live = nullptr;  // the live rows, or null: every row
+    const i64* live = nullptr;  // the live rows, or null: every row
     encoding::BatchShape capacities;
     std::array<void*, k_arrays> arrays{};   // null: absent or without entries
     std::array<u64, k_arrays> bytes{};
@@ -631,12 +632,12 @@ Call call_of(const EncoderEntry& e, i64 args, i64 entities, i64 history, i64 tar
     set_layers(c, layers[operand::history_derived_pos], layers[operand::history_derived_neg], c.history.masks, true);
     const ffi::AnyBuffer& live = buffers[operand::live];
     if (live.element_type() != ffi::DataType::U32 || (live.element_count() != 0 && live.element_count() != 2))
-        fail("'live' must be uint32 [2] (the live rows as a u64) or [0]");
+        fail("'live' must be uint32 [2] (the live rows as an int64) or [0]");
     if (live.element_count())
     {
         if (reinterpret_cast<std::uintptr_t>(live.untyped_data()) % 8 != 0)
             fail("'live' is not 8-byte aligned");
-        c.live = static_cast<const u64*>(live.untyped_data());
+        c.live = static_cast<const i64*>(live.untyped_data());
     }
     // the constant literals: int32 [M, K, C] (M = N, or 1 for every row) or [0]
     auto constants = [&](usize k, bool masks) -> encoding::ConstantInput {
@@ -796,7 +797,7 @@ ffi::Error encode_cpu(CpuCall* call, i64 args, i64 entities, i64 /*handle*/, i64
         EncoderEntry& e = *state_of(call)->entry;
         const Call c = call_of(e, args, entities, history, targets, ops, rets, false);
         ++e.cpu_calls;
-        const u64 graphs = c.live ? std::min(*c.live, c.graphs) : c.graphs;
+        const u64 graphs = c.live ? encoding::live_graphs(*c.live, c.graphs) : c.graphs;
         if (graphs == 0)  // the empty batch: zero offsets and sizes
         {
             for (usize k = 0; k < k_arrays; ++k)
@@ -1224,7 +1225,7 @@ ffi::Error call_cuda(cudaStream_t st, i32 ordinal, CudaCallState* state, ffi::Sp
         if (!scratch || bytes < pad || bytes - pad < need)
             fail("the scratch result has " + std::to_string(bytes) + " bytes; the call needs " +
                  std::to_string(need + k_scratch_align - 1));
-        const u64* live = nullptr;
+        const i64* live = nullptr;
         const std::vector<const void*> all = logical_operands(c.signature, in, live);
         EncoderEntry::Device& d = *c.device;
         ++c.entry->cuda_calls;

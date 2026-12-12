@@ -103,15 +103,12 @@ struct Totals
     }
 };
 
-/// The parameters of a live launch with the live graph count: min(*graphs_device, graphs).
+/// The parameters of a live launch with the live graph count: *graphs_device clamped to [0, graphs].
 __device__ EncodeParams live_params(const EncodeParams& params)
 {
     EncodeParams p = params;
     if (p.graphs_device)
-    {
-        const u64 live = *p.graphs_device;
-        p.graphs = live < p.graphs ? live : p.graphs;
-    }
+        p.graphs = enc::live_graphs(*p.graphs_device, p.graphs);
     p.segments = 2 * (p.graphs + 1);
     const ScanRows rows = scan_rows(p.graphs, p.relation_major, p.context.num_relations, p.history_at != 0,
                                     p.numeric_at != 0, 0);
@@ -217,16 +214,14 @@ template<class T>
 struct LiveTotals
 {
     const T* data;
-    const u64* graphs_device;
+    const i64* graphs_device;
     u64 graphs;
     u32 relations;
     bool relation_major;
     bool numeric;
     __device__ u64 live(u64 n) const
     {
-        u64 g = graphs;
-        if (graphs_device)
-            g = *graphs_device < g ? *graphs_device : g;
+        const u64 g = graphs_device ? enc::live_graphs(*graphs_device, graphs) : graphs;
         const u64 items = (relation_major ? 2 * (g + 1) + g * relations + 1 : 4 * (g + 1)) +
                           (numeric ? g + 1 : 0) - 1;
         return items < n ? items : n;
