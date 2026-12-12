@@ -315,7 +315,9 @@ class JaxFlatBatch:
         """The scalars (version, num_graphs, num_relations, layout, index_dtype, schema_fingerprint, table_fingerprint,
         statics) and the arrays
         of the batch. framework: ``"jax"`` (default) or ``"dlpack"`` (the JAX arrays, which speak DLPack) or ``"numpy"``
-        (host copies, which wait for the computation)."""
+        (host copies, which wait for the computation). The size words of a definition's batch are uint32 halves
+        [6 + collections, 2] in the JAX arrays and uint64 [6 + collections] in NumPy, as a host batch exports them
+        (``FlatBatch.from_arrays`` takes them)."""
         relations, layout, index, fingerprint, table_fingerprint = (self._static[k] for k in (1, 2, 3, 4, 7))
         custom = len(self._static) > 8
         graphs = self.num_graphs
@@ -343,7 +345,10 @@ class JaxFlatBatch:
         if framework in (None, "jax", "dlpack"):
             return {**scalars, **arrays}
         if framework == "numpy":
-            return {**scalars, **{name: np.asarray(a) for name, a in arrays.items()}}
+            out = {name: np.asarray(a) for name, a in arrays.items()}
+            if "sizes" in out:
+                out["sizes"] = _packed_words(out["sizes"])
+            return {**scalars, **out}
         raise _error(f"a JAX batch exports to 'jax', 'dlpack' or 'numpy', not {framework!r}")
 
     def relation(self, relation: Any) -> Any:
@@ -400,12 +405,17 @@ for _name in _ARRAYS:
 del _name
 
 
+def _packed_words(halves: np.ndarray) -> np.ndarray:
+    """uint64 words [...] of their uint32 halves [..., 2], low half first."""
+    halves = np.ascontiguousarray(halves, dtype=np.uint32).astype(np.uint64)
+    return halves[..., 0] | (halves[..., 1] << np.uint64(32))
+
+
 def _host_sizes(words: np.ndarray, history: bool, collections: tuple = ()) -> dict[str, Any]:
     """The sizes of ``device_sizes`` words (uint32 [..., S, 2]): Python values for one batch, NumPy arrays over the
     leading axes of a stacked batch. ``history``: the schema has history steps (otherwise the dict has the keys of a
     host batch without them)."""
-    halves = np.ascontiguousarray(words, dtype=np.uint32).astype(np.uint64)
-    packed = halves[..., 0] | (halves[..., 1] << np.uint64(32))  # [..., S]
+    packed = _packed_words(words)  # [..., S]
     values = {name: packed[..., k] for k, name in enumerate(_SIZE_FIELDS) if history or name != "history"}
     if collections:
         values["collections"] = {c: packed[..., len(_SIZE_FIELDS) + k] for k, c in enumerate(collections)}

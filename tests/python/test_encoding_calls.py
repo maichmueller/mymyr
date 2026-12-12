@@ -762,3 +762,40 @@ def test_jax_refuses_traced_integers_wider_than_int32(table, platform):
         got, ref = traced(jnp.asarray(wide)), traced(jnp.asarray(invalid))
         assert got.sizes["invalid_input"] and got.sizes["entities"] == ref.sizes["entities"]
         assert_same(got.as_dict("numpy"), ref.as_dict("numpy"))
+
+
+# ------------------------------------------------------------------------------------------------ reconstruction
+
+
+@pytest.mark.parametrize("platform", ["cpu", "cuda"])
+def test_jax_numpy_exports_rebuild_the_batch(table, platform):
+    """``as_dict("numpy")`` of a JAX batch gives its size words as uint64 [6 + collections], as a host batch exports
+    them, so that ``FlatBatch.from_arrays`` rebuilds an exact batch, and with its sizes a batch of capacities; the JAX
+    arrays keep the uint32 halves."""
+    jax = jax_or_skip(platform)
+    import jax.numpy as jnp
+    from mymyr.encoding import FlatBatch
+    from mymyr.encoding import jax as ej
+
+    spec, _ = definition()
+    encoder = FlatRelationEncoder(table, spec=spec)
+    h, rows, ids, states, inputs = make_batch(table, 12, graphs=5)
+    given = jax_inputs(inputs)
+    caps = {"graphs": 5, **CAPS}
+    with jax.default_device(jax.devices(platform if platform == "cpu" else "gpu")[0]):
+        exact = ej.encode(encoder, states.view(np.uint32), ids, inputs=given)
+        bounded = jax.jit(lambda s, i, x: ej.encode(encoder, s, i, inputs=x, capacities=caps))(
+            states.view(np.uint32), ids, given)
+    states_of = [r["state"] for r in rows]
+    for batch, sizes, want in ((exact, None, encoder.encode(states_of, task_ids=ids, inputs=inputs)),
+                               (bounded, bounded.sizes, encoder.encode(states_of, task_ids=ids, inputs=inputs,
+                                                                       capacities=caps))):
+        arrays = batch.as_dict("numpy")
+        assert arrays["sizes"].dtype == np.uint64 and arrays["sizes"].shape == (7,)
+        assert batch.as_dict()["sizes"].dtype == jnp.uint32
+        rebuilt = FlatBatch.from_arrays(encoder.schema, arrays, sizes=sizes).as_dict()
+        expected = want.as_dict()
+        assert rebuilt.keys() == expected.keys()
+        for name, value in expected.items():
+            assert as_bytes(rebuilt[name]) == as_bytes(value), name
+            assert np.asarray(rebuilt[name]).dtype == np.asarray(value).dtype, name
