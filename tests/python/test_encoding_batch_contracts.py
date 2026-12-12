@@ -1,6 +1,7 @@
 """What consumers of a relation definition's batches rely on beyond its logical schema: a batch encoded into again has
 the physical storage of its new encoder, an independent event log with the history's target names reconstructs and
-collates, a description reads the layout and the table of the batch, and a nullary relation's view decodes its tuples."""
+collates, a description reads the layout and the table of the batch, a nullary relation's view decodes its tuples, and a
+reconstructed batch has one account of its sizes."""
 
 import random
 
@@ -122,3 +123,47 @@ def test_a_nullary_relation_view_decodes_one_row_per_tuple(table):
         assert view.counts().tolist() == [1, 0]
         assert [a.shape for a in view.decode()] == [(1, 0), (0, 0)]
     assert encoder.num_relations == 2
+
+
+def custom_capacity_batch(table):
+    spec, _ = definition()
+    encoder = FlatRelationEncoder(table, spec=spec)
+    rows, states, ids, inputs = rows_of(table, 3)
+    caps = {"graphs": len(rows), "entities": 200, "args": 2000, "collections": {"step": 32}}
+    return encoder, encoder.encode(states, task_ids=ids, inputs=inputs, capacities=caps)
+
+
+def test_reconstruction_checks_the_collection_counts_of_the_sizes(table):
+    encoder, batch = custom_capacity_batch(table)
+    assert batch.sizes["collections"]["step"] > 0
+    again = FlatBatch.from_arrays(encoder.schema, batch.as_dict(), sizes=batch.sizes)
+    assert again.sizes == batch.sizes
+    changed = dict(batch.sizes, collections={"step": batch.sizes["collections"]["step"] - 1})
+    with pytest.raises(ValueError, match="sizes"):
+        FlatBatch.from_arrays(encoder.schema, batch.as_dict(), sizes=changed)
+    without = {k: v for k, v in batch.sizes.items() if k != "collections"}
+    with pytest.raises(ValueError, match="collections"):
+        FlatBatch.from_arrays(encoder.schema, batch.as_dict(), sizes=without)
+
+
+def test_reconstruction_of_an_overflowed_batch_checks_its_two_accounts_of_the_sizes(table):
+    encoder, batch = custom_capacity_batch(table)
+    arrays = {k: (np.zeros_like(v) if np.ndim(v) else v) for k, v in batch.as_dict().items()}
+    true = batch.sizes
+    overflowed = dict(true, overflow=True, capacity_overflow=True)
+    words = np.array([true["entities"], true["tuples"], true["args"], true["targets"], 0, 1,
+                      true["collections"]["step"]], np.uint64)
+    again = FlatBatch.from_arrays(encoder.schema, dict(arrays, sizes=words), sizes=overflowed)
+    assert again.sizes == overflowed
+    assert np.asarray(again.as_dict()["sizes"]).tolist() == words.tolist()
+    for word, value in ((5, 0), (5, 2), (0, true["entities"] + 1), (6, 0)):
+        contradicting = words.copy()
+        contradicting[word] = value
+        with pytest.raises(ValueError, match="sizes"):
+            FlatBatch.from_arrays(encoder.schema, dict(arrays, sizes=contradicting), sizes=overflowed)
+    # the status names its causes, and the dictionary's flag says whether there is one
+    invalid = dict(true, overflow=True, invalid_input=True)
+    words[5] = 4
+    assert FlatBatch.from_arrays(encoder.schema, dict(arrays, sizes=words), sizes=invalid).sizes == invalid
+    with pytest.raises(ValueError, match="overflow"):
+        FlatBatch.from_arrays(encoder.schema, dict(arrays, sizes=words), sizes=dict(invalid, overflow=False))

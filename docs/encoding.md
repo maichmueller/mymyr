@@ -2391,7 +2391,9 @@ Batches and streams are not picklable: encode in the worker, or send the arrays.
 **Persistence.** A schema is stored as a record of its version, options, fingerprint and catalog
 (`encoding.schema_to_dict`, `encoding.schema_from_dict(record, table)`, which checks it over a table of the domain),
 and a batch as its arrays and scalars (`batch.as_dict()`, read back and checked by
-`encoding.FlatBatch.from_arrays(schema, arrays, *, sizes=None, framework=None)`);
+`encoding.FlatBatch.from_arrays(schema, arrays, *, sizes=None, framework=None)`; the size words `sizes` of a batch of
+a relation definition are its account of its sizes, status and collection entities, and a `sizes` dictionary given
+beside them must agree with them, also for a batch that overflowed);
 [Encoders, schemas and batches](datasets.md#encoders-schemas-and-batches) shows all three forms.
 
 ## C++
