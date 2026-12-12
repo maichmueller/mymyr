@@ -26,6 +26,14 @@ struct BatchShape
     [[nodiscard]] friend bool operator==(const BatchShape&, const BatchShape&) noexcept = default;
 };
 
+/// The graphs a live count gives a batch of `graphs` rows: the count clamped to [0, graphs], so that a negative count
+/// gives none and a count past the rows all of them. Every call that takes a live count (the host call, the device
+/// encodes, the framework calls) reads it so.
+[[nodiscard]] MYMYR_HD constexpr u64 live_graphs(i64 count, u64 graphs)
+{
+    return count <= 0 ? 0 : static_cast<u64>(count) < graphs ? static_cast<u64>(count) : graphs;
+}
+
 /// The Simple nodes (entities and tuples) of a batch of `graphs` graphs within `capacities`, at most: a tuple with
 /// arguments takes at least one of the args, and a cell of a relation without argument slots holds at most one tuple,
 /// the empty one. `graphs` are those the per-graph arrays are laid out for (the rows of a host call, the graph capacity

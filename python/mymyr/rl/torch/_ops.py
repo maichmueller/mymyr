@@ -1191,7 +1191,7 @@ def encode_flat_v2(encoder: int, operands: list[Optional[Tensor]], capacities: l
     per operand of the encoder's logical signature (``encoder.signature["operands"]``: the core arrays, then the
     definition's inputs by name), then the live rows; None for an absent operand (which operands are given selects the variant; a given
     operand may be empty). Word operands are int64 bit patterns, counts, ids, objects and fields int32, the live rows
-    int64 [1] (only the first min(live, N) rows are graphs). ``capacities``: entities, args, targets, history, then one
+    int64 [1] (only the first ``clamp(live, 0, N)`` rows are graphs). ``capacities``: entities, args, targets, history, then one
     per collection of the definition in its order. Returns the variant's results: the arrays the schema stores in the
     order of the flat batch, each collection's offsets, entity ids and fields, then ``sizes`` int64 (the six size
     words, then each collection's entities), all on the rows' device (CPU or CUDA). ``threads`` is the CPU encoder's

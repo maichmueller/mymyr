@@ -461,7 +461,7 @@ def _input_tensors(torch: Any, layout: _Layout, inputs: Any, graphs: int, device
             else:
                 raise _error(f"the input '{name}' is a sequence: (count, *fields) with its fields in name order, "
                              "{'count': count, '<field>': values, ...} with an optional 'head', or a "
-                             "mymyr.encoding.SequenceRing; count int32 [N], fields int32 [N, H]")
+                             "mymyr.encoding.SequenceRing or a mymyr.rl.Trace; count int32 [N], fields int32 [N, H]")
             unknown = set(named) - {field for field, _ in fields}
             if unknown:
                 raise _error(f"the input '{name}' has no field {sorted(unknown, key=str)[0]!r}")
@@ -1747,9 +1747,8 @@ class DeviceFlatBatch:
                   live: Any = None) -> "DeviceFlatBatch":
         """The capacity batch of the results of ``torch.ops.mymyr.encode_flat_v2`` (``encoder``'s call signature, in
         its order; on CPU or CUDA tensors). ``entity_capacity``: the call's entity capacity; ``live``: the live rows
-        the call was given (int64 [1]). ``device_graphs`` is the rows the call encoded: ``live``, or every row of
-        the call for a count outside [0, rows] (the call reads the count as unsigned, so a negative one is past the
-        rows too)."""
+        the call was given (int64 [1]). ``device_graphs`` is the rows the call encoded: ``live`` clamped to
+        [0, rows], as the call clamps it (a negative count encodes no rows, one past the rows all of them)."""
         return cls._of_call(cls._call_template(encoder), outputs, entity_capacity, live)
 
     @staticmethod
@@ -1772,8 +1771,8 @@ class DeviceFlatBatch:
         )
         batch._arrays = dict(zip(names[:-1], outputs[:-1]))
         graphs = batch._arrays["task_ids"].shape[0]
-        # the rows the call encoded: a count outside [0, rows] encodes every row
-        batch._device_graphs = None if live is None else live.masked_fill((live < 0) | (live > graphs), graphs)
+        # the rows the call encoded: the count clamped to [0, rows]
+        batch._device_graphs = None if live is None else live.clamp(0, graphs)
         batch._static_sizes = None
         batch._sizes = outputs[-1]
         batch._size_words = None

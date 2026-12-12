@@ -117,6 +117,59 @@ def test_the_call_signature_orders_the_passed_operands_and_the_results(table):
         _encoding.call_signature(encoder, present[:-1])
     with pytest.raises(ValueError):
         _encoding.call_signature(encoder, present, words="bytes")
+    live = _encoding.call_signature(encoder, present, live=True)["operands"][-1]
+    assert live == {"name": "live", "dtype": "int64", "extents": ("1",), "optional": True, "logical": -1}
+
+
+def test_the_operands_of_a_template_refuse_an_unknown_input_as_those_of_the_encoder(table):
+    """Placing a call's operands by the encoder's template alone (the path that traces) refuses an input the
+    definition does not have, by name or by a handle of another definition, with the error of the encoder's path."""
+    spec, _ = definition()
+    encoder = FlatRelationEncoder(table, spec=spec)
+    _, rows, ids, states, inputs = make_batch(table, 3, graphs=2)
+    template = _call.template(encoder)
+    other = EncodingSpec().input.sequence("trace", keep_last=2)
+    for key, message in (("nope", "the definition has no input 'nope'"), (other, "belongs to another definition")):
+        errors = []
+        for owner in (encoder, None):
+            with pytest.raises(ValueError, match=message) as error:
+                _call.operands(owner, states, ids, inputs={**inputs, key: inputs["trace"]}, of=template)
+            errors.append(str(error.value))
+        assert errors[0] == errors[1], key
+
+
+@pytest.mark.parametrize("importer", ["host", "call", "device"])
+def test_a_sequence_that_is_none_of_its_forms_is_refused_with_every_form(table, importer):
+    """The host import, the device import and the call's placement name the same forms of a sequence input, the ring
+    layout as a SequenceRing or a recorder's mymyr.rl.Trace among them."""
+    spec, _ = definition()
+    encoder = FlatRelationEncoder(table, spec=spec)
+    _, rows, ids, states, inputs = make_batch(table, 3, graphs=2)
+    given = {**int32_inputs(inputs), "trace": 5}
+    with pytest.raises((TypeError, ValueError), match="the input 'trace' is a sequence") as error:
+        if importer == "host":
+            encoder.encode(states, ids, inputs=given)
+        elif importer == "call":
+            _call.operands(encoder, states, ids, inputs=given)
+        else:
+            torch = pytest.importorskip("torch")
+            if not gpu_visible() or not torch.cuda.is_available():
+                pytest.skip("no visible CUDA device for torch")
+            device = torch.device("cuda", 0)
+
+            def on_device(a):
+                if isinstance(a, (tuple, list)):
+                    return type(a)(on_device(x) for x in a)
+                if isinstance(a, dict):
+                    return {k: on_device(v) for k, v in a.items()}
+                if isinstance(a, SequenceRing):
+                    return SequenceRing(on_device(a.count), on_device(a.head), **on_device(a.fields))
+                if not isinstance(a, np.ndarray):
+                    return a
+                return torch.from_numpy(a.view(np.int64) if a.dtype == np.uint64 else a).to(device)
+
+            encoder.encode(on_device(states), on_device(ids), inputs={k: on_device(v) for k, v in given.items()})
+    assert "mymyr.encoding.SequenceRing or a mymyr.rl.Trace" in str(error.value)
 
 
 @pytest.mark.parametrize("physical", [{}, {"layout": "relation", "index_dtype": "int64"}], ids=["graph", "relation"])
@@ -153,9 +206,10 @@ def test_live_rows_encode_a_prefix_and_zero_the_rest(table):
     encoder = FlatRelationEncoder(table, spec=spec)
     h, rows, ids, states, inputs = make_batch(table, 5, graphs=6)
     inputs = int32_inputs(inputs)
-    for live in (0, 1, 4, 6, 9):
-        got = host_call(encoder, states, ids, inputs, live=np.array([live], np.uint64))
-        g = min(live, 6)
+    # the count clamped to [0, 6]: a negative count encodes no rows
+    for live in (0, 1, 4, 6, 9, -1, -(2**63)):
+        got = host_call(encoder, states, ids, inputs, live=np.array([live], np.int64))
+        g = min(max(live, 0), 6)
         if g == 0:
             assert all(not np.asarray(a).any() for a in got.values())
             continue
@@ -806,9 +860,9 @@ def test_jax_numpy_exports_rebuild_the_batch(table, platform):
 
 @pytest.mark.parametrize("dev", torch_devices())
 def test_the_batch_of_a_torch_call_keeps_the_live_rows_the_call_encoded(table, dev):
-    """The live rows of encode_flat_v2 are read as an unsigned count of at most the N rows: a count past them, a
-    negative one included, encodes all N. ``DeviceFlatBatch.from_call`` keeps the count the call encoded, so that
-    ``num_graphs``, ``as_dict`` and the views stay within the rows."""
+    """The live rows of encode_flat_v2 are a count clamped to the N rows: a count past them encodes all N, a negative
+    one none. ``DeviceFlatBatch.from_call`` keeps the count the call encoded, so that ``num_graphs``, ``as_dict`` and
+    the views stay within the rows."""
     torch = pytest.importorskip("torch")
     rt = pytest.importorskip("mymyr.rl.torch")
     from mymyr.encoding import DeviceFlatBatch
@@ -821,14 +875,45 @@ def test_the_batch_of_a_torch_call_keeps_the_live_rows_the_call_encoded(table, d
     h, rows, ids, states, inputs = make_batch(table, 13, graphs=4)
     operands = torch_operands(torch, encoder, states, ids, inputs, device, live=np.array([4], np.uint64))
     try:
-        for live, n in ((2, 2), (4, 4), (5, 4), (-1, 4), (-(2**40), 4)):
+        for live, n in ((2, 2), (4, 4), (5, 4), (-1, 0), (-(2**40), 0), (0, 0)):
             operands[-1] = torch.tensor([live], dtype=torch.int64, device=device)
             out = rt.encode_flat_v2(handle, operands, capacities)
             batch = DeviceFlatBatch.from_call(encoder, out, capacities[0], operands[-1])
             assert batch.num_graphs == n and int(batch.device_graphs.item()) == n, live
+            if n == 0:
+                assert not any(np.asarray(t.cpu()).any() for t in out[:-1]), live
+                continue
             prefix = named(call_inputs(h, rows[:n], 4, 2, True, table.words))
             assert_same(batch.as_dict("numpy"), encoder.encode([r["state"] for r in rows[:n]], task_ids=ids[:n],
                                                                inputs=prefix).as_dict(), live)
             assert len(batch.relation("proposed").decode()) == n
     finally:
         rt.unregister(handle)
+
+
+@pytest.mark.parametrize("platform", ["cpu", "cuda"])
+def test_jax_live_rows_are_clamped_to_the_rows_as_the_torch_call_clamps_them(table, platform):
+    """``live=`` of a JAX call is the count of the torch op and the host call: clamped to the N rows, eager and
+    traced, so that a count past them encodes all N and a negative one none; ``device_graphs`` is the count encoded."""
+    jax = jax_or_skip(platform)
+    import jax.numpy as jnp
+    from mymyr.encoding import jax as ej
+
+    spec, _ = definition()
+    encoder = FlatRelationEncoder(table, spec=spec)
+    _, _, ids, states, inputs = make_batch(table, 13, graphs=4)
+    caps = {"graphs": 4, **CAPS}
+    with jax.default_device(jax.devices(platform if platform == "cpu" else "gpu")[0]):
+        traced = jax.jit(lambda s, i, x, n: ej.encode(encoder, s, i, inputs=x, capacities=caps, live=n))
+
+        def both(live):
+            return (ej.encode(encoder, states.view(np.uint32), ids, inputs=jax_inputs(inputs), capacities=caps,
+                              live=live),
+                    traced(states.view(np.uint32), ids, jax_inputs(inputs), jnp.int32(live)))
+
+        for live, n in ((2, 2), (4, 4), (5, 4), (-1, 0), (-(2**31), 0), (0, 0)):
+            # the batch of the clamped count, whose rows the other tests compare with the host
+            want = both(n)[0].as_dict("numpy")
+            for batch in both(live):
+                assert batch.num_graphs == n and int(batch.device_graphs) == n, live
+                assert_same(batch.as_dict("numpy"), want, live)

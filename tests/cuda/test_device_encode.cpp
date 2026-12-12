@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <limits>
 #include <mutex>
 #include <numeric>
 #include <optional>
@@ -2620,14 +2621,14 @@ TEST(DeviceEncode, TheCallRefusesLayersAndHistoryThatDoNotMatchTheSchema)
     cuda::check(cudaMemsetAsync(live.data(), 0, live.size(), stream), "clear the live count");
     {
         auto in = input;
-        in.graphs_device = static_cast<const u64*>(live.data());
+        in.graphs_device = static_cast<const i64*>(live.data());
         in.row_start = static_cast<const u64*>(live.data()) + 1;
         in.row_capacity = n;
         expect_invalid(in, good);
         for (const bool steps : {false, true})
         {
             in = no_layers.input(batch, n, Inputs{true, true, true, 0, steps, steps});
-            in.graphs_device = static_cast<const u64*>(live.data());
+            in.graphs_device = static_cast<const i64*>(live.data());
             in.row_start = static_cast<const u64*>(live.data()) + 1;
             in.row_capacity = n;
             EXPECT_NO_THROW(device.encode(in, good, stream)) << steps;
@@ -2651,21 +2652,30 @@ TEST(DeviceEncode, LinearLiveRowsWithLayersAndHistoryEqualTheHost)
     cuda::DeviceEncoder device(ctx, encoder);
     device.reserve(cuda::BatchShape{n, 0, 0, 0, 0}, stream);
     const auto shape = device.worst_case(n, batch.steps);
-    cuda::DeviceBuffer live(ctx, sizeof(u64), stream);
+    // the live count and the count the encode reports
+    cuda::DeviceBuffer live(ctx, 2 * sizeof(u64), stream);
     const auto layout = device.output_layout(shape);
     cuda::DeviceBuffer block(ctx, layout.bytes, stream);
-    for (const u64 count : {u64{0}, n / 2, n})
+    // the count clamped to [0, n]: a negative count encodes no rows, one past the rows all of them
+    const i64 rows_count = static_cast<i64>(n);
+    for (const i64 given : {i64{0}, i64{-1}, rows_count / 2, rows_count, rows_count + 3, std::numeric_limits<i64>::min()})
     {
-        SCOPED_TRACE(count);
-        cuda::check(cudaMemcpyAsync(live.data(), &count, sizeof count, cudaMemcpyHostToDevice, stream), "set live count");
+        SCOPED_TRACE(given);
+        const u64 count = static_cast<u64>(std::clamp<i64>(given, 0, rows_count));
+        cuda::check(cudaMemcpyAsync(live.data(), &given, sizeof given, cudaMemcpyHostToDevice, stream), "set live count");
         auto in = rows.input(batch, n, config.inputs);
-        in.graphs_device = static_cast<const u64*>(live.data());
+        in.graphs_device = static_cast<const i64*>(live.data());
         const auto host = host_reference(*encoder, host_input(batch, count, config.inputs));
         cuda::check(cudaMemsetAsync(block.data(), 0xa5, block.size(), stream), "poison output");
         auto out = cuda::output_of(layout, shape, block.data());
         out.zero_unused = true;
+        out.graphs = static_cast<u64*>(live.data()) + 1;
         device.encode(in, out, stream);
+        u64 reported = 0;
+        cuda::check(cudaMemcpyAsync(&reported, out.graphs, sizeof reported, cudaMemcpyDeviceToHost, stream),
+                    "read the reported count");
         const auto result = download_encoding(ctx, stream, layout, block);
+        EXPECT_EQ(reported, count);
         expect_sizes(host.sizes, result.sizes);
         expect_same_arrays(*host.bundle, result);
         expect_tails(result, shape, count, encoder->schema().num_relations(), config.options.index, host.sizes,

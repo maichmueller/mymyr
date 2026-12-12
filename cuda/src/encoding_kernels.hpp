@@ -109,9 +109,9 @@ struct EncodeParams
     u32* flags = nullptr;    // flags[0]: a row is invalid
     u32* cell_counts = nullptr;  // graph-major: [graphs, cell_stride] the counts of each graph's cells
     u64 cell_stride = 0;
-    // The live launches (LaunchShape::live): the batch is the first min(*graphs_device, graphs) rows, read on the
-    // device, of a circular row view (logical row g is source row (*row_start + g) mod row_capacity).
-    const u64* graphs_device = nullptr;
+    // The live launches (LaunchShape::live): the batch is the first encoding::live_graphs(*graphs_device, graphs) rows,
+    // read on the device, of a circular row view (logical row g is source row (*row_start + g) mod row_capacity).
+    const i64* graphs_device = nullptr;
     const u64* row_start = nullptr;
     u64 row_capacity = 0;
     bool derived_logical = false;      // `derived` is indexed by the logical row (evaluated words), not the source row

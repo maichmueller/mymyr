@@ -195,7 +195,7 @@ def _input_parts(name: str, kind: str, fields: tuple, value: Any) -> dict[str, A
     else:
         raise _error(f"the input '{name}' is a sequence: (count, *fields) with its fields in name order, "
                      "{'count': count, '<field>': values, ...} with an optional 'head', or a "
-                     "mymyr.encoding.SequenceRing; count int32 [N], fields int32 [N, H]")
+                     "mymyr.encoding.SequenceRing or a mymyr.rl.Trace; count int32 [N], fields int32 [N, H]")
     unknown = set(named) - {f for f, _ in fields}
     if unknown:
         raise _error(f"the input '{name}' has no field {sorted(unknown, key=str)[0]!r}")
@@ -266,8 +266,11 @@ def operands(encoder: Any, states: Any, task_ids: Any = None, *, derived: Any = 
         given_inputs = set()
         for key, value in inputs.items():
             k = t.input_index.get(key) if isinstance(key, str) else None
-            if k is None:
-                k = _encoding.definition_index(encoder, key, False)
+            if k is None:  # a handle, or a name the definition does not have: the encoder's lookup and its errors
+                owner = encoder if encoder is not None else t.encoder()
+                if owner is None:
+                    raise _error("the encoder of the call's template was collected")
+                k = _encoding.definition_index(owner, key, False)
             if k in given_inputs:
                 raise _error(f"inputs gives the input '{t.inputs[k][0]}' twice")
             given_inputs.add(k)

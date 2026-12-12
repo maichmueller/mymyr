@@ -561,7 +561,7 @@ PreparedEncode DeviceEncoder::prepare(const PreparedShape& shape) const
 
 void PreparedEncode::encode(const EncodingAcquisition& context, cudaStream_t stream, void* scratch, u64 bytes,
                             std::span<const void* const> operands, std::span<void* const> results,
-                            const u64* live) const
+                            const i64* live) const
 {
     const detail::PreparedState& s = *m_state;
     if (context.number != m_generation)
@@ -707,7 +707,7 @@ void PreparedEncode::encode(const EncodingAcquisition& context, cudaStream_t str
     }
     if (live)
     {
-        if (reinterpret_cast<std::uintptr_t>(live) % alignof(u64))
+        if (reinterpret_cast<std::uintptr_t>(live) % alignof(i64))
             invalid("the live rows are not aligned to their 8-byte word");
         in.graphs_device = live;
     }

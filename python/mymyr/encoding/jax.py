@@ -1019,10 +1019,11 @@ def encode(
     threads: the CPU target's worker threads (0: one per hardware thread); the result does not depend on it.
     ``index_dtype='int64'`` needs ``jax_enable_x64``.
 
-    live: an integer scalar array (traced or not), the live rows: only the first ``min(live, N)`` rows are encoded,
-    as a batch of that many graphs whose per-graph and per-cell arrays keep the entries of N graphs and are zero past
-    them (``batch.device_graphs`` holds the count; ``as_dict`` and ``num_graphs`` read it). It needs capacities;
-    subgoal layers and history steps use the same live prefix.
+    live: an integer scalar array (traced or not), the live rows, clamped to [0, N] as every call's live count is (a
+    negative count encodes no rows): only that prefix is encoded, as a batch of that many graphs whose per-graph and
+    per-cell arrays keep the entries of N graphs and are zero past them (``batch.device_graphs`` holds the count;
+    ``as_dict`` and ``num_graphs`` read it). It needs capacities; subgoal layers and history steps use the same live
+    prefix.
 
     inputs: the inputs of the schema's relation definitions, ``{input handle or name: value}`` as
     ``FlatRelationEncoder.encode`` takes them (state words [N, W] words or [N, 2 W] halves, object rows ``(count,

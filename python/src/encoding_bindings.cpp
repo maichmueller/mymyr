@@ -1792,7 +1792,8 @@ void import_spec_input(ImportedRows& rows, const encoding::SpecProgram::Input& i
     {
         constexpr const char* forms =
             "a sequence: (count, *fields) with its fields in name order, {'count': count, '<field>': values, ...} "
-            "with an optional 'head', or a mymyr.encoding.SequenceRing; count int32 [N], fields int32 [N, H]";
+            "with an optional 'head', or a mymyr.encoding.SequenceRing or a mymyr.rl.Trace; count int32 [N], fields "
+            "int32 [N, H]";
         const usize F = input.fields.size();
         nb::object count, head = nb::none();
         std::vector<nb::object> fields(F, nb::none());
@@ -4250,7 +4251,8 @@ void bind_encoding(nb::module_& parent)
              "arrays (int32 counts and objects; other integer types are converted): state words [N, W] like the "
              "states; object rows (count [N], objects [N, K, arity]) or {'count': ..., 'objects': ...}; a sequence "
              "(count [N], *fields [N, H] in field name order), {'count': ..., '<field>': ..., 'head': ...} or "
-             "mymyr.encoding.SequenceRing(count, head, **fields) for the ring layout. A missing optional input (absent "
+             "mymyr.encoding.SequenceRing(count, head, **fields) or a recorder's mymyr.rl.Trace for the ring layout. "
+             "A missing optional input (absent "
              "or None) is empty. Counts outside [0, K] / [0, H], objects of live rows outside the row's instance and "
              "ring heads outside [0, H) raise ValueError naming the row and the input; rows and items past a count are "
              "never read. The batch then has each collection's <name>_offsets, <name>_entity and <name>_<field> "
