@@ -2852,7 +2852,8 @@ void define_encoder_common(nb::class_<Py, Extra...>& cls, const char* class_name
                     nb::module_::import_("mymyr.encoding._names").attr("entity_names")(self, batch, graph));
             },
             "batch"_a, "graph"_a,
-            "The names of the entities of graph `graph` of `batch` (a batch of this encoder's schema), in entity order: "
+            "The names of the entities of graph `graph` of `batch` (a batch of this encoder's schema and table), in "
+            "entity order: "
             "an object by its name in the task, the auxiliary entity `auxiliary`, a goal entity `[+](on a b)[g]` "
             "(`[-]` for a negative literal; a nullary literal is `[+](handempty)[g]`), a subgoal entity "
             "`[+](on a b)[sg]` (`[ssg]`, `[sssg]` for the higher levels), an action entity `(unstack a b)`, a history "
@@ -3889,6 +3890,11 @@ void bind_encoding(nb::module_& parent)
                      "capacity. Computed from metadata without exporting the arrays.")
         .def_prop_ro("num_relations", [](const PyFlatBatch& self) { return self.arrays->scalar("num_relations"); },
                      "The number of relations of the schema the batch was encoded with.")
+        .def_prop_ro(
+            "table_fingerprint",
+            [](const PyFlatBatch& self) { return std::bit_cast<u64>(self.arrays->scalar("table_fingerprint")); },
+            "The fingerprint of the table the batch was encoded over (TaskTable.fingerprint, the encoder's "
+            "table_fingerprint): its task ids index that table's instances.")
         .def_prop_ro(
             "schema", [](const PyFlatBatch& self) { return PyEncodingSchema{self.schema}; },
             "The EncodingSchema the batch was encoded for.")

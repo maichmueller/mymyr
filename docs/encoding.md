@@ -2351,9 +2351,10 @@ A batch stores no names. `encoder.entity_names(batch, graph)` returns the names 
 entity order, and `encoder.describe(batch, graph)` a `mymyr.encoding.GraphDescription`: `entities` lists `(role, name)`
 for each entity, `relations` maps every relation with tuples to its tuples as tuples of entity names, in catalog order
 and in the order of the encoding, and `str(description)` prints it. Both work on a batch of either layout, with or
-without the omitted entity arrays, on a batch of the capacity form and on a device batch (copied to the host); the
-batch must come from this encoder's schema and hold the relation arrays. A graph out of range raises `IndexError`; a
-batch of another schema, a Simple-only batch or one that overflowed its capacities `ValueError`.
+without the omitted entity arrays, on a batch of the capacity form and on a device batch (copied to the host), in
+the layout of the batch; the batch must come from this encoder's schema and table (the names are those of the table's
+objects) and hold the relation arrays. A graph out of range raises `IndexError`; a batch of another schema or table, a
+Simple-only batch or one that overflowed its capacities `ValueError`.
 
 ```python
 named = encoding.FlatRelationEncoder(task, target_sources=("goal",))

@@ -1,6 +1,6 @@
 """What consumers of a relation definition's batches rely on beyond its logical schema: a batch encoded into again has
-the physical storage of its new encoder and an independent event log with the history's target names reconstructs and
-collates."""
+the physical storage of its new encoder, an independent event log with the history's target names reconstructs and
+collates, and a description reads the layout and the table of the batch."""
 
 import random
 
@@ -8,10 +8,11 @@ import numpy as np
 import pytest
 
 import mymyr
+from mymyr import rl
 from mymyr.encoding import EncodingSpec, EventNames, FlatBatch, FlatRelationEncoder, collate, event_relations
 
 from test_encoding_events import events_of, walked
-from test_encoding_relations import call_inputs, definition, random_rows, table  # noqa: F401
+from test_encoding_relations import BLOCKS, call_inputs, definition, random_rows, table  # noqa: F401
 
 if not hasattr(mymyr, "Domain"):
     pytest.skip("built without the PDDL front end", allow_module_level=True)
@@ -59,3 +60,45 @@ def test_an_independent_event_log_with_the_history_target_names_reconstructs_and
     both = collate([batch, again])
     assert both.num_graphs == 2 * batch.num_graphs
     FlatBatch.from_arrays(encoder.schema, both.as_dict())
+
+
+def unary_definition():
+    spec = EncodingSpec()
+    for predicate in ("clear", "ontable"):
+        facts = spec.state.facts(predicate, arity=1)
+        spec.relation(predicate + "_now", each=facts, slots=facts.objects)
+    return spec
+
+
+def test_a_description_reads_the_layout_of_the_batch(table):
+    spec = unary_definition()
+    graph = FlatRelationEncoder(table, spec=spec)
+    relation = FlatRelationEncoder(table, spec=spec, layout="relation")
+    rows, states, ids, _ = rows_of(table, 2, graphs=3)
+    for producer, reader in ((graph, relation), (relation, graph)):
+        batch = producer.encode(states, task_ids=ids)
+        for g in range(len(rows)):
+            assert reader.describe(batch, g) == producer.describe(batch, g)
+            assert reader.entity_names(batch, g) == producer.entity_names(batch, g)
+
+
+def renamed_blocks_problem(path, objects):
+    path.write_text(f"(define (problem five) (:domain BLOCKS) (:objects {' '.join(objects)})\n"
+                    f"(:init (clear {objects[0]}) (ontable {objects[4]}) (on {objects[0]} {objects[1]}) "
+                    f"(on {objects[1]} {objects[2]}) (on {objects[2]} {objects[3]}) (on {objects[3]} {objects[4]}) "
+                    "(handempty))\n(:goal (and (on e a))))\n".replace("(on e a)", f"(on {objects[4]} {objects[0]})"))
+    return path
+
+
+def test_a_description_refuses_a_batch_of_another_table(tmp_path):
+    tables = [rl.TaskTable([mymyr.Task.from_pddl(BLOCKS / "domain.pddl",
+                                                 renamed_blocks_problem(tmp_path / f"{k}.pddl", objects)).frozen()])
+              for k, objects in enumerate((("a", "b", "c", "d", "e"), ("v", "w", "x", "y", "z")))]
+    spec = unary_definition()
+    encoders = [FlatRelationEncoder(t, spec=spec) for t in tables]
+    batch = encoders[0].encode([tables[0][0].initial_state])
+    assert encoders[1].schema_fingerprint == encoders[0].schema_fingerprint
+    assert "a" in encoders[0].entity_names(batch, 0)
+    for read in (encoders[1].describe, encoders[1].entity_names):
+        with pytest.raises(ValueError, match="table"):
+            read(batch, 0)
