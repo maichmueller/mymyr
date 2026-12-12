@@ -3,7 +3,8 @@
 //
 //   mymyr_relations_bench --domain D.pddl --problem P.pddl [--problem P2.pddl ...] --inputs DIR --n N --words W
 //                         --window H --candidates K [--definition worked|facts|object-rows|sequence|events|
-//                         events-targets] [--binding-width B] [--layout graph|relation] [--index int32|int64]
+//                         events-targets|snapshot|snapshot-family] [--binding-width B] [--layout graph|relation]
+//                         [--index int32|int64]
 //                         [--threads T] [--calls C] [--extra-relations E] [--reference]
 //
 // DIR holds the inputs as raw little-endian arrays: rows (u64 [N, W]), task_ids (i32 [N]), previous (u64 [N, W]),
@@ -23,6 +24,11 @@
 // `observed` and an action `taken`, a collection `step` over them (field dt), and per sign a relation of each domain
 // predicate's literals of the retained items, (step, objects...), and per action family one of their actions, (step,
 // binding...); `events-targets` the same with a per-tuple target first in every tuple, (target, step, objects...).
+//
+// `snapshot` is per fluent predicate p of the domain added_p = p - previous.p, kept_p = p & previous.p (the objects
+// twice) and gone_p = previous.p - p, and per predicate p of arity k now_p/k = p (all but equality and the top types),
+// declared predicate by predicate; `snapshot-family` the same declared once over predicate families. Both read the
+// rows, task ids and previous words alone, and have no reference.
 //
 // Both encoders write the capacity form into buffers allocated once with the batch's exact sizes: the rows are
 // validated (task ids, object ids, counts and ring heads), counted, scanned and filled, on T threads. The default
@@ -105,8 +111,12 @@ Args parse(int argc, char** argv)
     if (a.domain.empty() || a.problems.empty() || a.inputs.empty() || !a.n || !a.words)
         usage("--domain, --problem, --inputs, --n and --words are required");
     if (a.definition != "worked" && a.definition != "facts" && a.definition != "object-rows" &&
-        a.definition != "sequence" && a.definition != "events" && a.definition != "events-targets")
-        usage("--definition is worked, facts, object-rows, sequence, events or events-targets");
+        a.definition != "sequence" && a.definition != "events" && a.definition != "events-targets" &&
+        a.definition != "snapshot" && a.definition != "snapshot-family")
+        usage("--definition is worked, facts, object-rows, sequence, events, events-targets, snapshot or "
+              "snapshot-family");
+    if (a.definition.starts_with("snapshot") && (a.extra || a.reference))
+        usage("the snapshot definitions take no --extra-relations and have no --reference");
     if (a.definition.starts_with("events") && (a.extra || !a.binding))
         usage("the event definitions take --binding-width and no --extra-relations");
     return a;
@@ -132,14 +142,15 @@ struct Inputs
 
 struct Parts
 {
-    bool facts, rows, sequence, events, targets;
+    bool facts, rows, sequence, events, targets, snapshot, family;
 };
 
 Parts parts_of(const std::string& definition)
 {
     const bool all = definition == "worked";
     return {all || definition == "facts", all || definition == "object-rows", all || definition == "sequence",
-            definition.starts_with("events"), definition == "events-targets"};
+            definition.starts_with("events"), definition == "events-targets", definition.starts_with("snapshot"),
+            definition == "snapshot-family"};
 }
 
 /// The names of the event relations: `+p/k` and `-p/k` for the literals of predicate p of arity k, `do:a/k` for the
@@ -153,8 +164,45 @@ EventNames event_names()
     return names;
 }
 
-EncodingSpec definition_of(const Parts& p, u32 extra)
+/// The snapshot definitions: over predicate families (`family`), or the same relations of each predicate of `domain`.
+EncodingSpec snapshot_of(const DomainSignature& domain, bool family)
 {
+    EncodingSpec spec;
+    const StateWords previous = spec.state_words("previous");
+    if (family)
+    {
+        const PredicateFamily fluent = spec.each_domain_predicate({.static_predicates = false, .derived = false});
+        const Facts now = spec.facts(fluent), before = previous.facts(fluent);
+        const Facts added = now - before, kept = now & before, gone = before - now;
+        spec.relation("added_" + fluent.name(), added, added.objects());
+        spec.relation("kept_" + fluent.name(), kept, kept.objects() + kept.objects());
+        spec.relation("gone_" + fluent.name(), gone, before.objects());
+        const PredicateFamily every = spec.each_domain_predicate();
+        const Facts all = spec.facts(every);
+        spec.relation("now_" + every.name() + "/" + every.arity(), all, all.objects());
+        return spec;
+    }
+    for (const DomainSignature::Predicate& p : domain.predicates)
+    {
+        if (p.name == "=" || p.name == "object" || p.name == "number")
+            continue;
+        const Facts all = spec.facts({p.name, p.arity});
+        spec.relation("now_" + p.name + "/" + std::to_string(p.arity), all, all.objects());
+        if (p.kind != PredicateKind::Fluent)
+            continue;
+        const Facts now = spec.facts({p.name, p.arity}), before = previous.facts({p.name, p.arity});
+        const Facts added = now - before, kept = now & before, gone = before - now;
+        spec.relation("added_" + p.name, added, added.objects());
+        spec.relation("kept_" + p.name, kept, kept.objects() + kept.objects());
+        spec.relation("gone_" + p.name, gone, before.objects());
+    }
+    return spec;
+}
+
+EncodingSpec definition_of(const Parts& p, u32 extra, const rl::TaskTable& table)
+{
+    if (p.snapshot)
+        return snapshot_of(DomainSignature::of(table), p.family);
     EncodingSpec spec;
     if (p.events)
     {
@@ -990,7 +1038,7 @@ int main(int argc, char** argv)
         PhysicalOptions physical;
         physical.layout = a.layout == "relation" ? Layout::Relation : Layout::Graph;
         physical.index = a.index == "int64" ? IndexType::I64 : IndexType::I32;
-        const auto encoder = FlatEncoder::create(table, definition_of(parts, a.extra), physical);
+        const auto encoder = FlatEncoder::create(table, definition_of(parts, a.extra, *table), physical);
 
         // the executor's inputs, in definition order (by name: absent, candidates, previous, trace)
         std::vector<InputArrays> arrays;
@@ -1013,7 +1061,7 @@ int main(int argc, char** argv)
             x.count = in.cand_count.data(), x.objects = in.cand_objects.data(), x.rows = K;
             arrays.push_back(x);
         }
-        if (parts.facts)
+        if (parts.facts || parts.snapshot)
         {
             InputArrays x{};
             x.words = in.previous.data(), x.stride = W, x.width = W;
