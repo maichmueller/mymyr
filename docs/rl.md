@@ -1376,8 +1376,9 @@ words), starts the reset rows over and stages the reached rows for the next step
 views, the reached states and their old tasks; the next observation from the live buffers on its own task. Nothing
 synchronizes with the host and every buffer keeps its address, so `capture`, `torch.cuda.graph` and `torch.compile`
 record the updates with the step and a replay equals the eager steps byte for byte. `StepResult.final_inputs`, like
-`inputs`, is owned with `copy=True`; with `copy=False` the environment lends its buffers until the next step, reset or
-refresh.
+`inputs`, is owned with `copy=True`, an external input's arrays too (cloned through their tuples, lists and dicts);
+with `copy=False` the environment lends its buffers until the next step, reset or refresh, and the external arrays
+are the caller's.
 
 In JAX the staged pre-step columns, previous words, rings, heads, counts and clocks are array leaves of
 `EnvState.inputs` (`rl.jax.InputState`). The step's own FFI call updates them in place, as operands with aliased

@@ -3,11 +3,13 @@ fixed addresses, registered with the environment, whose step updates them native
 on the CPU, one kernel after the step on CUDA, captured with it). Resets and refreshes update them with torch
 operations in place (no host synchronization)."""
 
+from collections.abc import Mapping
 from typing import Any, Optional
 
 import torch
 from torch import Tensor
 
+from mymyr.encoding import SequenceRing
 from mymyr.rl._inputs import (
     Attachment,
     ExternalInput,
@@ -174,21 +176,26 @@ class TorchInputs:
 
     def arrays(self, copy: bool = True, final: bool = False) -> dict[str, Any]:
         """The inputs of the current observations (``final``: of the last step's final observations, which the
-        autoreset rows' next observations do not share): ``{input name: arrays}``; ``copy=False`` borrows the buffers,
-        valid until the next step, reset or refresh."""
+        autoreset rows' next observations do not share): ``{input name: arrays}``, owned copies of every array (the
+        providers' and an external input's); ``copy=False`` borrows the buffers (valid until the next step, reset or
+        refresh) and the external arrays."""
         views = self._views[final]
         if not copy:
             return dict(views)
-        clone = lambda t: None if t is None else t.clone()  # noqa: E731
-        out: dict[str, Any] = {}
-        for a in self.attachments:
-            value = views[a.name]
-            if isinstance(a.provider, PreviousObservation):
-                value = clone(value)
-            elif isinstance(a.provider, TransitionRecorder):
-                fields = {k: {p: clone(t) for p, t in v.items()} if isinstance(v, dict) else clone(v)
-                          for k, v in value.fields.items()}
-                value = Trace(clone(value.count), clone(value.head), fields, clone(value.words), clone(value.schema),
-                              clone(value.binding))
-            out[a.name] = value
-        return out
+        return {name: _cloned(value) for name, value in views.items()}
+
+
+def _cloned(value: Any) -> Any:
+    """``value`` with every tensor cloned, in the containers an input takes: tuples (named ones, a Trace among them),
+    lists, mappings and a SequenceRing."""
+    if isinstance(value, torch.Tensor):
+        return value.clone()
+    if isinstance(value, SequenceRing):
+        return SequenceRing(_cloned(value.count), _cloned(value.head), **_cloned(value.fields))
+    if isinstance(value, Mapping):
+        return {k: _cloned(v) for k, v in value.items()}
+    if isinstance(value, tuple) and hasattr(value, "_fields"):
+        return type(value)(*(_cloned(v) for v in value))
+    if isinstance(value, (tuple, list)):
+        return type(value)(_cloned(v) for v in value)
+    return value
