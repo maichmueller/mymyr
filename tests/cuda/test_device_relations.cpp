@@ -24,6 +24,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <random>
 #include <string>
 #include <string_view>
@@ -2014,5 +2015,160 @@ TEST(DeviceRowStream, TheInputsOfADefinitionTravelWithTheirRowsAroundTheRingAndE
             if (::testing::Test::HasFailure())
                 return;
         }
+}
+
+/// The operands of the host call `in` in signature order, taken by their roles in the signature and never by their
+/// names: the states, the task ids and the arrays of each given input. An absent operand is empty; `in` has no
+/// optional core operand.
+std::vector<std::optional<Operand>> positional_operands(const EncodingSchema& schema,
+                                                        const LogicalSignature& signature, const EncodeInput& in)
+{
+    std::vector<std::optional<Operand>> out(signature.operands.size());
+    const u64 G = in.states.rows;
+    for (usize i = 0; i < signature.operands.size(); ++i)
+    {
+        const SignatureArray& a = signature.operands[i];
+        const InputArrays* x = a.input == SignatureArray::k_none ? nullptr : &in.inputs[a.input];
+        switch (a.role)
+        {
+        case OperandRole::States: out[i] = operand(in.states.data, {G, u64{in.states.words}}); break;
+        case OperandRole::TaskIds: out[i] = operand(in.task_ids, {G}); break;
+        case OperandRole::InputWords:
+            if (x->words)
+                out[i] = operand(x->words, {G, x->width});
+            break;
+        case OperandRole::InputCount:
+            if (x->count)
+                out[i] = operand(x->count, {G});
+            break;
+        case OperandRole::InputHead:
+            if (x->head)
+                out[i] = operand(x->head, {G});
+            break;
+        case OperandRole::InputObjects:
+            if (x->count)
+                out[i] = operand(x->objects, {G, x->rows, schema.spec()->inputs[a.input].arity});
+            break;
+        case OperandRole::InputField:
+            if (x->count)
+                out[i] = operand(x->fields[a.field], {G, x->items});
+            break;
+        default:  // the optional core operands (derived words, goals, history, expansion rows) stay absent
+            if (!a.optional)
+                ADD_FAILURE() << "no operand of role " << static_cast<int>(a.role) << " in this test";
+            break;
+        }
+    }
+    return out;
+}
+
+TEST(DeviceRelations, InputsNamedLikeCoreOperandsAreBoundByTheirRolesAndAnAbsentSequenceStaysAbsent)
+{
+    SKIP_WITHOUT_GPU();
+    const auto ctx = device_context();
+    cuda::Stream stream;
+    const auto table = eight_blocks();
+    // the worked row's inputs under names that begin like core operands or are the live operand's (in the same order
+    // by name), and an optional sequence with fields (one named like a derived mask) that a call leaves out or gives
+    // without items
+    EncodingSpec spec;
+    const ObjectRows candidates = spec.object_rows("action_log", 2);
+    (void)spec.relation("proposed_support", candidates, candidates.objects());
+    const StateWords previous = spec.state_words("history_previous_pos");
+    const Facts new_on = spec.facts("on", 2) - previous.facts("on", 2);
+    (void)spec.relation("added_on", new_on, new_on.objects());
+    const Sequence trace = spec.sequence("live", 4);
+    const Collection step = spec.entities("step", trace, trace.source_index(), {{"dt", trace.field("dt")}});
+    const Pairs pair = trace.pairs(0, 1);
+    (void)spec.relation("next_step", pair, step[pair.left()] + step[pair.right()]);
+    const Sequence extra = spec.sequence("subgoal_log", 2, true);
+    const Collection late = spec.entities("late", extra, extra.source_index(),
+                                          {{"at", extra.field("at")}, {"derived_pos", extra.field("derived_pos")}});
+    (void)spec.relation("late_item", extra, late[extra.item()]);
+    for (const auto& [layout, index] : physical_modes())
+    {
+        SCOPED_TRACE(std::string(layout == Layout::Graph ? "graph-major " : "relation-major ") +
+                     (index == IndexType::I32 ? "int32" : "int64"));
+        const auto encoder = FlatEncoder::create(table, spec, physical_of(layout, index));
+        const EncodingSchema& schema = encoder->schema();
+        ASSERT_EQ(schema.spec()->inputs.size(), 4u);
+        ASSERT_EQ(schema.spec()->inputs[1].name, "history_previous_pos");
+        cuda::DeviceEncoder device(ctx, encoder);
+        device.reserve(cuda::BatchShape{3, 0, 0, 0}, stream);
+        const LogicalSignature signature = logical_signature(schema);
+        WorkedRows w;
+        make_worked_rows(*table, w, false);
+        const std::vector<i32> no_items(3, 0);
+        const i32* no_fields[2] = {nullptr, nullptr};
+        for (const bool given : {false, true})
+        {
+            SCOPED_TRACE(given ? "the optional sequence without items" : "the optional sequence absent");
+            InputArrays inputs[4] = {w.inputs[0], w.inputs[1], w.inputs[2], InputArrays{}};
+            if (given)
+            {
+                inputs[3].count = no_items.data();
+                inputs[3].fields = no_fields;
+                inputs[3].items = 0;
+            }
+            EncodeInput in = input_of(w);
+            in.inputs = inputs;
+            in.num_inputs = 4;
+            const auto host = encoder->encode(in);
+            const auto operands = positional_operands(schema, signature, in);
+            Capacities caps = capacities_of(*host);
+            cuda::PreparedShape shape;
+            shape.graphs = 3;
+            shape.capacities = caps.shape;
+            shape.collections = caps.collections;
+            Call call;
+            for (const std::optional<Operand>& o : operands)
+            {
+                shape.operands.push_back(o ? cuda::OperandShape{true, o->extents} : cuda::OperandShape{});
+                call.operands.push_back(o ? std::make_shared<cuda::DeviceBuffer>(upload(ctx, stream, o->bytes))
+                                          : nullptr);
+                call.in.push_back(o ? call.operands.back()->data() : nullptr);
+            }
+            for (const SignatureArray& r : signature.results)
+            {
+                u64 n = 1;
+                for (const std::string& e : r.extents)
+                    n *= extent_of(e, schema, caps);
+                call.result_bytes.push_back(n * dtype_bytes(r.dtype));
+                call.results.push_back(
+                    std::make_shared<cuda::DeviceBuffer>(ctx, call.result_bytes.back() + k_slack, stream));
+                cuda::check(cudaMemsetAsync(call.results.back()->data(), 0, call.results.back()->size(), stream),
+                            "clear a result");
+                call.out.push_back(call.results.back()->data());
+            }
+            const cuda::PreparedEncode prepared = device.prepare(shape);
+            if (given)  // a field named like a derived mask is an array of its sequence like any other: not optional
+            {
+                const u32 field = schema.spec()->find_field(3, "derived_pos");
+                usize refused = 0;
+                for (usize i = 0; i < signature.operands.size(); ++i)
+                    if (signature.operands[i].role == OperandRole::InputField && signature.operands[i].input == 3 &&
+                        signature.operands[i].field == field)
+                    {
+                        cuda::PreparedShape part = shape;
+                        part.operands[i] = cuda::OperandShape{};
+                        EXPECT_THROW((void)device.prepare(part), std::invalid_argument);
+                        ++refused;
+                    }
+                EXPECT_EQ(refused, 1u);
+            }
+            cuda::DeviceBuffer scratch(ctx, std::max<u64>(prepared.scratch_bytes(), 256), stream);
+            const cuda::EncodingAcquisition context = device.context().acquire(stream);
+            prepared.encode(context, stream, scratch.data(), scratch.size(), call.in, call.out);
+            const Results got = download(call, signature, stream);
+            expect_host_bytes(*host, got);
+            for (usize k = 0; k < schema.spec()->collections.size(); ++k)
+                if (schema.spec()->collections[k].name == "late")
+                {
+                    EXPECT_EQ(size_words(got)[6 + k], 0u);  // the optional sequence has no entities
+                }
+            if (::testing::Test::HasFailure())
+                return;
+        }
+    }
 }
 }  // namespace
