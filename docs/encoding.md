@@ -1404,7 +1404,8 @@ assert all(bounds.relation_exact[r] == (lanes[r] == "static") for r in lanes if 
 ```
 
 **`into=`** writes the encoding into an earlier batch instead of new memory: a `FlatBatch` that a call with the same
-capacities made for the same number of rows of this schema and table. Every array of the batch is rewritten as a fresh
+capacities made for the same number of rows of this schema, physical options (layout, index type, stored arrays) and
+table. Every array of the batch is rewritten as a fresh
 encode would make it (the Simple graph, the numeric values and the static blocks of the call's instances included), and
 the call returns the batch with its `sizes` updated. It needs capacities and host rows, and raises `ValueError` before
 writing if the batch does not fit the call. Reuse aliases: every array and tensor exported from the batch before the

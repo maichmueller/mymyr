@@ -2003,9 +2003,10 @@ struct ReusedCollections
     u64* size_words = nullptr;
 };
 
-/// The destination arrays inside the bundle of `batch`, which must have been made by an encoder of `encoder`'s schema
-/// and table for `caps` and `graphs` rows (ValueError otherwise). The bundle is written in place: the batch was handed
-/// out as const, but its memory is the encoder's own block. A custom schema's collections go to `kept`.
+/// The destination arrays inside the bundle of `batch`, which must have been made by an encoder of `encoder`'s schema,
+/// physical options and table for `caps` and `graphs` rows (ValueError otherwise). The bundle is written in place: the
+/// batch was handed out as const, but its memory is the encoder's own block. A custom schema's collections go to
+/// `kept`.
 encoding::FlatBuffers reusable_buffers(const encoding::FlatEncoder& encoder, const PyFlatBatch& batch,
                                        const Capacities& caps, u64 graphs, ReusedCollections& kept)
 {
@@ -2015,6 +2016,10 @@ encoding::FlatBuffers reusable_buffers(const encoding::FlatEncoder& encoder, con
         refuse("must be a batch encoded with capacities");
     if (batch.schema->fingerprint() != schema.fingerprint() || batch.schema->num_relations() != schema.num_relations())
         refuse("is a batch of another schema");
+    // the arrays' storage: a custom schema's fingerprint is that of its definition alone, whatever its index type,
+    // layout and stored arrays
+    if (batch.schema->physical() != schema.physical())
+        refuse("is a batch of other physical options (layout, index type, stored arrays) than this encoder's");
     // the task ids of the batch, and with shared statics its static blocks, are of the instances of its table
     if (batch.arrays->scalar("table_fingerprint") != std::bit_cast<i64>(encoder.table_fingerprint()))
         refuse("is a batch of another table");
