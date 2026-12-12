@@ -1,6 +1,6 @@
 """What consumers of a relation definition's batches rely on beyond its logical schema: a batch encoded into again has
 the physical storage of its new encoder, an independent event log with the history's target names reconstructs and
-collates, and a description reads the layout and the table of the batch."""
+collates, a description reads the layout and the table of the batch, and a nullary relation's view decodes its tuples."""
 
 import random
 
@@ -102,3 +102,23 @@ def test_a_description_refuses_a_batch_of_another_table(tmp_path):
     for read in (encoders[1].describe, encoders[1].entity_names):
         with pytest.raises(ValueError, match="table"):
             read(batch, 0)
+
+
+def test_a_nullary_relation_view_decodes_one_row_per_tuple(table):
+    spec = EncodingSpec()
+    hand = spec.state.facts("handempty", arity=0)
+    spec.relation("hand_empty", each=hand, slots=hand.objects)
+    holding = spec.state.facts("holding", arity=1)
+    spec.relation("holding_now", each=holding, slots=holding.objects)
+    encoder = FlatRelationEncoder(table, spec=spec)
+    task = table[0]
+    states = [task.initial_state]
+    for _, successor in task.initial_state.successors():
+        states.append(successor)  # holding a block: the hand is not empty
+        break
+    for layout in ("graph", "relation"):
+        batch = FlatRelationEncoder(table, spec=spec, layout=layout).encode(states, task_ids=np.zeros(2, np.int32))
+        view = batch.relation("hand_empty")
+        assert view.counts().tolist() == [1, 0]
+        assert [a.shape for a in view.decode()] == [(1, 0), (0, 0)]
+    assert encoder.num_relations == 2
