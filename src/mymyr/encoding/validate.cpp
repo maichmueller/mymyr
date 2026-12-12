@@ -534,8 +534,10 @@ static void validate_relations(const rl::ArrayBundle& batch, const EncodingSchem
                     fail("the history steps of graph " + std::to_string(g) + " do not have ascending references");
             }
         }
-        else if (history_entities != 0 || history_targets != 0)
-            fail("graph " + std::to_string(g) + " has history entities, the schema has no history");
+        // without stored history steps a definition's relations may still have history targets (an event log under
+        // the history's names), checked against their tuples below
+        else if (history_entities != 0)
+            fail("graph " + std::to_string(g) + " has history step entities, the schema stores no history steps");
         // The goal entities follow the objects and the auxiliary entity, one per tuple of the plain goal relations with a
         // goal target, numbered in the order of those relations and of their tuples; each refers to its tuple, by the
         // index of the tuple among the graph's tuples in graph-major order. The action entities follow them, one per

@@ -352,10 +352,12 @@ public:
     /// [0, items), state words narrower than the row's instance or with a bit it does not have.
     [[nodiscard]] FlatSizes count(const EncodeInput& in, ThreadPool& pool, EncodeScratch& scratch,
                                   ExtraSizes* extra = nullptr) const;
-    /// Step two: writes the batch counted by the count() just before it on `scratch` (`in` and `sizes` must be that
-    /// call's) into `out`, the static blocks included. Requires sizes.overflow == 0 and the buffers as described at
-    /// FlatBuffers; throws std::invalid_argument otherwise, and when `scratch` does not hold the count of `in`: another
-    /// call on `scratch` since that count, an encode, encode_into or encode_capacity of any input included, drops it.
+    /// Step two: writes the batch counted by the count() of this encoder just before it on `scratch` (`in` and `sizes`
+    /// must be that call's) into `out`, the static blocks included. Requires sizes.overflow == 0 and the buffers as
+    /// described at FlatBuffers; throws std::invalid_argument otherwise, and when `scratch` does not hold this
+    /// encoder's count of `in`: the count of another encoder (also of the same definition and table) is not one, and
+    /// another call on `scratch` since that count, an encode, encode_into or encode_capacity of any input included,
+    /// drops it.
     void fill(const EncodeInput& in, const FlatSizes& sizes, const FlatBuffers& out, ThreadPool& pool,
               EncodeScratch& scratch) const;
     /// Both steps against capacities: counts, and fills `out` iff the sizes fit the index type and `capacities`. The
@@ -375,7 +377,7 @@ public:
                               std::span<const u64> collection_capacities = {}) const;
 
 private:
-    FlatEncoder() = default;
+    FlatEncoder();
     /// An uninitialized bundle with the pointers to its arrays (null for an array the schema omits).
     struct Allocation
     {
@@ -412,6 +414,7 @@ private:
     std::shared_ptr<const EncodingSchema> m_schema;
     std::shared_ptr<const EncodingContext> m_context;
     u64 m_table_fingerprint = 0;  // rl::TaskTable::fingerprint of the table
+    u64 m_id = 0;                 // unique in the process: the encoder of a scratch's count
 };
 
 /// The size words of a batch (the `sizes` result of logical_signature): its entities, tuples, args, targets and history

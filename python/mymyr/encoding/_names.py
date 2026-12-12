@@ -67,20 +67,25 @@ def _tasks_of(encoder):
     return list(tasks) if tasks is not None else [table]
 
 
-def _host(batch, graph):
-    """A device graph as host arrays (waits for that graph), or a host batch and its graph unchanged."""
+def _host(encoder, batch, graph):
+    """A device graph as host arrays (waits for that graph), or a host batch and its graph unchanged, after checking
+    that the batch is one of the encoder's schema and table: the names of its objects are those of the table."""
+    if not isinstance(batch, (FlatBatch, DeviceFlatBatch)):
+        raise TypeError(
+            f"mymyr: encoding: batch must be a FlatBatch or a DeviceFlatBatch, not {type(batch).__name__}"
+        )
+    if batch.schema.schema_fingerprint != encoder.schema_fingerprint:
+        raise ValueError("mymyr: encoding: the batch was encoded with another schema than this encoder's")
+    table = batch._table_fingerprint if isinstance(batch, DeviceFlatBatch) else batch.table_fingerprint
+    if table != encoder.table_fingerprint:
+        raise ValueError("mymyr: encoding: the batch was encoded over another table than this encoder's: its "
+                         "objects have other names")
     if isinstance(batch, DeviceFlatBatch):
         return _Host(batch, int(graph)), 0
     return batch, graph
 
 
 def _check(encoder, batch, graph):
-    if not isinstance(batch, (FlatBatch, _Host)):
-        raise TypeError(
-            f"mymyr: encoding: batch must be a FlatBatch or a DeviceFlatBatch, not {type(batch).__name__}"
-        )
-    if batch.schema.schema_fingerprint != encoder.schema_fingerprint:
-        raise ValueError("mymyr: encoding: the batch was encoded with another schema than this encoder's")
     if "relations" not in batch.schema.outputs:
         raise ValueError(
             "mymyr: encoding: entity_names and describe read the tuples of the relation arrays; this batch holds only "
@@ -92,7 +97,8 @@ def _check(encoder, batch, graph):
     graph = int(graph)
     if not 0 <= graph < batch.num_graphs:
         raise IndexError(f"mymyr: encoding: graph {graph} is out of range for a batch of {batch.num_graphs} graphs")
-    # tables over one domain share the schema, so the batch's instance must be one of this encoder's table
+    # the batch is one of this encoder's table (_host); a batch read back with from_arrays may still name instances
+    # the table has not
     tasks = _tasks_of(encoder)
     task_id = int(np.asarray(batch.task_ids)[graph])
     if not 0 <= task_id < len(tasks) or int(np.asarray(batch.num_objects)[graph]) != len(tasks[task_id].objects):
@@ -122,7 +128,8 @@ class _Graph:
         self.offsets = np.asarray(batch.relation_offsets)
         self.arg_offsets = np.asarray(batch.relation_arg_offsets)
         self.args = np.asarray(batch.relation_args)
-        self.by_relation = encoder.options["layout"] == "relation"
+        # the batch's own layout, which another encoder of the same definition and table may not share
+        self.by_relation = schema.options["layout"] == "relation"
         self.relations = batch.num_relations
         self.graphs = batch.num_graphs
         self.history_dt = self.history_entities = None
@@ -259,7 +266,7 @@ def _names(encoder, batch, graph):
 
 def entity_names(encoder, batch, graph):
     """The names of the entities of graph ``graph`` of ``batch`` in entity order (see the module's naming rules)."""
-    batch, graph = _host(batch, graph)
+    batch, graph = _host(encoder, batch, graph)
     graph = _check(encoder, batch, graph)
     return _names(encoder, batch, graph)[1]
 
@@ -267,7 +274,7 @@ def entity_names(encoder, batch, graph):
 def describe(encoder, batch, graph):
     """A GraphDescription of graph ``graph`` of ``batch``: its entities and its relations' tuples by name."""
     original_graph = int(graph)
-    batch, graph = _host(batch, graph)
+    batch, graph = _host(encoder, batch, graph)
     graph = _check(encoder, batch, graph)
     g, names = _names(encoder, batch, graph)
     entities = tuple((g.entity_role_names[int(role)], name) for role, name in zip(g.role.tolist(), names))

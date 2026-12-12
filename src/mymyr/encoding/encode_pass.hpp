@@ -190,8 +190,9 @@ struct alignas(k_cache_line) Member
 
 struct EncodeScratch::Impl
 {
-    // The input count() saw, so that fill() can refuse another one.
+    // The encoder and the input of count(), so that fill() can refuse another encoder's count or another input.
     bool counted = false;
+    u64 counted_by = 0;  // FlatEncoder::m_id
     EncodeInput counted_input;
     FlatSizes sizes;
     u64 numeric_total = 0;  // the numeric tuples of the counted batch

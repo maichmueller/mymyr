@@ -541,8 +541,9 @@ u32 Sequence::keep_last() const { return m_state->at(m_node).keep_last; }
 
 Field Sequence::field(std::string_view name, FieldType type) const
 {
-    if (!is_identifier(name) || name == "offsets" || name == "entity")
-        invalid("a field's name is an identifier other than 'offsets' and 'entity', not " + quoted(name));
+    if (!is_identifier(name) || name == "offsets" || name == "entity" || is_sequence_control_name(name))
+        invalid("a field's name is an identifier other than 'offsets', 'entity', 'count', 'head' and 'objects', not " +
+                quoted(name));
     const std::string key = m_state->at(m_node).name + "." + std::string(name);
     std::lock_guard lock(m_state->mutex);
     const auto found = m_state->by_key.find(std::pair{HandleKind::Field, key});
@@ -581,9 +582,6 @@ TaggedBindings Sequence::tagged_bindings(std::string_view name) const
 Pairs Sequence::pairs(u32 left, u32 right) const
 {
     const SpecNode& sequence = m_state->at(m_node);
-    if (left == right)
-        invalid("the pairs of a sequence relate two different positions, not (" + std::to_string(left) + ", " +
-                std::to_string(right) + ")");
     SpecNode node;
     node.kind = HandleKind::View;
     node.op = SpecOp::Pairs;

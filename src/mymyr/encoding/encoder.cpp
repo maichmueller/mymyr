@@ -6,6 +6,7 @@
 #include "mymyr/task/workspace.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cstring>
 #include <functional>
@@ -277,6 +278,12 @@ void write_static_blocks(const EncodingSchema& schema, const detail::ContextView
         static_cast<I*>(out.static_relations)[k] = static_cast<I>(relations[k]);
 }
 }  // namespace
+
+FlatEncoder::FlatEncoder()
+{
+    static std::atomic<u64> next{1};
+    m_id = next.fetch_add(1, std::memory_order_relaxed);
+}
 
 std::shared_ptr<const FlatEncoder> FlatEncoder::create(rl::TaskTablePtr table, const FlatOptions& options)
 {
@@ -643,6 +650,7 @@ FlatSizes FlatEncoder::count(const EncodeInput& in, ThreadPool& pool, EncodeScra
 
     s.sizes = sizes;
     s.counted = true;
+    s.counted_by = m_id;
     s.counted_input = in;
     return sizes;
 }
@@ -738,10 +746,10 @@ void FlatEncoder::fill(const EncodeInput& in, const FlatSizes& sizes, const Flat
                        EncodeScratch& scratch) const
 {
     Scratch& s = scratch.impl();
-    if (!s.counted || !same_input(s.counted_input, in) || s.sizes.entities != sizes.entities ||
+    if (!s.counted || s.counted_by != m_id || !same_input(s.counted_input, in) || s.sizes.entities != sizes.entities ||
         s.sizes.tuples != sizes.tuples || s.sizes.args != sizes.args || s.sizes.targets != sizes.targets ||
         s.sizes.history != sizes.history)
-        invalid("fill needs the scratch and the sizes of count() on the same input");
+        invalid("fill needs the scratch and the sizes of count() of this encoder on the same input");
     if (sizes.overflow != 0)
         invalid("the batch does not fit: its sizes overflow");
     const u32 members = static_cast<u32>(s.members.size());

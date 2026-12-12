@@ -534,14 +534,16 @@ class Sequence : public SpecHandle
 {
 public:
     [[nodiscard]] u32 keep_last() const;
-    /// Declares the field `name` of the items (or returns it when it is declared with the same type).
+    /// Declares the field `name` of the items (or returns it when it is declared with the same type). A field's name
+    /// is an identifier other than the names of a sequence's arrays (`offsets`, `entity`, `count`, `head`, `objects`).
     [[nodiscard]] Field field(std::string_view name, FieldType type = FieldType::I32) const;
     /// Declares the signed atom masks `name` of the items (FieldType::SignedMasks), or returns them when declared.
     [[nodiscard]] SignedMasks signed_atom_masks(std::string_view name) const;
     /// Declares the tagged action bindings `name` of the items (FieldType::TaggedBinding), or returns them.
     [[nodiscard]] TaggedBindings tagged_bindings(std::string_view name) const;
     /// The pairs of retained positions (j + left, j + right) for increasing j: exactly max(used - max(left, right), 0)
-    /// of them for `used` retained items (none when keep_last is at most max(left, right)).
+    /// of them for `used` retained items (none when keep_last is at most max(left, right)). Equal offsets pair each
+    /// position with itself.
     [[nodiscard]] Pairs pairs(u32 left, u32 right) const;
     /// The retained item itself, for a relation over the items.
     [[nodiscard]] PositionRef item() const;

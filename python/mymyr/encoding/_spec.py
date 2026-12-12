@@ -211,12 +211,14 @@ class RelationView:
 
     def decode(self) -> list[np.ndarray]:
         """The tuples of each graph, copied to the host: per graph an int64 array [tuples, arity] of entity ids."""
+        if not self.arity:  # a nullary tuple has no arguments: the tuple offsets count them
+            return [np.zeros((int(n), 0), np.int64) for n in self.counts()]
         offsets = _host(self.relation_arg_offsets).astype(np.int64)
         args = _host(self.relation_args).astype(np.int64)
         out = []
         for segment in self.segments:
             lo, hi = offsets[segment], offsets[segment + 1]
-            out.append(args[lo:hi].reshape(-1, self.arity) if self.arity else np.zeros((hi - lo, 0), np.int64))
+            out.append(args[lo:hi].reshape(-1, self.arity))
         return out
 
     def __repr__(self) -> str:

@@ -140,14 +140,15 @@ def test_the_names_of_a_batch_of_another_table_are_refused():
     batch = of_large.encode([large.initial_state])
     assert of_large.entity_names(batch, 0)[: len(large.objects)] == large.objects
     for call in (of_small.entity_names, of_small.describe):
-        with pytest.raises(ValueError, match="mymyr: encoding: graph 0 of the batch is not an instance of this encoder's table"):
+        with pytest.raises(ValueError, match="mymyr: encoding: the batch was encoded over another table"):
             call(batch, 0)
-    # an instance number the table has not, and a table of two instances read by the encoder of one of them
+    # a table of two instances read by the encoder of one of them: its task ids index another table, even where
+    # an instance is the same
     mixed = both.encode([small.initial_state, large.initial_state], np.array([0, 1], np.int32))
     assert both.entity_names(mixed, 1)[: len(large.objects)] == large.objects
-    assert of_small.entity_names(mixed, 0)[: len(small.objects)] == small.objects
-    with pytest.raises(ValueError, match="not an instance of this encoder's table"):
-        of_small.entity_names(mixed, 1)
+    for graph in (0, 1):
+        with pytest.raises(ValueError, match="another table"):
+            of_small.entity_names(mixed, graph)
 
 
 @pytest.mark.parametrize("layout", ["graph", "relation"])

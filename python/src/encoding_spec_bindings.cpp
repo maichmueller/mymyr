@@ -469,11 +469,13 @@ void bind_encoding_spec(nb::module_& module)
             "field", [](const encoding::Sequence& s, std::string_view name, const std::string& dtype)
             { return s.field(name, field_type(dtype)); },
             "name"_a, "dtype"_a = "int32",
-            "Declares the field `name` of the items (or returns it when it is declared with the same dtype).")
+            "Declares the field `name` of the items (or returns it when it is declared with the same dtype). A field's "
+            "name is an identifier other than the names of a sequence's arrays ('offsets', 'entity', 'count', 'head', "
+            "'objects').")
         .def("pairs", &encoding::Sequence::pairs, "left"_a, "right"_a,
-             "The pairs (j + left, j + right) of the retained positions for increasing j, at two different offsets: "
-             "max(used - max(left, right), 0) of them for `used` retained items. An offset may reach keep_last or "
-             "past it; such pairs never have both positions retained, so there are none.")
+             "The pairs (j + left, j + right) of the retained positions for increasing j: max(used - max(left, right), "
+             "0) of them for `used` retained items (equal offsets pair each position with itself). An offset may "
+             "reach keep_last or past it; such pairs never have both positions retained, so there are none.")
         .def("signed_atom_masks", &encoding::Sequence::signed_atom_masks, "name"_a,
              "Declares the signed atom masks `name` of the items (or returns them when they are declared).")
         .def("tagged_bindings", &encoding::Sequence::tagged_bindings, "name"_a,

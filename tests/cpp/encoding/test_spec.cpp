@@ -135,10 +135,12 @@ TEST(EncodingSpec, DeclarationsAreCheckedWhenTheyAreMade)
     expect_refused([&] { spec.relation("wrong_pairs", other_pair, step[pair.left()]); }, "an invalid projection");
     expect_refused([&] { (void)spec.entities("other_step", trace, other_trace.source_index()); },
                    "must be of its own sequence");
-    expect_refused([&] { (void)trace.pairs(1, 1); }, "two different positions");
+    EXPECT_NO_THROW((void)trace.pairs(1, 1));  // each retained position from the second with itself
     EXPECT_NO_THROW((void)trace.pairs(0, 3));  // past the retained window: a relation without pairs
     expect_refused([&] { (void)spec.sequence("empty", 0); }, "retains at least one item");
-    expect_refused([&] { (void)trace.field("offsets"); }, "other than 'offsets' and 'entity'");
+    for (const char* name : {"offsets", "entity", "count", "head", "objects"})
+        expect_refused([&] { (void)trace.field(name); },
+                       "other than 'offsets', 'entity', 'count', 'head' and 'objects'");
     (void)trace.field("dt");
     expect_refused([&] { (void)spec.entities("x", trace, trace.source_index(), {{"dt", other_trace.field("dt")}}); },
                    "is not a field of");

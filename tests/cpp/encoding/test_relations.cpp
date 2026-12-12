@@ -1045,13 +1045,67 @@ TEST(EncodingRelations, AnEncodeBetweenCountAndFillTakesTheCountWhateverItsInput
             call(scratch);
             Arrays out(*expected);
             expect_refused([&] { encoder->fill(*in, sizes, out.out, pool, scratch); },
-                           "fill needs the scratch and the sizes of count() on the same input");
+                           "fill needs the scratch and the sizes of count() of this encoder on the same input");
             // counted again, the fill writes the batch
             EXPECT_EQ(encoder->count(*in, pool, scratch).args, sizes.args);
             encoder->fill(*in, sizes, out.out, pool, scratch);
             out.expect_bytes_of(*expected, name);
         }
     }
+}
+
+/// The worked definition with its pairs reversed: the same inputs, relations and sizes, other tuples.
+EncodingSpec reversed_worked_definition()
+{
+    EncodingSpec spec;
+    const StateWords previous = spec.state_words("previous");
+    const Facts on = spec.facts("on", 2);
+    const Facts new_on = on - previous.facts("on", 2);
+    spec.relation("added_on", new_on, new_on.objects());
+    const ObjectRows candidates = spec.object_rows("candidates", 2);
+    spec.relation("proposed_support", candidates, candidates.objects());
+    const Sequence trace = spec.sequence("trace", 4);
+    const Collection step = spec.entities("step", trace, trace.source_index(), {{"dt", trace.field("dt")}});
+    const Pairs pair = trace.pairs(1, 0);
+    spec.relation("next_step", pair, step[pair.left()] + step[pair.right()]);
+    const Pairs back = trace.pairs(0, 2);
+    spec.relation("two_steps_back", back, step[back.left()] + step[back.right()]);
+    return spec;
+}
+
+TEST(EncodingRelations, AFillTakesOnlyTheCountOfItsOwnEncoder)
+{
+    // two encoders whose definitions read the same inputs into batches of the same sizes: the count of one is not a
+    // count of the other, whatever the input and the sizes
+    const auto table = eight_blocks();
+    const auto counting = FlatEncoder::create(table, worked_definition().spec);
+    const auto other = FlatEncoder::create(table, reversed_worked_definition());
+    const auto same_definition = FlatEncoder::create(table, worked_definition().spec);
+    WorkedRows w;
+    make_worked_rows(*table, w, false);
+    const EncodeInput rows = input_of(w);
+    ThreadPool pool(1);
+    const auto mine = counting->encode(rows);
+    const auto theirs = other->encode(rows);
+    EncodeScratch scratch;
+    const FlatSizes sizes = counting->count(rows, pool, scratch);
+    {
+        EncodeScratch own;
+        const FlatSizes other_sizes = other->count(rows, pool, own);
+        ASSERT_EQ(other_sizes.entities, sizes.entities);
+        ASSERT_EQ(other_sizes.tuples, sizes.tuples);
+        ASSERT_EQ(other_sizes.args, sizes.args);
+    }
+    for (const auto* encoder : {other.get(), same_definition.get()})
+    {
+        Arrays out(*theirs);
+        expect_refused([&] { encoder->fill(rows, sizes, out.out, pool, scratch); },
+                       "fill needs the scratch and the sizes of count() of this encoder");
+    }
+    // the count stays the counting encoder's
+    Arrays out(*mine);
+    counting->fill(rows, sizes, out.out, pool, scratch);
+    out.expect_bytes_of(*mine, "the counting encoder");
 }
 
 /// Adds an optional sequence `zz_opt` (the last input) to `spec`, whose collection `zz_c` exports a field.

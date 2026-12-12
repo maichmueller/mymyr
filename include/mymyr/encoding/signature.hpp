@@ -33,19 +33,71 @@
 
 #include "mymyr/encoding/schema.hpp"
 
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace mymyr::encoding
 {
+/// What an operand of a signature is: a core array (the states, task ids, derived words, the goal, subgoal and history
+/// arrays and the expansion rows), a part of a definition's input, or the live rows of a call. Executors bind operands
+/// by their roles, never by their names: an input may be named like a core array.
+enum class OperandRole : u8
+{
+    States,
+    TaskIds,
+    Derived,
+    GoalPos,
+    GoalNeg,
+    GoalDerivedPos,
+    GoalDerivedNeg,
+    SubgoalPos,
+    SubgoalNeg,
+    SubgoalDerivedPos,
+    SubgoalDerivedNeg,
+    HistoryPos,
+    HistoryNeg,
+    HistoryDt,
+    HistoryCount,
+    HistoryDerivedPos,
+    HistoryDerivedNeg,
+    HistoryActionSchema,
+    HistoryActionBinding,
+    ActionOffsets,
+    ActionSchema,
+    ActionBinding,
+    ActionParent,
+    ActionIndex,
+    ActionStatus,
+    InputWords,           // the words of a state-words input
+    InputCount,           // the count of an object-rows input or a sequence
+    InputObjects,         // the objects of an object-rows input
+    InputHead,            // the ring head of a sequence
+    InputField,           // an int32 field of a sequence
+    InputMaskPos,         // the masks of a signed-masks field
+    InputMaskNeg,
+    InputMaskDerivedPos,  // its derived masks
+    InputMaskDerivedNeg,
+    InputSchema,          // the schemas of a tagged-binding field
+    InputBinding,         // its bindings
+    Live,                 // the live rows of a call (CallForm::live)
+    Result,               // a result
+};
+
 struct SignatureArray
 {
+    static constexpr u32 k_none = ~u32{0};
+
     std::string name;
     std::string dtype;                 // "uint64", "int32", "int64", "uint8", "float32", "float64"
     std::vector<std::string> extents;  // one symbolic extent per axis
     u32 row_axis = 0;                  // the axis of the graphs (rows) the array is split by
     bool optional = false;             // an operand a call may leave out; a result the schema may omit is not listed
+    OperandRole role = OperandRole::Result;
+    u32 input = k_none;  // an input's operand: its input (SpecProgram::inputs order)
+    u32 field = k_none;  // a field's operand: its field (Input::fields order)
+    u32 pair = k_none;   // a mask of a pair: the other mask's operand (logical order), given with it and alike
 };
 
 /// A collection of a definition among the results of a signature: its offsets at result `first_result`, its entity ids
@@ -74,14 +126,19 @@ struct LogicalSignature
 /// expansion arrays): an input of a definition does not take it, so that every operand name is unique.
 [[nodiscard]] bool is_core_operand(std::string_view name) noexcept;
 
+/// Whether `name` is a control name of a sequence (its count and ring head, and `objects`, the rows of object-rows
+/// inputs): a field does not take it, so that every operand name is unique.
+[[nodiscard]] bool is_sequence_control_name(std::string_view name) noexcept;
+
 /// The operands of `input` in a signature: one for state words, two for object rows, and for a sequence its count, its
 /// head and the arrays of its fields.
 [[nodiscard]] usize input_operand_count(const SpecProgram::Input& input) noexcept;
 
-/// Whether `name` names the derived masks of a signed-masks field: optional within a given input.
-[[nodiscard]] bool is_derived_mask_operand(std::string_view name) noexcept;
-
-/// The negative mask of the positive mask operand `name` (`goal_pos`, `history_derived_pos`, `trace.observed.pos`):
-/// the pair is given together, with the same extents. Empty for an operand that is no positive mask.
-[[nodiscard]] std::string negative_mask_operand(std::string_view name);
+/// Checks which operands of `signature` (the logical signature of `schema`) a call gives (`present`, one entry per
+/// operand): every required operand; the masks of a pair together; the expansion rows with their offsets, schemas and
+/// bindings together, their parents, indices and status only with them; history steps (masks, dt, actions) with
+/// their dt, the derived masks with the masks, the action schemas and bindings together, and the dt only with masks
+/// or actions; the operands of an input together, but for a sequence's ring head (only with its count) and the derived
+/// masks of a field. Throws std::invalid_argument naming the first violation.
+void check_presence(const EncodingSchema& schema, const LogicalSignature& signature, std::span<const u8> present);
 }

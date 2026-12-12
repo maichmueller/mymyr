@@ -11,11 +11,6 @@ namespace
 {
 [[noreturn]] void invalid(const std::string& why) { throw std::invalid_argument("mymyr: encoding: " + why); }
 
-bool ends_with(const std::string& s, std::string_view suffix)
-{
-    return s.size() >= suffix.size() && s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
-}
-
 /// The items of a present sequence without fields: no operand has its extent, any count of an int32 is in range.
 constexpr u64 k_fieldless_items = 0x7fffffffu;
 
@@ -54,55 +49,7 @@ CallSignature call_signature(const EncodingSchema& schema, std::span<const u8> p
     s.logical = logical_signature(schema);
     s.form = form;
     const std::vector<SignatureArray>& operands = s.logical.operands;
-    if (present.size() != operands.size())
-        invalid("the presence bitmap has " + std::to_string(present.size()) + " entries, the signature " +
-                std::to_string(operands.size()) + " operands");
-    const auto at = [&](std::string_view name) -> usize
-    {
-        for (usize i = 0; i < operands.size(); ++i)
-            if (operands[i].name == name)
-                return i;
-        return operands.size();
-    };
-    const auto given = [&](usize i) { return i < operands.size() && present[i] != 0; };
-    for (usize i = 0; i < operands.size(); ++i)
-    {
-        if (!present[i] && !operands[i].optional)
-            invalid("the operand '" + operands[i].name + "' is required");
-        // a pair of masks is given together
-        if (const std::string neg = negative_mask_operand(operands[i].name); !neg.empty())
-        {
-            const usize j = at(neg);
-            if (j < operands.size() && given(i) != given(j))
-                invalid("the operands '" + operands[i].name + "' and '" + operands[j].name + "' are given together");
-        }
-    }
-    if (schema.options().include_actions)
-    {
-        const bool rows = given(at("action_offsets"));
-        if (given(at("action_schema")) != rows || given(at("action_binding")) != rows)
-            invalid("the expansion rows are given with their offsets, schema and binding together");
-        for (const char* name : {"action_parent", "action_index", "action_status"})
-            if (given(at(name)) && !rows)
-                invalid("the operand '" + std::string(name) + "' is given without the expansion rows");
-    }
-    if (schema.custom())
-    {
-        usize first = operands.size();
-        for (const SpecProgram::Input& input : schema.spec()->inputs)
-            first -= input_operand_count(input);
-        for (const SpecProgram::Input& input : schema.spec()->inputs)
-        {
-            // but for the ring head and the derived masks
-            for (usize j = first; j < first + input_operand_count(input); ++j)
-                if (given(j) != given(first) && !(input.kind == InputKind::Sequence && j == first + 1) &&
-                    !(is_derived_mask_operand(operands[j].name) && given(first)))
-                    invalid("the operands of the input '" + input.name + "' are given together");
-            if (input.kind == InputKind::Sequence && given(first + 1) && !given(first))
-                invalid("the ring head of the input '" + input.name + "' is given without its count");
-            first += input_operand_count(input);
-        }
-    }
+    check_presence(schema, s.logical, present);
     for (usize i = 0; i < operands.size(); ++i)
     {
         if (!present[i])
@@ -122,8 +69,8 @@ CallSignature call_signature(const EncodingSchema& schema, std::span<const u8> p
     {
         s.passed.push_back(~u32{0});
         s.operands.push_back(form.sizes == WordForm::Halves || form.words == WordForm::Halves
-                                 ? SignatureArray{"live", "uint32", {"2"}, 0, true}
-                                 : SignatureArray{"live", "uint64", {"1"}, 0, true});
+                                 ? SignatureArray{"live", "uint32", {"2"}, 0, true, OperandRole::Live}
+                                 : SignatureArray{"live", "uint64", {"1"}, 0, true, OperandRole::Live});
         s.words.push_back(0);
     }
     s.results = s.logical.results;
@@ -191,11 +138,17 @@ CallExtents::CallExtents(const CallSignature& signature, const EncodingSchema& s
                         ", which is " + std::to_string(want));
         }
     }
+    // the masks of a pair alike (given together: the signature checks it)
     for (usize i = 0; i < passed.size(); ++i)
-        if (const std::string neg = negative_mask_operand(passed[i].name); !neg.empty())
+        if (passed[i].pair != SignatureArray::k_none)
             for (usize j = 0; j < passed.size(); ++j)
-                if (passed[j].name == neg && shape.extents[j] != shape.extents[i])
-                    invalid("the operands '" + passed[i].name + "' and '" + neg + "' have different extents");
+                if (signature.passed[j] == passed[i].pair && shape.extents[j] != shape.extents[i])
+                    invalid("the operands '" + passed[i].name + "' and '" + passed[j].name +
+                            "' have different extents");
+    for (const auto& [symbol, value] : m_symbols)
+        if (symbol == "L" && value > schema.options().max_goal_level)
+            invalid(std::to_string(value) + " subgoal layers are given, the schema has " +
+                    std::to_string(schema.options().max_goal_level) + " levels");
     const BatchShape& c = shape.capacities;
     m_symbols.emplace_back("R", schema.num_relations());
     m_symbols.emplace_back("E", c.entities);
@@ -417,20 +370,24 @@ HostCall::HostCall(std::shared_ptr<const FlatEncoder> encoder, CallSignature sig
     m_results = extents.results();
     for (usize i = 0; i < m_signature.operands.size(); ++i)
     {
-        const SignatureArray& a = m_signature.operands[i];
-        if (a.name.starts_with("action_"))
+        const OperandRole role = m_signature.operands[i].role;
+        if (role >= OperandRole::ActionOffsets && role <= OperandRole::ActionStatus)
             invalid("the host call does not take expansion rows: encode them with FlatRelationEncoder.encode");
         m_logical.push_back(extents.logical(i));
     }
+    const rl::TaskTable& table = m_encoder->table();
     for (usize i = 0; i < m_signature.operands.size(); ++i)
     {
-        const std::string& name = m_signature.operands[i].name;
+        const OperandRole role = m_signature.operands[i].role;
         const std::vector<u64>& e = m_logical[i];
-        if (name == "states" && e[1] < m_encoder->table().numeric_words())
+        if (role == OperandRole::States && e[1] < table.numeric_words())
             invalid("the states have " + std::to_string(e[1]) + " words, fewer than the " +
-                    std::to_string(m_encoder->table().numeric_words()) + " numeric words of the table");
-        if (name == "history_action_binding" && e[2] > std::numeric_limits<u32>::max())
+                    std::to_string(table.numeric_words()) + " numeric words of the table");
+        if (role == OperandRole::HistoryActionBinding && e[2] > std::numeric_limits<u32>::max())
             invalid("the history action bindings are wider than 32 bits count");
+        if (role == OperandRole::HistoryActionBinding && e[2] < table.label_width())
+            invalid("the history actions have bindings of " + std::to_string(e[2]) +
+                    " columns, below the table's largest action arity " + std::to_string(table.label_width()));
     }
 }
 
@@ -449,20 +406,12 @@ void HostCall::encode(std::span<const void* const> operands, std::span<void* con
     const u64 G = m_graphs;
     u64 graphs = G;
 
-    // the operands, by their logical name
+    // the operands, by their roles
     EncodeInput in;
     std::vector<InputArrays> inputs(num_inputs);
     std::vector<std::vector<const i32*>> input_fields(num_inputs);
     for (usize k = 0; k < num_inputs; ++k)
         input_fields[k].assign(program->inputs[k].fields.size(), nullptr);
-    const auto input_of = [&](const std::string& name) -> usize
-    {
-        const std::string base = name.substr(0, name.find('.'));
-        for (usize k = 0; k < num_inputs; ++k)
-            if (program->inputs[k].name == base)
-                return k;
-        invalid("the operand '" + name + "' names no input of the definition");
-    };
     for (usize i = 0; i < operands.size(); ++i)
     {
         const SignatureArray& a = s.operands[i];
@@ -475,134 +424,117 @@ void HostCall::encode(std::span<const void* const> operands, std::span<void* con
             invalid("the operand '" + a.name + "' is not aligned to its elements");
         const auto* words = static_cast<const u64*>(p);
         const auto* ints = static_cast<const i32*>(p);
-        const std::string& n = a.name;
-        if (n == "live")
+        // the masks of layers [G, layers, words]: of the subgoals, the history steps or a field's items
+        const auto masks = [&](LayerInput& l, bool derived, bool pos)
         {
-            graphs = std::min(G, *static_cast<const u64*>(p));
-            continue;
-        }
-        if (n == "states")
-        {
-            const u32 numeric = m_encoder->table().numeric_words();
-            in.states = rl::StateBatchView{words, G, static_cast<u32>(e[1] - numeric), e[1], numeric};
-        }
-        else if (n == "task_ids")
-            in.task_ids = ints;
-        else if (n == "derived")
-        {
-            in.derived = words;
-            in.derived_stride = e[1];
-        }
-        else if (n == "goal_pos" || n == "goal_neg")
-        {
-            (n == "goal_pos" ? in.goal_pos : in.goal_neg) = words;
-            in.goal_stride = e[1];
-            in.goal_words = static_cast<u32>(e[1]);
-        }
-        else if (n == "goal_derived_pos" || n == "goal_derived_neg")
-        {
-            (n == "goal_derived_pos" ? in.goal_derived_pos : in.goal_derived_neg) = words;
-            in.goal_derived_stride = e[1];
-            in.goal_derived_words = static_cast<u32>(e[1]);
-        }
-        else if (n.starts_with("subgoal_") || (n.starts_with("history_") && (ends_with(n, "_pos") || ends_with(n, "_neg"))))
-        {
-            LayerInput& l = n.starts_with("subgoal_") ? in.subgoals : in.history.masks;
             l.layers = static_cast<u32>(e[1]);
-            if (n.find("derived") != std::string::npos)
+            if (derived)
             {
-                (ends_with(n, "_pos") ? l.derived_pos : l.derived_neg) = words;
+                (pos ? l.derived_pos : l.derived_neg) = words;
                 l.derived_stride = e[1] * e[2];
                 l.derived_words = static_cast<u32>(e[2]);
             }
             else
             {
-                (ends_with(n, "_pos") ? l.pos : l.neg) = words;
+                (pos ? l.pos : l.neg) = words;
                 l.stride = e[1] * e[2];
                 l.words = static_cast<u32>(e[2]);
             }
-        }
-        else if (n == "history_dt")
+        };
+        using R = OperandRole;
+        switch (a.role)
         {
+        case R::Live: graphs = std::min(G, *static_cast<const u64*>(p)); break;
+        case R::States:
+        {
+            const u32 numeric = m_encoder->table().numeric_words();
+            in.states = rl::StateBatchView{words, G, static_cast<u32>(e[1] - numeric), e[1], numeric};
+            break;
+        }
+        case R::TaskIds: in.task_ids = ints; break;
+        case R::Derived:
+            in.derived = words;
+            in.derived_stride = e[1];
+            break;
+        case R::GoalPos:
+        case R::GoalNeg:
+            (a.role == R::GoalPos ? in.goal_pos : in.goal_neg) = words;
+            in.goal_stride = e[1];
+            in.goal_words = static_cast<u32>(e[1]);
+            break;
+        case R::GoalDerivedPos:
+        case R::GoalDerivedNeg:
+            (a.role == R::GoalDerivedPos ? in.goal_derived_pos : in.goal_derived_neg) = words;
+            in.goal_derived_stride = e[1];
+            in.goal_derived_words = static_cast<u32>(e[1]);
+            break;
+        case R::SubgoalPos: masks(in.subgoals, false, true); break;
+        case R::SubgoalNeg: masks(in.subgoals, false, false); break;
+        case R::SubgoalDerivedPos: masks(in.subgoals, true, true); break;
+        case R::SubgoalDerivedNeg: masks(in.subgoals, true, false); break;
+        case R::HistoryPos: masks(in.history.masks, false, true); break;
+        case R::HistoryNeg: masks(in.history.masks, false, false); break;
+        case R::HistoryDerivedPos: masks(in.history.masks, true, true); break;
+        case R::HistoryDerivedNeg: masks(in.history.masks, true, false); break;
+        case R::HistoryDt:
             in.history.dt = ints;
             in.history.masks.layers = static_cast<u32>(e[1]);
-        }
-        else if (n == "history_count")
-            in.history.count = ints;
-        else if (n == "history_action_schema")
-        {
+            break;
+        case R::HistoryCount: in.history.count = ints; break;
+        case R::HistoryActionSchema:
             in.history.action_schema = ints;
             in.history.masks.layers = static_cast<u32>(e[1]);
-        }
-        else if (n == "history_action_binding")
-        {
+            break;
+        case R::HistoryActionBinding:
             in.history.action_binding = ints;
             in.history.masks.layers = static_cast<u32>(e[1]);
             in.history.action_width = static_cast<u32>(e[2]);
-        }
-        else
+            break;
+        case R::InputWords:
         {
-            const usize k = input_of(n);
-            const SpecProgram::Input& input = program->inputs[k];
-            InputArrays& arrays = inputs[k];
-            const std::string part = n.substr(input.name.size() + 1 > n.size() ? n.size() : input.name.size() + 1);
-            if (input.kind == InputKind::StateWords)
-            {
-                arrays.words = words;
-                arrays.stride = e[1];
-                arrays.width = static_cast<u32>(e[1]);
-            }
-            else if (part == "count")
-            {
-                arrays.count = ints;
-                if (input.kind == InputKind::Sequence && input.fields.empty())
-                    arrays.items = k_fieldless_items;
-            }
-            else if (part == "objects")
-            {
-                arrays.objects = ints;
-                arrays.rows = e[1];
-            }
-            else if (part == "head")
-                arrays.head = ints;
-            else
-            {
-                // a field: `field`, or `field.part` for the arrays of signed masks and a tagged binding
-                const usize dot = part.find('.');
-                const std::string field = part.substr(0, dot), array = dot == std::string::npos ? "" : part.substr(dot + 1);
-                const auto f = std::ranges::find_if(input.fields, [&](const SpecProgram::Field& x) { return x.name == field; });
-                if (f == input.fields.end())
-                    invalid("the operand '" + n + "' names no field of the input '" + input.name + "'");
-                arrays.items = e[1];
-                LayerInput& masks = arrays.masks;
-                if (array.empty())
-                    input_fields[k][static_cast<usize>(f - input.fields.begin())] = ints;
-                else if (array == "pos" || array == "neg")
-                {
-                    (array == "pos" ? masks.pos : masks.neg) = words;
-                    masks.layers = static_cast<u32>(e[1]);
-                    masks.words = static_cast<u32>(e[2]);
-                    masks.stride = e[1] * e[2];
-                }
-                else if (array == "derived_pos" || array == "derived_neg")
-                {
-                    (array == "derived_pos" ? masks.derived_pos : masks.derived_neg) = words;
-                    masks.layers = static_cast<u32>(e[1]);
-                    masks.derived_words = static_cast<u32>(e[2]);
-                    masks.derived_stride = e[1] * e[2];
-                }
-                else if (array == "schema")
-                    arrays.schema = ints;
-                else
-                {
-                    arrays.binding = ints;
-                    arrays.binding_width = static_cast<u32>(e[2]);
-                }
-            }
+            InputArrays& arrays = inputs[a.input];
+            arrays.words = words;
+            arrays.stride = e[1];
+            arrays.width = static_cast<u32>(e[1]);
+            break;
+        }
+        case R::InputCount:
+            inputs[a.input].count = ints;
+            if (program->inputs[a.input].kind == InputKind::Sequence && program->inputs[a.input].fields.empty())
+                inputs[a.input].items = k_fieldless_items;
+            break;
+        case R::InputObjects:
+            inputs[a.input].objects = ints;
+            inputs[a.input].rows = e[1];
+            break;
+        case R::InputHead: inputs[a.input].head = ints; break;
+        case R::InputField:
+            inputs[a.input].items = e[1];
+            input_fields[a.input][a.field] = ints;
+            break;
+        case R::InputMaskPos:
+        case R::InputMaskNeg:
+        case R::InputMaskDerivedPos:
+        case R::InputMaskDerivedNeg:
+            inputs[a.input].items = e[1];
+            masks(inputs[a.input].masks, a.role == R::InputMaskDerivedPos || a.role == R::InputMaskDerivedNeg,
+                  a.role == R::InputMaskPos || a.role == R::InputMaskDerivedPos);
+            break;
+        case R::InputSchema:
+            inputs[a.input].items = e[1];
+            inputs[a.input].schema = ints;
+            break;
+        case R::InputBinding:
+            inputs[a.input].items = e[1];
+            inputs[a.input].binding = ints;
+            inputs[a.input].binding_width = static_cast<u32>(e[2]);
+            break;
+        default: invalid("the operand '" + a.name + "' has no host binding");
         }
     }
+    // the fields of a present sequence: an absent one has no arrays
     for (usize k = 0; k < num_inputs; ++k)
-        if (!input_fields[k].empty())
+        if (!input_fields[k].empty() && inputs[k].count)
             inputs[k].fields = input_fields[k].data();
     if (num_inputs)
     {

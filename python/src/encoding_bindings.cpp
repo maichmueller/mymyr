@@ -2003,9 +2003,10 @@ struct ReusedCollections
     u64* size_words = nullptr;
 };
 
-/// The destination arrays inside the bundle of `batch`, which must have been made by an encoder of `encoder`'s schema
-/// and table for `caps` and `graphs` rows (ValueError otherwise). The bundle is written in place: the batch was handed
-/// out as const, but its memory is the encoder's own block. A custom schema's collections go to `kept`.
+/// The destination arrays inside the bundle of `batch`, which must have been made by an encoder of `encoder`'s schema,
+/// physical options and table for `caps` and `graphs` rows (ValueError otherwise). The bundle is written in place: the
+/// batch was handed out as const, but its memory is the encoder's own block. A custom schema's collections go to
+/// `kept`.
 encoding::FlatBuffers reusable_buffers(const encoding::FlatEncoder& encoder, const PyFlatBatch& batch,
                                        const Capacities& caps, u64 graphs, ReusedCollections& kept)
 {
@@ -2015,6 +2016,10 @@ encoding::FlatBuffers reusable_buffers(const encoding::FlatEncoder& encoder, con
         refuse("must be a batch encoded with capacities");
     if (batch.schema->fingerprint() != schema.fingerprint() || batch.schema->num_relations() != schema.num_relations())
         refuse("is a batch of another schema");
+    // the arrays' storage: a custom schema's fingerprint is that of its definition alone, whatever its index type,
+    // layout and stored arrays
+    if (batch.schema->physical() != schema.physical())
+        refuse("is a batch of other physical options (layout, index type, stored arrays) than this encoder's");
     // the task ids of the batch, and with shared statics its static blocks, are of the instances of its table
     if (batch.arrays->scalar("table_fingerprint") != std::bit_cast<i64>(encoder.table_fingerprint()))
         refuse("is a batch of another table");
@@ -2847,7 +2852,8 @@ void define_encoder_common(nb::class_<Py, Extra...>& cls, const char* class_name
                     nb::module_::import_("mymyr.encoding._names").attr("entity_names")(self, batch, graph));
             },
             "batch"_a, "graph"_a,
-            "The names of the entities of graph `graph` of `batch` (a batch of this encoder's schema), in entity order: "
+            "The names of the entities of graph `graph` of `batch` (a batch of this encoder's schema and table), in "
+            "entity order: "
             "an object by its name in the task, the auxiliary entity `auxiliary`, a goal entity `[+](on a b)[g]` "
             "(`[-]` for a negative literal; a nullary literal is `[+](handempty)[g]`), a subgoal entity "
             "`[+](on a b)[sg]` (`[ssg]`, `[sssg]` for the higher levels), an action entity `(unstack a b)`, a history "
@@ -3000,7 +3006,8 @@ void add_batch_array(rl::ArrayBundle::Builder& builder, const std::string& name,
 }
 
 /// The sizes of a batch of `schema` with capacities, from the dictionary `FlatBatch.sizes` gives: its FlatSizes and, in
-/// `extra`, its numeric count (with numeric values) and static block sizes (with shared statics).
+/// `extra`, its numeric count (with numeric values), static block sizes (with shared statics) and the entities of each
+/// collection of a custom schema's definition (`collections`, by name).
 encoding::FlatSizes sizes_of(nb::handle dict, const encoding::EncodingSchema& schema, encoding::ExtraSizes& extra)
 {
     auto field = [&](const char* key) -> nb::object
@@ -3046,6 +3053,36 @@ encoding::FlatSizes sizes_of(nb::handle dict, const encoding::EncodingSchema& sc
     out.overflow = (flag("capacity_overflow") ? encoding::k_overflow_capacity : 0) |
                    (flag("index_overflow") ? encoding::k_overflow_index : 0) |
                    (flag("invalid_input") ? encoding::k_overflow_input : 0);
+    if (!field("overflow").is_none() && flag("overflow") != out.overflowed())
+        throw nb::value_error("mymyr: encoding: sizes['overflow'] contradicts its capacity_overflow, index_overflow "
+                              "and invalid_input");
+    if (schema.custom())
+    {
+        const nb::object given = field("collections");
+        if (given.is_none() || !PyMapping_Check(given.ptr()))
+            throw nb::value_error("mymyr: encoding: sizes has no 'collections': the entities of each collection of "
+                                  "the definition, by name");
+        const std::vector<encoding::SpecProgram::Collection>& collections = schema.spec()->collections;
+        if (PyMapping_Size(given.ptr()) != static_cast<Py_ssize_t>(collections.size()))
+            throw nb::value_error(("mymyr: encoding: sizes['collections'] must name the " +
+                                   std::to_string(collections.size()) + " collections of the definition")
+                                      .c_str());
+        extra.collections.assign(collections.size(), 0);
+        for (usize k = 0; k < collections.size(); ++k)
+        {
+            const std::string& name = collections[k].name;
+            nb::object value = nb::steal(PyObject_GetItem(given.ptr(), nb::str(name.c_str()).ptr()));
+            if (!value.is_valid())
+            {
+                PyErr_Clear();
+                throw nb::value_error(("mymyr: encoding: sizes['collections'] has no '" + name + "'").c_str());
+            }
+            const i64 n = batch_scalar_value(value, "collections");
+            if (n < 0)
+                throw nb::value_error(("mymyr: encoding: sizes['collections']['" + name + "'] is negative").c_str());
+            extra.collections[k] = static_cast<u64>(n);
+        }
+    }
     return out;
 }
 
@@ -3158,9 +3195,20 @@ PyFlatBatch batch_from_arrays(const PyEncodingSchema& schema, nb::handle arrays,
             return wide ? static_cast<u64>(reinterpret_cast<const i64*>(p)[at])
                         : static_cast<u64>(reinterpret_cast<const i32*>(p)[at]);
         };
+        // the size words are the batch's account of its sizes; given sizes are another, which must agree with them,
+        // also when the batch overflowed and its arrays (all zero) show nothing
+        if (given)
+        {
+            bool same = words[0] == given->entities && words[1] == given->tuples && words[2] == given->args &&
+                        words[3] == given->targets && words[4] == given->history && words[5] == given->overflow;
+            for (usize k = 0; k < C; ++k)
+                same = same && words[6 + k] == out.extra.collections[k];
+            if (!same)
+                throw nb::value_error("mymyr: encoding: the sizes do not match the size words of the batch ('sizes')");
+        }
         bool agree = words[0] == last("entity_offsets") && words[1] == last("relation_offsets") &&
                      words[2] == last("relation_arg_offsets") && words[3] == last("target_offsets") &&
-                     words[4] == last("history_offsets") && (overflowed || words[5] == 0);
+                     words[4] == last("history_offsets") && words[5] == 0;
         out.extra.collections.assign(words + 6, words + 6 + C);
         for (usize k = 0; k < C; ++k)
             agree = agree && words[6 + k] == last(program->collections[k].arrays().offsets);
@@ -3885,6 +3933,11 @@ void bind_encoding(nb::module_& parent)
         .def_prop_ro("num_relations", [](const PyFlatBatch& self) { return self.arrays->scalar("num_relations"); },
                      "The number of relations of the schema the batch was encoded with.")
         .def_prop_ro(
+            "table_fingerprint",
+            [](const PyFlatBatch& self) { return std::bit_cast<u64>(self.arrays->scalar("table_fingerprint")); },
+            "The fingerprint of the table the batch was encoded over (TaskTable.fingerprint, the encoder's "
+            "table_fingerprint): its task ids index that table's instances.")
+        .def_prop_ro(
             "schema", [](const PyFlatBatch& self) { return PyEncodingSchema{self.schema}; },
             "The EncodingSchema the batch was encoded for.")
         .def_prop_ro(
@@ -3915,7 +3968,7 @@ void bind_encoding(nb::module_& parent)
                 out["overflow"] = self.sizes->overflowed();
                 out["capacity_overflow"] = (self.sizes->overflow & encoding::k_overflow_capacity) != 0;
                 out["index_overflow"] = (self.sizes->overflow & encoding::k_overflow_index) != 0;
-                out["invalid_input"] = false;
+                out["invalid_input"] = (self.sizes->overflow & encoding::k_overflow_input) != 0;
                 if (self.schema->custom())
                 {
                     nb::dict collections;
@@ -4017,7 +4070,8 @@ void bind_encoding(nb::module_& parent)
         "ones with numeric values, the Simple ones with the Simple graph); `table_fingerprint` is kept as it is, so "
         "the batch collates with the batches of its table only. `sizes`: the dictionary `sizes` of a batch encoded "
         "with capacities (with its numeric and static block sizes), which makes the arrays with their capacities' "
-        "sizes a batch again; they must match the offsets, "
+        "sizes a batch again; they must match the offsets (and of a schema bound to a relation definition, its "
+        "`collections` and the batch's size words, the array `sizes`, also when it overflowed), "
         "and a batch whose sizes say it overflowed passes the same checks and must in addition be all zero. framework: "
         "the framework of the batch's exports (default NumPy).");
 
