@@ -14,15 +14,13 @@ import pytest
 
 import mymyr
 from mymyr import encoding, rl
-from conftest import ROOT, cuda_graph, no_host_waits, text_task
+from conftest import ROOT, VARIABLE, arrays, assert_same, cuda_graph, no_host_waits, text_task
 from test_rl_table import gpu_device, sets  # noqa: F401
 
 torch = pytest.importorskip("torch")
 rt = pytest.importorskip("mymyr.rl.torch")
 
 CAPS = dict(entities=1 << 14, args=1 << 16)
-VARIABLE = {"entity_role": "entities", "entity_ref": "entities", "relation_args": "args", "target_entity": "targets",
-            "target_group": "targets", "numeric_values": "numeric"}
 # the stored forms of a batch: the relation arrays, both, the Simple graph alone
 OUTPUTS = {"relations": ("relations",), "both": ("relations", "simple"), "simple": ("simple",)}
 
@@ -33,42 +31,6 @@ def devices():
 
 def device_of(name):
     return torch.device("cpu") if name == "cpu" else gpu_device()
-
-
-def arrays(batch):
-    """A batch's scalars and arrays as NumPy, cut to its graphs and its sizes (capacity forms)."""
-    d = batch.as_dict("numpy")
-    sizes = batch.sizes
-    g, r = d["num_graphs"], d["num_relations"]
-    graphs = {"task_ids": g, "num_objects": g, "entity_offsets": g + 1, "relation_counts": g,
-              "relation_offsets": g * r + 1, "relation_arg_offsets": g * r + 1, "goal_complete": g,
-              "target_offsets": g + 1, "node_offsets": g + 1, "edge_offsets": g + 1}
-    out = {}
-    for key, value in d.items():
-        if isinstance(value, np.ndarray):
-            if key in graphs:
-                value = value[: graphs[key]]
-            if sizes is not None and key in VARIABLE:
-                value = value[: sizes[VARIABLE[key]]]
-            if sizes is not None and key == "node_label":
-                value = value[: sizes["entities"] + sizes["tuples"]]
-            if sizes is not None and key == "edge_label":
-                value = value[: 2 * sizes["args"]]
-            if sizes is not None and key == "edge_index":
-                value = value[:, : 2 * sizes["args"]]
-        out[key] = value
-    return out
-
-
-def assert_same(batch, expected):
-    a, b = arrays(batch), arrays(expected)
-    assert a.keys() == b.keys()
-    for key in a:
-        if isinstance(a[key], np.ndarray):
-            assert a[key].dtype == b[key].dtype, key
-            assert np.array_equal(a[key], b[key]), key
-        else:
-            assert a[key] == b[key], key
 
 
 def host(encoder, states, task_ids, goals=None, **kwargs):

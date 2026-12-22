@@ -9,12 +9,11 @@ import numpy as np
 import pytest
 
 from mymyr import encoding, rl
-from conftest import cuda_graph, no_host_waits, split_task, text_task
+from conftest import assert_same, cuda_graph, no_host_waits, split_task, text_task
 from test_encoding_device_actions import gpu, tensor, toggle_tasks
 from test_encoding_suites import constant_mask_inputs, definition_inputs, literal_mask_inputs, suite_definition
 from test_rl_table import sets  # noqa: F401
 from test_rl_task_suite import suite_batch, suite_of
-from test_rl_torch_obs import assert_same
 
 torch = pytest.importorskip("torch")
 

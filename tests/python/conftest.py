@@ -55,7 +55,8 @@ def split_task():
 
     if not hasattr(mymyr, "Domain"):
         pytest.skip("built without the PDDL front end")
-    domain = mymyr.Domain.from_string("""(define (domain split) (:requirements :strips :typing :disjunctive-preconditions)
+    domain = mymyr.Domain.from_string("""(define (domain split)
+      (:requirements :strips :typing :disjunctive-preconditions)
       (:types item) (:predicates (p ?x - item) (q ?x - item) (done ?x - item) (flag))
       (:action go :parameters (?x - item) :precondition (or (p ?x) (q ?x)) :effect (done ?x))
       (:action toggle :parameters () :precondition (and) :effect (flag)))""")
@@ -79,6 +80,52 @@ def walk(task, steps=20, seed=0, walks=2):
             s = rng.choice(succ)
             out.append(s)
     return out
+
+
+# the size that bounds each array of a batch whose entries have no fixed count per graph
+VARIABLE = {"entity_role": "entities", "entity_ref": "entities", "relation_args": "args", "target_entity": "targets",
+            "target_group": "targets", "numeric_values": "numeric"}
+
+
+def arrays(batch):
+    """A batch's scalars and arrays as NumPy, cut to its graphs and its sizes (capacity forms)."""
+    import numpy as np
+
+    d = batch.as_dict("numpy")
+    sizes = batch.sizes
+    g, r = d["num_graphs"], d["num_relations"]
+    graphs = {"task_ids": g, "num_objects": g, "entity_offsets": g + 1, "relation_counts": g,
+              "relation_offsets": g * r + 1, "relation_arg_offsets": g * r + 1, "goal_complete": g,
+              "target_offsets": g + 1, "node_offsets": g + 1, "edge_offsets": g + 1}
+    out = {}
+    for key, value in d.items():
+        if isinstance(value, np.ndarray):
+            if key in graphs:
+                value = value[: graphs[key]]
+            if sizes is not None and key in VARIABLE:
+                value = value[: sizes[VARIABLE[key]]]
+            if sizes is not None and key == "node_label":
+                value = value[: sizes["entities"] + sizes["tuples"]]
+            if sizes is not None and key == "edge_label":
+                value = value[: 2 * sizes["args"]]
+            if sizes is not None and key == "edge_index":
+                value = value[:, : 2 * sizes["args"]]
+        out[key] = value
+    return out
+
+
+def assert_same(batch, expected):
+    """Two batches have equal scalars and arrays, those of a capacity batch cut to its sizes."""
+    import numpy as np
+
+    a, b = arrays(batch), arrays(expected)
+    assert a.keys() == b.keys()
+    for key in a:
+        if isinstance(a[key], np.ndarray):
+            assert a[key].dtype == b[key].dtype, key
+            assert np.array_equal(a[key], b[key]), key
+        else:
+            assert a[key] == b[key], key
 
 
 @contextlib.contextmanager

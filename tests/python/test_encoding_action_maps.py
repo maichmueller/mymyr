@@ -10,7 +10,7 @@ import pytest
 
 import mymyr
 from mymyr import datasets, encoding, rl
-from conftest import ROOT, cuda_graph, split_task, text_task, walk
+from conftest import ROOT, assert_same, cuda_graph, split_task, text_task, walk
 from test_encoding_layers import same
 
 TASKS = ["gripper", "childsnack", "hiking", "split", "blocks", "logistics"]
@@ -386,13 +386,6 @@ def test_action_rows_name_the_row_of_every_target():
 # ------------------------------------------------------------------------------------------------ encode(actions=True)
 
 
-def same_batch(a, b):
-    """Equal scalars and arrays, those of a capacity batch cut to its sizes."""
-    from test_rl_torch_obs import assert_same
-
-    assert_same(a, b)
-
-
 def idle_task():
     """A task whose states have no-op successors, some of them nothing else."""
     from test_encoding_actions import ipc_task
@@ -403,20 +396,19 @@ def idle_task():
 @pytest.mark.parametrize("name", [*TASKS, "floortile"])
 @pytest.mark.parametrize("options", [{}, {"drop_noops": True}, {"witness_pruning": True}])
 def test_encoding_with_actions_equals_the_encoding_of_the_expansion(name, options):
-    pytest.importorskip("torch")
     task = idle_task() if name == "floortile" else task_of(name)
     rows = rows_of(task, steps=8)
     encoder = encoding.FlatRelationEncoder(task, target_sources=("action",))
     want = encoder.encode(rows, actions=rl.expand(task, rows, **options))
     got = encoder.encode(rows, actions=True, **options)
-    same_batch(got, want)
+    assert_same(got, want)
     states = walk(task, steps=8, walks=1, seed=3)
-    same_batch(encoder.encode(states, actions=True, **options), want)
-    same_batch(encoder.encode(states[0], actions=True, **options),
-               encoder.encode([states[0]], actions=rl.expand(task, [states[0]], **options)))
-    same_batch(encoder.encode(rows, actions=True, capacities=capacities(want), **options), want)
-    same_batch(encoder.encode(rows, actions=False), encoder.encode(rows))
-    same_batch(encoder.encode(rows, None, actions=None), encoder.encode(rows))
+    assert_same(encoder.encode(states, actions=True, **options), want)
+    assert_same(encoder.encode(states[0], actions=True, **options),
+                encoder.encode([states[0]], actions=rl.expand(task, [states[0]], **options)))
+    assert_same(encoder.encode(rows, actions=True, capacities=capacities(want), **options), want)
+    assert_same(encoder.encode(rows, actions=False), encoder.encode(rows))
+    assert_same(encoder.encode(rows, None, actions=None), encoder.encode(rows))
 
 
 def test_the_capacities_bound_the_expansion_on_the_host():
@@ -527,7 +519,7 @@ def test_capacities_may_be_numpy_integers(dev):
         batch = encoder.encode(given, actions=True, capacities=dict(caps, successors=successors))
         assert batch.sizes["capacity_overflow"] is overflow
         if not overflow:
-            same_batch(batch, want)
+            assert_same(batch, want)
     rt = pytest.importorskip("mymyr.rl.torch")
     env = rt.BatchedEnv(rl.TaskTable([task]), 2, device=device, seed=1, observation=encoder, obs_actions=True,
                         obs_capacities=dict(entities=np.int64(4096), args=np.int64(16384), targets=np.int64(1024),
@@ -575,7 +567,7 @@ def test_a_collate_function_lists_the_actions_of_its_options(dev, options):
     caps = capacities(want)
     for given in (None, caps, dict(caps, successors=int(expansion.generated))):
         loaded = datasets.EncodingCollate(encoder, actions=True, capacities=given, **options)(dataset)
-        same_batch(loaded.graphs, want)
+        assert_same(loaded.graphs, want)
         for column in ("parent", "schema", "binding"):
             got = getattr(loaded.actions, column)
             np.testing.assert_array_equal(got[:expansion.total].tolist(), getattr(expansion, column))
@@ -585,7 +577,7 @@ def test_a_collate_function_lists_the_actions_of_its_options(dev, options):
     suite = encoding.SuiteEncoder(rl.TaskTable([task]), target_sources=("action",))
     for given in (None, {0: caps}):
         loaded = datasets.EncodingCollate(suite, actions=True, capacities=given, **options)(dataset)
-        same_batch(loaded.graphs[0], want)
+        assert_same(loaded.graphs[0], want)
 
 
 @pytest.mark.parametrize("dev", ["cpu", "cuda"])
@@ -613,7 +605,7 @@ def test_a_collate_function_encodes_with_the_encode_of_a_subclass(dev):
             for caps in (None, capacities(want)):
                 calls.clear()
                 loaded = datasets.EncodingCollate(encoder, actions=actions, drop_noops=drop, capacities=caps)(dataset)
-                same_batch(loaded.graphs, want)
+                assert_same(loaded.graphs, want)
                 assert len(calls) == 1
                 assert calls[0] == given | ({"actions"} if actions else set()) | ({"capacities"} if caps else set()) | (
                     {"drop_noops"} if drop and dev == "cuda" else set())  # host rows are expanded before the call
@@ -706,7 +698,6 @@ def test_host_suite_maps_take_and_give_the_rows_of_the_call(framework):
 
 @pytest.mark.parametrize("options", [{"drop_noops": True}, {"witness_pruning": True}])
 def test_host_suites_list_the_actions_of_their_options(options):
-    pytest.importorskip("torch")
     suite, rows, ids = suite_case()
     encoder = encoding.SuiteEncoder(suite, target_sources=("goal", "action"))
     every, some = encoder.encode(rows, ids, actions=True), encoder.encode(rows, ids, actions=True, **options)
@@ -716,7 +707,7 @@ def test_host_suites_list_the_actions_of_their_options(options):
         want = rl.expand(suite.tables[d], part, local, **options)
         np.testing.assert_array_equal(some.expansions[d].schema, want.schema)
         np.testing.assert_array_equal(some.expansions[d].binding, want.binding)
-        same_batch(some[d], encoder.encoders[d].encode(part, local, actions=want))
+        assert_same(some[d], encoder.encoders[d].encode(part, local, actions=want))
     assert some.expansions[2].total < every.expansions[2].total  # hiking
 
 
@@ -823,7 +814,7 @@ def test_device_batches_with_actions_equal_the_host(name, layout, options):
         want = encoder.encode(rows[:count], actions=expansion)
         for caps in (None, capacities(want), dict(capacities(want), successors=int(expansion.generated) + 3)):
             batch = encoder.encode(words[:count], actions=True, capacities=caps, **options)
-            same_batch(batch, want)
+            assert_same(batch, want)
             loops = Loops(want, targets=caps and caps["targets"], args=caps and caps["args"])
             check(batch, loops, put=lambda x: torch.from_numpy(x).to(device), kind=torch.Tensor)
             kept = batch.action_rows
@@ -837,7 +828,7 @@ def test_device_batches_with_actions_equal_the_host(name, layout, options):
             assert (got[len(wanted):] == -1).all()
             # the batch's rows encode again as an expansion does
             again = encoder.encode(words[:count], actions=kept, capacities=caps and capacities(want))
-            same_batch(again, want)
+            assert_same(again, want)
             assert again.action_rows is None
 
 
@@ -858,7 +849,7 @@ def test_device_rows_enter_the_expansion_without_their_padding():
         given = {"exact": words[::2, :rows.shape[1]], "padded": words[::2], "own": to_device(torch, rows, device)}
         for name, chosen in given.items():
             for caps in (None, capacities(want)):
-                same_batch(encoder.encode(chosen, actions=True, capacities=caps), want)
+                assert_same(encoder.encode(chosen, actions=True, capacities=caps), want)
         assert action_states(encoder, given["own"], None).data_ptr() == given["own"].data_ptr()  # nothing to clear
 
 
@@ -959,7 +950,7 @@ def test_capacity_calls_return_before_the_device(drop):
             call()
         early, batch = returns_before_the_device(call)
         assert early, f"{name} waited for the device"
-        same_batch(batch, want)
+        assert_same(batch, want)
     values = torch.zeros(len(rows), dtype=torch.int64, device=device)
     for name, function in FIXED.items():
         expected = [x.clone() for x in leaves(function(batch, values))]
@@ -1006,7 +997,7 @@ def test_encoding_and_maps_replay_in_a_cuda_graph():
             graph.replay()
             stream.synchronize()
             want = encoder.encode(chosen, actions=True, drop_noops=True)
-            same_batch(batch, want)
+            assert_same(batch, want)
             loops = Loops(want, targets=caps["targets"], args=caps["args"])
             asked = np.full(n, start % 3)
             np.testing.assert_array_equal(out["action_indices"].cpu().numpy(), loops.indices)
@@ -1100,7 +1091,7 @@ def test_device_suite_maps_take_and_give_the_rows_of_the_call(capacity):
         result = encoder.encode(to_device(torch, rows, device), to_device(torch, ids, device), actions=True,
                                 capacities=caps if capacity else None, **options)
         for d in host:
-            same_batch(result[d], host[d])
+            assert_same(result[d], host[d])
             kept, wanted = result[d].action_rows, host.expansions[d]
             np.testing.assert_array_equal(kept.schema[:wanted.total].cpu().numpy(), wanted.schema)
             want = encoding.action_rows(host[d], wanted)
@@ -1124,7 +1115,7 @@ def test_device_rows_collate_with_the_labels_of_their_actions(capacity):
     dataset = datasets.StateRows(to_device(torch, rows, device), labels={"action": action})
     collate = datasets.EncodingCollate(encoder, actions=True, capacities=capacities(want) if capacity else None)
     loaded = collate(dataset)
-    same_batch(loaded.graphs, want)
+    assert_same(loaded.graphs, want)
     assert loaded.actions is loaded.graphs.action_rows
     slot = encoding.target_of_action(loaded.graphs, loaded.labels["action"])
     np.testing.assert_array_equal(encoding.action_of_target(loaded.graphs, slot).cpu().numpy(), action)

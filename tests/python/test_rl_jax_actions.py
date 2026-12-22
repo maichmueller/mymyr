@@ -14,7 +14,7 @@ import pytest
 
 import mymyr
 from mymyr import encoding, rl
-from conftest import ROOT, no_host_waits, text_task, walk
+from conftest import ROOT, assert_same, no_host_waits, text_task, walk
 from test_encoding_action_maps import TASKS, Loops, check, task_of
 from test_rl_table import mixed_batch, sets  # noqa: F401
 
@@ -567,8 +567,6 @@ def observed(encoder, table, obs, batch, rows, drop, witness=False, env_rows=Non
     if env_rows is not None:
         states, ids = np.ascontiguousarray(states[env_rows][:, : table.words]), local
     want = rl.expand(table, states, ids, hashes=True, noops=True, drop_noops=drop, witness_pruning=witness)
-    from test_rl_torch_obs import assert_same
-
     assert_same(batch, encoder.encode(states, ids, actions=want))
     total, n = int(want.total), len(states)
     np.testing.assert_array_equal(np.asarray(rows.offsets)[: n + 1], want.offsets)

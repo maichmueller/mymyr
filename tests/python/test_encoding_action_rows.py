@@ -11,9 +11,8 @@ import pytest
 import mymyr
 from mymyr import encoding, rl
 from mymyr.encoding import _call
-from conftest import cuda_graph, no_host_waits, text_task, walk
-from test_encoding_action_maps import (capacities, gpu, idle_task, rows_of, same_batch, suite_case, task_of,
-                                       to_device)
+from conftest import assert_same, cuda_graph, no_host_waits, text_task, walk
+from test_encoding_action_maps import capacities, gpu, idle_task, rows_of, suite_case, task_of, to_device
 
 OPTIONS = [{}, {"drop_noops": True}, {"witness_pruning": True}]
 LABELS = ("parent", "schema", "binding", "offsets", "noop", "index")
@@ -260,7 +259,7 @@ def test_a_compiled_observation_of_a_definition_holds_its_actions(dev, drop):
             want = encoder.encode(rows, actions=True, drop_noops=drop, capacities=caps,
                                   inputs={"previous": got.inputs["previous"].cpu().numpy().view(np.uint64).copy()})
             for step in (got, eager):
-                same_batch(step.obs, want)
+                assert_same(step.obs, want)
                 same_rows(rl.ActionRows(*(None if x is None else x.cpu() for x in step.actions))._replace(
                     noop=step.actions.noop.cpu() if drop else None),
                     rl.expand(task, rows, drop_noops=drop), drop, len(step.actions.parent))
@@ -326,16 +325,16 @@ def test_the_device_ring_holds_subgoal_layers_and_expansion_rows(name, options, 
             for states, layers, actions in inputs:
                 ring.append(states, subgoals=layers, actions=actions)
             batch = ring.flush(capacities=caps)
-        same_batch(batch, want)
+        assert_same(batch, want)
         assert len(ring) == 0 and int(ring.device_overflow) == 0
     # the labels of a bounded observation, with a status, are an expansion as well
     direct = encoder.encode(case.device_rows, actions=True, capacities=dict(caps, graphs=n, successors=1 << 12),
                             **options)
     ring.append(case.device_rows, subgoals=case.masks(), actions=direct.action_rows)
-    same_batch(ring.flush(capacities=caps), want)
+    assert_same(ring.flush(capacities=caps), want)
     # rows without layers have empty ones
     ring.append(case.device_rows, actions=direct.action_rows)
-    same_batch(ring.flush(capacities=caps), encoder.encode(case.rows, actions=True, **options))
+    assert_same(ring.flush(capacities=caps), encoder.encode(case.rows, actions=True, **options))
 
 
 def test_a_captured_ring_replays_layers_and_actions():
@@ -359,7 +358,7 @@ def test_a_captured_ring_replays_layers_and_actions():
     with torch.cuda.stream(stream):
         stream.wait_stream(torch.cuda.default_stream())
         ring = encoder.device_stream(n, subgoals=True, actions=1 << 11)
-        same_batch(step(), want)
+        assert_same(step(), want)
         graph = torch.cuda.CUDAGraph()
         with cuda_graph(graph, stream=stream):
             captured = step()
@@ -368,7 +367,7 @@ def test_a_captured_ring_replays_layers_and_actions():
             for x, y in zip(layers[:2], case.masks()[:2]):
                 x.copy_(y.flip(0) if flip else y)
             graph.replay()
-            same_batch(captured, wanted)
+            assert_same(captured, wanted)
     stream.synchronize()
 
 
@@ -386,7 +385,7 @@ def test_the_device_ring_reports_expansion_rows_it_cannot_hold():
     assert ring.flush(capacities=caps).sizes["capacity_overflow"]
     ring.clear()
     ring.append(case.device_rows[first], actions=case.expansion(first))
-    same_batch(ring.flush(capacities=caps), encoder.encode(case.rows[first], actions=True))
+    assert_same(ring.flush(capacities=caps), encoder.encode(case.rows[first], actions=True))
     # an expansion past its own capacity, then one of an invalid state
     ring = encoder.device_stream(n, actions=total)
     short = encoder.encode(case.device_rows, actions=True, capacities={**caps, "successors": total - 1}).action_rows
@@ -399,7 +398,7 @@ def test_the_device_ring_reports_expansion_rows_it_cannot_hold():
     sizes = ring.flush(capacities=caps).sizes
     assert sizes["invalid_input"] and not sizes["capacity_overflow"]
     ring.append(case.device_rows, actions=case.expansion())
-    same_batch(ring.flush(capacities=caps), want)
+    assert_same(ring.flush(capacities=caps), want)
 
 
 def test_the_device_ring_refuses_layers_and_actions_it_has_no_columns_for():

@@ -10,9 +10,9 @@ import numpy as np
 import pytest
 
 from mymyr import encoding, rl
-from conftest import no_host_waits, text_task
+from conftest import assert_same, no_host_waits, text_task
 from test_rl_table import sets  # noqa: F401
-from test_rl_torch_obs import CAPS, assert_same
+from test_rl_torch_obs import CAPS
 
 jax = pytest.importorskip("jax")
 jnp = pytest.importorskip("jax.numpy")
