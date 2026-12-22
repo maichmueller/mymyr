@@ -7,7 +7,8 @@
 - the sources: no blocking CUDA function outside of cuda/src/waits.cpp, no unannounced wait in mymyr's Python code
   (these run without a GPU).
 
-    env CUDA_VISIBLE_DEVICES=0 .venv-rl/bin/python -m pytest tests/python/test_cuda_sync.py
+    env CUDA_VISIBLE_DEVICES=0 JAX_PLATFORMS=cuda,cpu XLA_PYTHON_CLIENT_PREALLOCATE=false \\
+        .venv-rl/bin/python -m pytest tests/python/test_cuda_sync.py
 """
 
 import ast
@@ -179,6 +180,16 @@ class Case:
         self.rows = torch.as_tensor(self.host.view(np.int64)).to(self.device)
         self.ids = torch.zeros(4, dtype=torch.int32, device=self.device)
         self.states = [self.task.initial_state]
+
+    def jax(self, array):
+        """The values of ``array`` as a JAX array on the GPU (uint32 halves for words)."""
+        jax = pytest.importorskip("jax")
+        try:
+            device = jax.devices("gpu")[0]
+        except RuntimeError:
+            pytest.skip("JAX sees no GPU (set JAX_PLATFORMS=cuda,cpu)")
+        array = np.asarray(array.cpu() if hasattr(array, "cpu") else array)
+        return jax.device_put(array.view(np.uint32) if array.dtype.itemsize == 8 else array, device)
 
 
 @pytest.fixture(scope="module")
@@ -459,6 +470,31 @@ def test_the_fast_path_does_not_wait(case):
                 env.is_goal()
                 env.encode_observation()
         env.check_errors()
+
+
+@pytest.mark.parametrize("custom", [False, True])
+def test_eager_jax_capacity_calls_do_not_wait(case, custom):
+    words, ids = case.jax(case.host), case.jax(case.ids)
+    import jax
+    import mymyr.encoding.jax as ej
+
+    options = {}
+    if custom:
+        spec = encoding.EncodingSpec()
+        hand = spec.state.facts("free", arity=1)
+        spec.relation("free_now", each=hand, slots=hand.objects)
+        options = dict(spec=spec)
+    e = encoder(case, **options)
+    capacities = dict(BATCH_CAPS)
+    ej.encode(e, words, ids, capacities=capacities)
+    with no_host_waits():
+        batch = ej.encode(e, words, ids, capacities=capacities)
+    jitted = jax.jit(lambda w, i: ej.encode(e, w, i, capacities=capacities))(words, ids)
+    cpu = jax.devices("cpu")[0]
+    on_cpu = ej.encode(e, jax.device_put(words, cpu), jax.device_put(ids, cpu), capacities=capacities)
+    for x, y, z in zip(*(jax.tree_util.tree_leaves(b) for b in (batch, jitted, on_cpu)), strict=True):
+        np.testing.assert_array_equal(np.asarray(x), np.asarray(y))
+        np.testing.assert_array_equal(np.asarray(x), np.asarray(z))
 
 
 def test_a_captured_rollout_replays_without_a_wait(case):
