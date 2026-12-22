@@ -8,7 +8,8 @@ import numpy as np
 
 from mymyr.encoding._suite import SuiteBatch
 
-__all__ = ["entity_counts", "tuple_counts", "entity_graph", "entity_roles", "object_mask", "object_entities"]
+__all__ = ["entity_counts", "tuple_counts", "entity_graph", "entity_roles", "object_mask", "object_entities",
+           "target_tuples", "tuple_graph", "tuple_relation"]
 
 
 def _namespace(array: Any) -> Any:
@@ -59,6 +60,33 @@ def _entities(batch: Any, offsets: Any) -> Any:
         # A host batch retains its offsets on the host even when it exports to another framework.
         extent = int(batch.as_dict("numpy")["entity_offsets"][-1])
     return _arange(offsets, extent)
+
+
+def _tuples(batch: Any, offsets: Any) -> Any:
+    """The tuple indices 0, 1, ...: up to the last tuple of a host batch. Of a device or JAX batch up to a bound that
+    the shapes give without a wait: a tuple per argument, and one per graph for each relation without arguments."""
+    if hasattr(batch, "device_graphs"):
+        nullary = sum(1 for arity in batch.schema.relation_arities if arity == 0)
+        return _arange(offsets, batch.relation_args.shape[0] + nullary * batch.num_objects.shape[0])
+    return _arange(offsets, int(batch.as_dict("numpy")["relation_offsets"][-1]))
+
+
+def _cells(batch: Any) -> tuple[Any, Any, Any, Any]:
+    """Per tuple index whether a tuple has it, the segment of its cell and its place among the cell's tuples (both 0 for
+    an index without a tuple), and the live graphs of the batch."""
+    if "relations" not in batch.schema.options["outputs"]:
+        raise ValueError("mymyr: encoding: the batch stores no relation arrays (outputs=('simple',))")
+    offsets = _array(batch, "relation_offsets")
+    xp = _namespace(offsets)
+    ids = _tuples(batch, offsets)
+    live = _graphs(batch, _array(batch, "entity_offsets"))
+    # the offsets past the live graphs are 0; closed at the last live one they skip in the search
+    last = live * batch.num_relations
+    end = offsets[last] if isinstance(last, int) else xp.take(offsets, last)
+    closed = xp.where(_arange(offsets, offsets.shape[0]) <= last, offsets, end)
+    used = ids < end
+    cell = xp.where(used, _cast(xp.searchsorted(closed, ids, side="right"), offsets.dtype) - 1, 0)
+    return used, cell, xp.where(used, ids - offsets[cell], 0), live
 
 
 def entity_counts(batch: Any) -> Any:
@@ -165,3 +193,86 @@ def object_entities(batch: Any) -> Any:
         return {domain: object_entities(part) for domain, part in batch.items()}
     offsets = _array(batch, "entity_offsets")
     return _entities(batch, offsets)[object_mask(batch)]
+
+
+def tuple_relation(batch: Any) -> Any:
+    """The relation id of each tuple, index dtype ``[T]``, in the order of the batch's tuples.
+
+    T is the number of tuples of a host batch. For a device or JAX batch it is the extent of ``relation_args`` plus that
+    of ``num_objects`` times the relations without arguments, which no batch of those shapes exceeds; an index without a
+    tuple has relation 0. Shared static blocks are separate. Supports JAX JIT and CUDA graph capture without
+    device-to-host reads. A SuiteBatch gives a dict by domain.
+    """
+    if isinstance(batch, SuiteBatch):
+        return {domain: tuple_relation(part) for domain, part in batch.items()}
+    used, cell, _, live = _cells(batch)
+    if batch.schema.options["layout"] == "relation":
+        relation = cell // (max(live, 1) if isinstance(live, int) else live.clip(1))
+    else:
+        relation = cell % max(batch.num_relations, 1)
+    return _cast(_namespace(cell).where(used, relation, 0), cell.dtype)
+
+
+def tuple_graph(batch: Any) -> Any:
+    """The graph of each tuple, index dtype ``[T]``, suitable for pooling; T as in ``tuple_relation``.
+
+    An index without a tuple maps to the last live graph (or -1 with no live graphs). Supports JAX JIT and CUDA graph
+    capture without device-to-host reads. A SuiteBatch gives a dict by domain, with graph ids local to each domain's
+    batch.
+    """
+    if isinstance(batch, SuiteBatch):
+        return {domain: tuple_graph(part) for domain, part in batch.items()}
+    used, cell, _, live = _cells(batch)
+    if batch.schema.options["layout"] == "relation":
+        graph = cell % (max(live, 1) if isinstance(live, int) else live.clip(1))
+    else:
+        graph = cell // max(batch.num_relations, 1)
+    return _cast(_namespace(cell).where(used, graph, live - 1), cell.dtype)
+
+
+def target_tuples(batch: Any) -> Any:
+    """The tuple of each target, index dtype ``[targets]``: the goal, subgoal, action or history tuple that the target
+    entity stands for, which is the one whose first argument it is. -1 past the live targets.
+
+    Raises ``ValueError`` for a schema without targets, and for horizon batches, whose targets are the states. Supports
+    JAX JIT and CUDA graph capture without device-to-host reads. A SuiteBatch gives a dict by domain, with tuple indices
+    local to each domain's batch.
+    """
+    if isinstance(batch, SuiteBatch):
+        return {domain: target_tuples(part) for domain, part in batch.items()}
+    schema = batch.schema
+    if schema.options["horizon_mode"] is not None:
+        raise ValueError("mymyr: encoding: the targets of a horizon batch are its states, which are no tuples")
+    roles = sorted({role for name, (role, _) in zip(schema.target_group_names, schema.target_group_roles, strict=True)
+                    if name != "state"})
+    if not hasattr(batch, "target_entity"):
+        raise ValueError("mymyr: encoding: the batch has no targets (target_sources)")
+    used, cell, place, _ = _cells(batch)
+    targets, args = _array(batch, "target_entity"), _array(batch, "relation_args")
+    xp = _namespace(targets)
+    index = _arange(targets, targets.shape[0])
+    if args.shape[0] == 0 or targets.shape[0] == 0:
+        return index * 0 - 1
+    offsets, arg_offsets = _array(batch, "relation_offsets"), _array(batch, "relation_arg_offsets")
+    entity_role = _array(batch, "entity_role")
+    entities = entity_role.shape[0]
+    after = xp.where(used, cell + 1, 0)  # a batch without graphs has no second offset
+    arity = (arg_offsets[after] - arg_offsets[cell]) // xp.where(used, offsets[after] - offsets[cell], 1)
+    used = used & (arity > 0)
+    first = args[xp.where(used, arg_offsets[cell] + place * arity, 0)]
+    first = xp.where(used, first, 0)
+    role = entity_role[first]
+    leads = role == roles[0]
+    for other in roles[1:]:
+        leads = leads | (role == other)
+    # one more entry takes the tuples that no target leads
+    slot = xp.where(used & leads, first, entities)
+    tuples = _arange(targets, slot.shape[0])
+    owner = _arange(targets, entities + 1) * 0 - 1
+    if hasattr(owner, "at"):
+        owner = owner.at[slot].set(tuples)
+    else:
+        owner[slot] = tuples
+    target_offsets = _array(batch, "target_offsets")
+    live = index < _end(batch, target_offsets)
+    return _cast(xp.where(live, owner[xp.where(live, targets, 0)], -1), targets.dtype)

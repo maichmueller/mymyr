@@ -100,7 +100,17 @@ from mymyr.encoding._literals import (
     literal_slots,
     subgoal_masks,
 )
-from mymyr.encoding._metadata import entity_counts, entity_graph, entity_roles, object_entities, object_mask, tuple_counts
+from mymyr.encoding._metadata import (
+    entity_counts,
+    entity_graph,
+    entity_roles,
+    object_entities,
+    object_mask,
+    target_tuples,
+    tuple_counts,
+    tuple_graph,
+    tuple_relation,
+)
 from mymyr.encoding._names import GraphDescription
 from mymyr.encoding._record import schema_from_dict, schema_to_dict
 from mymyr.encoding._spec import (
@@ -210,7 +220,10 @@ __all__ = [
     "schema_from_dict",
     "schema_to_dict",
     "subgoal_masks",
+    "target_tuples",
     "tuple_counts",
+    "tuple_graph",
+    "tuple_relation",
 ]
 
 

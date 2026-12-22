@@ -283,18 +283,22 @@ each domain's batch. They compute arrays on request and add nothing to `as_dict(
 | `entity_roles(batch)` | `[E]`, uint8 | stored roles, or the implicit object and auxiliary roles |
 | `object_mask(batch)` | `[E]`, bool | whether each entity is an object |
 | `object_entities(batch)` | `[sum(num_objects)]`, I | batch-global object entity ids, graph after graph |
+| `tuple_graph(batch)` | `[T]`, I | the graph of each tuple, in either layout |
+| `tuple_relation(batch)` | `[T]`, I | the relation id of each tuple |
+| `target_tuples(batch)` | `[N]`, I | the tuple that each entry of `target_entity` stands for: a goal literal, subgoal, action or history tuple |
 
 ```python
-from mymyr.encoding import entity_counts, entity_graph, object_entities, object_mask
+from mymyr.encoding import entity_counts, entity_graph, object_entities, object_mask, tuple_graph, tuple_relation
 
 sizes = entity_counts(batch)
 pooling_index = entity_graph(batch)
 objects = object_entities(batch)  # graph g contributes num_objects[g] ids
 is_object = object_mask(batch)
+relation, graph = tuple_relation(batch), tuple_graph(batch)  # the cell of each tuple
 ```
 
-The first five helpers support `jax.jit` and CUDA graph capture without reading device values on the host. Their
-shapes include capacity: per-graph entries past the live graph count are zero; unused entity entries point to
+All helpers but `object_entities` support `jax.jit` and CUDA graph capture without reading device values on the host.
+Their shapes include capacity: per-graph entries past the live graph count are zero; unused entity entries point to
 the last live graph (live count − 1, or -1 with no live graphs), with role 0 and object mask False. `E` is the stored entity
 extent, or the scalar entity capacity retained by a device/JAX batch with implicit arrays. Host batches with
 implicit arrays have no entity capacity storage, so their per-entity results cover only the live entities.
@@ -302,6 +306,13 @@ When wrapping the raw torch op's outputs with `DeviceFlatBatch.from_arrays`, sup
 arrays are implicit and per-entity helpers will be used. `object_entities` has a data-dependent result length:
 it cannot run under `jax.jit` or CUDA graph capture, and selecting objects on CUDA waits to allocate the result.
 Use `object_mask` inside compiled or captured computations.
+
+The tuple indices of `tuple_graph`, `tuple_relation` and `target_tuples` count the batch's tuples in its order, whatever
+the layout and with or without the counts. `T` is the number of tuples of a host batch. For a device or JAX batch it is
+a bound that the shapes give: the extent of `relation_args`, and that of `num_objects` for every relation without
+arguments. An index without a tuple has relation 0 and the last live graph, and a target past the live ones the tuple
+-1. The tuples of [shared static blocks](#shared-statics) have no index. `target_tuples` raises `ValueError` for a
+batch without targets and for a horizon batch, whose targets are states.
 
 Per-graph object sizes are already `batch.num_objects`; the source of each relation is `batch.schema.relation_lanes`
 ([Lanes](#lanes)).

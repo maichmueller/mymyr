@@ -190,6 +190,249 @@ def test_host_streams_and_suites(case, layout):
     assert result.nbytes_by_array == sizes
 
 
+# ------------------------------------------------------------------------------------------------ tuples
+
+TUPLE_HELPERS = (encoding.tuple_relation, encoding.tuple_graph, encoding.target_tuples)
+LANES = {"goal": "goal", "subgoal": "goal", "action": "action", "history": "history"}
+
+
+def expected_tuples(batch, *, tuples=None, targets=None):
+    """The relation and graph of each tuple and the tuple of each target, read tuple by tuple from the host arrays and
+    padded to the extents of a capacity batch."""
+    schema, G, R = batch.schema, batch.num_graphs, batch.num_relations
+    index = batch.relation_offsets.dtype
+    live = int(batch.relation_offsets[G * R])
+    relation = np.zeros(live if tuples is None else tuples, index)
+    graph = np.full(len(relation), G - 1, index)
+    leads = {}
+    for segment in range(G * R):
+        r, g = divmod(segment, G) if schema.options["layout"] == "relation" else (segment % R, segment // R)
+        first, last = map(int, batch.relation_offsets[segment:segment + 2])
+        relation[first:last], graph[first:last] = r, g
+        arity = schema.relation_arities[r]
+        for i in range(last - first if arity else 0):
+            lead = int(batch.relation_args[int(batch.relation_arg_offsets[segment]) + i * arity])
+            leads.setdefault((schema.relation_lanes[r], lead), []).append(first + i)
+    live_targets = int(batch.target_offsets[G])
+    target = np.full(live_targets if targets is None else targets, -1, index)
+    for k in range(live_targets):
+        lane = LANES[schema.target_group_names[batch.target_group[k]]]
+        target[k], = leads[lane, int(batch.target_entity[k])]
+    return relation, graph, target
+
+
+def assert_tuples(values, reference):
+    for helper, value, wanted in zip(TUPLE_HELPERS, values, reference, strict=True):
+        if type(value).__module__.split(".")[0] == "torch":
+            value = value.cpu().numpy()
+        value = np.asarray(value)
+        assert value.dtype == wanted.dtype, helper.__name__
+        np.testing.assert_array_equal(value, wanted, err_msg=helper.__name__)
+
+
+def tuple_encoder(task, layout, index="int32", **options):
+    return encoding.FlatRelationEncoder(task, layout=layout, index_dtype=index, include_actions=True,
+                                        target_sources=("goal", "action"), **options)
+
+
+def tuple_capacities(batch, extra=0):
+    nullary = sum(arity == 0 for arity in batch.schema.relation_arities)
+    caps = capacities(batch, graphs=batch.num_graphs + extra)
+    return caps, caps["args"] + nullary * caps["graphs"]
+
+
+@pytest.mark.parametrize("layout", ["graph", "relation"])
+@pytest.mark.parametrize("nullary", ["auxiliary", "arity0"])
+@pytest.mark.parametrize("index", ["int32", "int64"])
+def test_tuples_and_targets_of_host_batches(case, layout, nullary, index):
+    task, rows = case
+    encoder = tuple_encoder(task, layout, index, nullary=nullary, emit_counts=False)
+    for selected in (rows[:0], rows[:1], rows):
+        actions = rl.expand(task, selected, np.zeros(len(selected), np.int32))
+        batch = encoder.encode(selected, actions=actions)
+        reference = expected_tuples(batch)
+        assert len(selected) == 0 or len(set(np.asarray(batch.target_group).tolist())) == 2
+        assert_tuples([helper(batch) for helper in TUPLE_HELPERS], reference)
+        caps, _ = tuple_capacities(batch, extra=2)
+        padded = encoder.encode(selected, actions=actions, capacities=caps)
+        wanted = expected_tuples(padded, targets=caps["targets"])
+        np.testing.assert_array_equal(wanted[2][: len(reference[2])], reference[2])
+        assert (wanted[2][len(reference[2]):] == -1).all()
+        assert_tuples([helper(padded) for helper in TUPLE_HELPERS], wanted)
+
+
+@pytest.mark.parametrize("layout", ["graph", "relation"])
+def test_targets_of_subgoals_and_history(case, layout):
+    task, rows = case
+    encoder = encoding.FlatRelationEncoder(task, layout=layout, max_goal_level=2, history=True,
+                                           target_sources=("goal", "subgoal", "history"))
+    literals = [f"({atom.predicate.name} {' '.join(o.name for o in atom.objects)})"
+                for atom in task.initial_state.atoms()]
+    subgoals = encoding.subgoal_masks(encoder, [[literals[:2], literals[1:2]] for _ in rows])
+    history = encoding.history_masks(encoder, [[(-1, literals[:1]), (0, literals[1:3])][:k] for k in range(len(rows))])
+    batch = encoder.encode(rows, subgoals=subgoals, history=history)
+    groups = {encoder.schema.target_group_names[g] for g in np.asarray(batch.target_group).tolist()}
+    assert groups == {"goal", "subgoal", "history"}
+    assert_tuples([helper(batch) for helper in TUPLE_HELPERS], expected_tuples(batch))
+
+
+def test_tuple_helpers_refuse_batches_without_tuples_or_targets(case):
+    task, rows = case
+    simple = encoding.SimpleEncoder(task, include_actions=False).encode(rows)
+    for helper in TUPLE_HELPERS[:2]:
+        with pytest.raises(ValueError, match="^mymyr: encoding: the batch stores no relation arrays"):
+            helper(simple)
+    with pytest.raises(ValueError, match="^mymyr: encoding: the batch has no targets"):
+        encoding.target_tuples(encoder_of(task, "graph", implicit=True).encode(rows))
+    from horizon_support import expand_horizons
+    horizon = encoding.FlatHorizonEncoder(task, horizon_mode="full").encode(expand_horizons(task, rows))
+    with pytest.raises(ValueError, match="^mymyr: encoding: the targets of a horizon batch are its states"):
+        encoding.target_tuples(horizon)
+    assert len(encoding.tuple_graph(horizon)) == int(horizon.relation_offsets[-1])
+
+
+def test_tuple_helpers_of_suites(case):
+    task, _ = case
+    other = text_task("gripper__prob05")
+    suite = rl.TaskSuite([rl.TaskTable([task]), rl.TaskTable([other])])
+    encoder = encoding.SuiteEncoder(suite, include_actions=True, target_sources=("goal", "action"))
+    batch = encoder.encode(np.asarray(suite.initial_states()), np.arange(2, dtype=np.int32), actions=True)
+    for helper in TUPLE_HELPERS:
+        values = helper(batch)
+        assert set(values) == {0, 1}
+        for domain, part in batch.items():
+            np.testing.assert_array_equal(values[domain], helper(part))
+
+
+@pytest.mark.parametrize("framework", ["torch", "jax", "dlpack"])
+def test_tuple_helpers_use_the_export_framework(case, framework):
+    if framework != "dlpack":
+        pytest.importorskip(framework)
+    task, rows = case
+    encoder = tuple_encoder(task, "relation")
+    actions = rl.expand(task, rows, np.zeros(len(rows), np.int32))
+    reference, batch = (encoder.encode(rows, actions=actions, framework=f) for f in ("numpy", framework))
+    values = [helper(batch) for helper in TUPLE_HELPERS]
+    kind = {"torch": "torch", "jax": "jax", "dlpack": "numpy"}[framework]
+    assert all(type(value).__module__.split(".")[0].removesuffix("lib") == kind for value in values)
+    assert_tuples(values, expected_tuples(reference))
+
+
+class PaddedBatch:
+    """The arrays of a host batch in the shapes of a device batch, in host memory: ``graphs`` graphs and room in every
+    other array, with zeros past the live entries."""
+
+    def __init__(self, batch, graphs, framework):
+        live, relations, index = batch.num_graphs, batch.num_relations, batch.entity_offsets.dtype
+        extents = {"entity_offsets": graphs + 1, "num_objects": graphs, "target_offsets": graphs + 1,
+                   "relation_offsets": graphs * relations + 1, "relation_arg_offsets": graphs * relations + 1,
+                   "relation_args": len(batch.relation_args) + 11, "entity_role": len(batch.entity_role) + 7,
+                   "target_entity": len(batch.target_entity) + 3}
+        arrays = {"device_graphs": np.array([live], np.int64)}
+        for name, extent in extents.items():
+            source = getattr(batch, name)
+            arrays[name] = np.zeros(extent, source.dtype)
+            arrays[name][: len(source)] = source
+        if framework == "torch":
+            import torch
+            arrays = {name: torch.from_numpy(array) for name, array in arrays.items()}
+        self.__dict__.update(arrays, schema=batch.schema, num_relations=relations, implicit_entities=False)
+
+
+@pytest.mark.parametrize("layout", ["graph", "relation"])
+@pytest.mark.parametrize("nullary", ["auxiliary", "arity0"])
+@pytest.mark.parametrize("index", ["int32", "int64"])
+@pytest.mark.parametrize("framework", ["numpy", "torch"])
+def test_tuple_helpers_of_device_shapes(case, layout, nullary, index, framework):
+    if framework == "torch":
+        pytest.importorskip("torch")
+    task, rows = case
+    encoder = encoding.FlatRelationEncoder(task, layout=layout, index_dtype=index, nullary=nullary,
+                                           include_actions=False, target_sources=("goal",))
+    nullaries = sum(arity == 0 for arity in encoder.schema.relation_arities)
+    assert (nullaries > 0) == (nullary == "arity0")
+    for live in (0, 1, len(rows)):
+        reference = encoder.encode(rows[:live])
+        for graphs in (live, live + 2):
+            batch = PaddedBatch(reference, graphs, framework)
+            wanted = expected_tuples(reference, tuples=len(batch.relation_args) + nullaries * graphs,
+                                     targets=len(batch.target_entity))
+            assert_tuples([helper(batch) for helper in TUPLE_HELPERS], wanted)
+
+
+@pytest.mark.parametrize("layout", ["graph", "relation"])
+@pytest.mark.parametrize("nullary", ["auxiliary", "arity0"])
+@pytest.mark.parametrize("index", ["int32", "int64"])
+def test_tuple_helpers_of_device_batches(case, layout, nullary, index):
+    torch = gpu()
+    torch.cuda.set_per_process_memory_fraction(0.1, 0)
+    task, rows = case
+    encoder = encoding.FlatRelationEncoder(task, layout=layout, index_dtype=index, nullary=nullary,
+                                           include_actions=False, target_sources=("goal",))
+    device_rows = torch.from_numpy(rows.view(np.int64)).to("cuda:0")
+    for live in (0, 1, len(rows)):
+        reference = encoder.encode(rows[:live])
+        for caps in (None, tuple_capacities(reference, extra=1)[0]):
+            batch = encoder.encode(device_rows[:live], capacities=caps)  # its graph extent is that of the rows
+            nullaries = sum(arity == 0 for arity in encoder.schema.relation_arities)
+            tuples = batch.relation_args.shape[0] + nullaries * live
+            assert_tuples([helper(batch) for helper in TUPLE_HELPERS],
+                          expected_tuples(reference, tuples=tuples, targets=batch.target_entity.shape[0]))
+    # captured, with the rows of a ring
+    reference = encoder.encode(rows)
+    caps, tuples = tuple_capacities(reference, extra=1)
+    stream = torch.cuda.Stream(0)
+    stream.wait_stream(torch.cuda.current_stream(0))
+    with torch.cuda.stream(stream):
+        ring = encoder.device_stream(caps["graphs"], device=0)
+        ring.append(device_rows[:1])
+        for helper in TUPLE_HELPERS:
+            helper(ring.flush(capacities=caps))
+        capture = torch.cuda.CUDAGraph()
+        with cuda_graph(capture, stream=stream):
+            batch = ring.flush(capacities=caps)
+            values = [helper(batch) for helper in TUPLE_HELPERS]
+        for live in (0, 1, len(rows)):
+            if live:
+                ring.append(device_rows[:live])
+            capture.replay()
+            stream.synchronize()
+            assert_tuples(values, expected_tuples(encoder.encode(rows[:live]), tuples=tuples, targets=caps["targets"]))
+    stream.synchronize()
+
+
+@pytest.mark.parametrize("layout", ["graph", "relation"])
+@pytest.mark.parametrize("nullary", ["auxiliary", "arity0"])
+def test_tuple_helpers_under_jit(case, layout, nullary):
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    from mymyr._core import _rl_jax
+    if not _rl_jax.has_ffi():
+        pytest.skip("mymyr was built without the XLA FFI headers")
+    from mymyr.encoding import jax as ej
+    task, rows = case
+    encoder = encoding.FlatRelationEncoder(task, layout=layout, nullary=nullary, include_actions=False,
+                                           target_sources=("goal",))
+    caps, tuples = tuple_capacities(encoder.encode(rows))
+    words = jnp.asarray(rows.view(np.uint32))
+
+    @jax.jit
+    def encode(words, live):
+        batch = ej.encode(encoder, words, capacities=caps, live=live)
+        return tuple(helper(batch) for helper in TUPLE_HELPERS)
+
+    try:
+        for live in (0, 1, len(rows)):
+            assert_tuples(encode(words, jnp.int32(live)),
+                          expected_tuples(encoder.encode(rows[:live]), tuples=tuples, targets=caps["targets"]))
+    finally:
+        ej.unregister(encoder)
+        jax.clear_caches()
+
+
+# ------------------------------------------------------------------------------------------------ frameworks
+
+
 @pytest.mark.parametrize("framework", ["torch", "jax", "dlpack"])
 @pytest.mark.parametrize("implicit", [False, True])
 def test_host_batch_uses_its_export_framework(case, framework, implicit):
