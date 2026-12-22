@@ -118,7 +118,7 @@ struct Outputs
     u64* entity = nullptr;
     u64* tuple = nullptr;
     i32* round = nullptr;
-    u64 graphs = 0, entities = 0, tuples = 0;
+    u64 graphs = 0, entities = 0, tuples = 0;  // the extents of a row
 };
 
 /// refine and stable at k = 2 and 3 (wl_tuples.cpp). What they do not write is 0 before the call.

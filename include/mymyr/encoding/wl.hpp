@@ -769,9 +769,10 @@ private:
 struct BatchArrays
 {
     IndexType index = IndexType::I32;
-    u64 graphs = 0;
-    u64 entities = 0;  // the extent of the entity arrays: the entities, or their capacity
-    u64 tuples = 0;    // the tuples of the graphs, the static blocks not counted
+    u64 graphs = 0;        // the graphs of the batch
+    u64 graph_extent = 0;  // the extent of the arrays over graphs: the graphs, or their capacity
+    u64 entities = 0;      // the extent of the arrays over entities, likewise
+    u64 tuples = 0;        // the tuples of the graphs, the static blocks not counted
     BatchView<i32> narrow;
     BatchView<i64> wide;
     std::shared_ptr<const void> owned;  // what the views read that the bundle does not have
@@ -797,16 +798,16 @@ struct Limits
     return static_cast<u32>(std::min<u64>(threads, std::max<u64>(1, useful)));
 }
 
-/// The colours after 0, 1, .., rounds rounds of level k from the labels, of the G = batch.graphs graphs, E =
-/// batch.entities entities and T = batch.tuples tuples. A null pointer is not written. Throws std::invalid_argument for
-/// a level other than 1, 2 and 3, Neighbors::Set or a relation of more than 256 places above level 1, and a graph of
-/// more entities than the limit there.
+/// The colours after 0, 1, .., rounds rounds of level k from the labels, of the G = batch.graph_extent graphs, E =
+/// batch.entities entities and T = batch.tuples tuples; 0 for unused capacity. A null pointer is not written. Throws
+/// std::invalid_argument for a level other than 1, 2 and 3, Neighbors::Set or a relation of more than 256 places above
+/// level 1, and a graph of more entities than the limit there.
 void refine(const Rule& rule, const BatchArrays& batch, ThreadPool& pool, u32 k, u32 rounds, const Limits& limits,
             u64* graph /* [rounds + 1, G] */, u64* entity /* [rounds + 1, E] */, u64* tuple /* [rounds + 1, T] */);
 
 /// The stable colours of level k, and for level 1 the first round with the final classes of each graph. `graphs` says
-/// of each graph whether it is asked for (empty: all are); the others have the colours 0 and the round -1. Only graphs
-/// that are not settled below level k count for the limit of the entities.
+/// of each of the batch.graphs graphs whether it is asked for (empty: all are); the others and unused capacity have the
+/// colours 0 and the round -1. Only graphs that are not settled below level k count for the limit of the entities.
 void stable(const Rule& rule, const BatchArrays& batch, ThreadPool& pool, u32 k, const Limits& limits,
             std::span<const u8> graphs, u64* graph /* [G] */, u64* entity /* [E] */, u64* tuple /* [T] */,
             i32* round /* [G] */);

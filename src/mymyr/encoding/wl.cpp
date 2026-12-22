@@ -326,6 +326,7 @@ BatchArrays BatchArrays::of(const rl::ArrayBundle& arrays, const EncodingSchema&
     const auto data = [&](std::string_view name) { return arrays.data(info(name)); };
     out.index = schema.options().index;
     out.graphs = static_cast<u64>(arrays.scalar("num_graphs"));
+    out.graph_extent = info("num_objects").elements();
     const auto fill = [&]<class I>(BatchView<I>& v)
     {
         const auto indices = [&](std::string_view name) { return static_cast<const I*>(data(name)); };
@@ -410,18 +411,19 @@ namespace
 void clear(const Rule& rule, const BatchArrays& batch, u64 rows, bool all, const Outputs& out)
 {
     const RuleView& r = rule.view();
-    const u64 live = all ? 0
-                         : with_view(batch, [](const auto& v) { return static_cast<u64>(v.entity_offsets[v.graphs]); });
-    if (out.entity)
-        for (u64 row = 0; row < rows; ++row)
-            std::fill(out.entity + row * out.entities + live, out.entity + (row + 1) * out.entities, u64{0});
+    const auto rest = [&](u64* colors, u64 live, u64 extent)
+    {
+        for (u64 row = 0; colors && row < rows; ++row)
+            std::fill(colors + row * extent + (all ? 0 : live), colors + (row + 1) * extent, u64{0});
+    };
+    rest(out.graph, batch.graphs, out.graphs);
+    rest(out.entity, with_view(batch, [](const auto& v) { return static_cast<u64>(v.entity_offsets[v.graphs]); }),
+         out.entities);
     if (out.tuple && (all || std::ranges::any_of(std::span(r.flags, r.relations),
                                                  [](u8 flags) { return (flags & k_relation_used) == 0; })))
         std::fill(out.tuple, out.tuple + rows * out.tuples, u64{0});
-    if (all && out.graph)
-        std::fill(out.graph, out.graph + rows * out.graphs, u64{0});
-    if (all && out.round)
-        std::fill(out.round, out.round + out.graphs, -1);
+    if (out.round)
+        std::fill(out.round + (all ? 0 : batch.graphs), out.round + out.graphs, -1);
 }
 
 /// `f(view, scratch, g)` for the graphs of the batch on the pool, each member with a scratch of its own.
@@ -492,7 +494,7 @@ void refine(const Rule& rule, const BatchArrays& batch, ThreadPool& pool, u32 k,
         invalid("rounds must be at most 2^30, got " + std::to_string(rounds));
     if (limits.max_rounds)
         invalid("max_rounds is for the stable colours, a refinement runs all its rounds");
-    const Outputs out{graph, entity, tuple, nullptr, batch.graphs, batch.entities, batch.tuples};
+    const Outputs out{graph, entity, tuple, nullptr, batch.graph_extent, batch.entities, batch.tuples};
     clear(rule, batch, u64{rounds} + 1, k > 1, out);
     if (k > 1)
         return host::refine_tuples(rule, batch, pool, k, rounds, limits.max_entities, out);
@@ -516,7 +518,7 @@ void stable(const Rule& rule, const BatchArrays& batch, ThreadPool& pool, u32 k,
     if (!graphs.empty() && graphs.size() != batch.graphs)
         invalid("the graphs asked for are " + std::to_string(graphs.size()) + " flags for " +
                 std::to_string(batch.graphs) + " graphs");
-    const Outputs out{graph, entity, tuple, round, batch.graphs, batch.entities, batch.tuples};
+    const Outputs out{graph, entity, tuple, round, batch.graph_extent, batch.entities, batch.tuples};
     clear(rule, batch, 1, k > 1 || limits.max_rounds || !graphs.empty(), out);
     if (k > 1)
         return host::stable_tuples(rule, batch, pool, k, limits.max_entities, graphs, out);

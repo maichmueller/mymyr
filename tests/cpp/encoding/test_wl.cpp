@@ -390,7 +390,7 @@ Rows refine(const wl::Rule& rule, const wl::BatchArrays& batch, ThreadPool& pool
             const wl::Limits& limits = {})
 {
     // what the call leaves unwritten would stay 7
-    Words graph((rounds + 1) * batch.graphs, 7), entity((rounds + 1) * batch.entities, 7),
+    Words graph((rounds + 1) * batch.graph_extent, 7), entity((rounds + 1) * batch.entities, 7),
         tuple((rounds + 1) * batch.tuples, 7);
     wl::refine(rule, batch, pool, k, rounds, limits, graph.data(), entity.data(), tuple.data());
     Rows out;
@@ -402,7 +402,7 @@ Rows refine(const wl::Rule& rule, const wl::BatchArrays& batch, ThreadPool& pool
                               all.begin() + static_cast<i64>((i + 1) * extent));
         return rows;
     };
-    out.graph = cut(graph, batch.graphs);
+    out.graph = cut(graph, batch.graph_extent);
     out.entity = cut(entity, batch.entities);
     out.tuple = cut(tuple, batch.tuples);
     return out;
@@ -418,8 +418,8 @@ struct Stable
 Stable stable(const wl::Rule& rule, const wl::BatchArrays& batch, ThreadPool& pool, u32 k,
               const wl::Limits& limits = {}, std::span<const u8> graphs = {})
 {
-    Stable out{Words(batch.graphs, 7), Words(batch.entities, 7), Words(batch.tuples, 7),
-               std::vector<i32>(k == 1 ? batch.graphs : 0, 7)};
+    Stable out{Words(batch.graph_extent, 7), Words(batch.entities, 7), Words(batch.tuples, 7),
+               std::vector<i32>(k == 1 ? batch.graph_extent : 0, 7)};
     wl::stable(rule, batch, pool, k, limits, graphs, out.graph.data(), out.entity.data(), out.tuple.data(),
                k == 1 ? out.round.data() : nullptr);
     return out;
@@ -911,15 +911,20 @@ TEST(Wl, UnusedCapacityHasNoColor)
     const auto live = wl::BatchArrays::of(*bundle, encoder->schema());
     const auto batch = wl::BatchArrays::of(padded, encoder->schema());
     EXPECT_EQ(batch.graphs, 3u);
+    EXPECT_EQ(batch.graph_extent, 5u);
     EXPECT_EQ(batch.entities, E + 9);
     EXPECT_EQ(batch.tuples, live.tuples);
     for (const u32 k : {1u, 2u})
     {
         const auto rule = wl::Rule::create(encoder->schema());
         Stable expected = stable(*rule, live, pool, k);
+        expected.graph.resize(5, 0);
         expected.entity.resize(E + 9, 0);
+        expected.round.resize(k == 1 ? 5 : 0, -1);
         EXPECT_EQ(stable(*rule, batch, pool, k), expected);
         Rows rounds = refine(*rule, live, pool, k, 2);
+        for (Words& row : rounds.graph)
+            row.resize(5, 0);
         for (Words& row : rounds.entity)
             row.resize(E + 9, 0);
         const Rows got = refine(*rule, batch, pool, k, 2);
