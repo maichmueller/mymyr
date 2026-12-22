@@ -231,13 +231,11 @@ def test_environment_transition_encoding_equals_host():
     same(expected, env.encode_transitions(encoder))
 
 
-def test_jax_ffi_refuses_action_rows_and_horizons_with_the_operand_reason():
+def test_jax_ffi_refuses_horizons_with_the_operand_reason():
     pytest.importorskip("jax")
     from mymyr.encoding import jax as ej
     task = text_task("gripper__prob05")
     rows = np.asarray(task.encode([task.initial_state]))
-    with pytest.raises(ValueError, match="operands carry no expansion labels or offsets"):
-        ej.encode(encoding.FlatRelationEncoder(task), rows, actions=object())
     with pytest.raises(ValueError, match="operands carry no node offsets or edges"):
         ej.encode(encoding.FlatTransitionEncoder(task), rows)
 

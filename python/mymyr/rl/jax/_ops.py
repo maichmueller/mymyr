@@ -15,7 +15,8 @@ import numpy as np
 from mymyr.rl._ops import HerBatch
 
 from . import rng
-from ._env import FlatExpansion, PaddedExpansion, key_seed
+from ._env import key_seed
+from ._expand import FlatExpansion, PaddedExpansion
 
 __all__ = ["HerBatch", "her_relabel", "novelty_update", "prefix_masks", "schema_masks", "visited_mask"]
 
