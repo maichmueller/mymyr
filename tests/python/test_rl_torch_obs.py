@@ -503,6 +503,39 @@ def test_suite_obs_with_goals(suite, dev):
         suite_check(suite, encoders, r.obs, r.states, r.task_ids, goals=(r.goal_pos, r.goal_neg))
 
 
+@pytest.mark.parametrize("dev", devices())
+@pytest.mark.parametrize("capacities", [CAPS, None], ids=["capacities", "exact"])
+@pytest.mark.parametrize("domain", [0, 1])
+def test_a_domain_without_rows_has_an_empty_batch(suite, dev, capacities, domain):
+    """While no environment is of a domain, that domain's batch is empty, with the environments' goal masks too."""
+    encoders = [encoding.FlatRelationEncoder(t) for t in suite.tables]
+    ids = np.full(4, list(suite.domain_of).index(domain), np.int32)
+    for goals in (False, True):
+        env = rt.BatchedEnv(suite, 4, device=device_of(dev), seed=4, sampler=None, goals=goals, max_steps=3,
+                            observation=encoders, obs_capacities=capacities, task_ids=ids)
+        for _ in range(3):
+            r = env.step(next_task_ids=torch.as_tensor(ids, device=env.device))
+            assert [b.num_graphs for b in r.obs.batches] == ([4, 0] if domain == 0 else [0, 4])
+            suite_check(suite, encoders, r.obs, r.states, r.task_ids,
+                        goals=(r.goal_pos, r.goal_neg) if goals else None)
+
+
+@pytest.mark.parametrize("dev", devices())
+@pytest.mark.parametrize("capacities", [CAPS, None], ids=["capacities", "exact"])
+@pytest.mark.parametrize("goals", [False, True])
+def test_no_environments(gripper, dev, capacities, goals):
+    encoder = encoding.FlatRelationEncoder(gripper)
+    env = rt.BatchedEnv(gripper, 0, device=device_of(dev), goals=goals, observation=encoder,
+                        obs_capacities=capacities)
+    assert env.observation().encoding.num_graphs == 0
+    for _ in range(2):
+        r = env.step()
+        masks = (r.goal_pos, r.goal_neg) if goals else None
+        for batch in (r.obs, r.final_obs):
+            assert batch.num_graphs == 0
+            assert_same(batch, host(encoder, r.states, r.task_ids, goals=masks))
+
+
 def test_captured_suite_rollout(suite):
     device = gpu_device()
     encoders = [encoding.FlatRelationEncoder(t) for t in suite.tables]

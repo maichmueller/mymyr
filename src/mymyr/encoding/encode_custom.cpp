@@ -174,6 +174,7 @@ void bind_input_views(const SpecProgram& program, const EncodeInput& in, std::ve
     if (in.num_inputs != n || (n != 0 && !in.inputs))
         invalid("the definition has " + std::to_string(n) + " inputs, the call gives " + std::to_string(in.num_inputs) +
                 (n != 0 && !in.inputs ? " and no array of them" : ""));
+    const bool rows = in.states.rows != 0;  // an empty batch reads no input: its arrays may be missing
     views.assign(n, detail::InputView{});
     for (u32 k = 0; k < n; ++k)
     {
@@ -183,7 +184,7 @@ void bind_input_views(const SpecProgram& program, const EncodeInput& in, std::ve
         const auto name = [&input] { return "the input '" + input.name + "'"; };  // built for a message only
         v.kind = static_cast<u32>(input.kind);
         const bool present = input.kind == InputKind::StateWords ? a.words != nullptr : a.count != nullptr;
-        if (!present && !input.optional)
+        if (!present && !input.optional && rows)
             invalid(name() + " is required: the call does not give it");
         switch (input.kind)
         {
@@ -201,7 +202,7 @@ void bind_input_views(const SpecProgram& program, const EncodeInput& in, std::ve
                 invalid(name() + " is object rows: it takes a count and objects");
             if (!present && a.objects)
                 invalid(name() + " has objects but no count");
-            if (present && a.rows != 0 && !a.objects)
+            if (present && rows && a.rows != 0 && !a.objects)
                 invalid(name() + " has " + std::to_string(a.rows) + " rows but no objects");
             v.arity = input.arity;
             v.count = a.count;
@@ -213,7 +214,7 @@ void bind_input_views(const SpecProgram& program, const EncodeInput& in, std::ve
                 invalid(name() + " is a sequence: it takes a count, its fields and optionally ring heads");
             if (!present && (a.head || a.fields))
                 invalid(name() + " has fields or heads but no count");
-            if (present && a.items != 0 && !input.fields.empty())
+            if (present && rows && a.items != 0 && !input.fields.empty())
             {
                 const auto i32_field = [](const SpecProgram::Field& f) { return f.type == FieldType::I32; };
                 if (!a.fields && std::ranges::any_of(input.fields, i32_field))

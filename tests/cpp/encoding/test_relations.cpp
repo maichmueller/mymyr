@@ -617,6 +617,43 @@ TEST(EncodingRelations, MalformedInputsAreRefusedNamingTheRowAndTheInput)
     EXPECT_EQ(decode(*encoder->encode(input_of(w)), encoder->schema()), clean);
 }
 
+TEST(EncodingRelations, ABatchWithoutRowsNeedsNoInputArrays)
+{
+    // no input is read, so an array may be null or missing altogether; what an input is not is refused all the same
+    const auto table = eight_blocks();
+    const Worked def = worked_definition();
+    const auto encoder = FlatEncoder::create(table, def.spec);
+    ThreadPool pool(1);
+    EncodeScratch scratch;
+    auto encoded = [&](auto edit)
+    {
+        WorkedRows w;
+        make_worked_rows(*table, w, true);
+        edit(w);
+        EncodeInput in = input_of(w);
+        in.states.data = nullptr;
+        in.states.rows = 0;
+        in.task_ids = nullptr;
+        const auto batch = encoder->encode(in);
+        EXPECT_EQ(batch->scalar("num_graphs"), 0);
+        FlatSizes sizes;
+        const auto capacity = encoder->encode_capacity(in, {2, 64, 64, 0, 0, 0}, pool, scratch, sizes, nullptr, nullptr,
+                                                       std::vector<u64>{8});
+        EXPECT_EQ(capacity->scalar("num_graphs"), 0);
+        EXPECT_EQ(sizes.overflow, 0u);
+        return decode(*batch, encoder->schema());
+    };
+    const auto whole = encoded([](WorkedRows&) {});
+    EXPECT_EQ(encoded([](WorkedRows& w) { std::ranges::fill(w.inputs, InputArrays{}); }), whole);
+    EXPECT_EQ(encoded([](WorkedRows& w) { w.inputs[0].objects = nullptr; }), whole);
+    EXPECT_EQ(encoded([](WorkedRows& w) { w.inputs[1].words = nullptr; }), whole);
+    EXPECT_EQ(encoded([](WorkedRows& w) { w.inputs[2].fields = nullptr; }), whole);
+    EXPECT_EQ(encoded([](WorkedRows& w) { w.inputs[2].count = nullptr; w.inputs[2].head = nullptr;
+                                          w.inputs[2].fields = nullptr; }), whole);
+    expect_refused([&] { (void)encoded([](WorkedRows& w) { w.inputs[0].head = w.head.data(); }); },
+                   "is object rows: it takes a count and objects");
+}
+
 TEST(EncodingRelations, SizesPastThirtyTwoBitsAreCountedExactlyWithoutTheirArrays)
 {
     // two collections of 2^31 - 1 retained items per graph: their entities, and the arguments of an arity-4 relation over

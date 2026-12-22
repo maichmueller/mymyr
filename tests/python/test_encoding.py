@@ -541,6 +541,40 @@ def test_a_derived_array_narrower_than_the_instance_needs_is_refused():
         encoder.encode(rows, derived=np.zeros((1, needed - 1), np.uint64))
 
 
+@pytest.mark.parametrize("dev", ["cpu", "cuda"])
+def test_a_batch_without_rows_takes_tensors_without_rows(dev):
+    """A tensor without elements has no address, and is still an array: every operand's rows for no states encode to
+    the empty batch, as NumPy arrays without rows do."""
+    from test_rl_table import gpu_device
+
+    torch = pytest.importorskip("torch")
+    device = torch.device("cpu") if dev == "cpu" else gpu_device()
+    table = rl.TaskTable([text_task("philosophers__p03-phil4")])
+    encoder = encoding.FlatRelationEncoder(table, history=True, history_actions=True, max_goal_level=2,
+                                           include_derived="domain")
+    W, D, L = table.words, table.derived_words, table.label_width
+
+    def words(*shape):
+        return torch.zeros((0, *shape), dtype=torch.int64, device=device)
+
+    def ints(*shape):
+        return torch.zeros((0, *shape), dtype=torch.int32, device=device)
+
+    operands = dict(
+        task_ids=ints(), derived=words(D), goals=(words(W), words(W), words(D), words(D)),
+        subgoals=(words(2, W), words(2, W), words(2, D), words(2, D)),
+        history=(words(3, W), words(3, W), ints(3), ints(), words(3, D), words(3, D), ints(3), ints(3, L)))
+    for given in ({}, operands, *({name: value} for name, value in operands.items())):
+        batch = encoder.encode(words(W), **given)
+        arrays = batch.as_dict("numpy")
+        as_numpy = {name: tuple(x.cpu().numpy() for x in value) if isinstance(value, tuple) else value.cpu().numpy()
+                    for name, value in given.items()}
+        expected = encoder.encode(np.zeros((0, W), np.uint64), **as_numpy).as_dict("numpy")
+        assert batch.num_graphs == 0 and arrays.keys() == expected.keys(), given.keys()
+        for name, value in expected.items():
+            assert np.array_equal(arrays[name], value), (given.keys(), name)
+
+
 # ------------------------------------------------------------------------------------------------ C++ bytes
 # FNV-1a 64 over the scalars (name, value as 8 bytes), then each array's name, extents (8 bytes each) and bytes: the
 # digest of the encoder's rl::ArrayBundle. tests/cpp/encoding/test_encoder.cpp asserts the same constants for the same

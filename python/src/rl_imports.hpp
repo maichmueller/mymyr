@@ -123,7 +123,8 @@ public:
     Imports(int device, std::intptr_t stream, bool env = true) : m_device(device), m_stream(stream), m_env(env) {}
 
     /// obj as a C-contiguous array of one of `dtypes` with `shape` (-1: any extent; the extents are stored in `ext`,
-    /// its dtype in `dtype`), or null for None. Writable unless `write` is false.
+    /// its dtype in `dtype`), or null for None (of host arrays: for None alone, also when an array without elements has
+    /// no address). Writable unless `write` is false.
     template<class T>
     T* get(nb::handle obj, const char* name, std::initializer_list<DType> dtypes, std::initializer_list<i64> shape,
            bool write, std::vector<i64>* ext = nullptr, DType* dtype = nullptr)
@@ -141,7 +142,7 @@ public:
             *ext = im.shape;
         if (dtype)
             *dtype = DType{im.dtype.code, im.dtype.bits};
-        auto* p = static_cast<T*>(im.data);
+        auto* p = static_cast<T*>(address(im));
         keep.push_back(std::move(im.keep));
         return p;
     }
@@ -162,7 +163,7 @@ public:
             throw nb::type_error((quoted(name) + " must be 8-byte aligned").c_str());
         if (n)
             *n = static_cast<u64>(im.shape[0]);
-        auto* p = static_cast<u64*>(im.data);
+        auto* p = static_cast<u64*>(address(im));
         keep.push_back(std::move(im.keep));
         return p;
     }
@@ -193,14 +194,14 @@ public:
             throw nb::type_error((quoted(name) + " must be 8-byte aligned").c_str());
         lead.assign(im.shape.begin(), im.shape.end() - 1);
         words = static_cast<u32>(im.dtype.bits == 64 ? cols : cols / 2);
-        auto* p = static_cast<u64*>(im.data);
+        auto* p = static_cast<u64*>(address(im));
         keep.push_back(std::move(im.keep));
         return p;
     }
 
     /// An integer array of `shape` (-1: any extent; the extents go to *ext) as int32 values: read where it is when it
     /// holds int32, else (any other integer width) converted into `copy`; a value outside int32 raises ValueError.
-    /// Null for None.
+    /// Null for None alone, as in get.
     const i32* ints32(nb::handle obj, const char* name, std::initializer_list<i64> shape, std::vector<i32>& copy,
                       std::vector<i64>* ext = nullptr)
     {
@@ -218,11 +219,13 @@ public:
             count *= e;
         if (im.dtype.bits == 32 && im.dtype.code == dl::k_int)
         {
-            const auto* p = static_cast<const i32*>(im.data);
+            const auto* p = static_cast<const i32*>(address(im));
             keep.push_back(std::move(im.keep));
             return p;
         }
         copy.resize(static_cast<usize>(count));
+        if (count == 0)
+            return static_cast<const i32*>(dl::no_elements());
         for (i64 k = 0; k < count; ++k)
         {
             i64 v = 0;
@@ -253,6 +256,12 @@ public:
     std::vector<std::shared_ptr<void>> keep;
 
 private:
+    /// The address of an import, not null for an array of the host.
+    [[nodiscard]] void* address(const dl::Imported& im) const
+    {
+        return im.data || m_device >= 0 ? im.data : dl::no_elements();
+    }
+
     dl::Imported take(nb::handle obj, const char* name, bool write)
     {
         const bool view = is_tensor_view(obj);

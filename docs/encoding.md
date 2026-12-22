@@ -1604,12 +1604,12 @@ ascending order of the field names (`(count, act, dt)` for the fields `dt` and `
 head. Declaring another
 field moves the positions of the fields after it, so the named forms are the ones to keep in code. An input declared
 with `optional=True` may be left out or `None`: missing object rows and sequences have no items, missing state words
-no set bit. Every input of a row is checked before it is read: words narrower than the instance or with a bit it does
-not have, a count outside `[0, K]` or `[0, H]`, an object outside the instance's objects or a ring head outside
-`[0, H)`. The host encoder raises `ValueError` naming the input and the row; device calls, the torch op and the JAX
-target encode the row as an empty graph and set the flag 4 of their sizes (`sizes['invalid_input']`). In a rollout,
-providers attached to the environment produce the inputs at every step: see [rollout inputs of relation
-definitions](rl.md#rollout-inputs-of-relation-definitions).
+no set bit. A call without rows reads no input, so any of them may be left out. Every input of a row is checked before
+it is read: words narrower than the instance or with a bit it does not have, a count outside `[0, K]` or `[0, H]`, an
+object outside the instance's objects or a ring head outside `[0, H)`. The host encoder raises `ValueError` naming the
+input and the row; device calls, the torch op and the JAX target encode the row as an empty graph and set the flag 4 of
+their sizes (`sizes['invalid_input']`). In a rollout, providers attached to the environment produce the inputs at every
+step: see [rollout inputs of relation definitions](rl.md#rollout-inputs-of-relation-definitions).
 
 ### Every predicate of a domain
 

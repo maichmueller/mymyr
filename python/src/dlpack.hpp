@@ -85,6 +85,14 @@ struct Imported
     std::shared_ptr<void> keep;
 };
 
+/// The address an import gives an array without elements where its producer may give none: null means that no array was
+/// passed. Never read.
+[[nodiscard]] inline void* no_elements()
+{
+    alignas(64) static std::byte none[64];
+    return none;
+}
+
 /// The (device type, device id) of obj.__dlpack_device__(), or {-1, -1} if obj has no such method.
 [[nodiscard]] Device dlpack_device(nb::handle obj);
 

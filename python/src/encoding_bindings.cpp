@@ -1530,9 +1530,6 @@ void import_history(rlimp::Imports& imports, HistoryCopies& copies, nb::handle h
     if (actions && (history[6].is_none() || history[7].is_none()))
         throw nb::type_error("mymyr: encoding: history[6] (action_schema) and history[7] (action_binding) must be "
                              "arrays, not None");
-    // a copy of no entries still points somewhere: a null array means "no actions"
-    copies.action_schema.reserve(1);
-    copies.action_binding.reserve(1);
     if (actions && none(0))
     {
         // steps of actions alone: no masks

@@ -157,7 +157,7 @@ const i32* import_task_ids(nb::handle obj, u64 rows, u32 instances, std::vector<
         copy.resize(rows);
         for (u64 r = 0; r < rows; ++r)
             copy[r] = checked(int_arg<i64>(seq[r], name), r);
-        return copy.data();
+        return rows ? copy.data() : static_cast<const i32*>(dl::no_elements());
     }
     if (!dl::host_accessible(dev.device_type))
         throw nb::type_error((q + " must be a host array, as the states").c_str());
@@ -167,6 +167,8 @@ const i32* import_task_ids(nb::handle obj, u64 rows, u32 instances, std::vector<
         throw nb::type_error((q + " must hold int32 (or int64) instance indices").c_str());
     if (im.shape.size() != 1 || static_cast<u64>(im.shape[0]) != rows)
         throw nb::value_error((q + " must have shape [" + std::to_string(rows) + "] (one instance per row)").c_str());
+    if (rows == 0)
+        return static_cast<const i32*>(dl::no_elements());
     const i64 stride = rows > 1 ? im.strides[0] : 1;
     if (im.dtype.bits == 32 && stride == 1 && im.dtype.code == dl::k_int)
     {
