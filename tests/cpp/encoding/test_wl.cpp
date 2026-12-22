@@ -1533,6 +1533,111 @@ TEST(WlTuples, SeveralLanesPerGraphGiveTheColorsOfOne)
     }
 }
 
+/// How often TupleColors gave each of its answers.
+struct Answers
+{
+    u32 split = 0, kept = 0, settled = 0, open = 0;
+};
+
+/// The classes that TupleColors keeps of k-tuples whose colours are drawn from a few values that fall into one slot of
+/// its table and mostly have the same low half, against classes by (class before, colour).
+template<u32 K>
+void expect_splits(u32 entities, u32 lanes, u32 seed, Answers& seen)
+{
+    SCOPED_TRACE(::testing::Message() << "k=" << K << " entities " << entities << " lanes " << lanes);
+    using Fold = wl::LineFold<CrewGroup, AtomicMemory>;
+    using Colors = wl::TupleColors<K, i32, CrewGroup, AtomicMemory, Fold>;
+    const u64 size = wl::tuples_of(K, entities);
+    Words color(size), heard(size), work(wl::work_extent(K, Variant::Oblivious, entities));
+    std::vector<u32> member(size);
+    const wl::RuleView rule;
+    const wl::BatchView<i32> batch;
+    wl::TupleGraph<i32> graph;
+    graph.entities = entities;
+    Crew crew(lanes);
+    const auto on_lanes = [&](const auto& call)
+    {
+        std::vector<u8> answers(lanes);
+        std::vector<std::jthread> threads;
+        for (u32 lane = 0; lane < lanes; ++lane)
+            threads.emplace_back(
+                [&, lane]
+                {
+                    const CrewGroup group{&crew, lane};
+                    const AtomicMemory memory;
+                    const Fold fold{group, memory};
+                    wl::TupleScratch scratch;
+                    scratch.color = color.data();
+                    scratch.heard = heard.data();
+                    scratch.work = work.data();
+                    scratch.member = member.data();
+                    answers[lane] = call(Colors(rule, batch, graph, group, memory, fold, scratch)) ? 1 : 0;
+                });
+        threads.clear();
+        EXPECT_EQ(answers, std::vector<u8>(lanes, answers[0]));
+        return answers[0] != 0;
+    };
+    std::mt19937 random(seed);
+    const auto draw = [&] { return u64{random() % 4} << 32 | (1 + random() % 2); };
+    Words classes(size, 1);
+    usize count = 1;
+    for (u32 round = 0; round < 12; ++round)
+    {
+        // every third round gives a class one colour, which other classes may have too, and the others few k-tuples a
+        // colour of their own
+        std::map<u64, u64> of_class;
+        for (u64 u = 0; u < size; ++u)
+        {
+            color[u] = of_class.try_emplace(classes[u], draw()).first->second;
+            if (round % 3 != 2 && random() % 4 == 0)
+                color[u] = draw();
+        }
+        std::map<std::pair<u64, u64>, u64> ids;
+        for (u64 u = 0; u < size; ++u)
+            classes[u] = ids.try_emplace({classes[u], color[u]}, ids.size() + 1).first->second;
+        const bool more = on_lanes(
+            [&](const Colors& colors)
+            {
+                if (round != 0)
+                    return colors.split();
+                colors.classify();
+                return true;
+            });
+        if (round != 0)
+        {
+            EXPECT_EQ(more, ids.size() > count) << "round " << round;
+            ++(more ? seen.split : seen.kept);
+        }
+        count = ids.size();
+        Words members(member.begin(), member.end());
+        for (u64& of : members)
+            ++of;
+        EXPECT_TRUE(same_classes(members, classes)) << "round " << round;
+        for (u64 u = 0; u < size; ++u)
+            ASSERT_EQ(classes[member[u]], classes[u]);
+        std::set<u64> alone;
+        for (u64 e = 0; e < entities; ++e)
+            alone.insert(classes[K == 2 ? e * entities + e : (e * entities + e) * entities + e]);
+        const bool all_differ = alone.size() == entities;
+        EXPECT_EQ(on_lanes([](const Colors& colors) { return colors.settled(); }), all_differ) << "round " << round;
+        ++(all_differ ? seen.settled : seen.open);
+    }
+}
+
+TEST(WlTuples, AClassIsSplitByItsOwnColorsAlone)
+{
+    Answers pairs, triples;
+    for (const u32 lanes : {1u, 3u})
+        for (u32 seed = 0; seed < 4; ++seed)
+        {
+            expect_splits<2>(6, lanes, seed, pairs);
+            expect_splits<3>(4, lanes, seed, triples);
+        }
+    for (const Answers& seen : {pairs, triples})
+        for (const u32 count : {seen.split, seen.kept, seen.settled, seen.open})
+            EXPECT_GT(count, 4u);
+}
+
 TEST(WlTuples, TheFoldsAgreeForEverySize)
 {
     // the host folds a graph in blocks of 64 entities, four at a time
