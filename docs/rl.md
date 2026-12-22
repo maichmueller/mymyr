@@ -1325,6 +1325,171 @@ print(observation.encoding.num_graphs, int(observation.encoding.overflow))
 assert observation.encoding.nbytes == sum(observation.encoding.nbytes_by_array.values())
 ```
 
+## Policy helpers over action sets
+
+The states of a batch have different numbers of actions, so a policy's scores are one flat array with CSR offsets, as
+expansions (`expansion.offsets`) and encodings (`batch.target_offsets`) give them: state `g` owns
+`scores[offsets[g]:offsets[g + 1]]`. The helpers work on such arrays without padding them. They take NumPy arrays,
+torch tensors on any device and JAX arrays, and return arrays of the same framework and device:
+
+| Function | Result |
+| --- | --- |
+| `rl.segment_max(values, offsets)` | the largest value of each segment `[G]`, `-inf` for an empty one |
+| `rl.segment_logsumexp(values, offsets)` | `log(sum(exp(values)))` `[G]`, `-inf` for an empty one |
+| `rl.segment_log_softmax(values, offsets)` | log-probabilities `[T]` of the softmax over each segment |
+| `rl.segment_entropy(logits, offsets)` | the entropy of that softmax in nats `[G]`, 0 for an empty segment |
+| `rl.segment_argmax(values, offsets)` | the position of the largest value within its segment `[G]`: the lowest on ties |
+| `rl.segment_topk(values, offsets, k)` | `(values, index)`, both `[G, k]`, in descending order, ties by position |
+| `rl.segment_sample(logits, offsets, *, seed, env_ids, draws)` | one draw per segment from its softmax `[G]` |
+| `rl.segment_pad(offsets, width, *, size=None)` | `(index, mask, overflow)`: the segments as rows of `width` slots |
+| `rl.gae(rewards, values, terminated, truncated, final_values, *, gamma, lam)` | `(advantages, returns)`, both `[K, N]` |
+| `rl.popcount(x)` | the number of set bits of each integer |
+
+```python
+from pathlib import Path
+
+import numpy as np
+
+import mymyr
+from mymyr import rl
+
+data = Path("tests/data/pddl/blocks")
+blocks = mymyr.Task.from_pddl(data / "domain.pddl", data / "probBLOCKS-8-0.pddl")
+schema_score = np.linspace(0, 1, len(rl.as_table(blocks).schema_names), dtype=np.float32)   # the "model"
+blocks_pool = rl.CpuEnvPool(blocks, num_envs=4, seed=0, max_steps=20)
+step = blocks_pool.reset()
+for t in range(8):
+    expansion = rl.expand(blocks, step.states)
+    scores, offsets = schema_score[expansion.schema], np.asarray(expansion.offsets)
+    action = rl.segment_sample(scores, offsets, seed=0, env_ids=np.arange(4), draws=np.full(4, t))
+    step = blocks_pool.step(step.env_ids, action)
+log_p = rl.segment_log_softmax(scores, offsets)
+print(log_p[offsets[:-1] + action], rl.segment_entropy(scores, offsets), rl.segment_argmax(scores, offsets))
+```
+
+**Indices.** An index is the position within the segment, so over the rows of an expansion it is the action that `step`
+takes, and `offsets[:-1] + index` is its place in the flat arrays. It is -1 where there is nothing to choose: a segment
+that is empty or all `-inf`. `step` treats -1 as no move and marks it `invalid`; clamp it before indexing. Indices are
+int64 (JAX without x64: int32).
+
+**Masks and padding.** A logit of `-inf` masks its entry: its log-probability is `-inf`, it adds nothing to the entropy
+or a gradient, and no index names it. Entries outside every segment, such as the unused tail of a bounded expansion or
+encoding, are ignored whatever they hold, NaN included; their log-probability is `-inf`. Offsets past the end of the
+values, which an overflowed expansion has, are cut to it. A NaN inside a segment makes the segment's floats NaN and its
+`segment_argmax` and `segment_sample` -1; it does not reach other segments. float16 and bfloat16 scores are normalized
+in float32, which is what the normalizing functions return for them.
+
+**Equality.** Indices are equal in every framework and on every device for equal scores. Floats agree up to rounding.
+
+**Gradients.** `segment_max`, `segment_logsumexp`, `segment_log_softmax`, `segment_entropy`, the values of
+`segment_topk` and `gae` are differentiable in torch and JAX; entries that share a segment's maximum share its gradient
+equally. Torch gives first derivatives. Masked entries, empty segments and padding have zero gradients, never NaN.
+
+**Devices.** On CUDA no helper waits for the device, forward or backward. They are compositions of ordinary torch
+operations, so they trace under `torch.compile(fullgraph=True)`, capture with `torch.cuda.graph` and in the policy of a
+captured rollout, and replay with new contents. In JAX they are pure functions for `jit`, `vmap` and `scan`.
+
+### Sampling actions
+
+`segment_sample` draws with the counter-based generator of the environments (Philox-4x32-10): the random bits of row
+`g` are a function of `seed`, `env_ids[g]` and `draws[g]` alone. So a rollout does not depend on how environments are
+batched or on which device they run, and it can be replayed from any step. Pass the environments' own values: the
+seed, `first_env + i` as the ids and `BatchedEnv.draws` as the counters (JAX: the key, `EnvState.env_id` and
+`EnvState.draws`). Every step advances the counters, so the next draw is a new one. The draws are for a purpose of their
+own: they share no bits with the random policy, relabels or resets of environments with the same seed. Two draws at
+equal counters are equal; a policy that samples twice per step needs a second seed.
+
+The drawn entry comes from integer cumulative weights, not from noise added to the logits, which is what makes it equal
+everywhere. An entry's probability is its softmax probability up to the rounding of a float32; an entry whose logit is
+more than about 21.5 below the largest of its segment has a weight below one unit and is never drawn.
+
+`mymyr.rl.torch.rng.block(seed, env, draw, purpose)` gives the generator's words as torch tensors for draws of your own,
+on the device of its arguments and without waiting; `mymyr.rl.jax.rng.block` is its counterpart.
+
+An actor-critic update in torch, with a value from the number of goal atoms that hold:
+
+```python needs-torch
+import torch
+
+from mymyr.rl.torch import BatchedEnv
+
+envs, ids = 16, torch.arange(16)
+actor_env = BatchedEnv(blocks, envs, seed=0, max_steps=6)
+goal = torch.as_tensor(np.array(rl.goal_masks(blocks)[0]).view(np.int64))
+schema_logit, value_head = torch.nn.Embedding(len(schema_score), 1), torch.nn.Linear(1, 1)
+
+
+def state_value(states):
+    return value_head(rl.popcount(states & goal).sum(-1, keepdim=True).float()).squeeze(-1)
+
+
+record = []
+for _ in range(8):
+    states = actor_env.states.clone()
+    rows = rl.expand(blocks, states)
+    logits = schema_logit(rows.schema.long()).squeeze(-1)
+    action = rl.segment_sample(logits, rows.offsets, seed=0, env_ids=ids, draws=actor_env.draws)
+    taken = rl.segment_log_softmax(logits, rows.offsets)[rows.offsets[:-1] + action.clamp(min=0)]
+    step = actor_env.step(action)
+    record.append((step.reward, state_value(states), step.terminated, step.truncated, state_value(step.final_states),
+                   taken, rl.segment_entropy(logits, rows.offsets)))
+rewards, values, terminated, truncated, final_values, taken, entropy = map(torch.stack, zip(*record))
+with torch.no_grad():
+    advantages, returns = rl.gae(rewards, values, terminated, truncated, final_values, gamma=0.99, lam=0.95)
+loss = (returns - values).square().mean() - (advantages * taken).mean() - 0.01 * entropy.mean()
+loss.backward()
+print(loss.item(), schema_logit.weight.grad.squeeze(-1))
+```
+
+`gae` takes the rows of a rollout whose environments restart within the step. `values[t]` are the values of the states
+that step `t` started from and `final_values[t]` those of the states it reached, before the autoreset. A terminated step
+bootstraps from nothing and a truncated one from its final value; any other step continues with `values[t + 1]`, and the
+last row with its final value. So `final_values` is read only where `truncated` is set and in the last row; the other
+entries may hold anything.
+
+The scores of an encoding's action targets are segments of `target_offsets`. The drawn target is an action entity, whose
+`entity_ref` is the action to step with:
+
+```python needs-torch
+from mymyr import encoding
+
+target_encoder = encoding.FlatRelationEncoder(blocks, target_sources=("action",))
+target_env = BatchedEnv(blocks, 8, seed=0, observation=target_encoder, obs_actions=True)
+arrays = target_env.observation().encoding.as_dict("torch")
+target_offsets, target_entity = arrays["target_offsets"], arrays["target_entity"]
+target_scores = torch.zeros(len(target_entity))                                               # one score per target
+slot = rl.segment_sample(target_scores, target_offsets, seed=0, env_ids=torch.arange(8), draws=target_env.draws)
+target = target_offsets[:-1] + slot.clamp(min=0)
+step = target_env.step(torch.where(slot >= 0, arrays["entity_ref"][target_entity[target]], -1).long())
+assert not step.invalid.any()
+```
+
+In JAX the same functions run inside a jitted step, and draw what NumPy and torch draw:
+
+```python needs-jax
+import jax
+import jax.numpy as jnp
+
+drawn = jax.jit(rl.segment_sample)(jnp.asarray(scores), jnp.asarray(offsets), seed=jax.random.key(0),
+                                   env_ids=jnp.arange(4), draws=jnp.full(4, 7))
+expected = rl.segment_sample(scores, offsets, seed=0, env_ids=np.arange(4), draws=np.full(4, 7))
+assert np.array_equal(drawn, expected)
+```
+
+### Rectangular batches
+
+Models that need a rectangle, such as attention over a state's actions, gather it with `segment_pad`: `index` `[G, W]`
+holds the positions of each segment's entries in the flat arrays, `mask` the slots in use, and `overflow` `[G]` the
+segments with more than `W` entries, of which the first `W` are listed. Unused slots have index 0, so mask them after
+the gather. For a bounded expansion or encoding pass the capacity as `size`, which keeps the indices inside the arrays
+also after an overflow.
+
+```python
+pad = rl.segment_pad(offsets, 16)
+padded = np.where(pad.mask, scores[pad.index], -np.inf)
+assert padded.shape == (4, 16) and np.array_equal(padded.argmax(1), rl.segment_argmax(scores, offsets))
+```
+
 ## Rollout inputs of relation definitions
 
 A [relation definition](encoding.md#relation-definitions) can read inputs beside the states: state words aligned

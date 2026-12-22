@@ -120,6 +120,14 @@ relabels with atom-set goals, counter-based RNG), in the inputs' framework: NumP
 native helpers, JAX arrays the jnp versions of :mod:`mymyr.rl.jax`. :func:`lifted_goal_templates` makes the goals of
 lifted hindsight relabelling: per instance a few lifted conjunctions of its goal literals (:class:`GoalTemplates`).
 
+Policy helpers over the ragged action sets of a batch (one flat array of scores with CSR offsets, as expansions and
+encodings give them), for NumPy arrays, torch tensors on any device and JAX arrays: :func:`segment_max`,
+:func:`segment_logsumexp`, :func:`segment_log_softmax`, :func:`segment_entropy`, :func:`segment_argmax`,
+:func:`segment_topk`, :func:`segment_sample` (draws of the counter-based RNG, equal in every framework and on every
+device) and :func:`segment_pad` (a rectangular view). :func:`gae` makes the advantages of a rollout, :func:`popcount`
+counts the bits of state words. On a device none of them waits; they trace under ``torch.compile`` and ``jax.jit`` and
+capture into CUDA graphs.
+
 For custom encoders and environments (see also :mod:`mymyr.encoding`): ``table.atom_metadata()`` (the instances'
 atoms with ``atom_offsets``, table predicate ids), :func:`object_offsets` (PyG ``ptr``), :func:`goal_masks`,
 ``table.initial_states()``, ``task.device_arrays()``, :func:`decode` (table rows to States),
@@ -167,6 +175,19 @@ from mymyr.rl._inputs import (
 )
 from mymyr.rl._ops import HerBatch, her_relabel, novelty_update, prefix_masks, schema_masks, visited_mask
 from mymyr.rl._sampling import InstanceSampler
+from mymyr.rl._segments import (
+    PaddedSegments,
+    gae,
+    popcount,
+    segment_argmax,
+    segment_entropy,
+    segment_log_softmax,
+    segment_logsumexp,
+    segment_max,
+    segment_pad,
+    segment_sample,
+    segment_topk,
+)
 from mymyr.rl._her_lifted import HerLiftedBatch, her_relabel_lifted
 from mymyr.rl._match import DeviceGoalTemplates, MatchResult, match_first
 
@@ -187,6 +208,7 @@ __all__ = [
     "HerBatch",
     "InstanceSampler",
     "PaddedExpansion",
+    "PaddedSegments",
     "PoolBatch",
     "TaskSuite",
     "TaskTable",
@@ -198,6 +220,7 @@ __all__ = [
     "decode",
     "expand",
     "expand_into",
+    "gae",
     "goal_count",
     "goal_masks",
     "goal_test",
@@ -209,9 +232,18 @@ __all__ = [
     "novelty_update",
     "numeric_values",
     "object_offsets",
+    "popcount",
     "prefix_masks",
     "random_walks",
     "schema_masks",
+    "segment_argmax",
+    "segment_entropy",
+    "segment_log_softmax",
+    "segment_logsumexp",
+    "segment_max",
+    "segment_pad",
+    "segment_sample",
+    "segment_topk",
     "successor_bounds",
     "task_domains",
     "visited_mask",
