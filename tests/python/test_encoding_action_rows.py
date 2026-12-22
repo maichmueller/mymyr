@@ -5,6 +5,8 @@ rows with its states.
     env CUDA_VISIBLE_DEVICES=0 .venv-rl/bin/python -m pytest tests/python/test_encoding_action_rows.py
 """
 
+import importlib.util
+
 import numpy as np
 import pytest
 
@@ -79,7 +81,9 @@ def test_the_labels_of_a_host_batch_are_in_its_framework(framework):
     encoder = encoding.FlatRelationEncoder(task, target_sources=("action",))
     want = rl.expand(task, rows, drop_noops=True)
     module = {"torch": "torch", "jax": "jax", "dlpack": "numpy"}[framework]
-    given = [rows, pytest.importorskip("torch").from_numpy(rows.view(np.int64).copy())] if framework == "torch" else [rows]
+    given = [rows]
+    if framework == "torch":
+        given.append(pytest.importorskip("torch").from_numpy(rows.view(np.int64).copy()))
     for states in given:
         batch = encoder.encode(states, actions=True, drop_noops=True, framework=framework)
         same_rows(batch.action_rows, want, True)
@@ -122,6 +126,130 @@ def test_the_labels_of_an_overflowed_host_batch_tell_it():
         assert (encoding.action_rows(batch) == -1).all()
 
 
+def forms_of(rows):
+    """The labels of an expansion as a host call takes them: the ActionRows of NumPy, torch and JAX, of 64-bit labels,
+    and, for rows without an ``index``, the tuple of their three arrays."""
+    yield rows
+    yield rows._replace(**{name: getattr(rows, name).astype(np.int64) for name in LABELS
+                           if name != "noop" and getattr(rows, name) is not None})
+    if rows.index is None:
+        yield rows.schema, rows.binding, rows.offsets
+        yield [rows.schema, rows.binding, rows.offsets]
+    if importlib.util.find_spec("torch"):
+        import torch
+
+        yield rl.ActionRows(*(a if a is None else torch.from_numpy(a) for a in rows))
+    if importlib.util.find_spec("jax"):
+        import jax
+
+        yield rl.ActionRows(*(a if a is None else jax.device_put(a, jax.devices("cpu")[0]) for a in rows))
+
+
+@pytest.mark.parametrize("layout", ["graph", "relation"])
+@pytest.mark.parametrize("options", OPTIONS, ids=lambda o: "_".join(o) or "all")
+@pytest.mark.parametrize("name", ["gripper", "split", "floortile"])
+def test_a_host_batch_encodes_the_labels_that_another_kept(name, options, layout):
+    task = idle_task() if name == "floortile" else task_of(name)
+    rows = rows_of(task, steps=6)
+    encoder = encoding.FlatRelationEncoder(task, target_sources=("goal", "action"), layout=layout)
+    exact = encoder.encode(rows, actions=True, **options)
+    caps = capacities(exact)
+    bounded = encoder.encode(rows, actions=True, capacities=dict(caps, successors=1 << 12), **options)
+    into = encoder.encode(rows, actions=True, capacities=caps)
+    for kept in (exact.action_rows, bounded.action_rows):  # exactly the rows, and with padding
+        for actions in forms_of(kept):
+            again = encoder.encode(rows, actions=actions)
+            assert_same(again, exact)
+            assert again.action_rows is None
+            assert_same(encoder.encode(rows, actions=actions, capacities=caps), bounded)
+        assert_same(encoder.encode(rows, actions=kept, capacities=caps, into=into), bounded)
+    # the expansion of mymyr.rl with its digests, and a stream that takes them row by row
+    observed = rl.expand(task, rows, hashes=True, noops=True, **options)
+    stream = encoder.stream()
+    for k in range(len(rows)):
+        stream.append(rows[k : k + 1], actions=encoder.encode(rows[k : k + 1], actions=True, **options).action_rows)
+    assert_same(stream.flush(), encoder.encode(rows, actions=observed))
+
+
+def test_a_host_batch_of_an_expansion_that_overflowed_is_empty():
+    task = task_of("gripper")
+    rows = rows_of(task)
+    previous = {"previous": np.roll(rows, 1, axis=0)}
+    plain = encoding.FlatRelationEncoder(task, target_sources=("action",))
+    for encoder, inputs in ((plain, {}), (definition(task)[0], {"inputs": previous})):
+        exact = encoder.encode(rows, actions=True, **inputs)
+        caps, kept = capacities(exact), exact.action_rows
+        cut = kept._replace(status=np.ones(1, np.int32), schema=kept.schema[:-1], binding=kept.binding[:-1],
+                            parent=kept.parent[:-1])
+        want = encoder.encode(rows, actions=True, capacities=dict(caps, successors=1), **inputs)
+        into = encoder.encode(rows, actions=True, capacities=caps, **inputs)
+        for batch in (encoder.encode(rows, actions=cut, capacities=caps, **inputs),
+                      encoder.encode(rows, actions=cut, capacities=caps, into=into, **inputs)):
+            assert batch.sizes == want.sizes and batch.sizes["capacity_overflow"]
+            got, expected = batch.as_dict("numpy"), want.as_dict("numpy")
+            assert got.keys() == expected.keys()
+            for key, value in expected.items():
+                np.testing.assert_array_equal(got[key], value, err_msg=key)
+        with pytest.raises(ValueError, match="the expansion rows are not complete"):
+            encoder.encode(rows, actions=cut, **inputs)
+        with pytest.raises(ValueError, match="the expansion rows are not complete"):
+            encoder.stream().append(rows, actions=cut, **inputs)
+        for status in (2, 3, 4):
+            invalid = kept._replace(status=np.full(1, status, np.int32))
+            with pytest.raises(ValueError, match="an expansion with an invalid row"):
+                encoder.encode(rows, actions=invalid, capacities=caps, **inputs)
+
+
+def test_host_encodes_check_the_labels_they_are_given():
+    task = task_of("gripper")
+    rows = rows_of(task)
+    encoder = encoding.FlatRelationEncoder(task, target_sources=("action",))
+    kept = encoder.encode(rows, actions=True).action_rows
+    first = int(kept.offsets[1])
+
+    def changed(name, at, value):
+        array = getattr(kept, name).copy()
+        array[at] = value
+        return kept._replace(**{name: array})
+
+    for actions, message in ((kept._replace(offsets=None), "'actions.offsets' must be an array, not None"),
+                             (kept._replace(schema=None), "'actions.schema' must be an array, not None"),
+                             (kept._replace(offsets=kept.offsets[1:]), "'actions.offsets' must have shape"),
+                             (kept._replace(binding=kept.binding[1:]), "'actions.binding' must have shape"),
+                             (kept._replace(parent=kept.parent[1:]), "'actions.parent' must have shape"),
+                             (kept._replace(index=kept.parent[1:]), "'actions.index' must have shape"),
+                             (kept._replace(binding=kept.binding[:, :-1].copy()), "below the table's largest action"),
+                             (kept._replace(offsets=kept.offsets + 1), "'actions.offsets' must start at 0"),
+                             (changed("offsets", -1, len(kept.schema) + 1), "state"),
+                             (changed("schema", 0, 99), "state 0"),
+                             (changed("binding", (0, 0), 1 << 20), "state 0"),
+                             (changed("parent", 0, 1), "state"),
+                             (changed("schema", slice(0, first), kept.schema[:first][::-1]), "state 0")):
+        with pytest.raises(ValueError, match=f"^mymyr: .*{message}"):
+            encoder.encode(rows, actions=actions)
+    with pytest.raises(TypeError, match="must hold integers"):
+        encoder.encode(rows, actions=kept._replace(schema=kept.schema.astype(np.float32)))
+    with pytest.raises(TypeError, match="'actions.binding' must be C-contiguous"):
+        encoder.encode(rows, actions=kept._replace(binding=np.asfortranarray(kept.binding)))
+    for actions in ((kept.schema, kept.binding), 3, "expansion"):
+        with pytest.raises(TypeError, match="expected a mymyr.rl.Expansion over host states or its rows"):
+            encoder.encode(rows, actions=actions)
+    with pytest.raises(ValueError, match="the schema has no action relations"):
+        encoding.FlatRelationEncoder(task, include_actions=False).encode(rows, actions=kept)
+    with pytest.raises(ValueError, match="needs its succ, schema, binding and offsets"):
+        encoding.FlatTransitionEncoder(task).encode(rows, actions=kept)
+
+
+def test_a_host_encode_of_no_rows_takes_labels_without_entries():
+    for name in ("gripper", "split"):
+        task = task_of(name)
+        rows = rows_of(task)[:0]
+        encoder = encoding.FlatRelationEncoder(task, target_sources=("action",))
+        batch = encoder.encode(rows, actions=True)
+        for actions in forms_of(batch.action_rows):
+            assert_same(encoder.encode(rows, actions=actions), batch)
+
+
 @pytest.mark.parametrize("bounded", [False, True])
 def test_the_batches_of_a_host_suite_keep_their_labels(bounded):
     suite, rows, ids = suite_case()
@@ -134,6 +262,14 @@ def test_the_batches_of_a_host_suite_keep_their_labels(bounded):
         same_rows(result[d].action_rows, want, True, len(result[d].action_rows.parent) if bounded else None)
         np.testing.assert_array_equal(encoding.action_rows(result)[d][: len(exact[d].target_entity)],
                                       encoding.action_rows(exact[d], want))
+    # the labels that the domains kept, given to a call
+    labels = {d: result[d].action_rows for d in result}
+    given = {d: {k: v for k, v in c.items() if k != "successors"} for d, c in caps.items()} if bounded else None
+    again = encoder.encode(rows, ids, actions=labels, capacities=given)
+    for d in exact:
+        assert_same(again[d], result[d])
+        assert again.expansions[d] is labels[d]
+    np.testing.assert_array_equal(encoding.action_indices(again)[0], encoding.action_indices(result)[0])
 
 
 # ------------------------------------------------------------------------------------------------ torch on the CPU
@@ -315,8 +451,8 @@ def test_the_device_ring_holds_subgoal_layers_and_expansion_rows(name, options, 
     n, encoder = len(case.rows), case.encoder
     want = encoder.encode(case.rows, actions=rl.expand(case.task, case.rows, **options), subgoals=case.layers)
     total = int(rl.expand(case.task, case.rows, **options).total)
-    ring = encoder.device_stream(n + 2, subgoals=True, actions=total,
-                                 constant_literals=0 if case.layers.constants is None else case.layers.constants.shape[1])
+    constants = 0 if case.layers.constants is None else case.layers.constants.shape[1]
+    ring = encoder.device_stream(n + 2, subgoals=True, actions=total, constant_literals=constants)
     caps = case.capacities(want, n + 2)
     inputs = [(case.device_rows[part], case.masks(part), case.expansion(part, **options))
               for part in (slice(0, 1), slice(1, 4), slice(4, n))]
@@ -409,7 +545,8 @@ def test_the_device_ring_refuses_layers_and_actions_it_has_no_columns_for():
     for options, message in ((dict(subgoals=True), "need a schema with subgoal levels"),
                              (dict(actions=8), "the schema has no action relations"),
                              (dict(derived_subgoals=True), "derived subgoal masks need subgoal layers"),
-                             (dict(actions=-1), "actions must be an int in"), (dict(actions=True), "actions must be an"),
+                             (dict(actions=-1), "actions must be an int in"),
+                             (dict(actions=True), "actions must be an"),
                              (dict(constant_literals=1), "need goal masks or subgoal layers")):
         with pytest.raises(ValueError, match=f"^mymyr: encoding: .*{message}"):
             plain.device_stream(4, **options)

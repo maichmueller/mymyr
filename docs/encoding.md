@@ -615,15 +615,21 @@ With `target_sources=("action",)` the batch also lists the action entities as ta
 subgoal targets of their graph; without it they are entities and tuple arguments only. A call without `actions` has no
 action tuples and no action entities.
 
-Device rows accept a CUDA expansion as `actions=` or `(schema, binding, offsets)` device tensors, including
-`expand_flat`'s six or eleven outputs (with its `index` and `status`). Split-schema runs use the same k-way merge as the
-host, and action targets, graph-local references, canonical indices, both layouts and both index widths have
-identical output. The torch `encode_flat` op accepts `action_schema`, `action_binding`, `action_offsets` and optional
-`action_parent`, `action_index` (the canonical index of each row) and `action_status` (the expansion's device status
-word, which the batch's overflow flags report) keyword tensors. In JAX, `actions=` takes the rows that
-`mymyr.rl.jax.expand_flat` lists, or an environment's `Observation.actions`, inside `jit` as well
-([Encoding inside JAX](#encoding-inside-jax)). The device takes action rows only for the relation arrays of a classical
-table, and so does JAX on either platform.
+`actions=` also takes the labels alone, as int32 arrays where the rows are: the `mymyr.rl.ActionRows` of another batch
+(`batch.action_rows`) or of an environment's observation, or `(schema, binding, offsets)`. Rows past `offsets[-1]` are
+padding. Labels do not name the table they were expanded over: the call checks that they are actions of its rows'
+instances, in canonical order. A `status` that is not 0 says that they are not complete. With `capacities` the batch of
+an expansion that overflowed (bit 0) is all zero with `sizes['capacity_overflow']`; host calls without them and host
+streams raise `ValueError`, and so does every host call with rows of an invalid expansion (bit 1).
+
+Device rows accept a CUDA expansion as `actions=`, its labels in these forms as device tensors, or `expand_flat`'s six
+or eleven outputs (with its `index` and `status`). Split-schema runs use the same k-way merge as the host, and action
+targets, graph-local references, canonical indices, both layouts and both index widths have identical output. The torch
+`encode_flat` op accepts `action_schema`, `action_binding`, `action_offsets` and optional `action_parent`,
+`action_index` (the canonical index of each row) and `action_status` (the expansion's device status word, which the
+batch's overflow flags report) keyword tensors. In JAX, `actions=` takes the rows that `mymyr.rl.jax.expand_flat` lists
+and the labels in the same forms, inside `jit` as well ([Encoding inside JAX](#encoding-inside-jax)). The device takes
+action rows only for the relation arrays of a classical table, and so does JAX on either platform.
 
 #### Expanding and encoding in one call
 
