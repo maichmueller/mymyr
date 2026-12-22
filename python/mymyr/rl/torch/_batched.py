@@ -9,7 +9,7 @@ from mymyr import rl
 from mymyr._core import _rl, _rl_torch
 from mymyr.rl._sampling import _env_range, _instance_sampler, _num_instances
 
-from . import _ops
+from . import _ops, rng
 from ._graph import CapturedRollout, Rollout, rollout
 from ._inputs import TorchInputs
 from ._observation import ActionRows, Observer, SuiteObservation
@@ -125,13 +125,15 @@ class BatchedEnv:
     table are the table's words wide, over a suite the widest domain's), ``task_ids`` [N] int32 (each env's instance;
     global ids over a suite), ``steps`` [N] int32 (the episode's steps), ``draws`` [N] int64 (the RNG draw counters),
     ``reset_counts`` [N] int32 (with a sampler: each env's instance draw counter, uint32 bits),
+    ``seed`` [] int64 (the 64 bits of the RNG key, which :meth:`set_seed` changes: a policy that samples with this
+    tensor is reseeded with the environments, in a captured rollout too),
     ``count`` [N] int32 (successors of the current state), ``at_goal`` [N] bool (the current state is a goal: reset,
     step and refresh keep it, a step absorbs those rows), with ``goals=True`` the per-env goal masks ``goal_pos`` /
     ``goal_neg`` [N, words] int64 (the step's goal test is then the mask test; reset sets the instances' goals unless
     given), and, on a device's fast path, the cache ``counts`` / ``views``. The methods run the custom ops
     ``mymyr::reset`` / ``mymyr::step`` / ``mymyr::refresh`` on these tensors in place (on torch's current stream), so
     they trace under ``torch.compile``. Writing ``states``, ``task_ids`` or the goal masks directly needs
-    :meth:`refresh`.
+    :meth:`refresh`; the seed is written by :meth:`set_seed` only.
 
     ``sampler="auto"`` samples instances uniformly unless constructor ``task_ids`` pin the assignment. ``sampler=None``
     keeps instances, ``"uniform"`` always samples, and ``rl.InstanceSampler(I, weights)`` specifies a weighted
@@ -264,6 +266,7 @@ class BatchedEnv:
         self.visited_status = torch.zeros(1, dtype=torch.int32, device=d) if H else None
         self.steps = torch.zeros(n, dtype=torch.int32, device=d)
         self.draws = torch.zeros(n, dtype=torch.int64, device=d)
+        self.seed = torch.full((), rng._signed(self.core.seed), dtype=torch.int64, device=d)
         self.counts = torch.zeros((n, self.core.cache_schemas), dtype=torch.int32, device=d)
         self.views = torch.zeros((n, self.core.cache_view_words), dtype=torch.int64, device=d)
         self.count = torch.zeros(n, dtype=torch.int32, device=d)
@@ -273,11 +276,11 @@ class BatchedEnv:
         if goals:
             self.goal_pos = torch.zeros((n, self.core.words), dtype=torch.int64, device=d)
             self.goal_neg = torch.zeros((n, self.core.words), dtype=torch.int64, device=d)
-        # CUDA graphs: the scratch of N rows, and the tensors the ops mutate at fixed addresses
+        # CUDA graphs: the scratch of N rows, and the tensors that change in place at fixed addresses
         self.capturable = index is not None and not self.core.capture_unsupported
         if index is not None:
             self.core.reserve(n)
-            for t in self._tensors():
+            for t in (*self._tensors(), self.seed):
                 _mark_static(t)
         if observation is None and (obs_capacities is not None or obs_actions or obs_drop_noops):
             raise ValueError("mymyr: obs_capacities, obs_actions and obs_drop_noops need an observation encoder")
@@ -627,11 +630,12 @@ class BatchedEnv:
         return _ops.random_actions(*args)
 
     def set_seed(self, seed: int) -> None:
-        """New action and sampling RNG keys; action draw and instance reset counters restart at 0. On a device,
-        both in stream order on torch's current stream:
-        steps enqueued before draw with the old key, steps and graph replays after with the new one."""
+        """New action and sampling RNG keys (``seed``); action draw and instance reset counters restart at 0. On a
+        device, both in stream order on torch's current stream: steps enqueued before draw with the old key, steps and
+        graph replays after with the new one."""
         stream = torch.cuda.current_stream(self.device) if self.device.type == "cuda" else None
         self.core.set_seed(int(seed), stream=stream)
+        self.seed.fill_(rng._signed(int(seed)))
         self.draws.zero_()
         self.reset_counts.zero_()
 

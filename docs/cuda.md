@@ -430,6 +430,8 @@ Choose the path by where rows arrive:
   final states before reset. Capacity action observations can be captured with the step when expansion is asynchronous.
 - A policy network in the loop: [`BatchedEnv.capture(steps, policy)`](rl.md#rollouts-with-a-policy) records the steps,
   the encodings and the network's forward passes into one CUDA graph; `BatchedEnv.rollout` runs the same eagerly.
+- Scores of a policy network: the [policy helpers](rl.md#policy-helpers-over-action-sets) normalize, sample and pad the
+  ragged action sets of a batch, and compute advantages, on the current stream without waiting.
 - Jitted JAX code: the [XLA FFI encoder](encoding.md#encoding-inside-jax) uses XLA's stream and fixed capacity shapes;
   its supported forms are narrower than the torch path.
 

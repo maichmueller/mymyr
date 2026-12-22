@@ -9,10 +9,12 @@ composed from 16-bit halves.
 import jax
 import jax.numpy as jnp
 
-__all__ = ["mulhilo32", "philox", "block", "bits64", "below", "successor_index", "PURPOSE_SUCCESSOR", "PURPOSE_HER"]
+__all__ = ["mulhilo32", "philox", "block", "bits64", "below", "successor_index", "PURPOSE_SUCCESSOR", "PURPOSE_HER",
+           "PURPOSE_POLICY"]
 
 PURPOSE_SUCCESSOR = 0  # rl::rng::k_successor
 PURPOSE_HER = 1  # rl::rng::k_her (the future step and the goal atoms of a relabelled transition)
+PURPOSE_POLICY = 3  # rl::rng::k_policy (the entries of mymyr.rl.segment_sample)
 
 _M0, _M1 = 0xD2511F53, 0xCD9E8D57
 _W0, _W1 = 0x9E3779B9, 0xBB67AE85
