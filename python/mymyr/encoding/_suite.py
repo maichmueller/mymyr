@@ -10,6 +10,7 @@ import numpy as np
 from mymyr._core import _encoding as _core
 from mymyr._core._rl import TaskSuite, TaskTable
 from mymyr._suite import _Split, _take
+from mymyr.encoding._flat import on_cuda, own_states, split_successors
 from mymyr.encoding._literals import _Masks
 
 if TYPE_CHECKING:
@@ -35,7 +36,10 @@ class SuiteBatch(Mapping):
     - ``expansions[d]``: the expansion of domain ``d``'s rows when the call expanded them (``actions=True``), else the
       expansions that were given; empty without actions. CUDA capacity calls return device labels, offsets, parents
       and a status word, with ``succ=None``. Graph ``k`` of ``batches[d]`` is state ``k`` of
-      ``expansions[d]``, so ``mymyr.encoding.action_rows(batches[d], expansions[d])`` maps its action entities back.
+      ``expansions[d]``, so ``mymyr.encoding.action_rows(suite_batch)`` maps the action targets of every domain back.
+
+    ``mymyr.encoding.action_of_target`` and ``target_of_action`` take and give one value per row of the call, whatever
+    its domain; the other maps and metadata of ``mymyr.encoding`` give a dict by domain.
 
     CUDA results keep all arrays on the device. Capacity calls include every domain, including those without rows;
     each batch has graph capacity N and ``device_graphs`` counts its live prefix. ``rows[d]`` has N entries with -1
@@ -186,6 +190,7 @@ class SuiteEncoder:
         pool: ThreadPool | None = None,
         capacities: Mapping[int, Mapping[str, int]] | None = None,
         drop_noops: bool = False,
+        witness_pruning: bool = False,
     ) -> SuiteBatch:
         """Encodes the rows ``states`` (an array ``[N, W]`` of state words, or a list of States) of the instances
         ``task_ids`` (global numbers of the suite) into one batch per domain.
@@ -200,7 +205,8 @@ class SuiteEncoder:
         over the domain's table with the domain's instance numbers) is used instead where it names a domain.
         ``drop_noops=True`` (with ``actions=True``) expands with ``rl.expand(..., drop_noops=True)``: the actions whose
         successor equals the state are left out unless every successor of the state is one, and the action entities
-        keep their canonical successor index as ``entity_ref``.
+        keep their canonical successor index as ``entity_ref``. ``witness_pruning=True`` (with ``actions=True``) expands
+        with ``rl.expand(..., witness_pruning=True)``, as an environment with that option does.
         ``framework``, ``threads`` and ``pool`` are as in ``encode``; ``capacities`` maps a domain to its capacities,
         and every domain with rows needs an entry. With ``actions=True`` a domain's capacities bound its expansion
         as a device's capacity call does, on the CPU too: the kept rows by the rows that its ``entities`` action
@@ -221,16 +227,15 @@ class SuiteEncoder:
         Warm a capacity call on the capture stream before CUDA graph capture; keep the encoder, inputs and results
         alive through the final replay. Relations and actions use each domain's local task ids.
         """
-        if any(hasattr(value, "__cuda_array_interface__") or
-               hasattr(value, "__dlpack_device__") and value.__dlpack_device__()[0] == 2
-               for value in (states, task_ids)):
+        if on_cuda(states, task_ids):
             from mymyr.encoding._suite_device import encode
 
             return encode(self, states, task_ids, derived=derived, goals=goals, actions=actions, subgoals=subgoals,
                           history=history, inputs=inputs, framework=framework, threads=threads, pool=pool,
-                          capacities=capacities, drop_noops=drop_noops)
-        if drop_noops and actions is not True:
-            raise ValueError("mymyr: encoding: drop_noops needs actions=True")
+                          capacities=capacities, drop_noops=drop_noops, witness_pruning=witness_pruning)
+        for name, given in (("drop_noops", drop_noops), ("witness_pruning", witness_pruning)):
+            if given and actions is not True:
+                raise ValueError(f"mymyr: encoding: {name} needs actions=True")
         suite = self.suite
         if isinstance(states, (list, tuple)):
             rows = len(states)
@@ -258,15 +263,15 @@ class SuiteEncoder:
             if exp is None and actions is True:
                 from mymyr import rl
 
-                exp = rl.expand(table, part, local.astype(np.int32), drop_noops=drop_noops)
+                exp = rl.expand(table, own_states(encoder, part, local), local.astype(np.int32), drop_noops=drop_noops,
+                                witness_pruning=witness_pruning, threads=threads, pool=pool)
             if exp is not None:
                 expansions[d] = exp
             caps, successors = None, None
             if capacities is not None:
                 if d not in capacities:
                     raise ValueError(f"mymyr: encoding: capacities has no entry for domain {d}, which has rows")
-                caps = dict(capacities[d])
-                successors = caps.pop("successors", None)
+                caps, successors = split_successors(capacities[d])
                 if successors is not None and actions is not True:
                     raise ValueError("mymyr: encoding: capacities['successors'] bounds the expansion of actions=True")
             arguments = {

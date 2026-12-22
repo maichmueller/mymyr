@@ -69,8 +69,9 @@ def test_row_indices_map_a_policys_choice_back_to_the_suite_row(sets):  # noqa: 
     result = encoder.encode(states, ids, actions=True)
     for d in result:
         batch, expansion = result[d], result.expansions[d]
-        rows = encoding.action_rows(batch, expansion)
-        graphs = np.searchsorted(np.asarray(batch.entity_offsets), encoding.action_entities(batch), side="right") - 1
+        entities = encoding.action_entities(batch)
+        rows = encoding.action_rows(batch, expansion, entities)
+        graphs = np.searchsorted(np.asarray(batch.entity_offsets), entities, side="right") - 1
         for g, row in zip(graphs.tolist(), rows.tolist()):
             suite_row = result.rows[d][g]
             # the action is a row of the expansion of the suite row's state

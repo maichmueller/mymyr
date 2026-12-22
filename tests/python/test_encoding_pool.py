@@ -58,7 +58,7 @@ def check_rounds(encoder, tasks, table, rounds=8, seed=0):
 
         # every action entity is the first row of its action among its state's rows
         entities = encoding.action_entities(encoded)
-        rows = encoding.action_rows(encoded, expansion)
+        rows = encoding.action_rows(encoded, expansion, entities)
         assert len(entities) == len(rows) and (np.diff(entities) > 0).all()
         graphs = np.searchsorted(np.asarray(encoded.entity_offsets), entities, side="right") - 1
         for g in range(0, encoded.num_graphs, 2):
@@ -142,7 +142,7 @@ def test_action_entities_of_a_batch_without_actions():
     task = text_task("gripper__prob05")
     batch = encoding.FlatRelationEncoder(task, **OPTIONS).encode([task.initial_state])
     assert len(encoding.action_entities(batch)) == 0
-    assert len(encoding.action_rows(batch, rl.expand(task, [task.initial_state]))) == 0
+    assert (encoding.action_rows(batch, rl.expand(task, [task.initial_state])) == -1).all()  # its goal targets
     plain = encoding.FlatRelationEncoder(task, include_actions=False, entity_arrays="auto").encode([task.initial_state])
     assert plain.implicit_entities and len(encoding.action_entities(plain)) == 0
     with pytest.raises(ValueError, match="no action entities"):
@@ -151,20 +151,13 @@ def test_action_entities_of_a_batch_without_actions():
         encoding.action_rows(plain, rl.expand(task, [task.initial_state]), [0])
 
 
-@pytest.mark.parametrize(
-    "options", [dict(include_actions=False, entity_arrays="auto"), {}], ids=["implicit-entities", "default"]
-)
-def test_the_action_mappings_of_a_batch_without_actions_are_empty(options):
+def test_the_action_mappings_of_entities_of_a_batch_without_actions_are_empty():
     task = text_task("gripper__prob05")
     states = walk(task, steps=3, walks=1)
-    expansion = rl.expand(rl.as_table(task), states)
-    batch = encoding.FlatRelationEncoder(task, **options).encode(states)
-    assert batch.implicit_entities == ("entity_arrays" in options)
-    for mapped in (
-        encoding.action_entities(batch),
-        encoding.action_indices(batch),
-        encoding.action_rows(batch, expansion),
-    ):
+    batch = encoding.FlatRelationEncoder(task).encode(states)
+    entities = encoding.action_entities(batch)
+    for mapped in (entities, encoding.action_indices(batch, entities),
+                   encoding.action_rows(batch, rl.expand(rl.as_table(task), states), entities)):
         assert mapped.dtype == np.int64 and mapped.shape == (0,)
 
 
@@ -204,7 +197,7 @@ def test_action_rows_refuse_what_is_not_an_action_entity_of_the_batch():
     with pytest.raises(ValueError, match="outside the batch"):
         encoding.action_rows(batch, expansion, [int(batch.entity_offsets[-1])])
     with pytest.raises(ValueError, match="outside the batch"):
-        encoding.action_indices(batch, [-1])
+        encoding.action_indices(batch, [-2])
     short = rl.expand(table, states[:1])
     with pytest.raises(ValueError, match="1 states, the batch 2 graphs"):
         encoding.action_rows(batch, short)

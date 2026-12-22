@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from mymyr.datasets._plans import PlanRows
     from mymyr.encoding import DeviceFlatBatch, FlatBatch, SuiteBatch, SuiteEncoder
     from mymyr.rl import Expansion, ThreadPool
+    from mymyr.rl.torch import ActionRows
 
 __all__ = ["EncodedRows", "EncodingCollate", "StateRow", "StateRows"]
 
@@ -40,14 +41,15 @@ class EncodedRows:
       ``SuiteEncoder``: one batch per domain);
     - ``task_ids``: int32 ``[N]``, the rows' instances;
     - ``labels``: the stacked labels, name to array ``[N, ...]``;
-    - ``actions``: the ``rl.Expansion`` the action relations were encoded from (``None`` without ``actions=True``);
-      for a ``SuiteEncoder`` the expansions are in ``graphs.expansions``.
+    - ``actions``: the expansion the action relations were encoded from (``None`` without ``actions=True``): the
+      ``rl.Expansion`` of rows in host memory, the labels ``mymyr.rl.torch.ActionRows`` of CUDA rows (also
+      ``graphs.action_rows``); for a ``SuiteEncoder`` the expansions are in ``graphs.expansions``.
     """
 
     graphs: FlatBatch | DeviceFlatBatch | SuiteBatch
     task_ids: SupportsDLPack
     labels: dict[str, SupportsDLPack]
-    actions: Expansion | None = None
+    actions: Expansion | ActionRows | None = None
 
     @property
     def nbytes_by_array(self) -> dict[str, int]:
@@ -356,10 +358,13 @@ class EncodingCollate:
     ``actions=True`` expands the rows' states and encodes their actions (the expansion is in the result);
     ``drop_noops=True`` (with ``actions``) leaves out the actions whose successor equals the state, unless every
     successor of the state is one (``rl.expand(..., drop_noops=True)``: the action entities keep their canonical
-    successor index as ``entity_ref``). ``framework``,
+    successor index as ``entity_ref``), and ``witness_pruning=True`` lists the actions of an environment with that
+    option. ``framework``,
     ``threads`` and ``pool`` are as in ``encoder.encode``. Rows with their own goal (a dataset made with ``goals``) are
-    encoded with it. CUDA rows stay on the device with either encoder. ``capacities`` optionally supplies output capacities, avoiding
-    the wait for exact allocation; for a suite it maps every domain to capacities with ``graphs >= N``.
+    encoded with it. CUDA rows stay on the device with either encoder. ``capacities`` optionally supplies output
+    capacities: the arrays are allocated at them, the expansion is bounded by them (``encode(actions=True,
+    capacities=...)``, with the optional key ``successors``) and nothing waits for the device; for a suite it maps every
+    domain to capacities with ``graphs >= N``.
     The collate function is a plain callable object: it pickles with its encoder, so it works with data loader worker
     processes.
     """
@@ -374,12 +379,15 @@ class EncodingCollate:
         pool: ThreadPool | None = None,
         capacities: Mapping[str, int] | Mapping[int, Mapping[str, int]] | None = None,
         drop_noops: bool = False,
+        witness_pruning: bool = False,
     ) -> None:
-        if drop_noops and not actions:
-            raise ValueError("mymyr: datasets: drop_noops needs actions=True")
+        for name, given in (("drop_noops", drop_noops), ("witness_pruning", witness_pruning)):
+            if given and not actions:
+                raise ValueError(f"mymyr: datasets: {name} needs actions=True")
         self.encoder = encoder
         self.actions = actions
         self.drop_noops = drop_noops
+        self.witness_pruning = witness_pruning
         self.framework = framework
         self.threads = threads
         self.pool = pool
@@ -387,25 +395,24 @@ class EncodingCollate:
 
     def __call__(self, items: StateRows | Sequence[StateRow]) -> EncodedRows:
         from mymyr import rl
-        from mymyr.encoding import SuiteEncoder
+        from mymyr.encoding import FlatRelationEncoder, SuiteEncoder
+        from mymyr.encoding._flat import encode_expanded
 
         if isinstance(items, StateRows):
             rows, task_ids, labels, goals = items.rows, items.task_ids, items.labels, items.goals
         else:
             rows, task_ids, labels, goals = _pack(items)
-        expansion = None
-        extra: dict[str, Any] = {}
-        if self.capacities is not None:
-            extra["capacities"] = self.capacities
-        if self.actions:
-            if isinstance(self.encoder, SuiteEncoder):
-                extra["actions"] = True
-                if self.drop_noops:
-                    extra["drop_noops"] = True
-            else:
-                expansion = rl.expand(self.encoder.table, rows, task_ids, drop_noops=self.drop_noops)
-                extra["actions"] = expansion
-        graphs = self.encoder.encode(
-            rows, task_ids, goals=goals, framework=self.framework, threads=self.threads, pool=self.pool, **extra
-        )
+        encoder = self.encoder
+        inputs = dict(goals=goals, framework=self.framework, threads=self.threads, pool=self.pool,
+                      capacities=self.capacities)
+        if not self.actions:
+            return EncodedRows(encoder.encode(rows, task_ids, **inputs), task_ids, labels)
+        options = dict(drop_noops=self.drop_noops, witness_pruning=self.witness_pruning)
+        if isinstance(encoder, SuiteEncoder):
+            return EncodedRows(encoder.encode(rows, task_ids, actions=True, **inputs, **options), task_ids, labels)
+        if isinstance(encoder, FlatRelationEncoder):
+            graphs, expansion = encode_expanded(encoder, rows, task_ids, **inputs, **options)
+        else:  # an encoder of transitions reads the successors as well
+            expansion = rl.expand(encoder.table, rows, task_ids, **options)
+            graphs = encoder.encode(rows, task_ids, actions=expansion, **inputs)
         return EncodedRows(graphs, task_ids, labels, expansion)

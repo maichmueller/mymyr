@@ -175,8 +175,9 @@ assert declared.options["include_derived"] == "domain"
 ## Encoding states
 
 `encoder.encode(states, task_ids=None, *, derived=None, goals=None, actions=None, subgoals=None, history=None,
-framework=None, threads=1, pool=None, capacities=None, into=None)` returns a `FlatBatch`. It is reentrant: one encoder
-serves any number of concurrent calls.
+framework=None, threads=1, pool=None, capacities=None, into=None, drop_noops=False, witness_pruning=False)` returns a
+`FlatBatch`. It is reentrant: one encoder serves any number of concurrent calls. `actions` is an expansion of the rows,
+or `True` to expand them here, with `drop_noops` and `witness_pruning`.
 
 - **`states`:**
   - an array of state words `[N, W]` of any DLPack framework: u64 words, or u32 halves `[N, 2W]` that are reinterpreted
@@ -272,8 +273,9 @@ gone. `batch.schema` is its `EncodingSchema`, and `batch.sizes` is `None` unless
 [capacities](#capacities-and-buffer-reuse).
 
 The metadata helpers in `mymyr.encoding` work in the batch's NumPy, torch or JAX framework, including batches from
-streams and suites. Passing a `SuiteBatch` returns a dict of results by domain; entity and graph ids are local to
-each domain's batch. They compute arrays on request and add nothing to `as_dict()` or `nbytes`.
+streams and suites. Passing a `SuiteBatch` returns a dict of results by domain, a `SuiteObservation` of an environment
+a tuple; entity and graph ids are local to each domain's batch. They compute arrays on request and add nothing to
+`as_dict()` or `nbytes`.
 
 | Function | Shape, dtype | Meaning |
 |---|---|---|
@@ -283,6 +285,8 @@ each domain's batch. They compute arrays on request and add nothing to `as_dict(
 | `entity_roles(batch)` | `[E]`, uint8 | stored roles, or the implicit object and auxiliary roles |
 | `object_mask(batch)` | `[E]`, bool | whether each entity is an object |
 | `object_entities(batch)` | `[sum(num_objects)]`, I | batch-global object entity ids, graph after graph |
+| `target_graph(batch)` | `[targets]`, int64 | the graph of each target slot, for a softmax or a sum over each graph's targets |
+| `tuple_columns(batch)` | four arrays `[args]` | `TupleColumns(tuple, position, relation, live)`: the tuple, the position in it and the relation of each entry of `relation_args` (int64), and whether the entry is used (bool) |
 
 ```python
 from mymyr.encoding import entity_counts, entity_graph, object_entities, object_mask
@@ -293,18 +297,59 @@ objects = object_entities(batch)  # graph g contributes num_objects[g] ids
 is_object = object_mask(batch)
 ```
 
-The first five helpers support `jax.jit` and CUDA graph capture without reading device values on the host. Their
+All but `object_entities` support `jax.jit`, `torch.compile` and CUDA graph capture without reading device values on the
+host. Their
 shapes include capacity: per-graph entries past the live graph count are zero; unused entity entries point to
 the last live graph (live count − 1, or -1 with no live graphs), with role 0 and object mask False. `E` is the stored entity
 extent, or the scalar entity capacity retained by a device/JAX batch with implicit arrays. Host batches with
 implicit arrays have no entity capacity storage, so their per-entity results cover only the live entities.
 When wrapping the raw torch op's outputs with `DeviceFlatBatch.from_arrays`, supply `entity_capacity=` if entity
-arrays are implicit and per-entity helpers will be used. `object_entities` has a data-dependent result length:
+arrays are implicit and per-entity helpers will be used. Unused target slots map to the last live graph too, or to
+graph 0 with none, so `target_graph` is always an index; unused argument slots have `live` False and 0 elsewhere. int64
+results are int32 in JAX without 64-bit types. `object_entities` has a data-dependent result length:
 it cannot run under `jax.jit` or CUDA graph capture, and selecting objects on CUDA waits to allocate the result.
 Use `object_mask` inside compiled or captured computations.
 
 Per-graph object sizes are already `batch.num_objects`; the source of each relation is `batch.schema.relation_lanes`
 ([Lanes](#lanes)).
+
+`tuple_columns` turns the relation arrays, in either layout, into the edges between tuples and entities that a
+message-passing network computes on. `tuple` numbers the tuples of the batch as `relation_offsets` counts them (the
+tuples of cell `c` are `relation_offsets[c]` up to `relation_offsets[c + 1]`), so its values are below the argument
+capacity plus one per graph and relation without arguments. A layer of a relational network, with shapes that depend
+on the capacities only, so that it compiles and captures:
+
+```python needs-torch
+import torch
+
+
+class RelationalLayer(torch.nn.Module):
+    """Every tuple combines its relation and the entities at its positions; every entity sums its tuples' answers."""
+
+    def __init__(self, relations, width, positions=8):
+        super().__init__()
+        self.relation = torch.nn.Embedding(relations, width)
+        self.read = torch.nn.Parameter(torch.randn(positions, width))
+        self.write = torch.nn.Parameter(torch.randn(positions, width))
+        self.combine = torch.nn.Sequential(torch.nn.Linear(width, width), torch.nn.ReLU())
+
+    def forward(self, entities, args, columns, tuples):
+        used = columns.live[:, None]
+        read = torch.where(used, entities[args] * self.read[columns.position] + self.relation(columns.relation), 0)
+        messages = self.combine(read.new_zeros((tuples, read.shape[1])).index_add(0, columns.tuple, read))
+        answer = torch.where(used, messages[columns.tuple] * self.write[columns.position], 0)
+        return entities + torch.zeros_like(entities).index_add(0, args, answer)
+
+
+torch_batch = encoder.encode([state], framework="torch")
+columns = encoding.tuple_columns(torch_batch)
+layer = RelationalLayer(torch_batch.num_relations, 16)
+tuples = len(torch_batch.relation_args) + torch_batch.num_graphs * torch_batch.num_relations  # an upper bound
+embedding = layer(torch.zeros(len(torch_batch.entity_role), 16), torch_batch.relation_args.long(), columns, tuples)
+assert embedding.shape == (len(torch_batch.entity_role), 16)
+assert torch.equal(torch.bincount(columns.relation[columns.position == 0], minlength=torch_batch.num_relations),
+                   (torch_batch.relation_counts.sum(0) * (torch.tensor(encoder.relation_arities) > 0)).long())
+```
 
 ### Observation bytes
 
@@ -515,8 +560,11 @@ row's actions in the canonical order that `rl.expand` writes (ascending action s
 must not have overflowed. It must be over the encoder's own table, or over a table whose instance for each row has the
 same `fingerprint()` and `encoding_fingerprint()`; any other expansion, a label narrower than the table's, or a schema
 or object the instance lacks raises `ValueError`. `actions` needs the action relations (`include_actions=True`, the
-default). An expansion that `rl.expand` pruned (a witness expansion, which keeps the rows of a subset of the actions)
-encodes exactly the rows it has.
+default). **`actions=True`** expands the rows in the call instead: the batch equals the encoding of
+`rl.expand(table, states, task_ids, drop_noops=..., witness_pruning=...)` with the call's `drop_noops` and
+`witness_pruning`, which are the options of the environment that takes the actions
+([Expanding and encoding in one call](#expanding-and-encoding-in-one-call)). An expansion that `rl.expand` pruned (a
+witness expansion, which keeps the rows of a subset of the actions) encodes exactly the rows it has.
 
 Every distinct action of the state is one tuple of the action relation of its schema `name`, and the tuple is always
 `(action entity, o_1, ..., o_k)`: the **action entity** (after the goal and subgoal entities) followed by the binding
@@ -532,18 +580,14 @@ numbered in the order of the action relations (relation id, then tuple). The ent
 successor index** of the action: its row among the rows of its own state in the expansion (the first one for a binding
 listed by several schemas), which is the action an environment takes. The row of the expansion is
 `actions.offsets[g] + entity_ref`, so `actions.action(row)` is the action and `actions.succ[row]` its successor: a
-policy that picks an action entity picks that row (`encoding.action_rows`, `encoding.action_indices` and
-`encoding.action_entities` do the mapping, `encoding.action_entities_of` the inverse; [Action
-entities](rl.md#action-entities)).
+policy that picks an action entity picks that row ([Targets, actions and rows](#targets-actions-and-rows) has the maps).
 
 An expansion that dropped its no-op successors (`rl.expand(..., drop_noops=True)`: the actions whose successor equals
 the state, unless every successor of the state is one) lists a subsequence of the canonical rows and carries `index`,
 each row's position in the full order. The encoder reads it: the entity of a kept action has the `entity_ref` it has
 in the encoding of the full expansion, so `action_indices` gives the same environment actions, and the dropped
-actions have no entity. `action_rows` finds the row of graph `g` whose `index` is the entity's reference, and
-`action_entities_of(batch, indices, graphs)` maps canonical indices (an `[N]` or `[N, K]` array, row `i` of graph
-`graphs[i]`, by default graph `i`) to their entities, -1 for an action without one. Streams store `index` with the
-labels, and the rows of every state must have a strictly ascending `index` (else `ValueError`).
+actions have no entity. `action_rows` finds the row of graph `g` whose `index` is the entity's reference. Streams store
+`index` with the labels, and the rows of every state must have a strictly ascending `index` (else `ValueError`).
 
 ```python
 from pathlib import Path
@@ -559,15 +603,14 @@ states = [tiles.initial_state, *tiles.successor_states(tiles.initial_state)]
 full = rl.expand(table, states, noops=True)
 kept = rl.expand(table, states, drop_noops=True)          # without the actions that change nothing
 encoder = encoding.FlatRelationEncoder(table, target_sources=("action",))
-batch = encoder.encode(states, actions=kept)
+batch = encoder.encode(states, actions=kept)               # as encoder.encode(states, actions=True, drop_noops=True)
 indices = encoding.action_indices(batch)                   # canonical successor indices, as for `full`
 rows = encoding.action_rows(batch, kept)
 assert np.array_equal(kept.index[rows], indices)
-entities = encoding.action_entities(batch)
-graphs = np.searchsorted(np.asarray(batch.entity_offsets), entities, side="right") - 1
-assert np.array_equal(encoding.action_entities_of(batch, indices, graphs), entities)
-print(full.total, kept.total, len(entities))
+assert np.array_equal(kept.schema[rows], full.schema[full.offsets[encoding.target_graph(batch)] + indices])
+print(full.total, kept.total, len(indices))
 ```
+
 With `target_sources=("action",)` the batch also lists the action entities as targets of group 2, after the goal and
 subgoal targets of their graph; without it they are entities and tuple arguments only. A call without `actions` has no
 action tuples and no action entities.
@@ -579,9 +622,114 @@ identical output. The torch `encode_flat` op accepts `action_schema`, `action_bi
 `action_parent`, `action_index` (the canonical index of each row) and `action_status` (the expansion's device status
 word, which the batch's overflow flags report) keyword tensors. The device takes
 action rows only for the relation arrays of a classical table, and the JAX FFI refuses them because its operand list
-has no expansion labels or offsets. `action_rows`, `action_indices` and `action_entities` return host NumPy indices;
-reading CUDA offsets or chosen entities through them copies those arrays to the host. `action_entities_of` of a
-device batch stays on the device: torch tensors in and out, no host read.
+has no expansion labels or offsets.
+
+#### Expanding and encoding in one call
+
+`encoder.encode(states, task_ids, actions=True)` takes host rows (words, or the `State`s that `encode` takes, those of a
+lazy task included) and CUDA rows. An exact call sizes the expansion and the encoding by the rows. With `capacities`
+both are bounded: the kept action rows by the rows that `entities` action entities can stand for (`entities` times the
+largest number of schemas that share an action relation), the successors before `drop_noops` drops the no-op ones by the
+optional key `successors` (default: the same rows). A batch whose expansion exceeds them has
+`sizes['capacity_overflow']` and is all zero, on the CPU exactly when on a device. `SuiteEncoder.encode(...,
+actions=True)` does the same per domain, and `EncodingCollate(encoder, actions=True, capacities=...)` for the rows of a
+dataset.
+
+A device batch keeps the labels of its expansion as `batch.action_rows` (a `mymyr.rl.torch.ActionRows`: `parent`,
+`schema`, `binding`, `offsets`, `status` and, with `drop_noops`, `noop` and `index`; `succ_hash` is an environment's),
+so the label of a chosen action needs no second expansion. A host batch keeps none (`batch.action_rows` does not exist
+there): expand with `rl.expand` and pass the result where the rows are needed, or take `EncodedRows.actions`. `into=`
+takes an expansion, not `actions=True`.
+
+A device call with capacities waits for nothing and can be captured after one call on the capture stream; the table's
+expansion must then run asynchronously on the device, which the call checks. Inside `torch.compile`, use the op
+`encode_flat` with `expand_actions=True` or a `BatchedEnv` with `obs_actions=True`.
+
+#### Targets, actions and rows
+
+A graph's action targets follow the order of the action relations: relations by name, then their tuples. The actions of
+an environment are the positions of the canonical successor order: the table's schemas, then their bindings. **The
+place of a target in its graph is therefore not its action, and `target_offsets[g] + action` is not its target.** In
+a domain where the two orders agree (blocks) the mistake goes unnoticed; in gripper, whose schemas are not declared in
+alphabetical order, it takes another action for most targets, and goal or subgoal targets in front of the action targets
+shift the places as well. These maps convert:
+
+| Function | Result | Meaning |
+|---|---|---|
+| `action_indices(batch, entities=None)` | `[targets]` | the action of each target slot, -1 for other targets and unused slots; of given entity ids, in their shape |
+| `action_of_target(batch, slots)` | `[G]` or `[G, K]` | the action of slot `slots[g]`, counted within graph `g`; what `env.step` takes for a sampled target |
+| `target_of_action(batch, actions)` | `[G]` or `[G, K]` | the slot, within graph `g`, of action `actions[g]`: the class of a cross-entropy over the graph's targets |
+| `action_rows(batch, actions=None, entities=None)` | `[targets]` | the row of the expansion for each target slot; `actions` defaults to `batch.action_rows` |
+| `action_entities_of(batch, indices, graphs=None)` | `[N]` or `[N, K]` | the action entity of each action of graph `graphs[i]` (default graph `i`) |
+| `action_entities(batch)` | `[action entities]` | the ids of the action entities; its length depends on the data |
+
+Results are int64 (int32 in JAX without 64-bit types) in the batch's framework and on its device, and so are the
+arguments: a CUDA batch takes tensors on its device, a host batch any host array or sequence. -1 stands for none in
+arguments and results: an action that the state does not have, that the expansion dropped or that is another schema's
+duplicate, a slot past the graph's targets, a graph past the live ones. Two targets never have the same action, so
+`action_of_target(batch, target_of_action(batch, a))` is `a` wherever the slot is not -1. A schema without action
+relations, and for the first three without `"action"` in `target_sources`, raises `ValueError`.
+
+Only `action_entities` of a device batch waits for the device, to size its result. The other maps have shapes given by
+the capacities and the arguments and read nothing on the host, so they run in CUDA graph capture, `torch.compile` and
+`jax.jit`. They also check less: a host `FlatBatch` raises `ValueError` for a given entity that is not an action entity
+and for an action the expansion lacks, where a device batch answers -1. `target_of_action` of one action per graph and
+`action_of_target` do not sort; `[G, K]` actions and `action_entities_of` sort the batch's targets or entities once.
+
+Over a suite, `action_of_target` and `target_of_action` of a `SuiteBatch` or a `SuiteObservation` take and give one
+value per row of the call (per environment), whatever its domain. `action_indices` and `action_rows` give the results by
+domain, as the metadata helpers do; entity ids belong to one batch, so take `batches[d]` for them.
+
+```python
+gripper = mymyr.Task.from_text("tests/data/tasks/gripper__prob05.txt")
+gripper_encoder = encoding.FlatRelationEncoder(gripper, target_sources=("action",))
+here = [gripper.initial_state, *gripper.successor_states(gripper.initial_state)]
+batch = gripper_encoder.encode(here, actions=True)
+graphs = encoding.target_graph(batch)
+places = np.arange(len(graphs)) - batch.target_offsets[graphs]
+print((places != encoding.action_indices(batch)).mean())   # most targets stand at another place than their action
+
+taken = np.zeros(len(here), np.int64)                      # action 0 of every state
+slots = encoding.target_of_action(batch, taken)
+assert np.array_equal(encoding.action_of_target(batch, slots), taken)
+expansion = rl.expand(gripper, here)
+rows = encoding.action_rows(batch, expansion)[batch.target_offsets[:-1] + slots]
+assert np.array_equal(rows, expansion.offsets[:-1] + taken)
+```
+
+A policy over the action targets of device rows, in a step that can be captured: a score per target, a categorical
+sample per graph by the Gumbel trick, and the action the environment takes with its log-probability:
+
+```python needs-torch skip-if-no-cuda
+import torch
+
+
+def act(batch, scores):
+    """The sampled action of each graph and its log-probability, from a score per target slot."""
+    actions, owner = encoding.action_indices(batch), encoding.target_graph(batch)
+    graphs = batch.target_offsets.shape[0] - 1
+    scores = torch.where(actions >= 0, scores, -torch.inf)              # other targets and unused slots
+    perturbed = scores - torch.log(-torch.log(torch.rand_like(scores)))
+    best = scores.new_full((graphs,), -torch.inf).scatter_reduce(0, owner, perturbed, "amax")
+    slots = torch.arange(len(actions), device=actions.device) - batch.target_offsets[owner]
+    winner = torch.where(perturbed == best[owner], slots, 0)
+    chosen = owner.new_zeros((graphs,)).scatter_reduce(0, owner, winner, "amax")
+    most = scores.new_full((graphs,), -torch.inf).scatter_reduce(0, owner, scores, "amax")
+    total = scores.new_zeros(graphs).index_add(0, owner, torch.exp(scores - most[owner]))
+    picked = scores.new_zeros(graphs).index_add(0, owner, torch.where(slots == chosen[owner], scores, 0))
+    return encoding.action_of_target(batch, chosen), picked - most - total.log()
+
+
+words = torch.as_tensor(np.asarray(gripper.encode(here)).view(np.int64).copy(), device="cuda:0")
+fixed = dict(graphs=len(here), entities=4096, args=16384, targets=1024)
+device_batch = gripper_encoder.encode(words, actions=True, capacities=fixed)
+action, log_probability = act(device_batch, torch.zeros(1024, device="cuda:0"))
+counts = torch.as_tensor(np.diff(expansion.offsets), device="cuda:0")
+assert ((action >= 0) & (action < counts)).all() and torch.allclose(log_probability, -counts.float().log())
+labels = device_batch.action_rows
+row = labels.offsets[:-1] + action                                      # no action was dropped
+print(labels.schema[row].tolist(), labels.binding[row].tolist())
+```
 
 ### Predicate virtual nodes
 
@@ -1873,7 +2021,7 @@ assert not fixed.sizes["overflow"]                       # explicitly reads devi
 | Numeric relations and values | Yes | Numeric tables refused |
 | Simple alone or beside relations | Yes; refused with numeric relations (`include_numeric=False` encodes it) | Refused |
 | Shared static blocks | Yes, including streams and collation | Refused |
-| Supplied action labels and action targets | Yes, relational output on classical tables | Refused |
+| Supplied action labels, `actions=True` and action targets | Yes, relational output on classical tables | Refused |
 | Horizons, rooted horizons, transitions | Yes, classical relational output | Refused |
 | HGraph view | Relation-major batches, created outside capture | View a host or torch batch |
 | Relation definitions (`spec=`), their inputs (`inputs=`) and relation / collection views | Yes: exact, capacity and captured calls, the op `mymyr::encode_flat_v2`, collation with their collections, and device row streams (`input_shapes=`) | Yes, through `mymyr_encode_flat_v2`; no action rows |
@@ -1916,6 +2064,8 @@ above the host-provided graph capacity raise before encoding. Status stays on th
 | `sizes`, `num_graphs` with a live device count | Reads device counters |
 | `as_dict()` of a live batch | Reads counts and returns compact live arrays |
 | `as_dict('numpy')`, `entity_names`, `describe` | Copies requested data to the host |
+| The [metadata helpers](#the-batch) but `object_entities`, the [action maps](#targets-actions-and-rows) but `action_entities`, `action_rows` of the batch | None |
+| `object_entities`, `action_entities` | Waits to size the result |
 | Creating a device HGraph view | One metadata transfer; recreate it after rewriting the backing batch |
 
 ### Streams and CUDA graphs
@@ -2194,9 +2344,10 @@ For asynchronous encoding, pass a capacity dict per domain, with **each** `graph
 Every domain is returned, including empty ones. Each batch has `N` graph slots, a live `device_graphs` count and zero
 unused tails; `rows[d]` is -1 past the live prefix. Invalid global ids are grouped with instance 0's domain and flag
 that batch's `invalid_input`; host calls raise instead. Capacity calls and their mappings remain resident and can be
-captured after warm-up. `actions=True` uses bounded device expansion; supplied per-domain expansions require exact
-calls. Automatic actions require an asynchronous expansion backend for every domain, on both exact and capacity
-calls. Their expansions contain labels, parents, offsets and status with `succ=None`; successor states are not
+captured after warm-up. `actions=True` uses bounded device expansion, with `drop_noops` and `witness_pruning` as in
+`encode`; supplied per-domain expansions require exact calls. Automatic actions require an asynchronous expansion
+backend for every domain, on both exact and capacity calls. Their expansions contain labels, parents, offsets and status
+with `succ=None`; successor states are not
 allocated. The device live-row count bounds action expansion: staged padding contributes no successors or
 overflow. Raw expansion status is preserved for the live rows. A domain's entity capacity bounds its kept action rows
 (`entities` times the largest number of schemas that share an action relation); the optional key `successors` bounds

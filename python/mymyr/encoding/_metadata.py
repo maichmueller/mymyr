@@ -2,13 +2,26 @@
 
 from __future__ import annotations
 
-from typing import Any
+from collections.abc import Callable
+from typing import Any, NamedTuple
 
 import numpy as np
 
 from mymyr.encoding._suite import SuiteBatch
 
-__all__ = ["entity_counts", "tuple_counts", "entity_graph", "entity_roles", "object_mask", "object_entities"]
+__all__ = ["TupleColumns", "entity_counts", "tuple_counts", "entity_graph", "entity_roles", "object_mask",
+           "object_entities", "target_graph", "tuple_columns"]
+
+
+class TupleColumns(NamedTuple):
+    """The argument slots of a batch's tuples as columns, one entry per entry of ``relation_args``: slot ``i`` puts the
+    entity ``relation_args[i]`` at ``position[i]`` of the tuple ``tuple[i]`` of the relation ``relation[i]`` where
+    ``live[i]``; past the live slots of a capacity batch the other three are 0. See :func:`tuple_columns`."""
+
+    tuple: Any  # int64 [args]: the tuple's id in the batch (its place among all tuples, in the order of the layout)
+    position: Any  # int64 [args]: the argument position within the tuple
+    relation: Any  # int64 [args]: the tuple's relation id
+    live: Any  # bool [args]: whether the slot is one of the batch's
 
 
 def _namespace(array: Any) -> Any:
@@ -34,6 +47,40 @@ def _arange(reference: Any, size: int) -> Any:
     return xp.arange(size, dtype=reference.dtype, **placement)
 
 
+def _at_least(least: int, value: Any) -> Any:
+    return max(value, least) if isinstance(value, int) else _namespace(value).where(value > least, value, least)
+
+
+def _wide(array: Any) -> Any:
+    """The integers of ``array`` as int64 (int32 in JAX without 64-bit types)."""
+    xp = _namespace(array)
+    return _cast(array, xp.int64 if xp is np or xp.__name__ == "torch" else xp.result_type(int))
+
+
+def _options(batch: Any) -> Any:
+    """The options of the batch's schema; a device batch keeps them as a dict, which torch.compile traces."""
+    options = getattr(batch, "_options", None)
+    return batch.schema.options if options is None else options
+
+
+def _relations(batch: Any) -> int:
+    layout = getattr(batch, "_layout", None)
+    return batch.num_relations if layout is None else layout.relations
+
+
+def _of_suite(batch: Any) -> bool:
+    """Whether ``batch`` is the batches of a suite's domains: a SuiteBatch or an environment's SuiteObservation."""
+    return isinstance(batch, SuiteBatch) or isinstance(batch, tuple) and hasattr(batch, "batches")
+
+
+def _by_domain(function: Callable[..., Any], batch: Any, *columns: Any) -> Any:
+    """``function`` of every domain's batch (and its entry of each of ``columns``): a dict by domain for a SuiteBatch,
+    a tuple for a SuiteObservation."""
+    if isinstance(batch, SuiteBatch):
+        return {domain: function(part, *(column[domain] for column in columns)) for domain, part in batch.items()}
+    return tuple(function(part, *(column[domain] for column in columns)) for domain, part in enumerate(batch.batches))
+
+
 def _cast(array: Any, dtype: Any) -> Any:
     return array.to(dtype=dtype) if _namespace(array).__name__ == "torch" else array.astype(dtype)
 
@@ -46,6 +93,17 @@ def _graphs(batch: Any, offsets: Any) -> Any:
 def _end(batch: Any, offsets: Any) -> Any:
     graphs = _graphs(batch, offsets)
     return offsets[graphs] if isinstance(graphs, int) else _namespace(offsets).take(offsets, graphs)
+
+
+def _owner(batch: Any, offsets: Any, ids: Any) -> Any:
+    """The graph whose range of the per-graph ``offsets`` holds each of ``ids``; the last live graph past the ranges
+    (-1 without one)."""
+    xp = _namespace(offsets)
+    live = _graphs(batch, offsets)
+    # Repeated end offsets make empty graphs and unused graph capacity skip correctly in the search.
+    boundaries = xp.where(_arange(offsets, offsets.shape[0]) <= live, offsets, _end(batch, offsets))
+    found = xp.searchsorted(boundaries, ids, side="right") - 1
+    return xp.where(found < live, found, live - 1)
 
 
 def _entities(batch: Any, offsets: Any) -> Any:
@@ -64,11 +122,12 @@ def _entities(batch: Any, offsets: Any) -> Any:
 def entity_counts(batch: Any) -> Any:
     """Entities per graph, index dtype ``[G]``; zero past the live graphs of a capacity batch.
 
-    Results use the batch's NumPy, torch or JAX framework. A SuiteBatch gives a dict of results by domain.
+    Results use the batch's NumPy, torch or JAX framework. A SuiteBatch gives a dict of results by domain, a
+    SuiteObservation a tuple.
     This function performs no device-to-host reads and supports JAX JIT and CUDA graph capture.
     """
-    if isinstance(batch, SuiteBatch):
-        return {domain: entity_counts(part) for domain, part in batch.items()}
+    if _of_suite(batch):
+        return _by_domain(entity_counts, batch)
     offsets = _array(batch, "entity_offsets")
     counts = offsets[1:] - offsets[:-1]
     xp = _namespace(offsets)
@@ -79,10 +138,11 @@ def tuple_counts(batch: Any) -> Any:
     """Tuples per graph, index dtype ``[G]``, in either layout, also with ``emit_counts=False``.
 
     Counts the tuples stored in the graph arrays; shared static blocks are separate. Zero past live graphs.
-    Supports JAX JIT and CUDA graph capture without device-to-host reads. A SuiteBatch gives a dict by domain.
+    Supports JAX JIT and CUDA graph capture without device-to-host reads. A SuiteBatch gives a dict by domain (a
+    SuiteObservation a tuple).
     """
-    if isinstance(batch, SuiteBatch):
-        return {domain: tuple_counts(part) for domain, part in batch.items()}
+    if _of_suite(batch):
+        return _by_domain(tuple_counts, batch)
     offsets = _array(batch, "entity_offsets")
     xp = _namespace(offsets)
     graphs = _arange(offsets, offsets.shape[0] - 1)
@@ -90,9 +150,9 @@ def tuple_counts(batch: Any) -> Any:
     if hasattr(batch, "relation_counts"):
         counts = _array(batch, "relation_counts").sum(axis=1, dtype=offsets.dtype)
     elif hasattr(batch, "relation_offsets"):
-        relations = _arange(offsets, batch.num_relations)
-        cells = (graphs[:, None] + live * relations[None, :] if batch.schema.options["layout"] == "relation"
-                 else graphs[:, None] * batch.num_relations + relations[None, :])
+        relations = _arange(offsets, _relations(batch))
+        cells = (graphs[:, None] + live * relations[None, :] if _options(batch)["layout"] == "relation"
+                 else graphs[:, None] * _relations(batch) + relations[None, :])
         tuples = _array(batch, "relation_offsets")
         counts = (tuples[1:] - tuples[:-1])[cells].sum(axis=1, dtype=offsets.dtype)
     else:
@@ -107,28 +167,23 @@ def entity_graph(batch: Any) -> Any:
 
     E includes entity capacity where retained by the batch. Unused entries map to the last live graph, G - 1
     (or -1 with no live graphs). Supports JAX JIT and CUDA graph capture without device-to-host reads.
-    A SuiteBatch gives a dict by domain, with graph ids local to each domain's batch.
+    A SuiteBatch gives a dict by domain (a SuiteObservation a tuple), with graph ids local to each domain's batch.
     """
-    if isinstance(batch, SuiteBatch):
-        return {domain: entity_graph(part) for domain, part in batch.items()}
+    if _of_suite(batch):
+        return _by_domain(entity_graph, batch)
     offsets = _array(batch, "entity_offsets")
-    xp = _namespace(offsets)
-    ids = _entities(batch, offsets)
-    live = _graphs(batch, offsets)
-    # Repeated end offsets make empty graphs and unused graph capacity skip correctly in the search.
-    boundaries = xp.where(_arange(offsets, offsets.shape[0]) <= live, offsets, _end(batch, offsets))
-    found = xp.searchsorted(boundaries, ids, side="right") - 1
-    return _cast(xp.where(found < live, found, live - 1), offsets.dtype)
+    return _cast(_owner(batch, offsets, _entities(batch, offsets)), offsets.dtype)
 
 
 def entity_roles(batch: Any) -> Any:
     """Roles of the entities, uint8 ``[E]``, including implicit object (0) and auxiliary (8) roles.
 
     Unused entity capacity has role 0. Supports JAX JIT and CUDA graph capture without device-to-host reads.
-    A SuiteBatch gives a dict by domain. Role names are in ``batch.schema.entity_role_names``.
+    A SuiteBatch gives a dict by domain (a SuiteObservation a tuple). Role names are in
+    ``batch.schema.entity_role_names``.
     """
-    if isinstance(batch, SuiteBatch):
-        return {domain: entity_roles(part) for domain, part in batch.items()}
+    if _of_suite(batch):
+        return _by_domain(entity_roles, batch)
     offsets = _array(batch, "entity_offsets")
     xp = _namespace(offsets)
     ids = _entities(batch, offsets)
@@ -146,10 +201,11 @@ def entity_roles(batch: Any) -> Any:
 def object_mask(batch: Any) -> Any:
     """Whether each entity is an object, bool ``[E]``; False past the live entities.
 
-    Supports JAX JIT and CUDA graph capture without device-to-host reads. A SuiteBatch gives a dict by domain.
+    Supports JAX JIT and CUDA graph capture without device-to-host reads. A SuiteBatch gives a dict by domain (a
+    SuiteObservation a tuple).
     """
-    if isinstance(batch, SuiteBatch):
-        return {domain: object_mask(part) for domain, part in batch.items()}
+    if _of_suite(batch):
+        return _by_domain(object_mask, batch)
     offsets = _array(batch, "entity_offsets")
     return (entity_roles(batch) == 0) & (_entities(batch, offsets) < _end(batch, offsets))
 
@@ -159,9 +215,71 @@ def object_entities(batch: Any) -> Any:
 
     The result has a data-dependent length: it cannot run under JAX JIT or CUDA graph capture. On CUDA, selecting
     the objects synchronizes to allocate the result. Use ``object_mask`` for a fixed-shape alternative.
-    A SuiteBatch gives a dict by domain, with entity ids local to each domain's batch.
+    A SuiteBatch gives a dict by domain (a SuiteObservation a tuple), with entity ids local to each domain's batch.
     """
-    if isinstance(batch, SuiteBatch):
-        return {domain: object_entities(part) for domain, part in batch.items()}
+    if _of_suite(batch):
+        return _by_domain(object_entities, batch)
     offsets = _array(batch, "entity_offsets")
     return _entities(batch, offsets)[object_mask(batch)]
+
+
+def target_graph(batch: Any) -> Any:
+    """The graph of each target slot, int64 ``[targets]``: what a softmax or a sum over each graph's targets groups by.
+
+    A capacity batch has an entry for every slot of its target capacity: the slots past the live targets
+    (``target_offsets`` of the last live graph) map to the last live graph, or to 0 with none, so that every entry is a
+    graph; mask their values (``action_indices`` is -1 there). Reads nothing on the host: supports JAX JIT,
+    torch.compile and CUDA graph capture. A SuiteBatch gives a dict by domain (a SuiteObservation a tuple), with graph
+    ids local to each domain's batch. ValueError for a batch whose schema has no ``target_sources``.
+    """
+    if _of_suite(batch):
+        return _by_domain(target_graph, batch)
+    offsets = _target_offsets(batch)
+    slots = _arange(offsets, _array(batch, "target_entity").shape[0])
+    return _wide(_at_least(0, _owner(batch, offsets, slots)))
+
+
+def _target_offsets(batch: Any) -> Any:
+    if not hasattr(batch, "target_offsets"):
+        raise ValueError("mymyr: encoding: the batch has no targets (its schema's target_sources is empty)")
+    return _array(batch, "target_offsets")
+
+
+def tuple_columns(batch: Any) -> TupleColumns:
+    """The argument slots of the batch's tuples as columns, a :class:`TupleColumns` ``(tuple, position, relation,
+    live)`` with one entry per entry of ``relation_args``: the edges between tuples and entities of a message-passing
+    network, in either layout.
+
+    ``tuple`` numbers the tuples of the batch as ``relation_offsets`` counts them (the tuples of cell ``c`` are
+    ``[relation_offsets[c], relation_offsets[c + 1])``; a tuple without arguments has an id and no slot), so ids are
+    below ``relation_offsets`` of the last cell: at most the argument capacity plus one tuple per graph and relation
+    without arguments. Arrays are int64 and bool (int32 for int64 in JAX without 64-bit types); the slots past the live
+    arguments of a capacity batch have ``live`` False and 0 elsewhere. Shared static blocks (``statics="shared"``) are
+    separate arrays and have no slots here.
+
+    Reads nothing on the host: supports JAX JIT, torch.compile and CUDA graph capture. A SuiteBatch gives a dict by
+    domain (a SuiteObservation a tuple). ValueError for a batch without relation arrays (a Simple-only schema).
+    """
+    if _of_suite(batch):
+        return _by_domain(tuple_columns, batch)
+    if not hasattr(batch, "relation_args"):
+        raise ValueError("mymyr: encoding: the batch has no relation arrays (its schema's outputs are 'simple' only)")
+    bounds, tuples = _array(batch, "relation_arg_offsets"), _array(batch, "relation_offsets")
+    xp = _namespace(bounds)
+    slots = _arange(bounds, _array(batch, "relation_args").shape[0])
+    relations, cells = _relations(batch), bounds.shape[0] - 1
+    if cells == 0:
+        return TupleColumns(*(_wide(slots * 0) for _ in range(3)), slots < 0)
+    graphs = _graphs(batch, _array(batch, "entity_offsets"))
+    used = graphs * relations  # the cells of the live graphs come first
+    end = bounds[used] if isinstance(used, int) else xp.take(bounds, used)
+    live = slots < end
+    ascending = xp.where(_arange(bounds, cells + 1) <= used, bounds, end)
+    # The last cell that starts at or before a slot: cells without arguments repeat their neighbour's offset.
+    cell = xp.where(live, xp.searchsorted(ascending, slots, side="right") - 1, 0)
+    offset = xp.where(live, slots - bounds[cell], 0)
+    width, count = bounds[cell + 1] - bounds[cell], tuples[cell + 1] - tuples[cell]
+    arity = xp.where(live, width // _at_least(1, count), 1)
+    relation = cell // _at_least(1, graphs) if _options(batch)["layout"] == "relation" else cell % relations
+    return TupleColumns(_wide(xp.where(live, tuples[cell] + offset // arity, 0)), _wide(offset % arity),
+                        _wide(relation), live)

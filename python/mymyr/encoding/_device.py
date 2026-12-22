@@ -1492,7 +1492,10 @@ class DeviceFlatBatch:
     those of ``FlatBatch``; an array that the schema does not store raises ``AttributeError``. Encoded with ``capacities``,
     the variable-size arrays have the capacities' sizes and the true sizes are in ``device_sizes`` (a tensor: reading it
     on the host waits for the device); ``sizes`` reads it. ``entity_names`` and ``describe`` of the encoder copy only the requested graph
-    to the host (and wait for the device)."""
+    to the host (and wait for the device). ``action_rows`` are the labels of the expansion that ``encode(actions=True)``
+    encoded."""
+
+    _action_rows: Any = None
 
     def __init__(self, encoder: Any, arrays: dict[str, Any], exact: bool):
         self._encoder = encoder
@@ -1532,6 +1535,13 @@ class DeviceFlatBatch:
     def device_static_sizes(self) -> Optional[Any]:
         """The device counts [instances, tuples, args] of the shared static blocks, or None."""
         return self._static_sizes if self._layout.shared else None
+
+    @property
+    def action_rows(self) -> Optional[Any]:
+        """The expansion rows that the action entities of a batch of ``encode(actions=True)`` stand for
+        (``mymyr.rl.torch.ActionRows``: their labels, offsets and status, without successor rows), or None for any
+        other batch. ``mymyr.encoding.action_rows(batch)`` gives the row of each target."""
+        return self._action_rows
 
     @property
     def device(self) -> Any:

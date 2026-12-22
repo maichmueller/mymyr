@@ -528,9 +528,12 @@ class BatchedEnv:
         copy: bool = True,
     ) -> StepResult:
         """One step of every environment; ``action`` [N] int64 indexes the successors in the environment's order
-        (canonical unless ``canonical_order=False``; None: the random policy). With ``actions="label"``, action is a tuple (int32 [N] schema, int32 [N, L] binding),
-        checked and applied directly; None is refused and count is 0/1. ``next_task_ids`` [N] overrides sampling for autoresetting environments (None: sample,
-        or keep their instances with sampler=None). ``final=True`` retains the reached state before reset;
+        (canonical unless ``canonical_order=False``; None: the random policy). It is not the place of an action among
+        the targets of an observation, which are in the order of the action relations: a policy that chooses a target
+        takes ``mymyr.encoding.action_of_target(obs, slots)``. With ``actions="label"``, action is a tuple (int32 [N] schema,
+        int32 [N, L] binding), checked and applied directly; None is refused and count is 0/1. ``next_task_ids`` [N]
+        overrides sampling for autoresetting environments (None: sample, or keep their instances with sampler=None).
+        ``final=True`` retains the reached state before reset;
         ``copy=True`` owns the next observation. ``copy=False`` explicitly borrows live observation buffers."""
         args = self._step_args(action, next_task_ids, final)
         before = self._before_step(final)

@@ -1,0 +1,139 @@
+"""``FlatRelationEncoder.encode(actions=True)``: the expansion of the rows and their encoding in one call.
+
+The native method encodes the rows of an expansion that the caller made. ``encode`` here is the class's method: it
+hands every other call to the native one and expands the rows itself for ``actions=True``."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Any
+
+from mymyr._core import State
+from mymyr._core._encoding import FlatRelationEncoder
+from mymyr._core._rl import TaskTable
+
+_native = FlatRelationEncoder.encode
+
+
+def on_cuda(*values: Any) -> bool:
+    """Whether one of the arrays is in CUDA memory: the call then encodes on the device."""
+    return any(hasattr(value, "__cuda_array_interface__") or
+               hasattr(value, "__dlpack_device__") and value.__dlpack_device__()[0] == 2 for value in values)
+
+
+def split_successors(capacities: Mapping[str, Any] | None) -> tuple[dict | None, int | None]:
+    """The capacities of an encode call and the bound ``successors`` of its expansion, which they may name."""
+    if capacities is None:
+        return None, None
+    capacities = dict(capacities)
+    return capacities, capacities.pop("successors", None)
+
+
+def own_states(encoder: Any, states: Any, task_ids: Any = None) -> Any:
+    """The rows of a call as ``rl.expand`` takes them over the encoder's table: a State of another Task that the encoder
+    encodes (an equal task, or the lazy task whose frozen twin is in the table) becomes the State of the table's task
+    with its atoms and values. Rows of words are returned as they are."""
+    if isinstance(states, State):
+        states = [states]
+    if not isinstance(states, (list, tuple)) or not all(isinstance(state, State) for state in states):
+        return states
+    tasks = encoder.table.tasks if isinstance(encoder.table, TaskTable) else [encoder.table]
+    ids = [0] * len(states) if task_ids is None else [int(i) for i in task_ids]
+    if len(ids) != len(states) or not all(0 <= i < len(tasks) for i in ids):
+        return states  # the expansion refuses them
+    out = []
+    for state, i in zip(states, ids):
+        task = tasks[i]
+        if state.task.uid != task.uid:
+            values = {"values": state.numeric_values()} if task.numeric_slots else {}
+            try:
+                state = task.state([str(atom) for atom in state.atoms()], **values)
+            except ValueError:
+                encoder.encode(states, task_ids)  # names the row and the instance whose task is another one
+                raise
+        out.append(state)
+    return out
+
+
+def encode_expanded(encoder: Any, states: Any, task_ids: Any = None, *, drop_noops: bool = False,
+                    witness_pruning: bool = False, capacities: Mapping[str, Any] | None = None, into: Any = None,
+                    threads: int = 1, pool: Any = None, **inputs: Any) -> tuple[Any, Any]:
+    """The encoding of the rows with their actions and the expansion of them: ``rl.expand``'s for rows in host memory,
+    ``mymyr.rl.torch.ActionRows`` (kept as the batch's ``action_rows``) for rows on a CUDA device."""
+    if not encoder.options["include_actions"]:
+        raise ValueError("mymyr: encoding: actions are given, but the schema has no action relations")
+    if into is not None:
+        raise ValueError("mymyr: encoding: into takes the actions of an expansion, actions=rl.expand(...)")
+    capacities, successors = split_successors(capacities)
+    if on_cuda(states, task_ids):
+        batch, rows = _expanded_on_device(encoder, states, task_ids, capacities, successors, drop_noops,
+                                          witness_pruning, threads=threads, pool=pool, **inputs)
+        batch._action_rows = rows
+        return batch, rows
+    from mymyr import rl
+
+    expansion = rl.expand(encoder.table, own_states(encoder, states, task_ids), task_ids, drop_noops=drop_noops,
+                          witness_pruning=witness_pruning, threads=threads, pool=pool)
+    batch = _native(encoder, states, task_ids, actions=expansion, capacities=capacities, threads=threads, pool=pool,
+                    **inputs)
+    if capacities is not None:
+        from mymyr.encoding._device_actions import bound_status, overflowed
+
+        if bound_status(encoder, expansion, capacities["entities"], successors, drop_noops):
+            batch = overflowed(batch)
+    return batch, expansion
+
+
+def _expanded_on_device(encoder: Any, states: Any, task_ids: Any, capacities: dict | None, successors: int | None,
+                        drop_noops: bool, witness_pruning: bool, **inputs: Any) -> tuple[Any, Any]:
+    from mymyr.encoding import _device as d
+    from mymyr.encoding._device_actions import action_states, bounded_actions, table_of
+    from mymyr.rl.torch._observation import _action_rows
+
+    torch, keep = d._torch(), []
+    words = d._words(torch, d._cuda_tensor(torch, states, "states", keep), "states")
+    ids = None
+    if task_ids is not None:
+        ids = d._cuda_tensor(torch, task_ids, "task_ids", keep)
+        ids = (ids.reshape(1) if ids.ndim == 0 else ids).contiguous()
+        if ids.dtype != torch.int32 or ids.shape != words.shape[:1] or ids.device != words.device:
+            raise d._error(f"'task_ids' must be int32 [{words.shape[0]}] on {words.device}, one per row, not a "
+                           f"{ids.dtype} tensor of shape {list(ids.shape)} on {ids.device}")
+    if capacities is None:
+        from mymyr import rl
+        from mymyr.rl.torch._ops import _stream
+
+        actions = rl.expand(table_of(encoder), action_states(encoder, words, ids), ids, framework="torch",
+                            stream=_stream(words), drop_noops=drop_noops, witness_pruning=witness_pruning)
+    else:
+        entities = d._capacities(capacities, d.layout_of(encoder))[1]
+        actions = bounded_actions(encoder, words, ids, entities, successors=successors, drop_noops=drop_noops,
+                                  witness_pruning=witness_pruning)
+    batch = _native(encoder, words, ids, actions=actions, capacities=capacities, **inputs)
+    d._retain(torch, keep, words.device)
+    return batch, _action_rows(actions, words.device, drop_noops)
+
+
+def encode(self: FlatRelationEncoder, states: Any, task_ids: Any = None, *, actions: Any = None,
+           drop_noops: bool = False, witness_pruning: bool = False, **inputs: Any) -> Any:
+    if actions is True:
+        return encode_expanded(self, states, task_ids, drop_noops=drop_noops, witness_pruning=witness_pruning,
+                               **inputs)[0]
+    if drop_noops or witness_pruning:
+        raise ValueError(f"mymyr: encoding: {'drop_noops' if drop_noops else 'witness_pruning'} needs actions=True")
+    return _native(self, states, task_ids, actions=None if actions is False else actions, **inputs)
+
+
+encode.__qualname__ = "FlatRelationEncoder.encode"
+encode.__doc__ = (_native.__doc__ or "") + """
+
+actions=True expands the rows here, `rl.expand` over the encoder's table with `drop_noops` and `witness_pruning` (as
+the environment that takes the actions expands them), and encodes their actions; the result equals the encoding of that
+expansion. With `capacities` the expansion is bounded too, on the CPU as on a device: the kept rows by the rows that
+'entities' action entities can stand for, the successors before `drop_noops` drops the no-op ones by the optional key
+'successors' (default: the same rows); a batch whose expansion exceeds them overflows (sizes['capacity_overflow'], all
+arrays zero). For rows on a CUDA device the batch keeps the labels of its expansion as `batch.action_rows`
+(mymyr.rl.torch.ActionRows), and a call with capacities waits for nothing: it runs in CUDA graph capture after one call
+on the capture stream. actions=False is None."""
+
+FlatRelationEncoder.encode = encode
