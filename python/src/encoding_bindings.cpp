@@ -2018,8 +2018,8 @@ encoding::FlatBuffers reusable_buffers(const encoding::FlatEncoder& encoder, con
         refuse("must be a batch encoded with capacities");
     if (batch.schema->fingerprint() != schema.fingerprint() || batch.schema->num_relations() != schema.num_relations())
         refuse("is a batch of another schema");
-    // the arrays' storage: a custom schema's fingerprint is that of its definition alone, whatever its index type,
-    // layout and stored arrays
+    // the arrays' storage: a custom schema's fingerprint covers its definition and its constant labels, whatever its
+    // index type, layout and stored arrays
     if (batch.schema->physical() != schema.physical())
         refuse("is a batch of other physical options (layout, index type, stored arrays) than this encoder's");
     // the task ids of the batch, and with shared statics its static blocks, are of the instances of its table

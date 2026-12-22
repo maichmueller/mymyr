@@ -1651,10 +1651,11 @@ assert encoding.FlatRelationEncoder(gripper, spec=restored).relation_names == [
 Binding freezes a definition. Its canonical form names every logical choice and no physical one:
 `definition.fingerprint` is its 64-bit hash, `definition.to_dict()` a plain dict that `json` writes and reads back and
 `EncodingSpec.from_dict(record)` rebuilds, and a definition pickles as its canonical form. Equal definitions have equal
-fingerprints whatever the layout or index type of their encoders. Frozen definitions compare and hash by their
-canonical form: a definition equals its copies restored by `pickle` or `from_dict`, and their handles of one kind and
-key are equal, so either keys the same `inputs=` entry or dict (hashing a definition freezes it; an open definition
-equals only itself).
+fingerprints whatever the layout or index type of their encoders. The `schema_fingerprint` of an encoder of a definition
+covers the definition, the catalog it binds to and, with `constant_labels`, the names of the constants, and no other
+physical option. Frozen definitions compare and hash by their canonical form: a definition equals its copies restored by
+`pickle` or `from_dict`, and their handles of one kind and key are equal, so either keys the same `inputs=` entry or
+dict (hashing a definition freezes it; an open definition equals only itself).
 
 `encoder.explain()` tells what the bound encoder does with its definition: per relation a `RelationPlan` (`id`,
 `name`, `lane`, `source`, `slots`, the operator `op`, the `kernel` that writes its tuples, and `bound` / `max_tuples`,
