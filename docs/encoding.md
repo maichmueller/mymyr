@@ -101,7 +101,7 @@ raises `ValueError` naming the allowed ones, an option a class does not take `Ty
   `parent_relation`, `sibling_relation`, `cousin_relation` or a `root_policy` other than `include` without a horizon
   mode; a horizon mode over a domain with fluent numeric functions, whatever `include_numeric` says;
 - `statics='shared'` together with a horizon mode or with the `'simple'` output; no `outputs`; `constant_labels`
-  without the `'simple'` output, or for a task without recorded constants; the `'simple'` output with
+  without the `'simple'` output, or for a table whose instances have no common constants; the `'simple'` output with
   `predicate_virtual_nodes` or `entity_arrays='auto'`; and, without the `'relations'` output, a `layout` other than
   `'graph'` or `emit_counts=False`.
 
@@ -1107,8 +1107,8 @@ followed by one node per tuple in graph-major tuple order (relation id, then tup
 node_offsets[g]` is the graph's entities plus its tuples. The label of an entity node is its role (`entity_role`: 0 to
 8; role 1 is unused without `predicate_virtual_nodes`, which Simple refuses); the label of a tuple's node is
 `9 + the relation id`. With `constant_labels=True` an object that is a constant of the domain has the label `9 + R + c`
-instead of 0, `c` the constant's index in the domain's constant list (`schema.simple_constants` of them), so that the
-label means the same object in every problem of the domain. `schema.simple_label_names` lists the role names, then the
+instead of 0, `c` the constant's index in the domain's constant list (`schema.constants`, `schema.simple_constants` of
+them), so that the label means the same object in every problem of the domain. `schema.simple_label_names` lists the role names, then the
 relation names, then the constant names; its length is the vocabulary size of `node_label`.
 
 **Edges.** For every tuple `t` (its node `a`) and every position `k` of its relation (the encoded arity, so a nullary
@@ -1145,8 +1145,11 @@ rest is zero. `edge_index` is then `[2, 2 * args]`.
 graph keeps the entity arrays) and `statics='shared'` (the graph holds the static tuples among its own) raise
 `ValueError` with Simple, and so do `layout='relation'` and `emit_counts=False` without the `'relations'` output, since
 the batch has no relation arrays for them to shape. `constant_labels` needs the `'simple'` output and the constants of
-the domain: a task read from mymyr's text format does not record them, so a table with such a task raises `ValueError`
-with `constant_labels=True` (a PDDL domain without constants has none to label). `entity_names` and `describe` read the
+the domain, the same names in the same order in every instance of the table: `schema.constants` lists them, and is
+`None` when the instances have no common constants (`schema.constants_fault` says why). A task read from mymyr's text
+format does not record them, and domain files that agree in their predicates and actions can still declare different
+constants; a table with such tasks raises `ValueError` with `constant_labels=True`, naming the instance and the
+difference (a PDDL domain without constants has none to label). `entity_names` and `describe` read the
 relation arrays and raise `ValueError` for a Simple-only batch, and `hgraph` views relation arrays.
 
 Rows in CUDA memory give the same Simple arrays ([Encoding on the device](#encoding-on-the-device)), for both index

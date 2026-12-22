@@ -83,15 +83,17 @@ struct DomainSignature
     /// The numeric functions of the domain, in declaration order. Only the fluent ones have relations.
     std::vector<Function> functions;
     /// The constants of the domain, in declaration order: they are the first objects of every instance, so the
-    /// constant with index c is the object with id c.
+    /// constant with index c is the object with id c. Empty with a `constants_fault`.
     std::vector<std::string> constants;
-    /// Whether `constants` lists the domain's constants: false when an instance was read from mymyr's text format,
-    /// which does not record them (FlatOptions::constant_labels then refuses the domain).
-    bool constants_recorded = true;
+    /// Why the instances of a table have no common constants, empty if they have (also none at all): an instance that
+    /// does not record its constants, or the first difference between the constants of two instances. What identifies
+    /// objects by the constant they are (FlatOptions::constant_labels) refuses such a domain with this text.
+    std::string constants_fault;
 
     /// The domain of a task table: its domain predicates (the front end's helper predicates for quantified conditions
-    /// among them; the predicates only a problem's axioms define are not part of it), its numeric functions and its
-    /// action schemas. Throws std::invalid_argument if the instances do not declare the same numeric functions.
+    /// among them; the predicates only a problem's axioms define are not part of it), its numeric functions, its
+    /// action schemas and the constants that all instances have in common. Throws std::invalid_argument if the
+    /// instances do not declare the same numeric functions.
     [[nodiscard]] static DomainSignature of(const rl::TaskTable& table);
 };
 
@@ -424,6 +426,11 @@ public:
     /// leading slot). A cell of one holds at most one tuple, the empty one, which bounds the Simple nodes of a batch
     /// within capacities (simple_node_capacity).
     [[nodiscard]] u32 argumentless_relations() const noexcept { return m_argumentless_relations; }
+    /// The constants of the domain in declaration order (DomainSignature::constants): the object with id c of every
+    /// instance is the constant c. Empty with a constants_fault().
+    [[nodiscard]] std::span<const std::string> constants() const noexcept { return m_constants; }
+    /// Why the instances of the schema's table have no common constants (DomainSignature::constants_fault), or empty.
+    [[nodiscard]] const std::string& constants_fault() const noexcept { return m_constants_fault; }
     /// The domain's constants a node label of its own is given with FlatOptions::constant_labels (otherwise 0).
     [[nodiscard]] u32 simple_constants() const noexcept { return m_simple_constants; }
     /// The number of node labels of the Simple graph: the 9 entity roles, then one per relation, then one per
@@ -483,6 +490,7 @@ private:
     u32 m_simple_constants = 0;
     u32 m_first_numeric = 0;
     std::vector<std::string> m_constants;
+    std::string m_constants_fault;
     bool m_implicit_entities = false;
     bool m_own_targets = false;  // relations of the definition have per-tuple targets
     bool m_goal_complete = false;

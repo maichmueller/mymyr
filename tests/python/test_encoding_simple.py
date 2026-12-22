@@ -466,11 +466,45 @@ def test_constants_have_labels_of_their_own_when_asked():
 def test_constant_labels_refuse_a_task_without_recorded_constants():
     # the text format does not record which objects are constants of the domain
     task = text_task("gripper__prob05")
-    assert encoding.SimpleEncoder(task).schema.simple_constants == 0
+    schema = encoding.SimpleEncoder(task).schema
+    assert schema.simple_constants == 0 and schema.constants is None and "does not record" in schema.constants_fault
     with pytest.raises(ValueError, match="^mymyr: encoding: constant_labels needs the constants of the domain"):
         encoding.SimpleEncoder(task, constant_labels=True)
     with pytest.raises(ValueError, match="constant_labels needs the constants of the domain"):
         encoding.FlatRelationEncoder(rl.TaskTable([task]), outputs=("relations", "simple"), constant_labels=True)
+
+
+CONSTANTS_DOMAIN = """(define (domain d) (:requirements :strips) (:constants {constants}) (:predicates (at ?x) (big ?x))
+(:action go :parameters (?x ?y) :precondition (at ?x) :effect (and (at ?y) (not (at ?x)))))"""
+CONSTANTS_PROBLEM = "(define (problem p) (:domain d) (:objects {objects}) (:init (at a) (big b)) (:goal (at b)))"
+
+
+def constants_task(directory, constants, objects):
+    needs_front_end()
+    directory.mkdir()
+    (directory / "domain.pddl").write_text(CONSTANTS_DOMAIN.format(constants=constants))
+    (directory / "problem.pddl").write_text(CONSTANTS_PROBLEM.format(objects=objects))
+    return mymyr.Task.from_pddl(directory / "domain.pddl", directory / "problem.pddl")
+
+
+def test_constant_labels_need_the_same_constants_in_every_instance(tmp_path):
+    # domain files that differ in their constants only are one domain for a table
+    first = constants_task(tmp_path / "first", "a b", "x")
+    same = constants_task(tmp_path / "same", "a b", "y z")
+    encoder = encoding.SimpleEncoder(rl.TaskTable([first, same]), constant_labels=True)
+    assert encoder.schema.constants == ["a", "b"] and encoder.schema.constants_fault == ""
+    assert encoder.schema.simple_label_names[-2:] == ["a", "b"]
+    for name, constants, objects, difference in (
+        ("order", "b a", "x", "constant 0 of instance 1 is 'b' and that of instance 0 is 'a'"),
+        ("more", "a b c", "x", "instance 1 has 3 constants and instance 0 has 2"),
+        ("fewer", "a", "b x", "instance 1 has 1 constant and instance 0 has 2"),
+    ):
+        table = rl.TaskTable([first, constants_task(tmp_path / name, constants, objects)])
+        plain = encoding.SimpleEncoder(table)
+        assert plain.schema.constants is None and plain.schema.constants_fault.startswith(difference)
+        assert plain.schema.simple_constants == 0 and "a" not in plain.schema.simple_label_names
+        with pytest.raises(ValueError, match="constant_labels needs the constants of the domain, but " + difference):
+            encoding.SimpleEncoder(table, constant_labels=True)
 
 
 # ------------------------------------------------------------------------------------------------ pickling and refusals
