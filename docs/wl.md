@@ -48,12 +48,14 @@ WL hierarchy of 125 graphs, 13 labels
   2  stable       73     37         89         58
   * no later round changes a class
   no level here decides every label
-  of 37 mixed classes one pair each: 37 are one graph up to names, which no k tells apart, 0 a higher k tells apart
+  one pair of each mixed class:
+    37  one graph up to names, which no k tells apart
 ```
 
-The 125 states fall into 73 classes, and 37 of them hold states of different goal distances: a value network over this
-encoding cannot be right on 89 of the states. No kind of network can, since the two states of every pair are the same
-graph. The encoding lost something, here which block is held:
+The 125 states fall into 73 classes, and 37 of them, with 89 states, hold states of different goal distances. A value
+network over this encoding has one value for all states of a class, so it is wrong on at least one state of each of the
+37 classes, and here on at least 41 states. No kind of network does better, since the two states of every pair are the
+same graph. The encoding lost something, here which block is held:
 
 ```python
 x, y = h.pairs()[0]  # two states of one class with two distances
@@ -84,12 +86,35 @@ the colours are those of a graph up to the names of its entities, the same in ev
 
 **A constant of the domain looks like any other object**, because no array of the batch marks it. Two states that
 differ in which of two constants a fact holds for can have one colour, as they give one graph up to names. If your
-network gives the constants embeddings of their own, encode with `constant_labels=True` (which needs the
-[`'simple'` output](encoding.md#the-simple-graph)): every constant then has a label of its own in the colours.
+network gives the constants embeddings of their own, let the encoding say which object is which. A preset does with
+`constant_labels=True`, which needs the [`'simple'` output](encoding.md#the-simple-graph): every constant then has a
+label of its own in the colours. A definition does with a relation of its own for each constant:
 
-**Values count exactly.** Integers count as integers and floating-point numbers as float64, whichever dtype the batch
-stores them in: 0.0 equals -0.0, and all NaN are equal. Two states whose times differ by one are two graphs. Leave
-values out with `ignore` where your network does not read them, or reads them roughly:
+```python
+house = mymyr.Task(mymyr.Domain.from_string("""
+    (define (domain house) (:requirements :strips) (:constants left right) (:predicates (open ?door))
+      (:action switch :parameters () :precondition (open left) :effect (and (not (open left)) (open right))))
+    """).instantiate_string("""
+    (define (problem p) (:domain house) (:objects back) (:init (open left)) (:goal (open right)))"""))
+marked = encoding.EncodingSpec()
+is_open, left = marked.state.facts("open", arity=1), marked.input.object_rows("left", arity=1, optional=True)
+marked.relation("open", each=is_open, slots=is_open.objects)
+marked.relation("left", each=left, slots=left.objects)
+marks = encoding.FlatRelationEncoder(house, spec=marked)
+
+doors = [house.initial_state, *house.successor_states(house.initial_state)]  # left is open, right is open
+the_left = (np.ones(2, np.int32), np.full((2, 1, 1), house.objects.index("left"), np.int32))
+a, b = wl.stable(marks.encode(doors)).graph
+assert a == b
+a, b = wl.stable(marks.encode(doors, inputs={left: the_left})).graph
+assert a != b
+```
+
+**Values count exactly**, as the batch stores them. Integers count as integers and floating-point numbers as the float64
+of the same value, so a dtype alone changes no colour: 0.0 equals -0.0, and all NaN are equal. A value that float32
+rounds, 0.1 say, is another one with `numeric_dtype="float64"` than without, and has other colours. (A batch without
+relation arrays stores the numeric values as float32 whatever `numeric_dtype` says.) Two states whose times differ by
+one are two graphs. Leave values out with `ignore` where your network does not read them, or reads them roughly:
 
 ```python
 trace_spec = encoding.EncodingSpec()
@@ -110,11 +135,16 @@ its tuples alone (goal, action and target entities, the auxiliary entity, virtua
 its steps. Objects, the states of a horizon and the entities of a collection stay. `"relation:"`, `"lane:"` or
 `"value:"` in front of a name says which one is meant when it has several meanings.
 
+The relations that a definition declares are in the lane `custom` alone, whatever facts they hold. `"goals"` and the
+other lanes reach only the relations of the preset that it extends, and raise `ValueError` where there are none: name
+the relations one by one, `ignore=("goal_on", "done_on")` in the example above.
+
 ## The levels
 
 **Level 1** gives every entity a colour, at round 0 its label. In a round every tuple reads the colours of its entities
 by position, and every entity takes in the colours of its tuples, each with the position that it has there. A layer of
-message passing over the relations does the same, and tells no more apart than a round does.
+message passing over the relations does the same, and tells no more apart than a round does, if the network starts from
+the labels too ([which call for which network](#which-call-for-which-network)).
 
 **Level 2** colours the pairs of entities, and **level 3** the triples. A tuple reads the colours of all pairs (or
 triples) of its entities, and a pair `(u, v)` also takes in the colours of `(u, w)` and `(w, v)` together, for every
@@ -158,8 +188,9 @@ last axis of 2, the low half first. The colour 0 stands for no colour: an ignore
 unused capacity. `tuples=False` leaves the tuples out.
 
 Colours are comparable if they come from the same function with the same level, `neighbors` and round: across batches,
-instances of the domain, processes and machines, also when the schemas differ, as names count by their text. Different
-rounds and levels are not comparable with each other.
+instances of the domain, processes and machines. Different rounds and levels are not comparable with each other. Names
+count by their text, so a graph has one colour in every schema that has the relations of its tuples; what two encodings
+tell apart is a question for [their classes](#which-call-for-which-network).
 
 ```python
 batch = encode("holding")
@@ -180,21 +211,22 @@ one after which no class changes, marked `*`, then the stable colours of each hi
 | k, round | `k`, `round` | the level and the rounds, that is the layers of a network; `stable` (`round` None) for the levels above 1 |
 | classes | `classes` | how many different items the step sees |
 | mixed | `mixed` | the classes that hold items with different labels |
-| undecided | `undecided` | the items in those classes |
+| undecided | `undecided` | all items in those classes. One value for each class can be right on some of them, never on all |
 | conflicts | `conflicts` | the pairs of items with one class and two labels |
 
 - `h.needed` is `(k, round)` of the first step with no mixed class: the kind of network and the number of layers that
   the labels need. `(1, 2)` is two layers of message passing, `(2, None)` a network over pairs, None that no step
-  decides every label.
+  decides every label. A network that has [facts in its input](#which-call-for-which-network) may need one layer less.
 - `h.classes(k, round)` numbers the classes of a step, by default of the last one. `h.pairs(k, round)` gives a pair of
   items for each of its mixed classes: indices into the items, a state each here.
 - `h.same_graph` says for each row of `h.pairs()` why no step tells the two apart. 1: they are one graph up to names,
   so no network on this encoding can, and the encoding needs another relation. 0: they are two graphs, and a higher
-  level (`k=3`, say) or another encoding tells them apart. -1: the bounded search did not find out, or the pair is
-  behind the first 1,000.
+  level, `k=3` or one above it, or another encoding tells them apart; after `neighbors="set"` the multisets of level 1
+  may do. -1: the bounded search did not find out, or the pair is behind the first 1,000. What `ignore` leaves out is
+  no part of the graphs here either: two that differ in it alone are one. The last lines of the table count the pairs.
 
-Without labels the table has the classes alone. The numbers of layers count from the labels of level 1; the rounds of
-level 2 are no steps, because a round of it is no layer of the level below. `wl.refine(batch, rounds, k=2)` has them.
+Without labels the table has the classes alone. The rounds of level 2 are no steps, because a round of it is no layer of
+the level below. `wl.refine(batch, rounds, k=2)` has them.
 
 `batches` is one batch or an iterable of batches of one schema, encoded in parts if the states do not fit into memory at
 once. An iterable that is not an iterator is read once per level and once more for `same_graph`, so it may encode each
@@ -218,6 +250,11 @@ A step that decides every label is no promise that a trained network does: it sa
 represent. A label that no step decides is out of reach for all of them.
 
 ## Which call for which network
+
+The rows `L` are for networks that start from the labels of round 0, the role of an entity and the values of its fields,
+and read the tuples in each of their `L` layers. A network whose input has tuples in it, the unary facts of an object as
+its features or the facts of a pair as the features of the pair, has seen those before its first layer. Its `L` layers
+are bounded by row `L + 1`, not by row `L`.
 
 | Network | Colours that bound it |
 |---|---|
@@ -248,7 +285,8 @@ seen = wl.refine(acting, 4).entity[:, acting.target_entity]
 assert len(wl.conflicts(seen[3], good)) == 1 and len(wl.conflicts(seen[4], good)) == 0
 ```
 
-**Two encodings.** Colours of two encodings are not comparable, but the classes of the same states are:
+**Two encodings.** The colours of a state differ in two encodings as soon as a relation of only one has a tuple in it,
+which does not say what the encodings tell apart. The classes of the same states do:
 
 ```python
 one, two = wl.hierarchy(encode()), wl.hierarchy(encode("holding"))
@@ -257,22 +295,24 @@ assert len(wl.conflicts(two.classes(), one.classes())) == 0  # and none the othe
 ```
 
 **Suites.** The batch of a [suite](rl.md#several-domains), or the observation of a pool of environments of several
-domains, gives a dict of results by domain, and `hierarchy` takes its labels as a dict by domain.
+domains, gives a dict of results by domain, and `hierarchy` takes its labels as a dict by domain. The graphs of a domain
+are in the order of the rows, so labels with an entry per row, in NumPy, are `{d: labels[batch.domain == d] for d in
+batch}` for a `SuiteBatch`, and the same over `range(len(observation.batches))` for a `SuiteObservation`. An iterable of
+suites' batches is read once to find the domains, and then for each domain as often as above: pass a list if the batches
+fit into memory.
 
 ## Limits
 
 - The functions read batches in host memory. A device or JAX batch raises `TypeError` that says how to copy it, a view
   of a batch asks for the batch, and a batch that overflowed its capacities raises `ValueError`.
 - A round takes time linear in the size of the graph at level 1, cubic in its entities at level 2 and quartic at level
-  3. Levels 2 and 3 refuse graphs of more than 512 and 64 entities; `max_entities=` sets another limit. Settled graphs
-  do not count for it, nor do graphs that are alone in their class in `hierarchy`. They also refuse a relation of more
-  than 256 places, and `neighbors="set"`.
+  3. Levels 2 and 3 refuse graphs of more than 512 and 64 entities; `max_entities=` sets another limit. For `refine`
+  every graph counts. `stable` and `hierarchy` do not count settled graphs, and `hierarchy` none that is alone in its
+  class. Levels 2 and 3 also refuse a relation of more than 256 places, and `neighbors="set"`.
 - `max_rounds=` bounds the rounds of `stable` at level 1. A graph whose classes are final after `s` rounds needs `s +
   1`; one that needs more has the colours 0 and the round -1.
 - `threads=` or a `mymyr.rl.ThreadPool` as `pool=` compute the graphs in parallel, with the same result. The functions
   hold no state, and batches and pools may be shared between threads.
-- Values are seen as the batch stores them. A batch without relation arrays stores the numeric values as float32, so
-  `numeric_dtype="float64"` gives it other colours than the relation arrays when a value has no exact float32.
 
 ## The hash
 
