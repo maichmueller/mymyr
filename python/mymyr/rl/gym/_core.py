@@ -447,7 +447,8 @@ class GraphObserver:
         from mymyr.rl._inputs import attach, probe_inputs
 
         if problems.numeric:
-            raise ValueError("mymyr: graph observations need a classical task (the encoder refuses numeric fluents)")
+            raise ValueError("mymyr: graph observations need a classical task: their space has no numeric values "
+                             "(observation='bits' and 'symbolic' have them)")
         self.problems = problems
         options = dict(options or {})
         defaults = _GRAPH_DEFAULTS

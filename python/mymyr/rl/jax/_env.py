@@ -274,7 +274,9 @@ class Env:
     one per domain. Without capacities the encodings are exact (eager calls only). The JAX encoding holds no action
     tuples, and an encoder whose batches JAX does not hold raises ValueError when the environment is made: one with the
     Simple graph (a ``SimpleEncoder`` or ``outputs`` with ``'simple'``), with ``statics='shared'``, of a table with
-    numeric functions, or with ``index_dtype='int64'`` unless ``jax_enable_x64`` is on.
+    numeric functions, with ``index_dtype='int64'`` unless ``jax_enable_x64`` is on, or, where mymyr has the CUDA
+    backend and whatever the environments' device, one that reads derived atoms whose axioms the device cannot
+    evaluate: the environments pass no derived words.
     """
 
     def __init__(

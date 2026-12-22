@@ -1180,8 +1180,9 @@ state words: pass `observation=` a `mymyr.encoding.FlatRelationEncoder` of the e
 environment a `SimpleEncoder`. Every step then encodes the rows after the step and the autoreset, on the environments'
 device: the device encoder on CUDA, the host encoder on the CPU, with the same arrays bit for bit as `encoder.encode` of
 those rows on the host. A `mymyr.rl.jax.Env` raises `ValueError` when it is made with an encoder whose batches have [no
-form in JAX](encoding.md#encoding-inside-jax): the Simple graph, shared statics, a table with numeric functions, or
-`index_dtype='int64'` without `jax_enable_x64`.
+form in JAX](encoding.md#encoding-inside-jax): the Simple graph, shared statics, a table with numeric functions,
+`index_dtype='int64'` without `jax_enable_x64`, or, in a mymyr built with the CUDA backend and on every JAX device,
+derived atoms whose axioms the device encoder cannot evaluate (an environment does not pass `derived=`).
 
 - **What is encoded.** The next observation's states, instances and, with `goals=True`, the per-environment goal
   masks as the goal relations (`goals=(goal_pos, goal_neg)` of `encode`). The reached states before the autoreset are

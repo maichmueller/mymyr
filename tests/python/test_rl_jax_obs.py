@@ -197,6 +197,27 @@ def test_an_encoder_whose_batches_jax_does_not_hold_is_refused_at_construction(g
         jax.config.update("jax_enable_x64", old)
 
 
+def test_an_encoder_whose_axioms_the_device_cannot_evaluate_is_refused_at_construction():
+    """The environment passes no derived words, so a table whose instances need them has no encoded observation; one
+    whose axioms the device evaluates has."""
+    if not hasattr(mymyr, "Domain"):
+        pytest.skip("built without the PDDL front end")
+    try:
+        from mymyr import cuda  # noqa: F401
+    except ImportError:
+        pytest.skip("mymyr was built without the CUDA backend")
+    from test_encoding_jax import gated_task
+
+    table = rl.TaskTable([gated_task(3), gated_task(2100)])
+    for capacities in (CAPS, None):
+        with pytest.raises(ValueError, match="^mymyr: observation: .*derived words are required"):
+            rj.Env(table, device="cpu", observation=encoding.FlatRelationEncoder(table), obs_capacities=capacities)
+    small = rl.TaskTable([gated_task(3), gated_task(5)])
+    encoder = encoding.FlatRelationEncoder(small)
+    _, obs = rj.Env(small, device="cpu", observation=encoder, obs_capacities=CAPS).reset(jax.random.key(0), 4)
+    assert_same(obs.encoding, host(encoder, obs.state, obs.task_id))
+
+
 def test_without_an_encoder_there_is_no_encoding():
     task = text_task("gripper__prob05")
     env = rj.Env(task, device="cpu")

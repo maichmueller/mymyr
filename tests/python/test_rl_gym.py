@@ -144,7 +144,7 @@ def test_check_env_passes_numeric(observation, action):
         assert obs.numeric == tuple(env.state.numeric_values())
     else:
         np.testing.assert_array_equal(obs["numeric"][: len(env.task.numeric_names)], env.state.numeric_values())
-    with pytest.raises(ValueError, match="classical"):
+    with pytest.raises(ValueError, match="graph observations need a classical task: .*'bits' and 'symbolic' have them"):
         mg.Env(table("counters"), observation="graph")
 
 
