@@ -127,8 +127,8 @@ Capacity and overflow follow `succ`: rows past the capacity are counted, not wri
 output unchanged and costs nothing. `expand_into` takes a `derived=` destination (it needs `succ=`), `exp.pad(k)` /
 `k=` carry `padded.derived` `[N, k, D]` with zero padding, and device inputs fill the words on the device (every device
 expansion path, including tables of instances with axioms and suites). The torch ops `expand` and
-`expand_flat` return the words as their seventh result with `derived=True`, and `Env.expand(..., derived=True)` /
-`Env.expand_flat(..., derived=True)` of `mymyr.rl.jax` fill the `derived` field (uint32 pairs).
+`expand_flat` return the words as their seventh result with `derived=True`, and `expand` and `expand_flat` of
+`mymyr.rl.jax` and of its `Env` fill the `derived` field (uint32 pairs).
 
 ```python
 from pathlib import Path
@@ -189,17 +189,16 @@ flags and derived words. The padded view adds zero-padded hashes and no-op flags
 each kept successor's position in its parent's full order, -1 padding. Its `index` is always the flat row.
 Padding preserves the flat expansion's capacity and atom-word width overflow, even when `K` fits every parent's count.
 
-JAX `Env.expand` and `Env.expand_flat` accept `hashes`, `noops` and `drop_noops` under `jit` and `vmap`; hashes
+The [JAX expansions](#jax-expansions) accept `hashes`, `noops` and `drop_noops` under `jit` and `vmap`; hashes
 use uint32 pairs (low word first), the padded result names the positions `canonical` and the flat one `index`, and
-`generated` is a scalar pre-drop count. Flat capacity bounds the pre-drop count there too.
+`generated` is a scalar pre-drop count. The capacity bounds the pre-drop count there too.
 Absent digests are `None` and cost no digest work.
 
 On CUDA arrays, `rl.expand` and `rl.expand_into` compute the same hashes, no-op flags and filtered rows bit for bit,
 also without a `succ=` destination (the label-only form), and `mymyr.hash_rows(rows, numeric_words=..., stream=...)`
 hashes device rows. With `status=` and `stream=` the filtering stays on the stream and captures in CUDA graphs; an
 overflowing filtered call reports the offsets before filtering, as on the host, so `offsets[N]` sizes the next
-capacity. JAX
-`Env.expand` and `Env.expand_flat` take the same flags on a CUDA device. The torch ops `mymyr::expand` and
+capacity. The JAX expansions take the same flags on a CUDA device. The torch ops `mymyr::expand` and
 `mymyr::expand_flat` take `derived`, `rows`, `hashes`, `noops` and `drop_noops` and return eleven tensors `(succ,
 parent, schema, binding, goal, offsets, derived, succ_hash, noop, index, status)`, empty where absent; the padded
 op's `index` slot holds the canonical positions. `rows=False` selects label-only output, `capacity=` keeps counts and
@@ -269,11 +268,53 @@ supply valid masks and refresh before using the observation or stepping; results
 unusable. Refresh preserves visit histories; use `clear_visited()` when a direct write starts a new history.
 The mctx adapter reads the terminal test of the root and of each node from `at_goal` and the successor count, without
 a step; it preserves the entire embedding at absorbing nodes and sets reward, discount and value to zero.
-Zero-successor tree nodes are terminal even when the environment disables dead-end termination.
+Zero-successor tree nodes are terminal even when the environment disables dead-end termination. With an observation
+encoder and `obs_actions=True` its value and prior functions read the encoding and the action rows of every node;
+`encoding.target_of_action(obs.encoding, actions)` with the actions `0..num_actions-1` of each row brings the scores of
+the action targets into the order of the slots.
 Both environments use successor indices as discrete actions. JAX, PyTorch and TorchRL are optional dependencies.
 A padded action space of K slots (`PlanningEnv(max_actions=K)`, padded expansions) holds a state's first K successors
 in canonical order: later successors are out of reach even when only they lead to a goal (a padded expansion reports
 such states by `count > K`).
+
+### JAX expansions
+
+`mymyr.rl.jax.expand_flat(table, states, task_ids=None, capacity=M)` is `rl.expand` inside `jax.jit`, `lax.scan` and
+`jax.vmap`: the successors of `states` (uint32 halves `[N, 2 * row_words]`) of a table, suite or task as a
+`FlatExpansion` of `M` rows, the same bits on the CPU, on CUDA and from torch. It takes `derived`, `hashes`, `noops`,
+`drop_noops`, `canonical_order` and `witness_pruning` as `rl.expand` does, `rows=False` for labels and digests alone and
+`live=` for a number of leading states that a traced value gives. `expand(table, states, k, capacity=M)` gives the same
+successors as a `PaddedExpansion` of `k` per state. `Env.expand_flat(states, M)` and `Env.expand(states, k,
+capacity=M)` are these calls over the environment's table in its own successor order, so that a row's position is an
+action (without `capacity`, `Env.expand` reads the number of successors back).
+
+`status` (int32 `[1]`) tells what a traced call cannot raise. Bit 0: there are more than `M` successors before
+`drop_noops` drops any, or a state has more than `k`; the first `M` are there, none with `drop_noops`, and `generated`
+counts them all. Bit 1: a state or a task id is invalid, and the expansion is empty. A missing or malformed capacity
+raises `ValueError` when the call is traced.
+
+On a CUDA device an expansion waits for nothing and XLA may record it in its command buffers, unless the table needs
+the host: `expand_unsupported(table, N)` says why (numeric state rows, several instances with schemas that the CPU
+expands, a batch above one chunk of the device's scratch, a suite of several domains), and `""` where the call does not
+wait. An expansion with a reason runs all the same, as a call that reads the number of successors back every time.
+
+```python needs-jax
+import mymyr.rl.jax as rj
+
+jax_states = jnp.asarray(np.asarray(jax_visit_task.encode([jax_visit_task.initial_state])).view(np.uint32))
+assert rj.expand_unsupported(jax_visit_task, len(jax_states), device="cpu") == ""
+
+
+@jax.jit
+def successors(states):
+    return rj.expand_flat(jax_visit_task, states, capacity=32, hashes=True, drop_noops=True)
+
+
+jax_kept = successors(jax_states)
+host_kept = rl.expand(jax_visit_task, [jax_visit_task.initial_state], hashes=True, drop_noops=True)
+assert int(jax_kept.status[0]) == 0 and int(jax_kept.offsets[-1]) == host_kept.total
+assert np.array_equal(jax_kept.index[: host_kept.total], host_kept.index)
+```
 
 ## Transition ownership and replay
 
@@ -1218,29 +1259,30 @@ encoder on the CPU, with the same arrays bit for bit as `encoder.encode` of thos
   The [encoding buffer requirements](encoding.md#streams-and-cuda-graphs) also apply to expansion inputs and
   caller-provided destinations: keep them alive at their captured addresses until the final replay completes, and
   synchronize the replay stream before freeing or reusing them.
-  External CUDA streams must remain valid while arrays produced on them are retained. The JAX environments do not
-  encode actions.
+  External CUDA streams must remain valid while arrays produced on them are retained.
+  The JAX `Env` takes the same `obs_actions`, `obs_drop_noops` and `obs_capacities` with the same results; its
+  expansion belongs to the compiled step and needs no warm-up. Over a table that needs the host for its expansion
+  (`mymyr.rl.jax.expand_unsupported`), its observations wait for the device instead of being refused.
 - **Action rows and no-op actions.** With `obs_actions=True` the observation's expansion rows come along as
-  `Observation.actions` and `StepResult.actions` (`mymyr.rl.torch.ActionRows`; over a suite of several domains a tuple,
-  one per domain batch; `Rollout.obs_actions` for a captured rollout): `parent`, `schema`, `binding`, `offsets`, the
-  successor hash `succ_hash` (int64 bit patterns of `State.hash()`) and `noop` of every row, `index` and the device
-  `status`. The rows are the environment's actions: `witness_pruning=True` applies to them as to `step`, so an action
-  entity's `entity_ref` is always the index that `step` takes. An encoding lists actions in canonical order, so
-  `obs_actions=True` refuses `canonical_order=False`, whose indices are in another order. In label mode the rows are
-  every applicable binding, whatever the two options. `encoding.action_of_target(obs, slots)` gives the action to step
-  with for a chosen target of each environment, over a suite too, and `encoding.action_rows(obs, actions)` the row of
-  every target, so a policy reads the label (Label mode) or the hash of the state an action reaches without a second
-  expansion; neither waits for the device ([Targets, actions and rows](encoding.md#targets-actions-and-rows)).
-  `obs_drop_noops=True`
-  leaves out the actions whose successor equals the state, unless every successor of the state is one: their entities
-  are absent, `actions.index` is each kept row's index in the full successor order, and `encoding.action_indices`
-  are still the actions that `step` takes. It costs one compaction pass of the label-only expansion and captures like
-  it; under `torch.compile` the observation is traced as `mymyr::bounded_actions` followed by `mymyr::encode_flat`
-  with those rows, neither tagged `cudagraph_unsafe`, so `mode="reduce-overhead"` keeps the step in CUDA graphs.
-  With `obs_capacities` the row arrays have the capacity's rows on the CPU and on a device alike, every array zero
-  past `offsets[-1]` (so that `parent` there still names a state); `offsets` has N + 1 entries, over a suite the
-  total repeated past a domain batch's graphs. Without capacities the row arrays have exactly the rows. After an
-  overflow the rows and `offsets` are unspecified.
+  `Observation.actions` and `StepResult.actions` (`mymyr.rl.ActionRows`; over a suite of several domains a tuple, one
+  per domain batch; `Rollout.obs_actions` for a captured rollout): `parent`, `schema`, `binding`, `offsets`, the
+  successor hash `succ_hash` (int64 bit patterns of `State.hash()`, uint32 halves in JAX) and `noop` of every row,
+  `index` and the device `status`. The rows are the environment's actions: `witness_pruning=True` applies to them as to
+  `step`, so an action entity's `entity_ref` is always the index that `step` takes. An encoding lists actions in
+  canonical order, so `obs_actions=True` refuses `canonical_order=False`, whose indices are in another order. In label
+  mode the rows are every applicable binding, whatever the two options. `encoding.action_of_target(obs, slots)` gives
+  the action to step with for a chosen target of each environment, over a suite too, and `encoding.action_rows(obs,
+  actions)` the row of every target, so a policy reads the label (Label mode) or the hash of the state an action reaches
+  without a second expansion; neither waits for the device ([Targets, actions and
+  rows](encoding.md#targets-actions-and-rows)). `obs_drop_noops=True` leaves out the actions whose successor equals the
+  state, unless every successor of the state is one: their entities are absent, `actions.index` is each kept row's index
+  in the full successor order, and `encoding.action_indices` are still the actions that `step` takes. It costs one
+  compaction pass of the label-only expansion and captures like it; under `torch.compile` the observation is traced as
+  `mymyr::bounded_actions` followed by `mymyr::encode_flat` with those rows, neither tagged `cudagraph_unsafe`, so
+  `mode="reduce-overhead"` keeps the step in CUDA graphs. With `obs_capacities` the row arrays have the capacity's rows
+  on the CPU and on a device alike, every array zero past `offsets[-1]` (so that `parent` there still names a state);
+  `offsets` has N + 1 entries, over a suite the total repeated past a domain batch's graphs. Without capacities the row
+  arrays have exactly the rows. After an overflow the rows and `offsets` are unspecified.
 - **Suites.** The domains of a `TaskSuite` have relation catalogs of their own, so over a suite of several domains
   `observation=` takes one encoder per domain and an observation is a `SuiteObservation`: `batches[d]` is the batch of
   domain `d`'s rows in row order (with the domain's instance numbers as task ids), `domain[i]` the domain of row `i`
@@ -1338,6 +1380,50 @@ state, observation = env.reset(jax.random.key(0), 8)
 state, observation, reward, terminated, truncated, info = jax.jit(env.step)(jax.random.key(1), state)
 print(observation.encoding.num_graphs, int(observation.encoding.overflow))
 assert observation.encoding.nbytes == sum(observation.encoding.nbytes_by_array.values())
+```
+
+With `obs_actions=True` an actor loop is one compiled function: it reads the observation, scores the action targets,
+samples one per environment with the [policy helpers](#policy-helpers-over-action-sets), maps it to its action and
+steps. The encoding of every next observation is part of the step, and on a CUDA device nothing in the loop waits for
+the device ([`sync_debug_mode("error")`](cuda.md#host-waits) checks it). `Observation.action_visited` marks the targets
+whose successor the episode has [visited](#revisit-avoidance):
+
+```python needs-jax
+import jax.numpy as jnp
+
+actor_encoder = encoding.FlatRelationEncoder(table, target_sources=("action",))
+capacities = actor_encoder.capacity_bounds(table, 8)            # no observation of 8 environments exceeds them
+actor_env = Env(table, device="cpu", max_steps=16, observation=actor_encoder, obs_capacities=capacities,
+                obs_actions=True, track_visited=True)
+params = dict(schema=jnp.zeros(len(table.schema_names)), visited=jnp.float32(-4.0))
+
+
+def scores_of(params, obs):
+    """A score per action target of the observation; other targets and unused slots are no actions of any state."""
+    row = encoding.action_rows(obs.encoding, obs.actions)       # the row of the expansion for each target
+    score = params["schema"][obs.actions.schema[row]] + params["visited"] * obs.action_visited
+    return jnp.where(row >= 0, score, -jnp.inf)
+
+
+def actor(params, key, carry, _):
+    state, obs = carry
+    logits, offsets = scores_of(params, obs), obs.encoding.target_offsets
+    slot = rl.segment_sample(logits, offsets, seed=key, env_ids=state.env_id, draws=state.draws)
+    log_prob = rl.segment_take(rl.segment_log_softmax(logits, offsets), offsets, slot)
+    state, obs, reward, terminated, truncated, info = actor_env.step(key, state,
+                                                                     encoding.action_of_target(obs.encoding, slot))
+    return (state, obs), (reward, log_prob, terminated | truncated, info["invalid"], obs.encoding.overflow)
+
+
+@jax.jit
+def rollout(params, key, carry):
+    return jax.lax.scan(lambda c, x: actor(params, key, c, x), carry, None, length=32)
+
+
+key = jax.random.key(0)
+carry, (reward, log_prob, done, invalid, overflow) = rollout(params, key, actor_env.reset(key, 8))
+assert reward.shape == (32, 8) and not invalid.any() and not overflow.any()
+assert jnp.isfinite(log_prob).all()
 ```
 
 ## Rollouts with a policy
@@ -1669,7 +1755,8 @@ step = target_env.step(rl.segment_take(entity_action, target_offsets, slot, fill
 assert not step.invalid.any()
 ```
 
-In JAX the same functions run inside a jitted step, and draw what NumPy and torch draw:
+In JAX the same functions run inside a jitted step (the [actor loop](#encoded-observations) is one), and draw what NumPy
+and torch draw:
 
 ```python needs-jax
 import jax
@@ -1787,8 +1874,8 @@ environment encodes on a device (and on the CPU under `torch.compile`) through t
 providers' tensors among its operands, and a suite's domains as the live rows of their calls; the JAX environment
 through the target `mymyr_encode_flat_v2` (see [the call of a relation
 definition](encoding.md#the-call-of-a-relation-definition)). No host round trip happens in either: the replayed or
-compiled step reads the providers' buffers in place. Expansion rows of the observation (`obs_actions`) are encoded on
-a device or eagerly on the CPU.
+compiled step reads the providers' buffers in place. The expansion rows of the observation (`obs_actions`) are operands
+of the same call.
 
 ```python
 import numpy as np

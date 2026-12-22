@@ -294,8 +294,9 @@ per row, a warp per wide row), with int64 bit patterns for torch and uint32 pair
 With `status=` and `stream=`, device-complete Single and Multi tables keep counts, digests, compaction and every
 requested output on the caller's stream, without a host wait. Warm up the same shapes and options on that stream
 before capture; the graph retains its workspace across replays. Numeric conversion and CPU-fallback paths keep their
-host synchronization. JAX `Env.expand` and `Env.expand_flat` on a CUDA device take `hashes`, `noops` and `drop_noops`
-like the CPU environment (the padded `generated` holds each state's count, so that `vmap` batches it).
+host synchronization. The [JAX expansions](rl.md#jax-expansions) with a `capacity` are the same bounded calls inside
+`jax.jit`, on XLA's stream and with the same status word; `mymyr.rl.jax.expand_unsupported(table, rows)` names the
+reason where a table's expansion reads the number of successors back.
 
 The torch ops `mymyr::expand` and `mymyr::expand_flat` take `derived`, `rows`, `hashes`, `noops` and `drop_noops`
 flags and return `(succ, parent, schema, binding, goal, offsets, derived, succ_hash, noop, index, status)`. Absent
@@ -431,7 +432,8 @@ events and contexts, copies between device and pageable host memory, reads of pi
 of or refused:
 
 - construction, and the first use of a table or an encoder on a device or a stream, which upload what they need: the
-  first `encode` of an encoder, the first jitted call that uses it, a new `Context`, `BatchedEnv` or `Heuristic`;
+  first `encode` of an encoder, the first runs of a jitted function that uses it (the first, and the one in which XLA
+  records its command buffers, usually the second), a new `Context`, `BatchedEnv` or `Heuristic`;
 - destruction, and the release of page-locked and managed host memory, which CUDA does not free while the device works;
 - the cleanup of a call that failed.
 
@@ -517,8 +519,9 @@ Choose the path by where rows arrive:
   the encodings and the network's forward passes into one CUDA graph; `BatchedEnv.rollout` runs the same eagerly.
 - Scores of a policy network: the [policy helpers](rl.md#policy-helpers-over-action-sets) normalize, sample and pad the
   ragged action sets of a batch, and compute advantages, on the current stream without waiting.
-- Jitted JAX code: the [XLA FFI encoder](encoding.md#encoding-inside-jax) uses XLA's stream and fixed capacity shapes;
-  its supported forms are narrower than the torch path.
+- Jitted JAX code: the [XLA FFI encoder](encoding.md#encoding-inside-jax) uses XLA's stream and fixed capacity shapes,
+  with the [actions](rl.md#jax-expansions) of the rows too; it takes no numeric tables, Simple graphs, shared statics or
+  horizons.
 
 Torch operations use the current stream. Order cross-stream producers and consumers with events or `wait_stream`.
 Create rings, collators and encoder contexts before capture; keep the required owners through completion of the last

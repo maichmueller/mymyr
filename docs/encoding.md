@@ -620,9 +620,10 @@ Device rows accept a CUDA expansion as `actions=` or `(schema, binding, offsets)
 host, and action targets, graph-local references, canonical indices, both layouts and both index widths have
 identical output. The torch `encode_flat` op accepts `action_schema`, `action_binding`, `action_offsets` and optional
 `action_parent`, `action_index` (the canonical index of each row) and `action_status` (the expansion's device status
-word, which the batch's overflow flags report) keyword tensors. The device takes
-action rows only for the relation arrays of a classical table, and the JAX FFI refuses them because its operand list
-has no expansion labels or offsets.
+word, which the batch's overflow flags report) keyword tensors. In JAX, `actions=` takes the rows that
+`mymyr.rl.jax.expand_flat` lists, or an environment's `Observation.actions`, inside `jit` as well
+([Encoding inside JAX](#encoding-inside-jax)). The device takes action rows only for the relation arrays of a classical
+table, and so does JAX on either platform.
 
 #### Expanding and encoding in one call
 
@@ -635,15 +636,16 @@ optional key `successors` (default: the same rows). A batch whose expansion exce
 actions=True)` does the same per domain, and `EncodingCollate(encoder, actions=True, capacities=...)` for the rows of a
 dataset.
 
-A device batch keeps the labels of its expansion as `batch.action_rows` (a `mymyr.rl.torch.ActionRows`: `parent`,
-`schema`, `binding`, `offsets`, `status` and, with `drop_noops`, `noop` and `index`; `succ_hash` is an environment's),
-so the label of a chosen action needs no second expansion. A host batch keeps none (`batch.action_rows` does not exist
-there): expand with `rl.expand` and pass the result where the rows are needed, or take `EncodedRows.actions`. `into=`
-takes an expansion, not `actions=True`.
+The batch keeps the labels of its expansion as `batch.action_rows` (a `mymyr.rl.ActionRows`: `parent`, `schema`,
+`binding`, `offsets`, `status` and, with `drop_noops`, `noop` and `index`; `succ_hash` is an environment's), in the
+batch's framework and on its device, so the label of a chosen action needs no second expansion. It holds no successor
+rows: expand with `rl.expand` where they are needed, or take `EncodedRows.actions`. A batch encoded with an expansion
+that the caller made keeps none (`batch.action_rows` is None): `into=` takes such an expansion, not `actions=True`.
 
 A device call with capacities waits for nothing and can be captured after one call on the capture stream; the table's
 expansion must then run asynchronously on the device, which the call checks. Inside `torch.compile`, use the op
-`encode_flat` with `expand_actions=True` or a `BatchedEnv` with `obs_actions=True`.
+`encode_flat` with `expand_actions=True` or a `BatchedEnv` with `obs_actions=True`. In JAX,
+`mymyr.encoding.jax.encode(..., actions=True, capacities=...)` is the same call under `jax.jit`.
 
 #### Targets, actions and rows
 
@@ -1823,7 +1825,7 @@ assert encoding.EncodingSpec.from_dict(record).fingerprint == definition.fingerp
 | Outputs | the relation arrays and the collections, both layouts, int32 and int64 indices, with or without counts and entity arrays | the Simple graph and the HGraph view (`outputs=('relations',)` only), shared statics (`statics='repeat'` only) |
 | Options | the physical options of the encoder | the logical options beside `spec=`: a preset goes into the definition (`EncodingSpec.preset(...)`) |
 | Encoders | `FlatRelationEncoder`, `SuiteEncoder` | horizons, transitions and the Simple encoder (they take no definition) |
-| Backends | the CPU encoder; on CUDA exact, capacity and captured calls, streams and collation; the torch op `mymyr::encode_flat_v2`; the JAX target `mymyr_encode_flat_v2` | expansion rows through JAX; on CUDA a definition with more than 64 input and collection arrays |
+| Backends | the CPU encoder; on CUDA exact, capacity and captured calls, streams and collation; the torch op `mymyr::encode_flat_v2`; the JAX target `mymyr_encode_flat_v2` | the actions of numeric tables on CUDA and in JAX; on CUDA a definition with more than 64 input and collection arrays |
 
 The horizon, transition, numeric and shared-static presets keep their own paths. A definition encodes numeric tasks
 as well, but holds no numeric relations: one that extends a preset of a numeric domain is refused unless the preset
@@ -2016,16 +2018,16 @@ assert not fixed.sizes["overflow"]                       # explicitly reads devi
 
 | Output or input | Torch device path | JAX FFI, CPU and CUDA |
 |---|---|---|
-| Relations, goals, derived atoms, subgoal layers, targets | Yes | Yes |
+| Relations, goals, derived atoms, subgoal layers, targets | Yes, also in device row streams and collation | Yes |
 | History steps: literals, actions (`history_actions`), order (`history_order`) | Yes, also in device rows streams and collation | Yes |
 | Graph/relation layouts, int32/int64 indices, omitted counts/entities | Yes | Yes; int64 needs `jax_enable_x64` |
 | Numeric relations and values | Yes | Numeric tables refused |
 | Simple alone or beside relations | Yes; refused with numeric relations (`include_numeric=False` encodes it) | Refused |
 | Shared static blocks | Yes, including streams and collation | Refused |
-| Supplied action labels, `actions=True` and action targets | Yes, relational output on classical tables | Refused |
+| Supplied action labels, `actions=True`, `batch.action_rows` and action targets | Yes, relational output on classical tables; the rows of an expansion also in device row streams | Yes, for the same tables |
 | Horizons, rooted horizons, transitions | Yes, classical relational output | Refused |
 | HGraph view | Relation-major batches, created outside capture | View a host or torch batch |
-| Relation definitions (`spec=`), their inputs (`inputs=`) and relation / collection views | Yes: exact, capacity and captured calls, the op `mymyr::encode_flat_v2`, collation with their collections, and device row streams (`input_shapes=`) | Yes, through `mymyr_encode_flat_v2`; no action rows |
+| Relation definitions (`spec=`), their inputs (`inputs=`) and relation / collection views | Yes: exact, capacity and captured calls, the op `mymyr::encode_flat_v2`, collation with their collections, and device row streams (`input_shapes=`) | Yes, through `mymyr_encode_flat_v2` |
 
 [Action inputs](#actions), [subgoals](#subgoals), [history](#history) and [horizons](#horizons-on-the-device) use
 their host forms with device arrays. Missing derived words are evaluated on the encoding stream when needed. Supply
@@ -2252,22 +2254,31 @@ rt.unregister(handle)
 ### Device row streams and collation
 
 `encoder.device_stream(capacity, device=..., goals=False, derived=False, derived_goals=False, constant_literals=0,
-history=0, history_literals=True, history_derived=False, input_shapes=None)` makes a `DeviceFlatStream` ring on the
-current stream.
-Choose optional columns at construction; every append supplies those columns. The ring copies rows, task ids and
-optional masks. With `constant_literals=K` (it needs `goals`) each row of the ring holds up to `K` constant literals of
-its goal: an append gives them with its masks (`goals.constants`, at most `K` per row), or none. With `history=H` (a
-schema with history) each row holds up to `H` [history steps](#history): an append gives them as `encode` takes them,
-`[n, h, ...]` with `h` at most `H` (the steps past `h` are padding: no literals, `dt` 0, no action), or none (its rows
-have no steps). The ring holds the steps' literal masks (`history_literals=False`: steps of actions alone, which needs
-`history_actions`), their derived masks with `history_derived=True` and, with `history_actions`, their actions; an
-append's masks are as wide as the table's words and its action bindings `label_width` wide. It accepts shared statics
-and Simple output, but no subgoal layers. Mutable streams are host-only. With a custom schema (`spec=`) whose definition
-has inputs, `input_shapes` gives `K` of each object-rows input and `H` of each sequence (by handle or name, as for
-`capacity_bounds`), and an append gives the inputs of its rows as `encode` takes them (`inputs=`). The ring keeps each
-row's state words, object rows and a sequence's items in logical order (a `SequenceRing`'s too), so that a flush gives
-the batch of its live rows with their inputs; an optional input that an append does not give is empty in its rows. A
-flush then also takes `capacities['collections']`.
+history=0, history_literals=True, history_derived=False, input_shapes=None, subgoals=False, derived_subgoals=False,
+actions=0)` makes a `DeviceFlatStream` ring on the current stream. Choose optional columns at construction; the appends
+supply them. The ring copies rows, task ids and optional masks. With `subgoals=True` (a schema with `max_goal_level`)
+each row holds that many [subgoal layers](#subgoals), over the derived slots too with `derived_subgoals=True`: an append
+gives its rows' layers as `encode` takes them (`subgoals=`), or none. With `constant_literals=K` (it needs `goals` or
+`subgoals`) each row holds up to `K` constant literals of its goal and up to `K` of its layers: an append gives them
+with its masks (`goals.constants`, `subgoals.constants`, at most `K` per row), or none.
+
+With `actions=M` (a schema with action relations) the ring holds up to `M` expansion rows of all its live rows
+together, and every append gives the [expansion of its rows](#actions) as `encode` takes it (`actions=`, also with the
+`index` of a `drop_noops` expansion). A flush encodes them as one expansion of the live rows. An append whose expansion
+rows do not fit, or whose expansion exceeded its own capacity, overflows the ring; the rows of an expansion that reports
+an invalid state are invalid rows of the flush.
+
+With `history=H` (a schema with history) each row holds up to `H` [history steps](#history): an append gives them as
+`encode` takes them, `[n, h, ...]` with `h` at most `H` (the steps past `h` are padding: no literals, `dt` 0, no
+action), or none (its rows have no steps). The ring holds the steps' literal masks (`history_literals=False`: steps of
+actions alone, which needs `history_actions`), their derived masks with `history_derived=True` and, with
+`history_actions`, their actions; an append's masks are as wide as the table's words and its action bindings
+`label_width` wide. The ring accepts shared statics and Simple output, but no horizons. Mutable streams are host-only.
+With a custom schema (`spec=`) whose definition has inputs, `input_shapes` gives `K` of each object-rows input and `H`
+of each sequence (by handle or name, as for `capacity_bounds`), and an append gives the inputs of its rows as `encode`
+takes them (`inputs=`). The ring keeps each row's state words, object rows and a sequence's items in logical order (a
+`SequenceRing`'s too), so that a flush gives the batch of its live rows with their inputs; an optional input that an
+append does not give is empty in its rows. A flush then also takes `capacities['collections']`.
 
 ```python needs-torch skip-if-no-cuda
 ring = encoder.device_stream(16, device=0)
@@ -2276,6 +2287,16 @@ stream_batch = ring.flush(capacities=dict(graphs=16, entities=512, args=4096))
 assert stream_batch.device_graphs is not None
 assert stream_batch.nbytes == sum(stream_batch.nbytes_by_array.values())
 assert stream_batch.num_graphs == 2
+
+# the actions of the rows, expanded on the device, go into the ring with them
+target_encoder = encoding.FlatRelationEncoder(task, target_sources=("action",))
+action_ring = target_encoder.device_stream(16, device=0, actions=512)
+for part in (device_rows, device_rows[:1]):
+    action_ring.append(part, actions=mymyr.rl.expand(task, part))
+action_batch = action_ring.flush(capacities=dict(graphs=16, entities=1024, args=8192, targets=512))
+direct = target_encoder.encode(torch.cat((device_rows, device_rows[:1])), actions=True)
+targets = action_batch.sizes["targets"]
+assert torch.equal(encoding.action_indices(action_batch)[:targets], encoding.action_indices(direct))
 ```
 
 An append either copies every row or sets sticky `device_overflow` without changing the ring. `clear()` clears both
@@ -2374,7 +2395,7 @@ one-domain observations.
 ## Encoding inside JAX
 
 `mymyr.encoding.jax.encode(encoder, states, task_ids=None, *, derived=None, goals=None, subgoals=None, history=None,
-capacities=None, threads=1, live=None, inputs=None)` is
+actions=None, drop_noops=False, witness_pruning=False, capacities=None, threads=1, live=None, inputs=None)` is
 `encoder.encode` as the XLA FFI target `mymyr_encode_flat`, so a jitted function, a `lax.scan` body or a `jax.vmap`
 can encode states. On the CPU the target runs the host encoder, on CUDA the device kernels on XLA's stream; both return
 the arrays of the host encoder's capacity form bit for bit, so a function gives the same batch wherever it runs. It
@@ -2410,6 +2431,16 @@ jax_history = (jnp.asarray(steps.view(np.uint32)), jnp.zeros(steps.shape[:2] + (
 jax_batch = jax.jit(lambda r, h: ej.encode(history_encoder, r, history=h, capacities=capacities))(rows, jax_history)
 assert jax_batch.sizes["history"] == 2 * len(words)
 assert np.array_equal(np.asarray(jax_batch.history_dt), host.history_dt)
+
+# the actions of the rows, and the rows of their expansion that the targets stand for
+target_encoder = encoding.FlatRelationEncoder(gripper, target_sources=("action",))
+host = target_encoder.encode(words, actions=True)
+capacities = dict(graphs=len(words), entities=2 * int(host.entity_offsets[-1]),
+                  args=2 * int(host.relation_arg_offsets[-1]), targets=2 * int(host.target_offsets[-1]))
+jax_batch = jax.jit(lambda r: ej.encode(target_encoder, r, actions=True, capacities=capacities))(rows)
+found = np.asarray(jax.jit(encoding.action_rows)(jax_batch))[: jax_batch.sizes["targets"]]
+assert np.array_equal(found, encoding.action_rows(host))
+assert np.array_equal(np.asarray(jax_batch.action_rows.schema)[found], host.action_rows.schema[found])
 ```
 
 - **Rows.** JAX has no 64-bit types by default, so rows are the u64 words of each state as `uint32` halves, low half
@@ -2427,6 +2458,13 @@ assert np.array_equal(np.asarray(jax_batch.history_dt), host.history_dt)
   taken as `encoder.encode` takes them.
   With `live=`, subgoal layers and history steps are read only for the live prefix on both platforms; their unused
   per-graph entries and variable output tails are zero.
+- **Actions.** `actions=True` expands the rows and encodes their actions ([Expanding and encoding in one
+  call](#expanding-and-encoding-in-one-call)), bounded by the entity capacity and the key `successors`; the batch keeps
+  the labels as `batch.action_rows`, a `mymyr.rl.ActionRows` of JAX arrays. `actions=` also takes the rows of an
+  expansion that the caller made: `mymyr.rl.jax.expand_flat` in [canonical order](rl.md#jax-expansions), an
+  environment's `Observation.actions`, or `(schema, binding, offsets)`, whose `status` the batch's flags report. The
+  [maps](#targets-actions-and-rows) take the batch inside `jit`. On a CUDA device the expansion waits for nothing where
+  `mymyr.rl.jax.expand_unsupported(table, rows)` is empty; elsewhere the same call reads the number of successors back.
 - **Capacities.** Shapes are static under `jax.jit`, so a traced call needs `capacities=dict(graphs=, entities=,
   args=, targets=, history=)` (`targets` only with target sources, `history` only with history steps; `graphs` at
   least `N`): the per-graph arrays have `N` entries, the variable-size arrays (`history_entity` and `history_dt` among
@@ -2454,9 +2492,9 @@ assert np.array_equal(np.asarray(jax_batch.history_dt), host.history_dt)
   capacity by name or handle); the batch holds each collection's arrays (`batch.step_offsets`, ...) and its
   `device_sizes` a size word per collection after the six of the base arrays. The variant (which optional operands a
   call passes), the capacities and the encoder's handle are static attributes of the call, so every variant and shape
-  compiles its own call, and a compiled call holds its encoder like the target above. Live rows, `lax.scan`,
-  `jax.vmap` and the invalid-row rule are as above; expansion rows (`actions=`) are refused, and so, where mymyr has
-  the CUDA backend, is a definition whose inputs and collections pass more than the 64 arrays of one launch.
+  compiles its own call, and a compiled call holds its encoder like the target above. Actions, live rows, `lax.scan`,
+  `jax.vmap` and the invalid-row rule are as above. Where mymyr has the CUDA backend, a definition whose inputs and
+  collections pass more than the 64 arrays of one launch is refused.
 - **`JaxFlatBatch`** is a pytree with the arrays of `FlatBatch` under the same names, dtypes and shapes (an array the
   schema does not store raises `AttributeError`), `num_graphs`, `num_relations`, `schema`, `implicit_entities`,
   `nbytes`, `nbytes_by_array` and
@@ -2464,18 +2502,17 @@ assert np.array_equal(np.asarray(jax_batch.history_dt), host.history_dt)
   fingerprint included). It is returned from jitted functions and stacked by
   `lax.scan`; under `jax.vmap` every vmapped batch is encoded on its own with the same capacities (the target loops over
   the mapped axis), and every array gains the leading axis. `index_dtype='int64'` needs `jax_enable_x64`.
-- **What it encodes.** What [the device encodes](#what-the-device-encodes) but numeric tables, the Simple graph, action
-  rows, horizons and transitions, on both platforms: the rows with their goals, subgoal layers and history steps.
-  Action relations and action targets are accepted without expansion rows (the action relations then have no tuples);
-  `actions=`, horizons and transitions are refused, since the FFI operand list has no expansion labels, node offsets or
-  edges. A schema or input the device refuses raises `ValueError` (`mymyr: encoding: ...`) when the function is
-  traced. Where an instance of the table has axioms the device cannot evaluate, a call
-  without `derived` raises `ValueError` when traced, whatever its rows (the torch path flags those rows in
-  `invalid_input` instead). Otherwise the device evaluates missing derived words, as the CPU encoder does. In
-  a mymyr built without the CUDA backend, only the CPU target exists, and no device refusal applies, except that an
-  encoder of a numeric table (with or without `include_numeric`: the result layout has no numeric buffer), of the
-  Simple graph (it has no node or edge arrays) or with shared statics (`statics='shared'`) has no form on either
-  target: registering it raises `ValueError`.
+- **What it encodes.** What [the device encodes](#what-the-device-encodes) but numeric tables, the Simple graph,
+  horizons and transitions, on both platforms: the rows with their goals, subgoal layers, history steps and actions
+  (without `actions=` the action relations have no tuples). Horizons and transitions are refused, since the FFI operand
+  list has no node offsets or edges. A schema or input the device refuses raises `ValueError` (`mymyr: encoding: ...`)
+  when the function is traced. Where an instance of the table has axioms the device cannot evaluate, a call without
+  `derived` raises `ValueError` when traced, whatever its rows (the torch path flags those rows in `invalid_input`
+  instead). Otherwise the device evaluates missing derived words, as the CPU encoder does. In a mymyr built without the
+  CUDA backend, only the CPU target exists, and no device refusal applies, except that an encoder of a numeric table
+  (with or without `include_numeric`: the result layout has no numeric buffer), of the Simple graph (it has no node or
+  edge arrays) or with shared statics (`statics='shared'`) has no form on either target: registering it raises
+  `ValueError`.
 - **Handles and lifetime.** The target finds its encoder through the handle registry of the FFI targets.
   `ej.register(encoder)` returns the encoder's handle (`encode` registers it on first use, and takes the handle in place
   of the encoder, so a function can hold the integer only). The registration lasts while the encoder lives: the
@@ -2743,8 +2780,10 @@ both small and wide instances. The C++ driver accepts `--secondary-problem PATH`
 captured thread and warp fill launches.
 
 The device row streams and collation are `cuda::DeviceRowStream(context, encoder, capacity, stream, goals, derived,
-derived_goals, constant_literals, history, input_extents)` with `append`, `flush(DeviceOutput)`, `clear`, and
-`status()`, its history steps a `cuda::RingHistory{steps, literals, derived}` and, for a definition with inputs,
+derived_goals, constant_literals, history, input_extents, subgoals, action_rows)` with `append`, `flush(DeviceOutput)`,
+`clear`, and `status()`, its history steps a `cuda::RingHistory{steps, literals, derived}`, its subgoal layers a
+`cuda::RingSubgoals{layers, derived, constant_literals}`, `action_rows` the expansion rows of all live rows together
+(`DeviceEncodeInput::actions` of an append) and, for a definition with inputs,
 `input_extents` the rows of each object-rows input and the items of each sequence (0 for state words): an append gives
 the rows' inputs in `DeviceEncodeInput::inputs`, and the ring keeps them with their rows (a sequence's items in logical
 order); and `cuda::DeviceCollator(context, batch_views, stream)`
