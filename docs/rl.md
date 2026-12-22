@@ -1101,6 +1101,12 @@ assert torch.equal(rollout.reward.cpu(), torch.stack([s.reward for s in cpu_step
 assert torch.equal(env.states.cpu(), cpu.states) and torch.equal(env.visited.cpu(), cpu.visited)
 ```
 
+On the fast path `step`, `reset`, `refresh`, `clear_visited`, `random_actions`, `is_goal` and the observations with
+`obs_capacities` enqueue their work and return without waiting for the device. `check_errors`, observations without
+capacities, and `step`, `refresh` and `is_goal` of the general path wait. Passing host values (`task_ids`, masks) to a
+device environment makes torch copy them, which waits too. `mymyr.cuda.sync_debug_mode("error")` raises in place of a
+wait and names the call; a refused step has not moved the environments ([Host waits](cuda.md#host-waits)).
+
 ### Action masks and label steps on the device
 
 `rl.applicable_schemas`, `rl.applicable_objects` and `rl.is_applicable` take CUDA state arrays (torch or JAX, the

@@ -18,6 +18,7 @@
 #include "mymyr/core/bitset.hpp"
 #include "mymyr/cuda/runtime.hpp"
 #include "mymyr/cuda/state_space.hpp"
+#include "mymyr/cuda/waits.hpp"
 
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/string.h>
@@ -175,11 +176,8 @@ template<class T>
 std::vector<T> download(const cuda::DeviceStateSpace& D, const T* src, u64 n)
 {
     std::vector<T> v(n);
-    if (!n)
-        return v;
     const cuda::DeviceGuard guard(D.context()->device());
-    cuda::check(cudaMemcpyAsync(v.data(), src, n * sizeof(T), cudaMemcpyDeviceToHost, D.stream()), "cudaMemcpyAsync");
-    cuda::check(cudaStreamSynchronize(D.stream()), "cudaStreamSynchronize");
+    cuda::copy_to_host(v.data(), src, n * sizeof(T), D.stream(), "the space's arrays");
     return v;
 }
 
@@ -187,6 +185,7 @@ bool device_distances(nb::handle obj, std::vector<i32>& out)
 {
     if (!nb::isinstance<PyDeviceStateSpace>(obj))
         return false;
+    const cuda::CallScope scope("StateSpaceSampler");
     const cuda::DeviceStateSpace& D = *nb::inst_ptr<PyDeviceStateSpace>(obj)->d;
     nb::gil_scoped_release release;
     out = download(D, D.unit_goal_distances(), D.num_states());
@@ -307,6 +306,7 @@ PyDeviceGeneration wrap(const Owner& o, cuda::DeviceStateSpaceResult&& r, const 
 
 PyDeviceGeneration generate_one(nb::handle task, const Common& a, cuda::StateSpaceOutput output)
 {
+    const cuda::WaitScope scope("state_space", "the generation's progress");
     if (!nb::isinstance<PyTask>(task) && !nb::isinstance<PyHandle>(task))
         throw nb::type_error("mymyr: task must be a Task or TaskHandle (state_spaces takes tables)");
     const Owner o = owner_of(task);
@@ -325,6 +325,7 @@ PyDeviceGeneration generate_one(nb::handle task, const Common& a, cuda::StateSpa
 std::vector<PyDeviceGeneration> generate_many(nb::handle table, const Common& a, cuda::StateSpaceOutput output,
                                               nb::handle wave_states, nb::handle wave_instances)
 {
+    const cuda::WaitScope scope("state_spaces", "the generation's progress");
     const TableRef ref = table_of(table);
     const cuda::ContextPtr c = context_for(ref.obj, a);
     cuda::DeviceStateSpaceOptions opts = options_of(a);
@@ -424,6 +425,7 @@ void bind_cuda_datasets(nb::module_& parent)
         .def(
             "to_host",
             [](const PyDeviceStateSpace& x) {
+                const cuda::CallScope scope("DeviceStateSpace.to_host");
                 datasets::StateSpacePtr h;
                 {
                     nb::gil_scoped_release release;
@@ -436,6 +438,7 @@ void bind_cuda_datasets(nb::module_& parent)
         .def(
             "state",
             [](const PyDeviceStateSpace& x, i64 id) {
+                const cuda::CallScope scope("DeviceStateSpace.state");
                 const u32 i = state_id(x, id);
                 std::vector<u64> row;
                 {

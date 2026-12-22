@@ -33,6 +33,7 @@
 #include "mymyr/cuda/runtime.hpp"
 #include "mymyr/cuda/translate.hpp"
 #include "mymyr/cuda/suite_expand.hpp"
+#include "mymyr/cuda/waits.hpp"
 #include "mymyr/rl/masks.hpp"
 #include "mymyr/search/control.hpp"
 #include "mymyr/search/validate.hpp"
@@ -102,6 +103,7 @@ public:
     ~PyContext()
     {
         cuda::detail::RelaxedCaptureScope capture_mode;
+        const cuda::PassiveWaits destroying;
         try
         {
             drain(true);
@@ -128,27 +130,39 @@ public:
         return {cuda_stream(v), v};
     }
 
-    /// Releases `keep` once the work enqueued on s so far has completed.
-    void release_after(cudaStream_t s, std::vector<std::shared_ptr<void>> keep)
+    /// Releases `keep` once the work enqueued on s so far has completed (at once, after waiting, if that cannot be
+    /// recorded).
+    void release_after(cudaStream_t s, std::vector<std::shared_ptr<void>> keep) noexcept
     {
         if (keep.empty())
             return;
-        cuda::DeviceGuard g(ctx->device());
-        cuda::Event e;
-        e.record(s);
-        std::lock_guard lock(m_mutex);
-        m_items.push_back({std::move(e), std::move(keep)});
+        try
+        {
+            cuda::DeviceGuard g(ctx->device());
+            cuda::Event e;
+            e.record(s);
+            std::lock_guard lock(m_mutex);
+            m_items.push_back({std::move(e), std::move(keep)});
+        }
+        catch (...)
+        {
+            cuda::cleanup_wait(s);
+        }
     }
     /// Drops the imports whose work has completed (all of them after waiting, with `all`).
     void drain(bool all = false)
     {
+        constexpr const char* why = "the work that reads the imported arrays";
+        std::optional<cuda::WaitScope> scope;
+        if (all)
+            scope.emplace("Context.synchronize", why);  // (before the lock)
         std::deque<Item> done;
         {
             std::lock_guard lock(m_mutex);
             for (auto it = m_items.begin(); it != m_items.end();)
             {
                 if (all)
-                    it->event.synchronize();
+                    it->event.synchronize(why);
                 if (all || it->event.done())
                 {
                     done.push_back(std::move(*it));
@@ -176,6 +190,32 @@ private:
     std::deque<Item> m_items;
 };
 using PyContextPtr = std::shared_ptr<PyContext>;
+
+/// The arrays that a call imports. However the call ends, the context keeps them until the work enqueued on its stream
+/// so far has completed: a call that fails, or whose wait is refused, may have launched work that reads them.
+class Imports
+{
+public:
+    Imports(PyContextPtr ctx, cudaStream_t s) : m_ctx(std::move(ctx)), m_s(s) {}
+    ~Imports()
+    {
+        if (m_ctx)
+            m_ctx->release_after(m_s, std::move(arrays));
+    }
+    Imports(Imports&& o) noexcept : arrays(std::move(o.arrays)), m_ctx(std::move(o.m_ctx)), m_s(o.m_s) {}
+    Imports& operator=(Imports&&) = delete;
+    Imports(const Imports&) = delete;
+    Imports& operator=(const Imports&) = delete;
+
+    /// The call was captured into a CUDA graph: its replays read the arrays, which the caller keeps.
+    void captured() noexcept { m_ctx.reset(); }
+
+    std::vector<std::shared_ptr<void>> arrays;
+
+private:
+    PyContextPtr m_ctx;
+    cudaStream_t m_s;
+};
 
 struct PyContextObj
 {
@@ -334,21 +374,21 @@ struct PyDeviceTask
 struct SmokeInputs
 {
     OpStream os;
+    Imports keep;
     DeviceInput states, derived;
     WordsLayout w, dw;
     bool has_derived = false;
     std::shared_ptr<cuda::DeviceBuffer> numeric_rows, numeric_views, numeric_error;
-    std::vector<std::shared_ptr<void>> keep;
 };
 
 SmokeInputs smoke_inputs(PyDeviceTask& t, nb::handle states, nb::handle derived, nb::handle stream)
 {
-    SmokeInputs in;
     t.ctx->drain();
-    in.os = t.ctx->stream_of(stream);
+    const OpStream os = t.ctx->stream_of(stream);
+    SmokeInputs in{.os = os, .keep = Imports(t.ctx, os.s)};
     in.states = import_device(states, *t.ctx, in.os, "states");
     in.w = device_words(in.states);
-    in.keep.push_back(in.states.im.keep);
+    in.keep.arrays.push_back(in.states.im.keep);
     if (!derived.is_none())
     {
         in.derived = import_device(derived, *t.ctx, in.os, "derived");
@@ -358,7 +398,7 @@ SmokeInputs smoke_inputs(PyDeviceTask& t, nb::handle states, nb::handle derived,
         if (in.dw.stride != in.dw.words && in.dw.rows > 1)
             throw nb::type_error("mymyr: 'derived' rows must be contiguous");
         in.has_derived = true;
-        in.keep.push_back(in.derived.im.keep);
+        in.keep.arrays.push_back(in.derived.im.keep);
     }
     else if (t.task->has_axioms())
         throw nb::value_error("mymyr: the task has axioms: pass derived=<[N, DW] derived words> (e.g. from "
@@ -384,7 +424,8 @@ SmokeInputs smoke_inputs(PyDeviceTask& t, nb::handle states, nb::handle derived,
                                      in.has_derived ? in.dw.data : nullptr, in.has_derived ? in.dw.words : 0};
         cuda::check(cuda::lifted::launch_view(view, parents,
             {static_cast<u64*>(in.numeric_views->data()), u64{view.view_rows} * view.ow}, in.os.s), "numeric smoke views");
-        in.keep.push_back(in.numeric_rows); in.keep.push_back(in.numeric_views); in.keep.push_back(in.numeric_error);
+        for (const auto& buffer : {in.numeric_rows, in.numeric_views, in.numeric_error})
+            in.keep.arrays.push_back(buffer);
     }
     return in;
 }
@@ -392,8 +433,7 @@ SmokeInputs smoke_inputs(PyDeviceTask& t, nb::handle states, nb::handle derived,
 void check_numeric_smoke(const SmokeInputs& in)
 {
     u32 error = 0;
-    cuda::check(cudaMemcpyAsync(&error, in.numeric_error->data(), sizeof(u32), cudaMemcpyDeviceToHost, in.os.s), "numeric smoke error read");
-    cuda::check(cudaStreamSynchronize(in.os.s), "numeric smoke sync");
+    cuda::copy_to_host(&error, in.numeric_error->data(), sizeof(u32), in.os.s, "the overflows of numeric labels");
     if (error) throw std::domain_error("mymyr: numeric smoke successor overflows int32 storage");
 }
 
@@ -411,15 +451,21 @@ k::DeviceLabels labels_of(PyDeviceTask& t, SmokeInputs& in, nb::handle state_ind
     if (static_cast<u64>(sc.im.shape[0]) != l.count || static_cast<u64>(bi.im.shape[0]) != l.count)
         throw nb::value_error("mymyr: state_index, schema and binding need the same number of rows");
     for (DeviceInput* x : {&si, &sc, &bi})
-        in.keep.push_back(x->im.keep);
+        in.keep.arrays.push_back(x->im.keep);
     return l;
 }
 
-void launched(PyDeviceTask& t, SmokeInputs& in, cudaError_t e, const char* what)
+/// A smoke operation names itself; over a numeric task it waits for the labels' overflows.
+struct SmokeScope
 {
-    cuda::check(e, what);  // the task block was acquired for in.os.s before the launch
-    t.ctx->release_after(in.os.s, std::move(in.keep));
-}
+    SmokeScope(const PyDeviceTask& t, const char* call) : name(call)
+    {
+        if (t.task->numeric_slots())
+            waits.emplace(call, "the overflows of numeric labels");
+    }
+    cuda::CallScope name;
+    std::optional<cuda::WaitScope> waits;
+};
 
 // ------------------------------------------------------------------------------------------------ StateArena
 
@@ -817,9 +863,7 @@ struct DeviceFlat
     {
         std::vector<i32> h(rows + 1);
         cuda::DeviceGuard g(buf->context()->device());
-        cuda::check(cudaMemcpyAsync(h.data(), at<i32>(off_offsets), h.size() * sizeof(i32), cudaMemcpyDeviceToHost, os.s),
-                    "cudaMemcpyAsync");
-        cuda::check(cudaStreamSynchronize(os.s), "cudaStreamSynchronize");
+        cuda::copy_to_host(h.data(), at<i32>(off_offsets), h.size() * sizeof(i32), os.s, "the successor offsets");
         return h;
     }
 };
@@ -961,6 +1005,7 @@ DevicePadded make_device_padded(const SuiteRef& ref, const PyContextPtr& c, cons
 
 nb::object device_expand(const ExpandArgs& a)
 {
+    const cuda::WaitScope scope("rl.expand", "the number of successors; expand_into with status= does not wait");
     SuiteRef ref = suite_of(a.table);
     const rl::TaskSuite& tt = *ref.suite;
     const dl::Device dev = dl::dlpack_device(a.states);
@@ -973,8 +1018,9 @@ nb::object device_expand(const ExpandArgs& a)
     if (w.words < NN)
         throw nb::value_error("mymyr: numeric states have no numeric block");
     const u32 atom_words = w.words - NN;
-    std::vector<std::shared_ptr<void>> keep{in.im.keep};
-    const i32* ids = device_task_ids(a.task_ids, *c, os, w.rows, keep);
+    Imports keep(c, os.s);
+    keep.arrays.push_back(in.im.keep);
+    const i32* ids = device_task_ids(a.task_ids, *c, os, w.rows, keep.arrays);
     const auto [fw, enc] = output_kind(in, w, a.framework);
     const rl::ExpandOptions opt{a.canonical, a.witness, a.validate, a.drop_noops};
     const std::optional<u64> fixed_cap = opt_int_arg<u64>(a.capacity, "capacity", 0, rl::k_max_rows);
@@ -1014,7 +1060,6 @@ nb::object device_expand(const ExpandArgs& a)
         cuda::check(cudaMemcpyAsync(e.task_ids->data(), ids, w.rows * sizeof(i32), cudaMemcpyDeviceToDevice, os.s),
                     "cudaMemcpyAsync");
     }
-    c->release_after(os.s, std::move(keep));
     e.flat = std::move(f);
     e.ctx = c;
     e.fw = fw;
@@ -1053,6 +1098,7 @@ T* device_dest(const DeviceInput& d, const char* name, std::initializer_list<std
 
 nb::dict device_expand_into(const ExpandIntoArgs& a)
 {
+    const cuda::CallScope scope("rl.expand_into");
     const SuiteRef ref = suite_of(a.table);
     if (!is_cuda_array(a.states))
         throw nb::type_error("mymyr: expand_into: device destinations need device states (CUDA arrays on the same "
@@ -1069,11 +1115,17 @@ nb::dict device_expand_into(const ExpandIntoArgs& a)
         c->drain();
     else if (a.status.is_none())
         throw nb::value_error("mymyr: expand_into under CUDA graph capture needs status= and stream=");
+    std::optional<cuda::WaitScope> waits;
+    if (a.status.is_none())
+        waits.emplace("rl.expand_into", "the number of successors, without status=");
     ImportSync sync;
     DeviceInput in = import_device(a.states, *c, os, "states", &sync);
     const WordsLayout w = device_words(in);
-    std::vector<std::shared_ptr<void>> keep{in.im.keep};
-    const i32* ids = device_task_ids(a.task_ids, *c, os, w.rows, keep);
+    Imports keep(c, os.s);
+    if (capture != cudaStreamCaptureStatusNone)
+        keep.captured();
+    keep.arrays.push_back(in.im.keep);
+    const i32* ids = device_task_ids(a.task_ids, *c, os, w.rows, keep.arrays);
     rl::Expansion x;
     const u32 NN = ref.suite->numeric_words();
     if (w.words < NN)
@@ -1088,7 +1140,7 @@ nb::dict device_expand_into(const ExpandIntoArgs& a)
                                   "' must be a CUDA device array like the states (device states write device destinations)")
                                      .c_str());
         DeviceInput d = import_device(obj, *c, os, name, &sync);
-        keep.push_back(d.im.keep);
+        keep.arrays.push_back(d.im.keep);
         return d;
     };
     constexpr std::pair<u8, u8> i32t{dl::k_int, 32}, u32t{dl::k_uint, 32}, i64t{dl::k_int, 64}, u64t{dl::k_uint, 64},
@@ -1239,7 +1291,7 @@ nb::dict device_expand_into(const ExpandIntoArgs& a)
             ExpanderLease ex(ref, c, os.s);
             nb::gil_scoped_release release;
             ex->set_stream(os.s);
-            if (ex->async_unsupported(w.rows, opt).empty())
+            if (const std::string why = ex->async_unsupported(w.rows, opt); why.empty())
             {
                 ex->expand_async(view, ids, x, status, opt, rows_dev);
                 ex.warmed(shape);
@@ -1248,15 +1300,15 @@ nb::dict device_expand_into(const ExpandIntoArgs& a)
             {
                 if (rows_dev)
                     throw nb::value_error("mymyr: expand_into: row_count requires an asynchronous device expansion");
+                waits.emplace("rl.expand_into", why.c_str());
                 ex->expand(view, ids, x, opt);
                 const u32 flags = (x.overflow() ? 1u : 0u) | (x.words_needed > x.words ? 2u : 0u);
-                cuda::check(cudaMemcpyAsync(status, &flags, sizeof(u32), cudaMemcpyHostToDevice, os.s), "cudaMemcpyAsync");
-                cuda::check(cudaStreamSynchronize(os.s), "cudaStreamSynchronize");  // the pageable source
+                const cuda::HostWait upload("the status");
+                upload.copy(status, &flags, sizeof(u32), cudaMemcpyHostToDevice, os.s);
+                upload.stream(os.s);  // the pageable source
                 waited = true;
             }
         }
-        if (capture == cudaStreamCaptureStatusNone)
-            c->release_after(os.s, std::move(keep));
         nb::dict r;
         if (owner)
             r["_workspace"] = workspace_reference(owner);
@@ -1276,7 +1328,6 @@ nb::dict device_expand_into(const ExpandIntoArgs& a)
         ex->set_stream(os.s);
         ex->expand(view, ids, x, opt);
     }
-    c->release_after(os.s, std::move(keep));
     nb::dict r;
     r["total"] = x.total;
     r["generated"] = x.generated;
@@ -1288,6 +1339,7 @@ nb::dict device_expand_into(const ExpandIntoArgs& a)
 
 nb::object device_hash_rows(nb::handle states, unsigned numeric_words, nb::handle stream)
 {
+    const cuda::CallScope scope("rl.hash_rows");
     const int device = dl::dlpack_device(states).device_id;
     static std::mutex mutex;
     static std::map<int, PyContextPtr> contexts;
@@ -1306,6 +1358,10 @@ nb::object device_hash_rows(nb::handle states, unsigned numeric_words, nb::handl
     }
     if (capture == cudaStreamCaptureStatusNone) c->drain();
     DeviceInput in = import_device(states, *c, os, "states");
+    Imports keep(c, os.s);
+    if (capture != cudaStreamCaptureStatusNone)
+        keep.captured();
+    keep.arrays.push_back(in.im.keep);
     const WordsLayout w = device_words(in);
     if (numeric_words > w.words)
         throw nb::value_error("mymyr: hash_rows: numeric_words exceeds the row width");
@@ -1317,8 +1373,6 @@ nb::object device_hash_rows(nb::handle states, unsigned numeric_words, nb::handl
         cuda::check(cuda::launch_hash_rows(w.data, w.rows, w.stride, w.words - numeric_words, numeric_words,
                                           static_cast<u64*>(buf->data()), os.s), "launch_hash_rows");
     }
-    if (capture == cudaStreamCaptureStatusNone)
-        c->release_after(os.s, {in.im.keep});
     std::vector<i64> shape{static_cast<i64>(w.rows)};
     if (fw == Framework::Jax) shape.push_back(1);
     return export_region(buf, 0, os, fw == Framework::Torch ? rl::DType::I64 : rl::DType::U64,
@@ -1388,17 +1442,14 @@ void host_masks(const rl::TaskSuite& suite, const MaskCall& m, cudaStream_t s)
     const u64 row = u64{m.b.words} + m.numeric_words;
     std::vector<u64> rows(n ? (n - 1) * m.b.stride + row : 0);
     std::vector<i32> ids(m.b.task_ids ? n : 0), schema(n, m.schema.value), labels(m.labels ? n * m.width : 0);
-    auto get = [&](void* dst, const void* src, u64 bytes)
-    {
-        if (bytes)
-            cuda::check(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToHost, s), "cudaMemcpyAsync");
-    };
+    const cuda::HostWait inputs("the masks' inputs, for the host functions");
+    auto get = [&](void* dst, const void* src, u64 bytes) { inputs.copy(dst, src, bytes, cudaMemcpyDeviceToHost, s); };
     get(rows.data(), m.b.states, rows.size() * sizeof(u64));
     get(ids.data(), m.b.task_ids, ids.size() * sizeof(i32));
     if (m.schema.schema)
         get(schema.data(), m.schema.schema, n * sizeof(i32));
     get(labels.data(), m.labels, labels.size() * sizeof(i32));
-    cuda::check(cudaStreamSynchronize(s), "cudaStreamSynchronize");
+    inputs.stream(s);
     const rl::StateBatchView view{rows.data(), n, m.b.words, m.b.stride, m.numeric_words};
     const i32* id = m.b.task_ids ? ids.data() : nullptr;
     const i32* lab = m.labels ? labels.data() : nullptr;
@@ -1425,8 +1476,9 @@ void host_masks(const rl::TaskSuite& suite, const MaskCall& m, cudaStream_t s)
     }
     if (out.empty())
         return;
-    cuda::check(cudaMemcpyAsync(m.out, out.data(), out.size(), cudaMemcpyHostToDevice, s), "cudaMemcpyAsync");
-    cuda::check(cudaStreamSynchronize(s), "cudaStreamSynchronize");
+    const cuda::HostWait result("the masks' upload");
+    result.copy(m.out, out.data(), out.size(), cudaMemcpyHostToDevice, s);
+    result.stream(s);
 }
 
 /// Runs a mask call on stream s: on the device masks dm, or the host functions without them (they wait for s and raise
@@ -1445,6 +1497,7 @@ void run_masks(const rl::TaskSuite& suite, const cuda::DeviceMasks* dm, const st
     check_mask_call(m, suite);
     if (!dm)
     {
+        const cuda::WaitScope scope("the action masks", why.c_str());
         if (m.status)
             cuda::check(cudaMemsetAsync(m.status, 0, sizeof(u32), s), "cudaMemsetAsync");
         host_masks(suite, m, s);
@@ -1465,8 +1518,7 @@ void run_masks(const rl::TaskSuite& suite, const cuda::DeviceMasks* dm, const st
     if (!raise)
         return;
     u32 status = 0;
-    cuda::check(cudaMemcpyAsync(&status, m.status, sizeof(u32), cudaMemcpyDeviceToHost, s), "cudaMemcpyAsync");
-    cuda::check(cudaStreamSynchronize(s), "cudaStreamSynchronize");
+    cuda::copy_to_host(&status, m.status, sizeof(u32), s, "the masks' errors");
     if (status)
         host_masks(suite, m, s);
 }
@@ -1496,11 +1548,24 @@ const i32* device_i32(nb::handle obj, const PyContext& c, const OpStream& os, u6
     return static_cast<const i32*>(im.data);
 }
 
+/// The name of a mask call.
+const char* mask_call(MaskKind kind)
+{
+    switch (kind)
+    {
+    case MaskKind::Schemas: return "rl.applicable_schemas";
+    case MaskKind::Objects: return "rl.applicable_objects";
+    case MaskKind::Applicable: break;
+    }
+    return "rl.is_applicable";
+}
+
 /// rl.applicable_schemas / rl.applicable_objects / rl.is_applicable on CUDA arrays: the device masks on the table's
 /// context stream, the host functions for tasks the kernels do not run; waits for the result and raises the host
 /// functions' errors.
 nb::object device_action_masks(const MaskArgs& a)
 {
+    const cuda::WaitScope scope(mask_call(a.kind), "the errors; the ops of mymyr.rl.torch report them in a status");
     SuiteRef ref = suite_of(a.table);
     const rl::TaskSuite& tt = *ref.suite;
     PyContextPtr c = table_context(ref, nb::none(), dl::dlpack_device(a.states).device_id);
@@ -1512,12 +1577,13 @@ nb::object device_action_masks(const MaskArgs& a)
     const u32 NN = tt.numeric_words();
     if (w.words < NN)
         throw nb::value_error("mymyr: numeric states have no numeric block");
-    std::vector<std::shared_ptr<void>> keep{in.im.keep};
+    Imports keep(c, os.s);
+    keep.arrays.push_back(in.im.keep);
     MaskCall m;
     m.kind = a.kind;
     m.b = {static_cast<const u64*>(w.data), w.rows, w.words - NN, w.stride, nullptr};
     m.numeric_words = NN;
-    m.b.task_ids = device_task_ids(a.task_ids, *c, os, w.rows, keep, &sync);
+    m.b.task_ids = device_task_ids(a.task_ids, *c, os, w.rows, keep.arrays, &sync);
     if (a.kind != MaskKind::Schemas)
     {
         if (a.schema.is_none())
@@ -1525,7 +1591,7 @@ nb::object device_action_masks(const MaskArgs& a)
         if (PyIndex_Check(a.schema.ptr()) && dl::dlpack_device(a.schema).device_type < 0)
             m.schema.value = int_arg<i32>(a.schema, "schema");
         else
-            m.schema.schema = device_i32(a.schema, *c, os, w.rows, false, nullptr, keep, "schema", &sync);
+            m.schema.schema = device_i32(a.schema, *c, os, w.rows, false, nullptr, keep.arrays, "schema", &sync);
     }
     if (a.kind == MaskKind::Objects)
     {
@@ -1535,7 +1601,7 @@ nb::object device_action_masks(const MaskArgs& a)
     if (a.kind == MaskKind::Applicable && a.labels.is_none())
         throw nb::type_error("mymyr: binding must be an int32 array [N, L]");
     if (!a.labels.is_none())
-        m.labels = device_i32(a.labels, *c, os, w.rows, true, &m.width, keep,
+        m.labels = device_i32(a.labels, *c, os, w.rows, true, &m.width, keep.arrays,
                               a.kind == MaskKind::Objects ? "prefix" : "binding", &sync);
     std::string why;
     const std::shared_ptr<const cuda::DeviceMasks> dm = table_masks(ref, c, &why);
@@ -1553,7 +1619,6 @@ nb::object device_action_masks(const MaskArgs& a)
         cuda::DeviceGuard g(c->ctx->device());
         run_masks(tt, dm.get(), why, m, os.s, true);
     }
-    c->release_after(os.s, std::move(keep));
     const auto [fw, enc] = output_kind(in, w, nb::none());
     std::vector<i64> shape{static_cast<i64>(w.rows)};
     if (a.kind != MaskKind::Applicable)
@@ -1623,15 +1688,29 @@ struct TranslateUpload
     cuda::ContextPtr context;
     cuda::TranslateView view;
     std::vector<std::shared_ptr<cuda::DeviceBuffer>> buffers;
+    cuda::PinnedLease staging;  // the host side of the upload, until it has landed (`ready`)
     cuda::Event ready;
     std::mutex use_mutex;
     std::map<cudaStream_t, std::shared_ptr<cuda::LastUse>> uses;
+
+    TranslateUpload() = default;
+    TranslateUpload(const TranslateUpload&) = delete;
+    TranslateUpload& operator=(const TranslateUpload&) = delete;
+    ~TranslateUpload()
+    {
+        if (staging.size())
+            cuda::cleanup_wait(context->stream());
+    }
 };
 }
 
 nb::object translate_device(PySlotMap& map, nb::handle rows, nb::handle task_ids, bool drop, nb::handle status,
                             nb::handle stream, nb::handle ctx)
 {
+    const cuda::CallScope scope("translate");
+    std::optional<cuda::WaitScope> waits;
+    if (status.is_none())
+        waits.emplace("translate", "the errors, without status=");
     const dl::Device dev = dl::dlpack_device(rows);
     const bool table = nb::isinstance<PyTable>(map.source);
     PyTaskCore* core = table ? nullptr : owner_of(map.source).core;
@@ -1659,6 +1738,9 @@ nb::object translate_device(PySlotMap& map, nb::handle rows, nb::handle task_ids
         key.push_back(snapshots.back()->size());
     }
     std::shared_ptr<TranslateUpload> upload;
+    std::optional<cuda::detail::RelaxedCaptureScope> capture_mode;  // the queries of the upload's event below
+    if (capture != cudaStreamCaptureStatusNone)
+        capture_mode.emplace();
     {
         std::lock_guard lock(mutex);
         auto& cache = slot_cuda(slot).translations;
@@ -1704,12 +1786,20 @@ nb::object translate_device(PySlotMap& map, nb::handle rows, nb::handle task_ids
                 const State init = dst.initial_state();
                 initial.insert(initial.end(), init.numeric().begin(), init.numeric().end());
             }
+            const auto bytes_of = [](const auto& data) {
+                return data.size() * sizeof(typename std::decay_t<decltype(data)>::value_type);
+            };
+            const u64 staged_bytes = bytes_of(instances) + bytes_of(slots) + bytes_of(numeric) + bytes_of(constants) +
+                                     bytes_of(initial);
+            upload->staging = c->ctx->lease_pinned(1, std::max<u64>(1, staged_bytes));
+            auto* staged = static_cast<std::byte*>(upload->staging.data(0));
             const auto copy = [&](const auto& data) -> const void* {
-                const u64 bytes = data.size() * sizeof(typename std::decay_t<decltype(data)>::value_type);
+                const u64 bytes = bytes_of(data);
                 auto buffer = std::make_shared<cuda::DeviceBuffer>(c->ctx, std::max<u64>(bytes, 1));
                 if (bytes)
-                    cuda::check(cudaMemcpyAsync(buffer->data(), data.data(), bytes, cudaMemcpyHostToDevice, c->ctx->stream()),
-                                "translate map upload");
+                    std::memcpy(staged, data.data(), bytes);
+                cuda::copy_pinned(buffer->data(), staged, bytes, cudaMemcpyHostToDevice, c->ctx->stream());
+                staged += bytes;
                 const void* ptr = buffer->data();
                 upload->buffers.push_back(std::move(buffer));
                 return ptr;
@@ -1721,7 +1811,6 @@ nb::object translate_device(PySlotMap& map, nb::handle rows, nb::handle task_ids
             upload->view.initial = static_cast<const u64*>(copy(initial));
             upload->view.count = static_cast<u32>(instances.size());
             upload->ready.record(c->ctx->stream());
-            upload->ready.synchronize();
             // Outputs retain older uploads while captured graphs still reference them.
             for (auto prior = cache.begin(); prior != cache.end();)
             {
@@ -1735,7 +1824,27 @@ nb::object translate_device(PySlotMap& map, nb::handle rows, nb::handle task_ids
             }
             cache.emplace(key, upload);
         }
+        if (upload->staging.size() && upload->ready.done())
+            upload->staging = {};
     }
+    // the call reads the upload after it has landed
+    if (capture == cudaStreamCaptureStatusNone)
+    {
+        if (os.s != c->ctx->stream())
+            upload->ready.wait_on(os.s);
+    }
+    else
+    {
+        // a replay follows the calls made on its stream; after those of other streams it could be too early
+        bool ordered;
+        {
+            std::lock_guard lock(upload->use_mutex);
+            ordered = upload->uses.contains(os.s);
+        }
+        if (!ordered && !upload->ready.done())
+            upload->ready.synchronize("the slot map's upload; warm the map on the capture stream");
+    }
+    capture_mode.reset();
     DeviceInput in = import_device(rows, *c, os, "states");
     const WordsLayout w = device_words(in);
     const u32 sn = table ? map.source_numeric : map.sources[0]->numeric_words();
@@ -1744,8 +1853,11 @@ nb::object translate_device(PySlotMap& map, nb::handle rows, nb::handle task_ids
         throw nb::value_error("mymyr: translate: source rows have the wrong width or too many rows");
     if (map.maps.size() > 1 && task_ids.is_none())
         throw nb::value_error("mymyr: translate: task_ids is required for a table with multiple instances");
-    std::vector<std::shared_ptr<void>> keep{in.im.keep, upload};
-    const i32* ids = device_task_ids(task_ids, *c, os, w.rows, keep);
+    Imports keep(c, os.s);
+    if (capture != cudaStreamCaptureStatusNone)
+        keep.captured();
+    keep.arrays = {in.im.keep, upload};
+    const i32* ids = device_task_ids(task_ids, *c, os, w.rows, keep.arrays);
     const u32 tw = table ? map.target_words : std::max<u32>(1, map.targets[0]->words());
     const u32 tn = table ? map.target_numeric : map.targets[0]->numeric_words();
     const u32 rw = tw + tn;
@@ -1759,7 +1871,7 @@ nb::object translate_device(PySlotMap& map, nb::handle rows, nb::handle task_ids
         error = device_dest<i32>(im, "status", {{dl::k_int, 32}, {dl::k_uint, 32}}, 1);
         if (im.im.shape[0] != 3)
             throw nb::value_error("mymyr: translate: status must have shape [3]");
-        keep.push_back(im.im.keep);
+        keep.arrays.push_back(im.im.keep);
     }
     cuda::check(cuda::translate_rows(upload->view, w.data, w.rows, w.stride, w.words - sn, ids,
                                       static_cast<u64*>(output->data()), tw, rw,
@@ -1776,8 +1888,7 @@ nb::object translate_device(PySlotMap& map, nb::handle rows, nb::handle task_ids
     if (internal_status)
     {
         std::array<i32, 3> flags{};
-        cuda::check(cudaMemcpyAsync(flags.data(), error, sizeof(flags), cudaMemcpyDeviceToHost, os.s), "translate status");
-        cuda::check(cudaStreamSynchronize(os.s), "translate status wait");
+        cuda::copy_to_host(flags.data(), error, sizeof(flags), os.s, "the errors");
         if (flags[0] & 2)
         {
             if (flags[2] < 0)
@@ -1790,10 +1901,7 @@ nb::object translate_device(PySlotMap& map, nb::handle rows, nb::handle task_ids
         {
             i32 id = 0;
             if (ids && flags[1] >= 0)
-            {
-                cuda::check(cudaMemcpyAsync(&id, ids + flags[1], sizeof(id), cudaMemcpyDeviceToHost, os.s), "translate error instance");
-                cuda::check(cudaStreamSynchronize(os.s), "translate error instance wait");
-            }
+                cuda::copy_to_host(&id, ids + flags[1], sizeof(id), os.s, "the instance of an error");
             std::string name = "a source value";
             if (id >= 0 && static_cast<usize>(id) < map.sources.size() && flags[2] >= 0)
             {
@@ -1818,7 +1926,7 @@ nb::object translate_device(PySlotMap& map, nb::handle rows, nb::handle task_ids
     };
     const auto emit = [&](const std::shared_ptr<cuda::DeviceBuffer>& buffer, rl::DType dtype,
                            std::vector<i64> shape, bool words) {
-        auto owner = std::make_shared<ResultOwner>(buffer, keep);
+        auto owner = std::make_shared<ResultOwner>(buffer, keep.arrays);
         ArraySpec spec{owner, buffer->data(), dtype, std::move(shape), {}, false, words};
         DeviceExport device{dl::k_cuda, dev.device_id, std::make_shared<BufferSync>(buffer, os.s)};
         return export_device_array(std::move(spec), std::move(device), in.fw, w.enc);
@@ -1845,12 +1953,51 @@ cuda::ContextPtr table_device_context(nb::handle table, nb::handle ctx, int devi
 
 // ------------------------------------------------------------------------------------------------ bindings
 
+/// cuda::WaitScope as a context manager, for the calls that mymyr's Python code composes (mymyr._waits.wait_scope).
+class PyWaitScope
+{
+public:
+    PyWaitScope(std::string call, std::string why) : m_call(std::move(call)), m_why(std::move(why)) {}
+    void enter() { m_scope.emplace(m_call.c_str(), m_why.c_str()); }
+    void exit() { m_scope.reset(); }
+
+private:
+    std::string m_call, m_why;
+    std::optional<cuda::WaitScope> m_scope;
+};
+
+/// SyncMode::Warn: a RuntimeWarning at the line that called mymyr. A warning turned into an exception refuses the wait.
+void warn_of_wait(const std::string& message)
+{
+    nb::gil_scoped_acquire gil;
+    nb::module_::import_("mymyr._waits").attr("_warn")(message);
+}
+
 void bind_cuda(nb::module_& parent)
 {
     nb::module_ m = parent.def_submodule("_cuda", "CUDA backend: contexts, device tasks, arenas, DLPack");
 
     m.def("device_count", [] { return cuda::device_count(); }, "The number of visible CUDA devices.");
     m.def("available", [] { return cuda::device_count() > 0; }, "True if a CUDA device is visible");
+    cuda::set_sync_warning(warn_of_wait);
+    m.def("sync_count", [] { return cuda::sync_count(); },
+          "The host waits for a device that mymyr has made in this thread so far, those of the worker threads of its "
+          "calls included: a call that leaves the count unchanged has not waited (docs/cuda.md).");
+    m.def("_sync_mode", [] { return static_cast<int>(cuda::sync_mode()); },
+          "The calling thread's mode: 0 default, 1 warn, 2 error");
+    m.def("_set_sync_mode", [](int mode) {
+        if (mode < 0 || mode > 2)
+            throw nb::value_error("mymyr: a sync mode is 0, 1 or 2");
+        cuda::set_sync_mode(static_cast<cuda::SyncMode>(mode));
+    }, "mode"_a, "Sets the calling thread's mode (mymyr.cuda.sync_debug_mode)");
+    m.def("_host_wait", [](const char* call, const char* why) {
+        const cuda::CallScope scope(call);
+        cuda::HostWait(why).until([] {});
+    }, "call"_a, "why"_a, "Announces and counts a wait of `call` that the caller makes next (mymyr._waits)");
+    nb::class_<PyWaitScope>(m, "_WaitScope", "A call that waits, announced at its start (mymyr._waits.wait_scope)")
+        .def(nb::init<std::string, std::string>(), "call"_a, "why"_a)
+        .def("__enter__", &PyWaitScope::enter)
+        .def("__exit__", [](PyWaitScope& scope, nb::args) { scope.exit(); });
 
     nb::class_<PyContextObj>(m, "Context",
                              "A device context: the device, its own stream-ordered memory pool (max_bytes caps it), a "
@@ -1877,6 +2024,7 @@ void bind_cuda(nb::module_& parent)
         .def_prop_ro("copy_stream", [](const PyContextObj& c) { return reinterpret_cast<std::intptr_t>(c.p->ctx->copy_stream()); },
                      "The copy stream (a cudaStream_t) of the arenas' host syncs.")
         .def("usage", [](const PyContextObj& c) {
+            const cuda::CallScope scope("Context.usage");
             const cuda::PoolUsage u = c.p->ctx->usage();
             nb::typed<nb::dict, std::string, u64> d{nb::dict()};
             d["reserved"] = u.reserved;
@@ -1887,11 +2035,17 @@ void bind_cuda(nb::module_& parent)
         },
              "The memory pool's bytes: a dict of reserved, used and their high-water marks reserved_high, used_high.")
         .def("synchronize", [](const PyContextObj& c) {
+            const cuda::WaitScope scope("Context.synchronize");
             c.p->ctx->synchronize();
             c.p->drain(true);
         },
              "Blocks until the compute and copy streams are idle and releases the inputs held for their work.")
-        .def("trim", [](const PyContextObj& c, IntArg keep_in) { const u64 keep = int_arg<u64>(keep_in, "keep"); c.p->ctx->trim(keep); }, "keep"_a = 0,
+        .def("trim", [](const PyContextObj& c, IntArg keep_in) {
+            const u64 keep = int_arg<u64>(keep_in, "keep");
+            const cuda::CallScope scope("Context.trim");
+            c.p->ctx->trim(keep);
+        },
+             "keep"_a = 0,
              "Returns reserved pool memory beyond `keep` bytes to the driver (after synchronizing the streams) and "
              "frees the cached pinned buffers.")
         .def_prop_ro("pending_imports", [](const PyContextObj& c) {
@@ -1918,7 +2072,10 @@ void bind_cuda(nb::module_& parent)
                      "The layout version of the device arrays.")
         .def_prop_ro("upload_seconds", [](const PyDeviceTask& t) { return t.dt->upload_seconds(); },
                      "Wall time of the upload, in seconds.")
-        .def_prop_ro("upload_device_ms", [](const PyDeviceTask& t) { return t.dt->upload_device_ms(); },
+        .def_prop_ro("upload_device_ms", [](const PyDeviceTask& t) {
+                         const cuda::CallScope scope("DeviceTask.upload_device_ms");
+                         return t.dt->upload_device_ms();
+                     },
                      "Device time of the upload copies, in milliseconds.")
         .def_prop_ro("context", [](const PyDeviceTask& t) { return PyContextObj{t.ctx}; },
                      "The Context the task lives in.")
@@ -1927,6 +2084,7 @@ void bind_cuda(nb::module_& parent)
         .def(
             "download",
             [](const PyDeviceTask& t) {
+                const cuda::CallScope scope("DeviceTask.download");
                 auto block = std::make_shared<std::vector<std::byte>>(t.dt->bytes());
                 t.dt->download(block->data());
                 ArraySpec s{std::shared_ptr<const void>(block, block->data()), block->data(), rl::DType::U8,
@@ -1972,15 +2130,15 @@ void bind_cuda(nb::module_& parent)
         .def(
             "validate",
             [](PyDeviceTask& t, StreamArg stream) {
+                const cuda::WaitScope scope("DeviceTask.validate", "the result");
                 const OpStream os = t.ctx->stream_of(stream);
                 const rl::dev::TaskView& v = t.dt->acquire(os.s);
                 auto out = device_output(*t.ctx, 8, os);
                 const u32 init[2] = {0, rl::dev::k_none};
-                cuda::check(cudaMemcpyAsync(out->data(), init, 8, cudaMemcpyHostToDevice, os.s), "cudaMemcpyAsync");
+                cuda::enqueue_upload(out->data(), init, 8, os.s);
                 cuda::check(k::launch_validate(v, static_cast<u32*>(out->data()), os.s), "validate");
                 u32 res[2];
-                cuda::check(cudaMemcpyAsync(res, out->data(), 8, cudaMemcpyDeviceToHost, os.s), "cudaMemcpyAsync");
-                cuda::check(cudaStreamSynchronize(os.s), "cudaStreamSynchronize");
+                cuda::copy_to_host(res, out->data(), 8, os.s, "the result");
                 return std::pair<u32, u32>{res[0], res[0] ? res[1] : 0u};
             },
             "stream"_a = nb::none(), "(failed items, first failed rule) of the structural validation on the device")
@@ -1988,6 +2146,7 @@ void bind_cuda(nb::module_& parent)
             "applicable",
             [](PyDeviceTask& t, ArrayArg states, ArrayArg state_index, ArrayArg schema, ArrayArg binding,
                ArrayArg derived, StreamArg stream, FrameworkArg framework) -> ArrayOut {
+                const SmokeScope scope(t, "DeviceTask.applicable");
                 SmokeInputs in = smoke_inputs(t, states, derived, stream);
                 const k::DeviceLabels l = labels_of(t, in, state_index, schema, binding);
                 const rl::dev::TaskView& v = t.dt->acquire(in.os.s);
@@ -2000,13 +2159,12 @@ void bind_cuda(nb::module_& parent)
                         {static_cast<u64*>(in.numeric_views->data()), u64{v.view_rows} * v.ow}, l,
                         static_cast<u8*>(out->data()), nullptr, 0, nullptr, static_cast<u32*>(in.numeric_error->data()), in.os.s), "numeric applicable");
                     check_numeric_smoke(in);
-                    launched(t, in, cudaSuccess, "numeric applicable");
                 }
                 else
-                    launched(t, in,
-                             k::launch_applicable(v, to_states(in.w), in.has_derived ? in.dw.data : nullptr,
-                                                  in.has_derived ? in.dw.words : 0, l, static_cast<u8*>(out->data()), in.os.s),
-                             "applicable");
+                    cuda::check(k::launch_applicable(v, to_states(in.w), in.has_derived ? in.dw.data : nullptr,
+                                                     in.has_derived ? in.dw.words : 0, l, static_cast<u8*>(out->data()),
+                                                     in.os.s),
+                                "applicable");
                 const auto [fw, enc] = output_kind(in.states, in.w, framework);
                 return export_buffer(out, in.os, rl::DType::Bool, {static_cast<i64>(l.count)}, false, fw, enc);
             },
@@ -2019,6 +2177,7 @@ void bind_cuda(nb::module_& parent)
             [](PyDeviceTask& t, ArrayArg states, ArrayArg state_index, ArrayArg schema, ArrayArg binding,
                ArrayArg derived, IntArg words_in, StreamArg stream, FrameworkArg framework) {
                 const u32 words = int_arg<u32>(words_in, "words");
+                const SmokeScope scope(t, "DeviceTask.apply");
                 SmokeInputs in = smoke_inputs(t, states, derived, stream);
                 const k::DeviceLabels l = labels_of(t, in, state_index, schema, binding);
                 const rl::dev::TaskView& v = t.dt->acquire(in.os.s);
@@ -2032,7 +2191,7 @@ void bind_cuda(nb::module_& parent)
                         throw nb::value_error("mymyr: numeric smoke output width exceeds the device limit");
                     const u32 rw = W - nn + t.task->numeric_slots();
                     auto internal = device_output(*t.ctx, l.count * rw * sizeof(u64), in.os);
-                    in.keep.push_back(internal);
+                    in.keep.arrays.push_back(internal);
                     cuda::lifted::Parents p{in.w.data, in.w.stride, in.w.words, static_cast<u32>(in.w.rows),
                                             in.has_derived ? in.dw.data : nullptr, in.has_derived ? in.dw.words : 0};
                     cuda::check(cuda::numeric::launch_labels(v, p,
@@ -2042,13 +2201,12 @@ void bind_cuda(nb::module_& parent)
                     cuda::check(cuda::numeric::launch_convert(v, static_cast<const u64*>(internal->data()), rw, rw - t.task->numeric_slots(),
                         static_cast<u64*>(succ->data()), W, W - nn, l.count, false, in.os.s), "numeric smoke output");
                     check_numeric_smoke(in);
-                    launched(t, in, cudaSuccess, "numeric apply");
                 }
                 else
-                    launched(t, in,
-                             k::launch_apply(v, to_states(in.w), in.has_derived ? in.dw.data : nullptr, in.has_derived ? in.dw.words : 0,
-                                             l, static_cast<u64*>(succ->data()), W, static_cast<u32*>(status->data()), in.os.s),
-                             "apply");
+                    cuda::check(k::launch_apply(v, to_states(in.w), in.has_derived ? in.dw.data : nullptr,
+                                                in.has_derived ? in.dw.words : 0, l, static_cast<u64*>(succ->data()), W,
+                                                static_cast<u32*>(status->data()), in.os.s),
+                                "apply");
                 const auto [fw, enc] = output_kind(in.states, in.w, framework);
                 return ArrayPair(nb::make_tuple(
                     export_buffer(succ, in.os, rl::DType::U64, {static_cast<i64>(l.count), static_cast<i64>(W)}, true, fw, enc),
@@ -2061,6 +2219,7 @@ void bind_cuda(nb::module_& parent)
         .def(
             "goal",
             [](PyDeviceTask& t, ArrayArg states, ArrayArg derived, StreamArg stream, FrameworkArg framework) -> ArrayOut {
+                const cuda::CallScope scope("DeviceTask.goal");
                 SmokeInputs in = smoke_inputs(t, states, derived, stream);
                 const rl::dev::TaskView& v = t.dt->acquire(in.os.s);
                 auto out = device_output(*t.ctx, in.w.rows, in.os);
@@ -2068,14 +2227,14 @@ void bind_cuda(nb::module_& parent)
                 {
                     cuda::lifted::Parents p{in.w.data, in.w.stride, in.w.words, static_cast<u32>(in.w.rows),
                                             in.has_derived ? in.dw.data : nullptr, in.has_derived ? in.dw.words : 0};
-                    launched(t, in, cuda::numeric::launch_goals(v, p, nullptr, nullptr, in.w.rows,
-                                                              static_cast<u8*>(out->data()), in.os.s), "numeric goal");
+                    cuda::check(cuda::numeric::launch_goals(v, p, nullptr, nullptr, in.w.rows,
+                                                            static_cast<u8*>(out->data()), in.os.s), "numeric goal");
                 }
                 else
-                    launched(t, in,
-                             k::launch_goal(v, to_states(in.w), in.has_derived ? in.dw.data : nullptr, in.has_derived ? in.dw.words : 0,
-                                            static_cast<u8*>(out->data()), in.os.s),
-                             "goal");
+                    cuda::check(k::launch_goal(v, to_states(in.w), in.has_derived ? in.dw.data : nullptr,
+                                               in.has_derived ? in.dw.words : 0, static_cast<u8*>(out->data()),
+                                               in.os.s),
+                                "goal");
                 const auto [fw, enc] = output_kind(in.states, in.w, framework);
                 return export_buffer(out, in.os, rl::DType::Bool, {static_cast<i64>(in.w.rows)}, false, fw, enc);
             },
@@ -2128,6 +2287,7 @@ void bind_cuda(nb::module_& parent)
         .def(
             "append",
             [](PyArena& a, StatesLike states) {
+                const cuda::CallScope scope("StateArena.append");
                 a.ctx->drain();
                 const dl::Device d = dl::dlpack_device(states);
                 if (d.device_type == dl::k_cuda || d.device_type == dl::k_cuda_managed)
@@ -2135,11 +2295,12 @@ void bind_cuda(nb::module_& parent)
                     // imported with the arena's stream: the producer hands off to it, the copy runs there
                     const OpStream os{a.arena->stream(), reinterpret_cast<std::intptr_t>(a.arena->stream())};
                     DeviceInput in = import_device(states, *a.ctx, os, "states");
+                    Imports keep(a.ctx, os.s);
+                    keep.arrays.push_back(in.im.keep);
                     const WordsLayout w = device_words(in);
                     if (w.words != a.words || (w.rows > 1 && w.stride != w.words))
                         throw nb::value_error("mymyr: StateArena.append needs contiguous rows of the arena's width");
                     a.arena->append_from_device(w.data, w.rows, os.s);
-                    a.ctx->release_after(os.s, {in.im.keep});
                     return;
                 }
                 StateBatch b = import_states(states, a.words);
@@ -2151,7 +2312,10 @@ void bind_cuda(nb::module_& parent)
         .def("sync", [](PyArena& a) { a.arena->sync_to_host(); }, "Starts copying the new tail to the host mirror")
         .def("poll", [](PyArena& a) { return a.arena->poll(); },
              "Advances host_size over the syncs that have landed; True when none is in flight.")
-        .def("wait", [](PyArena& a) { a.arena->wait(); }, "Blocks until every sync in flight has landed.")
+        .def("wait", [](PyArena& a) {
+            const cuda::CallScope scope("StateArena.wait");
+            a.arena->wait();
+        }, "Blocks until every sync in flight has landed.")
         .def(
             "device_view",
             [](const PyArena& a, IntArg lo_in, SizeArg hi_obj, FrameworkArg framework) -> ArrayOut {
@@ -2195,6 +2359,7 @@ void bind_cuda(nb::module_& parent)
     m.def(
         "to_memory",
         [](ArrayArg array, MemoryArg memory, ContextArg ctx, FrameworkArg framework) -> ArrayOut {
+            const cuda::CallScope scope("to_memory");
             nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu> arr;
             if (!nb::try_cast(array, arr))
                 throw nb::type_error("mymyr: to_memory takes a C-contiguous CPU array");
@@ -2212,9 +2377,10 @@ void bind_cuda(nb::module_& parent)
             s.shape = shape;
             if (kind == MemoryKind::Device)
             {
+                const cuda::HostWait upload("the upload of the array");
                 auto buf = device_output(*c, bytes, os);
-                cuda::check(cudaMemcpyAsync(buf->data(), arr.data(), bytes, cudaMemcpyHostToDevice, os.s), "cudaMemcpyAsync");
-                cuda::check(cudaStreamSynchronize(os.s), "cudaStreamSynchronize");  // pageable source
+                upload.copy(buf->data(), arr.data(), bytes, cudaMemcpyHostToDevice, os.s);
+                upload.stream(os.s);  // pageable source
                 return export_buffer(buf, os, dtype, shape, false, fw, default_words(fw));
             }
             MemoryResource& mr = kind == MemoryKind::Managed ? c->ctx->managed_memory() : c->ctx->pinned_memory();
@@ -2259,7 +2425,8 @@ void bind_cuda(nb::module_& parent)
             const OpStream os = c->stream_of(stream);
             DeviceInput in = import_device(obj, *c, os, "array");
             const WordsLayout w = device_words(in);
-            c->release_after(os.s, {in.im.keep});
+            Imports keep(c, os.s);
+            keep.arrays.push_back(in.im.keep);
             return std::make_tuple(reinterpret_cast<std::uintptr_t>(w.data), w.rows, w.words, w.stride, framework_name(in.fw),
                                    in.im.device.device_type, in.im.device.device_id);
         },
@@ -2298,6 +2465,7 @@ void bind_cuda(nb::module_& parent)
                 throw nb::value_error("mymyr: numeric states have no numeric block");
             MaskCall m;
             m.kind = static_cast<MaskKind>(kind);
+            const cuda::CallScope scope(mask_call(m.kind));
             m.b = {reinterpret_cast<const u64*>(states), rows, row_words - NN, row_words,
                    reinterpret_cast<const i32*>(task_ids)};
             m.numeric_words = NN;
@@ -2480,15 +2648,16 @@ void bind_cuda(nb::module_& parent)
             return e.array(e.flat.off_index, rl::DType::I32, {static_cast<i64>(e.flat.valid())});
         }, "[M] canonical successor positions with drop_noops")
         .def_prop_ro("counts", [](const PyDeviceExpansion& e) -> ArrayOut {
+            const cuda::WaitScope scope("DeviceExpansion.counts", "the successor offsets");
             const std::vector<i32> off = e.flat.host_offsets();
             std::vector<i32> c(e.flat.rows);
             for (u64 i = 0; i < e.flat.rows; ++i)
                 c[i] = off[i + 1] - off[i];
             auto buf = device_output(*e.ctx, c.size() * sizeof(i32), e.flat.os);
             cuda::DeviceGuard g(e.ctx->ctx->device());
-            cuda::check(cudaMemcpyAsync(buf->data(), c.data(), c.size() * sizeof(i32), cudaMemcpyHostToDevice, e.flat.os.s),
-                        "cudaMemcpyAsync");
-            cuda::check(cudaStreamSynchronize(e.flat.os.s), "cudaStreamSynchronize");  // pageable source
+            const cuda::HostWait upload("the upload of the counts");
+            upload.copy(buf->data(), c.data(), c.size() * sizeof(i32), cudaMemcpyHostToDevice, e.flat.os.s);
+            upload.stream(e.flat.os.s);  // pageable source
             return export_region(buf, 0, e.flat.os, rl::DType::I32, {static_cast<i64>(e.flat.rows)}, false, e.fw, e.enc);
         }, "[N] int32 successors per state (a fresh array)")
         .def_prop_ro("total", [](const PyDeviceExpansion& e) { return e.flat.total; },
@@ -2531,6 +2700,7 @@ void bind_cuda(nb::module_& parent)
         .def("pad",
              [](const PyDeviceExpansion& e, IntArg k_in) {
                  const std::optional<u32> k = opt_int_arg<u32>(k_in, "k", 1);
+                 const cuda::WaitScope scope("DeviceExpansion.pad", "the largest count");
                  return make_device_padded(e.ref, e.ctx, e.flat, k ? *k : device_auto_k(e.flat), e.fw, e.enc);
              },
              "k"_a = nb::none(), "The padded [N, k] view on the device (None: k is the next power of two at or above the largest count).")
@@ -2542,24 +2712,19 @@ void bind_cuda(nb::module_& parent)
                  std::vector<i32> b(e.flat.label_width + 1);
                  i32 parent = 0, inst = 0;
                  cuda::DeviceGuard g(e.ctx->ctx->device());
-                 cuda::check(cudaMemcpyAsync(b.data(), e.flat.at<i32>(e.flat.off_schema) + j, sizeof(i32), cudaMemcpyDeviceToHost,
-                                             e.flat.os.s),
-                             "cudaMemcpyAsync");
-                 cuda::check(cudaMemcpyAsync(b.data() + 1, e.flat.at<i32>(e.flat.off_binding) + j * e.flat.label_width,
-                                             e.flat.label_width * sizeof(i32), cudaMemcpyDeviceToHost, e.flat.os.s),
-                             "cudaMemcpyAsync");
+                 const cudaStream_t stream = e.flat.os.s;
+                 const cuda::WaitScope scope("DeviceExpansion.action", "the row's label");
+                 const cuda::HostWait label("the row's label");
+                 constexpr cudaMemcpyKind down = cudaMemcpyDeviceToHost;
+                 label.copy(b.data(), e.flat.at<i32>(e.flat.off_schema) + j, sizeof(i32), down, stream);
+                 label.copy(b.data() + 1, e.flat.at<i32>(e.flat.off_binding) + j * e.flat.label_width,
+                            e.flat.label_width * sizeof(i32), down, stream);
                  if (e.task_ids)
-                     cuda::check(cudaMemcpyAsync(&parent, e.flat.at<i32>(e.flat.off_parent) + j, sizeof(i32),
-                                                 cudaMemcpyDeviceToHost, e.flat.os.s),
-                                 "cudaMemcpyAsync");
-                 cuda::check(cudaStreamSynchronize(e.flat.os.s), "cudaStreamSynchronize");
+                     label.copy(&parent, e.flat.at<i32>(e.flat.off_parent) + j, sizeof(i32), down, stream);
+                 label.stream(stream);
                  if (e.task_ids)
-                 {
-                     cuda::check(cudaMemcpyAsync(&inst, static_cast<const i32*>(e.task_ids->data()) + parent, sizeof(i32),
-                                                 cudaMemcpyDeviceToHost, e.flat.os.s),
-                                 "cudaMemcpyAsync");
-                     cuda::check(cudaStreamSynchronize(e.flat.os.s), "cudaStreamSynchronize");
-                 }
+                     cuda::copy_to_host(&inst, static_cast<const i32*>(e.task_ids->data()) + parent, sizeof(i32),
+                                        stream, "the row's instance");
                  const u32 s = static_cast<u32>(b[0]);
                  const Owner o = e.ref.owner(static_cast<u32>(inst));
                  return make_label(o, s, b.data() + 1, o.core->data->schemas[s].arity());
@@ -2571,6 +2736,7 @@ void bind_cuda(nb::module_& parent)
                  const PyDeviceExpansion& e = *self.p;
                  if (i >= e.flat.rows)
                      throw nb::index_error("mymyr: state index out of range");
+                 const cuda::WaitScope scope("DeviceExpansion.actions", "the state's labels");
                  const std::vector<i32> off = e.flat.host_offsets();
                  ActionList out{nb::list()};
                  for (i64 j = off[i]; j < off[i + 1] && static_cast<u64>(j) < e.flat.valid(); ++j)
@@ -2694,6 +2860,7 @@ void bind_cuda(nb::module_& parent)
         .def("plan_to",
              [](const PyDeviceBrfs& x, IntArg id_in) {
                  const u64 id = int_arg<u64>(id_in, "id");
+                 const cuda::CallScope scope("BrfsResult.plan_to");
                  std::vector<Action> plan;
                  {
                      nb::gil_scoped_release release;
@@ -2718,6 +2885,7 @@ void bind_cuda(nb::module_& parent)
         "brfs",
         [](TaskArg task, ContextArg ctx, bool witness_pruning, bool canonical_order, SizeArg max_states,
            bool stop_at_goal, bool fingerprint, SizeArg chunk_states, SizeArg expected_states, SizeArg max_depth, bool timings) {
+            const cuda::WaitScope scope("brfs", "the search's progress");
             const Owner o = owner_of(task);
             PyContextPtr c = task_context(*o.core, ctx, 0);
             cuda::DeviceBrfsOptions opts;

@@ -6,6 +6,7 @@ from typing import Any
 
 import numpy as np
 
+from mymyr._waits import host_wait
 from mymyr.encoding._suite import SuiteBatch
 
 __all__ = ["entity_counts", "tuple_counts", "entity_graph", "entity_roles", "object_mask", "object_entities"]
@@ -164,4 +165,5 @@ def object_entities(batch: Any) -> Any:
     if isinstance(batch, SuiteBatch):
         return {domain: object_entities(part) for domain, part in batch.items()}
     offsets = _array(batch, "entity_offsets")
+    host_wait("object_entities", "the number of objects", offsets)
     return _entities(batch, offsets)[object_mask(batch)]

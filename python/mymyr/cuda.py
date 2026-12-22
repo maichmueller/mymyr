@@ -49,6 +49,8 @@ Only in CUDA builds of mymyr (``CMAKE_ARGS="-DMYMYR_CUDA=ON"``); importing this 
 - Over a ``mymyr.rl.TaskSuite`` (several domains, global task ids) ``multi_iw`` and ``batched_iw1`` run each
   domain's searches on its table and return a :class:`SuiteIwBatch` (an IwBatch per domain, indexed in search order),
   and ``state_spaces`` / ``generate_state_spaces`` each domain's instances in one pipeline, in global order.
+- :func:`sync_debug_mode`: warns of the host waits of mymyr's calls in this thread, or refuses them (the calls that the
+  documentation says do not wait then prove it); :func:`sync_count` counts them.
 
 Arrays cross the boundary through DLPack without copies, in both directions, with the array API's stream semantics:
 device outputs are produced on the operation's stream (``stream=None``: the context's stream; an int is a
@@ -60,8 +62,11 @@ The other host operations (``rl.is_goal``, ``rl.goal_test``, ...) stay on the CP
 CUDA memory in place and reject device memory with a TypeError.
 """
 
+import contextlib
 import functools
-from typing import Any
+import warnings
+from collections.abc import Iterator
+from typing import Any, Literal
 
 from mymyr import _suite
 from mymyr._core import Task, TaskHandle
@@ -98,6 +103,7 @@ DeviceStateSpace = _impl.DeviceStateSpace
 DeviceGenerationResult = _impl.DeviceGenerationResult
 generate_state_space = _impl.generate_state_space
 state_space = _impl.state_space
+sync_count = _impl.sync_count
 
 Tasks = TaskSuite | TaskTable | Task | TaskHandle
 
@@ -122,6 +128,51 @@ def state_spaces(table: Tasks, **kwargs: Any) -> list[DeviceStateSpace | None]:
 @functools.wraps(_impl.generate_state_spaces)
 def generate_state_spaces(table: Tasks, **kwargs: Any) -> list[DeviceGenerationResult]:
     return _suite.generate_state_spaces(_impl.generate_state_spaces, table, **kwargs)
+
+
+_SYNC_MODES = ("default", "warn", "error")
+
+
+@contextlib.contextmanager
+def sync_debug_mode(mode: Literal["default", "warn", "error"], *, torch: bool = False) -> Iterator[None]:
+    """What mymyr does before it makes this thread wait for a device, in a ``with`` block.
+
+    - ``"error"``: raises ``RuntimeError("mymyr: <call> waits for the device (<reason>)")`` instead of waiting. The
+      refused call can be repeated: a call that always waits has done nothing, and one that finds out on the way has
+      changed none of its objects (its outputs are undefined).
+    - ``"warn"``: a ``RuntimeWarning`` at the line that called mymyr, then the wait (Python shows it once per line).
+    - ``"default"``: waits.
+
+    The mode is the calling thread's; the threads that a call starts (``threads=``) take it over, other threads keep
+    theirs. Blocks nest. :func:`sync_count` counts in every mode. Construction and destruction are counted, never
+    reported or refused: they include the first upload of a table or an encoder to a device.
+
+    ``torch=True`` also sets torch's mode for its own waits (``tensor.item()``, ``tensor.cpu()``, ...:
+    ``torch.cuda.set_sync_debug_mode``), which is one mode for the whole process, and restores it. JAX's own waits
+    (``block_until_ready``, ``np.asarray(array)``) are not seen. See docs/cuda.md, "Host waits"."""
+    if mode not in _SYNC_MODES:
+        raise ValueError(f"mymyr: sync_debug_mode: mode must be 'default', 'warn' or 'error', not {mode!r}")
+    torch_previous = _set_torch_mode(_SYNC_MODES.index(mode)) if torch else None
+    previous = _impl._sync_mode()
+    try:
+        _impl._set_sync_mode(_SYNC_MODES.index(mode))
+        yield
+    finally:
+        _impl._set_sync_mode(previous)
+        if torch_previous is not None:
+            _set_torch_mode(torch_previous)
+
+
+def _set_torch_mode(mode: int) -> int:
+    """Sets torch's mode for its own waits; returns the one before."""
+    import torch
+
+    previous = torch.cuda.get_sync_debug_mode()
+    with warnings.catch_warnings():
+        # torch announces a prototype whenever a mode other than its default is set
+        warnings.filterwarnings("ignore", message="Synchronization debug mode is a prototype", category=UserWarning)
+        torch.cuda.set_sync_debug_mode(mode)
+    return previous
 
 
 __all__ = [
@@ -150,5 +201,7 @@ __all__ = [
     "rollouts",
     "state_space",
     "state_spaces",
+    "sync_count",
+    "sync_debug_mode",
     "to_memory",
 ]

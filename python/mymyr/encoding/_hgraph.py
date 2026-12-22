@@ -6,6 +6,7 @@ import sys
 from typing import Any, Optional, overload
 
 from mymyr._core._encoding import FlatBatch, HGraphView
+from mymyr._waits import host_wait
 from mymyr.encoding._device import _SIZE_FIELDS, DeviceFlatBatch
 
 __all__ = ["DeviceHGraphView", "hgraph"]
@@ -59,6 +60,7 @@ class DeviceHGraphView:
         with torch.cuda.device(batch.device):
             if torch.cuda.is_current_stream_capturing():
                 raise _error("create a DeviceHGraphView outside capture")
+        host_wait("DeviceHGraphView", "the batch's sizes")
         sizes = batch.device_sizes
         arrays, relations = batch._arrays.copy(), schema.num_relations
         graphs = batch.device_graphs
@@ -236,6 +238,7 @@ def _export(tensor: Any, framework: Optional[str]) -> Any:
     if framework is None or framework in ("torch", "pytorch", "dlpack", "array_api"):
         return tensor
     if framework in ("numpy", "np"):
+        host_wait("a DeviceHGraphView's export to NumPy", "the arrays", tensor)
         return tensor.cpu().numpy()
     raise _error(f"a device HGraph view exports to 'torch', 'dlpack' or 'numpy', not {framework!r}")
 

@@ -7,6 +7,7 @@ from torch import Tensor
 
 from mymyr import rl
 from mymyr._core import _rl, _rl_torch
+from mymyr._waits import host_wait, wait_scope
 from mymyr.rl._sampling import _env_range, _instance_sampler, _num_instances
 
 from . import _ops
@@ -99,7 +100,8 @@ def _task_ids(core: Any, ids: Any, mask: Optional[Tensor], n: int, device: torch
     if t.device.type == "cpu":
         flat = t.reshape(n).to(torch.int64)
         bad = (flat < 0) | (flat >= instances)
-        if mask is not None:
+        if mask is not None and bool(bad.any()):
+            host_wait("BatchedEnv.reset", "the mask, to find the rows of invalid task_ids", mask)
             bad &= mask.reshape(n).to(device="cpu", dtype=torch.bool)
         if bool(bad.any()):
             r = int(bad.nonzero()[0])
@@ -532,6 +534,15 @@ class BatchedEnv:
         checked and applied directly; None is refused and count is 0/1. ``next_task_ids`` [N] overrides sampling for autoresetting environments (None: sample,
         or keep their instances with sampler=None). ``final=True`` retains the reached state before reset;
         ``copy=True`` owns the next observation. ``copy=False`` explicitly borrows live observation buffers."""
+        observer = self._observer
+        if (observer is None or observer.capacities is not None or self.device.type != "cuda"
+                or torch.compiler.is_compiling()):
+            return self._step(action, next_task_ids, final, copy)
+        with wait_scope("BatchedEnv.step", "the sizes of its observations, without obs_capacities"):
+            return self._step(action, next_task_ids, final, copy)
+
+    def _step(self, action: Tensor | tuple[Tensor, Tensor] | None, next_task_ids: Optional[Tensor], final: bool,
+              copy: bool) -> StepResult:
         args = self._step_args(action, next_task_ids, final)
         before = self._before_step(final)
         r = (_ops.step if self.capturable else _ops.step_sync)(*args)

@@ -9,6 +9,7 @@ from typing import Any
 
 import numpy as np
 
+from mymyr._waits import host_wait
 from mymyr.encoding import _device as d
 from mymyr.encoding._device_actions import action_states, bounded_actions
 
@@ -165,7 +166,11 @@ def encode(encoder: Any, states: Any, task_ids: Any, *, derived: Any, goals: Any
         if torch.cuda.is_current_stream_capturing():
             raise d._error("device suite encoding under CUDA graph capture needs capacities")
         # Only a multi-domain batch's counts cross the device boundary; the permutation and row data stay resident.
-        sizes = [n] if suite.num_domains == 1 else counts.cpu().tolist()
+        if suite.num_domains == 1:
+            sizes = [n]
+        else:
+            host_wait("encode without capacities", "the rows of each domain", counts)
+            sizes = counts.cpu().tolist()
     else:
         missing = set(range(suite.num_domains)) - set(capacities)
         if missing:

@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from mymyr._waits import host_wait
+
 if TYPE_CHECKING:
     from mymyr._typing import DeviceActionRows, SupportsDLPack
     from mymyr.encoding import DeviceFlatBatch, FlatBatch
@@ -23,6 +25,7 @@ def _ints(values: object) -> np.ndarray:
     host before reading their values."""
     if hasattr(values, "__dlpack_device__") and values.__dlpack_device__()[0] == 2:
         import torch
+        host_wait("a host check of action entities", "the arrays")
         values = torch.from_dlpack(values).cpu().numpy()
     if not isinstance(values, np.ndarray) and hasattr(values, "__dlpack__"):
         values = np.from_dlpack(values)

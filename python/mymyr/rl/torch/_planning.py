@@ -1,11 +1,14 @@
 """PlanningEnv: the TorchRL environment over a :class:`~mymyr.rl.torch.BatchedEnv` (needs torchrl and tensordict)."""
 
+from contextlib import nullcontext
 from typing import Any, Optional, Union
 
 import torch
 from tensordict import TensorDict, TensorDictBase
 from torchrl.data import Categorical, Composite, Unbounded
 from torchrl.envs import EnvBase
+
+from mymyr._waits import wait_scope
 
 from ._batched import BatchedEnv
 
@@ -168,9 +171,11 @@ class PlanningEnv(EnvBase):
                 task_ids = tensordict.get("next_task_id")
             if "next_goal_pos" in keys or "next_goal_neg" in keys:
                 goal_pos, goal_neg = tensordict.get("next_goal_pos"), tensordict.get("next_goal_neg")
-        self._env.reset(mask, task_ids=task_ids, goal_pos=goal_pos, goal_neg=goal_neg)
-        self._env.check_errors()  # device errors (task ids outside the table, ...) surface here
         env = self._env
+        on_device = env.device.type == "cuda"
+        with wait_scope("PlanningEnv.reset", "the errors of the reset") if on_device else nullcontext():
+            env.reset(mask, task_ids=task_ids, goal_pos=goal_pos, goal_neg=goal_neg)
+            env.check_errors()  # device errors (task ids outside the table, ...) surface here
         terminated = env.at_goal.clone()
         if env.core.dead_end == "no_successors" and env.core.dead_end_terminal:
             terminated = terminated | (env.count == 0)
