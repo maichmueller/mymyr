@@ -15,7 +15,7 @@ from conftest import ROOT, text_task
 from mymyr import datasets, encoding, rl
 from mymyr._core import _encoding_wl
 from mymyr.encoding import wl
-from test_wl import (ARITIES, BLOCKS, BRAID, SEPARATED, Arena, batch_of, expanded, front_end, random_graph, rows,
+from test_wl import (ARITIES, BLOCKS, BRAID, SEPARATED, Arena, batch_of, expanded, front_end, random_graph, ring, rows,
                      variants)
 from test_wl import arena, suite  # noqa: F401  (fixtures)
 
@@ -610,6 +610,13 @@ def test_the_table_says_what_tells_two_graphs_apart(arena):  # noqa: F811
     assert place(wl.hierarchy(batch, [0, 1]).needed) == (1, None, 1)
     assert str(h).endswith("\n  one pair of each mixed class:"
                            "\n     1  two graphs, which neighbors='multiset' or a higher k tells apart")
+    # the folklore variant of the level comes before a higher one where the call left it out
+    rings = arena.encode([(6, False, ring(*range(6))), (6, False, ring(0, 1, 2) + ring(3, 4, 5))], ARITIES)
+    for neighbors, first in (("multiset", ""), ("set", "neighbors='multiset', ")):
+        h = wl.hierarchy(rings, [0, 1], variant="oblivious", neighbors=neighbors)
+        assert h.needed is None and h.same_graph.tolist() == [0]
+        assert str(h).endswith(f"\n     1  two graphs, which {first}the folklore variant or a higher k tells apart")
+        assert place(wl.hierarchy(rings, [0, 1], neighbors=neighbors).needed) == (2, "folklore", None)
     # what the search of same_graph does not find out is no statement about the graphs
     ids, labels = np.repeat(np.arange(3, dtype=np.int32), 2), np.tile(np.arange(2, dtype=np.int32), 3)
     h = wl.Hierarchy("graph", [wl.Step(1, None, 0, 3, 3, 6, 3)], [ids], labels, np.array([-1, 0, -1], np.int8))

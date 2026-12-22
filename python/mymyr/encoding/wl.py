@@ -446,7 +446,10 @@ class Hierarchy:
         """How many pairs are what, a line for each case that there is."""
         item = self.of if self.of in ("graph", "target") else "tuple"
         without = " without what ignore leaves out" if self._ignores else ""
-        finer = "neighbors='multiset' or a higher k" if self._over_sets else "a higher k"
+        # what goes beyond the last step, whose pairs these are
+        finer = "the folklore variant or a higher k" if self.steps[-1].variant == "oblivious" else "a higher k"
+        if self._over_sets:
+            finer = f"neighbors='multiset'{',' if ' or ' in finer else ' or'} {finer}"
         compared = same_graph[:_PAIRS]
         cases = [(np.count_nonzero(compared == 1), f"one {item} up to names{without}, which no k tells apart"),
                  (np.count_nonzero(compared == 0), f"two {item}s{without}, which {finer} tells apart"),
@@ -687,7 +690,8 @@ def hierarchy(batches: Any, labels: Any = None, *, k: int | None = None, variant
       batches fit in memory.
     - ``labels``: one per item, batch after batch, compared for equality (NaN equals NaN): numbers or strings. For the
       batches of a suite a dict by domain: ``{d: labels[batch.rows[d]] for d in batch}`` with a label per row of a
-      ``SuiteBatch``. With labels the hierarchy ends at the step that decides them all.
+      ``SuiteBatch``. With labels no level or variant follows the one that decides them all; the rounds of level 1 are
+      all there, so that the last step may be a later one than ``needed``.
     - ``k``: the highest level, 1 to 3 (None: 2). ``variant="oblivious"`` leaves out the folklore step of that level.
     - ``of``: what the items are. ``"graph"``: the graphs. ``"target"``: the entities of ``batch.target_entity``. The
       name of a relation (``"relation:<name>"`` for one called graph or target): its tuples, graph after graph. An
