@@ -787,6 +787,7 @@ def test_tables_are_uploaded_by_their_first_use(case):
     suite = rl.TaskSuite([rl.TaskTable([case.task]), rl.TaskTable([case.other])])
     ids = torch.tensor([1, 0, 1])
     host = {name: call().numpy() for name, call in table_reads(suite, ids).items()}
+    subclass = table_reads(suite, torch.nn.Parameter(ids.to(case.device), requires_grad=False))
     for name, call in table_reads(suite, ids.to(case.device)).items():
         stream = torch.cuda.Stream(case.device)
         graph = torch.cuda.CUDAGraph()
@@ -801,6 +802,8 @@ def test_tables_are_uploaded_by_their_first_use(case):
         graph = torch.cuda.CUDAGraph()
         with no_host_waits():
             again = call()
+            if not name.startswith("InstanceSampler"):  # (each of the two has a sampler)
+                assert torch.equal(subclass[name](), expected), name
             with torch.cuda.stream(stream):
                 on_stream = call()
             with cuda_graph(graph, stream=stream):
