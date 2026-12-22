@@ -14,9 +14,12 @@
 
 import ast
 import gc
+import os
 import pathlib
 import re
+import subprocess
 import sys
+import textwrap
 import threading
 import warnings
 import weakref
@@ -604,6 +607,89 @@ def test_threads_have_their_own_mode_and_count(case):
     assert outcome["default"] > 0
     assert outcome["error"] == "mymyr: Context.synchronize waits for the device"
     assert cuda.sync_count() == before
+
+
+# a call runs Python code (the report of its wait, the allocation of its arrays) under the lock of its object while
+# another thread, which holds the GIL, calls a function that takes that lock
+LOCK_SCRIPT = textwrap.dedent("""
+    import faulthandler, sys, threading, time, warnings
+    faulthandler.dump_traceback_later(300, exit=True)  # a deadlock ends the process, with the stacks
+    sys.path.insert(0, {tests!r})
+    import numpy as np
+    from conftest import text_task
+    from mymyr import cuda, encoding
+
+    assert getattr(sys, "_is_gil_enabled", lambda: True)()
+    task = text_task("gripper__prob05")
+    order, inside = [], threading.Event()
+
+    def python_code():
+        order.append("begin")
+        inside.set()
+        time.sleep(0.5)  # gives the GIL away
+        order.append("end")
+
+    def show(message, *args, **kwargs):
+        if "Env.step waits for the device" in str(message):
+            python_code()
+
+    warnings.simplefilter("always")
+    warnings.showwarning = show
+
+    def torch_environment():
+        from mymyr.rl.torch import BatchedEnv
+
+        env = BatchedEnv(task, 4, device="cuda", path="general")
+        return env.step, env.core._clear_inputs
+
+    def jax_environment():
+        import jax
+        import mymyr.rl.jax as rj
+
+        env = rj.Env(task, device="cuda", path="general")
+        state, _ = env.reset(None, np.zeros(4, np.int32))
+        return lambda: jax.block_until_ready(env.step(0, state)[0].states), lambda: env.set_launch("widest")
+
+    def torch_encoder():
+        import torch
+        from mymyr.encoding import _device
+
+        encoder = encoding.FlatRelationEncoder(task)
+        rows = torch.as_tensor(task.encode([task.initial_state] * 4).view(np.int64)).to("cuda")
+        original = _device._relation_scratch
+        def scratch(*args):
+            if threading.current_thread() is not threading.main_thread():
+                python_code()
+            return original(*args)
+        _device._relation_scratch = scratch
+        return lambda: encoder.encode(rows), lambda: _device.workspace_state(encoder)
+
+    call, other = {make}()
+    call()
+
+    def run():
+        with cuda.sync_debug_mode("warn"):
+            call()
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    assert inside.wait(120)
+    other()
+    order.append("other")
+    thread.join()
+    assert order.index("other") > order.index("end"), order  # it waited for the lock
+    print("ok")
+    """)
+
+
+@pytest.mark.parametrize("make", ["torch_environment", "jax_environment", "torch_encoder"])
+def test_python_code_under_a_lock_does_not_deadlock_with_the_gil(case, make):
+    if make == "jax_environment":
+        case.jax(case.ids)
+    script = LOCK_SCRIPT.format(tests=str(ROOT / "tests/python"), make=make)
+    run = subprocess.run([sys.executable, "-c", script], env=dict(os.environ, PYTHON_GIL="1"), capture_output=True,
+                         text=True, check=False)
+    assert run.returncode == 0 and run.stdout.strip().endswith("ok"), run.stdout[-2000:] + run.stderr[-4000:]
 
 
 def test_torch_true_sets_torchs_mode_too(case):
