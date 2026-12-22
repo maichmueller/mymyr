@@ -93,12 +93,65 @@ __device__ void copy_history(const encoding::HistoryInput& src, const encoding::
     }
 }
 
+/// The subgoal layers of row `row` of `in` (none: no layers) into ring row `at`: the row's layers first, then empty
+/// ones, and their constant literals.
+__device__ void copy_subgoals(const DeviceEncodeInput& in, const DeviceEncodeInput& ring, u64 row, u64 at, u32 lane)
+{
+    const encoding::LayerInput &s = in.subgoals, &d = ring.subgoals;
+    copy_steps(s.pos, s.stride, s.layers, d.pos, d.stride, d.layers, d.words, row, at, lane);
+    copy_steps(s.neg, s.stride, s.layers, d.neg, d.stride, d.layers, d.words, row, at, lane);
+    if (d.derived_pos)
+    {
+        copy_steps(s.derived_pos, s.derived_stride, s.layers, d.derived_pos, d.derived_stride, d.layers, d.derived_words,
+                   row, at, lane);
+        copy_steps(s.derived_neg, s.derived_stride, s.layers, d.derived_neg, d.derived_stride, d.layers, d.derived_words,
+                   row, at, lane);
+    }
+    if (ring.subgoal_constants.rows)
+        copy_constants(in.subgoal_constants, ring.subgoal_constants, row, at, lane);
+}
+
+/// The expansion rows an append brings, next to those of the ring's live rows.
+struct AppendedActions
+{
+    u32 used = 0;           // the expansion rows of the ring's live rows
+    u32 total = 0;          // the appended ones (0 for an invalid expansion)
+    bool valid = true;      // false: the expansion reports an invalid row, or its offsets do not fit its rows
+    bool complete = true;   // false: the expansion exceeded its own capacity
+};
+
+/// Reads the ends of the expansion's and the ring's offsets; the ring holds at most ring.graphs live rows.
+__device__ AppendedActions appended_actions(const DeviceEncodeInput& in, const DeviceEncodeInput& ring, const u64* status)
+{
+    AppendedActions a;
+    if (!ring.actions.offsets)
+        return a;
+    const DeviceActionInput& x = in.actions;
+    const u32 flags = x.status ? *x.status : 0u;
+    a.used = static_cast<u32>(ring.actions.offsets[status[1]]);
+    a.complete = (flags & 1u) == 0;
+    const i32 first = x.offsets[0], total = x.offsets[in.graphs];
+    a.valid = flags == 0 && first == 0 && total >= 0 && static_cast<u64>(total) <= x.capacity;
+    if (a.valid)
+        a.total = static_cast<u32>(total);
+    return a;
+}
+
+/// Whether an append fits: its rows and the rows of its expansion, all of which the expansion lists.
+__device__ bool append_fits(const DeviceEncodeInput& in, const DeviceEncodeInput& ring, const u64* status)
+{
+    if (!fits(status, in.graphs, ring.graphs))
+        return false;
+    const AppendedActions a = appended_actions(in, ring, status);
+    return a.complete && u64{a.used} + a.total <= ring.actions.capacity;
+}
+
 /// The copy of an append that fits: a warp per row, its lanes over the row's words, the warps striding over the rows.
 /// The tail stays as it is (append_commit_kernel advances it after the copy).
 __global__ void __launch_bounds__(k_append_threads) append_copy_kernel(DeviceEncodeInput in, DeviceEncodeInput ring,
                                                                        const u64* status)
 {
-    if (!fits(status, in.graphs, ring.graphs))
+    if (!append_fits(in, ring, status))
         return;
     u64 first = status[0] % ring.graphs + status[1] % ring.graphs;
     if (first >= ring.graphs)
@@ -128,10 +181,61 @@ __global__ void __launch_bounds__(k_append_threads) append_copy_kernel(DeviceEnc
         }
         if (ring.goal_constants.rows)
             copy_constants(in.goal_constants, ring.goal_constants, row, at, lane);
+        if (ring.subgoals.layers)
+            copy_subgoals(in, ring, row, at, lane);
         if (ring.history.masks.layers)
             copy_history(in.history, ring.history, row, at, lane);
         if (lane == 0)
             const_cast<i32*>(ring.task_ids)[at] = in.task_ids ? in.task_ids[row] : 0;
+    }
+}
+
+/// The expansion rows of an append that fits, after its copy: a warp per state, its lanes over the state's rows, which
+/// go behind those of the ring's live rows with their position in the state's full successor order. The rows of an
+/// invalid expansion, and a state whose offsets are not a range of the expansion's rows, get task id -1, which the
+/// encode reports as an invalid row, and no expansion rows.
+__global__ void __launch_bounds__(k_append_threads) append_actions_kernel(DeviceEncodeInput in, DeviceEncodeInput ring,
+                                                                          const u64* status)
+{
+    if (!append_fits(in, ring, status))
+        return;
+    const AppendedActions a = appended_actions(in, ring, status);
+    const DeviceActionInput &x = in.actions, &r = ring.actions;
+    i32* ends = const_cast<i32*>(r.offsets) + status[1] + 1;
+    u64 slot = status[0] % ring.graphs + status[1] % ring.graphs;
+    if (slot >= ring.graphs)
+        slot -= ring.graphs;
+    const u32 lane = threadIdx.x & 31u;
+    const u32 width = r.label_width;
+    const u64 warps = u64{gridDim.x} * k_append_warps;
+    for (u64 row = u64{blockIdx.x} * k_append_warps + (threadIdx.x >> 5); row < in.graphs; row += warps)
+    {
+        const i32 first = a.valid ? x.offsets[row] : 0, last = a.valid ? x.offsets[row + 1] : 0;
+        const i32 total = static_cast<i32>(a.total);
+        const bool range = first >= 0 && first <= last && last <= total;
+        if (lane == 0)
+        {
+            ends[row] = static_cast<i32>(a.used) + (last < 0 ? 0 : last < total ? last : total);
+            if (!a.valid || !range)
+            {
+                u64 at = slot + row;
+                if (at >= ring.graphs)
+                    at -= ring.graphs;
+                const_cast<i32*>(ring.task_ids)[at] = -1;
+            }
+        }
+        if (!range)
+            continue;
+        const u32 rows = static_cast<u32>(last - first);
+        const u64 from = static_cast<u64>(first), to = u64{a.used} + from;
+        for (u32 i = lane; i < rows; i += 32)
+        {
+            const_cast<i32*>(r.schema)[to + i] = x.schema[from + i];
+            const_cast<i32*>(r.index)[to + i] = x.index ? x.index[from + i] : static_cast<i32>(i);
+        }
+        const u64 entries = u64{rows} * width;
+        for (u64 i = lane; i < entries; i += 32)
+            const_cast<i32*>(r.binding)[to * width + i] = x.binding[from * width + i];
     }
 }
 
@@ -201,11 +305,11 @@ __global__ void __launch_bounds__(k_append_threads) append_inputs_kernel(RingCol
     }
 }
 
-/// One thread after the copy: the new tail, or the sticky overflow flag for an append that did not fit.
-__global__ void append_commit_kernel(u64 rows, u64 capacity, u64* status)
+/// One thread after the copies: the new tail, or the sticky overflow flag for an append that did not fit.
+__global__ void append_commit_kernel(DeviceEncodeInput in, DeviceEncodeInput ring, u64* status)
 {
-    if (fits(status, rows, capacity))
-        status[1] += rows;
+    if (append_fits(in, ring, status))
+        status[1] += in.graphs;
     else
         status[2] = 1;
 }
@@ -225,7 +329,13 @@ cudaError_t launch_append_rows(const DeviceEncodeInput& in, const DeviceEncodeIn
     append_copy_kernel<<<blocks, k_append_threads, 0, stream>>>(in, ring, status);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         return e;
-    append_commit_kernel<<<1, 1, 0, stream>>>(in.graphs, ring.graphs, status);
+    if (ring.actions.offsets)
+    {
+        append_actions_kernel<<<blocks, k_append_threads, 0, stream>>>(in, ring, status);
+        if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+            return e;
+    }
+    append_commit_kernel<<<1, 1, 0, stream>>>(in, ring, status);
     return cudaGetLastError();
 }
 cudaError_t launch_append_inputs(const RingColumns& columns, u64 rows, u64 capacity, const u64* status,

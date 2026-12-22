@@ -18,9 +18,9 @@ and ``release_device`` frees it.
 
 The subgoal layers and history steps of the rows (``subgoals=``, ``history=``) are CUDA tensors of the same forms as on
 the host: masks [N, L, W] (or [1, L, W] for layers that every row shares) of 64-bit words, ``dt`` int32 [N, H], the
-valid step ``count`` int32 [N] and the steps' actions (int32 [N, H] and [N, H, B]). A device stream holds history steps
-(``DeviceFlatStream``, ``history=``) but no subgoal layers; device collation concatenates the history arrays of its
-batches as it does every other array. What the device does not encode: the
+valid step ``count`` int32 [N] and the steps' actions (int32 [N, H] and [N, H, B]). A device stream (``DeviceFlatStream``)
+holds the subgoal layers, history steps and expansion rows of its rows; device collation concatenates the history arrays
+of its batches as it does every other array. What the device does not encode: the
 Simple graph with numeric relations or of a horizon. Shared statics (``statics='shared'``) keep one static block per
 instance of the batch, as on the host. The device evaluates axioms into scratch when a graph needs derived atoms and
 ``derived=`` is absent; supplied derived words take precedence.
@@ -1542,7 +1542,7 @@ class DeviceFlatBatch:
     @property
     def action_rows(self) -> Optional[Any]:
         """The expansion rows that the action entities of a batch of ``encode(actions=True)`` stand for
-        (``mymyr.rl.torch.ActionRows``: their labels, offsets and status, without successor rows), or None for any
+        (``mymyr.rl.ActionRows``: their labels, offsets and status, without successor rows), or None for any
         other batch. ``mymyr.encoding.action_rows(batch)`` gives the row of each target."""
         return self._action_rows
 
@@ -1832,13 +1832,27 @@ del _name
 
 
 class DeviceFlatStream:
-    """A fixed-capacity ring of CUDA rows, task ids and optional goal masks, derived words and history steps.
+    """A fixed-capacity ring of CUDA rows, task ids and optional goal masks, derived words, subgoal layers, action rows
+    and history steps.
 
     The ring is bound to the current torch stream at construction. Append and capacity flush may be captured;
     keep the stream, inputs, returned batches and this ring alive through the last replay. Append copies all rows
     or sets the sticky device overflow flag without changing the ring. ``clear`` clears that flag. The mutable
-    stream remains host-only. With ``constant_literals``, each row holds up to that many constant literals of its goal:
-    appended goals may carry them (``GoalMasks.constants``, at most that many per row; under capture a CUDA array).
+    stream remains host-only. With ``constant_literals``, each row holds up to that many constant literals of its goal
+    and, with ``subgoals``, of its layers: appended goals and layers may carry them (``GoalMasks.constants``,
+    ``LayerMasks.constants``, at most that many per row; under capture a CUDA array).
+
+    With ``subgoals`` (a schema with ``max_goal_level``), each row holds that many subgoal layers, over the derived slots
+    too with ``derived_subgoals``. Appended rows give theirs as ``encode`` takes them (``subgoals=``), with at most as
+    many layers and masks as wide as the table's words; the layers a row is not given are empty.
+
+    With ``actions`` (a schema with action relations), the ring holds up to that many expansion rows of all the rows it
+    holds together, and every append gives the expansion of its rows as ``encode`` takes it on a device (``actions=``: an
+    ``rl.Expansion``, an ``rl.ActionRows``, the labels of an environment's observation). A flush encodes them as one
+    expansion, so that the ``entity_ref`` of an action entity is its action's canonical successor index, whatever the
+    append. An append whose expansion rows do not fit, or whose expansion overflowed its own capacity (``status`` bit
+    0), sets the sticky overflow flag; one with an invalid row (bit 1) makes the flush that encodes it
+    ``invalid_input``.
 
     With ``history`` (a schema with history), each row holds up to that many history steps: their literal masks over
     the fluent slots (unless ``history_literals`` is False, for steps of actions alone), over the derived slots with
@@ -1856,7 +1870,8 @@ class DeviceFlatStream:
 
     def __init__(self, encoder: Any, capacity: int, *, device: Any = None, goals: bool = False,
                  derived: bool = False, derived_goals: bool = False, constant_literals: int = 0, history: int = 0,
-                 history_literals: bool = True, history_derived: bool = False, input_shapes: Any = None):
+                 history_literals: bool = True, history_derived: bool = False, input_shapes: Any = None,
+                 subgoals: bool = False, derived_subgoals: bool = False, actions: int = 0):
         torch = _torch()
         from mymyr import rl
         from mymyr.rl.torch._ops import _stream
@@ -1867,11 +1882,19 @@ class DeviceFlatStream:
             raise _error("derived goal masks need fluent goal masks")
         if isinstance(constant_literals, bool) or not isinstance(constant_literals, int) or constant_literals < 0:
             raise _error(f"constant_literals must be an int of at least 0, got {constant_literals!r}")
-        if constant_literals and not goals:
-            raise _error("constant goal literals need goal masks")
+        if constant_literals and not (goals or subgoals):
+            raise _error("constant literals need goal masks or subgoal layers")
+        if derived_subgoals and not subgoals:
+            raise _error("derived subgoal masks need subgoal layers")
+        if isinstance(actions, bool) or not isinstance(actions, int) or not 0 <= actions <= 0x7fffffff:
+            raise _error(f"actions must be an int in [0, 2**31 - 1] (the expansion rows the ring holds), got {actions!r}")
         if isinstance(history, bool) or not isinstance(history, int) or history < 0:
             raise _error(f"history must be an int of at least 0 (the steps a row holds), got {history!r}")
         options = encoder.options
+        if subgoals and not options["max_goal_level"]:
+            raise _error("subgoal layers need a schema with subgoal levels (max_goal_level)")
+        if actions and not options["include_actions"]:
+            raise _error("actions are given, but the schema has no action relations")
         if history and not options["history"]:
             raise _error("history steps need a schema with history (history=True)")
         if history and not history_literals and not options["history_actions"]:
@@ -1898,12 +1921,20 @@ class DeviceFlatStream:
             self._goals = tuple(torch.empty((capacity, table.words), dtype=torch.int64, device=self.device) for _ in range(2))
             if derived_goals:
                 self._goals += tuple(torch.empty((capacity, table.derived_words), dtype=torch.int64, device=self.device) for _ in range(2))
-            if constant_literals:
-                from mymyr._core._encoding import _constant_width
-
-                self._goals = _ConstantMasks(self._goals)
-                self._goals.constants = torch.full((capacity, constant_literals, _constant_width(encoder)), -1,
-                                                   dtype=torch.int32, device=self.device)
+            self._goals = self._constant_column(torch, self._goals, constant_literals)
+        self.subgoal_layers = options["max_goal_level"] if subgoals else 0
+        self._subgoals = None
+        if subgoals:
+            pairs = [table.words] * 2 + ([table.derived_words] * 2 if derived_subgoals and table.derived_words else [])
+            self._subgoals = self._constant_column(torch, tuple(
+                torch.empty((capacity, self.subgoal_layers, words), dtype=torch.int64, device=self.device)
+                for words in pairs), constant_literals)
+        self._actions = None
+        if actions:
+            # offsets (of the live rows, from 0), schema, binding, canonical index
+            ints = dict(dtype=torch.int32, device=self.device)
+            self._actions = (torch.zeros(capacity + 1, **ints), torch.empty(actions, **ints),
+                             torch.empty((actions, table.label_width), **ints), torch.empty(actions, **ints))
         self.history_steps = history
         self._history = None
         if history:
@@ -1922,13 +1953,28 @@ class DeviceFlatStream:
                 self._history = (*masks[:2], dt, count, *masks[2:], schema, binding)
             else:
                 self._history = (*masks[:2], dt, count, *(masks[2:] if masks[2] is not None else ()))
-        self._rows = _Rows(torch, self._states, self._ids, self._derived, self._goals, history=self._history)
+        self._rows = _Rows(torch, self._states, self._ids, self._derived, self._goals, self._subgoals, self._history)
+        if self._actions is not None:
+            offsets, schema, binding, index = self._actions
+            self._rows.fields[_ROW_ACTIONS:_ROW_HORIZON] = [offsets.data_ptr(), schema.data_ptr(), binding.data_ptr(), 0,
+                                                            actions, table.label_width, 0, index.data_ptr()]
         self._layout = layout_of(encoder)
         self._inputs = (_InputRing(torch, encoder, self._layout, capacity,
                                    _input_extents(self._layout, input_shapes, encoder), self.device)
                         if self._layout.inputs else None)
         if input_shapes and not self._layout.inputs:
             raise _error("input_shapes are given, but the schema binds no relation definition with inputs")
+
+    def _constant_column(self, torch: Any, masks: tuple, literals: int) -> tuple:
+        """The masks of a ring with room for ``literals`` constant literals per row."""
+        if not literals:
+            return masks
+        from mymyr._core._encoding import _constant_width
+
+        masks = _ConstantMasks(masks)
+        masks.constants = torch.full((self.capacity, literals, _constant_width(self.encoder)), -1, dtype=torch.int32,
+                                     device=self.device)
+        return masks
 
     def _check_stream(self) -> None:
         from mymyr.rl.torch._ops import _stream
@@ -1947,10 +1993,11 @@ class DeviceFlatStream:
         return int(self.device_status[1].item())
 
     def append(self, states: Any, task_ids: Any = None, *, derived: Any = None, goals: Any = None,
-               history: Any = None, inputs: Any = None) -> None:
+               history: Any = None, inputs: Any = None, subgoals: Any = None, actions: Any = None) -> None:
         """Copy CUDA rows into the ring. Widths and optional inputs match the columns chosen at construction;
-        ``history`` takes the forms of ``encode`` with at most the ring's steps (none: the rows have no steps);
-        ``inputs`` the inputs of a custom schema's definition, as ``encode`` takes them."""
+        ``history`` and ``subgoals`` take the forms of ``encode`` with at most the ring's steps and layers (none: the rows
+        have no steps, their layers are empty); ``inputs`` the inputs of a custom schema's definition, as ``encode`` takes
+        them; ``actions`` the expansion of the rows, which every append to a ring with action rows gives."""
         torch = _torch()
         self._check_stream()
         keep: list = []
@@ -1959,11 +2006,22 @@ class DeviceFlatStream:
         d = None if derived is None else _cuda_tensor(torch, derived, "derived", keep)
         g = _cuda_tuple(torch, goals, "goals", keep)
         h = _cuda_tuple(torch, history, "history", keep)
+        sub = _cuda_tuple(torch, subgoals, "subgoals", keep)
         if h is not None and self._history is None:
             raise _error("the device ring holds no history steps: construct it with history=<steps>")
-        rows = _Rows(torch, states, ids, d, g, history=h)
+        if sub is not None and self._subgoals is None:
+            raise _error("the device ring holds no subgoal layers: construct it with subgoals=True")
+        if (actions is None) != (self._actions is None):
+            raise _error("the device ring holds no expansion rows: construct it with actions=<rows>"
+                         if self._actions is None else
+                         "the device ring holds the expansion rows of its states: every append gives them (actions=)")
+        rows = _Rows(torch, states, ids, d, g, sub, h)
         if rows.device != self.device:
             raise _error("appended rows and the device ring must be on the same device")
+        if actions is not None:
+            from mymyr.encoding._device_horizon import bind_actions
+
+            bind_actions(self.encoder, rows, actions)
         if rows.history_layers > self.history_steps:
             raise _error(f"the appended rows have {rows.history_layers} history steps, the device ring holds at most "
                          f"{self.history_steps}")

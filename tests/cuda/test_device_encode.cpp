@@ -2018,22 +2018,32 @@ TEST(DeviceRowStream, AFlushZeroesThePerGraphTailsAndWritesTheVariableTailsOnlyW
         }
 }
 
-TEST(DeviceRowStream, RefusesSchemasWithSubgoalLayersAndTakesSchemasWithHistory)
+TEST(DeviceRowStream, TakesTheColumnsThatItsSchemaHas)
 {
     SKIP_WITHOUT_GPU();
     const auto ctx = device_context();
     const auto c = corpus().front();
-    for (const int change : {0, 1})
-    {
-        auto options = test::encoder_options();
-        if (change == 0) options.max_goal_level = 1;
-        else options.history = true;
-        const auto encoder = encoding::FlatEncoder::create(c.table, options);
-        if (change == 0)
-            EXPECT_THROW(cuda::DeviceRowStream(ctx, encoder, 8), std::invalid_argument);
-        else
-            EXPECT_NO_THROW(cuda::DeviceRowStream(ctx, encoder, 8));
-    }
+    const auto make = [&](const auto& encoder, const cuda::RingHistory& history, const cuda::RingSubgoals& subgoals,
+                          u64 action_rows)
+    { cuda::DeviceRowStream ring(ctx, encoder, 8, nullptr, false, false, false, 0, history, {}, subgoals, action_rows); };
+    auto options = test::encoder_options();
+    options.max_goal_level = 1;
+    options.include_actions = true;
+    const auto levels = encoding::FlatEncoder::create(c.table, options);
+    EXPECT_NO_THROW(make(levels, {}, {}, 0));
+    EXPECT_NO_THROW(make(levels, {}, {1, true, 3}, 64));
+    EXPECT_THROW(make(levels, {}, {2, false, 0}, 0), std::invalid_argument);
+    EXPECT_THROW(make(levels, {}, {0, true, 0}, 0), std::invalid_argument);
+    EXPECT_THROW(make(levels, {}, {0, false, 2}, 0), std::invalid_argument);
+    EXPECT_THROW(make(levels, {}, {}, u64{1} << 31), std::invalid_argument);
+    EXPECT_THROW(make(levels, {2, true, false}, {}, 0), std::invalid_argument);
+    options = test::encoder_options();
+    options.history = true;
+    options.include_actions = false;
+    const auto history = encoding::FlatEncoder::create(c.table, options);
+    EXPECT_NO_THROW(make(history, {2, true, false}, {}, 0));
+    EXPECT_THROW(make(history, {}, {1, false, 0}, 0), std::invalid_argument);
+    EXPECT_THROW(make(history, {}, {}, 64), std::invalid_argument);
     u64 status[3] = {};
     EXPECT_THROW(cuda::finish_rows(nullptr, 8, nullptr), std::invalid_argument);
     EXPECT_THROW(cuda::finish_rows(status, 0, nullptr), std::invalid_argument);
@@ -2616,7 +2626,7 @@ TEST(DeviceEncode, TheCallRefusesLayersAndHistoryThatDoNotMatchTheSchema)
     // a schema with levels does not need layers in every call, and one with history not history
     DeviceRows no_layers(ctx, stream, batch);
     EXPECT_NO_THROW(device.encode(no_layers.input(batch, n, Inputs{true, true, true}), good, stream));
-    // a circular row view carries no subgoal layers; it may carry history steps
+    // a circular row view may carry subgoal layers and history steps
     cuda::DeviceBuffer live(ctx, 3 * sizeof(u64), stream);
     cuda::check(cudaMemsetAsync(live.data(), 0, live.size(), stream), "clear the live count");
     {
@@ -2624,7 +2634,7 @@ TEST(DeviceEncode, TheCallRefusesLayersAndHistoryThatDoNotMatchTheSchema)
         in.graphs_device = static_cast<const i64*>(live.data());
         in.row_start = static_cast<const u64*>(live.data()) + 1;
         in.row_capacity = n;
-        expect_invalid(in, good);
+        EXPECT_NO_THROW(device.encode(in, good, stream));
         for (const bool steps : {false, true})
         {
             in = no_layers.input(batch, n, Inputs{true, true, true, 0, steps, steps});
@@ -2634,7 +2644,12 @@ TEST(DeviceEncode, TheCallRefusesLayersAndHistoryThatDoNotMatchTheSchema)
             EXPECT_NO_THROW(device.encode(in, good, stream)) << steps;
         }
     }
-    EXPECT_THROW(cuda::append_rows(input, input, static_cast<u64*>(live.data()), stream), std::invalid_argument);
+    // a ring without the columns of the layers and steps
+    EXPECT_THROW(cuda::append_rows(input, no_layers.input(batch, n, Inputs{true, true, true}),
+                                   static_cast<u64*>(live.data()), stream), std::invalid_argument);
+    EXPECT_THROW(cuda::append_rows(rows.input(batch, n, Inputs{true, true, true, 2}),
+                                   no_layers.input(batch, n, Inputs{true, true, true}),
+                                   static_cast<u64*>(live.data()), stream), std::invalid_argument);
     cuda::check(cudaStreamSynchronize(stream), "wait");
 }
 
@@ -3943,5 +3958,207 @@ TEST(DeviceRowStream, RowsWithAndWithoutConstantLiteralsFlushAsOneEncode)
             }
         }
     }
+}
+
+/// The expansion of rows with labels only, with room for every successor.
+struct RowActions
+{
+    rl::Expansion x;
+    std::vector<i32> parent, schema, binding, offsets, index;
+
+    RowActions(const rl::TaskTable& table, const Batch& b, u64 rows, bool drop_noops)
+    {
+        const u64 room = 1 << 16;
+        parent.assign(room, 0);
+        schema.assign(room, 0);
+        binding.assign(room * table.label_width(), 0);
+        index.assign(room, 0);
+        offsets.assign(rows + 1, 0);
+        x.capacity = room;
+        x.words = b.words;
+        x.label_width = table.label_width();
+        x.parent = parent.data();
+        x.schema = schema.data();
+        x.binding = binding.data();
+        x.offsets = offsets.data();
+        x.index = drop_noops ? index.data() : nullptr;
+        rl::ExpandOptions options;
+        options.drop_noops = drop_noops;
+        rl::expand(table, {b.states.data(), rows, b.words, 0, 0}, b.task_ids.data(), x, options);
+        if (x.overflow())
+            throw std::length_error("the test's expansion needs more room");
+    }
+    RowActions(const RowActions&) = delete;
+    RowActions& operator=(const RowActions&) = delete;
+
+    /// The device labels of the rows [first, first + count), their offsets from 0.
+    cuda::DeviceActionInput slice(LabelUploads& upload, u64 first, u64 count, const u32* status = nullptr) const
+    {
+        const auto begin = static_cast<usize>(offsets[first]), end = static_cast<usize>(offsets[first + count]);
+        const usize L = x.label_width;
+        std::vector<i32> own(count + 1);
+        for (u64 i = 0; i <= count; ++i)
+            own[i] = offsets[first + i] - offsets[first];
+        const auto part = [](const std::vector<i32>& v, usize from, usize to)
+        { return std::vector<i32>(v.begin() + static_cast<std::ptrdiff_t>(from), v.begin() + static_cast<std::ptrdiff_t>(to)); };
+        return {upload.put(own),
+                upload.put(part(schema, begin, end)),
+                upload.put(part(binding, begin * L, end * L)),
+                nullptr,
+                end - begin,
+                x.label_width,
+                status,
+                x.index ? upload.put(part(index, begin, end)) : nullptr};
+    }
+};
+
+TEST(DeviceRowStream, RowsWithSubgoalLayersAndTheirExpansionsFlushAsOneEncode)
+{
+    SKIP_WITHOUT_GPU();
+    const auto ctx = device_context();
+    cuda::Stream stream;
+    const u64 n = 33;
+    for (const u32 corpus_entry : {0u, 1u})  // blocks, features (derived atoms)
+        for (const bool drop : {false, true})
+            for (const auto layout : {encoding::Layout::Graph, encoding::Layout::Relation})
+            {
+                const Corpus c = corpus()[corpus_entry];
+                SCOPED_TRACE(testing::Message() << c.name << " drop " << drop << " layout " << static_cast<int>(layout));
+                Config config = rich_layered_config();
+                config.options.layout = layout;
+                config.options.include_actions = true;
+                config.options.targets = {encoding::TargetSource::Goal, encoding::TargetSource::Subgoal,
+                                          encoding::TargetSource::Action, encoding::TargetSource::History};
+                config.inputs.constants = true;
+                Batch batch = layered_batch(c.table, n, true, 277);
+                const auto encoder = encoding::FlatEncoder::create(c.table, config.options);
+                add_constant_rows(batch, encoder->context(), constant_layers(config), 3, 281);
+                const DeviceRows rows(ctx, stream, batch);
+                const RowActions actions(*c.table, batch, n, drop);
+                const u64 total = actions.x.total;
+                ASSERT_GT(total, n);
+                auto host_in = host_input(batch, n, config.inputs);
+                host_in.actions = &actions.x;
+                const auto reference = host_reference(*encoder, host_in);
+                ASSERT_FALSE(reference.sizes.overflowed());
+                const cuda::BatchShape shape = {n + 4, reference.sizes.entities, reference.sizes.args,
+                                                reference.sizes.targets, reference.sizes.history};
+                const auto out_layout = cuda::output_layout(shape, config.options.index, encoder->schema().num_relations(),
+                                                            cuda::output_arrays(encoder->schema()));
+                cuda::DeviceBuffer block(ctx, out_layout.bytes, stream);
+                auto output = cuda::output_of(out_layout, shape, block.data());
+                output.zero_unused = true;
+                const bool derived = config.inputs.derived && batch.derived_words;
+                const auto make = [&](u64 action_rows)
+                {
+                    return cuda::DeviceRowStream(ctx, encoder, n + 4, stream, config.inputs.row_goals, derived,
+                                                 config.inputs.derived_goals && batch.derived_words, 5,
+                                                 {batch.steps, true, batch.derived_words != 0}, {},
+                                                 {config.options.max_goal_level, batch.derived_words != 0, 4}, action_rows);
+                };
+                cuda::DeviceRowStream ring = make(total);
+                LabelUploads upload{ctx, stream, {}};
+                const auto input = rows.input(batch, n, config.inputs);
+                std::vector<cuda::DeviceEncodeInput> parts;
+                for (const auto& [first, count] : {std::pair<u64, u64>{0, 5}, {5, 1}, {6, 27}})
+                {
+                    parts.push_back(rows_from(input, first));
+                    parts.back().graphs = count;
+                    parts.back().actions = actions.slice(upload, first, count);
+                }
+                const auto expect_reference = [&]
+                {
+                    const auto result = download_encoding(ctx, stream, out_layout, block);
+                    expect_sizes(reference.sizes, result.sizes);
+                    expect_same_arrays(*reference.bundle, result);
+                };
+                // the head moves by 33 rows a pass: the rows wrap around the end of the ring, their expansion does not
+                for (int pass = 0; pass < 3; ++pass)
+                {
+                    for (const auto& part : parts)
+                        ring.append(part);
+                    ring.flush(output);
+                    expect_reference();
+                }
+                cudaGraph_t graph = nullptr;
+                cudaGraphExec_t executable = nullptr;
+                cuda::check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "begin capture");
+                for (const auto& part : parts)
+                    ring.append(part);
+                ring.flush(output);
+                cuda::check(cudaStreamEndCapture(stream, &graph), "end capture");
+                cuda::check(cudaGraphInstantiate(&executable, graph, 0), "instantiate");
+                for (int pass = 0; pass < 2; ++pass)
+                    cuda::check(cudaGraphLaunch(executable, stream), "replay");
+                expect_reference();
+                cuda::check(cudaGraphExecDestroy(executable), "destroy executable");
+                cuda::check(cudaGraphDestroy(graph), "destroy graph");
+
+                // rows without layers have empty ones
+                Inputs bare = config.inputs;
+                bare.layers = 0;
+                auto bare_host = host_input(batch, 5, bare);
+                bare_host.actions = &actions.x;
+                const auto bare_reference = host_reference(*encoder, bare_host);
+                auto bare_rows = rows.input(batch, 5, bare);
+                bare_rows.actions = parts.front().actions;
+                ring.append(bare_rows);
+                ring.flush(output);
+                const auto bare_result = download_encoding(ctx, stream, out_layout, block);
+                expect_sizes(bare_reference.sizes, bare_result.sizes);
+                expect_same_arrays(*bare_reference.bundle, bare_result);
+
+                // an expansion past the ring's rows, or past its own capacity, drops its append until a clear
+                cuda::DeviceRowStream small = make(total - 1);
+                const std::vector<u32> flags{1, 2};
+                const u32* status = upload.put(flags);
+                for (const bool own : {false, true})
+                {
+                    small.append(parts[0]);
+                    small.append(parts[1]);
+                    auto last = parts[2];
+                    if (own)
+                    {
+                        last.graphs = 1;
+                        last.actions.status = status;
+                    }
+                    small.append(last);
+                    auto state = ring_status(small, stream);
+                    EXPECT_EQ(state[1], 6u) << own;
+                    EXPECT_EQ(state[2], 1u) << own;
+                    small.flush(output);
+                    EXPECT_NE(download_encoding(ctx, stream, out_layout, block).sizes.overflow &
+                                  encoding::k_overflow_capacity, 0u);
+                    small.clear();
+                }
+                // the rows of an invalid expansion are invalid, in the flush that has them only
+                auto invalid = parts[1];
+                invalid.actions.status = status + 1;
+                ring.append(parts[0]);
+                ring.append(invalid);
+                ring.append(parts[2]);
+                ring.flush(output);
+                const auto flagged = download_encoding(ctx, stream, out_layout, block);
+                EXPECT_EQ(flagged.sizes.overflow, encoding::k_overflow_input);
+                for (const auto& part : parts)
+                    ring.append(part);
+                ring.flush(output);
+                expect_reference();
+
+                // what an append and a ring of other columns refuse
+                auto without = parts[0];
+                without.actions = {};
+                EXPECT_THROW(ring.append(without), std::invalid_argument);
+                auto narrow = parts[0];
+                narrow.actions.label_width -= 1;
+                EXPECT_THROW(ring.append(narrow), std::invalid_argument);
+                cuda::DeviceRowStream plain(ctx, encoder, n, stream, config.inputs.row_goals, derived,
+                                            config.inputs.derived_goals && batch.derived_words, 5,
+                                            {batch.steps, true, batch.derived_words != 0});
+                EXPECT_THROW(plain.append(parts[0]), std::invalid_argument);
+                bare_rows.actions = {};
+                EXPECT_NO_THROW(plain.append(bare_rows));
+                stream.synchronize();
+            }
 }
 }  // namespace

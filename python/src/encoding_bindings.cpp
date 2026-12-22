@@ -4294,19 +4294,24 @@ void bind_encoding(nb::module_& parent)
             "device_stream",
             [](nb::handle self, IntArg capacity, Arg<ann::Any> device, bool goals, bool derived, bool derived_goals,
                IntArg constant_literals, IntArg history, bool history_literals, bool history_derived,
-               const InputShapesArg& input_shapes)
+               const InputShapesArg& input_shapes, bool subgoals, bool derived_subgoals, IntArg actions)
             {
                 return Arg<ann::EncodingDeviceStream>(nb::module_::import_("mymyr.encoding._device").attr("DeviceFlatStream")(
                     self, capacity, "device"_a = device, "goals"_a = goals, "derived"_a = derived,
                     "derived_goals"_a = derived_goals, "constant_literals"_a = constant_literals, "history"_a = history,
                     "history_literals"_a = history_literals, "history_derived"_a = history_derived,
-                    "input_shapes"_a = input_shapes ? nb::object(*input_shapes) : nb::none()));
+                    "input_shapes"_a = input_shapes ? nb::object(*input_shapes) : nb::none(), "subgoals"_a = subgoals,
+                    "derived_subgoals"_a = derived_subgoals, "actions"_a = actions));
             },
             "capacity"_a, nb::kw_only(), "device"_a = nb::none(), "goals"_a = false, "derived"_a = false,
             "derived_goals"_a = false, "constant_literals"_a = 0, "history"_a = 0, "history_literals"_a = true,
-            "history_derived"_a = false, "input_shapes"_a = nb::none(),
+            "history_derived"_a = false, "input_shapes"_a = nb::none(), "subgoals"_a = false,
+            "derived_subgoals"_a = false, "actions"_a = 0,
             "A ring of CUDA rows bound to the current torch stream, with capturable append and capacity flush. "
-            "constant_literals: the constant literals of its goal each row can hold (needs goals). history: the history "
+            "constant_literals: the constant literals of its goal, and of its subgoal layers, each row can hold (needs "
+            "goals or subgoals). subgoals: each row holds max_goal_level subgoal layers (over the derived slots too with "
+            "derived_subgoals). actions: the expansion rows of all its rows together that the ring can hold; every "
+            "append then gives the expansion of its rows. history: the history "
             "steps each row can hold (needs a schema with history), with their literal masks (history_literals; False: "
             "steps of actions alone, for history_actions), their derived masks (history_derived) and, with "
             "history_actions, their actions. input_shapes: with a custom schema whose definition has inputs, K of each "

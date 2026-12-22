@@ -671,14 +671,11 @@ TEST(DeviceHistory, InvalidActionsAreInvalidInputAndTheCallRefusesActionsItCanno
 
 // ------------------------------------------------------------------------------------------------ the device ring
 
-TEST(DeviceRowStream, RefusesSubgoalLayersAndHistoryStepsItHasNoRoomFor)
+TEST(DeviceRowStream, RefusesHistoryStepsThatItsSchemaDoesNotHave)
 {
     SKIP_WITHOUT_GPU();
     const auto ctx = device_context();
     const auto table = tables().front();
-    auto layered = test::encoder_options();
-    layered.max_goal_level = 1;
-    EXPECT_THROW(cuda::DeviceRowStream(ctx, encoding::FlatEncoder::create(table, layered), 8), std::invalid_argument);
     const auto plain = encoding::FlatEncoder::create(table, test::encoder_options());
     EXPECT_THROW(cuda::DeviceRowStream(ctx, plain, 8, nullptr, false, false, false, 0, {3}), std::invalid_argument);
     const auto literals = encoding::FlatEncoder::create(table, options_of(kOptionSets[3]));
