@@ -64,7 +64,8 @@ inline void set_sync_mode(SyncMode mode) noexcept { detail::sync_state.mode = mo
 /// The host waits of the calling thread so far, those of the worker threads of its calls included.
 [[nodiscard]] inline u64 sync_count() noexcept { return detail::sync_state.count; }
 
-/// How SyncMode::Warn reports a wait (default: a line on stderr). It may throw, which refuses the wait. Process-wide.
+/// How SyncMode::Warn reports a wait (default: a line on stderr). It may throw, which refuses the wait. It runs inside
+/// the waiting call, whose object may be locked: it must not use that object. Process-wide.
 using SyncWarning = void (*)(const std::string& message);
 void set_sync_warning(SyncWarning warning) noexcept;
 

@@ -442,12 +442,14 @@ public:
             R.added = ptr<u64>(q[12]);
             R.removed = ptr<u64>(q[13]);
         }
+        nb::gil_scoped_release release;
         std::lock_guard lock(m_mutex);
         m_inputs = in;
     }
 
     void clear_inputs()
     {
+        nb::gil_scoped_release release;
         std::lock_guard lock(m_mutex);
         m_inputs.reset();
     }

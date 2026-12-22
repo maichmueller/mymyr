@@ -254,6 +254,7 @@ public:
             throw nb::value_error("mymyr: launch must be 'widest' or 'per_bucket'");
 #if defined(MYMYR_HAS_CUDA)
         const auto l = launch == "widest" ? cuda::BucketLaunch::Widest : cuda::BucketLaunch::PerBucket;
+        nb::gil_scoped_release release;
         std::vector<std::shared_ptr<Entry::Device>> ds;
         {
             std::lock_guard lock(m_entry->devices_mutex);

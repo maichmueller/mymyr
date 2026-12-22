@@ -407,6 +407,8 @@ assert cuda.sync_count() > before
 | `"warn"` | is reported first, by a `RuntimeWarning` at the line that called mymyr (Python shows it once per line) |
 | `"error"` | raises `RuntimeError("mymyr: <call> waits for the device (<reason>)")` instead |
 
+A warning is shown while the call runs: a `warnings.showwarning` of the program must not use the object that waits.
+
 `cuda.sync_count()` is the number of waits that mymyr has made for the calling thread since its start, in every mode.
 A call that leaves it unchanged has not waited. The numbers of a waiting call are not part of its interface: a call may
 need more or fewer waits for another input or in another version.

@@ -1751,6 +1751,7 @@ nb::object translate_device(PySlotMap& map, nb::handle rows, nb::handle task_ids
         {
             if (capture != cudaStreamCaptureStatusNone)
                 throw nb::value_error("mymyr: translate: warm the slot map on this context before capture");
+            const cuda::PassiveWaits constructing;  // (also: no report runs under the table's lock)
             upload = std::make_shared<TranslateUpload>();
             upload->context = c->ctx;
             std::vector<cuda::TranslateInstance> instances;
