@@ -13,16 +13,17 @@ namespace
 [[noreturn]] void refuse(const std::string& what) { throw std::invalid_argument("mymyr: encoding: " + what); }
 
 /// The constant literals of appended rows against the column of a ring (none: ring.rows null); `what` they are of.
-void check_ring_constants(const encoding::ConstantInput& c, const encoding::ConstantInput& ring, const std::string& what)
+void check_ring_constants(const encoding::ConstantInput& c, const encoding::ConstantInput& ring,
+                          const std::string& what)
 {
     if (!c.rows)
         return;
     if (!ring.rows)
         refuse("the device ring holds no constant " + what + " literals: construct it with room for them");
     if (c.width != ring.width || c.capacity > ring.capacity || (c.stride != 0 && c.stride < u64{c.capacity} * c.width))
-        refuse("the constant " + what + " literals of the appended rows are " + std::to_string(c.capacity) + " rows of " +
-               std::to_string(c.width) + " columns, the device ring holds at most " + std::to_string(ring.capacity) +
-               " of " + std::to_string(ring.width));
+        refuse("the constant " + what + " literals of the appended rows are " + std::to_string(c.capacity) +
+               " rows of " + std::to_string(c.width) + " columns, the device ring holds at most " +
+               std::to_string(ring.capacity) + " of " + std::to_string(ring.width));
 }
 
 /// The subgoal layers of appended rows against the columns of a ring (none: ring.subgoals.layers 0).
@@ -39,7 +40,8 @@ void check_ring_subgoals(const DeviceEncodeInput& in, const DeviceEncodeInput& r
     if (m.layers && (!m.pos || !m.neg || (m.derived_pos == nullptr) != (m.derived_neg == nullptr)))
         refuse("the subgoal masks come in pairs, and derived masks need the masks over the fluent slots");
     if (m.derived_pos && !r.derived_pos)
-        refuse("the device ring holds no derived masks for its subgoal layers: construct it with derived subgoal masks");
+        refuse("the device ring holds no derived masks for its subgoal layers: construct it with derived subgoal "
+               "masks");
     if (m.layers && (m.words != r.words || (m.stride && m.stride < u64{m.layers} * m.words) ||
                      (m.derived_pos && (m.derived_words != r.derived_words ||
                                         (m.derived_stride && m.derived_stride < u64{m.layers} * m.derived_words)))))
@@ -470,8 +472,8 @@ struct DeviceRowStream::Impl
         if (history.derived && !history.literals)
             throw std::invalid_argument("mymyr: encoding: derived history masks need history steps with literals");
         if (subgoals.layers > options.max_goal_level)
-            refuse("a device ring of " + std::to_string(subgoals.layers) + " subgoal layers needs a schema with as many "
-                   "levels, not " + std::to_string(options.max_goal_level));
+            refuse("a device ring of " + std::to_string(subgoals.layers) + " subgoal layers needs a schema with as "
+                   "many levels, not " + std::to_string(options.max_goal_level));
         if (!subgoals.layers && (subgoals.derived || subgoals.constant_literals))
             refuse("derived masks and constant literals of subgoal layers need subgoal layers");
         if (action_rows && !options.include_actions)

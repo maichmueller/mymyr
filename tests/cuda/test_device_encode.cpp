@@ -2025,7 +2025,10 @@ TEST(DeviceRowStream, TakesTheColumnsThatItsSchemaHas)
     const auto c = corpus().front();
     const auto make = [&](const auto& encoder, const cuda::RingHistory& history, const cuda::RingSubgoals& subgoals,
                           u64 action_rows)
-    { cuda::DeviceRowStream ring(ctx, encoder, 8, nullptr, false, false, false, 0, history, {}, subgoals, action_rows); };
+    {
+        cuda::DeviceRowStream ring(ctx, encoder, 8, nullptr, false, false, false, 0, history, {}, subgoals,
+                                   action_rows);
+    };
     auto options = test::encoder_options();
     options.max_goal_level = 1;
     options.include_actions = true;
@@ -4000,7 +4003,10 @@ struct RowActions
         for (u64 i = 0; i <= count; ++i)
             own[i] = offsets[first + i] - offsets[first];
         const auto part = [](const std::vector<i32>& v, usize from, usize to)
-        { return std::vector<i32>(v.begin() + static_cast<std::ptrdiff_t>(from), v.begin() + static_cast<std::ptrdiff_t>(to)); };
+        {
+            const auto at = [&](usize k) { return v.begin() + static_cast<std::ptrdiff_t>(k); };
+            return std::vector<i32>(at(from), at(to));
+        };
         return {upload.put(own),
                 upload.put(part(schema, begin, end)),
                 upload.put(part(binding, begin * L, end * L)),
@@ -4023,7 +4029,8 @@ TEST(DeviceRowStream, RowsWithSubgoalLayersAndTheirExpansionsFlushAsOneEncode)
             for (const auto layout : {encoding::Layout::Graph, encoding::Layout::Relation})
             {
                 const Corpus c = corpus()[corpus_entry];
-                SCOPED_TRACE(testing::Message() << c.name << " drop " << drop << " layout " << static_cast<int>(layout));
+                SCOPED_TRACE(testing::Message()
+                             << c.name << " drop " << drop << " layout " << static_cast<int>(layout));
                 Config config = rich_layered_config();
                 config.options.layout = layout;
                 config.options.include_actions = true;
@@ -4043,8 +4050,9 @@ TEST(DeviceRowStream, RowsWithSubgoalLayersAndTheirExpansionsFlushAsOneEncode)
                 ASSERT_FALSE(reference.sizes.overflowed());
                 const cuda::BatchShape shape = {n + 4, reference.sizes.entities, reference.sizes.args,
                                                 reference.sizes.targets, reference.sizes.history};
-                const auto out_layout = cuda::output_layout(shape, config.options.index, encoder->schema().num_relations(),
-                                                            cuda::output_arrays(encoder->schema()));
+                const auto out_layout =
+                    cuda::output_layout(shape, config.options.index, encoder->schema().num_relations(),
+                                        cuda::output_arrays(encoder->schema()));
                 cuda::DeviceBuffer block(ctx, out_layout.bytes, stream);
                 auto output = cuda::output_of(out_layout, shape, block.data());
                 output.zero_unused = true;
@@ -4054,7 +4062,8 @@ TEST(DeviceRowStream, RowsWithSubgoalLayersAndTheirExpansionsFlushAsOneEncode)
                     return cuda::DeviceRowStream(ctx, encoder, n + 4, stream, config.inputs.row_goals, derived,
                                                  config.inputs.derived_goals && batch.derived_words, 5,
                                                  {batch.steps, true, batch.derived_words != 0}, {},
-                                                 {config.options.max_goal_level, batch.derived_words != 0, 4}, action_rows);
+                                                 {config.options.max_goal_level, batch.derived_words != 0, 4},
+                                                 action_rows);
                 };
                 cuda::DeviceRowStream ring = make(total);
                 LabelUploads upload{ctx, stream, {}};

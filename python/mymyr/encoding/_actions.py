@@ -480,8 +480,8 @@ def action_rows(batch: FlatBatch | DeviceFlatBatch | JaxFlatBatch | SuiteBatch |
     if actions is None:
         actions = getattr(batch, "action_rows", None)
         if actions is None:
-            raise _error("the batch keeps no expansion rows (encode(actions=True) keeps them): pass the expansion it was "
-                         "encoded with")
+            raise _error("the batch keeps no expansion rows (encode(actions=True) keeps them): pass the expansion it "
+                         "was encoded with")
     offsets = _array(batch, "entity_offsets")
     starts = _given(offsets, actions.offsets, "actions.offsets")
     if starts.shape[0] < offsets.shape[0]:

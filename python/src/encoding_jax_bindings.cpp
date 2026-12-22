@@ -884,8 +884,8 @@ ffi::Error encode_cpu(CpuCall* call, i64 args, i64 entities, i64 /*handle*/, i64
             {
                 // the rows' contents (a task id outside the table, a row, goal mask, subgoal layer or history step
                 // narrower than its instance, a bit its instance has no atom for, a history count outside the row's
-                // steps, a derived literal over a predicate the encoding leaves out, offsets that give it no slice of the
-                // expansion rows): as on the device, the sizes of the valid rows with the input flag
+                // steps, a derived literal over a predicate the encoding leaves out, offsets that give it no slice of
+                // the expansion rows): as on the device, the sizes of the valid rows with the input flag
                 sizes = encoding::invalid_batch_sizes(*e.encoder, in, c.capacities, {}, pool, e.scratch);
             }
         }

@@ -55,8 +55,8 @@ class Scratch
 {
 public:
     /// At least `bytes` bytes on stream `s` (contents undefined after growth; a buffer replaced is freed on s). While
-    /// `s` captures a graph, a buffer that is large enough stays the one it is, whatever its stream: the work before the
-    /// capture that uses it must be done before the graph runs.
+    /// `s` captures a graph, a buffer that is large enough stays the one it is, whatever its stream: the work before
+    /// the capture that uses it must be done before the graph runs.
     void* ensure(const ContextPtr& ctx, u64 bytes, cudaStream_t s);
     [[nodiscard]] void* data() const noexcept { return m_buf.data(); }
     [[nodiscard]] u64 size() const noexcept { return m_buf.size(); }

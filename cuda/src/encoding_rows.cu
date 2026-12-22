@@ -102,10 +102,10 @@ __device__ void copy_subgoals(const DeviceEncodeInput& in, const DeviceEncodeInp
     copy_steps(s.neg, s.stride, s.layers, d.neg, d.stride, d.layers, d.words, row, at, lane);
     if (d.derived_pos)
     {
-        copy_steps(s.derived_pos, s.derived_stride, s.layers, d.derived_pos, d.derived_stride, d.layers, d.derived_words,
-                   row, at, lane);
-        copy_steps(s.derived_neg, s.derived_stride, s.layers, d.derived_neg, d.derived_stride, d.layers, d.derived_words,
-                   row, at, lane);
+        copy_steps(s.derived_pos, s.derived_stride, s.layers, d.derived_pos, d.derived_stride, d.layers,
+                   d.derived_words, row, at, lane);
+        copy_steps(s.derived_neg, s.derived_stride, s.layers, d.derived_neg, d.derived_stride, d.layers,
+                   d.derived_words, row, at, lane);
     }
     if (ring.subgoal_constants.rows)
         copy_constants(in.subgoal_constants, ring.subgoal_constants, row, at, lane);
@@ -121,7 +121,8 @@ struct AppendedActions
 };
 
 /// Reads the ends of the expansion's and the ring's offsets; the ring holds at most ring.graphs live rows.
-__device__ AppendedActions appended_actions(const DeviceEncodeInput& in, const DeviceEncodeInput& ring, const u64* status)
+__device__ AppendedActions appended_actions(const DeviceEncodeInput& in, const DeviceEncodeInput& ring,
+                                            const u64* status)
 {
     AppendedActions a;
     if (!ring.actions.offsets)

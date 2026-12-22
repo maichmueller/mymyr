@@ -16,11 +16,11 @@ class ActionRows(NamedTuple):
     The successors of state ``i`` are the rows ``[offsets[i], offsets[i + 1])``; ``mymyr.encoding.action_rows(obs,
     actions, entities)`` gives the row of an action entity. ``succ_hash[row]`` is the hash of the successor the action
     reaches (``State.hash()``, as ``mymyr.hash_rows`` gives it: a uint64, an int64 bit pattern in torch, uint32 halves
-    ``[M, 2]`` in JAX, low half first), ``noop[row]`` whether that successor equals its state; an environment gives both,
-    ``encode(actions=True)`` leaves out what it did not compute (None). With ``obs_drop_noops`` (or ``drop_noops``) the
-    no-op rows are dropped (unless every successor of the state is one) and ``index[row]`` is the row's position in the
-    environment's full successor order, the action it takes (None without the drop: the position is
-    ``row - offsets[parent[row]]``).
+    ``[M, 2]`` in JAX, low half first), ``noop[row]`` whether that successor equals its state; an environment gives
+    both, ``encode(actions=True)`` leaves out what it did not compute (None). With ``obs_drop_noops`` (or
+    ``drop_noops``) the no-op rows are dropped (unless every successor of the state is one) and ``index[row]`` is the
+    row's position in the environment's full successor order, the action it takes (None without the drop: the position
+    is ``row - offsets[parent[row]]``).
 
     ``offsets`` has N + 1 entries (N the states; over a suite the entries past the graphs of a domain batch of an
     environment repeat its total), on the CPU and on a device alike. With capacities (``obs_capacities``,

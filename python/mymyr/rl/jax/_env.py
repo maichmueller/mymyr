@@ -72,12 +72,12 @@ class Observation(NamedTuple):
     successor slots is ``arange(K) < count``), the instance [N], the per-env goal masks ([N, 2 words], or [N, 0]
     without goals=True) and whether the state is a goal already (bool [N]: a reset into a solved state, or a goal mask
     that holds; the next step absorbs it). With an ``observation`` encoder, ``encoding`` is the encoding of the rows (a
-    ``mymyr.encoding.jax.JaxFlatBatch``); None without one. With ``obs_actions``, ``actions`` holds the expansion rows of
-    the encoding's action entities (:class:`ActionRows`) and, with visited tables and an encoder that lists targets,
+    ``mymyr.encoding.jax.JaxFlatBatch``); None without one. With ``obs_actions``, ``actions`` holds the expansion rows
+    of the encoding's action entities (:class:`ActionRows`) and, with visited tables and an encoder that lists targets,
     ``action_visited`` says for each target whether its successor was visited in the environment's episode (bool
-    [targets], aligned with ``encoding.target_entity``; False for a target that is not an action); None otherwise, and a
-    tuple by domain over a suite of several domains. ``inputs`` holds the arrays of the input providers (``obs_inputs``)
-    the rows are encoded with, ``{input name: arrays}`` (None without providers)."""
+    [targets], aligned with ``encoding.target_entity``; False for a target that is not an action); None otherwise, and
+    a tuple by domain over a suite of several domains. ``inputs`` holds the arrays of the input providers
+    (``obs_inputs``) the rows are encoded with, ``{input name: arrays}`` (None without providers)."""
 
     state: Any
     count: Any
@@ -251,16 +251,16 @@ class Env:
     flags, without a second expansion): exactly the actions ``step`` takes, also with ``witness_pruning``
     (``canonical_order=False``, whose indices are in another order, is refused).
     ``mymyr.encoding.action_of_target(obs.encoding, slots)`` gives the action of a target that a policy chose. With
-    ``track_visited`` and an encoder that lists targets, ``Observation.action_visited`` marks the targets whose successor
-    is in the environment's visited table, the table after the step and its autoreset. ``obs_drop_noops=True`` leaves out
-    the actions whose successor equals the state (unless every successor of the state is one): their action entities are
-    absent, the others keep their successor index as ``entity_ref``. With capacities the entity capacity bounds the kept
-    action rows (``entities`` times the largest number of schemas that share an action relation), and
-    ``obs_capacities['successors']`` the successors before the drop (default: the same rows; with ``obs_drop_noops`` set
-    it to the most successors the observed states have); more of either is an overflow, reported by the batch's flags and
-    ``Observation.actions.status``. On a CUDA device such an observation waits for nothing, except over a table for which
-    :func:`mymyr.rl.jax.expand_unsupported` gives a reason. ``info["final_obs"]`` holds the actions of the reached states
-    as well.
+    ``track_visited`` and an encoder that lists targets, ``Observation.action_visited`` marks the targets whose
+    successor is in the environment's visited table, the table after the step and its autoreset.
+    ``obs_drop_noops=True`` leaves out the actions whose successor equals the state (unless every successor of the
+    state is one): their action entities are absent, the others keep their successor index as ``entity_ref``. With
+    capacities the entity capacity bounds the kept action rows (``entities`` times the largest number of schemas that
+    share an action relation), and ``obs_capacities['successors']`` the successors before the drop (default: the same
+    rows; with ``obs_drop_noops`` set it to the most successors the observed states have); more of either is an
+    overflow, reported by the batch's flags and ``Observation.actions.status``. On a CUDA device such an observation
+    waits for nothing, except over a table for which :func:`mymyr.rl.jax.expand_unsupported` gives a reason.
+    ``info["final_obs"]`` holds the actions of the reached states as well.
     """
 
     def __init__(
@@ -445,7 +445,8 @@ class Env:
         table, a :class:`SuiteObservation` over a suite of several domains; None without an encoder."""
         return self._encode(states, task_ids, goal_pos, goal_neg, inputs)[0]
 
-    def _encode(self, states: Any, task_ids: Any, goal_pos: Any, goal_neg: Any, inputs: Optional[dict]) -> tuple[Any, Any]:
+    def _encode(self, states: Any, task_ids: Any, goal_pos: Any, goal_neg: Any,
+                inputs: Optional[dict]) -> tuple[Any, Any]:
         """The encoding of rows and, with ``obs_actions``, the expansion rows of its action entities."""
         encoders = self.observation_encoders
         if encoders is None:

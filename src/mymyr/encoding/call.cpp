@@ -532,7 +532,7 @@ void HostCall::encode(std::span<const void* const> operands, std::span<void* con
             in.history.masks.layers = static_cast<u32>(e[1]);
             in.history.action_width = static_cast<u32>(e[2]);
             break;
-        // the expansion rows: read, never written; arrays without entries may be null, which means absent to the encoder
+        // the expansion rows: read, never written; arrays without entries may be null, absent to the encoder
         case R::ActionOffsets:
             actions.offsets = const_cast<i32*>(ints);
             in.actions = &actions;

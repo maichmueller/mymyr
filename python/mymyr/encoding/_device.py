@@ -18,9 +18,9 @@ and ``release_device`` frees it.
 
 The subgoal layers and history steps of the rows (``subgoals=``, ``history=``) are CUDA tensors of the same forms as on
 the host: masks [N, L, W] (or [1, L, W] for layers that every row shares) of 64-bit words, ``dt`` int32 [N, H], the
-valid step ``count`` int32 [N] and the steps' actions (int32 [N, H] and [N, H, B]). A device stream (``DeviceFlatStream``)
-holds the subgoal layers, history steps and expansion rows of its rows; device collation concatenates the history arrays
-of its batches as it does every other array. What the device does not encode: the
+valid step ``count`` int32 [N] and the steps' actions (int32 [N, H] and [N, H, B]). A device stream
+(``DeviceFlatStream``) holds the subgoal layers, history steps and expansion rows of its rows; device collation
+concatenates the history arrays of its batches as it does every other array. What the device does not encode: the
 Simple graph with numeric relations or of a horizon. Shared statics (``statics='shared'``) keep one static block per
 instance of the batch, as on the host. The device evaluates axioms into scratch when a graph needs derived atoms and
 ``derived=`` is absent; supplied derived words take precedence.
@@ -1842,13 +1842,13 @@ class DeviceFlatStream:
     and, with ``subgoals``, of its layers: appended goals and layers may carry them (``GoalMasks.constants``,
     ``LayerMasks.constants``, at most that many per row; under capture a CUDA array).
 
-    With ``subgoals`` (a schema with ``max_goal_level``), each row holds that many subgoal layers, over the derived slots
-    too with ``derived_subgoals``. Appended rows give theirs as ``encode`` takes them (``subgoals=``), with at most as
-    many layers and masks as wide as the table's words; the layers a row is not given are empty.
+    With ``subgoals`` (a schema with ``max_goal_level``), each row holds that many subgoal layers, over the derived
+    slots too with ``derived_subgoals``. Appended rows give theirs as ``encode`` takes them (``subgoals=``), with at
+    most as many layers and masks as wide as the table's words; the layers a row is not given are empty.
 
     With ``actions`` (a schema with action relations), the ring holds up to that many expansion rows of all the rows it
-    holds together, and every append gives the expansion of its rows as ``encode`` takes it on a device (``actions=``: an
-    ``rl.Expansion``, an ``rl.ActionRows``, the labels of an environment's observation). A flush encodes them as one
+    holds together, and every append gives the expansion of its rows as ``encode`` takes it on a device (``actions=``:
+    an ``rl.Expansion``, an ``rl.ActionRows``, the labels of an environment's observation). A flush encodes them as one
     expansion, so that the ``entity_ref`` of an action entity is its action's canonical successor index, whatever the
     append. An append whose expansion rows do not fit, or whose expansion overflowed its own capacity (``status`` bit
     0), sets the sticky overflow flag; one with an invalid row (bit 1) makes the flush that encodes it
@@ -1887,7 +1887,8 @@ class DeviceFlatStream:
         if derived_subgoals and not subgoals:
             raise _error("derived subgoal masks need subgoal layers")
         if isinstance(actions, bool) or not isinstance(actions, int) or not 0 <= actions <= 0x7fffffff:
-            raise _error(f"actions must be an int in [0, 2**31 - 1] (the expansion rows the ring holds), got {actions!r}")
+            raise _error("actions must be an int in [0, 2**31 - 1] (the expansion rows the ring holds), got "
+                         f"{actions!r}")
         if isinstance(history, bool) or not isinstance(history, int) or history < 0:
             raise _error(f"history must be an int of at least 0 (the steps a row holds), got {history!r}")
         options = encoder.options
@@ -1956,8 +1957,8 @@ class DeviceFlatStream:
         self._rows = _Rows(torch, self._states, self._ids, self._derived, self._goals, self._subgoals, self._history)
         if self._actions is not None:
             offsets, schema, binding, index = self._actions
-            self._rows.fields[_ROW_ACTIONS:_ROW_HORIZON] = [offsets.data_ptr(), schema.data_ptr(), binding.data_ptr(), 0,
-                                                            actions, table.label_width, 0, index.data_ptr()]
+            self._rows.fields[_ROW_ACTIONS:_ROW_HORIZON] = [offsets.data_ptr(), schema.data_ptr(), binding.data_ptr(),
+                                                            0, actions, table.label_width, 0, index.data_ptr()]
         self._layout = layout_of(encoder)
         self._inputs = (_InputRing(torch, encoder, self._layout, capacity,
                                    _input_extents(self._layout, input_shapes, encoder), self.device)
@@ -1995,9 +1996,10 @@ class DeviceFlatStream:
     def append(self, states: Any, task_ids: Any = None, *, derived: Any = None, goals: Any = None,
                history: Any = None, inputs: Any = None, subgoals: Any = None, actions: Any = None) -> None:
         """Copy CUDA rows into the ring. Widths and optional inputs match the columns chosen at construction;
-        ``history`` and ``subgoals`` take the forms of ``encode`` with at most the ring's steps and layers (none: the rows
-        have no steps, their layers are empty); ``inputs`` the inputs of a custom schema's definition, as ``encode`` takes
-        them; ``actions`` the expansion of the rows, which every append to a ring with action rows gives."""
+        ``history`` and ``subgoals`` take the forms of ``encode`` with at most the ring's steps and layers (none: the
+        rows have no steps, their layers are empty); ``inputs`` the inputs of a custom schema's definition, as
+        ``encode`` takes them; ``actions`` the expansion of the rows, which every append to a ring with action rows
+        gives."""
         torch = _torch()
         self._check_stream()
         keep: list = []

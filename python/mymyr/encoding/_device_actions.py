@@ -63,7 +63,8 @@ def action_states(encoder: Any, states: Any, ids: Any) -> Any:
         else:
             stream.wait_event(ready)
             streams.add(stream.cuda_stream)
-    return torch.where(torch.arange(states.shape[1], device=device) < _own_words(words, ids, states.shape[0]), states, 0)
+    own = torch.arange(states.shape[1], device=device) < _own_words(words, ids, states.shape[0])
+    return torch.where(own, states, 0)
 
 
 def _own_words(words: Any, ids: Any, rows: int) -> Any:

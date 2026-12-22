@@ -554,7 +554,7 @@ struct RingSubgoals
 /// (DeviceEncodeInput::goal_constants), which the appended rows may give (as wide as the encoder's: at most that many).
 /// With `history.steps` (a schema with history), each row holds up to that many history steps (RingHistory), which the
 /// appended rows may give (DeviceEncodeInput::history, as append_rows takes them); a row appended without them has
-/// none. With `subgoals.layers`, each row holds that many subgoal layers (RingSubgoals), which the appended rows may give
+/// none. With `subgoals.layers`, each row holds that many subgoal layers (RingSubgoals), which appended rows may give
 /// (DeviceEncodeInput::subgoals, at most as many; the others are empty). With `action_rows`, the ring holds up to that
 /// many expansion rows of all its live rows together, and every append gives the expansion of its rows
 /// (DeviceEncodeInput::actions), with the overflow and invalid rows of append_rows.
