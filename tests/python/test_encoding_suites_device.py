@@ -393,7 +393,8 @@ def test_device_suites_refuse_horizon_encoders_up_front(sets, encoder_type, capa
     options = {"horizon_mode": "full"} if encoder_type is encoding.FlatHorizonEncoder else {}
     encoder = encoding.SuiteEncoder(suite, encoder_type, **options)
     states, ids = np.asarray(suite.initial_states()), np.arange(len(suite), dtype=np.int32)
-    with pytest.raises(ValueError, match=encoder_type.__name__ + ".*host rows.*HorizonView"):
+    takes = "encodes a HorizonView" if options else "takes host rows"  # each message names the encoders of the domains
+    with pytest.raises(ValueError, match=rf"{encoder_type.__name__} {takes}.*suite_encoder.encoders"):
         encoder.encode(tensor(states, device), tensor(ids, device),
                        capacities=capacities(encoder, len(ids)) if capacity else None)
 
