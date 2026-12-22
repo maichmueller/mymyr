@@ -143,10 +143,10 @@ public:
     /// history inputs of a call are the sequence `history` of program(), its steps the collection `history`.
     [[nodiscard]] bool declares_history() const noexcept { return m_declares_history; }
     /// The context of `context`'s table and schema that the device encoders execute. The history of a preset with
-    /// the relation arrays as its only output, repeated statics and no numeric relation runs there as declarations:
-    /// a context made once, on the first call, with EncodingSpec::preset_history bound as its program() and the
-    /// built-in history cells beside it (declares_history). For any other schema it is `context`. The host passes
-    /// encode the built-in history cells of `context`; both give the same bytes.
+    /// the relation arrays as its only output, repeated statics, no numeric relation and history nodes for its targets
+    /// alone runs there as declarations: a context made once, on the first call, with EncodingSpec::preset_history as
+    /// its program() and the built-in history cells beside it (declares_history). For any other schema it is `context`.
+    /// The host passes encode the built-in history cells of `context`; both give the same bytes.
     [[nodiscard]] static std::shared_ptr<const EncodingContext> for_device(
         const std::shared_ptr<const EncodingContext>& context);
     /// Whether a custom schema's program() uses the native blocks of history steps or history targets (a graph's

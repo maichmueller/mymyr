@@ -1418,6 +1418,7 @@ TEST(DeviceRelations, TheConstantLiteralsOfARowKeepEverySegmentOfTheScanWithin32
     bounds.tuples = 20;
     bounds.args = 30;
     bounds.custom = true;
+    bounds.constant_entities = 1;
     bounds.constant_targets = 1;
     bounds.constant_tuples = 2;
     bounds.constant_args = 3;
@@ -1432,7 +1433,7 @@ TEST(DeviceRelations, TheConstantLiteralsOfARowKeepEverySegmentOfTheScanWithin32
         ASSERT_FALSE(custom.wide);
         EXPECT_EQ(native.graph_scan, graph_major ? 60u : 30u);
         EXPECT_EQ(custom.graph_scan, graph_major ? 60u + 4000 : 30u + 1000);
-        // a literal: two targets (an entity and a target each), its tuples and, graph-major, its arguments
+        // a literal: its entity, its target, its tuples and, graph-major, its arguments
         const u64 literal = graph_major ? 7 : 4;
         const u64 literals = (limit - native.graph_scan) / literal;
         EXPECT_TRUE(cuda::detail::constants_fit(bounds, native, 1, literals));

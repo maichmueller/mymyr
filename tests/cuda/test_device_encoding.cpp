@@ -1353,25 +1353,6 @@ TEST(DeviceEncoderSchema, TheCollationDescriptorRefusesWhatTheDeviceDoesNotEncod
             o.outputs = {encoding::Output::Relations, encoding::Output::Simple};
             o.horizon.mode = encoding::HorizonMode::Full;
         });
-    add("goal nodes that every relation of their goals carries", table,
-        [](auto& o)
-        {
-            o.goal_derivations = {encoding::GoalDerivation::Satisfied, encoding::GoalDerivation::Unsatisfied};
-            o.targets = {encoding::NodeKind::Goal};
-        });
-    add("goal nodes that every relation of their goals carries", table,
-        [](auto& o)
-        {
-            o.goal_derivations = {encoding::GoalDerivation::Plain, encoding::GoalDerivation::Satisfied};
-            o.targets = {encoding::NodeKind::Goal};
-        });
-    add("history nodes that are no targets", table,
-        [](auto& o)
-        {
-            o.history = true;
-            o.nodes = {encoding::NodeKind::Object, encoding::NodeKind::Action, encoding::NodeKind::History};
-        });
-    add("action relations without action nodes", table, [](auto& o) { o.nodes = {encoding::NodeKind::Object}; });
     for (const Refused& c : cases)
     {
         const auto encoder = encoding::FlatEncoder::create(c.table, c.options);
@@ -1487,16 +1468,16 @@ TEST(DeviceEncoder, AnEncoderWhoseLaunchesNeedMoreSharedMemoryThanABlockHasIsRef
 TEST(DeviceEncoder, SharedMemoryIncludesTheStaticScanStorage)
 {
     SKIP_WITHOUT_GPU();
-    for (const bool index64 : {false, true})
-        for (const u32 lanes : cuda::detail::k_fill_classes)
+    for (const bool goal_nodes : {false, true})
+        for (const auto& [index64, lanes] : {std::pair{false, 1u}, {false, 8u}, {false, 32u}, {true, 1u}, {true, 8u}, {true, 32u}})
         {
             const u64 dynamic = cuda::detail::fill_shared_bytes(0, 32, lanes, true);
-            const u64 total = cuda::detail::fill_shared_required(0, 32, lanes, true, index64);
+            const u64 total = cuda::detail::fill_shared_required(0, 32, lanes, true, index64, goal_nodes);
             ASSERT_GT(total, dynamic);
             const u64 extra = total - dynamic;
             const u32 relations = static_cast<u32>((cuda::detail::k_shared_limit - extra) / 8 + 1);
             EXPECT_LE(cuda::detail::fill_shared_bytes(0, relations, lanes, true), cuda::detail::k_shared_limit);
-            EXPECT_GT(cuda::detail::fill_shared_required(0, relations, lanes, true, index64), cuda::detail::k_shared_limit);
+            EXPECT_GT(cuda::detail::fill_shared_required(0, relations, lanes, true, index64, goal_nodes), cuda::detail::k_shared_limit);
         }
 }
 

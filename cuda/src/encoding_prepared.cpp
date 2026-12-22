@@ -545,7 +545,8 @@ PreparedEncode DeviceEncoder::prepare(const PreparedShape& shape) const
                                                opts.index == encoding::IndexType::I64,
                                                detail::custom_shared_bytes(static_cast<u32>(num_inputs), input_fields,
                                                                            static_cast<u32>(num_collections),
-                                                                           collection_fields)))
+                                                                           collection_fields),
+                                               m_context->m_view.goal_nodes))
         invalid("the definition's inputs and collections, relations and predicate virtual nodes need more shared "
                 "memory than a block has");
     PreparedEncode prepared;

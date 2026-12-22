@@ -145,13 +145,14 @@ enum class DerivedWords : u8
 /// Conservative maxima per graph over the instances of the context for rows without expansion labels or horizon
 /// nodes. External expansion rows and horizon nodes require their own output capacities. These bounds cover the state,
 /// static and derived cells, the nullary (auxiliary) entity, the goal cells of the instance's goal and of a row's own
-/// goal, the subgoal levels, the goal and subgoal targets and one entity per predicate virtual node. `words` is the
-/// widest row of an instance (state or derived words), `cells` the longest cell list of a graph (with its subgoal and
-/// history cells). The history steps of a row add per step: one entity, the tuples of the history cells and their
-/// arguments, and one entity and target per history-target tuple (the `step_` bounds, which are zero without history).
-/// The constant literals of a row's goal and subgoal layers add per literal at most `constant_tuples` tuples with
-/// `constant_args` arguments and `constant_targets` targets (an entity each), and a row with any of them may have the
-/// auxiliary entity (`constant_auxiliary`).
+/// goal, the subgoal levels, the goal and subgoal nodes, the targets among them and one entity per predicate virtual
+/// node. A goal literal holds or does not, so it counts with the tuples of the relations of one of the two. `words` is
+/// the widest row of an instance (state or derived words), `cells` the longest cell list of a graph (with its subgoal
+/// and history cells). The history steps of a row add per step: one entity, the tuples of the history cells and their
+/// arguments, and one entity per history node and one target per history target (the `step_` bounds, which are zero
+/// without history). The constant literals of a row's goal and subgoal layers add per literal at most
+/// `constant_entities` nodes, `constant_targets` targets, and `constant_tuples` tuples with `constant_args` arguments,
+/// and a row with any of them may have the auxiliary entity (`constant_auxiliary`).
 /// `state_words` and `derived_words` are the widest state and derived rows, `levels` the subgoal levels of the schema.
 struct GraphBounds
 {
@@ -159,7 +160,7 @@ struct GraphBounds
     u64 state_words = 0, derived_words = 0, numeric = 0;
     u32 numeric_words = 0;
     u64 step_entities = 0, step_tuples = 0, step_args = 0, step_targets = 0;
-    u64 constant_tuples = 0, constant_args = 0, constant_targets = 0;
+    u64 constant_entities = 0, constant_tuples = 0, constant_args = 0, constant_targets = 0;
     bool constant_auxiliary = false;
     u32 levels = 0;
     bool history = false;

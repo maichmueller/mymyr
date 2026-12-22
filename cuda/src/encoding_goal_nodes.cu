@@ -1,0 +1,9 @@
+// The count and fill kernels of the relational encoder for the contexts whose goal relations share nodes
+// (ContextView::goal_nodes): encoding_lanes.cuh with the goal nodes. Compiled by nvcc as C++23.
+
+#include "encoding_lanes.cuh"
+
+namespace mymyr::cuda::detail
+{
+template struct EncodeKernels<true>;
+}  // namespace mymyr::cuda::detail

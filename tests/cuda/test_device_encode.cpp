@@ -9,6 +9,7 @@
 #include "mymyr/cuda/encoding.hpp"
 #include "../../cuda/src/encoding_scratch.hpp"
 #include "../../cuda/src/encoding_kernels.hpp"
+#include "mymyr/encoding/capacity.hpp"
 #include "mymyr/encoding/encoder.hpp"
 #include "mymyr/encoding/horizon_graphs.hpp"
 #include "mymyr/frontend/domain.hpp"
@@ -248,14 +249,22 @@ cuda::BatchShape shape_of(u64 graphs, const encoding::FlatSizes& s)
     return {graphs, s.entities, s.args, s.targets, s.history};
 }
 
-/// The configurations of the matrix and the layered ones, each with the batches they run on: the rows of every batch
-/// have subgoal layers and history steps.
+/// The configurations of the matrix, the layered ones and those with goal nodes, each with the batches they run on: the
+/// rows of every batch have subgoal layers and history steps.
 std::vector<Config> all_configs()
 {
     std::vector<Config> out = configs();
-    for (Config& c : layered_configs())
-        out.push_back(std::move(c));
+    for (const auto& more : {layered_configs(), node_configs(), layered_node_configs()})
+        out.insert(out.end(), more.begin(), more.end());
     return out;
+}
+/// The configuration `name` of all_configs().
+Config config_named(std::string_view name)
+{
+    for (Config& c : all_configs())
+        if (name == c.name)
+            return std::move(c);
+    throw std::invalid_argument("no configuration " + std::string(name));
 }
 Batch layered_batch(const rl::TaskTablePtr& table, u64 count, bool walk, u64 seed)
 {
@@ -323,12 +332,16 @@ TEST(DeviceEncode, EqualsTheHostEncoderBitForBit)
                     const auto encoder = encoding::FlatEncoder::create(c.table, with(config.options, layout, index));
                     cuda::DeviceEncoder device(ctx, encoder);
                     // the device holds the context it executes: with a history, the one that declares the preset's
-                    // history (every history configuration of the matrix is flat, relations only, repeated statics);
-                    // its batches still equal the host's built-in history cells byte for byte
+                    // history (every history configuration of the matrix is flat, relations only, repeated statics)
+                    // unless its nodes are no targets; its batches still equal the host's built-in history cells byte
+                    // for byte
                     const auto executed = encoding::EncodingContext::for_device(encoder->context_ptr());
-                    ASSERT_EQ(executed->declares_history(), config.options.history);
-                    ASSERT_EQ(executed == encoder->context_ptr(), !config.options.history);
-                    declared += config.options.history ? 1 : 0;
+                    const encoding::FlatOptions& options = encoder->schema().options();
+                    const bool declares = options.history && names_node(options, encoding::NodeKind::History) ==
+                                                                 names_target(options, encoding::NodeKind::History);
+                    ASSERT_EQ(executed->declares_history(), declares);
+                    ASSERT_EQ(executed == encoder->context_ptr(), !declares);
+                    declared += declares ? 1 : 0;
                     const auto host_bytes = device.context().download();
                     ASSERT_EQ(host_bytes.size(), executed->arrays().bytes());
                     ASSERT_EQ(std::memcmp(host_bytes.data(), executed->arrays().block(), host_bytes.size()), 0);
@@ -377,8 +390,11 @@ TEST(DeviceEncode, EveryLaunchConfigurationGivesTheSameBytes)
         SCOPED_TRACE(c.name);
         const Batch batch = layered_batch(c.table, n, c.walk, 17);
         const DeviceRows rows(ctx, stream, batch);
-        // rich configurations: goals with targets, virtual nodes, row goals; and with subgoal levels and history
-        for (const Config& config : {configs().back(), layered_configs()[9]})
+        // rich configurations: goals with targets, virtual nodes, row goals; with subgoal levels and history; and with
+        // goal nodes that every relation of their goals has
+        for (const Config& config : {configs().back(), layered_configs()[9], config_named("split_open_targets_row_goals"),
+                                     config_named("all_relations_targets_virtual"),
+                                     config_named("split_levels_and_history_targets")})
         for (const auto layout : {encoding::Layout::Graph, encoding::Layout::Relation})
         {
             SCOPED_TRACE(std::string(config.name) + (layout == encoding::Layout::Graph ? " graph-major" : " relation-major"));
@@ -894,7 +910,9 @@ TEST(DeviceEncode, ACapturedEncodeReplaysWithinTheWidthClassLaunchBudget)
         SCOPED_TRACE(c.name);
         const Batch batch = layered_batch(c.table, n, c.walk, 41);
         const DeviceRows rows(ctx, stream, batch);
-        for (const Config& config : {configs()[1], configs()[4], configs().back(), layered_configs()[7], layered_configs()[9]})
+        for (const Config& config : {configs()[1], configs()[4], configs().back(), layered_configs()[7], layered_configs()[9],
+                                     config_named("split_targets"), config_named("split_levels_targets_by_part_virtual"),
+                                     config_named("split_levels_and_history_targets")})
             for (const auto layout : {encoding::Layout::Graph, encoding::Layout::Relation})
             {
                 SCOPED_TRACE(std::string(config.name) + (layout == encoding::Layout::Graph ? " graph-major" : " relation-major"));
@@ -1388,7 +1406,10 @@ TEST(DeviceEncode, WideTotalsEqualTheHost)
     const Batch batch = make_batch(c.table, n, c.walk, 13);
     const DeviceRows rows(ctx, stream, batch);
     u64 compared = 0;
-    for (const Config& config : configs())
+    std::vector<Config> chosen = configs();
+    chosen.push_back(config_named("split_targets"));
+    chosen.push_back(config_named("plain_relation_open_targets_virtual"));
+    for (const Config& config : chosen)
         for (const auto layout : {encoding::Layout::Graph, encoding::Layout::Relation})
             for (const auto index : {encoding::IndexType::I32, encoding::IndexType::I64})
             {
@@ -2262,10 +2283,11 @@ TEST(DeviceCollate, SlicesWithSubgoalLayersAndHistoryEqualOneEncodeEagerAndCaptu
     const u64 n = 41;
     const Batch batch = layered_batch(c.table, n, c.walk, 191);
     const DeviceRows rows(ctx, stream, batch);
-    for (const u64 which : {u64{3}, u64{9}, u64{11}})
+    for (const Config& config : {layered_configs()[3], layered_configs()[9], layered_configs()[11],
+                                 config_named("split_levels_targets"), config_named("split_levels_and_history_targets"),
+                                 config_named("open_nodes_and_history_nodes_without_targets")})
         for (const auto layout : {encoding::Layout::Graph, encoding::Layout::Relation})
         {
-            const Config config = layered_configs()[which];
             SCOPED_TRACE(testing::Message() << config.name << " " << static_cast<int>(layout));
             const auto encoder = encoding::FlatEncoder::create(c.table, with(config.options, layout, encoding::IndexType::I32));
             cuda::DeviceEncoder device(ctx, encoder);
@@ -2381,6 +2403,58 @@ TEST(DeviceEncode, LayeredCapacitiesReportAsTheHostDoes)
                                                           std::string(k.name) == "zero");
             }
         }
+}
+
+/// The worst case of every configuration holds the batches of its rows, also with constant literals, and without a history
+/// it is the host's bound of the same batches.
+TEST(DeviceEncode, TheWorstCaseHoldsEveryBatchAndAgreesWithTheCapacityBounds)
+{
+    SKIP_WITHOUT_GPU();
+    const auto ctx = device_context();
+    const u64 n = 129, literals = 4;
+    for (const Corpus& c : corpus())
+    {
+        SCOPED_TRACE(c.name);
+        Batch batch = layered_batch(c.table, n, c.walk, 113);
+        for (Config config : all_configs())
+        {
+            SCOPED_TRACE(config.name);
+            const auto encoder = encoding::FlatEncoder::create(c.table, config.options);
+            const cuda::DeviceEncoder device(ctx, encoder);
+            const auto holds = [&](const cuda::BatchShape& worst, const encoding::FlatSizes& sizes)
+            {
+                EXPECT_GE(worst.entities, sizes.entities);
+                EXPECT_GE(worst.args, sizes.args);
+                EXPECT_GE(worst.targets, sizes.targets);
+                EXPECT_GE(worst.history, sizes.history);
+            };
+            const cuda::BatchShape worst = device.worst_case(n, batch.steps);
+            holds(worst, host_reference(*encoder, host_input(batch, n, config.inputs)).sizes);
+            encoding::CapacityBoundsOptions options;
+            options.graphs = n;
+            options.actions = false;
+            options.history_steps = batch.steps;
+            const encoding::CapacityBounds host = encoding::capacity_bounds(encoder->context(), options);
+            EXPECT_GE(worst.entities, host.entities);
+            EXPECT_GE(worst.args, host.args);
+            EXPECT_GE(worst.targets, host.targets);
+            if (!config.options.history)
+            {
+                EXPECT_EQ(worst.args, host.args);
+                EXPECT_EQ(worst.targets, host.targets);
+            }
+            if (config.inputs.row_goals || config.inputs.layers)
+            {
+                add_constant_rows(batch, encoder->context(),
+                                  std::min<u32>(config.inputs.layers, config.options.max_goal_level), literals, 127);
+                config.inputs.constants = true;
+                holds(device.worst_case(n, batch.steps, 2 * literals),
+                      host_reference(*encoder, host_input(batch, n, config.inputs)).sizes);
+            }
+            if (HasFailure())
+                return;
+        }
+    }
 }
 
 TEST(DeviceEncode, TheWorstCaseNeedsTheStepsOfAHistoryThatIsNotTruncated)
@@ -2794,7 +2868,9 @@ TEST(DeviceEncode, RowsWithHistoryAndWithoutSubgoalLayersEqualTheHost)
         SCOPED_TRACE(c.name);
         const Batch batch = layered_batch(c.table, n, c.walk, 41);
         const DeviceRows rows(ctx, stream, batch);
-        for (const Config& config : {layered_configs()[7], layered_configs()[9]})
+        for (const Config& config : {layered_configs()[7], layered_configs()[9],
+                                     config_named("split_levels_and_history_targets"),
+                                     config_named("open_nodes_and_history_nodes_without_targets")})
         {
             SCOPED_TRACE(config.name);
             for (const auto layout : {encoding::Layout::Graph, encoding::Layout::Relation})
@@ -2933,21 +3009,39 @@ TEST(DeviceEncodeActions, SplitRunsAndMixedInstancesEqualTheHost)
     for (const auto layout : {encoding::Layout::Graph, encoding::Layout::Relation})
         for (const auto index : {encoding::IndexType::I32, encoding::IndexType::I64})
         {
-            encoding::FlatOptions options;
-            options.layout = layout; options.index = index;
-            options.goal_derivations = {encoding::GoalDerivation::Plain, encoding::GoalDerivation::Satisfied};
-            options.targets = {encoding::NodeKind::Goal, encoding::NodeKind::Action};
-            options.goal_node_in = encoding::GoalNodeIn::Plain;
-            options.predicate_virtual_nodes = true;
-            const auto encoder = encoding::FlatEncoder::create(table, options);
-            encoding::EncodeInput host;
-            host.states = rows; host.task_ids = ids.data(); host.actions = &x;
-            const auto reference = host_reference(*encoder, host);
-            cuda::DeviceEncoder device(ctx, encoder);
-            device.reserve({input.graphs, 0, 0, 0}, stream);
-            const auto result = run_device(device, ctx, stream, input, shape_of(input.graphs, reference.sizes));
-            expect_sizes(reference.sizes, result.sizes);
-            expect_same_arrays(*reference.bundle, result);
+            // undivided goals whose plain tuples make their nodes; the divided goals with a node in every relation; the
+            // same with actions that are nodes and no targets; and actions without nodes, whose tuples are the objects
+            using encoding::NodeKind;
+            for (const u32 form : {0u, 1u, 2u, 3u})
+            {
+                SCOPED_TRACE("form " + std::to_string(form));
+                encoding::FlatOptions options;
+                options.layout = layout; options.index = index;
+                options.targets = {NodeKind::Goal, NodeKind::Action};
+                options.predicate_virtual_nodes = form != 3;
+                if (form == 0)
+                {
+                    options.goal_derivations = {encoding::GoalDerivation::Plain, encoding::GoalDerivation::Satisfied};
+                    options.goal_node_in = encoding::GoalNodeIn::Plain;
+                }
+                if (form >= 2)
+                {
+                    options.targets = {NodeKind::Goal};
+                    if (form == 2)
+                        options.nodes = {NodeKind::Object, NodeKind::Action, NodeKind::Goal};
+                    else
+                        options.nodes = {NodeKind::Object, NodeKind::Goal};
+                }
+                const auto encoder = encoding::FlatEncoder::create(table, options);
+                encoding::EncodeInput host;
+                host.states = rows; host.task_ids = ids.data(); host.actions = &x;
+                const auto reference = host_reference(*encoder, host);
+                cuda::DeviceEncoder device(ctx, encoder);
+                device.reserve({input.graphs, 0, 0, 0}, stream);
+                const auto result = run_device(device, ctx, stream, input, shape_of(input.graphs, reference.sizes));
+                expect_sizes(reference.sizes, result.sizes);
+                expect_same_arrays(*reference.bundle, result);
+            }
         }
     stream.synchronize();
 }
@@ -3524,7 +3618,8 @@ TEST(DeviceEncode, ThreadFillWithoutARelationTableEqualsTheHost)
         const auto encoder = encoding::FlatEncoder::create(table, with(config.options, encoding::Layout::Graph, index));
         const u32 nv = encoder->context().view().num_virtual, relations = encoder->schema().num_relations();
         ASSERT_EQ(nv, 0u);
-        const u64 shared = cuda::detail::fill_shared_required(nv, relations, 1, false, index == encoding::IndexType::I64);
+        const u64 shared = cuda::detail::fill_shared_required(nv, relations, 1, false, index == encoding::IndexType::I64,
+                                                              encoder->context().view().goal_nodes);
         ASSERT_LE(shared, cuda::detail::k_shared_limit);
         const u64 relation_table = u64{cuda::detail::k_encode_block / 32} * sizeof(u32) * relations;
         ASSERT_GT(shared + relation_table, cuda::detail::k_shared_limit);
@@ -3572,17 +3667,18 @@ TEST(DeviceEncode, AutomaticSharedMemoryFloorsEqualTheHostForFlatAndLayeredRows)
                     const auto encoder = encoding::FlatEncoder::create(table, with(config.options, layout, index));
                     const u32 nv = encoder->context().view().num_virtual, relations = encoder->schema().num_relations();
                     const bool relation = layout == encoding::Layout::Relation, index64 = index == encoding::IndexType::I64;
+                    const bool goal_nodes = encoder->context().view().goal_nodes;
                     const u32 count_lanes = predicates == 150 ? 4u : predicates == 400 ? 8u : 32u;
-                    ASSERT_LE(cuda::detail::count_shared_required(nv, count_lanes), cuda::detail::k_shared_limit);
+                    ASSERT_LE(cuda::detail::count_shared_required(nv, count_lanes, goal_nodes), cuda::detail::k_shared_limit);
                     if (count_lanes != 4)
                     {
-                        ASSERT_GT(cuda::detail::count_shared_required(nv, count_lanes == 8 ? 4u : 8u),
+                        ASSERT_GT(cuda::detail::count_shared_required(nv, count_lanes == 8 ? 4u : 8u, goal_nodes),
                                   cuda::detail::k_shared_limit);
                     }
                     const u32 previous = floor == 8 ? 1u : 8u;
-                    ASSERT_GT(cuda::detail::fill_shared_required(nv, relations, previous, relation, index64),
+                    ASSERT_GT(cuda::detail::fill_shared_required(nv, relations, previous, relation, index64, goal_nodes),
                               cuda::detail::k_shared_limit);
-                    ASSERT_LE(cuda::detail::fill_shared_required(nv, relations, floor, relation, index64),
+                    ASSERT_LE(cuda::detail::fill_shared_required(nv, relations, floor, relation, index64, goal_nodes),
                               cuda::detail::k_shared_limit);
                     const auto reference = host_reference(*encoder, host_input(batch, 33, config.inputs));
                     cuda::DeviceEncoder device(ctx, encoder);
@@ -3903,7 +3999,8 @@ TEST(DeviceRowStream, RowsWithAndWithoutConstantLiteralsFlushAsOneEncode)
         const Corpus c = corpus()[corpus_entry];
         SCOPED_TRACE(c.name);
         Batch batch = make_batch(c.table, 33, true, 263);
-        for (Config config : {configs()[8], configs().back()})
+        for (Config config : {configs()[8], configs().back(), config_named("split_open_targets_row_goals"),
+                              config_named("satisfied_relation_alone")})
         {
             SCOPED_TRACE(config.name);
             config.inputs.constants = true;
