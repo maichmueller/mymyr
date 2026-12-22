@@ -1,12 +1,12 @@
-#include "mymyr/encoding/wl.hpp"
+#include "mymyr/encoding/wl_tuples.hpp"
 
 #include "encode_pass.hpp"
 #include "wl_host.hpp"
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <compare>
+#include <memory>
 #include <mutex>
 #include <numeric>
 #include <utility>
@@ -22,325 +22,138 @@ using host::Outputs;
 using host::with_view;
 
 constexpr u64 k_nowhere = ~u64{0};
-/// The rows of w that the fold of level 2 goes through at a time, so that they stay in the cache for every u.
-constexpr u64 k_fold_block = 64;
+constexpr SoloGroup k_solo{};
+constexpr SoloMemory k_memory{};
 
-/// One graph apart from its batch, and where its entities and tuples are in it.
-struct LocalGraph
+/// The fold of the folklore variant for one thread.
+struct HostFold
 {
-    Structure graph;
-    std::vector<u64> there;   // [n] the entity of the batch
-    std::vector<u64> place;   // per block: its first tuple in the batch, k_nowhere for the tuples of a static block
-    std::vector<u32> number;  // per entity of the graph in the batch: its number among those that are there
+    /// The rows of w that the fold of level 2 goes through at a time, so that they stay in the cache for every u.
+    static constexpr u64 k_block = 64;
+
+    u64* slot = nullptr;  // [2 * n], for Neighbors::Set
+
+    template<u32 K>
+    void add(bool set, u32 entities, const u64* mixed, u64* into) const
+    {
+        const u64 n = entities, size = tuples_of(K, n);
+        if (set)
+            LineFold<SoloGroup, SoloMemory>{k_solo, k_memory, 0, 1, slot}.add<K>(true, entities, mixed, into);
+        else if constexpr (K == 2)
+        {
+            const u64 *left = mixed, *right = mixed + size;
+            for (u64 lo = 0; lo < n; lo += k_block)
+            {
+                const u64 hi = std::min(n, lo + k_block);
+                for (u64 u = 0; u < n; ++u)
+                {
+                    const u64* l = left + u * n;
+                    u64* __restrict f = into + u * n;
+                    u64 w = lo;
+                    for (; w + 4 <= hi; w += 4)
+                    {
+                        const u64 *r0 = right + w * n, *r1 = r0 + n, *r2 = r1 + n, *r3 = r2 + n;
+                        const u64 l0 = l[w], l1 = l[w + 1], l2 = l[w + 2], l3 = l[w + 3];
+                        for (u64 v = 0; v < n; ++v)
+                            f[v] += l0 * r0[v] + l1 * r1[v] + l2 * r2[v] + l3 * r3[v];
+                    }
+                    for (; w < hi; ++w)
+                        for (u64 v = 0; v < n; ++v)
+                            f[v] += l[w] * right[w * n + v];
+                }
+            }
+        }
+        else
+            for (u64 u = 0; u < n; ++u)
+                for (u64 v = 0; v < n; ++v)
+                {
+                    u64* __restrict f = into + (u * n + v) * n;
+                    for (u64 w = 0; w < n; ++w)
+                    {
+                        const u64 *a = mixed + (w * n + v) * n, *b = mixed + size + (u * n + w) * n;
+                        const u64 d = mixed[2 * size + (u * n + v) * n + w];
+                        for (u64 y = 0; y < n; ++y)
+                            f[y] += hash::mix64(a[y] + b[y] + d);
+                    }
+                }
+    }
 };
 
-/// Reads graph g into `out`, with the labels of level 1.
-template<class I>
-void read_graph(const RuleView& rule, const BatchView<I>& batch, u64 g, MemberScratch<I>& scratch, LocalGraph& out)
-{
-    static constexpr SoloGroup k_solo{};
-    static constexpr SoloMemory k_memory{};
-    Scratch<I>& s = scratch.for_rounds(rule, batch, g, 0);
-    const GraphColors<I, SoloGroup, SoloMemory> colors(rule, batch, g, k_solo, k_memory, s);
-    const I first = batch.entity_offsets[g];
-    Structure& graph = out.graph;
-    graph.label.clear();
-    graph.blocks.clear();
-    graph.salt.clear();
-    graph.args.clear();
-    out.there.clear();
-    out.place.clear();
-    out.number.clear();
-    colors.entities(
-        [&](u32 e, u64 color)
-        {
-            out.number.push_back(static_cast<u32>(graph.label.size()));
-            if (color == 0)
-                return;
-            graph.label.push_back(color);
-            out.there.push_back(static_cast<u64>(first) + e);
-        });
-    for (u32 c = 0; c < colors.cells(); ++c)
-    {
-        const Cell<I>& cell = s.cells[c];
-        const u32 arity = rule.arity[cell.relation];
-        const CellArgs<I> of(rule, batch, cell, first);
-        graph.blocks.push_back({arity, cell.tuples, graph.salt.size(), graph.args.size()});
-        out.place.push_back(cell.fixed ? k_nowhere : static_cast<u64>(cell.tuple));
-        for (u32 i = 0; i < cell.tuples; ++i)
-        {
-            graph.salt.push_back(tuple_salt(rule, batch, g, cell, i));
-            for (u32 p = 0; p < arity; ++p)
-                graph.args.push_back(out.number[of.entity(of.args + u64{i} * arity, p)]);
-        }
-    }
-}
-
-/// The constants of level K.
-template<u32 K>
-struct LevelNames
-{
-    static constexpr u64 k_places = K == 2 ? u64{1} << 20 : u64{1} << 26;  // B
-    static constexpr u32 k_pairs = K == 2 ? 1 : 3;
-
-    std::array<u64, usize{1} << k_pairs> equal;
-    std::array<u64, K> fold;
-    u64 level, graph, stable, settled;
-
-    LevelNames()
-    {
-        const std::string k = std::to_string(K);
-        for (u32 code = 0; code < equal.size(); ++code)
-            equal[code] = name_color("equal", k + " " + std::to_string(code));
-        for (u32 j = 0; j < K; ++j)
-            fold[j] = name_color("fold", k + " " + std::to_string(j));
-        level = name_color("level", k);
-        graph = name_color("graph", k);
-        stable = name_color("stable", k);
-        settled = name_color("settled", k);
-    }
-    static const LevelNames& get()
-    {
-        static const LevelNames names;
-        return names;
-    }
-    static u64 read(u64 place) { return hash::mix64(k_golden * (place + k_places)); }
-    static u64 send(u64 place) { return hash::mix64(k_golden * (place + 2 * k_places)); }
-};
-
-/// `f(u, i)` for the K places of a tuple's entities `args`: u the K-tuple that they hold and i their number.
-template<u32 K, class F>
-void each_place(const u32* args, u32 arity, u64 n, const F& f)
-{
-    for (u64 p = 0; p < arity; ++p)
-        for (u64 q = 0; q < arity; ++q)
-        {
-            const u64 u = args[p] * n + args[q], i = p << 8 | q;
-            if constexpr (K == 2)
-                f(u, i);
-            else
-                for (u64 r = 0; r < arity; ++r)
-                    f(u * n + args[r], i << 8 | r);
-        }
-}
-
-/// The colours of the K-tuples of one graph at a time. A pool member keeps one for all its graphs.
-template<u32 K>
-class Tables
+/// An array that a pool member keeps and that grows to what its graphs need, without the values it had.
+template<class T>
+class Buffer
 {
 public:
-    /// Takes the graph up. It has to stay as it is until the next one.
-    void begin(const Structure& graph)
+    /// At least `extent` entries, which are not set.
+    T* of(u64 extent)
     {
-        m_graph = &graph;
-        m_n = graph.label.size();
-        // the extents of the tables of larger graphs do not fit 64 bits
-        if (m_n >= u64{1} << (K == 2 ? 29 : 19))
-            throw std::length_error("mymyr: wl: a graph of " + std::to_string(m_n) + " entities is too large for k=" +
-                                    std::to_string(K));
-        m_size = K == 2 ? m_n * m_n : m_n * m_n * m_n;
-        if (m_size > m_color.size())
+        if (extent > m_extent)
         {
-            m_color.resize(m_size);
-            m_heard.resize(m_size);
-            m_fold.resize(m_size);
-            m_work.resize(K * m_size);
+            m_extent = 0;
+            m_data.reset();
+            m_data = std::make_unique_for_overwrite<T[]>(extent);
+            m_extent = extent;
         }
+        return m_data.get();
     }
-
-    /// The first colours from x[j] = labels[u_j].
-    void start(const u64* labels)
-    {
-        const std::array<u64, 3> read = {hash::mix64(k_golden), hash::mix64(2 * k_golden), hash::mix64(3 * k_golden)};
-        u64* c = m_color.data();
-        for (u64 u = 0; u < m_n; ++u)
-            for (u64 v = 0; v < m_n; ++v)
-            {
-                const u64 sum = hash::mix64(labels[u] ^ read[0]) + hash::mix64(labels[v] ^ read[1]);
-                if constexpr (K == 2)
-                    *c++ = hash::mix64(m_names.equal[u == v] + sum);
-                else
-                    for (u64 x = 0; x < m_n; ++x)
-                        *c++ = hash::mix64(m_names.equal[equal(u, v, x)] + sum + hash::mix64(labels[x] ^ read[2]));
-            }
-    }
-
-    /// The first colours of level 3 from x[j] = the colours of the pairs (1, 2), (1, 3) and (2, 3) of the entities.
-    void start_pairs(const u64* pairs)
-        requires(K == 3)
-    {
-        const std::array<u64, 3> read = {hash::mix64(k_golden), hash::mix64(2 * k_golden), hash::mix64(3 * k_golden)};
-        u64* c = m_color.data();
-        for (u64 u = 0; u < m_n; ++u)
-            for (u64 v = 0; v < m_n; ++v)
-            {
-                const u64 uv = hash::mix64(pairs[u * m_n + v] ^ read[0]);
-                for (u64 x = 0; x < m_n; ++x)
-                    *c++ = hash::mix64(m_names.equal[equal(u, v, x)] + uv + hash::mix64(pairs[u * m_n + x] ^ read[1]) +
-                                       hash::mix64(pairs[v * m_n + x] ^ read[2]));
-            }
-    }
-
-    /// The colours of the graph's tuples over the present colours: `report(block, i, color)` for the i-th of a block.
-    template<class Report>
-    void tuples(const Report& report) const
-    {
-        const Structure& graph = *m_graph;
-        for (usize b = 0; b < graph.blocks.size(); ++b)
-        {
-            const Structure::Block& block = graph.blocks[b];
-            for (u32 i = 0; i < block.tuples; ++i)
-                report(b, i, tuple(block, i));
-        }
-    }
-
-    /// One round.
-    void step()
-    {
-        const Structure& graph = *m_graph;
-        std::fill_n(m_heard.data(), m_size, u64{0});
-        for (const Structure::Block& block : graph.blocks)
-            for (u32 i = 0; i < block.tuples; ++i)
-            {
-                const u64 color = tuple(block, i);
-                each_place<K>(graph.args.data() + block.arg + u64{i} * block.arity, block.arity, m_n,
-                              [&](u64 u, u64 place) { m_heard[u] += hash::mix64(color + m_names.send(place)); });
-            }
-        std::fill_n(m_fold.data(), m_size, u64{0});
-        fold();
-        for (u64 u = 0; u < m_size; ++u)
-            m_color[u] = hash::mix64(hash::mix64(m_color[u] * k_carry + m_heard[u]) * k_carry + m_fold[u]);
-    }
-
-    /// The colour of the graph over the present colours.
-    [[nodiscard]] u64 graph(const RuleView& rule) const
-    {
-        u64 sum = m_names.graph;
-        for (u64 u = 0; u < m_size; ++u)
-            sum += hash::mix64(m_color[u] + rule.node);
-        for (const Structure::Block& block : m_graph->blocks)
-            if (block.arity == 0)
-                for (u32 i = 0; i < block.tuples; ++i)
-                    sum += hash::mix64(hash::mix64(m_graph->salt[block.salt + i]) + rule.tuple);
-        return hash::mix64(sum);
-    }
-
-    /// The number of different colours of the K-tuples.
-    [[nodiscard]] u64 distinct()
-    {
-        const u64 slots = 2 * m_size;
-        std::fill_n(m_work.data(), slots, u64{0});
-        u64 count = 0;
-        for (u64 u = 0; u < m_size; ++u)
-            count += enter(m_color[u], slots);
-        return count;
-    }
-
-    /// Refines until a round gives no more colours, which it still takes.
-    void run()
-    {
-        for (u64 classes = distinct();;)
-        {
-            step();
-            const u64 now = distinct();
-            if (now == classes)
-                return;
-            classes = now;
-        }
-    }
-
-    /// The present colour of (e, .., e).
-    [[nodiscard]] u64 diagonal(u64 e) const { return m_color[K == 2 ? e * m_n + e : (e * m_n + e) * m_n + e]; }
-    [[nodiscard]] std::span<u64> colors() { return {m_color.data(), m_size}; }
 
 private:
-    static u32 equal(u64 u, u64 v, u64 x) { return u32{u == v} << 2 | u32{u == x} << 1 | u32{v == x}; }
+    std::unique_ptr<T[]> m_data;
+    u64 m_extent = 0;
+};
 
-    [[nodiscard]] u64 tuple(const Structure::Block& block, u32 i) const
+/// The scratch of the levels 2 and 3 of one pool member.
+class TupleMember
+{
+public:
+    /// Takes up graph g, of which the scratch of level 1 has the colours of the entities and lists `cells` cells:
+    /// numbers the entities that are there and labels them with color(..) of theirs.
+    template<class I, class Color>
+    [[nodiscard]] TupleGraph<I> take(const BatchView<I>& batch, u64 g, const Scratch<I>& below, u32 cells,
+                                     const Color& color)
     {
-        u64 sum = m_graph->salt[block.salt + i] + m_names.level;
-        each_place<K>(m_graph->args.data() + block.arg + u64{i} * block.arity, block.arity, m_n,
-                      [&](u64 u, u64 place) { sum += hash::mix64(m_color[u] ^ m_names.read(place)); });
-        return hash::mix64(sum);
+        const u32 range = static_cast<u32>(batch.entity_offsets[g + 1] - batch.entity_offsets[g]);
+        u32* number = m_number.of(range);
+        u64* label = m_label.of(range);
+        const u32 n = number_entities(k_solo, range, below.color, color, number, label);
+        return {g, below.cells, cells, n, number, label};
     }
 
-    /// Enters a colour into the open-addressing table of `slots` slots in m_work; 1 if it was not there. The colour 0
-    /// marks a free slot.
-    u64 enter(u64 color, u64 slots)
+    /// The scratch of the graph for the steps up to the variant of level k.
+    template<class I>
+    [[nodiscard]] TupleScratch& scratch(const RuleView& rule, const TupleGraph<I>& graph, u32 k, Variant variant)
     {
-        u64* table = m_work.data();
-        u64 at = static_cast<u64>((static_cast<u128>(color) * slots) >> 64);
-        while (table[at] != 0)
+        const u64 n = graph.entities, size = tuples_of(k, n);
+        m_scratch.color = m_color.of(size);
+        m_scratch.heard = m_heard.of(size);
+        m_scratch.work = m_work.of(work_extent(k, variant, n));
+        m_scratch.member = m_members.of(size);
+        if (k == 3)
+            m_scratch.pairs = m_pairs.of(n * n);
+        if (rule.set)
         {
-            if (table[at] == color)
-                return 0;
-            at = at + 1 == slots ? 0 : at + 1;
-        }
-        table[at] = color;
-        return 1;
-    }
-
-    void fold()
-        requires(K == 2)
-    {
-        const u64 n = m_n;
-        u64 *left = m_work.data(), *right = left + m_size, *out = m_fold.data();
-        for (u64 u = 0; u < m_size; ++u)
-        {
-            left[u] = hash::mix64(m_color[u] ^ m_names.fold[0]);
-            right[u] = hash::mix64(m_color[u] ^ m_names.fold[1]);
-        }
-        for (u64 lo = 0; lo < n; lo += k_fold_block)
-        {
-            const u64 hi = std::min(n, lo + k_fold_block);
-            for (u64 u = 0; u < n; ++u)
+            u64 largest = 0;
+            for (u32 c = 0; c < graph.cells; ++c)
+                largest = std::max<u64>(largest, graph.cell[c].tuples);
+            m_scratch.message = m_message.of(largest);
+            if (2 * largest > m_scratch.slots)
             {
-                const u64* l = left + u * n;
-                u64* __restrict f = out + u * n;
-                u64 w = lo;
-                for (; w + 4 <= hi; w += 4)
-                {
-                    const u64 *r0 = right + w * n, *r1 = r0 + n, *r2 = r1 + n, *r3 = r2 + n;
-                    const u64 l0 = l[w], l1 = l[w + 1], l2 = l[w + 2], l3 = l[w + 3];
-                    for (u64 v = 0; v < n; ++v)
-                        f[v] += l0 * r0[v] + l1 * r1[v] + l2 * r2[v] + l3 * r3[v];
-                }
-                for (; w < hi; ++w)
-                    for (u64 v = 0; v < n; ++v)
-                        f[v] += l[w] * right[w * n + v];
+                m_scratch.slot = m_slot.of(2 * largest);
+                m_scratch.slots = 2 * largest;
+                m_scratch.epoch = 1;
+                std::fill_n(m_scratch.slot, m_scratch.slots, u64{0});
             }
+            m_fold.slot = m_line.of(2 * n);
         }
+        return m_scratch;
     }
+    [[nodiscard]] const HostFold& fold() const { return m_fold; }
 
-    void fold()
-        requires(K == 3)
-    {
-        const u64 n = m_n;
-        std::array<u64*, 3> x;
-        for (u32 j = 0; j < 3; ++j)
-        {
-            x[j] = m_work.data() + j * m_size;
-            for (u64 u = 0; u < m_size; ++u)
-                x[j][u] = hash::mix64(m_color[u] ^ m_names.fold[j]);
-        }
-        for (u64 u = 0; u < n; ++u)
-            for (u64 v = 0; v < n; ++v)
-            {
-                u64* __restrict f = m_fold.data() + (u * n + v) * n;
-                for (u64 w = 0; w < n; ++w)
-                {
-                    const u64 *a = x[0] + (w * n + v) * n, *b = x[1] + (u * n + w) * n;
-                    const u64 d = x[2][(u * n + v) * n + w];
-                    for (u64 y = 0; y < n; ++y)
-                        f[y] += hash::mix64(a[y] + b[y] + d);
-                }
-            }
-    }
-
-    const LevelNames<K>& m_names = LevelNames<K>::get();
-    const Structure* m_graph = nullptr;
-    u64 m_n = 0, m_size = 0;
-    std::vector<u64> m_color, m_heard, m_fold, m_work;
+private:
+    Buffer<u32> m_number, m_members;
+    Buffer<u64> m_label, m_color, m_heard, m_work, m_pairs, m_message, m_slot, m_line;
+    TupleScratch m_scratch;
+    HostFold m_fold;
 };
 
 /// The most entities of a graph that level k refines.
@@ -424,218 +237,136 @@ void each_member(const Rule& rule, const BatchArrays& batch, ThreadPool& pool, u
     graphs.check();
 }
 
-template<u32 K>
-void refine_level(const Rule& rule, const BatchArrays& batch, ThreadPool& pool, u32 rounds, u64 max_entities,
-                  const Outputs& out)
-{
-    const u64 limit = entity_limit(K, max_entities);
-    each_member(rule, batch, pool, K,
-                [&]<class I>(const BatchView<I>& view, MemberScratch<I>& scratch, Graphs& graphs)
-                {
-                    LocalGraph local;
-                    Tables<K> tables;
-                    graphs.each(
-                        [&](u64 g)
-                        {
-                            read_graph(rule.view(), view, g, scratch, local);
-                            const u64 n = local.there.size();
-                            if (!graphs.takes(g, K, n, limit))
-                                return;
-                            tables.begin(local.graph);
-                            tables.start(local.graph.label.data());
-                            for (u64 round = 0;; ++round)
-                            {
-                                if (out.graph)
-                                    out.graph[round * out.graphs + g] = tables.graph(rule.view());
-                                if (out.entity)
-                                    for (u64 e = 0; e < n; ++e)
-                                        out.entity[round * out.entities + local.there[e]] = tables.diagonal(e);
-                                if (out.tuple)
-                                    tables.tuples(
-                                        [&](usize block, u32 i, u64 color)
-                                        {
-                                            if (local.place[block] != k_nowhere)
-                                                out.tuple[round * out.tuples + local.place[block] + i] = color;
-                                        });
-                                if (round == rounds)
-                                    break;
-                                tables.step();
-                            }
-                        });
-                });
-}
-
-/// The stable colours of one graph from level to level: those of the level below in the outputs and in `entity`.
-struct StableColors
-{
-    const Outputs& out;
-    u64 g;
-    u64 first;  // the graph's first entity
-    std::vector<u64>& entity;
-
-    u64 color = 0;
-    bool settled = false;
-
-    void graph(u64 stable, i32, bool all_differ)
-    {
-        color = stable;
-        settled = all_differ;
-        write();
-    }
-    void entity_color(u64 e, u64 c)
-    {
-        entity[e - first] = c;
-        if (out.entity)
-            out.entity[e] = c;
-    }
-    void write() const
-    {
-        if (out.graph)
-            out.graph[g] = color;
-    }
-};
-
-/// The sink of stable_graph for level 1.
-struct FirstLevel
-{
-    StableColors& colors;
-
-    void graph(u64 color, i32 round, bool settled) const { colors.graph(color, round, settled); }
-    void entity(u64 e, u64 color) const { colors.entity_color(e, color); }
-    void tuple(u64 t, u64 color) const { colors.out.tuple[t] = color; }
-};
-
-/// The stable colours of level K from those of the level below, for a graph that is not settled there. `below` are the
-/// entities' colours for K = 2 and the pairs' for K = 3, and `pairs` is where level 2 leaves those of the pairs.
-template<u32 K>
-void stable_level(const RuleView& rule, const LocalGraph& local, Tables<K>& tables, const u64* below,
-                  std::vector<u64>* pairs, StableColors& colors)
-{
-    const LevelNames<K>& names = LevelNames<K>::get();
-    tables.begin(local.graph);
-    if constexpr (K == 2)
-        tables.start(below);
-    else
-        tables.start_pairs(below);
-    tables.run();
-    const u64 stable = colors.color = hash::mix64(tables.graph(rule) * k_carry + names.stable);
-    colors.write();
-    const auto own = [&](u64 color) { return hash::mix64(stable * k_carry + color); };
-    const u64 n = local.there.size();
-    std::vector<u64>& seen = colors.entity;
-    seen.resize(n);
-    for (u64 e = 0; e < n; ++e)
-    {
-        seen[e] = own(tables.diagonal(e));
-        if (colors.out.entity)
-            colors.out.entity[local.there[e]] = seen[e];
-    }
-    if (colors.out.tuple)
-        tables.tuples(
-            [&](usize block, u32 i, u64 color)
-            {
-                if (local.place[block] != k_nowhere)
-                    colors.out.tuple[local.place[block] + i] = own(color);
-            });
-    if (pairs)
-    {
-        pairs->resize(tables.colors().size());
-        std::ranges::transform(tables.colors(), pairs->begin(), own);
-    }
-    std::ranges::sort(seen);
-    colors.settled = std::ranges::adjacent_find(seen) == seen.end();
-}
-
-/// The colours of a level above one where the graph is settled.
-template<class I>
-void rename_level(const RuleView& rule, const BatchView<I>& batch, u64 g, u64 settled, StableColors& colors)
-{
-    const Outputs& out = colors.out;
-    colors.color = hash::mix64(colors.color * k_carry + settled);
-    colors.write();
-    const auto rename = [&](u64* c, u64 begin, u64 end)
-    {
-        for (u64 i = begin; i < end; ++i)
-            if (c[i] != 0)
-                c[i] = hash::mix64(colors.color * k_carry + c[i]);
-    };
-    if (out.entity)
-        rename(out.entity, static_cast<u64>(batch.entity_offsets[g]), static_cast<u64>(batch.entity_offsets[g + 1]));
-    if (out.tuple)
-        for (u32 r = 0; r < batch.relations; ++r)
-            if ((rule.flags[r] & k_relation_used) != 0)
-            {
-                const u64 s = batch.segment(g, r);
-                rename(out.tuple, static_cast<u64>(batch.relation_offsets[s]),
-                       static_cast<u64>(batch.relation_offsets[s + 1]));
-            }
-}
-
-u64 settled_name(u32 k) { return k == 2 ? LevelNames<2>::get().settled : LevelNames<3>::get().settled; }
 }  // namespace
 
 namespace host
 {
-void refine_tuples(const Rule& rule, const BatchArrays& batch, ThreadPool& pool, u32 k, u32 rounds, u64 max_entities,
-                   const Outputs& out)
+void refine_level(const Rule& rule, const BatchArrays& batch, ThreadPool& pool, u32 k, Variant variant, u32 rounds,
+                  u64 max_entities, const Outputs& out)
 {
-    if (k == 2)
-        refine_level<2>(rule, batch, pool, rounds, max_entities, out);
-    else
-        refine_level<3>(rule, batch, pool, rounds, max_entities, out);
-}
-
-void stable_tuples(const Rule& rule, const BatchArrays& batch, ThreadPool& pool, u32 k, u64 max_entities,
-                   std::span<const u8> asked, const Outputs& out)
-{
+    const u64 limit = entity_limit(k, max_entities);
     each_member(rule, batch, pool, k,
                 [&]<class I>(const BatchView<I>& view, MemberScratch<I>& scratch, Graphs& graphs)
                 {
                     const RuleView& r = rule.view();
-                    LocalGraph local;
-                    Tables<2> second;
-                    Tables<3> third;
-                    std::vector<u64> entity, labels, pairs;
+                    TupleMember member;
+                    graphs.each(
+                        [&](u64 g)
+                        {
+                            Scratch<I>& below = scratch.for_rounds(r, view, g, 0);
+                            const GraphColors<I, SoloGroup, SoloMemory> labels(r, view, g, k_solo, k_memory, below);
+                            const TupleGraph<I> graph =
+                                member.take(view, g, below, labels.cells(), [](u64 color) { return color; });
+                            if (!graphs.takes(g, k, graph.entities, limit))
+                                return;
+                            TupleScratch& own = member.scratch(r, graph, k, variant);
+                            RowSink sink{out, g};
+                            if (k == 2)
+                                refine_tuples<2>(r, view, graph, variant, rounds, out.tuple != nullptr, k_solo,
+                                                 k_memory, member.fold(), own, sink);
+                            else
+                                refine_tuples<3>(r, view, graph, variant, rounds, out.tuple != nullptr, k_solo,
+                                                 k_memory, member.fold(), own, sink);
+                        });
+                });
+}
+
+u32 stable_level(const Rule& rule, const BatchArrays& batch, ThreadPool& pool, u32 k, Variant variant, u32 max_rounds,
+                 u64 max_entities, std::span<const u8> asked, const Outputs& out)
+{
+    const u32 step = step_of(k, variant);
+    const bool tuples = out.tuple != nullptr;
+    std::atomic<u32> status = 0;
+    each_member(rule, batch, pool, k,
+                [&]<class I>(const BatchView<I>& view, MemberScratch<I>& scratch, Graphs& graphs)
+                {
+                    const RuleView& r = rule.view();
+                    TupleMember member;
                     graphs.each(
                         [&](u64 g)
                         {
                             if (!asked.empty() && asked[g] == 0)
                                 return;
-                            const u64 first = static_cast<u64>(view.entity_offsets[g]);
-                            entity.resize(static_cast<usize>(view.entity_offsets[g + 1]) - first);
-                            StableColors colors{out, g, first, entity};
-                            FirstLevel sink{colors};
-                            stable_graph(r, view, g, ~u32{0}, out.tuple != nullptr, SoloGroup{}, SoloMemory{},
-                                         scratch.for_stable(r, view, g, ~u32{0}), sink);
-                            if (!colors.settled)
+                            StableSink sink{out, g};
+                            Scratch<I>& below = scratch.for_stable(r, view, g, max_rounds);
+                            const StableResult first =
+                                stable_graph(r, view, g, step, max_rounds, tuples, k_solo, k_memory, below, sink);
+                            Outcome outcome = first.outcome;
+                            if (outcome == Outcome::Open)
                             {
-                                read_graph(r, view, g, scratch, local);
-                                const u64 n = local.there.size();
+                                const TupleGraph<I> graph =
+                                    member.take(view, g, below, first.cells, [&](u64 color)
+                                                { return hash::mix64(first.color * k_carry + color); });
+                                const u64 n = graph.entities;
                                 if (!graphs.takes(g, 2, n, entity_limit(2, max_entities)))
                                     return;
-                                labels.resize(n);
-                                for (u64 e = 0; e < n; ++e)
-                                    labels[e] = entity[local.there[e] - first];
-                                stable_level(r, local, second, labels.data(), k == 3 ? &pairs : nullptr, colors);
+                                // a graph too large for level 3 may still be settled at level 2
+                                const bool triples = k == 3 && n <= entity_limit(3, max_entities);
+                                TupleScratch& own =
+                                    member.scratch(r, graph, triples ? 3 : 2, k == 3 ? Variant::Folklore : variant);
+                                outcome = triples ? stable_tuples<3>(r, view, graph, step, max_rounds, tuples, k_solo,
+                                                                     k_memory, member.fold(), own, sink)
+                                                  : stable_tuples<2>(r, view, graph, step, max_rounds, tuples, k_solo,
+                                                                     k_memory, member.fold(), own, sink);
+                                if (outcome == Outcome::Open)
+                                    (void)graphs.takes(g, 3, n, entity_limit(3, max_entities));
                             }
-                            else
-                                rename_level(r, view, g, settled_name(2), colors);
-                            if (k == 2)
-                                return;
-                            if (colors.settled)
-                                rename_level(r, view, g, settled_name(3), colors);
-                            else if (graphs.takes(g, 3, local.there.size(), entity_limit(3, max_entities)))
-                                stable_level(r, local, third, pairs.data(), nullptr, colors);
+                            if (outcome == Outcome::Cut)
+                                status.fetch_or(k_cut_rounds, std::memory_order_relaxed);
                         });
                 });
+    return status.load();
 }
 }  // namespace host
 
-// ------------------------------------------------------------------------------------------------ one graph up to
-// names
+// ------------------------------------------------------------------------------------------ one graph up to names
 
 namespace
 {
+/// One graph apart from its batch, and where its entities and tuples are in it.
+struct LocalGraph
+{
+    Structure graph;
+    std::vector<u64> there;  // [n] the entity of the batch
+    std::vector<u64> place;  // per block: its first tuple in the batch, k_nowhere for the tuples of a static block
+};
+
+/// Graph g with the labels of level 1.
+template<class I>
+LocalGraph read_graph(const RuleView& rule, const BatchView<I>& batch, u64 g)
+{
+    MemberScratch<I> scratch(rule, batch);
+    Scratch<I>& s = scratch.for_rounds(rule, batch, g, 0);
+    const GraphColors<I, SoloGroup, SoloMemory> colors(rule, batch, g, k_solo, k_memory, s);
+    LocalGraph out;
+    Structure& graph = out.graph;
+    std::vector<u32> number;
+    colors.entities(
+        [&](u32 e, u64 color)
+        {
+            number.push_back(static_cast<u32>(graph.label.size()));
+            if (color == 0)
+                return;
+            graph.label.push_back(color);
+            out.there.push_back(static_cast<u64>(batch.entity_offsets[g]) + e);
+        });
+    for (u32 c = 0; c < colors.cells(); ++c)
+    {
+        const Cell<I>& cell = s.cells[c];
+        const u32 arity = rule.arity[cell.relation];
+        const CellArgs<I> of(rule, batch, batch.first_entity(g), cell);
+        graph.blocks.push_back({arity, cell.tuples, graph.salt.size(), graph.args.size()});
+        out.place.push_back(cell.fixed ? k_nowhere : static_cast<u64>(cell.tuple));
+        for (u32 i = 0; i < cell.tuples; ++i)
+        {
+            graph.salt.push_back(tuple_salt(rule, batch, g, cell, i));
+            for (u32 p = 0; p < arity; ++p)
+                graph.args.push_back(number[of.entity(of.args + u64{i} * arity, p)]);
+        }
+    }
+    return out;
+}
+
 /// The mark of an asked entity or tuple, and of an entity that same_graph takes apart from those of its colour.
 u64 mark() { return name_color("part", "mark"); }
 
@@ -870,9 +601,7 @@ Structure structure_of(const Rule& rule, const BatchArrays& batch, Item item)
         batch,
         [&]<class I>(const BatchView<I>& view)
         {
-            MemberScratch<I> scratch(rule.view(), view);
-            LocalGraph local;
-            read_graph(rule.view(), view, item.graph, scratch, local);
+            LocalGraph local = read_graph(rule.view(), view, item.graph);
             if (item.kind == Item::Kind::Entity)
             {
                 const auto at = std::ranges::find(local.there, item.node);

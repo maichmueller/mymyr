@@ -1,23 +1,27 @@
 // The Weisfeiler-Leman hierarchy of encoded batches. The reference is refinement with a dictionary: a colour is an id
 // of its whole content (the relation, the value and the colours of a tuple's places; a k-tuple's colour, the multiset
-// or set of what it hears, and what its neighbours hold), so two nodes share an id exactly when the refinement cannot
-// tell them apart. The 64-bit colours must give the same classes for every option of the encoder, in both layouts and
-// index types, with shared statics and for several lanes per graph.
+// or set of what it hears, and what the k-tuples that differ from it in one place hold), so two nodes share an id
+// exactly when the refinement cannot tell them apart. The 64-bit colours must give the same classes for every option of
+// the encoder, in both layouts and index types, with shared statics and for several lanes per graph.
 
 #include "matrix.hpp"
 
 #include "mymyr/encoding/detail/lanes.hpp"
 #include "mymyr/encoding/schema.hpp"
 #include "mymyr/encoding/spec.hpp"
-#include "mymyr/encoding/wl.hpp"
+#include "mymyr/encoding/wl_tuples.hpp"
 #include "mymyr/frontend/domain.hpp"
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <atomic>
 #include <barrier>
 #include <functional>
 #include <map>
+#include <memory>
+#include <numeric>
+#include <random>
 #include <set>
 #include <thread>
 
@@ -28,6 +32,13 @@ namespace em = mymyr::test::encoding_matrix;
 namespace
 {
 using Words = std::vector<u64>;
+using wl::Neighbors;
+using wl::Variant;
+
+/// The steps of the stable colours in order.
+constexpr std::array<std::pair<u32, Variant>, wl::k_steps> k_all_steps = {
+    {{1, Variant::Folklore}, {2, Variant::Oblivious}, {2, Variant::Folklore}, {3, Variant::Oblivious},
+     {3, Variant::Folklore}}};
 
 std::vector<i64> ints(const rl::ArrayBundle& bundle, const char* name)
 {
@@ -163,14 +174,15 @@ struct Rows
 class Exact
 {
 public:
-    Exact(const Model& model, const EncodingSchema& schema, const wl::Options& options) : m(model)
+    Exact(const Model& model, const EncodingSchema& schema, const wl::Options& options, Variant variant)
+        : m(model), m_variant(variant)
     {
         for (const Relation& r : schema.relations())
         {
             const bool lane = std::ranges::contains(options.ignore, "lane:" + std::string(to_string(r.lane)));
             m_used.push_back(!lane && !std::ranges::contains(options.ignore, r.name));
         }
-        m_set = options.neighbors == wl::Neighbors::Set;
+        m_set = options.neighbors == Neighbors::Set;
         const bool history = !std::ranges::contains(options.ignore, std::string("lane:history"));
         const bool dt = !std::ranges::contains(options.ignore, std::string("history_dt"));
         // objects, steps and states are there by themselves, the other entities with a tuple of theirs
@@ -319,7 +331,8 @@ private:
                      content.insert(content.end(), {color, q});
                  if (k > 1)
                  {
-                     std::vector<Words> fold;
+                     // folklore: for every w the k colours together; oblivious: for every place the colours alone
+                     std::vector<std::vector<Words>> folds(m_variant == Variant::Folklore ? 1 : k);
                      for (u64 w = 0; w < n; ++w)
                      {
                          Words seen;
@@ -328,12 +341,21 @@ private:
                              Words v = u;
                              v[j] = w;
                              seen.push_back(g.color[index(v, n)]);
+                             if (m_variant == Variant::Oblivious)
+                                 folds[j].push_back({seen.back()});
                          }
-                         fold.push_back(seen);
+                         if (m_variant == Variant::Folklore)
+                             folds[0].push_back(seen);
                      }
-                     std::ranges::sort(fold);
-                     for (const Words& seen : fold)
-                         content.insert(content.end(), seen.begin(), seen.end());
+                     for (std::vector<Words>& fold : folds)
+                     {
+                         std::ranges::sort(fold);
+                         if (m_set)
+                             fold.erase(std::ranges::unique(fold).begin(), fold.end());
+                         content.push_back(fold.size());
+                         for (const Words& seen : fold)
+                             content.insert(content.end(), seen.begin(), seen.end());
+                     }
                  }
                  next.push_back(id(content));
              });
@@ -368,6 +390,7 @@ private:
     }
 
     const Model& m;
+    Variant m_variant;
     bool m_set = false;
     std::vector<bool> m_used, m_there;
     Words m_label;
@@ -387,12 +410,12 @@ bool same_classes(std::span<const u64> a, std::span<const u64> b)
 }
 
 Rows refine(const wl::Rule& rule, const wl::BatchArrays& batch, ThreadPool& pool, u32 k, u32 rounds,
-            const wl::Limits& limits = {})
+            const wl::Limits& limits = {}, Variant variant = Variant::Folklore)
 {
     // what the call leaves unwritten would stay 7
     Words graph((rounds + 1) * batch.graph_extent, 7), entity((rounds + 1) * batch.entities, 7),
         tuple((rounds + 1) * batch.tuples, 7);
-    wl::refine(rule, batch, pool, k, rounds, limits, graph.data(), entity.data(), tuple.data());
+    EXPECT_EQ(wl::refine(rule, batch, pool, k, variant, rounds, limits, graph.data(), entity.data(), tuple.data()), 0u);
     Rows out;
     const auto cut = [&](const Words& all, u64 extent)
     {
@@ -412,20 +435,26 @@ struct Stable
 {
     Words graph, entity, tuple;
     std::vector<i32> round;
+    u32 status = 0;
+    std::vector<u8> settled = {};
     bool operator==(const Stable&) const = default;
 };
 
 Stable stable(const wl::Rule& rule, const wl::BatchArrays& batch, ThreadPool& pool, u32 k,
-              const wl::Limits& limits = {}, std::span<const u8> graphs = {})
+              const wl::Limits& limits = {}, std::span<const u8> graphs = {}, Variant variant = Variant::Folklore)
 {
     Stable out{Words(batch.graph_extent, 7), Words(batch.entities, 7), Words(batch.tuples, 7),
-               std::vector<i32>(k == 1 ? batch.graph_extent : 0, 7)};
-    wl::stable(rule, batch, pool, k, limits, graphs, out.graph.data(), out.entity.data(), out.tuple.data(),
-               k == 1 ? out.round.data() : nullptr);
+               std::vector<i32>(batch.graph_extent, 7), 0, std::vector<u8>(batch.graph_extent, 7)};
+    out.status = wl::stable(rule, batch, pool, k, variant, limits, graphs, out.graph.data(), out.entity.data(),
+                            out.tuple.data(), out.round.data(), out.settled.data());
     return out;
 }
+Stable stable(const wl::Rule& rule, const wl::BatchArrays& batch, ThreadPool& pool, u32 k, Variant variant)
+{
+    return stable(rule, batch, pool, k, {}, {}, variant);
+}
 
-wl::Options ignoring(std::vector<std::string> names, wl::Neighbors neighbors = wl::Neighbors::Multiset)
+wl::Options ignoring(std::vector<std::string> names, Neighbors neighbors = Neighbors::Multiset)
 {
     return {std::move(names), neighbors};
 }
@@ -491,18 +520,102 @@ TEST(Wl, TheHashIsVersionOne)
     EXPECT_EQ(second.entity, (std::vector<Words>{{0xf45d96e52205f81c, 0xf45d96e52205f81c},
                                                  {0x95707265cec131ad, 0x73321e2b31a4324e}}));
     EXPECT_EQ(second.tuple, (std::vector<Words>{{0x410c1e1c45298b52}, {0x0cdad97b7b2362e5}}));
-    EXPECT_EQ(stable(*one.rule, one.batch, pool, 1),
-              (Stable{{0xbe624de0fabce9b7}, {0x0e375b3b65046df7, 0xac8986f685db93b2}, {0x2fd7378f622e416b}, {1}}));
-    EXPECT_EQ(stable(*one.rule, one.batch, pool, 2),
-              (Stable{{0xd66e03c4f8378681}, {0x82d6a025565156ba, 0x886de2f62a1f1379}, {0xbfeba223527a3cba}, {}}));
-    EXPECT_EQ(stable(*one.rule, one.batch, pool, 3),
-              (Stable{{0x2de3c30d71d08d04}, {0xefc1249c3e583f2d, 0x9ac0380dc4a2955d}, {0x0820eec9535bef83}, {}}));
+    // two entities that level 1 tells apart: the steps above only rename them
+    const auto steps_of = [&](const OnGraph& on, Neighbors neighbors, bool settled, std::vector<Stable> expected)
+    {
+        const auto rule = wl::Rule::create(on.encoder->schema(), ignoring({}, neighbors));
+        for (usize step = 0; step < expected.size(); ++step)
+        {
+            expected[step].settled = {settled ? u8{1} : u8{0}};
+            EXPECT_EQ(stable(*rule, on.batch, pool, k_all_steps[step].first, k_all_steps[step].second), expected[step])
+                << to_string(neighbors) << " step " << step;
+        }
+    };
+    for (const auto neighbors : {Neighbors::Multiset, Neighbors::Set})
+        steps_of(one, neighbors, true,
+                 {{{0xbe624de0fabce9b7}, {0x0e375b3b65046df7, 0xac8986f685db93b2}, {0x2fd7378f622e416b}, {1}},
+                  {{0x824ac9663a4ef495}, {0x11f81437ddc9aa6d, 0x6937fae16785e234}, {0x395c0d48b0139b2f}, {0}},
+                  {{0x5a0ccae5bb4b62bf}, {0x42fc6fc87def9cb1, 0x42ee51d9d1a1cf05}, {0x9e9d2b954af59e66}, {0}},
+                  {{0x2935aeb7a6ab0dd1}, {0x634337cc9c958147, 0x58b2d1c18c3fdf1a}, {0x83921b90a8a445be}, {0}},
+                  {{0x5b5bf7242765f3b0}, {0x10f99b0582de2f5b, 0xd8ae17623e390c2a}, {0x858ec39ff885fc37}, {0}}});
     // two entities that no level tells apart
     const OnGraph loop("(on a b) (on b a)");
-    EXPECT_EQ(stable(*loop.rule, loop.batch, pool, 2),
-              (Stable{{0x10708d0716958b43}, Words(2, 0x5642c615f2277666), Words(2, 0xc1ce62b238651809), {}}));
-    EXPECT_EQ(stable(*loop.rule, loop.batch, pool, 3),
-              (Stable{{0xff406c297fa795d5}, Words(2, 0x54d95d8a9d8d7b61), Words(2, 0x6eca3cca91b5d8ea), {}}));
+    for (const auto neighbors : {Neighbors::Multiset, Neighbors::Set})
+        steps_of(loop, neighbors, false,
+                 {{{0xb769c5c938a28838}, Words(2, 0x7fd16a3e7fa68187), Words(2, 0x20ec116588de6a83), {0}},
+                  {{0x498a431c20c9138b}, Words(2, 0x7229aef0c173d71f), Words(2, 0x3479687ddee4b0b7), {0}},
+                  {{0x28595781c902d8e2}, Words(2, 0x3360553918481483), Words(2, 0x7926d9b982b3e494), {0}},
+                  {{0x91c5778acef5bd41}, Words(2, 0x42c5c96c59a14fc6), Words(2, 0xa1e060e9faee1272), {0}},
+                  {{0x0d25d877c5966337}, Words(2, 0x343cfb76550e814a), Words(2, 0xbb5ce25c4f6bee8e), {0}}});
+    // two entities alike, whose messages count twice in a multiset and once in a set
+    const OnGraph fork("(on a b) (on a c)", "a b c");
+    const auto two = [](u64 graph, u64 a, u64 b, u64 t, i32 round)
+    { return Stable{{graph}, {a, b, b}, {t, t}, {round}}; };
+    steps_of(fork, Neighbors::Multiset, false,
+             {two(0x8573fd8c2482fce8, 0x8d47670b68814e9e, 0x078e07622a584b8f, 0x5c152989f839f675, 1),
+              two(0xb96b44b31e1c8abf, 0x76a88643144f5ddb, 0x912e46101bcf3120, 0xa514ff9ec559e550, 0),
+              two(0x7a54806948734a00, 0x1d79896921cf6b68, 0xf8e738c78a303bfa, 0x69847eb41f691843, 0),
+              two(0x33371a18c351dd1e, 0xe705482d3233ac45, 0x51f0b8a3875ffbfd, 0x152fde287dc35eae, 0),
+              two(0xbfbdb7811f76162e, 0x8c955e7f846a0cc2, 0x0e5bc210ee90b749, 0x4e67dcbcc21e38f1, 0)});
+    steps_of(fork, Neighbors::Set, false,
+             {two(0x48e88daea14f0017, 0xc3bca12344711afd, 0x0083785ce1d42a16, 0xc81fdca477eeabd3, 1),
+              two(0xf9a8781af5c88d4b, 0x36b4b43d48f9074c, 0xd9ee339de0278b2a, 0x34c3f4a66ad422ab, 0),
+              two(0x26d830dc4402ca4d, 0x3ad90cc9b72d087a, 0x934809155fc28482, 0x21306f07f58a4388, 0),
+              two(0xaae20f1348e398bd, 0xdbf43b14a46ee797, 0x9d994abcf08118eb, 0x8e32e830c6d0caf3, 0),
+              two(0xdf9bb6f0b4fa2233, 0x31074d67ca05a6c1, 0x0a69f26155b639e1, 0x44f5d9218fc5693d, 0)});
+}
+
+TEST(WlTuples, TheRoundsOfTheHashAreVersionOne)
+{
+    ThreadPool pool(1);
+    // the second row; the first one has the labels in both variants and for both kinds of neighbours
+    const auto expect = [&](const OnGraph& on, Neighbors neighbors, u32 k, Variant variant, const Stable& row)
+    {
+        const auto rule = wl::Rule::create(on.encoder->schema(), ignoring({}, neighbors));
+        const Rows got = refine(*rule, on.batch, pool, k, 1, {}, variant);
+        EXPECT_EQ(got.graph[1], row.graph) << k << " " << to_string(variant) << " " << to_string(neighbors);
+        EXPECT_EQ(got.entity[1], row.entity) << k << " " << to_string(variant) << " " << to_string(neighbors);
+        EXPECT_EQ(got.tuple[1], row.tuple) << k << " " << to_string(variant) << " " << to_string(neighbors);
+    };
+    const OnGraph one("(on a b)"), loop("(on a b) (on b a)"), fork("(on a b) (on a c)", "a b c");
+    const Rows labels = refine(*one.rule, one.batch, pool, 3, 0);
+    EXPECT_EQ(labels.graph[0], (Words{0x3299370c38625a91}));
+    EXPECT_EQ(labels.entity[0], Words(2, 0xc377b043e2024a51));
+    EXPECT_EQ(labels.tuple[0], (Words{0x63dbbeb4b6e848ac}));
+    for (const auto neighbors : {Neighbors::Multiset, Neighbors::Set})
+    {
+        expect(one, neighbors, 2, Variant::Oblivious,
+               {{0xb62583f734eb7538}, {0x9b1dabf47c549c29, 0x39a667ea5409edb7}, {0x2fcd994c3ab3d165}, {}});
+        expect(one, neighbors, 3, Variant::Oblivious,
+               {{0x907e1ff38a55d848}, {0x63491277b8ee72fc, 0x5c01d955c813a00d}, {0x244e5a81ce3865cd}, {}});
+        expect(one, neighbors, 3, Variant::Folklore,
+               {{0x91673c10d41c20c6}, {0xf5d71659f3a04148, 0xf478b875972c50c4}, {0x339d52de62ab2daf}, {}});
+        expect(loop, neighbors, 2, Variant::Oblivious,
+               {{0xe0590764a1df04a7}, Words(2, 0xfe19fd876cf0b299), Words(2, 0x8ddc6919b2cf192a), {}});
+        expect(loop, neighbors, 2, Variant::Folklore,
+               {{0xdb07614f96b9d517}, Words(2, 0x562557ef2f4800c5), Words(2, 0xf31041bbf935b33a), {}});
+        expect(loop, neighbors, 3, Variant::Oblivious,
+               {{0xd51c568c4d00c953}, Words(2, 0xda8ea97b84ef89d3), Words(2, 0xac95f4f4e37572e0), {}});
+        expect(loop, neighbors, 3, Variant::Folklore,
+               {{0xff3ec124267ddbf7}, Words(2, 0xec168c4e6134776b), Words(2, 0xf4498b6f57a10ee0), {}});
+    }
+    const auto row = [](u64 graph, u64 a, u64 b, u64 t) { return Stable{{graph}, {a, b, b}, {t, t}, {}}; };
+    expect(fork, Neighbors::Multiset, 2, Variant::Oblivious,
+           row(0x9e0998784d28d981, 0x56cf189075c6d383, 0x0b7aa1bbad7889a9, 0x0f1fab3f9559a73a));
+    expect(fork, Neighbors::Multiset, 2, Variant::Folklore,
+           row(0x9c767d2692f8473f, 0x923515fd58fe3625, 0x13dc9968391ecc4f, 0x58945c2b0145829c));
+    expect(fork, Neighbors::Multiset, 3, Variant::Oblivious,
+           row(0xbc99bf7d5fc38271, 0x75a8b861d5d5054a, 0x081dd26d95e38408, 0xcaecc24ebc7cd1e5));
+    expect(fork, Neighbors::Multiset, 3, Variant::Folklore,
+           row(0xaf44effd57b78ab2, 0xb4702f8a02c8310d, 0x4523e4cb28722ae1, 0x035f2d254436f53d));
+    expect(fork, Neighbors::Set, 2, Variant::Oblivious,
+           row(0x98cc9355bd976d3e, 0x9b1dabf47c549c29, 0x39a667ea5409edb7, 0x2fcd994c3ab3d165));
+    expect(fork, Neighbors::Set, 2, Variant::Folklore,
+           row(0xbb623cb3a4647f34, 0x95707265cec131ad, 0x73321e2b31a4324e, 0x0c83d7937f3e084c));
+    expect(fork, Neighbors::Set, 3, Variant::Oblivious,
+           row(0x3da4d1b944bf5912, 0x63491277b8ee72fc, 0x5c01d955c813a00d, 0x9526fc772c889c1e));
+    expect(fork, Neighbors::Set, 3, Variant::Folklore,
+           row(0x2c45edebc0ea795d, 0xf5d71659f3a04148, 0xf478b875972c50c4, 0x964f56adc7dc79d5));
 }
 
 // ------------------------------------------------------------------------------------------------ level 1
@@ -543,21 +656,22 @@ void expect_same(const Rows& a, const Rows& b)
     }
 }
 
-/// Compares refine and stable of level k with the dictionary.
-void compare(const rl::ArrayBundle& bundle, const EncodingSchema& schema, const wl::Options& options, u32 k, u32 rounds,
-             ThreadPool& pool)
+/// Compares refine and stable of level k with the dictionary, which refines from the labels alone: the stable colours
+/// of the steps below may only save rounds.
+void compare(const rl::ArrayBundle& bundle, const EncodingSchema& schema, const wl::Options& options, u32 k,
+             Variant variant, u32 rounds, ThreadPool& pool)
 {
     const Model model(bundle, schema);
     const auto batch = wl::BatchArrays::of(bundle, schema);
     const auto rule = wl::Rule::create(schema, options);
-    Exact exact(model, schema, options);
+    Exact exact(model, schema, options, variant);
     Rows reference = exact.refine(k, rounds);
     drop_static(model, reference.tuple);
-    expect_same(refine(*rule, batch, pool, k, rounds), reference);
+    expect_same(refine(*rule, batch, pool, k, rounds, {}, variant), reference);
     // a stable colour holds that of the graph
     Rows last = exact.refine(k, std::nullopt);
     drop_static(model, last.tuple);
-    const Stable got = stable(*rule, batch, pool, k);
+    const Stable got = stable(*rule, batch, pool, k, variant);
     ASSERT_TRUE(same_classes(got.graph, last.graph.back()));
     std::map<std::pair<u64, u64>, u64> joined;
     const auto own = [&](Words colors, const std::function<u64(u64)>& graph_of)
@@ -580,6 +694,14 @@ void compare(const rl::ArrayBundle& bundle, const EncodingSchema& schema, const 
                                                                          model.first.begin() - 1);
                                              })));
     ASSERT_TRUE(same_classes(got.tuple, own(last.tuple.back(), [&](u64 t) { return tuple_graph[t]; })));
+    for (u64 g = 0; g < model.graphs; ++g)
+    {
+        // a graph is settled if the entities that are there all differ
+        Words there(last.entity.back().begin() + static_cast<i64>(model.first[g]),
+                    last.entity.back().begin() + static_cast<i64>(model.first[g + 1]));
+        std::erase(there, u64{0});
+        ASSERT_EQ(got.settled[g], std::set(there.begin(), there.end()).size() == there.size() ? 1 : 0) << "graph " << g;
+    }
     if (k > 1)
         return;
     for (u64 g = 0; g < model.graphs; ++g)
@@ -609,7 +731,7 @@ TEST(Wl, TheFirstLevelHasTheClassesOfExactRefinement)
             options.include_actions = compared % 3 == 0;  // the relations of the actions without tuples change nothing
             const auto encoder = FlatEncoder::create(rows.table, options);
             const auto batch = encoder->encode(em::host_input(rows, rows.count, config.inputs));
-            for (const auto neighbors : {wl::Neighbors::Multiset, wl::Neighbors::Set})
+            for (const auto neighbors : {Neighbors::Multiset, Neighbors::Set})
                 for (const std::vector<std::string>& ignore :
                      {std::vector<std::string>{}, {"lane:static", "lane:goal"}, {"lane:history"}, {"history_dt"}})
                 {
@@ -617,7 +739,7 @@ TEST(Wl, TheFirstLevelHasTheClassesOfExactRefinement)
                         continue;
                     SCOPED_TRACE(::testing::Message() << c.name << " " << config.name << " " << to_string(neighbors)
                                                       << (ignore.empty() ? "" : " without " + ignore[0]));
-                    compare(*batch, encoder->schema(), ignoring(ignore, neighbors), 1, 3, pool);
+                    compare(*batch, encoder->schema(), ignoring(ignore, neighbors), 1, Variant::Folklore, 3, pool);
                     if (::testing::Test::HasFatalFailure())
                         return;
                     ++compared;
@@ -639,7 +761,7 @@ TEST(Wl, ValuesOfNumericTuplesAreSeen)
             const auto rows = em::walk_rows(*c.table, 8, 3);
             const auto bundle = encoder->encode(em::input_of(rows));
             ASSERT_LT(encoder->schema().first_numeric_relation(), encoder->schema().num_relations());
-            compare(*bundle, encoder->schema(), {}, 1, 3, pool);
+            compare(*bundle, encoder->schema(), {}, 1, Variant::Folklore, 3, pool);
             const auto batch = wl::BatchArrays::of(*bundle, encoder->schema());
             const auto without = wl::Rule::create(encoder->schema(), ignoring({"numeric_values"}));
             const Stable seen = stable(*wl::Rule::create(encoder->schema()), batch, pool, 1);
@@ -666,7 +788,7 @@ TEST(Wl, ColorsDoNotDependOnHowABatchIsStored)
     for_each_batch(
         [&](const em::Corpus& c, const em::Batch& rows, const em::Config& config)
         {
-            for (const auto neighbors : {wl::Neighbors::Multiset, wl::Neighbors::Set})
+            for (const auto neighbors : {Neighbors::Multiset, Neighbors::Set})
             {
                 std::map<Statics, std::vector<Words>> tuples;
                 std::vector<Words> reference;
@@ -755,9 +877,7 @@ struct AtomicMemory
 /// Adds the colours up, so that a node that two lanes report has the sum of two colours.
 struct AddingSink
 {
-    const wl::BatchArrays& batch;
     Rows& rows;
-    Stable& last;
     u64 g;
 
     static void put(u64& at, u64 color) { std::atomic_ref(at).fetch_add(color, std::memory_order_relaxed); }
@@ -770,10 +890,11 @@ struct AddingStableSink
     Stable& last;
     u64 g;
 
-    void graph(u64 color, i32 round, bool) const
+    void graph(u64 color, i32 round, bool settled) const
     {
         AddingSink::put(last.graph[g], color);
         std::atomic_ref(last.round[g]).fetch_add(round);
+        std::atomic_ref(last.settled[g]).fetch_add(settled ? 1 : 0);
     }
     void entity(u64 e, u64 color) const { AddingSink::put(last.entity[e], color); }
     void tuple(u64 t, u64 color) const { AddingSink::put(last.tuple[t], color); }
@@ -800,7 +921,7 @@ TEST(Wl, SeveralLanesPerGraphGiveTheColorsOfOne)
             const auto bundle = encoder->encode(em::host_input(rows, rows.count, inputs));
             const auto batch = wl::BatchArrays::of(*bundle, encoder->schema());
             const auto& view = batch.narrow;
-            for (const auto neighbors : {wl::Neighbors::Multiset, wl::Neighbors::Set})
+            for (const auto neighbors : {Neighbors::Multiset, Neighbors::Set})
             {
                 const auto rule = wl::Rule::create(encoder->schema(), ignoring({}, neighbors));
                 const Rows reference = refine(*rule, batch, pool, 1, 2);
@@ -817,7 +938,7 @@ TEST(Wl, SeveralLanesPerGraphGiveTheColorsOfOne)
                     Rows got{std::vector(3, Words(batch.graphs, 0)), std::vector(3, Words(E, 0)),
                              std::vector(3, Words(batch.tuples, 0))};
                     Stable last{Words(batch.graphs, 0), Words(E, 0), Words(batch.tuples, 0),
-                                std::vector<i32>(batch.graphs, 0)};
+                                std::vector<i32>(batch.graphs, 0), 0, std::vector<u8>(batch.graphs, 0)};
                     Crew crew(lanes);
                     std::vector<std::jthread> threads;
                     for (u32 lane = 0; lane < lanes; ++lane)
@@ -830,13 +951,14 @@ TEST(Wl, SeveralLanesPerGraphGiveTheColorsOfOne)
                                                          message.data(), slot.data(),  1};
                                 for (u64 g = 0; g < batch.graphs; ++g)
                                 {
-                                    AddingSink sink{batch, got, last, g};
+                                    AddingSink sink{got, g};
                                     wl::refine_graph(rule->view(), view, g, 2, true, group, AtomicMemory{}, scratch,
                                                      sink);
                                     group.sync();
                                     AddingStableSink stable_sink{last, g};
-                                    wl::stable_graph(rule->view(), view, g, ~u32{0}, true, group, AtomicMemory{},
-                                                     scratch, stable_sink);
+                                    const auto found = wl::stable_graph(rule->view(), view, g, 0, ~u32{0}, true, group,
+                                                                        AtomicMemory{}, scratch, stable_sink);
+                                    EXPECT_EQ(found.outcome, wl::Outcome::Stable);
                                     group.sync();
                                 }
                             });
@@ -847,34 +969,6 @@ TEST(Wl, SeveralLanesPerGraphGiveTheColorsOfOne)
                     ASSERT_EQ(last, final_reference);
                 }
             }
-        }
-    }
-}
-
-TEST(Wl, TooFewRoundsGiveNoColors)
-{
-    ThreadPool pool(1);
-    const auto rows = em::make_batch(em::table_of("blocks", {"smedium", "probBLOCKS-8-0"}), 40, true, 3);
-    const auto encoder = FlatEncoder::create(rows.table, test::encoder_options());
-    const auto bundle = encoder->encode(em::host_input(rows, rows.count, {}));
-    const auto batch = wl::BatchArrays::of(*bundle, encoder->schema());
-    const auto rule = wl::Rule::create(encoder->schema());
-    const Model model(*bundle, encoder->schema());
-    const Stable all = stable(*rule, batch, pool, 1);
-    const i32 most = *std::ranges::max_element(all.round);
-    ASSERT_GT(most, 1);
-    for (u32 rounds = 1; rounds <= static_cast<u32>(most) + 1; ++rounds)
-    {
-        const Stable got = stable(*rule, batch, pool, 1, {rounds, 0});
-        for (u64 g = 0; g < batch.graphs; ++g)
-        {
-            const bool found = all.round[g] + 1 <= static_cast<i32>(rounds);
-            EXPECT_EQ(got.graph[g], found ? all.graph[g] : 0);
-            EXPECT_EQ(got.round[g], found ? all.round[g] : -1);
-            for (u64 e = model.first[g]; e < model.first[g + 1]; ++e)
-                ASSERT_EQ(got.entity[e], found ? all.entity[e] : 0);
-            for (const Model::Tuple& t : model.cells[g])
-                ASSERT_EQ(got.tuple[t.at], found ? all.tuple[t.at] : 0);
         }
     }
 }
@@ -917,20 +1011,21 @@ TEST(Wl, UnusedCapacityHasNoColor)
     EXPECT_EQ(batch.graph_extent, 5u);
     EXPECT_EQ(batch.entities, E + 9);
     EXPECT_EQ(batch.tuples, live.tuples);
-    for (const u32 k : {1u, 2u})
+    for (const auto& [k, variant] : std::span(k_all_steps).first(3))
     {
         const auto rule = wl::Rule::create(encoder->schema());
-        Stable expected = stable(*rule, live, pool, k);
+        Stable expected = stable(*rule, live, pool, k, variant);
         expected.graph.resize(5, 0);
         expected.entity.resize(E + 9, 0);
-        expected.round.resize(k == 1 ? 5 : 0, -1);
-        EXPECT_EQ(stable(*rule, batch, pool, k), expected);
-        Rows rounds = refine(*rule, live, pool, k, 2);
+        expected.round.resize(5, -1);
+        expected.settled = {expected.settled[0], expected.settled[1], expected.settled[2], 0, 0};
+        EXPECT_EQ(stable(*rule, batch, pool, k, variant), expected);
+        Rows rounds = refine(*rule, live, pool, k, 2, {}, variant);
         for (Words& row : rounds.graph)
             row.resize(5, 0);
         for (Words& row : rounds.entity)
             row.resize(E + 9, 0);
-        const Rows got = refine(*rule, batch, pool, k, 2);
+        const Rows got = refine(*rule, batch, pool, k, 2, {}, variant);
         EXPECT_EQ(got.graph, rounds.graph);
         EXPECT_EQ(got.entity, rounds.entity);
         EXPECT_EQ(got.tuple, rounds.tuple);
@@ -967,20 +1062,21 @@ TEST(WlTuples, TheUpperLevelsHaveTheClassesOfExactRefinement)
                 u64 largest = 0;
                 for (u64 g = 0; g < model.graphs; ++g)
                     largest = std::max(largest, model.first[g + 1] - model.first[g]);
-                for (const u32 k : {2u, 3u})
+                for (const auto& [k, variant] : std::span(k_all_steps).subspan(1))
                 {
                     if (largest > (k == 2 ? 24u : 9u))
                         continue;
-                    SCOPED_TRACE(::testing::Message() << name << " " << config.name << " " << to_string(statics)
-                                                      << " k=" << k);
-                    compare(*batch, encoder->schema(), {}, k, 2, pool);
+                    const Neighbors neighbors = compared++ % 2 == 0 ? Neighbors::Multiset : Neighbors::Set;
+                    SCOPED_TRACE(::testing::Message()
+                                 << name << " " << config.name << " " << to_string(statics) << " k=" << k << " "
+                                 << to_string(variant) << " " << to_string(neighbors));
+                    compare(*batch, encoder->schema(), ignoring({}, neighbors), k, variant, 2, pool);
                     if (HasFatalFailure())
                         return;
-                    ++compared;
                 }
             }
     }
-    EXPECT_GT(compared, 60u);
+    EXPECT_GT(compared, 120u);
 }
 
 TEST(WlTuples, OnlyTheGraphsAskedForAreRefined)
@@ -995,16 +1091,15 @@ TEST(WlTuples, OnlyTheGraphsAskedForAreRefined)
     std::vector<u8> asked(batch.graphs);
     for (u64 g = 0; g < batch.graphs; ++g)
         asked[g] = g % 3 == 1;
-    for (const u32 k : {1u, 2u})
+    for (const auto& [k, variant] : std::span(k_all_steps).first(3))
     {
-        const Stable all = stable(*rule, batch, pool, k), some = stable(*rule, batch, pool, k, {}, asked);
+        const Stable all = stable(*rule, batch, pool, k, variant);
+        const Stable some = stable(*rule, batch, pool, k, {}, asked, variant);
         for (u64 g = 0; g < batch.graphs; ++g)
         {
             EXPECT_EQ(some.graph[g], asked[g] ? all.graph[g] : 0);
-            if (k == 1)
-            {
-                EXPECT_EQ(some.round[g], asked[g] ? all.round[g] : -1);
-            }
+            EXPECT_EQ(some.round[g], asked[g] ? all.round[g] : -1);
+            EXPECT_EQ(some.settled[g], asked[g] ? all.settled[g] : 0);
             for (u64 e = model.first[g]; e < model.first[g + 1]; ++e)
                 EXPECT_EQ(some.entity[e], asked[g] ? all.entity[e] : 0);
             for (const Model::Tuple& t : model.cells[g])
@@ -1033,10 +1128,11 @@ TEST(WlTuples, AGraphAboveTheLimitIsNamed)
                             " entities, k=2 takes graphs of up to " + std::to_string(small) +
                             ": take a smaller k, leave relations out with ignore=, or raise max_entities=";
     for (ThreadPool* pool : {&one, &four})
-    {
-        expect_invalid([&] { (void)refine(*rule, batch, *pool, 2, 1, {{}, small}); }, why);
-        expect_invalid([&] { (void)stable(*rule, batch, *pool, 2, {{}, small}); }, why);
-    }
+        for (const auto variant : {Variant::Folklore, Variant::Oblivious})
+        {
+            expect_invalid([&] { (void)refine(*rule, batch, *pool, 2, 1, {{}, small}, variant); }, why);
+            expect_invalid([&] { (void)stable(*rule, batch, *pool, 2, {{}, small}, {}, variant); }, why);
+        }
     EXPECT_NO_THROW((void)stable(*rule, batch, four, 2, {{}, n}));
     // a graph whose entities all differ below the level is of any size
     const OnGraph settled("(on a b)"), loop("(on a b) (on b a)");
@@ -1044,6 +1140,15 @@ TEST(WlTuples, AGraphAboveTheLimitIsNamed)
     expect_invalid([&] { (void)stable(*loop.rule, loop.batch, one, 3, {{}, 1}); }, "graph 0 has 2 entities, k=2 takes");
     expect_invalid([&] { (void)refine(*settled.rule, settled.batch, one, 3, 1, {{}, 1}); },
                    "graph 0 has 2 entities, k=3 takes");
+    // the k-tuples are numbered in 32 bits
+    for (const auto& [k, most] : {std::pair<u32, u64>{2, 65'535}, {3, 1'625}})
+    {
+        const std::string bound =
+            "max_entities must be at most " + std::to_string(most) + " for k=" + std::to_string(k);
+        expect_invalid([&] { (void)refine(*settled.rule, settled.batch, one, k, 1, {{}, most + 1}); }, bound);
+        expect_invalid([&] { (void)stable(*settled.rule, settled.batch, one, k, {{}, most + 1}); }, bound);
+        EXPECT_NO_THROW((void)stable(*loop.rule, loop.batch, one, k, {{}, most}));
+    }
 }
 
 TEST(Wl, ThreadsGiveTheResultsOfOne)
@@ -1053,14 +1158,13 @@ TEST(Wl, ThreadsGiveTheResultsOfOne)
     const auto encoder = FlatEncoder::create(rows.table, test::encoder_options());
     const auto bundle = encoder->encode(em::host_input(rows, rows.count, {}));
     const auto batch = wl::BatchArrays::of(*bundle, encoder->schema());
-    for (const auto neighbors : {wl::Neighbors::Multiset, wl::Neighbors::Set})
-        for (const u32 k : {1u, 2u})
+    for (const auto neighbors : {Neighbors::Multiset, Neighbors::Set})
+        for (const auto& [k, variant] : std::span(k_all_steps).first(3))
         {
-            if (k > 1 && neighbors == wl::Neighbors::Set)
-                continue;
             const auto rule = wl::Rule::create(encoder->schema(), ignoring({}, neighbors));
-            EXPECT_EQ(stable(*rule, batch, one, k), stable(*rule, batch, four, k));
-            const Rows a = refine(*rule, batch, one, k, 2), b = refine(*rule, batch, four, k, 2);
+            EXPECT_EQ(stable(*rule, batch, one, k, variant), stable(*rule, batch, four, k, variant));
+            const Rows a = refine(*rule, batch, one, k, 2, {}, variant);
+            const Rows b = refine(*rule, batch, four, k, 2, {}, variant);
             EXPECT_EQ(a.graph, b.graph);
             EXPECT_EQ(a.entity, b.entity);
             EXPECT_EQ(a.tuple, b.tuple);
@@ -1075,14 +1179,546 @@ TEST(Wl, CallsRefuseWhatNoLevelReads)
 {
     ThreadPool pool(1);
     const OnGraph on("(on a b)");
-    const auto set = wl::Rule::create(on.encoder->schema(), ignoring({}, wl::Neighbors::Set));
     for (const u32 k : {0u, 4u})
         expect_invalid([&] { (void)refine(*on.rule, on.batch, pool, k, 1); },
                        "k must be 1, 2 or 3, got " + std::to_string(k));
-    expect_invalid([&] { (void)refine(*set, on.batch, pool, 2, 1); }, "neighbors='set' is for k=1, got k=2");
-    expect_invalid([&] { (void)stable(*set, on.batch, pool, 3); }, "neighbors='set' is for k=1, got k=3");
-    expect_invalid([&] { (void)stable(*on.rule, on.batch, pool, 2, {4, 0}); }, "max_rounds is for k=1, got k=2");
-    expect_invalid([&] { (void)stable(*on.rule, on.batch, pool, 1, {0, 0}); }, "max_rounds must be at least 1");
+    for (const u32 k : {1u, 2u, 3u})
+        expect_invalid([&] { (void)stable(*on.rule, on.batch, pool, k, {0, 0}); }, "max_rounds must be at least 1");
+    expect_invalid([&] { (void)refine(*on.rule, on.batch, pool, 2, 1, {4, 0}); },
+                   "max_rounds is for the stable colours");
+}
+
+/// Graphs with any tuples, as a batch of the relations p and q of two places, r and s of three, u of one and z of none.
+struct Drawn
+{
+    enum Relation : u32
+    {
+        P,
+        Q,
+        R,
+        S,
+        U,
+        Z,
+    };
+    struct Graph
+    {
+        u32 entities = 0;
+        std::vector<std::pair<Relation, std::vector<i32>>> tuples;
+    };
+    std::shared_ptr<const EncodingSchema> schema;
+    std::shared_ptr<const rl::ArrayBundle> bundle;
+    wl::BatchArrays batch;
+
+    explicit Drawn(const std::vector<Graph>& graphs) : schema(schema_of_relations())
+    {
+        const u32 relations = schema->num_relations();
+        std::vector<i32> objects, entities{0}, offsets{0}, arg_offsets{0}, args;
+        for (const Graph& graph : graphs)
+        {
+            objects.push_back(static_cast<i32>(graph.entities));
+            for (u32 r = 0; r < relations; ++r)
+            {
+                i32 tuples = 0;
+                for (const auto& [relation, of] : graph.tuples)
+                    if (relation == r)
+                    {
+                        ++tuples;
+                        for (const i32 e : of)
+                            args.push_back(e + entities.back());
+                    }
+                offsets.push_back(offsets.back() + tuples);
+                arg_offsets.push_back(static_cast<i32>(args.size()));
+            }
+            entities.push_back(entities.back() + static_cast<i32>(graph.entities));
+        }
+        rl::ArrayBundle::Builder build;
+        const auto add = [&](const char* name, std::vector<i32> values)
+        {
+            const i64 extent = static_cast<i64>(values.size());
+            build.add(name, rl::DType::I32, {extent}, std::move(values));
+        };
+        const i64 all = entities.back();
+        add("num_objects", std::move(objects));
+        add("entity_offsets", std::move(entities));
+        add("relation_offsets", std::move(offsets));
+        add("relation_arg_offsets", std::move(arg_offsets));
+        add("relation_args", std::move(args));
+        build.add("entity_role", rl::DType::U8, {all}, std::vector<u8>(static_cast<usize>(all), 0));
+        add("entity_ref", std::vector<i32>(static_cast<usize>(all), 0));
+        build.scalar("num_graphs", static_cast<i64>(graphs.size()));
+        bundle = std::make_shared<const rl::ArrayBundle>(build.build());
+        batch = wl::BatchArrays::of(*bundle, *schema);
+    }
+
+    [[nodiscard]] std::shared_ptr<const wl::Rule> rule(Neighbors neighbors = Neighbors::Multiset) const
+    {
+        return wl::Rule::create(*schema, ignoring({}, neighbors));
+    }
+
+private:
+    static std::shared_ptr<const EncodingSchema> schema_of_relations()
+    {
+        const auto domain = frontend::Domain::from_string(
+            "(define (domain d) (:requirements :strips)"
+            " (:predicates (p ?x ?y) (q ?x ?y) (r ?x ?y ?z) (s ?x ?y ?z) (u ?x) (z))"
+            " (:action a :parameters (?x) :precondition (u ?x) :effect (not (u ?x))))");
+        const auto task = Task::create(
+            *domain->instantiate_string("(define (problem p) (:domain d) (:objects a) (:init (z)) (:goal (z)))"));
+        EncodingSpec spec;
+        for (const auto& [name, arity] : std::vector<std::pair<std::string, u32>>{
+                 {"p", 2}, {"q", 2}, {"r", 3}, {"s", 3}, {"u", 1}, {"z", 0}})
+        {
+            const Facts facts = spec.facts({name, arity});
+            spec.relation(name, facts, facts.objects());
+        }
+        return FlatEncoder::create(rl::TaskTable::single(task), spec)->schema_ptr();
+    }
+};
+
+/// Cycles of the given lengths under one relation.
+Drawn::Graph cycles(const std::vector<u32>& lengths, Drawn::Relation relation = Drawn::P)
+{
+    Drawn::Graph out;
+    for (const u32 length : lengths)
+    {
+        for (u32 e = 0; e < length; ++e)
+            out.tuples.push_back({relation,
+                                  {static_cast<i32>(out.entities + e),
+                                   static_cast<i32>(out.entities + (e + 1) % length)}});
+        out.entities += length;
+    }
+    return out;
+}
+
+/// Graphs of up to `most` entities with many that look alike: a few tuples of one or two relations, some of them twice,
+/// and unions of cycles.
+std::vector<Drawn::Graph> drawn_graphs(u32 count, u32 most, u32 seed)
+{
+    std::mt19937 rng(seed);
+    const auto below = [&](u32 n) { return static_cast<u32>(rng() % n); };
+    constexpr std::array<u32, 6> k_arity = {2, 2, 3, 3, 1, 0};
+    std::vector<Drawn::Graph> out;
+    while (out.size() < count)
+    {
+        Drawn::Graph graph{below(most + 1), {}};
+        if (graph.entities > 1 && below(3) == 0)
+        {
+            const u32 n = graph.entities;
+            for (const Drawn::Relation relation : {Drawn::P, below(2) == 0 ? Drawn::P : Drawn::Q})
+            {
+                std::vector<i32> to(n);
+                std::iota(to.begin(), to.end(), 0);
+                std::ranges::shuffle(to, rng);
+                for (u32 e = 0; e < n; ++e)
+                    graph.tuples.push_back({relation, {static_cast<i32>(e), to[e]}});
+            }
+        }
+        else
+        {
+            const std::array<u32, 2> relations = {below(6), below(6)};
+            for (u32 i = below(7); i > 0; --i)
+            {
+                const u32 r = relations[below(2)];
+                std::vector<i32> args;
+                for (u32 p = 0; p < k_arity[r] && graph.entities != 0; ++p)
+                    args.push_back(static_cast<i32>(below(graph.entities)));
+                if (args.size() == k_arity[r])
+                    graph.tuples.push_back({static_cast<Drawn::Relation>(r), args});
+            }
+            if (!graph.tuples.empty() && below(3) == 0)
+                graph.tuples.push_back(graph.tuples[below(static_cast<u32>(graph.tuples.size()))]);
+        }
+        out.push_back(graph);
+    }
+    return out;
+}
+
+TEST(WlTuples, AnyTuplesHaveTheClassesOfExactRefinement)
+{
+    ThreadPool pool(1);
+    const Drawn drawn(drawn_graphs(120, 4, 1));
+    for (const auto neighbors : {Neighbors::Multiset, Neighbors::Set})
+        for (const auto& [k, variant] : k_all_steps)
+        {
+            SCOPED_TRACE(::testing::Message() << "k=" << k << " " << to_string(variant) << " " << to_string(neighbors));
+            compare(*drawn.bundle, *drawn.schema, ignoring({}, neighbors), k, variant, 2, pool);
+        }
+}
+
+TEST(WlTuples, EachStepTellsMoreApart)
+{
+    ThreadPool pool(1);
+    using Tuples = std::vector<std::pair<Drawn::Relation, std::vector<i32>>>;
+    using enum Drawn::Relation;
+    // the triples (x, 2 + y, 4 + z) of an even sum under r, and those of a given parity under s; u tells the pairs of
+    // entities apart that are alike
+    const auto parity = [](i32 odd)
+    {
+        Drawn::Graph out{6, {{U, {0}}, {U, {1}}, {Q, {2, 3}}, {Q, {3, 2}}}};
+        for (i32 i = 0; i < 8; ++i)
+        {
+            const std::vector<i32> args = {i >> 2, 2 + (i >> 1 & 1), 4 + (i & 1)};
+            const i32 sum = (i >> 2) + (i >> 1 & 1) + (i & 1);
+            if (sum % 2 == 0)
+                out.tuples.push_back({R, args});
+            if (sum % 2 == odd)
+                out.tuples.push_back({S, args});
+        }
+        return out;
+    };
+    // two strongly regular graphs of 16 entities
+    const auto regular = [](bool shrikhande)
+    {
+        Drawn::Graph out{16, {}};
+        for (i32 a = 0; a < 16; ++a)
+            for (i32 b = 0; b < 16; ++b)
+            {
+                const i32 x = (a / 4 - b / 4 + 4) % 4, y = (a % 4 - b % 4 + 4) % 4;
+                const bool one_step = x * y == 0 && x + y != 0 && x + y != 2, corner = x == y && x % 2 == 1;
+                if (shrikhande ? one_step || corner : a != b && x * y == 0)
+                    out.tuples.push_back({P, {a, b}});
+            }
+        return out;
+    };
+    // the two graphs, and the first step that tells them apart
+    const std::vector<std::tuple<Drawn::Graph, Drawn::Graph, usize>> pairs = {
+        {{2, Tuples{{P, {0, 0}}, {P, {1, 1}}}}, {2, Tuples{{P, {0, 1}}, {P, {1, 0}}}}, 1},
+        {{4, Tuples{{P, {0, 1}}, {Q, {0, 1}}, {P, {2, 3}}, {Q, {2, 3}}}},
+         {4, Tuples{{P, {0, 1}}, {Q, {0, 3}}, {P, {2, 3}}, {Q, {2, 1}}}},
+         1},
+        {cycles({6}), cycles({3, 3}), 2},
+        {parity(0), parity(1), 3},
+        {regular(false), regular(true), 4}};
+    for (usize i = 0; i < pairs.size(); ++i)
+    {
+        const auto& [a, b, first] = pairs[i];
+        const Drawn drawn({a, b});
+        for (const auto neighbors : {Neighbors::Multiset, Neighbors::Set})
+            for (usize step = 0; step < k_all_steps.size(); ++step)
+            {
+                const auto& [k, variant] = k_all_steps[step];
+                const Stable got = stable(*drawn.rule(neighbors), drawn.batch, pool, k, variant);
+                EXPECT_EQ(got.graph[0] != got.graph[1], step >= first)
+                    << "pair " << i << " k=" << k << " " << to_string(variant) << " " << to_string(neighbors);
+            }
+    }
+}
+
+/// The colours of a call by the bodies of wl.hpp and wl_tuples.hpp as a device runs them: `lanes` threads to a graph,
+/// `wide` of them to a line of the folklore fold. The scratch begins at `epoch`, with entries of all kinds of earlier
+/// ones in its slots.
+template<class I>
+std::pair<Rows, Stable> by_lanes(const wl::Rule& rule, const wl::BatchArrays& batch, const wl::BatchView<I>& view,
+                                 u32 k, Variant variant, u32 rounds, u32 lanes, u32 wide, u32 epoch = 1)
+{
+    const u64 G = batch.graphs, E = batch.entities, T = batch.tuples;
+    u64 most = 0;
+    for (u64 g = 0; g < G; ++g)
+        most = std::max(most, static_cast<u64>(view.entity_offsets[g + 1] - view.entity_offsets[g]));
+    const u64 stored = view.static_relations == 0
+                           ? 0
+                           : static_cast<u64>(view.static_offsets[view.static_instances * view.static_relations]);
+    const u64 size = wl::tuples_of(k, most), args = (T + stored) * std::max(1u, rule.view().max_arity);
+    std::vector<wl::Cell<I>> cells(view.relations + view.static_relations);
+    Words color(most), next(most), message(args), slot(2 * args, 0), label(most);
+    std::vector<u32> number(most), member(size);
+    Words colors(size), heard(size), work(wl::work_extent(k, variant, most)), pairs(most * most), tuple_message(args),
+        tuple_slot(2 * args, 0);
+    if (epoch != 1)
+        for (u64 at = 0; at < tuple_slot.size(); ++at)
+            tuple_slot[at] = u64{at % 5 + 1} << 32 | at % 3;
+    Words lines(u64{lanes / wide} * 2 * most);
+    Rows rows{std::vector(rounds + 1, Words(G, 0)), std::vector(rounds + 1, Words(E, 0)),
+              std::vector(rounds + 1, Words(T, 0))};
+    Stable last{Words(G, 0), Words(E, 0), Words(T, 0), std::vector<i32>(G, 0), 0, std::vector<u8>(G, 0)};
+    Crew crew(lanes);
+    std::vector<std::unique_ptr<Crew>> line_crews;
+    for (u32 i = 0; i < lanes / wide; ++i)
+        line_crews.push_back(std::make_unique<Crew>(wide));
+    std::vector<std::jthread> threads;
+    for (u32 lane = 0; lane < lanes; ++lane)
+        threads.emplace_back(
+            [&, lane]
+            {
+                const CrewGroup group{&crew, lane}, line{line_crews[lane / wide].get(), lane % wide};
+                const AtomicMemory memory;
+                const wl::LineFold<CrewGroup, AtomicMemory> fold{line, memory, lane / wide, lanes / wide,
+                                                                 lines.data() + u64{lane / wide} * 2 * most};
+                wl::Scratch<I> below{cells.data(), color.data(), next.data(), message.data(), slot.data(), 1};
+                wl::TupleScratch own{colors.data(), heard.data(),         work.data(),
+                                     member.data(), pairs.data(),         tuple_message.data(),
+                                     tuple_slot.data(), tuple_slot.size(), epoch};
+                for (u64 g = 0; g < G; ++g)
+                {
+                    const u32 range = static_cast<u32>(view.entity_offsets[g + 1] - view.entity_offsets[g]);
+                    wl::TupleGraph<I> graph{g, cells.data(), 0, 0, number.data(), label.data()};
+                    {
+                        const wl::GraphColors<I, CrewGroup, AtomicMemory> labels(rule.view(), view, g, group, memory,
+                                                                                 below);
+                        graph.cells = labels.cells();
+                        graph.entities = wl::number_entities(
+                            group, range, color.data(), [](u64 c) { return c; }, number.data(), label.data());
+                    }
+                    group.sync();
+                    AddingSink sink{rows, g};
+                    if (k == 2)
+                        wl::refine_tuples<2>(rule.view(), view, graph, variant, rounds, true, group, memory, fold, own,
+                                             sink);
+                    else
+                        wl::refine_tuples<3>(rule.view(), view, graph, variant, rounds, true, group, memory, fold, own,
+                                             sink);
+                    group.sync();
+                    AddingStableSink stable_sink{last, g};
+                    const u32 step = wl::step_of(k, variant);
+                    const auto first = wl::stable_graph(rule.view(), view, g, step, ~u32{0}, true, group, memory, below,
+                                                        stable_sink);
+                    if (first.outcome == wl::Outcome::Open)
+                    {
+                        graph.cells = first.cells;
+                        graph.entities = wl::number_entities(
+                            group, range, color.data(),
+                            [&](u64 c) { return hash::mix64(first.color * wl::k_carry + c); }, number.data(),
+                            label.data());
+                        group.sync();
+                        const wl::Outcome outcome =
+                            k == 2 ? wl::stable_tuples<2>(rule.view(), view, graph, step, ~u32{0}, true, group, memory,
+                                                          fold, own, stable_sink)
+                                   : wl::stable_tuples<3>(rule.view(), view, graph, step, ~u32{0}, true, group, memory,
+                                                          fold, own, stable_sink);
+                        EXPECT_EQ(outcome, wl::Outcome::Stable);
+                    }
+                    group.sync();
+                }
+            });
+    threads.clear();
+    return {rows, last};
+}
+
+TEST(WlTuples, SeveralLanesPerGraphGiveTheColorsOfOne)
+{
+    ThreadPool pool(1);
+    const auto expect_same_bits = [&](const wl::Rule& rule, const wl::BatchArrays& batch, const auto& view, u32 k,
+                                      Variant variant, u32 lanes, u32 wide)
+    {
+        SCOPED_TRACE(::testing::Message() << "k=" << k << " " << to_string(variant) << " lanes " << lanes << "/"
+                                          << wide);
+        const auto [rows, last] = by_lanes(rule, batch, view, k, variant, 1, lanes, wide);
+        const Rows reference = refine(rule, batch, pool, k, 1, {}, variant);
+        EXPECT_EQ(rows.graph, reference.graph);
+        EXPECT_EQ(rows.entity, reference.entity);
+        EXPECT_EQ(rows.tuple, reference.tuple);
+        EXPECT_EQ(last, stable(rule, batch, pool, k, variant));
+    };
+    const Drawn small(drawn_graphs(12, 4, 2)), wide(drawn_graphs(6, 7, 3));
+    // the relations of a preset have no tuple twice, so that some places need no table
+    const auto rows = em::make_batch(em::table_of("gripper", {"p01"}), 2, true, 3);
+    FlatOptions options = test::encoder_options();
+    options.statics = Statics::Shared;
+    options.index = IndexType::I64;
+    const auto encoder = FlatEncoder::create(rows.table, options);
+    const auto bundle = encoder->encode(em::host_input(rows, rows.count, {}));
+    const auto preset = wl::BatchArrays::of(*bundle, encoder->schema());
+    for (const auto neighbors : {Neighbors::Multiset, Neighbors::Set})
+    {
+        SCOPED_TRACE(to_string(neighbors));
+        for (const auto& [k, variant] : std::span(k_all_steps).subspan(1))
+        {
+            expect_same_bits(*small.rule(neighbors), small.batch, small.batch.narrow, k, variant, 6, 3);
+            if (k == 2)
+                expect_same_bits(*wide.rule(neighbors), wide.batch, wide.batch.narrow, k, variant, 8, 1);
+            if (k == 2)
+                expect_same_bits(*wl::Rule::create(encoder->schema(), ignoring({}, neighbors)), preset, preset.wide, k,
+                                 variant, 4, 2);
+        }
+    }
+}
+
+TEST(WlTuples, TheFoldsAgreeForEverySize)
+{
+    // the host folds a graph in blocks of 64 entities, four at a time
+    ThreadPool pool(1);
+    std::vector<Drawn::Graph> graphs;
+    for (const u32 n : {0u, 1u, 2u, 3u, 5u, 31u, 32u, 33u, 64u, 65u, 127u})
+    {
+        graphs.push_back(n == 0 ? Drawn::Graph{} : cycles({n}));
+        if (n != 0)
+            graphs.back().tuples.push_back({Drawn::Q, {0, static_cast<i32>(n / 2)}});
+    }
+    const Drawn drawn(graphs), few({graphs.begin(), graphs.begin() + 6});
+    for (const auto neighbors : {Neighbors::Multiset, Neighbors::Set})
+    {
+        const auto rule = drawn.rule(neighbors);
+        const Rows reference = refine(*rule, drawn.batch, pool, 2, 1);
+        EXPECT_EQ(by_lanes(*rule, drawn.batch, drawn.batch.narrow, 2, Variant::Folklore, 1, 1, 1).first.graph,
+                  reference.graph);
+        const Rows triples = refine(*rule, few.batch, pool, 3, 1);
+        EXPECT_EQ(by_lanes(*rule, few.batch, few.batch.narrow, 3, Variant::Folklore, 1, 1, 1).first.graph,
+                  triples.graph);
+    }
+}
+
+TEST(WlTuples, TheTablesOfAScratchStartAgainWhenItsEpochsEnd)
+{
+    ThreadPool pool(1);
+    const Drawn drawn(drawn_graphs(20, 4, 5));
+    const auto rule = drawn.rule(Neighbors::Set);
+    for (const auto& [k, variant] : std::span(k_all_steps).subspan(1))
+    {
+        const auto [rows, last] = by_lanes(*rule, drawn.batch, drawn.batch.narrow, k, variant, 1, 2, 1, ~u32{0} - 7);
+        EXPECT_EQ(rows.graph, refine(*rule, drawn.batch, pool, k, 1, {}, variant).graph);
+        EXPECT_EQ(last, stable(*rule, drawn.batch, pool, k, variant));
+    }
+}
+
+TEST(Wl, TooFewRoundsGiveNoColors)
+{
+    ThreadPool pool(1);
+    const auto rows = em::make_batch(em::table_of("blocks", {"smedium", "probBLOCKS-8-0"}), 40, true, 3);
+    const auto encoder = FlatEncoder::create(rows.table, test::encoder_options());
+    const auto bundle = encoder->encode(em::host_input(rows, rows.count, {}));
+    const Model blocks(*bundle, encoder->schema());
+    // paths of different lengths, a two-sided one, and cycles, which only a folklore step tells apart
+    std::vector<Drawn::Graph> graphs = {cycles({6}), cycles({3, 3}), cycles({3, 4}), cycles({4, 4, 4})};
+    for (i32 n = 2; n < 12; ++n)
+    {
+        Drawn::Graph path{static_cast<u32>(2 * n), {}};
+        for (i32 e = 0; e + 1 < n; ++e)
+            for (const i32 side : {0, n})
+                path.tuples.push_back({Drawn::P, {side + e, side + e + 1}});
+        graphs.push_back(path);
+    }
+    const Drawn drawn(graphs);
+    const Model model(*drawn.bundle, *drawn.schema);
+    const auto check = [&](const wl::Rule& rule, const wl::BatchArrays& batch, const Model& of, usize step)
+    {
+        const auto& [k, variant] = k_all_steps[step];
+        // every step on the way needs its last round and one more
+        std::vector<Stable> steps;
+        for (usize i = 0; i <= step; ++i)
+            steps.push_back(stable(rule, batch, pool, k_all_steps[i].first, k_all_steps[i].second));
+        const Stable& all = steps.back();
+        EXPECT_EQ(all.status, 0u);
+        i32 most = 0;
+        for (const Stable& each : steps)
+            most = std::max(most, *std::ranges::max_element(each.round));
+        for (u32 rounds = 1; rounds <= static_cast<u32>(most) + 1; ++rounds)
+        {
+            SCOPED_TRACE(::testing::Message() << "k=" << k << " " << to_string(variant) << " rounds " << rounds);
+            const Stable got = stable(rule, batch, pool, k, {rounds, 0}, {}, variant);
+            bool cut = false;
+            for (u64 g = 0; g < batch.graphs; ++g)
+            {
+                const bool found = std::ranges::all_of(
+                    steps, [&](const Stable& each) { return each.round[g] + 1 <= static_cast<i32>(rounds); });
+                cut |= !found;
+                EXPECT_EQ(got.graph[g], found ? all.graph[g] : 0);
+                EXPECT_EQ(got.round[g], found ? all.round[g] : -1);
+                EXPECT_EQ(got.settled[g], found ? all.settled[g] : 0);
+                for (u64 e = of.first[g]; e < of.first[g + 1]; ++e)
+                    EXPECT_EQ(got.entity[e], found ? all.entity[e] : 0);
+                for (const Model::Tuple& t : of.cells[g])
+                    EXPECT_EQ(got.tuple[t.at], found ? all.tuple[t.at] : 0);
+            }
+            EXPECT_EQ(got.status, cut ? wl::k_cut_rounds : 0u);
+            EXPECT_EQ(cut, rounds <= static_cast<u32>(most));
+        }
+        return most;
+    };
+    EXPECT_GT(check(*wl::Rule::create(encoder->schema()), wl::BatchArrays::of(*bundle, encoder->schema()), blocks, 0),
+              1);
+    for (usize step = 0; step < k_all_steps.size(); ++step)
+        EXPECT_GT(check(*drawn.rule(), drawn.batch, model, step), 1);
+}
+
+/// Layers of three entities, each joined to the next one by p. Under q the first layer keeps its entity 0 and swaps the
+/// other two, the second one keeps 2 and swaps 0 and 1: level 1 sees the layers alone, and the pairs that have both
+/// relations tell all entities apart.
+Drawn::Graph braid(i32 layers)
+{
+    Drawn::Graph out{static_cast<u32>(3 * layers), {}};
+    for (i32 e = 0; e + 3 < 3 * layers; ++e)
+        out.tuples.push_back({Drawn::P, {e, e + 3}});
+    for (const auto& [from, to] : {std::pair{0, 3}, {1, 5}, {2, 4}, {3, 7}, {4, 6}, {5, 8}})
+        out.tuples.push_back({Drawn::Q, {from, to}});
+    return out;
+}
+
+TEST(WlTuples, ALargeGraphNeedsTheThirdLevelOnlyIfTheSecondDoesNotSettleIt)
+{
+    ThreadPool pool(1);
+    const Drawn apart({braid(24)}), alike({cycles({36, 36})});  // 72 entities, more than level 3 takes by default
+    for (const auto neighbors : {Neighbors::Multiset, Neighbors::Set})
+    {
+        const auto rule = apart.rule(neighbors);
+        const auto classes = [](const Stable& got) { return std::set(got.entity.begin(), got.entity.end()).size(); };
+        EXPECT_EQ(classes(stable(*rule, apart.batch, pool, 1)), 24u);
+        const Stable second = stable(*rule, apart.batch, pool, 2, Variant::Oblivious);
+        EXPECT_EQ(classes(second), 72u);
+        EXPECT_GT(second.round[0], 0);
+        for (const auto& [k, variant] : std::span(k_all_steps).subspan(2))
+        {
+            const Stable got = stable(*rule, apart.batch, pool, k, variant);
+            EXPECT_EQ(classes(got), 72u);
+            EXPECT_EQ(got.round, (std::vector<i32>{0}));
+            EXPECT_NE(got.graph, second.graph);
+        }
+        for (const auto variant : {Variant::Oblivious, Variant::Folklore})
+            expect_invalid([&] { (void)stable(*rule, alike.batch, pool, 3, variant); },
+                           "graph 0 has 72 entities, k=3 takes graphs of up to 64");
+        expect_invalid([&] { (void)stable(*rule, apart.batch, pool, 3, {{}, 71}); },
+                       "graph 0 has 72 entities, k=2 takes graphs of up to 71");
+    }
+}
+
+TEST(Wl, ABatchOfTheSimpleGraphAloneHasTheColorsOfItsRelations)
+{
+    ThreadPool pool(1);
+    u64 numeric = 0;
+    std::vector<std::pair<std::string, rl::TaskTablePtr>> tables = {
+        {"gripper", em::table_of("gripper", {"p01", "p02"})}, {"goals", em::table_of("goals", {"conjunctive"})}};
+    for (const auto& c : em::numeric_corpus())
+        tables.emplace_back(c.name, c.table);
+    for (const auto& [name, table] : tables)
+        for (const auto index : {IndexType::I32, IndexType::I64})
+        {
+            SCOPED_TRACE(::testing::Message() << name << " " << to_string(index));
+            FlatOptions options = test::encoder_options();
+            options.index = index;
+            options.layout = Layout::Graph;
+            const auto states = em::walk_rows(*table, 6, 7);
+            const auto relations = FlatEncoder::create(table, options);
+            options.outputs = {Output::Simple};
+            const auto simple = FlatEncoder::create(table, options);
+            numeric += simple->schema().has_numeric();
+            const auto input = em::input_of(states);
+            const auto wanted = relations->encode(input), given = simple->encode(input);
+            ASSERT_EQ(given->find("relation_offsets"), nullptr);
+            const auto a = wl::BatchArrays::of(*wanted, relations->schema());
+            const auto b = wl::BatchArrays::of(*given, simple->schema());
+            EXPECT_EQ(a.tuples, b.tuples);
+            for (const auto neighbors : {Neighbors::Multiset, Neighbors::Set})
+                for (const std::vector<std::string>& ignore :
+                     {std::vector<std::string>{}, std::vector<std::string>{"lane:static"}})
+                    for (const auto& [k, variant] : std::span(k_all_steps).first(3))
+                    {
+                        const auto x = wl::Rule::create(relations->schema(), ignoring(ignore, neighbors));
+                        const auto y = wl::Rule::create(simple->schema(), ignoring(ignore, neighbors));
+                        const Rows r = refine(*x, a, pool, k, 1, {}, variant);
+                        const Rows s = refine(*y, b, pool, k, 1, {}, variant);
+                        EXPECT_EQ(r.graph, s.graph);
+                        EXPECT_EQ(r.entity, s.entity);
+                        EXPECT_EQ(r.tuple, s.tuple);
+                        EXPECT_EQ(stable(*x, a, pool, k, variant), stable(*y, b, pool, k, variant));
+                    }
+            // the lanes of a graph list its cells together
+            const auto rule = wl::Rule::create(simple->schema());
+            const auto [rows, last] = index == IndexType::I64
+                                          ? by_lanes(*rule, b, b.wide, 2, Variant::Oblivious, 1, 3, 1)
+                                          : by_lanes(*rule, b, b.narrow, 2, Variant::Oblivious, 1, 3, 1);
+            EXPECT_EQ(rows.graph, refine(*rule, b, pool, 2, 1, {}, Variant::Oblivious).graph);
+            EXPECT_EQ(last, stable(*rule, b, pool, 2, Variant::Oblivious));
+        }
+    EXPECT_GT(numeric, 0u);
 }
 
 // ------------------------------------------------------------------------------------------------ one graph up to
@@ -1259,5 +1895,124 @@ TEST(WlRule, ConstantsLookLikeOtherObjectsUnlessTheSchemaLabelsThem)
     ASSERT_EQ(labelled->view().constants, 2u);
     EXPECT_EQ(labelled->view().constant[0], wl::name_color("constant", "k"));
     EXPECT_EQ(labelled->view().constant[1], wl::name_color("constant", "l"));
+}
+
+/// Everything that the refinement reads of a rule.
+Words contents(const wl::Rule& rule, const EncodingSchema& schema)
+{
+    const wl::RuleView& v = rule.view();
+    Words out{v.relations, v.constants, v.max_arity, v.fields, v.first_numeric, v.set, v.statics, v.numeric,
+              v.graph,     v.node,      v.tuple};
+    const auto add = [&](const auto* values, usize count)
+    {
+        out.push_back(count);
+        for (usize i = 0; i < count; ++i)
+            out.push_back(static_cast<u64>(values[i]));
+    };
+    add(v.role, schema.entity_role_names().size());
+    add(v.role_flags, schema.entity_role_names().size());
+    add(v.constant, v.constants);
+    add(v.relation, v.relations);
+    add(v.flags, v.relations);
+    add(v.arity, v.relations);
+    add(v.key_position, v.relations);
+    add(v.field, v.fields);
+    add(v.read, v.max_arity);
+    add(v.send, v.max_arity);
+    add(v.stable, wl::k_steps);
+    add(v.settled, wl::k_steps);
+    for (const wl::LevelNames& level : v.levels)
+    {
+        add(level.equal, 8);
+        add(level.fold, 3);
+        add(level.place, 3);
+        add(&level.level, 1);
+        add(&level.graph, 1);
+    }
+    return out;
+}
+
+TEST(WlRule, SchemasOfOneFingerprintGiveOneRule)
+{
+    // presets over several domains and problems, with their physical options, and the definitions that extend them
+    std::map<u64, std::vector<std::shared_ptr<const EncodingSchema>>> schemas;
+    u64 made = 0;
+    const auto take = [&](std::shared_ptr<const EncodingSchema> schema)
+    {
+        ++made;
+        schemas[schema->fingerprint()].push_back(std::move(schema));
+    };
+    auto configs = em::configs();
+    for (const em::Config& config : em::layered_configs())
+        configs.push_back(config);
+    for (const auto& [name, problem, predicate] :
+         {std::array{"blocks", "smedium", "on"}, std::array{"blocks", "probBLOCKS-8-0", "on"},
+          std::array{"gripper", "p01", "at"}, std::array{"gripper", "p02", "at"}})
+    {
+        const auto table = em::table_of(name, {problem});
+        for (const em::Config& config : configs)
+            for (const auto layout : {Layout::Graph, Layout::Relation})
+                for (const auto statics : {Statics::Repeat, Statics::Shared})
+                {
+                    FlatOptions options = em::with(config.options, layout, IndexType::I32);
+                    options.statics = statics;
+                    take(FlatEncoder::create(table, options)->schema_ptr());
+                    options.include_actions = true;
+                    take(FlatEncoder::create(table, options)->schema_ptr());
+                    if (statics == Statics::Shared)
+                        continue;
+                    for (const std::string again : {"again", "more"})
+                    {
+                        EncodingSpec spec = EncodingSpec::preset(with_physical(config.options, {}));
+                        const Facts facts = spec.facts({predicate, 2});
+                        spec.relation(again, facts, facts.objects());
+                        PhysicalOptions physical;
+                        physical.layout = layout;
+                        take(FlatEncoder::create(table, spec, physical)->schema_ptr());
+                    }
+                }
+    }
+    for (const bool labels : {false, true})
+        for (const Output output : {Output::Relations, Output::Simple})
+            for (u32 twice = 0; twice < 2; ++twice)
+                take(schema_of(
+                    [&](FlatOptions& o)
+                    {
+                        o.outputs = output == Output::Simple ? Outputs{Output::Relations, output} : Outputs{output};
+                        o.constant_labels = labels && output == Output::Simple;
+                        o.history = true;
+                    }));
+    const std::vector<std::vector<std::string>> ignores = {{}, {"goals"}, {"lane:static"}, {"value:history_dt"}};
+    // no words for a schema that has nothing of such a name
+    const auto rule_of = [](const EncodingSchema& schema, const wl::Options& options) -> Words
+    {
+        try
+        {
+            return contents(*wl::Rule::create(schema, options), schema);
+        }
+        catch (const std::invalid_argument&)
+        {
+            return {};
+        }
+    };
+    u64 compared = 0;
+    std::set<Words> rules;
+    for (const auto& [fingerprint, same] : schemas)
+        for (const auto& ignore : ignores)
+            for (const auto neighbors : {Neighbors::Multiset, Neighbors::Set})
+            {
+                const Words first = rule_of(*same[0], ignoring(ignore, neighbors));
+                EXPECT_FALSE(ignore.empty() && first.empty());
+                rules.insert(first);
+                for (const auto& schema : std::span(same).subspan(1))
+                {
+                    ASSERT_EQ(rule_of(*schema, ignoring(ignore, neighbors)), first) << fingerprint;
+                    ++compared;
+                }
+            }
+    EXPECT_GT(schemas.size(), 50u);
+    EXPECT_GT(made, schemas.size() + 50);
+    EXPECT_GT(compared, 300u);
+    EXPECT_GT(rules.size(), 50u);
 }
 }  // namespace

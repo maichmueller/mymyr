@@ -49,7 +49,8 @@ assert short.needed is None and (short.same_graph == 1).all()
 _, batch = encode("holding")
 whole = wl.hierarchy(batch, distance)
 print(f"\n{whole}")
-assert whole.needed == (1, 2)
+# the first step that decides every label: two layers of message passing are enough
+assert (whole.needed.k, whole.needed.round) == (1, 2)
 
 # the classes that the added relation splits; it merges none
 split, merged = wl.conflicts(short.classes(), whole.classes()), wl.conflicts(whole.classes(), short.classes())

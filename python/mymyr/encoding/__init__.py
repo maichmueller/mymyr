@@ -47,7 +47,7 @@ same capacities (the arrays it exported change with it). ``schema_to_dict`` and 
 schema as options, catalog, fingerprint and version and check it when it is rebuilt over a table;
 ``FlatBatch.from_arrays(schema, arrays)`` reads back a batch from ``batch.as_dict()`` and checks it against the schema.
 ``mymyr.encoding.wl`` tells which graphs, entities and tuples of an encoding the Weisfeiler-Leman hierarchy tells apart,
-and after how many rounds.
+after how many rounds and at which level.
 ``encoder.capacity_bounds(table, graphs)`` gives capacities that no batch of that many rows exceeds, per relation too
 (``CapacityBounds``), computed from the instances and the schema without encoding a state.
 

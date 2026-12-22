@@ -5,7 +5,9 @@ sets of graphs are in test_wl_hierarchy.py."""
 
 import itertools
 import random
+import re
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 
 import numpy as np
 import pytest
@@ -107,27 +109,47 @@ def assert_equal(a, b):
             np.testing.assert_array_equal(x, y)
 
 
+def variants(levels=(1, 2, 3)):
+    """The levels with their variants as arguments of the calls: level 1 has one."""
+    return [{"k": k, "variant": variant} for k, variant in wl_oracle.STEPS if k in levels]
+
+
+def every_way(levels=(1, 2, 3)):
+    """The levels with their variants and both kinds of neighbours."""
+    return [{**how, "neighbors": neighbors} for how in variants(levels) for neighbors in ("multiset", "set")]
+
+
+def way_id(how):
+    return f"{wl_oracle.step_name(how['k'], how['variant'])} {how.get('neighbors', '')}".strip().replace(" ", "-")
+
+
 def check_colors(batch, levels=(1, 2), *, ignore=(), rounds=4, exact_entities=30):
     """refine and stable of a batch are the documented hash, and their classes those of an exact refinement (at the
-    levels above 1 for graphs of up to `exact_entities` entities)."""
+    levels above 1 for graphs of up to `exact_entities` entities), for both variants and both kinds of neighbours."""
     graphs = wl_oracle.graphs(batch, ignore)
     largest = max((len(graph.labels) for graph in graphs.graphs), default=0)
-    for k in levels:
-        for neighbors in ("multiset", "set") if k == 1 else ("multiset",):
-            how = {"ignore": ignore, "neighbors": neighbors}
-            refined, stable = wl.refine(batch, rounds, k, **how), wl.stable(batch, k, **how)
+    steps = wl_oracle.steps_to(max(levels))
+    exact_to = steps if largest <= exact_entities else wl_oracle.steps_to(1)
+    for neighbors in ("multiset", "set"):
+        hashed = wl_oracle.hashed_steps(graphs, steps, neighbors=neighbors)
+        exact = wl_oracle.exact_steps(graphs, exact_to, neighbors=neighbors)
+        for i, (k, variant) in enumerate(steps):
+            if k not in levels:
+                continue
+            how = {"variant": variant, "neighbors": neighbors}
+            refined, stable = (call(ignore=ignore, **how) for call in (partial(wl.refine, batch, rounds, k),
+                                                                       partial(wl.stable, batch, k)))
             assert refined.graph.shape == (rounds + 1, batch.num_graphs) and refined.graph.dtype == np.uint64
             assert refined.entity.shape[0] == refined.tuple.shape[0] == rounds + 1
-            assert_equal(refined, wl_oracle.hashed_refine(graphs, rounds, k, neighbors=neighbors))
-            assert_equal(stable, wl_oracle.hashed_stable(graphs, k, neighbors=neighbors))
-            if k > 1 and largest > exact_entities:
+            assert refined.status == stable.status == 0
+            assert_equal(refined[:3], wl_oracle.hashed_refine(graphs, rounds, k, **how))
+            assert_equal(stable[:4], hashed[i])
+            if (k, variant) not in exact_to:
                 continue
-            exact = wl_oracle.exact_refine(graphs, rounds, k, neighbors=neighbors)
-            for mine, wanted in zip(refined, exact, strict=True):
+            for mine, wanted in zip(refined[:3], wl_oracle.exact_refine(graphs, rounds, k, **how), strict=True):
                 assert all(wl_oracle.same_partition(a, b) for a, b in zip(mine, wanted, strict=True))
-            exact = wl_oracle.exact_stable(graphs, k, neighbors=neighbors)
-            assert all(wl_oracle.same_partition(a, b) for a, b in zip(stable[:3], exact[:3], strict=True))
-            assert_equal(stable[3:], exact[3:])
+            assert all(wl_oracle.same_partition(a, b) for a, b in zip(stable[:3], exact[i][:3], strict=True))
+            np.testing.assert_array_equal(stable.round, exact[i][3])
     return graphs
 
 
@@ -220,7 +242,7 @@ def test_definitions_with_inputs_and_collections(layout, index):
     assert fields == {(), ("step_act", "step_dt")}
     for ignore in (("step_dt",), ("value:step_act", "triple"), ("step_act", "step_dt")):
         plain = tuple(name.removeprefix("value:") for name in ignore)
-        assert_equal(wl.stable(batch, ignore=ignore), wl_oracle.hashed_stable(wl_oracle.graphs(batch, plain)))
+        assert_equal(wl.stable(batch, ignore=ignore)[:4], wl_oracle.hashed_stable(wl_oracle.graphs(batch, plain)))
 
 
 @pytest.mark.parametrize("name", [BLOCKS, "philosophers__p03-phil4"])
@@ -245,7 +267,7 @@ def test_definitions_with_a_target_per_tuple():
     assert {"moment", "event_target"} <= {label[1] for graph in graphs.graphs for label in graph.labels}
     # without the relations of one sign their targets are gone, and the moments stay
     negative = tuple(name for name in encoder.relation_names if name.startswith("seen-"))
-    assert_equal(wl.stable(batch, ignore=negative), wl_oracle.hashed_stable(wl_oracle.graphs(batch, negative)))
+    assert_equal(wl.stable(batch, ignore=negative)[:4], wl_oracle.hashed_stable(wl_oracle.graphs(batch, negative)))
     bare = wl.stable(batch, ignore=tuple(encoder.relation_names)).entity
     roles = np.asarray(encoder.schema.entity_role_names)[np.asarray(batch.entity_role)]
     assert ((bare != 0) == (roles != "event_target")).all()
@@ -276,6 +298,29 @@ def random_graph(rng, entities):
     return n, rng.random() < 0.5, tuples + rng.sample(tuples, min(len(tuples), rng.choice((0, 0, 2))))
 
 
+def ring(*entities):
+    return [("e", pair) for pair in zip(entities, (*entities[1:], entities[0]))]
+
+
+def corners(odd):
+    """The triples of one of (0, 1), (2, 3) and (4, 5) each whose sum is even, or odd."""
+    return [(a, b + 2, c + 4) for a, b, c in itertools.product((0, 1), repeat=3) if (a + b + c) % 2 == odd]
+
+
+# two graphs for each step from the second to the fourth, which are alike up to it and differ there
+SEPARATED = {
+    (2, "oblivious"): (
+        ((2, False, [("e", (0, 0)), ("e", (1, 1))]), (2, False, [("e", (0, 1)), ("e", (1, 0))])),
+        ((4, False, [(name, pair) for name in "ef" for pair in ((0, 1), (2, 3))]),
+         (4, False, [("e", (0, 1)), ("e", (2, 3)), ("f", (0, 3)), ("f", (2, 1))]))),
+    (2, "folklore"): (
+        ((6, False, ring(0, 1, 2, 3, 4, 5)), (6, False, ring(0, 1, 2) + ring(3, 4, 5))),),
+    (3, "oblivious"): (
+        tuple((6, False, [("g", x) for x in corners(0)] + [("g", (b, a, c)) for a, b, c in corners(odd)])
+              for odd in (0, 1)),),
+}
+
+
 def test_random_graphs(arena):
     rng = random.Random(0)
     graphs = [random_graph(rng, 6) for _ in range(150)]
@@ -284,6 +329,16 @@ def test_random_graphs(arena):
     small = [graph for graph in graphs if graph[0] <= 4][:60]
     check_colors(arena.encode(small, ARITIES), (3,), rounds=3)
     assert {len(graph.labels) for graph in what.graphs} == set(range(7))
+
+
+@pytest.mark.parametrize("step", SEPARATED, ids=lambda step: "-".join(map(str, step)))
+def test_the_graphs_that_a_step_is_the_first_to_tell_apart(arena, step):
+    for pair in SEPARATED[step]:
+        batch = arena.encode(pair, ARITIES)
+        check_colors(batch, (1, 2, 3), rounds=2)
+        for how in every_way():
+            a, b = wl.stable(batch, **how).graph
+            assert (a != b) == (wl_oracle.STEPS.index((how["k"], how["variant"])) >= wl_oracle.STEPS.index(step))
 
 
 @pytest.mark.parametrize("entities", [63, 64, 65, 130])
@@ -301,64 +356,181 @@ def test_level_two_of_large_graphs(entities):
         spec.relation("on", each=facts, slots=facts.objects)
         batch = encoding.FlatRelationEncoder(task, spec=spec).encode([task.initial_state])
         graphs = check_colors(batch, (2,), rounds=2)
-        # the entities of a cycle are one up to names: the level has a class for every length
-        for colors in wl.stable(batch, 2)[1:3]:
-            assert wl_oracle.same_partition(colors, np.repeat([n for n in lengths], lengths))
-        if entities <= 65:
-            for mine, exact in zip(wl.refine(batch, 1, 2), wl_oracle.exact_refine(graphs, 1, 2), strict=True):
-                assert all(wl_oracle.same_partition(a, b) for a, b in zip(mine, exact, strict=True))
+        # the entities of a cycle are one up to names: folklore has a class for every length, oblivious one for all
+        for variant, classes in (("folklore", np.repeat(lengths, lengths)), ("oblivious", np.ones(entities))):
+            for colors in wl.stable(batch, 2, variant=variant)[1:3]:
+                assert wl_oracle.same_partition(colors, classes)
+            if entities <= 65:
+                refined, exact = (call(graph, 1, 2, variant=variant) for call, graph in (
+                    (wl.refine, batch), (wl_oracle.exact_refine, graphs)))
+                for mine, wanted in zip(refined[:3], exact, strict=True):
+                    assert all(wl_oracle.same_partition(a, b) for a, b in zip(mine, wanted, strict=True))
         batches.append(batch)
-    one, two = (wl.stable(batch, 2).graph[0] for batch in batches)
-    assert one != two and wl.stable(batches[0]).graph[0] == wl.stable(batches[1]).graph[0]
+    for how in every_way((1, 2)):
+        one, two = (wl.stable(batch, **how).graph[0] for batch in batches)
+        assert (one != two) == (how["k"] == 2 and how["variant"] == "folklore")
 
 
-@pytest.mark.parametrize("k", [1, 2, 3])
-def test_stable_colors_are_those_of_any_number_of_rounds(arena, k):
+@pytest.mark.parametrize("how", every_way(), ids=way_id)
+def test_stable_colors_are_those_of_any_number_of_rounds(arena, how):
     """Two graphs, and two entities or tuples in their graphs, have one stable colour iff no number of rounds from the
     labels tells them apart."""
+    k = how["k"]
     rng = random.Random(k)
     graphs = [random_graph(rng, 6 if k < 3 else 5) for _ in range(300 if k < 3 else 150)]
     batch = arena.encode(graphs, ARITIES)
-    rounds = 9
-    for neighbors in ("multiset", "set") if k == 1 else ("multiset",):
-        refined, stable = wl.refine(batch, rounds, k, neighbors=neighbors), wl.stable(batch, k, neighbors=neighbors)
-        # the classes of the rounds have become final before the last one
-        assert wl_oracle.same_partition(refined.graph[-2], refined.graph[-1])
-        assert wl_oracle.same_partition(stable.graph, refined.graph[-1])
-        assert 1 < len(np.unique(stable.graph)) < len(graphs)
-        for mine, last, graph in ((stable.entity, refined.entity[-1], encoding.entity_graph(batch)),
-                                  (stable.tuple, refined.tuple[-1], encoding.tuple_graph(batch))):
-            wanted = wl_oracle.Numbers()
-            assert wl_oracle.same_partition(mine, [wanted(*x) for x in zip(refined.graph[-1][graph].tolist(),
-                                                                           last.tolist(), strict=True)])
-        if k == 1:
-            for g, s in enumerate(stable.round.tolist()):
-                own = refined.entity[:, np.asarray(encoding.entity_graph(batch)) == g]
-                classes = [len(np.unique(row)) for row in own]
-                assert classes[s] == classes[-1] and (s == 0 or classes[s - 1] < classes[s])
+    refined, stable = wl.refine(batch, 9, **how), wl.stable(batch, **how)
+    # the classes of the rounds have become final before the last one
+    assert wl_oracle.same_partition(refined.graph[-2], refined.graph[-1])
+    assert wl_oracle.same_partition(stable.graph, refined.graph[-1])
+    assert 1 < len(np.unique(stable.graph)) < len(graphs)
+    for mine, last, graph in ((stable.entity, refined.entity[-1], encoding.entity_graph(batch)),
+                              (stable.tuple, refined.tuple[-1], encoding.tuple_graph(batch))):
+        wanted = wl_oracle.Numbers()
+        assert wl_oracle.same_partition(mine, [wanted(*x) for x in zip(refined.graph[-1][graph].tolist(),
+                                                                       last.tolist(), strict=True)])
+    if k == 1:
+        for g, s in enumerate(stable.round.tolist()):
+            own = refined.entity[:, np.asarray(encoding.entity_graph(batch)) == g]
+            classes = [len(np.unique(row)) for row in own]
+            assert classes[s] == classes[-1] and (s == 0 or classes[s - 1] < classes[s])
 
 
-@pytest.mark.parametrize("k", [1, 2, 3])
-def test_equal_colors_of_graphs_that_are_equal_up_to_names(arena, k):
+@pytest.mark.parametrize("how", every_way(), ids=way_id)
+def test_equal_colors_of_graphs_that_are_equal_up_to_names(arena, how):
     rng = random.Random(7)
     graphs, copies = [random_graph(rng, 6) for _ in range(120)], []
     for n, flag, tuples in graphs:
         name = rng.sample(range(n), n)
         moved = [(relation, tuple(name[x] for x in args)) for relation, args in tuples]
         copies.append((n, flag, rng.sample(moved, len(moved))))
-    a, b = (wl.stable(arena.encode(x, ARITIES), k) for x in (graphs, copies))
+    a, b = (wl.stable(arena.encode(x, ARITIES), **how) for x in (graphs, copies))
     np.testing.assert_array_equal(a.graph, b.graph)
     np.testing.assert_array_equal(np.sort(a.entity), np.sort(b.entity))
     # a class of settled graphs is one graph; whether two graphs are one is found by trying every permutation
     batch = arena.encode(graphs, ARITIES)
     exact, number = wl_oracle.graphs(batch).graphs, wl_oracle.Numbers()
-    settled = [wl_oracle.exact_stable_graph(graph, k, number)[4] for graph in exact]
+    steps, sets = wl_oracle.steps_to(how["k"], how["variant"]), how["neighbors"] == "set"
+    settled = [wl_oracle.exact_steps_of(graph, steps, number, neighbors=how["neighbors"])[-1].settled
+               for graph in exact]
     same = [(i, j) for i, j in itertools.combinations(range(len(graphs)), 2) if a.graph[i] == a.graph[j]]
     assert same and any(settled) and not all(settled)
+    if sets:  # which do not see how often a tuple is there
+        exact = [graph._replace(tuples=list(dict.fromkeys(graph.tuples))) for graph in exact]
     for i, j in same:
         assert settled[i] == settled[j]
         if settled[i]:
             assert wl_oracle.isomorphic(exact[i], exact[j])
+
+
+# ------------------------------------------------------------------------------------------------ the steps
+
+
+@pytest.mark.parametrize("neighbors", ["multiset", "set"])
+def test_each_step_refines_the_one_before(arena, neighbors):
+    """The stable colours of graphs, entities and tuples from step to step, and the rounds of folklore those of the
+    oblivious variant, row by row."""
+    rng = random.Random(21)
+    apart = [graph for pairs in SEPARATED.values() for pair in pairs for graph in pair]
+    batch = arena.encode([random_graph(rng, 5) for _ in range(250)] + apart, ARITIES)
+    stable = [wl.stable(batch, neighbors=neighbors, **how) for how in variants()]
+    for coarse, fine in itertools.pairwise(stable):
+        for a, b in zip(fine[:3], coarse[:3], strict=True):
+            assert wl_oracle.refines(a, b)
+    counts = [len(np.unique(x.graph)) for x in stable]
+    assert counts[0] < counts[1] < counts[2] < counts[3] == counts[4]
+    for k in (2, 3):
+        fine, coarse = (wl.refine(batch, 4, k, variant=v, neighbors=neighbors) for v in ("folklore", "oblivious"))
+        for a, b in zip(fine[:3], coarse[:3], strict=True):
+            assert all(wl_oracle.refines(x, y) for x, y in zip(a, b, strict=True))
+            assert (a[0] == b[0]).all() and (a[1:] != b[1:]).any()
+
+
+def test_the_first_level_has_one_variant(arena):
+    rng = random.Random(22)
+    batch = arena.encode([random_graph(rng, 6) for _ in range(80)], ARITIES)
+    for neighbors in ("multiset", "set"):
+        for call in (partial(wl.refine, batch, 3), partial(wl.stable, batch)):
+            assert_equal(*(call(variant=variant, neighbors=neighbors) for variant in ("folklore", "oblivious")))
+
+
+def alike(fine, coarse):
+    """Whether two results have the same classes of graphs and of entities."""
+    return all(wl_oracle.same_partition(a, b) for a, b in zip(fine[:2], coarse[:2], strict=True))
+
+
+def test_the_second_oblivious_step_adds_nothing_where_tuples_meet_once(arena):
+    """It is the first level where no tuple holds an entity twice and any two share at most one, over multisets. Over
+    sets it also sees how many pairs have a tuple."""
+    rng, graphs = random.Random(23), [*SEPARATED[2, "folklore"][0]]
+    while len(graphs) < 250:
+        n, held, tuples = rng.randint(3, 6), [], []
+        for _ in range(rng.randint(1, 12)):
+            relation = rng.choice("efgp")
+            args = rng.sample(range(n), ARITIES[relation])
+            if len(args) == 1 or all(len(held_by & set(args)) <= 1 for held_by in held):
+                held += [set(args)] if len(args) > 1 else []
+                tuples.append((relation, tuple(args)))
+        graphs.append((n, False, tuples))
+    batch = arena.encode(graphs, ARITIES)
+    first, oblivious = (wl.stable(batch, **how) for how in variants()[:2])
+    assert alike(oblivious, first) and 50 < len(np.unique(first.graph)) < 250
+    assert not alike(wl.stable(batch, 2), first)
+    # six entities that each are in a relation at both places, with two other ones or with four
+    cycle = ring(0, 1, 2, 3, 4, 5)
+    batch = arena.encode([(6, False, cycle), (6, False, cycle + [("e", (i, (i + 2) % 6)) for i in range(6)])], ARITIES)
+    one, two = (wl.stable(batch, **how).graph for how in every_way()[1:4:2])
+    assert one[0] == one[1] and two[0] != two[1]
+
+
+def test_the_second_oblivious_step_is_the_first_level_over_conjunctions(arena):
+    """For relations of up to two places and multisets: a relation for every combination of facts that hold for an
+    ordered pair, and one for each that hold for one entity, make the first level see the same."""
+    rng, graphs = random.Random(24), [graph for step in ((2, "oblivious"), (2, "folklore"))
+                                      for pair in SEPARATED[step] for graph in pair]
+    while len(graphs) < 250:
+        graph = random_graph(rng, 5)
+        if all(len(args) <= 2 for _, args in graph[2]):
+            graphs.append(graph)
+    joined, arities = [], {}
+    for n, flag, tuples in graphs:
+        facts = {}
+        for relation, args in tuples:
+            facts.setdefault(args, []).append(relation)
+            if len(set(args)) == 2:
+                facts.setdefault(args[::-1], []).append(f"{relation} backwards")
+            elif len(args) == 2:
+                facts.setdefault(args[:1], []).append(f"{relation} twice")
+        out = []
+        for args, names in facts.items():
+            if len(args) == len(set(args)):
+                name = f"{len(args)}: {' and '.join(sorted(names))}"
+                arities[name] = len(args)
+                out.append((name, args))
+        joined.append((n, flag, out))
+    numbers = {name: f"r{i}" for i, name in enumerate(arities)}
+    batch = arena.encode([(n, flag, [(numbers[name], args) for name, args in tuples]) for n, flag, tuples in joined],
+                         {numbers[name]: arity for name, arity in arities.items()})
+    plain = arena.encode(graphs, ARITIES)
+    assert alike(wl.stable(plain, 2, variant="oblivious"), wl.stable(batch))
+    assert not alike(wl.stable(plain), wl.stable(batch))
+
+
+@pytest.mark.parametrize("neighbors", ["multiset", "set"])
+def test_the_third_oblivious_step_adds_nothing_without_facts_about_three_entities(arena, neighbors):
+    """It is the second folklore step there. Over multisets it is also with such facts, of which no two are about the
+    same three entities."""
+    rng, graphs = random.Random(25), [*SEPARATED[2, "folklore"][0]]
+    while len(graphs) < 200:
+        n, flag, tuples = random_graph(rng, 5)
+        wide = [set(args) for _, args in tuples if len(set(args)) > 2]
+        if not wide or neighbors == "multiset" and len(set(map(frozenset, wide))) == len(wide):
+            graphs.append((n, flag, tuples))
+    if neighbors == "multiset":
+        assert sum(any(len(set(args)) > 2 for _, args in tuples) for _, _, tuples in graphs) > 5
+    batch = arena.encode(graphs, ARITIES)
+    before, folklore, oblivious = (wl.stable(batch, neighbors=neighbors, **how) for how in variants()[1:4])
+    assert alike(oblivious, folklore) and not alike(oblivious, before)
 
 
 # ------------------------------------------------------------------------------------------------ golden values
@@ -367,38 +539,93 @@ FLIP = """(define (domain d) (:requirements :strips) (:predicates (on ?x ?y))
   (:action flip :parameters (?x ?y) :precondition (on ?x ?y) :effect (and (not (on ?x ?y)) (on ?y ?x))))"""
 
 
-def pair_batch(init):
-    task = task_of(FLIP, f"(define (problem p) (:domain d) (:objects a b) (:init {init}) (:goal (on b a)))")
+def pair_batch(init, objects="a b"):
+    task = task_of(FLIP, f"(define (problem p) (:domain d) (:objects {objects}) (:init {init}) (:goal (on b a)))")
     spec = encoding.EncodingSpec()
     on = spec.state.facts("on", arity=2)
     spec.relation("on", each=on, slots=on.objects)
     return encoding.FlatRelationEncoder(task, spec=spec).encode([task.initial_state])
 
 
-def test_golden_colors():
+# by the facts and the kinds of neighbours: the colours of the graph, the entities and the tuples, equal ones in a row
+# once, after a number of rounds (refine) or at the end (stable)
+GOLDEN = {
+    ("(on a b)", "multiset set"): """
+        refine 1 0            c6302bfaefa08879 564239df43e7de64 3a9c28c5ab9e8a5c
+        refine 1 1            61ae2e54d83a4091 336d4d940a123d50 0d28586e4ff78d2d b879b51f2e848088
+        refine 2 oblivious 0  5f55b67483bf6ee0 f45d96e52205f81c 410c1e1c45298b52
+        refine 2 oblivious 1  b62583f734eb7538 9b1dabf47c549c29 39a667ea5409edb7 2fcd994c3ab3d165
+        refine 2 0            5f55b67483bf6ee0 f45d96e52205f81c 410c1e1c45298b52
+        refine 2 1            3daca7d9eb34dc13 95707265cec131ad 73321e2b31a4324e 0cdad97b7b2362e5
+        refine 3 oblivious 0  3299370c38625a91 c377b043e2024a51 63dbbeb4b6e848ac
+        refine 3 oblivious 1  907e1ff38a55d848 63491277b8ee72fc 5c01d955c813a00d 244e5a81ce3865cd
+        refine 3 0            3299370c38625a91 c377b043e2024a51 63dbbeb4b6e848ac
+        refine 3 1            91673c10d41c20c6 f5d71659f3a04148 f478b875972c50c4 339d52de62ab2daf
+        stable 1              be624de0fabce9b7 0e375b3b65046df7 ac8986f685db93b2 2fd7378f622e416b
+        stable 2 oblivious    824ac9663a4ef495 11f81437ddc9aa6d 6937fae16785e234 395c0d48b0139b2f
+        stable 2              5a0ccae5bb4b62bf 42fc6fc87def9cb1 42ee51d9d1a1cf05 9e9d2b954af59e66
+        stable 3 oblivious    2935aeb7a6ab0dd1 634337cc9c958147 58b2d1c18c3fdf1a 83921b90a8a445be
+        stable 3              5b5bf7242765f3b0 10f99b0582de2f5b d8ae17623e390c2a 858ec39ff885fc37""",
+    ("(on a b) (on b a)", "multiset set"): """
+        refine 2 oblivious 0  5f55b67483bf6ee0 f45d96e52205f81c 410c1e1c45298b52
+        refine 2 oblivious 1  e0590764a1df04a7 fe19fd876cf0b299 8ddc6919b2cf192a
+        refine 2 0            5f55b67483bf6ee0 f45d96e52205f81c 410c1e1c45298b52
+        refine 2 1            db07614f96b9d517 562557ef2f4800c5 f31041bbf935b33a
+        refine 3 oblivious 0  3299370c38625a91 c377b043e2024a51 63dbbeb4b6e848ac
+        refine 3 oblivious 1  d51c568c4d00c953 da8ea97b84ef89d3 ac95f4f4e37572e0
+        refine 3 0            3299370c38625a91 c377b043e2024a51 63dbbeb4b6e848ac
+        refine 3 1            ff3ec124267ddbf7 ec168c4e6134776b f4498b6f57a10ee0
+        stable 1              b769c5c938a28838 7fd16a3e7fa68187 20ec116588de6a83
+        stable 2 oblivious    498a431c20c9138b 7229aef0c173d71f 3479687ddee4b0b7
+        stable 2              28595781c902d8e2 3360553918481483 7926d9b982b3e494
+        stable 3 oblivious    91c5778acef5bd41 42c5c96c59a14fc6 a1e060e9faee1272
+        stable 3              0d25d877c5966337 343cfb76550e814a bb5ce25c4f6bee8e""",
+    ("(on a b) (on a c)", "multiset"): """
+        refine 2 oblivious 0  dc3e796b4aaeb480 f45d96e52205f81c 410c1e1c45298b52
+        refine 2 oblivious 1  9e0998784d28d981 56cf189075c6d383 0b7aa1bbad7889a9 0f1fab3f9559a73a
+        refine 2 0            dc3e796b4aaeb480 f45d96e52205f81c 410c1e1c45298b52
+        refine 2 1            9c767d2692f8473f 923515fd58fe3625 13dc9968391ecc4f 58945c2b0145829c
+        refine 3 oblivious 0  66a05c36411878e8 c377b043e2024a51 63dbbeb4b6e848ac
+        refine 3 oblivious 1  bc99bf7d5fc38271 75a8b861d5d5054a 081dd26d95e38408 caecc24ebc7cd1e5
+        refine 3 0            66a05c36411878e8 c377b043e2024a51 63dbbeb4b6e848ac
+        refine 3 1            af44effd57b78ab2 b4702f8a02c8310d 4523e4cb28722ae1 035f2d254436f53d
+        stable 1              8573fd8c2482fce8 8d47670b68814e9e 078e07622a584b8f 5c152989f839f675
+        stable 2 oblivious    b96b44b31e1c8abf 76a88643144f5ddb 912e46101bcf3120 a514ff9ec559e550
+        stable 2              7a54806948734a00 1d79896921cf6b68 f8e738c78a303bfa 69847eb41f691843
+        stable 3 oblivious    33371a18c351dd1e e705482d3233ac45 51f0b8a3875ffbfd 152fde287dc35eae
+        stable 3              bfbdb7811f76162e 8c955e7f846a0cc2 0e5bc210ee90b749 4e67dcbcc21e38f1""",
+    ("(on a b) (on a c)", "set"): """
+        refine 2 oblivious 1  98cc9355bd976d3e 9b1dabf47c549c29 39a667ea5409edb7 2fcd994c3ab3d165
+        refine 2 1            bb623cb3a4647f34 95707265cec131ad 73321e2b31a4324e 0c83d7937f3e084c
+        refine 3 oblivious 1  3da4d1b944bf5912 63491277b8ee72fc 5c01d955c813a00d 9526fc772c889c1e
+        refine 3 1            2c45edebc0ea795d f5d71659f3a04148 f478b875972c50c4 964f56adc7dc79d5
+        stable 1              48e88daea14f0017 c3bca12344711afd 0083785ce1d42a16 c81fdca477eeabd3
+        stable 2 oblivious    f9a8781af5c88d4b 36b4b43d48f9074c d9ee339de0278b2a 34c3f4a66ad422ab
+        stable 2              26d830dc4402ca4d 3ad90cc9b72d087a 934809155fc28482 21306f07f58a4388
+        stable 3 oblivious    aae20f1348e398bd dbf43b14a46ee797 9d994abcf08118eb 8e32e830c6d0caf3
+        stable 3              df9bb6f0b4fa2233 31074d67ca05a6c1 0a69f26155b639e1 44f5d9218fc5693d""",
+}
+
+
+def text_of(*arrays):
+    return [f"{c:016x}" for array in arrays for c in np.ravel(array).tolist()]
+
+
+@pytest.mark.parametrize("init, kinds", GOLDEN)
+def test_golden_colors(init, kinds):
     """Version 1 of the hash: these numbers change only with ``wl.HASH_VERSION``."""
     assert wl.HASH_VERSION == 1
-    text = lambda *arrays: [f"{c:016x}" for array in arrays for c in np.ravel(array).tolist()]
-    batch = pair_batch("(on a b)")
-    for k, i, wanted in (
-        (1, 0, "c6302bfaefa08879 564239df43e7de64 564239df43e7de64 3a9c28c5ab9e8a5c"),
-        (1, 1, "61ae2e54d83a4091 336d4d940a123d50 0d28586e4ff78d2d b879b51f2e848088"),
-        (2, 0, "5f55b67483bf6ee0 f45d96e52205f81c f45d96e52205f81c 410c1e1c45298b52"),
-        (2, 1, "3daca7d9eb34dc13 95707265cec131ad 73321e2b31a4324e 0cdad97b7b2362e5"),
-    ):
-        refined = wl.refine(batch, 1, k)
-        assert text(refined.graph[i], refined.entity[i], refined.tuple[i]) == wanted.split()
-    both = pair_batch("(on a b) (on b a)")
-    for what, k, wanted in (
-        (batch, 1, "be624de0fabce9b7 0e375b3b65046df7 ac8986f685db93b2 2fd7378f622e416b"),
-        (batch, 2, "d66e03c4f8378681 82d6a025565156ba 886de2f62a1f1379 bfeba223527a3cba"),
-        (batch, 3, "2de3c30d71d08d04 efc1249c3e583f2d 9ac0380dc4a2955d 0820eec9535bef83"),
-        (both, 2, "10708d0716958b43 5642c615f2277666 5642c615f2277666 c1ce62b238651809 c1ce62b238651809"),
-        (both, 3, "ff406c297fa795d5 54d95d8a9d8d7b61 54d95d8a9d8d7b61 6eca3cca91b5d8ea 6eca3cca91b5d8ea"),
-    ):
-        stable = wl.stable(what, k)
-        assert text(*stable[:3]) == wanted.split()
-        assert stable.round.tolist() == [1] if k == 1 else stable.round is None
+    batch = pair_batch(init, "a b c" if " c)" in init else "a b")
+    for line in GOLDEN[init, kinds].strip().splitlines():
+        call, k, variant, row, wanted = re.fullmatch(r" *(refine|stable) (\d)( oblivious)?( \d)? +(.*)", line).groups()
+        for neighbors in kinds.split():
+            how = {"k": int(k), "variant": (variant or "folklore").strip(), "neighbors": neighbors}
+            if call == "refine":
+                colors = [x[int(row)] for x in wl.refine(batch, 1, **how)[:3]]
+            else:
+                colors = wl.stable(batch, **how)
+                assert colors.round.tolist() == [int(k == "1" and "(on b a)" not in init)]
+            assert [x for x, _ in itertools.groupby(text_of(*colors[:3]))] == wanted.split(), line
 
 
 LEVELS = """(define (domain n) (:requirements :strips :numeric-fluents) (:predicates (on ?x ?y)) (:functions (level ?x))
@@ -406,9 +633,18 @@ LEVELS = """(define (domain n) (:requirements :strips :numeric-fluents) (:predic
    :effect (and (not (on ?x ?y)) (increase (level ?x) 1))))"""
 
 
+def field_batch(task):
+    """Two objects, and an entity of a collection with a field."""
+    spec = encoding.EncodingSpec()
+    trace = spec.input.sequence("trace", keep_last=2)
+    step = spec.entities("step", each=trace, ref=trace.source_index, fields={"dt": trace.field("dt")})
+    spec.relation("item", each=trace, slots=step[trace.item])
+    inputs = {"trace": {"count": np.array([1], np.int32), "dt": np.array([[-3]], np.int32)}}
+    return encoding.FlatRelationEncoder(task, spec=spec).encode([task.initial_state], inputs=inputs)
+
+
 def test_golden_colors_of_values():
     """The value of a tuple and the field of an entity of a collection."""
-    text = lambda *arrays: [f"{c:016x}" for array in arrays for c in np.ravel(array).tolist()]
     task = task_of(LEVELS, "(define (problem p) (:domain n) (:objects a b) "
                            "(:init (on a b) (= (level a) 2.5) (= (level b) 0)) (:goal (on b a)))")
     batch = encoding.FlatRelationEncoder(task, include_actions=False, goal_derivations=()).encode([task.initial_state])
@@ -420,53 +656,122 @@ def test_golden_colors_of_values():
     ):
         refined = wl.refine(batch, 1, k)
         level = refined.tuple[i][names[encoding.tuple_relation(batch)] == "[num]level"]
-        assert text(refined.graph[i], refined.entity[i], level) == wanted.split()
-    spec = encoding.EncodingSpec()
-    trace = spec.input.sequence("trace", keep_last=2)
-    step = spec.entities("step", each=trace, ref=trace.source_index, fields={"dt": trace.field("dt")})
-    spec.relation("item", each=trace, slots=step[trace.item])
-    rows_of = {"trace": {"count": np.array([1], np.int32), "dt": np.array([[-3]], np.int32)}}
-    batch = encoding.FlatRelationEncoder(task, spec=spec).encode([task.initial_state], inputs=rows_of)
+        assert text_of(refined.graph[i], refined.entity[i], level) == wanted.split()
+    batch = field_batch(task)
     for k, i, wanted in (
         (1, 0, "fe2be7aeb2d131ae 564239df43e7de64 564239df43e7de64 dd5f4cfa580f6aad e16796836455e3f4"),
         (1, 1, "77cda2ae114d0c95 3a14c87e3b9ecf71 3a14c87e3b9ecf71 cace61a90f822a73 2ee1dc4eceefe99e"),
         (2, 1, "ba7fe55799954ea9 50f8e015fc643793 50f8e015fc643793 91e6a7e6f4b53c0f 68f87525f8f38efa"),
     ):
         refined = wl.refine(batch, 1, k)
-        assert text(refined.graph[i], refined.entity[i], refined.tuple[i]) == wanted.split()
+        assert text_of(refined.graph[i], refined.entity[i], refined.tuple[i]) == wanted.split()
+
+
+CONSTANTS = """(define (domain c) (:requirements :strips) (:constants left right) (:predicates (at ?x))
+  (:action go :parameters () :precondition (at left) :effect (and (at right) (not (at left)))))"""
+
+
+ROADS = """(define (domain r) (:requirements :strips) (:predicates (road ?x ?y) (at ?x))
+  (:action go :parameters (?x ?y) :precondition (and (at ?x) (road ?x ?y)) :effect (and (at ?y) (not (at ?x)))))"""
+
+
+def golden_batches(arena):
+    """Batches of one graph that no level settles, with every part that a colour is made of."""
+    options = {"include_actions": False, "goal_derivations": ()}
+    levels, constants, roads = (task_of(domain, f"(define (problem p) (:domain {name}) (:objects {objects}) (:init "
+                                                f"{init}) (:goal (and)))") for domain, name, objects, init in (
+        (LEVELS, "n", "a b", "(on a b) (on b a) (= (level a) 2.5) (= (level b) 2.5)"),
+        (CONSTANTS, "c", "a b", "(at left)"),
+        (ROADS, "r", "a b c d", "(at a) (at b) (road a b) (road b a) (road c d)")))
+    parity = SEPARATED[3, "oblivious"][0]
+    return {
+        "numbers": encoding.FlatRelationEncoder(levels, **options).encode([levels.initial_state]),
+        "a field": field_batch(levels),
+        "constants": encoding.SimpleEncoder(constants, constant_labels=True, **options).encode(
+            [constants.initial_state]),
+        "shared statics": encoding.FlatRelationEncoder(roads, statics="shared", **options).encode(
+            [roads.initial_state]),
+        "a flag": arena.encode([(2, True, [("e", (0, 1)), ("e", (1, 0))])], ARITIES),
+        "the same triples": arena.encode(parity[:1], ARITIES),
+        "other triples": arena.encode(parity[1:], ARITIES),
+    }
+
+
+# the stable colours of the graph at every step
+GOLDEN_STEPS = {
+    ("numbers", "multiset"):
+        "c672443fc8fe4529 8b8bf4cea8b72048 3fd77257e2b13d38 39160e1cca075a10 4cdf4db16ae808e0",
+    ("numbers", "set"):
+        "c672443fc8fe4529 8b8bf4cea8b72048 3fd77257e2b13d38 39160e1cca075a10 4cdf4db16ae808e0",
+    ("a field", "multiset"):
+        "083808fb829711cf d7f979b14a208c4d 2bcca7a9e8015f3c 3728809edb0987c9 e471e7bf296d98e0",
+    ("a field", "set"):
+        "083808fb829711cf 1a009390df583c88 1fa6d201f0ce7502 dfbfde8dbb276fc1 75606fe4d2621fce",
+    ("constants", "multiset"):
+        "5482e0eaec175ee4 81bef2fe1a0f2b7a 8ea60e83ec086acd e64ced66036fd13c 7d0e112238921761",
+    ("constants", "set"):
+        "5482e0eaec175ee4 72e45d054f290fbc e016b722a62bdaf3 d474b57df7375a79 37d597d958d9f6de",
+    ("shared statics", "multiset"):
+        "0417e9820721398e ddc47cedae4498ff df3130854c78c771 6d0c33a9cb67349b c0eb442819b1e5cf",
+    ("shared statics", "set"):
+        "0417e9820721398e c28b3d141fffb202 2cc6f6a84e8e914a 8f117dfa27890a97 81e348c6f8a6e14d",
+    ("a flag", "multiset"):
+        "93589a6b1630fcb7 4ddfdeb6a8600a3c 86f6a3e7d24f4c75 5a86ef0dccdd4fc2 140263c9431b01bb",
+    ("a flag", "set"):
+        "93589a6b1630fcb7 4ddfdeb6a8600a3c 86f6a3e7d24f4c75 5a86ef0dccdd4fc2 140263c9431b01bb",
+    ("the same triples", "multiset"):
+        "8e2f6207e0005239 e6952734bb00eb8e dfd284195e7e28c2 a1f2ec7fd0621abd ac0f52b55374ca26",
+    ("the same triples", "set"):
+        "7f1efdc5516eda00 9e77747dae9240c7 712307c3eb9bfdad 5964709fb599740b c54ba8917d9a4fff",
+    ("other triples", "multiset"):
+        "8e2f6207e0005239 e6952734bb00eb8e dfd284195e7e28c2 20e36b23d5dba9db 42d4caaf3cb76a1e",
+    ("other triples", "set"):
+        "7f1efdc5516eda00 9e77747dae9240c7 712307c3eb9bfdad 2b0a9a7d974f7d80 3e3d5322152a49fb",
+}
+
+
+def test_golden_colors_of_every_step(arena):
+    batches = golden_batches(arena)
+    assert {(name, neighbors) for name in batches for neighbors in ("multiset", "set")} == set(GOLDEN_STEPS)
+    for (name, neighbors), wanted in GOLDEN_STEPS.items():
+        stable = [wl.stable(batches[name], neighbors=neighbors, **how) for how in variants()]
+        assert text_of(*(x.graph for x in stable)) == wanted.split(), (name, neighbors)
+        rounds = [1, 0, 0, 0, 0] if name == "shared statics" else [1, 1, 0, 1, 0] if "triples" in name else [0] * 5
+        assert [int(x.round[0]) for x in stable] == rounds
+        assert len(np.unique(stable[-1].entity)) < len(stable[-1].entity)
 
 
 # ------------------------------------------------------------------------------------------------ independence
 
 
-@pytest.mark.parametrize("k", [1, 2])
+@pytest.mark.parametrize("how", every_way((1, 2)), ids=way_id)
 @pytest.mark.parametrize("name", [BLOCKS, "philosophers__p03-phil4"])
-def test_colors_do_not_depend_on_how_a_batch_is_stored(name, k):
+def test_colors_do_not_depend_on_how_a_batch_is_stored(name, how):
     task = text_task(name)
     states = rows(task)
     options = {"include_actions": False, "goal_derivations": ()}
     reference = encoding.FlatRelationEncoder(task, **options)
     batch = reference.encode(states)
-    wanted, first = wl.stable(batch, k), wl.refine(batch, 3, k)
+    wanted, first = wl.stable(batch, **how), wl.refine(batch, 3, **how)
     for more in ({"layout": "relation"}, {"index_dtype": "int64"}, {"emit_counts": False}, {"entity_arrays": "auto"},
                  {"layout": "relation", "index_dtype": "int64", "entity_arrays": "auto", "emit_counts": False}):
         other = encoding.FlatRelationEncoder(task, **options, **more).encode(states)
-        for a, b in ((wanted, wl.stable(other, k)), (first, wl.refine(other, 3, k))):
+        for a, b in ((wanted, wl.stable(other, **how)), (first, wl.refine(other, 3, **how))):
             np.testing.assert_array_equal(a.graph, b.graph)
             np.testing.assert_array_equal(a.entity, b.entity)
             np.testing.assert_array_equal(np.sort(a.tuple), np.sort(b.tuple))
     # the graphs in another order, some of them, and in parts
     order = np.random.default_rng(0).permutation(len(states))
-    np.testing.assert_array_equal(wl.stable(reference.encode(states[order]), k).graph, wanted.graph[order])
-    np.testing.assert_array_equal(wl.stable(reference.encode(states[3:7]), k).graph, wanted.graph[3:7])
+    np.testing.assert_array_equal(wl.stable(reference.encode(states[order]), **how).graph, wanted.graph[order])
+    np.testing.assert_array_equal(wl.stable(reference.encode(states[3:7]), **how).graph, wanted.graph[3:7])
     tuples = np.asarray(encoding.tuple_graph(batch))
-    part = wl.stable(reference.encode(states[3:7]), k)
+    part = wl.stable(reference.encode(states[3:7]), **how)
     np.testing.assert_array_equal(part.tuple, wanted.tuple[(tuples >= 3) & (tuples < 7)])
 
 
-@pytest.mark.parametrize("k", [1, 2])
+@pytest.mark.parametrize("how", every_way((1, 2)), ids=way_id)
 @pytest.mark.parametrize("layout", ["graph", "relation"])
-def test_unused_capacity_has_no_color(layout, k):
+def test_unused_capacity_has_no_color(layout, how):
     task = text_task(BLOCKS)
     states = rows(task)
     encoder = encoding.FlatRelationEncoder(task, include_actions=False, layout=layout)
@@ -475,14 +780,15 @@ def test_unused_capacity_has_no_color(layout, k):
     roomy = encoder.encode(states, capacities={"graphs": len(states) + 3, "entities": E + 5, "targets": 0,
                                                "args": int(batch.relation_arg_offsets[-1]) + 9})
     assert len(roomy.entity_role) == E + 5
-    for a, b in ((wl.refine(batch, 2, k), wl.refine(roomy, 2, k)), (wl.stable(batch, k), wl.stable(roomy, k))):
+    for a, b in ((wl.refine(batch, 2, **how), wl.refine(roomy, 2, **how)),
+                 (wl.stable(batch, **how), wl.stable(roomy, **how))):
         np.testing.assert_array_equal(a.graph, b.graph)
         np.testing.assert_array_equal(a.tuple, b.tuple)
         assert a.entity.shape[-1] == E and b.entity.shape[-1] == E + 5
         np.testing.assert_array_equal(a.entity, b.entity[..., :E])
         assert not b.entity[..., E:].any()
     # the hierarchy reads the items alone
-    assert wl.hierarchy(roomy).steps == wl.hierarchy(batch).steps
+    assert wl.hierarchy(roomy, **how).steps == wl.hierarchy(batch, **how).steps
 
 
 @pytest.mark.parametrize("neighbors", ["multiset", "set"])
@@ -497,9 +803,9 @@ def test_shared_statics_have_the_colors_of_repeated_ones(options, layout, neighb
     lanes = np.asarray([lane == "static" for lane in repeated.schema.relation_lanes])
     kept = ~lanes[np.asarray(encoding.tuple_relation(a))]
     assert not kept.all()
-    for k in (1, 2) if neighbors == "multiset" else (1,):
-        for x, y in ((wl.refine(a, 3, k, neighbors=neighbors), wl.refine(b, 3, k, neighbors=neighbors)),
-                     (wl.stable(a, k, neighbors=neighbors), wl.stable(b, k, neighbors=neighbors))):
+    for how in variants((1, 2)):
+        how["neighbors"] = neighbors
+        for x, y in ((wl.refine(a, 3, **how), wl.refine(b, 3, **how)), (wl.stable(a, **how), wl.stable(b, **how))):
             np.testing.assert_array_equal(x.graph, y.graph)
             np.testing.assert_array_equal(x.entity, y.entity)
             np.testing.assert_array_equal(x.tuple[..., kept], y.tuple)
@@ -517,9 +823,9 @@ def test_shared_statics_of_several_instances():
     encoders = (encoding.FlatRelationEncoder(table, statics=statics, include_actions=False)
                 for statics in ("repeat", "shared"))
     a, b = (encoder.encode(states[order], ids[order]) for encoder in encoders)
-    for k in (1, 2):
-        np.testing.assert_array_equal(wl.stable(a, k).entity, wl.stable(b, k).entity)
-        np.testing.assert_array_equal(wl.stable(a, k).graph, wl.stable(b, k).graph)
+    for how in every_way((1, 2)):
+        np.testing.assert_array_equal(wl.stable(a, **how).entity, wl.stable(b, **how).entity)
+        np.testing.assert_array_equal(wl.stable(a, **how).graph, wl.stable(b, **how).graph)
 
 
 @pytest.mark.parametrize("spare", [None, 0, 1, 6])
@@ -550,8 +856,8 @@ def test_every_graph_has_the_shared_statics_of_its_instance(layout, spare):
         assert len(b.static_task_ids) == 4 + spare and not b.sizes["overflow"]
     static = wl.stable(a).graph != wl.stable(a, ignore=("static",)).graph
     assert static.all() and len(np.unique(wl.stable(a, ignore=("fluent", "goals")).graph)) == 4
-    for k, neighbors in ((1, "multiset"), (1, "set"), (2, "multiset")):
-        x, y = wl.stable(a, k, neighbors=neighbors), wl.stable(b, k, neighbors=neighbors)
+    for how in every_way((1, 2)):
+        x, y = wl.stable(a, **how), wl.stable(b, **how)
         np.testing.assert_array_equal(x.graph, y.graph)
         np.testing.assert_array_equal(x.entity, y.entity)
 
@@ -568,8 +874,9 @@ def test_the_simple_graph_holds_the_same_graphs(nullary):
     both = encoding.FlatRelationEncoder(task, outputs=("relations", "simple"), **options).encode(states,
                                                                                                  actions=actions)
     assert "relation_args" not in simple.as_dict()
-    for k in (1, 2):
-        for a, b in ((wl.refine(both, 2, k), wl.refine(simple, 2, k)), (wl.stable(both, k), wl.stable(simple, k))):
+    for how in every_way((1, 2)):
+        for a, b in ((wl.refine(both, 2, **how), wl.refine(simple, 2, **how)),
+                     (wl.stable(both, **how), wl.stable(simple, **how))):
             np.testing.assert_array_equal(a.graph, b.graph)
             np.testing.assert_array_equal(a.entity, b.entity)
             np.testing.assert_array_equal(a.tuple, b.tuple)
@@ -581,7 +888,8 @@ def test_the_simple_graph_holds_the_values():
     states = walk(task, steps=6, walks=1)
     a = encoding.FlatRelationEncoder(task).encode(states)
     b = encoding.SimpleEncoder(task).encode(states)
-    assert_equal(wl.stable(a), wl.stable(b))
+    for how in every_way((1, 2)):
+        assert_equal(wl.stable(a, **how), wl.stable(b, **how))
     assert len(np.unique(wl.stable(b).graph)) > len(np.unique(wl.stable(b, ignore=("numeric_values",)).graph))
 
 
@@ -595,19 +903,19 @@ def test_colors_do_not_depend_on_names_or_order_of_the_objects():
                                             " ".join(f"(on {name[x]} {name[y]})" for x, y in edges),
                                             f"{name[0]} {name[3]}", f"{name[5]} {name[1]}"))
         batch = encoding.FlatRelationEncoder(task, include_actions=False).encode([task.initial_state])
-        for k in (1, 2, 3):
-            stable = wl.stable(batch, k)
+        for how in every_way():
+            stable = wl.stable(batch, **how)
             colored.append((stable.graph, stable.entity[[task.objects.index(n) for n in name]], np.sort(stable.tuple)))
-    for a, b in zip(colored[:3], colored[3:], strict=True):
+    for a, b in zip(colored[: len(every_way())], colored[len(every_way()):], strict=True):
         assert_equal(a, b)
 
 
 def test_fewer_rounds_are_the_first_rows():
     _, batch = batch_of(text_task("philosophers__p03-phil4"), {}, rows(text_task("philosophers__p03-phil4"), steps=2))
-    for k in (1, 2):
-        long = wl.refine(batch, 6 if k == 1 else 4, k)
+    for how in every_way((1, 2)):
+        long = wl.refine(batch, 6 if how["k"] == 1 else 4, **how)
         for rounds in (0, 3):
-            assert_equal(wl.refine(batch, rounds, k), [x[: rounds + 1] for x in long])
+            assert_equal(wl.refine(batch, rounds, **how)[:3], [x[: rounds + 1] for x in long[:3]])
 
 
 # ------------------------------------------------------------------------------------------------ ignore
@@ -622,11 +930,11 @@ def test_ignored_parts_are_as_if_the_batch_did_not_have_them():
     plain = encoding.FlatRelationEncoder(task, include_actions=False, target_sources=("goal",),
                                          **options).encode(states)
     bare = encoding.FlatRelationEncoder(task, include_actions=False, goal_derivations=()).encode(states)
-    for k in (1, 2):
-        np.testing.assert_array_equal(wl.stable(batch, k, ignore=("action",)).graph, wl.stable(plain, k).graph)
-        np.testing.assert_array_equal(wl.stable(batch, k, ignore=("action", "goals")).graph, wl.stable(bare, k).graph)
-        np.testing.assert_array_equal(wl.refine(batch, 3, k, ignore=["lane:action", "goals"]).graph,
-                                      wl.refine(bare, 3, k).graph)
+    for how in every_way((1, 2)):
+        for ignore, other in ((("action",), plain), (("action", "goals"), bare)):
+            np.testing.assert_array_equal(wl.stable(batch, ignore=ignore, **how).graph, wl.stable(other, **how).graph)
+        np.testing.assert_array_equal(wl.refine(batch, 3, ignore=["lane:action", "goals"], **how).graph,
+                                      wl.refine(bare, 3, **how).graph)
     # the entities and tuples of the actions have no colour
     ignored = wl.stable(batch, ignore=("action",))
     roles = np.asarray(full.schema.entity_role_names)[np.asarray(batch.entity_role)]
@@ -652,13 +960,13 @@ def test_ignored_relations_of_a_definition():
             spec.relation("next_step", each=pair, slots=(step[pair.left], step[pair.right]))
         batches[order] = encoding.FlatRelationEncoder(task, spec=spec).encode(
             states, inputs={trace: {"count": np.array([3, 3, 3, 2], np.int32), "dt": dt}})
-    for k in (1, 2):
-        stable = wl.stable(batches[True], k, ignore=("next_step",))
-        np.testing.assert_array_equal(stable.graph, wl.stable(batches[False], k).graph)
-        np.testing.assert_array_equal(stable.entity, wl.stable(batches[False], k).entity)
+    for how in every_way((1, 2)):
+        stable = wl.stable(batches[True], ignore=("next_step",), **how)
+        np.testing.assert_array_equal(stable.graph, wl.stable(batches[False], **how).graph)
+        np.testing.assert_array_equal(stable.entity, wl.stable(batches[False], **how).entity)
         assert stable.entity.all()
         # the order of the steps counts through the relation alone, their fields and their number always
-        assert [len(np.unique(wl.stable(batch, k, ignore=ignore).graph)) for batch, ignore in (
+        assert [len(np.unique(wl.stable(batch, ignore=ignore, **how).graph)) for batch, ignore in (
             (batches[True], ()), (batches[False], ()), (batches[True], ("step_dt",)))] == [4, 3, 2]
 
 
@@ -690,8 +998,9 @@ def test_ignored_history():
     encoder = encoding.FlatRelationEncoder(task, include_actions=False, **HISTORY)
     batch = encoder.encode(states, history=encoding.history_masks(encoder, steps))
     plain = encoding.FlatRelationEncoder(task, include_actions=False).encode(states)
-    for k in (1, 2):
-        np.testing.assert_array_equal(wl.stable(batch, k, ignore=("history",)).graph, wl.stable(plain, k).graph)
+    for how in every_way((1, 2)):
+        np.testing.assert_array_equal(wl.stable(batch, ignore=("history",), **how).graph,
+                                      wl.stable(plain, **how).graph)
     # its relations by their names: the steps stay
     names = tuple(name for name, lane in zip(encoder.schema.relation_names, encoder.schema.relation_lanes, strict=True)
                   if lane == "history")
@@ -742,10 +1051,6 @@ def test_values_count_as_numbers():
     check_colors(batch, (1,), rounds=2)
 
 
-CONSTANTS = """(define (domain c) (:requirements :strips) (:constants left right) (:predicates (at ?x))
-  (:action go :parameters () :precondition (at left) :effect (and (at right) (not (at left)))))"""
-
-
 def test_constants_look_alike_without_labels_of_their_own():
     task = task_of(CONSTANTS, "(define (problem p) (:domain c) (:objects a) (:init (at left)) (:goal (at right)))")
     states = [task.initial_state, task.successor_states(task.initial_state)[0]]
@@ -753,10 +1058,10 @@ def test_constants_look_alike_without_labels_of_their_own():
     plain = encoding.FlatRelationEncoder(task, **options).encode(states)
     labelled = encoding.FlatRelationEncoder(task, outputs=("relations", "simple"), constant_labels=True, **options)
     batch = labelled.encode(states)
-    for k in (1, 2):
+    for how in every_way((1, 2)):
         # the state with (at left) and the one with (at right) are one graph up to names, unless the names count
-        assert len(np.unique(wl.stable(plain, k).graph)) == 1
-        assert len(np.unique(wl.stable(batch, k).graph)) == 2
+        assert len(np.unique(wl.stable(plain, **how).graph)) == 1
+        assert len(np.unique(wl.stable(batch, **how).graph)) == 2
     check_colors(batch)
     simple = encoding.SimpleEncoder(task, constant_labels=True, **options).encode(states)
     np.testing.assert_array_equal(wl.stable(simple).graph, wl.stable(batch).graph)
@@ -777,9 +1082,9 @@ def test_a_definition_shows_a_constant_by_a_relation():
     spec.relation("is_left", each=left, slots=left.objects)
     encoder = encoding.FlatRelationEncoder(task, spec=spec)
     only = np.full((2, 1, 1), task.objects.index("left"), np.int32)
-    for k in (1, 2):
-        plain = wl.stable(encoder.encode(states), k).graph
-        shown = wl.stable(encoder.encode(states, inputs={left: (np.ones(2, np.int32), only)}), k).graph
+    for how in every_way((1, 2)):
+        plain = wl.stable(encoder.encode(states), **how).graph
+        shown = wl.stable(encoder.encode(states, inputs={left: (np.ones(2, np.int32), only)}), **how).graph
         assert plain[0] == plain[1] and shown[0] != shown[1]
     # the labels of the Simple graph are no option of a definition, which has no such graph
     with pytest.raises(ValueError, match="^mymyr: encoding: a custom schema has no constant_labels.* a relation"):
@@ -800,52 +1105,68 @@ def test_values_are_seen_as_they_are_stored():
 # ------------------------------------------------------------------------------------------------ limits and edges
 
 
-def test_max_rounds_cuts_a_graph_off(arena):
-    """A graph whose classes are final after s rounds is found with s + 1 of them."""
+@pytest.mark.parametrize("neighbors", ["multiset", "set"])
+def test_max_rounds_cuts_a_graph_off(arena, neighbors):
+    """A step whose classes are final after s rounds needs s + 1 of them, and a graph is found if every step up to the
+    one asked for has enough."""
+    rng = random.Random(8)
     graphs = [(n, False, [("e", (i, i + 1)) for i in range(n - 1)]) for n in range(7)]
+    graphs += [graph for step in SEPARATED.values() for pair in step for graph in pair]
+    graphs += [random_graph(rng, 5) for _ in range(40)]
     batch = arena.encode(graphs, ARITIES)
-    whole = wl.stable(batch)
-    assert whole.round.tolist() == [0, 0, 1, 1, 2, 2, 3]
     owner, of_tuple = np.asarray(encoding.entity_graph(batch)), np.asarray(encoding.tuple_graph(batch))
-    for limit in range(1, 6):
-        cut = wl.stable(batch, max_rounds=limit)
-        found = whole.round + 1 <= limit
-        np.testing.assert_array_equal(cut.round, np.where(found, whole.round, -1))
-        np.testing.assert_array_equal(cut.graph, np.where(found, whole.graph, 0))
-        np.testing.assert_array_equal(cut.entity, np.where(found[owner], whole.entity, 0))
-        np.testing.assert_array_equal(cut.tuple, np.where(found[of_tuple], whole.tuple, 0))
+    needs = np.ones(len(graphs), np.int32)
+    for how in variants():
+        whole = wl.stable(batch, neighbors=neighbors, **how)
+        assert whole.status == 0 and (whole.round >= 0).all()
+        needs = np.maximum(needs, whole.round + 1)
+        if how["k"] == 1:
+            assert whole.round[:7].tolist() == [0, 0, 1, 1, 2, 2, 3]
+        else:
+            assert whole.round.any() == (wl_oracle.step_name(**how) != "3")
+        for limit in range(1, needs.max() + 2):
+            cut = wl.stable(batch, max_rounds=limit, neighbors=neighbors, **how)
+            found = needs <= limit
+            np.testing.assert_array_equal(cut.round, np.where(found, whole.round, -1))
+            np.testing.assert_array_equal(cut.graph, np.where(found, whole.graph, 0))
+            np.testing.assert_array_equal(cut.entity, np.where(found[owner], whole.entity, 0))
+            np.testing.assert_array_equal(cut.tuple, np.where(found[of_tuple], whole.tuple, 0))
+            assert cut.status == (0 if found.all() else 8)
+    assert needs.max() > 3
 
 
-@pytest.mark.parametrize("k", [1, 2, 3])
-def test_graphs_without_entities_tuples_or_batches(arena, k):
+@pytest.mark.parametrize("how", every_way(), ids=way_id)
+def test_graphs_without_entities_tuples_or_batches(arena, how):
     empty = arena.encode([], ARITIES)
-    refined, stable = wl.refine(empty, 2, k), wl.stable(empty, k)
-    assert [x.shape for x in refined] == [(3, 0)] * 3 and [x.shape for x in stable[:3]] == [(0,)] * 3
+    refined, stable = wl.refine(empty, 2, **how), wl.stable(empty, **how)
+    assert [x.shape for x in refined[:3]] == [(3, 0)] * 3 and [x.shape for x in stable[:4]] == [(0,)] * 4
+    assert refined.status == stable.status == 0
     graphs = [(0, False, []), (0, True, []), (1, False, []), (1, True, []), (1, False, [("e", (0, 0))]),
               (1, False, [("e", (0, 0))] * 2), (1, False, [("p", (0,))]), (2, False, []),
               (2, False, [("g", (0, 0, 0))] * 3)]
     batch = arena.encode(graphs, ARITIES)
-    check_colors(batch, (k,), rounds=2)
-    assert len(np.unique(wl.stable(batch, k).graph)) == len(graphs)
-    if k == 1:  # a repeated tuple counts once over the set of neighbours
-        assert len(np.unique(wl.stable(batch, neighbors="set").graph)) == len(graphs) - 1
-    assert wl.stable(batch, k, tuples=False).tuple is None and wl.refine(batch, 1, k, tuples=False).tuple is None
+    if how["neighbors"] == "multiset":
+        check_colors(batch, (how["k"],), rounds=2)
+    # a repeated tuple counts once over sets
+    assert len(np.unique(wl.stable(batch, **how).graph)) == len(graphs) - (how["neighbors"] == "set")
+    for colors in (wl.stable(batch, tuples=False, **how), wl.refine(batch, 1, tuples=False, **how)):
+        assert colors.tuple is None
 
 
 def test_the_largest_graph_of_a_level(arena):
     path = (5, False, [("e", (i, i + 1)) for i in range(4)])
-    cycle = (5, False, [("e", (i, (i + 1) % 5)) for i in range(5)])
-    batch = arena.encode([path, cycle], ARITIES)
-    for k in (2, 3):  # level 3 begins with level 2
+    batch = arena.encode([path, (5, False, ring(0, 1, 2, 3, 4))], ARITIES)
+    for how in every_way((2, 3)):
+        # level 3 begins with level 2
         with pytest.raises(ValueError, match="^mymyr: wl: graph 1 has 5 entities, k=2 takes graphs of up to 4: take a "
                                              "smaller k, leave relations out with ignore=, or raise max_entities=$"):
-            wl.stable(batch, k, max_entities=4)
+            wl.stable(batch, max_entities=4, **how)
         # a graph whose entities all differ below the level costs nothing and is no error, but refine takes every graph
         settled = arena.encode([path], ARITIES)
-        np.testing.assert_array_equal(wl.stable(settled, k, max_entities=4).graph, wl.stable(settled, k).graph)
-        with pytest.raises(ValueError, match="graph 0 .*5 entities"):
-            wl.refine(settled, 1, k, max_entities=4)
-        assert_equal(wl.refine(batch, 1, k, max_entities=5), wl.refine(batch, 1, k))
+        assert_equal(wl.stable(settled, max_entities=4, **how), wl.stable(settled, **how))
+        with pytest.raises(ValueError, match=f"graph 0 has 5 entities, k={how['k']} takes graphs of up to 4"):
+            wl.refine(settled, 1, max_entities=4, **how)
+        assert_equal(wl.refine(batch, 1, max_entities=5, **how), wl.refine(batch, 1, **how))
 
 
 # ------------------------------------------------------------------------------------------------ refusals
@@ -864,13 +1185,21 @@ def blocks_batch():
     (lambda b: wl.stable(b, 4), ValueError, "k must be 1, 2 or 3, got 4"),
     (lambda b: wl.hierarchy(b, k=4), ValueError, "k must be 1, 2 or 3, got 4"),
     (lambda b: wl.hierarchy(b, k="2"), TypeError, "k must be an int, not str"),
+    (lambda b: wl.hierarchy(b, max_entities="2"), TypeError, "max_entities must be an int, not str"),
     (lambda b: wl.refine(b, -1), ValueError, "rounds must be an int in .*, got -1"),
     (lambda b: wl.stable(b, max_rounds=0), ValueError, "max_rounds must be None or an int in .*, got 0"),
-    (lambda b: wl.stable(b, 2, max_rounds=3), ValueError, "max_rounds is for k=1"),
-    (lambda b: wl.refine(b, 1, 2, neighbors="set"), ValueError, "neighbors='set' is for k=1"),
-    (lambda b: wl.stable(b, 3, neighbors="set"), ValueError, "neighbors='set' is for k=1"),
-    (lambda b: wl.hierarchy(b, k=2, neighbors="set"), ValueError, "neighbors='set' is for k=1"),
+    (lambda b: wl.stable(b, 2, max_rounds=0), ValueError, "max_rounds must be None or an int in .*, got 0"),
     (lambda b: wl.refine(b, 1, neighbors="bag"), ValueError, "neighbors must be 'multiset' or 'set'"),
+    (lambda b: wl.hierarchy(b, neighbors="bag"), ValueError, "neighbors must be 'multiset' or 'set'"),
+    (lambda b: wl.refine(b, 1, variant="owl"), ValueError, "variant must be 'folklore' or 'oblivious', got 'owl'$"),
+    (lambda b: wl.stable(b, 2, variant=2), ValueError, "variant must be 'folklore' or 'oblivious', got 2$"),
+    (lambda b: wl.hierarchy(b, variant="owl"), ValueError, "variant must be 'folklore' or 'oblivious', got 'owl'$"),
+    *((lambda b, call=call: call(b, max_entities=0), ValueError, "max_entities must be None or an int >= 1, got 0$")
+      for call in (wl.stable, partial(wl.hierarchy, k=1))),
+    *((lambda b, call=call, k=k, value=value: call(b, k=k, max_entities=value), ValueError,
+       rf"max_entities must be None or an int in \[1, {most}\], got {value}$")
+      for call in (partial(wl.refine, rounds=1), wl.stable, wl.hierarchy) for k, most in ((2, 65535), (3, 1625))
+      for value in (0, most + 1)),
     (lambda b: wl.refine(b, 1, ignore=("no",)), ValueError,
      "ignore names 'no', which is neither .*; the lanes are 'goals', "),
     (lambda b: wl.stable(b, ignore=("relation:goals",)), ValueError, "'relation:goals', which is no relation"),
@@ -992,10 +1321,11 @@ def test_a_relation_too_wide_for_the_levels_above_the_first():
     one = (np.array([1], np.int32), np.array([[[0, 1]]], np.int32))
     batch = encoder.encode(rows(task, steps=0, walks=1), inputs={pairs: one})
     check_colors(batch, (1,), rounds=2)
-    for call in (lambda: wl.stable(batch, 2), lambda: wl.refine(batch, 1, 3)):
-        with pytest.raises(ValueError, match="^mymyr: wl: .*'wide' has 258 places.*256"):
-            call()
-    assert wl.stable(batch, 2, ignore=("wide",)).graph.all()
+    for how in every_way((2, 3)):
+        for call in (partial(wl.stable, batch), partial(wl.refine, batch, 1)):
+            with pytest.raises(ValueError, match="^mymyr: wl: .*'wide' has 258 places.*256"):
+                call(**how)
+        assert wl.stable(batch, ignore=("wide",), **how).graph.all()
 
 
 # ------------------------------------------------------------------------------------------------ results
@@ -1031,13 +1361,22 @@ def test_results_are_in_the_framework_of_the_batch(framework):
             return np.ascontiguousarray(value).view(np.uint64)[..., 0]
         return value.view(np.uint64)
 
-    for k in (1, 2):
-        for a, b in ((wl.refine(batch, 2, k), wl.refine(other, 2, k)), (wl.stable(batch, k), wl.stable(other, k))):
+    def status(value, wanted):
+        value = plain(value)
+        assert value.dtype == (np.uint32 if framework == "jax" else np.int64)
+        assert value.shape == () and int(value) == wanted
+
+    for how in every_way((1, 2)):
+        for a, b in ((wl.refine(batch, 2, **how), wl.refine(other, 2, **how)),
+                     (wl.stable(batch, **how), wl.stable(other, **how))):
             assert type(a) is type(b)
             assert_equal(a[:3], [colors(x) for x in b[:3]])
-    rounds = plain(wl.stable(other).round)
-    assert rounds.dtype == np.int32
-    np.testing.assert_array_equal(rounds, wl.stable(batch).round)
+            assert type(a.status) is np.int64
+            status(b.status, a.status)
+        rounds = plain(b.round)
+        assert rounds.dtype == np.int32
+        np.testing.assert_array_equal(rounds, a.round)
+    status(wl.stable(other, max_rounds=1).status, 8)
     labels = np.arange(len(states)) % 3
     a, b = wl.hierarchy(batch, labels), wl.hierarchy(other, labels.tolist())
     assert a.steps == b.steps and str(a) == str(b) and isinstance(b.classes(), np.ndarray)
@@ -1065,6 +1404,8 @@ def test_a_suite_has_colors_by_domain(suite):
     encoder = encoding.SuiteEncoder(suite, include_actions=False)
     batch = encoder.encode(states, ids)
     for call in (lambda b: wl.refine(b, 2), lambda b: wl.stable(b, 2),
+                 lambda b: wl.refine(b, 1, 2, variant="oblivious", neighbors="set"),
+                 lambda b: wl.stable(b, 2, variant="oblivious", neighbors="set"),
                  lambda b: wl.stable(b, max_rounds=1, tuples=False)):
         whole = call(batch)
         assert list(whole) == list(batch) == [0, 1]
@@ -1104,9 +1445,9 @@ def test_threads_and_pools_give_the_same_arrays():
     assert batch.num_graphs > 1024
     pool = rl.ThreadPool(3)
     labels = np.arange(batch.num_graphs) % 5
-    calls = [lambda **how: wl.refine(batch, 3, **how), lambda **how: wl.refine(batch, 3, neighbors="set", **how),
-             lambda **how: wl.stable(batch, **how), lambda **how: wl.stable(batch, 2, **how),
-             lambda **how: (wl.hierarchy(batch, labels, **how).classes(),)]
+    calls = [partial(call, **how) for how in every_way((1, 2)) for call in (partial(wl.refine, batch, 2),
+                                                                            partial(wl.stable, batch))]
+    calls += [partial(wl.stable, batch, 3), lambda **how: (wl.hierarchy(batch, labels, **how).classes(),)]
     for call in calls:
         alone = call()
         for how in ({"threads": 4}, {"threads": 0}, {"pool": pool}):
@@ -1122,8 +1463,9 @@ def test_batches_and_pools_are_shared_between_threads():
     def work(i):
         batch, labels = batches[i % 4], np.arange(batches[i % 4].num_graphs) % 2
         h = wl.hierarchy([batch, batches[0]], np.concatenate([labels, np.arange(batches[0].num_graphs) % 2]), pool=pool)
-        return (*wl.refine(batch, 2, pool=pool), *wl.stable(batch, 2, pool=pool)[:3],
-                *wl.stable(batch, neighbors="set"), h.classes(), h.pairs(), h.same_graph,
+        return (*wl.refine(batch, 2, pool=pool), *wl.stable(batch, 2, pool=pool), *wl.stable(batch, neighbors="set"),
+                *wl.stable(batch, 2, variant="oblivious", neighbors="set", pool=pool), *wl.refine(batch, 1, 2),
+                h.classes(), h.pairs(), h.same_graph,
                 wl.conflicts(wl.stable(batch).graph, labels))
 
     alone = [work(i) for i in range(4)]

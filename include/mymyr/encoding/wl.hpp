@@ -1,7 +1,8 @@
 #pragma once
 
-// The Weisfeiler-Leman hierarchy of the graphs of an encoded batch: colour refinement at the levels k = 1, 2 and 3 over
-// the relation arrays, after a number of rounds and up to the stable colouring.
+// The Weisfeiler-Leman hierarchy of the graphs of an encoded batch: colour refinement at the levels k = 1, 2 and 3, the
+// oblivious and the folklore variant of the last two, over the relation arrays, after a number of rounds and up to the
+// stable colouring.
 //
 // A graph is what its batch holds: entities, labelled by their role and by the values of their fields, and a multiset
 // of tuples, each with its relation, its value if it has one, and its entities by position. Level k colours the
@@ -18,41 +19,49 @@
 //     t_i(t)    = mix(name(relation, r) + val(t) + sum over p of mix(c_i(a_p) ^ READ[p]))
 //     c_i+1(e)  = mix(c_i(e) * K + sum of mix(t_i(t) + SEND[p]) over the places (t, p) that hold e)
 //
-// With Neighbors::Set every distinct message of an entity counts once. Level k of 2 and 3 has a place q = (q_1, ..,
-// q_k) for every k positions of a tuple, i(q) their number in base 256 with the first one highest, READ[q] = mix(G *
-// (i(q) + B)), SEND[q] = mix(G * (i(q) + 2 * B)), B = 2^20 for k = 2 and 2^26 for k = 3, and x[j] the j-th of the
-// labels of the k-tuple's entities:
+// Level k of 2 and 3 has a place q = (q_1, .., q_k) for every k positions of a tuple, i(q) their number in base 256
+// with the first one highest, READ[q] = mix(G * (i(q) + B)), SEND[q] = mix(G * (i(q) + 2 * B)), B = 2^20 for k = 2 and
+// 2^26 for k = 3, and x[j] the j-th of the labels of the k-tuple's entities. u[j:w] is the k-tuple u with the entity w
+// in place j, j from 0 on:
 //
 //     c_0(u)    = mix(name(equal, "<k> <code>") + sum over j of mix(x[j] ^ READ[j]))    (READ of level 1)
 //                 code: a bit for each of the pairs (1, 2), (1, 3), (2, 3) of equal entries, the first one highest
 //     t_i(t)    = mix(name(relation, r) + name(level, k) + val(t) + sum over q of mix(c_i(a[q]) ^ READ[q]))
 //     M_i(u)    = sum of mix(t_i(t) + SEND[q]) over the places (t, q) that hold u
-//     k = 2:      F(u, v) = sum over the entities w of mix(c(u, w) ^ F0) * mix(c(w, v) ^ F1)
-//     k = 3:      F(u, v, x) = sum over w of mix(mix(c(w, v, x) ^ F0) + mix(c(u, w, x) ^ F1) + mix(c(u, v, w) ^ F2))
-//                 with Fj = name(fold, "<k> <j>")
+//     folklore, with Hj = name(fold, "<k> <j>"):
+//     k = 2:      F(u) = sum over the entities w of mix(c(u[1:w]) ^ H0) * mix(c(u[0:w]) ^ H1)
+//     k = 3:      F(u) = sum over w of mix(mix(c(u[0:w]) ^ H0) + mix(c(u[1:w]) ^ H1) + mix(c(u[2:w]) ^ H2))
+//     oblivious:  F(u) = sum over j of mix((sum over w of mix(c(u[j:w]) + name(graph, node))) ^ name(place, "<k> <j>"))
 //     c_i+1(u)  = mix(mix(c_i(u) * K + M_i(u)) * K + F_i(u))
+//
+// With Neighbors::Set a distinct message counts once for its entity or k-tuple, and so does a distinct term of a fold:
+// the colours of (u[0:w], .., u[k-1:w]) for the folklore one, the colour of u[j:w] within its j for the oblivious one.
 //
 // An entity's colour at level k is that of (e, .., e). The graph's colour after i rounds is
 //
 //     g_i       = mix(name(graph, k) + sum over the k-tuples of mix(c_i + name(graph, node))
 //                     + sum over the tuples without entities of mix(mix(name(relation, r) + val) + name(graph, tuple)))
 //
-// The stable colours: s is the first round after which a further one gives a graph no more colours, and
+// The stable colours go through the steps "1", "2 oblivious", "2", "3 oblivious" and "3", the last two of the folklore
+// variant, up to the one asked for. A step refines until a round gives the graph no more colours. That round is taken,
+// and over the colours c, t and g after it
 //
-//     S_1 = mix(g_s+1 * K + name(stable, 1)),  E_1(e) = mix(S_1 * K + c_s+1(e)),  T_1(t) = mix(S_1 * K + t_s+1(t))
+//     S = mix(g * K + name(stable, step)),  E(e) = mix(S * K + c(e)),  T(t) = mix(S * K + t(t))
 //
-// Level k > 1 begins at the stable colours of level k - 1: x[j] = E_1(u_j) for k = 2, and for k = 3 x[j] = mix(S_2 * K
-// + c_s+1(pair j)) of the pairs (1, 2), (1, 3), (2, 3). A graph is settled at a level if its entities all have
-// different stable colours there: the graph is then known up to names, and the level above only renames its colours,
+// are the graph's stable colours. "2 oblivious" starts from x[j] = E(u_j) of level 1, "3 oblivious" from x[j] = mix(S *
+// K + c(pair j)) of "2" and the pairs (1, 2), (1, 3), (2, 3), and a folklore step goes on with the colours at which the
+// oblivious one ended. A graph is settled at a step if its entities all have different colours there: the graph is
+// then known up to names (over sets also up to how often a tuple is there, which no level sees), and every later step
+// only renames its colours,
 //
-//     S_k = mix(S_k-1 * K + name(settled, k)),  E_k(e) = mix(S_k * K + E_k-1(e)),  T_k(t) = mix(S_k * K + T_k-1(t))
+//     S' = mix(S * K + name(settled, step)),  E'(e) = mix(S' * K + E(e)),  T'(t) = mix(S' * K + T(t))
 //
 // The colour 0 stands for no colour. A colour depends on the graph alone, never on the batch, its layout, its index
 // type or the processor.
 //
-// refine_graph and stable_graph are the bodies of level 1 that the host loops and a device kernel run. They allocate
-// nothing and take their scratch, the lanes that share a graph (detail::SoloGroup for one), the memory operations of
-// those lanes and the consumer of the colours as arguments.
+// refine_graph and stable_graph are the bodies of level 1 that the host loops and a device kernel run, wl_tuples.hpp
+// has those of the levels above. They allocate nothing and take their scratch, the lanes that share a graph
+// (detail::SoloGroup for one), the memory operations of those lanes and the consumer of the colours as arguments.
 
 #include "mymyr/core/hash.hpp"
 #include "mymyr/core/thread_pool.hpp"
@@ -87,15 +96,36 @@ inline constexpr u32 k_max_level = 3;
 inline constexpr u64 k_max_node_tuples = u64{1} << 18;
 /// The places of the largest relation that levels 2 and 3 read.
 inline constexpr u32 k_max_tuple_places = 256;
+/// The most entities that Limits::max_entities allows at level k: their k-tuples are numbered in 32 bits.
+[[nodiscard]] MYMYR_HD constexpr u64 most_entities(u32 k) { return k == 2 ? 65'535 : 1'625; }
+/// The status bit of a graph that was cut by Limits::max_rounds, beside k_overflow_capacity, k_overflow_index and
+/// k_overflow_input of the batch.
+inline constexpr u32 k_cut_rounds = 8;
 inline constexpr u64 k_golden = 0x9E3779B97F4A7C15ULL;
 inline constexpr u64 k_carry = 0xD6E8FEB86659FD93ULL;
 
 enum class Neighbors : u8
 {
-    Multiset,  // an entity counts every tuple it is in
-    Set,       // tuples of one colour that hold the entity in one position count once; level 1 only
+    Multiset,  // an entity or k-tuple counts every tuple that it is in, and a fold every term
+    Set,       // those of one colour that hold it in one place count once, and so do equal terms of a fold
 };
 [[nodiscard]] std::string_view to_string(Neighbors value) noexcept;
+
+/// How a k-tuple of level 2 or 3 sees the k-tuples that differ from it in one place. Level 1 has one variant.
+enum class Variant : u8
+{
+    Folklore,   // for every entity w the k of them that have w in a place, together
+    Oblivious,  // for every place those that differ in it, whatever the other places have
+};
+[[nodiscard]] std::string_view to_string(Variant value) noexcept;
+
+/// The steps of the stable colours, each at least as fine as the one before: 1, 2 oblivious, 2 folklore, 3 oblivious
+/// and 3 folklore.
+inline constexpr u32 k_steps = 5;
+[[nodiscard]] MYMYR_HD constexpr u32 step_of(u32 k, Variant variant)
+{
+    return k == 1 ? 0 : 2 * k - (variant == Variant::Oblivious ? 3 : 2);
+}
 
 /// The entity roles that the refinement knows by code (EntityRole): the only entity past the objects of a graph with
 /// implicit entity arrays, and the virtual nodes that the predicate slots of a static block stand for.
@@ -109,6 +139,16 @@ inline constexpr u8 k_relation_valued = 4;    // its tuples have values that tak
 /// Flags of RuleView::role_flags, per entity role.
 inline constexpr u8 k_role_of_tuples = 1;  // an entity of it is there iff a tuple that takes part touches it
 inline constexpr u8 k_role_valued = 2;     // its entities have fields that take part
+
+/// The names of level 2 or 3.
+struct LevelNames
+{
+    u64 equal[8] = {};
+    u64 fold[3] = {};
+    u64 place[3] = {};
+    u64 level = 0;
+    u64 graph = 0;
+};
 
 /// How the graphs of a schema are read, as the refinement reads it: plain pointers, so that a kernel can hold it.
 struct RuleView
@@ -131,7 +171,10 @@ struct RuleView
     const u64* read = nullptr;          // [max_arity] READ
     const u64* send = nullptr;          // [max_arity] SEND
     u64 numeric = 0;                    // the name of numeric_values
-    u64 graph = 0, node = 0, tuple = 0, stable = 0;  // the names of the colours of a graph at level 1
+    u64 graph = 0, node = 0, tuple = 0;  // the names of the colours of a graph
+    u64 stable[k_steps] = {};            // the names of the steps
+    u64 settled[k_steps] = {};           // and those for a graph that is settled before them
+    LevelNames levels[k_max_level - 1];  // of the levels 2 and 3
 };
 
 enum class ValueType : u8
@@ -199,9 +242,17 @@ struct BatchView
     const I* relation_offsets = nullptr;
     const I* relation_arg_offsets = nullptr;
     const I* relation_args = nullptr;
+    // A batch that holds the Simple graph alone has these instead of the relation offsets: a graph's tuples are its
+    // nodes behind those of its entities, relation after relation, and the first half of its edges leads from the
+    // entities of the tuples to them, position after position. relation_args is the source row of the edges.
+    bool simple = false;
+    const I* node_offsets = nullptr;
+    const i32* node_label = nullptr;  // that of relation r is first_label + r
+    const I* edge_offsets = nullptr;
+    i32 first_label = 0;
     // values
-    ValueView numeric;                     // the values of the numeric tuples
-    const u64* numeric_skip = nullptr;     // [graphs] graph g's numeric tuple t has the value numeric[t - skip[g]]
+    ValueView numeric;                     // the values of the numeric tuples, or of the nodes of the Simple graph
+    const u64* numeric_skip = nullptr;     // [graphs] graph layout: graph g's numeric tuple t has the value t - skip[g]
     const FieldView<I>* fields = nullptr;  // [RuleView::fields]
     // shared statics
     u32 static_relations = 0;  // 0: the batch has no static blocks
@@ -216,6 +267,22 @@ struct BatchView
     [[nodiscard]] MYMYR_HD u64 segment(u64 g, u32 r) const
     {
         return relation_major ? u64{r} * graphs + g : g * relations + r;
+    }
+    /// The tuples of the graphs, the static blocks not counted.
+    [[nodiscard]] MYMYR_HD u64 tuples() const
+    {
+        return simple ? static_cast<u64>(node_offsets[graphs]) - static_cast<u64>(entity_offsets[graphs])
+                      : static_cast<u64>(relation_offsets[graphs * relations]);
+    }
+    /// What the entity 0 of graph g is called in relation_args.
+    [[nodiscard]] MYMYR_HD I first_entity(u64 g) const { return simple ? node_offsets[g] : entity_offsets[g]; }
+    /// The entry of `numeric` for the tuple t of graph g.
+    [[nodiscard]] MYMYR_HD u64 value_of(const RuleView& rule, u64 g, u64 t) const
+    {
+        if (simple)
+            return t + static_cast<u64>(entity_offsets[g + 1]);
+        return t - (relation_major ? static_cast<u64>(relation_offsets[u64{rule.first_numeric} * graphs])
+                                   : numeric_skip[g]);
     }
     /// The static block of graph g: the index of its instance among the ascending live instances.
     [[nodiscard]] MYMYR_HD u64 block(u64 g) const
@@ -283,11 +350,79 @@ struct SoloMemory
     }
 };
 
+/// Enters `entry` into the open-addressing table slots[0, size) from slot `at` on, unless it holds an equal one
+/// (`equal(held)`), and returns the entry that it holds. `is_free(held)` says which slots are free. Equal entries must
+/// begin at the same slot, and the table must have a free one left.
+template<class Memory, class Free, class Equal>
+MYMYR_HD u64 enter(const Memory& memory, u64* slots, u64 size, u64 at, u64 entry, const Free& is_free,
+                   const Equal& equal)
+{
+    for (;;)
+    {
+        u64 held = memory.load(slots[at]);
+        if (is_free(held))
+        {
+            const u64 was = memory.exchange(slots[at], held, entry);
+            if (was == held)
+                return entry;
+            held = was;
+        }
+        if (equal(held))
+            return held;
+        at = at + 1 == size ? 0 : at + 1;
+    }
+}
+/// The slot of `size` that a table begins at for a hash. `size` is at most 2^34.
+[[nodiscard]] MYMYR_HD u64 slot_of(u64 hash, u64 size) { return ((hash >> 34) * size) >> 30; }
+
+/// The cells of a batch that holds the Simple graph alone.
+template<class I, class Group>
+MYMYR_HD u32 list_simple_cells(const RuleView& rule, const BatchView<I>& batch, u64 g, const Group& grp, Cell<I>* cells)
+{
+    const u64 end = static_cast<u64>(batch.node_offsets[g + 1]);
+    const u64 entities = static_cast<u64>(batch.entity_offsets[g + 1]);
+    u64 v = static_cast<u64>(batch.node_offsets[g]) + (entities - static_cast<u64>(batch.entity_offsets[g]));
+    u64 arg = static_cast<u64>(batch.edge_offsets[g]);
+    u32 count = 0, args = 0;
+    while (v < end)
+    {
+        const i32 label = batch.node_label[v];
+        u64 lo = v, hi = end;  // the last node of this label is in [lo, hi)
+        for (u64 reach = 1; lo + reach < hi; reach *= 2)
+            if (batch.node_label[lo + reach] == label)
+                lo += reach;
+            else
+                hi = lo + reach;
+        while (lo + 1 < hi)
+        {
+            const u64 mid = lo + (hi - lo) / 2;
+            if (batch.node_label[mid] == label)
+                lo = mid;
+            else
+                hi = mid;
+        }
+        const u32 r = static_cast<u32>(label - batch.first_label), tuples = static_cast<u32>(hi - v);
+        const u32 places = tuples * rule.arity[r];
+        if ((rule.flags[r] & k_relation_used) != 0)
+        {
+            if (grp.lane() == 0)
+                cells[count] = {static_cast<I>(v - entities), static_cast<I>(arg), r, tuples, args, -1, false};
+            ++count;
+            args += places;
+        }
+        arg += places;
+        v = hi;
+    }
+    return count;
+}
+
 /// Lists the non-empty cells of the participating relations of graph g, those of the static block first, and returns
-/// their number.
+/// their number. The lanes may read them after a sync().
 template<class I, class Group>
 MYMYR_HD u32 list_cells(const RuleView& rule, const BatchView<I>& batch, u64 g, const Group& grp, Cell<I>* cells)
 {
+    if (batch.simple)
+        return list_simple_cells(rule, batch, g, grp, cells);
     u32 count = 0, args = 0;
     const auto place = [&](const Cell<I>& cell, bool has)
     {
@@ -358,13 +493,14 @@ template<class I>
 struct CellArgs
 {
     const I* args;
-    I base;            // the graph's first entity; 0 for the graph-local ids of a static block
+    I base;            // that of the graph's first entity; 0 for the graph-local ids of a static block
     u32 key_position;  // the predicate slot of a static cell, else past every position
     u32 key_entity;
 
-    MYMYR_HD CellArgs(const RuleView& rule, const BatchView<I>& batch, const Cell<I>& cell, I first_entity)
+    /// `first`: BatchView::first_entity of the graph.
+    MYMYR_HD CellArgs(const RuleView& rule, const BatchView<I>& batch, I first, const Cell<I>& cell)
         : args((cell.fixed ? batch.static_args : batch.relation_args) + cell.arg),
-          base(cell.fixed ? I{0} : first_entity),
+          base(cell.fixed ? I{0} : first),
           key_position(cell.fixed && rule.key_position[cell.relation] >= 0
                            ? static_cast<u32>(rule.key_position[cell.relation])
                            : ~0u),
@@ -386,7 +522,7 @@ template<class I>
     const u64 name = rule.relation[cell.relation];
     if ((rule.flags[cell.relation] & k_relation_valued) == 0)
         return name;
-    return name + hash::mix64(batch.numeric.bits(static_cast<u64>(cell.tuple) + i - batch.numeric_skip[g]) ^
+    return name + hash::mix64(batch.numeric.bits(batch.value_of(rule, g, static_cast<u64>(cell.tuple) + i)) ^
                               rule.numeric);
 }
 
@@ -409,7 +545,7 @@ public:
     MYMYR_HD GraphColors(const RuleView& rule, const BatchView<I>& batch, u64 g, const Group& grp, const Memory& memory,
                          Scratch<I>& scratch)
         : m_rule(rule), m_batch(batch), m_grp(grp), m_memory(memory), m_scratch(scratch), m_graph(g),
-          m_first(batch.entity_offsets[g]),
+          m_first(batch.entity_offsets[g]), m_args_first(batch.first_entity(g)),
           m_n(static_cast<u32>(batch.entity_offsets[g + 1] - batch.entity_offsets[g])),
           m_objects(static_cast<u32>(batch.num_objects[g])), m_cells(list_cells(rule, batch, g, grp, scratch.cells))
     {
@@ -453,7 +589,7 @@ public:
             const u32 arity = m_rule.arity[cell.relation];
             if (arity != 0 && !send && !all)
                 continue;
-            const CellArgs<I> of(m_rule, m_batch, cell, m_first);
+            const CellArgs<I> of(m_rule, m_batch, m_args_first, cell);
             const bool defer = m_rule.set && can_repeat(m_rule, cell);
             for (u32 i = skew; i < cell.tuples; i += lanes)
             {
@@ -520,8 +656,8 @@ public:
             if (color == 0)
                 continue;
             ++there;
-            mine += enter(((color >> 32) * size) >> 32, size, m_scratch.slot, epoch, e,
-                          [&](u32 other) { return m_scratch.color[other] == color; })
+            mine += enter_key(color, size, m_scratch.slot, epoch, e,
+                              [&](u32 other) { return m_scratch.color[other] == color; })
                         ? 1
                         : 0;
         }
@@ -569,7 +705,7 @@ private:
         for (u32 c = 0; c < m_cells; ++c)
         {
             const Cell<I> cell = m_scratch.cells[c];
-            const CellArgs<I> of(m_rule, m_batch, cell, m_first);
+            const CellArgs<I> of(m_rule, m_batch, m_args_first, cell);
             const u32 arity = m_rule.arity[cell.relation];
             for (u32 i = skew; i < cell.tuples; i += lanes)
                 for (u32 p = 0; p < arity; ++p)
@@ -588,26 +724,15 @@ private:
         m_grp.sync();
     }
 
-    /// Enters `key` into the open-addressing table of `size` slots unless it holds an equal key of this epoch
-    /// (`equal(other)`); returns whether it was entered. Equal keys must begin at the same slot.
+    /// Enters `key` into the table of `size` slots unless it holds an equal key of this epoch (`equal(other)`); returns
+    /// whether it was entered.
     template<class Equal>
-    MYMYR_HD bool enter(u64 at, u64 size, u64* slots, u32 epoch, u32 key, const Equal& equal) const
+    MYMYR_HD bool enter_key(u64 hash, u64 size, u64* slots, u32 epoch, u32 key, const Equal& equal) const
     {
         const u64 entry = u64{epoch} << 32 | key;
-        for (;;)
-        {
-            u64 held = m_memory.load(slots[at]);
-            if ((held >> 32) != epoch)
-            {
-                const u64 was = m_memory.exchange(slots[at], held, entry);
-                if (was == held)
-                    return true;
-                held = was;
-            }
-            if (equal(static_cast<u32>(held)))
-                return false;
-            at = at + 1 == size ? 0 : at + 1;
-        }
+        return enter(
+                   m_memory, slots, size, slot_of(hash, size), entry, [&](u64 held) { return (held >> 32) != epoch; },
+                   [&](u64 held) { return equal(static_cast<u32>(held)); }) == entry;
     }
 
     /// Sends the deferred messages, each (message, entity) of a cell once: by the first lane that enters it into the
@@ -619,7 +744,7 @@ private:
         for (u32 c = 0; c < m_cells; ++c)
         {
             const Cell<I> cell = m_scratch.cells[c];
-            const CellArgs<I> of(m_rule, m_batch, cell, m_first);
+            const CellArgs<I> of(m_rule, m_batch, m_args_first, cell);
             const u32 arity = m_rule.arity[cell.relation];
             if (can_repeat(m_rule, cell))
             {
@@ -630,9 +755,9 @@ private:
                     {
                         const u32 k = i * arity + p;
                         const u32 e = of.entity(of.args + u64{i} * arity, p);
-                        if (enter(((hash::mix64(messages[k] + e) >> 32) * size) >> 32, size,
-                                  m_scratch.slot + 2 * u64{cell.args}, epoch, k, [&](u32 other)
-                                  { return messages[other] == messages[k] && of.args[other] == of.args[k]; }))
+                        if (enter_key(hash::mix64(messages[k] + e), size, m_scratch.slot + 2 * u64{cell.args}, epoch, k,
+                                      [&](u32 other)
+                                      { return messages[other] == messages[k] && of.args[other] == of.args[k]; }))
                             m_memory.add(m_scratch.next[e], messages[k]);
                     }
             }
@@ -647,7 +772,7 @@ private:
     const Memory& m_memory;
     Scratch<I>& m_scratch;
     u64 m_graph;
-    I m_first;
+    I m_first, m_args_first;  // the graph's first entity in the entity arrays and in the arguments
     u32 m_n, m_objects, m_cells;
 };
 
@@ -681,18 +806,58 @@ MYMYR_HD void refine_graph(const RuleView& rule, const BatchView<I>& batch, u64 
     }
 }
 
-/// The stable colours of level 1 of graph g, found within `max_rounds` rounds: a graph whose classes are final after s
-/// rounds needs s + 1 of them. They go to `sink`, by the lane that computed them:
+/// How the refinement of a graph to its stable colours ended.
+enum class Outcome : u8
+{
+    Stable,  // the colours of the step asked for went to the sink
+    Cut,     // the rounds of a step were too few: sink.graph(0, -1, false), and nothing else
+    Open,    // the graph is not settled below the step asked for, and nothing went to the sink
+};
+struct StableResult
+{
+    Outcome outcome = Outcome::Open;
+    u64 color = 0;  // Open: the graph's stable colour of level 1
+    u32 cells = 0;  // Open: the cells that the scratch lists
+};
+
+/// The stable colours of a graph at the step `asked`, over its colours at the end of `step`: the same step, or one at
+/// which it is settled.
+struct StableNames
+{
+    u64 link[k_steps] = {};
+    u32 links;
+
+    MYMYR_HD StableNames(const RuleView& rule, u64 graph, u32 step, u32 asked) : links(asked - step + 1)
+    {
+        link[0] = hash::mix64(graph * k_carry + rule.stable[step]);
+        for (u32 i = 1; i < links; ++i)
+            link[i] = hash::mix64(link[i - 1] * k_carry + rule.settled[step + i]);
+    }
+    [[nodiscard]] MYMYR_HD u64 graph() const { return link[links - 1]; }
+    /// Of an entity or a tuple.
+    [[nodiscard]] MYMYR_HD u64 operator()(u64 color) const
+    {
+        for (u32 i = 0; i < links; ++i)
+            color = hash::mix64(link[i] * k_carry + color);
+        return color;
+    }
+};
+
+/// The stable colours of level 1 of graph g, found within `max_rounds` rounds (at least 1): a graph whose classes are
+/// final after s rounds needs s + 1 of them. If level 1 is the step `asked` (step_of), or the graph is settled there,
+/// the colours of that step go to `sink`, first the graph's and then the others by the lane that computed them:
 ///
-///   sink.graph(color, round, settled)  of the graph, its s, and whether its entities all have different colours;
-///                                      (0, -1, false) if the rounds were too few, and then nothing else
+///   sink.graph(color, round, settled)  of the graph, its s at the step asked for (0 if it is settled below), and
+///                                      whether it is settled there
 ///   sink.entity(e, color)              of the entity e of the batch; color 0: it is not there
 ///   sink.tuple(t, color)               with `tuples`, of the tuple t of the batch
 ///
-/// The scratch holds the last colours of the entities when it returns.
+/// The scratch holds the last colours c of the entities when it returns. With the outcome Open and the graph's colour
+/// S, mix(S * k_carry + c) is the stable colour of an entity that is there (c != 0). The result is the same on every
+/// lane.
 template<class I, class Group, class Memory, class Sink>
-MYMYR_HD void stable_graph(const RuleView& rule, const BatchView<I>& batch, u64 g, u32 max_rounds, bool tuples,
-                           const Group& grp, const Memory& memory, Scratch<I>& scratch, Sink& sink)
+MYMYR_HD StableResult stable_graph(const RuleView& rule, const BatchView<I>& batch, u64 g, u32 asked, u32 max_rounds,
+                                   bool tuples, const Group& grp, const Memory& memory, Scratch<I>& scratch, Sink& sink)
 {
     const u64 base = static_cast<u64>(batch.entity_offsets[g]);
     const GraphColors<I, Group, Memory> colors(rule, batch, g, grp, memory, scratch);
@@ -704,26 +869,29 @@ MYMYR_HD void stable_graph(const RuleView& rule, const BatchView<I>& batch, u64 
         colors.tuples(true, false, nothing);
         colors.step();
         const u32 now = colors.distinct(present);
-        if (now == classes)
+        if (now != classes)
         {
-            const u64 stable = hash::mix64(colors.graph(colors.tuples(false, false, nothing)) * k_carry + rule.stable);
-            colors.entities([&](u32 e, u64 color)
-                            { sink.entity(base + e, color == 0 ? 0 : hash::mix64(stable * k_carry + color)); });
-            if (tuples)
-                colors.tuples(false, true, [&](const Cell<I>& cell, u32 i, u64 color)
-                              {
-                                  if (!cell.fixed)
-                                      sink.tuple(static_cast<u64>(cell.tuple) + i,
-                                                 hash::mix64(stable * k_carry + color));
-                              });
-            if (grp.lane() == 0)
-                sink.graph(stable, static_cast<i32>(round), now == present);
-            return;
+            classes = now;
+            continue;
         }
-        classes = now;
+        const u64 color = colors.graph(colors.tuples(false, false, nothing));
+        if (asked != 0 && now != present)
+            return {Outcome::Open, StableNames(rule, color, 0, 0).graph(), colors.cells()};
+        const StableNames named(rule, color, 0, asked);
+        if (grp.lane() == 0)
+            sink.graph(named.graph(), asked == 0 ? static_cast<i32>(round) : 0, now == present);
+        colors.entities([&](u32 e, u64 c) { sink.entity(base + e, c == 0 ? 0 : named(c)); });
+        if (tuples)
+            colors.tuples(false, true, [&](const Cell<I>& cell, u32 i, u64 c)
+                          {
+                              if (!cell.fixed)
+                                  sink.tuple(static_cast<u64>(cell.tuple) + i, named(c));
+                          });
+        return {Outcome::Stable};
     }
     if (grp.lane() == 0)
         sink.graph(u64{0}, -1, false);
+    return {Outcome::Cut};
 }
 
 // ------------------------------------------------------------------------------------------------ host
@@ -742,7 +910,8 @@ struct Options
     Neighbors neighbors = Neighbors::Multiset;
 };
 
-/// How the graphs of one schema are read. Immutable.
+/// How the graphs of one schema are read. Immutable. Schemas of one schema_fingerprint give equal rules for equal
+/// options.
 class Rule
 {
 public:
@@ -750,8 +919,8 @@ public:
     /// and for a lane that no relation is in if the schema is of a definition with relations of its own.
     [[nodiscard]] static std::shared_ptr<const Rule> create(const EncodingSchema& schema, const Options& options = {});
     [[nodiscard]] const RuleView& view() const noexcept { return m_view; }
-    /// Throws std::invalid_argument unless level k reads the graphs: k is 1, 2 or 3, and above 1 the neighbours are a
-    /// multiset and no relation that takes part has more than k_max_tuple_places places.
+    /// Throws std::invalid_argument unless level k reads the graphs: k is 1, 2 or 3, and above 1 no relation that takes
+    /// part has more than k_max_tuple_places places.
     void check_level(u32 k) const;
 
     Rule(const Rule&) = delete;
@@ -787,9 +956,11 @@ struct BatchArrays
 
 struct Limits
 {
-    /// Level 1: the most rounds that are run. A graph that needs more has the colours 0 and the round -1.
+    /// The most rounds that a step of the stable colours runs. A graph that needs more at a step up to the one asked
+    /// for has the colours 0 and the round -1.
     std::optional<u32> max_rounds;
-    /// Levels 2 and 3: the most entities of a graph that is refined; 0: as many as give k_max_node_tuples k-tuples.
+    /// Levels 2 and 3: the most entities of a graph that is refined, at most most_entities(k); 0: as many as give
+    /// k_max_node_tuples k-tuples at each of the levels.
     u64 max_entities = 0;
 };
 
@@ -802,18 +973,22 @@ struct Limits
 }
 
 /// The colours after 0, 1, .., rounds rounds of level k from the labels, of the G = batch.graph_extent graphs, E =
-/// batch.entities entities and T = batch.tuples tuples; 0 for unused capacity. A null pointer is not written. Throws
-/// std::invalid_argument for a level other than 1, 2 and 3, Neighbors::Set or a relation of more than 256 places above
-/// level 1, and a graph of more entities than the limit there.
-void refine(const Rule& rule, const BatchArrays& batch, ThreadPool& pool, u32 k, u32 rounds, const Limits& limits,
-            u64* graph /* [rounds + 1, G] */, u64* entity /* [rounds + 1, E] */, u64* tuple /* [rounds + 1, T] */);
+/// batch.entities entities and T = batch.tuples tuples; 0 for unused capacity. A null pointer is not written. Level 1
+/// has the same colours in both variants. Returns the status, 0. Throws std::invalid_argument for a level other than 1,
+/// 2 and 3, and above level 1 for a relation of more than 256 places and a graph of more entities than the limit.
+u32 refine(const Rule& rule, const BatchArrays& batch, ThreadPool& pool, u32 k, Variant variant, u32 rounds,
+           const Limits& limits, u64* graph /* [rounds + 1, G] */, u64* entity /* [rounds + 1, E] */,
+           u64* tuple /* [rounds + 1, T] */);
 
-/// The stable colours of level k, and for level 1 the first round with the final classes of each graph. `graphs` says
-/// of each of the batch.graphs graphs whether it is asked for (empty: all are); the others and unused capacity have the
-/// colours 0 and the round -1. Only graphs that are not settled below level k count for the limit of the entities.
-void stable(const Rule& rule, const BatchArrays& batch, ThreadPool& pool, u32 k, const Limits& limits,
-            std::span<const u8> graphs, u64* graph /* [G] */, u64* entity /* [E] */, u64* tuple /* [T] */,
-            i32* round /* [G] */);
+/// The stable colours of the variant of level k, and for each graph the rounds of this step that gave it more colours:
+/// 0 for one that is settled below. `graphs` says of each of the batch.graphs graphs whether it is asked for (empty:
+/// all are); the others and unused capacity have the colours 0 and the round -1. Only graphs that are not settled below
+/// level k count for the limit of the entities. `settled` says of each graph that has colours whether it is settled at
+/// the step asked for: two of them with one colour there have one at every later step. Returns the status: k_cut_rounds
+/// if Limits::max_rounds cut a graph.
+u32 stable(const Rule& rule, const BatchArrays& batch, ThreadPool& pool, u32 k, Variant variant, const Limits& limits,
+           std::span<const u8> graphs, u64* graph /* [G] */, u64* entity /* [E] */, u64* tuple /* [T] */,
+           i32* round /* [G] */, u8* settled = nullptr /* [G] */);
 
 /// A graph of a batch, or one of its entities or tuples in it.
 struct Item

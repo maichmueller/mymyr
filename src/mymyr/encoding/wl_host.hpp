@@ -88,7 +88,9 @@ private:
     static usize arguments(const RuleView& rule, const BatchView<I>& batch, u64 g)
     {
         usize n = 0;
-        if (batch.relation_major)
+        if (batch.simple)
+            n = static_cast<usize>(batch.edge_offsets[g + 1] - batch.edge_offsets[g]) / 2;
+        else if (batch.relation_major)
             for (u32 r = 0; r < batch.relations; ++r)
             {
                 const u64 s = batch.segment(g, r);
@@ -118,12 +120,56 @@ struct Outputs
     u64* entity = nullptr;
     u64* tuple = nullptr;
     i32* round = nullptr;
+    u8* settled = nullptr;
     u64 graphs = 0, entities = 0, tuples = 0;  // the extents of a row
 };
 
-/// refine and stable at k = 2 and 3 (wl_tuples.cpp). What they do not write is 0 before the call.
-void refine_tuples(const Rule& rule, const BatchArrays& batch, ThreadPool& pool, u32 k, u32 rounds, u64 max_entities,
-                   const Outputs& out);
-void stable_tuples(const Rule& rule, const BatchArrays& batch, ThreadPool& pool, u32 k, u64 max_entities,
-                   std::span<const u8> graphs, const Outputs& out);
+/// The sink of refine_graph and refine_tuples: the rows of graph g.
+struct RowSink
+{
+    const Outputs& out;
+    u64 g;
+
+    void graph(u32 round, u64 color) const
+    {
+        if (out.graph)
+            out.graph[round * out.graphs + g] = color;
+    }
+    void entity(u32 round, u64 e, u64 color) const
+    {
+        if (out.entity)
+            out.entity[round * out.entities + e] = color;
+    }
+    void tuple(u32 round, u64 t, u64 color) const { out.tuple[round * out.tuples + t] = color; }
+};
+
+/// The sink of stable_graph and stable_tuples for graph g.
+struct StableSink
+{
+    const Outputs& out;
+    u64 g;
+
+    void graph(u64 color, i32 round, bool settled) const
+    {
+        if (out.graph)
+            out.graph[g] = color;
+        if (out.round)
+            out.round[g] = round;
+        if (out.settled)
+            out.settled[g] = settled ? 1 : 0;
+    }
+    void entity(u64 e, u64 color) const
+    {
+        if (out.entity)
+            out.entity[e] = color;
+    }
+    void tuple(u64 t, u64 color) const { out.tuple[t] = color; }
+};
+
+/// refine and stable at k = 2 and 3 (wl_tuples.cpp). What they do not write is 0 before the call. stable_level returns
+/// the status.
+void refine_level(const Rule& rule, const BatchArrays& batch, ThreadPool& pool, u32 k, Variant variant, u32 rounds,
+                  u64 max_entities, const Outputs& out);
+[[nodiscard]] u32 stable_level(const Rule& rule, const BatchArrays& batch, ThreadPool& pool, u32 k, Variant variant,
+                               u32 max_rounds, u64 max_entities, std::span<const u8> graphs, const Outputs& out);
 }  // namespace mymyr::encoding::wl::host

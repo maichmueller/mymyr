@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <utility>
 
 namespace mymyr::encoding::wl
@@ -21,6 +22,8 @@ namespace
 using host::invalid;
 using host::MemberScratch;
 using host::Outputs;
+using host::RowSink;
+using host::StableSink;
 using host::with_view;
 
 constexpr std::string_view k_goals_group = "goals";
@@ -158,6 +161,7 @@ i32 key_position(const EncodingSchema& schema, u32 r)
 }  // namespace
 
 std::string_view to_string(Neighbors value) noexcept { return value == Neighbors::Set ? "set" : "multiset"; }
+std::string_view to_string(Variant value) noexcept { return value == Variant::Oblivious ? "oblivious" : "folklore"; }
 
 u64 name_color(std::string_view kind, std::string_view name)
 {
@@ -167,6 +171,25 @@ u64 name_color(std::string_view kind, std::string_view name)
     hasher.text(name);
     return hasher.value();
 }
+
+namespace
+{
+LevelNames names_of(u32 k)
+{
+    const std::string level = std::to_string(k);
+    LevelNames out;
+    for (u32 code = 0; code < (k == 2 ? 2 : 8); ++code)
+        out.equal[code] = name_color("equal", level + " " + std::to_string(code));
+    for (u32 j = 0; j < k; ++j)
+    {
+        out.fold[j] = name_color("fold", level + " " + std::to_string(j));
+        out.place[j] = name_color("place", level + " " + std::to_string(j));
+    }
+    out.level = name_color("level", level);
+    out.graph = name_color("graph", level);
+    return out;
+}
+}  // namespace
 
 // ------------------------------------------------------------------------------------------------ rules
 
@@ -248,7 +271,14 @@ std::shared_ptr<const Rule> Rule::create(const EncodingSchema& schema, const Opt
     view.graph = name_color("graph", "1");
     view.node = name_color("graph", "node");
     view.tuple = name_color("graph", "tuple");
-    view.stable = name_color("stable", "1");
+    static constexpr std::array<std::string_view, k_steps> k_step_names = {"1", "2 oblivious", "2", "3 oblivious", "3"};
+    for (u32 step = 0; step < k_steps; ++step)
+    {
+        view.stable[step] = name_color("stable", k_step_names[step]);
+        view.settled[step] = name_color("settled", k_step_names[step]);
+    }
+    for (u32 k = 2; k <= k_max_level; ++k)
+        view.levels[k - 2] = names_of(k);
     return rule;
 }
 
@@ -258,8 +288,6 @@ void Rule::check_level(u32 k) const
         invalid("k must be 1, 2 or 3, got " + std::to_string(k));
     if (k == 1)
         return;
-    if (m_view.set)
-        invalid("neighbors='set' is for k=1, got k=" + std::to_string(k));
     for (u32 r = 0; r < m_view.relations; ++r)
         if ((m_flags[r] & k_relation_used) != 0 && m_arity[r] > k_max_tuple_places)
             invalid("the relation '" + m_name[r] + "' has " + std::to_string(m_arity[r]) + " places, k=" +
@@ -277,7 +305,6 @@ struct Owned
 {
     std::vector<FieldView<I>> fields;
     std::vector<u64> numeric_skip;
-    std::vector<I> relation_offsets, relation_arg_offsets, relation_args;
 };
 
 ValueView values_of(const rl::ArrayInfo& info, const void* data)
@@ -290,40 +317,6 @@ ValueView values_of(const rl::ArrayInfo& info, const void* data)
         case rl::DType::F64: return {data, ValueType::F64};
         default: invalid("the values of " + info.name.str() + " are neither int32, int64, float32 nor float64");
     }
-}
-
-/// The relation arrays (graph layout) of a batch that holds the Simple graph alone: a graph's tuples are its nodes
-/// behind those of its entities, relation after relation, and its first half of edges leads from the entities of the
-/// tuples to them, position after position.
-template<class I>
-void read_simple(const EncodingSchema& schema, u64 graphs, const I* entity_offsets, const I* node_offsets,
-                 const i32* node_label, const I* edge_offsets, const I* edge_source, Owned<I>& out)
-{
-    const u64 relations = schema.num_relations();
-    const i32 first_relation = static_cast<i32>(k_entity_role_names.size());
-    out.relation_offsets.assign(graphs * relations + 1, 0);
-    out.relation_arg_offsets.assign(graphs * relations + 1, 0);
-    u64 args = 0;
-    for (u64 g = 0; g < graphs; ++g)
-        args += static_cast<u64>(edge_offsets[g + 1] - edge_offsets[g]) / 2;
-    out.relation_args.reserve(args);
-    for (u64 g = 0; g < graphs; ++g)
-    {
-        const I shift = entity_offsets[g] - node_offsets[g];
-        for (u64 v = static_cast<u64>(entity_offsets[g + 1] - shift); v < static_cast<u64>(node_offsets[g + 1]); ++v)
-        {
-            const u32 r = static_cast<u32>(node_label[v] - first_relation);
-            ++out.relation_offsets[g * relations + r + 1];
-            out.relation_arg_offsets[g * relations + r + 1] += static_cast<I>(schema.relation(r).arity);
-        }
-        const u64 first = static_cast<u64>(edge_offsets[g]);
-        const u64 half = static_cast<u64>(edge_offsets[g + 1] - edge_offsets[g]) / 2;
-        for (u64 e = first; e < first + half; ++e)
-            out.relation_args.push_back(edge_source[e] + shift);
-    }
-    for (std::vector<I>* offsets : {&out.relation_offsets, &out.relation_arg_offsets})
-        for (usize s = 1; s < offsets->size(); ++s)
-            (*offsets)[s] += (*offsets)[s - 1];
 }
 }  // namespace
 
@@ -353,12 +346,12 @@ BatchArrays BatchArrays::of(const rl::ArrayBundle& arrays, const EncodingSchema&
         v.entity_offsets = indices("entity_offsets");
         if (simple)
         {
-            read_simple(schema, v.graphs, v.entity_offsets, indices("node_offsets"),
-                        static_cast<const i32*>(data("node_label")), indices("edge_offsets"), indices("edge_index"),
-                        *owned);
-            v.relation_offsets = owned->relation_offsets.data();
-            v.relation_arg_offsets = owned->relation_arg_offsets.data();
-            v.relation_args = owned->relation_args.data();
+            v.simple = true;
+            v.node_offsets = indices("node_offsets");
+            v.node_label = static_cast<const i32*>(data("node_label"));
+            v.edge_offsets = indices("edge_offsets");
+            v.relation_args = indices("edge_index");
+            v.first_label = static_cast<i32>(k_entity_role_names.size());
         }
         else
         {
@@ -367,7 +360,7 @@ BatchArrays BatchArrays::of(const rl::ArrayBundle& arrays, const EncodingSchema&
             v.relation_args = indices("relation_args");
         }
         out.entities = static_cast<u64>(v.entity_offsets[v.graphs]);
-        out.tuples = static_cast<u64>(v.relation_offsets[v.graphs * v.relations]);
+        out.tuples = v.tuples();
         if (!schema.implicit_entity_arrays())
         {
             v.entity_role = static_cast<const u8*>(data("entity_role"));
@@ -378,20 +371,18 @@ BatchArrays BatchArrays::of(const rl::ArrayBundle& arrays, const EncodingSchema&
         {
             const std::string_view name = simple ? std::string_view("node_value") : k_numeric_values;
             v.numeric = values_of(info(name), data(name));
-            owned->numeric_skip.resize(v.graphs);
-            const u32 first = schema.first_numeric_relation();
-            u64 skip = v.relation_major ? static_cast<u64>(v.relation_offsets[u64{first} * v.graphs]) : 0;
-            for (u64 g = 0; g < v.graphs; ++g)
+            if (!simple && !v.relation_major)
             {
-                if (simple)
-                    // the node of tuple t is t + entity_offsets[g + 1]; the difference is taken modulo 2^64
-                    skip = u64{0} - static_cast<u64>(v.entity_offsets[g + 1]);
-                else if (!v.relation_major)
-                    skip += static_cast<u64>(v.relation_offsets[g * v.relations + first] -
-                                             v.relation_offsets[g * v.relations]);
-                owned->numeric_skip[g] = skip;
+                const u32 first = schema.first_numeric_relation();
+                u64 skip = 0;
+                for (u64 g = 0; g < v.graphs; ++g)
+                {
+                    const u64 at = g * v.relations;
+                    skip += static_cast<u64>(v.relation_offsets[at + first] - v.relation_offsets[at]);
+                    owned->numeric_skip.push_back(skip);
+                }
+                v.numeric_skip = owned->numeric_skip.data();
             }
-            v.numeric_skip = owned->numeric_skip.data();
         }
         for (const ValueArray& a : value_arrays(schema))
             owned->fields.push_back({indices(a.offsets), indices(a.entity), values_of(info(a.name), data(a.name))});
@@ -438,6 +429,8 @@ void clear(const Rule& rule, const BatchArrays& batch, u64 rows, bool all, const
         std::fill(out.tuple, out.tuple + rows * out.tuples, u64{0});
     if (out.round)
         std::fill(out.round + (all ? 0 : batch.graphs), out.round + out.graphs, -1);
+    if (out.settled)
+        std::fill(out.settled + (all ? 0 : batch.graphs), out.settled + out.graphs, u8{0});
 }
 
 /// `f(view, scratch, g)` for the graphs of the batch on the pool, each member with a scratch of its own.
@@ -459,59 +452,33 @@ void each_graph(const Rule& rule, const BatchArrays& batch, ThreadPool& pool, co
               });
 }
 
-/// The rows of one graph.
-struct RowSink
+/// The limits as the levels take them.
+void check_limits(u32 k, const Limits& limits)
 {
-    const Outputs& out;
-    u64 g;
-
-    void graph(u32 round, u64 color) const
-    {
-        if (out.graph)
-            out.graph[round * out.graphs + g] = color;
-    }
-    void entity(u32 round, u64 e, u64 color) const
-    {
-        if (out.entity)
-            out.entity[round * out.entities + e] = color;
-    }
-    void tuple(u32 round, u64 t, u64 color) const { out.tuple[round * out.tuples + t] = color; }
-};
-
-/// The stable colours of one graph.
-struct StableSink
-{
-    const Outputs& out;
-    u64 g;
-
-    void graph(u64 color, i32 round, bool) const
-    {
-        if (out.graph)
-            out.graph[g] = color;
-        if (out.round)
-            out.round[g] = round;
-    }
-    void entity(u64 e, u64 color) const
-    {
-        if (out.entity)
-            out.entity[e] = color;
-    }
-    void tuple(u64 t, u64 color) const { out.tuple[t] = color; }
-};
+    if (k > 1 && limits.max_entities > most_entities(k))
+        invalid("max_entities must be at most " + std::to_string(most_entities(k)) + " for k=" + std::to_string(k) +
+                ", got " + std::to_string(limits.max_entities));
+    if (limits.max_rounds && *limits.max_rounds == 0)
+        invalid("max_rounds must be at least 1");
+}
 }  // namespace
 
-void refine(const Rule& rule, const BatchArrays& batch, ThreadPool& pool, u32 k, u32 rounds, const Limits& limits,
-            u64* graph, u64* entity, u64* tuple)
+u32 refine(const Rule& rule, const BatchArrays& batch, ThreadPool& pool, u32 k, Variant variant, u32 rounds,
+           const Limits& limits, u64* graph, u64* entity, u64* tuple)
 {
     rule.check_level(k);
+    check_limits(k, limits);
     if (rounds > k_max_rounds)
         invalid("rounds must be at most 2^30, got " + std::to_string(rounds));
     if (limits.max_rounds)
         invalid("max_rounds is for the stable colours, a refinement runs all its rounds");
-    const Outputs out{graph, entity, tuple, nullptr, batch.graph_extent, batch.entities, batch.tuples};
+    const Outputs out{graph, entity, tuple, nullptr, nullptr, batch.graph_extent, batch.entities, batch.tuples};
     clear(rule, batch, u64{rounds} + 1, k > 1, out);
     if (k > 1)
-        return host::refine_tuples(rule, batch, pool, k, rounds, limits.max_entities, out);
+    {
+        host::refine_level(rule, batch, pool, k, variant, rounds, limits.max_entities, out);
+        return 0;
+    }
     each_graph(rule, batch, pool,
                [&]<class I>(const BatchView<I>& view, MemberScratch<I>& scratch, u64 g)
                {
@@ -519,32 +486,34 @@ void refine(const Rule& rule, const BatchArrays& batch, ThreadPool& pool, u32 k,
                    refine_graph(rule.view(), view, g, rounds, tuple != nullptr, encoding::detail::SoloGroup{},
                                 SoloMemory{}, scratch.for_rounds(rule.view(), view, g, rounds), sink);
                });
+    return 0;
 }
 
-void stable(const Rule& rule, const BatchArrays& batch, ThreadPool& pool, u32 k, const Limits& limits,
-            std::span<const u8> graphs, u64* graph, u64* entity, u64* tuple, i32* round)
+u32 stable(const Rule& rule, const BatchArrays& batch, ThreadPool& pool, u32 k, Variant variant, const Limits& limits,
+           std::span<const u8> graphs, u64* graph, u64* entity, u64* tuple, i32* round, u8* settled)
 {
     rule.check_level(k);
-    if (limits.max_rounds && k > 1)
-        invalid("max_rounds is for k=1, got k=" + std::to_string(k));
-    if (limits.max_rounds && *limits.max_rounds == 0)
-        invalid("max_rounds must be at least 1");
+    check_limits(k, limits);
     if (!graphs.empty() && graphs.size() != batch.graphs)
         invalid("the graphs asked for are " + std::to_string(graphs.size()) + " flags for " +
                 std::to_string(batch.graphs) + " graphs");
-    const Outputs out{graph, entity, tuple, round, batch.graph_extent, batch.entities, batch.tuples};
+    const Outputs out{graph, entity, tuple, round, settled, batch.graph_extent, batch.entities, batch.tuples};
     clear(rule, batch, 1, k > 1 || limits.max_rounds || !graphs.empty(), out);
-    if (k > 1)
-        return host::stable_tuples(rule, batch, pool, k, limits.max_entities, graphs, out);
     const u32 rounds = limits.max_rounds.value_or(~u32{0});
+    if (k > 1)
+        return host::stable_level(rule, batch, pool, k, variant, rounds, limits.max_entities, graphs, out);
+    std::atomic<u32> status = 0;
     each_graph(rule, batch, pool,
                [&]<class I>(const BatchView<I>& view, MemberScratch<I>& scratch, u64 g)
                {
                    if (!graphs.empty() && graphs[g] == 0)
                        return;
                    StableSink sink{out, g};
-                   stable_graph(rule.view(), view, g, rounds, tuple != nullptr, encoding::detail::SoloGroup{},
-                                SoloMemory{}, scratch.for_stable(rule.view(), view, g, rounds), sink);
+                   if (stable_graph(rule.view(), view, g, 0, rounds, tuple != nullptr, encoding::detail::SoloGroup{},
+                                    SoloMemory{}, scratch.for_stable(rule.view(), view, g, rounds), sink)
+                           .outcome == Outcome::Cut)
+                       status.fetch_or(k_cut_rounds, std::memory_order_relaxed);
                });
+    return status.load();
 }
 }  // namespace mymyr::encoding::wl

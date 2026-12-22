@@ -15,7 +15,7 @@ from conftest import ROOT, text_task
 from mymyr import datasets, encoding, rl
 from mymyr._core import _encoding_wl
 from mymyr.encoding import wl
-from test_wl import ARITIES, BLOCKS, Arena, batch_of, expanded, front_end, random_graph, rows
+from test_wl import ARITIES, BLOCKS, SEPARATED, Arena, batch_of, expanded, front_end, random_graph, rows, variants
 from test_wl import arena, suite  # noqa: F401  (fixtures)
 
 IPC = ROOT / "tests/data/ipc"
@@ -84,11 +84,21 @@ def counts_of(step):
     return step.classes, step.mixed, step.undecided, step.conflicts
 
 
+def place(step):
+    """(k, variant, round) of a step; None for no step."""
+    return step and (step.k, step.variant, step.round)
+
+
+# the places of the steps above the first level
+ABOVE = [(how["k"], how["variant"], None) for how in variants((2, 3))]
+
+
 # ------------------------------------------------------------------------------------------------ classes and counts
 
 
+@pytest.mark.parametrize("neighbors", ["multiset", "set"])
 @pytest.mark.parametrize("of", ["graph", "g", "target"])
-def test_a_hierarchy_is_brute_force_over_all_pairs(arena, of):  # noqa: F811
+def test_a_hierarchy_is_brute_force_over_all_pairs(arena, of, neighbors):  # noqa: F811
     rng = random.Random(3)
     if of == "target":
         task = logistics(TWO_PLANES)
@@ -97,6 +107,7 @@ def test_a_hierarchy_is_brute_force_over_all_pairs(arena, of):  # noqa: F811
         batches = [encoder.encode(x, actions=expanded(task, x)) for x in (states[:9], states[9:])]
     else:
         graphs = [random_graph(rng, 5) for _ in range(120)]
+        graphs += [graph for step in SEPARATED.values() for pair in step for graph in pair]
         batches = [arena.encode(x, ARITIES) for x in (graphs[:50], graphs[50:50], graphs[50:])]
     # the items as (graph, own colour) at every step, from the colours of the rounds
     items = []
@@ -121,26 +132,34 @@ def test_a_hierarchy_is_brute_force_over_all_pairs(arena, of):  # noqa: F811
 
     count = sum(len(graph) for graph, _ in items)
     labels = [rng.randrange(3) for _ in range(count)]
-    h = wl.hierarchy(batches, labels, k=3, of=of)
+    h = wl.hierarchy(batches, labels, k=3, of=of, neighbors=neighbors)
     assert h.of == of and count > 100
     rounds = [step.round for step in h.steps if step.k == 1]
     assert rounds == list(range(len(rounds)))
-    assert [(step.k, step.round) for step in h.steps[len(rounds):]] == [(2, None), (3, None)]
-    refined = [wl.refine(batch, len(rounds) + 1) for batch in batches]
+    assert list(map(place, h.steps)) == [(1, None, i) for i in rounds] + ABOVE
+    refined = [wl.refine(batch, len(rounds) + 1, neighbors=neighbors) for batch in batches]
     for i in rounds:
         wanted = keys(refined, i)
         assert h.classes(1, i).tolist() == wanted and counts_of(h.steps[i]) == brute_force(wanted, labels)
         assert h.classes(1, i).dtype == np.int32
     # the last round of the table is the first one with the final classes
     final = keys(refined, len(rounds) + 1)
-    assert final == h.classes(1).tolist() and (len(rounds) == 1 or h.steps[-3].classes > h.steps[-4].classes)
+    last = len(rounds) - 1
+    assert final == h.classes(1).tolist() and (last == 0 or h.steps[last].classes > h.steps[last - 1].classes)
     assert h.classes(1, len(rounds) + 7).tolist() == final
+    for step, how in zip(h.steps[len(rounds):], variants((2, 3)), strict=True):
+        wanted = keys([wl.stable(batch, neighbors=neighbors, **how) for batch in batches])
+        assert h.classes(**how).tolist() == wanted
+        assert counts_of(step) == brute_force(wanted, labels)
+        assert h.pairs(**how).tolist() == wl.conflicts(h.classes(**how), labels).tolist()
+    # without a variant the last step of a level
     for k in (2, 3):
-        wanted = keys([wl.stable(batch, k) for batch in batches])
-        assert h.classes(k).tolist() == wanted
-        assert counts_of(h.steps[len(rounds) + k - 2]) == brute_force(wanted, labels)
+        assert h.classes(k).tolist() == h.classes(k, variant="folklore").tolist()
     assert h.classes().tolist() == h.classes(3).tolist()
-    steps = [h.classes(step.k, step.round) for step in h.steps]
+    if of == "graph":
+        counts = [step.classes for step in h.steps[last:]]
+        assert counts[0] < counts[1] < counts[2] < counts[3] == counts[4]
+    steps = [h.classes(step.k, step.round, step.variant) for step in h.steps]
     assert all(wl_oracle.refines(fine, coarse) for coarse, fine in itertools.pairwise(steps))
     # one pair of each mixed class: its first item and the first one of another label
     for ids in (h.classes(1), h.classes()):
@@ -160,17 +179,39 @@ def test_classes_with_labels_are_those_without(arena):  # noqa: F811
     batch = arena.encode([random_graph(rng, 5) for _ in range(80)], ARITIES)
     plain = wl.hierarchy(batch, k=3)
     assert [step[1:] for step in map(counts_of, plain.steps)] == [(None, None, None)] * len(plain.steps)
-    assert plain.needed is None and plain.same_graph is None
+    assert plain.needed is None and plain.same_graph is None and list(map(place, plain.steps))[-4:] == ABOVE
     # labels that a round of the first level decides: the hierarchy ends there
     decided = wl.hierarchy(batch, plain.classes(1, 1), k=3)
-    assert decided.needed == (1, 1) and [s.k for s in decided.steps] == [1] * len(decided.steps)
+    assert decided.needed is decided.steps[1] and place(decided.needed) == (1, None, 1)
+    assert [s.k for s in decided.steps] == [1] * len(decided.steps)
     assert decided.steps[1].mixed == decided.steps[1].undecided == decided.steps[1].conflicts == 0
     labels = plain.classes(3) % 7
     h = wl.hierarchy(batch, labels, k=3)
     for step in h.steps:
-        np.testing.assert_array_equal(h.classes(step.k, step.round), plain.classes(step.k, step.round))
+        np.testing.assert_array_equal(h.classes(step.k, step.round, step.variant),
+                                      plain.classes(step.k, step.round, step.variant))
     constant = wl.hierarchy(batch, [1.5] * batch.num_graphs)
-    assert constant.needed == (1, 0) and len(constant.pairs()) == len(constant.same_graph) == 0
+    assert place(constant.needed) == (1, None, 0) and len(constant.pairs()) == len(constant.same_graph) == 0
+
+
+@pytest.mark.parametrize("neighbors", ["multiset", "set"])
+def test_the_steps_of_the_calls(arena, neighbors):  # noqa: F811
+    """Up to the variant of the level asked for, and with labels no further than the first step that decides them."""
+    graphs = [graph for step in SEPARATED.values() for pair in step for graph in pair]
+    batch = arena.encode(graphs, ARITIES)
+    whole = wl.hierarchy(batch, k=3, neighbors=neighbors)
+    first = len(whole.steps) - 4
+    for k, variant, count in ((1, "folklore", 0), (1, "oblivious", 0), (None, "folklore", 2), (2, "oblivious", 1),
+                              (2, "folklore", 2), (3, "oblivious", 3), (3, "folklore", 4)):
+        h = wl.hierarchy(batch, k=k, variant=variant, neighbors=neighbors)
+        assert h.steps == whole.steps[: first + count]
+        # labels that a step is the first to decide
+        for i, step in enumerate(h.steps):
+            labels = whole.classes(step.k, step.round, step.variant)
+            again = wl.hierarchy(batch, labels, k=k, variant=variant, neighbors=neighbors)
+            new = next(j for j, other in enumerate(h.steps) if other.classes == step.classes)
+            assert again.needed is again.steps[new] and place(again.needed) == place(h.steps[new]), i
+            assert len(again.steps) == max(new + 1, first) and len(again.pairs()) == 0
 
 
 def test_equal_numbers_of_classes_in_two_rounds_do_not_end_the_first_level():
@@ -183,7 +224,7 @@ def test_equal_numbers_of_classes_in_two_rounds_do_not_end_the_first_level():
         h = wl.hierarchy(batch, [0, 1, 0, 2], neighbors=neighbors)
         counts = [step.classes for step in h.steps if step.k == 1]
         assert counts[0] == 1 and max(counts) == 3 and counts.count(2) >= 2 and counts == sorted(counts)
-        assert h.needed == (1, counts.index(3)) and [step.k for step in h.steps] == [1] * len(counts)
+        assert place(h.needed) == (1, None, counts.index(3)) and [step.k for step in h.steps] == [1] * len(counts)
     # and a hierarchy goes on until every graph of the set has its final classes
     alone = wl.stable(batch).round
     assert len(counts) - 1 <= alone.max() + 1
@@ -214,18 +255,20 @@ def test_parts_and_iterables_give_the_classes_of_the_whole(arena):  # noqa: F811
             assert h.steps == whole.steps and str(h) == str(whole)
             np.testing.assert_array_equal(h.same_graph, whole.same_graph)
             for step in h.steps:
-                np.testing.assert_array_equal(h.classes(step.k, step.round), whole.classes(step.k, step.round))
-        # once per level and once for the pairs, and no batch of a pass is made twice
-        assert lazy.passes == 4 and lazy.encoded == 4 * len(parts)
+                which = step.k, step.round, step.variant
+                np.testing.assert_array_equal(h.classes(*which), whole.classes(*which))
+        # for the first level, for each step above it and for the pairs, and no batch of a pass is made twice
+        assert lazy.passes == 6 and lazy.encoded == 6 * len(parts)
 
 
 def test_sets_without_items(arena):  # noqa: F811
     empty, nothing = arena.encode([], ARITIES), arena.encode([(0, False, [])] * 2, ARITIES)
     for batch, of in ((empty, "graph"), (empty, "e"), (nothing, "e")):
         plain, labelled = wl.hierarchy(batch, of=of, k=3), wl.hierarchy(batch, [], of=of)
-        assert [(step.k, step.round, step.classes) for step in plain.steps] == [(1, 0, 0), (2, None, 0), (3, None, 0)]
-        assert labelled.needed == (1, 0) and labelled.pairs().shape == (0, 2) and len(labelled.same_graph) == 0
-        assert "0 labels" in str(labelled)
+        assert list(map(place, plain.steps)) == [(1, None, 0), *ABOVE]
+        assert {step.classes for step in plain.steps} == {0}
+        assert place(labelled.needed) == (1, None, 0) and "0 labels" in str(labelled)
+        assert labelled.pairs().shape == (0, 2) and len(labelled.same_graph) == 0
     # graphs without entities are graphs
     h = wl.hierarchy([empty, nothing, empty], [0, 1])
     assert h.needed is None and h.pairs().tolist() == [[0, 1]] and h.same_graph.tolist() == [1]
@@ -273,11 +316,37 @@ def test_only_the_colors_of_the_items_are_computed(arena, monkeypatch):  # noqa:
     acting = encoding.FlatRelationEncoder(task, target_sources=("action",)).encode(states,
                                                                                    actions=expanded(task, states))
     cycles = arena.encode([(3, False, [("e", (i, (i + 1) % 3)) for i in range(3)])] * 2, ARITIES)
-    for batch, of, wanted in ((cycles, "graph", [True, False, False]), (cycles, "e", [True, False, True]),
-                              (acting, "target", [True, True, False])):
+    # the entities of the states with actions all differ at the first step above level 1
+    for batch, of, wanted, calls in ((cycles, "graph", [True, False, False], 6), (cycles, "e", [True, False, True], 6),
+                                     (acting, "target", [True, True, False], 3)):
         outputs.clear()
         wl.hierarchy(batch, k=3, of=of)
-        assert len(outputs) >= 2 and all([x is not None for x in out[:3]] == wanted for out in outputs)
+        assert len(outputs) == calls and all([x is not None for x in out[:3]] == wanted for out in outputs)
+
+
+def test_a_graph_whose_entities_all_differ_is_refined_once(arena, monkeypatch):  # noqa: F811
+    """It is known up to names then, so no later step splits its class."""
+    asked, native = [], _encoding_wl.stable
+
+    def watch(batch, k, **how):
+        if "graphs" in how:
+            asked.append(np.flatnonzero(how["graphs"]).tolist())
+        return native(batch, k, **how)
+
+    monkeypatch.setattr(_encoding_wl, "stable", watch)
+    path, both = (3, False, [("e", (0, 1)), ("e", (1, 2))]), (2, False, [("e", (0, 1)), ("e", (1, 0))])
+    for of, classes in (("graph", [0, 1, 0, 1, 2]), ("e", [0, 1, 2, 2, 0, 1, 2, 2])):
+        asked.clear()
+        h = wl.hierarchy(arena.encode([path, both, path, both, (1, False, [])], ARITIES), k=3, of=of)
+        assert asked == [[0, 1, 2, 3]] + 3 * [[1, 3]]
+        assert list(map(place, h.steps))[-4:] == ABOVE
+        for how in variants((2, 3)):
+            assert h.classes(**how).tolist() == classes
+    # a pass over the batches that would refine nothing is left out
+    batches = arena.encode([path], ARITIES), arena.encode([path], ARITIES)
+    asked.clear()
+    assert [step.classes for step in wl.hierarchy(batches, k=3).steps[-4:]] == [1] * 4
+    assert asked == [[0], [0]]
 
 
 @pytest.mark.parametrize("make", [
@@ -403,10 +472,11 @@ def test_a_suite_has_a_hierarchy_by_domain(suite):  # noqa: F811
             self.passes += 1
             return iter(parts)
 
-    # a pass that finds the domains, then for each of them one per level and one for the pairs
+    # a pass that finds the domains, then for each of them one for the first level, one per step above it with classes
+    # to split and one for the pairs
     lazy, constant = Lazy(), {d: np.zeros(len(labels[d])) for d in batch}
     wl.hierarchy(lazy)
-    assert lazy.passes == 1 + 2 * 2
+    assert lazy.passes == 1 + (1 + 2) + (1 + 1)
     lazy.passes = 0
     wl.hierarchy(lazy, {d: np.arange(len(labels[d])) for d in batch}, k=1)
     assert lazy.passes == 1 + 2 * 2
@@ -434,18 +504,18 @@ def level_pairs():
     triples = {odd: [(a, b + 2, c + 4) for a, b, c in itertools.product((0, 1), repeat=3) if (a + b + c) % 2 == odd]
                for odd in (0, 1)}
     return {
-        "a loop each | an edge each way": (2, {"p": 2}, [(0, 0), (1, 1)], [(0, 1), (1, 0)], "same apart apart", 0),
+        "a loop each | an edge each way": (2, {"p": 2}, [(0, 0), (1, 1)], [(0, 1), (1, 0)], "2 oblivious", 0),
         "two relations on the same pairs | crossed": (
             4, {"q": 2, "r": 2}, {"q": [(0, 1), (2, 3)], "r": [(0, 1), (2, 3)]},
-            {"q": [(0, 1), (2, 3)], "r": [(0, 3), (2, 1)]}, "same apart apart", 0),
-        "a cycle of six | two of three": (6, {"edge": 2}, hexagon, triangles, "same apart apart", 0),
+            {"q": [(0, 1), (2, 3)], "r": [(0, 3), (2, 1)]}, "2 oblivious", 0),
+        "a cycle of six | two of three": (6, {"edge": 2}, hexagon, triangles, "2", 0),
         "two relations on the same triples | on others": (
             6, {"r": 3, "s": 3}, {"r": triples[0], "s": triples[0]}, {"r": triples[0], "s": triples[1]},
-            "same same apart", 0),
-        "rook 4x4 | Shrikhande": (16, {"edge": 2}, rook, shrikhande, "same same apart", 0),
+            "3 oblivious", 0),
+        "rook 4x4 | Shrikhande": (16, {"edge": 2}, rook, shrikhande, "3", 0),
         "rook 4x4 | Shrikhande, over triples": (
-            16, {"edge": 3}, [(a, b, a) for a, b in rook], [(a, b, a) for a, b in shrikhande], "same same apart", 0),
-        "rook 4x4 | renamed": (16, {"edge": 2}, rook, [(name[a], name[b]) for a, b in rook], "same same same", 1),
+            16, {"edge": 3}, [(a, b, a) for a, b in rook], [(a, b, a) for a, b in shrikhande], "3", 0),
+        "rook 4x4 | renamed": (16, {"edge": 2}, rook, [(name[a], name[b]) for a, b in rook], None, 1),
     }
 
 
@@ -454,18 +524,21 @@ def large_arena():
     return Arena(16)
 
 
+@pytest.mark.parametrize("neighbors", ["multiset", "set"])
 @pytest.mark.parametrize("title", level_pairs())
-def test_the_pairs_that_separate_the_levels(large_arena, title):
-    entities, arities, a, b, wanted, same = level_pairs()[title]
+def test_the_pairs_that_separate_the_steps(large_arena, title, neighbors):
+    entities, arities, a, b, apart_from, same = level_pairs()[title]
     relations = [x if isinstance(x, dict) else {next(iter(arities)): x} for x in (a, b)]
     graphs = [(entities, False, [(name, args) for name, tuples in x.items() for args in tuples]) for x in relations]
     batch = large_arena.encode(graphs, arities)
-    colors = [wl.stable(batch, k).graph for k in (1, 2, 3)]
-    assert ["same" if x == y else "apart" for x, y in colors] == wanted.split()
-    h = wl.hierarchy(batch, ["a", "b"], k=3)
-    needed = next(((k, None) for k, x in enumerate(wanted.split(), start=1) if x == "apart"), None)
-    assert h.needed == needed and [s.classes for s in h.steps][-1] == (1 if needed is None else 2)
-    first = wl.hierarchy(batch, ["a", "b"], k=1)
+    names = [wl_oracle.step_name(**how) for how in variants()]
+    alike = names.index(apart_from) if apart_from else len(names)
+    colors = [wl.stable(batch, neighbors=neighbors, **how).graph for how in variants()]
+    assert [x == y for x, y in colors] == [i < alike for i in range(len(names))]
+    h = wl.hierarchy(batch, ["a", "b"], k=3, neighbors=neighbors)
+    assert place(h.needed) == (ABOVE[alike - 1] if apart_from else None)
+    assert [step.classes for step in h.steps] == [1] * (len(h.steps) - 1) + [2 if apart_from else 1]
+    first = wl.hierarchy(batch, ["a", "b"], k=1, neighbors=neighbors)
     assert first.needed is None and first.same_graph.tolist() == [same]
 
 
@@ -510,7 +583,7 @@ def test_same_graph_leaves_out_what_the_colors_do(arena):  # noqa: F811
     """Two graphs that differ in an ignored relation alone are one without it."""
     path = [("e", (0, 1)), ("e", (1, 2))]
     batch = arena.encode([(3, False, [*path, ("f", (0, 2))]), (3, False, [*path, ("f", (2, 0))])], ARITIES)
-    assert wl.hierarchy(batch, [0, 1]).needed == (1, 1)
+    assert place(wl.hierarchy(batch, [0, 1]).needed) == (1, None, 1)
     h = wl.hierarchy(batch, [0, 1], ignore=("f",))
     assert h.needed is None and h.same_graph.tolist() == [1]
     assert str(h).endswith("\n     1  one graph up to names without what ignore leaves out, which no k tells apart")
@@ -532,15 +605,47 @@ def test_the_first_thousand_pairs_are_compared(arena):  # noqa: F811
 def test_the_table_says_what_tells_two_graphs_apart(arena):  # noqa: F811
     batch = arena.encode([(1, False, [("e", (0, 0))] * n) for n in (1, 2)], ARITIES)
     h = wl.hierarchy(batch, [0, 1], neighbors="set")
-    assert h.needed is None and h.same_graph.tolist() == [0] and wl.hierarchy(batch, [0, 1]).needed == (1, 1)
+    assert h.needed is None and h.same_graph.tolist() == [0]
+    assert place(wl.hierarchy(batch, [0, 1]).needed) == (1, None, 1)
     assert str(h).endswith("\n  one pair of each mixed class:"
                            "\n     1  two graphs, which neighbors='multiset' or a higher k tells apart")
     # what the search of same_graph does not find out is no statement about the graphs
     ids, labels = np.repeat(np.arange(3, dtype=np.int32), 2), np.tile(np.arange(2, dtype=np.int32), 3)
-    h = wl.Hierarchy("graph", [wl.Step(1, 0, 3, 3, 6, 3)], [ids], labels, np.array([-1, 0, -1], np.int8))
+    h = wl.Hierarchy("graph", [wl.Step(1, None, 0, 3, 3, 6, 3)], [ids], labels, np.array([-1, 0, -1], np.int8))
     assert str(h).endswith("\n  one pair of each mixed class:"
                            "\n     1  two graphs, which a higher k tells apart"
                            "\n     2  the bounded search did not find out")
+
+
+def test_the_table_says_what_the_first_deciding_step_means():
+    """The lines behind the step that decides every label, for the graphs of one entity or class each."""
+    ids, labels = [np.arange(2, dtype=np.int32)], np.arange(2, dtype=np.int32)
+
+    def lines(k, variant, round, over_sets):
+        step = wl.Step(k, variant, round, 2, 0, 0, 0)
+        text = str(wl.Hierarchy("graph", [wl.Step(1, None, 0, 1, 1, 2, 1), step] if k > 1 else [step], ids * 2, labels,
+                                np.zeros(0, np.int8), over_sets=over_sets))
+        return text.split("  every label is decided at ")[1].split("\n  ")
+
+    for sets in (False, True):
+        assert lines(1, None, 0, sets) == [
+            "k=1 after 0 rounds", "the entities with their roles and fields are enough, without a message"]
+        assert lines(2, "folklore", None, sets) == [
+            "k=2 folklore", "what k=2 oblivious misses: how two entities are connected over a third, as in a cycle"]
+        assert lines(3, "folklore", None, sets) == [
+            "k=3 folklore", "what k=3 oblivious misses: how three entities are connected over a fourth"]
+    assert lines(1, None, 1, False) == ["k=1 after 1 round", "message passing can tell them apart with 1 layer"]
+    assert lines(1, None, 2, True) == [
+        "k=1 after 2 rounds", "message passing that takes maxima can tell them apart with 2 layers"]
+    twice = "what k=1 misses: two facts about one pair of entities, or a fact that holds an entity twice"
+    assert lines(2, "oblivious", None, False) == [
+        "k=2 oblivious", twice, "(if no fact has more than two places, relations for these cases make k=1 enough)"]
+    assert lines(2, "oblivious", None, True) == [
+        "k=2 oblivious", twice + ",", "or a pair without a fact, or how many facts there are"]
+    assert lines(3, "oblivious", None, False) == [
+        "k=3 oblivious", "what k=2 folklore misses: two facts about the same three entities"]
+    assert lines(3, "oblivious", None, True) == [
+        "k=3 oblivious", "what k=2 folklore misses: facts about three entities"]
 
 
 # ------------------------------------------------------------------------------------------------ labelled state spaces
@@ -567,21 +672,24 @@ def test_a_definition_that_misses_a_relation():
     states, distance = space(task)
     h = wl.hierarchy(blocks_with(task, states), distance)
     assert str(h) == """WL hierarchy of 125 graphs, 13 labels
-  k  round   classes  mixed  undecided  conflicts
-  1      0         1      1        125       6715
-  1      1        61     35         95         77
-  1      2*       73     37         89         58
-  2  stable       73     37         89         58
+  k    variant  round   classes  mixed  undecided  conflicts
+  1          -      0         1      1        125       6715
+  1          -      1        61     35         95         77
+  1          -      2*       73     37         89         58
+  2  oblivious  stable       73     37         89         58
+  2   folklore  stable       73     37         89         58
   * no later round changes a class
   no level here decides every label
   one pair of each mixed class:
     37  one graph up to names, which no k tells apart"""
-    assert repr(h) == "Hierarchy(125 graphs, 4 steps, needed=None)"
+    assert repr(h) == "Hierarchy(125 graphs, 5 steps, needed=None)"
     assert h.needed is None and h.same_graph.tolist() == [1] * 37 == [1] * len(h.pairs())
     assert wl.hierarchy(blocks_with(task, states), distance, k=3).steps[-1].mixed == 37
     whole = wl.hierarchy(blocks_with(task, states, "holding"), distance)
-    assert whole.needed == (1, 2)
-    assert str(whole).endswith("\n  every label is decided at k=1 after 2 rounds")
+    assert place(whole.needed) == (1, None, 2)
+    assert repr(whole) == "Hierarchy(125 graphs, 3 steps, needed=k=1 round=2)"
+    assert str(whole).endswith("\n  every label is decided at k=1 after 2 rounds"
+                               "\n  message passing can tell them apart with 2 layers")
     x, y = h.pairs()[0]
     assert distance[x] != distance[y] and h.classes()[x] == h.classes()[y] and whole.classes()[x] != whole.classes()[y]
     # a function of the class is right on the states with one of its distances: 84 of 125 at best, 48 of the undecided
@@ -593,29 +701,39 @@ def test_a_definition_that_misses_a_relation():
     np.testing.assert_array_equal(wl.stable(blocks_with(task, states, "holding"), ignore=("holding",)).graph,
                                   wl.stable(blocks_with(task, states)).graph)
     bare = str(wl.hierarchy(blocks_with(task, states))).splitlines()
-    assert bare[0] == "WL hierarchy of 125 graphs" and bare[1].split() == ["k", "round", "classes"]
+    assert bare[0] == "WL hierarchy of 125 graphs" and bare[1].split() == ["k", "variant", "round", "classes"]
     assert bare[-1] == "  * no later round changes a class"
 
 
-@pytest.mark.parametrize("goals, needed", [(("plain",), (2, None)), (("plain", "satisfied"), (1, 2))])
-def test_goals_that_need_the_second_level(goals, needed):
+@pytest.mark.parametrize("neighbors", ["multiset", "set"])
+@pytest.mark.parametrize("goals", [("plain",), ("plain", "satisfied")], ids="-".join)
+def test_a_goal_that_holds_is_two_facts_about_one_pair(goals, neighbors):
+    """`at` holds of a car and a place, and is wanted of them: level 1 needs a relation for both."""
     task = ferry(FOUR_CARS)
     states, distance = space(task)
     encoder = encoding.FlatRelationEncoder(task, include_actions=False, goal_derivations=goals)
-    h = wl.hierarchy([encoder.encode(states[i: i + 500]) for i in range(0, len(states), 500)], distance, threads=4)
-    assert h.needed == needed
-    if needed[0] == 2:
-        assert str(h).endswith("\n  every label is decided at k=2")
-        assert [step.mixed for step in h.steps][-1] == 0 < h.steps[-2].mixed
-        np.testing.assert_array_equal(wl.hierarchy(encoder.encode(states), distance).classes(), h.classes())
+    h = wl.hierarchy([encoder.encode(states[i: i + 500]) for i in range(0, len(states), 500)], distance,
+                     neighbors=neighbors, threads=4)
+    if goals == ("plain",):
+        assert place(h.needed) == (2, "oblivious", None) and repr(h).endswith("needed=k=2 oblivious)")
+        assert h.steps[-1].mixed == 0 < h.steps[-2].mixed
+    else:
+        assert place(h.needed) == (1, None, 2 if neighbors == "multiset" else 4)
+    np.testing.assert_array_equal(wl.hierarchy(encoder.encode(states), distance, neighbors=neighbors).classes(),
+                                  h.classes())
 
 
-def test_a_domain_whose_types_need_the_second_level():
+@pytest.mark.parametrize("neighbors", ["multiset", "set"])
+def test_a_domain_whose_types_need_a_third_entity(neighbors):
+    """A truck serves the packages of its city, over the city."""
     task = logistics(THREE_CITIES)
     states, distance = space(task)
     encoder = encoding.FlatRelationEncoder(task, include_actions=False)
-    h = wl.hierarchy([encoder.encode(states[i: i + 1000]) for i in range(0, len(states), 1000)], distance, threads=4)
-    assert h.needed == (2, None) and [step.mixed for step in h.steps if step.k == 1][-1] == 3
+    batches = [encoder.encode(states[i: i + 1000]) for i in range(0, len(states), 1000)]
+    h = wl.hierarchy(batches, distance, neighbors=neighbors, threads=4)
+    assert place(h.needed) == (2, "folklore", None)
+    assert [step.mixed for step in h.steps][-3:] == [3, 3, 0]
+    assert wl.hierarchy(batches, distance, k=2, variant="oblivious", neighbors=neighbors).needed is None
 
 
 def test_one_label_per_action():
@@ -628,7 +746,7 @@ def test_one_label_per_action():
     after = distance[[where[row.tobytes()] for row in np.asarray(actions.succ)[encoding.action_rows(batch, actions)]]]
     good = after < np.repeat(distance, np.diff(batch.target_offsets))
     h = wl.hierarchy(batch, good, of="target")
-    assert len(good) == len(h.classes()) and h.needed == (2, None)
+    assert len(good) == len(h.classes()) and place(h.needed) == (2, "oblivious", None)
     assert [step.mixed for step in h.steps if step.k == 1][-1] == 2
     assert str(h).startswith(f"WL hierarchy of {len(good)} targets, 2 labels\n")
     # a head that reads the entity of the action alone, after three rounds
@@ -724,7 +842,12 @@ def test_a_round_is_a_layer_of_message_passing(spaces, name):
     assert len(np.unique(multiset.graph[3])) > len(np.unique(multiset.graph[1]))
 
 
-def test_a_round_of_the_second_level_is_a_layer_over_pairs():
+@pytest.mark.parametrize("maximum", [False, True], ids=["sum", "maximum"])
+@pytest.mark.parametrize("variant", ["folklore", "oblivious"])
+def test_a_round_of_the_second_level_is_a_layer_over_pairs(variant, maximum):
+    """A folklore layer composes two pairs over every entity, an oblivious one takes in the pairs that differ in one
+    place, place by place. A network with maxima and a sum over the pairs separates no more than the rounds over sets.
+    """
     task = ferry(TWO_CARS)
     states, _ = space(task)
     batch = encoding.FlatRelationEncoder(task, include_actions=False, goal_derivations=("plain",)).encode(states)
@@ -733,7 +856,8 @@ def test_a_round_of_the_second_level_is_a_layer_over_pairs():
     same = rng.normal(size=d)
     weights = {name: rng.normal(size=(args.shape[1],) * 2 + (d, d)) for name, args in tuples.relations.items()}
     shift = {name: rng.normal(size=(args.shape[1],) * 2 + (d,)) for name, args in tuples.relations.items()}
-    refined = wl.refine(batch, 3, k=2)
+    refined = wl.refine(batch, 3, 2, variant=variant, neighbors="set" if maximum else "multiset")
+    take = np.max if maximum else np.sum
     for layers, facts_are_inputs in itertools.product(range(3), (False, True)):
         out = []
         for g in range(batch.num_graphs):
@@ -747,18 +871,23 @@ def test_a_round_of_the_second_level_is_a_layer_over_pairs():
                     np.add.at(x, np.ix_(a, a), shift[relation])
             x = np.sin(x)
             for _ in range(layers):
-                heard = np.zeros_like(x)
+                heard = np.full_like(x, -9.0) if maximum else np.zeros_like(x)
                 for relation, a in of_graph if not facts_are_inputs else ():
                     message = np.einsum("pqij,pqj->i", weights[relation], x[a][:, a])
-                    np.add.at(heard, np.ix_(a, a), np.sin(message + shift[relation]))
-                x = np.sin(x @ own * 0.7 + heard + np.sin((x @ left)[:, :, None] + (x @ right)[None]).sum(1))
+                    (np.maximum if maximum else np.add).at(heard, np.ix_(a, a), np.sin(message + shift[relation]))
+                if variant == "folklore":
+                    fold = take(np.sin((x @ left)[:, :, None] + (x @ right)[None]), axis=1)
+                else:
+                    fold = take(np.sin(x @ left), axis=1)[:, None] + take(np.sin(x @ right), axis=0)[None]
+                x = np.sin(x @ own * 0.7 + heard + fold)
             out.append(x.sum((0, 1)))
         ids = [np.unique(row, return_inverse=True)[1] for row in refined.graph]
         if facts_are_inputs:  # a round more
             assert outputs_against(np.array(out), ids[layers + 1])[0], layers
             assert layers > 0 or not outputs_against(np.array(out), ids[layers])[0]
         else:
-            assert outputs_against(np.array(out), ids[layers]) == (True, True), layers
+            equal, different = outputs_against(np.array(out), ids[layers])
+            assert equal and (different or maximum), layers
 
 
 # ------------------------------------------------------------------------------------------------ refusals
@@ -779,7 +908,12 @@ def test_refused_sets_and_labels(arena):  # noqa: F811
         (lambda: wl.conflicts(np.array([4, 0], np.uint64), [0, 1]), "item 1 has the colour 0, which stands for no"),
         (lambda: wl.conflicts(wl.refine(batch, 1).graph, [0, 1]), r"colors must have one colour per item, .*\(2, 2\)"),
         (plain.pairs, r"pairs\(\) needs the labels"),
-        (lambda: labelled.classes(3), "the hierarchy has no level k=3, its last one is k=1"),
+        (lambda: labelled.classes(3), "the hierarchy has no step k=3, its last one is k=1$"),
+        (lambda: labelled.pairs(2, variant="oblivious"), "the hierarchy has no step k=2 oblivious, its last one is k="),
+        (lambda: wl.hierarchy(batch, variant="oblivious").classes(2, variant="folklore"),
+         "the hierarchy has no step k=2 folklore, its last one is k=2 oblivious$"),
+        (lambda: plain.classes(variant="oblivious"), "variant='oblivious' needs the level k$"),
+        (lambda: plain.classes(2, variant="owl"), "variant must be 'folklore' or 'oblivious', got 'owl'$"),
         (lambda: plain.classes(2, 1), "the level k=2 has its stable classes alone, no round 1"),
         (lambda: plain.classes(round=-1), "round must be at least 0, got -1"),
         (lambda: wl.hierarchy([batch, batch], ignore=("no",)), "batch 0: ignore names 'no'"),
@@ -808,6 +942,10 @@ def test_a_graph_too_large_for_a_level_is_named(arena):  # noqa: F811
         wl.hierarchy(batches, max_entities=4)
     # a graph alone in its class is not refined further
     assert wl.hierarchy([small, arena.encode(cycles[:1], ARITIES)], max_entities=4).steps[-1].k == 2
+    # nor is one whose entities all differ at the step before
+    paths = arena.encode([(5, False, [("e", (i, i + 1)) for i in range(4)])] * 2, ARITIES)
+    h = wl.hierarchy(paths, k=3, max_entities=4)
+    assert list(map(place, h.steps))[-4:] == ABOVE and h.steps[-1].classes == 1
 
 
 def test_arrays_of_a_hierarchy_are_read_only(arena):  # noqa: F811
@@ -816,6 +954,6 @@ def test_arrays_of_a_hierarchy_are_read_only(arena):  # noqa: F811
     for array in (h.classes(), h.classes(1, 0), h.same_graph):
         with pytest.raises(ValueError, match="read-only"):
             array[0] = 5
-    assert isinstance(h.steps, tuple) and h.steps[0] == wl.Step(1, 0, 2, 1, 2, 1)
+    assert isinstance(h.steps, tuple) and h.steps[0] == wl.Step(1, None, 0, 2, 1, 2, 1)
     with pytest.raises(AttributeError):
         h.steps[0].classes = 3

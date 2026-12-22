@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -33,6 +34,9 @@ struct WlBatch
 {
 };
 struct WlNeighbors
+{
+};
+struct WlVariant
 {
 };
 struct WlKind
@@ -51,6 +55,11 @@ template<>
 struct type_caster<mymyr::python::ann::WlNeighbors>
 {
     static constexpr auto Name = const_name("typing.Literal['multiset', 'set']");
+};
+template<>
+struct type_caster<mymyr::python::ann::WlVariant>
+{
+    static constexpr auto Name = const_name("typing.Literal['folklore', 'oblivious']");
 };
 template<>
 struct type_caster<mymyr::python::ann::WlKind>
@@ -72,6 +81,7 @@ using PoolArg = Arg<PyPool>;
 using BatchArg = Arg<ann::WlBatch>;
 using NamesArg = Arg<std::vector<std::string>>;
 using NeighborsArg = Arg<ann::WlNeighbors>;
+using VariantArg = Arg<ann::WlVariant>;
 
 [[noreturn]] void refuse(const std::string& why) { throw nb::value_error(("mymyr: wl: " + why).c_str()); }
 [[noreturn]] void refuse_type(const std::string& why) { throw nb::type_error(("mymyr: wl: " + why).c_str()); }
@@ -156,12 +166,27 @@ wl::Neighbors neighbors_arg(nb::handle value)
     refuse("neighbors must be 'multiset' or 'set', got " + nb::cast<std::string>(nb::repr(value)));
 }
 
+wl::Variant variant_arg(nb::handle value)
+{
+    for (const wl::Variant v : {wl::Variant::Folklore, wl::Variant::Oblivious})
+        if (nb::isinstance<nb::str>(value) && nb::cast<std::string>(value) == wl::to_string(v))
+            return v;
+    refuse("variant must be 'folklore' or 'oblivious', got " + nb::cast<std::string>(nb::repr(value)));
+}
+
 u32 level_arg(nb::handle value)
 {
     const i64 k = int_arg<i64>(value, "wl: k");
     if (k < 1 || k > wl::k_max_level)
         refuse("k must be 1, 2 or 3, got " + std::to_string(k));
     return static_cast<u32>(k);
+}
+
+/// The entities that a graph may have at level k, 0 for the default.
+u64 max_entities_arg(nb::handle value, u32 k)
+{
+    const u64 most = k == 1 ? std::numeric_limits<u64>::max() : wl::most_entities(k);
+    return opt_int_arg<u64>(value, "wl: max_entities", 1, most).value_or(0);
 }
 
 /// A batch with the rule that reads it.
@@ -218,54 +243,78 @@ std::optional<ArrayOut> out_of(const std::optional<Output>& out, Framework fw)
     return out ? std::optional<ArrayOut>(out->out(fw)) : std::nullopt;
 }
 
-using Rows = std::tuple<ArrayOut, std::optional<ArrayOut>, std::optional<ArrayOut>>;
+/// The status of a call: a NumPy int64, or an array of no dimensions, int64 for torch and uint32 for JAX.
+ArrayOut status_out(u32 status, Framework fw)
+{
+    if (fw == Framework::Numpy)
+        return ArrayOut(nb::module_::import_("numpy").attr("int64")(status));
+    const bool jax = fw == Framework::Jax;
+    const Output out(jax ? rl::DType::U32 : rl::DType::I64, {});
+    if (jax)
+        *out.data<u32>() = status;
+    else
+        *out.data<i64>() = status;
+    return out.out(fw);
+}
 
-Rows refine(BatchArg batch, IntArg rounds_in, IntArg k_in, NamesArg ignore, NeighborsArg neighbors, bool tuples,
-            IntArg max_entities, IntArg threads, PoolArg pool, bool numpy, bool entities)
+using Rows = std::tuple<ArrayOut, std::optional<ArrayOut>, std::optional<ArrayOut>, ArrayOut>;
+
+Rows refine(BatchArg batch, IntArg rounds_in, IntArg k_in, VariantArg variant_in, NamesArg ignore,
+            NeighborsArg neighbors, bool tuples, IntArg max_entities, IntArg threads, PoolArg pool, bool numpy,
+            bool entities)
 {
     const Input in = input_of(batch, ignore, neighbors);
     const u32 k = level_arg(k_in);
+    const wl::Variant variant = variant_arg(variant_in);
     const u32 rounds = int_arg<u32>(rounds_in, "wl: rounds", 0, u32{1} << 30);
-    const wl::Limits limits{std::nullopt, opt_int_arg<u64>(max_entities, "wl: max_entities", 1).value_or(0)};
+    const wl::Limits limits{std::nullopt, max_entities_arg(max_entities, k)};
     in.rule->check_level(k);
     const wl::BatchArrays& b = in.arrays;
     const Output graph(rl::DType::U64, {u64{rounds} + 1, b.graph_extent});
     const std::optional<Output> entity = colors_of(entities, {u64{rounds} + 1, b.entities}),
                                 tuple = colors_of(tuples, {u64{rounds} + 1, b.tuples});
+    u32 status = 0;
     run(k, b.graphs, threads, pool,
         [&](ThreadPool& p)
         {
-            wl::refine(*in.rule, b, p, k, rounds, limits, graph.data<u64>(), data_of(entity), data_of(tuple));
+            status = wl::refine(*in.rule, b, p, k, variant, rounds, limits, graph.data<u64>(), data_of(entity),
+                                data_of(tuple));
         });
     const Framework fw = numpy ? Framework::Numpy : in.host.framework;
-    return {graph.out(fw), out_of(entity, fw), out_of(tuple, fw)};
+    return {graph.out(fw), out_of(entity, fw), out_of(tuple, fw), status_out(status, fw)};
 }
 
-using StableRows = std::tuple<ArrayOut, std::optional<ArrayOut>, std::optional<ArrayOut>, std::optional<ArrayOut>>;
+using StableRows =
+    std::tuple<ArrayOut, std::optional<ArrayOut>, std::optional<ArrayOut>, ArrayOut, ArrayOut, ArrayOut>;
 
-StableRows stable(BatchArg batch, IntArg k_in, NamesArg ignore, NeighborsArg neighbors, bool tuples, IntArg max_rounds,
-                  IntArg max_entities, IntArg threads, PoolArg pool, bool numpy, bool entities, ArrayIn graphs)
+StableRows stable(BatchArg batch, IntArg k_in, VariantArg variant_in, NamesArg ignore, NeighborsArg neighbors,
+                  bool tuples, IntArg max_rounds, IntArg max_entities, IntArg threads, PoolArg pool, bool numpy,
+                  bool entities, ArrayIn graphs)
 {
     const Input in = input_of(batch, ignore, neighbors);
     const u32 k = level_arg(k_in);
-    const wl::Limits limits{opt_int_arg<u32>(max_rounds, "wl: max_rounds", 1),
-                            opt_int_arg<u64>(max_entities, "wl: max_entities", 1).value_or(0)};
+    const wl::Variant variant = variant_arg(variant_in);
+    const wl::Limits limits{opt_int_arg<u32>(max_rounds, "wl: max_rounds", 1), max_entities_arg(max_entities, k)};
     in.rule->check_level(k);
     const wl::BatchArrays& b = in.arrays;
     const std::vector<u8> asked = graphs.is_none() ? std::vector<u8>{} : read_vector<u8>(graphs, "graphs");
     const Output graph(rl::DType::U64, {b.graph_extent});
     const std::optional<Output> entity = colors_of(entities, {b.entities}), tuple = colors_of(tuples, {b.tuples});
-    const std::optional<Output> round =
-        k == 1 ? std::optional<Output>(std::in_place, rl::DType::I32, std::vector<u64>{b.graph_extent})
-               : std::nullopt;
+    const Output round(rl::DType::I32, {b.graph_extent}), settled(rl::DType::U8, {b.graph_extent});
+    u32 status = 0;
     run(k, b.graphs, threads, pool,
         [&](ThreadPool& p)
         {
-            wl::stable(*in.rule, b, p, k, limits, asked, graph.data<u64>(), data_of(entity), data_of(tuple),
-                       round ? round->data<i32>() : nullptr);
+            status = wl::stable(*in.rule, b, p, k, variant, limits, asked, graph.data<u64>(), data_of(entity),
+                                data_of(tuple), round.data<i32>(), settled.data<u8>());
         });
     const Framework fw = numpy ? Framework::Numpy : in.host.framework;
-    return {graph.out(fw), out_of(entity, fw), out_of(tuple, fw), out_of(round, fw)};
+    return {graph.out(fw),
+            out_of(entity, fw),
+            out_of(tuple, fw),
+            round.out(fw),
+            status_out(status, fw),
+            settled.out(Framework::Numpy)};
 }
 
 /// Pairs of graphs apart from their batches: the slots 2p and 2p + 1 hold the pair p. An object of one call of
@@ -320,16 +369,19 @@ void bind_encoding_wl(nb::module_& parent)
     nb::module_ m = parent.def_submodule("_encoding_wl",
                                          "The Weisfeiler-Leman hierarchy of encoded batches (mymyr.encoding.wl)");
     m.attr("HASH_VERSION") = wl::k_hash_version;
-    m.def("refine", &refine, "batch"_a, "rounds"_a, "k"_a = 1, nb::kw_only(), "ignore"_a = nb::tuple(),
-          "neighbors"_a = "multiset", "tuples"_a = true, "max_entities"_a.none() = nb::none(), "threads"_a = 1,
-          "pool"_a = nb::none(), "numpy"_a = false, "entities"_a = true,
+    m.def("refine", &refine, "batch"_a, "rounds"_a, "k"_a = 1, nb::kw_only(), "variant"_a = "folklore",
+          "ignore"_a = nb::tuple(), "neighbors"_a = "multiset", "tuples"_a = true,
+          "max_entities"_a.none() = nb::none(), "threads"_a = 1, "pool"_a = nb::none(),
+          "numpy"_a = false, "entities"_a = true,
           "See mymyr.encoding.wl.refine. numpy: NumPy arrays whatever the batch's framework. entities=False leaves the "
           "colours of the entities out.");
-    m.def("stable", &stable, "batch"_a, "k"_a = 1, nb::kw_only(), "ignore"_a = nb::tuple(), "neighbors"_a = "multiset",
-          "tuples"_a = true, "max_rounds"_a.none() = nb::none(), "max_entities"_a.none() = nb::none(), "threads"_a = 1,
-          "pool"_a = nb::none(), "numpy"_a = false, "entities"_a = true, "graphs"_a = nb::none(),
+    m.def("stable", &stable, "batch"_a, "k"_a = 1, nb::kw_only(), "variant"_a = "folklore", "ignore"_a = nb::tuple(),
+          "neighbors"_a = "multiset", "tuples"_a = true, "max_rounds"_a.none() = nb::none(),
+          "max_entities"_a.none() = nb::none(), "threads"_a = 1, "pool"_a = nb::none(),
+          "numpy"_a = false, "entities"_a = true, "graphs"_a = nb::none(),
           "See mymyr.encoding.wl.stable. numpy and entities as in refine. graphs: uint8 [G], the graphs asked for; the "
-          "others have the colours 0 and the round -1.");
+          "others have the colours 0 and the round -1. The last array, in NumPy uint8 [G], says which graphs have "
+          "entities that all differ: two of them with one colour have one at every later step.");
     nb::class_<PyPairs>(m, "Pairs", "Pairs of graphs, or of entities or tuples in them, to compare up to names.")
         .def(
             "__init__",

@@ -3,8 +3,9 @@
 ``graphs`` reads a host batch as the graphs it stands for: entities with their labels, and tuples with their relation,
 their value and their entities. ``exact_refine`` and ``exact_stable`` refine them without hashes: a dictionary numbers
 what a colour is made of, so two things have one number iff refinement does not tell them apart. ``hashed_refine`` and
-``hashed_stable`` evaluate the documented formulas in NumPy, one graph at a time. All four take every level (1, 2, 3)
-and return rows over the graphs, entities and tuples of the batch, with 0 for no colour.
+``hashed_stable`` evaluate the documented formulas in NumPy, one graph at a time. All four take every level (1, 2, 3),
+variant and kind of neighbours and return rows over the graphs, entities and tuples of the batch, with 0 for no colour.
+``exact_steps`` and ``hashed_steps`` give the stable colours of the first of ``STEPS`` at once.
 """
 
 import itertools
@@ -16,6 +17,29 @@ U = np.uint64
 MASK = (1 << 64) - 1
 GOLDEN = 0x9E3779B97F4A7C15
 CARRY = U(0xD6E8FEB86659FD93)
+
+# the levels and variants in the order in which each refines the one before
+STEPS = ((1, "folklore"), (2, "oblivious"), (2, "folklore"), (3, "oblivious"), (3, "folklore"))
+
+
+def step_name(k, variant="folklore"):
+    return f"{k} oblivious" if k > 1 and variant == "oblivious" else str(k)
+
+
+def steps_to(k, variant="folklore"):
+    """The steps up to the variant of a level."""
+    return STEPS[: 2 * k - 1 - (k > 1 and variant == "oblivious")]
+
+
+class Colored(NamedTuple):
+    """The stable colours of a graph at a step: numbers or hashes."""
+
+    graph: object
+    nodes: object  # of the k-tuples of entities; None for a graph that a step before has settled
+    entity: list
+    tuple: list
+    round: int  # the first round of the step with its final classes
+    settled: bool  # whether all entities differ
 
 
 # ------------------------------------------------------------------------------------------------ graphs
@@ -148,7 +172,8 @@ def _tuple_colors(tuples, places, color, number, k):
             for (relation, value, _), at in zip(tuples, places, strict=True)]
 
 
-def _exact_step(n, tuples, places, color, number, k, sets):
+def _exact_step(n, tuples, places, color, number, k, variant, sets):
+    """One round. Over sets a k-tuple takes in each message once, and each term of its fold."""
     collect = (lambda x: tuple(sorted(set(x)))) if sets else (lambda x: tuple(sorted(x)))
     heard = {u: [] for u in color}
     for at, x in zip(places, _tuple_colors(tuples, places, color, number, k), strict=True):
@@ -158,7 +183,8 @@ def _exact_step(n, tuples, places, color, number, k, sets):
     def fold(u):
         if k == 1:
             return ()
-        return tuple(sorted(tuple(color[u[:j] + (w,) + u[j + 1:]] for j in range(k)) for w in range(n)))
+        lines = [[color[u[:j] + (w,) + u[j + 1:]] for w in range(n)] for j in range(k)]
+        return tuple(map(collect, lines)) if variant == "oblivious" else collect(zip(*lines, strict=True))
 
     return {u: number("node", k, color[u], collect(heard[u]), fold(u)) for u in color}
 
@@ -173,7 +199,7 @@ def _exact_labels(labels, k, number):
             for u in itertools.product(range(len(labels)), repeat=k)}
 
 
-def exact_refine(what, rounds, k=1, *, neighbors="multiset"):
+def exact_refine(what, rounds, k=1, *, variant="folklore", neighbors="multiset"):
     number = Numbers()
     out = _rows(what, rounds + 1, np.int64)
     for g, (labels, tuples, entities, rows) in enumerate(what.graphs):
@@ -183,50 +209,63 @@ def exact_refine(what, rounds, k=1, *, neighbors="multiset"):
             out[1][i, entities] = [color[(e,) * k] for e in range(len(labels))]
             out[2][i, rows] = _tuple_colors(tuples, places, color, number, k)
             if i < rounds:
-                color = _exact_step(len(labels), tuples, places, color, number, k, neighbors == "set")
+                color = _exact_step(len(labels), tuples, places, color, number, k, variant, neighbors == "set")
     return out
 
 
-def exact_stable_graph(graph, k, number, *, neighbors="multiset"):
-    """(colour of the graph, colours of the k-tuples in it, colours of its tuples, first stable round, whether all
-    entities differ)."""
+def exact_steps_of(graph, steps, number, *, neighbors="multiset"):
+    """The ``Colored`` graph at each of the first ``STEPS``."""
     labels, tuples = graph[:2]
     n = len(labels)
-    if k == 1:
-        color = _exact_labels(labels, 1, number)
-    else:
-        below, node, of_tuples, _, settled = exact_stable_graph(graph, k - 1, number)
-        if settled:
-            stable = number("settled", k, below)
-            color = {u: number("in", stable, tuple(node[(x,) * (k - 1)] for x in u))
+    out = []
+    for k, variant in steps:
+        below = out[-1] if out else None
+        if below is not None and below.settled:
+            stable = number("settled", k, variant, below.graph)
+            out.append(Colored(stable, None, [number("in", stable, x) for x in below.entity],
+                               [number("in", stable, x) for x in below.tuple], 0, True))
+            continue
+        if k == 1:
+            color = _exact_labels(labels, 1, number)
+        elif variant == "oblivious":
+            subsets = list(itertools.combinations(range(k), k - 1))
+            color = {u: number("above", k, equal_entries(u),
+                               tuple(below.nodes[tuple(u[i] for i in subset)] for subset in subsets))
                      for u in itertools.product(range(n), repeat=k)}
-            return stable, color, [number("in", stable, x) for x in of_tuples], 0, True
-        subsets = list(itertools.combinations(range(k), k - 1))
-        color = {u: number("above", k, equal_entries(u), tuple(node[tuple(u[i] for i in s)] for s in subsets))
-                 for u in itertools.product(range(n), repeat=k)}
-    places, count, i = _places(tuples, k), len(set(color.values())), 0
-    while True:
-        new = _exact_step(n, tuples, places, color, number, k, neighbors == "set")
-        now = len(set(new.values()))
-        color, i = new, i + 1
-        if now == count:
-            break
-        count = now
-    stable = number("stable", k, _exact_graph(tuples, color, number, k))
-    of_tuples = [number("in", stable, x) for x in _tuple_colors(tuples, places, color, number, k)]
-    return (stable, {u: number("in", stable, x) for u, x in color.items()}, of_tuples, i - 1,
-            len({color[(x,) * k] for x in range(n)}) == n)
+        # else the folklore step goes on with the last colours of the oblivious one
+        places, count, i = _places(tuples, k), len(set(color.values())), 0
+        while True:
+            color = _exact_step(n, tuples, places, color, number, k, variant, neighbors == "set")
+            now = len(set(color.values()))
+            if now == count:
+                break
+            count, i = now, i + 1
+        stable = number("stable", k, variant, _exact_graph(tuples, color, number, k))
+        nodes = {u: number("in", stable, x) for u, x in color.items()}
+        entity = [nodes[(e,) * k] for e in range(n)]
+        out.append(Colored(stable, nodes, entity, [number("in", stable, x) for x in
+                                                   _tuple_colors(tuples, places, color, number, k)],
+                           i, len(set(entity)) == n))
+    return out
 
 
-def exact_stable(what, k=1, *, neighbors="multiset"):
-    number = Numbers()
-    graph, entity, tuples = (x[0] for x in _rows(what, 1, np.int64))
-    round = np.zeros(len(what.graphs), np.int32)
+def _stable_rows(what, steps, dtype, of_graph):
+    """(graph, entity, tuple, round) of a batch for each of the steps, from the ``Colored`` graphs."""
+    out = [(*(x[0] for x in _rows(what, 1, dtype)), np.zeros(len(what.graphs), np.int32)) for _ in steps]
     for g, content in enumerate(what.graphs):
-        graph[g], node, of_tuples, round[g], _ = exact_stable_graph(content, k, number, neighbors=neighbors)
-        entity[content.entities] = [node[(e,) * k] for e in range(len(content.labels))]
-        tuples[content.rows] = of_tuples
-    return graph, entity, tuples, round if k == 1 else None
+        for (graph, entity, tuples, round), colored in zip(out, of_graph(content), strict=True):
+            graph[g], entity[content.entities] = colored.graph, colored.entity
+            tuples[content.rows], round[g] = colored.tuple, colored.round
+    return out
+
+
+def exact_steps(what, steps=STEPS, *, neighbors="multiset"):
+    number = Numbers()
+    return _stable_rows(what, steps, np.int64, lambda graph: exact_steps_of(graph, steps, number, neighbors=neighbors))
+
+
+def exact_stable(what, k=1, *, variant="folklore", neighbors="multiset"):
+    return exact_steps(what, steps_to(k, variant), neighbors=neighbors)[-1]
 
 
 def isomorphic(a, b):
@@ -272,8 +311,8 @@ def _numbered(x):
 class _Level:
     """The formulas of one level over one graph: colours are arrays over the k-tuples of the entities."""
 
-    def __init__(self, k, graph, neighbors="multiset"):
-        self.k, self.n, self.sets = k, len(graph.labels), neighbors == "set"
+    def __init__(self, k, graph, variant="folklore", neighbors="multiset"):
+        self.k, self.n, self.variant, self.sets = k, len(graph.labels), variant, neighbors == "set"
         self.places = []  # per relation and value: the tuples, their salt, and the k-tuples at their places
         self.nullary = U(0)
         groups = {}
@@ -319,16 +358,37 @@ class _Level:
         new = mix(color * CARRY + heard.reshape(color.shape)).reshape(color.shape)
         return new if self.k == 1 else mix(new * CARRY + self.fold(color)).reshape(color.shape)
 
+    def _total(self, keys, terms):
+        """The sum of the terms along the last axis, over sets of those with one key once."""
+        if self.sets and terms.size:
+            order = np.argsort(keys, axis=-1, kind="stable")
+            keys, terms = np.take_along_axis(keys, order, -1), np.take_along_axis(terms, order, -1)
+            terms[..., 1:][keys[..., 1:] == keys[..., :-1]] = 0
+        return _sum(terms, -1)
+
     def fold(self, color):
-        salts = [name("fold", f"{self.k} {j}") for j in range(self.k)]
-        salted = [mix(color ^ salt).reshape(color.shape) for salt in salts]
+        k, n = self.k, self.n
         out = np.zeros(color.shape, U)
-        for w in range(self.n):
-            if self.k == 2:
-                out += salted[0][:, w][:, None] * salted[1][w, :][None, :]
-            else:
-                out += mix(salted[0][w][None, :, :] + salted[1][:, w][:, None, :] + salted[2][:, :, w][:, :, None])
-        return out
+        if self.variant == "oblivious":
+            for j in range(k):
+                line = np.moveaxis(color, j, -1)
+                total = self._total(line, mix(line + name("graph", "node")).reshape(line.shape))
+                out += np.expand_dims(mix(total ^ name("place", f"{k} {j}")).reshape(total.shape), j)
+            return out
+
+        def put(x, j):  # x at u[j:=w], over u and then w
+            return np.broadcast_to(np.expand_dims(np.moveaxis(x, j, -1), j), (n,) * (k + 1))
+
+        salted = [mix(color ^ name("fold", f"{k} {j}")).reshape(color.shape) for j in range(k)]
+        if k == 2:  # (u, w) before (w, v)
+            terms = put(salted[0], 1) * put(salted[1], 0)
+        else:
+            terms = mix(sum(put(x, j) for j, x in enumerate(salted))).reshape((n,) * (k + 1))
+        ids = np.unique(color, return_inverse=True)[1].reshape(color.shape)
+        vectors = np.zeros((n,) * (k + 1), np.int64)
+        for j in range(k):
+            vectors = vectors * (int(ids.max(initial=0)) + 1) + put(ids, j)
+        return self._total(vectors, terms)
 
     def graph(self, color):
         nodes = _sum(mix(color + name("graph", "node"))) if color.size else U(0)
@@ -364,11 +424,11 @@ def _alone(color, k):
     return color[(np.arange(len(color)),) * k]
 
 
-def hashed_refine(what, rounds, k=1, *, neighbors="multiset"):
+def hashed_refine(what, rounds, k=1, *, variant="folklore", neighbors="multiset"):
     out = _rows(what, rounds + 1, U)
     with np.errstate(over="ignore"):
         for g, graph in enumerate(what.graphs):
-            level = _Level(k, graph, neighbors)
+            level = _Level(k, graph, variant, neighbors)
             labels = _hashed_labels(graph.labels)
             color = labels if k == 1 else level.begin(labels)
             for i in range(rounds + 1):
@@ -384,38 +444,42 @@ def _held(graph_color, own):
     return mix(graph_color * CARRY + own).reshape(np.shape(own))
 
 
-def _hashed_stable_graph(graph, k, neighbors):
-    """(colour of the graph, of the k-tuples in it, of its tuples, first stable round, whether all entities differ)."""
-    level = _Level(k, graph, neighbors)
-    if k == 1:
-        color = _hashed_labels(graph.labels)
-    else:
-        below, node, tuples, _, settled = _hashed_stable_graph(graph, k - 1, neighbors)
-        if settled:  # the colours of the entities alone, which are all that the levels above rename
-            stable = mix(below * CARRY + name("settled", str(k)))[0]
-            alone = node if node.ndim == 1 else _alone(node, k - 1)
-            return stable, _held(stable, alone), _held(stable, tuples), 0, True
-        color = level.begin(node)
-    count, i = len(np.unique(color)), 0
-    while True:
-        color = level.step(color)
-        now = len(np.unique(color))
-        if now == count:
-            break
-        count, i = now, i + 1
-    stable = mix(level.graph(color) * CARRY + name("stable", str(k)))[0]
-    alone = _alone(color, k)
-    return (stable, _held(stable, color), _held(stable, level.tuples(color)), i, len(np.unique(alone)) == len(alone))
+def _hashed_steps_of(graph, steps, neighbors):
+    out = []
+    for k, variant in steps:
+        below = out[-1] if out else None
+        if below is not None and below.settled:
+            stable = mix(below.graph * CARRY + name("settled", step_name(k, variant)))[0]
+            out.append(Colored(stable, None, _held(stable, below.entity), _held(stable, below.tuple), 0, True))
+            continue
+        level = _Level(k, graph, variant, neighbors)
+        if k == 1:
+            color = _hashed_labels(graph.labels)
+        elif variant == "oblivious":
+            color = level.begin(below.nodes)
+        # else the folklore step goes on with the last colours of the oblivious one
+        count, i = len(np.unique(color)), 0
+        while True:
+            color = level.step(color)
+            now = len(np.unique(color))
+            if now == count:
+                break
+            count, i = now, i + 1
+        stable = mix(level.graph(color) * CARRY + name("stable", step_name(k, variant)))[0]
+        nodes = _held(stable, color)
+        entity = _alone(nodes, k)
+        out.append(Colored(stable, nodes, entity, _held(stable, level.tuples(color)), i,
+                           len(np.unique(entity)) == len(entity)))
+    return out
 
 
-def hashed_stable(what, k=1, *, neighbors="multiset"):
-    graph, entity, tuples = (x[0] for x in _rows(what, 1, U))
-    round = np.zeros(len(what.graphs), np.int32)
+def hashed_steps(what, steps=STEPS, *, neighbors="multiset"):
     with np.errstate(over="ignore"):
-        for g, content in enumerate(what.graphs):
-            graph[g], node, tuples[content.rows], round[g], _ = _hashed_stable_graph(content, k, neighbors)
-            entity[content.entities] = node if node.ndim == 1 else _alone(node, k)
-    return graph, entity, tuples, round if k == 1 else None
+        return _stable_rows(what, steps, U, lambda graph: _hashed_steps_of(graph, steps, neighbors))
+
+
+def hashed_stable(what, k=1, *, variant="folklore", neighbors="multiset"):
+    return hashed_steps(what, steps_to(k, variant), neighbors=neighbors)[-1]
 
 
 # ------------------------------------------------------------------------------------------------ partitions
