@@ -128,6 +128,7 @@ if(TARGET mymyr_cuda)
     # engine on the suite; the device BrFS and the device expand against the CPU; multi-search IW and device
     # rollouts against search::iw() and find_rollouts_parallel. Runs on GPU 0 only; skips when no device is visible.
     add_executable(mymyr_cuda_tests ${PROJECT_SOURCE_DIR}/tests/cuda/test_cuda.cpp
+                                    ${PROJECT_SOURCE_DIR}/tests/cuda/test_sync_waits.cpp
                                     ${PROJECT_SOURCE_DIR}/tests/cuda/test_device_translate.cpp
                                     ${PROJECT_SOURCE_DIR}/tests/cuda/test_device_brfs.cpp
                                     ${PROJECT_SOURCE_DIR}/tests/cuda/test_device_iw.cpp

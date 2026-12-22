@@ -6,6 +6,7 @@
 #include "encoding_scratch.hpp"
 #include "mymyr/encoding/detail/horizon.hpp"
 #include "mymyr/cuda/lifted.hpp"
+#include "mymyr/cuda/waits.hpp"
 #include "mymyr/rl/task_arrays.hpp"
 
 #include <algorithm>
@@ -55,7 +56,7 @@ void finish_use(const std::shared_ptr<LastUse>& last, cudaStream_t stream) noexc
     if (!last)
         return;
     try { last->record(stream); }
-    catch (...) { (void)cudaStreamSynchronize(stream); }
+    catch (...) { cleanup_wait(stream); }
 }
 
 void refuse_capture(cudaStream_t stream)
@@ -464,7 +465,7 @@ EncodingAcquisition::~EncodingAcquisition()
         for (const auto& axioms : m_facts->axioms)
             if (axioms.task)
                 try { axioms.task->release(m_stream, m_last); }
-                catch (...) { (void)cudaStreamSynchronize(m_stream); }
+                catch (...) { cleanup_wait(m_stream); }
 }
 
 std::shared_ptr<DeviceEncodingContext> DeviceEncodingContext::upload(ContextPtr ctx,
@@ -491,18 +492,16 @@ DeviceEncodingContext::~DeviceEncodingContext()
     detail::RelaxedCaptureScope capture_mode;
     if (m_generation)
     {
-        try { DeviceGuard guard(m_ctx->device()); m_ready.synchronize(); }
-        catch (...) {}
+        cleanup_wait(m_staging.ready);
+        for (const Staging& x : m_retired)
+            cleanup_wait(x.ready);
     }
 }
 void DeviceEncodingContext::copy(const std::shared_ptr<const encoding::EncodingContext>& host, cudaStream_t stream,
                                  bool with_facts)
 {
-    if (m_generation)
-    {
-        m_ready.synchronize();
-        m_staging = PinnedLease();
-    }
+    std::erase_if(m_retired, [](const Staging& x) { return x.ready.done(); });
+    m_retired.reserve(m_retired.size() + 1);
     // the instances a refresh adds are exported and uploaded; the others keep their uploads
     std::shared_ptr<detail::EncodingFacts> facts = with_facts ? context_facts(*host, m_ctx, m_facts.get()) : nullptr;
     const u64 context_bytes = host->arrays().bytes();
@@ -534,27 +533,28 @@ void DeviceEncodingContext::copy(const std::shared_ptr<const encoding::EncodingC
     block->track(last);
     if (record_bytes)
         facts->axiom_block->track(last);
+    Event ready;
     try
     {
-        check(cudaMemcpyAsync(block->data(), staging.data(0), block->size(), cudaMemcpyHostToDevice, stream),
-              "cudaMemcpyAsync (encoding context)");
+        copy_pinned(block->data(), staging.data(0), block->size(), cudaMemcpyHostToDevice, stream);
         if (record_bytes)
-            check(cudaMemcpyAsync(facts->axiom_block->data(), static_cast<std::byte*>(staging.data(0)) + records_at,
-                                  record_bytes, cudaMemcpyHostToDevice, stream),
-                  "cudaMemcpyAsync (encoding axioms)");
+            copy_pinned(facts->axiom_block->data(), static_cast<std::byte*>(staging.data(0)) + records_at, record_bytes,
+                        cudaMemcpyHostToDevice, stream);
         last->record(stream);
-        m_ready.record(stream);
+        ready.record(stream);
     }
     catch (...)
     {
-        (void)cudaStreamSynchronize(stream);
+        cleanup_wait(stream);
         throw;
     }
     m_view = host->view(static_cast<const std::byte*>(block->data()));
     if (facts)
         facts->custom = host->custom_view(static_cast<const std::byte*>(block->data()));
     m_block = std::move(block);
-    m_staging = std::move(staging);
+    if (m_generation)
+        m_retired.push_back(std::move(m_staging));
+    m_staging = {std::move(ready), std::move(staging)};
     m_host = host;
     m_facts = std::move(facts);
     m_uses.clear();
@@ -599,7 +599,7 @@ EncodingAcquisition DeviceEncodingContext::acquire(cudaStream_t stream, std::sha
     if (!stream)
         stream = m_ctx->stream();
     refuse_capture(stream);
-    m_ready.wait_on(stream);
+    m_staging.ready.wait_on(stream);
     auto& last = m_uses[stream];
     if (use ? last != use : !last)
     {
@@ -624,15 +624,15 @@ void DeviceEncodingContext::release(cudaStream_t stream) const
 }
 std::vector<std::byte> DeviceEncodingContext::download(cudaStream_t stream) const
 {
+    const WaitScope scope("DeviceEncodingContext::download");
     auto lease = acquire(stream);
     DeviceGuard guard(m_ctx->device());
     if (!stream)
         stream = m_ctx->stream();
     std::vector<std::byte> out(lease.generation->size());
     auto staging = m_ctx->lease_pinned(1, out.size());
-    check(cudaMemcpyAsync(staging.data(0), lease.generation->data(), out.size(), cudaMemcpyDeviceToHost, stream),
-          "cudaMemcpyAsync (encoding context)");
-    check(cudaStreamSynchronize(stream), "cudaStreamSynchronize");
+    copy_pinned(staging.data(0), lease.generation->data(), out.size(), cudaMemcpyDeviceToHost, stream);
+    wait(stream, "the encoding context's arrays");
     std::memcpy(out.data(), staging.data(0), out.size());
     return out;
 }

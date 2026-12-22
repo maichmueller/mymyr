@@ -10,6 +10,7 @@
 #include "mymyr/cuda/generator.hpp"
 #include "mymyr/cuda/numeric_kernels.hpp"
 #include "mymyr/cuda/state_set.hpp"
+#include "mymyr/cuda/waits.hpp"
 #include "mymyr/successor/successors.hpp"
 #include "mymyr/task/workspace.hpp"
 
@@ -82,7 +83,7 @@ struct DeviceBrfs::Impl
     {
         if (next_event == 0)
             return;
-        events[next_event - 1].synchronize();
+        events[next_event - 1].synchronize("the times of the last chunks");
         for (usize i = 0; i + 3 < next_event; i += 4)
         {
             st.view_ms += events[i + 1].elapsed_ms(events[i]);
@@ -247,7 +248,7 @@ DeviceBrfs::~DeviceBrfs()
         try
         {
             DeviceGuard g(m->ctx->device());
-            check(cudaStreamSynchronize(m->s), "cudaStreamSynchronize");
+            cleanup_wait(m->s);
         }
         catch (...)
         {
@@ -268,9 +269,14 @@ const DeviceArena& DeviceBrfs::nodes() const
     return *m->nodes;
 }
 u32 DeviceBrfs::words() const noexcept { return m->W; }
-std::vector<Action> DeviceBrfs::plan_to(u64 id) const { return m->plan_to(id); }
+std::vector<Action> DeviceBrfs::plan_to(u64 id) const
+{
+    const WaitScope scope("DeviceBrfs::plan_to", "the states of the plan");
+    return m->plan_to(id);
+}
 DeviceBrfsResult DeviceBrfs::run()
 {
+    const WaitScope scope("DeviceBrfs::run", "the search's progress");
     try
     {
         return m->run();
@@ -287,6 +293,7 @@ DeviceBrfsResult DeviceBrfs::run()
 
 DeviceBrfsResult brfs(ContextPtr ctx, TaskPtr task, const DeviceBrfsOptions& options)
 {
+    const WaitScope scope("brfs", "the search's progress");
     return DeviceBrfs(std::move(ctx), std::move(task), options).run();
 }
 
@@ -496,16 +503,16 @@ DeviceBrfsResult DeviceBrfs::Impl::run()
                 host_row.assign(h, h + W);
             }
             *h_rec = state_set::ChunkRecord{};
-            check(cudaMemcpyAsync(d_rec, h_rec, sizeof(state_set::ChunkRecord), cudaMemcpyHostToDevice, s), "cudaMemcpyAsync");
+            copy_pinned(d_rec, h_rec, sizeof(state_set::ChunkRecord), cudaMemcpyHostToDevice, s);
             gen->begin(ChunkInput{prow, W, W, 1, host ? host_row.data() : nullptr, W, static_cast<u32>(b)}, witness, canonical);
             st.host_ms += ms_since(th);
             gen->views();
             gen->goal_count(&d_rec->goals);
             gen->count();
-            check(cudaMemcpyAsync(off.data(), gen->seg_offsets(), off.size() * sizeof(u32), cudaMemcpyDeviceToHost, s),
-                  "cudaMemcpyAsync (window offsets)");
-            check(cudaMemcpyAsync(h_rec, d_rec, sizeof(state_set::ChunkRecord), cudaMemcpyDeviceToHost, s), "cudaMemcpyAsync");
-            check(cudaStreamSynchronize(s), "cudaStreamSynchronize");
+            const HostWait counts("the successor counts of a state");
+            counts.copy(off.data(), gen->seg_offsets(), off.size() * sizeof(u32), cudaMemcpyDeviceToHost, s);
+            counts.copy(h_rec, d_rec, sizeof(state_set::ChunkRecord), cudaMemcpyDeviceToHost, s);
+            counts.stream(s);
         };
         begin_state();
         const u32 goals = h_rec->goals, first_goal_row = h_rec->first;
@@ -664,9 +671,9 @@ DeviceBrfsResult DeviceBrfs::Impl::run()
                 h_rec->first = first_goal_row;
             }
             const u32 n32 = static_cast<u32>(w.rows);
-            check(cudaMemcpyAsync(d_ctl, h_ctl, sizeof(state_set::ChunkCtl) + sizeof(state_set::ChunkRecord),
-                                  cudaMemcpyHostToDevice, s), "cudaMemcpyAsync");
-            check(cudaMemcpyAsync(d_total, &n32, sizeof(u32), cudaMemcpyHostToDevice, s), "cudaMemcpyAsync");
+            copy_pinned(d_ctl, h_ctl, sizeof(state_set::ChunkCtl) + sizeof(state_set::ChunkRecord),
+                        cudaMemcpyHostToDevice, s);
+            enqueue_upload(d_total, &n32, sizeof(u32), s);
             check(state_set::launch_chunk_size(d_ctl, d_rec, d_total, {w.rows, table_limit(), budget, o.stop_at_goal}, s),
                   "launch_chunk_size");
             lifted::Labels labels;
@@ -725,8 +732,8 @@ DeviceBrfsResult DeviceBrfs::Impl::run()
             cm.first_row = static_cast<u32>(w.first);
             check(state_set::launch_compact(tab(), cm, w.rows, s, live), "launch_compact");
             check(state_set::launch_advance(d_rank, w.rows, &d_ctl->count, &d_rec->fresh, s), "launch_advance");
-            check(cudaMemcpyAsync(h_rec, d_rec, sizeof(state_set::ChunkRecord), cudaMemcpyDeviceToHost, s), "cudaMemcpyAsync");
-            check(cudaStreamSynchronize(s), "cudaStreamSynchronize");
+            copy_pinned(h_rec, d_rec, sizeof(state_set::ChunkRecord), cudaMemcpyDeviceToHost, s);
+            wait(s, "the search's progress");
             ++st.groups;
             const state_set::ChunkRecord x = *h_rec;
             if (x.error)
@@ -915,10 +922,10 @@ DeviceBrfsResult DeviceBrfs::Impl::run()
         hl->b = static_cast<u32>(b);
         hl->started = 1;
         hl->steps_left = 0xFFFFFFFFu;
-        check(cudaMemcpyAsync(lc, hl, sizeof(state_set::LoopCtl), cudaMemcpyHostToDevice, s), "cudaMemcpyAsync");
+        copy_pinned(lc, hl, sizeof(state_set::LoopCtl), cudaMemcpyHostToDevice, s);
         it->exec.launch(s);
-        check(cudaMemcpyAsync(hl, lc, sizeof(state_set::LoopCtl), cudaMemcpyDeviceToHost, s), "cudaMemcpyAsync");
-        check(cudaStreamSynchronize(s), "cudaStreamSynchronize");
+        copy_pinned(hl, lc, sizeof(state_set::LoopCtl), cudaMemcpyDeviceToHost, s);
+        wait(s, "the search's progress");
         ++st.loops;
         ++st.groups;
         st.chunks += hl->chunks;
@@ -1058,9 +1065,8 @@ DeviceBrfsResult DeviceBrfs::Impl::run()
                     h_rec[0].first = plan[i].first;
                 }
                 static_assert(sizeof(state_set::ChunkCtl) % alignof(state_set::ChunkRecord) == 0);
-                check(cudaMemcpyAsync(d_ctl, h_ctl, sizeof(state_set::ChunkCtl) + u64{G} * sizeof(state_set::ChunkRecord),
-                                      cudaMemcpyHostToDevice, s),
-                      "cudaMemcpyAsync");
+                copy_pinned(d_ctl, h_ctl, sizeof(state_set::ChunkCtl) + u64{G} * sizeof(state_set::ChunkRecord),
+                            cudaMemcpyHostToDevice, s);
             };
             init_ctl();
             bool resplit = false, windowed = false;  // (exact groups: one chunk)
@@ -1132,10 +1138,10 @@ DeviceBrfsResult DeviceBrfs::Impl::run()
                             return;
                         }
                         std::vector<u32> firsts(u64{ns} + 1);
-                        check(cudaMemcpy2DAsync(firsts.data(), sizeof(u32), gen->seg_offsets(), u64{S} * sizeof(u32), sizeof(u32),
-                                                u64{ns} + 1, cudaMemcpyDeviceToHost, s),
-                              "cudaMemcpy2DAsync (parent offsets)");
-                        check(cudaStreamSynchronize(s), "cudaStreamSynchronize");
+                        const HostWait offsets("the successor counts of a chunk");
+                        offsets.copy_2d(firsts.data(), sizeof(u32), gen->seg_offsets(), u64{S} * sizeof(u32),
+                                        sizeof(u32), u64{ns} + 1, cudaMemcpyDeviceToHost, s);
+                        offsets.stream(s);
                         u32 n1 = 1;
                         while (n1 < ns && firsts[n1 + 1] <= fit)
                             ++n1;
@@ -1156,10 +1162,9 @@ DeviceBrfsResult DeviceBrfs::Impl::run()
                     {
                         if (!ck.known)  // (CPU-fallback work: its candidates before its rows)
                         {
-                            check(cudaMemcpyAsync(h_cand, gen->seg_offsets() + u64{ns} * S, sizeof(u32), cudaMemcpyDeviceToHost,
-                                                  s),
-                                  "cudaMemcpyAsync");
-                            check(cudaStreamSynchronize(s), "cudaStreamSynchronize");
+                            copy_pinned(h_cand, gen->seg_offsets() + u64{ns} * S, sizeof(u32), cudaMemcpyDeviceToHost,
+                                        s);
+                            wait(s, "the successor count of a chunk");
                             cap = std::max<u64>(*h_cand, 1);
                             adds = *h_cand;
                         }
@@ -1274,8 +1279,8 @@ DeviceBrfsResult DeviceBrfs::Impl::run()
                 continue;
             }
             // the group's records: commit the chunks up to the first halted one
-            check(cudaMemcpyAsync(h_rec, d_rec, u64{G} * sizeof(state_set::ChunkRecord), cudaMemcpyDeviceToHost, s), "cudaMemcpyAsync");
-            check(cudaStreamSynchronize(s), "cudaStreamSynchronize");
+            copy_pinned(h_rec, d_rec, u64{G} * sizeof(state_set::ChunkRecord), cudaMemcpyDeviceToHost, s);
+            wait(s, "the search's progress");
             ++st.groups;
             const u64 before = count;
             usize next = j;
@@ -1326,7 +1331,7 @@ DeviceBrfsResult DeviceBrfs::Impl::run()
         if (!stop)
             b = le;
     }
-    check(cudaStreamSynchronize(s), "cudaStreamSynchronize");
+    wait(s, "the search's progress");
     if (budget_hit && count >= budget)
     {
         // The CPU stops at the state that fills the store, inside the expansion of its parent; the device commits
@@ -1334,16 +1339,14 @@ DeviceBrfsResult DeviceBrfs::Impl::run()
         // the counts become the CPU's, with the parents after that state's parent and the parent's later transitions
         // recounted on the host.
         u32 rec[2];
-        check(cudaMemcpyAsync(rec, nodes->device_data() + (budget - 1) * nodes->record_bytes(), sizeof rec,
-                              cudaMemcpyDeviceToHost, s), "cudaMemcpyAsync (budget)");
-        check(cudaStreamSynchronize(s), "cudaStreamSynchronize");
+        copy_to_host(rec, nodes->device_data() + (budget - 1) * nodes->record_bytes(), sizeof rec, s,
+                     "the last state's parent");
         if (rec[0] != k_no_parent)
         {
             const u64 p = rec[0], E = r.expanded;  // the parents [0, E) were expanded
             std::vector<u64> rows((E - p) * W);
-            check(cudaMemcpyAsync(rows.data(), states->device_data() + p * W * sizeof(u64), rows.size() * sizeof(u64),
-                                  cudaMemcpyDeviceToHost, s), "cudaMemcpyAsync (budget)");
-            check(cudaStreamSynchronize(s), "cudaStreamSynchronize");
+            copy_to_host(rows.data(), states->device_data() + p * W * sizeof(u64), rows.size() * sizeof(u64), s,
+                         "the states after the last state's parent");
             const WorkspaceLease lease = task->workspace();
             Successors& succ = lease->successors();
             for (u64 id = p; id < E; ++id)
@@ -1409,9 +1412,7 @@ DeviceBrfsResult DeviceBrfs::Impl::run()
     if (o.fingerprint && !unsatisfiable)
     {
         std::vector<u64> all(count * W);
-        check(cudaMemcpyAsync(all.data(), states->device_data(), count * W * sizeof(u64), cudaMemcpyDeviceToHost, s),
-              "cudaMemcpyAsync (fingerprint)");
-        check(cudaStreamSynchronize(s), "cudaStreamSynchronize");
+        copy_to_host(all.data(), states->device_data(), count * W * sizeof(u64), s, "the states of the fingerprint");
         const u64* h = all.data();
         const u32 T = std::clamp<u32>(std::thread::hardware_concurrency() / 4, 1, 8);
         std::vector<u64> part(T, 0);
@@ -1449,9 +1450,7 @@ std::vector<Action> DeviceBrfs::Impl::plan_to(u64 id)
     DeviceGuard guard(ctx->device());
     auto fetch = [&](const DeviceArena& a, u64 i, void* dst)
     {
-        check(cudaMemcpyAsync(dst, a.device_data() + i * a.record_bytes(), a.record_bytes(), cudaMemcpyDeviceToHost, s),
-              "cudaMemcpyAsync (plan)");
-        check(cudaStreamSynchronize(s), "cudaStreamSynchronize");
+        copy_to_host(dst, a.device_data() + i * a.record_bytes(), a.record_bytes(), s, "the states of the plan");
     };
     std::vector<std::pair<u64, u32>> chain;  // (state, successor index within its parent)
     for (u64 v = id;;)

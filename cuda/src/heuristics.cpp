@@ -4,6 +4,7 @@
 
 #include "capture_scope.hpp"
 #include "mymyr/cuda/heuristics.hpp"
+#include "mymyr/cuda/waits.hpp"
 
 
 #include "mymyr/core/bitset.hpp"
@@ -59,9 +60,7 @@ public:
     void upload(const ContextPtr& ctx, cudaStream_t s)
     {
         m_buf = DeviceBuffer(ctx, std::max<u64>(m_host.size() * sizeof(T), 16), s);
-        if (!m_host.empty())
-            check(cudaMemcpyAsync(m_buf.data(), m_host.data(), m_host.size() * sizeof(T), cudaMemcpyHostToDevice, s),
-                  "cudaMemcpyAsync (relaxed task)");
+        enqueue_upload(m_buf.data(), m_host.data(), m_host.size() * sizeof(T), s);
     }
     [[nodiscard]] const T* at(u64 offset) const noexcept { return static_cast<const T*>(m_buf.data()) + offset; }
     void release_host() { m_host = {}; }
@@ -173,15 +172,17 @@ DeviceHeuristic::DeviceHeuristic(ContextPtr ctx, TaskPtr task, const DeviceHeuri
     if (m->o.kind == heuristics::Kind::H2 && m->R->num_props() > k_h2_max_props)
         throw std::invalid_argument("mymyr: CUDA h2 grounding has " + std::to_string(m->R->num_props()) +
                                     " propositions; limit is " + std::to_string(k_h2_max_props));
+    const PassiveWaits constructing;
     const cudaStream_t s = m->ctx->stream();
     m->upload(s);
     m->configure();
-    check(cudaStreamSynchronize(s), "cudaStreamSynchronize");
+    wait(s, "the heuristic's upload");
 }
 
 DeviceHeuristic::~DeviceHeuristic()
 {
     detail::RelaxedCaptureScope capture_mode;
+    const PassiveWaits destroying;
     if (m && m->ctx)
     {
         try
@@ -370,7 +371,7 @@ void DeviceHeuristic::Impl::upload(cudaStream_t s)
     st.operators = O;
     st.ground_actions = GA;
     refresh_slots(s);
-    check(cudaStreamSynchronize(s), "cudaStreamSynchronize");  // the host vectors go
+    wait(s, "the heuristic's upload");  // the host vectors go
     words32.release_host();
     bytes8.release_host();
 }
@@ -387,19 +388,16 @@ void DeviceHeuristic::Impl::refresh_slots(cudaStream_t s)
         h_slot_pos.push_back(pp);
         h_slot_neg.push_back(np);
     }
+    const HostWait wait("the upload of atom slots assigned since the last call");  // (the host copies are pageable)
     DeviceBuffer t(ctx, std::max<u64>(u64{2} * n * sizeof(u32), 16), s);
-    if (n)
-    {
-        check(cudaMemcpyAsync(t.data(), h_slot_pos.data(), u64{n} * sizeof(u32), cudaMemcpyHostToDevice, s), "cudaMemcpyAsync");
-        check(cudaMemcpyAsync(static_cast<u32*>(t.data()) + n, h_slot_neg.data(), u64{n} * sizeof(u32), cudaMemcpyHostToDevice, s),
-              "cudaMemcpyAsync");
-    }
+    wait.copy(t.data(), h_slot_pos.data(), u64{n} * sizeof(u32), cudaMemcpyHostToDevice, s);
+    wait.copy(static_cast<u32*>(t.data()) + n, h_slot_neg.data(), u64{n} * sizeof(u32), cudaMemcpyHostToDevice, s);
     slot_tables = std::move(t);  // the old tables are freed after the work enqueued on s
     slots = n;
     view.slot_pos = static_cast<const u32*>(slot_tables.data());
     view.slot_neg = view.slot_pos + n;
     view.slots = n;
-    check(cudaStreamSynchronize(s), "cudaStreamSynchronize");  // the host copies are pageable: finish them
+    wait.stream(s);
 }
 
 void DeviceHeuristic::Impl::configure()
@@ -465,9 +463,10 @@ void DeviceHeuristic::Impl::configure()
 
 void DeviceHeuristic::Impl::run(const u64* rows, u64 stride, u32 words, u64 n, u32* out, cudaStream_t s)
 {
-    refresh_slots(s);
     if (n == 0)
         return;
+    const WaitScope scope("DeviceHeuristic::evaluate", "whether states are outside the grounding");
+    refresh_slots(s);
     if (!launch.shared && scratch.stream() != s)
         stream_wait(s, scratch.stream());  // the scratch is ordered on the stream of its last use
     if (status_cap < n)
@@ -483,8 +482,8 @@ void DeviceHeuristic::Impl::run(const u64* rows, u64 stride, u32 words, u64 n, u
     ++st.launches;
     st.evaluations += n;
     auto* c = static_cast<u32*>(pinned.data());
-    check(cudaMemcpyAsync(c, counters.data(), 8, cudaMemcpyDeviceToHost, s), "cudaMemcpyAsync");
-    check(cudaStreamSynchronize(s), "cudaStreamSynchronize");
+    copy_pinned(c, counters.data(), 8, cudaMemcpyDeviceToHost, s);
+    wait(s, "whether states are outside the grounding");
     if (c[1])
         throw std::invalid_argument("mymyr: DeviceHeuristic: a state sets an atom slot the task has not assigned (" +
                                     std::to_string(c[1]) + " of " + std::to_string(n) + " rows)");
@@ -492,20 +491,23 @@ void DeviceHeuristic::Impl::run(const u64* rows, u64 stride, u32 words, u64 n, u
         return;
     // states outside the grounding: the CPU heuristic
     std::vector<u8> stat(n);
-    check(cudaMemcpyAsync(stat.data(), status.data(), n, cudaMemcpyDeviceToHost, s), "cudaMemcpyAsync");
-    check(cudaStreamSynchronize(s), "cudaStreamSynchronize");
+    const HostWait outside("the states outside the grounding");
+    outside.copy(stat.data(), status.data(), n, cudaMemcpyDeviceToHost, s);
+    outside.stream(s);
     std::vector<u64> row(words);
     for (u64 i = 0; i < n; ++i)
     {
         if (stat[i] != hk::k_outside)
             continue;
-        check(cudaMemcpyAsync(row.data(), rows + i * stride, u64{words} * sizeof(u64), cudaMemcpyDeviceToHost, s), "cudaMemcpyAsync");
-        check(cudaStreamSynchronize(s), "cudaStreamSynchronize");
+        const HostWait state("a state outside the grounding");
+        state.copy(row.data(), rows + i * stride, u64{words} * sizeof(u64), cudaMemcpyDeviceToHost, s);
+        state.stream(s);
         const f64 v = cpu_heuristic().evaluate(StateView{row.data(), bits::trimmed_size(row.data(), words), nullptr, 0});
         const f64 x = std::nearbyint(v * scale);
         const u32 h = v == heuristics::k_dead_end ? k_inf : x >= static_cast<f64>(k_inf) ? k_inf - 1 : static_cast<u32>(x);
-        check(cudaMemcpyAsync(out + i, &h, sizeof(u32), cudaMemcpyHostToDevice, s), "cudaMemcpyAsync");
-        check(cudaStreamSynchronize(s), "cudaStreamSynchronize");
+        const HostWait value("the value of a state outside the grounding");
+        value.copy(out + i, &h, sizeof(u32), cudaMemcpyHostToDevice, s);
+        value.stream(s);
         ++st.fallbacks;
     }
 }
@@ -573,16 +575,18 @@ std::vector<f64> DeviceHeuristic::evaluate(std::span<const State> states)
     std::vector<u64> rows(n * w, 0);
     for (u64 i = 0; i < n; ++i)
         std::copy_n(states[i].data(), states[i].size_words(), rows.begin() + static_cast<std::ptrdiff_t>(i * w));
+    const WaitScope scope("DeviceHeuristic::evaluate", "the values");
     if (m->rows_cap < rows.size() || m->rows_buf.stream() != s)
     {
         m->rows_buf = DeviceBuffer(m->ctx, rows.size() * sizeof(u64), s);
         m->rows_cap = rows.size();
     }
-    check(cudaMemcpyAsync(m->rows_buf.data(), rows.data(), rows.size() * sizeof(u64), cudaMemcpyHostToDevice, s), "cudaMemcpyAsync");
+    enqueue_upload(m->rows_buf.data(), rows.data(), rows.size() * sizeof(u64), s);
     DeviceBuffer vals(m->ctx, n * sizeof(f64), s);
     evaluate(static_cast<const u64*>(m->rows_buf.data()), w, w, n, static_cast<f64*>(vals.data()), s);
-    check(cudaMemcpyAsync(out.data(), vals.data(), n * sizeof(f64), cudaMemcpyDeviceToHost, s), "cudaMemcpyAsync");
-    check(cudaStreamSynchronize(s), "cudaStreamSynchronize");
+    const HostWait values("the values");
+    values.copy(out.data(), vals.data(), n * sizeof(f64), cudaMemcpyDeviceToHost, s);
+    values.stream(s);
     return out;
 }
 

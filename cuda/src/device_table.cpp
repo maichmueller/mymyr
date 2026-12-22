@@ -1,6 +1,7 @@
 // DeviceTaskTable: a task table's instances uploaded in one block (include/mymyr/cuda/device_table.hpp).
 
 #include "mymyr/cuda/device_table.hpp"
+#include "mymyr/cuda/waits.hpp"
 
 #include "mymyr/cuda/generator.hpp"
 
@@ -30,6 +31,7 @@ std::string DeviceTaskTable::unsupported(const rl::TaskTable& table)
 DeviceTaskTable::DeviceTaskTable(Private, ContextPtr ctx, rl::TaskTablePtr table)
     : m_ctx(std::move(ctx)), m_table(std::move(table))
 {
+    const PassiveWaits constructing;
     upload_all();
 }
 
@@ -61,9 +63,10 @@ void DeviceTaskTable::upload_all()
         std::memcpy(h + at[i], m_bundles[i]->block(), m_bundles[i]->bytes());
     if (I)
         std::memcpy(h + m_views_offset, m_views.data(), u64{I} * sizeof(rl::dev::TaskView));
-    check(cudaMemcpyAsync(block.data(), h, bytes, cudaMemcpyHostToDevice, s), "cudaMemcpyAsync (task table upload)");
+    const HostWait wait("the task table's upload");  // the staging buffer goes
+    wait.copy(block.data(), h, bytes, cudaMemcpyHostToDevice, s);
     m_ready.record(s);
-    check(cudaStreamSynchronize(s), "cudaStreamSynchronize");  // the staging buffer goes
+    wait.stream(s);
     m_block = std::move(block);
     ++m_uploads;
 }

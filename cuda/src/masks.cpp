@@ -1,6 +1,7 @@
 // Lifted action masks on the device (include/mymyr/cuda/masks.hpp): the host driver of cuda/mask_kernels.hpp.
 
 #include "mymyr/cuda/masks.hpp"
+#include "mymyr/cuda/waits.hpp"
 
 #include "mymyr/cuda/generator.hpp"
 #include "mymyr/cuda/lifted.hpp"
@@ -36,8 +37,7 @@ template<class T>
 DeviceBuffer upload(const ContextPtr& ctx, const std::vector<T>& v, cudaStream_t s)
 {
     DeviceBuffer b(ctx, std::max<u64>(v.size(), 1) * sizeof(T), s);
-    if (!v.empty())
-        check(cudaMemcpyAsync(b.data(), v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice, s), "cudaMemcpyAsync");
+    enqueue_upload(b.data(), v.data(), v.size() * sizeof(T), s);
     return b;
 }
 }  // namespace
@@ -58,6 +58,7 @@ DeviceMasks::DeviceMasks(ContextPtr ctx, rl::TaskSuitePtr suite) : m_ctx(std::mo
         throw std::invalid_argument("mymyr: the device masks cannot run this " + std::string(m_suite->noun()) + ": " +
                                     why);
     DeviceGuard g(m_ctx->device());
+    const PassiveWaits constructing;
     const cudaStream_t s = m_ctx->stream();
     for (u32 d = 0; d < m_suite->num_domains(); ++d)
     {
@@ -83,7 +84,7 @@ DeviceMasks::DeviceMasks(ContextPtr ctx, rl::TaskSuitePtr suite) : m_ctx(std::mo
     m_words = upload(m_ctx, words, s);
     m_slots = upload(m_ctx, slots, s);
     // the uploads are complete before any call: the calls need no wait (and may be captured)
-    check(cudaStreamSynchronize(s), "cudaStreamSynchronize");
+    wait(s, "the masks' upload");
 }
 
 const rl::dev::TaskView* DeviceMasks::device_views() const noexcept

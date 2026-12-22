@@ -4,6 +4,7 @@
 
 #include "mymyr/core/bitset.hpp"
 #include "mymyr/cuda/numeric.hpp"
+#include "mymyr/cuda/waits.hpp"
 
 #include <algorithm>
 #include <stdexcept>
@@ -36,6 +37,7 @@ MultiIwBatch DeviceRollouts::run(std::span<const u64> seeds, const State* start,
     if (!goals.empty() && goals.size() != seeds.size())
         throw std::invalid_argument("mymyr: device rollouts: " + std::to_string(goals.size()) + " goals for " +
                                     std::to_string(seeds.size()) + " seeds (pass none, or one per seed)");
+    const WaitScope scope("DeviceRollouts::run", "the searches' progress");
     const State s = start ? *start : m_task->initial_state();
     // one start row, broadcast to every rollout (stride 0)
     const u32 w = std::max<u32>({1, m_task->words(), s.size_words()}) + m_task->numeric_slots();
@@ -47,7 +49,7 @@ MultiIwBatch DeviceRollouts::run(std::span<const u64> seeds, const State* start,
         m_start = DeviceBuffer(m_ctx, w * sizeof(u64), st);
         m_start_words = w;
     }
-    check(cudaMemcpyAsync(m_start.data(), row.data(), w * sizeof(u64), cudaMemcpyHostToDevice, st), "cudaMemcpyAsync (H2D)");
+    enqueue_upload(m_start.data(), row.data(), w * sizeof(u64), st);
     const u32 n = static_cast<u32>(seeds.size());
     MultiIwBatch out = m_iw.run(DeviceStarts{static_cast<const u64*>(m_start.data()), 0, w, n}, goals, seeds, st);
     return out;  // run() synchronized the stream: `row` may go
@@ -55,6 +57,7 @@ MultiIwBatch DeviceRollouts::run(std::span<const u64> seeds, const State* start,
 
 MultiIwBatch rollouts_batch(ContextPtr ctx, TaskPtr task, const DeviceRolloutOptions& options)
 {
+    const WaitScope scope("rollouts", "the searches' progress");
     DeviceRollouts r(std::move(ctx), std::move(task), options.iw);
     return r.run(options.seeds, options.start ? &*options.start : nullptr, options.goals);
 }

@@ -1,6 +1,7 @@
 // DeviceTask: the one-time upload of a task's version-2 export (include/mymyr/cuda/device_task.hpp).
 
 #include "mymyr/cuda/device_task.hpp"
+#include "mymyr/cuda/waits.hpp"
 
 #include <chrono>
 #include <stdexcept>
@@ -27,8 +28,8 @@ DeviceTask::DeviceTask(Private, ContextPtr ctx, std::shared_ptr<const rl::ArrayB
     m_view = rl::task_view(*m_bundle, m_block.data());  // validates the version before anything is copied
     const cudaStream_t s = m_block.stream();
     m_start.record(s);
-    check(cudaMemcpyAsync(m_block.data(), m_bundle->block(), m_bundle->bytes(), cudaMemcpyHostToDevice, s),
-          "cudaMemcpyAsync (task upload)");
+    const PassiveWaits constructing;
+    enqueue_upload(m_block.data(), m_bundle->block(), m_bundle->bytes(), s);  // (the bundle stays)
     m_end.record(s);
     m_ready.record(s);
     m_upload_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -46,15 +47,17 @@ void DeviceTask::release(cudaStream_t s, std::shared_ptr<const LastUse> last) co
 
 void DeviceTask::download(void* dst) const
 {
+    const WaitScope scope("DeviceTask::download");
     DeviceGuard g(context()->device());
     const cudaStream_t s = m_block.stream();
-    check(cudaMemcpyAsync(dst, m_block.data(), m_bundle->bytes(), cudaMemcpyDeviceToHost, s), "cudaMemcpyAsync (download)");
-    check(cudaStreamSynchronize(s), "cudaStreamSynchronize");
+    const HostWait wait("the task's arrays");
+    wait.copy(dst, m_block.data(), m_bundle->bytes(), cudaMemcpyDeviceToHost, s);
+    wait.stream(s);
 }
 
 float DeviceTask::upload_device_ms() const
 {
-    m_end.synchronize();
+    m_end.synchronize("the task's upload");
     return m_end.elapsed_ms(m_start);
 }
 }  // namespace mymyr::cuda

@@ -1,5 +1,7 @@
 #include "goal_program.hpp"
 
+#include "mymyr/cuda/waits.hpp"
+
 #include "mymyr/core/bitset.hpp"
 #include "mymyr/successor/conditions.hpp"
 
@@ -17,8 +19,7 @@ const T* upload(DeviceBuffer& buffer, const ContextPtr& ctx, const std::vector<T
 {
     if (values.empty()) return nullptr;
     buffer = DeviceBuffer(ctx, values.size() * sizeof(T), stream);
-    check(cudaMemcpyAsync(buffer.data(), values.data(), buffer.size(), cudaMemcpyHostToDevice, stream),
-          "cudaMemcpyAsync (goal programs)");
+    enqueue_upload(buffer.data(), values.data(), buffer.size(), stream);
     return static_cast<const T*>(buffer.data());
 }
 
@@ -95,6 +96,7 @@ struct Programs
 GoalPrograms::GoalPrograms(const ContextPtr& ctx, const Task& task, std::span<const search::GoalSpec::AtomGoal> goals,
                            cudaStream_t stream)
 {
+    const PassiveWaits constructing;
     const AtomIndex& atoms = task.atoms();
     const auto& layout = atoms.layout();
     u32 words = 1, derived_words = 0;
@@ -159,6 +161,6 @@ GoalPrograms::GoalPrograms(const ContextPtr& ctx, const Task& task, std::span<co
     m_view.numeric.code = upload(m_code, ctx, programs.code, stream);
     m_view.numeric.consts = upload(m_consts, ctx, programs.consts, stream);
     m_view.numeric.checks = upload(m_checks, ctx, programs.checks, stream);
-    check(cudaStreamSynchronize(stream), "cudaStreamSynchronize (goal programs)");
+    wait(stream, "the goal programs' upload");
 }
 }  // namespace mymyr::cuda::detail

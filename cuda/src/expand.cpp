@@ -16,6 +16,7 @@
 #include "mymyr/core/thread_pool.hpp"
 #include "mymyr/cuda/generator.hpp"
 #include "mymyr/cuda/numeric_kernels.hpp"
+#include "mymyr/cuda/waits.hpp"
 #include "mymyr/rl/task_arrays.hpp"
 #include "table_launch.hpp"
 
@@ -132,7 +133,9 @@ struct DeviceExpander::Impl
         if (bad_id != 0xFFFFFFFFu)
         {
             i32 v = 0;
-            check(cudaMemcpy(&v, ids + bad_id, sizeof(i32), cudaMemcpyDeviceToHost), "cudaMemcpy");
+            const HostWait wait("the task id outside the table");
+            wait.copy(&v, ids + bad_id, sizeof(i32), cudaMemcpyDeviceToHost, s);
+            wait.stream(s);
             throw std::invalid_argument("mymyr: task id " + std::to_string(v) + " of row " + std::to_string(bad_id) +
                                         " is outside the table's " + std::to_string(table->size()) + " instances");
         }
@@ -218,11 +221,11 @@ struct DeviceExpander::Impl
         if (gen->needs_host(opt.witness_pruning) && in.rows)
         {
             host_states.resize(in.rows * row_words);
-            if (row_words)
-                check(cudaMemcpy2DAsync(host_states.data(), row_words * sizeof(u64),
-                                        slots ? numeric_in.data() : in.data, (slots ? row_words : stride) * sizeof(u64),
-                                        row_words * sizeof(u64), in.rows, cudaMemcpyDeviceToHost, s),
-                      "cudaMemcpy2DAsync (parents)");
+            const HostWait parents("the parents of schemas and axioms that run on the host");
+            parents.copy_2d(host_states.data(), row_words * sizeof(u64), slots ? numeric_in.data() : in.data,
+                            (slots ? row_words : stride) * sizeof(u64), row_words * sizeof(u64), in.rows,
+                            cudaMemcpyDeviceToHost, s);
+            parents.stream(s);
         }
         if (ids)
             check(lifted::launch_check_ids(ids, 1, in.rows, d + k_bad_id, s), "launch_check_ids");
@@ -230,19 +233,16 @@ struct DeviceExpander::Impl
         const u32 limit = table->task(0)->atoms().fluent_slots();
         if (opt.validate && in.rows && static_cast<u64>(in.words) * 64 > limit)
             check(lifted::launch_check_rows(in.data, stride, in.words, in.rows, limit, d + k_bad_row, s), "launch_check_rows");
-        if (!host_states.empty())
-            check(cudaStreamSynchronize(s), "cudaStreamSynchronize");
         make_chunks(gen->view_words(), gen->num_schemas());
         auto* tot = static_cast<u32*>(totals.data());
         for (usize k = 0; k < chunks.size(); ++k)
         {
             prepare_single(chunks[k]);
-            check(cudaMemcpyAsync(tot + k, gen->seg_offsets() + chunks[k].rows * gen->num_schemas(), sizeof(u32),
-                                  cudaMemcpyDeviceToHost, s),
-                  "cudaMemcpyAsync");
+            copy_pinned(tot + k, gen->seg_offsets() + chunks[k].rows * gen->num_schemas(), sizeof(u32),
+                        cudaMemcpyDeviceToHost, s);
         }
-        check(cudaMemcpyAsync(hctl(), d, k_ctl_words * sizeof(u32), cudaMemcpyDeviceToHost, s), "cudaMemcpyAsync");
-        check(cudaStreamSynchronize(s), "cudaStreamSynchronize");
+        copy_pinned(hctl(), d, k_ctl_words * sizeof(u32), cudaMemcpyDeviceToHost, s);
+        wait(s, "the number of successors");
         throw_bad_rows();
         sum_chunks();
         return total;
@@ -333,15 +333,17 @@ struct DeviceExpander::Impl
             {
                 std::vector<u64> rows(n * W);
                 std::vector<u8> flags(n);
-                check(cudaMemcpyAsync(rows.data(), successor_rows, n * W * sizeof(u64), cudaMemcpyDeviceToHost, s), "cudaMemcpyAsync");
-                check(cudaStreamSynchronize(s), "cudaStreamSynchronize");
+                const HostWait successors("goal tests on the host");
+                successors.copy(rows.data(), successor_rows, n * W * sizeof(u64), cudaMemcpyDeviceToHost, s);
+                successors.stream(s);
                 for (u64 j = 0; j < n; ++j)
                 {
                     const State decoded = numeric::decode(task, rows.data() + j * W, W);
                     flags[j] = static_cast<u8>(task.is_goal(decoded.view()));
                 }
-                check(cudaMemcpyAsync(out.goal, flags.data(), n, cudaMemcpyHostToDevice, s), "cudaMemcpyAsync");
-                check(cudaStreamSynchronize(s), "cudaStreamSynchronize");  // pageable source
+                const HostWait goals("the goal flags' upload");  // (a pageable source)
+                goals.copy(out.goal, flags.data(), n, cudaMemcpyHostToDevice, s);
+                goals.stream(s);
             }
         }
         if (slots && out.succ)
@@ -354,9 +356,8 @@ struct DeviceExpander::Impl
     void finish_write(rl::Expansion& out, u32 extra_need)
     {
         u32* d = dctl();
-        check(cudaMemcpyAsync(hctl() + k_words_needed, d + k_words_needed, 2 * sizeof(u32), cudaMemcpyDeviceToHost, s),
-              "cudaMemcpyAsync");
-        check(cudaStreamSynchronize(s), "cudaStreamSynchronize");
+        copy_pinned(hctl() + k_words_needed, d + k_words_needed, 2 * sizeof(u32), cudaMemcpyDeviceToHost, s);
+        wait(s, "the successors' row width and errors");
         if (hctl()[k_error])
             throw std::logic_error("mymyr: device expand: a sorted segment found no scratch (internal error)");
         out.total = total;
@@ -465,14 +466,12 @@ struct DeviceExpander::Impl
         for (usize k = 0; k < chunks.size(); ++k)
         {
             prepare_multi(chunks[k], false);
-            check(cudaMemcpyAsync(tot + k,
-                                  static_cast<const u32*>(seg.data()) + chunks[k].seg_base + chunks[k].rows * plan.num_schemas,
-                                  sizeof(u32), cudaMemcpyDeviceToHost, s),
-                  "cudaMemcpyAsync");
+            const u32* kept = static_cast<const u32*>(seg.data()) + chunks[k].seg_base;
+            copy_pinned(tot + k, kept + chunks[k].rows * plan.num_schemas, sizeof(u32), cudaMemcpyDeviceToHost, s);
         }
         segs_kept = true;
-        check(cudaMemcpyAsync(hctl(), d, k_ctl_words * sizeof(u32), cudaMemcpyDeviceToHost, s), "cudaMemcpyAsync");
-        check(cudaStreamSynchronize(s), "cudaStreamSynchronize");
+        copy_pinned(hctl(), d, k_ctl_words * sizeof(u32), cudaMemcpyDeviceToHost, s);
+        wait(s, "the number of successors");
         throw_bad_rows();
         sum_chunks();
         return total;
@@ -845,13 +844,12 @@ struct DeviceExpander::Impl
         const u32 RW = in.words + in.numeric_words;
         h_rows.resize(n * RW);
         h_ids.resize(ids ? n : 0);
-        if (n && RW)
-            check(cudaMemcpy2DAsync(h_rows.data(), RW * sizeof(u64), in.data, stride * sizeof(u64), RW * sizeof(u64), n,
-                                    cudaMemcpyDeviceToHost, s),
-                  "cudaMemcpy2DAsync (host batch)");
-        if (ids && n)
-            check(cudaMemcpyAsync(h_ids.data(), ids, n * sizeof(i32), cudaMemcpyDeviceToHost, s), "cudaMemcpyAsync");
-        check(cudaStreamSynchronize(s), "cudaStreamSynchronize");
+        const HostWait batch("a batch that is expanded on the host");
+        batch.copy_2d(h_rows.data(), RW * sizeof(u64), in.data, stride * sizeof(u64), RW * sizeof(u64), n,
+                      cudaMemcpyDeviceToHost, s);
+        if (ids)
+            batch.copy(h_ids.data(), ids, n * sizeof(i32), cudaMemcpyDeviceToHost, s);
+        batch.stream(s);
         rl::Expansion e;
         e.words = std::max<u32>(1, in.words);
         e.numeric_words = in.numeric_words;
@@ -866,9 +864,9 @@ struct DeviceExpander::Impl
 
     void offsets_host(i32* out)
     {
-        check(cudaMemcpyAsync(out, h_offsets.data(), h_offsets.size() * sizeof(i32), cudaMemcpyHostToDevice, s),
-              "cudaMemcpyAsync");
-        check(cudaStreamSynchronize(s), "cudaStreamSynchronize");  // the pageable source
+        const HostWait wait("the offsets' upload");  // (a pageable source)
+        wait.copy(out, h_offsets.data(), h_offsets.size() * sizeof(i32), cudaMemcpyHostToDevice, s);
+        wait.stream(s);
     }
 
     /// The host expansion at out's widths, copied up to out's arrays.
@@ -897,10 +895,11 @@ struct DeviceExpander::Impl
         e.noop = out.noop ? noops.data() : nullptr;
         e.offsets = out.offsets ? h_offsets.data() : nullptr;
         expand_host(e);
+        const HostWait sources("the host expansion's upload");  // (pageable)
         auto up = [&](void* dst, const void* src, u64 bytes)
         {
-            if (dst && bytes)
-                check(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, s), "cudaMemcpyAsync (host expansion)");
+            if (dst)
+                sources.copy(dst, src, bytes, cudaMemcpyHostToDevice, s);
         };
         up(out.succ, succ.data(), succ.size() * sizeof(u64));
         up(out.parent, parent.data(), parent.size() * sizeof(i32));
@@ -911,7 +910,7 @@ struct DeviceExpander::Impl
         up(out.offsets, h_offsets.data(), h_offsets.size() * sizeof(i32));
         up(out.succ_hash, hashes.data(), hashes.size() * sizeof(u64));
         up(out.noop, noops.data(), noops.size());
-        check(cudaStreamSynchronize(s), "cudaStreamSynchronize");  // the pageable sources
+        sources.stream(s);
         out.total = e.total;
         out.generated = e.total;
         out.words_needed = e.words_needed;
@@ -934,9 +933,9 @@ struct DeviceExpander::Impl
         const u64 n = in.rows;
         // the task ids on the host: the rows' grouping by instance
         host_ids.resize(n);
-        if (n)
-            check(cudaMemcpyAsync(host_ids.data(), ids, n * sizeof(i32), cudaMemcpyDeviceToHost, s), "cudaMemcpyAsync");
-        check(cudaStreamSynchronize(s), "cudaStreamSynchronize");
+        const HostWait task_ids("the task ids of instances that are expanded apart");
+        task_ids.copy(host_ids.data(), ids, n * sizeof(i32), cudaMemcpyDeviceToHost, s);
+        task_ids.stream(s);
         table->check_task_ids(host_ids.data(), n);
         // rows with bits past their instance's atom slots
         if (opt.validate && n)
@@ -945,12 +944,13 @@ struct DeviceExpander::Impl
             for (u32 i = 0; i < I; ++i)
                 lim[i] = table->task(i)->atoms().fluent_slots();
             auto* dl = scratch_of<u32>(part_limits, ctx, I, s);
-            check(cudaMemcpyAsync(dl, lim.data(), I * sizeof(u32), cudaMemcpyHostToDevice, s), "cudaMemcpyAsync");
+            const HostWait errors("invalid rows");
+            errors.copy(dl, lim.data(), I * sizeof(u32), cudaMemcpyHostToDevice, s);
             u32* d = reset_ctl();
             check(lifted::launch_check_multi(dl, I, ids, in.data, stride, in.words, n, d + k_bad_id, d + k_bad_row, s),
                   "launch_check_multi");
-            check(cudaMemcpyAsync(hctl(), d, k_ctl_words * sizeof(u32), cudaMemcpyDeviceToHost, s), "cudaMemcpyAsync");
-            check(cudaStreamSynchronize(s), "cudaStreamSynchronize");
+            errors.copy(hctl(), d, k_ctl_words * sizeof(u32), cudaMemcpyDeviceToHost, s);
+            errors.stream(s);
             throw_bad_rows();
         }
         // parts: the rows of each instance, in batch order, gathered into consecutive positions
@@ -974,7 +974,7 @@ struct DeviceExpander::Impl
         auto* g = scratch_of<u64>(gathered, ctx, n * std::max<u32>(in.words + in.numeric_words, 1), s);
         if (n)
         {
-            check(cudaMemcpyAsync(di, idx.data(), n * sizeof(u32), cudaMemcpyHostToDevice, s), "cudaMemcpyAsync");
+            enqueue_upload(di, idx.data(), n * sizeof(u32), s);
             check(lifted::launch_gather_rows(in.data, stride, in.words + in.numeric_words, n, di, n, g, s), "launch_gather_rows");
         }
         rl::ExpandOptions o = opt;
@@ -1176,7 +1176,7 @@ struct DeviceExpander::Impl
         x.out_hash = out.succ_hash;
         x.out_noop = out.noop;
         check(lifted::launch_part_scatter(x, s), "launch_part_scatter");
-        check(cudaStreamSynchronize(s), "cudaStreamSynchronize");  // as write(): the outputs are done
+        wait(s, "the successors");  // as write(): the outputs are done
     }
 
     [[nodiscard]] u32 own_derived_words(u32 instance) const
@@ -1227,6 +1227,7 @@ DeviceExpander::DeviceExpander(ContextPtr ctx, rl::TaskTablePtr table, cudaStrea
     I.table = std::move(table);
     I.s = stream ? stream : I.ctx->stream();
     DeviceGuard g(I.ctx->device());
+    const PassiveWaits constructing;
     if (I.table->size() == 1 && !ChunkGenerator::unsupported(*I.table->task(0)).empty())
         I.mode = Mode::Host;
     else if (I.table->size() == 1)
@@ -1251,9 +1252,9 @@ DeviceExpander::DeviceExpander(ContextPtr ctx, rl::TaskTablePtr table, cudaStrea
         for (u32 i = 0; i < I.table->size(); ++i)
             lim[i] = I.table->task(i)->atoms().fluent_slots();
         I.limits = DeviceBuffer(I.ctx, lim.size() * sizeof(u32), I.s);
-        check(cudaMemcpyAsync(I.limits.data(), lim.data(), lim.size() * sizeof(u32), cudaMemcpyHostToDevice, I.s),
-              "cudaMemcpyAsync");
-        check(cudaStreamSynchronize(I.s), "cudaStreamSynchronize");  // the pageable source
+        const HostWait wait("the expander's upload");  // (a pageable source)
+        wait.copy(I.limits.data(), lim.data(), lim.size() * sizeof(u32), cudaMemcpyHostToDevice, I.s);
+        wait.stream(I.s);
     }
     else
     {
@@ -1270,7 +1271,7 @@ DeviceExpander::~DeviceExpander()
         try
         {
             DeviceGuard g(m->ctx->device());
-            check(cudaStreamSynchronize(m->s), "cudaStreamSynchronize");
+            cleanup_wait(m->s);
         }
         catch (...)
         {
@@ -1345,6 +1346,7 @@ u64 DeviceExpander::count(rl::StateBatchView in, const i32* task_ids, const rl::
     if (!task_ids && in.rows && I.table->size() > 1)
         throw std::invalid_argument("mymyr: expand: a batch over a table of " + std::to_string(I.table->size()) +
                                     " instances needs task ids");
+    const WaitScope scope("DeviceExpander::count", "the number of successors");
     I.in = in;
     I.opt = opt;
     I.drop_noops = opt.drop_noops;
@@ -1373,6 +1375,7 @@ void DeviceExpander::write(rl::Expansion& out)
     I.check_write(out);
     if (I.drop_noops && out.capacity && !out.index)
         throw std::invalid_argument("mymyr: expand: drop_noops requires index");
+    const WaitScope scope("DeviceExpander::write", "the successors");
     DeviceGuard guard(I.ctx->device());
     rl::Expansion dest = out;
     if ((I.drop_noops || out.index) && !dest.offsets)
@@ -1396,14 +1399,15 @@ void DeviceExpander::write(rl::Expansion& out)
     {
         I.drop.compact(raw, dest, I.in.rows, I.ctx, I.s);
         i32 kept = 0;
-        check(cudaMemcpyAsync(&kept, dest.offsets + I.in.rows, sizeof(i32), cudaMemcpyDeviceToHost, I.s), "cudaMemcpyAsync");
-        check(cudaStreamSynchronize(I.s), "cudaStreamSynchronize");
+        const HostWait wait("the number of successors without no-ops");
+        wait.copy(&kept, dest.offsets + I.in.rows, sizeof(i32), cudaMemcpyDeviceToHost, I.s);
+        wait.stream(I.s);
         out.total = static_cast<u32>(kept);
     }
     else if (out.index)
     {
         check(launch_expansion_indices(detail::expansion_rows(dest), I.in.rows, I.s), "launch_expansion_indices");
-        check(cudaStreamSynchronize(I.s), "cudaStreamSynchronize");
+        wait(I.s, "the successors");
     }
 }
 
@@ -1437,6 +1441,7 @@ void DeviceExpander::write(rl::Expansion& out, const RowMap& map)
     I.check_write(out, true);
     if (I.in.rows && (!map.rows || !map.batch_offsets))
         throw std::invalid_argument("mymyr: DeviceExpander::write: a row map without rows or batch offsets");
+    const WaitScope scope("DeviceExpander::write", "the successors");
     DeviceGuard guard(I.ctx->device());
     switch (I.on_host ? Mode::Host : I.mode)
     {
@@ -1449,6 +1454,7 @@ void DeviceExpander::write(rl::Expansion& out, const RowMap& map)
 
 void DeviceExpander::expand(rl::StateBatchView in, const i32* task_ids, rl::Expansion& out, const rl::ExpandOptions& options)
 {
+    const WaitScope scope("DeviceExpander::expand", "the number of successors");
     count(in, task_ids, options);
     write(out);
 }
@@ -1519,6 +1525,7 @@ void DeviceExpander::pad(const rl::Expansion& flat, u64 rows, rl::PaddedExpansio
         throw std::invalid_argument("mymyr: pad: padded label width below the flat label width");
     if (out.derived && flat.derived && out.derived_words < flat.derived_words)
         throw std::invalid_argument("mymyr: pad: padded derived rows narrower than the flat rows");
+    const WaitScope scope("DeviceExpander::pad", "whether the rows fit");
     DeviceGuard guard(I.ctx->device());
     const cudaStream_t s = I.s;
     u32* d = I.dctl();
@@ -1536,8 +1543,8 @@ void DeviceExpander::pad(const rl::Expansion& flat, u64 rows, rl::PaddedExpansio
         check(numeric::launch_pad(f, rows, p, flat.numeric_words, s), "numeric::launch_pad");
     else
         check(lifted::launch_pad(f, rows, p, s), "launch_pad");
-    check(cudaMemcpyAsync(I.hctl() + k_overflow, d + k_overflow, sizeof(u32), cudaMemcpyDeviceToHost, s), "cudaMemcpyAsync");
-    check(cudaStreamSynchronize(s), "cudaStreamSynchronize");
+    copy_pinned(I.hctl() + k_overflow, d + k_overflow, sizeof(u32), cudaMemcpyDeviceToHost, s);
+    wait(s, "whether the rows fit");
     out.overflow = flat.overflow() || I.hctl()[k_overflow] != 0;
 }
 }  // namespace mymyr::cuda

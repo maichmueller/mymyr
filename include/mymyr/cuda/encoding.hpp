@@ -71,7 +71,7 @@ public:
     DeviceEncodingContext& operator=(const DeviceEncodingContext&) = delete;
     ~DeviceEncodingContext();
 
-    /// Uploads an extension as a new generation. Every old array must be a prefix of its new array.
+    /// Uploads an extension as a new generation, without waiting. Every old array must be a prefix of its new array.
     /// Existing acquisitions and captured graphs keep their old generation. False if no instances were added.
     bool refresh(std::shared_ptr<const encoding::EncodingContext> grown, cudaStream_t stream = nullptr);
     [[nodiscard]] const ContextPtr& context() const noexcept { return m_ctx; }
@@ -107,8 +107,14 @@ private:
     std::shared_ptr<const detail::EncodingFacts> m_facts;
     std::shared_ptr<DeviceBuffer> m_block;
     encoding::detail::ContextView m_view;
-    PinnedLease m_staging;
-    Event m_ready;
+    /// The pinned source of an upload, held until its event.
+    struct Staging
+    {
+        Event ready;
+        PinnedLease memory;
+    };
+    Staging m_staging;               // of the last upload
+    std::vector<Staging> m_retired;  // of the uploads before, those that had not finished at the last refresh
     u64 m_generation = 0;
     mutable std::unordered_map<cudaStream_t, std::shared_ptr<LastUse>> m_uses;
     mutable std::mutex m_mutex;

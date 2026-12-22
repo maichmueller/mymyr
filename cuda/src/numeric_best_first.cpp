@@ -4,6 +4,7 @@
 #include "mymyr/cuda/numeric.hpp"
 #include "mymyr/cuda/numeric_kernels.hpp"
 #include "mymyr/cuda/state_set.hpp"
+#include "mymyr/cuda/waits.hpp"
 #include "mymyr/heuristics/action_costs.hpp"
 #include "mymyr/successor/successors.hpp"
 #include "mymyr/task/workspace.hpp"
@@ -60,12 +61,12 @@ T* allocate(Scratch& scratch, const ContextPtr& ctx, u64 n, cudaStream_t s)
 template<class T>
 void upload(T* dst, const T* src, u64 n, cudaStream_t s)
 {
-    if (n) check(cudaMemcpyAsync(dst, src, n * sizeof(T), cudaMemcpyHostToDevice, s), "cudaMemcpyAsync (numeric search upload)");
+    enqueue_upload(dst, src, n * sizeof(T), s);
 }
 template<class T>
 void download(T* dst, const T* src, u64 n, cudaStream_t s)
 {
-    if (n) check(cudaMemcpyAsync(dst, src, n * sizeof(T), cudaMemcpyDeviceToHost, s), "cudaMemcpyAsync (numeric search download)");
+    HostWait("the search's progress").copy(dst, src, n * sizeof(T), cudaMemcpyDeviceToHost, s);
 }
 }  // namespace
 
@@ -108,7 +109,7 @@ DeviceBestFirstResult numeric_best_first(ContextPtr ctx, TaskPtr task, const Dev
     Scratch result, rank, scan, ids, control;
     std::vector<u64> host_row(W);
     numeric::encode(*task, start.view(), host_row.data(), W);
-    auto sync = [&] { check(cudaStreamSynchronize(s), "cudaStreamSynchronize (numeric search)"); };
+    auto sync = [&] { wait(s, "the search's progress"); };
     auto ensure = [&](u64 capacity, u32 width)
     {
         check_numeric_row(width);

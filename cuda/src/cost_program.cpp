@@ -2,6 +2,8 @@
 
 #include "cost_program_build.hpp"
 
+#include "mymyr/cuda/waits.hpp"
+
 #include "mymyr/formalism/task_data.hpp"
 #include "mymyr/heuristics/action_costs.hpp"
 #include "mymyr/task/task.hpp"
@@ -215,9 +217,10 @@ Programs build(const ContextPtr& ctx, std::span<const Task* const> tasks,
     put(bytes, h.table, at_table);
     put(bytes, h.keys, at_keys);
     put(bytes, h.values, at_values);
+    const HostWait wait("the cost programs' upload");  // (the host bytes go)
     out.buf = DeviceBuffer(ctx, std::max<u64>(bytes.size(), 8), s);
-    check(cudaMemcpyAsync(out.buf.data(), bytes.data(), bytes.size(), cudaMemcpyHostToDevice, s), "cudaMemcpyAsync");
-    check(cudaStreamSynchronize(s), "cudaStreamSynchronize");  // (the host bytes go)
+    wait.copy(out.buf.data(), bytes.data(), bytes.size(), cudaMemcpyHostToDevice, s);
+    wait.stream(s);
     auto* d = static_cast<const u8*>(out.buf.data());
     Program& p = out.view;
     p.begin = reinterpret_cast<const u32*>(d + at_begin);

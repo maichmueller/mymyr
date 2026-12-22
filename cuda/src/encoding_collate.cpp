@@ -1,6 +1,7 @@
 #include "capture_scope.hpp"
 #include "encoding_collate.hpp"
 #include "mymyr/cuda/encoding.hpp"
+#include "mymyr/cuda/waits.hpp"
 #include "mymyr/encoding/spec.hpp"
 
 #include <algorithm>
@@ -144,15 +145,14 @@ struct DeviceCollator::Impl
                 reinterpret_cast<const void* const*>(static_cast<std::byte*>(slices.data()) + slice_bytes);
         try
         {
-            check(cudaMemcpyAsync(slices.data(), host, slices.size(), cudaMemcpyHostToDevice, stream),
-                  "upload collation slices");
+            copy_pinned(slices.data(), host, slices.size(), cudaMemcpyHostToDevice, stream);
             uploaded.record(stream);
             has_upload = true;
         }
         catch (...)
         {
             // Do not recycle pinned staging while a descriptor copy is outstanding.
-            (void)cudaStreamSynchronize(stream);
+            cleanup_wait(stream);
             throw;
         }
     }
@@ -162,7 +162,7 @@ struct DeviceCollator::Impl
         detail::RelaxedCaptureScope capture_mode;
         // Staging may be recycled only after the descriptor copy has finished.
         if (has_upload)
-            try { uploaded.synchronize(); } catch (...) { (void)cudaStreamSynchronize(stream); }
+            cleanup_wait(uploaded);
     }
 
     void run(int phase, void* scratch, u64 bytes, const DeviceOutput& output) const

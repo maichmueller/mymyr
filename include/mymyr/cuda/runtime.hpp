@@ -8,6 +8,7 @@
 //   - DeviceBuffer: RAII stream-ordered device memory (cudaMallocFromPoolAsync / cudaFreeAsync) that may be read on
 //     other streams: record_stream(s) makes the free wait for the work enqueued on s (torch's record_stream rule);
 //   - PinnedBuffer, Event, Stream: small RAII wrappers; PinnedLease: pinned staging buffers a context caches.
+// Whatever blocks the host goes through cuda/waits.hpp.
 // Host code only: compiled by the host compiler (C++26); device code includes rl/task_arrays_view.hpp and
 // cuda/kernels.hpp only. Errors throw CudaError (destructors never throw).
 
@@ -96,7 +97,8 @@ public:
     void record(cudaStream_t s);
     /// Makes stream s wait for this event (enqueued; does not block the host).
     void wait_on(cudaStream_t s) const;
-    void synchronize() const;
+    /// Waits for the recorded work (cuda/waits.hpp: `why` in the report of the wait).
+    void synchronize(const char* why = "an event") const;
     [[nodiscard]] bool done() const;
     /// Milliseconds from `start` to this event (both recorded with timing).
     [[nodiscard]] float elapsed_ms(const Event& start) const;
@@ -119,7 +121,8 @@ public:
     Stream& operator=(const Stream&) = delete;
     [[nodiscard]] cudaStream_t get() const noexcept { return m_s; }
     operator cudaStream_t() const noexcept { return m_s; }  // NOLINT: a handle
-    void synchronize() const;
+    /// Waits for the enqueued work (cuda/waits.hpp: `why` in the report of the wait).
+    void synchronize(const char* why = "a stream") const;
 
 private:
     cudaStream_t m_s = nullptr;
@@ -169,7 +172,8 @@ public:
     [[nodiscard]] const ContextOptions& options() const noexcept { return m_options; }
 
     /// Stream-ordered allocation from the context's pool: usable on `s` from this point of its order (and on other
-    /// streams after an event handoff). Throws CudaError (cudaErrorMemoryAllocation beyond max_bytes).
+    /// streams after an event handoff). Throws CudaError (cudaErrorMemoryAllocation beyond max_bytes). Waits only if
+    /// it does not fit while memory of finished calls is still being released.
     [[nodiscard]] void* allocate(u64 bytes, cudaStream_t s);
     /// Stream-ordered free on `s`: the memory is reused only after the work enqueued on s before this call.
     /// May release memory outside an unrelated stream's graph capture.
@@ -184,11 +188,12 @@ public:
     /// cache the context keeps across calls (pinning is costly per call); the lease gives them back. Thread-safe.
     [[nodiscard]] PinnedLease lease_pinned(u32 n, u64 bytes);
 
+    /// The pool's memory, after the releases under way (which it waits for).
     [[nodiscard]] PoolUsage usage() const;
     /// Returns reserved pool memory beyond `keep` bytes to the driver (after synchronizing the context's streams), and
     /// frees the cached pinned buffers (lease_pinned).
     void trim(u64 keep = 0);
-    /// Blocks until the compute and copy streams are idle.
+    /// Blocks until the compute and copy streams are idle and the releases under way are done.
     void synchronize() const;
 
 private:

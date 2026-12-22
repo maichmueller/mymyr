@@ -15,6 +15,7 @@
 #include "mymyr/cuda/device_table.hpp"
 #include "mymyr/cuda/generator.hpp"
 #include "mymyr/cuda/state_set.hpp"
+#include "mymyr/cuda/waits.hpp"
 #include "mymyr/heuristics/action_costs.hpp"
 #include "mymyr/successor/successors.hpp"
 #include "mymyr/task/workspace.hpp"
@@ -74,20 +75,24 @@ template<class T>
 DeviceBuffer upload(const ContextPtr& ctx, const std::vector<T>& v, cudaStream_t s)
 {
     DeviceBuffer b = alloc(ctx, v.size() * sizeof(T), s);
-    if (!v.empty())
-        check(cudaMemcpyAsync(b.data(), v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice, s), "cudaMemcpyAsync (upload)");
+    enqueue_upload(b.data(), v.data(), v.size() * sizeof(T), s);
     return b;
 }
 
+/// There once the stream has been waited for (sync).
+template<class T>
+void download(const T* src, u64 n, T* dst, cudaStream_t s)
+{
+    HostWait("the generator's progress").copy(dst, src, n * sizeof(T), cudaMemcpyDeviceToHost, s);
+}
 template<class T>
 void download(const T* src, u64 n, std::vector<T>& dst, cudaStream_t s)
 {
     dst.resize(n);
-    if (n)
-        check(cudaMemcpyAsync(dst.data(), src, n * sizeof(T), cudaMemcpyDeviceToHost, s), "cudaMemcpyAsync (download)");
+    download(src, n, dst.data(), s);
 }
 
-void sync(cudaStream_t s) { check(cudaStreamSynchronize(s), "cudaStreamSynchronize"); }
+void sync(cudaStream_t s) { wait(s, "the generator's progress"); }
 
 /// A device array that grows (doubling at least: its growth copies stay below its final size), keeping its first
 /// elements.
@@ -170,6 +175,7 @@ void parallel(u64 n, u32 threads, const std::function<void(u64)>& job)
     std::atomic<bool> failed{false};
     std::mutex error_mutex;
     std::exception_ptr error;
+    SyncInheritance waits;
     auto worker = [&](u32 = 0)
     {
         try
@@ -187,7 +193,12 @@ void parallel(u64 n, u32 threads, const std::function<void(u64)>& job)
     };
     const u32 T = static_cast<u32>(std::min<u64>(std::max<u32>(threads, 1), std::max<u64>(n, 1)));
     std::vector<std::thread> pool;
-    start_threads(pool, T - 1, worker, [&] { failed.store(true, std::memory_order_relaxed); });
+    auto thread = [&](u32)
+    {
+        const SyncInheritance::Scope scope(waits);
+        worker();
+    };
+    start_threads(pool, T - 1, thread, [&] { failed.store(true, std::memory_order_relaxed); });
     worker();
     for (auto& th : pool)
         th.join();
@@ -377,7 +388,7 @@ void staged_download(DeviceContext& ctx, std::span<const Copy> copies, u32 worke
                  u64 pend[2] = {none, none};
                  auto finish = [&](u32 b)
                  {
-                     events[2 * t + b].synchronize();
+                     events[2 * t + b].synchronize("the download of the host arrays");
                      const Copy& c = pieces[pend[b]];
                      std::memcpy(c.dst, stage.data(static_cast<u32>(2 * t + b)), c.bytes);
                      pend[b] = none;
@@ -390,9 +401,8 @@ void staged_download(DeviceContext& ctx, std::span<const Copy> copies, u32 worke
                          const bool more = i < pieces.size();
                          if (more)
                          {
-                             check(cudaMemcpyAsync(stage.data(static_cast<u32>(2 * t + b)), pieces[i].src, pieces[i].bytes,
-                                                   cudaMemcpyDeviceToHost, st),
-                                   "cudaMemcpyAsync (host output)");
+                             copy_pinned(stage.data(static_cast<u32>(2 * t + b)), pieces[i].src, pieces[i].bytes,
+                                         cudaMemcpyDeviceToHost, st);
                              events[2 * t + b].record(st);
                              pend[b] = i;
                          }
@@ -404,7 +414,7 @@ void staged_download(DeviceContext& ctx, std::span<const Copy> copies, u32 worke
                  }
                  catch (...)
                  {
-                     (void)cudaStreamSynchronize(st);  // (the staging buffers go back to the context)
+                     cleanup_wait(st);  // (the staging buffers go back to the context)
                      throw;
                  }
              });
@@ -453,6 +463,7 @@ public:
         m_toucher = std::thread(
             [this, phases = std::move(phases), done = std::move(done)]() mutable
             {
+                const SyncInheritance::Scope scope(m_waits);
                 const usize np = phases.size();
                 std::vector<std::function<void()>> jobs;
                 std::vector<u32> phase_of;
@@ -505,13 +516,14 @@ public:
             [this, prev = std::move(m_downloader), arrays, storage = std::move(storage), parts = std::move(parts), label_width,
              done]() mutable
             {
+                const SyncInheritance::Scope scope(m_waits);
                 if (prev.joinable())
                     prev.join();
                 if (m_error)
                     return;
                 try
                 {
-                    done->synchronize();
+                    done->synchronize("the arrays of the host output");
                     // phase by phase: a phase's downloads overlap the sizing of the next
                     for (usize p = 0; p < m_phases.size(); ++p)
                     {
@@ -630,6 +642,7 @@ public:
 private:
     ContextPtr m_ctx;
     u32 m_threads = 1;
+    SyncInheritance m_waits;                      // the background threads' waits
     std::vector<Shape> m_shapes;
     std::vector<datasets::StateSpaceArrays> m_arrays;
     std::vector<u32> m_early;                     // per slot: the arrays early() downloaded (Array bits)
@@ -829,19 +842,14 @@ private:
         }
         reserve_states(w, w.count + n);
         ensure_table(w, n);
-        check(cudaMemcpyAsync(w.rows.data() + w.count * w.W, rows.data(), rows.size() * sizeof(u64), cudaMemcpyHostToDevice, m_s),
-              "cudaMemcpyAsync (roots)");
-        check(cudaMemcpyAsync(w.inst.data() + w.count, inst.data(), n * sizeof(u32), cudaMemcpyHostToDevice, m_s),
-              "cudaMemcpyAsync (roots)");
-        check(cudaMemcpyAsync(w.depth.data() + w.count, zero.data(), n * sizeof(u32), cudaMemcpyHostToDevice, m_s),
-              "cudaMemcpyAsync (roots)");
+        enqueue_upload(w.rows.data() + w.count * w.W, rows.data(), rows.size() * sizeof(u64), m_s);
+        enqueue_upload(w.inst.data() + w.count, inst.data(), n * sizeof(u32), m_s);
+        enqueue_upload(w.depth.data() + w.count, zero.data(), n * sizeof(u32), m_s);
         if (m_multi)
         {
-            check(cudaMemcpyAsync(ptr<u32>(w.live) + w.k, w.host_live.data() + w.k, n * sizeof(u32), cudaMemcpyHostToDevice, m_s),
-                  "cudaMemcpyAsync (live)");
+            enqueue_upload(ptr<u32>(w.live) + w.k, w.host_live.data() + w.k, n * sizeof(u32), m_s);
             std::vector<u32> one(n, 1);
-            check(cudaMemcpyAsync(counts_dev() + w.k, one.data(), n * sizeof(u32), cudaMemcpyHostToDevice, m_s),
-                  "cudaMemcpyAsync (counts)");
+            enqueue_upload(counts_dev() + w.k, one.data(), n * sizeof(u32), m_s);
             sync(m_s);  // the pageable sources
         }
         else
@@ -860,8 +868,7 @@ private:
         w.status[m] = why;
         w.host_live[m] = ssk::k_no_instance;
         if (m_multi)
-            check(cudaMemcpyAsync(ptr<u32>(w.live) + m, &w.host_live[m], sizeof(u32), cudaMemcpyHostToDevice, m_s),
-                  "cudaMemcpyAsync (live)");
+            enqueue_upload(ptr<u32>(w.live) + m, &w.host_live[m], sizeof(u32), m_s);
     }
 
     /// Runs the wave starting at table id `first`; returns the next table id not admitted.
@@ -994,10 +1001,8 @@ private:
         if (m_multi)
         {
             const u32 zero = 0;
-            check(cudaMemcpyAsync(ptr<u32>(w.live) + w.k, &w.host_live[w.k], sizeof(u32), cudaMemcpyHostToDevice, m_s),
-                  "cudaMemcpyAsync (live)");
-            check(cudaMemcpyAsync(counts_dev() + w.k, &zero, sizeof(u32), cudaMemcpyHostToDevice, m_s),
-                  "cudaMemcpyAsync (counts)");
+            enqueue_upload(ptr<u32>(w.live) + w.k, &w.host_live[w.k], sizeof(u32), m_s);
+            enqueue_upload(counts_dev() + w.k, &zero, sizeof(u32), m_s);
             sync(m_s);
         }
         ++w.k;
@@ -1105,7 +1110,7 @@ private:
             const u64 bytes = u64{ns} * w.W * sizeof(u64);
             if (m_host_rows.size() < bytes)
                 m_host_rows = PinnedBuffer(std::max<u64>(bytes, m_host_rows.size() * 2));
-            check(cudaMemcpyAsync(m_host_rows.data(), rows_b, bytes, cudaMemcpyDeviceToHost, m_s), "cudaMemcpyAsync (parents)");
+            copy_pinned(m_host_rows.data(), rows_b, bytes, cudaMemcpyDeviceToHost, m_s);
             sync(m_s);
             host_rows = static_cast<const u64*>(m_host_rows.data());
         }
@@ -1119,7 +1124,7 @@ private:
             if (!host_rows)
             {
                 values.resize(u64{ns} * w.W);
-                check(cudaMemcpyAsync(values.data(), rows_b, values.size() * 8, cudaMemcpyDeviceToHost, m_s), "goal rows");
+                download(rows_b, values.size(), values.data(), m_s);
                 sync(m_s);
                 host_rows = values.data();
             }
@@ -1129,7 +1134,7 @@ private:
                 const State state = numeric::decode(*m_gen->task(), host_rows + u64{i} * w.W, w.W);
                 flags[i] = m_gen->task()->is_goal(state.view());
             }
-            check(cudaMemcpyAsync(w.goal.data() + b, flags.data(), ns, cudaMemcpyHostToDevice, m_s), "goal flags");
+            enqueue_upload(w.goal.data() + b, flags.data(), ns, m_s);
             sync(m_s);
         }
         else if (m_gen->task()->numeric_slots())
@@ -1342,8 +1347,7 @@ private:
     /// Copies the control block (with `members` counts) to the host; waits for the stream (a pageable copy).
     void read_control(u32 members)
     {
-        check(cudaMemcpyAsync(m_hctl.data(), m_dctl.data(), (u64{k_ctl_counts} + members) * sizeof(u32), cudaMemcpyDeviceToHost, m_s),
-              "cudaMemcpyAsync (control)");
+        download(ptr<u32>(m_dctl), u64{k_ctl_counts} + members, m_hctl.data(), m_s);
         sync(m_s);
     }
 
@@ -1351,7 +1355,7 @@ private:
     [[nodiscard]] u32 read_u32(const u32* p)
     {
         u32 v = 0;
-        check(cudaMemcpyAsync(&v, p, sizeof(u32), cudaMemcpyDeviceToHost, m_s), "cudaMemcpyAsync");
+        download(p, 1, &v, m_s);
         sync(m_s);
         return v;
     }
@@ -1439,8 +1443,7 @@ private:
         if (error)
             std::rethrow_exception(error);
         w.costs.reserve(m_ctx, E, 0, m_s);
-        if (E)
-            check(cudaMemcpyAsync(w.costs.data(), costs.data(), E * sizeof(f64), cudaMemcpyHostToDevice, m_s), "cudaMemcpyAsync (costs)");
+        enqueue_upload(w.costs.data(), costs.data(), E * sizeof(f64), m_s);
         sync(m_s);
         m_st.host_cost_ms += ms_since(t0);
     }
@@ -1676,7 +1679,7 @@ private:
         {
             check(cudaMemsetAsync(dctl, 0, 2 * sizeof(u32), s), "cudaMemsetAsync");
             check(ssk::launch_bfs_init(goal, N, ptr<i32>(unit), ptr<u32>(fa), dctl, s), "launch_bfs_init");
-            check(cudaMemcpyAsync(c, dctl, 4, cudaMemcpyDeviceToHost, s), "cudaMemcpyAsync");
+            download(dctl, 1, c, s);
             sync(s);
             u64 nf = c[0];
             i32 d = 0;
@@ -1686,7 +1689,7 @@ private:
                 check(cudaMemsetAsync(dctl + 1, 0, 4, s), "cudaMemsetAsync");
                 check(ssk::launch_bfs_step(ptr<u64>(boff), ptr<u32>(bsrc), ptr<u32>(fa), nf, d, ptr<i32>(unit), ptr<u32>(fb), dctl + 1, s),
                       "launch_bfs_step");
-                check(cudaMemcpyAsync(c, dctl + 1, 4, cudaMemcpyDeviceToHost, s), "cudaMemcpyAsync");
+                download(dctl + 1, 1, c, s);
                 sync(s);
                 nf = c[0];
                 std::swap(fa, fb);
@@ -1710,7 +1713,7 @@ private:
             check(cudaMemsetAsync(queued.data(), 0, N * 4, s), "cudaMemsetAsync");
             check(cudaMemsetAsync(dctl, 0, 2 * sizeof(u32), s), "cudaMemsetAsync");
             check(ssk::launch_sssp_init(goal, N, ptr<u64>(cost), ptr<u32>(fa), dctl, s), "launch_sssp_init");
-            check(cudaMemcpyAsync(c, dctl, 4, cudaMemcpyDeviceToHost, s), "cudaMemcpyAsync");
+            download(dctl, 1, c, s);
             sync(s);
             u64 nf = c[0];
             while (nf)
@@ -1719,7 +1722,7 @@ private:
                 check(ssk::launch_sssp_step(ptr<u64>(boff), ptr<u32>(bsrc), ptr<u32>(bedges), costs, ptr<u32>(fa), nf, ptr<u64>(cost),
                                             ptr<u32>(queued), ptr<u32>(fb), dctl + 1, s),
                       "launch_sssp_step");
-                check(cudaMemcpyAsync(c, dctl + 1, 4, cudaMemcpyDeviceToHost, s), "cudaMemcpyAsync");
+                download(dctl + 1, 1, c, s);
                 sync(s);
                 nf = c[0];
                 check(ssk::launch_sssp_clear(ptr<u32>(fb), nf, ptr<u32>(queued), s), "launch_sssp_clear");
@@ -1898,6 +1901,7 @@ void DeviceStateSpace::use_on(cudaStream_t consumer) const
 
 datasets::StateSpacePtr DeviceStateSpace::to_host() const
 {
+    const WaitScope scope("DeviceStateSpace::to_host", "the download of the host arrays");
     DeviceGuard guard(m_storage->ctx->device());
     sync(m_storage->s);
     const DeviceStateSpace* self = this;
@@ -1917,6 +1921,7 @@ DeviceStateSpaceResult state_space(ContextPtr ctx, TaskPtr task, const DeviceSta
 {
     if (!task)
         throw std::invalid_argument("mymyr: device state space: null task");
+    const WaitScope scope("state_space", "the generator's progress");
     Engine e(std::move(ctx), {std::move(task)}, nullptr, options);
     DeviceStateSpaces r = e.run();
     if (stats)
@@ -1928,6 +1933,7 @@ DeviceStateSpaces state_spaces(ContextPtr ctx, rl::TaskTablePtr table, const Dev
 {
     if (!table)
         throw std::invalid_argument("mymyr: device state spaces: null table");
+    const WaitScope scope("state_spaces", "the generator's progress");
     std::vector<TaskPtr> tasks;
     for (u32 i = 0; i < table->size(); ++i)
         tasks.push_back(table->task(i));
