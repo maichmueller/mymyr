@@ -11,7 +11,6 @@ The tests run only when a GPU is made visible explicitly (conftest.py hides GPUs
 import copy
 import gc
 import time
-import warnings
 
 import numpy as np
 import pytest
@@ -19,7 +18,7 @@ import pytest
 import mymyr
 from mymyr import encoding, rl
 from mymyr.encoding._device import _POINTER_FIELDS
-from conftest import ROOT, cuda_graph, text_task, walk
+from conftest import ROOT, cuda_graph, no_host_waits, text_task, walk
 
 torch = pytest.importorskip("torch")
 rt = pytest.importorskip("mymyr.rl.torch")
@@ -794,14 +793,9 @@ def test_without_capacities_the_device_is_waited_for_once_and_with_capacities_ne
     assert after["host_waits"] - before["host_waits"] == 3 and after["reservations"] == before["reservations"]
 
     before = after
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", UserWarning)  # torch calls the sync debug mode a prototype
-        torch.cuda.set_sync_debug_mode("error")
-        try:
-            for _ in range(3):
-                encoder.encode(rows, ids, capacities=caps)
-        finally:
-            torch.cuda.set_sync_debug_mode("default")
+    with no_host_waits():
+        for _ in range(3):
+            encoder.encode(rows, ids, capacities=caps)
     after = state(encoder)
     assert after == before
 

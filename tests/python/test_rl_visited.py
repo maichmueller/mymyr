@@ -5,7 +5,7 @@ import pytest
 
 import mymyr
 from mymyr import rl
-from conftest import ROOT, text_task
+from conftest import ROOT, no_host_waits, text_task
 
 
 def task_of(name):
@@ -373,7 +373,7 @@ def torch_equal(a, b):
 def test_device_rollouts_equal_host(kind, autoreset, capacity):
     """CPU and device BatchedEnvs keep the same tables word for word: steps of the random policy and invalid actions,
     autoresets or masked resets, overflow (H = 4, also after the status is zeroed), clear_visited; device
-    visited_mask equals the host's."""
+    visited_mask equals the host's. The fast path does not wait for the device."""
     torch = pytest.importorskip("torch")
     from mymyr.rl.torch import BatchedEnv
 
@@ -382,7 +382,8 @@ def test_device_rollouts_equal_host(kind, autoreset, capacity):
     n = 24
     cfg = dict(seed=71, autoreset=autoreset, max_steps=9, track_visited=capacity, sampler=None)
     cpu, gpu = BatchedEnv(table, n, **cfg), BatchedEnv(table, n, device=device, **cfg)
-    assert gpu.capturable == (kind != "general")
+    fast = kind != "general"
+    assert gpu.capturable == fast
     ids = torch.arange(n, dtype=torch.int32) % cpu.num_instances
     cpu.reset(task_ids=ids)
     gpu.reset(task_ids=ids.to(device))
@@ -392,7 +393,9 @@ def test_device_rollouts_equal_host(kind, autoreset, capacity):
     for step in range(30):
         action = torch.full((n,), -1, dtype=torch.int64) if step % 4 == 3 else None
         a = cpu.step(action)
-        b = gpu.step(None if action is None else action.to(device))
+        on_device = None if action is None else action.to(device)
+        with no_host_waits(fast):
+            b = gpu.step(on_device)
         for name in ("states", "reward", "terminated", "truncated", "goal", "invalid", "count", "revisited"):
             assert torch_equal(getattr(a, name), getattr(b, name).cpu()), (step, name)
         assert_same(cpu, gpu, *tables)
@@ -400,12 +403,16 @@ def test_device_rollouts_equal_host(kind, autoreset, capacity):
         if not autoreset and step % 2 == 1:
             done = a.terminated | a.truncated
             cpu.reset(done)
-            gpu.reset(done.to(device))
+            on_device = done.to(device)
+            with no_host_waits(fast):
+                gpu.reset(on_device)
             assert_same(cpu, gpu, *tables)
         if step == 12:
             mask = torch.arange(n) % 3 == 0
             cpu.clear_visited(mask)
-            gpu.clear_visited(mask.to(device))
+            on_device = mask.to(device)
+            with no_host_waits(fast):
+                gpu.clear_visited(on_device)
             assert_same(cpu, gpu, *tables)
         if step in (7, 20):
             # an acknowledged overflow: saturated rows set the bit again on their next step
@@ -414,7 +421,9 @@ def test_device_rollouts_equal_host(kind, autoreset, capacity):
         if step % 5 == 0:
             exp = rl.expand(table, cpu.states, cpu._ids(), framework="torch", hashes=True)
             want = rl.visited_mask(cpu.visited, cpu.visited_count, exp.succ_hash, exp.parent)
-            got = rl.visited_mask(gpu.visited, gpu.visited_count, exp.succ_hash.to(device), exp.parent.to(device))
+            hashes, parents = exp.succ_hash.to(device), exp.parent.to(device)
+            with no_host_waits():
+                got = rl.visited_mask(gpu.visited, gpu.visited_count, hashes, parents)
             assert torch_equal(want, got.cpu())
     assert revisits
     assert int(cpu.visited_status) == (1 if capacity == 4 else 0)
@@ -440,7 +449,8 @@ def test_device_label_steps_equal_index_steps():
         if step % 5 == 0:
             schema.fill_(-1)
             action.fill_(-1)
-        a, b = indexed.step(action), labelled.step((schema, binding))
+        with no_host_waits():
+            a, b = indexed.step(action), labelled.step((schema, binding))
         assert torch.equal(a.revisited, b.revisited)
         assert torch.equal(indexed.visited, labelled.visited)
         assert torch.equal(indexed.visited_count, labelled.visited_count)
@@ -504,7 +514,8 @@ def test_action_visited_matches_state_sets(dev, capacity, drop):
                                                    observation.task_ids, history))
     hits = int(got.sum())
     for _ in range(12):
-        step = env.step()
+        with no_host_waits(capacity and dev == "cuda"):
+            step = env.step()
         reached = rl.decode(table, step.final_states.cpu().numpy().view(np.uint64))
         after = rl.decode(table, step.states.cpu().numpy().view(np.uint64))
         done = (step.terminated | step.truncated).cpu().numpy()
@@ -543,9 +554,10 @@ def test_suite_action_visited_per_domain_batch(dev):
                      observation=encoder, obs_actions=True, obs_capacities=caps)
     history = [{s} for s in rl.decode(suite, env.states.cpu().numpy().view(np.uint64), env.task_ids.cpu().numpy())]
     hits = 0
-    for _ in range(8):
+    for t in range(8):
         before = env.task_ids.cpu().numpy()
-        step = env.step()
+        with no_host_waits(dev == "cuda" and t > 0):  # torch uploads tables of the encoders in the first step
+            step = env.step()
         reached = rl.decode(suite, step.final_states.cpu().numpy().view(np.uint64), before)
         after = rl.decode(suite, step.states.cpu().numpy().view(np.uint64), step.task_ids.cpu().numpy())
         done = (step.terminated | step.truncated).cpu().numpy()
@@ -583,10 +595,12 @@ def test_captured_rollout_replays_tables_and_action_visited():
     rollout = graph.capture(3, final=True)
     names = ("states", "visited", "visited_count", "visited_status")
     hits = 0
-    for _ in range(3):
-        out = rollout.replay()
+    for r in range(3):
+        with no_host_waits():
+            out = rollout.replay()
         for k in range(3):
-            step = eager.step(final=True)
+            with no_host_waits(first=r + k == 0):
+                step = eager.step(final=True)
             assert torch.equal(out.revisited[k], step.revisited)
             assert torch.equal(out.action_visited[k], step.action_visited)
             hits += int(step.action_visited.sum())

@@ -7,7 +7,6 @@ visible GPU, on the device (eager, captured and replayed), with per-env goals, o
 
 import gc
 from types import SimpleNamespace
-import warnings
 import weakref
 
 import numpy as np
@@ -15,7 +14,7 @@ import pytest
 
 import mymyr
 from mymyr import encoding, rl
-from conftest import ROOT, cuda_graph, text_task
+from conftest import ROOT, cuda_graph, no_host_waits, text_task
 from test_rl_table import gpu_device, sets  # noqa: F401
 
 torch = pytest.importorskip("torch")
@@ -370,15 +369,10 @@ def test_device_obs_with_capacities_never_wait(gripper, suite, over, outputs):
     env = rt.BatchedEnv(table, 16, device=device, seed=3, max_steps=3, observation=encoders, obs_capacities=CAPS)
     env.step()  # the first calls make the per-stream state
     torch.cuda.synchronize(device)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", UserWarning)  # torch calls the sync debug mode a prototype
-        torch.cuda.set_sync_debug_mode("error")
-        try:
-            for _ in range(3):
-                env.step()
-                env.encode_observation()
-        finally:
-            torch.cuda.set_sync_debug_mode("default")
+    with no_host_waits():
+        for _ in range(3):
+            env.step()
+            env.encode_observation()
     torch.cuda.synchronize(device)
 
 

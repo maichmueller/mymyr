@@ -19,7 +19,7 @@ import pytest
 
 import mymyr
 from mymyr import rl
-from conftest import ROOT, SMALL_TASKS, cuda_graph, text_task, walk
+from conftest import ROOT, SMALL_TASKS, cuda_graph, no_host_waits, text_task, walk
 
 torch = pytest.importorskip("torch")
 rt = pytest.importorskip("mymyr.rl.torch")
@@ -220,6 +220,8 @@ def test_mask_ops_compile_and_capture():
 
     eager = masks(rows)
     assert int(eager[3]) == 0
+    with no_host_waits():
+        masks(rows)
     np.testing.assert_array_equal(eager[0].cpu().numpy(), np.asarray(rl.applicable_schemas(task, host)))
     compiled = torch.compile(masks, backend="aot_eager", fullgraph=True)(rows)
     for x, y in zip(eager, compiled):
@@ -232,10 +234,11 @@ def test_mask_ops_compile_and_capture():
         masks(static)
     torch.cuda.current_stream(dev).wait_stream(side)
     graph = torch.cuda.CUDAGraph()
-    with cuda_graph(graph):
+    with no_host_waits(), cuda_graph(graph):
         out = masks(static)
     static.copy_(rows.flip(0))
-    graph.replay()
+    with no_host_waits():
+        graph.replay()
     expected = masks(rows.flip(0))
     for x, y in zip(out, expected):
         assert torch.equal(x, y)
@@ -308,8 +311,9 @@ def test_label_env_device_equals_host(name, goals):
         nxt = None if name != "suite" or t % 3 else (torch.arange(n, dtype=torch.int32) + t) % len(table)
         final = t % 2 == 0
         a = host_env.step((schema, binding), next_task_ids=nxt, final=final)
-        b = dev_env.step((schema.to(dev), binding.to(dev)), next_task_ids=None if nxt is None else nxt.to(dev),
-                         final=final)
+        labels, nxt = (schema.to(dev), binding.to(dev)), None if nxt is None else nxt.to(dev)
+        with no_host_waits():
+            b = dev_env.step(labels, next_task_ids=nxt, final=final)
         expect_equal(host_env, dev_env, a, b, (name, t))
     dev_env.refresh()
     host_env.refresh()
@@ -383,14 +387,18 @@ def test_label_capture_equals_eager_and_host(name):
     for r in range(5):
         if r == 3:
             mask = torch.arange(n, device=dev) % 3 == 1
-            a.reset(mask)
-            b.reset(mask)
+            with no_host_waits():
+                a.reset(mask)
+                b.reset(mask)
             c.reset(mask.cpu())
-        out = g.replay()
+        with no_host_waits():
+            out = g.replay()
         for k in range(K):
-            labels = policy(b)
+            with no_host_waits():
+                labels = policy(b)
             assert torch.equal(out.action_schema[k], labels[0]) and torch.equal(out.action_binding[k], labels[1])
-            eager = b.step(labels, final=True)
+            with no_host_waits():
+                eager = b.step(labels, final=True)
             host = c.step((labels[0].cpu(), labels[1].cpu()), final=True)
             for f in ("reward", "terminated", "truncated", "goal", "invalid", "schema", "binding", "final_states",
                       "count", "states", "task_ids", "at_goal"):

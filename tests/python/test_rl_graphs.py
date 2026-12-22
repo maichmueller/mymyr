@@ -21,7 +21,7 @@ import numpy as np
 import pytest
 
 from mymyr import rl
-from conftest import text_task
+from conftest import no_host_waits, text_task
 from test_rl_table import MASK_SETS, ROT, SETS, env_arrays, gpu_device, host_rollout, sets, step_arrays  # noqa: F401
 
 torch = pytest.importorskip("torch")
@@ -68,7 +68,8 @@ def test_captured_rollout_equals_host_on_tables(sets, name):
         g = env.capture(K, next_task_ids=nxt, final=True)
         for r in range(R):
             nxt.copy_(torch.from_numpy(ROT(n, I)(r)))
-            out = g.replay()
+            with no_host_waits():
+                out = g.replay()
             for k in range(K):
                 want = ref[r * K + k + 1]
                 got = step_arrays(rt.StepResult(**{f: getattr(out, f)[k] for f in FIELDS}))
@@ -105,20 +106,23 @@ def test_captured_rollout_equals_eager(name):
                 b.set_seed(4)
             if r == 3:
                 mask = torch.arange(n, device=dev) % 3 == 1
-                a.reset(mask)
-                b.reset(mask)
+                with no_host_waits():
+                    a.reset(mask)
+                    b.reset(mask)
             if r == 4:  # a replay on another stream
                 side.wait_stream(torch.cuda.current_stream(dev))
-                with torch.cuda.stream(side):
+                with torch.cuda.stream(side), no_host_waits():
                     out = g.replay()
                 torch.cuda.current_stream(dev).wait_stream(side)
             else:
-                out = g.replay()
+                with no_host_waits():
+                    out = g.replay()
             acts, res = [], []
-            for _ in range(K):
-                act = None if pol is None else pol(b)
+            for k in range(K):
+                with no_host_waits(first=r + k == 0):
+                    act = None if pol is None else pol(b)
+                    res.append(b.step(act, final=True))
                 acts.append(act)
-                res.append(b.step(act, final=True))
             expect_equal_results(out, res, (name, r))
             if pol is not None:
                 assert torch.equal(out.action, torch.stack(acts)), (name, r)
@@ -143,10 +147,11 @@ def test_torch_cuda_graph_around_env_calls():
     reward = r.reward
     done_b = torch.zeros(n, dtype=torch.bool, device=dev)
     for t in range(12):
-        g.replay()
-        b.reset(done_b)
-        q = b.step(b.random_actions(5))
-        done_b = q.terminated | q.truncated
+        with no_host_waits(first=t == 0):
+            g.replay()
+            b.reset(done_b)
+            q = b.step(b.random_actions(5))
+            done_b = q.terminated | q.truncated
         assert torch.equal(reward, q.reward) and torch.equal(done, done_b), t
         expect_equal_envs(a, b, t)
 
