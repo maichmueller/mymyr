@@ -37,7 +37,7 @@
 //   mymyr_expand_flat  (states, task_ids, live) -> succ [M, 2 RW], parent, schema, binding [M, L], goal [M], offsets
 //                      [N + 1], status [1], generated [1], derived [M, 2 D], succ_hash [M, 2], noop, index [M]: the
 //                      first M successors of the first live[0] states (live [0]: of every state) in canonical order.
-//                      succ, goal, derived, succ_hash, noop and index may have no elements: not wanted. offsets keep the
+//                      succ, goal, derived, succ_hash, noop and index may have no elements: not wanted. offsets keep
 //                      true counts, `generated` (int32) counts the successors before drop_noops. status (int32): bit 0
 //                      more than M of these, bit 1 an invalid state or task id. Rows past the total, and every row of
 //                      a call whose status says that it has none, are left unspecified (mymyr.rl.jax pads them). Its
@@ -1402,8 +1402,9 @@ ffi::ErrorOr<std::unique_ptr<State>> expand_instantiate(ffi::Dictionary attrs)
     auto state = std::make_unique<State>();
     state->entry = ffi_registry().find_as<Successors>(handle.value());
     if (!state->entry)
-        return ffi::Error::InvalidArgument("mymyr: no table is registered under handle " + std::to_string(handle.value()) +
-                                           " (it was collected; keep the table alive until its functions are compiled)");
+        return ffi::Error::InvalidArgument(
+            "mymyr: no table is registered under handle " + std::to_string(handle.value()) +
+            " (it was collected; keep the table alive until its functions are compiled)");
     state->options.canonical_order = canonical.value();
     state->options.witness_pruning = witness.value();
     state->options.drop_noops = drop.value();
@@ -1481,7 +1482,8 @@ FlatBufs flat_bufs(const Successors& e, const rl::ExpandOptions& options, const 
     x.schema = rows(result(2, "schema", ffi::DataType::S32, true), "schema", true).as<i32>();
     const View binding = rows(result(3, "binding", ffi::DataType::S32, false), "binding", true);
     if (binding.cols < e.suite->label_width())
-        fail("'binding' needs at least " + std::to_string(e.suite->label_width()) + " columns (the largest schema arity)");
+        fail("'binding' needs at least " + std::to_string(e.suite->label_width()) +
+             " columns (the largest schema arity)");
     f.L = x.label_width = static_cast<u32>(binding.cols);
     x.binding = binding.as<i32>();
     x.goal = rows(result(4, "goal", ffi::DataType::PRED, true), "goal", false).as<u8>();
@@ -1550,8 +1552,9 @@ ffi::Error expand_flat_cpu(CpuExpandState* state, ffi::Dictionary, ffi::Remainin
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_expand_flat_instantiate_cpu, expand_instantiate<CpuExpandState>,
                               ffi::Ffi::BindInstantiate().Attrs());
-XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_expand_flat_cpu, expand_flat_cpu,
-                              ffi::Ffi::Bind().Ctx<ffi::State<CpuExpandState>>().Attrs().RemainingArgs().RemainingRets());
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    mymyr_ffi_expand_flat_cpu, expand_flat_cpu,
+    ffi::Ffi::Bind().Ctx<ffi::State<CpuExpandState>>().Attrs().RemainingArgs().RemainingRets());
 
 #define MYMYR_VISIT_ARGS                                                                                                \
     .Arg<ffi::AnyBuffer>() .Arg<ffi::AnyBuffer>() .Arg<ffi::AnyBuffer>()
@@ -1883,6 +1886,9 @@ ffi::Error expand_cuda(cudaStream_t st, i32 ordinal, i64 handle, bool hashes, bo
 /// The bounded expansion of `f` on the expander's stream: nothing waits.
 void expand_flat_async(cuda::SuiteExpander& x, const FlatBufs& f, const rl::ExpandOptions& options)
 {
+    if (const std::string why = x.async_unsupported(f.N, options); !why.empty())
+        fail("expand_flat: the call was traced for the CPU and runs on CUDA, where it has to wait: " + why +
+             ". Trace it with device= the device it runs on, or without device");
     rl::Expansion out = f.out;
     x.expand_async(f.batch(), f.ids, out, reinterpret_cast<u32*>(f.status), options, f.live);
     const i32* counts = options.drop_noops ? x.generated_offsets() : out.offsets;
@@ -1945,8 +1951,8 @@ Successors::Expander sized_expander(const Successors::Device& d, const FlatBufs&
     return e;
 }
 
-ffi::Error expand_flat_cuda(cudaStream_t st, i32 ordinal, CudaExpandState* state, ffi::Dictionary, ffi::RemainingArgs ops,
-                            ffi::RemainingRets rets)
+ffi::Error expand_flat_cuda(cudaStream_t st, i32 ordinal, CudaExpandState* state, ffi::Dictionary,
+                            ffi::RemainingArgs ops, ffi::RemainingRets rets)
 {
     return guarded([&] {
         const cuda::CallScope scope("expand_flat");
@@ -2111,13 +2117,13 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_expand_flat_initialize_cuda, expand_flat
                                   .Attrs()
                                   .RemainingArgs()
                                   .RemainingRets());
-#define MYMYR_FLAT_BINDING                                                                                              \
-    ffi::Ffi::Bind()                                                                                                    \
-        .Ctx<ffi::PlatformStream<cudaStream_t>>()                                                                       \
-        .Ctx<ffi::DeviceOrdinal>()                                                                                      \
-        .Ctx<ffi::State<CudaExpandState>>()                                                                             \
-        .Attrs()                                                                                                        \
-        .RemainingArgs()                                                                                                \
+#define MYMYR_FLAT_BINDING                                                                                             \
+    ffi::Ffi::Bind()                                                                                                   \
+        .Ctx<ffi::PlatformStream<cudaStream_t>>()                                                                      \
+        .Ctx<ffi::DeviceOrdinal>()                                                                                     \
+        .Ctx<ffi::State<CudaExpandState>>()                                                                            \
+        .Attrs()                                                                                                       \
+        .RemainingArgs()                                                                                               \
         .RemainingRets()
 XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_expand_flat_cuda, expand_flat_cuda, MYMYR_FLAT_BINDING, MYMYR_CMD_BUFFER);
 XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_expand_flat_sync_cuda, expand_flat_sync_cuda, MYMYR_FLAT_BINDING);
@@ -2293,7 +2299,8 @@ void bind_rl_jax(nb::module_& parent)
 
     nb::class_<PyExpander>(m, "Expander",
                            "The successors of a TaskTable, a TaskSuite or a Task, registered for the XLA FFI target "
-                           "mymyr_expand_flat (mymyr.rl.jax.expand_flat keeps one per table): its calls carry `handle`.")
+                           "mymyr_expand_flat (mymyr.rl.jax.expand_flat keeps one per table): its calls carry "
+                           "`handle`.")
         .def("__init__", [](PyExpander* self, SuiteArg table) { new (self) PyExpander(std::move(table)); }, "table"_a)
         .def_prop_ro("handle", &PyExpander::handle, "The FFI attribute `handle` of this table's calls.")
         .def_prop_ro("words", [](const PyExpander& x) { return x.entry().suite->words(); }, "Atom words per state row.")

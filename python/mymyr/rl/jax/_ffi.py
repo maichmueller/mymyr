@@ -12,8 +12,9 @@ Command buffers: on CUDA, the environment targets are compatible with XLA's comm
 their initialize stage sizes the device environment's scratch for the call's rows before XLA runs or traces them. The
 general path's refresh and step synchronize on the successor count: states without the cache columns call the targets
 ``mymyr_env_refresh_sync`` / ``mymyr_env_step_sync`` (the same handlers without the trait; on the CPU the same as the
-others), which XLA runs outside command buffers. So does ``mymyr_expand_flat_sync``, the flat expansion of the tables and
-batches that the bounded ``mymyr_expand_flat`` cannot run without waiting (:func:`mymyr.rl.jax.expand_unsupported`).
+others), which XLA runs outside command buffers. So does ``mymyr_expand_flat_sync``, the flat expansion of the tables
+and batches that the bounded ``mymyr_expand_flat`` cannot run without waiting
+(:func:`mymyr.rl.jax.expand_unsupported`).
 """
 
 import threading
@@ -44,11 +45,12 @@ TARGETS = (
 
 _lock = threading.Lock()
 _done = False
+_cuda = False  # with the CUDA targets
 
 
 def register() -> None:
     """Registers the FFI targets with JAX (CPU, and CUDA in a CUDA build); idempotent and thread-safe."""
-    global _done
+    global _done, _cuda
     with _lock:
         if _done:
             return
@@ -58,8 +60,7 @@ def register() -> None:
                 "mymyr: this mymyr was built without the XLA FFI headers (jaxlib was not found when it was built); "
                 "rebuild it in an environment with jaxlib to use mymyr.rl.jax"
             )
-        platforms = {p.lower() for p in (d.platform for d in jax.devices())} | {"cpu"}
-        cuda = bool({"gpu", "cuda"} & platforms)
+        cuda = _has_cuda()
         for name, platform, registration in (*_rl_jax.ffi_types(), *_encoding_jax.ffi_types()):  # of stateful targets
             if platform.lower() != "cuda" or cuda:
                 jax.ffi.register_ffi_type(name, registration, platform=platform)
@@ -67,12 +68,26 @@ def register() -> None:
             if platform.lower() == "cuda" and not cuda:
                 continue  # JAX without a CUDA backend: the CPU targets only
             jax.ffi.register_ffi_target(name, stages, platform=platform, **_traits(cmd_buffer))
+            _cuda |= platform.lower() == "cuda"
         _done = True
 
 
 def registered() -> bool:
     """Whether :func:`register` has registered the FFI targets with JAX."""
     return _done
+
+
+def on_cuda() -> bool:
+    """Whether :func:`register` has registered CUDA targets: mymyr and JAX both have a CUDA backend."""
+    return _cuda
+
+
+def _has_cuda() -> bool:
+    """Whether JAX has a CUDA backend, its default one or not."""
+    try:
+        return bool(jax.devices("gpu"))
+    except RuntimeError:
+        return False
 
 
 def _traits(cmd_buffer: bool) -> dict:
@@ -222,7 +237,8 @@ def expand(handle: int, states, task_ids, k: int, label_width: int, derived_word
 
 def expand_flat(
     handle: int, states, task_ids, live, capacity: int, label_width: int, derived_words: int, *, rows: bool,
-    derived: bool, hashes: bool, noops: bool, canonical_order: bool, witness_pruning: bool, drop_noops: bool, waits: bool
+    derived: bool, hashes: bool, noops: bool, canonical_order: bool, witness_pruning: bool, drop_noops: bool,
+    waits: bool,
 ) -> tuple[Any, ...]:
     """The twelve results of mymyr_expand_flat for ``capacity`` rows (an array that is not wanted has none): succ,
     parent, schema, binding, goal, offsets, status, generated, derived, succ_hash, noop, index. Rows past the total are

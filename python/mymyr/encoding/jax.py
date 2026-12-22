@@ -1,7 +1,8 @@
 """Encoding rows inside JAX: :func:`encode` is ``FlatRelationEncoder.encode`` as the XLA FFI target
 ``mymyr_encode_flat``, so a jitted function (and ``lax.scan``, ``jax.vmap``) can encode states. The target runs the
-CPU encoder on the CPU and the device kernels on CUDA (on XLA's stream, with XLA's memory); both give the arrays of the
-encoder's capacity form bit for bit, and :class:`JaxFlatBatch` holds them with the names of ``FlatBatch``.
+CPU encoder on the CPU and the device kernels on CUDA (on XLA's stream, with XLA's memory), wherever the arrays of the
+call are; both give the arrays of the encoder's capacity form bit for bit, and :class:`JaxFlatBatch` holds them with the
+names of ``FlatBatch``.
 
 Rows are the u64 words of each state as JAX sees them without 64-bit types: uint32 ``[N, 2 W]`` (the low half first;
 ``task.encode(states)`` gives the uint64 words, which a NumPy view or ``mymyr.rl.jax.as_words`` turns into halves).
@@ -50,6 +51,7 @@ those sizes), and every other array is zero, on the CPU and on CUDA alike, as th
 
 from __future__ import annotations
 
+import functools
 import threading
 import weakref
 from typing import Any, Optional
@@ -780,6 +782,31 @@ def _scratch(reg: _Registration, handle: int, graphs: int, derived: bool) -> Opt
     return n
 
 
+@functools.partial(jax.jit, static_argnums=(0, 2, 3, 4), inline=True)
+def _target_call(target: str, rows: tuple, results: tuple, scratch: Optional[int], attributes: tuple) -> tuple:
+    """A call of an encoding target over the arrays ``rows``: its arrays, as ``results`` gives them ((shape, dtype)
+    each). On CUDA the target has one result more, its device scratch of ``scratch`` bytes (None: no CUDA backend).
+    An eager call is compiled as well (once for its shapes and attributes), since only a compiled call runs where its
+    arrays are: outside a trace, ``platform_dependent`` takes the platform of JAX's default device."""
+
+    def call(size: Optional[int], *arrays: Any) -> tuple:
+        shapes = [jax.ShapeDtypeStruct(shape, dtype) for shape, dtype in results]
+        if size is not None:
+            shapes.append(jax.ShapeDtypeStruct((size,), jnp.uint8))
+        # contiguous row-major buffers in and out (major-to-minor axis orders): the target reads every array at its
+        # extents
+        out = jax.ffi.ffi_call(
+            target, shapes, vmap_method="sequential", input_layouts=[tuple(range(a.ndim)) for a in arrays],
+            output_layouts=[tuple(range(len(s.shape))) for s in shapes],
+        )(*arrays, **{name: np.asarray(value, np.int64) if isinstance(value, tuple) else np.int64(value)
+                      for name, value in attributes})  # fmt: skip
+        return tuple(out[: len(results)])
+
+    if scratch is None:
+        return call(None, *rows)
+    return jax.lax.platform_dependent(*rows, cpu=functools.partial(call, None), cuda=functools.partial(call, scratch))
+
+
 def _call(handle: int, reg: _Registration, operands: tuple, graphs: int, entities: int, args: int, targets: int,
           history: int, threads: int) -> tuple[dict[str, Any], Any]:
     """One mymyr_encode_flat call: the stored arrays by name and the sizes."""
@@ -787,26 +814,13 @@ def _call(handle: int, reg: _Registration, operands: tuple, graphs: int, entitie
     # the sizes
     specs = reg.layout.specs(jnp, graphs, entities, args, targets, history)
     specs = {name: specs[name] for name in _ARRAYS}
-    results = [jax.ShapeDtypeStruct(shape, dtype) for shape, dtype in specs.values()]
-    results.append(jax.ShapeDtypeStruct((len(_SIZE_FIELDS), 2), jnp.uint32))
-
-    def call(rows: tuple, scratch: Optional[int]) -> tuple:
-        shapes = results if scratch is None else [*results, jax.ShapeDtypeStruct((scratch,), jnp.uint8)]
-        out = jax.ffi.ffi_call("mymyr_encode_flat", shapes, vmap_method="sequential")(
-            *rows, args=np.int64(args), entities=np.int64(entities), handle=np.int64(handle),
-            history=np.int64(history), targets=np.int64(targets), threads=np.int64(threads),
-        )  # fmt: skip
-        return tuple(out[: len(results)])
-
+    results = (*((tuple(shape), dtype) for shape, dtype in specs.values()), ((len(_SIZE_FIELDS), 2), jnp.uint32))
+    attributes = (("args", args), ("entities", entities), ("handle", handle), ("history", history),
+                  ("targets", targets), ("threads", threads))
     scratch = _scratch(reg, handle, graphs, operands[2].shape[0] != 0)
-    if scratch is None:
-        out = call(operands, None)
-    else:  # only a CUDA lowering carries the device scratch
-        out = jax.lax.platform_dependent(*operands, cpu=lambda *rows: call(rows, None),
-                                         cuda=lambda *rows: call(rows, scratch))
+    out = _target_call("mymyr_encode_flat", tuple(operands), results, scratch, attributes)
     arrays = {name: out[k] for k, name in enumerate(specs) if reg.layout.present(name)}
     return arrays, out[len(specs)]
-
 
 
 # ------------------------------------------------------------------------------------------------ the call signature
@@ -882,28 +896,12 @@ def _call_v2(handle: int, reg: _Registration, present: tuple, operands: list, gr
     """One mymyr_encode_flat_v2 call: the arrays by name and the size words."""
     v = reg.template.variant(present, "halves", "halves")
     values = reg.template.values(graphs, caps)
-    results = [jax.ShapeDtypeStruct(shape, _CALL_DTYPES[dtype])
-               for shape, (_, dtype, _) in zip(v.result_shapes(values), v.results, strict=True)]
-    attrs = dict(capacities=np.asarray(caps, np.int64), handle=np.int64(handle),
-                 present=np.asarray(present, np.int64), threads=np.int64(threads))
+    results = tuple((tuple(shape), _CALL_DTYPES[dtype])
+                    for shape, (_, dtype, _) in zip(v.result_shapes(values), v.results, strict=True))
+    attributes = (("capacities", tuple(caps)), ("handle", handle), ("present", tuple(present)), ("threads", threads))
     rows = tuple(operands)
-
-    def call(arrays: tuple, scratch: Optional[int]) -> tuple:
-        shapes = results if scratch is None else [*results, jax.ShapeDtypeStruct((scratch,), jnp.uint8)]
-        # contiguous row-major buffers in and out (major-to-minor axis orders): the target reads every array at its
-        # extents
-        out = jax.ffi.ffi_call(
-            "mymyr_encode_flat_v2", shapes, vmap_method="sequential",
-            input_layouts=[tuple(range(a.ndim)) for a in arrays],
-            output_layouts=[tuple(range(len(s.shape))) for s in shapes],
-        )(*arrays, **attrs)  # fmt: skip
-        return tuple(out[: len(results)])
-
     scratch = _call_scratch(reg, handle, present, tuple(tuple(int(d) for d in a.shape) for a in rows), caps)
-    if scratch is None:
-        out = call(rows, None)
-    else:  # only a CUDA lowering carries the device scratch
-        out = jax.lax.platform_dependent(*rows, cpu=lambda *a: call(a, None), cuda=lambda *a: call(a, scratch))
+    out = _target_call("mymyr_encode_flat_v2", rows, results, scratch, attributes)
     return dict(zip(v.names[:-1], out[:-1], strict=True)), out[-1]
 
 
@@ -941,8 +939,8 @@ def _encode_call(handle: int, reg: _Registration, states: Any, task_ids: Any, de
     kept = None
     if actions is not None:
         ids = None if task_ids is None else _task_ids(task_ids, graphs, reg.info["instances"])
-        actions, kept = _action_operands(encoder, reg, actions, rows, ids, live_count, None if caps is None else caps[0],
-                                         successors, expansion)
+        actions, kept = _action_operands(encoder, reg, actions, rows, ids, live_count,
+                                         None if caps is None else caps[0], successors, expansion)
     slots = _call.operands(encoder, rows, task_ids, derived=derived, goals=goals, subgoals=subgoals,
                            history=history, actions=actions, inputs=inputs, live=live)
     present = tuple(s is not None for s in slots)
@@ -1255,11 +1253,12 @@ def encode(
             raise _error(f"the encoder of handle {handle} was collected")
         given, kept = _action_operands(own, reg, actions, rows, ids, live_count, None if caps is None else caps[1],
                                        successors, expansion)
-        action_operands = tuple(none if a is None else a for a in (given.offsets, given.schema, given.binding, given.parent,
-                                                                   given.index, given.status))
+        action_operands = tuple(none if a is None else a for a in (given.offsets, given.schema, given.binding,
+                                                                   given.parent, given.index, given.status))
     operands = (rows, ids, derived_words, goal_pos, goal_neg, goal_derived_pos, goal_derived_neg, *layers, *steps[:6],
                 live_words, _constants(goals, "goals.constants", graphs, info["constant_width"]),
-                _constants(subgoals, "subgoals.constants", graphs, info["constant_width"]), *steps[6:], *action_operands)
+                _constants(subgoals, "subgoals.constants", graphs, info["constant_width"]), *steps[6:],
+                *action_operands)
     static = (
         tuple(n for n in _ARRAYS if reg.layout.present(n)),
         reg.layout.relations,

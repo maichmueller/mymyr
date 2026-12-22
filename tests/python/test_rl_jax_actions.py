@@ -309,6 +309,131 @@ def test_the_reasons_of_an_expansion_that_waits(sets, dev):  # noqa: F811
     np.testing.assert_array_equal(got.succ_hash[: int(want.total)], digests(want.succ_hash))
 
 
+def waiting_tables(sets):  # noqa: F811
+    """Tables whose expansions wait on CUDA, each with rows and task ids: a suite of several domains, several instances
+    with conditional effects, numeric state rows."""
+    suite = rl.TaskSuite([rl.TaskTable(sets["gripper"][:2]), rl.TaskTable(sets["blocks"][:2])])
+    rows = np.zeros((4, suite.words), np.uint64)
+    for r, t in enumerate((*sets["gripper"][:2], *sets["blocks"][:2])):
+        rows[r, : len(t.initial_state.words)] = t.initial_state.words
+    yield suite, rows, np.arange(4, dtype=np.int32)
+    adl = rl.TaskTable(sets["miconic-simpleadl"][:3])
+    yield adl, *mixed_batch(adl, sets["miconic-simpleadl"][:3], per=2)
+    task = numeric_task()
+    yield task, np.ascontiguousarray(np.asarray(task.encode([task.initial_state] * 2))), np.zeros(2, np.int32)
+
+
+@pytest.mark.parametrize("default", devices())
+@pytest.mark.parametrize("dev", devices())
+def test_an_expansion_that_waits_runs_where_its_states_are(sets, dev, default):  # noqa: F811
+    """JAX places a compiled function by its arguments, whatever its default device: the trace, which knows neither,
+    holds for both platforms."""
+    other = jax.devices("gpu" if default == "cuda" else default)[0]
+    for table, states, ids in waiting_tables(sets):
+        want = rl.expand(table, states, ids, goal=True, hashes=True)
+        total, x, i = int(want.total), put(halves(states), dev), put(ids, dev)
+        assert bool(rj.expand_unsupported(table, len(states), device=dev)) == (dev == "cuda")
+
+        def expand(s, t, n=None):
+            return rj.expand_flat(table, s, t, capacity=total + 3, hashes=True, live=n)
+
+        with jax.default_device(other):
+            live = put(np.int32(len(states)), dev)
+            own = halves(states)  # a constant of the function, which does not place it
+            calls = (jax.jit(expand)(x, i), expand(x, i), jax.jit(lambda n: expand(own, ids, n))(live),
+                     jax.jit(lambda n: expand(x, i, n))(live))
+        for got in calls:
+            assert next(iter(got.offsets.devices())) == next(iter(x.devices()))
+            assert int(got.status[0]) == 0
+            np.testing.assert_array_equal(got.offsets, want.offsets)
+            np.testing.assert_array_equal(got.schema[:total], want.schema)
+            np.testing.assert_array_equal(got.succ_hash[:total], digests(want.succ_hash))
+
+
+@pytest.mark.parametrize("default", devices())
+@pytest.mark.parametrize("dev", devices())
+def test_encoded_actions_whose_expansion_waits_run_where_their_states_are(sets, dev, default):  # noqa: F811
+    tasks = sets["miconic-simpleadl"][:3]
+    table = rl.TaskTable(tasks)
+    states, ids = mixed_batch(table, tasks, per=2)
+    encoder = encoding.FlatRelationEncoder(table, target_sources=("action",))
+    exact = encoder.encode(states, ids, actions=True)
+    caps = {"graphs": len(states), **capacities(exact)}
+    want = encoder.encode(states, ids, actions=True, capacities=caps)
+    x, i = put(halves(states), dev), put(ids, dev)
+    with jax.default_device(jax.devices("gpu" if default == "cuda" else default)[0]):
+        got = jax.jit(lambda s, t: ej.encode(encoder, s, t, actions=True, capacities=caps))(x, i)
+        assert next(iter(got.entity_ref.devices())) == next(iter(x.devices()))
+        same_batch(got, want)
+        same_batch(ej.encode(encoder, x, i, actions=True), exact, sizes=False)
+
+
+@pytest.mark.parametrize("default", devices())
+@pytest.mark.parametrize("dev", devices())
+@pytest.mark.parametrize("definition", [False, True])
+def test_an_encoding_runs_where_its_rows_are(definition, dev, default):
+    """Whatever JAX's default device: a call in a jitted function, an eager one and one mapped over batches."""
+    table, states, ids = rows_of("table", 8)
+    encoder = (definition_of(table, target_sources=SOURCES)[0] if definition else
+               encoding.FlatRelationEncoder(table, target_sources=SOURCES))
+    host = {"inputs": {"previous": states}} if definition else {}
+    exact = encoder.encode(states, ids, actions=True, **host)
+    caps = {"graphs": len(states), **capacities(exact)}
+    want = encoder.encode(states, ids, actions=True, capacities=caps, **host)
+    x, i = put(halves(states), dev), put(ids, dev)
+
+    def encode(s, t, **sizes):
+        inputs = {"inputs": {"previous": s}} if definition else {}
+        return ej.encode(encoder, s, t, actions=True, **inputs, **sizes)
+
+    with jax.default_device(jax.devices("gpu" if default == "cuda" else default)[0]):
+        for batch in (jax.jit(lambda s, t: encode(s, t, capacities=caps))(x, i), encode(x, i, capacities=caps)):
+            assert batch.entity_ref.devices() == x.devices()
+            same_batch(batch, want)
+        same_batch(encode(x, i), exact, sizes=False)
+        half = {**caps, "graphs": 4}
+        mapped = jax.vmap(lambda s, t: encode(s, t, capacities=half))(x.reshape(2, 4, -1), i.reshape(2, 4))
+        assert mapped.entity_ref.devices() == x.devices()
+        for k in range(2):
+            part = slice(4 * k, 4 * k + 4)
+            inputs = {"inputs": {"previous": states[part]}} if definition else {}
+            one = encoder.encode(states[part], ids[part], actions=True, capacities=half, **inputs)
+            same_batch(jax.tree_util.tree_map(lambda a: a[k], mapped), one)
+
+
+def test_a_trace_for_the_cpu_names_its_remedy_on_cuda(sets):  # noqa: F811
+    if "cuda" not in devices():
+        pytest.skip("no visible CUDA device for JAX")
+    for table, states, ids in waiting_tables(sets):
+        run = jax.jit(lambda s, t: rj.expand_flat(table, s, t, capacity=200, device="cpu"))
+        with pytest.raises(Exception, match="traced for the CPU and runs on CUDA, where it has to wait"):
+            jax.block_until_ready(run(put(halves(states), "cuda"), put(ids, "cuda")))
+
+
+def test_a_trace_for_the_cpu_asks_no_device():
+    """The device of an environment, or ``device="cpu"``, keeps the table off a CUDA device that JAX also has."""
+    from mymyr.rl.jax import _expand
+
+    table, states, ids = rows_of("table")
+    asked = []
+
+    class Asked:
+        def async_unsupported(self, rows, index, witness_pruning):
+            asked.append(index)
+            return "a reason"
+
+    x, i = put(halves(states), "cpu"), put(ids, "cpu")
+    rj.expand_flat(table, x, i, capacity=0)  # registers the targets
+    traced = []
+
+    def trace(device):
+        jax.make_jaxpr(lambda *a: traced.append(_expand._waits(Asked(), len(states), a, device, False)))(x, i)
+        return traced.pop()
+
+    assert not _expand._waits(Asked(), len(states), (x, i), None, False) and not trace("cpu") and not asked
+    assert trace(None) == ("cuda" in devices()) == bool(asked)
+
+
 def test_an_expander_serves_its_table_while_it_lives():
     import gc
 
@@ -892,6 +1017,46 @@ def test_environments_refuse_actions_they_cannot_observe(gripper):
     env = make(observation=encoder, obs_actions=True, obs_capacities={**OBS_CAPS, "successors": 1})
     _, obs = env.reset(jax.random.key(0), 3)
     assert obs.encoding.sizes["capacity_overflow"] and int(obs.actions.status[0]) == 1
+
+
+SECOND_BACKEND = """
+import sys
+import numpy as np
+import jax
+sys.path.insert(0, sys.argv[1])
+from conftest import text_task, walk
+from mymyr import encoding, rl
+import mymyr.encoding.jax as ej
+import mymyr.rl.jax as rj
+
+assert jax.default_backend() == "cpu"
+table = rl.TaskTable([text_task("gripper__prob05")])
+rows = np.ascontiguousarray(np.asarray(table.tasks[0].encode(walk(table.tasks[0], steps=6)))).view(np.uint32)
+encoder = encoding.FlatRelationEncoder(table, target_sources=("action",))
+caps = dict(graphs=len(rows), entities=1000, args=4000, targets=800)
+out = []
+for device in (jax.devices("gpu")[0], jax.devices("cpu")[0]):
+    states = jax.device_put(rows, device)
+    flat = jax.jit(lambda s: rj.expand_flat(table, s, capacity=300))(states)
+    batch = jax.jit(lambda s: ej.encode(encoder, s, actions=True, capacities=caps))(states)
+    assert flat.offsets.devices() == batch.entity_ref.devices() == {device}
+    out.append([np.asarray(a) for a in jax.tree_util.tree_leaves((flat, batch))])
+assert all(np.array_equal(a, b) for a, b in zip(*out, strict=True))
+print("ok")
+"""
+
+
+def test_a_cuda_backend_that_is_not_the_default_one_has_the_targets():
+    import os
+
+    from python_children import run_code
+
+    if "cuda" not in devices():
+        pytest.skip("no visible CUDA device for JAX")
+    run = run_code(SECOND_BACKEND, str(ROOT / "tests/python"), env=dict(os.environ, JAX_PLATFORMS="cpu,cuda"),
+                   timeout=None, capture_output=True, check=False)
+    assert run.returncode == 0, run.stdout[-2000:] + run.stderr[-4000:]
+    assert run.stdout.strip().endswith("ok")
 
 
 COMMAND_BUFFERS = """

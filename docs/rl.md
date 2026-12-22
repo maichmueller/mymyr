@@ -297,6 +297,9 @@ On a CUDA device an expansion waits for nothing and XLA may record it in its com
 the host: `expand_unsupported(table, N)` says why (numeric state rows, several instances with schemas that the CPU
 expands, a batch above one chunk of the device's scratch, a suite of several domains), and `""` where the call does not
 wait. An expansion with a reason runs all the same, as a call that reads the number of successors back every time.
+A trace does not know where JAX will run it, so it holds for the CPU and for CUDA, whatever JAX's default device is.
+Where JAX has a CUDA device, the trace uploads the table there to ask for the reason; `device="cpu"` leaves that out for
+a function that runs on the CPU only.
 
 ```python needs-jax
 import mymyr.rl.jax as rj

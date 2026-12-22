@@ -73,18 +73,27 @@ def _expander(table: Any) -> Any:
     return x
 
 
-def _device_of(states: Any, device: Any) -> jax.Device:
-    """The device a call runs on: ``device``, else that of concrete states, else JAX's default device."""
+def _device_of(device: Any) -> jax.Device:
+    """``device`` as in :class:`Env`, None for JAX's default device."""
     if device is not None:
         from ._env import _jax_device
 
         return _jax_device(device, False)
-    if isinstance(states, jax.Array) and not isinstance(states, jax.core.Tracer):
-        return next(iter(states.devices()))
     default = jax.config.jax_default_device
     if default is None or isinstance(default, str):
         return jax.local_devices(backend=default)[0]
     return default
+
+
+def _place_of(arrays: tuple) -> Optional[jax.Device]:
+    """The device a call over ``arrays`` runs on; None inside a trace, which cannot know it: JAX places a compiled
+    function by the arguments of its calls."""
+    if any(isinstance(a, jax.core.Tracer) for a in arrays):
+        return None
+    for a in arrays:
+        if a.committed:
+            return next(iter(a.devices()))
+    return _device_of(None)
 
 
 def _cuda_index(device: jax.Device) -> Optional[int]:
@@ -94,13 +103,28 @@ def _cuda_index(device: jax.Device) -> Optional[int]:
     return device.id if index is None else index
 
 
+def _waits(x: Any, rows: int, arrays: tuple, device: Any, witness_pruning: bool) -> bool:
+    """Whether a call over ``arrays`` takes the target that reads the number of successors back. Without ``device`` a
+    trace, which may run on either platform, answers for a CUDA device where the targets have one: the CPU runs both
+    targets alike."""
+    place = _place_of(arrays) if device is None else _device_of(device)
+    if place is None:
+        if not _ffi.on_cuda():
+            return False
+        place = _device_of(None)
+        if _cuda_index(place) is None:
+            place = jax.local_devices(backend="gpu")[0]
+    index = _cuda_index(place)
+    return index is not None and x.async_unsupported(rows, index, witness_pruning=bool(witness_pruning)) != ""
+
+
 def expand_unsupported(table: Any, rows: int, *, device: Any = None, witness_pruning: bool = False) -> str:
     """Why :func:`expand_flat` of ``rows`` states waits for the device: an empty string when it does not (always on the
     CPU). The reasons are those of ``cuda::DeviceExpander``: numeric state rows, several instances with schemas that
     need the CPU, a batch above one chunk of the device's scratch, a suite of several domains. ``device`` as in
     :class:`Env` (None: JAX's default device). An expansion with a reason still runs, as a call that reads the number
     of successors back: a jitted function that holds it waits in every call."""
-    index = _cuda_index(_device_of(None, device))
+    index = _cuda_index(_device_of(device))
     if index is None:
         return ""
     return _expander(table).async_unsupported(int(rows), index, witness_pruning=bool(witness_pruning))
@@ -131,7 +155,12 @@ def expand_flat(
     scalar): only the first ``live`` states are present. ``rows=False`` leaves ``succ`` and ``goal`` out (None): labels
     and digests alone. ``derived``, ``hashes``, ``noops``, ``drop_noops``, ``canonical_order`` and ``witness_pruning``
     are :func:`mymyr.rl.expand`'s; an environment's own order and pruning list its successors by action index.
-    ``capacity`` bounds the successors before ``drop_noops`` drops any."""
+    ``capacity`` bounds the successors before ``drop_noops`` drops any.
+
+    JAX places the call, by its arrays or by the arguments of the jitted function around it. A trace does not know
+    that place: it holds for the CPU and for CUDA, and where JAX has a CUDA device it uploads the table there to ask
+    whether the expansion waits. ``device`` (as in :class:`Env`) names the place. A trace with ``device='cpu'`` uploads
+    nothing and, if it runs on CUDA after all, raises an error where the expansion waits."""
     m = _capacity(capacity)
     if derived and not rows:
         raise ValueError("mymyr: derived outputs require successor rows")
@@ -153,12 +182,11 @@ def expand_flat(
         if ids.shape != (n,):
             raise ValueError(f"mymyr: task_ids must be [{n}], one per state, not {list(ids.shape)}")
     count = None if live is None else jnp.clip(jnp.asarray(live).reshape(()), 0, n).astype(jnp.int32)
-    index = _cuda_index(_device_of(states, device))
-    waits = index is not None and x.async_unsupported(n, index, witness_pruning=bool(witness_pruning)) != ""
+    present = jnp.zeros((0,), jnp.uint32) if count is None else count.astype(jnp.uint32).reshape(1)
     (succ, parent, schema, binding, goal, offsets, status, generated, der, digest, noop, at) = _ffi.expand_flat(
-        x.handle, states, ids, jnp.zeros((0,), jnp.uint32) if count is None else count.astype(jnp.uint32).reshape(1), m,
-        x.label_width, x.derived_words, rows=rows, derived=derived, hashes=hashes, noops=noops,
-        canonical_order=canonical_order, witness_pruning=witness_pruning, drop_noops=drop_noops, waits=waits,
+        x.handle, states, ids, present, m, x.label_width, x.derived_words, rows=rows, derived=derived, hashes=hashes,
+        noops=noops, canonical_order=canonical_order, witness_pruning=witness_pruning, drop_noops=drop_noops,
+        waits=_waits(x, n, (states, ids, present), device, witness_pruning),
     )
     if count is not None:
         offsets = offsets[jnp.minimum(jnp.arange(n + 1), count)]
@@ -214,11 +242,11 @@ def expand(
                             witness_pruning=witness_pruning, device=device), k)
 
 
-# ------------------------------------------------------------------------------------------------ the rows of an encoding
+# ---------------------------------------------------------------------------------------------- the rows of an encoding
 
 
 def _own_words(table: Any, states: Any, ids: Any) -> Any:
-    """Padded rows as an expansion takes them: as wide as the table's, with the words past each instance's width clear."""
+    """Padded rows as an expansion takes them: as wide as the table's, the words past each instance's width clear."""
     words, widths = table.words, table.instance_words
     missing = 2 * words - states.shape[1]
     if missing > 0:
@@ -262,7 +290,8 @@ def bounded_rows(encoder: Any, table: Any, states: Any, ids: Any, entities: int,
 
     flat = expand_flat(table, _own_words(table, states, ids), ids,
                        capacity=expansion_rows(encoder, entities, successors, drop_noops), live=live, rows=False,
-                       hashes=hashes, noops=noops, drop_noops=drop_noops, witness_pruning=witness_pruning, device=device)
+                       hashes=hashes, noops=noops, drop_noops=drop_noops, witness_pruning=witness_pruning,
+                       device=device)
     return _labels(flat, action_capacity(encoder, entities))
 
 
@@ -277,8 +306,8 @@ def exact_rows(table: Any, states: Any, ids: Any, held: int, **options: Any) -> 
         host_wait("encode without capacities", "the number of successors", flat.status)
         status, generated, total = int(flat.status[0]), int(flat.generated), int(flat.offsets[-1])
         if status & 2:
-            raise ValueError("mymyr: encoding: a row is invalid: a task id outside the table, or a state row that is not "
-                             "one of its instance")
+            raise ValueError("mymyr: encoding: a row is invalid: a task id outside the table, or a state row that is "
+                             "not one of its instance")
         if not status:
             return _labels(flat, room), total, room
         grown = rounded(generated)

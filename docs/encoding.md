@@ -2464,6 +2464,7 @@ assert np.array_equal(np.asarray(jax_batch.action_rows.schema)[found], host.acti
   taken as `encoder.encode` takes them.
   With `live=`, subgoal layers and history steps are read only for the live prefix on both platforms; their unused
   per-graph entries and variable output tails are zero.
+  A call runs where its arrays are, inside a jitted function and outside one, whatever JAX's default device is.
 - **Actions.** `actions=True` expands the rows and encodes their actions ([Expanding and encoding in one
   call](#expanding-and-encoding-in-one-call)), bounded by the entity capacity and the key `successors`; the batch keeps
   the labels as `batch.action_rows`, a `mymyr.rl.ActionRows` of JAX arrays. `actions=` also takes the rows of an
