@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from mymyr.rl._ops import host_array, require_memory
+
 if TYPE_CHECKING:
     from mymyr._core._datasets import KnowledgeBase, StateSpace
     from mymyr._typing import SupportsDLPack
@@ -70,9 +72,11 @@ def _on_device(value: Any) -> bool:
     return hasattr(value, "__dlpack_device__") and value.__dlpack_device__()[0] == 2
 
 
-def _device_array(value: Any, device: Any, dtype: Any = None) -> Any:
+def _device_array(value: Any, name: str, device: Any, dtype: Any = None) -> Any:
+    """``value`` (the argument ``name``) as a torch tensor on ``device`` (None: on its own)."""
     import torch
 
+    require_memory(value, name)
     if isinstance(value, np.ndarray) and any(stride < 0 for stride in value.strides):
         value = value.copy(order="C")
     if hasattr(value, "__dlpack__") and not isinstance(value, torch.Tensor):
@@ -85,11 +89,11 @@ def _words(values: Any, what: str) -> Any:
     if _on_device(values):
         import torch
 
-        array = _device_array(values, None)
+        array = _device_array(values, what, None)
         if array.ndim != 2 or array.dtype not in (torch.uint64, torch.int64):
             raise ValueError(f"mymyr: datasets: StateRows takes {what} as a 64-bit word array [N, W]")
         return array.contiguous().view(torch.int64)
-    array = np.asarray(values)
+    array = host_array(values, what)
     if array.ndim != 2 or array.dtype not in (np.uint64, np.int64):
         raise ValueError(f"mymyr: datasets: StateRows takes {what} as a 64-bit word array [N, W]")
     return np.ascontiguousarray(array).view(np.uint64)
@@ -131,11 +135,12 @@ class StateRows:
             self._init_device(task_ids, labels, goals)
             return
         self.task_ids = (
-            np.zeros(n, np.int32) if task_ids is None else np.ascontiguousarray(np.asarray(task_ids, dtype=np.int32))
+            np.zeros(n, np.int32) if task_ids is None
+            else np.ascontiguousarray(host_array(task_ids, "task_ids", np.int32))
         )
         if self.task_ids.shape != (n,):
             raise ValueError(f"mymyr: datasets: {self.task_ids.shape} task ids for {n} rows")
-        self.labels = {name: np.asarray(values) for name, values in (labels or {}).items()}
+        self.labels = {name: host_array(values, f"labels.{name}") for name, values in (labels or {}).items()}
         for name, values in self.labels.items():
             if len(values) != n:
                 raise ValueError(f"mymyr: datasets: label '{name}' has {len(values)} entries for {n} rows")
@@ -151,16 +156,17 @@ class StateRows:
 
         n, device = len(self.rows), self.rows.device
         self.task_ids = (torch.zeros(n, dtype=torch.int32, device=device) if task_ids is None
-                         else _device_array(task_ids, device, torch.int32).contiguous())
+                         else _device_array(task_ids, "task_ids", device, torch.int32).contiguous())
         if self.task_ids.shape != (n,):
             raise ValueError(f"mymyr: datasets: {self.task_ids.shape} task ids for {n} rows")
-        self.labels = {name: _device_array(values, device) for name, values in (labels or {}).items()}
+        self.labels = {name: _device_array(values, f"labels.{name}", device)
+                       for name, values in (labels or {}).items()}
         for name, values in self.labels.items():
             if values.ndim == 0 or len(values) != n:
                 raise ValueError(f"mymyr: datasets: label '{name}' must have {n} entries")
         self.goals = None
         if goals is not None:
-            positive, negative = (_words(_device_array(g, device), "goals") for g in goals)
+            positive, negative = (_words(_device_array(g, "goals", device), "goals") for g in goals)
             if positive.shape != negative.shape or len(positive) != n:
                 raise ValueError("mymyr: datasets: goals must be two arrays [N, W] of goal masks, one row per state row")
             self.goals = (positive, negative)
@@ -185,11 +191,11 @@ class StateRows:
             import torch
 
             rows = _words(arrays["state_words"], "rows")
-            picked = slice(None) if ids is None else _device_array(ids, rows.device, torch.int64)
+            picked = slice(None) if ids is None else _device_array(ids, "ids", rows.device, torch.int64)
             selected = rows[picked]
             return cls(selected, torch.full((len(selected),), task_id, dtype=torch.int32, device=rows.device),
-                       labels={name: _device_array(arrays[name], rows.device)[picked] for name in labels})
-        picked = np.arange(len(arrays["state_words"])) if ids is None else np.asarray(ids, dtype=np.int64)
+                       labels={name: _device_array(arrays[name], name, rows.device)[picked] for name in labels})
+        picked = np.arange(len(arrays["state_words"])) if ids is None else host_array(ids, "ids", np.int64)
         rows = np.asarray(arrays["state_words"])[picked]
         return cls(
             rows,
@@ -289,9 +295,9 @@ class StateRows:
         if _on_device(self.rows):
             import torch
 
-            picked = _device_array(indices, self.rows.device, torch.int64)
+            picked = _device_array(indices, "indices", self.rows.device, torch.int64)
         else:
-            picked = np.asarray(indices, dtype=np.int64)
+            picked = host_array(indices, "indices", np.int64)
         return StateRows(
             self.rows[picked],
             self.task_ids[picked],
@@ -324,7 +330,7 @@ def _pack(
         import torch
 
         rows = torch.stack(list(map(_ROW, items)))
-        task_ids = torch.stack([_device_array(i.task_id, rows.device, torch.int32) for i in items])
+        task_ids = torch.stack([_device_array(i.task_id, "task_ids", rows.device, torch.int32) for i in items])
         labels = {name: torch.stack([i.labels[name] for i in items]) for name in items[0].labels}
         pairs = list(map(_GOAL, items))
         if any(g is None for g in pairs) and not all(g is None for g in pairs):

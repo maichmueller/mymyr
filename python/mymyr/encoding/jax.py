@@ -57,6 +57,7 @@ from mymyr._core._encoding import definition_index
 from mymyr.encoding import _device
 from mymyr.encoding._literals import GoalMasks, LayerMasks
 from mymyr.encoding._suite import SuiteEncoder
+from mymyr.rl._ops import host_array
 from mymyr.rl.jax import _ffi
 
 __all__ = ["JaxFlatBatch", "encode", "register", "registered", "unregister"]
@@ -483,7 +484,7 @@ def _halves(x: Any, name: str, one_row: bool) -> Any:
         elif x.dtype != jnp.uint32:
             raise _error(f"'{name}' must hold uint32 or int32 halves or uint64 or int64 words, not {x.dtype}")
     else:
-        a = np.asarray(x)
+        a = host_array(x, name)
         if a.dtype in (np.uint64, np.int64):
             a = np.ascontiguousarray(a).view(np.uint32)
         elif a.dtype in (np.uint32, np.int32):
@@ -516,7 +517,7 @@ def _task_ids(task_ids: Any, graphs: int, instances: int) -> Any:
             elif _outside_int32(np.asarray(task_ids)):
                 raise ValueError("mymyr: 'task_ids' has a value that int32 cannot hold")
     else:
-        a = np.asarray(task_ids)
+        a = host_array(task_ids, "task_ids")
         if a.size and not np.issubdtype(a.dtype, np.integer):
             raise _error(f"task_ids must be integers, not {a.dtype}")
         if _outside_int32(a):
@@ -558,7 +559,7 @@ def _constants(masks: Any, name: str, graphs: int, width: int) -> Any:
             raise _error(f"'{name}' must be int32, not {constants.dtype}")
         c = constants
     else:
-        a = np.asarray(constants)
+        a = host_array(constants, name)
         if a.dtype != np.int32:
             raise _error(f"'{name}' must be int32, not {a.dtype}")
         c = jnp.asarray(a)
@@ -583,7 +584,7 @@ def _layer_halves(x: Any, name: str) -> Any:
         elif x.dtype != jnp.uint32:
             raise _error(f"'{name}' must hold uint32 or int32 halves or uint64 or int64 words, not {x.dtype}")
     else:
-        a = np.asarray(x)
+        a = host_array(x, name)
         if a.dtype in (np.uint64, np.int64, np.uint32, np.int32):
             a = np.ascontiguousarray(a).view(np.uint32)
         else:
@@ -638,7 +639,7 @@ def _ints(x: Any, name: str, shape: tuple[int, ...]) -> tuple[Any, Optional[Any]
                 raise refuse()
         t = x.astype(jnp.int32)
     else:
-        a = np.asarray(x)
+        a = host_array(x, name)
         if a.size and not np.issubdtype(a.dtype, np.integer):
             raise _error(f"'{name}' must be integers, not {a.dtype}")
         if _outside_int32(a):
@@ -833,7 +834,7 @@ def _call_words(x: Any, name: str) -> Any:
         if x.dtype != jnp.uint32:
             raise _error(f"'{name}' must hold uint32 or int32 halves or uint64 or int64 words, not {x.dtype}")
         return x
-    a = np.asarray(x)
+    a = host_array(x, name)
     if a.dtype in (np.uint64, np.int64):
         a = np.ascontiguousarray(a).view(np.uint32)
     elif a.dtype in (np.uint32, np.int32):
@@ -856,7 +857,7 @@ def _call_ints(x: Any, name: str) -> Any:
             if _outside_int32(np.asarray(x)):
                 raise ValueError(f"mymyr: '{name}' has a value that int32 cannot hold")
         return x.astype(jnp.int32)
-    a = np.asarray(x)
+    a = host_array(x, name)
     if a.size and not np.issubdtype(a.dtype, np.integer):
         raise _error(f"'{name}' must be integers, not {a.dtype}")
     if _outside_int32(a):

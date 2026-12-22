@@ -945,6 +945,7 @@ class _Rows:
         it)."""
         if constants is None:
             return [0] * 4
+        require_memory(constants, name)
         if isinstance(constants, torch.Tensor):
             c = constants
         elif hasattr(constants, "__cuda_array_interface__") or (

@@ -13,20 +13,24 @@ from typing import Any
 import numpy as np
 
 from mymyr._core._rl import TaskSuite
+from mymyr.rl._ops import host_array, require_memory
 
 __all__ = ["SuiteIwBatch", "batched_iw1", "generate_state_spaces", "multi_iw", "state_spaces"]
 
 
 def _host_ints(ids: Any) -> np.ndarray:
     """Task ids as host int64 (sequences, NumPy, torch and JAX arrays on any device)."""
+    require_memory(ids, "task_ids")
     torch = sys.modules.get("torch")
     if torch is not None and isinstance(ids, torch.Tensor):
-        ids = ids.detach().cpu().numpy()
-    return np.asarray(ids).astype(np.int64, copy=False).reshape(-1)
+        ids = ids.detach().cpu()
+    return host_array(ids, "task_ids").astype(np.int64, copy=False).reshape(-1)
 
 
-def _take(rows: Any, idx: np.ndarray, cols: int | None) -> Any:
-    """rows[idx] (and its first `cols` 64-bit words) in the rows' framework and on their device."""
+def _take(rows: Any, idx: np.ndarray, cols: int | None, name: str) -> Any:
+    """rows[idx] (and its first `cols` 64-bit words) in the rows' framework and on their device; `name` is the
+    argument that holds them."""
+    require_memory(rows, name)
     torch = sys.modules.get("torch")
     if torch is not None and isinstance(rows, torch.Tensor):
         out = rows[torch.as_tensor(idx, device=rows.device)]
@@ -72,7 +76,7 @@ class _Split:
 def _starts_of(starts: Any, idx: np.ndarray, cols: int | None) -> Any:
     if isinstance(starts, (list, tuple)):
         return [starts[i] for i in idx]
-    return _take(starts, idx, cols)
+    return _take(starts, idx, cols, "starts")
 
 
 def _rows(starts: Any) -> int:

@@ -19,6 +19,7 @@ import numpy as np
 import torch
 
 from mymyr._core import _rl_torch
+from mymyr.rl._ops import host_array, require_memory
 
 __all__ = ["PURPOSE_HER", "PURPOSE_POLICY", "PURPOSE_SUCCESSOR", "block", "philox", "successor_indices"]
 
@@ -32,8 +33,9 @@ _INTEGERS = (torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8, tor
 ArrayLike = Union[torch.Tensor, np.ndarray, int]
 
 
-def _numpy(x: ArrayLike) -> np.ndarray:
-    return x.detach().cpu().numpy() if isinstance(x, torch.Tensor) else np.asarray(x)
+def _numpy(x: ArrayLike, name: str) -> np.ndarray:
+    require_memory(x, name)
+    return host_array(x.detach().cpu() if isinstance(x, torch.Tensor) else x, name)
 
 
 def _host(a: np.ndarray, dtype: np.dtype, n: int) -> np.ndarray:
@@ -45,8 +47,7 @@ def _host(a: np.ndarray, dtype: np.dtype, n: int) -> np.ndarray:
 def philox(counters: ArrayLike, seed: int) -> torch.Tensor:
     """Philox-4x32-10 blocks: counters [n, 4] uint32 under the key (seed low, seed high) -> [n, 4] (as int64 values
     in [0, 2^32)), equal to cuRAND's ``curand_Philox4x32_10``."""
-    c = counters.detach().cpu().numpy() if isinstance(counters, torch.Tensor) else np.asarray(counters)
-    c = np.ascontiguousarray(c.astype(np.uint32)).reshape(-1, 4)
+    c = np.ascontiguousarray(_numpy(counters, "counters").astype(np.uint32)).reshape(-1, 4)
     return torch.from_numpy(np.asarray(_rl_torch.philox(c, int(seed))).astype(np.int64))
 
 
@@ -93,7 +94,7 @@ def block(seed: Union[int, torch.Tensor], env: torch.Tensor, draw: torch.Tensor,
 def successor_indices(seed: int, envs: ArrayLike, draws: ArrayLike, counts: ArrayLike) -> torch.Tensor:
     """The random policy's choice for env ids ``envs``, draw counters ``draws`` and successor counts ``counts``
     (broadcast from scalars): a uniform index in [0, count), -1 where count is 0. Returns int64 [n] on the CPU."""
-    arrays = [_numpy(x) for x in (envs, draws, counts)]
+    arrays = [_numpy(x, name) for x, name in ((envs, "envs"), (draws, "draws"), (counts, "counts"))]
     n = max(a.size for a in arrays)
     e = _host(arrays[0], np.int64, n)
     d = _host(arrays[1], np.int64, n)

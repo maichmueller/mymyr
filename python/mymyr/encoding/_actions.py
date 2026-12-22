@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from mymyr.rl._ops import host_array, require_memory
+
 if TYPE_CHECKING:
     from mymyr._typing import DeviceActionRows, SupportsDLPack
     from mymyr.encoding import DeviceFlatBatch, FlatBatch
@@ -17,16 +19,17 @@ __all__ = ["action_entities", "action_entities_of", "action_indices", "action_ro
 _ACTION_ROLE = 4
 
 
-def _ints(values: object) -> np.ndarray:
+def _ints(values: object, name: str) -> np.ndarray:
     """`values` as a flat int64 host array: an array that speaks DLPack (NumPy, torch and JAX arrays on the CPU,
     mymyr.DLArray) is read in place, anything else (a sequence of ints) through NumPy. CUDA arrays are copied to the
-    host before reading their values."""
+    host before reading their values. A tensor without memory raises TypeError (`name`: the argument)."""
     if hasattr(values, "__dlpack_device__") and values.__dlpack_device__()[0] == 2:
         import torch
-        values = torch.from_dlpack(values).cpu().numpy()
-    if not isinstance(values, np.ndarray) and hasattr(values, "__dlpack__"):
+        require_memory(values, name)
+        values = torch.from_dlpack(values).cpu()
+    elif not hasattr(values, "__array__") and hasattr(values, "__dlpack__"):
         values = np.from_dlpack(values)
-    return np.asarray(values).astype(np.int64, copy=False).reshape(-1)
+    return host_array(values, name).astype(np.int64, copy=False).reshape(-1)
 
 
 def _columns(batch: FlatBatch | DeviceFlatBatch) -> Mapping[str, np.ndarray]:
@@ -48,7 +51,7 @@ def action_entities(batch: FlatBatch | DeviceFlatBatch) -> np.ndarray:
 
 
 def _graphs_of(columns: Mapping[str, np.ndarray], entities: np.ndarray) -> np.ndarray:
-    offsets = _ints(columns["entity_offsets"])
+    offsets = _ints(columns["entity_offsets"], "entity_offsets")
     if len(entities) and (entities.min() < 0 or entities.max() >= offsets[-1]):
         bad = int(entities[(entities < 0) | (entities >= offsets[-1])][0])
         raise ValueError(f"mymyr: encoding: entity {bad} is outside the batch's {int(offsets[-1])} entities")
@@ -60,7 +63,7 @@ def _chosen(batch: FlatBatch | DeviceFlatBatch, columns: Mapping[str, np.ndarray
     roles = columns["entity_role"]
     if entities is None:
         return np.flatnonzero(roles == _ACTION_ROLE)
-    chosen = _ints(entities)
+    chosen = _ints(entities, "entities")
     _graphs_of(columns, chosen)  # the range check
     wrong = chosen[roles[chosen] != _ACTION_ROLE]
     if len(wrong):
@@ -115,7 +118,7 @@ def action_rows(batch: FlatBatch | DeviceFlatBatch, actions: Expansion | DeviceA
     row for the entity. Raises ``ValueError`` for an id outside the batch, for one that is not an action entity, for an
     expansion with fewer states than the batch has graphs, and for an entity whose action the expansion does not have.
     """
-    offsets = _ints(actions.offsets)
+    offsets = _ints(actions.offsets, "actions.offsets")
     if len(offsets) - 1 < batch.num_graphs:
         raise ValueError(
             f"mymyr: encoding: the expansion has {len(offsets) - 1} states, the batch {batch.num_graphs} graphs"
@@ -136,7 +139,7 @@ def action_rows(batch: FlatBatch | DeviceFlatBatch, actions: Expansion | DeviceA
                              "expansion that dropped no-op rows needs that expansion's index)")
         return offsets[graphs] + refs
     total = int(offsets[-1])
-    index = _ints(index)[:total]
+    index = _ints(index, "actions.index")[:total]
     key = (np.repeat(np.arange(len(offsets) - 1, dtype=np.int64), np.diff(offsets)) << 32) | index
     want = (graphs << 32) | refs
     rows = np.minimum(np.searchsorted(key, want), max(total - 1, 0))
@@ -169,20 +172,20 @@ def action_entities_of(batch: FlatBatch | DeviceFlatBatch, indices: Any, graphs:
     shape = tuple(np.from_dlpack(indices).shape) if not hasattr(indices, "shape") else tuple(indices.shape)
     if len(shape) not in (1, 2):
         raise ValueError("mymyr: encoding: indices must be [N] or [N, K]")
-    values = _ints(indices)
+    values = _ints(indices, "indices")
     rows = shape[0]
-    owner = np.arange(rows, dtype=np.int64) if graphs is None else _ints(graphs)
+    owner = np.arange(rows, dtype=np.int64) if graphs is None else _ints(graphs, "graphs")
     if len(owner) != rows:
         raise ValueError(f"mymyr: encoding: graphs has {len(owner)} entries, indices {rows} rows")
     if batch.implicit_entities:
         return np.full(shape, -1, np.int64)
     columns = _columns(batch)
-    offsets = _ints(columns["entity_offsets"])
+    offsets = _ints(columns["entity_offsets"], "entity_offsets")
     roles = np.asarray(columns["entity_role"])
     entities = np.arange(len(roles), dtype=np.int64)
+    refs = _ints(columns["entity_ref"], "entity_ref")
     keys = np.where(roles == _ACTION_ROLE,
-                    ((np.searchsorted(offsets, entities, side="right") - 1) << 32) | _ints(columns["entity_ref"]),
-                    np.iinfo(np.int64).max)
+                    ((np.searchsorted(offsets, entities, side="right") - 1) << 32) | refs, np.iinfo(np.int64).max)
     order = np.argsort(keys, kind="stable")
     sorted_keys = keys[order]
     graph = np.repeat(owner, values.size // rows if rows else 0)

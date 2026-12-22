@@ -11,6 +11,7 @@ import numpy as np
 
 from mymyr.encoding import _device as d
 from mymyr.encoding._device_actions import action_states, bounded_actions
+from mymyr.rl._ops import require_memory
 
 _metadata: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _lock = threading.Lock()
@@ -50,6 +51,7 @@ def _input(value: Any, idx: Any, count: int, keep: list) -> Any:
             return taken
         # the constant literals of the rows (GoalMasks, LayerMasks), on the rows' device
         torch = d._torch()
+        require_memory(constants, "constants")
         c = constants if isinstance(constants, torch.Tensor) else torch.as_tensor(np.asarray(constants))
         c = c.to(idx.device)
         out = d._ConstantMasks(taken)

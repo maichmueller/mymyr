@@ -85,6 +85,15 @@ def require_memory(x: Any, name: str) -> None:
                         "torch.ops.mymyr)")
 
 
+def host_array(x: Any, name: str, dtype: Any = None) -> np.ndarray:
+    """``np.asarray(x, dtype)`` of an array in host memory (of any framework) or a sequence; TypeError for a tensor
+    without memory, whose elements NumPy would read all the same (one without elements is an empty array)."""
+    require_memory(x, name)
+    if is_fake(x) and x.is_cpu:  # without elements: torch has no NumPy form of it
+        x = np.empty(tuple(x.shape), str(x.dtype).removeprefix("torch."))
+    return np.asarray(x, dtype)
+
+
 def tensor_view(x: Any) -> Any:
     """A torch tensor in host or CUDA memory as a ``mymyr._typing.TensorView`` for the native helpers (everything else
     as it is, for the DLPack import, which reports what it does not support): its data pointer, DLPack dtype, device

@@ -179,7 +179,7 @@ from mymyr.rl._inputs import (
     bytes_per_env,
 )
 from mymyr.rl._ops import HerBatch, her_relabel, novelty_update, prefix_masks, schema_masks, visited_mask
-from mymyr.rl._ops import require_memory as _require_memory
+from mymyr.rl._ops import host_array as _host_array
 from mymyr.rl._sampling import InstanceSampler
 from mymyr.rl._segments import (
     PaddedSegments,
@@ -345,8 +345,7 @@ def decode(table: TableLike, rows: Any, task_ids: Optional[Any] = None) -> list:
         return (table.task if isinstance(table, TaskHandle) else table).decode(rows)
     if not isinstance(table, (TaskSuite, TaskTable)):
         raise TypeError(f"mymyr: expected a TaskSuite, a TaskTable or a Task, not {type(table).__name__}")
-    _require_memory(rows, "rows")
-    words = np.asarray(rows)
+    words = _host_array(rows, "rows")
     halves = words.dtype in (np.uint32, np.int32)
     if words.ndim != 2 or not (halves or words.dtype in (np.uint64, np.int64)) or (halves and words.shape[1] % 2):
         raise ValueError("mymyr: rows must hold 64-bit words [N, W + NN] or 32-bit halves [N, 2 (W + NN)]")
@@ -356,7 +355,7 @@ def decode(table: TableLike, rows: Any, task_ids: Optional[Any] = None) -> list:
             raise ValueError("mymyr: task_ids are needed for a table of several instances")
         ids = np.zeros(len(words), np.int64)
     else:
-        ids = np.asarray(task_ids, np.int64)
+        ids = _host_array(task_ids, "task_ids", np.int64)
         if ids.shape != (len(words),):
             raise ValueError(f"mymyr: task_ids must have one entry per row ({len(words)})")
         if ((ids < 0) | (ids >= len(table))).any():

@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 
 import mymyr
-from mymyr import encoding, rl, search
+from mymyr import datasets, encoding, rl, search
 from conftest import text_task
 from test_rl_table import gpu_device
 
@@ -35,11 +35,22 @@ def case():
     at = previous.facts("at", arity=2)
     spec.relation("before", each=at, slots=at.objects)
     goals = [words(m) for m in rl.goal_masks(task, np.zeros(1, np.int32))]
+    rows, ids = words(task.encode([task.initial_state] * N)), torch.zeros(N, dtype=torch.int32)
+    encoder, actions = encoding.FlatRelationEncoder(task), rl.expand(table, rows)
+    static = next(str(atom) for atom in task.formalism.static_init)
     return SimpleNamespace(
-        task=task, table=table, rows=words(task.encode([task.initial_state] * N)), pos=goals[0], neg=goals[1],
-        ids=torch.zeros(N, dtype=torch.int32), encoder=encoding.FlatRelationEncoder(task),
-        custom=encoding.FlatRelationEncoder(task, spec=spec),
+        task=task, table=table, previous=previous, rows=rows, pos=goals[0], neg=goals[1], ids=ids, encoder=encoder,
+        custom=encoding.FlatRelationEncoder(task, spec=spec), suite=encoding.SuiteEncoder(table),
+        custom_suite=encoding.SuiteEncoder(table, spec=spec), actions=actions,
+        batch=encoder.encode(rows, actions=actions), data=datasets.StateRows(rows, ids),
+        literals=torch.from_numpy(encoding.goal_masks(task, [[static]] * N, fixed="encode").constants),
         pool=rl.CpuEnvPool(table, N, threads=1, sampler=None, autoreset=False))
+
+
+def row_goals(rows, constants, unsatisfiable=None):
+    """Row goals without fluent literals, with their constant literals."""
+    none = torch.zeros_like(rows)
+    return encoding.GoalMasks(none, none, None, None, unsatisfiable, constants=constants)
 
 
 def whole(x):
@@ -60,6 +71,15 @@ def functional(x):
     return torch._to_functional_tensor(x)
 
 
+def action_ids(c):
+    """An action entity of each graph of the batch."""
+    return torch.from_numpy(encoding.action_entities_of(c.batch, np.zeros(N, np.int64)))
+
+
+def rng():
+    return pytest.importorskip("mymyr.rl.torch.rng")
+
+
 # Each reads one array through `f`, which makes it a tensor without memory: (c, f) -> the result.
 CALLS = {
     "goal_test": lambda c, f: rl.goal_test(f(c.rows), c.pos, c.neg),
@@ -77,19 +97,50 @@ CALLS = {
                                                              torch.zeros((N, 0), dtype=torch.int32), 0),
     "is_applicable": lambda c, f: rl.is_applicable(c.table, c.rows, c.ids, f(torch.zeros((N, 3), dtype=torch.int32))),
     "rl.decode": lambda c, f: rl.decode(c.table, f(c.rows)),
+    "rl.decode task_ids": lambda c, f: rl.decode(c.table, c.rows, f(c.ids)),
     "Task.decode": lambda c, f: c.task.decode(f(c.rows)),
     "hash_rows": lambda c, f: mymyr.hash_rows(f(c.rows)),
     "horizon": lambda c, f: encoding.horizon(c.task, f(c.rows)),
     "encode": lambda c, f: c.encoder.encode(f(c.rows)),
     "encode task_ids": lambda c, f: c.encoder.encode(c.rows, f(c.ids)),
     "encode goals": lambda c, f: c.encoder.encode(c.rows, goals=(c.pos, f(c.neg))),
+    "encode goal constants": lambda c, f: c.encoder.encode(c.rows, goals=row_goals(c.rows, f(c.literals))),
     "encode inputs": lambda c, f: c.custom.encode(c.rows, inputs={"previous": f(c.rows)}),
+    "suite": lambda c, f: c.suite.encode(f(c.rows), c.ids),
+    "suite task_ids": lambda c, f: c.suite.encode(c.rows, f(c.ids)),
+    "suite goals": lambda c, f: c.suite.encode(c.rows, c.ids, goals=(c.rows, f(c.rows))),
+    "suite goal constants": lambda c, f: c.suite.encode(c.rows, c.ids, goals=row_goals(c.rows, f(c.literals))),
+    "suite unsatisfiable": lambda c, f: c.suite.encode(
+        c.rows, c.ids, goals=row_goals(c.rows, c.literals, f(torch.zeros(N, dtype=torch.bool)))),
+    "suite inputs": lambda c, f: c.custom_suite.encode(c.rows, c.ids, inputs={"previous": f(c.rows)}),
+    "action_entities_of": lambda c, f: encoding.action_entities_of(c.batch, f(c.ids)),
+    "action_entities_of graphs": lambda c, f: encoding.action_entities_of(c.batch, c.ids, f(torch.arange(N))),
+    "action_rows entities": lambda c, f: encoding.action_rows(c.batch, c.actions, f(action_ids(c))),
+    "action_indices entities": lambda c, f: encoding.action_indices(c.batch, f(action_ids(c))),
+    "StateRows": lambda c, f: datasets.StateRows(f(c.rows)),
+    "StateRows task_ids": lambda c, f: datasets.StateRows(c.rows, f(c.ids)),
+    "StateRows labels": lambda c, f: datasets.StateRows(c.rows, c.ids, labels={"cost": f(c.ids)}),
+    "StateRows goals": lambda c, f: datasets.StateRows(c.rows, c.ids, goals=(c.rows, f(c.rows))),
+    "StateRows.take": lambda c, f: c.data.take(f(c.ids)),
+    "rng.philox": lambda c, f: rng().philox(f(torch.zeros((2, 4), dtype=torch.int64)), 1),
+    "rng.successor_indices": lambda c, f: rng().successor_indices(1, f(c.ids), c.ids, c.ids + 3),
     "literal_slots": lambda c, f: encoding.literal_slots(c.table, f(c.ids), torch.zeros((N, 2), dtype=torch.int32)),
     "stream": lambda c, f: c.encoder.stream().append(f(c.rows)),
     "schema_masks": lambda c, f: rl.schema_masks(
         SimpleNamespace(offsets=torch.arange(N + 1, dtype=torch.int32), parent=c.ids, schema=f(c.ids), binding=None),
         num_schemas=3),
-    "CpuEnvPool.step": lambda c, f: c.pool.step(f(c.ids)),
+    "prefix_masks": lambda c, f: rl.prefix_masks(
+        SimpleNamespace(offsets=torch.arange(N + 1, dtype=torch.int32), parent=c.ids, schema=c.ids,
+                        binding=torch.zeros((N, 3), dtype=torch.int32)), f(c.ids), None, 0, num_objects=7),
+    "match_first": lambda c, f: rl.match_first(f(c.rows), None, rl.lifted_goal_templates(c.task)),
+    "novelty_update": lambda c, f: rl.novelty_update(torch.zeros_like(c.rows), f(c.rows)),
+    "her_relabel": lambda c, f: rl.her_relabel(f(c.rows.view(2, 3, -1)), torch.zeros((2, 3), dtype=torch.bool), k=2,
+                                               seed=0),
+    "InstanceSampler weights": lambda c, f: rl.InstanceSampler(N, f(torch.ones(N, dtype=torch.float64))),
+    "HostInputs.arrays": lambda c, f: rl.HostInputs(
+        {c.previous: rl.PreviousObservation()}, num_envs=N, words=c.table.words, label_width=3, autoreset=True,
+        encoders=[c.custom]).arrays(f(torch.arange(N))),
+    "CpuEnvPool.step": lambda c, f: c.pool.step(f(torch.arange(N))),
     "Python heuristic": lambda c, f: search.astar(
         c.task, heuristic=SimpleNamespace(evaluate_batch=lambda batch: f(torch.zeros(len(batch))))),
 }
@@ -100,6 +151,78 @@ CALLS = {
 def test_a_tensor_without_memory_is_refused(case, make, call):
     with pytest.raises(TypeError, match=MESSAGE):
         CALLS[call](case, make)
+
+
+# The same for the arrays that mymyr.encoding.jax.encode takes from host memory: (its module, c, f) -> the result.
+JAX_CALLS = {
+    "states": lambda ej, c, f: ej.encode(c.encoder, f(c.rows)),
+    "task_ids": lambda ej, c, f: ej.encode(c.encoder, c.rows, f(c.ids)),
+    "goals": lambda ej, c, f: ej.encode(c.encoder, c.rows, goals=(c.rows, f(c.rows))),
+    "goal constants": lambda ej, c, f: ej.encode(c.encoder, c.rows, goals=row_goals(c.rows, f(c.literals))),
+    "inputs": lambda ej, c, f: ej.encode(c.custom, c.rows, inputs={"previous": f(c.rows)}),
+}
+
+
+@pytest.mark.parametrize("call", JAX_CALLS)
+@pytest.mark.parametrize("make", [whole, sliced, functional], ids=lambda f: f.__name__)
+def test_jax_refuses_a_tensor_without_memory(case, make, call):
+    pytest.importorskip("jax")
+    if not mymyr._core._rl_jax.has_ffi():
+        pytest.skip("mymyr was built without the XLA FFI headers")
+    import mymyr.encoding.jax as ej
+
+    JAX_CALLS[call](ej, case, lambda x: x.numpy())
+    with pytest.raises(TypeError, match=MESSAGE):
+        JAX_CALLS[call](ej, case, make)
+
+
+@pytest.mark.parametrize("call", CALLS)
+def test_the_same_calls_read_a_tensor_with_memory(case, call):
+    CALLS[call](case, lambda x: x)
+
+
+def zeros(*shape, dtype=torch.float32):
+    return torch.zeros(shape, dtype=dtype)
+
+
+OFFSETS = torch.arange(0, 2 * N + 1, 2, dtype=torch.int32)
+
+# The helpers that are made of torch operations, and the one that calls its op: (c, x) -> the result, of tensors given
+# through `x`.
+TRACED = {
+    "object_offsets": lambda c, x: rl.object_offsets(c.table, x(c.ids)),
+    "task_domains": lambda c, x: rl.task_domains(c.table, x(c.ids)),
+    "popcount": lambda c, x: rl.popcount(x(c.rows)),
+    "gae": lambda c, x: rl.gae(x(zeros(3, N)), x(zeros(3, N)), x(zeros(3, N, dtype=torch.bool)),
+                               x(zeros(3, N, dtype=torch.bool)), x(zeros(3, N)), gamma=0.9, lam=0.9),
+    "visited_mask": lambda c, x: rl.visited_mask(x(zeros(N, 8, dtype=torch.int64)), x(c.ids),
+                                                 x(zeros(9, dtype=torch.int64)), x(zeros(9, dtype=torch.int32))),
+    "segment_max": lambda c, x: rl.segment_max(x(zeros(2 * N)), x(OFFSETS)),
+    "segment_logsumexp": lambda c, x: rl.segment_logsumexp(x(zeros(2 * N)), x(OFFSETS)),
+    "segment_log_softmax": lambda c, x: rl.segment_log_softmax(x(zeros(2 * N)), x(OFFSETS)),
+    "segment_entropy": lambda c, x: rl.segment_entropy(x(zeros(2 * N)), x(OFFSETS)),
+    "segment_argmax": lambda c, x: rl.segment_argmax(x(zeros(2 * N)), x(OFFSETS)),
+    "segment_topk": lambda c, x: rl.segment_topk(x(zeros(2 * N)), x(OFFSETS), 2),
+    "segment_take": lambda c, x: rl.segment_take(x(zeros(2 * N)), x(OFFSETS), x(zeros(N, dtype=torch.int64))),
+    "segment_pad": lambda c, x: rl.segment_pad(x(OFFSETS), 3),
+    "segment_sample": lambda c, x: rl.segment_sample(x(zeros(2 * N)), x(OFFSETS), seed=0, env_ids=x(torch.arange(N)),
+                                                     draws=x(torch.arange(N))),
+}
+
+
+@pytest.mark.parametrize("call", TRACED)
+def test_the_helpers_made_of_operations_trace(case, call):
+    from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
+
+    def tensors(result):
+        return result if isinstance(result, tuple) else (result,)
+
+    want = tensors(TRACED[call](case, lambda x: x))
+    mode = FakeTensorMode()
+    with mode:
+        got = tensors(TRACED[call](case, mode.from_tensor))
+    assert all(isinstance(t, FakeTensor) for t in got)
+    assert [(t.dtype, t.shape) for t in got] == [(t.dtype, t.shape) for t in want]
 
 
 @pytest.mark.parametrize("make", [whole, functional], ids=lambda f: f.__name__)
@@ -115,6 +238,17 @@ def test_without_elements_it_is_an_empty_array(case, make):
     assert c.task.decode(none) == []
     assert c.encoder.encode(none, no_ids, goals=(none, none)).num_graphs == 0
     assert c.custom.encode(none, inputs={"previous": none}).num_graphs == 0
+    assert rl.decode(c.table, none, no_ids) == []
+    assert len(datasets.StateRows(none, no_ids)) == len(c.data.take(no_ids)) == 0
+    assert len(encoding.action_rows(c.batch, c.actions, no_ids)) == 0
+    assert rng().successor_indices(1, no_ids, no_ids, no_ids).shape == (0,)
+    assert sum(b.num_graphs for b in c.suite.encode(none, no_ids, goals=(none, none)).batches.values()) == 0
+
+
+def expansion(c, rows, status):
+    """The columns of a device expansion of the rows with the given status word."""
+    out = rl.expand(c.table, rows)
+    return SimpleNamespace(schema=out.schema, binding=out.binding, offsets=out.offsets, status=status)
 
 
 # Each reads one CUDA array through `whole`: (c, f, device rows, device ids) -> the result.
@@ -125,9 +259,17 @@ CUDA_CALLS = {
     "encode": lambda c, f, rows, ids: c.encoder.encode(f(rows)),
     "encode task_ids": lambda c, f, rows, ids: c.encoder.encode(rows, f(ids)),
     "encode goals": lambda c, f, rows, ids: c.encoder.encode(rows, goals=(rows[:1], f(rows[:1]))),
+    "encode goal constants": lambda c, f, rows, ids: c.encoder.encode(
+        rows, goals=row_goals(rows, f(c.literals.to(rows.device)))),
+    "encode actions.status": lambda c, f, rows, ids: c.encoder.encode(
+        rows, actions=expansion(c, rows, f(torch.zeros(1, dtype=torch.int64, device=rows.device)))),
     "encode transitions": lambda c, f, rows, ids: encoding.FlatTransitionEncoder(c.task).encode(f(rows)),
-    "suite": lambda c, f, rows, ids: encoding.SuiteEncoder(c.table).encode(f(rows), ids),
-    "suite task_ids": lambda c, f, rows, ids: encoding.SuiteEncoder(c.table).encode(rows, f(ids)),
+    "suite": lambda c, f, rows, ids: c.suite.encode(f(rows), ids),
+    "suite task_ids": lambda c, f, rows, ids: c.suite.encode(rows, f(ids)),
+    "suite goal constants": lambda c, f, rows, ids: c.suite.encode(
+        rows, ids, goals=row_goals(rows, f(c.literals.to(rows.device)))),
+    "StateRows": lambda c, f, rows, ids: datasets.StateRows(f(rows)),
+    "StateRows task_ids": lambda c, f, rows, ids: datasets.StateRows(rows, f(ids)),
     "encode inputs": lambda c, f, rows, ids: c.custom.encode(rows, inputs={"previous": f(rows)}),
     "horizon": lambda c, f, rows, ids: encoding.horizon(c.task, f(rows)),
     "literal_slots": lambda c, f, rows, ids: encoding.literal_slots(
@@ -138,5 +280,6 @@ CUDA_CALLS = {
 @pytest.mark.parametrize("call", CUDA_CALLS)
 def test_a_cuda_tensor_without_memory_is_refused(case, call):
     device = gpu_device()
+    CUDA_CALLS[call](case, lambda x: x, case.rows.to(device), case.ids.to(device))
     with pytest.raises(TypeError, match=MESSAGE):
         CUDA_CALLS[call](case, whole, case.rows.to(device), case.ids.to(device))

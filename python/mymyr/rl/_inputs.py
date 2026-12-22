@@ -23,6 +23,8 @@ from typing import Any, NamedTuple, Optional
 
 import numpy as np
 
+from mymyr.rl._ops import host_array
+
 __all__ = [
     "Attachment",
     "ExternalInput",
@@ -565,7 +567,7 @@ class HostInputs:
 
     def arrays(self, env_ids: Any = None) -> dict[str, Any]:
         """The inputs of the current observations of ``env_ids`` (None: every environment, in env order)."""
-        rows = np.arange(self.num_envs) if env_ids is None else np.asarray(env_ids, np.int64)
+        rows = np.arange(self.num_envs) if env_ids is None else host_array(env_ids, "env_ids", np.int64)
         out: dict[str, Any] = {}
         for a in self.attachments:
             if isinstance(a.provider, PreviousObservation):

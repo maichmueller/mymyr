@@ -5,6 +5,8 @@ from typing import Any, Optional, Sequence
 
 import numpy as np
 
+from mymyr.rl._ops import host_array
+
 __all__ = ["InstanceSampler"]
 
 
@@ -27,7 +29,7 @@ class InstanceSampler:
         self._indices = np.empty(0, np.int32)
         self._thresholds = np.empty(0, np.uint32)
         if weights is not None:
-            values = np.asarray(weights, np.float64)
+            values = host_array(weights, "weights", np.float64)
             if values.shape != (self.num_instances,):
                 raise ValueError("mymyr: sampling weights need one value per instance")
             if not np.isfinite(values).all() or (values < 0).any() or not (values > 0).any():
