@@ -72,7 +72,7 @@ def bounded_actions(encoder: Any, states: Any, ids: Any, capacity: int, *, succe
                     witness_pruning: bool = False) -> Any:
     """Expand labels into caller-sized device arrays, retaining the backend's overflow and invalid-input flags.
 
-    ``capacity`` bounds the encoded actions (the entity capacity of the encoding): the arrays have
+    ``capacity`` bounds the encoded actions (``actions_bound`` of the encoding's capacities): the arrays have
     ``action_capacity(encoder, capacity)`` rows, as many as those can stand for. ``successors`` bounds the successors
     before ``drop_noops`` drops the no-op rows (default: the rows of the arrays), so that the arrays bound the kept rows
     only. Status bit 0 reports more successors than ``successors`` or more kept rows than the arrays have, bit 1 an
@@ -144,12 +144,15 @@ def bounded_actions(encoder: Any, states: Any, ids: Any, capacity: int, *, succe
 
 def actions_bound(encoder: Any, capacities: Any) -> int:
     """The most encoded actions that a batch of these capacities holds: an entity each, or, for actions without nodes,
-    an argument each and one for each graph and action relation without arguments."""
+    the arguments over those of the narrowest action relation, and one for each graph and action relation without
+    arguments (``nullary='omit'`` leaves its tuples out of the encoding, not out of the expansion)."""
     nodes = encoder.options["nodes"]
     if nodes is None or "action" in nodes:
-        return int(capacities["entities"])
-    without = {r for r in encoder.schema_relations if r >= 0 and encoder.relation_arities[r] == 0}
-    return min(0x7fffffff, int(capacities["args"]) + int(capacities["graphs"]) * len(without))
+        return int(capacities.get("entities", 0))
+    arities = [encoder.relation_arities[r] if r >= 0 else 0 for r in set(encoder.schema_relations)]
+    narrowest = min((arity for arity in arities if arity), default=0)
+    return min(0x7fffffff, (int(capacities.get("args", 0)) // narrowest if narrowest else 0)
+               + int(capacities["graphs"]) * arities.count(0))
 
 
 def action_capacity(encoder: Any, actions: int) -> int:

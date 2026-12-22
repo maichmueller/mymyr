@@ -1198,11 +1198,12 @@ encoder on the CPU, with the same arrays bit for bit as `encoder.encode` of thos
   `BatchedEnv(..., obs_actions=True)` adds them from the expansion of the observed states: on the CPU, and on a device
   with or without `obs_capacities`. Exact device expansion waits for its total, and the encoding waits for its
   sizes. Capacity observations allocate bounded action buffers and keep the total and status on the device; they
-  wait for nothing and capture with the step. The buffers have the rows that the entity capacity's action entities
-  can stand for (`entities` times the largest number of schemas that share an action relation): they bound the kept
-  rows. `obs_capacities["successors"]` bounds the successors before `obs_drop_noops` drops the no-op rows (default:
-  the same rows), so with the drop set it to the most successors an observed state batch has; it is at most
-  2**31 - 1, and with the drop a device holds that many working rows of about `38 + 8 * label_width` bytes each.
+  wait for nothing and capture with the step. The buffers have the rows that the most actions of the batch can stand
+  for (`entities` action entities, or for actions without nodes as many as `args` has arguments for, times the largest
+  number of schemas that share an action relation): they bound the kept rows. `obs_capacities["successors"]` bounds
+  the successors before `obs_drop_noops` drops the no-op rows (default: the same rows), so with the drop set it to the
+  most successors an observed state batch has; it is at most 2**31 - 1, and with the drop a device holds that many
+  working rows of about `38 + 8 * label_width` bytes each.
   More kept rows or more successors is an overflow, and the CPU environment reports it as a device does, for the same
   capacities: the capacity overflow flag, every output array and the batch's sizes zero (the encoding does not run).
   This requires a table whose expansion runs asynchronously on the device; tables needing host expansion are rejected

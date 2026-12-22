@@ -691,8 +691,9 @@ has no expansion labels or offsets.
 
 `encoder.encode(states, task_ids, actions=True)` takes host rows (words, or the `State`s that `encode` takes, those of a
 lazy task included) and CUDA rows. An exact call sizes the expansion and the encoding by the rows. With `capacities`
-both are bounded: the kept action rows by the rows that `entities` action entities can stand for (`entities` times the
-largest number of schemas that share an action relation), the successors before `drop_noops` drops the no-op ones by the
+both are bounded: the kept action rows by the rows that the most actions of the batch can stand for (`entities` action
+entities, or for [actions without nodes](#nodes-and-targets) as many as `args` has arguments for, times the largest
+number of schemas that share an action relation), the successors before `drop_noops` drops the no-op ones by the
 optional key `successors` (default: the same rows). A batch whose expansion exceeds them has
 `sizes['capacity_overflow']` and is all zero, on the CPU exactly when on a device. `SuiteEncoder.encode(...,
 actions=True)` does the same per domain, and `EncodingCollate(encoder, actions=True, capacities=...)` for the rows of a
@@ -1579,8 +1580,8 @@ The result, a `CapacityBounds`, is a dict of the keys that `capacities` take (`g
 `targets`, `history`, `numeric`, `static_instances` and `static_args` where the schema has them), so it goes directly
 into `encode(..., capacities=...)` and `BatchedEnv(..., obs_capacities=...)`; with `drop_noops` it also has the
 `successors` that `obs_capacities` takes for `obs_drop_noops=True` (without the drop the kept rows are all the
-successors, which the entity capacity bounds already). `relation_tuples` holds the tuples of each relation by name, in
-catalog order, `exact` and `relation_exact` tell which bounds some batch reaches and which are upper bounds:
+successors, which the most actions of the batch bound already). `relation_tuples` holds the tuples of each relation by
+name, in catalog order, `exact` and `relation_exact` tell which bounds some batch reaches and which are upper bounds:
 
 | Bound | Per graph | Kind |
 |---|---|---|
@@ -2085,7 +2086,7 @@ assert not fixed.sizes["overflow"]                       # explicitly reads devi
 
 | Output or input | Torch device path | JAX FFI, CPU and CUDA |
 |---|---|---|
-| Relations, goals, derived atoms, subgoal layers, targets | Yes | Yes |
+| Relations, goals, derived atoms, subgoal layers, [nodes and targets](#nodes-and-targets) by part | Yes | Yes |
 | History steps: literals, actions (`history_actions`), order (`history_order`) | Yes, also in device rows streams and collation | Yes |
 | Graph/relation layouts, int32/int64 indices, omitted counts/entities | Yes | Yes; int64 needs `jax_enable_x64` |
 | Numeric relations and values | Yes | Numeric tables refused |
@@ -2237,17 +2238,17 @@ The expansion rows of an observation come from `torch.ops.mymyr.bounded_actions`
 registered encoder's task into arrays of fixed shape, without a host wait and without the `cudagraph_unsafe` tag:
 
 ```text
-torch.ops.mymyr.bounded_actions(encoder, states, task_ids, entities, successors=None, drop_noops=False,
+torch.ops.mymyr.bounded_actions(encoder, states, task_ids, actions, successors=None, drop_noops=False,
                                 witness_pruning=False)
     -> (labels, binding, offsets, succ_hash, noop, status)
 ```
 
-With `M` the rows that `entities` action entities can stand for (the entity capacity times the largest number of
-schemas that share an action relation), `labels` is int32 `[2, M]` (parent and schema; `[3, M]` with the canonical
-index as its third row with `drop_noops`), `binding` int32 `[M, label_width]`, `offsets` int32 `[N + 1]`,
-`succ_hash` int64 `[M]`, `noop` bool `[M]` and `status` int32 `[1]` (bit 0: more kept rows than `M` or more
-successors before the drop than `successors`, which defaults to `M`; bit 1: an invalid row). Every output is
-contiguous and zero past `offsets[N]`. Pass the rows to `encode_flat` as `action_parent`, `action_schema`,
+With `M` the rows that `actions` encoded actions can stand for (their number times the largest number of schemas that
+share an action relation; the entity capacity bounds the actions with nodes), `labels` is int32 `[2, M]` (parent and
+schema; `[3, M]` with the canonical index as its third row with `drop_noops`), `binding` int32 `[M, label_width]`,
+`offsets` int32 `[N + 1]`, `succ_hash` int64 `[M]`, `noop` bool `[M]` and `status` int32 `[1]` (bit 0: more kept rows
+than `M` or more successors before the drop than `successors`, which defaults to `M`; bit 1: an invalid row). Every
+output is contiguous and zero past `offsets[N]`. Pass the rows to `encode_flat` as `action_parent`, `action_schema`,
 `action_binding`, `action_offsets`, `action_index` and `action_status`.
 
 #### The call of a relation definition
@@ -2421,12 +2422,11 @@ captured after warm-up. `actions=True` uses bounded device expansion, with `drop
 `encode`; supplied per-domain expansions require exact calls. Automatic actions require an asynchronous expansion
 backend for every domain, on both exact and capacity calls. Their expansions contain labels, parents, offsets and status
 with `succ=None`; successor states are not
-allocated. The device live-row count bounds action expansion: staged padding contributes no successors or
-overflow. Raw expansion status is preserved for the live rows. A domain's entity capacity bounds its kept action rows
-(`entities` times the largest number of schemas that share an action relation); the optional key `successors` bounds
-the successors before `drop_noops=True` drops the no-op rows (default: the same rows). Host capacity calls with
-`actions=True` apply the same bounds, so a batch overflows (`capacity_overflow`, all arrays zero) on the CPU exactly
-when it does on a device.
+allocated. The device live-row count bounds action expansion: staged padding contributes no successors or overflow.
+Raw expansion status is preserved for the live rows. The most actions of a domain's batch bound its kept action rows
+as in `encode`; the optional key `successors` bounds the successors before `drop_noops=True` drops the no-op rows
+(default: the same rows). Host capacity calls with `actions=True` apply the same bounds, so a batch overflows
+(`capacity_overflow`, all arrays zero) on the CPU exactly when it does on a device.
 Device suites accept Simple output as well as relations, but refuse horizon and transition schemas; encode those
 with a separate view per domain.
 A suite of a relation definition (`SuiteEncoder(suite, spec=spec)`, the definition bound to every domain) takes its

@@ -39,9 +39,9 @@ per-env counters, as uint32 bits).
   derived, succ_hash, noop, index, status). ``capacity=None`` sizes the outputs by the data: the row count M is an unbacked symbolic
   size under ``torch.compile``; a capacity gives static shapes (rows past it are dropped, rows past the total are
   padding: succ 0, parent / schema / binding -1, goal False; offsets keep the true counts).
-- ``mymyr::bounded_actions(encoder, states, task_ids, entities, successors=None, drop_noops=False)``: the label-only
-  expansion of a ``register``-ed encoder's task whose rows the action entities of an encoding with the entity
-  capacity ``entities`` stand for, with successor digests and no-op flags: (labels, binding, offsets, succ_hash, noop,
+- ``mymyr::bounded_actions(encoder, states, task_ids, actions, successors=None, drop_noops=False)``: the label-only
+  expansion of a ``register``-ed encoder's task whose rows at most ``actions`` encoded actions stand for (the entity
+  capacity of the encoding, for actions with nodes), with successor digests and no-op flags: (labels, binding, offsets, succ_hash, noop,
   status), the rows of ``labels`` parent, schema and, with ``drop_noops``, index. Static shapes, zero past the kept
   rows; ``successors`` bounds the successors before ``drop_noops`` drops the no-op rows. It waits for nothing, so it
   captures (no ``cudagraph_unsafe`` tag).
@@ -911,16 +911,17 @@ def _(table, states, task_ids, k, witness_pruning=False, derived=False, rows=Tru
 
 @_op("mymyr::bounded_actions", mutates_args=())
 def bounded_actions(
-    encoder: int, states: Tensor, task_ids: Optional[Tensor], entities: int, successors: Optional[int] = None,
+    encoder: int, states: Tensor, task_ids: Optional[Tensor], actions: int, successors: Optional[int] = None,
     drop_noops: bool = False, witness_pruning: bool = False,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
-    """The expansion rows that the action entities of an encoding of ``states`` [N, W] (device rows) by the
+    """The expansion rows that the actions of an encoding of ``states`` [N, W] (device rows) by the
     :func:`register`-ed ``FlatRelationEncoder`` ``encoder`` stand for, labels only: ``labels`` int32 [2, M] (parent
     and schema; [3, M] with index as the third row with ``drop_noops``), binding [M, label_width], offsets [N + 1],
     succ_hash (int64 [M]), noop (bool [M]) and the int32 status [1].
 
-    The row arrays have the rows that ``entities`` action entities can stand for (the entity capacity times the
-    largest number of schemas that share an action relation) and are zero past the kept rows (unlike
+    The row arrays have the rows that ``actions`` encoded actions can stand for (their number times the largest number
+    of schemas that share an action relation; an action with a node is an entity, so the entity capacity bounds them,
+    and one without a node has the arguments of its tuple) and are zero past the kept rows (unlike
     ``expand_flat``'s padding, so that the rows past them index nothing out of range). ``successors`` bounds
     the successors before ``drop_noops`` drops the no-op rows (default: the rows of the arrays). Status bit 0 reports
     more successors than that or more kept rows than the arrays have, bit 1 an invalid row; pass the arrays and the
@@ -930,17 +931,17 @@ def bounded_actions(
     on the capture stream first)."""
     from mymyr.encoding._device_actions import bounded_actions as bounded
 
-    x = bounded(lookup(encoder), states, task_ids, entities, successors=successors, hashes=True, noops=True,
+    x = bounded(lookup(encoder), states, task_ids, actions, successors=successors, hashes=True, noops=True,
                 drop_noops=drop_noops, witness_pruning=witness_pruning)
     return x.labels, x.binding, x.offsets, x.succ_hash, x.noop, x.status
 
 
 @bounded_actions.register_fake
-def _(encoder, states, task_ids, entities, successors=None, drop_noops=False, witness_pruning=False):
+def _(encoder, states, task_ids, actions, successors=None, drop_noops=False, witness_pruning=False):
     from mymyr.encoding._device_actions import action_capacity, table_of
 
     enc = lookup(encoder)
-    rows = action_capacity(enc, entities)
+    rows = action_capacity(enc, actions)
     i32 = dict(dtype=torch.int32)
     return (states.new_empty((3 if drop_noops else 2, rows), **i32),
             states.new_empty((rows, table_of(enc).label_width), **i32), states.new_empty(states.shape[0] + 1, **i32),
@@ -1022,8 +1023,9 @@ def encode_flat(
     graph, and keep the encoder registered and input owners alive while the graph can replay. Scratch belongs to
     torch's allocator and needs no reservation. Horizon schemas take node/edge arrays, or parent ``states`` with
     ``action_succ`` and expansion labels to build depth-one transitions; ``derived`` is per node for a horizon schema.
-    ``expand_actions=True`` expands observation actions into buffers bounded by the entity capacity and the schema
-    multiplicity, with device overflow status; it requires asynchronous expansion. It takes no explicit action or
+    ``expand_actions=True`` expands observation actions into buffers bounded by the actions that the capacities hold
+    (an entity each, or for actions without nodes their arguments) and the schema multiplicity, with device overflow
+    status; it requires asynchronous expansion. It takes no explicit action or
     horizon arrays. Explicit expansion rows (``action_schema``, ``action_binding``, ``action_offsets``, optionally
     ``action_parent``) may carry ``action_index``, each row's position in its state's full canonical successor order
     (``mymyr::expand_flat``'s ``index`` with ``drop_noops``: the ``entity_ref`` of its action entity), and
@@ -1060,8 +1062,9 @@ def encode_flat(
                                       action_index, action_status, node_offsets, edge_offsets, edge_src, edge_dst,
                                       edge_schema, edge_binding)):
             raise ValueError("mymyr: encoding: expand_actions takes no explicit action or horizon arrays")
-        from mymyr.encoding._device_actions import bounded_actions
-        actions = bounded_actions(enc, states, task_ids, entities)
+        from mymyr.encoding._device_actions import actions_bound, bounded_actions
+        actions = bounded_actions(enc, states, task_ids,
+                                  actions_bound(enc, {"graphs": graphs, "entities": entities, "args": args}))
     if any(a is not None for a in (action_schema, action_binding, action_offsets, action_parent, action_succ,
                                    action_index, action_status)):
         if any(a is None for a in (action_schema, action_binding, action_offsets)):

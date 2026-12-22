@@ -188,8 +188,9 @@ class BatchedEnv:
     ``obs_drop_noops=True`` leaves out the actions whose successor equals the state (unless every successor of the
     state is one): their action entities are absent, the others keep their successor index as
     ``entity_ref``, so ``mymyr.encoding.action_indices`` still gives the actions the environment takes. With
-    capacities the entity capacity bounds the kept action rows (``entities`` times the largest number of schemas that
-    share an action relation), and ``obs_capacities['successors']`` the successors before the drop (default: the same
+    capacities the most actions of the batch bound the kept action rows (``entities`` action entities, or for actions
+    without nodes as many as ``args`` has arguments for, times the largest number of schemas that share an action
+    relation), and ``obs_capacities['successors']`` the successors before the drop (default: the same
     rows; with ``obs_drop_noops`` set it to the most successors the observed states have); more of either is an
     overflow, reported alike on the CPU and on a device. Over a suite an observation is a :class:`SuiteObservation`:
     one batch per domain and each row's index in its batch.

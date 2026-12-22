@@ -33,8 +33,9 @@ class ActionRows(NamedTuple):
 
     ``offsets`` has N + 1 entries (N the environments; over a suite the entries past a domain batch's graphs repeat
     its total), on the CPU and on a device alike. With ``obs_capacities`` the row arrays have, on the CPU and on a
-    device alike, the rows that the entity capacity's action entities can stand for (``entities`` times the largest
-    number of schemas that share an action relation), every array zero past ``offsets[-1]``; ``status`` bit 0 reports
+    device alike, the rows that the most actions of the batch can stand for (``entities`` action entities, or for
+    actions without nodes as many as ``args`` has arguments for, times the largest number of schemas that share an
+    action relation), every array zero past ``offsets[-1]``; ``status`` bit 0 reports
     more kept rows than that or more successors before the drop than ``obs_capacities['successors']`` (default: the
     same rows), bit 1 an invalid row (a device's; the CPU raises), and the batch's overflow flags report them too. A
     batch whose expansion overflowed is all zero and so are its sizes (the encoding did not run); the rows and
@@ -210,6 +211,11 @@ class Observer:
             for e in encoders:
                 if not e.options["include_actions"]:
                     raise ValueError("mymyr: obs_actions needs an encoder with action relations (include_actions=True)")
+        # the most encoded actions of each batch, which bound its expansion rows
+        from mymyr.encoding._device_actions import actions_bound
+
+        self._action_bounds = [actions_bound(e, c) for e, c in zip(encoders, self.capacities, strict=True)
+                               ] if self.actions and self.capacities is not None else []
         # the encoders with relation definitions encode through mymyr::encode_flat_v2 with the providers' arrays (on a
         # device, and on the CPU under torch.compile), at fixed shapes: what a traced call needs is made here
         self.custom = [bool(e.custom) for e in encoders]
@@ -333,8 +339,8 @@ class Observer:
             return rl.expand(self.sources[k], states, task_ids, framework="torch", stream=_stream(states), **options)
         from mymyr.encoding._device_actions import bounded_actions
 
-        return bounded_actions(self.encoders[k], states, task_ids, caps["entities"], successors=self.successors[k],
-                               live=live, **options)
+        return bounded_actions(self.encoders[k], states, task_ids, self._action_bounds[k],
+                               successors=self.successors[k], live=live, **options)
 
     def _encode(self, k: int, states: Tensor, task_ids: Tensor, goals: Optional[tuple],
                 inputs: Optional[dict] = None) -> tuple[Any, Any]:
@@ -363,9 +369,9 @@ class Observer:
         if caps is None:
             return batch, _action_rows(actions, self.device, self.drop_noops)
         # the bounds of a device's bounded expansion, so that both report the same overflow
-        from mymyr.encoding._device_actions import action_capacity, actions_bound, bound_status, overflowed
+        from mymyr.encoding._device_actions import action_capacity, bound_status, overflowed
 
-        bound = actions_bound(encoder, caps)
+        bound = self._action_bounds[k]
         status = bound_status(encoder, actions, bound, self.successors[k], self.drop_noops)
         if status:
             batch = overflowed(batch)
@@ -389,7 +395,7 @@ class Observer:
             if self.device.type != "cuda":
                 raise ValueError("mymyr: obs_actions with a relation definition is encoded on a device, or eagerly on "
                                  "the CPU")
-            out = _ops.bounded_actions(self._call_handles[k], states, task_ids, self._call_capacities[k][0],
+            out = _ops.bounded_actions(self._call_handles[k], states, task_ids, self._action_bounds[k],
                                        self.successors[k], self.drop_noops, self.witness)
             labels, binding, offsets, succ_hash, noop, status = out
             index = labels[2] if self.drop_noops else None
@@ -409,7 +415,7 @@ class Observer:
         gp, gn = (None, None) if goals is None else goals
         rows, given = None, {}
         if self.actions:
-            out = _ops.bounded_actions(self.handles[k], states, task_ids, self._op_capacities[k][1],
+            out = _ops.bounded_actions(self.handles[k], states, task_ids, self._action_bounds[k],
                                        self.successors[k], self.drop_noops, self.witness)
             labels, binding, offsets, succ_hash, noop, status = out
             parent, schema = labels[0], labels[1]
