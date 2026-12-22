@@ -428,6 +428,8 @@ Choose the path by where rows arrive:
   resident, including empty domains.
 - Policy observations: [`BatchedEnv`](rl.md#encoded-observations) encodes states after autoreset and, on request,
   final states before reset. Capacity action observations can be captured with the step when expansion is asynchronous.
+- A policy network in the loop: [`BatchedEnv.capture(steps, policy)`](rl.md#rollouts-with-a-policy) records the steps,
+  the encodings and the network's forward passes into one CUDA graph; `BatchedEnv.rollout` runs the same eagerly.
 - Jitted JAX code: the [XLA FFI encoder](encoding.md#encoding-inside-jax) uses XLA's stream and fixed capacity shapes;
   its supported forms are narrower than the torch path.
 

@@ -291,7 +291,8 @@ observation encoder (see [Encoded observations](#encoded-observations)), `Observ
 so iterate the fields by name rather than treating either tuple as all tensors. These snapshots survive subsequent
 steps and resets. The public environment tensors are live buffers for native calls and
 CUDA graphs: use `observation(copy=False)` or `step(copy=False)` only when intentionally borrowing them, and consume
-or copy them before the next mutation. Captured rollout results remain borrowed graph outputs overwritten on replay.
+or copy them before the next mutation. `BatchedEnv.rollout` returns new tensors; the results of a captured rollout are
+the graph's own and the next replay overwrites them (see [Rollouts with a policy](#rollouts-with-a-policy)).
 
 JAX `transition_item` records the source observation's instance and goals and uses the reached state, not the
 autoreset observation, as its next state. Autoreset replay requires `Env(final_state=True)` (the default); the helper
@@ -389,8 +390,8 @@ each target whether it is an action entity whose successor (its `actions.succ_ha
 Targets that are not action entities, the unused tail of a capacity batch and the targets of an overflowed
 observation are false. The tables are those after the step and its autoreset: the next observation's, in which a
 no-op successor is visited. One kernel per domain batch computes the mask on the environments' device (a thread per
-target, `mymyr::target_visited` under `torch.compile`), so it is part of captured and compiled steps; `CapturedRollout`
-results hold one mask per step in `action_visited`.
+target, `mymyr::target_visited` under `torch.compile`), so it is part of captured and compiled steps; a `Rollout`
+holds one mask per step in `action_visited`.
 
 ```python needs-torch
 from mymyr import encoding
@@ -1123,9 +1124,10 @@ raises.
 
 `BatchedEnv(table, N, actions="label", device="cuda")` steps labels on the device without a host round trip, with the
 same states, rewards, flags, autoresets, final states and goal masks as the CPU environment. Its 0/1 `count` comes from
-each schema's existence matcher. Label steps capture into CUDA graphs: `env.capture(K, policy)` with a policy that
-returns `(schema, binding)` keeps the policy's labels in the rollout's `action_schema` and `action_binding`. Label
-mode needs tables without numeric fluents, axioms and conditional effects whose schemas have at most 16 parameters.
+each schema's existence matcher. Label steps capture into CUDA graphs: `env.capture(K, policy)` with a
+[policy](#rollouts-with-a-policy) `policy(env, obs)` that returns `(schema, binding)` keeps the policy's labels in the
+rollout's `action_schema` and `action_binding`. Label mode needs tables without numeric fluents, axioms and
+conditional effects whose schemas have at most 16 parameters.
 `mymyr.rl.torch.fast_unsupported(table, actions="label")` explains why a table does not qualify, and the constructor
 raises `ValueError` for it.
 
@@ -1254,7 +1256,8 @@ print(step.obs.num_graphs, step.obs.sizes["tuples"], step.final_obs.sizes["overf
 ```
 
 On CUDA the same environment encodes on the device, and a captured rollout returns the observation of each of its
-steps; `encoding.collate` concatenates them into one batch of all its rows:
+steps; `encoding.collate` concatenates them into one batch of all its rows (a policy network reads them inside the
+rollout: [Rollouts with a policy](#rollouts-with-a-policy)):
 
 ```python skip-if-no-cuda needs-torch
 import torch
@@ -1325,6 +1328,164 @@ print(observation.encoding.num_graphs, int(observation.encoding.overflow))
 assert observation.encoding.nbytes == sum(observation.encoding.nbytes_by_array.values())
 ```
 
+## Rollouts with a policy
+
+`BatchedEnv.rollout(steps, policy)` runs K steps with a policy and stacks their outputs in a `Rollout`, on the CPU and
+on every device path. `BatchedEnv.capture(steps, policy)` takes the same arguments and records the same rollout, the
+policy's forward passes included, into one CUDA graph: `replay()` runs it from the environments' current state with a
+single launch and gives what `rollout` gives, byte for byte.
+
+- **The policy** is called as `policy(env, obs)`. `obs` is the `Observation` of the current rows, and its `encoding` is
+  the one that the step before made: a rollout encodes each observation once, K + 1 of them in all. (Without an
+  observation encoder `encoding` is None.) It returns the actions, int64 `[N]`, or in label mode the labels
+  `(schema, binding)`, int32 `[N]` and `[N, L]`. Without a policy the random policy acts.
+- **Extras.** `return action, {"log_prob": log_prob, "value": value}` keeps tensors `[N, ...]` of every step: they
+  come back stacked in `Rollout.extras`. Every call returns the same names, shapes and dtypes. `bootstrap(env, obs)` is
+  called with the observation after the last step, and what it returns, such as that observation's values, is
+  `Rollout.bootstrap`. Both functions run under `torch.no_grad()`.
+- **Which step a row belongs to.** `action[k]` and `extras[...][k]` belong to the observation before step k: `initial`
+  for `k = 0`, otherwise the one after step `k - 1`. All other fields describe step k and the observation after it.
+  `Rollout.observed()` gives the K observations that the policy acted on, as K * N rows in the order of
+  `action.flatten()`.
+- **Inputs.** With [input providers](#rollout-inputs-of-relation-definitions), `inputs` holds every step's own copy of
+  their arrays, `[K, N, ...]`, and `final_inputs` those of the final observations (with `final=True`).
+- **Next instances.** `next_task_ids` takes one id per environment, `[N]`, for every step or an id per step,
+  `[K, N]`; an environment whose episode ends in step k restarts on the id of that step.
+- **Memory.** A rollout holds K + 1 encodings, and K more with `final=True`. `record_obs=False` keeps none of them:
+  each is freed once the policy has read it, and a captured rollout then needs the memory of one. The state rows, task
+  ids, goal masks and inputs stay, and encoding them again gives the same arrays.
+
+**The update.** The tensors of a rollout, eager or replayed, carry no autograd history: `extras` are the numbers of the
+policy that acted. An update therefore runs the network again on what the policy saw. Either collate the recorded
+encodings, `encoding.collate([out.initial.encoding, *out.obs[:-1]])`, or encode the rows of `out.observed(rows)`, where
+`rows` picks a minibatch: pass `inputs=seen.inputs` for a relation definition with inputs,
+`goals=(seen.goal_pos, seen.goal_neg)` with `goals=True`, and the expansion of the rows as `actions=` when the
+observations hold actions. A suite's rows are encoded by a
+[`SuiteEncoder`](encoding.md#several-domains-and-resident-datasets).
+
+The actor-critic below scores the first 64 successors from the number of tuples of each relation. It computes returns
+that continue from the values of truncated states and of the last observation, and takes one policy gradient step per
+rollout:
+
+```python needs-torch
+from pathlib import Path
+
+import mymyr
+import torch
+from mymyr import encoding, rl
+from mymyr.rl.torch import BatchedEnv
+from torch import nn
+
+data = Path("tests/data/pddl/blocks")
+problems = ("probBLOCKS-8-0.pddl", "smedium.pddl")
+table = rl.TaskTable([mymyr.Task.from_pddl(data / "domain.pddl", data / p, atoms="dense") for p in problems])
+encoder = encoding.FlatRelationEncoder(table)
+
+
+class ActorCritic(nn.Module):
+    def __init__(self, relations, width=64, actions=64):
+        super().__init__()
+        self.body = nn.Sequential(nn.Linear(relations, width), nn.Tanh())
+        self.pick, self.value = nn.Linear(width, actions), nn.Linear(width, 1)
+
+    def forward(self, batch):
+        hidden = self.body(torch.log1p(torch.as_tensor(batch.relation_counts).float()))
+        return self.pick(hidden), self.value(hidden).squeeze(1)
+
+    def act(self, env, obs):
+        logits, value = self(obs.encoding)
+        scores = log_probs(logits, obs.count)
+        action = (scores - torch.rand_like(scores).log().neg().log()).argmax(1)  # a sample of the softmax
+        return action, {"log_prob": scores.gather(1, action[:, None]).squeeze(1), "value": value}
+
+    def critic(self, env, obs):
+        return self(obs.encoding)[1]
+
+
+def log_probs(logits, count):
+    """The log-softmax over the ``count`` successors of each row."""
+    legal = torch.arange(logits.shape[1], device=logits.device) < count[:, None]
+    return logits.masked_fill(~legal, -1e9).log_softmax(1)
+
+
+def returns(out, reached, discount=0.99):
+    future, steps = out.bootstrap, []
+    for k in reversed(range(len(out.reward))):
+        ended = torch.where(out.truncated[k], reached[k], 0)  # nothing follows a goal or a dead end
+        future = out.reward[k] + discount * torch.where(out.terminated[k] | out.truncated[k], ended, future)
+        steps.append(future)
+    return torch.stack(steps[::-1])
+
+
+K, N = 8, 16
+env = BatchedEnv(table, N, seed=0, max_steps=6, observation=encoder)
+net = ActorCritic(encoder.schema.num_relations)
+optimizer = torch.optim.Adam(net.parameters(), lr=1e-3)
+for update in range(3):
+    out = env.rollout(K, net.act, final=True, bootstrap=net.critic)
+    with torch.no_grad():
+        reached = net(encoding.collate(out.final_obs))[1].reshape(K, N)  # the states before an autoreset
+    target = returns(out, reached).flatten()
+    batch = encoding.collate([out.initial.encoding, *out.obs[:-1]])  # what the policy saw: K * N graphs
+    logits, value = net(batch)
+    chosen = log_probs(logits, out.observed().count).gather(1, out.action.flatten()[:, None]).squeeze(1)
+    advantage = target - out.extras["value"].flatten()
+    loss = (value - target).square().mean() - (chosen * advantage).mean()
+    optimizer.zero_grad()
+    loss.backward()
+    optimizer.step()
+
+# without recorded observations: encode a minibatch of the rows
+out = env.rollout(K, net.act, record_obs=False)
+rows = torch.randperm(K * N)[:32]
+seen = out.observed(rows)
+logits, value = net(encoder.encode(seen.states, seen.task_ids))
+assert out.obs is None and torch.allclose(value, out.extras["value"].flatten()[rows], atol=1e-5)
+```
+
+**Captured rollouts.** `capture` needs an environment on the fast path (`env.capturable`; otherwise the `ValueError`
+names the reason, and `rollout` still runs), `obs_capacities` when it encodes observations, and a policy of torch
+operations with fixed shapes that never wait for the device. Read the arrays of a batch as attributes
+(`batch.relation_counts`): `as_dict()` and `sizes` read counts on the host.
+
+- Building a capture calls the policy and `bootstrap` twice on the current observation to warm them up, then records.
+  It steps nothing: the environments' tensors (counters, visited tables and provider buffers among them), an external
+  input's arrays and torch's random number generators are afterwards what they were. State that the policy keeps for
+  itself, such as a counter in a buffer of the module, is not put back.
+- The graph reads the parameters where they are. An optimizer's in-place updates and `load_state_dict` act on the next
+  replay; a parameter replaced by another tensor does not. Under `torch.autocast` the graph casts the weights again at
+  every replay.
+- `replay()` returns the same tensors every time, and the next replay overwrites them: finish or copy what an update
+  needs before it. `rollout` returns new tensors.
+- Random numbers that the policy draws on the device come from torch's CUDA generator, as they do in `rollout`.
+- Some CUDA kernels of torch add floating-point numbers in any order (`index_add_`, `scatter_add_`), so two runs of a
+  network that uses them may differ in the last bits of its outputs, replayed or not.
+
+```python skip-if-no-cuda needs-torch
+gpu = torch.device("cuda", 0)
+N = 1024
+env = BatchedEnv(table, N, device=gpu, seed=0, max_steps=6, observation=encoder,
+                 obs_capacities=dict(entities=1 << 16, args=1 << 18))
+net = ActorCritic(encoder.schema.num_relations).to(gpu)
+optimizer = torch.optim.Adam(net.parameters(), lr=1e-3)
+graph = env.capture(K, net.act, record_obs=False, bootstrap=net.critic)
+sizes = dict(graphs=2048, entities=1 << 17, args=1 << 19)  # of a minibatch
+for update in range(3):
+    out = graph.replay()  # acts with the parameters of the last update
+    target = returns(out, torch.zeros_like(out.reward)).flatten()  # a truncated episode ends here
+    rows = torch.randint(K * N, (sizes["graphs"],), device=gpu)
+    seen = out.observed(rows)
+    batch = encoder.encode(seen.states, seen.task_ids, capacities=sizes)
+    logits, value = net(batch)
+    chosen = log_probs(logits, seen.count).gather(1, out.action.flatten()[rows, None]).squeeze(1)
+    advantage = target[rows] - out.extras["value"].flatten()[rows]
+    loss = (value - target[rows]).square().mean() - (chosen * advantage).mean()
+    optimizer.zero_grad()
+    loss.backward()
+    optimizer.step()
+assert not batch.sizes["overflow"]
+```
+
 ## Rollout inputs of relation definitions
 
 A [relation definition](encoding.md#relation-definitions) can read inputs beside the states: state words aligned
@@ -1337,8 +1498,8 @@ state per environment, update it with fixed array operations at every reset and 
 and give the encoder ready arrays; `Observation.inputs` and `StepResult.inputs` / `final_inputs` (JAX:
 `info["final_inputs"]`) hold them as `{input name: arrays}`, so a replay buffer can store them and an offline call
 can pass the same arrays explicitly (an encode call takes them by input name, a recorder's `rl.Trace` as it is, on
-the host and on a device). `env.input_attachments` lists the resolved attachments (`rl.Attachment`: the
-row mapping `"env"`, the task mapping `"row"`, the dtypes, the device and the time of observation).
+the host and on a device). A torch `Rollout` stacks every step's arrays in `inputs` / `final_inputs`.
+`env.input_attachments` lists the resolved attachments (`rl.Attachment`: the row mapping `"env"`, the task mapping `"row"`, the dtypes, the device and the time of observation).
 
 - **`rl.PreviousObservation()`** (a `state_words` input): each environment's previous observed state words on its
   task. A step makes the observed state the previous one, moving or not; a reset (partial, autoreset, into another

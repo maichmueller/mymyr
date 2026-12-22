@@ -348,7 +348,7 @@ def mask_policy(table):
     O = task.num_objects
     on_device = {}  # the arities per device, copied outside the capture (the warm-up calls)
 
-    def policy(env):
+    def policy(env, obs):
         dev = env.states.device
         if dev not in on_device:
             on_device[dev] = arity.to(dev)
@@ -388,7 +388,7 @@ def test_label_capture_equals_eager_and_host(name):
             c.reset(mask.cpu())
         out = g.replay()
         for k in range(K):
-            labels = policy(b)
+            labels = policy(b, None)
             assert torch.equal(out.action_schema[k], labels[0]) and torch.equal(out.action_binding[k], labels[1])
             eager = b.step(labels, final=True)
             host = c.step((labels[0].cpu(), labels[1].cpu()), final=True)

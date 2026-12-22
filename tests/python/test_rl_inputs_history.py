@@ -147,13 +147,13 @@ def test_a_captured_rollout_of_recorded_events_equals_the_eager_steps(table, nam
     eager, captured = [rt.BatchedEnv(table, n, device=torch.device("cuda", 0), seed=5, sampler=None,
                                      observation=encoder, obs_inputs=providers, obs_capacities=CAPS, max_steps=5,
                                      task_ids=ids) for _ in range(2)]
-    policy = lambda env: torch.remainder(env.draws, 5) - 1  # noqa: E731 (invalid -1 included)
+    policy = lambda env, obs: torch.remainder(env.draws, 5) - 1  # noqa: E731 (invalid -1 included)
     rollout = captured.capture(K, policy, final=True)
     for replay in range(3):
         want = []
         for k in range(K):
             before = eager.task_ids.clone()
-            r = eager.step(policy(eager), final=True)
+            r = eager.step(policy(eager, None), final=True)
             assert_padded(r.obs, executor(encoder, r.states, r.task_ids, r.inputs, eager.words, n), (replay, k))
             assert_padded(r.final_obs, executor(encoder, r.final_states, before, r.final_inputs, eager.words, n),
                           (replay, k))

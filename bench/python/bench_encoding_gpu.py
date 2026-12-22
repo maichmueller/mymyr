@@ -14,8 +14,8 @@ rounds per mode.
     (microseconds per step and nanoseconds per environment). env_step_rand_nN is the same graph with a policy that only
     draws the random actions: the baseline of the step plus encoding. env_step_encode_nN adds the device encode of the
     step's states to that policy. env_step_obs_nN is the environment with encoded observations
-    (`BatchedEnv(observation=encoder, obs_capacities=...)`), the steps alone: every step encodes its next observation,
-    so its time over env_step_nN is the encoding added to a step.
+    (`BatchedEnv(observation=encoder, obs_capacities=...)`), the steps alone: every step encodes its next observation
+    and the rollout the one before its first step, so the replay's time over env_step_nN is that of 11 encodings.
   - device_encode_graph / device_encode_rel: `FlatRelationEncoder.encode` on the device rows of the largest environment,
     graph-major and relation-major, with `capacities=` measured from the CPU encoding of those rows. One encode is
     captured into a CUDA graph on a side stream and 10 replays are timed between CUDA events (median over the
@@ -604,7 +604,7 @@ def encode_in_step_session(gpu, env, encoder):
     graph = None
     try:
 
-        def policy(e):
+        def policy(e, obs):
             run.encode(e.states)
             return e.random_actions()
 
@@ -677,7 +677,7 @@ def device_modes(task, gpu, sizes, wants, encoders, resources):
             gpu.sync()
             resources.envs.append(env)
             step = env.capture(STEPS) if names[n][0] in selected_env[n] else None
-            rand = env.capture(STEPS, lambda e: e.random_actions()) if names[n][1] in selected_env[n] else None
+            rand = env.capture(STEPS, lambda e, obs: e.random_actions()) if names[n][1] in selected_env[n] else None
         except Exception as error:  # noqa: BLE001
             reason = f"device environment unavailable: {str(error).splitlines()[0][:160]}"
             modes += [Mode(m, "env", unit="us_per_step", N=n, skip=reason) for m in selected_env[n]]
@@ -997,6 +997,8 @@ def gate_device_in_step(index, task):
         return outcome("n/a", f"N = {n}, under 4096")
     enc, rand = index.rec[(task, f"{with_encode}{n}")], index.rec[(task, f"{baseline}{n}")]
     added = enc["min_ns_per_env"] - rand["min_ns_per_env"]
+    if with_encode == "env_step_obs_n":
+        added *= STEPS / (STEPS + 1)  # the rollout also encodes the observation before its first step
     b = enc["bytes_per_state"]
     limit = 1.25 * STANDALONE_DEVICE_IN_STEP_NS[task]["full"] * b / STANDALONE_DEVICE[task]["bytes"]
     return outcome(verdict(added <= limit), value=added, limit=limit, goal=b / 150 + 3)

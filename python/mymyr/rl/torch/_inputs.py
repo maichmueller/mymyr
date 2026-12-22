@@ -3,7 +3,7 @@ fixed addresses, registered with the environment, whose step updates them native
 on the CPU, one kernel after the step on CUDA, captured with it). Resets and refreshes update them with torch
 operations in place (no host synchronization)."""
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any, Optional
 
 import torch
@@ -19,7 +19,7 @@ from mymyr.rl._inputs import (
     check_external,
 )
 
-__all__ = ["TorchInputs"]
+__all__ = ["TorchInputs", "map_arrays"]
 
 # the most recorders an environment's step serves
 _MAX_RINGS = 4
@@ -182,20 +182,22 @@ class TorchInputs:
         views = self._views[final]
         if not copy:
             return dict(views)
-        return {name: _cloned(value) for name, value in views.items()}
+        return map_arrays(Tensor.clone, views)
 
 
-def _cloned(value: Any) -> Any:
-    """``value`` with every tensor cloned, in the containers an input takes: tuples (named ones, a Trace among them),
-    lists, mappings and a SequenceRing."""
-    if isinstance(value, torch.Tensor):
-        return value.clone()
+def map_arrays(fn: Callable[..., Any], value: Any, *others: Any) -> Any:
+    """``value`` with ``fn(tensor, *tensors)`` in place of every tensor, in the containers an input takes: tuples (named
+    ones, a Trace among them), lists, mappings and a SequenceRing. ``others`` have the same structure: ``fn`` gets their
+    tensors at the same place."""
+    if isinstance(value, Tensor):
+        return fn(value, *others)
     if isinstance(value, SequenceRing):
-        return SequenceRing(_cloned(value.count), _cloned(value.head), **_cloned(value.fields))
+        return SequenceRing(map_arrays(fn, value.count, *(o.count for o in others)),
+                            map_arrays(fn, value.head, *(o.head for o in others)),
+                            **map_arrays(fn, value.fields, *(o.fields for o in others)))
     if isinstance(value, Mapping):
-        return {k: _cloned(v) for k, v in value.items()}
-    if isinstance(value, tuple) and hasattr(value, "_fields"):
-        return type(value)(*(_cloned(v) for v in value))
+        return {k: map_arrays(fn, v, *(o[k] for o in others)) for k, v in value.items()}
     if isinstance(value, (tuple, list)):
-        return type(value)(_cloned(v) for v in value)
+        items = [map_arrays(fn, *at) for at in zip(value, *others, strict=True)]
+        return type(value)(*items) if hasattr(value, "_fields") else type(value)(items)
     return value

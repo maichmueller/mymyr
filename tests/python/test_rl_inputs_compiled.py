@@ -217,7 +217,7 @@ def test_a_captured_rollout_equals_the_eager_steps(table):
     encoder = encoding.FlatRelationEncoder(table, spec=spec)
     ids = np.random.default_rng(5).integers(0, len(table), n).astype(np.int32)
     eager, captured = captured_twins(torch, rt, table, encoder, providers, n, 5, max_steps=5, task_ids=ids)
-    policy = lambda env: torch.remainder(env.draws, 5) - 1  # noqa: E731 (invalid -1 included)
+    policy = lambda env, obs: torch.remainder(env.draws, 5) - 1  # noqa: E731 (invalid -1 included)
     rollout = captured.capture(K, policy, final=True)
     rngs = [np.random.default_rng(6), np.random.default_rng(6)]
     initial = [None, None]
@@ -228,7 +228,7 @@ def test_a_captured_rollout_equals_the_eager_steps(table):
         want = []
         for k in range(K):
             before = eager.task_ids.clone()
-            r = eager.step(policy(eager), final=True)
+            r = eager.step(policy(eager, None), final=True)
             assert_padded(r.obs, executor(encoder, r.states, r.task_ids, r.inputs, eager.words, n), (replay, k))
             assert_padded(r.final_obs, executor(encoder, r.final_states, before, r.final_inputs, eager.words, n),
                           (replay, k))
@@ -566,7 +566,7 @@ def test_the_worked_example_in_a_captured_torch_rollout(blocks_table):
     env = rt.BatchedEnv(blocks_table, n, device=torch.device("cuda", 0), seed=11, sampler=None, max_steps=6,
                         observation=encoder, obs_inputs=providers, obs_capacities=CAPS,
                         task_ids=np.arange(n, dtype=np.int32) % len(blocks_table))
-    policy = lambda e: torch.remainder(e.draws, 7) - 1  # noqa: E731
+    policy = lambda env, obs: torch.remainder(env.draws, 7) - 1  # noqa: E731
     rollout = env.capture(K, policy, final=True)
     oracle = Oracle(n, KEEP, True)
     oracle.reset(range(n), words64(env.states, env.words))

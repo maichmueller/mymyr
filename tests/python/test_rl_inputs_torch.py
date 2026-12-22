@@ -107,12 +107,12 @@ def test_capture_equals_eager_steps(table):
     n, K, capacity = 16, 5, 3
     eager = make(table, n, "cuda", capacity, seed=4, max_steps=4)
     captured = make(table, n, "cuda", capacity, seed=4, max_steps=4)
-    policy = lambda env: torch.remainder(env.draws, 5) - 1  # noqa: E731 (invalid -1 included)
+    policy = lambda env, obs: torch.remainder(env.draws, 5) - 1  # noqa: E731 (invalid -1 included)
     rollout = captured.capture(K, policy, final=True)
     buffers = lambda env: [t.clone() for t in env._inputs.tensors()]  # noqa: E731
     for _ in range(3):
         for _ in range(K):
-            eager.step(policy(eager))
+            eager.step(policy(eager, None))
         rollout.replay()
         torch.cuda.synchronize(dev)
         for a, b in zip(buffers(eager), buffers(captured), strict=True):
