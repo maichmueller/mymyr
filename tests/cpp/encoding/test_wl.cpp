@@ -447,26 +447,28 @@ void expect_invalid(const std::function<void()>& call, const std::string& fragme
 
 // ------------------------------------------------------------------------------------------------ the hash
 
-/// The graph of the facts of `on` in the initial state of a task with two objects.
+/// The graph of the facts of `on` in the initial state of a task, a definition with this relation alone.
 struct OnGraph
 {
+    std::shared_ptr<const rl::TaskTable> table;
     std::shared_ptr<const FlatEncoder> encoder;
     std::shared_ptr<const rl::ArrayBundle> bundle;
     wl::BatchArrays batch;
     std::shared_ptr<const wl::Rule> rule;
 
-    explicit OnGraph(const std::string& init)
+    explicit OnGraph(const std::string& init, const std::string& objects = "a b")
     {
         const auto domain = frontend::Domain::from_string(
             "(define (domain d) (:requirements :strips) (:predicates (on ?x ?y)) (:action flip :parameters (?x ?y)"
             " :precondition (on ?x ?y) :effect (and (not (on ?x ?y)) (on ?y ?x))))");
         const auto task = Task::create(*domain->instantiate_string(
-            "(define (problem p) (:domain d) (:objects a b) (:init " + init + ") (:goal (on b a)))"));
+            "(define (problem p) (:domain d) (:objects " + objects + ") (:init " + init + ") (:goal (on b a)))"));
         EncodingSpec spec;
         const Facts on = spec.facts({"on", 2});
         spec.relation("on", on, on.objects());
-        encoder = FlatEncoder::create(rl::TaskTable::single(task), spec);
-        bundle = encoder->encode(em::input_of(test::random_walk(encoder->context().table(), 0, 1, 0)));
+        table = rl::TaskTable::single(task);
+        encoder = FlatEncoder::create(table, spec);
+        bundle = encoder->encode(em::input_of(test::random_walk(*table, 0, 1, 0)));
         batch = wl::BatchArrays::of(*bundle, encoder->schema());
         rule = wl::Rule::create(encoder->schema());
     }
@@ -742,6 +744,7 @@ struct AtomicMemory
 {
     void add(u64& at, u64 x) const { std::atomic_ref(at).fetch_add(x, std::memory_order_relaxed); }
     void mark(u64& at, u64 bits) const { std::atomic_ref(at).fetch_or(bits, std::memory_order_relaxed); }
+    u64 load(u64& at) const { return std::atomic_ref(at).load(std::memory_order_relaxed); }
     u64 exchange(u64& at, u64 expected, u64 value) const
     {
         std::atomic_ref(at).compare_exchange_strong(expected, value);
@@ -1119,6 +1122,15 @@ TEST(WlSameGraph, TwoGraphsAreOneExactlyIfAMappingMakesThemSo)
     EXPECT_EQ(wl::same_graph(*arrow.rule, arrow.batch, {0, Kind::Entity, 0}, arrow.batch, {0, Kind::Entity, 1}), 0);
     EXPECT_EQ(wl::same_graph(*arrow.rule, arrow.batch, {0, Kind::Entity, 0}, arrow.batch, {0, Kind::Entity, 0}), 1);
     EXPECT_EQ(wl::same_graph(*loop.rule, loop.batch, {}, arrow.batch, {}), 0);
+    // two cycles in one graph: refinement tells none of their entities and tuples apart, but their places differ
+    const OnGraph cycles("(on a b) (on b c) (on c a) (on d e) (on e f) (on f g) (on g d)", "a b c d e f g");
+    const Stable look = stable(*cycles.rule, cycles.batch, pool, 1);
+    ASSERT_EQ(std::set(look.tuple.begin(), look.tuple.end()).size(), 1u);
+    const std::vector<std::tuple<u64, u64, i32>> places{{0, 2, 1}, {3, 6, 1}, {0, 3, 0}, {6, 2, 0}};
+    for (const Kind kind : {Kind::Entity, Kind::Tuple})
+        for (const auto& [x, y, same] : places)
+            EXPECT_EQ(wl::same_graph(*cycles.rule, cycles.batch, {0, kind, x}, cycles.batch, {0, kind, y}), same)
+                << x << " and " << y;
     // a refinement does not tell the loop from itself, it takes one more
     EXPECT_EQ(wl::same_graph(*loop.rule, loop.batch, {}, loop.batch, {}, 1), -1);
     EXPECT_EQ(wl::same_graph(*loop.rule, loop.batch, {}, loop.batch, {}, 2), 1);
@@ -1130,6 +1142,14 @@ TEST(WlSameGraph, TwoGraphsAreOneExactlyIfAMappingMakesThemSo)
                    "entity 2 takes no part in graph 0");
     expect_invalid([&] { (void)wl::structure_of(*loop.rule, loop.batch, {0, Kind::Tuple, 2}); },
                    "tuple 2 takes no part in graph 0");
+}
+
+TEST(WlSameGraph, ASearchThatNeedsTooMuchMemoryIsUndecided)
+{
+    // every entity looks like every other one, so that the search takes them apart one after the other
+    const auto alike = [](usize entities) { return wl::Structure{Words(entities, 1), {}, {}, {}}; };
+    EXPECT_EQ(wl::same_graph(alike(300), alike(300)), 1);
+    EXPECT_EQ(wl::same_graph(alike(16000), alike(16000), ~u64{0}), -1);
 }
 
 // ------------------------------------------------------------------------------------------------ rules
@@ -1202,6 +1222,29 @@ TEST(WlRule, NamesSelectLanesGroupsRelationsAndValues)
     EXPECT_EQ(view_of({"history_dt"})->view().role_flags[history], 0);
     EXPECT_EQ(view_of({"value:history_dt"})->view().field[0], 0u);
     EXPECT_EQ(view_of({"history"})->view().role_flags[history], wl::k_role_of_tuples | wl::k_role_valued);
+}
+
+TEST(WlRule, ALaneThatADefinitionDoesNotUseIsRefused)
+{
+    const OnGraph on("(on a b)");
+    const auto rule = [&](const char* name) { return wl::Rule::create(on.encoder->schema(), ignoring({name})); };
+    for (const std::string name : {"goals", "goal", "lane:static", "history"})
+        expect_invalid([&] { (void)rule(name.c_str()); },
+                       "ignore names '" + name + "', a lane that no relation of the definition is in: those that it "
+                       "declares are in the lane 'custom', name them one by one: 'on'");
+    for (const char* name : {"custom", "lane:custom", "on"})
+        EXPECT_EQ(rule(name)->view().flags[0] & wl::k_relation_used, 0) << name;
+    // the lanes of a preset keep their relations in a definition that extends it
+    FlatOptions options = test::encoder_options();
+    options.goal_derivations = {GoalDerivation::Plain};
+    EncodingSpec extended = EncodingSpec::preset(options);
+    const Facts facts = extended.facts({"on", 2});
+    extended.relation("again", facts, facts.objects());
+    const auto encoder = FlatEncoder::create(on.table, extended);
+    const auto without = wl::Rule::create(encoder->schema(), ignoring({"goals"}));
+    for (u32 r = 0; r < encoder->schema().num_relations(); ++r)
+        EXPECT_EQ((without->view().flags[r] & wl::k_relation_used) == 0,
+                  encoder->schema().relation(r).name.contains("[g]"));
 }
 
 TEST(WlRule, ConstantsLookLikeOtherObjectsUnlessTheSchemaLabelsThem)

@@ -267,11 +267,13 @@ struct Scratch
 /// The memory operations of the lanes that share a graph. SoloMemory is that of a single lane; a device's are atomic.
 ///   add(at, x)                     at += x
 ///   mark(at, bits)                 at |= bits
+///   load(at)                       what at is, while other lanes may exchange it
 ///   exchange(at, expected, value)  at = value if at == expected; returns what at was
 struct SoloMemory
 {
     MYMYR_HD void add(u64& at, u64 x) const { at += x; }
     MYMYR_HD void mark(u64& at, u64 bits) const { at |= bits; }
+    [[nodiscard]] MYMYR_HD u64 load(u64& at) const { return at; }
     MYMYR_HD u64 exchange(u64& at, u64 expected, u64 value) const
     {
         const u64 was = at;
@@ -594,7 +596,7 @@ private:
         const u64 entry = u64{epoch} << 32 | key;
         for (;;)
         {
-            u64 held = slots[at];
+            u64 held = m_memory.load(slots[at]);
             if ((held >> 32) != epoch)
             {
                 const u64 was = m_memory.exchange(slots[at], held, entry);
@@ -735,7 +737,7 @@ struct Options
     /// relations of the goal itself: lanes goal, goal_satisfaction and goal_derivation at level 0), a relation, or a
     /// value array ("numeric_values", "history_dt", "<collection>_<field>"); "lane:", "relation:" or "value:" in front
     /// says which when a name has several meanings. An entity that stands for a tuple goes with it, and the history
-    /// steps with the lane history.
+    /// steps with the lane history. The relations that a definition declares are in the lane custom alone.
     std::vector<std::string> ignore;
     Neighbors neighbors = Neighbors::Multiset;
 };
@@ -744,7 +746,8 @@ struct Options
 class Rule
 {
 public:
-    /// Throws std::invalid_argument ("mymyr: wl: ...") for a name of `ignore` that is unknown or has several meanings.
+    /// Throws std::invalid_argument ("mymyr: wl: ...") for a name of `ignore` that is unknown or has several meanings,
+    /// and for a lane that no relation is in if the schema is of a definition with relations of its own.
     [[nodiscard]] static std::shared_ptr<const Rule> create(const EncodingSchema& schema, const Options& options = {});
     [[nodiscard]] const RuleView& view() const noexcept { return m_view; }
     /// Throws std::invalid_argument unless level k reads the graphs: k is 1, 2 or 3, and above 1 the neighbours are a

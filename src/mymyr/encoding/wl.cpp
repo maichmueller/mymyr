@@ -82,7 +82,20 @@ Named named(const EncodingSchema& schema, const std::vector<ValueArray>& values,
                as_value = text.starts_with("value:"), plain = !as_lane && !as_relation && !as_value;
     const std::string rest(text.substr(as_lane ? 5 : as_relation ? 9 : as_value ? 6 : 0));
     const auto lane = std::ranges::find(k_lanes, std::string_view(rest), [](Lane l) { return to_string(l); });
-    const bool is_lane = (plain || as_lane) && (lane != k_lanes.end() || rest == k_goals_group);
+    const bool names_lane = (plain || as_lane) && (lane != k_lanes.end() || rest == k_goals_group);
+    std::vector<u32> of_lane;
+    std::string declared;  // the relations of a definition's own
+    for (u32 r = 0; names_lane && r < schema.num_relations(); ++r)
+    {
+        const Relation& relation = schema.relation(r);
+        if (lane != k_lanes.end() ? relation.lane == *lane : is_goal(relation))
+            of_lane.push_back(r);
+        if (relation.lane == Lane::Custom)
+            declared += (declared.empty() ? "'" : ", '") + relation.name + "'";
+    }
+    // a preset may have a lane without a relation, but in a definition the name is refused: 'goals' does not reach the
+    // goals that it declares
+    const bool is_lane = names_lane && (!of_lane.empty() || declared.empty());
     const std::optional<u32> relation = plain || as_relation ? schema.find(rest) : std::nullopt;
     const bool is_value = (plain || as_value) && ((schema.has_numeric() && rest == k_numeric_values) ||
                                                   std::ranges::find(values, rest, &ValueArray::name) != values.end());
@@ -103,6 +116,9 @@ Named named(const EncodingSchema& schema, const std::vector<ValueArray>& values,
         }
         invalid("ignore names '" + name + "', which is " + what + ": write " + write);
     }
+    if (meanings.empty() && names_lane)
+        invalid("ignore names '" + name + "', a lane that no relation of the definition is in: those that it declares "
+                "are in the lane 'custom', name them one by one: " + declared);
     if (meanings.empty())
     {
         std::string lanes = "'goals'", arrays;
@@ -128,9 +144,7 @@ Named named(const EncodingSchema& schema, const std::vector<ValueArray>& values,
     else
     {
         out.history = lane != k_lanes.end() && *lane == Lane::History;
-        for (u32 r = 0; r < schema.num_relations(); ++r)
-            if (lane != k_lanes.end() ? schema.relation(r).lane == *lane : is_goal(schema.relation(r)))
-                out.relations.push_back(r);
+        out.relations = std::move(of_lane);
     }
     return out;
 }

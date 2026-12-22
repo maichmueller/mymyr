@@ -165,6 +165,12 @@ def test_horizons(mode):
     batch = encoding.FlatHorizonEncoder(task, horizon_mode=mode).encode(view)
     graphs = check_colors(batch, (1, 2), rounds=2)
     assert any(label[1] == "state" for graph in graphs.graphs for label in graph.labels)
+    # the states are there without a tuple that holds them, like the objects
+    names = tuple(batch.schema.relation_names)
+    check_colors(batch, (1, 2), ignore=names, rounds=1)
+    roles = np.asarray(batch.schema.entity_role_names)[np.asarray(batch.entity_role)]
+    assert (roles == "state").any()
+    np.testing.assert_array_equal(wl.stable(batch, ignore=names).entity != 0, np.isin(roles, ("object", "state")))
 
 
 def test_transitions():
@@ -278,6 +284,32 @@ def test_random_graphs(arena):
     small = [graph for graph in graphs if graph[0] <= 4][:60]
     check_colors(arena.encode(small, ARITIES), (3,), rounds=3)
     assert {len(graph.labels) for graph in what.graphs} == set(range(7))
+
+
+@pytest.mark.parametrize("entities", [63, 64, 65, 130])
+def test_level_two_of_large_graphs(entities):
+    """One cycle and two of them, of more entities than the fold of a round takes at a time."""
+    problem = "(define (problem p) (:domain d) (:objects {}) (:init {}) (:goal (on o0 o1)))"
+    objects = " ".join(f"o{i}" for i in range(entities))
+    batches = []
+    for lengths in ((entities,), (entities // 2, entities - entities // 2)):
+        first = np.cumsum((0, *lengths))
+        on = " ".join(f"(on o{a + i} o{a + (i + 1) % n})" for a, n in zip(first, lengths) for i in range(n))
+        task = task_of(FLIP, problem.format(objects, on))
+        spec = encoding.EncodingSpec()
+        facts = spec.state.facts("on", arity=2)
+        spec.relation("on", each=facts, slots=facts.objects)
+        batch = encoding.FlatRelationEncoder(task, spec=spec).encode([task.initial_state])
+        graphs = check_colors(batch, (2,), rounds=2)
+        # the entities of a cycle are one up to names: the level has a class for every length
+        for colors in wl.stable(batch, 2)[1:3]:
+            assert wl_oracle.same_partition(colors, np.repeat([n for n in lengths], lengths))
+        if entities <= 65:
+            for mine, exact in zip(wl.refine(batch, 1, 2), wl_oracle.exact_refine(graphs, 1, 2), strict=True):
+                assert all(wl_oracle.same_partition(a, b) for a, b in zip(mine, exact, strict=True))
+        batches.append(batch)
+    one, two = (wl.stable(batch, 2).graph[0] for batch in batches)
+    assert one != two and wl.stable(batches[0]).graph[0] == wl.stable(batches[1]).graph[0]
 
 
 @pytest.mark.parametrize("k", [1, 2, 3])
@@ -490,6 +522,40 @@ def test_shared_statics_of_several_instances():
         np.testing.assert_array_equal(wl.stable(a, k).graph, wl.stable(b, k).graph)
 
 
+@pytest.mark.parametrize("spare", [None, 0, 1, 6])
+@pytest.mark.parametrize("layout", ["graph", "relation"])
+def test_every_graph_has_the_shared_statics_of_its_instance(layout, spare):
+    """Instances with other static facts, in any order, some of them absent, and with room for more of them."""
+    front_end()
+    domain = mymyr.Domain.from_string((ROOT / "tests/data/ipc/ferry-ipc/train/domain.pddl").read_text())
+    tasks = []
+    for cars, places in ((1, 2), (2, 1), (2, 2), (3, 1), (1, 3), (2, 3)):
+        c, l = (" ".join(f"{kind}{i}" for i in range(n)) for kind, n in (("c", cars), ("l", places)))
+        tasks.append(mymyr.Task(domain.instantiate_string(
+            f"(define (problem p) (:domain ferry) (:objects {c} - car {l} - location) (:init (empty-ferry) "
+            "(at-ferry l0) " + " ".join(f"(at {car} l0)" for car in c.split()) + ") (:goal (at c0 l0)))")))
+    table = rl.TaskTable(tasks)
+    ids = np.array([4, 1, 5, 1, 4, 0, 5], np.int32)
+    states = np.zeros((len(ids), table.words), np.uint64)
+    for g, i in enumerate(ids.tolist()):
+        words = np.asarray(tasks[i].encode([tasks[i].initial_state]))[0]
+        states[g, : len(words)] = words
+    repeated, shared = (encoding.FlatRelationEncoder(table, statics=statics, layout=layout, include_actions=False)
+                        for statics in ("repeat", "shared"))
+    a, b = repeated.encode(states, ids), shared.encode(states, ids)
+    if spare is not None:
+        room = {"graphs": len(ids), "entities": len(b.entity_role), "args": len(b.relation_args),
+                "static_instances": len(b.static_task_ids) + spare, "static_args": len(b.static_args) + 7 * spare}
+        b = shared.encode(states, ids, capacities=room)
+        assert len(b.static_task_ids) == 4 + spare and not b.sizes["overflow"]
+    static = wl.stable(a).graph != wl.stable(a, ignore=("static",)).graph
+    assert static.all() and len(np.unique(wl.stable(a, ignore=("fluent", "goals")).graph)) == 4
+    for k, neighbors in ((1, "multiset"), (1, "set"), (2, "multiset")):
+        x, y = wl.stable(a, k, neighbors=neighbors), wl.stable(b, k, neighbors=neighbors)
+        np.testing.assert_array_equal(x.graph, y.graph)
+        np.testing.assert_array_equal(x.entity, y.entity)
+
+
 @pytest.mark.parametrize("nullary", ["auxiliary", "arity0"])
 def test_the_simple_graph_holds_the_same_graphs(nullary):
     """A batch without relation arrays has the colours of the relation arrays: its tuples are the nodes behind the
@@ -596,6 +662,28 @@ def test_ignored_relations_of_a_definition():
             (batches[True], ()), (batches[False], ()), (batches[True], ("step_dt",)))] == [4, 3, 2]
 
 
+@pytest.mark.parametrize("make", [tuple, list, iter, lambda names: (name for name in names),
+                                  lambda names: dict.fromkeys(names)])
+def test_the_names_to_ignore_come_from_any_iterable(suite, make):
+    """Also one that gives them once, for the calls that read a batch, a level or a domain after the other."""
+    task = text_task(BLOCKS)
+    batch = batch_of(task, {"include_actions": False})[1]
+    suite, states, ids = suite
+    names, labels = ("goals", "on", "ontable"), np.arange(batch.num_graphs) % 3
+    assert_equal(wl.refine(batch, 2, ignore=make(names)), wl.refine(batch, 2, ignore=names))
+    assert_equal(wl.stable(batch, 2, ignore=make(names)), wl.stable(batch, 2, ignore=names))
+    got, wanted = (wl.hierarchy([batch] * 2, np.tile(labels, 2), ignore=ignore) for ignore in (make(names), names))
+    assert got.steps == wanted.steps and wanted.steps != wl.hierarchy([batch] * 2, np.tile(labels, 2)).steps
+    np.testing.assert_array_equal(got.same_graph, wanted.same_graph)
+    both = encoding.SuiteEncoder(suite, include_actions=False).encode(states, ids)
+    for call in (lambda ignore: wl.refine(both, 2, ignore=ignore), lambda ignore: wl.stable(both, ignore=ignore)):
+        got, wanted = call(make(("goals",))), call(("goals",))
+        for d in both:
+            assert_equal(got[d], wanted[d])
+    got, wanted = (wl.hierarchy(both, ignore=ignore) for ignore in (make(("goals",)), ("goals",)))
+    assert all(got[d].steps == wanted[d].steps for d in both)
+
+
 def test_ignored_history():
     task = fixtures.task(BLOCKS)
     states, steps = fixtures.history_walk(task, seed=5, steps=(3, 0, 2, 2), with_actions=True)
@@ -679,6 +767,36 @@ def test_constants_look_alike_without_labels_of_their_own():
     assert_equal(wl.refine(plain, 0).entity[0][names.index("a")][None], first[names.index("a")][None])
 
 
+def test_a_definition_shows_a_constant_by_a_relation():
+    task = task_of(CONSTANTS, "(define (problem p) (:domain c) (:objects a) (:init (at left)) (:goal (at right)))")
+    states = [task.initial_state, task.successor_states(task.initial_state)[0]]
+    spec = encoding.EncodingSpec()
+    at = spec.state.facts("at", arity=1)
+    spec.relation("at", each=at, slots=at.objects)
+    left = spec.input.object_rows("left", arity=1, optional=True)
+    spec.relation("is_left", each=left, slots=left.objects)
+    encoder = encoding.FlatRelationEncoder(task, spec=spec)
+    only = np.full((2, 1, 1), task.objects.index("left"), np.int32)
+    for k in (1, 2):
+        plain = wl.stable(encoder.encode(states), k).graph
+        shown = wl.stable(encoder.encode(states, inputs={left: (np.ones(2, np.int32), only)}), k).graph
+        assert plain[0] == plain[1] and shown[0] != shown[1]
+    # the labels of the Simple graph are no option of a definition, which has no such graph
+    with pytest.raises(ValueError, match="^mymyr: encoding: a custom schema has no constant_labels.* a relation"):
+        encoding.FlatRelationEncoder(task, spec=spec, constant_labels=True)
+
+
+def test_values_are_seen_as_they_are_stored():
+    """A number counts by the value that the batch holds of it, whose dtype alone changes no colour."""
+    problem = ("(define (problem p) (:domain n) (:objects a b) (:init (on a b) (= (level a) {}) (= (level b) 0)) "
+               "(:goal (on b a)))")
+    for value, equal in ((2.5, True), (0.1, False)):
+        task = task_of(LEVELS, problem.format(value))
+        colors = [wl.stable(encoding.FlatRelationEncoder(task, numeric_dtype=dtype).encode([task.initial_state])).graph
+                  for dtype in ("float32", "float64")]
+        assert (colors[0] == colors[1]).all() == equal
+
+
 # ------------------------------------------------------------------------------------------------ limits and edges
 
 
@@ -757,6 +875,9 @@ def blocks_batch():
      "ignore names 'no', which is neither .*; the lanes are 'goals', "),
     (lambda b: wl.stable(b, ignore=("relation:goals",)), ValueError, "'relation:goals', which is no relation"),
     (lambda b: wl.stable(b, ignore=("numeric_values",)), ValueError, "the schema has no value arrays"),
+    (lambda b: wl.stable(b, ignore="goals"), TypeError, "ignore must be a collection of strings, not str"),
+    (lambda b: wl.hierarchy(b, ignore=1), TypeError, "ignore must be a collection of strings, not int"),
+    (lambda b: wl.refine(b, 1, ignore=(1,)), TypeError, "ignore must be a collection of strings, not of int"),
     (lambda b: wl.hierarchy(b, of="no"), ValueError,
      "of names 'no', which is neither 'graph' nor 'target' nor a relation"),
     (lambda b: wl.hierarchy(b, of="target"), ValueError, r"of='target' needs the targets .*target_sources="),
@@ -815,23 +936,50 @@ def test_a_name_with_two_meanings_says_which():
     spec = encoding.EncodingSpec()
     on, trace = spec.state.facts("on", arity=2), spec.input.sequence("trace", keep_last=2)
     step = spec.entities("step", each=trace, ref=trace.source_index, fields={"dt": trace.field("dt")})
-    spec.relation("fluent", each=on, slots=on.objects)
+    spec.relation("custom", each=on, slots=on.objects)
     spec.relation("step_dt", each=trace, slots=step[trace.item])
     encoder = encoding.FlatRelationEncoder(task, spec=spec)
     states = rows(task, steps=2, walks=1)
     batch = encoder.encode(states, inputs={trace: {"count": np.full(3, 2, np.int32),
                                                    "dt": np.arange(6, dtype=np.int32).reshape(3, 2)}})
-    for name, message in (("fluent", "a lane and a relation: write 'lane:fluent' or 'relation:fluent'"),
+    for name, message in (("custom", "a lane and a relation: write 'lane:custom' or 'relation:custom'"),
                           ("step_dt", "a relation and a value array: write 'relation:step_dt' or 'value:step_dt'")):
         with pytest.raises(ValueError, match=f"^mymyr: wl: ignore names '{name}', which is {message}"):
             wl.stable(batch, ignore=(name,))
     relation = np.asarray(encoder.relation_names)[np.asarray(encoding.tuple_relation(batch))]
     none = np.zeros(len(relation), bool)
-    for name, gone in (("relation:fluent", relation == "fluent"), ("relation:step_dt", relation == "step_dt"),
-                       ("value:step_dt", none), ("lane:fluent", none)):
+    for name, gone in (("relation:custom", relation == "custom"), ("relation:step_dt", relation == "step_dt"),
+                       ("value:step_dt", none), ("lane:custom", ~none)):
         np.testing.assert_array_equal(wl.stable(batch, ignore=(name,)).tuple == 0, gone)
-    assert len(np.unique(wl.stable(batch, ignore=("relation:fluent",)).graph)) == 3
-    assert len(np.unique(wl.stable(batch, ignore=("relation:fluent", "value:step_dt")).graph)) == 1
+    assert len(np.unique(wl.stable(batch, ignore=("relation:custom",)).graph)) == 3
+    assert len(np.unique(wl.stable(batch, ignore=("relation:custom", "value:step_dt")).graph)) == 1
+
+
+def test_a_lane_is_no_name_for_the_relations_of_a_definition():
+    """They are in the lane custom, so that 'goals' would leave nothing out: it is refused, and names them."""
+    task = text_task(BLOCKS)
+    states = rows(task, steps=3)
+    spec = encoding.EncodingSpec()
+    goal = spec.input.state_words("goal")
+    for name, source in (("on", spec.state), ("goal_on", goal), ("fluent", spec.state)):
+        facts = source.facts("on", arity=2)
+        spec.relation(name, each=facts, slots=facts.objects)
+    batch = encoding.FlatRelationEncoder(task, spec=spec).encode(states, inputs={goal: np.flip(states, 0).copy()})
+    for name in ("goals", "goal", "lane:static", "lane:fluent", "history"):
+        with pytest.raises(ValueError, match=f"^mymyr: wl: ignore names '{name}', a lane that no relation of the "
+                                             "definition is in: .* 'custom', .*: 'fluent', 'goal_on', 'on'$"):
+            wl.stable(batch, ignore=(name,))
+    # so a relation may be called like one of the lanes
+    relation = np.asarray(batch.schema.relation_names)[np.asarray(encoding.tuple_relation(batch))]
+    np.testing.assert_array_equal(wl.stable(batch, ignore=("fluent",)).tuple == 0, relation == "fluent")
+    assert not wl.stable(batch, ignore=("custom",)).tuple.any()
+    # in a definition that extends a preset the lanes are those of the relations of the preset
+    extended = encoding.EncodingSpec.preset(include_actions=False)
+    facts = extended.state.facts("on", arity=2)
+    extended.relation("again", each=facts, slots=facts.objects)
+    batch = encoding.FlatRelationEncoder(task, spec=extended).encode(states)
+    relation = np.asarray(batch.schema.relation_names)[np.asarray(encoding.tuple_relation(batch))]
+    np.testing.assert_array_equal(wl.stable(batch, ignore=("goals",)).tuple == 0, np.char.find(relation, "[g]") >= 0)
 
 
 def test_a_relation_too_wide_for_the_levels_above_the_first():

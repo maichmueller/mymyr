@@ -13,6 +13,7 @@ import mymyr
 import wl_oracle
 from conftest import ROOT, text_task
 from mymyr import datasets, encoding, rl
+from mymyr._core import _encoding_wl
 from mymyr.encoding import wl
 from test_wl import ARITIES, BLOCKS, Arena, batch_of, expanded, front_end, random_graph, rows
 from test_wl import arena, suite  # noqa: F401  (fixtures)
@@ -241,9 +242,42 @@ def test_an_iterable_that_changes_is_refused(arena):  # noqa: F811
         def __iter__(self):
             return iter(next(self.passes))
 
-    for second in ([other], [cycle, cycle], []):
+    # the values that the tuples of a batch hold are part of its graphs
+    task = mymyr.Task.from_text(ROOT / "tests/data/numeric_tasks/cs-counters.txt")
+    encoder = encoding.FlatRelationEncoder(task)
+    counters = encoder.encode([task.initial_state] * 2)
+    arrays = counters.as_dict("numpy")
+    values = np.array(arrays["numeric_values"])
+    values[0] += 1
+    more = encoding.FlatBatch.from_arrays(encoder.schema, {**arrays, "numeric_values": values})
+    assert wl.hierarchy(Changing([counters], [counters], [counters])).steps[-1].classes == 1
+    for first, second in ((cycle, [other]), (cycle, [cycle, cycle]), (cycle, []), (counters, [more])):
         with pytest.raises(ValueError, match="^mymyr: wl: .*the iterable must give the same batches each time"):
-            wl.hierarchy(Changing([cycle], second))
+            wl.hierarchy(Changing([first], second))
+
+
+def test_only_the_colors_of_the_items_are_computed(arena, monkeypatch):  # noqa: F811
+    """The entities of all graphs in every round would need far more memory than the graphs."""
+    outputs = []
+
+    def watch(call):
+        def watched(*args, **how):
+            outputs.append(call(*args, **how))
+            return outputs[-1]
+        return watched
+
+    for name in ("refine", "stable"):
+        monkeypatch.setattr(_encoding_wl, name, watch(getattr(_encoding_wl, name)))
+    task = text_task(BLOCKS)
+    states = rows(task)
+    acting = encoding.FlatRelationEncoder(task, target_sources=("action",)).encode(states,
+                                                                                   actions=expanded(task, states))
+    cycles = arena.encode([(3, False, [("e", (i, (i + 1) % 3)) for i in range(3)])] * 2, ARITIES)
+    for batch, of, wanted in ((cycles, "graph", [True, False, False]), (cycles, "e", [True, False, True]),
+                              (acting, "target", [True, True, False])):
+        outputs.clear()
+        wl.hierarchy(batch, k=3, of=of)
+        assert len(outputs) >= 2 and all([x is not None for x in out[:3]] == wanted for out in outputs)
 
 
 @pytest.mark.parametrize("make", [
@@ -258,10 +292,35 @@ def test_labels_are_compared_for_equality(make):
     assert wl.conflicts(colors, make([0, 0, 1, 0, 0, 1])).tolist() == [[0, 5], [2, 3]]
 
 
+@pytest.mark.parametrize("labels", [
+    [1, "1", 1, 2, 2], [0.5, "0.5", 0.5, 2, 2], [None, "None", None, True, 1], ["a", "a\0", "a", b"", b""],
+    [2**60, 2**60 + 1, 2.0**60, 0.5, 0.5], [2**63, -1, 2**63, 0, 0], [2**70, 2**70 + 1, 2**70, 0, 0.0],
+    [np.float32(0.1), 0.1, np.float32(0.1), 1, 1.0], [np.int64(2**60), np.float64(1), 2**60, np.uint8(3), 3],
+    [float("nan"), "nan", np.float32("nan"), 1, 1],
+])
+def test_labels_of_several_types_are_told_apart(labels):
+    """By the equality of Python, whatever dtype NumPy has for all of them."""
+    assert wl.conflicts(np.array([5, 5, 5, 6, 6], np.uint64), labels).tolist() == [[0, 1]]
+    assert wl.conflicts(np.array([5, 7, 5, 6, 6], np.uint64), tuple(labels)).tolist() == []
+
+
+def test_a_list_of_colors_has_those_of_an_array():
+    colors = np.array([5, 2**63 + 5, 5, 2**63 + 5, 2**64 - 1], np.uint64)
+    for given in (colors, colors.tolist(), list(colors), tuple(colors.tolist())):
+        assert wl.conflicts(given, [0, 1, 1, 1, 0]).tolist() == [[0, 2]]
+    with pytest.raises(ValueError, match="^mymyr: wl: item 1 has the colour 0"):
+        wl.conflicts([2**63, 0], [0, 1])
+    for given in ([2**63, -1], [2**64, 1]):
+        with pytest.raises(ValueError, match="^mymyr: wl: colors must be class numbers or 64-bit colours"):
+            wl.conflicts(given, [0, 1])
+
+
 def test_colors_and_labels_of_other_frameworks():
     colors, labels = np.array([1 << 63, 1 << 63, 3], np.uint64), [0, 1, 0]
     torch = pytest.importorskip("torch")
     assert wl.conflicts(torch.from_numpy(colors.view(np.int64)), torch.tensor(labels)).tolist() == [[0, 1]]
+    assert wl.conflicts(colors, [torch.tensor(x) for x in (0.5, 1.5, 0.5)]).tolist() == [[0, 1]]
+    assert wl.conflicts(colors, [torch.tensor(0.5), 0.5, 1]).tolist() == []
     with pytest.raises(ValueError, match="item 1 has the colour 0"):
         wl.conflicts(torch.tensor([4, 0]), [1, 2])
     pytest.importorskip("jax")
@@ -325,10 +384,35 @@ def test_a_suite_has_a_hierarchy_by_domain(suite):  # noqa: F811
             alone = wl.hierarchy(batch[d], labels[d])
             assert got[d].steps == alone.steps
             np.testing.assert_array_equal(got[d].classes(), alone.classes())
-    with pytest.raises(TypeError, match="^mymyr: wl: the labels of a suite's batches are a dict by domain, not nd"):
+    with pytest.raises(TypeError, match="^mymyr: wl: the labels of a suite's batches are a dict.* not nd.*batch.rows"):
         wl.hierarchy(batch, np.arange(len(ids)))
     with pytest.raises(ValueError, match=r"^mymyr: wl: the labels are of the domains \[0\], the batches of \[0, 1\]"):
         wl.hierarchy(batch, {0: labels[0]})
+    # a label per row of the call, split by the rows of the domains
+    each = np.arange(len(ids)) % 4
+    split = {d: each[batch.rows[d]] for d in batch}
+    assert all((split[d] == each[batch.domain == d]).all() for d in batch)
+    got = wl.hierarchy(batch, split)
+    for d in batch:
+        assert got[d].steps == wl.hierarchy(batch[d], each[ids == d]).steps
+
+    class Lazy:
+        passes = 0
+
+        def __iter__(self):
+            self.passes += 1
+            return iter(parts)
+
+    # a pass that finds the domains, then for each of them one per level and one for the pairs
+    lazy, constant = Lazy(), {d: np.zeros(len(labels[d])) for d in batch}
+    wl.hierarchy(lazy)
+    assert lazy.passes == 1 + 2 * 2
+    lazy.passes = 0
+    wl.hierarchy(lazy, {d: np.arange(len(labels[d])) for d in batch}, k=1)
+    assert lazy.passes == 1 + 2 * 2
+    lazy.passes = 0
+    wl.hierarchy(lazy, constant)
+    assert lazy.passes == 1 + 2
 
 
 # ------------------------------------------------------------------------------------------------ levels
@@ -412,6 +496,51 @@ def test_same_graph_of_entities_and_tuples():
     assert h.steps[-1].classes == 1 and h.pairs().tolist() == [[0, 1]] and h.same_graph.tolist() == [1]
     h = wl.hierarchy(batch, [0] * 6 + [1] * 6, k=1, of="e")
     assert h.pairs().tolist() == [[0, 6]] and h.same_graph.tolist() == [0]
+    # two places of one graph: a tuple of a triangle, and one of a cycle of the same colour
+    arena = Arena(7)
+    edges = [(0, 1), (1, 2), (2, 0), (3, 4), (4, 5), (5, 6), (6, 3)]
+    batch = arena.encode([(7, False, [("e", pair) for pair in edges])], ARITIES)
+    for other, same in ((1, 1), (3, 0)):
+        h = wl.hierarchy(batch, np.arange(7) == other, k=1, of="e")
+        assert h.steps[-1].classes == 1 and h.pairs().tolist() == [[0, other]] and h.same_graph.tolist() == [same]
+    assert str(h).endswith("\n     1  two tuples, which a higher k tells apart")
+
+
+def test_same_graph_leaves_out_what_the_colors_do(arena):  # noqa: F811
+    """Two graphs that differ in an ignored relation alone are one without it."""
+    path = [("e", (0, 1)), ("e", (1, 2))]
+    batch = arena.encode([(3, False, [*path, ("f", (0, 2))]), (3, False, [*path, ("f", (2, 0))])], ARITIES)
+    assert wl.hierarchy(batch, [0, 1]).needed == (1, 1)
+    h = wl.hierarchy(batch, [0, 1], ignore=("f",))
+    assert h.needed is None and h.same_graph.tolist() == [1]
+    assert str(h).endswith("\n     1  one graph up to names without what ignore leaves out, which no k tells apart")
+
+
+def test_the_first_thousand_pairs_are_compared(arena):  # noqa: F811
+    """Each graph is there twice with two labels, told from the others by the numbers of its tuples."""
+    several = [(1, False, [("p", (0,))] * p + [("e", (0, 0))] * e + [("g", (0, 0, 0))] * g)
+               for p, e, g in itertools.islice(itertools.product(range(11), repeat=3), 1003)]
+    batch = arena.encode([graph for graph in several for _ in range(2)], ARITIES)
+    h = wl.hierarchy(batch, np.arange(2 * len(several)) % 2)
+    assert h.steps[-1].mixed == len(h.pairs()) == 1003
+    assert h.same_graph.tolist() == [1] * 1000 + [-1] * 3
+    assert str(h).endswith("\n  one pair of each mixed class:"
+                           "\n  1000  one graph up to names, which no k tells apart"
+                           "\n     3  not compared: only the first 1000 pairs are")
+
+
+def test_the_table_says_what_tells_two_graphs_apart(arena):  # noqa: F811
+    batch = arena.encode([(1, False, [("e", (0, 0))] * n) for n in (1, 2)], ARITIES)
+    h = wl.hierarchy(batch, [0, 1], neighbors="set")
+    assert h.needed is None and h.same_graph.tolist() == [0] and wl.hierarchy(batch, [0, 1]).needed == (1, 1)
+    assert str(h).endswith("\n  one pair of each mixed class:"
+                           "\n     1  two graphs, which neighbors='multiset' or a higher k tells apart")
+    # what the search of same_graph does not find out is no statement about the graphs
+    ids, labels = np.repeat(np.arange(3, dtype=np.int32), 2), np.tile(np.arange(2, dtype=np.int32), 3)
+    h = wl.Hierarchy("graph", [wl.Step(1, 0, 3, 3, 6, 3)], [ids], labels, np.array([-1, 0, -1], np.int8))
+    assert str(h).endswith("\n  one pair of each mixed class:"
+                           "\n     1  two graphs, which a higher k tells apart"
+                           "\n     2  the bounded search did not find out")
 
 
 # ------------------------------------------------------------------------------------------------ labelled state spaces
@@ -445,7 +574,8 @@ def test_a_definition_that_misses_a_relation():
   2  stable       73     37         89         58
   * no later round changes a class
   no level here decides every label
-  of 37 mixed classes one pair each: 37 are one graph up to names, which no k tells apart, 0 a higher k tells apart"""
+  one pair of each mixed class:
+    37  one graph up to names, which no k tells apart"""
     assert repr(h) == "Hierarchy(125 graphs, 4 steps, needed=None)"
     assert h.needed is None and h.same_graph.tolist() == [1] * 37 == [1] * len(h.pairs())
     assert wl.hierarchy(blocks_with(task, states), distance, k=3).steps[-1].mixed == 37
@@ -454,6 +584,10 @@ def test_a_definition_that_misses_a_relation():
     assert str(whole).endswith("\n  every label is decided at k=1 after 2 rounds")
     x, y = h.pairs()[0]
     assert distance[x] != distance[y] and h.classes()[x] == h.classes()[y] and whole.classes()[x] != whole.classes()[y]
+    # a function of the class is right on the states with one of its distances: 84 of 125 at best, 48 of the undecided
+    groups = [np.bincount(distance[h.classes() == c]) for c in range(73)]
+    assert sum(group.max() for group in groups) == 84
+    assert sum(group.max() for group in groups if np.count_nonzero(group) > 1) == 48
     # what the second encoding tells apart and the first does not, and the first is the second without its relation
     assert len(wl.conflicts(h.classes(), whole.classes())) >= 37 and not len(wl.conflicts(whole.classes(), h.classes()))
     np.testing.assert_array_equal(wl.stable(blocks_with(task, states, "holding"), ignore=("holding",)).graph,
@@ -554,11 +688,20 @@ def test_a_round_is_a_layer_of_message_passing(spaces, name):
     weights = {name: rng.normal(size=(args.shape[1], d, d)) for name, args in tuples.relations.items()}
     shift = {name: rng.normal(size=(args.shape[1], d)) for name, args in tuples.relations.items()}
 
-    def run(layers, maximum):
+    unary = {name: args[:, 0] for name, args in tuples.relations.items() if args.shape[1] == 1}
+    assert len(unary) > 1
+
+    def run(layers, maximum, unary_facts_are_inputs=False):
         x = label[tuples.label]
+        if unary_facts_are_inputs:
+            x = x.copy()
+            for relation, entities in unary.items():
+                np.add.at(x, entities, shift[relation][0])
         for _ in range(layers):
             heard = np.full_like(x, -9.0) if maximum else np.zeros_like(x)
             for relation, args in tuples.relations.items():
+                if unary_facts_are_inputs and relation in unary:
+                    continue
                 message = np.einsum("pij,tpj->ti", weights[relation], x[args])
                 for p in range(args.shape[1]):
                     (np.maximum if maximum else np.add).at(heard, args[:, p], np.sin(message + shift[relation][p]))
@@ -567,12 +710,17 @@ def test_a_round_is_a_layer_of_message_passing(spaces, name):
         np.add.at(out, tuples.graph, x)
         return out
 
-    multiset, over_sets = wl.refine(batch, 3), wl.refine(batch, 3, neighbors="set")
+    def classes(colors, row):
+        return np.unique(colors.graph[row], return_inverse=True)[1]
+
+    multiset, over_sets = wl.refine(batch, 4), wl.refine(batch, 4, neighbors="set")
     for layers in range(4):
-        ids = np.unique(multiset.graph[layers], return_inverse=True)[1]
-        assert outputs_against(run(layers, False), ids) == (True, True), layers
-        ids = np.unique(over_sets.graph[layers], return_inverse=True)[1]
-        assert outputs_against(run(layers, True), ids)[0], layers
+        assert outputs_against(run(layers, False), classes(multiset, layers)) == (True, True), layers
+        assert outputs_against(run(layers, True), classes(over_sets, layers))[0], layers
+        # facts among the inputs are a round more
+        for colors, maximum in ((multiset, False), (over_sets, True)):
+            assert outputs_against(run(layers, maximum, True), classes(colors, layers + 1))[0], layers
+    assert not outputs_against(run(2, False, True), classes(multiset, 2))[0]
     assert len(np.unique(multiset.graph[3])) > len(np.unique(multiset.graph[1]))
 
 
@@ -585,23 +733,32 @@ def test_a_round_of_the_second_level_is_a_layer_over_pairs():
     same = rng.normal(size=d)
     weights = {name: rng.normal(size=(args.shape[1],) * 2 + (d, d)) for name, args in tuples.relations.items()}
     shift = {name: rng.normal(size=(args.shape[1],) * 2 + (d,)) for name, args in tuples.relations.items()}
-    refined = wl.refine(batch, 2, k=2)
-    for layers in range(3):
+    refined = wl.refine(batch, 3, k=2)
+    for layers, facts_are_inputs in itertools.product(range(3), (False, True)):
         out = []
         for g in range(batch.num_graphs):
             base, n = tuples.sizes[g], tuples.sizes[g + 1] - tuples.sizes[g]
             z = label[tuples.label[base: base + n]]
-            x = np.sin((z @ left)[:, None] + (z @ right)[None] + np.eye(n)[:, :, None] * same)
+            x = (z @ left)[:, None] + (z @ right)[None] + np.eye(n)[:, :, None] * same
+            of_graph = [(relation, a) for relation, args in tuples.relations.items()
+                        for a in args[tuples.graph[args[:, 0]] == g] - base]
+            if facts_are_inputs:
+                for relation, a in of_graph:
+                    np.add.at(x, np.ix_(a, a), shift[relation])
+            x = np.sin(x)
             for _ in range(layers):
                 heard = np.zeros_like(x)
-                for relation, args in tuples.relations.items():
-                    for a in args[tuples.graph[args[:, 0]] == g] - base:
-                        message = np.einsum("pqij,pqj->i", weights[relation], x[a][:, a])
-                        np.add.at(heard, np.ix_(a, a), np.sin(message + shift[relation]))
+                for relation, a in of_graph if not facts_are_inputs else ():
+                    message = np.einsum("pqij,pqj->i", weights[relation], x[a][:, a])
+                    np.add.at(heard, np.ix_(a, a), np.sin(message + shift[relation]))
                 x = np.sin(x @ own * 0.7 + heard + np.sin((x @ left)[:, :, None] + (x @ right)[None]).sum(1))
             out.append(x.sum((0, 1)))
-        ids = np.unique(refined.graph[layers], return_inverse=True)[1]
-        assert outputs_against(np.array(out), ids) == (True, True), layers
+        ids = [np.unique(row, return_inverse=True)[1] for row in refined.graph]
+        if facts_are_inputs:  # a round more
+            assert outputs_against(np.array(out), ids[layers + 1])[0], layers
+            assert layers > 0 or not outputs_against(np.array(out), ids[layers])[0]
+        else:
+            assert outputs_against(np.array(out), ids[layers]) == (True, True), layers
 
 
 # ------------------------------------------------------------------------------------------------ refusals
