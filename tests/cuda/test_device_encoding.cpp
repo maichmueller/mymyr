@@ -1353,6 +1353,25 @@ TEST(DeviceEncoderSchema, TheCollationDescriptorRefusesWhatTheDeviceDoesNotEncod
             o.outputs = {encoding::Output::Relations, encoding::Output::Simple};
             o.horizon.mode = encoding::HorizonMode::Full;
         });
+    add("goal nodes that every relation of their goals carries", table,
+        [](auto& o)
+        {
+            o.goal_derivations = {encoding::GoalDerivation::Satisfied, encoding::GoalDerivation::Unsatisfied};
+            o.targets = {encoding::NodeKind::Goal};
+        });
+    add("goal nodes that every relation of their goals carries", table,
+        [](auto& o)
+        {
+            o.goal_derivations = {encoding::GoalDerivation::Plain, encoding::GoalDerivation::Satisfied};
+            o.targets = {encoding::NodeKind::Goal};
+        });
+    add("history nodes that are no targets", table,
+        [](auto& o)
+        {
+            o.history = true;
+            o.nodes = {encoding::NodeKind::Object, encoding::NodeKind::Action, encoding::NodeKind::History};
+        });
+    add("action relations without action nodes", table, [](auto& o) { o.nodes = {encoding::NodeKind::Object}; });
     for (const Refused& c : cases)
     {
         const auto encoder = encoding::FlatEncoder::create(c.table, c.options);
