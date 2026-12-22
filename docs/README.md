@@ -16,6 +16,8 @@ These pages describe the Python package, optional CUDA backend, plain-C API and 
 - [Reinforcement learning](rl.md): batched expansion, CPU environments, JAX/PyTorch interop, policy helpers over
   action sets and Gymnasium environments.
 - [Native encoding](encoding.md): relational graphs of states as flat arrays, and the relation catalog.
+- [The Weisfeiler-Leman hierarchy of an encoding](wl.md): which states, actions and facts an encoding lets a network
+  tell apart, after how many layers, and at which level.
 - [CUDA](cuda.md): device requirements, supported operations and current task limits.
 - [C API](c-api.md): the versioned `mymyr/ext.h` function table and a C consumer.
 - [C++ package](cpp-package.md): install layout, CMake targets and a downstream consumer.

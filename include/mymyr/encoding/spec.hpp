@@ -312,7 +312,7 @@ struct SpecProgram
 [[nodiscard]] FlatOptions logical_options(const FlatOptions& options);
 /// The options that only choose how a batch is stored: the layout, the index type, the numeric dtype, whether the
 /// counts and entity arrays are stored, the statics' representation and the outputs. They are encoder arguments, not
-/// part of a definition.
+/// part of a definition, whose schema takes the Relations output, repeated statics and no constant_labels alone.
 struct PhysicalOptions
 {
     Layout layout = Layout::Graph;

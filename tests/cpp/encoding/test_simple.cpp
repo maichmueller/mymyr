@@ -11,6 +11,8 @@
 #include "mymyr/encoding/horizon_graphs.hpp"
 #include "mymyr/encoding/stream.hpp"
 #include "mymyr/encoding/validate.hpp"
+#include "mymyr/formalism/text_format.hpp"
+#include "mymyr/frontend/domain.hpp"
 
 #include <gtest/gtest.h>
 
@@ -18,6 +20,7 @@
 #include <cstring>
 #include <functional>
 #include <random>
+#include <sstream>
 
 using namespace mymyr;
 using namespace mymyr::encoding;
@@ -813,8 +816,8 @@ TEST(Simple, ConstantsGetLabelsOfTheirOwnWhenAsked)
 
 TEST(Simple, ConstantLabelsRefuseATaskWithoutRecordedConstants)
 {
-    // the text format does not record which objects are constants of the domain; a PDDL domain without constants is
-    // a domain with none
+    // a text without the section of the constants does not record which objects are constants of the domain; a PDDL
+    // domain without constants is a domain with none
     const auto text = Task::from_text_file(std::string(MYMYR_TEST_DATA_DIR) + "/tasks/gripper__prob05.txt");
     FlatOptions options = test::encoder_options();
     options.outputs = k_both;
@@ -837,6 +840,61 @@ TEST(Simple, ConstantLabelsRefuseATaskWithoutRecordedConstants)
     }
     const auto blocks = FlatEncoder::create(rl::TaskTable::single(test::pddl_task("blocks", "smedium")), options);
     EXPECT_EQ(blocks->schema().simple_constants(), 0u);
+    // a text with the section gives the labels of the task it was written from
+    const TaskPtr from_pddl = test::pddl_task("gripper", "p01");
+    std::istringstream in(formalism::write_task_text(from_pddl->data()));
+    const TaskPtr again = Task::create(formalism::read_task_text(in));
+    const auto a = FlatEncoder::create(rl::TaskTable::single(from_pddl), options);
+    const auto b = FlatEncoder::create(rl::TaskTable::single(again), options);
+    EXPECT_GT(a->schema().simple_constants(), 0u);
+    EXPECT_EQ(a->schema().fingerprint(), b->schema().fingerprint());
+    EXPECT_EQ(a->schema().simple_label_names(), b->schema().simple_label_names());
+}
+
+TEST(Simple, ConstantLabelsRefuseInstancesWithOtherConstants)
+{
+    // two domain files with the same predicates and action schemas, which is all a table compares
+    const auto task = [](const std::string& constants, const std::string& objects)
+    {
+        const auto domain = frontend::Domain::from_string(
+            "(define (domain d) (:requirements :strips) (:constants " + constants +
+            ") (:predicates (at ?x) (big ?x)) (:action go :parameters (?x ?y) :precondition (at ?x) "
+            ":effect (and (at ?y) (not (at ?x)))))");
+        return Task::create(*domain->instantiate_string("(define (problem p) (:domain d) (:objects " + objects +
+                                                        ") (:init (at a) (big b)) (:goal (at b)))"));
+    };
+    const auto first = task("a b", "x");
+    FlatOptions options = test::encoder_options();
+    options.outputs = k_both;
+    FlatOptions labels = options;
+    labels.constant_labels = true;
+    const auto same = FlatEncoder::create(rl::TaskTable::create({first, task("a b", "y z")}), labels);
+    EXPECT_EQ(same->schema().simple_constants(), 2u);
+    EXPECT_TRUE(same->schema().constants_fault().empty());
+    const std::pair<TaskPtr, const char*> others[] = {
+        {task("b a", "x"), "constant 0 of instance 1 is 'b' and that of instance 0 is 'a'"},
+        {task("a b c", "x"), "instance 1 has 3 constants and instance 0 has 2"},
+        {task("a", "b x"), "instance 1 has 1 constant and instance 0 has 2"}};
+    for (const auto& [other, fragment] : others)
+    {
+        const auto table = rl::TaskTable::create({first, other});
+        // without labels nothing identifies objects by their constant
+        const auto plain = FlatEncoder::create(table, options);
+        EXPECT_TRUE(plain->schema().constants().empty());
+        EXPECT_NE(plain->schema().constants_fault().find(fragment), std::string::npos)
+            << plain->schema().constants_fault();
+        try
+        {
+            (void)FlatEncoder::create(table, labels);
+            ADD_FAILURE() << "constant_labels accepted other constants: " << fragment;
+        }
+        catch (const std::invalid_argument& error)
+        {
+            const std::string what = error.what();
+            EXPECT_NE(what.find("constant_labels needs the constants of the domain"), std::string::npos) << what;
+            EXPECT_NE(what.find(fragment), std::string::npos) << what;
+        }
+    }
 }
 
 TEST(Simple, RefusesWhatItCannotRepresent)

@@ -1,6 +1,7 @@
 // Round-trip of the task text format: read -> TaskData -> write must reproduce the file token by token, for every
 // task of tests/data/tasks and tests/data/numeric_tasks (plain lifted format and numeric format).
 
+#include "mymyr/formalism/fingerprint.hpp"
 #include "mymyr/formalism/text_format.hpp"
 
 #include <gtest/gtest.h>
@@ -175,6 +176,46 @@ TEST(TextFormat, HelperNamesShowTheirKind)
     EXPECT_EQ(helper_name(HelperKind::Domain, 0), "@domain-0");
     EXPECT_EQ(helper_name(HelperKind::Problem, 12), "@problem-12");
     EXPECT_THROW((void)helper_name(HelperKind::None, 0), std::invalid_argument);
+}
+
+TEST(TextFormat, NamesTheConstantsOfTheDomain)
+{
+    const std::string head = "O 4\nP 1\nF 1 at\nSI 0\nFI 1\n0 3\nG 0\nA 0\n";
+    const auto read = [](const std::string& text)
+    {
+        std::istringstream in(text);
+        return read_task_text(in);
+    };
+    const auto names = [](const TaskData& t)
+    {
+        std::vector<std::string> out;
+        for (const Object& object : t.objects)
+            out.push_back(std::string(t.str(object.name)) + (object.constant ? "!" : ""));
+        return out;
+    };
+    // a text without the section records nothing, and is written without it
+    const TaskData plain = read(head);
+    EXPECT_FALSE(plain.constants_recorded);
+    EXPECT_EQ(names(plain), (std::vector<std::string>{"o0", "o1", "o2", "o3"}));
+    EXPECT_EQ(write_task_text(plain).find("\nK "), std::string::npos);
+    // a domain without constants
+    const TaskData none = read(head + "K 0\n");
+    EXPECT_TRUE(none.constants_recorded);
+    EXPECT_EQ(names(none), names(plain));
+    EXPECT_NE(write_task_text(none).find("\nK 0\n"), std::string::npos);
+    EXPECT_EQ(write_task_text(none, {.constants = false}), write_task_text(plain));
+    // the constants keep their names, and no other object has the name of one
+    const TaskData two = read(head + "K 2 roof o3\nEG 1 0\n");
+    EXPECT_TRUE(two.constants_recorded);
+    EXPECT_EQ(names(two), (std::vector<std::string>{"roof!", "o3!", "o2", "o3_"}));
+    EXPECT_EQ(write_task_text(two), head + "K 2 roof o3\n");
+    EXPECT_EQ(names(read(write_task_text(two))), names(two));
+    EXPECT_EQ(fingerprint(read(write_task_text(two))), fingerprint(two));
+    // the fingerprint covers the names and marks of the objects, whether or not the text lists them
+    EXPECT_EQ(fingerprint(none), fingerprint(plain));
+    EXPECT_NE(fingerprint(two), fingerprint(plain));
+    for (const char* bad : {"K 5 a b c d e\n", "K 2 a a\n", "K 2 a\n", "K\n", "K x\n"})
+        EXPECT_THROW(read(head + bad), std::runtime_error) << bad;
 }
 
 TEST(TextFormat, RejectsMalformedInput)

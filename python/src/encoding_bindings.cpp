@@ -1,5 +1,6 @@
 #include "arrays.hpp"
 #include "device_hooks.hpp"
+#include "encoding_batch.hpp"
 #include "encoding_spec.hpp"
 #include "py_expansion.hpp"
 #include "py_datasets.hpp"
@@ -1071,6 +1072,23 @@ void define_schema_properties(nb::class_<Py>& cls, SchemaOf schema_of)
             "simple_constants", [schema_of](const Py& self) { return schema_of(self).simple_constants(); },
             "The domain constants that have a node label of their own (0 without constant_labels).")
         .def_prop_ro(
+            "constants",
+            [schema_of](const Py& self) -> std::optional<std::vector<std::string>>
+            {
+                const encoding::EncodingSchema& schema = schema_of(self);
+                if (!schema.constants_fault().empty())
+                    return std::nullopt;
+                return std::vector<std::string>(schema.constants().begin(), schema.constants().end());
+            },
+            "The names of the constants of the domain in declaration order ([] for a domain without any): the object "
+            "with index c of every instance is the constant c. None if the instances have no common constants "
+            "(constants_fault says why).")
+        .def_prop_ro(
+            "constants_fault",
+            [schema_of](const Py& self) { return schema_of(self).constants_fault(); },
+            "Why the instances of the schema's table have no common constants: one does not record its constants, or "
+            "the first difference between those of two instances. '' if they have; constant_labels=True needs them.")
+        .def_prop_ro(
             "outputs", [schema_of](const Py& self) { return nb::tuple(texts_of(schema_of(self).options().outputs.members())); },
             "What a batch stores: 'relations' (the relation_* arrays) and/or 'simple' (the Simple graph).")
         .def_prop_ro(
@@ -2018,8 +2036,8 @@ encoding::FlatBuffers reusable_buffers(const encoding::FlatEncoder& encoder, con
         refuse("must be a batch encoded with capacities");
     if (batch.schema->fingerprint() != schema.fingerprint() || batch.schema->num_relations() != schema.num_relations())
         refuse("is a batch of another schema");
-    // the arrays' storage: a custom schema's fingerprint covers its definition and its constant labels, whatever its
-    // index type, layout and stored arrays
+    // the arrays' storage: a custom schema's fingerprint covers its definition, whatever its index type, layout and
+    // stored arrays
     if (batch.schema->physical() != schema.physical())
         refuse("is a batch of other physical options (layout, index type, stored arrays) than this encoder's");
     // the task ids of the batch, and with shared statics its static blocks, are of the instances of its table
@@ -3560,6 +3578,14 @@ std::shared_ptr<const encoding::FlatEncoder> flat_encoder_of(nb::handle obj)
     if (nb::isinstance<PyFlatTransitionEffectsEncoder>(obj))
         return nb::cast<const PyFlatTransitionEffectsEncoder&>(obj).encoder;
     return nb::cast<const PyFlatEncoder&>(obj).encoder;
+}
+
+HostBatch host_batch_of(nb::handle obj)
+{
+    if (!nb::isinstance<PyFlatBatch>(obj))
+        return {};
+    const PyFlatBatch& batch = nb::cast<const PyFlatBatch&>(obj);
+    return {batch.arrays, batch.schema, batch.framework, batch.sizes && batch.sizes->overflowed()};
 }
 
 // ------------------------------------------------------------------------------------------------ literals

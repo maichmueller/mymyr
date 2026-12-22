@@ -8,6 +8,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace mymyr::formalism
@@ -165,6 +166,11 @@ public:
                 t.schemas[s].collapsed = TaskData::append<CollapsedParameter>(t.collapsed_params, per[s]);
             more = static_cast<bool>(m_in >> tag);
         }
+        if (more && tag == "K")
+        {
+            constants();
+            more = static_cast<bool>(m_in >> tag);
+        }
         if (more && tag == "EG")
         {
             const bool complete = u() != 0;
@@ -202,6 +208,32 @@ private:
         if (!(m_in >> w))
             fail("unexpected end of input");
         return w;
+    }
+    /// The constants of the domain: the first objects and their names. The other objects keep names of their own.
+    void constants()
+    {
+        const u32 k = u();
+        if (k > t.objects.size())
+            fail(std::to_string(k) + " constants of " + std::to_string(t.objects.size()) + " objects");
+        std::unordered_set<std::string> names;
+        for (u32 i = 0; i < k; ++i)
+        {
+            const std::string name = word();
+            if (!names.insert(name).second)
+                fail("two constants are named '" + name + "'");
+            t.objects[i].name = t.intern_string(name);
+            t.objects[i].constant = true;
+        }
+        for (u32 i = k; i < t.objects.size() && k != 0; ++i)
+        {
+            std::string name = "o" + std::to_string(i);
+            if (!names.contains(name))
+                continue;
+            while (names.contains(name))
+                name += '_';
+            t.objects[i].name = t.intern_string(name);
+        }
+        t.constants_recorded = true;
     }
     /// A parameter count: with `before` parameters already bound, at most k_max_parameters in all.
     u32 parameters(u32 before)
@@ -453,8 +485,8 @@ private:
 class Writer
 {
 public:
-    Writer(const TaskData& t, bool encoding_goal)
-        : t(t), m_encoding_goal(encoding_goal), m_numeric(t.has_numerics() || t.metric.has_value())
+    Writer(const TaskData& t, const TextSections& sections)
+        : t(t), m_sections(sections), m_numeric(t.has_numerics() || t.metric.has_value())
     {
     }
 
@@ -577,7 +609,17 @@ public:
                     o << s << " " << c.position << " " << (c.written ? 1 : 0) << " "
                       << (c.representative.valid() ? static_cast<i64>(c.representative.v) : i64{-1}) << "\n";
         }
-        if (m_encoding_goal && t.encoding_goal_recorded)
+        if (m_sections.constants && t.constants_recorded)
+        {
+            u32 k = 0;
+            while (k < t.objects.size() && t.objects[k].constant)
+                ++k;
+            o << "K " << k;
+            for (u32 i = 0; i < k; ++i)
+                o << " " << t.str(t.objects[i].name);
+            o << "\n";
+        }
+        if (m_sections.encoding_goal && t.encoding_goal_recorded)
         {
             o << "EG " << (t.encoding_goal_complete ? 1 : 0) << " " << t.encoding_goal.count << "\n";
             for (const auto& l : t.encoding_goal_literals())
@@ -705,7 +747,7 @@ private:
     }
 
     const TaskData& t;
-    bool m_encoding_goal;
+    TextSections m_sections;
     bool m_numeric;
     std::ostringstream o;
 };
@@ -721,5 +763,5 @@ TaskData read_task_text_file(const std::string& path)
     return read_task_text(in);
 }
 
-std::string write_task_text(const TaskData& t, bool encoding_goal) { return Writer(t, encoding_goal).write(); }
+std::string write_task_text(const TaskData& t, const TextSections& sections) { return Writer(t, sections).write(); }
 }  // namespace mymyr::formalism

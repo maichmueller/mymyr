@@ -93,7 +93,9 @@ def _walk(t, seed, steps=150):
 
 
 def assert_same_task(a, b):
-    if a.to_text() == b.to_text():
+    # a task read from a text that names no constants has none marked, its PDDL declares those the domain mentions
+    a_text, b_text = (t.formalism.to_text(encoding_goal=True, constants=False) for t in (a, b))
+    if a_text == b_text:
         return
     assert _signature(a) == _signature(b)
     for seed in (1, 2, 3):

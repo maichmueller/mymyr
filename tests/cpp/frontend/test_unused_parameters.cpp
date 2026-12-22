@@ -211,11 +211,11 @@ TEST(UnusedParameters, TheSettingIsPartOfTheTask)
     // the text format records it
     for (const auto* t : {task.get(), full.get()})
     {
-        const std::string text = formalism::write_task_text(t->data(), true);
+        const std::string text = formalism::write_task_text(t->data(), {.encoding_goal = true});
         std::istringstream in(text);
         const formalism::TaskData back = formalism::read_task_text(in);
         EXPECT_EQ(back.unused_parameters_collapsed, t->data().unused_parameters_collapsed);
-        EXPECT_EQ(formalism::write_task_text(back, true), text);
+        EXPECT_EQ(formalism::write_task_text(back, {.encoding_goal = true}), text);
     }
 }
 

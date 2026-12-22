@@ -420,18 +420,34 @@ DomainSignature DomainSignature::of(const rl::TaskTable& table)
     }
     for (u32 s = 0; s < table.num_schemas(); ++s)
         domain.schemas.push_back({table.schema_names()[s], table.schema_arities()[s]});
-    for (u32 i = 0; i < table.size(); ++i)
-        domain.constants_recorded = domain.constants_recorded && table.instance(i).task->data().constants_recorded;
-    if (table.size() != 0)
+    for (u32 i = 0; i < table.size() && domain.constants_fault.empty(); ++i)
     {
-        const formalism::TaskData& data = table.instance(0).task->data();
-        for (const formalism::Object& object : data.objects)
+        const formalism::TaskData& data = table.instance(i).task->data();
+        const std::string instance = "instance " + std::to_string(i);
+        if (!data.constants_recorded)
         {
-            if (!object.constant)
-                break;
-            domain.constants.emplace_back(data.str(object.name));
+            domain.constants_fault = instance + " does not record them (it was read from a task text without a section "
+                                                "of the constants): load the task from PDDL, or from a text written by "
+                                                "Task.to_text of the task from PDDL";
+            break;
         }
+        std::vector<std::string> constants;
+        for (const formalism::Object& object : data.objects)
+            if (object.constant)
+                constants.emplace_back(data.str(object.name));
+        if (i == 0)
+            domain.constants = std::move(constants);
+        else if (constants.size() != domain.constants.size())
+            domain.constants_fault = instance + " has " + std::to_string(constants.size()) + " constant" +
+                                     (constants.size() == 1 ? "" : "s") + " and instance 0 has " +
+                                     std::to_string(domain.constants.size());
+        else if (const auto [a, b] = std::ranges::mismatch(constants, domain.constants); a != constants.end())
+            domain.constants_fault = "constant " + std::to_string(a - constants.begin()) + " of " + instance + " is '" +
+                                     *a + "' and that of instance 0 is '" + *b +
+                                     "': the instances of a table have the same constants in the same order";
     }
+    if (!domain.constants_fault.empty())
+        domain.constants.clear();
     return domain;
 }
 
@@ -606,6 +622,8 @@ void SchemaBuilder::assemble(EncodingSchema& target, const DomainSignature& doma
                    r.level.value_or(0) > 0;
         });
     const FlatOptions& o = schema->m_options;
+    schema->m_constants = domain.constants;
+    schema->m_constants_fault = domain.constants_fault;
     for (const Relation& relation : schema->m_relations)
     {
         schema->m_simple_max_arity = std::max(schema->m_simple_max_arity, relation.arity);
@@ -613,28 +631,11 @@ void SchemaBuilder::assemble(EncodingSchema& target, const DomainSignature& doma
     }
     if (o.constant_labels)
     {
-        if (!domain.constants_recorded)
-            invalid("constant_labels needs the constants of the domain, which a task read from mymyr's text format "
-                    "does not record: load the task from PDDL");
-        schema->m_constants = domain.constants;
+        if (!domain.constants_fault.empty())
+            invalid("constant_labels needs the constants of the domain, but " + domain.constants_fault);
         schema->m_simple_constants = static_cast<u32>(domain.constants.size());
     }
 }
-
-namespace
-{
-/// The names of the constants in the order of their node labels, with constant_labels: hashed only when it is on, so
-/// that the fingerprint of a schema without them does not depend on them.
-void hash_constant_labels(Hasher& hasher, const DomainSignature& domain, const FlatOptions& o)
-{
-    if (!o.constant_labels)
-        return;
-    hasher.text("constant labels");
-    hasher.integer(domain.constants.size());
-    for (const std::string& constant : domain.constants)
-        hasher.text(constant);
-}
-}  // namespace
 
 void SchemaBuilder::hash_legacy(EncodingSchema& target, const DomainSignature& domain)
 {
@@ -682,7 +683,13 @@ void SchemaBuilder::hash_legacy(EncodingSchema& target, const DomainSignature& d
         hasher.text("outputs");
         hasher.integer(o.outputs.bits());
     }
-    hash_constant_labels(hasher, domain, o);
+    if (o.constant_labels)
+    {
+        hasher.text("constant labels");
+        hasher.integer(domain.constants.size());
+        for (const std::string& constant : domain.constants)
+            hasher.text(constant);
+    }
     hasher.integer(schema->m_relations.size());
     for (u32 id = 0; id < schema->m_relations.size(); ++id)
     {
@@ -1043,6 +1050,9 @@ std::shared_ptr<const EncodingSchema> SchemaBuilder::bind(const DomainSignature&
         invalid("a custom schema stores the relation arrays only: outputs=('relations',)");
     if (physical.statics == Statics::Shared)
         invalid("a custom schema repeats the static tuples in every graph: statics='repeat'");
+    if (physical.constant_labels)
+        invalid("a custom schema has no constant_labels, which are node labels of the Simple graph: declare a relation "
+                "that holds the constant");
     schema->m_options = with_physical(program->preset ? normalized(*program->preset) : no_preset_options(), physical);
     const FlatOptions& o = schema->m_options;
     if (o.horizon.mode != HorizonMode::None)
@@ -1177,7 +1187,6 @@ std::shared_ptr<const EncodingSchema> SchemaBuilder::bind(const DomainSignature&
         if (const CustomRelation* c = schema->custom_relation(id); c && c->predicate >= 0)
             hasher.integer(static_cast<u64>(c->kind));
     }
-    hash_constant_labels(hasher, domain, o);
     schema->m_fingerprint = hasher.value();
     return schema;
 }
@@ -1213,7 +1222,6 @@ std::shared_ptr<const EncodingSchema> EncodingSchema::empty(const DomainSignatur
     Hasher hasher;
     hasher.text("mymyr.encoding.empty_schema");
     hasher.integer(k_schema_version);
-    hash_constant_labels(hasher, domain, schema->m_options);
     schema->m_fingerprint = hasher.value();
     return schema;
 }
@@ -1253,7 +1261,7 @@ std::vector<std::string> EncodingSchema::simple_label_names() const
         names.emplace_back(role);
     for (const Relation& relation : m_relations)
         names.push_back(relation.name);
-    names.insert(names.end(), m_constants.begin(), m_constants.end());
+    names.insert(names.end(), m_constants.begin(), m_constants.begin() + m_simple_constants);
     return names;
 }
 

@@ -270,8 +270,9 @@ struct TaskData
     // entities
     std::vector<Type> types;
     std::vector<Object> objects;
-    // Whether `Object::constant` marks the domain's constants. The front end records them; mymyr's text format does
-    // not, so every object of a task read from it is unmarked whether or not its domain has constants.
+    // Whether `Object::constant` marks the domain's constants. The front end records them, and so does a text with a
+    // section of the constants (text_format.hpp); every object of a task read from a text without one is unmarked
+    // whether or not its domain has constants.
     bool constants_recorded = false;
     std::vector<Predicate> predicates;
     std::vector<Function> functions;

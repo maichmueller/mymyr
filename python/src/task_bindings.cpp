@@ -1958,7 +1958,8 @@ nb::object task_reduce(nb::handle self)
         return nb::make_tuple(restore, nb::make_tuple("pddl", core.source->domain, core.source->problem, core.source->domain_path,
                                                       core.source->problem_path, opts, fp, enc,
                                                       core.data->unused_parameters_collapsed));
-    return nb::make_tuple(restore, nb::make_tuple("text", formalism::write_task_text(*core.data, true), "", "", "", opts, fp, enc,
+    const std::string text = formalism::write_task_text(*core.data, {.encoding_goal = true});
+    return nb::make_tuple(restore, nb::make_tuple("text", text, "", "", "", opts, fp, enc,
                                                   core.data->unused_parameters_collapsed));
 }
 
@@ -2352,10 +2353,11 @@ void bind_task(nb::module_& m)
             "to_text",
             [](const PyTask& t) {
                 nb::gil_scoped_release release;
-                return formalism::write_task_text(*t.core->data, true);
+                return formalism::write_task_text(*t.core->data, {.encoding_goal = true});
             },
             "The task in mymyr's normalized text format, which Task.from_text reads back into an equal task.\n\n"
-            "The format names predicates, functions and actions, not objects (they become o0, o1, ...).")
+            "The format names predicates, functions, actions and the constants of the domain, not the other objects "
+            "(object i becomes o<i>).")
         .def(
             "to_pddl",
             [](const PyTask& t, Arg<std::optional<PyState>> start) {
