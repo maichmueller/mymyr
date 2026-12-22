@@ -218,6 +218,18 @@ def test_parts_and_iterables_give_the_classes_of_the_whole(arena):  # noqa: F811
         assert lazy.passes == 4 and lazy.encoded == 4 * len(parts)
 
 
+def test_sets_without_items(arena):  # noqa: F811
+    empty, nothing = arena.encode([], ARITIES), arena.encode([(0, False, [])] * 2, ARITIES)
+    for batch, of in ((empty, "graph"), (empty, "e"), (nothing, "e")):
+        plain, labelled = wl.hierarchy(batch, of=of, k=3), wl.hierarchy(batch, [], of=of)
+        assert [(step.k, step.round, step.classes) for step in plain.steps] == [(1, 0, 0), (2, None, 0), (3, None, 0)]
+        assert labelled.needed == (1, 0) and labelled.pairs().shape == (0, 2) and len(labelled.same_graph) == 0
+        assert "0 labels" in str(labelled)
+    # graphs without entities are graphs
+    h = wl.hierarchy([empty, nothing, empty], [0, 1])
+    assert h.needed is None and h.pairs().tolist() == [[0, 1]] and h.same_graph.tolist() == [1]
+
+
 def test_an_iterable_that_changes_is_refused(arena):  # noqa: F811
     cycle = arena.encode([(3, False, [("e", (i, (i + 1) % 3)) for i in range(3)])] * 2, ARITIES)
     other = arena.encode([(3, False, [("e", (i, i)) for i in range(3)])] * 2, ARITIES)
