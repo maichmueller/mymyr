@@ -1387,7 +1387,8 @@ TEST(WlTuples, AGraphAboveTheLimitIsNamed)
     // a graph whose entities all differ below the level is of any size
     const OnGraph settled("(on a b)"), loop("(on a b) (on b a)");
     EXPECT_NO_THROW((void)stable(*settled.rule, settled.batch, one, 3, {{}, 1}));
-    expect_invalid([&] { (void)stable(*loop.rule, loop.batch, one, 3, {{}, 1}); }, "graph 0 has 2 entities, k=2 takes");
+    expect_invalid([&] { (void)stable(*loop.rule, loop.batch, one, 2, {{}, 1}); }, "graph 0 has 2 entities, k=2 takes");
+    expect_invalid([&] { (void)stable(*loop.rule, loop.batch, one, 3, {{}, 1}); }, "graph 0 has 2 entities, k=3 takes");
     expect_invalid([&] { (void)refine(*settled.rule, settled.batch, one, 3, 1, {{}, 1}); },
                    "graph 0 has 2 entities, k=3 takes");
     // the k-tuples are numbered in 32 bits
@@ -2157,8 +2158,20 @@ Drawn::Graph braid(i32 layers)
 
 TEST(WlTuples, ALargeGraphNeedsTheThirdLevelOnlyIfTheSecondDoesNotSettleIt)
 {
+    EXPECT_EQ(wl::entity_limit(2, 2, 0), 512u);
+    EXPECT_EQ(wl::entity_limit(3, 3, 0), 64u);
+    EXPECT_EQ(wl::entity_limit(2, 2, 7), 7u);
+    EXPECT_EQ(wl::entity_limit(3, 3, 7), 7u);
+    EXPECT_EQ(wl::entity_limit(2, 3, 7), 512u);
+    EXPECT_EQ(wl::entity_limit(2, 3, 700), 700u);
     ThreadPool pool(1);
     const Drawn apart({braid(24)}), alike({cycles({36, 36})});  // 72 entities, more than level 3 takes by default
+    // three layers and a path, whose entities level 1 tells apart: one entity more than level 2 takes
+    Drawn::Graph layers_and_path = braid(3);
+    layers_and_path.entities = 513;
+    for (i32 e = 9; e + 1 < 513; ++e)
+        layers_and_path.tuples.push_back({Drawn::P, {e, e + 1}});
+    const Drawn large({layers_and_path});
     for (const auto neighbors : {Neighbors::Multiset, Neighbors::Set})
     {
         const auto rule = apart.rule(neighbors);
@@ -2175,10 +2188,25 @@ TEST(WlTuples, ALargeGraphNeedsTheThirdLevelOnlyIfTheSecondDoesNotSettleIt)
             EXPECT_NE(got.graph, second.graph);
         }
         for (const auto variant : {Variant::Oblivious, Variant::Folklore})
+        {
             expect_invalid([&] { (void)stable(*rule, alike.batch, pool, 3, variant); },
                            "graph 0 has 72 entities, k=3 takes graphs of up to 64");
-        expect_invalid([&] { (void)stable(*rule, apart.batch, pool, 3, {{}, 71}); },
-                       "graph 0 has 72 entities, k=2 takes graphs of up to 71");
+            // a limit is that of level 3: level 2 takes what it takes without one, or more if level 3 does
+            for (const u64 limit : {1u, 71u})
+            {
+                expect_invalid([&] { (void)stable(*rule, alike.batch, pool, 3, {{}, limit}, {}, variant); },
+                               "graph 0 has 72 entities, k=3 takes graphs of up to " + std::to_string(limit));
+                EXPECT_EQ(stable(*rule, apart.batch, pool, 3, {{}, limit}, {}, variant),
+                          stable(*rule, apart.batch, pool, 3, variant));
+            }
+            for (const u64 limit : {0u, 80u})
+                expect_invalid([&] { (void)stable(*rule, large.batch, pool, 3, {{}, limit}, {}, variant); },
+                               "graph 0 has 513 entities, k=2 takes graphs of up to 512");
+        }
+        expect_invalid([&] { (void)stable(*rule, large.batch, pool, 2); },
+                       "graph 0 has 513 entities, k=2 takes graphs of up to 512");
+        EXPECT_EQ(classes(stable(*rule, large.batch, pool, 1)), 507u);
+        EXPECT_EQ(classes(stable(*rule, large.batch, pool, 3, {{}, 513})), 513u);
     }
 }
 

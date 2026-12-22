@@ -369,6 +369,8 @@ void bind_encoding_wl(nb::module_& parent)
     nb::module_ m = parent.def_submodule("_encoding_wl",
                                          "The Weisfeiler-Leman hierarchy of encoded batches (mymyr.encoding.wl)");
     m.attr("HASH_VERSION") = wl::k_hash_version;
+    m.def("entity_limit", &wl::entity_limit, "level"_a, "k"_a, "max_entities"_a,
+          "The most entities of a graph that level 2 or 3 refines in a call for level k with max_entities.");
     m.def("refine", &refine, "batch"_a, "rounds"_a, "k"_a = 1, nb::kw_only(), "variant"_a = "folklore",
           "ignore"_a = nb::tuple(), "neighbors"_a = "multiset", "tuples"_a = true,
           "max_entities"_a.none() = nb::none(), "threads"_a = 1, "pool"_a = nb::none(),

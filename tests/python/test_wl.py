@@ -302,6 +302,11 @@ def ring(*entities):
     return [("e", pair) for pair in zip(entities, (*entities[1:], entities[0]))]
 
 
+# three layers of three entities, which level 1 sees as wholes; the pairs with both relations tell all nine apart
+BRAID = (9, False, [("e", (i, i + 3)) for i in range(6)] +
+         [("f", pair) for pair in ((0, 3), (1, 5), (2, 4), (3, 7), (4, 6), (5, 8))])
+
+
 def corners(odd):
     """The triples of one of (0, 1), (2, 3) and (4, 5) each whose sum is even, or odd."""
     return [(a, b + 2, c + 4) for a, b, c in itertools.product((0, 1), repeat=3) if (a + b + c) % 2 == odd]
@@ -1157,9 +1162,9 @@ def test_the_largest_graph_of_a_level(arena):
     path = (5, False, [("e", (i, i + 1)) for i in range(4)])
     batch = arena.encode([path, (5, False, ring(0, 1, 2, 3, 4))], ARITIES)
     for how in every_way((2, 3)):
-        # level 3 begins with level 2
-        with pytest.raises(ValueError, match="^mymyr: wl: graph 1 has 5 entities, k=2 takes graphs of up to 4: take a "
-                                             "smaller k, leave relations out with ignore=, or raise max_entities=$"):
+        with pytest.raises(ValueError, match=f"^mymyr: wl: graph 1 has 5 entities, k={how['k']} takes graphs of up to "
+                                             "4: take a smaller k, leave relations out with ignore=, or raise "
+                                             "max_entities=$"):
             wl.stable(batch, max_entities=4, **how)
         # a graph whose entities all differ below the level costs nothing and is no error, but refine takes every graph
         settled = arena.encode([path], ARITIES)
@@ -1167,6 +1172,20 @@ def test_the_largest_graph_of_a_level(arena):
         with pytest.raises(ValueError, match=f"graph 0 has 5 entities, k={how['k']} takes graphs of up to 4"):
             wl.refine(settled, 1, max_entities=4, **how)
         assert_equal(wl.refine(batch, 1, max_entities=5, **how), wl.refine(batch, 1, **how))
+
+
+def test_a_limit_of_level_3_is_none_of_level_2():
+    """A graph that level 1 leaves open and level 2 settles."""
+    batch = Arena(9).encode([BRAID], ARITIES)
+    entities = [len(np.unique(wl.stable(batch, k, variant="oblivious").entity)) for k in (1, 2)]
+    assert entities == [3, 9]
+    for how in every_way((3,)):
+        assert_equal(wl.stable(batch, max_entities=8, **how), wl.stable(batch, **how))
+    with pytest.raises(ValueError, match="graph 0 has 9 entities, k=2 takes graphs of up to 8"):
+        wl.stable(batch, 2, max_entities=8)
+    assert [_encoding_wl.entity_limit(level, 3, limit) for level in (2, 3) for limit in (0, 8, 600)] == [
+        512, 512, 600, 64, 8, 600]
+    assert [_encoding_wl.entity_limit(2, 2, limit) for limit in (0, 8, 600)] == [512, 8, 600]
 
 
 # ------------------------------------------------------------------------------------------------ refusals

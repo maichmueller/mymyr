@@ -154,10 +154,6 @@ private:
     HostFold m_fold;
 };
 
-/// The most entities of a graph that level k refines.
-u64 entity_limit(u32 k, u64 max_entities) { return max_entities != 0 ? max_entities : k == 2 ? 512 : 64; }
-static_assert(512 * 512 == k_max_node_tuples && 64 * 64 * 64 == k_max_node_tuples);
-
 /// The graphs of a call, handed to the pool members a few at a time, because the work per graph differs by powers of
 /// its size. The graph with the smallest index that is too large is the one that the call names.
 class Graphs
@@ -242,7 +238,7 @@ namespace host
 void refine_level(const Rule& rule, const BatchArrays& batch, ThreadPool& pool, u32 k, Variant variant, u32 rounds,
                   u64 max_entities, const Outputs& out)
 {
-    const u64 limit = entity_limit(k, max_entities);
+    const u64 limit = entity_limit(k, k, max_entities);
     each_member(rule, batch, pool, k,
                 [&]<class I>(const BatchView<I>& view, MemberScratch<I>& scratch, Graphs& graphs)
                 {
@@ -295,10 +291,10 @@ u32 stable_level(const Rule& rule, const BatchArrays& batch, ThreadPool& pool, u
                                 const TupleGraph<I> graph = member.take(
                                     view, g, below, first.cells, [&](u64 color) { return first.label(color); });
                                 const u64 n = graph.entities;
-                                if (!graphs.takes(g, 2, n, entity_limit(2, max_entities)))
+                                if (!graphs.takes(g, 2, n, entity_limit(2, k, max_entities)))
                                     return;
                                 // a graph too large for level 3 may still be settled at level 2
-                                const bool triples = k == 3 && n <= entity_limit(3, max_entities);
+                                const bool triples = k == 3 && n <= entity_limit(3, k, max_entities);
                                 TupleScratch& own =
                                     member.scratch(r, graph, triples ? 3 : 2, k == 3 ? Variant::Folklore : variant);
                                 outcome = triples ? stable_tuples<3>(r, view, graph, step, max_rounds, tuples, k_solo,
@@ -306,7 +302,7 @@ u32 stable_level(const Rule& rule, const BatchArrays& batch, ThreadPool& pool, u
                                                   : stable_tuples<2>(r, view, graph, step, max_rounds, tuples, k_solo,
                                                                      k_memory, member.fold(), own, sink);
                                 if (outcome == Outcome::Open)
-                                    (void)graphs.takes(g, 3, n, entity_limit(3, max_entities));
+                                    (void)graphs.takes(g, 3, n, entity_limit(3, k, max_entities));
                             }
                             if (outcome == Outcome::Cut)
                                 status.fetch_or(k_cut_rounds, std::memory_order_relaxed);

@@ -15,7 +15,8 @@ from conftest import ROOT, text_task
 from mymyr import datasets, encoding, rl
 from mymyr._core import _encoding_wl
 from mymyr.encoding import wl
-from test_wl import ARITIES, BLOCKS, SEPARATED, Arena, batch_of, expanded, front_end, random_graph, rows, variants
+from test_wl import (ARITIES, BLOCKS, BRAID, SEPARATED, Arena, batch_of, expanded, front_end, random_graph, rows,
+                     variants)
 from test_wl import arena, suite  # noqa: F401  (fixtures)
 
 IPC = ROOT / "tests/data/ipc"
@@ -946,6 +947,15 @@ def test_a_graph_too_large_for_a_level_is_named(arena):  # noqa: F811
     paths = arena.encode([(5, False, [("e", (i, i + 1)) for i in range(4)])] * 2, ARITIES)
     h = wl.hierarchy(paths, k=3, max_entities=4)
     assert list(map(place, h.steps))[-4:] == ABOVE and h.steps[-1].classes == 1
+    # with k=3 the limit is that of level 3, and level 2 goes on to take larger graphs
+    for limit in (2, 4):
+        with pytest.raises(ValueError, match=f"^mymyr: wl: graph 0 has 5 entities, k=3 takes graphs of up to {limit}:"):
+            wl.hierarchy(batches[1], k=3, max_entities=limit)
+    twice = Arena(9).encode([BRAID, BRAID], ARITIES)
+    with pytest.raises(ValueError, match="^mymyr: wl: graph 0 has 9 entities, k=2 takes graphs of up to 8:"):
+        wl.hierarchy(twice, max_entities=8)
+    h = wl.hierarchy(twice, k=3, max_entities=8)
+    assert list(map(place, h.steps))[-4:] == ABOVE and h.steps == wl.hierarchy(twice, k=3).steps
 
 
 def test_arrays_of_a_hierarchy_are_read_only(arena):  # noqa: F811

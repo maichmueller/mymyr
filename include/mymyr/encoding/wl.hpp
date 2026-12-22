@@ -103,6 +103,15 @@ inline constexpr u32 k_max_tuple_places = 256;
 inline constexpr u64 k_max_set_arguments = (u64{1} << 31) - 1;
 /// The most entities that Limits::max_entities allows at level k: their k-tuples are numbered in 32 bits.
 [[nodiscard]] MYMYR_HD constexpr u64 most_entities(u32 k) { return k == 2 ? 65'535 : 1'625; }
+/// The most entities of a graph that `level` (2 or 3) refines in a call for level k with Limits::max_entities. That
+/// limit is the one of level k: the level below it takes what it takes by default, and more if level k does.
+[[nodiscard]] MYMYR_HD constexpr u64 entity_limit(u32 level, u32 k, u64 max_entities)
+{
+    const u64 usual = level == 2 ? 512 : 64;
+    return max_entities > usual || (level == k && max_entities != 0) ? max_entities : usual;
+}
+static_assert(entity_limit(2, 2, 0) * entity_limit(2, 2, 0) == k_max_node_tuples &&
+              entity_limit(3, 3, 0) * entity_limit(3, 3, 0) * entity_limit(3, 3, 0) == k_max_node_tuples);
 /// The status bit of a graph that was cut by Limits::max_rounds, beside k_overflow_capacity, k_overflow_index and
 /// k_overflow_input of the batch.
 inline constexpr u32 k_cut_rounds = 8;
@@ -1040,8 +1049,8 @@ struct Limits
     /// The most rounds that a step of the stable colours runs. A graph that needs more at a step up to the one asked
     /// for has the colours 0 and the round -1.
     std::optional<u32> max_rounds;
-    /// Levels 2 and 3: the most entities of a graph that is refined, at most most_entities(k); 0: as many as give
-    /// k_max_node_tuples k-tuples at each of the levels.
+    /// Levels 2 and 3: the most entities of a graph that level k refines, at most most_entities(k); 0: as many as give
+    /// k_max_node_tuples k-tuples. entity_limit says what this makes of level 2 on the way to level 3.
     u64 max_entities = 0;
 };
 

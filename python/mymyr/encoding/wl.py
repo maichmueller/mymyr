@@ -179,7 +179,7 @@ def refine(batch: Any, rounds: int, k: int = 1, *, variant: Variant = "folklore"
       in. The colour of a graph counts its entities, pairs or triples either way.
     - ``tuples=False`` leaves the colours of the tuples out. Tuples that the batch stores once per instance
       (``statics="shared"``) take part, but have no entry.
-    - ``max_entities``: the most entities of a graph at the levels 2 and 3 (None: 512 for k=2, 64 for k=3; at most
+    - ``max_entities``: the most entities of a graph at level ``k``, 2 or 3 (None: 512 for k=2, 64 for k=3; at most
       65,535 and 1,625). A larger graph raises ``ValueError``.
     - ``threads`` (0: one per hardware thread) or a ``mymyr.rl.ThreadPool`` compute the graphs in parallel.
     """
@@ -201,7 +201,7 @@ def stable(batch: Any, k: int = 1, *, variant: Variant = "folklore", ignore: Ite
     the steps level 1, 2 oblivious, 2 folklore, 3 oblivious and 3 folklore up to the one asked for, each at least as
     fine as the one before. A graph whose entities all differ at a step is known up to the names of its entities (over
     sets also up to how often it has a tuple): the later steps cost nothing for it, and ``max_entities`` does not count
-    it.
+    it. With k=3, graphs that level 2 has to refine may have 512 entities, or ``max_entities`` if that is more.
 
     ``max_rounds``: the most rounds of each of these steps. A step whose classes are final after ``s`` rounds needs ``s
     + 1`` of them; a graph that needs more in one of them has the colours 0 and the round -1, and the ``status`` its bit
@@ -692,8 +692,9 @@ def hierarchy(batches: Any, labels: Any = None, *, k: int | None = None, variant
     - ``of``: what the items are. ``"graph"``: the graphs. ``"target"``: the entities of ``batch.target_entity``. The
       name of a relation (``"relation:<name>"`` for one called graph or target): its tuples, graph after graph. An
       entity or a tuple counts together with its graph.
-    - ``max_entities``: the most entities of a graph at the levels 2 and 3 (None: 512 and 64). Only graphs that share
-      their class and whose entities do not all differ at the step before count.
+    - ``max_entities``: the most entities of a graph at level ``k``, 2 or 3 (None: 512 and 64). Only graphs that share
+      their class and whose entities do not all differ at the step before count. With k=3, level 2 takes graphs of up
+      to 512 entities, or of ``max_entities`` if that is more.
 
     ``ignore``, ``neighbors``, ``threads`` and ``pool`` are those of ``refine``.
     """
@@ -739,6 +740,7 @@ def _hierarchy(batches: _Batches, labels: Any, *, k: int, variant: str, ignore: 
     for level, each in above[:len(above) - (variant == "oblivious")]:
         if steps[-1].mixed == 0:
             break
+        limit = None if max_entities is None else _core.entity_limit(level, k, max_entities)
         # a class of one item stays one; of the others every graph is refined, so that their colours compare
         now = ids[-1].astype(np.int64)
         shared = (np.bincount(now, minlength=1)[now] > 1) & ~settled
@@ -751,7 +753,7 @@ def _hierarchy(batches: _Batches, labels: Any, *, k: int, variant: str, ignore: 
             asked[items.graph[shared[part]]] = 1
             if asked.any():
                 with batches.within(i):
-                    out = _core.stable(batch, level, variant=each, max_entities=max_entities, graphs=asked,
+                    out = _core.stable(batch, level, variant=each, max_entities=limit, graphs=asked,
                                        **_wanted(kind), **call)
                 colors[part] = np.where(shared[part], _colors_of(items, out[0], _own(out), False), 0)
                 settled[part] |= out[-1][items.graph] != 0
