@@ -150,11 +150,11 @@ class SuiteEncoder:
     with its domain's encoder and returns the batches in a ``SuiteBatch``, which also says where every row went.
 
     ``SuiteEncoder(suite, encoder=FlatRelationEncoder, **options)`` builds ``encoder(table, **options)`` for the table
-    of each domain (``encoder`` is any encoder class that takes a table and options; a ``TaskTable`` is a suite of one
-    domain); ``spec=`` (an ``EncodingSpec``) binds one relation definition to the table of every domain, each with the
-    relation ids of its own domain. ``encoders[d]`` is domain ``d``'s encoder and ``schemas[d]`` its
-    ``EncodingSchema``. The encoder is reentrant like its parts. CUDA rows and task ids are grouped on their device and
-    produce torch batches.
+    of each domain (``encoder`` is any encoder class that takes a table and options; ``encode`` needs one of state rows;
+    a ``TaskTable`` is a suite of one domain); ``spec=`` (an ``EncodingSpec``) binds one relation definition to the
+    table of every domain, each with the relation ids of its own domain. ``encoders[d]`` is domain ``d``'s encoder and
+    ``schemas[d]`` its ``EncodingSchema``. The encoder is reentrant like its parts. CUDA rows and task ids are grouped
+    on their device and produce torch batches.
     """
 
     def __init__(self, suite: TaskSuite | TaskTable, encoder: type = _core.FlatRelationEncoder, **options: Any) -> None:
@@ -220,7 +220,18 @@ class SuiteEncoder:
         including overflow caused by staged rows past the domain's live prefix.
         Warm a capacity call on the capture stream before CUDA graph capture; keep the encoder, inputs and results
         alive through the final replay. Relations and actions use each domain's local task ids.
+
+        The rows are states: a suite of ``FlatHorizonEncoder``s raises ValueError, on the CPU and on a device. Encode
+        the HorizonView of each domain's rows with the domain's encoder, ``encoders[d]``.
         """
+        for d, encoder in enumerate(self.encoders):
+            if isinstance(encoder, _core.FlatHorizonEncoder):
+                raise ValueError("mymyr: encoding: a suite call takes state rows, and "
+                                 f"{type(encoder).__name__} encodes a HorizonView: encode a view of domain {d}'s rows "
+                                 f"with suite_encoder.encoders[{d}]")
+        if not isinstance(states, (list, tuple)) and not hasattr(states, "shape"):
+            raise TypeError(f"mymyr: encoding: a suite call takes state rows, an array [N, W] or a list of States, not "
+                            f"{type(states).__name__}")
         if any(value.__dlpack_device__()[0] == 2 if hasattr(value, "__dlpack_device__") else
                hasattr(value, "__cuda_array_interface__") for value in (states, task_ids)):
             from mymyr.encoding._suite_device import encode

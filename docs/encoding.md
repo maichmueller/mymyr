@@ -2205,13 +2205,14 @@ overflow. Raw expansion status is preserved for the live rows. A domain's entity
 the successors before `drop_noops=True` drops the no-op rows (default: the same rows). Host capacity calls with
 `actions=True` apply the same bounds, so a batch overflows (`capacity_overflow`, all arrays zero) on the CPU exactly
 when it does on a device.
-Device suites accept Simple output as well as relations, but refuse horizon and transition schemas; encode those
-with a separate view per domain.
-A suite of a relation definition (`SuiteEncoder(suite, spec=spec)`, the definition bound to every domain) takes its
-inputs with the rows: `inputs={input handle or name: arrays}` over the rows of the call, each array's leading axis the
-rows (on the host or on the device, like the states), and each domain's encoder reads its rows' share: exact calls the
-domain's rows, capacity calls the live rows at the front (their inputs moved with them), whose collections take their
-capacities from `capacities[d]["collections"]`.
+Suites take the encoders of states, Simple output included, and on the host the transition encoders; a device suite
+refuses transitions (`ValueError`). A suite of horizon encoders raises `ValueError` on both, since the rows of a call
+are states: encode a `HorizonView` of each domain's rows with that domain's encoder, `suite_encoder.encoders[d]`. A
+suite of a relation definition (`SuiteEncoder(suite, spec=spec)`, the definition bound to every domain) takes its inputs
+with the rows: `inputs={input handle or name: arrays}` over the rows of the call, each array's leading axis the rows (on
+the host or on the device, like the states), and each domain's encoder reads its rows' share: exact calls the domain's
+rows, capacity calls the live rows at the front (their inputs moved with them), whose collections take their capacities
+from `capacities[d]["collections"]`.
 
 [`StateRows` and `EncodingCollate`](datasets.md#training-data-encoded-on-load) use this path for resident datasets.
 [`BatchedEnv`](rl.md#encoded-observations) returns the corresponding domain batches with `domain`/`index` mappings;
