@@ -5,7 +5,7 @@ import pytest
 
 import mymyr
 from mymyr import encoding, rl
-from conftest import cuda_graph
+from conftest import cuda_graph, no_host_waits
 from test_encoding_literals import GOALS, goals_task, ids, predicate_id
 
 mc = pytest.importorskip("mymyr.cuda", exc_type=ImportError)
@@ -151,9 +151,10 @@ def test_custom_ops_fake_compile_and_cuda_graph_replay(case, layered):
         with torch.cuda.stream(stream):
             run(*inputs)
             graph = torch.cuda.CUDAGraph()
-            with cuda_graph(graph, stream=stream):
+            with cuda_graph(graph, stream=stream), no_host_waits():
                 captured = run(*inputs)
-            graph.replay()
+            with no_host_waits():
+                graph.replay()
         stream.synchronize()
         for actual, expected in zip(captured, eager, strict=True):
             assert torch.equal(actual, expected)
@@ -161,7 +162,8 @@ def test_custom_ops_fake_compile_and_cuda_graph_replay(case, layered):
             inputs[2].logical_not_()
             inputs[4].copy_(tensor(task_ids[::-1].copy()))
             inputs[5].copy_(1 - inputs[5])
-            graph.replay()
+            with no_host_waits():
+                graph.replay()
         stream.synchronize()
         expected = encoding.literal_masks(encoder, p, o, ~signs, rows, 3, task_ids[::-1].copy(),
                                           **(dict(layers=1 - layers, num_layers=2) if layered else {}))
@@ -172,12 +174,14 @@ def test_custom_ops_fake_compile_and_cuda_graph_replay(case, layered):
             np.testing.assert_array_equal(host, actual.cpu().numpy())
         with torch.cuda.stream(stream):
             inputs[0][0] = -1
-            graph.replay()
+            with no_host_waits():
+                graph.replay()
         stream.synchronize()
         assert captured[5].item() == 4 and captured[-1].item() == 4
         with torch.cuda.stream(stream):
             inputs[0][0] = int(p[0])
-            graph.replay()
+            with no_host_waits():
+                graph.replay()
         stream.synchronize()
         assert captured[5].item() == 0 and captured[-1].item() == 0
         assert_masks(expected, result)
@@ -284,10 +288,11 @@ def test_public_helpers_capture_with_uint32_halves(case):
         with torch.cuda.stream(stream):
             run()
             graph = torch.cuda.CUDAGraph()
-            with cuda_graph(graph, stream=stream):
+            with cuda_graph(graph, stream=stream), no_host_waits():
                 slots, result = run()
             ds.logical_not_()
-            graph.replay()
+            with no_host_waits():
+                graph.replay()
         stream.synchronize()
         expected = encoding.literal_masks(encoder, p, o, ~signs, rows, 3, task_ids, layers=layers, num_layers=2)
         assert_masks(expected, result)

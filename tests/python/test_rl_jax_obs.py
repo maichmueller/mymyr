@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 from mymyr import encoding, rl
-from conftest import text_task
+from conftest import no_host_waits, text_task
 from test_rl_table import sets  # noqa: F401
 from test_rl_torch_obs import CAPS, assert_same
 
@@ -64,8 +64,9 @@ def test_jitted_step_obs_are_the_host_encoding(gripper, dev, layout):
     step = jax.jit(env.step)
     resets = 0
     for t in range(8):
-        before = state
-        state, obs, reward, terminated, truncated, info = step(jax.random.key(t), state)
+        before, key = state, jax.random.key(t)
+        with no_host_waits(dev == "cuda" and t > 0):  # the first call compiles the step
+            state, obs, reward, terminated, truncated, info = step(key, state)
         assert_same(obs.encoding, host(encoder, obs.state, obs.task_id))
         assert_same(info["final_obs"], host(encoder, info["final_state"], before.task_id))
         resets += int(np.asarray(terminated | truncated).sum())
@@ -95,8 +96,11 @@ def test_scanned_rollout_obs(gripper, dev):
         s2, obs, _, _, _, info = env.step(key, s)
         return s2, (obs.state, obs.task_id, obs.encoding, info["final_state"], s.task_id, info["final_obs"])
 
-    _, (states, ids, obs, final, before, final_obs) = jax.jit(lambda s: jax.lax.scan(body, s, jax.random.split(
-        jax.random.key(5), K)))(state)
+    keys = jax.random.split(jax.random.key(5), K)
+    rollout = jax.jit(lambda s: jax.lax.scan(body, s, keys))
+    rollout(state)
+    with no_host_waits(dev == "cuda"):
+        _, (states, ids, obs, final, before, final_obs) = rollout(state)
     for k in range(K):
         assert_same(at(obs, k), host(encoder, states[k], ids[k]))
         assert_same(at(final_obs, k), host(encoder, final[k], before[k]))
@@ -262,8 +266,9 @@ def test_suite_obs_are_one_batch_per_domain(suite, dev, goals):
     suite_check(suite, encoders, obs.encoding, obs.state, obs.task_id, masks(obs))
     step = jax.jit(env.step)
     for t in range(5):
-        before = state
-        state, obs, _, _, _, info = step(jax.random.key(t), state)
+        before, key = state, jax.random.key(t)
+        with no_host_waits(dev == "cuda" and t > 0):
+            state, obs, _, _, _, info = step(key, state)
         assert isinstance(obs.encoding, rj.SuiteObservation)
         suite_check(suite, encoders, obs.encoding, obs.state, obs.task_id, masks(obs))
         suite_check(suite, encoders, info["final_obs"], info["final_state"], before.task_id,

@@ -439,7 +439,8 @@ of or refused:
   own mode for them, `torch.cuda.set_sync_debug_mode`, which is one mode for the whole process.
   `cuda.sync_debug_mode(mode, torch=True)` sets both for the block and restores both. The host values given to a call on
   a device (NumPy `task_ids`, a list of roots, an integer seed) and the tables of a first use are among torch's waits
-  where mymyr uploads them through torch. Make the first calls before such a block.
+  where mymyr uploads them through torch; make the first calls before such a block. `rl.object_offsets`,
+  `rl.task_domains` and `rl.goal_masks(table, task_ids)` upload their table through torch at every call.
 - JAX's own waits, such as `block_until_ready` and `np.asarray(array)`. In a jitted call mymyr's handlers run with the
   mode of the thread that XLA runs them on. With one GPU that is the thread that makes the call; in other setups XLA may
   use threads of its own, whose mode is `"default"`. A wait refused inside a jitted call fails that call with XLA's

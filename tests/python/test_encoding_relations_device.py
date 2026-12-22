@@ -18,7 +18,7 @@ import mymyr
 from mymyr import rl
 from mymyr.encoding import DeviceCollator, EncodingSpec, EventNames, FlatRelationEncoder, SequenceRing, collate
 
-from conftest import cuda_graph, walk
+from conftest import cuda_graph, no_host_waits, walk
 from test_encoding_cuda import gpu, same_batch, to_device, torch
 from test_encoding_relations import (  # noqa: F401 (table is a fixture)
     CUSTOM, KEEP, PHILOSOPHERS, call_inputs, check_prefixed, decoded, definition, oracle, prefixed, random_rows,
@@ -138,9 +138,10 @@ def test_a_captured_encode_replays_the_inputs_changed_in_place(table, layout):
         call.device(encoder, capacities=caps)
     stream.synchronize()
     graph = torch.cuda.CUDAGraph()
-    with cuda_graph(graph, stream=stream):
+    with cuda_graph(graph, stream=stream), no_host_waits():
         batch = call.device(encoder, capacities=caps)
-    graph.replay()
+    with no_host_waits():
+        graph.replay()
     torch.cuda.synchronize()
     same_batch(call.host(encoder, capacities=caps), batch)
     changed = random_rows(table, rng, 5, 4, 2, picks=True)
@@ -165,7 +166,8 @@ def test_a_captured_encode_replays_the_inputs_changed_in_place(table, layout):
             pairs = [(old, value)]
         for a, b in pairs:
             a.copy_(b)
-    graph.replay()
+    with no_host_waits():
+        graph.replay()
     torch.cuda.synchronize()
     same_batch(again.host(encoder, capacities=caps), batch)
     assert decoded(batch) == oracle(changed)
@@ -201,10 +203,11 @@ def test_device_collation_of_slices_equals_one_encode_exact_with_capacities_and_
         captured_plan.encode(capacities=caps)
         stream.synchronize()
         graph = torch.cuda.CUDAGraph()
-        with cuda_graph(graph, stream=stream):
+        with cuda_graph(graph, stream=stream), no_host_waits():
             captured = captured_plan.encode(capacities=caps)
         for _ in range(2):
-            graph.replay()
+            with no_host_waits():
+                graph.replay()
         stream.synchronize()
     same_batch(whole.host(encoder, capacities=caps), captured)
     assert decoded(captured) == oracle(rows)
@@ -285,10 +288,11 @@ def test_a_device_stream_flushes_the_batch_of_its_rows_with_their_inputs(table, 
         captured.flush(capacities=caps)
         stream.synchronize()
         graph = torch.cuda.CUDAGraph()
-        with cuda_graph(graph, stream=stream):
+        with cuda_graph(graph, stream=stream), no_host_waits():
             append(captured, call)
             batch = captured.flush(capacities=caps)
-        graph.replay()
+        with no_host_waits():
+            graph.replay()
         stream.synchronize()
     same_batch(expected(rows), batch)
     changed = random_rows(table, rng, 5, H, K, picks=True)
@@ -300,7 +304,8 @@ def test_a_device_stream_flushes_the_batch_of_its_rows_with_their_inputs(table, 
         new["pick_objects"] = [[rng.randrange(n)], [rng.randrange(n)]]
     copy_inputs(call.device_inputs, Call(table, h, changed, H, K, True, dev).device_inputs)
     with torch.cuda.stream(stream):
-        graph.replay()
+        with no_host_waits():
+            graph.replay()
         stream.synchronize()
     same_batch(expected(changed), batch)
     assert decoded(batch) == oracle(changed)
@@ -575,9 +580,10 @@ def test_collections_whose_names_prefix_each_other_read_their_own_device_arrays(
         device(capacities=caps)
         stream.synchronize()
         graph = torch.cuda.CUDAGraph()
-        with cuda_graph(graph, stream=stream):
+        with cuda_graph(graph, stream=stream), no_host_waits():
             captured = device(capacities=caps)
-        graph.replay()
+        with no_host_waits():
+            graph.replay()
         stream.synchronize()
     same_batch(host(capacities=caps), captured)
     del graph

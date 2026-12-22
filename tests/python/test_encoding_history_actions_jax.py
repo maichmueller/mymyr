@@ -19,7 +19,7 @@ import pytest
 
 import mymyr
 from mymyr import encoding, rl
-from conftest import ROOT, text_task
+from conftest import ROOT, no_host_waits, text_task
 from test_encoding_history_actions import BLOCKS, walked_histories
 
 jax = pytest.importorskip("jax")
@@ -161,7 +161,8 @@ def test_the_ffi_target_equals_the_host_encoder(cases, name, options, platform):
             caps = capacities(encoder.encode(case.rows, case.ids, history=history))
             host = encoder.encode(case.rows, case.ids, history=history, capacities=caps)
             for jit in (True, False):
-                batch = jax_encode(encoder, case, platform, history, jit=jit, capacities=caps)
+                with no_host_waits(platform == "cuda" and not jit):  # the jitted call has uploaded the encoder
+                    batch = jax_encode(encoder, case, platform, history, jit=jit, capacities=caps)
                 same_batch(host, batch)
                 assert not batch.sizes["overflow"]
 

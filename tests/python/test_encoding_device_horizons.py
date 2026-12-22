@@ -7,7 +7,7 @@ import pytest
 
 import mymyr
 from mymyr import encoding, rl
-from conftest import ROOT, cuda_graph, text_task, walk
+from conftest import ROOT, cuda_graph, no_host_waits, text_task, walk
 from test_encoding_device_actions import caps, gpu, same, tensor, upload
 
 torch = pytest.importorskip("torch")
@@ -301,10 +301,11 @@ def test_deep_torch_op_compiles_and_replays_with_cousins(layout, index):
             call()
         stream.synchronize()
         graph = torch.cuda.CUDAGraph()
-        with cuda_graph(graph, stream=stream):
+        with cuda_graph(graph, stream=stream), no_host_waits():
             output = call()
-        graph.replay()
-        graph.replay()
+        with no_host_waits():
+            graph.replay()
+            graph.replay()
         same(expected, encoding.DeviceFlatBatch.from_arrays(encoder, output))
     finally:
         rt.unregister(handle)

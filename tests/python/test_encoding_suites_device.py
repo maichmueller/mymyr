@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from mymyr import encoding, rl
-from conftest import cuda_graph, text_task
+from conftest import cuda_graph, no_host_waits, text_task
 from test_encoding_device_actions import gpu, tensor, toggle_tasks
 from test_encoding_suites import constant_mask_inputs, definition_inputs, literal_mask_inputs, suite_definition
 from test_rl_table import sets  # noqa: F401
@@ -99,13 +99,14 @@ def test_capacity_suite_capture_replays_changed_domain_counts_without_host_downl
     with monkeypatch.context() as patch:
         for name in ("cpu", "numpy", "item", "tolist"):
             patch.setattr(torch.Tensor, name, no_host)
-        with torch.cuda.graph(graph, stream=stream):
+        with cuda_graph(graph, stream=stream), no_host_waits():
             actual = encoder.encode(words, task_ids, actions=actions, capacities=caps)
     for selection in (ids, np.zeros_like(ids), np.full_like(ids, len(suite) - 1), ids[::-1].copy()):
         host_words = states[selection].copy()
         words.copy_(tensor(host_words, device))
         task_ids.copy_(tensor(selection, device))
-        graph.replay()
+        with no_host_waits():
+            graph.replay()
         torch.cuda.synchronize(device)
         expected = encoder.encode(host_words, selection, actions=actions)
         compare(actual, expected, len(ids))
@@ -170,7 +171,7 @@ def test_a_captured_suite_call_reads_the_definition_inputs_written_in_place(sets
     with torch.cuda.stream(stream):
         encoder.encode(words, task_ids, inputs=given, capacities=caps)
         graph = torch.cuda.CUDAGraph()
-        with cuda_graph(graph, stream=stream):
+        with cuda_graph(graph, stream=stream), no_host_waits():
             actual = encoder.encode(words, task_ids, inputs=given, capacities=caps)
     torch.cuda.current_stream(device).wait_stream(stream)
     rng = np.random.default_rng(5)
@@ -186,7 +187,8 @@ def test_a_captured_suite_call_reads_the_definition_inputs_written_in_place(sets
                      zip(targets.values(), value.values()) if isinstance(value, dict) else zip(targets, value))
             for target, source in pairs:
                 target.copy_(source)
-        graph.replay()
+        with no_host_waits():
+            graph.replay()
         torch.cuda.synchronize(device)
         assert_domains(actual, encoder.encode(states[order], ids[order], inputs=values))
     del graph
