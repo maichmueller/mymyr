@@ -284,7 +284,8 @@ void SuiteExpander::set_stream(cudaStream_t s)
     DeviceGuard guard(I.ctx->device());
     // the constants are used on s after the work before; the scratch is freed on the old stream (after its work) and
     // allocated again on s
-    stream_wait(s, I.s);
+    if (!detail::capturing(s))
+        stream_wait(s, I.s);
     for (DeviceBuffer* b : {&I.dom_of, &I.loc_of, &I.limits})
         if (b->data())
             b->record_stream(s);

@@ -40,7 +40,8 @@ public:
 
     /// The device view (pointers into the device block). Use it on a stream that acquire() was called for.
     [[nodiscard]] const rl::dev::TaskView& view() const noexcept { return m_view; }
-    /// Makes `s` wait for the upload and records it as a user of the block; returns view(). Thread-safe.
+    /// Makes `s` wait for the upload (not while it captures a graph: the upload must be done before the graph runs) and
+    /// records it as a user of the block; returns view(). Thread-safe.
     const rl::dev::TaskView& acquire(cudaStream_t s) const;
     /// The uses on `s` end with `last` (just recorded on s by the user): the block's free waits for it instead of
     /// touching s (DeviceBuffer::retire_stream), so the user may destroy s.
