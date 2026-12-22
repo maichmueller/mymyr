@@ -41,7 +41,9 @@ def refusal(where, literal):
 
 
 def relation_count(encoder, batch, name):
-    return int(batch.relation_counts[0, encoder.relation_names.index(name)])
+    """The tuples of a relation in the first graph, those of a goal's satisfied and unsatisfied literals together."""
+    names = [name] if name in encoder.relation_names else [f"{name}[sat]", f"{name}[unsat]"]
+    return sum(int(batch.relation_counts[0, encoder.relation_names.index(n)]) for n in names)
 
 
 def test_the_literal_is_a_compiled_helper_with_a_slot():

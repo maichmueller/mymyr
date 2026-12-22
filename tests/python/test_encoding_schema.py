@@ -14,6 +14,7 @@ from mymyr.encoding import EncodingSchema
 
 from conftest import ROOT, text_task
 from python_children import run_code
+from encoding_options import UNDIVIDED
 
 DATA = ROOT / "tests/data"
 PDDL = hasattr(mymyr, "Domain")
@@ -63,7 +64,7 @@ def test_delta_horizon_has_no_relations_for_static_predicates(tasks):
 @needs_pddl
 def test_helper_predicates_of_quantified_conditions_have_relations(tasks):
     schema = EncodingSchema(tasks["philosophers"])
-    for name in ("@domain-0", "@domain-1", "[+]@domain-1[g]"):
+    for name in ("@domain-0", "@domain-1", "[+]@domain-1[g][sat]", "[+]@domain-1[g][unsat]"):
         assert name in schema.relation_names
     lanes = dict(zip(schema.relation_names, schema.relation_lanes))
     assert lanes["@domain-0"] == lanes["@domain-1"] == lanes["blocked"] == "derived"
@@ -125,8 +126,8 @@ def test_helper_predicates_are_stable_with_quantified_actions_in_other_domains()
 
 def test_catalog_metadata_is_consistent():
     schema = EncodingSchema(text_task("philosophers__p03-phil4"), max_goal_level=1,
-                            goal_derivations=["plain", "unsatisfied"], target_sources=["goal", "subgoal", "history"],
-                            history=True, predicate_virtual_nodes=True)  # fmt: skip
+                            goal_derivations=["plain", "unsatisfied"], targets=["goal", "subgoal", "history"],
+                            goal_node_in="plain", history=True, predicate_virtual_nodes=True)  # fmt: skip
     n = schema.num_relations
     columns = [
         schema.relation_names, schema.relation_arities, schema.relation_logical_arities, schema.relation_lanes,
@@ -170,19 +171,19 @@ def test_nullary_and_derived_predicates_follow_the_options():
     assert default.slot_role_names[8] == "auxiliary_slot" and default.entity_role_names[8] == "auxiliary"
     assert default.relation_slot_roles[default.relation_id("[+]@domain-0[hist]")] == [7, 8]
     without_nullary = EncodingSchema(task, nullary="omit")
-    assert "@domain-0" not in without_nullary.relation_names and "[+]@domain-0[g]" not in without_nullary.relation_names
+    assert not any("@domain-0" in name for name in without_nullary.relation_names)
     assert without_nullary.entity_role_names == default.entity_role_names
     assert without_nullary.slot_role_names == default.slot_role_names
     assert 8 not in {role for roles in without_nullary.relation_slot_roles for role in roles}
     assert len(default.entity_role_names) == 9 and len(default.slot_role_names) == 9
-    assert "=" not in default.relation_names and "[+]=[g]" not in default.relation_names
+    assert "=" not in default.relation_names and "[+]=[g][sat]" not in default.relation_names
     with_equality = EncodingSchema(task, equality=True)
     assert with_equality.relation_arities[with_equality.relation_id("=")] == 2 and "[+]=[hist]" in with_equality.relation_names
     assert with_equality.schema_fingerprint != default.schema_fingerprint
     no_derived = EncodingSchema(task, include_derived=False)
-    assert "blocked" not in no_derived.relation_names and "[+]blocked[g]" in no_derived.relation_names
+    assert "blocked" not in no_derived.relation_names and "[+]blocked[g][sat]" in no_derived.relation_names
     no_static = EncodingSchema(task, include_static=False)
-    assert "queue" not in no_static.relation_names and "[+]queue[g]" in no_static.relation_names
+    assert "queue" not in no_static.relation_names and "[+]queue[g][sat]" in no_static.relation_names
     no_actions = EncodingSchema(task, include_actions=False)
     assert not [lane for lane in no_actions.relation_lanes if lane == "action"]
 
@@ -190,15 +191,18 @@ def test_nullary_and_derived_predicates_follow_the_options():
 def test_options_round_trip_and_normalize():
     task = text_task("gripper__prob05")
     schema = EncodingSchema(task, goal_derivations=("satisfied", "plain", "satisfied"),
-                            target_sources=["history", "goal"], history=True, history_max_steps=3)
+                            targets=["history", "goal"], goal_node_in="plain", history=True, history_max_steps=3)
     assert schema.options["goal_derivations"] == ("plain", "satisfied")
-    assert schema.options["target_sources"] == ("goal", "history")
+    assert schema.options["targets"] == ("goal", "history") and schema.options["goal_node_in"] == "plain"
+    assert schema.options["nodes"] == ("object", "goal", "action", "history")
     assert schema.options["history"] is True and schema.options["history_max_steps"] == 3
     assert schema.options["horizon_mode"] is None and schema.options["root_policy"] is None
     again = EncodingSchema(task, **schema.options)
     assert again.schema_fingerprint == schema.schema_fingerprint and again.relation_names == schema.relation_names
     horizon = EncodingSchema(task, horizon_mode="full")
-    assert horizon.options["root_policy"] == "include"
+    assert horizon.options["root_policy"] == "include" and horizon.options["unsatisfied_at"] == "root"
+    assert horizon.options["nodes"] is None and horizon.options["targets"] == ()
+    assert schema.options["unsatisfied_at"] == "root"
     assert EncodingSchema(rl.TaskTable([task]), horizon_mode="full").schema_fingerprint == horizon.schema_fingerprint
 
 
@@ -216,15 +220,24 @@ FINGERPRINT_VARIANTS = {
     "equality": {"equality": True},
     "predicate_virtual_nodes": {"predicate_virtual_nodes": True},
     "include_actions": {"include_actions": False},
-    "target_goal": {"target_sources": ["goal"]},
-    "target_action": {"target_sources": ["action"]},
-    "target_history": {"history": True, "target_sources": ["history"]},
+    "undivided": UNDIVIDED,
+    "target_goal": {"targets": ["goal"]},
+    "target_goal_undivided": {"targets": ["goal"], **UNDIVIDED},
+    "target_goal_plain_of_all": {"targets": ["goal_plain"], "goal_derivations": ["plain", "satisfied", "unsatisfied"]},
+    "target_goal_unsatisfied": {"targets": ["goal_unsatisfied"]},
+    "node_goal": {"nodes": ["object", "goal", "action"]},
+    "node_goal_satisfied": {"nodes": ["object", "goal_satisfied", "action"]},
+    "node_object": {"nodes": ["object"]},
+    "node_history": {"history": True, "nodes": ["object", "action", "history"]},
+    "target_action": {"targets": ["action"]},
+    "target_history": {"history": True, "targets": ["history"]},
     "history": {"history": True},
     "history_max_steps": {"history": True, "history_max_steps": 3},
-    "target_subgoal": {"max_goal_level": 1, "target_sources": ["subgoal"]},
+    "target_subgoal": {"max_goal_level": 1, "targets": ["subgoal"]},
     "layout": {"layout": "relation"},
     "index_dtype": {"index_dtype": "int64"},
     "horizon_full": {"horizon_mode": "full"},
+    "horizon_full_unsatisfied_at_states": {"horizon_mode": "full", "unsatisfied_at": "states"},
     "horizon_delta": {"horizon_mode": "delta", "goal_derivations": ["added_satisfied"]},
     "horizon_action": {"horizon_mode": "action"},
     "root_exclude": {"horizon_mode": "full", "root_policy": "exclude"},
@@ -244,13 +257,15 @@ def test_every_output_changing_option_changes_the_fingerprint():
 
 def test_fingerprint_ignores_the_order_of_options_and_their_spelling():
     task = text_task("philosophers__p03-phil4")
-    first = EncodingSchema(task, goal_derivations=["plain", "unsatisfied", "satisfied"], target_sources=["goal", "action"],
+    first = EncodingSchema(task, goal_derivations=["plain", "unsatisfied", "satisfied"], targets=["goal", "action"],
                            max_goal_level=2, nullary="omit")  # fmt: skip
-    second = EncodingSchema(task, nullary="omit", max_goal_level=2, target_sources=("action", "goal", "action"),
+    second = EncodingSchema(task, nullary="omit", max_goal_level=2, targets=("action", "goal"),
                             goal_derivations={"satisfied", "unsatisfied", "plain"})  # fmt: skip
     assert first.schema_fingerprint == second.schema_fingerprint
     # options that do not change the output keep the fingerprint
     assert EncodingSchema(task, root_policy=None).schema_fingerprint == EncodingSchema(task).schema_fingerprint
+    assert EncodingSchema(task, goal_node_in="plain").schema_fingerprint == EncodingSchema(task).schema_fingerprint
+    assert EncodingSchema(task, unsatisfied_at="states").schema_fingerprint == EncodingSchema(task).schema_fingerprint
     blocks = text_task("blocks__probBLOCKS-8-0")
     assert (
         EncodingSchema(blocks, include_derived=False).schema_fingerprint == EncodingSchema(blocks).schema_fingerprint
@@ -261,15 +276,17 @@ def test_fingerprint_values_are_pinned():
     # the fingerprints are part of the contract: the same on every platform, standard library and build
     philosophers = text_task("philosophers__p03-phil4")
     gripper = text_task("gripper__prob05")
-    assert EncodingSchema(gripper).schema_fingerprint == 0xCEEE4F842EB5101F
-    assert EncodingSchema(philosophers).schema_fingerprint == 0xDFE3B1E02FEB3783
+    undivided = ("plain", "satisfied")
+    assert EncodingSchema(gripper, goal_derivations=undivided).schema_fingerprint == 0xCEEE4F842EB5101F
+    assert EncodingSchema(philosophers, goal_derivations=undivided).schema_fingerprint == 0xDFE3B1E02FEB3783
     delta = EncodingSchema(philosophers, horizon_mode="delta", goal_derivations=["added_satisfied"],
                            predicate_virtual_nodes=True)  # fmt: skip
     assert delta.schema_fingerprint == PIN_DELTA
-    targets = EncodingSchema(gripper, max_goal_level=2, target_sources=["goal", "subgoal", "history", "action"],
+    targets = EncodingSchema(gripper, max_goal_level=2, targets=["goal", "subgoal", "history", "action"], **UNDIVIDED,
                              history=True, layout="relation", index_dtype="int64")  # fmt: skip
     assert targets.schema_fingerprint == PIN_TARGETS
-    exclude = EncodingSchema(gripper, horizon_mode="full", root_policy="exclude", parent_relation=True)
+    exclude = EncodingSchema(gripper, horizon_mode="full", root_policy="exclude", parent_relation=True,
+                             goal_derivations=undivided)  # fmt: skip
     assert exclude.schema_fingerprint == PIN_EXCLUDE
 
 
@@ -280,7 +297,7 @@ def test_fingerprint_is_stable_across_processes():
         "from mymyr.encoding import EncodingSchema\n"
         "t = text_task('philosophers__p03-phil4')\n"
         "print(EncodingSchema(t).schema_fingerprint, EncodingSchema(t, horizon_mode='delta', goal_derivations=['added_satisfied'],"
-        " predicate_virtual_nodes=True, target_sources=[]).schema_fingerprint)\n" % str(ROOT / "tests/python")
+        " predicate_virtual_nodes=True, targets=[]).schema_fingerprint)\n" % str(ROOT / "tests/python")
     )
     outputs = set()
     for seed in ("0", "1", "12345"):
@@ -298,18 +315,24 @@ def test_fingerprint_is_stable_across_processes():
         ({"max_goal_level": 4}, ValueError, "^mymyr: encoding: max_goal_level must be in"),
         ({"max_goal_level": -1}, ValueError, "^mymyr: encoding: max_goal_level must be in"),
         ({"max_goal_level": 1.5}, TypeError, "int"),
-        ({"target_sources": ["subgoal"]}, ValueError, "subgoal targets need max_goal_level"),
+        ({"targets": ["subgoal"]}, ValueError, "targets: 'subgoal' needs subgoal levels"),
         ({"goal_derivations": ["added_satisfied"]}, ValueError, "delta horizon"),
         ({"goal_derivations": ["added_unsatisfied"], "horizon_mode": "full"}, ValueError, "delta horizon"),
-        ({"horizon_mode": "full", "target_sources": ["goal"]}, ValueError, "horizon"),
+        ({"horizon_mode": "full", "targets": ["goal"]}, ValueError, "horizon"),
+        ({"horizon_mode": "full", "nodes": ["object"]}, ValueError, "horizon"),
         ({"horizon_mode": "action", "include_actions": False}, ValueError, "action"),
         ({"parent_relation": True}, ValueError, "parent_relation"),
         ({"root_policy": "exclude"}, ValueError, "root_policy 'exclude' needs a horizon mode"),
         ({"root_policy": "encode_only"}, ValueError, "root_policy 'encode_only' needs a horizon mode"),
-        ({"target_sources": ["action"], "include_actions": False}, ValueError, "action targets need"),
-        ({"target_sources": ["goal"], "goal_derivations": ["satisfied"]}, ValueError, "plain goal derivation"),
-        ({"target_sources": ["subgoal"], "max_goal_level": 1, "goal_derivations": ["unsatisfied"]}, ValueError,
-         "plain goal derivation"),
+        ({"targets": ["action"], "include_actions": False}, ValueError, "targets: 'action' needs the action relations"),
+        ({"targets": ["goal"], "goal_derivations": ["satisfied"]}, ValueError, "goal_derivations has no relation of"),
+        ({"targets": ["goal"], "goal_node_in": "plain"}, ValueError, "goal_node_in='plain'"),
+        ({"targets": ["subgoal"], "max_goal_level": 1, "goal_derivations": ["unsatisfied"]}, ValueError,
+         "goal_derivations has no relation of the satisfied ones"),
+        ({"goal_node_in": "some"}, ValueError, "goal_node_in must be one of 'every', 'plain'"),
+        ({"unsatisfied_at": "leaves"}, ValueError, "unsatisfied_at must be one of 'root', 'states'"),
+        ({"nodes": "object"}, TypeError, "nodes must be a collection"),
+        ({"target_sources": ["goal"]}, TypeError, "target_sources"),
         ({"root_policy": "sideways", "horizon_mode": "full"}, ValueError, "root_policy"),
         ({"horizon_mode": "sideways"}, ValueError, "horizon_mode"),
         ({"layout": "row"}, ValueError, "layout"),
@@ -317,7 +340,8 @@ def test_fingerprint_is_stable_across_processes():
         ({"goal_derivations": ["plane"]}, ValueError, "goal_derivations"),
         ({"goal_derivations": "plain"}, TypeError, "collection"),
         ({"goal_derivations": [1]}, TypeError, "string"),
-        ({"target_sources": ["states"]}, ValueError, "target_sources"),
+        ({"targets": ["states"]}, ValueError, "targets: 'states' is no kind of node"),
+        ({"nodes": ["object", "predicate"]}, ValueError, "nodes: 'predicate' is no kind of node; the kinds are object"),
         ({"layout": 1}, TypeError, "layout"),
         ({"no_such_option": 1}, TypeError, "no_such_option"),
     ],

@@ -8,6 +8,7 @@
 
 #include "mymyr/encoding/context.hpp"
 #include "mymyr/encoding/detail/literals.hpp"
+#include "mymyr/encoding/literal_key.hpp"
 
 #include <span>
 #include <string>

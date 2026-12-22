@@ -72,15 +72,15 @@ def bounded_actions(encoder: Any, states: Any, ids: Any, capacity: int, *, succe
                     witness_pruning: bool = False) -> Any:
     """Expand labels into caller-sized device arrays, retaining the backend's overflow and invalid-input flags.
 
-    ``capacity`` is the entity capacity of the encoding: the arrays have ``action_capacity(encoder, capacity)`` rows,
-    as many as its action entities can stand for. ``successors`` bounds the successors before ``drop_noops`` drops the
-    no-op rows (default: the rows of the arrays), so that the arrays bound the kept rows only. Status bit 0 reports
-    more successors than ``successors`` or more kept rows than the arrays have, bit 1 an invalid row. ``hashes``,
-    ``noops`` and ``drop_noops`` add ``succ_hash``, ``noop`` and ``index`` (None when absent), digested while each
-    successor is built, without storing successor rows. Every array is zero past the kept rows (``offsets[N]``; with
-    ``live``, the rows of the first ``live`` states). ``labels`` is the block that ``parent``, ``schema`` and
-    ``index`` are rows of (without ``live``). ``witness_pruning`` is ``rl.expand``'s; the order is
-    always canonical, as an encoding needs it.
+    ``capacity`` bounds the encoded actions (the entity capacity of the encoding): the arrays have
+    ``action_capacity(encoder, capacity)`` rows, as many as those can stand for. ``successors`` bounds the successors
+    before ``drop_noops`` drops the no-op rows (default: the rows of the arrays), so that the arrays bound the kept rows
+    only. Status bit 0 reports more successors than ``successors`` or more kept rows than the arrays have, bit 1 an
+    invalid row. ``hashes``, ``noops`` and ``drop_noops`` add ``succ_hash``, ``noop`` and ``index`` (None when absent),
+    digested while each successor is built, without storing successor rows. Every array is zero past the kept rows
+    (``offsets[N]``; with ``live``, the rows of the first ``live`` states). ``labels`` is the block that ``parent``,
+    ``schema`` and ``index`` are rows of (without ``live``). ``witness_pruning`` is ``rl.expand``'s; the order is always
+    canonical, as an encoding needs it.
     """
     from types import SimpleNamespace
     from mymyr import rl
@@ -142,13 +142,23 @@ def bounded_actions(encoder: Any, states: Any, ids: Any, capacity: int, *, succe
     return x
 
 
-def action_capacity(encoder: Any, entities: int) -> int:
-    """The expansion rows that ``entities`` action entities of ``encoder`` can stand for: split schemas can yield
-    several expansion rows for one encoded action entity."""
+def actions_bound(encoder: Any, capacities: Any) -> int:
+    """The most encoded actions that a batch of these capacities holds: an entity each, or, for actions without nodes,
+    an argument each and one for each graph and action relation without arguments."""
+    nodes = encoder.options["nodes"]
+    if nodes is None or "action" in nodes:
+        return int(capacities["entities"])
+    without = {r for r in encoder.schema_relations if r >= 0 and encoder.relation_arities[r] == 0}
+    return min(0x7fffffff, int(capacities["args"]) + int(capacities["graphs"]) * len(without))
+
+
+def action_capacity(encoder: Any, actions: int) -> int:
+    """The expansion rows that ``actions`` encoded actions of ``encoder`` can stand for: split schemas can yield
+    several expansion rows for one encoded action."""
     from collections import Counter
 
     multiplicity = max(Counter(encoder.schema_relations).values(), default=1)
-    return min(0x7fffffff, entities * multiplicity)
+    return min(0x7fffffff, actions * multiplicity)
 
 
 def successors_capacity(value: Any) -> int | None:
@@ -160,24 +170,23 @@ def successors_capacity(value: Any) -> int | None:
     return value.__index__()
 
 
-def expansion_rows(encoder: Any, entities: int, successors: int | None, drop_noops: bool) -> int:
+def expansion_rows(encoder: Any, actions: int, successors: int | None, drop_noops: bool) -> int:
     """The successors a bounded expansion has room for before it drops no-op rows: ``successors`` (default: the
-    ``action_capacity`` of the entity capacity; at most 2**31 - 1, the rows an expansion indexes); without the drop
+    ``action_capacity`` of the encoded actions; at most 2**31 - 1, the rows an expansion indexes); without the drop
     the kept rows are all successors, so the action capacity bounds them as well. With the drop a device holds that
     many working rows twice (the labels, digests and flags, and the compaction's copy of them): about
     ``38 + 8 * label_width`` bytes a successor."""
-    rows, successors = action_capacity(encoder, entities), successors_capacity(successors)
+    rows, successors = action_capacity(encoder, actions), successors_capacity(successors)
     if successors is None:
         return rows
     return successors if drop_noops else min(rows, successors)
 
 
-def bound_status(encoder: Any, expansion: Any, entities: int, successors: int | None, drop_noops: bool) -> int:
+def bound_status(encoder: Any, expansion: Any, actions: int, successors: int | None, drop_noops: bool) -> int:
     """The status word bit 0 that ``bounded_actions`` reports for the host expansion ``expansion`` of the same rows:
     more successors than ``expansion_rows`` or more kept rows than ``action_capacity``."""
-    entities = int(entities)
-    work = expansion_rows(encoder, entities, successors, drop_noops)
-    return int(int(expansion.generated) > work or int(expansion.total) > action_capacity(encoder, entities))
+    work = expansion_rows(encoder, actions, successors, drop_noops)
+    return int(int(expansion.generated) > work or int(expansion.total) > action_capacity(encoder, actions))
 
 
 def overflowed(batch: Any) -> Any:

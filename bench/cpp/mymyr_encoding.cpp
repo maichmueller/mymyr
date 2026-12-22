@@ -488,13 +488,14 @@ int main(int argc, char** argv)
         {
             options.goal_derivations = {encoding::GoalDerivation::Plain, encoding::GoalDerivation::Satisfied,
                                         encoding::GoalDerivation::Unsatisfied};
-            options.targets = {encoding::TargetSource::Goal};
+            options.targets = {encoding::NodeKind::Goal};
+            options.goal_node_in = encoding::GoalNodeIn::Plain;
         }
         else if (goals != "on")
             throw std::invalid_argument("goals must be off, on or targets");
         const std::string actions = argc > 8 ? argv[8] : "off";
         if (actions == "targets" || actions == "virtual")
-            options.targets.insert(encoding::TargetSource::Action);
+            options.targets.push_back(encoding::NodeKind::Action);
         else if (actions != "off" && actions != "on")
             throw std::invalid_argument("actions must be off, on, targets or virtual");
         options.predicate_virtual_nodes = actions == "virtual";
@@ -505,9 +506,9 @@ int main(int argc, char** argv)
         options.max_goal_level = levels;
         options.history = steps > 0;
         if (goals == "targets" && levels)
-            options.targets.insert(encoding::TargetSource::Subgoal);
+            options.targets.push_back(encoding::NodeKind::Subgoal);
         if (goals == "targets" && steps)
-            options.targets.insert(encoding::TargetSource::History);
+            options.targets.push_back(encoding::NodeKind::History);
         const std::string statics = argc > 18 ? argv[18] : "repeat";
         const auto parsed_statics = encoding::parse_statics(statics);
         if (!parsed_statics)

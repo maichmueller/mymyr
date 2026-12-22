@@ -105,9 +105,9 @@ def bounded_batch(encoder: Any, batch: Any, expansion: Any, capacities: dict | N
     (``split_successors``) allow it."""
     if capacities is None:
         return batch
-    from mymyr.encoding._device_actions import bound_status, overflowed
+    from mymyr.encoding._device_actions import actions_bound, bound_status, overflowed
 
-    status = bound_status(encoder, expansion, capacities["entities"], successors, drop_noops)
+    status = bound_status(encoder, expansion, actions_bound(encoder, capacities), successors, drop_noops)
     return overflowed(batch) if status else batch
 
 

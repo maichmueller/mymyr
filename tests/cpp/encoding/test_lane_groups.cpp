@@ -173,8 +173,9 @@ TEST_P(EncodingLaneCorpus, EverySupportedOptionEqualsThePlainForms)
                 for (u32 bit = 0; bit < 3; ++bit)
                     if (goals & (1u << bit))
                         o.goal_derivations.insert(static_cast<encoding::GoalDerivation>(bit));
-                if (targets & 1) o.targets.insert(encoding::TargetSource::Goal);
-                if (targets & 2) o.targets.insert(encoding::TargetSource::Action);
+                if (targets & 1) o.targets.push_back(encoding::NodeKind::Goal);
+                if (targets & 2) o.targets.push_back(encoding::NodeKind::Action);
+                o.goal_node_in = encoding::GoalNodeIn::Plain;
                 if (((targets & 1) && !(goals & 1)) || ((targets & 2) && !o.include_actions))
                     continue;
                 SCOPED_TRACE(::testing::Message() << c.name << " flags=" << flags << " goals=" << goals << " targets=" << targets);
@@ -256,7 +257,7 @@ TEST(EncodingLaneGroups, TheLevelsOfARowAreAPointerAndAPresenceMask)
     { return (level << 4) | (negative ? 4u : 0u) | static_cast<u32>(mode); };
     EXPECT_EQ(levels.plane(kind(1, false, ed::GoalMode::Plain)),
               storage.data() + ed::level_plane_offset(v, raw, false, 0, 0));
-    EXPECT_EQ(levels.plane(kind(1, false, ed::GoalMode::PlainTarget)), levels.plane(kind(1, false, ed::GoalMode::Plain)));
+    EXPECT_EQ(levels.plane(kind(1, false, ed::GoalMode::PlainNode)), levels.plane(kind(1, false, ed::GoalMode::Plain)));
     EXPECT_NE(levels.plane(kind(1, false, ed::GoalMode::Unsatisfied)), nullptr);
     EXPECT_EQ(levels.plane(kind(1, false, ed::GoalMode::Satisfied)), nullptr);
     EXPECT_EQ(levels.plane(kind(1, true, ed::GoalMode::Plain)), nullptr);

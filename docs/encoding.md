@@ -56,7 +56,10 @@ Every encoder is built from a `Task`, a `TaskHandle` or a one-domain `rl.TaskTab
 
 | Option | Values | Default | What it changes |
 |---|---|---|---|
-| `goal_derivations` | a collection of `'plain'`, `'satisfied'`, `'unsatisfied'`, `'added_satisfied'`, `'added_unsatisfied'` | `('plain', 'satisfied')` | which [goal relations](#goals) a predicate has |
+| `goal_derivations` | a collection of `'plain'`, `'satisfied'`, `'unsatisfied'`, `'added_satisfied'`, `'added_unsatisfied'` | `('satisfied', 'unsatisfied')` | which [goal relations](#goals) a predicate has |
+| `nodes` | a collection of the [node names](#nodes-and-targets), or `None` | `None`: the objects, the actions of `include_actions` and what `targets` names | which items have an entity of their own |
+| `targets` | a collection of the node names but `'object'` | `()` | which of these entities the batch lists as targets |
+| `goal_node_in` | `'every'`, `'plain'` | `'every'` | whether a goal's node is in [every relation of the goal](#nodes-and-targets) or in the plain one alone |
 | `max_goal_level` | 0 to 3 | 0 | the [subgoal](#subgoals) levels beyond the goal |
 | `repeated_literals` | `"every"`, `"lowest"`, `"highest"` | `"every"` | placement of literals listed at several goal levels |
 | `include_static` | bool | `True` | the state relations of the static predicates (the types included) |
@@ -66,7 +69,6 @@ Every encoder is built from a `Task`, a `TaskHandle` or a one-domain `rl.TaskTab
 | `equality` | bool | `False` | the relations of the equality predicate `=` |
 | `predicate_virtual_nodes` | bool | `False` | a [virtual node](#predicate-virtual-nodes) per predicate in its tuples |
 | `include_actions` | bool | `True` | one relation per action schema, filled from `actions` ([Actions](#actions)) |
-| `target_sources` | a collection of `'goal'`, `'subgoal'`, `'action'`, `'history'` | `()` | which entities the batch lists as targets |
 | `history` | bool | `False` | the [history](#history) relations |
 | `history_max_steps` | `None` or an int of at least 1 | `None` (all steps) | how many of a row's newest history steps are encoded |
 | `history_actions` | bool | `False` | a history relation per action relation: the [action of each step](#actions-of-history-steps) |
@@ -83,6 +85,7 @@ Every encoder is built from a `Task`, a `TaskHandle` or a one-domain `rl.TaskTab
 | `root_policy` | `None`, `'include'`, `'encode_only'`, `'exclude'` | `None` without a horizon; `'include'` with one | whether a horizon's root is a state entity and a target |
 | `parent_relation` | bool | `False` | the `_parent_` relation of a horizon's edges |
 | `sibling_relation`, `cousin_relation` | bool | `False` | the [kinship](#rooted-horizons) relations of a horizon's nodes |
+| `unsatisfied_at` | `'root'`, `'states'` | `'root'` | where a full horizon lists the [unsatisfied goals](#horizons-and-transitions): at its root alone, or at every node |
 
 `FlatRootedHorizonEncoder` defaults to `horizon_mode='full'`, `root_policy='encode_only'` and `parent_relation=True`;
 the transition encoders to `root_policy='exclude'`. For `EncodingSchema` without a horizon, `root_policy` reads `None`
@@ -93,11 +96,13 @@ raises `ValueError` naming the allowed ones, an option a class does not take `Ty
 
 **Invalid combinations** raise `ValueError` when the schema is made:
 
-- subgoal targets without `max_goal_level >= 1`; action targets without `include_actions`; goal or subgoal targets
-  without the `plain` goal derivation (only the plain goal relations carry the target slot); history targets,
-  `history_max_steps`, `history_actions` or `history_order` without `history`;
-- added derivations without the delta horizon mode; targets together with a horizon mode (the state nodes of a horizon
-  are its targets); `history` together with a horizon mode; the action horizon mode without `include_actions`;
+- nodes or targets of a kind the encoding has no relation of (subgoals without `max_goal_level >= 1`, actions without
+  `include_actions`, history items without `history`, goals whose [part](#nodes-and-targets) has no relation), targets
+  without nodes, and two names for the same goals; `goal_node_in='plain'` with divided goals; `history_max_steps`,
+  `history_actions` or `history_order` without `history`;
+- added derivations without the delta horizon mode; `nodes` or `targets` together with a horizon mode (the state nodes
+  of a horizon are its targets); `history` together with a horizon mode; the action horizon mode without
+  `include_actions`;
   `parent_relation`, `sibling_relation`, `cousin_relation` or a `root_policy` other than `include` without a horizon
   mode; a horizon mode over a domain with fluent numeric functions, whatever `include_numeric` says;
 - `statics='shared'` together with a horizon mode or with the `'simple'` output; no `outputs`; `constant_labels`
@@ -168,7 +173,7 @@ derived = lambda s: [n for n, lane in zip(s.relation_names, s.relation_lanes) if
 assert derived(every) == ["@domain-0", "@domain-1", "blocked", "blocked-trans"]
 assert derived(declared) == ["blocked", "blocked-trans"]
 assert {n for n, c in zip(every.relation_names, every.relation_compiled) if c} == \
-    set(every.relation_names) - set(declared.relation_names)  # [+]@domain-0[g], @domain-0, [-]@domain-1[hist], ...
+    set(every.relation_names) - set(declared.relation_names)  # [+]@domain-0[g][sat], @domain-0, ...
 assert declared.options["include_derived"] == "domain"
 ```
 
@@ -381,8 +386,8 @@ A graph's entities come in blocks, each present only when the options and the in
 |---|---|---|
 | the objects of the instance, in the task's object order | 0 `object` | the instance-local object id: `task.objects[entity_ref]` is its name |
 | the auxiliary entity, when the graph has a tuple over it (a nullary atom with `nullary='auxiliary'`, or a nullary numeric function with `'auxiliary'` or `'omit'`) | 8 `auxiliary` | -1 |
-| the goal entities | 2 `goal` | the tuple's index among the graph's tuples in graph-major order |
-| the subgoal entities | 3 `subgoal` | the same as a goal entity |
+| the goal nodes | 2 `goal`, or by part 9 `goal_satisfied`, 10 `goal_unsatisfied` | the [literal key](#nodes-and-targets) of the goal |
+| the subgoal nodes | 3 `subgoal`, or by part 15 `subgoal_satisfied`, 16 `subgoal_unsatisfied` | the literal key of the subgoal |
 | the action entities | 4 `action` | the action's canonical successor index: its row among its state's rows of `actions`, or the row's `index` |
 | the history step entities | 5 `history` | the step's index among the row's valid steps |
 | the history target entities | 6 `history_target` | the tuple's index among the graph's tuples in graph-major order |
@@ -393,11 +398,12 @@ Every `entity_ref` is graph-local or a property of the catalog: it is the same i
 place in the batch, so slices, streams and collation need no rebase. An object's instance-local id is also
 `entity - entity_offsets[g]`.
 
-The **graph-major tuple index** of a goal, subgoal or history target entity counts the tuples of its graph cell after
+The **graph-major tuple index** of a history target entity counts the tuples of its graph cell after
 cell in relation order, so the graph's first tuple has index 0 in either layout. In the graph layout the tuple is
 `relation_offsets[g * R] + entity_ref`; in the relation layout, subtract the counts `relation_counts[g, 0]`,
 `relation_counts[g, 1]`, ... from `entity_ref` until the rest `j` falls into a cell `(g, r)`, and the tuple is
-`relation_offsets[r * G + g] + j`. Such an entity is the first argument of its tuple.
+`relation_offsets[r * G + g] + j`. Such an entity is the first argument of its tuple. With `goal_node_in='plain'` the
+goal and subgoal nodes refer to their tuples in the same way.
 
 ### Layouts and omitted arrays
 
@@ -409,7 +415,7 @@ of the segments. `relation_counts`, the entity arrays (`entity_ref` included) an
 `emit_counts=False` drops `relation_counts`; the count of a cell is the difference of two consecutive
 `relation_offsets`. `entity_arrays='auto'` drops `entity_role` and `entity_ref` when they carry no information: every
 entity is an object (role 0, `entity_ref` the instance-local id) or the auxiliary entity (role 8, ref -1), which holds
-without `target_sources`, `predicate_virtual_nodes`, `include_actions`, `history` and a horizon mode
+without goal, subgoal, action and history nodes, `predicate_virtual_nodes`, `history` and a horizon mode
 (`schema.implicit_entities` and `encoder.implicit_entities` tell, `batch.implicit_entities` is the batch's flag).
 Omitted arrays raise `AttributeError` on the batch and are absent from `as_dict()`.
 
@@ -427,8 +433,8 @@ A relation's lane (`schema.relation_lanes`) says what fills its tuples:
   has no entry in `relation_args`, and no graph has an auxiliary entity. With `'omit'` there are no nullary predicate
   relations; a graph has the auxiliary entity only for the tuple of a nullary [numeric function](#numeric-functions).
   The nullary literals of goals, subgoal layers and history steps follow the same choice: tuples over the auxiliary
-  entity, or tuples of their leading slots alone (the goal entity of a goal tuple that has one, the step entity of a
-  history tuple, the predicate's virtual node).
+  entity, or tuples of their leading slots alone (the node of a goal that has one, the step entity of a history tuple,
+  the predicate's virtual node).
 - **goal**, **goal_derivation** and **goal_satisfaction**: the [goal](#goals) and [subgoal](#subgoals) literals;
 - **action**: one tuple per action of the state ([Actions](#actions));
 - **history**: the literals of the row's [history](#history) steps, their [actions and order](#actions-of-history-steps);
@@ -459,24 +465,80 @@ expanded where the front end can). `goal_complete` is 0 for an instance whose go
 and for one with a literal that the options leave out although a state can change its truth (a nullary literal under
 `nullary='omit'`); a left-out literal of a static predicate has a fixed truth and leaves the goal complete.
 A literal is placed in the relations of its predicate, `[+]` for a positive and `[-]` for a negative one. With the
-default `goal_derivations=("plain", "satisfied")` the relations are, per predicate and sign:
+default `goal_derivations=("satisfied", "unsatisfied")` the goal is split in two, per predicate and sign:
 
-- the plain relation `[+]on[g]` holds the tuple of every goal literal;
 - `[+]on[g][sat]` holds the literals that hold in the state (a positive literal whose atom is true, a negative one
-  whose atom is false); `goal_derivations` may add `"unsatisfied"`, `[+]on[g][unsat]`, the literals that do not.
+  whose atom is false);
+- `[+]on[g][unsat]` holds the literals that do not.
+
+`"plain"` in `goal_derivations` gives the relation `[+]on[g]` of every goal literal, whether it holds or not. Together
+the two parts are the whole goal, so the plain relation is there only when it is named: `("plain", "satisfied")` lists
+every goal and marks those that hold.
 
 The literals of fluent and derived predicates are evaluated against the state words with the goal's masks; those of
 static predicates and of atoms without a slot (not reachable by any state) have a fixed truth and form the constant part
-of the goal. A statically false literal is still emitted: in its plain relation, and in `[unsat]` for a positive
-literal over a false atom or `[sat]` for a negative one. Goal literals whose predicate has no goal relation (equality
-without `equality=True`, nullary atoms with `nullary='omit'`, the types) are not encoded. A cell lists its tuples in the lexicographic order of their arguments,
-constant part and masked literals merged.
+of the goal. A statically false literal is still emitted: in `[unsat]` for a positive literal over a false atom, or in
+`[sat]` for a negative one, and in its plain relation if there is one. Goal literals whose predicate has no goal
+relation (equality without `equality=True`, nullary atoms with `nullary='omit'`, the types) are not encoded. A cell
+lists its tuples in the lexicographic order of their arguments, constant part and masked literals merged.
 
-With `target_sources=("goal",)` every plain goal tuple gets a **goal entity** (after the objects and the auxiliary
-entity), numbered in the order of the plain goal relations (relation id, then tuple), so that the id is
-`entity_offsets[g] + num_objects[g] + has_auxiliary + k` for the `k`-th plain goal tuple of graph `g` (`has_auxiliary`
-is 0 under `nullary='arity0'`). The entity is the first argument of its tuple, its `entity_ref` the tuple's [graph-major
-index](#entities), and the batch lists the goal entities as targets of group 0.
+#### Nodes and targets
+
+`nodes` says which items of a graph have an entity of their own, and `targets` which of these entities the batch lists
+in `target_offsets`, `target_entity` and `target_group` as the candidates of a model's choice. An item has one node,
+whatever the relations that hold it.
+
+| Name | Items | Role code | Target group |
+|---|---|---|---|
+| `'object'` | the objects; every encoder has them | 0 `object` | no target |
+| `'goal'` | every literal of the goal, divided into the parts that `goal_derivations` names | the two of its parts, or 2 `goal` | the two of its parts, or 0 `goal` |
+| `'goal_satisfied'`, `'goal_unsatisfied'` | the literals that hold, that do not | 9, 10 | 5, 6 |
+| `'goal_plain'` | every literal of the goal, undivided | 2 `goal` | 0 `goal` |
+| `'subgoal'` | the literals of the [subgoal levels](#subgoals), divided like the goal's | the two of its parts, or 3 `subgoal` | the two of its parts, or 1 `subgoal` |
+| `'subgoal_satisfied'`, `'subgoal_unsatisfied'`, `'subgoal_plain'` | their parts, or all of them undivided | 15, 16, 3 | 11, 12, 1 |
+| `'action'` | the ground actions of the [expansion](#actions) | 4 `action` | 2 `action` |
+| `'history'` | the literals and actions of the [history](#history) steps | 6 `history_target` | 3 `history` |
+
+- **`nodes=None`**, the default, gives nodes to the objects, to the actions of an encoder with action relations, and to
+  whatever `targets` names. A target of a part of the goals gives nodes to all goals that `goal_derivations` has a
+  relation of: `targets=("goal_unsatisfied",)` lists the open goals, and the satisfied ones are nodes that are no
+  targets. Name the nodes yourself for another choice.
+- **`'goal'` is every goal.** With the split of the default it stands for both parts, each goal in the role and the
+  group of its part. With `"plain"` in `goal_derivations` the goals are one undivided group, with the role and the
+  group `goal`; the names of the parts divide them there too. A schema has the codes of the parts only if its nodes or
+  targets are divided; the codes of the names are the same in all schemas (`schema.entity_role_names`,
+  `schema.target_group_names`).
+- **Which relations start with the node.** A relation starts with the node of its item exactly when all its items have
+  one: with nodes for every goal `[+]on[g][sat]`, `[+]on[g][unsat]` and `[+]on[g]` do, with nodes for the open goals
+  alone only `[+]on[g][unsat]` does. So the arity of a relation is a matter of the options and never of a state. A state
+  relation never holds a goal's node: the atom `on(a, b)` and the goal `on(a, b)` are two items. Without `'action'` in
+  `nodes` an action tuple holds its objects alone, and a schema without parameters follows `nullary` as a nullary
+  predicate does.
+- **Order.** The goal nodes follow the objects and the auxiliary entity and are numbered by the names of their plain
+  relations (`[+]at[g]` before `[-]at[g]`), then by the objects, whatever part they are in; the subgoal nodes follow
+  them. The targets of a graph are in the order of their entities.
+- **`entity_ref` is the literal key**, `16 * slot + 4 * level + 2 * derived + negative`: the literal's slot among the
+  fluent or derived atoms of its instance, its level (0 for the goal, `l` for the subgoal level `l`), whether the atom
+  is derived and whether the literal is negative. The key of a goal is the same in every state. A constant literal has
+  no slot and the reference `-2 - k`, `k` its row among the constant literals of its graph and level (those of the
+  instance's goal, or the row's own `GoalMasks.constants`).
+
+```python
+split = encoding.FlatRelationEncoder(task, targets=("goal",))
+split_batch = split.encode([task.initial_state])
+assert split.options["nodes"] == ("object", "goal_satisfied", "goal_unsatisfied", "action")
+assert set(np.asarray(split_batch.target_group).tolist()) <= {5, 6}
+
+open_goals = encoding.FlatRelationEncoder(task, targets=("goal_unsatisfied",))        # the same nodes, fewer targets
+assert open_goals.relation_names == split.relation_names
+undivided = encoding.FlatRelationEncoder(task, goal_derivations=("plain", "satisfied"), targets=("goal",))
+assert undivided.options["nodes"] == ("object", "goal", "action")
+```
+
+`goal_node_in="plain"` puts the node of an undivided goal into the plain relation alone, as its first argument, and
+leaves the tuples of `[sat]` and `[unsat]` to their objects. The goal's `entity_ref` is then the index of its tuple
+among the graph's tuples in [graph-major order](#entities) instead of a key. It needs `"plain"` in `goal_derivations`
+and undivided goals.
 
 **`goals=`** gives every row a goal of its own instead of its instance's: `(goal_pos, goal_neg)` or `(goal_pos,
 goal_neg, goal_derived_pos, goal_derived_neg)`, masks over the fluent (derived) atom slots as `rl.goal_masks` returns
@@ -575,7 +637,8 @@ schema that the front end split in several (a disjunctive precondition) shares o
 its schemas both give is one tuple: the relation lists each binding once. There is no limit on the schemas of a
 relation.
 
-The action entities exist whenever the batch has action tuples, with or without `target_sources=("action",)`. They are
+The action entities exist whenever the batch has action tuples, unless [`nodes`](#nodes-and-targets) leaves `'action'`
+out; `targets` says whether they are also targets. They are
 numbered in the order of the action relations (relation id, then tuple). The entity's `entity_ref` is the **canonical
 successor index** of the action: its row among the rows of its own state in the expansion (the first one for a binding
 listed by several schemas), which is the action an environment takes. The row of the expansion is
@@ -602,7 +665,7 @@ table = rl.as_table(tiles)
 states = [tiles.initial_state, *tiles.successor_states(tiles.initial_state)]
 full = rl.expand(table, states, noops=True)
 kept = rl.expand(table, states, drop_noops=True)          # without the actions that change nothing
-encoder = encoding.FlatRelationEncoder(table, target_sources=("action",))
+encoder = encoding.FlatRelationEncoder(table, targets=("action",))
 batch = encoder.encode(states, actions=kept)               # as encoder.encode(states, actions=True, drop_noops=True)
 indices = encoding.action_indices(batch)                   # canonical successor indices, as for `full`
 rows = encoding.action_rows(batch, kept)
@@ -611,7 +674,7 @@ assert np.array_equal(kept.schema[rows], full.schema[full.offsets[encoding.targe
 print(full.total, kept.total, len(indices))
 ```
 
-With `target_sources=("action",)` the batch also lists the action entities as targets of group 2, after the goal and
+With `targets=("action",)` the batch also lists the action entities as targets of group 2, after the goal and
 subgoal targets of their graph; without it they are entities and tuple arguments only. A call without `actions` has no
 action tuples and no action entities.
 
@@ -668,7 +731,7 @@ arguments: a CUDA batch takes tensors on its device, a host batch any host array
 arguments and results: an action that the state does not have, that the expansion dropped or that is another schema's
 duplicate, a slot past the graph's targets, a graph past the live ones. Two targets never have the same action, so
 `action_of_target(batch, target_of_action(batch, a))` is `a` wherever the slot is not -1. A schema without action
-relations, and for the first three without `"action"` in `target_sources`, raises `ValueError`.
+relations or without action nodes, and for the first three without `"action"` in `targets`, raises `ValueError`.
 
 Only `action_entities` of a device batch waits for the device, to size its result. The other maps have shapes given by
 the capacities and the arguments and read nothing on the host, so they run in CUDA graph capture, `torch.compile` and
@@ -683,7 +746,7 @@ to one batch, so take `batches[d]` for them.
 
 ```python
 gripper = mymyr.Task.from_text("tests/data/tasks/gripper__prob05.txt")
-gripper_encoder = encoding.FlatRelationEncoder(gripper, target_sources=("action",))
+gripper_encoder = encoding.FlatRelationEncoder(gripper, targets=("action",))
 here = [gripper.initial_state, *gripper.successor_states(gripper.initial_state)]
 batch = gripper_encoder.encode(here, actions=True)
 graphs = encoding.target_graph(batch)
@@ -775,8 +838,8 @@ layer_encoder = encoding.FlatRelationEncoder(goal_task, max_goal_level=1)
 layers = encoding.subgoal_masks(layer_encoder, [[["(lit b)", "(heavy t1)"]]], fixed="encode")
 assert layers.constants.tolist() == [[[0, heavy, 0, t1, -1]]] and not layers.unsatisfiable.any()
 layered = layer_encoder.encode([goal_task.initial_state], subgoals=layers)
-heavy_sg = layer_encoder.schema.relation_names.index("[+]heavy[sg]")
-assert layered.relation_counts[0, heavy_sg] == 1  # (heavy t1) at level 1, from the constant literal
+heavy_sg = layer_encoder.schema.relation_names.index("[+]heavy[sg][sat]")
+assert layered.relation_counts[0, heavy_sg] == 1  # (heavy t1) holds: at level 1, from the constant literal
 ```
 
 `repeated_literals` decides where a literal listed at several levels is encoded. The goal is level 0, below all
@@ -795,13 +858,15 @@ a goal literal moved to a subgoal level is still represented in the graph. With 
 no effect. History steps are independent of goal levels.
 
 Every cell is a set of strictly ascending tuples: a literal listed twice in one layer is one tuple. The `[sat]` and
-`[unsat]` variants follow the plain placement and contain the level's literals that hold, or do not hold, in the row's
-state. Goal and subgoal target entity counts follow the number of plain tuples at their levels.
+`[unsat]` variants follow the placement and contain the level's literals that hold, or do not hold, in the row's
+state. The numbers of goal and subgoal nodes follow the numbers of literals placed at their levels.
 
-With `target_sources` including `"subgoal"` every tuple of a plain subgoal relation gets a **subgoal entity** (after the
-goal entities), numbered in the order of the plain subgoal relations (relation id, then tuple), the first argument of
-its tuple, with its [graph-major index](#entities) as `entity_ref`, exactly as a goal entity. The batch lists them as
-targets of group 1, after the goal targets of their graph.
+With `'subgoal'` in `nodes` or `targets` every literal of the subgoal levels gets a **subgoal node** (after the goal
+nodes), numbered by the names of the plain subgoal relations (`[+]at[sg]`, `[+]at[ssg]`, `[+]on[sg]`, ...), then by the
+objects. The node is like a goal's: its role and group are those of its part, its `entity_ref` is the [literal
+key](#nodes-and-targets) with the level, and it is the first argument of every subgoal tuple of its literal. The targets
+follow the goal targets of their graph. A literal listed at two levels is two subgoals with a node each, unless
+`repeated_literals` places it once.
 
 ### History
 
@@ -821,16 +886,16 @@ them in `history_offsets` `[G + 1]`, `history_entity` `[S]` (the entity of each 
 step `entity_ref` of the row's `history` is `history[2][g, entity_ref]` for its `dt` and `history[0][g, entity_ref]`
 for its positive mask, whatever `history_max_steps` is).
 
-A history tuple is `(history step, [predicate node,] o_1, ..., o_k)`, and with `target_sources` including `"history"`
+A history tuple is `(history step, [predicate node,] o_1, ..., o_k)`, and with `'history'` in `nodes` or `targets`
 it starts with a **history target entity** (after the history steps) of its own: `(history target, history step,
 ...)`. The tuples of a cell are in the order of the steps, then of the atom slots (which is the lexicographic order of
 the objects). History target entities are numbered in the order of the history relations (relation id, then tuple) and
 their `entity_ref` is the tuple's [graph-major index](#entities). That is the order in which the tuples are filled, not
-the order of the steps, so the target of a literal is found through its tuple. The batch lists them as targets of
-group 3, after the action targets of their graph.
+the order of the steps, so the target of a literal is found through its tuple. With `'history'` in `targets` the batch
+lists them as targets of group 3, after the action targets of their graph.
 
 ```python
-layered = encoding.FlatRelationEncoder(task, max_goal_level=1, history=True, target_sources=("subgoal", "history"))
+layered = encoding.FlatRelationEncoder(task, max_goal_level=1, history=True, targets=("subgoal", "history"))
 subgoals = encoding.subgoal_masks(layered, [[["(carry o2 o14)", "(not (at-robby o0))", "(at o2 o1)"]]])
 history = encoding.history_masks(layered, [[(-1, ["(at-robby o1)"]), (0, ["(at-robby o0)"])]])
 layered_batch = layered.encode([state], subgoals=subgoals, history=history)
@@ -838,9 +903,10 @@ layered_batch = layered.encode([state], subgoals=subgoals, history=history)
 names = layered.entity_names(layered_batch, 0)
 assert [n for n in names if n.endswith("[sg]")] == ["[+](at o2 o1)[sg]", "[+](carry o2 o14)[sg]", "[-](at-robby o0)[sg]"]
 assert names[-4:] == ["history:-1#0", "history:0#1", "history:-1#0:[+](at-robby o1)", "history:0#1:[+](at-robby o0)"]
-assert layered_batch.history_dt.tolist() == [-1, 0] and layered_batch.target_group.tolist() == [1, 1, 1, 3, 3]
+assert layered_batch.history_dt.tolist() == [-1, 0]
+assert layered_batch.target_group.tolist() == [12, 12, 12, 3, 3]  # three subgoals that do not hold, two history items
 
-lowest = encoding.FlatRelationEncoder(task, max_goal_level=1, repeated_literals="lowest", target_sources=("subgoal",))
+lowest = encoding.FlatRelationEncoder(task, max_goal_level=1, repeated_literals="lowest", targets=("subgoal",))
 lowest_batch = lowest.encode([state], subgoals=encoding.subgoal_masks(lowest, [[["(carry o2 o14)", "(at o2 o1)"]]]))
 assert [n for n in lowest.entity_names(lowest_batch, 0) if n.endswith("[sg]")] == ["[+](carry o2 o14)[sg]"]
 ```
@@ -877,7 +943,7 @@ steps of a row (no target): the order of the steps is visible in the tuples as w
 
 ```python
 acting = encoding.FlatRelationEncoder(task, history=True, history_actions=True, history_order=True,
-                                      target_sources=("history",))
+                                      targets=("history",))
 steps = [(-1, ["(at-robby o1)"], "(move o0 o1)"), (0, [], "(move o1 o0)")]
 acting_history = encoding.history_masks(acting, [steps])
 pos, neg, dt, count, _, _, action_schema, action_binding = acting_history
@@ -961,9 +1027,12 @@ tuple, which names the node it leads to. The root has no entity at all; its rela
 
 - `full`: the atoms of every node, `on(node, a, b)`, the root included under `include` and `encode_only`; under
   `exclude` the root's atoms are the plain relations `on(a, b)` and the nodes' `on[state](node, a, b)`. The static
-  atoms are the root's only (the same for every node): `object(target:0, a)`, or plain under `exclude`. The goal
-  relations hold the goal's tuples once, at the root, and the satisfaction relations `[g][sat]`, `[g][unsat]` the
-  satisfaction of the goal literals at every node.
+  atoms are the root's only (the same for every node): `object(target:0, a)`, or plain under `exclude`. The relations
+  `[g][sat]` hold the goal literals that hold, for every node, and `[g][unsat]` those that do not hold in the root,
+  once. So the root shows the whole goal and every node the part it satisfies: **a node without an `[unsat]` tuple may
+  still have open goals**. `unsatisfied_at='states'` lists the unsatisfied goals of every node instead (the other modes
+  have no such relations, and the option changes nothing there). A plain goal relation holds the goal's tuples once, at
+  the root.
 - `delta`: the facts the node adds to or deletes from its **root** (not its parent): `[+]on(node, a, b)` for an atom
   that holds in the node and not in the root, `[-]on(node, a, b)` for one that holds in the root and not in the node.
   The root's own atoms are in the plain relations (with the root's state entity unless it is excluded). With
@@ -1413,9 +1482,9 @@ nullary tuple has no argument with `nullary='arity0'`), and the predicate slot o
 repeated form adds `entity_offsets[g]` to the object and auxiliary ids of every graph `g` that uses the block of
 `task_ids[g]`, and looks the key up among the virtual nodes of `g`. A graph's entities are the same as in the repeated
 form: an object, auxiliary or virtual node that only a static tuple uses still exists in the graph. The `entity_ref` of
-a goal, subgoal or history target entity is its tuple index among the graph's own tuples, which in the shared form does
-not count the static tuples. Subgoal layers and history steps need nothing of the static blocks: their relations are not
-static.
+a history target entity (and of a goal or subgoal node with `goal_node_in='plain'`) is its tuple index among the graph's
+own tuples, which in the shared form does not count the static tuples. Subgoal layers and history steps need nothing of
+the static blocks: their relations are not static.
 
 ```python
 shared = encoding.FlatRelationEncoder(task, statics="shared")
@@ -1470,8 +1539,8 @@ model):
 | `numeric` | iff the batch stores `numeric_values` | `numeric_values` |
 | `static_instances`, `static_args` | iff `statics='shared'` (refused otherwise) | the static blocks (`I_b`) and `static_args` (`A_s`) |
 
-Constant literals count as the masked literals do (a tuple, its arguments and, with goal or subgoal targets, an
-entity and a target each). The offset arrays keep their sizes (`G + 1`, `G * R + 1`, `G` the rows of the call).
+Constant literals count as the masked literals do (a tuple, its arguments and, with goal or subgoal nodes, an
+entity, and a target if it is one). The offset arrays keep their sizes (`G + 1`, `G * R + 1`, `G` the rows of the call).
 Exceeding the graph capacity raises
 before encoding; tuple counts have no separate capacity: a tuple has an argument, or is the one tuple of a cell of a
 relation without argument slots. The batch fills the first entries of each array and the rest is zero (`static_offsets`
@@ -1598,7 +1667,7 @@ the rows it is given, so the caller's arrays can be reused at once, and `flush` 
 arrived.
 
 ```python
-stream_encoder = encoding.FlatRelationEncoder(task, target_sources=("goal", "action"))
+stream_encoder = encoding.FlatRelationEncoder(task, targets=("goal", "action"))
 table = rl.as_table(task)
 states = [task.initial_state]
 for _ in range(3):
@@ -2543,7 +2612,7 @@ for HGraph. Numeric values are float32. Horizons have depth one.
 | HGraph backing | `FlatRelationEncoder(layout='relation')`; time covers encoding its backing arrays |
 | Simple graph | `SimpleEncoder` |
 | Relations and Simple graph | `FlatRelationEncoder(outputs=('relations', 'simple'))` |
-| Action targets | `FlatRelationEncoder(target_sources=('action',))`, with a prepared expansion as `actions=` |
+| Action targets | `FlatRelationEncoder(targets=('action',))`, with a prepared expansion as `actions=` |
 | Full horizon | `FlatHorizonEncoder(horizon_mode='full')`, with a prepared `horizon(..., depth=1)` |
 | Delta horizon | `FlatHorizonEncoder(horizon_mode='delta')`, with a prepared `horizon(..., depth=1)` |
 | Numeric relations (four counters) | `FlatRelationEncoder` over the counter fixture |
@@ -2566,11 +2635,11 @@ objects) and hold the relation arrays. A graph out of range raises `IndexError`;
 Simple-only batch or one that overflowed its capacities `ValueError`.
 
 ```python
-named = encoding.FlatRelationEncoder(task, target_sources=("goal",))
+named = encoding.FlatRelationEncoder(task, targets=("goal",))
 description = named.describe(named.encode([task.initial_state]), 0)
 print(description)
 assert description.entities[0] == ("object", task.objects[0])
-assert ("goal", "[+](at o2 o1)[g]") in description.entities
+assert ("goal_unsatisfied", "[+](at o2 o1)[g]") in description.entities
 ```
 
 The name of an entity follows its role:
@@ -2579,7 +2648,7 @@ The name of an entity follows its role:
 |---|---|
 | object | its name in the task (`task.objects[entity_ref]`) |
 | auxiliary | `auxiliary` |
-| goal | `[+](on c b)[g]` or `[-](clear a)[g]`: the sign, then the predicate and objects of the plain goal tuple the entity stands for; a nullary literal is `[+](handempty)[g]` |
+| goal | `[+](on c b)[g]` or `[-](clear a)[g]`: the sign, then the predicate and objects of the literal, whatever its part; a nullary literal is `[+](handempty)[g]` |
 | subgoal | `[+](on c b)[sg]`: like a goal, with the level of its relation (`[sg]`, `[ssg]`, `[sssg]`) |
 | action | `(unstack a b)`: the action schema, then the objects of its action tuple |
 | history step | `history:-2#0`: the `dt` of the step and its index among the graph's encoded steps (`history_entity`), counted from 0 |

@@ -10,13 +10,14 @@ import pytest
 import mymyr
 from mymyr import encoding, rl
 from conftest import BLOCKS, ROOT, text_task, walk
+from encoding_options import UNDIVIDED
 
 GOAL_ROLE = 2
 ACTION_ROLE = 4
 VIRTUAL_ROLE = 1
 ACTION_GROUP = 2
 TASKS = ["gripper__prob05", "blocks__probBLOCKS-8-0", "logistics00__probLOGISTICS-6-1", "philosophers__p03-phil4"]
-OPTIONS = {"target_sources": ("action", "goal"), "predicate_virtual_nodes": True}
+OPTIONS = {"targets": ("action", "goal"), **UNDIVIDED, "predicate_virtual_nodes": True}
 
 
 def expand(task, states):
@@ -228,7 +229,7 @@ def test_each_used_predicate_has_one_virtual_node_in_name_order(name, layout):
 
 def test_virtual_nodes_are_options_of_the_schema():
     task = text_task("gripper__prob05")
-    off = encoding.EncodingSchema(task, target_sources=("action", "goal"))
+    off = encoding.EncodingSchema(task, targets=("action", "goal"), **UNDIVIDED)
     on = encoding.EncodingSchema(task, **OPTIONS)
     assert "predicate_virtual" in on.entity_role_names
     assert off.schema_fingerprint != on.schema_fingerprint
@@ -741,7 +742,7 @@ def observe_idles(where, caps, drop):
     torch = torch_or_skip()
     rt = pytest.importorskip("mymyr.rl.torch")
     table = idles_table()
-    encoder = encoding.FlatRelationEncoder(table, target_sources=("action",))
+    encoder = encoding.FlatRelationEncoder(table, targets=("action",))
     env = rt.BatchedEnv(table, 4, device=where, seed=1, observation=encoder, obs_actions=True, obs_drop_noops=drop,
                         obs_capacities=caps)
     observation = env.observation()
@@ -769,7 +770,7 @@ def test_capacities_bound_the_kept_rows(dev, drop):
     assert (generated, kept) == (888, 24)
     cases = [(IDLES_CAPS, True), (dict(IDLES_CAPS, successors=generated), not drop),
              (dict(IDLES_CAPS, successors=generated - 1), True)]
-    suite_encoder = encoding.SuiteEncoder(rl.TaskSuite([table]), target_sources=("action",))
+    suite_encoder = encoding.SuiteEncoder(rl.TaskSuite([table]), targets=("action",))
     ids = np.zeros(4, np.int32)
     for caps, overflow in cases:
         observation = observe_idles(device, caps, drop)

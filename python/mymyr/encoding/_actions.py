@@ -52,13 +52,15 @@ def _need_actions(batch: Any) -> None:
     options = _options(batch)
     if not options["include_actions"] or options["horizon_mode"] is not None:
         raise _error("the batch has no action entities: its schema has no action relations")
+    if "action" not in options["nodes"]:
+        raise _error("the batch has no action entities: its schema's nodes do not list 'action'")
 
 
 def _need_targets(batch: Any) -> None:
     """Refuses a batch whose schema cannot have action targets."""
     _need_actions(batch)
-    if "action" not in _options(batch)["target_sources"]:
-        raise _error("the batch has no action targets: its schema's target_sources does not list 'action' "
+    if "action" not in _options(batch)["targets"]:
+        raise _error("the batch has no action targets: its schema's targets do not list 'action' "
                      "(action_entities lists its action entities)")
 
 
@@ -372,8 +374,9 @@ def action_entities(batch: FlatBatch | DeviceFlatBatch | JaxFlatBatch | SuiteBat
     """The batch-global ids of the action entities of ``batch``, int64, in entity order (graph after graph), in its
     framework and on its device.
 
-    A batch has action entities when its schema has action relations and the call was given ``actions``; the result is
-    empty for any other batch. With ``target_sources=("action",)`` they are the batch's targets, in the same order.
+    A batch has action entities when its schema has action relations with action nodes and the call was given
+    ``actions``; the result is empty for any other batch. With ``targets=("action",)`` they are the batch's targets, in
+    the same order.
 
     The length depends on the data: on CUDA the call waits for the device to size the result, and it cannot run in a
     CUDA graph capture or under ``jax.jit``. The maps of target slots (``action_indices``, ``action_of_target``,

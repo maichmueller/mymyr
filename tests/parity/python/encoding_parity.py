@@ -547,7 +547,7 @@ def _nullary_over_auxiliary(expected, actual, context):
     tuples = {name: ts for name, ts in expected.tuples.items() if name not in names}
     goal_present = _present_nullary_goal_relations(context, names)
     present = [name for name, _ in nullary if name in holding or name in goal_present]
-    targets = "goal" in SUPPORTED[context.config].get("target_sources", ())
+    targets = "goal" in SUPPORTED[context.config].get("targets", ())
     virtual = SUPPORTED[context.config].get("predicate_virtual_nodes", False)
     entities = list(expected.entities)
     if present:
@@ -1192,26 +1192,26 @@ def needed_differences(expected, actual, context):
 # The native options of each compared config. A config without actions in its records has no action lane. The configs
 # with ``ignore_zero_arity_relations`` off in the reference keep the nullary relations; the others compare against the
 # catalog without them.
-LAYERS = dict(goal_derivations=("plain", "satisfied", "unsatisfied"), target_sources=("goal", "subgoal"),
+LAYERS = dict(goal_derivations=("plain", "satisfied", "unsatisfied"), targets=("goal", "subgoal"),
               include_actions=False)
 SUPPORTED = {
     "C1": dict(include_actions=False),
     "C2": dict(goal_derivations=("plain", "satisfied", "unsatisfied"), nullary="auxiliary", layout="relation",
                include_actions=False),
-    "C3": dict(target_sources=("action", "goal"), predicate_virtual_nodes=True),
-    "C3N": dict(target_sources=("action", "goal"), predicate_virtual_nodes=True, nullary="auxiliary"),
-    "C3D": dict(target_sources=("action", "goal"), predicate_virtual_nodes=True, nullary="auxiliary",
+    "C3": dict(targets=("action", "goal"), predicate_virtual_nodes=True),
+    "C3N": dict(targets=("action", "goal"), predicate_virtual_nodes=True, nullary="auxiliary"),
+    "C3D": dict(targets=("action", "goal"), predicate_virtual_nodes=True, nullary="auxiliary",
                 goal_derivations=("plain", "satisfied", "unsatisfied")),
-    "C3S": dict(target_sources=("action", "goal", "subgoal"), max_goal_level=2, predicate_virtual_nodes=True,
+    "C3S": dict(targets=("action", "goal", "subgoal"), max_goal_level=2, predicate_virtual_nodes=True,
                 nullary="auxiliary"),
-    "C3H": dict(target_sources=("action", "goal", "history"), history=True, predicate_virtual_nodes=True,
+    "C3H": dict(targets=("action", "goal", "history"), history=True, predicate_virtual_nodes=True,
                 nullary="auxiliary"),
     "C4_L1": dict(LAYERS, max_goal_level=1, nullary="omit"),
     "C4_L1N": dict(LAYERS, max_goal_level=1, nullary="auxiliary"),
     "C4_L2": dict(LAYERS, max_goal_level=2, nullary="omit"),
     "C4_L2N": dict(LAYERS, max_goal_level=2, nullary="auxiliary"),
-    "C5A": dict(target_sources=("history",), history=True, include_actions=False, nullary="omit"),
-    "C5AN": dict(target_sources=("history",), history=True, include_actions=False, nullary="auxiliary"),
+    "C5A": dict(targets=("history",), history=True, include_actions=False, nullary="omit"),
+    "C5AN": dict(targets=("history",), history=True, include_actions=False, nullary="auxiliary"),
     "C5B": dict(history=True, include_actions=False, nullary="omit"),
     "C5BN": dict(history=True, include_actions=False, nullary="auxiliary"),
 }
@@ -1252,6 +1252,20 @@ for _config, _options in {
     "C8BN": dict(horizon_mode="delta", root_policy="exclude", include_actions=False),
 }.items():
     SUPPORTED[_config] = _options
+
+
+def with_reference_goals(options):
+    """``options`` with the goals as the reference has them: by default the plain relations and those of the goals that
+    hold, the goal nodes in the plain relations alone, and the unsatisfied goals of a full horizon at every node."""
+    out = {"goal_derivations": ("plain", "satisfied"), **options}
+    if {"goal", "subgoal"} & set(out.get("targets", ())):
+        out["goal_node_in"] = "plain"
+    if "horizon_mode" in out:
+        out["unsatisfied_at"] = "states"
+    return out
+
+
+SUPPORTED.update({_config: with_reference_goals(_options) for _config, _options in SUPPORTED.items()})
 # The encoder class of the configs that FlatHorizonEncoder does not encode.
 ENCODERS = {
     "C7E": "FlatRootedHorizonEncoder", "C7EN": "FlatRootedHorizonEncoder", "C7F": "FlatRootedHorizonEncoder",

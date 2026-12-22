@@ -234,7 +234,7 @@ def target_graph(batch: Any) -> Any:
     (``target_offsets`` of the last live graph) map to the last live graph, or to 0 with none, so that every entry is a
     graph; mask their values (``action_indices`` is -1 there). Reads nothing on the host: supports JAX JIT,
     torch.compile and CUDA graph capture. A SuiteBatch gives a dict by domain (a SuiteObservation a tuple), with graph
-    ids local to each domain's batch. ValueError for a batch whose schema has no ``target_sources``.
+    ids local to each domain's batch. ValueError for a batch whose schema lists no ``targets``.
     """
     if _of_suite(batch):
         return _by_domain(target_graph, batch)
@@ -245,7 +245,7 @@ def target_graph(batch: Any) -> Any:
 
 def _target_offsets(batch: Any) -> Any:
     if not hasattr(batch, "target_offsets"):
-        raise ValueError("mymyr: encoding: the batch has no targets (its schema's target_sources is empty)")
+        raise ValueError("mymyr: encoding: the batch has no targets (its schema lists none: targets=())")
     return _array(batch, "target_offsets")
 
 

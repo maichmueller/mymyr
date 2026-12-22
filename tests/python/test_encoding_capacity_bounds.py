@@ -12,6 +12,7 @@ import pytest
 import mymyr
 from mymyr import encoding, rl
 from conftest import ROOT, walk
+from encoding_options import UNDIVIDED
 
 if not hasattr(mymyr, "Domain"):
     pytest.skip("built without the PDDL front end", allow_module_level=True)
@@ -19,7 +20,7 @@ if not hasattr(mymyr, "Domain"):
 IPC = ROOT / "tests" / "data" / "ipc"
 DOMAINS = sorted(p.name for p in IPC.iterdir() if (p / "train" / "domain.pddl").exists())
 OPTIONS = {
-    "targets": dict(target_sources=("goal", "action")),
+    "targets": dict(targets=("goal", "action"), **UNDIVIDED),
     "virtual": dict(predicate_virtual_nodes=True, nullary="arity0", statics="shared", layout="relation",
                     goal_derivations=("plain", "satisfied", "unsatisfied")),
 }
@@ -104,7 +105,7 @@ def test_static_relations_are_exact_and_scale_with_the_graphs():
 
 def test_bounds_read_as_capacities_and_pickle():
     table = ipc_table("blocksworld-ipc")
-    encoder = encoding.FlatRelationEncoder(table, target_sources=("goal",))
+    encoder = encoding.FlatRelationEncoder(table, targets=("goal",), **UNDIVIDED)
     bounds = encoder.capacity_bounds(table, 4)
     assert isinstance(bounds, encoding.CapacityBounds) and isinstance(bounds, dict)
     assert set(bounds) == {"graphs", "entities", "args", "targets"}
@@ -129,7 +130,7 @@ def test_a_suite_bounds_the_tables_of_the_encoders_domain():
 
 def test_history_and_invalid_arguments():
     table = ipc_table("ferry-ipc", problems=1)
-    every = encoding.FlatRelationEncoder(table, history=True, target_sources=("history",))
+    every = encoding.FlatRelationEncoder(table, history=True, targets=("history",))
     with pytest.raises(ValueError, match="encodes every history step"):
         every.capacity_bounds(table, 2)
     three = encoding.FlatRelationEncoder(table, history=True, history_max_steps=3)

@@ -601,7 +601,8 @@ TEST(EncoderOmitted, TheImplicitRuleFollowsTheOptions)
     const auto schema = [&](const FlatOptions& o) { return EncodingSchema::create(*table, o); };
     FlatOptions targets = options;
     targets.goal_derivations = {GoalDerivation::Plain};
-    targets.targets = {TargetSource::Goal};
+    targets.targets = {NodeKind::Goal};
+    targets.goal_node_in = GoalNodeIn::Plain;
     EXPECT_FALSE(schema(targets)->implicit_entity_arrays());
     FlatOptions nodes = options;
     nodes.predicate_virtual_nodes = true;

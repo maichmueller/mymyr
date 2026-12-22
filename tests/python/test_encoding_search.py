@@ -76,7 +76,7 @@ def test_frontier_rows_encode_directly(task, space):
     first, targets = arrays["forward_offsets"].astype(np.int64), arrays["forward_targets"].astype(np.int64)
     frontier = np.unique(targets[first[0] : first[1]])  # the states one transition from the initial state
     rows = arrays["state_words"][frontier]
-    encoder = encoding.FlatRelationEncoder(task, target_sources=("action",))
+    encoder = encoding.FlatRelationEncoder(task, targets=("action",))
     table = rl.as_table(task)
     expansion = rl.expand(table, rows)
     batch = encoder.encode(rows, actions=expansion)

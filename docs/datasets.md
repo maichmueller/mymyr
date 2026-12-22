@@ -132,7 +132,7 @@ from mymyr.rl import TaskTable
 tasks = TaskTable.from_pddl("tests/data/pddl/gripper/domain.pddl", "tests/data/pddl/gripper/p*.pddl", atoms="dense")
 kb = datasets.KnowledgeBase(tasks)
 dataset = datasets.StateRows.from_knowledge_base(kb)    # every state of every space; labels: unit goal distances
-encoder = encoding.FlatRelationEncoder(tasks, target_sources=("goal",))
+encoder = encoding.FlatRelationEncoder(tasks, targets=("goal",))
 collate = datasets.EncodingCollate(encoder)
 
 loaded = collate([dataset[i] for i in (0, 9, 20)])      # what a data loader hands to collate_fn
@@ -175,7 +175,7 @@ suite = rl.TaskSuite.group([
     mymyr.Task.from_text("tests/data/tasks/gripper__prob05.txt"),
     mymyr.Task.from_text("tests/data/tasks/blocks__probBLOCKS-8-0.txt"),
 ])
-suite_encoder = encoding.SuiteEncoder(suite, target_sources=("action",))
+suite_encoder = encoding.SuiteEncoder(suite, targets=("action",))
 resident = datasets.StateRows(
     torch.as_tensor(np.asarray(suite.initial_states()).view(np.int64).copy(), device="cuda:0"),
     torch.arange(len(suite), dtype=torch.int32, device="cuda:0"),
@@ -261,7 +261,7 @@ for action in first.index:                            # the indices are environm
 assert step.terminated[0]
 
 dataset = datasets.StateRows.from_plans(plans)        # labels: action, schema, binding, noop
-collate = datasets.EncodingCollate(encoding.FlatRelationEncoder(table, target_sources=("action",)), actions=True)
+collate = datasets.EncodingCollate(encoding.FlatRelationEncoder(table, targets=("action",)), actions=True)
 batch = collate(dataset.take(np.flatnonzero(dataset.labels["action"] >= 0)))
 action = batch.labels["action"]
 target = encoding.target_of_action(batch.graphs, action)      # the class of each row among its graph's targets

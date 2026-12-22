@@ -6,6 +6,7 @@ import pytest
 
 from conftest import TASKS
 from python_children import run_code
+from encoding_options import UNDIVIDED
 
 
 def _exercise_ops(task_path, traced=None):
@@ -37,7 +38,7 @@ def _exercise_ops(task_path, traced=None):
                   if name.startswith("mymyr::")}
     task = mymyr.Task.from_text(task_path)
     table = rl.TaskTable([task])
-    encoder = encoding.FlatRelationEncoder(table, target_sources=("action", "goal"))
+    encoder = encoding.FlatRelationEncoder(table, targets=("action", "goal"), **UNDIVIDED)
     templates = rl.lifted_goal_templates(task)
     handles = [rt.register(obj) for obj in (table, encoder, templates)]
     table_handle, encoder_handle, template_handle = handles

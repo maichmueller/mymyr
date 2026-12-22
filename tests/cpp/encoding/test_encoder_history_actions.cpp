@@ -225,7 +225,7 @@ FlatOptions history_options(bool actions, bool order, u32 max_steps = 0, bool ta
         options.history_max_steps = max_steps;
     options.targets = {};
     if (targets)
-        options.targets.insert(TargetSource::History);
+        options.targets.push_back(NodeKind::History);
     options.layout = layout;
     return options;
 }

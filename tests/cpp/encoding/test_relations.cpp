@@ -252,7 +252,8 @@ TEST(EncodingRelations, CustomCellsInterleaveWithTheNativeOnesAndShiftTheTargetO
     const auto table = eight_blocks();
     FlatOptions options = test::encoder_options();
     options.goal_derivations = {GoalDerivation::Plain};
-    options.targets = {TargetSource::Goal};
+    options.targets = {NodeKind::Goal};
+    options.goal_node_in = GoalNodeIn::Plain;
     for (const Layout layout : {Layout::Graph, Layout::Relation})
     {
         EncodingSpec spec = EncodingSpec::preset(options);
@@ -722,7 +723,8 @@ TEST(EncodingRelations, AGraphThatCouldCountPastThirtyTwoBitsInOneCounterIsRefus
     // step's targets; the constant literals of a row with their goal targets
     FlatOptions options;
     options.history = true;
-    options.targets = {TargetSource::Goal, TargetSource::History};
+    options.targets = {NodeKind::Goal, NodeKind::History};
+    options.goal_node_in = GoalNodeIn::Plain;
     options.goal_derivations = {GoalDerivation::Plain};
     const auto history = FlatEncoder::create(table, options);
     const encoding::detail::CounterBounds& b = history->context().counter_bounds();

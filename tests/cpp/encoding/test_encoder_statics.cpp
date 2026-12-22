@@ -514,7 +514,8 @@ TEST(SharedStatics, ActionsAndTargetsKeepTheirReferences)
             for (const Shape& shape : k_shapes)
             {
                 FlatOptions options = em::with(test::encoder_options(), shape.layout, shape.index);
-                options.targets = {TargetSource::Action, TargetSource::Goal};
+                options.targets = {NodeKind::Action, NodeKind::Goal};
+                options.goal_node_in = GoalNodeIn::Plain;
                 options.goal_derivations = {GoalDerivation::Plain, GoalDerivation::Satisfied};
                 options.predicate_virtual_nodes = virtual_nodes;
                 expect_same_as_repeated(table, options, in,
@@ -663,17 +664,18 @@ FlatOptions layered_options(const LayeredConfig& config)
     FlatOptions options = test::encoder_options();
     options.goal_derivations = {GoalDerivation::Plain, GoalDerivation::Satisfied, GoalDerivation::Unsatisfied};
     options.max_goal_level = config.levels;
-    options.targets = {TargetSource::Goal};
+    options.targets = {NodeKind::Goal};
+    options.goal_node_in = GoalNodeIn::Plain;
     if (config.levels > 0)
-        options.targets.insert(TargetSource::Subgoal);
+        options.targets.push_back(NodeKind::Subgoal);
     options.history = config.history;
     options.history_max_steps = config.max_steps;
     if (config.history)
-        options.targets.insert(TargetSource::History);
+        options.targets.push_back(NodeKind::History);
     options.predicate_virtual_nodes = config.virtual_nodes;
     options.include_actions = config.actions;
     if (config.actions)
-        options.targets.insert(TargetSource::Action);
+        options.targets.push_back(NodeKind::Action);
     return options;
 }
 

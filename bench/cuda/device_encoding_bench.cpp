@@ -345,8 +345,9 @@ struct Session
         {
             options.max_goal_level = args.levels;
             options.goal_derivations = {encoding::GoalDerivation::Plain, encoding::GoalDerivation::Satisfied};
+            options.goal_node_in = encoding::GoalNodeIn::Plain;
             if (args.targets)
-                options.targets.insert(encoding::TargetSource::Goal), options.targets.insert(encoding::TargetSource::Subgoal);
+                options.targets = {encoding::NodeKind::Goal, encoding::NodeKind::Subgoal};
         }
         if (args.history)
         {
@@ -354,7 +355,7 @@ struct Session
             if (args.max_steps)
                 options.history_max_steps = args.max_steps;
             if (args.targets)
-                options.targets.insert(encoding::TargetSource::History);
+                options.targets.push_back(encoding::NodeKind::History);
         }
         host = encoding::FlatEncoder::create(std::move(table), options);
         // the host's sizes size the output

@@ -235,7 +235,7 @@ TEST(EncodingSpecContext, TheDeviceContextOfAHistoryPresetBindsItsDeclarationsWi
                 options.history_max_steps = static_cast<u32>(1 + rng() % 3);
             options.targets = {};
             if (rng() % 2 == 0)
-                options.targets.insert(TargetSource::History);
+                options.targets.push_back(NodeKind::History);
             options.nullary = static_cast<Nullary>(rng() % 3);
             options.predicate_virtual_nodes = rng() % 3 == 0;
             options.include_derived = static_cast<DerivedRelations>(rng() % 3);

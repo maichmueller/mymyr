@@ -133,8 +133,8 @@ conditions in the files.
 `Predicate.helper` gives the kind: `None` for a declared predicate (every static and fluent one among them), `"domain"`
 or `"problem"` for a helper. The text format records it (predicate kinds `C` and `P`), so tasks read with
 `Task.from_text` and unpickled tasks keep it. Helpers appear under their names wherever predicates do: in
-`task.formalism`, in derived atoms (`(@domain-0 a b)`), in the relation names of encodings (`[+]@domain-0[g]`; see
-[Encoding](encoding.md) for `include_derived="domain"` and `relation_compiled`) and in the output of `mymyr info`.
+`task.formalism`, in derived atoms (`(@domain-0 a b)`), in the relation names of encodings (`[+]@domain-0[g][sat]`;
+see [Encoding](encoding.md) for `include_derived="domain"` and `relation_compiled`) and in the output of `mymyr info`.
 `Task.to_pddl` and `mymyr.write_pddl` spell a domain helper `helper-domain-<k>` (extending the prefix with `_` while
 that names a declared predicate, function or type) and write a problem helper into the goal as the formula it stands
 for; reading the files back gives a task whose former domain helpers are declared derived predicates.

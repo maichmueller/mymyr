@@ -10,8 +10,9 @@ from conftest import python_lines, text_task, walk
 from test_encoding_pool import arrays_equal
 from test_rl_table import sets  # noqa: F401  (a fixture: the table instances of several domains)
 from test_rl_task_suite import SUITES, suite_batch, suite_of  # noqa: F401
+from encoding_options import UNDIVIDED
 
-OPTIONS = dict(target_sources=("action", "goal"), predicate_virtual_nodes=True)
+OPTIONS = dict(targets=("action", "goal"), **UNDIVIDED, predicate_virtual_nodes=True)
 
 
 def encode_domain_alone(suite, d, states, ids, **extra):
@@ -162,7 +163,7 @@ def literal_mask_inputs(name, layout, shared):
     tasks = [text_task(name), text_task(name)]
     table = rl.TaskTable(tasks)
     encoder = encoding.SuiteEncoder(table, layout=layout, max_goal_level=1,
-                                   target_sources=("goal", "subgoal"))
+                                   targets=("goal", "subgoal"), **UNDIVIDED)
     ids = np.array([1, 0, 1], np.int32)
     states = np.asarray(table.initial_states())[ids]
     atoms = [str(a) for a in tasks[0].initial_state.atoms()]
@@ -191,7 +192,7 @@ def constant_mask_inputs(shared):
     (static literals that hold and fail), one row of masks for all with ``shared``."""
     tasks = [text_task("gripper__prob05"), text_task("gripper__prob05")]
     table = rl.TaskTable(tasks)
-    encoder = encoding.SuiteEncoder(table, max_goal_level=1, target_sources=("goal", "subgoal"))
+    encoder = encoding.SuiteEncoder(table, max_goal_level=1, targets=("goal", "subgoal"), **UNDIVIDED)
     ids = np.array([1, 0, 1], np.int32)
     states = np.asarray(table.initial_states())[ids]
     statics = [str(a) for a in tasks[0].formalism.static_init if a.predicate.name in ("ball", "room")]
@@ -308,7 +309,6 @@ def test_suite_inputs_are_checked(sets):  # noqa: F811
         encoder.encode(states, None)
     with pytest.raises(TypeError, match="TaskSuite or a TaskTable"):
         encoding.SuiteEncoder([1, 2])
-
 
 
 def test_horizon_encoders_work_per_domain(sets):  # noqa: F811

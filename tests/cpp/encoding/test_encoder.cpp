@@ -473,13 +473,14 @@ TEST(EncoderRefusals, InvalidOptions)
     try
     {
         FlatOptions options = test::encoder_options();
-        options.targets = {TargetSource::Subgoal};
+        options.targets = {NodeKind::Subgoal};
         (void)FlatEncoder::create(table, options);
         ADD_FAILURE() << "the options were accepted";
     }
     catch (const std::invalid_argument& error)
     {
-        EXPECT_NE(std::string(error.what()).find("subgoal targets need max_goal_level"), std::string::npos) << error.what();
+        EXPECT_NE(std::string(error.what()).find("targets: 'subgoal' needs subgoal levels"), std::string::npos)
+            << error.what();
     }
     // the options an encoder accepts: actions (zero tuples), both index types, nullary and equality either way
     for (const bool actions : {true, false})

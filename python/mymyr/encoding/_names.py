@@ -4,7 +4,7 @@ A batch stores no names. The naming rules, per entity role:
 
 - an object is named as in its task (``entity_ref`` is its index in ``task.objects``);
 - the auxiliary entity is ``auxiliary``;
-- a goal entity is named after the plain goal tuple it is the target of: ``[+](on c b)[g]``, ``[-](clear a)[g]``; a
+- a goal entity is named after the goal tuple it leads, its literal: ``[+](on c b)[g]``, ``[-](clear a)[g]``; a
   nullary literal is ``[+](handempty)[g]``; a subgoal entity likewise with the level of its relation,
   ``[+](on c b)[sg]``, ``[ssg]``, ``[sssg]``;
 - an action entity is named after its action tuple: ``(unstack a b)``, the schema name followed by the objects;
@@ -239,9 +239,10 @@ def _names(encoder, batch, graph):
             names[entity - g.begin] = f"history:{dt}#{step}"
     # goal, subgoal, history and a definition's targets are named after the tuple they are the target of, the entities
     # of ground actions after their action tuple
-    target_slots = {
-        slot: group for group, (_, slot) in enumerate(g.target_roles) if group not in (_ACTION_GROUP, _STATE_GROUP)
-    }
+    target_slots = {}  # the first group of each slot role: the parts of the goals share the slot of the goals
+    for group, (_, slot) in enumerate(g.target_roles):
+        if group not in (_ACTION_GROUP, _STATE_GROUP):
+            target_slots.setdefault(slot, group)
     collection_slots = {_HISTORY_SLOT} | {
         role for roles in g.slot_roles for role in roles if role > _AUXILIARY_SLOT and role not in target_slots
     }

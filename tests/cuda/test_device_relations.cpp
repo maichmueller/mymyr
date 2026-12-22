@@ -648,9 +648,10 @@ EncodingSpec interleaved_definition(bool actions = false)
 {
     FlatOptions options = test::encoder_options();
     options.goal_derivations = {GoalDerivation::Plain};
-    options.targets = {TargetSource::Goal};
+    options.targets = {NodeKind::Goal};
+    options.goal_node_in = GoalNodeIn::Plain;
     if (actions)
-        options.targets = {TargetSource::Goal, TargetSource::Action};
+        options.targets = {NodeKind::Goal, NodeKind::Action};
     options.include_actions = actions;
     EncodingSpec spec = EncodingSpec::preset(options);
     const ObjectRows extra = spec.object_rows("extra", 1, true);
@@ -1701,7 +1702,8 @@ FlatOptions action_options(Layout layout, IndexType index, bool shared)
 {
     FlatOptions o = test::encoder_options();
     o.goal_derivations = {GoalDerivation::Plain};
-    o.targets = {TargetSource::Goal, TargetSource::Action};
+    o.targets = {NodeKind::Goal, NodeKind::Action};
+    o.goal_node_in = GoalNodeIn::Plain;
     o.include_actions = true;
     o.statics = shared ? Statics::Shared : Statics::Repeat;
     o.layout = layout;

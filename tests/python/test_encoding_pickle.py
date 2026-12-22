@@ -13,15 +13,19 @@ import mymyr
 from mymyr import _pickle, encoding, rl
 from conftest import ROOT, text_task, walk
 from python_children import run_code
+from encoding_options import UNDIVIDED
 
 OPTION_SETS = [
     {},
     dict(layout="relation", index_dtype="int64", goal_derivations=("plain", "satisfied", "unsatisfied"),
-         target_sources=("goal", "action"), predicate_virtual_nodes=True, emit_counts=False, equality=True,
-         nullary="omit", include_static=False),
+         targets=("goal", "action"), goal_node_in="plain", predicate_virtual_nodes=True, emit_counts=False,
+         equality=True, nullary="omit", include_static=False),
     dict(entity_arrays="auto", goal_derivations=(), include_actions=False, include_derived=False),
-    dict(statics="shared", predicate_virtual_nodes=True, target_sources=("goal",)),
+    dict(statics="shared", predicate_virtual_nodes=True, targets=("goal",), **UNDIVIDED),
+    dict(nodes=("object", "goal", "action"), targets=("goal_unsatisfied", "action")),
+    dict(nodes=("object",)),
 ]
+OPTION_IDS = ["default", "all-lanes", "plain", "shared", "goal-nodes", "object-nodes"]
 TASKS = ["gripper__prob05", "blocks__probBLOCKS-8-0", "philosophers__p03-phil4"]
 DIGEST = """
 import hashlib, pickle, sys
@@ -52,7 +56,7 @@ def same(a, b):
         assert np.array_equal(first[key], second[key]), key
 
 
-@pytest.mark.parametrize("options", OPTION_SETS, ids=["default", "all-lanes", "plain", "shared"])
+@pytest.mark.parametrize("options", OPTION_SETS, ids=OPTION_IDS)
 @pytest.mark.parametrize("name", TASKS)
 def test_a_pickle_round_trip_gives_an_encoder_with_equal_output(name, options):
     task = text_task(name)
@@ -78,7 +82,7 @@ def test_a_pickled_table_encoder_keeps_its_instances():
     blocks = ROOT / "tests/data/pddl/blocks"
     tasks = [mymyr.Task.from_pddl(blocks / "domain.pddl", blocks / f"{p}.pddl") for p in ("smedium", "probBLOCKS-8-0")]
     table = rl.TaskTable(tasks)
-    encoder = encoding.FlatRelationEncoder(table, target_sources=("goal",))
+    encoder = encoding.FlatRelationEncoder(table, targets=("goal",), **UNDIVIDED)
     loaded = pickle.loads(pickle.dumps(encoder))
     states = [tasks[1].initial_state, tasks[0].initial_state, tasks[1].initial_state]
     ids = np.array([1, 0, 1], dtype=np.int32)
@@ -88,19 +92,18 @@ def test_a_pickled_table_encoder_keeps_its_instances():
 
 def test_the_pickle_stores_the_table_the_options_and_the_fingerprint():
     task = text_task("blocks__probBLOCKS-8-0")
-    encoder = encoding.FlatRelationEncoder(task, layout="relation", target_sources=("goal",))
+    encoder = encoding.FlatRelationEncoder(task, layout="relation", targets=("goal",), **UNDIVIDED)
     restore, (name, table, options, fingerprint) = encoder.__reduce__()
     assert restore is _pickle._restore_flat_encoder
     assert name == "FlatRelationEncoder"
     assert table is task
-    off = ("history_actions", "history_order")  # stored only when on
-    assert options == {k: v for k, v in encoder.options.items() if k not in off} and options["layout"] == "relation"
+    assert options == encoder.options and options["layout"] == "relation"
     assert fingerprint == encoder.schema_fingerprint
 
 
 def test_a_pickled_encoder_encodes_alike_in_a_spawned_process(tmp_path):
     task = text_task("logistics00__probLOGISTICS-6-1")
-    encoder = encoding.FlatRelationEncoder(task, layout="relation", target_sources=("goal", "action"),
+    encoder = encoding.FlatRelationEncoder(task, layout="relation", targets=("goal", "action"), goal_node_in="plain",
                                            predicate_virtual_nodes=True, goal_derivations=("plain", "satisfied"))
     states = walk(task, steps=8)
     actions = rl.expand(rl.as_table(task), states)

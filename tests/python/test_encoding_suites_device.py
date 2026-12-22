@@ -15,6 +15,7 @@ from test_encoding_suites import constant_mask_inputs, definition_inputs, litera
 from test_rl_table import sets  # noqa: F401
 from test_rl_task_suite import suite_batch, suite_of
 from test_rl_torch_obs import assert_same
+from encoding_options import UNDIVIDED
 
 torch = pytest.importorskip("torch")
 
@@ -68,7 +69,7 @@ def test_device_suite_batches_equal_cpu(sets, domains, layout, actions, capacity
         states, ids = states[mask], ids[mask]
     elif selection == "empty":
         states, ids = states[:0], ids[:0]
-    encoder = encoding.SuiteEncoder(suite, layout=layout, target_sources=("action", "goal"))
+    encoder = encoding.SuiteEncoder(suite, layout=layout, targets=("action", "goal"), **UNDIVIDED)
     expected = encoder.encode(states, ids, actions=actions)
     caps = capacities(encoder, len(ids)) if capacity else None
     actual = encoder.encode(tensor(states, device), tensor(ids, device), actions=actions, capacities=caps)
@@ -238,7 +239,7 @@ def test_suite_splits_shared_and_per_row_masks_and_layers(sets, layout, actions)
     device = gpu()
     suite = suite_of(sets, "gripper+blocks")
     encoder = encoding.SuiteEncoder(suite, layout=layout, max_goal_level=1, history=True,
-                                   target_sources=("action", "goal", "subgoal", "history"))
+                                   targets=("action", "goal", "subgoal", "history"), **UNDIVIDED)
     states, ids = suite_batch(suite, per=1)
     n, w = states.shape
     pos, neg = np.zeros((n, w), np.uint64), np.zeros((n, w), np.uint64)
@@ -294,7 +295,7 @@ def test_split_schema_action_expansion_fits_exact_entity_capacities():
     from test_encoding_device_actions import split_task, caps
     device = gpu()
     suite = rl.TaskSuite([rl.as_table(split_task())])
-    encoder = encoding.SuiteEncoder(suite, target_sources=("action",))
+    encoder = encoding.SuiteEncoder(suite, targets=("action",))
     rows, ids = np.asarray(suite.initial_states()), np.zeros(1, np.int32)
     expected = encoder.encode(rows, ids, actions=True)
     actual = encoder.encode(tensor(rows, device), tensor(ids, device), actions=True, capacities={0: caps(expected[0])})
@@ -358,7 +359,7 @@ def test_simple_layers_and_history_fill_raw_capacity_tensors(sets, layout, index
     device = gpu()
     suite = suite_of(sets, "gripper+blocks")
     encoder = encoding.SuiteEncoder(suite, layout=layout, index_dtype=index, outputs=("relations", "simple"),
-                                   max_goal_level=1, history=True, target_sources=("goal", "subgoal", "history"))
+                                   max_goal_level=1, history=True, targets=("goal", "subgoal", "history"), **UNDIVIDED)
     states, ids = suite_batch(suite, per=1)
     states, ids = states[:live], ids[:live]
     n, w = states.shape
@@ -433,7 +434,6 @@ def test_bounded_labels_preserve_raw_overflow_and_allocate_no_successors(monkeyp
     assert result.offsets.tolist() == [0, 1, 1]
 
 
-
 @pytest.mark.jax_on_cpu
 def test_captured_expansions_have_distinct_workspaces_and_refuse_workspace_growth():
     from mymyr.encoding._device_actions import bounded_actions
@@ -500,7 +500,7 @@ def test_action_expansion_ignores_padding(sets, capacity, captured):  # noqa: F8
     suite = rl.TaskSuite([rl.as_table(task), rl.TaskTable(sets["gripper"])])
     ids = np.arange(5, dtype=np.int32)
     states = np.asarray(suite.initial_states())[ids].copy()
-    encoder = encoding.SuiteEncoder(suite, target_sources=("action",))
+    encoder = encoding.SuiteEncoder(suite, targets=("action",))
     expected = encoder.encode(states, ids, actions=True)
     words, task_ids = tensor(states, device), tensor(ids, device)
     caps = capacities(encoder, len(ids))
@@ -717,7 +717,7 @@ def test_suite_multi_instance_toggle_padding(sets, captured, entities):  # noqa:
     suite = rl.TaskSuite([toggle, rl.TaskTable(sets["gripper"])])
     ids = np.asarray([2, 0, 3, 1, 4, 2], np.int32)
     states = np.asarray(suite.initial_states())[ids].copy()
-    encoder = encoding.SuiteEncoder(suite, target_sources=("action",))
+    encoder = encoding.SuiteEncoder(suite, targets=("action",))
     expected = encoder.encode(states, ids, actions=True)
     live_total = int(np.asarray(expected.expansions[0].offsets)[-1])
     assert live_total == 21 + 7

@@ -69,6 +69,7 @@ enum class HorizonScope : u32
 };
 
 inline constexpr u32 k_horizon_op_base = 1u << 8;
+static_assert(goal_op(true, true, GoalMode::Unsatisfied, k_max_subgoal_levels) < k_horizon_op_base);
 
 MYMYR_HD constexpr u32 horizon_op(HorizonKind kind, HorizonScope scope, bool lead, bool minus, u32 low)
 {
@@ -833,7 +834,7 @@ MYMYR_HD u64 horizon_goal_word(const Cell& c, const GoalWords& g, const RowInput
     const u32 stride = derived ? layers.derived_words : layers.words;
     const u64 m = horizon_clip_word(placed_level_word(policy, base, stride, level_count(layers), level, mask, w),
                                     w, c.a, c.b);
-    if (mode == GoalMode::Plain || mode == GoalMode::PlainTarget)
+    if (mode == GoalMode::Plain || mode == GoalMode::PlainNode)
         return m;
     const u64* x = derived ? in.derived : in.atoms;
     const u64 xw = x ? x[w] : u64{0};

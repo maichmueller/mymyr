@@ -17,7 +17,7 @@ import encoding_fixtures as fixtures
 from conftest import ROOT
 from python_children import run_python
 
-OPTIONS = dict(history=True, history_actions=True, history_order=True, target_sources=("history",))
+OPTIONS = dict(history=True, history_actions=True, history_order=True, targets=("history",))
 
 
 def names():

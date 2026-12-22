@@ -168,7 +168,7 @@ std::shared_ptr<detail::EncodingFacts> context_facts(const encoding::EncodingCon
                     if (cell.a < cell.b)
                     {
                         action_arity = std::max<u64>(action_arity, cell.arity);
-                        action_targets = action_targets || ed::history_cell_target(cell);
+                        action_targets = action_targets || ed::history_cell_nodes(cell);
                         nullary = nullary || cell.logical_arity == 0;
                     }
                     continue;
@@ -186,7 +186,7 @@ std::shared_ptr<detail::EncodingFacts> context_facts(const encoding::EncodingCon
                     const u64 n = cell.b - cell.a;
                     step_tuples = add(step_tuples, n);
                     step_args = add(step_args, mul(n, cell.arity));
-                    if (ed::history_op_target(cell.op))
+                    if (ed::history_cell_nodes(cell))
                         step_targets = add(step_targets, n);
                     nullary = nullary || (ed::cell_present(cell, static_cast<u32>(n)) && cell.logical_arity == 0);
                     continue;
@@ -198,7 +198,7 @@ std::shared_ptr<detail::EncodingFacts> context_facts(const encoding::EncodingCon
                 const u64 n = u64{cell.b - cell.a} + (instance_goal ? cell.d - cell.c : 0u);
                 tuples = add(tuples, n);
                 args = add(args, mul(n, cell.arity));
-                if (ed::is_goal_op(cell.op) && ed::goal_op_mode(cell.op) == ed::GoalMode::PlainTarget)
+                if (ed::is_goal_op(cell.op) && ed::goal_op_mode(cell.op) == ed::GoalMode::PlainNode)
                     targets = add(targets, n);
                 nullary = nullary || (ed::cell_present(cell, static_cast<u32>(n)) && cell.logical_arity == 0);
             }
@@ -239,7 +239,7 @@ std::shared_ptr<detail::EncodingFacts> context_facts(const encoding::EncodingCon
                         continue;
                     ++literal_tuples;
                     literal_args += cell.arity;
-                    literal_targets += ed::goal_op_mode(cell.op) == ed::GoalMode::PlainTarget ? 1 : 0;
+                    literal_targets += ed::goal_op_mode(cell.op) == ed::GoalMode::PlainNode ? 1 : 0;
                 }
                 bounds.constant_tuples = std::max(bounds.constant_tuples, literal_tuples);
                 bounds.constant_args = std::max(bounds.constant_args, literal_args);
@@ -988,8 +988,22 @@ struct DeviceEncoder::Workspace
 
 void DeviceEncoder::check_schema(const encoding::EncodingSchema& schema)
 {
-    auto refuse = [](const char* what) { throw std::invalid_argument(std::string("mymyr: encoding: the device does not encode ") + what); };
+    auto refuse = [](const std::string& what)
+    { throw std::invalid_argument("mymyr: encoding: the device does not encode " + what); };
     if (schema.stores_node_value()) refuse("Simple with numeric relations");
+    // the kernels write one node per tuple of a plain goal relation, of an action and of a history literal, and list
+    // the nodes of the first and the last as targets
+    using encoding::NodeKind;
+    const encoding::FlatOptions& o = schema.options();
+    for (const NodeKind kind : {NodeKind::Goal, NodeKind::Subgoal, NodeKind::History})
+        if (encoding::names_node(o, kind) && !encoding::names_target(o, kind))
+            refuse(std::string(to_string(kind)) +
+                   " nodes that are no targets: name them in targets, or leave them out of nodes");
+    if (schema.has_goal_nodes())
+        refuse("goal nodes that every relation of their goals carries: write goal_node_in=\"plain\" with undivided "
+               "goals, or encode without goal nodes");
+    if (o.include_actions && !schema.has_horizon() && !encoding::names_node(o, NodeKind::Action))
+        refuse("action relations without action nodes: name \"action\" in nodes");
     // the nodes and edges of a horizon are encoded into relations only
     if (schema.has_horizon() && schema.emits_simple()) refuse("Simple horizons");
     if (schema.custom())
@@ -1839,7 +1853,8 @@ void DeviceEncoder::run(Phase phase, const detail::EncodingExecution& execution,
     detail::EncodeParams p;
     p.context = context.view;
     p.simple = schema.emits_simple();
-    p.simple_params = {schema.num_relations(), schema.simple_max_arity(), schema.simple_constants()};
+    p.simple_params = {schema.num_relations(), schema.simple_max_arity(), schema.simple_constants(),
+                       schema.simple_roles()};
     p.core = out.arrays;
     if (!arrays.relations)
     {

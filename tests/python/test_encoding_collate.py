@@ -5,6 +5,7 @@ import pytest
 import mymyr
 from mymyr import encoding, rl
 from conftest import BLOCKS, ROOT, text_task, walk
+from encoding_options import UNDIVIDED
 
 
 @pytest.mark.parametrize("layout", ["graph", "relation"])
@@ -16,7 +17,8 @@ def test_host_collation_equals_one_encoding(layout, index, targets, counts):
     table = rl.as_table(task)
     rows = np.asarray(task.encode(walk(task, steps=11, walks=2, seed=19)))
     encoder = encoding.FlatRelationEncoder(table, layout=layout, index_dtype=index, emit_counts=counts,
-                                           target_sources=("goal",) if targets else (), predicate_virtual_nodes=targets)
+                                           targets=("goal",) if targets else (), **UNDIVIDED,
+                                           predicate_virtual_nodes=targets)
     expected = encoder.encode(rows)
     slices = [encoder.encode(rows[:3]), encoder.encode(rows[:0]), encoder.encode(rows[3:11]), encoder.encode(rows[11:])]
     actual = encoding.collate(slices)
@@ -40,7 +42,7 @@ def test_host_collation_of_shared_statics_equals_one_encoding(layout, index, vir
     # the instances interleaved, so that the slices hold one, the other or both of them
     rows = np.concatenate([parts[0][:4], parts[1][:6], parts[0][4:], parts[1][6:]])
     ids = np.repeat(np.array([0, 1, 0, 1], dtype=np.int32), [4, 6, len(parts[0]) - 4, len(parts[1]) - 6])
-    common = dict(layout=layout, index_dtype=index, predicate_virtual_nodes=virtual, target_sources=("goal",))
+    common = dict(layout=layout, index_dtype=index, predicate_virtual_nodes=virtual, targets=("goal",), **UNDIVIDED)
     encoder = encoding.FlatRelationEncoder(table, statics="shared", **common)
     expected = encoder.encode(rows, ids)
     cuts = [0, 3, 3, 5, 9, len(rows)]

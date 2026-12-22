@@ -42,9 +42,9 @@ def capacities(batch, factor=1):
 
 OPTIONS = [
     dict(include_actions=False),
-    dict(include_actions=False, goal_derivations=GOALS, target_sources=("goal",)),
+    dict(include_actions=False, goal_derivations=GOALS, targets=("goal",), goal_node_in="plain"),
     dict(nullary="omit", equality=True, include_static=False, include_derived=False),
-    dict(goal_derivations=GOALS, target_sources=("goal",)),
+    dict(goal_derivations=GOALS, targets=("goal",), goal_node_in="plain"),
 ]
 
 
@@ -92,7 +92,7 @@ def test_simple_capacities_goals_layers_history_and_overflow(form, index):
     dev = gpu()
     case = make_case("mixed_derived")
     encoder = encoder_of(case.source, form, index_dtype=index, max_goal_level=3, history=True,
-                         goal_derivations=GOALS, target_sources=("goal", "subgoal", "history"))
+                         goal_derivations=GOALS, targets=("goal", "subgoal", "history"), goal_node_in="plain")
     subgoals, history = layered_rows(case)
     goals = (*fluent_goals(case), case.derived.copy(), np.zeros_like(case.derived))
     kwargs = dict(goals=goals, subgoals=subgoals, history=history)
@@ -122,7 +122,8 @@ def test_simple_op_compiles_and_captured_graph_replays(form, index):
     torch = pytest.importorskip("torch")
     from mymyr.rl import torch as rt
     case = make_case("mixed_blocks")
-    encoder = encoder_of(case.source, form, index_dtype=index, goal_derivations=GOALS, target_sources=("goal",))
+    encoder = encoder_of(case.source, form, index_dtype=index, goal_derivations=GOALS, targets=("goal",),
+                         goal_node_in="plain")
     host = host_encode(encoder, case)
     caps = capacities(host, 2)
     args = op_inputs(case, dev)
@@ -164,7 +165,8 @@ def test_simple_op_compiles_and_captured_graph_replays(form, index):
 def test_simple_device_stream_and_collation(form, index):
     dev = gpu()
     case = make_case("mixed_blocks")
-    encoder = encoder_of(case.source, form, index_dtype=index, goal_derivations=GOALS, target_sources=("goal",))
+    encoder = encoder_of(case.source, form, index_dtype=index, goal_derivations=GOALS, targets=("goal",),
+                         goal_node_in="plain")
     host = host_encode(encoder, case)
     caps = capacities(host, 2)
     ring = encoder.device_stream(case.n + 3, device=dev)
@@ -320,8 +322,8 @@ def test_simple_with_action_relations_and_targets_without_expansion_rows(name, i
     then runs over the wide scans and the relation-major cell entries that action relations take."""
     dev = gpu()
     case = make_case(name)
-    encoder = encoder_of(case.source, form, index_dtype=index, include_actions=True, target_sources=targets,
-                         goal_derivations=GOALS)
+    encoder = encoder_of(case.source, form, index_dtype=index, include_actions=True, targets=targets,
+                         goal_node_in="plain", goal_derivations=GOALS)
     host = host_encode(encoder, case)
     same_batch(host, device_encode(encoder, case, dev))
     caps = capacities(host, 2)

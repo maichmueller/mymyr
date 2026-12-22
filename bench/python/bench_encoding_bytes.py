@@ -52,7 +52,7 @@ def prepare(task, rows, form):
     elif form == "both":
         options["outputs"] = ("relations", "simple")
     elif form == "actions":
-        options["target_sources"] = ("action",)
+        options["targets"] = ("action",)
         expansion = rl.expand(task, rows)
         kwargs["actions"] = expansion
     elif form in ("horizon", "delta"):

@@ -154,7 +154,7 @@ def test_an_expansion_warmed_on_the_capture_stream_captures_and_replays(kind):
     words = tensor(rows, device)
     expansion = rl.expand(task, words, framework="torch")  # on the default stream
     if kind == "actions":
-        encoder = encoding.FlatRelationEncoder(task, target_sources=("action",))
+        encoder = encoding.FlatRelationEncoder(task, targets=("action",))
     else:
         encoder = encoding.FlatTransitionEffectsEncoder(task, parent_relation=True)
     expected = encoder.encode(rows, actions=rl.expand(task, rows))

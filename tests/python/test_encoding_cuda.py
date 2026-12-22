@@ -19,6 +19,7 @@ import mymyr
 from mymyr import encoding, rl
 from mymyr.encoding._device import _POINTER_FIELDS
 from conftest import ROOT, cuda_graph, no_host_waits, text_task, walk
+from encoding_options import UNDIVIDED
 
 torch = pytest.importorskip("torch")
 rt = pytest.importorskip("mymyr.rl.torch")
@@ -28,7 +29,7 @@ OPTION_SETS = {
     "default": {},
     "goal_targets_virtual": {
         "goal_derivations": ("plain", "satisfied", "unsatisfied"),
-        "target_sources": ("goal",),
+        "targets": ("goal",), "goal_node_in": "plain",
         "predicate_virtual_nodes": True,
     },
     "plain_goal_no_static": {"goal_derivations": ("plain",), "include_static": False, "nullary": "omit"},
@@ -36,19 +37,20 @@ OPTION_SETS = {
     "nullary_arity0_targets_virtual": {
         "nullary": "arity0",
         "goal_derivations": ("plain", "satisfied", "unsatisfied"),
-        "target_sources": ("goal",),
+        "targets": ("goal",), "goal_node_in": "plain",
         "predicate_virtual_nodes": True,
     },
 }
 ALL_GOALS = ("plain", "satisfied", "unsatisfied")
 LAYERED_OPTION_SETS = {
-    "levels_targets": {"max_goal_level": 3, "goal_derivations": ALL_GOALS, "target_sources": ("goal", "subgoal")},
+    "levels_targets": {"max_goal_level": 3, "goal_derivations": ALL_GOALS, "targets": ("goal", "subgoal"),
+                       "goal_node_in": "plain"},
     "history": {"history": True},
-    "history_newest_targets": {"history": True, "history_max_steps": 2, "target_sources": ("history",)},
+    "history_newest_targets": {"history": True, "history_max_steps": 2, "targets": ("history",)},
     "levels_history_virtual": {
         "max_goal_level": 2,
         "history": True,
-        "target_sources": ("goal", "subgoal", "history"),
+        "targets": ("goal", "subgoal", "history"), "goal_node_in": "plain",
         "predicate_virtual_nodes": True,
         "goal_derivations": ("plain", "satisfied"),
     },
@@ -56,7 +58,7 @@ LAYERED_OPTION_SETS = {
         "nullary": "arity0",
         "max_goal_level": 2,
         "history": True,
-        "target_sources": ("goal", "subgoal", "history"),
+        "targets": ("goal", "subgoal", "history"), "goal_node_in": "plain",
         "goal_derivations": ALL_GOALS,
     },
 }
@@ -308,7 +310,7 @@ def test_derived_goal_masks_equal_host():
 def test_the_instance_goals_equal_the_goal_masks_of_the_task(cases):
     dev = gpu()
     case = cases["gripper"]
-    encoder = encoding.FlatRelationEncoder(case.source, target_sources=("goal",))
+    encoder = encoding.FlatRelationEncoder(case.source, targets=("goal",), **UNDIVIDED)
     masks = rl.goal_masks(case.source)
     same_batch(host_encode(encoder, case, masks), device_encode(encoder, case, dev, masks))
 
@@ -327,7 +329,8 @@ def test_capacity_form_equals_host_exact_short_zero_and_ample(cases, layout, nam
         case.ids = None if case.ids is None else case.ids[:n]
         case.derived = None if case.derived is None else case.derived[:n]
     encoder = encoding.FlatRelationEncoder(
-        case.source, layout=layout, goal_derivations=("plain", "satisfied", "unsatisfied"), target_sources=("goal",),
+        case.source, layout=layout, goal_derivations=("plain", "satisfied", "unsatisfied"), targets=("goal",),
+        goal_node_in="plain",
         predicate_virtual_nodes=True,
     )
     exact = exact_capacities(host_encode(encoder, case))
@@ -353,7 +356,7 @@ def test_capacity_form_equals_host_exact_short_zero_and_ample(cases, layout, nam
 def test_rows_of_other_producers_and_layouts_equal_host(cases):
     dev = gpu()
     case = cases["blocks_table"] if "blocks_table" in cases else cases["gripper"]
-    encoder = encoding.FlatRelationEncoder(case.source, target_sources=("goal",))
+    encoder = encoding.FlatRelationEncoder(case.source, targets=("goal",), **UNDIVIDED)
     host = host_encode(encoder, case)
     ids = None if case.ids is None else to_device(case.ids, dev)
     rows = to_device(case.rows, dev)
@@ -665,7 +668,7 @@ def test_the_arguments_are_checked_before_any_launch(cases):
     with pytest.raises(ValueError, match=prefix + r"capacities\['args'\] must be at least 0"):
         encoder.encode(rows, ids, capacities={"entities": 1, "graphs": rows.shape[0], "args": -1})
     with pytest.raises(ValueError, match=prefix + "the schema has targets"):
-        encoding.FlatRelationEncoder(case.source, target_sources=("goal",)).encode(
+        encoding.FlatRelationEncoder(case.source, targets=("goal",), **UNDIVIDED).encode(
             rows, ids, capacities={"entities": 1, "graphs": rows.shape[0], "args": 1})
     if case.ids is not None:
         with pytest.raises(ValueError, match=prefix + "task_ids are required for a table of several instances"):
@@ -778,7 +781,7 @@ def test_count_index_overflow_is_reported_in_capacity_sizes(cases, monkeypatch):
 def test_without_capacities_the_device_is_waited_for_once_and_with_capacities_never(cases):
     dev = gpu()
     case = cases["blocks_table"] if "blocks_table" in cases else cases["gripper"]
-    encoder = encoding.FlatRelationEncoder(case.source, target_sources=("goal",))
+    encoder = encoding.FlatRelationEncoder(case.source, targets=("goal",), **UNDIVIDED)
     ids = None if case.ids is None else to_device(case.ids, dev)
     rows = to_device(case.rows, dev)
     caps = exact_capacities(host_encode(encoder, case))
@@ -949,7 +952,7 @@ def test_names_and_descriptions_of_a_device_batch_equal_the_host_ones(cases, lay
     dev = gpu()
     case = cases["blocks_table"] if "blocks_table" in cases else cases["gripper"]
     encoder = encoding.FlatRelationEncoder(
-        case.source, layout=layout, target_sources=("goal",), predicate_virtual_nodes=True,
+        case.source, layout=layout, targets=("goal",), goal_node_in="plain", predicate_virtual_nodes=True,
         goal_derivations=("plain", "satisfied"))
     host = host_encode(encoder, case)
     batch = device_encode(encoder, case, dev)
@@ -969,7 +972,8 @@ def test_names_and_descriptions_of_a_device_batch_equal_the_host_ones(cases, lay
 def test_descriptions_of_a_nullary_arity0_device_batch_equal_the_host_ones(cases, layout):
     dev = gpu()
     case = cases["blocks_table"] if "blocks_table" in cases else cases["philosophers"]
-    encoder = encoding.FlatRelationEncoder(case.source, layout=layout, nullary="arity0", target_sources=("goal",),
+    encoder = encoding.FlatRelationEncoder(case.source, layout=layout, nullary="arity0", targets=("goal",),
+                                           goal_node_in="plain",
                                            goal_derivations=("plain", "satisfied", "unsatisfied"))
     assert 0 in list(encoder.relation_arities)
     host = host_encode(encoder, case)
@@ -984,7 +988,7 @@ def test_action_target_schemas_without_expansion_rows_are_encoded():
     dev = gpu()
     task = text_task("gripper__prob05")
     states = walk(task, steps=3, walks=1)
-    encoder = encoding.FlatRelationEncoder(task, target_sources=("action",))
+    encoder = encoding.FlatRelationEncoder(task, targets=("action",))
     rows = to_device(np.asarray(task.encode(states)), dev)
     batch = encoder.encode(rows)
     same_batch(encoder.encode(np.asarray(task.encode(states))), batch)
@@ -1085,7 +1089,7 @@ def test_the_op_equals_encode_with_capacities(cases, layout, n):
 def test_the_op_takes_row_goals_and_derived_words(cases):
     dev = gpu()
     case = cases["gripper"]
-    encoder = encoding.FlatRelationEncoder(case.source, target_sources=("goal",))
+    encoder = encoding.FlatRelationEncoder(case.source, targets=("goal",), **UNDIVIDED)
     handle = rt.register(encoder)
     goals = fluent_goals(case)
     caps = exact_capacities(host_encode(encoder, case, goals), 2)
@@ -1103,7 +1107,7 @@ def test_the_fake_implementation_gives_the_shapes_of_the_capacities(cases):
     from torch._subclasses.fake_tensor import FakeTensorMode
 
     case = cases["gripper"]
-    encoder = encoding.FlatRelationEncoder(case.source, target_sources=("goal",))
+    encoder = encoding.FlatRelationEncoder(case.source, targets=("goal",), **UNDIVIDED)
     handle = rt.register(encoder)
     caps = {"graphs": len(case.rows), "entities": 70, "args": 500, "targets": 11}
     rows, ids, derived, g = op_inputs(case, dev)
@@ -1121,7 +1125,7 @@ def test_the_fake_implementation_gives_the_shapes_of_the_capacities(cases):
 def test_the_op_compiles_without_graph_breaks(cases):
     dev = gpu()
     case = cases["blocks_table"] if "blocks_table" in cases else cases["gripper"]
-    encoder = encoding.FlatRelationEncoder(case.source, target_sources=("goal",), goal_derivations=("plain", "satisfied"))
+    encoder = encoding.FlatRelationEncoder(case.source, targets=("goal",), **UNDIVIDED)
     handle = rt.register(encoder)
     caps = exact_capacities(host_encode(encoder, case), 2)
     rows, ids, derived, g = op_inputs(case, dev)
@@ -1155,7 +1159,7 @@ def test_a_captured_cuda_graph_replays_to_the_eager_result(cases, layout):
     dev = gpu()
     case = cases["blocks_table"] if "blocks_table" in cases else cases["gripper"]
     encoder = encoding.FlatRelationEncoder(
-        case.source, layout=layout, target_sources=("goal",), goal_derivations=("plain", "satisfied"))
+        case.source, layout=layout, targets=("goal",), **UNDIVIDED)
     handle = rt.register(encoder)
     caps = exact_capacities(host_encode(encoder, case), 2)
     rows, ids, derived, g = op_inputs(case, dev)
@@ -1350,7 +1354,7 @@ def test_a_compiled_function_specializes_each_encoder_handle(cases):
 def test_captured_scratch_survives_larger_calls_and_a_second_capture(cases, monkeypatch, mode, layout):
     dev = gpu()
     case = cases["gripper"]
-    encoder = encoding.FlatRelationEncoder(case.source, layout=layout, target_sources=("goal",))
+    encoder = encoding.FlatRelationEncoder(case.source, layout=layout, targets=("goal",), **UNDIVIDED)
     handle = rt.register(encoder)
     stream = torch.cuda.Stream(dev)
     scratch = encoding._device._scratch
@@ -1525,7 +1529,8 @@ def test_device_row_stream_wraps_and_flushes_live_rows(cases, layout, index, giv
     dev = gpu()
     case = cases["philosophers_table"] if "philosophers_table" in cases else cases["philosophers"]
     n = min(33, case.n)
-    encoder = encoding.FlatRelationEncoder(case.source, layout=layout, index_dtype=index, target_sources=("goal",),
+    encoder = encoding.FlatRelationEncoder(case.source, layout=layout, index_dtype=index, targets=("goal",),
+                                           **UNDIVIDED,
                                            predicate_virtual_nodes=True)
     rows = to_device(case.rows[:n], dev)
     ids = None if case.ids is None else to_device(case.ids[:n], dev)
@@ -1563,7 +1568,7 @@ def test_device_row_stream_flush_zeroes_the_per_graph_tails_and_leaves_the_varia
     dev = gpu()
     case = cases["philosophers"]
     n = min(33, case.n)
-    encoder = encoding.FlatRelationEncoder(case.source, layout=layout, target_sources=("goal",),
+    encoder = encoding.FlatRelationEncoder(case.source, layout=layout, targets=("goal",), **UNDIVIDED,
                                            predicate_virtual_nodes=True)
 
     def outputs(torch_, specs, device):
@@ -1610,7 +1615,7 @@ def test_device_row_stream_append_and_flush_are_capturable(cases):
     dev = gpu()
     case = cases["philosophers"]
     n = min(33, case.n)
-    encoder = encoding.FlatRelationEncoder(case.source, target_sources=("goal",))
+    encoder = encoding.FlatRelationEncoder(case.source, targets=("goal",), **UNDIVIDED)
     host = encoder.encode(case.rows[:n])
     rows = to_device(case.rows[:n], dev)
     caps = exact_capacities(host, factor=2)
@@ -1638,7 +1643,8 @@ def test_device_collation_of_rollout_slices_equals_one_encode(cases, layout, ind
     dev = gpu()
     case = cases["philosophers_table"] if "philosophers_table" in cases else cases["philosophers"]
     n = min(33, case.n)
-    encoder = encoding.FlatRelationEncoder(case.source, layout=layout, index_dtype=index, target_sources=("goal",),
+    encoder = encoding.FlatRelationEncoder(case.source, layout=layout, index_dtype=index, targets=("goal",),
+                                           **UNDIVIDED,
                                            predicate_virtual_nodes=True)
     rows = to_device(case.rows[:n], dev)
     ids = None if case.ids is None else to_device(case.ids[:n], dev)
@@ -1662,7 +1668,7 @@ def test_device_collation_of_rollout_slices_equals_one_encode(cases, layout, ind
     with pytest.raises(ValueError, match="^mymyr: encoding: collate received mixed host and device"):
         encoding.collate([host, batches[0]])
     other = encoding.FlatRelationEncoder(rl.TaskTable(list(case.tasks) * 2),
-                                         layout=layout, index_dtype=index, target_sources=("goal",),
+                                         layout=layout, index_dtype=index, targets=("goal",), **UNDIVIDED,
                                          predicate_virtual_nodes=True)
     assert other.table_fingerprint != encoder.table_fingerprint
     foreign = other.encode(rows[:3], torch.zeros(3, dtype=torch.int32, device=dev))
@@ -1820,7 +1826,7 @@ def test_constant_literals_of_goals_and_layers_equal_host(tmp_path, layout, poli
     task, rows, goal_rows, layer_rows = depot_rows(tmp_path)
     encoder = encoding.FlatRelationEncoder(task, layout=layout, max_goal_level=2, nullary=nullary,
                                            repeated_literals=policy, goal_derivations=ALL_GOALS,
-                                           target_sources=("goal", "subgoal"))
+                                           targets=("goal", "subgoal"), goal_node_in="plain")
     goals = encoding.goal_masks(encoder, goal_rows, fixed="encode")
     shared = encoding.goal_masks(encoder, goal_rows[:1], fixed="encode", instance_constants=True)
     layers = encoding.subgoal_masks(encoder, layer_rows, fixed="encode")
@@ -1847,7 +1853,7 @@ def test_constant_literals_of_goals_and_layers_equal_host(tmp_path, layout, poli
 def test_constant_literals_that_cannot_be_encoded_are_invalid_input_on_the_device(tmp_path):
     dev = gpu()
     task, rows, goal_rows, layer_rows = depot_rows(tmp_path)
-    encoder = encoding.FlatRelationEncoder(task, max_goal_level=1, target_sources=("goal", "subgoal"))
+    encoder = encoding.FlatRelationEncoder(task, max_goal_level=1, targets=("goal", "subgoal"), **UNDIVIDED)
     goals = encoding.goal_masks(encoder, goal_rows, fixed="encode")
     layers = encoding.subgoal_masks(encoder, [rows_[:1] for rows_ in layer_rows], fixed="encode")
     caps = exact_capacities(encoder.encode(rows, goals=goals, subgoals=layers), 2)
@@ -1879,7 +1885,7 @@ def test_constant_literals_narrower_than_the_widest_predicate_are_refused_before
     dev = gpu()
     task, rows, goal_rows, layer_rows = depot_rows(tmp_path)
     encoder = encoding.FlatRelationEncoder(task, max_goal_level=1, goal_derivations=ALL_GOALS,
-                                           target_sources=("goal", "subgoal"))
+                                           targets=("goal", "subgoal"), goal_node_in="plain")
     goals = encoding.goal_masks(encoder, goal_rows, fixed="encode")
     layers = encoding.subgoal_masks(encoder, [rows_[:1] for rows_ in layer_rows], fixed="encode")
     caps = exact_capacities(encoder.encode(rows, goals=goals, subgoals=layers), 2)
@@ -1905,7 +1911,7 @@ def test_constant_literals_narrower_than_the_widest_predicate_are_refused_before
             goal_constants=to_device(narrow_goals.constants, dev))
     rt.unregister(handle)
     # a ring holds rows without subgoal layers
-    flat = encoding.FlatRelationEncoder(task, goal_derivations=ALL_GOALS, target_sources=("goal",))
+    flat = encoding.FlatRelationEncoder(task, goal_derivations=ALL_GOALS, targets=("goal",), goal_node_in="plain")
     ring = flat.device_stream(len(rows), goals=True, constant_literals=goals.constants.shape[1])
     with pytest.raises(ValueError, match="constant goal literals of the appended rows"):
         ring.append(device_rows, goals=device_masks(narrow_goals, dev))
@@ -1916,7 +1922,8 @@ def test_a_device_row_stream_holds_rows_with_and_without_constant_literals(tmp_p
     dev = gpu()
     task, rows, goal_rows, _ = depot_rows(tmp_path)
     n = len(rows)
-    encoder = encoding.FlatRelationEncoder(task, layout=layout, goal_derivations=ALL_GOALS, target_sources=("goal",))
+    encoder = encoding.FlatRelationEncoder(task, layout=layout, goal_derivations=ALL_GOALS, targets=("goal",),
+                                           goal_node_in="plain")
     goals = encoding.goal_masks(encoder, goal_rows, fixed="encode")
     plain = encoding.goal_masks(encoder, goal_rows, fixed="decide")
     host = encoder.encode(np.concatenate([rows, rows]), goals=encoding.GoalMasks(
@@ -1949,7 +1956,7 @@ def test_the_op_takes_the_constant_literals_of_goals_and_layers(tmp_path):
     dev = gpu()
     task, rows, goal_rows, layer_rows = depot_rows(tmp_path)
     encoder = encoding.FlatRelationEncoder(task, max_goal_level=2, goal_derivations=ALL_GOALS,
-                                           target_sources=("goal", "subgoal"))
+                                           targets=("goal", "subgoal"), goal_node_in="plain")
     goals = encoding.goal_masks(encoder, goal_rows, fixed="encode")
     layers = encoding.subgoal_masks(encoder, layer_rows, fixed="encode")
     expected = encoder.encode(rows, goals=goals, subgoals=layers)

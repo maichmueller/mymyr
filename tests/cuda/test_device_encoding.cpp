@@ -612,7 +612,8 @@ TEST(DeviceEncoder, OutputLayoutHasTheArraysOfItsSchemaOnly)
     auto options = test::encoder_options();
     EXPECT_EQ(cuda::output_arrays(*encoding::EncodingSchema::create(*table, options)), (cuda::OutputArrays{true, true, false, false}));
     options.goal_derivations = {encoding::GoalDerivation::Plain};
-    options.targets = {encoding::TargetSource::Goal};
+    options.targets = {encoding::NodeKind::Goal};
+    options.goal_node_in = encoding::GoalNodeIn::Plain;
     options.emit_counts = false;
     EXPECT_EQ(cuda::output_arrays(*encoding::EncodingSchema::create(*table, options)), (cuda::OutputArrays{true, false, true, true}));
 }
@@ -752,7 +753,8 @@ TEST(DeviceEncoder, BoundsCoverGoalsTargetsAndVirtualNodes)
     encoding::FlatOptions options = test::encoder_options();
     options.goal_derivations = {encoding::GoalDerivation::Plain, encoding::GoalDerivation::Satisfied,
                                 encoding::GoalDerivation::Unsatisfied};
-    options.targets = {encoding::TargetSource::Goal};
+    options.targets = {encoding::NodeKind::Goal};
+    options.goal_node_in = encoding::GoalNodeIn::Plain;
     options.predicate_virtual_nodes = true;
     const auto rich = encoding::FlatEncoder::create(table, options);
     const auto ctx = device_context();
@@ -1198,8 +1200,10 @@ TEST(DeviceEncoder, RefusesWhatTheDeviceDoesNotEncode)
         with_both.max_goal_level = 3;
         with_both.history = true;
         with_both.history_max_steps = 2;
-        with_both.targets = {encoding::TargetSource::Goal, encoding::TargetSource::Subgoal,
-                             encoding::TargetSource::History};
+        with_both.targets = {encoding::NodeKind::Goal, encoding::NodeKind::Subgoal,
+                             encoding::NodeKind::History};
+        with_both.goal_derivations = {encoding::GoalDerivation::Plain, encoding::GoalDerivation::Satisfied};
+        with_both.goal_node_in = encoding::GoalNodeIn::Plain;
         for (const auto& accepted_options : {with_subgoals, with_history, with_both})
         {
             const cuda::DeviceEncoder device(ctx, encoding::FlatEncoder::create(table, accepted_options));
@@ -1214,7 +1218,9 @@ TEST(DeviceEncoder, RefusesWhatTheDeviceDoesNotEncode)
         {
             encoding::FlatOptions accepted;
             accepted.layout = layout;
-            accepted.targets = {encoding::TargetSource::Goal};
+            accepted.targets = {encoding::NodeKind::Goal};
+            accepted.goal_derivations = {encoding::GoalDerivation::Plain, encoding::GoalDerivation::Satisfied};
+            accepted.goal_node_in = encoding::GoalNodeIn::Plain;
             accepted.predicate_virtual_nodes = true;
             const cuda::DeviceEncoder device(ctx, encoding::FlatEncoder::create(t, accepted));
             EXPECT_EQ(device.context().num_instances(), 1u);
@@ -1232,16 +1238,18 @@ TEST(DeviceEncoderSchema, AcceptsSubgoalLevelsHistoryAndTheirTargets)
     encoding::FlatOptions o;
     o.max_goal_level = 3;
     o.history = true;
-    o.targets = {encoding::TargetSource::Goal, encoding::TargetSource::Subgoal, encoding::TargetSource::History};
+    o.targets = {encoding::NodeKind::Goal, encoding::NodeKind::Subgoal, encoding::NodeKind::History};
+    o.goal_derivations = {encoding::GoalDerivation::Plain, encoding::GoalDerivation::Satisfied};
+    o.goal_node_in = encoding::GoalNodeIn::Plain;
     EXPECT_NO_THROW(cuda::DeviceEncoder::check_schema(*encoding::EncodingSchema::create(*table, o)));
     o.history_max_steps = 3;
-    o.targets = {encoding::TargetSource::History};
+    o.targets = {encoding::NodeKind::History};
     EXPECT_NO_THROW(cuda::DeviceEncoder::check_schema(*encoding::EncodingSchema::create(*table, o)));
 }
 TEST(DeviceEncoderSchema, AcceptsActionTargets)
 {
     encoding::FlatOptions o;
-    o.targets = {encoding::TargetSource::Action};
+    o.targets = {encoding::NodeKind::Action};
     const auto table = rl::TaskTable::single(test::pddl_task("blocks", "smedium"));
     EXPECT_NO_THROW(cuda::DeviceEncoder::check_schema(*encoding::EncodingSchema::create(*table, o)));
 }
@@ -1505,8 +1513,10 @@ TEST(DeviceEncoder, FillZerosUnusedTailsAndOverflowOutputsWhenRequested)
             {
                 encoding::FlatOptions options;
                 options.layout = layout;
+                options.goal_derivations = {encoding::GoalDerivation::Plain, encoding::GoalDerivation::Satisfied};
                 options.index = index;
-                options.targets = {encoding::TargetSource::Goal};
+                options.targets = {encoding::NodeKind::Goal};
+                options.goal_node_in = encoding::GoalNodeIn::Plain;
                 const auto host = encoding::FlatEncoder::create(task, options);
                 cuda::DeviceEncoder device(ctx, host);
                 auto shape = device.worst_case(graphs);
@@ -1591,8 +1601,10 @@ TEST(DeviceEncoder, CellScratchIncludesActionsAlongsideSubgoalLayersAndHistory)
     encoding::FlatOptions options;
     options.max_goal_level = 3;
     options.history = true;
-    options.targets = {encoding::TargetSource::Goal, encoding::TargetSource::Subgoal,
-                       encoding::TargetSource::Action, encoding::TargetSource::History};
+    options.goal_derivations = {encoding::GoalDerivation::Plain, encoding::GoalDerivation::Satisfied};
+    options.targets = {encoding::NodeKind::Goal, encoding::NodeKind::Subgoal,
+                       encoding::NodeKind::Action, encoding::NodeKind::History};
+    options.goal_node_in = encoding::GoalNodeIn::Plain;
     const auto host = encoding::FlatEncoder::create(table, options);
     const cuda::DeviceEncoder device(device_context(), host);
     const auto instance = encoding::detail::instance_view(host->context().view(), 0);

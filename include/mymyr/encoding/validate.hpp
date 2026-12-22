@@ -31,22 +31,29 @@ enum class BatchForm : u8
 /// - goal_complete is present iff the schema has goal relations, with values 0 and 1; the target arrays are present iff
 ///   the schema has targets, and target_offsets is a valid offset array; the history arrays are present iff the schema
 ///   has history, and history_offsets is a valid offset array;
-/// - the entities of a graph past its objects are, in this order: the auxiliary entity; the goal entities, one per tuple of
-///   the plain goal relations with a goal target, numbered in the order of those relations and tuples, each the first
-///   argument of its tuple and referring to the tuple by its index among the graph's tuples in graph-major order (the
-///   cells' tuples in relation order); the subgoal entities, one per tuple of the plain relations of the subgoal levels
-///   with a subgoal target, numbered and referring the same way; the action entities, one per tuple of an action
-///   relation, numbered the same way, each the first argument of its tuple and referring to a row of the graph's
-///   expansion (a non-negative entity_ref); the history step entities, one per step of the graph's history, listed
-///   in step order by history_entity and with ascending entity_ref; the history target entities, one per tuple of the
-///   history relations with a history target, numbered and referring like the goal entities; the predicate virtual
-///   entities, one per predicate that has a tuple in the graph and none for the others, ascending
+/// - the entities of a graph past its objects are, in this order: the auxiliary entity; the goal entities, one per
+///   literal of the goal that has a node, in the order of the names of the plain goal relations and then of the
+///   literals' objects, each the first argument of the tuples of its literal in every relation whose literals all have
+///   nodes, and referring to the literal by its key (literal_key.hpp; -2 minus the literal's row for a constant
+///   literal); the subgoal entities, one per literal of the subgoal levels that has a node, numbered and referring the
+///   same way; the action entities, one per tuple of an action relation with an action slot, numbered in the order of
+///   the relations and tuples, each the first argument of its tuple and referring to a row of the graph's expansion (a
+///   non-negative entity_ref); the history step entities, one per step of the graph's history, listed in step order by
+///   history_entity and with ascending entity_ref; the history target entities, one per tuple of the history relations
+///   with a history slot, numbered in the order of the relations and tuples, each the first argument of its tuple and
+///   referring to it by its index among the graph's tuples in graph-major order (the cells' tuples in relation order);
+///   the predicate virtual entities, one per predicate that has a tuple in the graph and none for the others, ascending
 ///   in the name of the predicate (EncodingSchema::virtual_rank; the entity_ref is the predicate's key,
 ///   EncodingSchema::virtual_key), each the predicate slot of exactly the tuples of its predicate's relations;
-/// - the graph's targets are its goal entities in group 0, its subgoal entities in group 1, with action targets its
-///   action entities in group 2, and its history target entities in group 3;
+/// - with goal nodes in the plain relations alone (GoalNodeIn::Plain) the goal and subgoal entities are instead one per
+///   tuple of those relations, numbered and referring like the history target entities;
+/// - an entity of divided goals has the role of its part, and the literal holds or does not hold accordingly;
+/// - the graph's targets are, in this order and each kind with its group (EncodingSchema::target_group_names): the goal
+///   entities, the subgoal entities, the action entities and the history target entities whose kind or part the options
+///   name in targets. A target of divided goals has the group of its part;
 /// - with the Simple output: node_offsets is the entity offsets plus the tuples of the graphs before; the entity nodes
-///   come first, labelled by their roles (or constants); the atom nodes follow, labelled 9 + relation in relation order;
+///   come first, labelled by their roles (or constants); the atom nodes follow, labelled with their relation after the
+///   labels of the roles (EncodingSchema::simple_roles) in relation order;
 ///   the edges of a graph are the forward edges of its atoms' positions in (atom, position) order with the label of the
 ///   position, then the reverse edges with the label K + position, each between the atom and the entity at that
 ///   position, an entity of the position's slot role; and, when the batch stores the relation arrays, the atoms and

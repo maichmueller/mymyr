@@ -29,6 +29,7 @@ import mymyr
 from mymyr import encoding, rl
 from mymyr.encoding import _device
 from conftest import ROOT, no_host_waits, text_task, walk
+from encoding_options import UNDIVIDED
 
 jax = pytest.importorskip("jax")
 jnp = pytest.importorskip("jax.numpy")
@@ -44,7 +45,7 @@ OPTION_SETS = {
     "default": {},
     "goal_targets_virtual": {
         "goal_derivations": ("plain", "satisfied", "unsatisfied"),
-        "target_sources": ("goal",),
+        "targets": ("goal",), "goal_node_in": "plain",
         "predicate_virtual_nodes": True,
     },
     "plain_goal_no_static": {"goal_derivations": ("plain",), "include_static": False, "nullary": "omit"},
@@ -52,19 +53,20 @@ OPTION_SETS = {
     "nullary_arity0_targets_virtual": {
         "nullary": "arity0",
         "goal_derivations": ("plain", "satisfied", "unsatisfied"),
-        "target_sources": ("goal",),
+        "targets": ("goal",), "goal_node_in": "plain",
         "predicate_virtual_nodes": True,
     },
 }
 ALL_GOALS = ("plain", "satisfied", "unsatisfied")
 LAYERED_OPTION_SETS = {
-    "levels_targets": {"max_goal_level": 3, "goal_derivations": ALL_GOALS, "target_sources": ("goal", "subgoal")},
+    "levels_targets": {"max_goal_level": 3, "goal_derivations": ALL_GOALS, "targets": ("goal", "subgoal"),
+                       "goal_node_in": "plain"},
     "history": {"history": True},
-    "history_newest_targets": {"history": True, "history_max_steps": 2, "target_sources": ("history",)},
+    "history_newest_targets": {"history": True, "history_max_steps": 2, "targets": ("history",)},
     "levels_history_virtual": {
         "max_goal_level": 2,
         "history": True,
-        "target_sources": ("goal", "subgoal", "history"),
+        "targets": ("goal", "subgoal", "history"), "goal_node_in": "plain",
         "predicate_virtual_nodes": True,
         "goal_derivations": ("plain", "satisfied"),
     },
@@ -72,7 +74,7 @@ LAYERED_OPTION_SETS = {
         "nullary": "arity0",
         "max_goal_level": 2,
         "history": True,
-        "target_sources": ("goal", "subgoal", "history"),
+        "targets": ("goal", "subgoal", "history"), "goal_node_in": "plain",
         "goal_derivations": ALL_GOALS,
     },
 }
@@ -443,7 +445,7 @@ def test_jit_equals_eager_and_the_exact_path_equals_the_host(cases):
 
 def test_lax_scan_encodes_every_step(cases):
     case = cases["gripper"].resized(60)
-    encoder = encoding.FlatRelationEncoder(case.source, layout="relation", target_sources=("goal",))
+    encoder = encoding.FlatRelationEncoder(case.source, layout="relation", targets=("goal",), **UNDIVIDED)
     steps = 5
     per_step = 12
     rows = halves(case.rows[: steps * per_step]).reshape(steps, per_step, -1)
@@ -1066,7 +1068,8 @@ COMMAND_BUFFER_SCRIPT = textwrap.dedent(
     rows = np.ascontiguousarray(np.asarray(task.encode(walk(task, steps=30, walks=4)))).view(np.uint32)[:120]
     out = []
     for layout in ("graph", "relation"):
-        encoder = encoding.FlatRelationEncoder(task, layout=layout, target_sources=("goal",))
+        encoder = encoding.FlatRelationEncoder(task, layout=layout, targets=("goal",),
+                                               goal_derivations=("plain", "satisfied"), goal_node_in="plain")
         handle = ej.register(encoder)
         host = encoder.encode(rows.view(np.uint64))
         caps = dict(graphs=40, entities=int(host.entity_offsets[-1]), args=int(host.relation_arg_offsets[-1]),
@@ -1377,7 +1380,7 @@ def test_live_rows_with_subgoals_and_history_equal_host_capacity(platform, layou
     task = text_task("gripper__prob05")
     words = np.asarray(task.encode([task.initial_state] * 4))
     encoder = encoding.FlatRelationEncoder(task, layout=layout, max_goal_level=1, history=True,
-                                           target_sources=("goal", "subgoal", "history"))
+                                           targets=("goal", "subgoal", "history"), **UNDIVIDED)
     layers = (words[:, None, :].copy(), np.zeros((4, 1, words.shape[1]), np.uint64))
     history = (*layers, np.full((4, 1), -1, np.int32), np.ones(4, np.int32))
     full = encoder.encode(words, subgoals=layers, history=history)
@@ -1402,7 +1405,7 @@ def test_constant_literals_of_goals_and_layers_equal_the_host(tmp_path, platform
     rows = np.asarray(task.encode(states))
     encoder = encoding.FlatRelationEncoder(task, max_goal_level=2, repeated_literals=policy,
                                            goal_derivations=("plain", "satisfied", "unsatisfied"),
-                                           target_sources=("goal", "subgoal"))
+                                           targets=("goal", "subgoal"), goal_node_in="plain")
     goal_rows = [DEPOT_GOALS[g % len(DEPOT_GOALS)] for g in range(len(states))]
     goals = encoding.goal_masks(encoder, goal_rows, fixed="encode")
     shared = encoding.goal_masks(encoder, goal_rows[:1], fixed="encode", instance_constants=True)

@@ -5,6 +5,7 @@ import pytest
 
 from mymyr import encoding, rl
 from conftest import cuda_graph, text_task, walk
+from encoding_options import UNDIVIDED
 
 HELPERS = (encoding.entity_counts, encoding.tuple_counts, encoding.entity_graph, encoding.entity_roles,
            encoding.object_mask, encoding.object_entities)
@@ -66,7 +67,7 @@ def encoder_of(task, layout, counts=True, implicit=False, index="int32"):
     return encoding.FlatRelationEncoder(task, layout=layout, emit_counts=counts, index_dtype=index,
                                        include_actions=False, entity_arrays="auto" if implicit else "always",
                                        goal_derivations=() if implicit else ("plain",),
-                                       target_sources=() if implicit else ("goal",))
+                                       targets=() if implicit else ("goal",), goal_node_in="plain")
 
 
 def capacities(batch, graphs=None):
@@ -194,7 +195,7 @@ def test_suite_observations_give_a_tuple_by_domain():
     torch = pytest.importorskip("torch")
     rt = pytest.importorskip("mymyr.rl.torch")
     suite = rl.TaskSuite([rl.TaskTable([text_task(name)]) for name in ("blocks__probBLOCKS-8-0", "gripper__prob05")])
-    encoder = encoding.SuiteEncoder(suite, target_sources=("goal",))
+    encoder = encoding.SuiteEncoder(suite, targets=("goal",), **UNDIVIDED)
     env = rt.BatchedEnv(suite, 6, device="cpu", seed=1, observation=encoder)
     observation = env.observation().encoding
     for helper in (*HELPERS, encoding.target_graph):

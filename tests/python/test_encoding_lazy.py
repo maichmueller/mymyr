@@ -14,6 +14,7 @@ from mymyr import encoding, rl
 from conftest import ROOT, text_task, walk
 from test_encoding import derived_words, feature_states, feature_task
 from test_encoding_layers import same
+from encoding_options import UNDIVIDED
 
 
 def translate_states(states, task):
@@ -56,7 +57,7 @@ def test_twin_modes_and_destination_masks(mode, layout):
     twin = lazy.frozen(mode)
     fixed_states = translate_states(states, twin)
     encoder = encoding.FlatRelationEncoder(twin, layout=layout, max_goal_level=2, history=True,
-                                           target_sources=("goal", "subgoal", "history"))
+                                           targets=("goal", "subgoal", "history"), **UNDIVIDED)
     layers = encoding.subgoal_masks(encoder, [[["(flag b)", "(not (available a))"], ["(ready)"]]] * len(states))
     history = encoding.history_masks(encoder, [[(-1, ["(flag a)"])]] * len(states))
     pos = np.zeros((len(states), twin.words), np.uint64)

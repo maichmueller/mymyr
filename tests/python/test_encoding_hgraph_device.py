@@ -37,13 +37,14 @@ ALL_GOALS = ("plain", "satisfied", "unsatisfied")
 OPTION_SETS = {
     "C9A": {"nullary": "omit", "include_actions": False},
     "C9B": {"nullary": "auxiliary", "include_actions": False},
-    "goal_targets": {"goal_derivations": ALL_GOALS, "target_sources": ("goal",)},
+    "goal_targets": {"goal_derivations": ALL_GOALS, "targets": ("goal",), "goal_node_in": "plain"},
     "implicit_entities": {"include_actions": False, "entity_arrays": "auto", "goal_derivations": (), "emit_counts": False},
     "no_static_equality": {"goal_derivations": ("plain",), "include_static": False, "equality": True},
 }
 LAYERED_OPTION_SETS = {
-    "levels_targets": {"max_goal_level": 3, "goal_derivations": ALL_GOALS, "target_sources": ("goal", "subgoal")},
-    "history_targets": {"history": True, "history_max_steps": 2, "target_sources": ("history",)},
+    "levels_targets": {"max_goal_level": 3, "goal_derivations": ALL_GOALS, "targets": ("goal", "subgoal"),
+                       "goal_node_in": "plain"},
+    "history_targets": {"history": True, "history_max_steps": 2, "targets": ("history",)},
 }
 
 

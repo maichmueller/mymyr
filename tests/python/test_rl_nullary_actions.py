@@ -156,7 +156,7 @@ def test_the_jax_env_has_no_binding_columns():
 def test_action_relations_capacity_bounds_plans_and_state_space_files(tmp_path):
     ts, table, rows, ids = rows_and_ids()
     x = rl.expand(table, rows, ids)
-    encoder = encoding.FlatRelationEncoder(table, target_sources=("action",))
+    encoder = encoding.FlatRelationEncoder(table, targets=("action",))
     batch = encoder.encode(rows, ids, actions=x)
     press = encoder.relation_names.index("press")
     assert encoder.relation_arities[press] == 1  # the action entity only
@@ -198,7 +198,7 @@ def test_device_expansion_and_encodings_equal_the_host():
     assert tuple(device.binding.shape) == (host.total, 0)
     assert np.array_equal(device.offsets.cpu().numpy(), np.asarray(host.offsets))
     assert np.array_equal(device.schema.cpu().numpy(), np.asarray(host.schema))
-    encoder = encoding.FlatRelationEncoder(table, target_sources=("action",))
+    encoder = encoding.FlatRelationEncoder(table, targets=("action",))
     expected = encoder.encode(rows, ids, actions=host).as_dict()
     actual = encoder.encode(words, tids, actions=device).as_dict("numpy")
     assert expected.keys() == actual.keys()

@@ -2935,7 +2935,9 @@ TEST(DeviceEncodeActions, SplitRunsAndMixedInstancesEqualTheHost)
         {
             encoding::FlatOptions options;
             options.layout = layout; options.index = index;
-            options.targets = {encoding::TargetSource::Goal, encoding::TargetSource::Action};
+            options.goal_derivations = {encoding::GoalDerivation::Plain, encoding::GoalDerivation::Satisfied};
+            options.targets = {encoding::NodeKind::Goal, encoding::NodeKind::Action};
+            options.goal_node_in = encoding::GoalNodeIn::Plain;
             options.predicate_virtual_nodes = true;
             const auto encoder = encoding::FlatEncoder::create(table, options);
             encoding::EncodeInput host;
@@ -3474,7 +3476,7 @@ TEST(DeviceEncoderSchema, SimpleRefusesNumericRelationsAndHorizonsAndTakesAction
         // action relations and action targets of rows without supplied expansions
         options.horizon = {};
         options.include_actions = true;
-        options.targets = {encoding::TargetSource::Action};
+        options.targets = {encoding::NodeKind::Action};
         const auto encoder = encoding::FlatEncoder::create(plain, options);
         EXPECT_NO_THROW(cuda::DeviceEncoder::check_schema(encoder->schema()));
     }
@@ -3565,7 +3567,7 @@ TEST(DeviceEncode, AutomaticSharedMemoryFloorsEqualTheHostForFlatAndLayeredRows)
                         config.options.goal_derivations = {};
                         config.options.targets = {};
                         if (layered)
-                            config.options.targets = {TargetSource::History};
+                            config.options.targets = {NodeKind::History};
                     }
                     const auto encoder = encoding::FlatEncoder::create(table, with(config.options, layout, index));
                     const u32 nv = encoder->context().view().num_virtual, relations = encoder->schema().num_relations();

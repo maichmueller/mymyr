@@ -204,7 +204,7 @@ class Observer:
         self.goals = [_goal_lanes(e) for e in encoders]
         # the observations list targets (and so carry action_visited with visited tables)
         self.has_targets = self.actions and all(
-            bool(e.options["target_sources"]) or e.options["horizon_mode"] is not None for e in encoders)
+            bool(e.options["targets"]) or e.options["horizon_mode"] is not None for e in encoders)
         self._implicit = [bool(e.schema.implicit_entities) for e in encoders]
         if self.actions:
             for e in encoders:
@@ -363,12 +363,13 @@ class Observer:
         if caps is None:
             return batch, _action_rows(actions, self.device, self.drop_noops)
         # the bounds of a device's bounded expansion, so that both report the same overflow
-        from mymyr.encoding._device_actions import action_capacity, bound_status, overflowed
+        from mymyr.encoding._device_actions import action_capacity, actions_bound, bound_status, overflowed
 
-        status = bound_status(encoder, actions, caps["entities"], self.successors[k], self.drop_noops)
+        bound = actions_bound(encoder, caps)
+        status = bound_status(encoder, actions, bound, self.successors[k], self.drop_noops)
         if status:
             batch = overflowed(batch)
-        rows = _action_rows(actions, self.device, self.drop_noops, action_capacity(encoder, caps["entities"]), status)
+        rows = _action_rows(actions, self.device, self.drop_noops, action_capacity(encoder, bound), status)
         return batch, rows
 
     def _encode_call(self, k: int, states: Tensor, task_ids: Tensor, goals: Optional[tuple],

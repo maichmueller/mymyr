@@ -158,7 +158,7 @@ class _Layout:
         self.emits_relations = "relations" in options["outputs"]
         self.simple = "simple" in options["outputs"]
         self.counts = self.emits_relations and bool(options["emit_counts"])
-        self.targets = bool(options["target_sources"]) or options["horizon_mode"] is not None
+        self.targets = bool(options["targets"]) or options["horizon_mode"] is not None
         self.history = bool(options["history"])
         self.goal_complete = any(lane in _GOAL_LANES for lane in encoder.relation_lanes)
         self.custom = bool(encoder.custom)

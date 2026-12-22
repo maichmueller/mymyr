@@ -395,7 +395,8 @@ TEST(EncoderNumeric, TuplesAndValuesWithSubgoalLayersAndHistory)
                     options.history = true;
                     options.goal_derivations = {GoalDerivation::Plain, GoalDerivation::Satisfied};
                     if (targets)
-                        options.targets = {TargetSource::Goal, TargetSource::Subgoal, TargetSource::History};
+                        options.targets = {NodeKind::Goal, NodeKind::Subgoal, NodeKind::History};
+                    options.goal_node_in = GoalNodeIn::Plain;
                     const auto encoder = FlatEncoder::create(t.table, options);
                     EncodeInput in = input_of(rows);
                     const LayerInput layer{

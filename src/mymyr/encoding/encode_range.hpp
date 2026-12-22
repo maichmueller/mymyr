@@ -41,7 +41,8 @@ struct FlatPass
     bool lanes = simple || in.states.numeric_words != 0;
     // the dtype of the batch's numeric values
     NumericDtype numeric_dtype = context.schema().options().numeric_dtype;
-    detail::SimpleParams simple_params{R, context.schema().simple_max_arity(), context.schema().simple_constants()};
+    detail::SimpleParams simple_params{R, context.schema().simple_max_arity(), context.schema().simple_constants(),
+                                       context.schema().simple_roles()};
     // a custom schema: its definition's cells, inputs and collections
     bool custom = context.schema().custom();
     const detail::SpecCall& call = s.call;

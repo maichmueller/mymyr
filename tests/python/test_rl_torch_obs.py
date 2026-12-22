@@ -16,6 +16,7 @@ import mymyr
 from mymyr import encoding, rl
 from conftest import ROOT, cuda_graph, no_host_waits, text_task
 from test_rl_table import gpu_device, sets  # noqa: F401
+from encoding_options import UNDIVIDED
 
 torch = pytest.importorskip("torch")
 rt = pytest.importorskip("mymyr.rl.torch")
@@ -175,8 +176,6 @@ def test_actions_opt_in_on_the_cpu(gripper):
         assert_same(r.obs, host(encoder, r.states, r.task_ids, actions=actions))
     lanes = np.asarray([lane == "action" for lane in encoder.relation_lanes])
     assert arrays(r.obs)["relation_counts"][:, lanes].sum() > 0
-
-
 
 
 def test_refusals(gripper, sets):  # noqa: F811
@@ -526,7 +525,7 @@ def test_suite_overflow_zeroes_owned_buffers(suite, monkeypatch, layout, outputs
     from mymyr.encoding import _device
 
     device = gpu_device()
-    options = dict(target_sources=("goal",), index_dtype="int64") if targets else {}
+    options = dict(targets=("goal",), **UNDIVIDED, index_dtype="int64") if targets else {}
     if targets and outputs != "simple":
         options["emit_counts"] = False
     encoders = [encoding.FlatRelationEncoder(t, layout=layout, outputs=OUTPUTS[outputs], **options)
@@ -668,7 +667,7 @@ def test_capacity_action_observations_capture_without_host_reads(gripper, suite,
     device = gpu_device()
     table = gripper if over == "table" else suite
     tables = [gripper] if over == "table" else suite.tables
-    encoders = [encoding.FlatRelationEncoder(t, layout=layout, target_sources=("action", "goal")) for t in tables]
+    encoders = [encoding.FlatRelationEncoder(t, layout=layout, targets=("action", "goal"), **UNDIVIDED) for t in tables]
     caps = dict(entities=4096, args=16384, targets=4096)
     ids = [0, len(table) - 1] * 2
     env = rt.BatchedEnv(table, 4, device=device, task_ids=ids, max_steps=3, seed=7, goals=True,
@@ -711,7 +710,7 @@ def test_capacity_action_observations_capture_without_host_reads(gripper, suite,
 def test_action_observation_capacity_overflow_zeroes_all_outputs(gripper, suite, over):
     device = gpu_device()
     table = gripper if over == "table" else suite
-    encoders = [encoding.FlatRelationEncoder(t, target_sources=("action",))
+    encoders = [encoding.FlatRelationEncoder(t, targets=("action",))
                 for t in ([gripper] if over == "table" else suite.tables)]
     ids = None if over == "table" else [0, len(suite) - 1] * 2
     env = rt.BatchedEnv(table, 4, device=device, task_ids=ids, observation=encoders, obs_actions=True,
@@ -728,7 +727,7 @@ def test_action_observation_capacity_overflow_zeroes_all_outputs(gripper, suite,
 def test_a_definition_observation_whose_expansion_overflows_is_all_zero_on_the_cpu(gripper):
     """A definition that extends a preset with actions, observed on the CPU with capacities: an expansion past its
     successors bound gives an overflowed batch whose sizes and size words agree, as a device reports it."""
-    spec = encoding.EncodingSpec.preset(target_sources=("action",))
+    spec = encoding.EncodingSpec.preset(targets=("action",))
     fluent = spec.each_domain_predicate(static=False, derived=False)
     facts = spec.state.facts(fluent)
     spec.relation("now_" + fluent.name, each=facts, slots=facts.objects)
@@ -922,7 +921,7 @@ def assert_actions_are_the_steps(task, encoded, rows, states, options):
 @pytest.mark.parametrize("name", ORDER_TASKS)
 def test_observed_actions_are_the_actions_a_step_takes(order_tasks, name, order, drop, dev):
     task, options, device = order_tasks[name], ORDERS[order], device_of(dev)
-    encoder = encoding.FlatRelationEncoder(task, target_sources=("action",))
+    encoder = encoding.FlatRelationEncoder(task, targets=("action",))
     caps = dict(entities=1 << 13, args=1 << 16, targets=1 << 13)
     env = rt.BatchedEnv(task, 8, device=device, seed=3, observation=encoder, obs_actions=True, obs_drop_noops=drop,
                         obs_capacities=caps, **options)
@@ -941,7 +940,7 @@ def test_observed_actions_are_the_actions_a_step_takes(order_tasks, name, order,
 @pytest.mark.parametrize("name", ["ipc/floortile-ipc/train/p01", "benchmarks/small/hiking/test_problem"])
 def test_captured_observed_actions_are_the_actions_a_step_takes(order_tasks, name, order):
     task, options, device = order_tasks[name], ORDERS[order], gpu_device()
-    encoder = encoding.FlatRelationEncoder(task, target_sources=("action",))
+    encoder = encoding.FlatRelationEncoder(task, targets=("action",))
     caps = dict(entities=1 << 13, args=1 << 16, targets=1 << 13)
     env = rt.BatchedEnv(task, 8, device=device, seed=5, observation=encoder, obs_actions=True, obs_capacities=caps,
                         **options)
@@ -957,7 +956,7 @@ def test_captured_observed_actions_are_the_actions_a_step_takes(order_tasks, nam
 @pytest.mark.parametrize("order", ["canonical", "witness"])
 def test_observed_actions_keep_the_step_order_under_torch_compile(order_tasks, order):
     task, options, device = order_tasks[ORDER_TASKS[1]], ORDERS[order], gpu_device()
-    encoder = encoding.FlatRelationEncoder(task, target_sources=("action",))
+    encoder = encoding.FlatRelationEncoder(task, targets=("action",))
     env = rt.BatchedEnv(task, 4, device=device, seed=5, observation=encoder, obs_actions=True,
                         obs_capacities=dict(entities=1 << 12, args=1 << 15, targets=1 << 12), **options)
     torch._dynamo.reset()
@@ -982,7 +981,7 @@ def test_observed_actions_keep_the_step_order_under_torch_compile(order_tasks, o
 def test_label_observations_list_every_applicable_action(order_tasks, dev):
     """Labels name any applicable binding, so the options that order and prune the indices do not touch the rows."""
     task, device = order_tasks["benchmarks/small/hiking/test_problem"], device_of(dev)
-    encoder = encoding.FlatRelationEncoder(task, target_sources=("action",))
+    encoder = encoding.FlatRelationEncoder(task, targets=("action",))
     env = rt.BatchedEnv(task, 4, device=device, actions="label", observation=encoder, obs_actions=True,
                         obs_capacities=dict(entities=1 << 13, args=1 << 16, targets=1 << 13),
                         **ORDERS["matcher_witness"])
@@ -1041,7 +1040,7 @@ def test_exact_action_observations_of_dropped_environments():
     work = torch.zeros(1 << 22, device=device)
     for _ in range(3):
         task = text_task("gripper__prob05")
-        encoder = encoding.FlatRelationEncoder(task, target_sources=("action",))
+        encoder = encoding.FlatRelationEncoder(task, targets=("action",))
         for seed in range(3):
             env = rt.BatchedEnv(task, 64, device=device, seed=seed, observation=encoder, obs_actions=True)
             assert env._observer.sources[0] is env.core.table

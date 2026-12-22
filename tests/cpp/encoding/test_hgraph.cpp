@@ -339,7 +339,8 @@ FlatOptions everything()
     FlatOptions options;
     options.goal_derivations = {GoalDerivation::Plain, GoalDerivation::Satisfied, GoalDerivation::Unsatisfied};
     options.max_goal_level = 2;
-    options.targets = {TargetSource::Goal, TargetSource::Subgoal, TargetSource::Action, TargetSource::History};
+    options.targets = {NodeKind::Goal, NodeKind::Subgoal, NodeKind::Action, NodeKind::History};
+    options.goal_node_in = GoalNodeIn::Plain;
     options.history = true;
     return options;
 }
@@ -361,7 +362,8 @@ TEST(HGraphView, EdgesAreTheTuplesOfTheBatchForEveryConfiguration)
          [&](FlatOptions& o)
          {
              o.goal_derivations = all;
-             o.targets = {TargetSource::Goal};
+             o.targets = {NodeKind::Goal};
+             o.goal_node_in = GoalNodeIn::Plain;
          }},
         {"no_nullary_equality",
          [](FlatOptions& o)
@@ -388,7 +390,8 @@ TEST(HGraphView, EdgesAreTheTuplesOfTheBatchForEveryConfiguration)
          {
              o = everything();
              o.include_actions = false;
-             o.targets = {TargetSource::Goal, TargetSource::Subgoal, TargetSource::History};
+             o.targets = {NodeKind::Goal, NodeKind::Subgoal, NodeKind::History};
+             o.goal_node_in = GoalNodeIn::Plain;
          }},
     };
     for (const Problem& problem : k_problems)
@@ -520,7 +523,7 @@ TEST(HGraphView, TheEmptyBatchAndASingleRow)
         FlatOptions options = everything();
         options.include_actions = actions;
         if (!actions)
-            options.targets = {TargetSource::Goal, TargetSource::Subgoal, TargetSource::History};
+            options.targets = {NodeKind::Goal, NodeKind::Subgoal, NodeKind::History};
         for (const u64 n : {u64{0}, u64{1}})
         {
             SCOPED_TRACE("rows " + std::to_string(n) + (actions ? " with actions" : " without actions"));

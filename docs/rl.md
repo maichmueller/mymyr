@@ -384,7 +384,7 @@ assert torch.all((chosen >= 0) | trapped)
 ```
 
 Encoded observations carry the mask for the policy's action targets. With `obs_actions=True` and an encoder whose
-`target_sources` list targets, `Observation.action_visited` and `StepResult.action_visited` (bool `[targets]`,
+`targets` name some, `Observation.action_visited` and `StepResult.action_visited` (bool `[targets]`,
 aligned with the batch's `target_entity`; over a suite of several domains a tuple, one mask per domain batch) say for
 each target whether it is an action entity whose successor (its `actions.succ_hash`) is in the environment's table.
 Targets that are not action entities, the unused tail of a capacity batch and the targets of an overflowed
@@ -396,7 +396,7 @@ holds one mask per step in `action_visited`.
 ```python needs-torch
 from mymyr import encoding
 
-visit_encoder = encoding.FlatRelationEncoder(rl.TaskTable([visit_task]), target_sources=("action", "goal"))
+visit_encoder = encoding.FlatRelationEncoder(rl.TaskTable([visit_task]), targets=("action", "goal"))
 seen_env = BatchedEnv(visit_task, 4, max_steps=20, track_visited=True, observation=visit_encoder, obs_actions=True)
 seen_step = seen_env.step()
 targets = torch.as_tensor(seen_step.obs.as_dict("torch")["target_entity"])
@@ -735,7 +735,7 @@ from mymyr import encoding, rl
 
 task = mymyr.Task.from_text("tests/data/tasks/gripper__prob05.txt")
 table = rl.as_table(task)
-encoder = encoding.FlatRelationEncoder(task, target_sources=("action",))
+encoder = encoding.FlatRelationEncoder(task, targets=("action",))
 pool = rl.CpuEnvPool(task, num_envs=4, seed=0, max_steps=20, goals=True)
 step = pool.reset()
 
@@ -759,7 +759,7 @@ when the pool moves on.
 ### Action entities
 
 With action relations (`include_actions=True`, the default) and `actions=`, every distinct action of a state is an
-entity of its graph, listed as a target when the encoder has `target_sources=("action",)`. A policy that scores the
+entity of its graph, listed as a target when the encoder has `targets=("action",)`. A policy that scores the
 action targets chooses a target of each graph, and `mymyr.encoding` maps it to the action and back:
 
 - `encoding.action_of_target(batch, slots)` is the action of target `slots[g]` of each graph `g`: the position among the
@@ -868,7 +868,7 @@ rows; `device_graphs` counts each batch's live prefix and `rows[d]` is padded wi
 
 ```python
 suite = rl.TaskSuite.group([task, mymyr.Task.from_text("tests/data/tasks/blocks__probBLOCKS-8-0.txt")])
-suite_encoder = encoding.SuiteEncoder(suite, target_sources=("action",))
+suite_encoder = encoding.SuiteEncoder(suite, targets=("action",))
 initial = [np.pad(np.asarray(t.encode([t.initial_state])), ((0, 0), (0, suite.words - t.words))) for t in suite.tasks]
 rows = np.concatenate([initial[1], initial[0], initial[1]])      # a row of the second domain, the first, the second
 result = suite_encoder.encode(rows, np.array([1, 0, 1], np.int32), actions=True)
@@ -1292,7 +1292,7 @@ import torch
 
 floortile = Path("tests/data/ipc/floortile-ipc/train")
 tiles = mymyr.Task.from_pddl(floortile / "domain.pddl", floortile / "p01.pddl", atoms="dense")
-tile_encoder = encoding.FlatRelationEncoder(tiles, target_sources=("action",))
+tile_encoder = encoding.FlatRelationEncoder(tiles, targets=("action",))
 tile_env = BatchedEnv(tiles, 4, seed=1, observation=tile_encoder, obs_actions=True, obs_drop_noops=True)
 observation = tile_env.observation()
 batch, rows = observation.encoding, observation.actions
@@ -1307,7 +1307,7 @@ assert torch.equal(mymyr.hash_rows(step.final_states), reached)
 Action observations use the same capacity form, including the reached states before an autoreset:
 
 ```python skip-if-no-cuda needs-torch
-encoder_actions = encoding.FlatRelationEncoder(table, target_sources=("action",))
+encoder_actions = encoding.FlatRelationEncoder(table, targets=("action",))
 action_env = BatchedEnv(table, 8, device=torch.device("cuda", 0), seed=3, max_steps=4,
                         observation=encoder_actions, obs_actions=True,
                         obs_capacities=dict(entities=4096, args=16384, targets=4096))
@@ -1657,7 +1657,7 @@ The scores of an encoding's action targets are segments of `target_offsets`. The
 ```python needs-torch
 from mymyr import encoding
 
-target_encoder = encoding.FlatRelationEncoder(blocks, target_sources=("action",))
+target_encoder = encoding.FlatRelationEncoder(blocks, targets=("action",))
 target_env = BatchedEnv(blocks, 8, seed=0, observation=target_encoder, obs_actions=True)
 arrays = target_env.observation().encoding.as_dict("torch")
 target_offsets, target_entity = arrays["target_offsets"], arrays["target_entity"]

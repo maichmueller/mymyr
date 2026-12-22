@@ -18,11 +18,12 @@ TARGET_ROLES, VIRTUAL_ROLE = (2, 3, 6), 1
 PREDICATE_SLOT = 1
 OPTION_SETS = {
     "default": {},
-    "goals-targets": dict(goal_derivations=("plain", "satisfied", "unsatisfied"), target_sources=("goal",)),
+    "goals-targets": dict(goal_derivations=("plain", "satisfied", "unsatisfied"), targets=("goal",),
+                          goal_node_in="plain"),
     "virtual": dict(predicate_virtual_nodes=True, goal_derivations=("plain", "satisfied")),
     "everything": dict(
         goal_derivations=("plain", "satisfied", "unsatisfied"),
-        target_sources=("goal", "action"),
+        targets=("goal", "action"), goal_node_in="plain",
         predicate_virtual_nodes=True,
         equality=True,
     ),
@@ -352,7 +353,7 @@ def test_names_and_descriptions_are_those_of_the_repeated_batch(options):
             "static_instances": 4,
             "static_args": 10**5,
         }
-        if common.get("target_sources")
+        if common.get("targets")
         else {"graphs": len(states), "entities": 10**5, "args": 10**5, "static_instances": 4, "static_args": 10**5},
     )
     for g in range(len(states)):
@@ -424,12 +425,13 @@ def random_layers_and_history(states, levels, steps, seed):
 
 
 LAYERED = {
-    "subgoals": dict(max_goal_level=2, target_sources=("goal", "subgoal")),
-    "history": dict(history=True, history_max_steps=2, target_sources=("history",), predicate_virtual_nodes=True),
+    "subgoals": dict(max_goal_level=2, targets=("goal", "subgoal"), goal_node_in="plain"),
+    "history": dict(history=True, history_max_steps=2, targets=("history",), predicate_virtual_nodes=True),
     "both": dict(
         max_goal_level=3,
         history=True,
-        target_sources=("goal", "subgoal", "history", "action"),
+        targets=("goal", "subgoal", "history", "action"),
+        goal_node_in="plain",
         predicate_virtual_nodes=True,
     ),
 }
@@ -464,7 +466,7 @@ def test_a_stream_with_layers_and_history_flushes_the_shared_batch():
         max_goal_level=2,
         history=True,
         goal_derivations=("plain", "satisfied"),
-        target_sources=("goal", "subgoal", "history"),
+        targets=("goal", "subgoal", "history"), goal_node_in="plain",
     )
     states = walk(task, steps=8, walks=3)
     layers, history = random_layers_and_history(states, 2, 3, seed=9)

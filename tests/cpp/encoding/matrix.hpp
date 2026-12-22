@@ -506,7 +506,8 @@ struct Config
 };
 
 using encoding::GoalDerivation;
-using encoding::TargetSource;
+using encoding::GoalNodeIn;
+using encoding::NodeKind;
 
 /// The configurations the device encodes. Rows for the first one carry derived words whenever the table has derived atoms.
 inline std::vector<Config> configs()
@@ -525,7 +526,8 @@ inline std::vector<Config> configs()
         [&](auto& o)
         {
             o.goal_derivations = all;
-            o.targets = {TargetSource::Goal};
+            o.targets = {NodeKind::Goal};
+            o.goal_node_in = GoalNodeIn::Plain;
         });
     add("virtual_nodes", [](auto& o) { o.predicate_virtual_nodes = true; });
     add("virtual_goal_targets",
@@ -533,7 +535,8 @@ inline std::vector<Config> configs()
         {
             o.predicate_virtual_nodes = true;
             o.goal_derivations = all;
-            o.targets = {TargetSource::Goal};
+            o.targets = {NodeKind::Goal};
+            o.goal_node_in = GoalNodeIn::Plain;
         });
     add("no_nullary_equality",
         [](auto& o)
@@ -559,7 +562,8 @@ inline std::vector<Config> configs()
         {
             o.nullary = encoding::Nullary::Arity0;
             o.goal_derivations = all;
-            o.targets = {TargetSource::Goal};
+            o.targets = {NodeKind::Goal};
+            o.goal_node_in = GoalNodeIn::Plain;
             o.predicate_virtual_nodes = true;
         });
     add("arity0_implicit_entities_row_goals",
@@ -574,7 +578,8 @@ inline std::vector<Config> configs()
         [&](auto& o)
         {
             o.goal_derivations = all;
-            o.targets = {TargetSource::Goal};
+            o.targets = {NodeKind::Goal};
+            o.goal_node_in = GoalNodeIn::Plain;
             o.predicate_virtual_nodes = true;
         },
         Inputs{true, true, true});
@@ -601,7 +606,8 @@ inline std::vector<Config> layered_configs()
         [](auto& o)
         {
             o.max_goal_level = 3;
-            o.targets = {TargetSource::Goal, TargetSource::Subgoal};
+            o.targets = {NodeKind::Goal, NodeKind::Subgoal};
+            o.goal_node_in = GoalNodeIn::Plain;
         },
         layers);
     // the layers given are fewer than the levels the schema has
@@ -617,7 +623,8 @@ inline std::vector<Config> layered_configs()
         [](auto& o)
         {
             o.max_goal_level = 2;
-            o.targets = {TargetSource::Goal, TargetSource::Subgoal};
+            o.targets = {NodeKind::Goal, NodeKind::Subgoal};
+            o.goal_node_in = GoalNodeIn::Plain;
             o.predicate_virtual_nodes = true;
         },
         Inputs{true, true, true, 2});
@@ -631,7 +638,7 @@ inline std::vector<Config> layered_configs()
         {
             o.history = true;
             o.history_max_steps = 2;
-            o.targets = {TargetSource::History};
+            o.targets = {NodeKind::History};
         },
         history);
     add("history_targets_with_goal_targets_virtual",
@@ -639,7 +646,8 @@ inline std::vector<Config> layered_configs()
         {
             o.history = true;
             o.history_max_steps = 3;
-            o.targets = {TargetSource::Goal, TargetSource::History};
+            o.targets = {NodeKind::Goal, NodeKind::History};
+            o.goal_node_in = GoalNodeIn::Plain;
             o.predicate_virtual_nodes = true;
         },
         history);
@@ -659,7 +667,8 @@ inline std::vector<Config> layered_configs()
             o.max_goal_level = 3;
             o.history = true;
             o.history_max_steps = 2;
-            o.targets = {TargetSource::Goal, TargetSource::Subgoal, TargetSource::History};
+            o.targets = {NodeKind::Goal, NodeKind::Subgoal, NodeKind::History};
+            o.goal_node_in = GoalNodeIn::Plain;
             o.predicate_virtual_nodes = true;
         },
         Inputs{true, true, true, 3, true, true});
@@ -668,7 +677,8 @@ inline std::vector<Config> layered_configs()
         {
             o.max_goal_level = 2;
             o.history = true;
-            o.targets = {TargetSource::Subgoal, TargetSource::History, TargetSource::Goal};
+            o.targets = {NodeKind::Subgoal, NodeKind::History, NodeKind::Goal};
+            o.goal_node_in = GoalNodeIn::Plain;
         },
         Inputs{true, false, false, 2, true, true});
     add("arity0_levels_and_history_targets",
@@ -678,7 +688,8 @@ inline std::vector<Config> layered_configs()
             o.max_goal_level = 2;
             o.history = true;
             o.history_max_steps = 2;
-            o.targets = {TargetSource::Goal, TargetSource::Subgoal, TargetSource::History};
+            o.targets = {NodeKind::Goal, NodeKind::Subgoal, NodeKind::History};
+            o.goal_node_in = GoalNodeIn::Plain;
         },
         Inputs{true, true, true, 2, true, true});
     return out;

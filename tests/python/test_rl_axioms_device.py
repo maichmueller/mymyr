@@ -26,6 +26,7 @@ from mymyr import encoding, rl
 from conftest import ROOT
 from test_rl_table import gpu_device
 from test_rl_torch_obs import CAPS, assert_same
+from encoding_options import UNDIVIDED
 
 torch = pytest.importorskip("torch")
 rt = pytest.importorskip("mymyr.rl.torch")
@@ -54,7 +55,7 @@ def table_of(name):
 
 def encoders(table):
     tables = list(table.tables) if isinstance(table, rl.TaskSuite) else [table]
-    return [encoding.FlatRelationEncoder(t, target_sources=("action", "goal")) for t in tables]
+    return [encoding.FlatRelationEncoder(t, targets=("action", "goal"), **UNDIVIDED) for t in tables]
 
 
 def caps():
@@ -144,7 +145,8 @@ def test_observations_without_the_compiled_helpers_are_captured(name):
     dev = gpu_device()
     table = table_of(name)
     tables = list(table.tables) if isinstance(table, rl.TaskSuite) else [table]
-    obs = [encoding.FlatRelationEncoder(t, include_derived="domain", target_sources=("action", "goal")) for t in tables]
+    obs = [encoding.FlatRelationEncoder(t, include_derived="domain", targets=("action", "goal"),
+                                        **UNDIVIDED) for t in tables]
     full = encoders(table)
     for e, f in zip(obs, full, strict=True):
         assert set(f.relation_names) - set(e.relation_names) == {

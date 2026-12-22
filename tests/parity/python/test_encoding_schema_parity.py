@@ -10,7 +10,7 @@ import pytest
 import mymyr
 from mymyr.encoding import EncodingSchema
 
-from encoding_parity import to_reference
+from encoding_parity import to_reference, with_reference_goals
 from parity_support import DATA as PARITY_DATA, ROOT
 
 DATA = ROOT / "tests/data"
@@ -60,9 +60,10 @@ def native_options(entry):
     kw = entry["kwargs"]
     out = {"equality": True}  # mifrost keeps the equality relations; native leaves them out by default
     if entry["kind"] == "flat":
-        for key in ("goal_derivations", "max_goal_level", "target_sources", "include_static"):
+        for key in ("goal_derivations", "max_goal_level", "include_static"):
             if key in kw:
                 out[key] = kw[key]
+        out["targets"] = kw.get("target_sources", ())
         out["nullary"] = "omit" if kw.get("ignore_zero_arity_relations", True) else "auxiliary"
         out["history"] = "history" in kw.get("target_sources", ())
         out["predicate_virtual_nodes"] = bool(kw.get("use_predicate_virtual_nodes", False))
@@ -77,7 +78,7 @@ def native_options(entry):
             out["goal_derivations"] = [name.split(".")[-1] for name in kw["goal_derivations"]]
         out["max_goal_level"] = kw.get("max_goal_level", 0)
         out["predicate_virtual_nodes"] = bool(kw.get("use_predicate_virtual_nodes", False))
-    return out
+    return with_reference_goals(out)
 
 
 def mifrost_catalog(entry):

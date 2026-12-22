@@ -56,10 +56,10 @@ def test_domain_leaves_out_exactly_the_relations_of_the_compiled_helpers():
     assert by_lane(declared, "derived") == ["blocked", "blocked-trans"]
     assert not any(declared.relation_compiled)
     # the goal and history relations of the declared derived predicates stay
-    assert {"[+]blocked[g]", "[+]blocked[hist]", "[-]blocked-trans[g][sat]"} <= set(declared.relation_names)
+    assert {"[+]blocked[g][sat]", "[+]blocked[hist]", "[-]blocked-trans[g][unsat]"} <= set(declared.relation_names)
     # False drops the state relations of both kinds and keeps their goal and history relations
     none = encoding.EncodingSchema(task, include_derived=False)
-    assert by_lane(none, "derived") == [] and "[+]@domain-0[g]" in none.relation_names
+    assert by_lane(none, "derived") == [] and "[+]@domain-0[g][sat]" in none.relation_names
 
 
 def test_a_domain_without_helpers_has_the_same_catalog():
@@ -141,10 +141,11 @@ def test_a_table_refuses_instances_that_disagree_on_the_mark(tmp_path):
 # besides its state relation `h`)
 CONFIGS = {
     "goals and history": (dict(goal_derivations=("plain", "satisfied", "unsatisfied"), max_goal_level=1, history=True,
-                               target_sources=("goal", "subgoal", "history")),
+                               targets=("goal", "subgoal", "history"), goal_node_in="plain"),
                           [f"[{s}]{{h}}{lv}{d}" for s in "+-" for lv in ("[g]", "[sg]") for d in ("", "[sat]", "[unsat]")]
                           + ["[+]{h}[hist]", "[-]{h}[hist]"]),
-    "defaults": (dict(), ["[+]{h}[g]", "[+]{h}[g][sat]", "[-]{h}[g]", "[-]{h}[g][sat]", "[+]{h}[hist]", "[-]{h}[hist]"]),
+    "defaults": (dict(), ["[+]{h}[g][sat]", "[+]{h}[g][unsat]", "[-]{h}[g][sat]", "[-]{h}[g][unsat]", "[+]{h}[hist]",
+                          "[-]{h}[hist]"]),
     # the flat catalog lists the history relations whether or not the encoder fills them (history=False)
     "without goals": (dict(goal_derivations=()), ["[+]{h}[hist]", "[-]{h}[hist]"]),
     "horizon without goals": (dict(horizon_mode="full", goal_derivations=()), []),
@@ -223,7 +224,7 @@ def test_quantified_goals_become_predicates_of_the_problem():
         assert all("@" not in str(literal) for literal in task.encoding_goal)
         with pytest.raises(ValueError, match="of its problem alone"):
             encoding.goal_masks(task, [[f"({helper})"]])
-    options = dict(goal_derivations=("plain", "satisfied", "unsatisfied"), target_sources=("goal",))
+    options = dict(goal_derivations=("plain", "satisfied", "unsatisfied"), targets=("goal",), goal_node_in="plain")
     full = encoding.FlatRelationEncoder(table, **options)
     kept = encoding.FlatRelationEncoder(table, include_derived="domain", **options)
     states = [s for task in tasks for s in walk(task, steps=10, walks=2)]
@@ -248,7 +249,8 @@ def test_capacity_bounds_hold_without_the_helpers(name):
     states = walk(task, steps=10, walks=2)
     rows = np.stack([np.asarray(task.encode([s]))[0] for s in states])
     ids = np.zeros(len(rows), np.int32)
-    options = dict(target_sources=("goal", "action"), goal_derivations=("plain", "satisfied", "unsatisfied"))
+    options = dict(targets=("goal", "action"), goal_node_in="plain",
+                   goal_derivations=("plain", "satisfied", "unsatisfied"))
     full = encoding.FlatRelationEncoder(table, **options)
     kept = encoding.FlatRelationEncoder(table, include_derived="domain", **options)
     every, bounds = full.capacity_bounds(table, len(rows), drop_noops=True), kept.capacity_bounds(table, len(rows), drop_noops=True)

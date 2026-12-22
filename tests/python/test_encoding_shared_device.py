@@ -9,12 +9,13 @@ from mymyr.datasets import EncodingCollate, StateRows
 from conftest import ROOT, cuda_graph, no_host_waits
 from test_encoding_cuda import cases, device_encode, exact_capacities, gpu, host_encode, same_batch, to_device
 from test_encoding_statics import OPTION_SETS
+from encoding_options import UNDIVIDED
 
 torch = pytest.importorskip("torch")
 
 DEVICE_STATIC_OPTIONS = {
     ("equality-and-virtual" if name == "everything" else name): {
-        **options, "target_sources": tuple(source for source in options.get("target_sources", ()) if source != "action")
+        **options, "targets": tuple(source for source in options.get("targets", ()) if source != "action")
     }
     for name, options in OPTION_SETS.items()
 }
@@ -391,7 +392,7 @@ def test_shared_statics_with_layers_history_and_empty_batches(cases, layout, ind
     case = cases["gripper"]
     encoder = encoding.FlatRelationEncoder(case.source, statics="shared", layout=layout, index_dtype=index,
                                             max_goal_level=3, history=True, predicate_virtual_nodes=True,
-                                            target_sources=("goal", "subgoal", "history"))
+                                            targets=("goal", "subgoal", "history"), **UNDIVIDED)
     subgoals, history = layered_rows(case)
     host = host_encode(encoder, case, subgoals=subgoals, history=history)
     same_batch(host, device_encode(encoder, case, device, subgoals=subgoals, history=history))
@@ -459,7 +460,7 @@ def test_resident_suite_groups_one_42_and_184_word_instances(wide_table, cases, 
     for row, instance in enumerate(ids):
         width = (1, 42, 184, suite[3].words)[instance]
         rows[row, width:] = np.uint64(0xFFFFFFFFFFFFFFFF)
-    encoder = encoding.SuiteEncoder(suite, layout=layout, statics="shared", target_sources=("action", "goal"))
+    encoder = encoding.SuiteEncoder(suite, layout=layout, statics="shared", targets=("action", "goal"), **UNDIVIDED)
     expected = encoder.encode(rows, ids, actions=actions)
     caps = {k: {**capacities(batch), "graphs": len(ids)} for k, batch in expected.items()} if capacity else None
     dataset = StateRows(to_device(rows, device), to_device(ids, device))

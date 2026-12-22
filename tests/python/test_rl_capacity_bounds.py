@@ -15,6 +15,7 @@ import mymyr
 from mymyr import encoding, rl
 from conftest import ROOT
 from test_rl_table import gpu_device
+from encoding_options import UNDIVIDED
 
 torch = pytest.importorskip("torch")
 rt = pytest.importorskip("mymyr.rl.torch")
@@ -51,7 +52,7 @@ def test_rollouts_stay_within_the_bounds(name, device):
     dev = torch.device("cpu") if device == "cpu" else gpu_device()
     table = ipc_table(name)
     n, steps = 16, 12
-    encoder = encoding.FlatRelationEncoder(table, target_sources=("goal", "action"))
+    encoder = encoding.FlatRelationEncoder(table, targets=("goal", "action"), **UNDIVIDED)
     bounds = encoder.capacity_bounds(table, n, drop_noops=True)
     assert not bounds.unbounded
     env = rt.BatchedEnv(table, n, device=dev, seed=5, max_steps=8, goals=True, observation=encoder,

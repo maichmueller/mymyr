@@ -13,6 +13,7 @@ import pytest
 import mymyr
 from mymyr import encoding, rl
 from conftest import ROOT, SMALL_TASKS, text_task, walk
+from encoding_options import UNDIVIDED
 
 MODES = ["auto", "reachable", "dense"]
 AUXILIARY = 8
@@ -395,7 +396,7 @@ def test_the_default_options_encode_the_goal_relations():
     task = text_task("gripper__prob05")
     encoder = encoding.FlatRelationEncoder(task)
     names = encoder.relation_names
-    assert "[+]at[g]" in names and "[+]at[g][sat]" in names and "[+]at[g][unsat]" not in names
+    assert "[+]at[g][sat]" in names and "[+]at[g][unsat]" in names and "[+]at[g]" not in names
     batch = encoder.encode(task.initial_state)
     assert batch.goal_complete.tolist() == [1]
 
@@ -410,11 +411,13 @@ def test_the_flat_encoder_has_no_horizon_options(option):
 @pytest.mark.parametrize(
     "options, match",
     [
-        ({"target_sources": ("subgoal",)}, "subgoal targets need max_goal_level"),
-        ({"target_sources": ("action",), "include_actions": False}, "action targets need"),
-        ({"max_goal_level": 1, "target_sources": ("goal", "subgoal"), "goal_derivations": ("satisfied",)},
-         "plain goal derivation"),
-        ({"target_sources": ("history",)}, "history targets need history"),
+        ({"targets": ("subgoal",)}, "targets: 'subgoal' needs subgoal levels: write max_goal_level=1"),
+        ({"targets": ("action",), "include_actions": False}, "targets: 'action' needs the action relations"),
+        ({"max_goal_level": 1, "targets": ("goal", "subgoal"), "goal_derivations": ("satisfied",)},
+         "targets: 'goal' is every goal, and goal_derivations has no relation of the unsatisfied ones"),
+        ({"targets": ("goal",), "goal_node_in": "plain", "goal_derivations": ("satisfied", "unsatisfied")},
+         "goal_node_in='plain'"),
+        ({"targets": ("history",)}, "targets: 'history' needs history: write history=True"),
         ({"history_max_steps": 2}, "history_max_steps needs history"),
     ],
 )

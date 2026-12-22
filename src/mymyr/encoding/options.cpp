@@ -1,8 +1,11 @@
 #include "mymyr/encoding/options.hpp"
 
+#include <algorithm>
 #include <array>
+#include <iterator>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace mymyr::encoding
 {
@@ -24,7 +27,9 @@ std::optional<E> parse(const std::array<std::string_view, N>& names, std::string
 
 constexpr std::array<std::string_view, 5> k_derivations = {"plain", "satisfied", "unsatisfied", "added_satisfied",
                                                            "added_unsatisfied"};
-constexpr std::array<std::string_view, 4> k_sources = {"goal", "subgoal", "action", "history"};
+constexpr std::array<std::string_view, 5> k_node_kinds = {"object", "goal", "subgoal", "action", "history"};
+constexpr std::array<std::string_view, 2> k_goal_node_in = {"every", "plain"};
+constexpr std::array<std::string_view, 2> k_unsatisfied_at = {"root", "states"};
 constexpr std::array<std::string_view, 2> k_layouts = {"graph", "relation"};
 constexpr std::array<std::string_view, 2> k_entity_arrays = {"auto", "always"};
 constexpr std::array<std::string_view, 3> k_repeated_literals = {"every", "lowest", "highest"};
@@ -36,10 +41,401 @@ constexpr std::array<std::string_view, 3> k_roots = {"include", "exclude", "enco
 constexpr std::array<std::string_view, 2> k_outputs = {"relations", "simple"};
 constexpr std::array<std::string_view, 3> k_nullary = {"auxiliary", "arity0", "omit"};
 constexpr std::array<std::string_view, 3> k_derived_relations = {"all", "domain", "none"};
+
+// ---- nodes and targets ----------------------------------------------------------------------------------------------
+
+using Names = std::vector<NodeName>;
+
+constexpr std::array k_goal_parts = {GoalDerivation::Plain, GoalDerivation::Satisfied, GoalDerivation::Unsatisfied};
+
+// A value of an option as its text in the Python interface, for the advice at the end of a message.
+template<class Members, class Text>
+std::string shown(const Members& members, const Text& text)
+{
+    std::string out = "(";
+    usize count = 0;
+    for (const auto& member : members)
+        out.append(count++ == 0 ? "\"" : ", \"").append(text(member)).append("\"");
+    return out + (count == 1 ? ",)" : ")");
+}
+std::string shown(const Names& names)
+{
+    return shown(names, [](const NodeName& name) { return name.str(); });
+}
+std::string shown(GoalDerivations derivations)
+{
+    return shown(derivations.members(), [](GoalDerivation derivation) { return to_string(derivation); });
+}
+
+constexpr bool is_goal_kind(NodeKind kind) noexcept { return kind == NodeKind::Goal || kind == NodeKind::Subgoal; }
+
+// The literals a goal or subgoal name covers: the bare name is every one.
+constexpr GoalClasses classes_of(const NodeName& name) noexcept
+{
+    return goal_classes(name.part.value_or(GoalDerivation::Plain));
+}
+
+constexpr std::string_view said(GoalClasses classes) noexcept
+{
+    return classes == k_all_goals         ? "satisfied and unsatisfied"
+           : classes == k_satisfied_goals ? "satisfied"
+                                          : "unsatisfied";
+}
+
+// The derivations with a relation for each of the classes.
+GoalDerivations with_classes(GoalDerivations derivations, GoalClasses classes)
+{
+    if (classes & k_satisfied_goals)
+        derivations.insert(GoalDerivation::Satisfied);
+    if (classes & k_unsatisfied_goals)
+        derivations.insert(GoalDerivation::Unsatisfied);
+    return derivations;
+}
+
+std::string unknown_node(std::string_view option, std::string_view text)
+{
+    std::string out = std::string(option) + ": '" + std::string(text) + "' is no kind of node; the kinds are ";
+    for (std::string_view kind : k_node_kinds)
+        out.append(kind).append(", ");
+    out += "and goal_ or subgoal_ followed by ";
+    for (usize i = 0; i < k_goal_parts.size(); ++i)
+        out.append(i == 0 ? "" : ", ").append(to_string(k_goal_parts[i]));
+    return out;
+}
+
+// The names without repetitions and without those that share goals with a wider name, or with an earlier one as wide.
+Names without_overlaps(const Names& names)
+{
+    Names distinct;
+    for (const NodeName& name : names)
+        if (std::ranges::find(distinct, name) == distinct.end())
+            distinct.push_back(name);
+    Names out;
+    for (const NodeName& name : distinct)
+    {
+        // The bare name goes before goal_plain, which goes before a part.
+        const auto rank = [](const NodeName& n) { return !n.part ? 0 : classes_of(n) == k_all_goals ? 1 : 2; };
+        const auto wider = [&](const NodeName& other) {
+            return other.kind == name.kind && (classes_of(other) & classes_of(name)) != 0 && rank(other) < rank(name);
+        };
+        if (!is_goal_kind(name.kind) || std::ranges::none_of(distinct, wider))
+            out.push_back(name);
+    }
+    return out;
+}
+
+// What a list of names says of each kind.
+struct Listed
+{
+    std::array<bool, k_node_kinds.size()> kinds{};
+    // Per level (goal, subgoal) the parts, and whether the bare name is listed (then alone).
+    std::array<GoalDerivations, 2> parts{};
+    std::array<bool, 2> bare{};
+
+    [[nodiscard]] bool contains(NodeKind kind) const noexcept { return kinds[static_cast<usize>(kind)]; }
+};
+
+constexpr std::array k_levels = {NodeKind::Goal, NodeKind::Subgoal};
+
+Listed read_names(std::string_view option, const Names& names, const FlatOptions& options)
+{
+    const auto refuse = [&](const std::string& why, const std::string& advice) {
+        invalid(std::string(option) + ": " + why + ": write " + advice);
+    };
+    const auto rewritten = [&](const Names& advice) { return std::string(option) + "=" + shown(advice); };
+    Listed out;
+    for (usize i = 0; i < names.size(); ++i)
+    {
+        const NodeName& name = names[i];
+        const std::string text = "'" + name.str() + "'";
+        if (option == "targets" && name.kind == NodeKind::Object)
+        {
+            Names rest;
+            std::ranges::copy_if(names, std::back_inserter(rest),
+                                 [](const NodeName& other) { return other.kind != NodeKind::Object; });
+            refuse(text + " nodes are no targets", rewritten(rest));
+        }
+        if (name.kind == NodeKind::Subgoal && options.max_goal_level == 0)
+            refuse(text + " needs subgoal levels", "max_goal_level=1");
+        const std::span<const NodeName> before(names.data(), i);
+        if (std::ranges::find(before, name) != before.end())
+        {
+            Names distinct;
+            for (const NodeName& other : names)
+                if (std::ranges::find(distinct, other) == distinct.end())
+                    distinct.push_back(other);
+            refuse(text + " is listed twice", rewritten(distinct));
+        }
+        out.kinds[static_cast<usize>(name.kind)] = true;
+        if (!is_goal_kind(name.kind))
+            continue;
+        const std::string kind(to_string(name.kind));
+        for (const NodeName& other : before)
+        {
+            const GoalClasses shared = other.kind == name.kind ? classes_of(other) & classes_of(name) : 0;
+            if (shared != 0)
+                refuse("'" + other.str() + "' and " + text + " both name " +
+                           (shared == k_all_goals ? "all" : "the " + std::string(said(shared))) + " " + kind +
+                           "s, and a " + kind + (option == "nodes" ? " has one node" : " is listed once"),
+                       rewritten(without_overlaps(names)));
+        }
+        const usize level = name.kind == NodeKind::Subgoal;
+        if (name.part)
+            out.parts[level].insert(*name.part);
+        else
+            out.bare[level] = true;
+    }
+    return out;
+}
+
+// The nodes and targets of a flat encoding, in the names of what exists.
+void resolve_nodes(FlatOptions& options)
+{
+    const bool given = options.nodes.has_value();
+    for (const auto& [option, names] : {std::pair{"nodes", given ? *options.nodes : Names{}},
+                                        std::pair{"targets", options.targets}})
+        for (const NodeName& name : names)
+            if (NodeName::parse(name.str()) != name)
+                invalid(unknown_node(option, name.str()));
+    const GoalDerivations relations = options.goal_derivations;
+    const Listed targets = read_names("targets", options.targets, options);
+    Listed nodes;
+    if (given)
+    {
+        nodes = read_names("nodes", *options.nodes, options);
+        if (options.nodes->empty())
+            invalid("nodes: a graph needs a kind of node: write nodes=(\"object\",)");
+        if (!nodes.contains(NodeKind::Object))
+        {
+            Names all{NodeName{NodeKind::Object}};
+            all.insert(all.end(), options.nodes->begin(), options.nodes->end());
+            invalid("nodes: every graph has object nodes: write nodes=" + shown(all));
+        }
+    }
+    else
+    {
+        nodes.kinds[static_cast<usize>(NodeKind::Object)] = true;
+        nodes.kinds[static_cast<usize>(NodeKind::Action)] = options.include_actions;
+        nodes.kinds[static_cast<usize>(NodeKind::History)] = targets.contains(NodeKind::History);
+        for (usize level = 0; level < k_levels.size(); ++level)
+            nodes.bare[level] = targets.contains(k_levels[level]);
+    }
+
+    // Actions and history, in the order the lists name them.
+    const auto check_other = [&](std::string_view option, const NodeName& name) {
+        const auto refuse = [&](std::string_view why, std::string_view advice) {
+            invalid(std::string(option) + ": '" + name.str() + "' " + std::string(why) + ": write " +
+                    std::string(advice));
+        };
+        if (name.kind == NodeKind::Action && !options.include_actions)
+            refuse("needs the action relations", "include_actions=True");
+        if (name.kind == NodeKind::History && !options.history)
+            refuse("needs history", "history=True");
+        if (!nodes.contains(name.kind))
+        {
+            Names all = given ? *options.nodes : Names{};
+            all.push_back(name);
+            refuse("has no nodes", "nodes=" + shown(all));
+        }
+    };
+    if (given)
+        for (const NodeName& name : *options.nodes)
+            if (!is_goal_kind(name.kind))
+                check_other("nodes", name);
+    for (const NodeName& name : options.targets)
+        if (!is_goal_kind(name.kind))
+            check_other("targets", name);
+
+    // The goal relations as a division of the goals: one group with the plain relation, else the parts there are.
+    const bool undivided = relations.contains(GoalDerivation::Plain);
+    const GoalDerivations whole = undivided ? GoalDerivations{GoalDerivation::Plain} : relations;
+    const auto classes = [](GoalDerivations derivations) {
+        GoalClasses out = 0;
+        for (GoalDerivation part : k_goal_parts)
+            if (derivations.contains(part))
+                out |= goal_classes(part);
+        return out;
+    };
+    const GoalClasses without_relation = k_all_goals & ~classes(whole);
+    const auto derivations_with = [&](GoalClasses missing) {
+        return "goal_derivations=" + shown(with_classes(relations, missing));
+    };
+    struct Used
+    {
+        GoalDerivations nodes, targets;
+    };
+    std::array<Used, 2> used{};
+    for (usize l = 0; l < k_levels.size(); ++l)
+    {
+        const std::string level(to_string(k_levels[l]));
+        const bool all_nodes = nodes.bare[l], all_targets = targets.bare[l];
+        if (!nodes.contains(k_levels[l]) && !targets.contains(k_levels[l]))
+            continue;
+        if (all_nodes && without_relation != 0 && (given || all_targets))
+            invalid(std::string(given ? "nodes" : "targets") + ": '" + level + "' is every " + level +
+                    ", and goal_derivations has no relation" +
+                    (whole.empty() ? "" : " of the " + std::string(said(without_relation)) + " ones") + ": write " +
+                    derivations_with(without_relation));
+        Used& u = used[l];
+        u.nodes = all_nodes ? whole : nodes.parts[l];
+        const GoalClasses have = classes(u.nodes);
+        // Every literal of the level as a node.
+        const auto give_all_nodes = [&] {
+            Names all;
+            std::ranges::copy_if(*options.nodes, std::back_inserter(all),
+                                 [&](const NodeName& name) { return name.kind != k_levels[l]; });
+            all.push_back(NodeName{k_levels[l]});
+            return "nodes=" + shown(all) + (without_relation != 0 ? ", " + derivations_with(without_relation) : "");
+        };
+        if (all_targets && u.nodes.empty())
+            invalid("targets: '" + level + "' has no nodes: write " + give_all_nodes());
+        if (all_targets && have != k_all_goals)
+            invalid("targets: '" + level + "' is every " + level + ", and nodes names only the " +
+                    std::string(said(have)) + " ones: write " + give_all_nodes());
+        u.targets = all_targets ? u.nodes : targets.parts[l];
+        const GoalClasses lacking = classes(u.targets) & ~have;
+        if (lacking != 0)
+            invalid("targets: the " + std::string(said(lacking)) + " " + level + "s have no " +
+                    (given ? "node: write " + give_all_nodes()
+                           : "relation and so no node: write " + derivations_with(lacking)));
+        GoalClasses held = 0;
+        for (GoalDerivation part : k_goal_parts)
+            if (relations.contains(part) && (goal_classes(part) & ~have) == 0)
+                held |= goal_classes(part);
+        if (const GoalClasses bare_nodes = have & ~held; bare_nodes != 0)
+            invalid("nodes: no " + level + " relation is about the " + std::string(said(bare_nodes)) + " " + level +
+                    "s alone, so their nodes would be in no tuple: write " + derivations_with(bare_nodes));
+    }
+
+    const GoalDerivations plain{GoalDerivation::Plain};
+    const bool goals = !used[0].nodes.empty() || !used[1].nodes.empty();
+    if (options.goal_node_in == GoalNodeIn::Plain)
+    {
+        const bool fits = std::ranges::all_of(used, [&](const Used& u) {
+            return u.nodes.empty() ||
+                   (undivided && u.nodes == plain && (u.targets.empty() || u.targets == plain));
+        });
+        if (!fits)
+        {
+            GoalDerivations derivations = relations;
+            derivations.insert(GoalDerivation::Plain);
+            Names names;
+            for (usize l = 0; l < k_levels.size(); ++l)
+                if (!used[l].nodes.empty())
+                    names.push_back(NodeName{k_levels[l]});
+            std::ranges::copy_if(options.targets, std::back_inserter(names),
+                                 [](const NodeName& name) { return !is_goal_kind(name.kind); });
+            invalid("goal_node_in='plain' puts the node of a goal into the tuples of its plain relation alone, which "
+                    "needs undivided goals: write goal_derivations=" +
+                    shown(derivations) + ", nodes=None, targets=" + shown(names));
+        }
+    }
+    if (!goals)
+        options.goal_node_in = GoalNodeIn::Every;
+
+    Names out_nodes{NodeName{NodeKind::Object}}, out_targets;
+    for (usize l = 0; l < k_levels.size(); ++l)
+        for (GoalDerivation part : k_goal_parts)
+        {
+            const auto name = [&](bool whole_name) {
+                return NodeName{k_levels[l], whole_name && part == GoalDerivation::Plain ? std::nullopt
+                                                                                        : std::optional(part)};
+            };
+            if (used[l].nodes.contains(part))
+                out_nodes.push_back(name(undivided));
+            if (used[l].targets.contains(part))
+                out_targets.push_back(name(used[l].nodes == plain));
+        }
+    for (NodeKind kind : {NodeKind::Action, NodeKind::History})
+    {
+        if (nodes.contains(kind))
+            out_nodes.push_back(NodeName{kind});
+        if (targets.contains(kind))
+            out_targets.push_back(NodeName{kind});
+    }
+    options.nodes = std::move(out_nodes);
+    options.targets = std::move(out_targets);
+}
+}
+
+std::optional<NodeName> NodeName::parse(std::string_view text) noexcept
+{
+    if (const std::optional<NodeKind> kind = encoding::parse<NodeKind>(k_node_kinds, text))
+        return NodeName{*kind};
+    for (NodeKind kind : k_levels)
+    {
+        const std::string_view name = to_string(kind);
+        if (!text.starts_with(name) || !text.substr(name.size()).starts_with('_'))
+            continue;
+        const std::optional<GoalDerivation> part = parse_goal_derivation(text.substr(name.size() + 1));
+        if (part && std::ranges::find(k_goal_parts, *part) != k_goal_parts.end())
+            return NodeName{kind, part};
+    }
+    return std::nullopt;
+}
+
+std::string NodeName::str() const
+{
+    std::string out(to_string(kind));
+    if (part)
+        out.append("_").append(to_string(*part));
+    return out;
+}
+
+std::vector<NodeName> parse_node_names(std::string_view option, std::span<const std::string> texts)
+{
+    std::vector<NodeName> out;
+    out.reserve(texts.size());
+    for (const std::string& text : texts)
+    {
+        const std::optional<NodeName> name = NodeName::parse(text);
+        if (!name)
+            invalid(unknown_node(option, text));
+        out.push_back(*name);
+    }
+    return out;
+}
+
+GoalNodes goal_nodes(const FlatOptions& options, NodeKind kind) noexcept
+{
+    GoalNodes out;
+    const auto collect = [kind](const std::vector<NodeName>& names, GoalClasses& classes, bool& parts) {
+        for (const NodeName& name : names)
+            if (name.kind == kind)
+            {
+                classes |= classes_of(name);
+                parts = parts || classes_of(name) != k_all_goals;
+            }
+    };
+    if (options.nodes)
+        collect(*options.nodes, out.nodes, out.node_parts);
+    collect(options.targets, out.targets, out.target_parts);
+    return out;
+}
+
+bool has_goal_parts(const FlatOptions& options) noexcept
+{
+    return std::ranges::any_of(k_levels, [&](NodeKind kind) {
+        const GoalNodes goals = goal_nodes(options, kind);
+        return goals.node_parts || goals.target_parts;
+    });
+}
+
+bool names_node(const FlatOptions& options, NodeKind kind) noexcept
+{
+    return options.nodes &&
+           std::ranges::any_of(*options.nodes, [kind](const NodeName& name) { return name.kind == kind; });
+}
+
+bool names_target(const FlatOptions& options, NodeKind kind) noexcept
+{
+    return std::ranges::any_of(options.targets, [kind](const NodeName& name) { return name.kind == kind; });
 }
 
 std::string_view to_string(GoalDerivation value) noexcept { return k_derivations[static_cast<usize>(value)]; }
-std::string_view to_string(TargetSource value) noexcept { return k_sources[static_cast<usize>(value)]; }
+std::string_view to_string(NodeKind value) noexcept { return k_node_kinds[static_cast<usize>(value)]; }
+std::string_view to_string(GoalNodeIn value) noexcept { return k_goal_node_in[static_cast<usize>(value)]; }
+std::string_view to_string(UnsatisfiedAt value) noexcept { return k_unsatisfied_at[static_cast<usize>(value)]; }
 std::string_view to_string(Layout value) noexcept { return k_layouts[static_cast<usize>(value)]; }
 std::string_view to_string(EntityArrays value) noexcept { return k_entity_arrays[static_cast<usize>(value)]; }
 std::string_view to_string(RepeatedLiterals value) noexcept { return k_repeated_literals[static_cast<usize>(value)]; }
@@ -56,9 +452,13 @@ std::optional<GoalDerivation> parse_goal_derivation(std::string_view text) noexc
 {
     return parse<GoalDerivation>(k_derivations, text);
 }
-std::optional<TargetSource> parse_target_source(std::string_view text) noexcept
+std::optional<GoalNodeIn> parse_goal_node_in(std::string_view text) noexcept
 {
-    return parse<TargetSource>(k_sources, text);
+    return parse<GoalNodeIn>(k_goal_node_in, text);
+}
+std::optional<UnsatisfiedAt> parse_unsatisfied_at(std::string_view text) noexcept
+{
+    return parse<UnsatisfiedAt>(k_unsatisfied_at, text);
 }
 std::optional<Layout> parse_layout(std::string_view text) noexcept { return parse<Layout>(k_layouts, text); }
 std::optional<EntityArrays> parse_entity_arrays(std::string_view text) noexcept
@@ -107,21 +507,22 @@ FlatOptions normalized(const FlatOptions& options)
     const bool horizon = out.horizon.mode != HorizonMode::None;
     if (out.max_goal_level > 3)
         invalid("max_goal_level must be in [0, 3], got " + std::to_string(out.max_goal_level));
-    if (out.targets.contains(TargetSource::Subgoal) && out.max_goal_level == 0)
-        invalid("subgoal targets need max_goal_level >= 1");
     if (out.max_goal_level == 0)
         out.repeated_literals = k_default_repeated_literals;
     const bool added = out.goal_derivations.contains(GoalDerivation::AddedSatisfied) ||
                        out.goal_derivations.contains(GoalDerivation::AddedUnsatisfied);
     if (added && out.horizon.mode != HorizonMode::Delta)
         invalid("the goal derivations added_satisfied and added_unsatisfied need the delta horizon mode");
-    if (out.targets.contains(TargetSource::Action) && !out.include_actions)
-        invalid("action targets need the action relations (include_actions)");
-    if ((out.targets.contains(TargetSource::Goal) || out.targets.contains(TargetSource::Subgoal)) &&
-        !out.goal_derivations.contains(GoalDerivation::Plain))
-        invalid("goal and subgoal targets need the plain goal derivation: only its relations carry the target slot");
-    if (!out.history && out.targets.contains(TargetSource::History))
-        invalid("history targets need history");
+    if (horizon && out.nodes)
+        invalid("nodes: a horizon has the nodes of its objects and its states: write nodes=None");
+    if (horizon && !out.targets.empty())
+        invalid("targets: the targets of a horizon are its state nodes: write targets=()");
+    if (horizon)
+        out.goal_node_in = GoalNodeIn::Every;
+    else
+        resolve_nodes(out);
+    if (out.horizon.mode != HorizonMode::Full || !out.goal_derivations.contains(GoalDerivation::Unsatisfied))
+        out.horizon.unsatisfied_at = UnsatisfiedAt::Root;
     if (!out.history && out.history_max_steps)
         invalid("history_max_steps needs history");
     if (!out.history && out.history_actions)
@@ -132,8 +533,6 @@ FlatOptions normalized(const FlatOptions& options)
         invalid("history_max_steps must be at least 1 (nullopt: all steps)");
     if (out.history && horizon)
         invalid("history cannot be combined with a horizon mode");
-    if (horizon && !out.targets.empty())
-        invalid("target sources cannot be combined with a horizon mode: the state nodes of a horizon are its targets");
     if (horizon && out.statics == Statics::Shared)
         invalid("statics='shared' cannot be combined with a horizon mode: the static tuples of a horizon graph are "
                 "anchored by its root's state node, so they are not those of the instance");

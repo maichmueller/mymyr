@@ -360,7 +360,7 @@ def test_state_rows_from_plans_encode_with_their_labels():
     assert np.all(ds.labels["schema"][goal_rows] == -1) and np.all(ds.labels["binding"][goal_rows] == -1)
     assert ds.labels["action"].tolist() == [v for pr in replays for v in [*pr.index.tolist(), *[-1] * pr.goal_state]]
 
-    encoder = encoding.FlatRelationEncoder(table, target_sources=("action",))
+    encoder = encoding.FlatRelationEncoder(table, targets=("action",))
     collate = datasets.EncodingCollate(encoder, actions=True)
     picked = np.flatnonzero(ds.labels["action"] >= 0)
     # the row after a step is its successor, except after the last step of a plan without its goal state
@@ -442,7 +442,7 @@ def test_device_plan_rows_encode_without_a_host_copy(monkeypatch):
     ds = datasets.StateRows.from_plans(replays, device="cuda:0")
     assert ds.rows.is_cuda and all(v.is_cuda for v in ds.labels.values()) and ds.task_ids.is_cuda
     assert np.array_equal(ds.rows.cpu().numpy().view(np.uint64), host.rows)
-    encoder = encoding.FlatRelationEncoder(task, target_sources=("action",))
+    encoder = encoding.FlatRelationEncoder(task, targets=("action",))
     expected = datasets.EncodingCollate(encoder)(host.take([4, 0, 7]))
     with monkeypatch.context() as patch:
         def no_host(*args, **kwargs):

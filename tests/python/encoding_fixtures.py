@@ -32,6 +32,10 @@ nest tuples ``{"t": [...]}``, lists ``{"l": [...]}``, dicts ``{"d": {...}}`` and
 the pickle of a task holds its texts, not its path. A pickle is compared by the object tree it describes (each call
 of a global as ``{"call": "module.name", "args": [...]}``), which does not depend on how an interpreter memoizes equal
 strings; its stored bytes are an input, and checking loads them and encodes with the encoder they give.
+
+The cases have undivided goals (``goal_derivations=("plain", "satisfied")`` unless a case says otherwise), and the
+stored options, records and pickles are of the options form 1, which names the targets ``target_sources``: what a build
+writes is compared in that form (``in_form_1``).
 """
 
 import argparse
@@ -49,6 +53,7 @@ import traceback
 from pathlib import Path
 
 import numpy as np
+from encoding_options import UNDIVIDED
 
 ROOT = Path(__file__).resolve().parents[2]
 DIRECTORY = ROOT / "tests/data/encoding-fixtures"
@@ -422,6 +427,22 @@ def record_batch(rec, key, encoder, batch, *, names=True, arrays=None):
         rec.out(f"{key}/describe/{g}/text", str(description))
 
 
+def in_form_1(options, *, stored):
+    """The options of a schema whose goals have no parts, by the names of the options form 1; `stored`: as a record or a
+    pickle of that form holds them, without the history actions and order that are off."""
+    assert options["goal_node_in"] == ("plain" if {"goal", "subgoal"} & set(options["targets"]) else "every")
+    out = {}
+    for name, value in options.items():
+        if name in ("nodes", "targets", "goal_node_in", "unsatisfied_at"):
+            continue
+        if stored and name in ("history_actions", "history_order") and not value:
+            continue
+        out[name] = value
+        if name == "include_actions":
+            out["target_sources"] = options["targets"]
+    return out
+
+
 SCHEMA_PROPERTIES = (
     "version", "num_relations", "schema_fingerprint", "relation_names", "relation_arities", "relation_logical_arities",
     "relation_lanes", "relation_signs", "relation_levels", "relation_derivations", "relation_predicates",
@@ -437,8 +458,12 @@ def record_schema(rec, key, encoder):
 
     schema = encoder.schema
     for name in SCHEMA_PROPERTIES:
-        rec.out(f"{key}/{name}", _plain(getattr(schema, name)))
-    rec.out(f"{key}/record", json.dumps(encoding.schema_to_dict(schema)))
+        value = getattr(schema, name)
+        rec.out(f"{key}/{name}", _plain(in_form_1(value, stored=False) if name == "options" else value))
+    record = encoding.schema_to_dict(schema)
+    if "options" in record:
+        record["options"] = in_form_1(record["options"], stored=True)
+    rec.out(f"{key}/record", json.dumps(record))
     rec.out(f"{key}/table_fingerprint", encoder.table_fingerprint)
     rec.out(f"{key}/encoder_fingerprint", encoder.schema_fingerprint)
 
@@ -471,7 +496,11 @@ def record_pickle(rec, key, encoder, encode):
     encodes as the original does (`encode(encoder)` gives a batch), and whether the stored pickle bytes load as an
     encoder that encodes the same."""
     data = pickle.dumps(encoder, protocol=PICKLE_PROTOCOL)
-    rec.out(f"{key}/tree", pickle_tree(data))
+    tree = pickle_tree(data)
+    options = tree["args"][2]  # of _restore_flat_encoder(name, table, options, fingerprint)
+    if "targets" in options:
+        tree["args"][2] = in_form_1(options, stored=True)
+    rec.out(f"{key}/tree", tree)
     expected = digest(batch_arrays(encode(encoder)))
     loaded = pickle.loads(data)
     rec.out(f"{key}/loaded_fingerprint", loaded.schema_fingerprint)
@@ -520,7 +549,7 @@ def register(group, name, function, *, frontend=False):
 def encoder_of(source, **options):
     from mymyr import encoding
 
-    return encoding.FlatRelationEncoder(source, **options)
+    return encoding.FlatRelationEncoder(source, **{"goal_derivations": UNDIVIDED["goal_derivations"], **options})
 
 
 def standard(rec, encoder, source, rows, *, task_ids=None, bounds=True, pickles=True, **inputs):
@@ -556,8 +585,8 @@ OPTION_CASES = {
     "default": {},
     "no-static-no-derived-omit": {"include_static": False, "include_derived": False, "nullary": "omit"},
     "goal-derivations-targets": {"goal_derivations": ("plain", "satisfied", "unsatisfied"),
-                                 "target_sources": ("goal",)},
-    "predicate-virtual-nodes": {"predicate_virtual_nodes": True, "target_sources": ("goal",)},
+                                 "targets": ("goal",), "goal_node_in": "plain"},
+    "predicate-virtual-nodes": {"predicate_virtual_nodes": True, "targets": ("goal",), **UNDIVIDED},
     "nullary-arity0": {"nullary": "arity0", "goal_derivations": ("plain",)},
     "no-counts-auto-entities": {"emit_counts": False, "entity_arrays": "auto", "goal_derivations": ()},
     "no-actions": {"include_actions": False, "goal_derivations": ()},
@@ -594,7 +623,7 @@ def layouts_case(rec, layout, index_dtype):
     from mymyr import encoding, rl
 
     source = task("blocks__probBLOCKS-8-0")
-    options = dict(layout=layout, index_dtype=index_dtype, target_sources=("goal", "action", "history"),
+    options = dict(layout=layout, index_dtype=index_dtype, targets=("goal", "action", "history"), **UNDIVIDED,
                    history=True, history_actions=True, history_order=True)
     encoder = encoder_of(source, **options)
     rows, steps = rec.input("walk", lambda: history_walk(source, seed=5, steps=(4, 0, 2), with_actions=True))
@@ -622,7 +651,8 @@ def derived_case(rec):
     expansion = rl.expand(rl.as_table(source), states, derived=True)
     rows = np.ascontiguousarray(np.asarray(expansion.succ)[:6])
     derived = np.ascontiguousarray(np.asarray(expansion.derived)[:6])
-    encoder = encoder_of(source, goal_derivations=("plain", "satisfied", "unsatisfied"), target_sources=("goal",))
+    encoder = encoder_of(source, goal_derivations=("plain", "satisfied", "unsatisfied"), targets=("goal",),
+                         goal_node_in="plain")
     standard(rec, encoder, source, rows)
     record_encode(rec, "supplied", encoder, lambda: encoder.encode(rows, derived=derived))
     for label, value in (("none", False), ("domain", "domain")):
@@ -645,7 +675,8 @@ def goals_case(rec):
     from mymyr import encoding
 
     source = task("blocks__probBLOCKS-8-0")
-    encoder = encoder_of(source, goal_derivations=("plain", "satisfied", "unsatisfied"), target_sources=("goal",))
+    encoder = encoder_of(source, goal_derivations=("plain", "satisfied", "unsatisfied"), targets=("goal",),
+                         goal_node_in="plain")
     rows = walk_rows(rec, "rows", source, 3, seed=21)
     goals = rec.input("goal_literals", lambda: _goal_literals(source, random.Random(21), 3, 3))
     decided = rec.input("goals", lambda: encoding.goal_masks(encoder, goals), rebuilt=True)
@@ -662,7 +693,8 @@ def derived_goals_case(rec):
     from mymyr import encoding
 
     source = task("philosophers__p03-phil4")
-    encoder = encoder_of(source, goal_derivations=("plain", "satisfied", "unsatisfied"), target_sources=("goal",))
+    encoder = encoder_of(source, goal_derivations=("plain", "satisfied", "unsatisfied"), targets=("goal",),
+                         goal_node_in="plain")
     rows = walk_rows(rec, "rows", source, 3, seed=22)
     goals = rec.input("goal_literals", lambda: _goal_literals(source, random.Random(22), 3, 2))
     masks = rec.input("goals", lambda: encoding.goal_masks(encoder, goals), rebuilt=True)
@@ -680,7 +712,7 @@ def subgoals_case(rec):
                        lambda: [_goal_literals(source, random.Random(31 + r), 2, 2) for r in range(3)])
     for placement in ("every", "lowest", "highest"):
         encoder = encoder_of(source, max_goal_level=2, repeated_literals=placement,
-                             target_sources=("goal", "subgoal"), goal_derivations=("plain", "satisfied"))
+                             targets=("goal", "subgoal"), **UNDIVIDED)
         masks = rec.input(f"subgoals/{placement}", lambda: encoding.subgoal_masks(encoder, layers), rebuilt=True)
         record_schema(rec, f"{placement}/schema", encoder)
         record_encode(rec, f"{placement}/exact", encoder, lambda: encoder.encode(rows, subgoals=masks))
@@ -702,7 +734,7 @@ def history_forms_case(rec):
 
     source = task("blocks__probBLOCKS-8-0")
     rows, steps = rec.input("walk", lambda: history_walk(source, seed=41, steps=(3, 1, 4, 0), with_actions=True))
-    plain = history_encoder(source, target_sources=("history",))
+    plain = history_encoder(source, targets=("history",))
     literal_steps = [[step[:2] for step in row] for row in steps]
     four = rec.input("history4", lambda: encoding.history_masks(plain, literal_steps), rebuilt=True)
     pos, neg, dt, count = four
@@ -716,7 +748,7 @@ def history_forms_case(rec):
                   lambda: plain.encode(rows[keep], history=(pos[keep], neg[keep], dt[keep], full[keep])))
     record_encode(rec, "four_none_count", plain, lambda: plain.encode(rows, history=(pos, neg, dt, None)))
     record_encode(rec, "six_without_derived", plain, lambda: plain.encode(rows, history=(*four, None, None)))
-    acting = history_encoder(source, history_actions=True, target_sources=("history",))
+    acting = history_encoder(source, history_actions=True, targets=("history",))
     eight = rec.input("history8", lambda: encoding.history_masks(acting, steps), rebuilt=True)
     record_schema(rec, "acting/schema", acting)
     record_encode(rec, "eight", acting, lambda: acting.encode(rows, history=eight))
@@ -734,7 +766,7 @@ def history_derived_case(rec):
 
     source = task("philosophers__p03-phil4")
     rows, steps = rec.input("walk", lambda: history_walk(source, seed=42, steps=(2, 3, 0), with_actions=False))
-    encoder = history_encoder(source, target_sources=("history",))
+    encoder = history_encoder(source, targets=("history",))
     six = rec.input("history6", lambda: encoding.history_masks(encoder, steps), rebuilt=True)
     standard(rec, encoder, source, rows, history=six)
 
@@ -749,7 +781,7 @@ def history_max_steps_case(rec):
     rows, steps = rec.input("walk", lambda: history_walk(source, seed=43, steps=(0, 1, 2, 3, 5), with_actions=True))
     for limit in (1, 2, 4):
         encoder = history_encoder(source, history_max_steps=limit, history_actions=True, history_order=True,
-                                  target_sources=("history",))
+                                  targets=("history",))
         history = rec.input(f"history/{limit}", lambda: encoding.history_masks(encoder, steps), rebuilt=True)
         record_schema(rec, f"{limit}/schema", encoder)
         record_encode(rec, f"{limit}/exact", encoder, lambda: encoder.encode(rows, history=history))
@@ -767,7 +799,7 @@ def history_order_case(rec):
                        lambda: [_goal_literals(source, random.Random(44 + r), 1, 2) for r in range(2)])
     choices = (("none", ()), ("history", ("history",)), ("subgoal-history", ("goal", "subgoal", "history")))
     for label, targets in choices:
-        encoder = history_encoder(source, history_order=True, max_goal_level=1, target_sources=targets)
+        encoder = history_encoder(source, history_order=True, max_goal_level=1, targets=targets, goal_node_in="plain")
         history = rec.input(f"history/{label}", lambda: encoding.history_masks(encoder, steps), rebuilt=True)
         subgoals = rec.input(f"subgoals/{label}", lambda: encoding.subgoal_masks(encoder, layers), rebuilt=True)
         record_schema(rec, f"{label}/schema", encoder)
@@ -795,7 +827,7 @@ def lights_case(rec, nullary):
 
     source = task("lights")
     encoder = history_encoder(source, history_actions=True, history_order=True, nullary=nullary,
-                              target_sources=("goal", "history"), include_actions=True, equality=True)
+                              targets=("goal", "history"), **UNDIVIDED, include_actions=True, equality=True)
     steps = rec.input("steps", lambda: lights_steps(rl.as_table(source)))
     rows = rec.input("rows", lambda: rows_of([source], [walk_states(source, 3, seed=51)])[0])
     history = rec.input("history", lambda: encoding.history_masks(encoder, as_steps(steps)), rebuilt=True)
@@ -823,7 +855,7 @@ def history_lengths_case(rec):
     source = task("blocks__probBLOCKS-8-0")
     rows = walk_rows(rec, "rows", source, 3, seed=45)
     from mymyr import rl
-    encoder = history_encoder(source, history_actions=True, history_order=True, target_sources=("history",))
+    encoder = history_encoder(source, history_actions=True, history_order=True, targets=("history",))
     width = encoder.table.label_width
     pair = list(rl.as_table(source).schema_arities).index(2)  # a schema of two parameters
     record_encode(rec, "H0", encoder, lambda: encoder.encode(rows, history=empty_history(rows, width, 0)))
@@ -865,7 +897,7 @@ def capacity_case(rec):
     from mymyr import encoding
 
     source = task("blocks__probBLOCKS-8-0")
-    encoder = history_encoder(source, target_sources=("goal", "history"))
+    encoder = history_encoder(source, targets=("goal", "history"), **UNDIVIDED)
     rows, steps = rec.input("walk", lambda: history_walk(source, seed=61, steps=(2, 3, 1), with_actions=False))
     history = rec.input("history", lambda: encoding.history_masks(encoder, steps), rebuilt=True)
     exact = encoder.encode(rows, history=history)
@@ -887,7 +919,7 @@ def capacity_case(rec):
 def no_graphs_case(rec):
     """A call of zero rows, exact and with capacities, with and without history."""
     source = task("gripper__prob05")
-    encoder = history_encoder(source, history_actions=True, target_sources=("history",))
+    encoder = history_encoder(source, history_actions=True, targets=("history",))
     rows = np.zeros((0, encoder.table.words), np.uint64)
     history = empty_history(rows, encoder.table.label_width, 2)
     record_encode(rec, "exact", encoder, lambda: encoder.encode(rows))
@@ -920,7 +952,7 @@ def two_instances_case(rec):
 
     tasks = [task("pddl-blocks-smedium"), task("pddl-blocks-probBLOCKS-8-0")]
     table = rl.TaskTable(tasks)
-    encoder = history_encoder(table, target_sources=("goal", "history"), history_order=True)
+    encoder = history_encoder(table, targets=("goal", "history"), **UNDIVIDED, history_order=True)
     rows, ids = rec.input("rows", lambda: rows_of(tasks, [walk_states(t, 2, seed=81 + i) for i, t in enumerate(tasks)],
                                                   table.words))
     order = np.array([0, 2, 1, 3])
@@ -956,7 +988,7 @@ def streams_case(rec):
     from mymyr import encoding
 
     source = task("blocks__probBLOCKS-8-0")
-    encoder = history_encoder(source, history_actions=True, history_order=True, target_sources=("history",))
+    encoder = history_encoder(source, history_actions=True, history_order=True, targets=("history",))
     rows, steps = rec.input("walk", lambda: history_walk(source, seed=101, steps=(2, 0, 3, 1), with_actions=True))
     parts = [rec.input(f"history/{a}-{b}", lambda: encoding.history_masks(encoder, steps[a:b]), rebuilt=True)
              for a, b in ((0, 2), (2, 4), (0, 3), (3, 4))]
@@ -992,7 +1024,7 @@ def collate_case(rec):
     rows, steps = rec.input("walk", lambda: history_walk(source, seed=111, steps=(1, 3, 0, 2, 2), with_actions=True))
     for layout in ("graph", "relation"):
         encoder = history_encoder(source, layout=layout, history_actions=True, history_order=True,
-                                  target_sources=("goal", "history"))
+                                  targets=("goal", "history"), **UNDIVIDED)
         history = rec.input(f"history/{layout}", lambda: encoding.history_masks(encoder, steps), rebuilt=True)
         cut = lambda a, b: tuple(None if x is None else x[a:b] for x in history)
         batches = [encoder.encode(rows[a:b], history=cut(a, b)) for a, b in ((0, 2), (2, 2), (2, 5))]
@@ -1086,7 +1118,7 @@ def device_eager_case(rec):
     a call of no rows, and the status of each failure (a capacity too small, an action on a padding step, a task id
     out of range): every array zero, the status word set."""
     source = task("blocks__probBLOCKS-8-0")
-    options = dict(history_actions=True, history_order=True, target_sources=("goal", "history"))
+    options = dict(history_actions=True, history_order=True, targets=("goal", "history"), **UNDIVIDED)
     encoder = history_encoder(source, **options)
     rows, history, caps = acting_inputs(rec, source, encoder, seed=301, steps=(3, 0, 2, 4))
     d_rows, d_history = on_device(rows), on_device(history)
@@ -1131,7 +1163,8 @@ def device_derived_case(rec):
     expansion = rl.expand(rl.as_table(source), states, derived=True)
     rows = np.ascontiguousarray(np.asarray(expansion.succ)[:6])
     derived = np.ascontiguousarray(np.asarray(expansion.derived)[:6])
-    encoder = encoder_of(source, goal_derivations=("plain", "satisfied", "unsatisfied"), target_sources=("goal",))
+    encoder = encoder_of(source, goal_derivations=("plain", "satisfied", "unsatisfied"), targets=("goal",),
+                         goal_node_in="plain")
     caps = capacities_of(encoder.encode(rows), 2)
     device_encode(rec, "evaluated", encoder, lambda: encoder.encode(on_device(rows), capacities=caps))
     device_encode(rec, "supplied", encoder,
@@ -1145,7 +1178,8 @@ def device_replay_case(rec):
     import torch
 
     source = task("blocks__probBLOCKS-8-0")
-    encoder = history_encoder(source, history_actions=True, history_order=True, target_sources=("goal", "history"))
+    encoder = history_encoder(source, history_actions=True, history_order=True, targets=("goal", "history"),
+                              **UNDIVIDED)
     rows, history, caps = acting_inputs(rec, source, encoder, seed=311, steps=(2, 4, 1, 3))
     d_rows, d_history = on_device(rows), on_device(history)
     stream = torch.cuda.Stream()
@@ -1195,7 +1229,7 @@ def device_ring_case(rec):
     import torch
 
     source = task("blocks__probBLOCKS-8-0")
-    encoder = history_encoder(source, history_actions=True, history_order=True, target_sources=("history",))
+    encoder = history_encoder(source, history_actions=True, history_order=True, targets=("history",))
     rows, history, caps = acting_inputs(rec, source, encoder, seed=321, steps=(3, 1, 0, 2))
     steps = history[2].shape[1]
     caps = dict(caps, graphs=6)
@@ -1238,7 +1272,8 @@ def device_collate_case(rec):
     from mymyr import encoding
 
     source = task("blocks__probBLOCKS-8-0")
-    encoder = history_encoder(source, history_actions=True, history_order=True, target_sources=("goal", "history"))
+    encoder = history_encoder(source, history_actions=True, history_order=True, targets=("goal", "history"),
+                              **UNDIVIDED)
     rows, history, caps = acting_inputs(rec, source, encoder, seed=331, steps=(1, 3, 0, 2, 2))
     d_rows, d_history = on_device(rows), on_device(history)
     pieces = ((0, 2), (2, 2), (2, 5))
@@ -1308,7 +1343,8 @@ def jax_case(rec, platform):
 
     device = jax_device(platform)
     source = task("blocks__probBLOCKS-8-0")
-    encoder = history_encoder(source, history_actions=True, history_order=True, target_sources=("goal", "history"))
+    encoder = history_encoder(source, history_actions=True, history_order=True, targets=("goal", "history"),
+                              **UNDIVIDED)
     rows, history, caps = acting_inputs(rec, source, encoder, seed=401, steps=(3, 0, 2, 4))
     j_rows, j_history = to_jax(rows, device), to_jax(history, device)
     four = j_history[:4]
