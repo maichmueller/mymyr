@@ -788,6 +788,44 @@ def test_a_loss_over_a_scanned_rollout_has_the_gradient_of_its_observations(grip
     np.testing.assert_allclose(grad, jax.jit(jax.grad(replayed))(weight, observed, slots), rtol=1e-5, atol=1e-6)
 
 
+@pytest.mark.parametrize("dev", devices())
+def test_a_search_with_a_prior_over_the_observed_actions(gripper, dev):
+    """mctx's prior scores the action targets of a node's observation: the same search as with the scores of the
+    actions' labels from an expansion."""
+    mctx = pytest.importorskip("mctx")
+    encoder = encoding.FlatRelationEncoder(gripper, target_sources=("action",))
+    slots, key = 12, jax.random.key(0)
+    weight = jnp.asarray(np.linspace(-1, 1, len(gripper.schema_names)), jnp.float32)
+    plain = rj.Env(gripper, device=dev, autoreset=False)
+    env = rj.Env(gripper, device=dev, autoreset=False, observation=encoder, obs_capacities=OBS_CAPS, obs_actions=True)
+    value = rj.goal_count_value(gripper)
+
+    def observed(params, obs):
+        row = encoding.action_rows(obs.encoding, obs.actions)
+        score = jnp.where(row >= 0, params[obs.actions.schema[jnp.maximum(row, 0)]], 0)
+        first = obs.encoding.target_offsets[:-1, None]
+        target = encoding.target_of_action(obs.encoding, jnp.broadcast_to(jnp.arange(slots), (first.shape[0], slots)))
+        return jnp.where(target >= 0, score[first + jnp.maximum(target, 0)], -1e9)
+
+    def expanded(params, obs):
+        rows = plain.expand(obs.state, slots, obs.task_id, capacity=200)
+        return jnp.where(rows.mask, params[rows.schema], -1e9)
+
+    def search(env, prior):
+        state, _ = env.reset(None, jnp.arange(6, dtype=jnp.int32) % 3)
+        recurrent = rj.mctx_recurrent_fn(env, value, prior, num_actions=slots)
+
+        def run(state):
+            root, invalid = rj.mctx_root(env, state, value, weight, prior, num_actions=slots)
+            return mctx.muzero_policy(weight, key, root, recurrent, num_simulations=8, invalid_actions=invalid)
+
+        out = jax.jit(run)(state)
+        return np.asarray(out.action), np.asarray(out.action_weights), np.asarray(out.search_tree.children_prior_logits)
+
+    for a, b in zip(search(env, observed), search(plain, expanded), strict=True):
+        np.testing.assert_array_equal(a, b)
+
+
 def test_cpu_and_cuda_observed_actions_are_equal(gripper):
     if "cuda" not in devices():
         pytest.skip("no visible CUDA device for JAX")
