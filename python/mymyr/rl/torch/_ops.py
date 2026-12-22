@@ -34,8 +34,8 @@ per-env counters, as uint32 bits).
   device's general path), tagged ``cudagraph_unsafe``.
 - ``mymyr::random_actions(env, draws, count, first_env, max_actions)``: the random policy's next choices [N] int64
   (the counter-based RNG at the draw counters; no step).
-- ``mymyr::expand(table, states, task_ids, k, witness_pruning)``: the padded expansion [N, k] with the same fields as expand_flat.
-- ``mymyr::expand_flat(table, states, task_ids, capacity, witness_pruning)``: the flat expansion (succ, parent, schema, binding, goal, offsets,
+- ``mymyr::expand(table, states, task_ids, k, witness_pruning, canonical_order)``: the padded expansion [N, k] with the same fields as expand_flat.
+- ``mymyr::expand_flat(table, states, task_ids, capacity, witness_pruning, canonical_order)``: the flat expansion (succ, parent, schema, binding, goal, offsets,
   derived, succ_hash, noop, index, status). ``capacity=None`` sizes the outputs by the data: the row count M is an unbacked symbolic
   size under ``torch.compile``; a capacity gives static shapes (rows past it are dropped, rows past the total are
   padding: succ 0, parent / schema / binding -1, goal False; offsets keep the true counts).
@@ -781,13 +781,14 @@ def _expansion_outputs(t: Any, states: Tensor, capacity: Any, derived: bool, row
 def expand_flat(
     table: int, states: Tensor, task_ids: Optional[Tensor], capacity: Optional[int] = None,
     witness_pruning: bool = False, derived: bool = False, rows: bool = True,
-    hashes: bool = False, noops: bool = False, drop_noops: bool = False,
+    hashes: bool = False, noops: bool = False, drop_noops: bool = False, canonical_order: bool = True,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
     """Flat CSR expansion: succ, parent, schema, binding, goal, offsets, derived, succ_hash, noop, index, status.
 
     Absent fields are empty tensors. Capacity bounds the count before dropping; status bit 0 reports overflow,
     bit 1 invalid input or insufficient row width. A CUDA capacity call has no host wait and captures after warm-up.
-    Label-only calls (rows=False) build requested digests without storing successor rows.
+    Label-only calls (rows=False) build requested digests without storing successor rows. ``canonical_order`` and
+    ``witness_pruning`` are ``rl.expand``'s; pass an environment's own to list its successors by action index.
     """
     t = lookup(table)
     if derived and not rows:
@@ -796,12 +797,13 @@ def expand_flat(
     if dynamic_labels:
         offsets = states.new_empty(states.shape[0] + 1, dtype=torch.int32)
         counted = mymyr.rl.expand_into(t, states, task_ids, offsets=offsets,
-                                      witness_pruning=witness_pruning, stream=_stream(states))
+                                      witness_pruning=witness_pruning, canonical_order=canonical_order,
+                                      stream=_stream(states))
         capacity = counted["generated"]
     if capacity is None:
         x = mymyr.rl.expand(t, states, task_ids, words=states.shape[1] - t.numeric_words, goal=rows,
                             derived=derived, hashes=hashes, noops=noops, drop_noops=drop_noops,
-                            witness_pruning=witness_pruning, stream=_stream(states))
+                            witness_pruning=witness_pruning, canonical_order=canonical_order, stream=_stream(states))
         empty = states.new_empty(0)
         return (x.succ if rows else states.new_empty((0, 0)), x.parent, x.schema, x.binding,
                 x.goal if rows else empty.bool(), x.offsets, x.derived if derived else states.new_empty((0, 0)),
@@ -814,7 +816,8 @@ def expand_flat(
         goal=goal if rows else None, offsets=offsets, derived=der if derived else None,
         succ_hash=digest if hashes else None, noop=noop if noops or drop_noops else None,
         index=index if drop_noops else None, drop_noops=drop_noops,
-        status=status if states.is_cuda and not dynamic_labels else None, stream=_stream(states), witness_pruning=witness_pruning,
+        status=status if states.is_cuda and not dynamic_labels else None, stream=_stream(states),
+        witness_pruning=witness_pruning, canonical_order=canonical_order,
     )
     if not states.is_cuda or dynamic_labels:
         status.fill_(int(result["overflow"]) | (2 if result["words_needed"] > states.shape[1] - t.numeric_words else 0))
@@ -833,7 +836,7 @@ def expand_flat(
 
 @expand_flat.register_fake
 def _(table, states, task_ids, capacity=None, witness_pruning=False, derived=False, rows=True,
-      hashes=False, noops=False, drop_noops=False):
+      hashes=False, noops=False, drop_noops=False, canonical_order=True):
     m = torch.library.get_ctx().new_dynamic_size() if capacity is None else capacity
     return _expansion_outputs(lookup(table), states, m, derived, rows, hashes, noops, drop_noops)
 
@@ -864,7 +867,7 @@ def _pad_expansion(flat: tuple[Tensor, ...], states: Tensor, k: int, rows: bool,
 def expand(
     table: int, states: Tensor, task_ids: Optional[Tensor], k: int, witness_pruning: bool = False,
     derived: bool = False, rows: bool = True, hashes: bool = False, noops: bool = False,
-    drop_noops: bool = False, capacity: Optional[int] = None,
+    drop_noops: bool = False, capacity: Optional[int] = None, canonical_order: bool = True,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
     """Padded [N, k] expansion with the same eleven fields as expand_flat; offsets remain CSR counts.
 
@@ -873,13 +876,14 @@ def expand(
     """
     if k <= 0:
         raise ValueError("mymyr: expand needs k > 0")
-    flat = expand_flat(table, states, task_ids, capacity, witness_pruning, derived, rows, hashes, noops, drop_noops)
+    flat = expand_flat(table, states, task_ids, capacity, witness_pruning, derived, rows, hashes, noops, drop_noops,
+                       canonical_order)
     return _pad_expansion(flat, states, k, rows, derived, hashes, noops, drop_noops)
 
 
 @expand.register_fake
 def _(table, states, task_ids, k, witness_pruning=False, derived=False, rows=True,
-      hashes=False, noops=False, drop_noops=False, capacity=None):
+      hashes=False, noops=False, drop_noops=False, capacity=None, canonical_order=True):
     n, rw = states.shape
     t = lookup(table)
     return (
@@ -903,7 +907,7 @@ def _(table, states, task_ids, k, witness_pruning=False, derived=False, rows=Tru
 @_op("mymyr::bounded_actions", mutates_args=())
 def bounded_actions(
     encoder: int, states: Tensor, task_ids: Optional[Tensor], entities: int, successors: Optional[int] = None,
-    drop_noops: bool = False,
+    drop_noops: bool = False, witness_pruning: bool = False,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
     """The expansion rows that the action entities of an encoding of ``states`` [N, W] (device rows) by the
     :func:`register`-ed ``FlatRelationEncoder`` ``encoder`` stand for, labels only: ``labels`` int32 [2, M] (parent
@@ -915,18 +919,19 @@ def bounded_actions(
     ``expand_flat``'s padding, so that the rows past them index nothing out of range). ``successors`` bounds
     the successors before ``drop_noops`` drops the no-op rows (default: the rows of the arrays). Status bit 0 reports
     more successors than that or more kept rows than the arrays have, bit 1 an invalid row; pass the arrays and the
-    status to ``encode_flat`` (``action_*``), whose batch then reports the overflow. Nothing waits for the device and
+    status to ``encode_flat`` (``action_*``), whose batch then reports the overflow. ``witness_pruning`` is
+    ``rl.expand``'s: an environment's own makes the rows its actions. Nothing waits for the device and
     the op allocates only its outputs and scratch that a captured call keeps, so it captures into CUDA graphs (warm it
     on the capture stream first)."""
     from mymyr.encoding._device_actions import bounded_actions as bounded
 
     x = bounded(lookup(encoder), states, task_ids, entities, successors=successors, hashes=True, noops=True,
-                drop_noops=drop_noops)
+                drop_noops=drop_noops, witness_pruning=witness_pruning)
     return x.labels, x.binding, x.offsets, x.succ_hash, x.noop, x.status
 
 
 @bounded_actions.register_fake
-def _(encoder, states, task_ids, entities, successors=None, drop_noops=False):
+def _(encoder, states, task_ids, entities, successors=None, drop_noops=False, witness_pruning=False):
     from mymyr.encoding._device_actions import action_capacity, table_of
 
     enc = lookup(encoder)

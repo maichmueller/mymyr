@@ -2321,17 +2321,19 @@ void bind_cuda(nb::module_& parent)
         "`stream`: status bits instead of errors on the device; the host functions (waiting, raising) for tables the "
         "kernels do not run.");
     m.def("_check_async_expansion",
-          [](TableArg table, u64 rows, int device, std::intptr_t stream)
+          [](TableArg table, u64 rows, int device, std::intptr_t stream, bool witness)
           {
               const SuiteRef ref = suite_of(table);
               PyContextPtr c = table_context(ref, nb::none(), device);
               const auto s = cuda_stream(stream);
+              rl::ExpandOptions options;
+              options.witness_pruning = witness;
               cudaStreamCaptureStatus capture;
               unsigned long long id = 0;
               cuda::DeviceGuard guard(device);
               cuda::check(cudaStreamGetCaptureInfo(s, &capture, &id), "cudaStreamGetCaptureInfo");
               auto check = [&](const cuda::SuiteExpander& ex) {
-                  if (const std::string why = ex.async_unsupported(rows, rl::ExpandOptions{}); !why.empty())
+                  if (const std::string why = ex.async_unsupported(rows, options); !why.empty())
                       throw std::invalid_argument("mymyr: device action expansion needs an asynchronous backend: " + why);
               };
               if (capture != cudaStreamCaptureStatusNone)
@@ -2343,7 +2345,7 @@ void bind_cuda(nb::module_& parent)
                   check(*ex.operator->());
               }
           },
-          "table"_a, "rows"_a, "device"_a, "stream"_a,
+          "table"_a, "rows"_a, "device"_a, "stream"_a, "witness_pruning"_a = false,
           "Checks that the table can expand this many rows without waiting for the device.");
 
     m.def("_expansion_workspace_guard", [](nb::capsule capsule) {

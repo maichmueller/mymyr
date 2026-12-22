@@ -237,11 +237,12 @@ def build_horizon(encoder: Any, parents: Any, task_ids: Any = None, actions: Any
     return HorizonView(nodes, no, a.offsets, src, dst, schema, binding, ids)
 
 
-def _bounded_expansion(encoder: Any, states: Any, task_ids: Any, derived: bool, capacities: Any) -> SimpleNamespace:
+def _bounded_expansion(encoder: Any, states: Any, task_ids: Any, derived: bool, capacities: Any, *,
+                       canonical_order: bool = True, witness_pruning: bool = False) -> SimpleNamespace:
     """The expansion of the parents into arrays of the entity capacity's rows, without waiting for the device: every
     successor is a node with a state entity of its own, so an encoding within the capacities has at most that many.
     Its total and offsets stay on the device; its status word (bit 0: more successors than rows, bit 1: an invalid
-    row) reaches the encoding's overflow flags."""
+    row) reaches the encoding's overflow flags. ``canonical_order`` and ``witness_pruning`` are ``rl.expand``'s."""
     import mymyr.rl as rl
     from mymyr.rl.torch._ops import _stream
 
@@ -260,7 +261,8 @@ def _bounded_expansion(encoder: Any, states: Any, task_ids: Any, derived: bool, 
         status=torch.empty(1, **int32),
     )
     rl.expand_into(encoder.table, rows, ids, succ=x.succ, parent=x.parent, schema=x.schema, binding=x.binding,
-                   derived=x.derived, offsets=x.offsets, status=x.status, stream=_stream(rows))
+                   derived=x.derived, offsets=x.offsets, status=x.status, canonical_order=canonical_order,
+                   witness_pruning=witness_pruning, stream=_stream(rows))
     d._retain(torch, keep, rows.device)
     return x
 

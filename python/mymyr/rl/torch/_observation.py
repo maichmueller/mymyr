@@ -18,14 +18,15 @@ __all__ = ["ActionRows", "SuiteObservation"]
 
 class ActionRows(NamedTuple):
     """The expansion rows that the action entities of an encoded observation stand for (``Observation.actions``,
-    ``StepResult.actions``): the successors of the N observed states, as ``mymyr.rl.expand`` lists them, labels only.
+    ``StepResult.actions``): the successors of the N observed states, as ``mymyr.rl.expand`` lists them with the
+    environment's ``witness_pruning``, labels only.
 
     The successors of state ``i`` are the rows ``[offsets[i], offsets[i + 1])``; ``mymyr.encoding.action_rows(obs,
     actions, entities)`` gives the row of an action entity. ``succ_hash[row]`` is the hash of the successor the action
     reaches (``State.hash()``, an int64 bit pattern as ``mymyr.hash_rows`` gives it), ``noop[row]`` whether that
     successor equals its state. With ``obs_drop_noops`` the no-op rows are dropped (unless every successor of the state is
-    one) and ``index[row]`` is the row's position in the state's full canonical successor order, the action an
-    environment takes (None without the drop: the position is ``row - offsets[parent[row]]``).
+    one) and ``index[row]`` is the row's position in the environment's full successor order, the action it
+    takes (None without the drop: the position is ``row - offsets[parent[row]]``).
 
     ``offsets`` has N + 1 entries (N the environments; over a suite the entries past a domain batch's graphs repeat
     its total), on the CPU and on a device alike. With ``obs_capacities`` the row arrays have, on the CPU and on a
@@ -171,9 +172,19 @@ class Observer:
                                  "table the environments run on)")
         self.encoders = encoders
         self.tables = tables
+        # what the exact expansions run on: the environments' own table, whose device context they share
+        self.sources = tables if self.suite is not None else [_source_of(table)]
         self.capacities, self.successors = _capacities(capacities, len(encoders), n)
         self.actions = bool(actions)
         self.drop_noops = bool(drop_noops)
+        self.witness = False  # witness pruning of the action rows
+        if self.actions:
+            order = env._expansion_order()  # the rows are the environment's actions
+            if not order["canonical_order"]:
+                raise ValueError("mymyr: obs_actions lists the actions in canonical order, which is not the index order "
+                                 "of environments with canonical_order=False: leave canonical_order=True, or take "
+                                 "labels (actions='label')")
+            self.witness = order["witness_pruning"]
         if self.drop_noops and not self.actions:
             raise ValueError("mymyr: obs_drop_noops needs obs_actions=True")
         if not self.actions and any(s is not None for s in self.successors):
@@ -235,7 +246,8 @@ class Observer:
                     # the expansion of a traced observation runs on the encoder's own table (one device context for
                     # every call and replay), which needs asynchronous expansion
                     for e in encoders:
-                        _cuda._check_async_expansion(table_of(e), n, self.device.index, _ops._stream(self.device))
+                        _cuda._check_async_expansion(table_of(e), n, self.device.index, _ops._stream(self.device),
+                                                     self.witness)
             if self.suite is not None and self.capacities is not None:
                 self._suite_buffers(env)
         if self.suite is not None:
@@ -305,15 +317,15 @@ class Observer:
         return self._encode_suite_split(states, task_ids, goals, inputs)
 
     def _expand(self, k: int, states: Tensor, task_ids: Tensor, caps: Optional[dict], live: Any = None) -> Any:
-        """The expansion of the rows that the observation's action entities stand for: digests and the canonical index
-        of every row, the no-op rows dropped with ``obs_drop_noops``."""
-        options = dict(hashes=True, noops=True, drop_noops=self.drop_noops)
+        """The expansion of the rows that the observation's action entities stand for: digests and the environment's
+        action index of every row, the no-op rows dropped with ``obs_drop_noops``."""
+        options = dict(hashes=True, noops=True, drop_noops=self.drop_noops, witness_pruning=self.witness)
         if self.device.type != "cuda":
-            return rl.expand(self.tables[k], states, task_ids, **options)
+            return rl.expand(self.sources[k], states, task_ids, **options)
         if caps is None:
             from mymyr.rl.torch._ops import _stream
 
-            return rl.expand(self.tables[k], states, task_ids, framework="torch", stream=_stream(states), **options)
+            return rl.expand(self.sources[k], states, task_ids, framework="torch", stream=_stream(states), **options)
         from mymyr.encoding._device_actions import bounded_actions
 
         return bounded_actions(self.encoders[k], states, task_ids, caps["entities"], successors=self.successors[k],
@@ -372,7 +384,7 @@ class Observer:
                 raise ValueError("mymyr: obs_actions with a relation definition is encoded on a device, or eagerly on "
                                  "the CPU")
             out = _ops.bounded_actions(self._call_handles[k], states, task_ids, self._call_capacities[k][0],
-                                       self.successors[k], self.drop_noops)
+                                       self.successors[k], self.drop_noops, self.witness)
             labels, binding, offsets, succ_hash, noop, status = out
             index = labels[2] if self.drop_noops else None
             rows = ActionRows(labels[0], labels[1], binding, offsets, succ_hash, noop, index, status)
@@ -392,7 +404,7 @@ class Observer:
         rows, given = None, {}
         if self.actions:
             out = _ops.bounded_actions(self.handles[k], states, task_ids, self._op_capacities[k][1],
-                                       self.successors[k], self.drop_noops)
+                                       self.successors[k], self.drop_noops, self.witness)
             labels, binding, offsets, succ_hash, noop, status = out
             parent, schema = labels[0], labels[1]
             index = labels[2] if self.drop_noops else None
@@ -578,10 +590,13 @@ def _targets_visited(batch: Any, rows: ActionRows, visited: Tensor, count: Tenso
     return _ops.target_visited(*args)
 
 
+def _source_of(table: Any) -> Any:
+    """The Task or TaskTable of environments over one domain."""
+    return table.tables[0] if isinstance(table, _rl.TaskSuite) else table
+
+
 def _table_of(table: Any) -> Any:
-    if isinstance(table, _rl.TaskSuite):
-        return table.tables[0]
-    return rl.as_table(table)
+    return rl.as_table(_source_of(table))
 
 
 def _goal_lanes(encoder: Any) -> bool:

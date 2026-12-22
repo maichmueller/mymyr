@@ -2014,7 +2014,8 @@ The expansion rows of an observation come from `torch.ops.mymyr.bounded_actions`
 registered encoder's task into arrays of fixed shape, without a host wait and without the `cudagraph_unsafe` tag:
 
 ```text
-torch.ops.mymyr.bounded_actions(encoder, states, task_ids, entities, successors=None, drop_noops=False)
+torch.ops.mymyr.bounded_actions(encoder, states, task_ids, entities, successors=None, drop_noops=False,
+                                witness_pruning=False)
     -> (labels, binding, offsets, succ_hash, noop, status)
 ```
 

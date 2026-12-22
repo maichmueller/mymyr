@@ -57,7 +57,8 @@ def action_states(encoder: Any, states: Any, ids: Any) -> Any:
 
 
 def bounded_actions(encoder: Any, states: Any, ids: Any, capacity: int, *, successors: int | None = None,
-                    live: Any = None, hashes: bool = False, noops: bool = False, drop_noops: bool = False) -> Any:
+                    live: Any = None, hashes: bool = False, noops: bool = False, drop_noops: bool = False,
+                    witness_pruning: bool = False) -> Any:
     """Expand labels into caller-sized device arrays, retaining the backend's overflow and invalid-input flags.
 
     ``capacity`` is the entity capacity of the encoding: the arrays have ``action_capacity(encoder, capacity)`` rows,
@@ -67,7 +68,8 @@ def bounded_actions(encoder: Any, states: Any, ids: Any, capacity: int, *, succe
     ``noops`` and ``drop_noops`` add ``succ_hash``, ``noop`` and ``index`` (None when absent), digested while each
     successor is built, without storing successor rows. Every array is zero past the kept rows (``offsets[N]``; with
     ``live``, the rows of the first ``live`` states). ``labels`` is the block that ``parent``, ``schema`` and
-    ``index`` are rows of (without ``live``).
+    ``index`` are rows of (without ``live``). ``witness_pruning`` is ``rl.expand``'s; the order is
+    always canonical, as an encoding needs it.
     """
     from types import SimpleNamespace
     from mymyr import rl
@@ -93,10 +95,10 @@ def bounded_actions(encoder: Any, states: Any, ids: Any, capacity: int, *, succe
     if len(table):
         from mymyr._core import _cuda
 
-        _cuda._check_async_expansion(table, states.shape[0], device.index, _stream(device))
+        _cuda._check_async_expansion(table, states.shape[0], device.index, _stream(device), witness_pruning)
         into = {name: None if getattr(x, name) is None else getattr(x, name)[:work] for name in names}
         result = rl.expand_into(table, states, ids, offsets=x.offsets, status=x.status, stream=_stream(device),
-                                drop_noops=drop_noops, **into,
+                                drop_noops=drop_noops, witness_pruning=witness_pruning, **into,
                                 row_count=None if live is None else live.clamp(0, states.shape[0]).to(torch.int32))
         x._workspace = result.get("_workspace")
         total = x.offsets[-1:] if live is None else x.offsets.gather(0, live)

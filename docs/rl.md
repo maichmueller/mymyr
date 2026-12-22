@@ -1212,10 +1212,13 @@ encoder on the CPU, with the same arrays bit for bit as `encoder.encode` of thos
   `Observation.actions` and `StepResult.actions` (`mymyr.rl.torch.ActionRows`; over a suite of several domains a tuple,
   one per domain batch; `Rollout.obs_actions` for a captured rollout): `parent`, `schema`, `binding`, `offsets`, the
   successor hash `succ_hash` (int64 bit patterns of `State.hash()`) and `noop` of every row, `index` and the device
-  `status`. `encoding.action_rows(obs, actions, entities)` gives the row of a chosen entity, so a policy reads the
+  `status`. The rows are the environment's actions: `witness_pruning=True` applies to them as to `step`, so an action
+  entity's `entity_ref` is always the index that `step` takes. An encoding lists actions in canonical order, so
+  `obs_actions=True` refuses `canonical_order=False`, whose indices are in another order. In label mode the rows are
+  every applicable binding, whatever the two options. `encoding.action_rows(obs, actions, entities)` gives the row of a chosen entity, so a policy reads the
   label (Label mode) or the hash of the state an action reaches without a second expansion. `obs_drop_noops=True`
   leaves out the actions whose successor equals the state, unless every successor of the state is one: their entities
-  are absent, `actions.index` is each kept row's canonical successor index, and `encoding.action_indices` of an entity
+  are absent, `actions.index` is each kept row's index in the full successor order, and `encoding.action_indices` of an entity
   is still the action that `step` takes. It costs one compaction pass of the label-only expansion and captures like
   it; under `torch.compile` the observation is traced as `mymyr::bounded_actions` followed by `mymyr::encode_flat`
   with those rows, neither tagged `cudagraph_unsafe`, so `mode="reduce-overhead"` keeps the step in CUDA graphs.

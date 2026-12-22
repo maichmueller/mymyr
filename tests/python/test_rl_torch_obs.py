@@ -865,3 +865,197 @@ def test_captured_actions_survive_other_stream_steps_expansions_and_captures(gri
         first.close()
         second.close()
         torch._dynamo.reset()
+
+
+# ------------------------------------------------------------------------------------------------ the action order
+
+ORDERS = {"canonical": {}, "matcher": dict(canonical_order=False), "witness": dict(witness_pruning=True),
+          "matcher_witness": dict(canonical_order=False, witness_pruning=True)}
+ORDER_TASKS = ("ipc/floortile-ipc/train/p01", "benchmarks/small/hiking/test_problem",
+               "benchmarks/small/childsnack/test_problem", "benchmarks/small/satellite/test_problem", "rovers__p02")
+
+
+@pytest.fixture(scope="module")
+def order_tasks():
+    if not hasattr(mymyr, "Domain"):
+        pytest.skip("built without the loki front end")
+    out = {}
+    for name in ORDER_TASKS:
+        path = ROOT / "tests/data" / f"{name}.pddl"
+        out[name] = mymyr.Task.from_pddl(path.parent / "domain.pddl", path) if "/" in name else text_task(name)
+    return out
+
+
+def successors_by_action(task, states, options):
+    """What ``step(k)`` of environments with ``options`` in ``states`` applies, for every action k: the schema [N, K],
+    the binding [N, K, L] and the hash of the reached state [N, K] (schema -1 past a state's actions)."""
+    env = rt.BatchedEnv(task, states.shape[0], device=states.device, autoreset=False, **options)
+    env.states.copy_(states)
+    env.refresh()
+    count, solved = env.count.clone(), env.at_goal.clone()
+    schema, binding, digest = [], [], []
+    for k in range(int(count.max())):
+        env.states.copy_(states)
+        env.refresh()
+        r = env.step(torch.where(k < count, k, 0))
+        live = (k < count) & ~solved
+        schema.append(torch.where(live, r.schema, -1))
+        binding.append(r.binding)
+        digest.append(torch.from_numpy(mymyr.hash_rows(r.final_states.cpu().numpy().view(np.uint64)).view(np.int64)))
+    env.close()
+    return (torch.stack(schema, 1).cpu(), torch.stack(binding, 1).cpu(), torch.stack(digest, 1))
+
+
+def assert_actions_are_the_steps(task, encoded, rows, states, options):
+    """Every action entity's ``entity_ref`` is the index with which ``step`` applies the action of the entity's
+    expansion row; returns the states as host rows and the number of entities checked."""
+    entities, action = encoding.action_entities(encoded), encoding.action_indices(encoded)
+    row = encoding.action_rows(encoded, rows)
+    graph = np.searchsorted(arrays(encoded)["entity_offsets"], entities, side="right") - 1
+    schema, binding, digest = successors_by_action(task, states, options)
+    checked = schema[graph, action].numpy() >= 0  # a solved state is absorbing: its steps apply nothing
+    at, row = (graph[checked], action[checked]), row[checked]
+    np.testing.assert_array_equal(rows.schema.cpu().numpy()[row], schema[at].numpy())
+    np.testing.assert_array_equal(rows.binding.cpu().numpy()[row], binding[at].numpy())
+    np.testing.assert_array_equal(rows.succ_hash.cpu().numpy()[row], digest[at].numpy())
+    return np.ascontiguousarray(states.cpu().numpy()), int(checked.sum())
+
+
+@pytest.mark.parametrize("dev", devices())
+@pytest.mark.parametrize("drop", [False, True], ids=["all", "drop_noops"])
+@pytest.mark.parametrize("order", ["canonical", "witness"])
+@pytest.mark.parametrize("name", ORDER_TASKS)
+def test_observed_actions_are_the_actions_a_step_takes(order_tasks, name, order, drop, dev):
+    task, options, device = order_tasks[name], ORDERS[order], device_of(dev)
+    encoder = encoding.FlatRelationEncoder(task, target_sources=("action",))
+    caps = dict(entities=1 << 13, args=1 << 16, targets=1 << 13)
+    env = rt.BatchedEnv(task, 8, device=device, seed=3, observation=encoder, obs_actions=True, obs_drop_noops=drop,
+                        obs_capacities=caps, **options)
+    checked = 0
+    for _ in range(3):
+        r = env.step(final=False)
+        own, n = assert_actions_are_the_steps(task, r.obs, r.actions, r.states, options)
+        checked += n
+        assert_same(r.obs, encoder.encode(own, np.zeros(8, np.int32),
+                                          actions=rl.expand(task, own, drop_noops=drop, **options)))
+    assert checked > 0
+    env.close()
+
+
+@pytest.mark.parametrize("order", ["canonical", "witness"])
+@pytest.mark.parametrize("name", ["ipc/floortile-ipc/train/p01", "benchmarks/small/hiking/test_problem"])
+def test_captured_observed_actions_are_the_actions_a_step_takes(order_tasks, name, order):
+    task, options, device = order_tasks[name], ORDERS[order], gpu_device()
+    encoder = encoding.FlatRelationEncoder(task, target_sources=("action",))
+    caps = dict(entities=1 << 13, args=1 << 16, targets=1 << 13)
+    env = rt.BatchedEnv(task, 8, device=device, seed=5, observation=encoder, obs_actions=True, obs_capacities=caps,
+                        **options)
+    out = env.capture(3).replay()
+    for j in range(3):
+        own, n = assert_actions_are_the_steps(task, out.obs[j], out.obs_actions[j], out.states[j], options)
+        assert n > 0
+        assert_same(out.obs[j], encoder.encode(own, np.zeros(8, np.int32), actions=rl.expand(task, own, **options)))
+
+
+@pytest.mark.needs_gil
+@pytest.mark.torch_compile
+@pytest.mark.parametrize("order", ["canonical", "witness"])
+def test_observed_actions_keep_the_step_order_under_torch_compile(order_tasks, order):
+    task, options, device = order_tasks[ORDER_TASKS[1]], ORDERS[order], gpu_device()
+    encoder = encoding.FlatRelationEncoder(task, target_sources=("action",))
+    env = rt.BatchedEnv(task, 4, device=device, seed=5, observation=encoder, obs_actions=True,
+                        obs_capacities=dict(entities=1 << 12, args=1 << 15, targets=1 << 12), **options)
+    torch._dynamo.reset()
+    try:
+        def call():
+            r = env.step(final=False)
+            return r.obs.entity_ref, r.obs.relation_args, r.actions.schema, r.actions.binding
+
+        got = torch.compile(call, fullgraph=True, backend="aot_eager")()
+        o = env.observation()
+        for a, b in zip(got, (o.encoding.entity_ref, o.encoding.relation_args, o.actions.schema, o.actions.binding),
+                        strict=True):
+            assert torch.equal(a, b)
+        assert assert_actions_are_the_steps(task, o.encoding, o.actions, o.states, options)[1] > 0
+    finally:
+        torch.cuda.synchronize(device)
+        env.close()
+        torch._dynamo.reset()
+
+
+@pytest.mark.parametrize("dev", devices())
+def test_label_observations_list_every_applicable_action(order_tasks, dev):
+    """Labels name any applicable binding, so the options that order and prune the indices do not touch the rows."""
+    task, device = order_tasks["benchmarks/small/hiking/test_problem"], device_of(dev)
+    encoder = encoding.FlatRelationEncoder(task, target_sources=("action",))
+    env = rt.BatchedEnv(task, 4, device=device, actions="label", observation=encoder, obs_actions=True,
+                        obs_capacities=dict(entities=1 << 13, args=1 << 16, targets=1 << 13),
+                        **ORDERS["matcher_witness"])
+    o = env.observation()
+    own = np.ascontiguousarray(o.states.cpu().numpy())
+    full = rl.expand(task, own)
+    assert rl.expand(task, own, witness_pruning=True).total < full.total  # the options would leave actions out
+    n = int(o.actions.offsets[-1])
+    assert n == full.total
+    np.testing.assert_array_equal(o.actions.schema[:n].cpu().numpy(), full.schema)
+    np.testing.assert_array_equal(o.actions.binding[:n].cpu().numpy(), full.binding)
+    assert_same(o.encoding, encoder.encode(own, np.zeros(4, np.int32), actions=full))
+
+
+@pytest.mark.parametrize("dev", devices())
+@pytest.mark.parametrize("capacities", [CAPS, None], ids=["capacities", "exact"])
+@pytest.mark.parametrize("order", ["matcher", "matcher_witness"])
+def test_observed_actions_refuse_another_index_order(gripper, dev, capacities, order):
+    encoder = encoding.FlatRelationEncoder(gripper)
+    with pytest.raises(ValueError, match="canonical_order=False"):
+        rt.BatchedEnv(gripper, 2, device=device_of(dev), observation=encoder, obs_actions=True,
+                      obs_capacities=capacities, **ORDERS[order])
+    rt.BatchedEnv(gripper, 2, device=device_of(dev), observation=encoder, obs_capacities=capacities,
+                  **ORDERS[order]).step()  # without action rows the order does not matter
+
+
+@pytest.mark.parametrize("dev", devices())
+@pytest.mark.parametrize("order", ORDERS)
+@pytest.mark.parametrize("name", ["rovers__p02", "benchmarks/small/hiking/test_problem"])
+def test_environment_transitions_follow_the_action_order(order_tasks, name, order, dev):
+    task, options, device = order_tasks[name], ORDERS[order], device_of(dev)
+    encoder = encoding.FlatTransitionEffectsEncoder(task, parent_relation=True)
+    env = rt.BatchedEnv(task, 8, device=device, seed=3, **options)
+    other = 0
+    for _ in range(4):
+        env.step()
+        own = np.ascontiguousarray(env.states.cpu().numpy())
+        ids = np.zeros(8, np.int32)
+        expected = encoder.encode(own, ids, actions=rl.expand(task, own, **options))
+        assert_same(env.encode_transitions(encoder), expected)
+        columns = arrays(expected)
+        caps = dict(graphs=8, entities=2 * len(columns["entity_role"]), args=2 * len(columns["relation_args"]))
+        if "target_entity" in columns:
+            caps["targets"] = 2 * len(columns["target_entity"])
+        assert_same(env.encode_transitions(encoder, capacities=caps), expected)
+        default = arrays(encoder.encode(own, ids))
+        other += any(isinstance(v, np.ndarray) and not np.array_equal(v, columns[k]) for k, v in default.items())
+    if (name, order) in {("rovers__p02", "matcher"), ("benchmarks/small/hiking/test_problem", "witness")}:
+        assert other > 0  # the option changes these encodings, so the comparison tells the orders apart
+
+
+def test_exact_action_observations_of_dropped_environments():
+    """Environments over one Task, each dropped while work is queued and its last action rows are held: they share the
+    Task's device context, and dropping the Task ends it with frees pending on torch's stream."""
+    device = gpu_device()
+    work = torch.zeros(1 << 22, device=device)
+    for _ in range(3):
+        task = text_task("gripper__prob05")
+        encoder = encoding.FlatRelationEncoder(task, target_sources=("action",))
+        for seed in range(3):
+            env = rt.BatchedEnv(task, 64, device=device, seed=seed, observation=encoder, obs_actions=True)
+            assert env._observer.sources[0] is env.core.table
+            r = env.step()
+            for _ in range(20):
+                work.add_(1)
+            held = r.actions  # outlives its environment
+            own = np.ascontiguousarray(r.states.cpu().numpy())
+            assert_same(r.obs, encoder.encode(own, np.zeros(64, np.int32), actions=rl.expand(task, own)))
+        del env, r, encoder, task, held
+        gc.collect()
+        torch.cuda.synchronize(device)

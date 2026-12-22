@@ -5,6 +5,7 @@ from typing import Any, Callable, Literal, NamedTuple, Optional, Union
 import torch
 from torch import Tensor
 
+from mymyr import rl
 from mymyr._core import _rl, _rl_torch
 from mymyr.rl._sampling import _env_range, _instance_sampler, _num_instances
 
@@ -177,9 +178,11 @@ class BatchedEnv:
     with capacities the device expansion is bounded, keeps its status on the device and captures with the step;
     tables requiring host expansion are rejected); by default observations hold no action tuples. With ``obs_actions``
     the observation's expansion rows come along as ``Observation.actions`` / ``StepResult.actions``
-    (:class:`ActionRows`: labels, successor hashes and no-op flags, without a second expansion), and
+    (:class:`ActionRows`: labels, successor hashes and no-op flags, without a second expansion), exactly
+    the actions ``step`` takes also with ``witness_pruning`` (``canonical_order=False``, whose indices are in another
+    order, is refused; with ``actions="label"`` every applicable binding, under either option), and
     ``obs_drop_noops=True`` leaves out the actions whose successor equals the state (unless every successor of the
-    state is one): their action entities are absent, the others keep their canonical successor index as
+    state is one): their action entities are absent, the others keep their successor index as
     ``entity_ref``, so ``mymyr.encoding.action_indices`` still gives the actions the environment takes. With
     capacities the entity capacity bounds the kept action rows (``entities`` times the largest number of schemas that
     share an action relation), and ``obs_capacities['successors']`` the successors before the drop (default: the same
@@ -325,6 +328,13 @@ class BatchedEnv:
     def _ids(self) -> Optional[Tensor]:
         return self.task_ids if self.multi else None
 
+    def _expansion_order(self) -> dict[str, bool]:
+        """The ``rl.expand`` options that list a state's successors as the environment's actions, in index order (labels
+        name every applicable binding, whatever the environment's options)."""
+        if self.actions == "label":
+            return dict(canonical_order=True, witness_pruning=False)
+        return dict(canonical_order=self.core.canonical_order, witness_pruning=self.core.witness_pruning)
+
     @property
     def observation_encoders(self) -> Optional[list]:
         """The observation encoders (one per domain over a suite of several domains), or None."""
@@ -398,10 +408,12 @@ class BatchedEnv:
             if before is not None:
                 final_obs = self._observer.encode(final_states, before[0], before[1], final_inputs)[0]
         return final_obs, final_inputs
+
     def encode_transitions(self, encoder: Any, *, actions: Any = None, capacities: Any = None) -> Any:
         """Encode the current rows and successors with a transition or transition-effects encoder on this device.
 
-        ``actions`` may supply an existing expansion; otherwise successors are expanded on the current stream.
+        ``actions`` may supply an existing expansion; otherwise successors are expanded on the current stream, in the
+        environment's successor order (``canonical_order``, ``witness_pruning``).
         ``capacities`` has the encoder's usual meaning. The returned arrays own their storage.
         """
         from mymyr import encoding
@@ -411,6 +423,15 @@ class BatchedEnv:
             raise ValueError("mymyr: encoding: encode_transitions needs a transition encoder")
         if as_table(encoder.table).fingerprint != as_table(self.core.table).fingerprint:
             raise ValueError("mymyr: encoding: the transition encoder belongs to another table")
+        order = self._expansion_order()
+        if actions is None and (order["witness_pruning"] or not order["canonical_order"]):
+            if self.device.type == "cuda" and capacities is not None:
+                from mymyr.encoding._device_horizon import _bounded_expansion
+
+                actions = _bounded_expansion(encoder, self.states, self.task_ids, False, capacities, **order)
+            else:
+                stream = {} if self.device.type != "cuda" else dict(framework="torch", stream=_ops._stream(self.states))
+                actions = rl.expand(encoder.table, self.states, self.task_ids, **order, **stream)
         return encoder.encode(self.states, self.task_ids, goals=self._goal_masks(), actions=actions,
                               framework="torch", capacities=capacities)
 
@@ -506,8 +527,8 @@ class BatchedEnv:
         self, action: Tensor | tuple[Tensor, Tensor] | None = None, *, next_task_ids: Optional[Tensor] = None, final: bool = True,
         copy: bool = True,
     ) -> StepResult:
-        """One step of every environment; ``action`` [N] int64 indexes the canonical successor order (None: the
-        random policy). With ``actions="label"``, action is a tuple (int32 [N] schema, int32 [N, L] binding),
+        """One step of every environment; ``action`` [N] int64 indexes the successors in the environment's order
+        (canonical unless ``canonical_order=False``; None: the random policy). With ``actions="label"``, action is a tuple (int32 [N] schema, int32 [N, L] binding),
         checked and applied directly; None is refused and count is 0/1. ``next_task_ids`` [N] overrides sampling for autoresetting environments (None: sample,
         or keep their instances with sampler=None). ``final=True`` retains the reached state before reset;
         ``copy=True`` owns the next observation. ``copy=False`` explicitly borrows live observation buffers."""
