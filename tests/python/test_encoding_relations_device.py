@@ -314,6 +314,7 @@ def test_a_device_stream_appends_no_rows_without_inputs(table, layout):
     spec, h = definition()
     encoder = FlatRelationEncoder(table, spec=spec, layout=layout)
     H, K = 4, 2
+    caps = {"graphs": 6, "entities": 6 * 12, "args": 6 * 200, "collections": {"step": 6 * KEEP}}
     ring = encoder.device_stream(6, device=dev, input_shapes={h["candidates"]: K, "picks": K, h["trace"]: H})
     rows = random_rows(table, random.Random(f"no-rows-{layout}"), 5, H, K, picks=True)
     call = Call(table, h, rows, H, K, False, dev)
@@ -321,10 +322,10 @@ def test_a_device_stream_appends_no_rows_without_inputs(table, layout):
     empty = device_inputs(call_inputs(h, [], H, K, False, table.words), dev)
     for some in (None, {}, empty, *({key: value} for key, value in empty.items())):
         ring.append(none, no_ids, inputs=some)
-    assert ring.flush().num_graphs == 0
+    assert ring.flush(capacities=caps).num_graphs == 0
     ring.append(call.device_words, call.device_ids, inputs=call.device_inputs)
     ring.append(none, no_ids)
-    same_arrays(call.device(encoder), ring.flush())
+    same_batch(call.host(encoder), ring.flush(capacities=caps))
     with pytest.raises(ValueError, match="candidates"):
         ring.append(call.device_words, call.device_ids)
 
