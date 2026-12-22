@@ -2368,7 +2368,7 @@ reduces the relational payload; [shared statics](#shared-statics) avoid repeatin
 graph with explicit node/edge labels. [Action targets](#actions) add selectable actions;
 [horizons](#horizons-and-transitions) include successor context.
 [The Weisfeiler-Leman hierarchy](wl.md) of an encoding says whether the states or actions of a set with different labels
-differ in it at all, and how many layers a network needs to tell them apart.
+differ in it at all, and how many layers, or which stronger kind of network, it takes to tell them apart.
 
 The following measurements use an **NVIDIA L4 (GPU 0)** and batches of **1,024 and 8,192 states**, with int32 indices.
 Rows use the **Childsnack domain, problem p16-easy**, except the numeric row, which uses
