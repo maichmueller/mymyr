@@ -118,9 +118,11 @@ def _states(states: Any, idx: Any, table: Any, suite: Any) -> Any:
 
 def encode(encoder: Any, states: Any, task_ids: Any, *, derived: Any, goals: Any, actions: Any,
            subgoals: Any, history: Any, framework: Any, threads: Any, pool: Any, capacities: Any,
-           drop_noops: bool = False, inputs: Any = None) -> Any:
+           drop_noops: bool = False, witness_pruning: bool = False, inputs: Any = None) -> Any:
     from mymyr import rl
+    from mymyr.encoding._flat import split_successors
     from mymyr.encoding._suite import SuiteBatch
+    from mymyr.rl.torch._observation import _action_rows
     from mymyr.rl.torch._ops import _stream
 
     torch = d._torch()
@@ -130,8 +132,9 @@ def encode(encoder: Any, states: Any, task_ids: Any, *, derived: Any, goals: Any
         if part_encoder.options["horizon_mode"] is not None:
             raise d._error(f"device suites encode relational schemas; {type(part_encoder).__name__} takes host rows "
                            "or a HorizonView per domain")
-    if drop_noops and actions is not True:
-        raise d._error("drop_noops needs actions=True")
+    for name, wanted in (("drop_noops", drop_noops), ("witness_pruning", witness_pruning)):
+        if wanted and actions is not True:
+            raise d._error(f"{name} needs actions=True")
     if capacities is not None and isinstance(actions, Mapping) and actions:
         raise d._error("device suite capacity calls do not accept given per-domain expansions; use actions=True")
     if task_ids is None:
@@ -167,7 +170,7 @@ def encode(encoder: Any, states: Any, task_ids: Any, *, derived: Any, goals: Any
         # Only a multi-domain batch's counts cross the device boundary; the permutation and row data stay resident.
         sizes = [n] if suite.num_domains == 1 else counts.cpu().tolist()
     else:
-        missing = set(range(suite.num_domains)) - set(capacities)
+        missing = {k for k in range(suite.num_domains) if capacities.get(k) is None}
         if missing:
             raise d._error(f"capacities has no entry for domain {min(missing)}; device capacity calls need every domain")
         sizes = None
@@ -183,8 +186,7 @@ def encode(encoder: Any, states: Any, task_ids: Any, *, derived: Any, goals: Any
             live = None
             caps = None
         else:
-            given_caps = dict(capacities[k])
-            successors = given_caps.pop("successors", None)
+            given_caps, successors = split_successors(capacities[k])
             if successors is not None and actions is not True:
                 raise d._error("capacities['successors'] bounds the expansion of actions=True")
             caps = d._capacities(given_caps, d.layout_of(part_encoder))
@@ -204,12 +206,12 @@ def encode(encoder: Any, states: Any, task_ids: Any, *, derived: Any, goals: Any
             if live is None:
                 from mymyr._core import _cuda
 
-                _cuda._check_async_expansion(table, part.shape[0], device.index, _stream(device))
-                exp = rl.expand(table, action_states(part_encoder, part, part_ids), part_ids,
-                                framework="torch", stream=_stream(device), drop_noops=drop_noops)
+                _cuda._check_async_expansion(table, part.shape[0], device.index, _stream(device), witness_pruning)
+                exp = rl.expand(table, action_states(part_encoder, part, part_ids), part_ids, framework="torch",
+                                stream=_stream(device), drop_noops=drop_noops, witness_pruning=witness_pruning)
             else:
                 exp = bounded_actions(part_encoder, part, part_ids, caps[1], successors=successors, live=live,
-                                      drop_noops=drop_noops)
+                                      drop_noops=drop_noops, witness_pruning=witness_pruning)
         if exp is not None:
             expansions[k] = exp
         per_row = [_input(v, idx, n, keep) for v in (derived, goals, subgoals, history)]
@@ -230,5 +232,7 @@ def encode(encoder: Any, states: Any, task_ids: Any, *, derived: Any, goals: Any
                                     collections=collections)
             batches[k] = d.DeviceFlatBatch(part_encoder, arrays, exact=False)
             batches[k]._device_graphs = live
+        if actions is True:
+            batches[k]._action_rows = _action_rows(exp, device, drop_noops)
     d._retain(torch, [encoder, *keep, *expansions.values()], device)
     return SuiteBatch(batches, domain.to(torch.int32), index.to(torch.int32), rows, ids, expansions)

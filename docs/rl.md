@@ -760,32 +760,33 @@ when the pool moves on.
 
 With action relations (`include_actions=True`, the default) and `actions=`, every distinct action of a state is an
 entity of its graph, listed as a target when the encoder has `target_sources=("action",)`. A policy that scores the
-action targets chooses entities, and `mymyr.encoding` maps a chosen entity back to the expansion:
+action targets chooses a target of each graph, and `mymyr.encoding` maps it to the action and back:
 
-- `encoding.action_rows(batch, expansion, entities)` is the row of `expansion` of each chosen entity
-  (`expansion.offsets[g] + entity_ref` for the entity of graph `g`), so `expansion.succ[row]` is the successor the
-  action leads to and `expansion.action(row)` the action;
-- `encoding.action_indices(batch, entities)` is each entity's position among its own state's successors, which is what
-  `CpuEnvPool.step` (and every environment of `mymyr.rl`) takes as the action;
-- without `entities` both cover every action entity of the batch, in entity order
-  (`encoding.action_entities(batch)` lists their ids);
-- `encoding.action_entities_of(batch, indices, graphs=None)` is the inverse: the entity of each canonical successor
-  index (`[N]` or `[N, K]`, row `i` of graph `graphs[i]`, by default graph `i`), -1 where the graph has none. On a
-  device batch it is a torch computation on the device that waits for nothing.
+- `encoding.action_of_target(batch, slots)` is the action of target `slots[g]` of each graph `g`: the position among the
+  state's successors, which is what `CpuEnvPool.step` (and every environment of `mymyr.rl`) takes. `target_offsets[g] +
+  slots[g]` is the target's place in the batch. **The place of a target in its graph is not its action**: targets are
+  ordered by the names of their relations, successors by the table's schemas;
+- `encoding.target_of_action(batch, actions)` is the inverse, the target of each graph's action (-1 for none);
+- `encoding.action_indices(batch)` is the action of every target slot, `encoding.target_graph(batch)` its graph;
+- `encoding.action_rows(batch, expansion)` is the row of `expansion` of every target slot, so `expansion.succ[row]` is
+  the successor the action leads to and `expansion.action(row)` the action.
+
+They answer in the batch's framework and wait for nothing on a device; [Targets, actions and
+rows](encoding.md#targets-actions-and-rows) has their contract, and the maps of entity ids.
 
 Encoded from an expansion that dropped its no-op actions (`rl.expand(..., drop_noops=True)`), the batch has no entity
 for them, and every other entity keeps its position in the full canonical order as `entity_ref` (the expansion's
 `index`): `action_indices` gives the same environment actions as with the full expansion, and `action_rows` finds the
 entity's row by its `index`.
 
-The targets of behaviour cloning are positions of this kind: `datasets.plan_rows` replays a plan into its states and,
-per step, the canonical successor index of the plan's action, the entity whose `action_indices` equals it
+The labels of behaviour cloning are actions of this kind: `datasets.plan_rows` replays a plan into its states and,
+per step, the canonical successor index of the plan's action, and `target_of_action` gives the target to predict
 ([Plans for behaviour cloning](datasets.md#plans-for-behaviour-cloning)).
 
 An expansion lists an action once per action schema that produces it (a disjunctive precondition splits a schema), and
 an entity stands for the first of those rows. The small loop below encodes the pool's states, lets a random policy
-pick one action entity per graph, and steps the pool with it; the state each environment reaches is the successor in
-the entity's expansion row.
+pick one action target per graph, and steps the pool with it; the state each environment reaches is the successor in
+the target's expansion row.
 
 ```python
 rng = np.random.default_rng(0)
@@ -794,12 +795,12 @@ for _ in range(25):
     expansion = rl.expand(table, step.states, step.task_ids)
     batch = encoder.encode(step.states, step.task_ids, goals=(step.goal_pos, step.goal_neg), actions=expansion)
 
-    targets = np.asarray(batch.target_entity)[np.asarray(batch.target_group) == 2]   # the action targets (group 2)
-    owner = np.searchsorted(np.asarray(batch.entity_offsets), targets, side="right") - 1
-    chosen = np.array([rng.choice(targets[owner == g]) for g in range(batch.num_graphs)])
+    actions = encoding.action_indices(batch)                       # -1 for the targets that are not actions
+    owner, first = encoding.target_graph(batch), np.asarray(batch.target_offsets)[:-1]
+    chosen = np.array([rng.choice(np.flatnonzero((owner == g) & (actions >= 0))) for g in range(batch.num_graphs)])
 
-    rows = encoding.action_rows(batch, expansion, chosen)
-    step = pool.step(step.env_ids, encoding.action_indices(batch, chosen))
+    rows = encoding.action_rows(batch, expansion)[chosen]
+    step = pool.step(step.env_ids, encoding.action_of_target(batch, chosen - first))
     reached = np.asarray(step.final_states)[:, : expansion.succ.shape[1]]
     assert np.array_equal(reached, np.asarray(expansion.succ)[rows])
     total_reward += np.asarray(step.reward)
@@ -881,8 +882,10 @@ assert (domain, graph) == (1, 1) and result.rows[1][graph] == 2
 
 `result.domain[i]` and `result.index[i]` are the domain and the graph of row `i` of the call, `result.rows[d]` the rows
 of the call in domain `d`'s batch, and `result.expansions[d]` the expansion that domain's action entities index
-(`encoding.action_rows(result[d], result.expansions[d])`). The inputs of `encode` (`goals`, `derived`, `subgoals`,
-`history`) are given for all rows of the call and split by domain; the actions of history steps
+(`encoding.action_rows(result)[d]`). `encoding.action_of_target(result, slots)` and `encoding.target_of_action(result,
+actions)` take and give one value per row of the call, the actions a step of the suite's environments takes. The inputs
+of `encode` (`goals`, `derived`, `subgoals`, `history`) are given for all rows of the call and split by domain; the
+actions of history steps
 (`history_actions`) name each row's schema in its own domain's table, as `history_masks(suite_encoder.encoders[d],
 ...)` gives them. A `CpuEnvPool` over a suite takes this path with
 `suite_encoder.encode(step.states, step.task_ids, goals=(step.goal_pos, step.goal_neg), actions=True)`.
@@ -1218,11 +1221,14 @@ encoder on the CPU, with the same arrays bit for bit as `encoder.encode` of thos
   `status`. The rows are the environment's actions: `witness_pruning=True` applies to them as to `step`, so an action
   entity's `entity_ref` is always the index that `step` takes. An encoding lists actions in canonical order, so
   `obs_actions=True` refuses `canonical_order=False`, whose indices are in another order. In label mode the rows are
-  every applicable binding, whatever the two options. `encoding.action_rows(obs, actions, entities)` gives the row of a chosen entity, so a policy reads the
-  label (Label mode) or the hash of the state an action reaches without a second expansion. `obs_drop_noops=True`
+  every applicable binding, whatever the two options. `encoding.action_of_target(obs, slots)` gives the action to step
+  with for a chosen target of each environment, over a suite too, and `encoding.action_rows(obs, actions)` the row of
+  every target, so a policy reads the label (Label mode) or the hash of the state an action reaches without a second
+  expansion; neither waits for the device ([Targets, actions and rows](encoding.md#targets-actions-and-rows)).
+  `obs_drop_noops=True`
   leaves out the actions whose successor equals the state, unless every successor of the state is one: their entities
-  are absent, `actions.index` is each kept row's index in the full successor order, and `encoding.action_indices` of an entity
-  is still the action that `step` takes. It costs one compaction pass of the label-only expansion and captures like
+  are absent, `actions.index` is each kept row's index in the full successor order, and `encoding.action_indices`
+  are still the actions that `step` takes. It costs one compaction pass of the label-only expansion and captures like
   it; under `torch.compile` the observation is traced as `mymyr::bounded_actions` followed by `mymyr::encode_flat`
   with those rows, neither tagged `cudagraph_unsafe`, so `mode="reduce-overhead"` keeps the step in CUDA graphs.
   With `obs_capacities` the row arrays have the capacity's rows on the CPU and on a device alike, every array zero
@@ -1272,7 +1278,7 @@ print(len(result.obs), batch.num_graphs, result.obs[0].device)
 assert result.obs[0].nbytes == sum(result.obs[0].nbytes_by_array.values())
 ```
 
-Without no-op actions, a policy that picks an action entity steps to the successor whose hash the observation names:
+Without no-op actions, a policy that picks an action target steps to the successor whose hash the observation names:
 
 ```python needs-torch
 import numpy as np
@@ -1284,12 +1290,11 @@ tile_encoder = encoding.FlatRelationEncoder(tiles, target_sources=("action",))
 tile_env = BatchedEnv(tiles, 4, seed=1, observation=tile_encoder, obs_actions=True, obs_drop_noops=True)
 observation = tile_env.observation()
 batch, rows = observation.encoding, observation.actions
-entities = encoding.action_entities(batch)
-graphs = np.searchsorted(np.asarray(batch.entity_offsets), entities, side="right") - 1
-chosen = entities[np.searchsorted(graphs, np.arange(4))]       # the first action entity of each graph
-assert not rows.noop[encoding.action_rows(batch, rows, chosen)].any()
-reached = rows.succ_hash[encoding.action_rows(batch, rows, chosen)]
-step = tile_env.step(torch.as_tensor(encoding.action_indices(batch, chosen)))
+slots = torch.zeros(4, dtype=torch.int64)                      # the first action target of each graph
+row = encoding.action_rows(batch, rows)[batch.target_offsets[:-1] + slots]
+assert not rows.noop[row].any()
+reached = rows.succ_hash[row]
+step = tile_env.step(encoding.action_of_target(batch, slots))
 assert torch.equal(mymyr.hash_rows(step.final_states), reached)
 ```
 

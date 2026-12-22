@@ -38,9 +38,14 @@ arguments. The view copies no tuple and keeps the batch alive. Of a relation-maj
 DeviceHGraphView: the same types and arrays as torch tensors on the batch's device, the edge rows strided views of the
 device arguments.
 
-``action_rows``, ``action_indices`` and ``action_entities`` map the action entities of a batch (the actions a policy
-chooses among) back to the rows of the expansion they were encoded from and to the actions an environment takes;
-``action_entities_of`` maps actions (canonical successor indices) to their entities.
+``encode(..., actions=True)`` expands the rows and encodes their actions in one call. A policy chooses among the action
+targets of a graph, in the order of the action relations, and an environment takes the position of an action among the
+successors of its state, in the order of the table's schemas: ``action_indices`` gives the action of every target slot,
+``action_of_target`` that of one chosen slot of each graph and ``target_of_action`` the slot of an action.
+``action_rows`` gives the row of the expansion each target stands for, ``action_entities`` and ``action_entities_of``
+the action entities themselves. ``target_graph`` names the graph of each target slot and ``tuple_columns`` the tuple,
+position and relation of each argument slot (TupleColumns). These maps take NumPy, torch and JAX batches, answer in the
+batch's framework on its device, and but for ``action_entities`` read nothing on the host for a device batch.
 ``SuiteEncoder`` encodes the rows of a task suite, one encoder and one batch per domain, with each row's place in its
 batch (``SuiteBatch``). ``encode(..., capacities=..., into=batch)`` writes into the memory of an earlier batch of the
 same capacities (the arrays it exported change with it). ``schema_to_dict`` and ``schema_from_dict`` serialize a
@@ -85,7 +90,14 @@ from mymyr._core._encoding import (
     SimpleEncoder,
     call_signature,
 )
-from mymyr.encoding._actions import action_entities, action_entities_of, action_indices, action_rows
+from mymyr.encoding._actions import (
+    action_entities,
+    action_entities_of,
+    action_indices,
+    action_of_target,
+    action_rows,
+    target_of_action,
+)
 from mymyr.encoding._capacity import CapacityBounds
 from mymyr.encoding._device import DeviceCollator, DeviceFlatBatch, DeviceFlatStream
 from mymyr.encoding._hgraph import DeviceHGraphView, hgraph
@@ -100,7 +112,17 @@ from mymyr.encoding._literals import (
     literal_slots,
     subgoal_masks,
 )
-from mymyr.encoding._metadata import entity_counts, entity_graph, entity_roles, object_entities, object_mask, tuple_counts
+from mymyr.encoding._metadata import (
+    TupleColumns,
+    entity_counts,
+    entity_graph,
+    entity_roles,
+    object_entities,
+    object_mask,
+    target_graph,
+    tuple_columns,
+    tuple_counts,
+)
 from mymyr.encoding._names import GraphDescription
 from mymyr.encoding._record import schema_from_dict, schema_to_dict
 from mymyr.encoding._spec import (
@@ -188,9 +210,11 @@ __all__ = [
     "SuiteBatch",
     "SuiteEncoder",
     "TaggedBindings",
+    "TupleColumns",
     "action_entities",
     "action_entities_of",
     "action_indices",
+    "action_of_target",
     "action_rows",
     "call_signature",
     "collate",
@@ -210,6 +234,9 @@ __all__ = [
     "schema_from_dict",
     "schema_to_dict",
     "subgoal_masks",
+    "target_graph",
+    "target_of_action",
+    "tuple_columns",
     "tuple_counts",
 ]
 

@@ -153,7 +153,8 @@ per item as well.
 `StateRows` also accepts CUDA DLPack arrays and keeps its rows, task ids, labels and goal masks on the device.
 `StateRows.from_state_space` accepts a device state space. `EncodingCollate(encoder, capacities=...)` with a
 `FlatRelationEncoder` or `SuiteEncoder` dispatches those stored rows directly to CUDA; selecting a batch with `take`
-and encoding it needs no host copy of the rows or task ids. The
+and encoding it needs no host copy of the rows or task ids, and with `capacities` the call, `actions=True` included,
+waits for nothing. The
 [device-suite contract](encoding.md#several-domains-and-resident-datasets) specifies grouping, exact and capacity
 calls, action expansion and supported schemas.
 
@@ -199,11 +200,14 @@ assert loaded_suite.nbytes == sum(loaded_suite.nbytes_by_array.values())
 assert loaded_suite.graphs.nbytes_by_array["domain"] == len(suite) * 4
 ```
 
-`EncodingCollate(encoder, actions=False, framework=None, threads=1, pool=None)` returns an `EncodedRows`: `graphs`
+`EncodingCollate(encoder, actions=False, framework=None, threads=1, pool=None, capacities=None, drop_noops=False,
+witness_pruning=False)` returns an `EncodedRows`: `graphs`
 (the `FlatBatch`, or the `SuiteBatch` of one batch per domain when `encoder` is a `SuiteEncoder`), the rows'
-`task_ids`, the stacked `labels` and, with `actions=True`, the `actions` expansion the action entities index
-([Reinforcement learning](rl.md#encoding-the-pools-states)). The collate function pickles with its encoder, so it works
-with data loader worker processes. Batches loaded in chunks combine with
+`task_ids`, the stacked `labels` and, with `actions=True`, the `actions` that the action entities index: the
+`rl.Expansion` of host rows, the labels `mymyr.rl.torch.ActionRows` of CUDA rows (`graphs.expansions` for a suite;
+[Expanding and encoding in one call](encoding.md#expanding-and-encoding-in-one-call)). `capacities` bound the expansion
+as well. The rows are encoded by the encoder's own `encode`, also that of a subclass. The collate function pickles with
+its encoder, so it works with data loader worker processes. Batches loaded in chunks combine with
 [`encoding.collate`](encoding.md#collation) into the batch of all their rows, with its checks:
 the batches of another table or schema are refused. With PyTorch, a loader encodes each batch to tensors that share
 the batch's memory:
@@ -259,7 +263,10 @@ assert step.terminated[0]
 dataset = datasets.StateRows.from_plans(plans)        # labels: action, schema, binding, noop
 collate = datasets.EncodingCollate(encoding.FlatRelationEncoder(table, target_sources=("action",)), actions=True)
 batch = collate(dataset.take(np.flatnonzero(dataset.labels["action"] >= 0)))
-print(len(dataset), batch.labels["action"][:4])
+action = batch.labels["action"]
+target = encoding.target_of_action(batch.graphs, action)      # the class of each row among its graph's targets
+assert (target >= 0).all() and np.array_equal(encoding.action_of_target(batch.graphs, target), action)
+print(len(dataset), action[:4], target[:4])
 ```
 
 A `PlanRows` holds `rows` (uint64 `[L, W]`, or `[L + 1, W]` with `goal_state=True`, which adds the state the plan
@@ -285,10 +292,14 @@ position first, and `equivalent_actions()` its multi-hot form over each state's 
 on a goal-state row), `schema`, `binding`, `noop` and, when every plan has `equivalent`, the multi-hot
 `equivalent_actions` (bool `[N, A]`, `A` the most successors of any row's state). The rows are of their plans' `task_id`
 in the source, so the dataset encodes with an encoder over that table or suite; plans of different sources raise
-`ValueError`. `EncodingCollate(encoder, actions=True)` encodes the rows with their actions: the label of row `g` is the
-action entity of graph `g` whose `encoding.action_indices` equals `labels["action"][g]` ([action
-entities](rl.md#action-entities)). `from_plans(plans, device="cuda:0")` keeps the dataset in device memory, where
-`EncodingCollate` encodes it without a host copy.
+`ValueError`. `EncodingCollate(encoder, actions=True)` encodes the rows with their actions, and
+`encoding.target_of_action(batch.graphs, batch.labels["action"])` is the target of graph `g` that stands for the step's
+action, the class of a cross-entropy over the graph's targets. The label itself is not that class: the targets are
+in another order than the actions ([Targets, actions and rows](encoding.md#targets-actions-and-rows)). The
+interchangeable actions of a row are `labels["equivalent_actions"][target_graph(batch.graphs),
+action_indices(batch.graphs)]`, a mask over the target slots (where `action_indices` is not -1). For plans of an
+environment with `witness_pruning=True`, give the collate function the same option. `from_plans(plans, device="cuda:0")`
+keeps the dataset in device memory, where `EncodingCollate` encodes it without a host copy.
 
 ## Saving and pickling
 

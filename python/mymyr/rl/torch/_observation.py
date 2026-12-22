@@ -17,14 +17,16 @@ __all__ = ["ActionRows", "SuiteObservation"]
 
 
 class ActionRows(NamedTuple):
-    """The expansion rows that the action entities of an encoded observation stand for (``Observation.actions``,
-    ``StepResult.actions``): the successors of the N observed states, as ``mymyr.rl.expand`` lists them with the
-    environment's ``witness_pruning``, labels only.
+    """The expansion rows that the action entities of an encoded observation (``Observation.actions``,
+    ``StepResult.actions``) or of a device batch of ``encode(actions=True)`` (``batch.action_rows``) stand for: the
+    successors of the N states, as ``mymyr.rl.expand`` lists them with the environment's (or the call's)
+    ``witness_pruning``, labels only.
 
     The successors of state ``i`` are the rows ``[offsets[i], offsets[i + 1])``; ``mymyr.encoding.action_rows(obs,
     actions, entities)`` gives the row of an action entity. ``succ_hash[row]`` is the hash of the successor the action
     reaches (``State.hash()``, an int64 bit pattern as ``mymyr.hash_rows`` gives it), ``noop[row]`` whether that
-    successor equals its state. With ``obs_drop_noops`` the no-op rows are dropped (unless every successor of the state is
+    successor equals its state; an environment gives both, ``encode(actions=True)`` leaves out what it did not compute
+    (None). With ``obs_drop_noops`` the no-op rows are dropped (unless every successor of the state is
     one) and ``index[row]`` is the row's position in the environment's full successor order, the action it
     takes (None without the drop: the position is ``row - offsets[parent[row]]``).
 
@@ -44,9 +46,9 @@ class ActionRows(NamedTuple):
     schema: Tensor  # int32 [M]
     binding: Tensor  # int32 [M, label_width]: the action's objects (-1 padding)
     offsets: Tensor  # int32 [N + 1]
-    succ_hash: Tensor  # int64 [M]
-    noop: Tensor  # bool [M]
-    index: Optional[Tensor]  # int32 [M] with obs_drop_noops, else None
+    succ_hash: Optional[Tensor]  # int64 [M]
+    noop: Optional[Tensor]  # bool [M]
+    index: Optional[Tensor]  # int32 [M] when no-op rows were dropped, else None
     status: Tensor  # int32 [1]
 
 
@@ -64,8 +66,11 @@ def _action_rows(x: Any, device: torch.device, drop: bool, rows: Optional[int] =
     """The rows of an expansion (host or device) or of ``bounded_actions``; ``rows`` pads (or cuts) the row arrays of
     an exact expansion to that many rows, zero past its own."""
 
-    def take(name: str) -> Tensor:
-        array = _tensor(getattr(x, name), device)
+    def take(name: str) -> Optional[Tensor]:
+        array = getattr(x, name)
+        if array is None:
+            return None
+        array = _tensor(array, device)
         if rows is None:
             return array
         out = array.new_zeros((rows, *array.shape[1:]))
@@ -75,7 +80,7 @@ def _action_rows(x: Any, device: torch.device, drop: bool, rows: Optional[int] =
 
     given = getattr(x, "status", None)
     if given is None:
-        given = torch.tensor([status], dtype=torch.int32, device=device)
+        given = torch.full((1,), status, dtype=torch.int32, device=device)
     return ActionRows(*(take(name) for name in ("parent", "schema", "binding")), _tensor(x.offsets, device),
                       *(take(name) for name in ("succ_hash", "noop")), take("index") if drop else None, given)
 
@@ -131,12 +136,14 @@ def _capacities(value: Any, domains: int, rows: int) -> tuple[Optional[list[dict
         value = [value] * domains
     elif not isinstance(value, Sequence) or isinstance(value, str) or len(value) != domains:
         raise ValueError(f"mymyr: obs_capacities must be a dict or a sequence of {domains} dicts (one per domain)")
+    from mymyr.encoding._device_actions import successors_capacity
+
     caps, successors = [], []
     for item in value:
         if not isinstance(item, Mapping):
             raise ValueError("mymyr: obs_capacities must be a dict or a sequence of dicts, one per domain")
         item = dict(item)
-        successors.append(item.pop("successors", None))
+        successors.append(successors_capacity(item.pop("successors", None)))
         caps.append({"graphs": rows, **item})
         if caps[-1]["graphs"] < rows:
             raise ValueError(f"mymyr: obs_capacities['graphs'] must be at least the number of environments ({rows})")
@@ -191,11 +198,6 @@ class Observer:
             raise ValueError("mymyr: obs_drop_noops needs obs_actions=True")
         if not self.actions and any(s is not None for s in self.successors):
             raise ValueError("mymyr: obs_capacities['successors'] bounds the expansion of obs_actions=True")
-        if self.capacities is not None:
-            from mymyr.encoding._device_actions import expansion_rows
-
-            for e, c, s in zip(encoders, self.capacities, self.successors, strict=True):
-                expansion_rows(e, c.get("entities", 0), s, self.drop_noops)  # validates the successors capacity
         if self.actions and self.capacities is not None and self.device.type == "cuda":
             self._warm_rows = (env.states, env.task_ids, (env.goal_pos, env.goal_neg) if env.goals else None)
         self.goals = [_goal_lanes(e) for e in encoders]

@@ -190,6 +190,23 @@ def test_host_streams_and_suites(case, layout):
     assert result.nbytes_by_array == sizes
 
 
+def test_suite_observations_give_a_tuple_by_domain():
+    torch = pytest.importorskip("torch")
+    rt = pytest.importorskip("mymyr.rl.torch")
+    suite = rl.TaskSuite([rl.TaskTable([text_task(name)]) for name in ("blocks__probBLOCKS-8-0", "gripper__prob05")])
+    encoder = encoding.SuiteEncoder(suite, target_sources=("goal",))
+    env = rt.BatchedEnv(suite, 6, device="cpu", seed=1, observation=encoder)
+    observation = env.observation().encoding
+    for helper in (*HELPERS, encoding.target_graph):
+        parts = helper(observation)
+        assert isinstance(parts, tuple) and len(parts) == suite.num_domains
+        for part, batch in zip(parts, observation.batches):
+            assert torch.equal(part, helper(batch))
+    for columns, batch in zip(encoding.tuple_columns(observation), observation.batches, strict=True):
+        assert all(torch.equal(a, b) for a, b in zip(columns, encoding.tuple_columns(batch), strict=True))
+    env.close()
+
+
 @pytest.mark.parametrize("framework", ["torch", "jax", "dlpack"])
 @pytest.mark.parametrize("implicit", [False, True])
 def test_host_batch_uses_its_export_framework(case, framework, implicit):

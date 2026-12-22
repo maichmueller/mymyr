@@ -8,6 +8,7 @@ from typing import Any
 
 from mymyr.encoding import _device as d
 
+_narrowest: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _widths: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _tables: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _lock = threading.Lock()
@@ -25,12 +26,22 @@ def table_of(encoder: Any) -> Any:
     return table
 
 
+def _narrowest_instance(encoder: Any, table: Any) -> int:
+    """The atom words of the instance of the encoder's table that has the fewest."""
+    with _lock:
+        words = _narrowest.get(encoder)
+        if words is None:
+            words = _narrowest[encoder] = min(table.instance_words, default=table.words)
+    return words
+
+
 def action_states(encoder: Any, states: Any, ids: Any) -> Any:
-    """Clear words beyond each instance's atom width before the expansion validates its padded input."""
+    """The rows with the words beyond each instance's atom width cleared, which the expansion requires of its padded
+    input. Rows that no instance is narrower than have no padding and are returned as they are."""
     torch = d._torch()
     table, device = table_of(encoder), states.device
-    if table.numeric or not len(table):
-        return states
+    if table.numeric or not len(table) or states.shape[1] <= _narrowest_instance(encoder, table):
+        return states.contiguous()
     stream = torch.cuda.current_stream(device)
     capturing = torch.cuda.is_current_stream_capturing()
     with _lock:
@@ -140,23 +151,31 @@ def action_capacity(encoder: Any, entities: int) -> int:
     return min(0x7fffffff, entities * multiplicity)
 
 
+def successors_capacity(value: Any) -> int | None:
+    """The capacity ``successors`` of an expansion as an int (None: the default of :func:`expansion_rows`)."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not hasattr(value, "__index__") or not 0 <= value.__index__() <= 0x7fffffff:
+        raise d._error(f"the successors capacity must be an int in [0, 2**31 - 1], not {value!r}")
+    return value.__index__()
+
+
 def expansion_rows(encoder: Any, entities: int, successors: int | None, drop_noops: bool) -> int:
     """The successors a bounded expansion has room for before it drops no-op rows: ``successors`` (default: the
     ``action_capacity`` of the entity capacity; at most 2**31 - 1, the rows an expansion indexes); without the drop
     the kept rows are all successors, so the action capacity bounds them as well. With the drop a device holds that
     many working rows twice (the labels, digests and flags, and the compaction's copy of them): about
     ``38 + 8 * label_width`` bytes a successor."""
-    rows = action_capacity(encoder, entities)
+    rows, successors = action_capacity(encoder, entities), successors_capacity(successors)
     if successors is None:
         return rows
-    if isinstance(successors, bool) or not isinstance(successors, int) or not 0 <= successors <= 0x7fffffff:
-        raise d._error(f"the successors capacity must be an int in [0, 2**31 - 1], not {successors!r}")
     return successors if drop_noops else min(rows, successors)
 
 
 def bound_status(encoder: Any, expansion: Any, entities: int, successors: int | None, drop_noops: bool) -> int:
     """The status word bit 0 that ``bounded_actions`` reports for the host expansion ``expansion`` of the same rows:
     more successors than ``expansion_rows`` or more kept rows than ``action_capacity``."""
+    entities = int(entities)
     work = expansion_rows(encoder, entities, successors, drop_noops)
     return int(int(expansion.generated) > work or int(expansion.total) > action_capacity(encoder, entities))
 

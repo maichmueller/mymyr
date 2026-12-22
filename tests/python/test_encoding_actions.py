@@ -278,8 +278,8 @@ def check_dropped(batch, full_batch, full, kept):
     no-op actions of states that have another successor, with the same canonical indices and labels."""
     entities = encoding.action_entities(batch)
     graphs = entity_graphs(batch, entities)
-    indices = encoding.action_indices(batch)
-    rows = encoding.action_rows(batch, kept)
+    indices = encoding.action_indices(batch, entities)
+    rows = encoding.action_rows(batch, kept, entities)
     np.testing.assert_array_equal(kept.index[rows], indices)
     np.testing.assert_array_equal(kept.parent[rows], graphs)
     fallback = np.array([e > b and full.noop[b:e].all() for b, e in zip(full.offsets[:-1], full.offsets[1:])])
@@ -291,7 +291,8 @@ def check_dropped(batch, full_batch, full, kept):
         np.testing.assert_array_equal(full.succ_hash[full_rows], kept.succ_hash[rows])
     # the full batch's entities of the same (graph, index) are the kept actions plus the dropped no-ops
     full_entities = encoding.action_entities(full_batch)
-    full_keys = set(zip(entity_graphs(full_batch, full_entities).tolist(), encoding.action_indices(full_batch).tolist()))
+    full_keys = set(zip(entity_graphs(full_batch, full_entities).tolist(),
+                        encoding.action_indices(full_batch, full_entities).tolist()))
     kept_keys = set(zip(graphs.tolist(), indices.tolist()))
     dropped = {(int(full.parent[r]), int(r - full.offsets[full.parent[r]])) for r in np.flatnonzero(full.noop)
                if not fallback[full.parent[r]]}
@@ -452,15 +453,20 @@ def check_observation(encoder, table, states, task_ids, batch, actions, drop):
     return want
 
 
+def first_entities(batch, graphs):
+    """The first action entity of each graph of a torch batch."""
+    torch = torch_or_skip()
+    entities = encoding.action_entities(batch)
+    owner = torch.searchsorted(batch.entity_offsets[:graphs + 1].long(), entities, right=True) - 1
+    return entities[torch.searchsorted(owner, torch.arange(graphs, device=entities.device))]
+
+
 def step_by_entities(env, batch, actions):
     """Steps with the first action entity of each graph: the reached state is the successor its row names."""
     torch = torch_or_skip()
-    entities = encoding.action_entities(batch)
-    graphs = np.searchsorted(np.asarray(batch.as_dict("numpy")["entity_offsets"]), entities, side="right") - 1
-    chosen = entities[np.searchsorted(graphs, np.arange(env.num_envs))]
-    rows = encoding.action_rows(batch, actions, chosen)
-    reached = actions.succ_hash[torch.as_tensor(rows, device=env.device)]
-    step = env.step(torch.as_tensor(encoding.action_indices(batch, chosen), device=env.device))
+    chosen = first_entities(batch, env.num_envs)
+    reached = actions.succ_hash[encoding.action_rows(batch, actions, chosen)]
+    step = env.step(encoding.action_indices(batch, chosen))
     assert not step.invalid.any()
     assert torch.equal(mymyr.hash_rows(step.final_states), reached)
     return step
@@ -528,10 +534,7 @@ def test_label_mode_observations_carry_action_rows(dev, drop):
         check_observation(encoder, table, observation.states, observation.task_ids, observation.encoding,
                           observation.actions, drop)
         batch, actions = observation.encoding, observation.actions
-        entities = encoding.action_entities(batch)
-        graphs = np.searchsorted(np.asarray(batch.as_dict("numpy")["entity_offsets"]), entities, side="right") - 1
-        rows = torch.as_tensor(encoding.action_rows(batch, actions, entities[np.searchsorted(graphs, np.arange(6))]),
-                               device=device)
+        rows = encoding.action_rows(batch, actions, first_entities(batch, 6))
         binding = torch.full((6, env.label_width), -1, dtype=torch.int32, device=device)
         binding[:, :actions.binding.shape[1]] = actions.binding[rows]
         step = env.step((actions.schema[rows].to(torch.int32), binding))

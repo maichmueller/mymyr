@@ -909,9 +909,10 @@ def successors_by_action(task, states, options):
 def assert_actions_are_the_steps(task, encoded, rows, states, options):
     """Every action entity's ``entity_ref`` is the index with which ``step`` applies the action of the entity's
     expansion row; returns the states as host rows and the number of entities checked."""
-    entities, action = encoding.action_entities(encoded), encoding.action_indices(encoded)
-    row = encoding.action_rows(encoded, rows)
-    graph = np.searchsorted(arrays(encoded)["entity_offsets"], entities, side="right") - 1
+    entities = encoding.action_entities(encoded)
+    action, row = (x.cpu().numpy() for x in (encoding.action_indices(encoded, entities),
+                                              encoding.action_rows(encoded, rows, entities)))
+    graph = np.searchsorted(arrays(encoded)["entity_offsets"], entities.cpu().numpy(), side="right") - 1
     schema, binding, digest = successors_by_action(task, states, options)
     checked = schema[graph, action].numpy() >= 0  # a solved state is absorbing: its steps apply nothing
     at, row = (graph[checked], action[checked]), row[checked]
