@@ -517,10 +517,11 @@ void bind_formalism(nb::module_& parent)
         c.def("to_text", [](const FormalismTask& v, bool encoding_goal, bool constants)
               { return formalism::write_task_text(*v.t, {.constants = constants, .encoding_goal = encoding_goal}); },
               "encoding_goal"_a = false, "constants"_a = true,
-              "mymyr's normalized text format (formalism::write_task_text writes it). With encoding_goal, a final section "
-              "keeps the encoding goal, which Task.from_text then reads; without it, from_text derives the encoding goal "
-              "from the planner's goal. With constants, a section names the constants of the domain if the task records "
-              "them (constants_recorded); without it, a task read back does not know which objects are constants.");
+              "mymyr's normalized text format (formalism::write_task_text writes it). With encoding_goal, a final "
+              "section keeps the encoding goal, which Task.from_text then reads; without it, from_text derives the "
+              "encoding goal from the planner's goal. With constants, a section names the constants of the domain if "
+              "the task records them (constants_recorded); without it, a task read back does not know which objects "
+              "are constants.");
         c.def("__repr__", [](const FormalismTask& v) {
             return "NormalizedTask(" + std::to_string(v.t->objects.size()) + " objects, " + std::to_string(v.t->predicates.size()) +
                    " predicates, " + std::to_string(v.t->schemas.size()) + " schemas, " + std::to_string(v.t->axioms.size()) + " axioms)";

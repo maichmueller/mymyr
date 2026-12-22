@@ -1958,7 +1958,8 @@ nb::object task_reduce(nb::handle self)
         return nb::make_tuple(restore, nb::make_tuple("pddl", core.source->domain, core.source->problem, core.source->domain_path,
                                                       core.source->problem_path, opts, fp, enc,
                                                       core.data->unused_parameters_collapsed));
-    return nb::make_tuple(restore, nb::make_tuple("text", formalism::write_task_text(*core.data, {.encoding_goal = true}), "", "", "", opts, fp, enc,
+    const std::string text = formalism::write_task_text(*core.data, {.encoding_goal = true});
+    return nb::make_tuple(restore, nb::make_tuple("text", text, "", "", "", opts, fp, enc,
                                                   core.data->unused_parameters_collapsed));
 }
 

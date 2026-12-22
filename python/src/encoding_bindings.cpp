@@ -1080,14 +1080,14 @@ void define_schema_properties(nb::class_<Py>& cls, SchemaOf schema_of)
                     return std::nullopt;
                 return std::vector<std::string>(schema.constants().begin(), schema.constants().end());
             },
-            "The names of the constants of the domain in declaration order ([] for a domain without any): the object with "
-            "index c of every instance is the constant c. None if the instances have no common constants (constants_fault "
-            "says why).")
+            "The names of the constants of the domain in declaration order ([] for a domain without any): the object "
+            "with index c of every instance is the constant c. None if the instances have no common constants "
+            "(constants_fault says why).")
         .def_prop_ro(
             "constants_fault",
             [schema_of](const Py& self) { return schema_of(self).constants_fault(); },
-            "Why the instances of the schema's table have no common constants: one does not record its constants, or the "
-            "first difference between those of two instances. '' if they have; constant_labels=True needs them.")
+            "Why the instances of the schema's table have no common constants: one does not record its constants, or "
+            "the first difference between those of two instances. '' if they have; constant_labels=True needs them.")
         .def_prop_ro(
             "outputs", [schema_of](const Py& self) { return nb::tuple(texts_of(schema_of(self).options().outputs.members())); },
             "What a batch stores: 'relations' (the relation_* arrays) and/or 'simple' (the Simple graph).")
