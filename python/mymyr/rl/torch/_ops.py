@@ -474,6 +474,8 @@ def visited_mask_impl(table: Tensor, count: Tensor, succ_hash: Tensor, parent: T
     """The body of ``mymyr::visited_mask``."""
     from mymyr._core import _rl_ops
 
+    if table.device.type == "cuda" and not table.shape[0]:  # no environments: the kernel reads no empty tables
+        return torch.zeros(succ_hash.shape, dtype=torch.bool, device=table.device)
     out = torch.empty(succ_hash.shape, dtype=torch.bool, device=table.device)
     v = tensor_view
     _rl_ops.visited_mask(v(table), v(count), v(succ_hash), v(parent), rows=v(rows), out=v(out), stream=_stream(table))
@@ -499,6 +501,8 @@ def target_visited_impl(target: Tensor, role: Tensor, ref: Tensor, entity_offset
     """The eager body of ``mymyr::target_visited``."""
     from mymyr._core import _rl_ops
 
+    if table.device.type == "cuda" and not table.shape[0]:  # no environments: the kernel reads no empty tables
+        return torch.zeros(target.shape, dtype=torch.bool, device=table.device)
     out = torch.empty(target.shape, dtype=torch.bool, device=table.device)
     v = tensor_view
     _rl_ops.target_visited(v(target), v(role), v(ref), v(entity_offsets), v(row_offsets), v(succ_hash), v(table),

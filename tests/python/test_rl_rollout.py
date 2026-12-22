@@ -813,6 +813,26 @@ def test_a_cpu_device_with_an_index(make):
     assert_equal(a.rollout(K, policy, final=True), b.rollout(K, other, final=True))
 
 
+@pytest.mark.parametrize("dev", DEVICES)
+def test_no_environments(gripper, dev):
+    """Rollouts and captures of zero environments, whose visited tables and expansions are empty."""
+    encoder = encoding.FlatRelationEncoder(gripper, target_sources=("action",))
+    env = rt.BatchedEnv(gripper, 0, device=device_of(dev), max_steps=3, observation=encoder, obs_actions=True,
+                        track_visited=True, obs_capacities=dict(CAPS, targets=1 << 11))
+    outs = [env.rollout(2, rotating, final=True)]
+    if dev == "cuda":
+        outs.append(env.capture(2, rotating, final=True).replay())
+    for out in outs:
+        assert out.reward.shape == out.action.shape == (2, 0) and out.observed().states.shape == (0, env.row_words)
+        assert out.observed(torch.zeros(0, dtype=torch.int64, device=env.device)).states.shape == (0, env.row_words)
+        assert [x.shape for x in out.action_visited] == [(1 << 11,)] * 2
+        assert not torch.stack(out.action_visited).any() and not out.obs_sizes.any()
+        assert_equal(out, outs[0])
+    padding = torch.full((3,), -1, dtype=torch.int32, device=env.device)
+    assert not rt._ops.visited_mask(env.visited, env.visited_count, padding.long(), padding).any()
+
+
+
 # ------------------------------------------------------------------------------------------------ synchronization
 
 
