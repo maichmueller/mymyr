@@ -742,12 +742,11 @@ def test_counts_are_integers(blocks_batch, name, value):
 
 
 def test_a_view_and_an_overflowed_batch_are_refused():
-    pytest.importorskip("torch")
     task = text_task(BLOCKS)
-    encoder = encoding.FlatRelationEncoder(task, include_actions=False)
+    encoder = encoding.FlatRelationEncoder(task, include_actions=False, layout="relation")
     states = rows(task, steps=2)
-    with pytest.raises(TypeError, match="^mymyr: wl: the batch is an? .*view of a batch: pass the batch"):
-        wl.stable(encoding.HGraphEncoder(task).encode(states))
+    with pytest.raises(TypeError, match="^mymyr: wl: the HGraphView is a view of a batch: pass the batch itself$"):
+        wl.stable(encoding.hgraph(encoder.encode(states)))
     sizes = {"graphs": len(states), "entities": 4, "args": 5, "targets": 0}
     overflowed = encoder.encode(states, capacities=sizes)
     assert overflowed.sizes["overflow"]
@@ -756,7 +755,27 @@ def test_a_view_and_an_overflowed_batch_are_refused():
             call()
 
 
-def test_a_name_with_two_meanings_says_which(arena):
+@pytest.mark.parametrize("layout", ["graph", "relation"])
+def test_a_batch_of_jax_is_copied_first(layout):
+    jax = pytest.importorskip("jax")
+    import mymyr.encoding.jax as encoding_jax
+    task = text_task(BLOCKS)
+    states = rows(task, steps=2)
+    encoder = encoding.FlatRelationEncoder(task, include_actions=False, layout=layout)
+    halves = jax.numpy.asarray(states.view(np.uint32))
+    wanted = wl.stable(encoder.encode(states))
+    for capacities in (None, {"graphs": len(states), "entities": 100, "args": 600}):
+        batch = encoding_jax.encode(encoder, halves, capacities=capacities)
+        for call in (lambda: wl.refine(batch, 1), lambda: wl.stable(batch), lambda: wl.hierarchy(batch)):
+            with pytest.raises(TypeError, match="^mymyr: wl: the batch is a JaxFlatBatch, .* copy it with FlatBatch.from"):
+                call()
+        copy = encoding.FlatBatch.from_arrays(batch.schema, batch.as_dict("numpy"), sizes=batch.sizes)
+        stable, live = wl.stable(copy), len(wanted.entity)
+        assert_equal((stable.graph, stable.entity[:live], stable.tuple), wanted[:3])
+        assert not stable.entity[live:].any()
+
+
+def test_a_name_with_two_meanings_says_which():
     task = text_task(BLOCKS)
     spec = encoding.EncodingSpec()
     on, trace = spec.state.facts("on", arity=2), spec.input.sequence("trace", keep_last=2)

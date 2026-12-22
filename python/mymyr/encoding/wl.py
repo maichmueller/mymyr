@@ -123,7 +123,7 @@ def _host(batch: Any) -> Any:
         return batch
     name = type(batch).__name__
     if name in ("HGraphView", "DeviceHGraphView"):
-        raise _bad_type(f"the batch is an {name}, a view of a batch: pass the batch that the view is of")
+        raise _bad_type(f"the {name} is a view of a batch: pass the batch itself")
     if hasattr(batch, "device_graphs"):
         raise _bad_type(f"the batch is a {name}, and colours are computed from batches in host memory: copy it with "
                         "FlatBatch.from_arrays(batch.schema, batch.as_dict('numpy'), sizes=batch.sizes)")
