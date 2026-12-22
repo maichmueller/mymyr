@@ -40,6 +40,7 @@ The encoder is used by the other modules as well:
   [encoders, schemas and batches](datasets.md#encoders-schemas-and-batches).
 - [State spaces and search frontiers](search.md#encoding-the-states-of-a-search) as encoder input, and horizons built
   from a state space's arrays.
+- [The Weisfeiler-Leman hierarchy](wl.md) of the graphs of any encoder: what a network can tell apart in them.
 
 ## Encoders and options
 
@@ -2364,6 +2365,8 @@ reduces the relational payload; [shared statics](#shared-statics) avoid repeatin
 [HGraph](#the-hgraph-view) exposes typed relations, while the [Simple graph](#the-simple-graph) stores a homogeneous
 graph with explicit node/edge labels. [Action targets](#actions) add selectable actions;
 [horizons](#horizons-and-transitions) include successor context.
+[The Weisfeiler-Leman hierarchy](wl.md) of an encoding says whether the states or actions of a set with different labels
+differ in it at all, and how many layers a network needs to tell them apart.
 
 The following measurements use an **NVIDIA L4 (GPU 0)** and batches of **1,024 and 8,192 states**, with int32 indices.
 Rows use the **Childsnack domain, problem p16-easy**, except the numeric row, which uses
@@ -2536,6 +2539,8 @@ holds the batch alive and answers in constant time per type: `num_nodes(type)`, 
 out)`, `edge_type(i)` and `find_edge_type(relation, slot)`, `edge_index_1(i)` (an `IndexRow`: a pointer, a size and a
 stride into the batch's `relation_args`, with `wide()` for int64) and `edge_index_0(i, out)`, which writes the arange.
 The node types are the relations in relation order and then `symbol_type()`.
+
+`mymyr/encoding/wl.hpp` has the [Weisfeiler-Leman hierarchy](wl.md#c) of a batch.
 
 `mymyr/encoding/stream.hpp` has the streams: `FlatStream(encoder)` with `append(EncodeInput)`, `size()`, `clear()`
 and `flush(pool)` (or `flush(pool, capacities, sizes)`), and `FlatMutableStream(encoder)` with `append(indices,
