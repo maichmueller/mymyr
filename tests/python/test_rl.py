@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 import mymyr
-from mymyr import _core, rl
+from mymyr import _core, rl, search
 from conftest import SMALL_TASKS, text_task, walk
 
 
@@ -166,7 +166,8 @@ def test_goal_masks_and_tests(name):
     flags = np.array([s.is_goal() for s in states])
     assert np.array_equal(rl.is_goal(task, words), flags)
     assert np.array_equal(rl.goal_test(words, gpos, gneg), flags)
-    counts = rl.goal_count(words, gpos, gneg)
+    counts = rl.goal_count(words, gpos, gneg)  # the literals that do not hold, as the heuristic counts them
+    assert counts.tolist() == [search.Heuristic(task, "goal_count")(s) for s in states]
     assert np.array_equal(counts == 0, flags) and counts.dtype == np.int32
     per_env_pos, per_env_neg = rl.goal_masks(task, np.zeros(len(states), np.int32))  # one row per env
     assert per_env_pos.shape == (len(states), task.max_words) and per_env_pos.flags.writeable

@@ -204,7 +204,8 @@ void numeric_values(const TaskSuite& suite, StateBatchView in, const i32* task_i
 /// Pure mask goal test: out[i] = (s & gpos) == gpos && (s & gneg) == 0 over the words of row i.
 /// gpos / gneg hold one row (shared by every state) or in.rows rows (one goal per env); rows may differ in width.
 void goal_test(StateBatchView in, StateBatchView gpos, StateBatchView gneg, u8* out);
-/// Unsatisfied goal literals per row: popcount(gpos & ~s) + popcount(gneg & s) (goal-count shaping).
+/// The goal literals that do not hold, per row: popcount(gpos & ~s) + popcount(gneg & s) (goal-count shaping; 0 at the
+/// goal). As search::Heuristic's GoalCount counts; the layer ordering GoalCount counts the literals that hold.
 void goal_count(StateBatchView in, StateBatchView gpos, StateBatchView gneg, i32* out);
 
 /// Native random walks (the python_ft `native_walks` reference loop): from the initial state, expand, move to a

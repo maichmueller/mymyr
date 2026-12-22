@@ -59,9 +59,10 @@ requires ``index=`` when any per-successor array is written. The padded hashes/n
 Action masks without an expansion: :func:`applicable_schemas` returns bool [N, S], and
 :func:`applicable_objects` returns bool [N, O] for the next object given a schema and a parameter prefix.
 A bit is true iff an applicable full binding extends it, including numeric effect applicability rules.
-:func:`is_applicable` checks full labels in bool [N]. These functions accept CPU state arrays or States,
-return the input framework's bool arrays, release the GIL and split rows with ``pool=ThreadPool(T)``.
-They search for witnesses without constructing successor rows; CUDA inputs raise ValueError.
+:func:`is_applicable` checks full labels in bool [N]. These functions accept state arrays or States, return the input
+framework's bool arrays, release the GIL and split host rows with ``pool=ThreadPool(T)``. They search for witnesses
+without constructing successor rows. CUDA arrays (``task_ids``, ``schema``, ``prefix`` and ``binding`` then too) give
+the same masks as arrays on their device.
 
 State words: little-endian u64, atom slot i at word i >> 6, bit i & 63. NumPy uses uint64 [N, W], torch int64
 [N, W], JAX uint32 [N, 2W] (the same bytes); inputs may use any of them, outputs follow the input. Inputs are read
@@ -81,7 +82,8 @@ Numeric tasks (``task.numeric_slots > 0``): a row is ``[W + NN]``, the atom word
 ``task.numeric_names`` order; ``State.numeric_words`` / ``State.numeric_values()``). ``expand``, ``expand_into``,
 ``is_goal``, ``task.encode`` and ``task.decode`` read and write such rows; ``words=`` and ``Expansion.words`` count atom
 words, ``Expansion.numeric_words`` the rest. Every numeric instance of a table stores its values alike
-(``table.numeric_storage``), and :func:`numeric_values` decodes the numeric words of rows into float64 values. The mask tests (``goal_test``, ``goal_count``) see atom words only: pass
+(``table.numeric_storage``), and :func:`numeric_values` decodes the numeric words of rows into float64 values (float32
+in JAX unless ``jax_enable_x64`` is on). The mask tests (``goal_test``, ``goal_count``) see atom words only: pass
 ``states[:, :W]`` (numeric goal constraints need ``is_goal``). Classical tasks are unchanged (NN = 0).
 
 Device inputs (CUDA builds): ``expand`` and ``expand_into`` also take CUDA device arrays (torch CUDA tensors, JAX
@@ -89,8 +91,10 @@ GPU arrays, mymyr DLArrays; task_ids then an int32 device array). The expansion 
 the CPU's, and its outputs (a ``mymyr.cuda.DeviceExpansion``, or the caller's device destinations) stay on the device in
 the input's framework. ``stream=`` names the CUDA stream (None: the context's), ``ctx=`` the ``mymyr.cuda.Context``
 (None: the table's default context on the input's device); inputs are imported and outputs exported with the DLPack
-stream semantics of ``mymyr.cuda``. Host inputs take the CPU path unchanged (``stream`` and ``ctx`` are then ignored);
-the other functions here stay on the CPU. ``expand_into(..., status=s, stream=)`` (s an int32 device array [1]) does
+stream semantics of ``mymyr.cuda``. Host inputs take the CPU path unchanged (``stream`` and ``ctx`` are then ignored).
+The action masks take CUDA arrays as described above, and the RL and policy helpers below take their inputs' device;
+``is_goal``, ``goal_test``, ``goal_count`` and ``numeric_values`` read host arrays (a device array raises TypeError).
+``expand_into(..., status=s, stream=)`` (s an int32 device array [1]) does
 not wait for the device, so it needs ``stream=``, the stream that reads its outputs: the total stays in
 ``offsets[N]``, ``s[0]`` gets bit 0 for more successors than the capacity and bit 1 for an invalid row (nothing is
 written then), and the result holds only ``capacity`` (tables whose expansion needs the host wait and return the usual
@@ -132,8 +136,9 @@ For custom encoders and environments (see also :mod:`mymyr.encoding`): ``table.a
 atoms with ``atom_offsets``, table predicate ids), :func:`object_offsets` (PyG ``ptr``), :func:`goal_masks`,
 ``table.initial_states()``, ``task.device_arrays()``, :func:`decode` (table rows to States),
 :func:`successor_bounds` (a bound of every reachable state's successor count, e.g. for a fixed action count), and
-:func:`goal_test`, :func:`goal_count`, :func:`is_goal` here. There is no replay buffer: feed these arrays to TorchRL /
-flashbax buffers. :mod:`mymyr.rl.gym` (needs gymnasium) has Gymnasium environments over these primitives.
+:func:`goal_test`, :func:`goal_count` (the goal literals that do not hold), :func:`is_goal` here. There is no replay
+buffer: feed these arrays to TorchRL / flashbax buffers. :mod:`mymyr.rl.gym` (needs gymnasium) has Gymnasium
+environments over these primitives.
 """
 
 import sys

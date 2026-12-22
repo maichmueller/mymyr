@@ -34,9 +34,18 @@ successor order.
 States travel as rows of atom words followed by numeric words, in the encoding of
 [State encodings](parsing-and-tasks.md#state-encodings). Tables refuse tasks with lazy atom slots and use one numeric
 storage for all instances. A batch's rows are as wide as their widest instance (`words=` fixes the width); each row
-costs its own instance's width, and the words past it are zero padding. `rl.numeric_values` decodes numeric words,
-and `rl.decode(table, rows, task_ids)` turns rows back into States (`Task.decode` reads rows in the task's own
-layout, with only its own numeric words last).
+costs its own instance's width, and the words past it are zero padding. `rl.numeric_values` decodes numeric words, to
+float64 in NumPy and torch and, unless `jax_enable_x64` is on, to float32 in JAX, which has no float64 without it.
+`rl.decode(table, rows, task_ids)` turns rows of any framework, JAX's uint32 halves included, back into States
+(`Task.decode` reads rows in the task's own layout, with only its own numeric words last).
+
+`rl.is_goal(table, states, task_ids)` gives the goal flags of a batch, numeric and derived goals included.
+`rl.goal_test(states, gpos, gneg)` tests goal masks (`rl.goal_masks`) over the atom words, and `rl.goal_count` counts
+the literals of such masks that do **not** hold (0 at the goal), as the heuristic `"goal_count"` does; the searches'
+`layer_order="goal_count"` counts those that do. These three and `rl.numeric_values` read arrays in host memory.
+
+The functions of `mymyr.rl` read the elements of their arrays, so a tensor without memory, such as the fake tensors
+`torch.compile` traces with, raises `TypeError`. The operations that trace are the custom ops in `torch.ops.mymyr`.
 
 ## Action masks without an expansion
 
