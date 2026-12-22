@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from mymyr import rl
-from conftest import cuda_graph, text_task
+from conftest import cuda_graph, no_host_waits, text_task
 from test_rl_visited import gpu_device
 
 INF = math.inf
@@ -1034,15 +1034,8 @@ def test_device_helpers_do_not_wait():
     torch.cuda.synchronize()
     assert early, "a policy helper waited for the device"
     same_step(map(backend.back, got), map(backend.back, want))
-    import warnings
-
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")  # torch warns that the mode is a prototype
-        torch.cuda.set_sync_debug_mode("error")
-    try:
+    with no_host_waits():
         call()
-    finally:
-        torch.cuda.set_sync_debug_mode("default")
 
 
 def test_captured_steps_replay_with_new_contents():

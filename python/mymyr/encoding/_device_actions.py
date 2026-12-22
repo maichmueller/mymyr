@@ -6,6 +6,7 @@ import threading
 import weakref
 from typing import Any
 
+from mymyr._waits import first_upload
 from mymyr.encoding import _device as d
 
 _narrowest: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
@@ -49,7 +50,7 @@ def action_states(encoder: Any, states: Any, ids: Any) -> Any:
         if device not in devices:
             if capturing:
                 raise d._error("warm action observations on the capture stream before CUDA graph capture")
-            words = torch.tensor(table.instance_words, dtype=torch.int64, device=device)
+            words = first_upload(table.instance_words, device, torch.int64)
             ready = torch.cuda.Event()
             ready.record(stream)
             devices[device] = words, ready, set()

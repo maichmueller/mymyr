@@ -5,6 +5,9 @@ from typing import Any, Optional, Sequence
 
 import numpy as np
 
+from mymyr._tables import device_tables
+from mymyr._waits import host_input, to_device
+
 __all__ = ["InstanceSampler"]
 
 
@@ -51,12 +54,8 @@ class InstanceSampler:
     def _arrays(self, like: Any) -> tuple[Any, Any]:
         framework = _framework(like)
         if framework == "torch":
-            import torch
-
-            return (
-                torch.as_tensor(self._thresholds.astype(np.int64), device=like.device),
-                torch.as_tensor(self._indices, device=like.device),
-            )
+            return device_tables(self, "InstanceSampler.sample",
+                                 lambda: (self._thresholds.astype(np.int64), self._indices), like)
         if framework == "jax":
             import jax.numpy as jnp
 
@@ -68,17 +67,27 @@ class InstanceSampler:
     ) -> Any:
         """Draw ids for the broadcast environment ids and reset counters; ``seed`` is an integer or [..., 2]
         uint32 halves (low, high). The counters are caller-owned: increment only the environments being reset.
-        Pure array operations, including under ``torch.compile``, ``jax.jit``, ``vmap`` and ``scan``."""
+        Pure array operations, including under ``torch.compile``, ``jax.jit``, ``vmap`` and ``scan``. On CUDA tensors
+        nothing waits, except the first weighted draw on a device, which uploads the weights' tables: they stay there
+        while the sampler lives. Draw once before a CUDA graph capture, and keep the sampler until the last replay. Host
+        arrays given with CUDA ``env_ids`` are copied, which waits, too."""
         framework = _framework(env_ids)
+        halves = None
         if isinstance(seed, (int, np.integer)):
             value = int(seed) & 0xFFFFFFFFFFFFFFFF
-            seed = [value & 0xFFFFFFFF, value >> 32]
+            halves = value & 0xFFFFFFFF, value >> 32
+            seed = list(halves)
         if framework == "torch":
             import torch
 
-            seed = torch.as_tensor(seed, dtype=torch.int64, device=env_ids.device)
+            def tensor(x: Any, name: str) -> Any:
+                return to_device("InstanceSampler.sample", name, x, env_ids.device, torch.int64)
+
+            # integers enter the operations below as they are: a tensor of them would be copied from the host
+            seed = None if halves is not None else tensor(seed, "the seed")
             streams = env_ids.to(torch.int64)
-            counters = torch.as_tensor(reset_counts, dtype=torch.int64, device=env_ids.device)
+            counters = int(reset_counts) if isinstance(reset_counts, (int, np.integer)) else tensor(
+                reset_counts, "reset_counts")
         elif framework == "jax":
             import jax.numpy as jnp
 
@@ -86,10 +95,11 @@ class InstanceSampler:
             streams = jnp.asarray(env_ids, jnp.uint32)
             counters = jnp.asarray(reset_counts, jnp.uint32)
         else:
-            seed = np.asarray(seed, np.uint64)
-            streams = np.asarray(env_ids, np.uint64)
-            counters = np.asarray(reset_counts, np.uint64)
-        value = _mix(seed[..., 0] ^ _mix(seed[..., 1] ^ 0x53414D50))
+            seed = host_input("the seed", seed, np.uint64)
+            streams = host_input("env_ids", env_ids, np.uint64)
+            counters = host_input("reset_counts", reset_counts, np.uint64)
+        low, high = halves if seed is None else (seed[..., 0], seed[..., 1])
+        value = _mix(low ^ _mix(high ^ 0x53414D50))
         purpose = np.uint32(0x9E3779B9) if framework == "jax" else 0x9E3779B9
         bits = _mix(value ^ _mix(streams) ^ _mix(counters ^ purpose))
         if self.weights is None:

@@ -1,12 +1,14 @@
 """Rollouts of a BatchedEnv: K steps with a policy, run eagerly (:func:`rollout`) or captured into one CUDA graph
 (:class:`CapturedRollout`). Both run the same loop, :func:`_run`."""
 
+import contextlib
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 
 import torch
 from torch import Tensor
 
+from mymyr._waits import host_wait, to_device, wait_scope
 from mymyr.encoding._device import DeviceFlatBatch
 
 from ._inputs import map_arrays
@@ -104,7 +106,7 @@ def _row_numbers(rows: Any, total: int, device: torch.device) -> Tensor:
     if isinstance(rows, slice):
         picked = range(total)[rows]
         return torch.arange(len(picked), device=device) * picked.step + picked.start
-    rows = torch.as_tensor(rows, device=device)
+    rows = to_device("Rollout.observed", "rows", rows, device)
     if rows.dtype == torch.bool or rows.is_floating_point():
         raise ValueError(f"mymyr: observed: rows must be int64 row numbers or a slice, not {_describe(rows)}")
     rows = rows.to(torch.int64)
@@ -345,8 +347,12 @@ def rollout(env: "BatchedEnv", steps: int, policy: Optional[Callable], next_task
             raise ValueError(f"mymyr: rollout: next_task_ids must have shape [{n}] or [{steps}, {n}], not "
                              f"{list(ids.shape)}")
         # host ids are checked before the first step
-        next_task_ids = _task_ids(env.core, ids, None, ids.numel(), env.device, "next_task_ids").reshape(ids.shape)
-    with torch.no_grad():
+        next_task_ids = _task_ids(env.core, "BatchedEnv.rollout", ids, None, ids.numel(), env.device,
+                                  "next_task_ids").reshape(ids.shape)
+    waits: Any = contextlib.nullcontext()
+    if env._exact_observations() and (record_obs or policy is not None or bootstrap is not None):
+        waits = wait_scope("BatchedEnv.rollout", "the sizes of its observations, without obs_capacities")
+    with waits, torch.no_grad():
         return _run(env, steps, _Policy(env, policy, "rollout"), next_task_ids, bool(final), bool(record_obs),
                     bootstrap)[0]
 
@@ -413,6 +419,8 @@ class CapturedRollout:
     owns its expansion workspaces until its last replay completes. Two instantiations of one capture share its
     workspace, so do not launch them concurrently. ``pool`` shares a memory pool with other graphs
     (``torch.cuda.graph``).
+
+    Making one waits for all work on the device (``torch.cuda.graph`` synchronizes it); a replay waits for nothing.
     """
 
     def __init__(
@@ -445,6 +453,7 @@ class CapturedRollout:
                     or next_task_ids.device != env.device or tuple(next_task_ids.shape) not in ((n,), (steps, n))):
                 raise ValueError(f"mymyr: capture: next_task_ids must be a torch.int32 tensor of shape [{n}] or "
                                  f"[{steps}, {n}] on {env.device}, not {_describe(next_task_ids)}")
+        host_wait("BatchedEnv.capture", "a CUDA graph capture begins with an idle device")
         self.env = env
         self.steps = steps
         self.policy = policy

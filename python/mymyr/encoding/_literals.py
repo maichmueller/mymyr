@@ -33,6 +33,7 @@ import numpy as np
 from mymyr._core._encoding import (LiteralKind, _literal_masks, _literal_slots, _named_history_actions,
                                    _named_literal_masks)
 from mymyr._core._rl import Expansion
+from mymyr._waits import host_input
 
 
 class _Masks(tuple):
@@ -130,7 +131,7 @@ def _check_sequence(value, what):
 
 
 def _ints(value, name, ndim):
-    array = np.asarray(value)
+    array = host_input(name, value)
     if array.size == 0:
         array = array.astype(np.int32)
     if array.dtype.kind not in "iu":
@@ -268,7 +269,7 @@ def history_masks(source, history, task_ids=None):
 
 def _literal_arrays(predicates, objects):
     predicates = _ints(predicates, "predicates", 1)
-    objects = np.asarray(objects)
+    objects = host_input("objects", objects)
     if objects.size == 0 and objects.ndim < 2:
         objects = objects.reshape(len(predicates), 0)
     objects = _ints(objects, "objects", 2)
@@ -327,7 +328,7 @@ def literal_masks(source, predicates, objects, positive, rows, num_rows, task_id
         raise ValueError("mymyr: encoding: word_dtype is available for CUDA tensors")
     predicates, objects = _literal_arrays(predicates, objects)
     count = predicates.shape[0]
-    positive = np.asarray(positive)
+    positive = host_input("positive", positive)
     if positive.shape != (count,):
         raise ValueError(f"mymyr: encoding: positive has shape {positive.shape}, expected ({count},)")
     positive = np.ascontiguousarray(positive != 0, dtype=np.uint8)

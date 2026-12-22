@@ -69,9 +69,10 @@ def walk(task, steps=20, seed=0, walks=2):
 
 @contextlib.contextmanager
 def no_host_waits(when=True, *, first=False):
-    """The calls in the block do not wait for a device: neither mymyr's (none is refused, none counted) nor torch's own
-    (with torch loaded). Nothing is checked with ``when=False``. ``first``: a call may be the first that uses a table or
-    an encoder on its stream, whose uploads are counted and not refused."""
+    """The calls in the block do not wait for a device: neither mymyr's (none is refused, none counted), nor torch's own
+    (with torch loaded), nor JAX's reads of its arrays (with JAX loaded). Nothing is checked with ``when=False``.
+    ``first``: a call may be the first that uses a table or an encoder on its stream, whose uploads are counted and not
+    refused."""
     if not when:
         yield
         return
@@ -81,7 +82,9 @@ def no_host_waits(when=True, *, first=False):
     gc.disable()  # a collection would destroy the device objects of earlier tests here, and count their waits
     try:
         before = cuda.sync_count()
-        with cuda.sync_debug_mode("error", torch="torch" in sys.modules):
+        jax = sys.modules.get("jax")
+        reads = contextlib.nullcontext() if jax is None else jax.transfer_guard_device_to_host("disallow")
+        with cuda.sync_debug_mode("error", torch="torch" in sys.modules), reads:
             yield
         assert first or cuda.sync_count() == before, "a call has waited for the device"
     finally:

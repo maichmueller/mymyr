@@ -10,7 +10,7 @@ import pytest
 
 import mymyr
 from mymyr import datasets, encoding, rl
-from conftest import ROOT, cuda_graph, text_task, walk
+from conftest import ROOT, cuda_graph, no_host_waits, text_task, walk
 from test_encoding_device_actions import split_task
 from test_encoding_layers import same
 
@@ -967,16 +967,11 @@ def test_capacity_calls_return_before_the_device(drop):
         early, got = returns_before_the_device(lambda: function(batch, values))
         assert early, f"{name} waited for the device"
         assert all(torch.equal(a, b) for a, b in zip(leaves(got), expected, strict=True)), name
-    # nor does torch know of an operation of theirs that synchronizes
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")  # the debug mode warns that it is a prototype
-        torch.cuda.set_sync_debug_mode("error")
-    try:
+    # nor does mymyr or torch know of an operation of theirs that synchronizes
+    with no_host_waits():
         for function in FIXED.values():
             function(batch, values)
         calls["encode"]()
-    finally:
-        torch.cuda.set_sync_debug_mode("default")
 
 
 def test_encoding_and_maps_replay_in_a_cuda_graph():

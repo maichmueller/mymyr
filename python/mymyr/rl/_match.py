@@ -6,6 +6,7 @@ from typing import Any, NamedTuple
 import numpy as np
 
 from mymyr._core import _rl_ops
+from mymyr._waits import first_upload
 from ._ops import _arrays, _framework
 
 
@@ -45,7 +46,7 @@ class DeviceGoalTemplates:
                 raise ValueError("mymyr: upload templates before CUDA graph capture")
             self.host = host
             self.device = torch.device("cuda", torch.cuda.current_device())
-            self._block = torch.tensor(np.array(host._block(), copy=True), dtype=torch.uint8, device=self.device)
+            self._block = first_upload(np.array(host._block(), copy=True), self.device, torch.uint8)
             self._ready = torch.cuda.Event()
             self._ready.record(torch.cuda.current_stream(self.device))
         self._streams = set()

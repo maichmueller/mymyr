@@ -42,7 +42,8 @@ from typing import Any, NamedTuple, Optional
 import numpy as np
 
 from mymyr._core._encoding import FlatBatch, definition_index
-from mymyr._waits import host_wait
+from mymyr._tables import device_tables
+from mymyr._waits import first_upload, host_wait, to_device
 
 __all__ = ["DeviceFlatBatch"]
 
@@ -365,6 +366,25 @@ def _with_constants(masks: Optional[tuple], given: Any) -> Optional[tuple]:
     return out
 
 
+def _constant_tensor(torch: Any, constants: Any, name: str, device: Any) -> Any:
+    """Constant literals as a tensor on ``device``, the rows' device: a CUDA array in place, a host array copied (which
+    waits for the device and cannot be captured)."""
+    if isinstance(constants, torch.Tensor):
+        c = constants
+    elif hasattr(constants, "__cuda_array_interface__") or (
+            hasattr(constants, "__dlpack_device__") and constants.__dlpack_device__()[0] == 2):
+        c = torch.from_dlpack(constants)
+    else:
+        c = torch.as_tensor(np.array(constants))  # (a copy: torch warns about read-only memory)
+    if c.device == device:
+        return c
+    if c.device.type != "cpu":
+        raise _error(f"'{name}' is on {c.device}, the states on {device}")
+    if torch.cuda.is_current_stream_capturing():
+        raise _error(f"'{name}' is a host array: give CUDA constant literals under capture")
+    return to_device("encode", f"'{name}'", c, device)
+
+
 def _ints(torch: Any, x: Any, name: str, shape: tuple, keep: list) -> Any:
     """``x`` as a contiguous int32 CUDA tensor of ``shape`` (None: any extent)."""
     t = _cuda_tensor(torch, x, name, keep)
@@ -598,10 +618,9 @@ class _InputRing:
         self.table = rl.as_table(table)
         # the atom words and derived words of each instance, which an append's narrower arrays must cover
         instances = range(len(self.table))
-        self._instance_words = torch.as_tensor(list(self.table.instance_words), dtype=torch.int32, device=device)
+        self._instance_words = first_upload(list(self.table.instance_words), device, torch.int32)
         masks = any(dtype == "signed_atom_masks" for *_, fields in layout.inputs for _, dtype in fields)
-        self._instance_derived = (torch.as_tensor([self.table[i].derived_words for i in instances],
-                                                  dtype=torch.int32, device=device)
+        self._instance_derived = (first_upload([self.table[i].derived_words for i in instances], device, torch.int32)
                                   if masks and self.table.derived_words else None)
         self.inputs: list = []
         for (name, kind, arity, fields), extent in zip(layout.inputs, shapes, strict=True):
@@ -944,19 +963,7 @@ class _Rows:
         it)."""
         if constants is None:
             return [0] * 4
-        if isinstance(constants, torch.Tensor):
-            c = constants
-        elif hasattr(constants, "__cuda_array_interface__") or (
-                hasattr(constants, "__dlpack_device__") and constants.__dlpack_device__()[0] == 2):
-            c = torch.from_dlpack(constants)
-        else:
-            c = torch.as_tensor(np.asarray(constants))
-        if c.device != self.device:
-            if c.device.type != "cpu":
-                raise _error(f"'{name}' is on {c.device}, the states on {self.device}")
-            if torch.cuda.is_current_stream_capturing():
-                raise _error(f"'{name}' is a host array: give CUDA constant literals under capture")
-            c = c.to(self.device)
+        c = _constant_tensor(torch, constants, name, self.device)
         if c.dtype != torch.int32 or c.ndim != 3:
             raise _error(f"'{name}' must be an int32 array [N, K, C], not a {c.dtype} array of shape {list(c.shape)}")
         rows, capacity, width = c.shape
@@ -1244,12 +1251,12 @@ def _valid_labels(torch: Any, encoder: Any, actions: Any, task_ids: Any, parent:
     if task_ids is None:
         instance = torch.zeros_like(parent)
     else:
-        ids = torch.as_tensor(task_ids, device=device).to(torch.int64)
-        instance = ids[parent]
+        instance = task_ids.to(torch.int64)[parent]
         if bool(((instance < 0) | (instance >= len(table))).any()):
             return False
-    objects = torch.as_tensor(list(table.num_objects), dtype=torch.int64, device=device)[instance]
-    arity = torch.as_tensor(list(table.schema_arities), dtype=torch.int64, device=device)[schema]
+    num_objects, arities = device_tables(table, "encode", lambda: (np.asarray(table.num_objects, np.int64),
+                                                                  np.asarray(table.schema_arities, np.int64)), parent)
+    objects, arity = num_objects[instance], arities[schema]
     binding = actions.binding[:total].to(torch.int64)
     used = torch.arange(binding.shape[1], device=device) < arity[:, None]
     return not bool((used & ((binding < 0) | (binding >= objects[:, None]))).any())
@@ -1673,9 +1680,13 @@ class DeviceFlatBatch:
                       for key, value in arrays.items()}
         if self._layout.custom:
             torch = _torch()
-            words = 6 + len(self._layout.collections)
-            arrays = {**arrays, "sizes": self._sizes[:words].view(torch.uint64) if self._sizes is not None else
-                      torch.tensor(self._size_words, dtype=torch.uint64, device=self.device)}
+            if self._sizes is not None:
+                words = self._sizes[: 6 + len(self._layout.collections)]
+            else:  # filled word by word: a copy of a host array would wait for the device
+                words = torch.empty(len(self._size_words), dtype=torch.int64, device=self.device)
+                for word, value in zip(words, self._size_words, strict=True):
+                    word.fill_(value)
+            arrays = {**arrays, "sizes": words.view(torch.uint64)}
         name = "torch" if framework is None else framework
         if name in ("torch", "pytorch", "dlpack", "array_api"):
             return {**scalars, **arrays}

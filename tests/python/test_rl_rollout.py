@@ -8,7 +8,6 @@ building a capture changes nothing, and nothing waits for the device.
     env CUDA_VISIBLE_DEVICES=0 .venv-rl/bin/python -m pytest tests/python/test_rl_rollout.py
 """
 
-import warnings
 import weakref
 
 import numpy as np
@@ -16,7 +15,7 @@ import pytest
 
 import mymyr
 from mymyr import encoding, rl
-from conftest import ROOT
+from conftest import ROOT, no_host_waits
 from test_rl_inputs import definition, table  # noqa: F401
 from test_rl_table import gpu_device, sets  # noqa: F401
 from test_rl_torch_obs import assert_same
@@ -869,16 +868,11 @@ def test_rollouts_and_replays_never_wait(make, case):
     env.rollout(2, policy, final=True, bootstrap=bootstrap)
     graph.replay()
     torch.cuda.synchronize(device)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", UserWarning)  # torch calls the sync debug mode a prototype
-        torch.cuda.set_sync_debug_mode("error")
-        try:
-            env.rollout(2, policy, final=True, bootstrap=bootstrap)
-            graph.replay().observed()
-            graph.result.observed(rows)
-            graph.result.observed(slice(3, N))
-        finally:
-            torch.cuda.set_sync_debug_mode("default")
+    with no_host_waits():
+        env.rollout(2, policy, final=True, bootstrap=bootstrap)
+        graph.replay().observed()
+        graph.result.observed(rows)
+        graph.result.observed(slice(3, N))
     for call in (graph.replay, lambda: env.rollout(1, policy, bootstrap=bootstrap), graph.result.observed,
                  lambda: graph.result.observed(rows)):
         early, _ = returns_before_the_device(call)

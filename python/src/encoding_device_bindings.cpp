@@ -569,6 +569,7 @@ public:
     /// The graphs reserved on a stream, the bytes of its scratch, the reservations made and the host waits so far.
     [[nodiscard]] std::vector<u64> state(std::intptr_t stream) const
     {
+        nb::gil_scoped_release release;  // an exact encode allocates its arrays in Python under the slot's lock
         std::shared_ptr<StreamSlot> slot;
         {
             std::lock_guard lock(m_mutex);

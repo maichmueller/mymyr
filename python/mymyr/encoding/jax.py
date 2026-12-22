@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import threading
 import weakref
+from collections.abc import Callable
 from typing import Any, Optional
 
 import jax
@@ -54,7 +55,7 @@ import numpy as np
 
 from mymyr._core import _encoding_jax
 from mymyr._core._encoding import definition_index
-from mymyr._waits import host_wait
+from mymyr._waits import to_numpy
 from mymyr.encoding import _device
 from mymyr.encoding._literals import GoalMasks, LayerMasks
 from mymyr.rl.jax import _ffi
@@ -443,8 +444,7 @@ def _traced(*values: Any) -> bool:
 
 def _read(x: Any, call: str, why: str) -> np.ndarray:
     """``x`` on the host. A device array waits for its computation (``mymyr.cuda.sync_debug_mode``)."""
-    host_wait(call, why, x)
-    return np.asarray(x)
+    return to_numpy(call, why, x)
 
 
 def _halves(x: Any, name: str, one_row: bool) -> Any:
@@ -762,6 +762,21 @@ def _scratch(reg: _Registration, handle: int, graphs: int, derived: bool) -> Opt
     return n
 
 
+def _on_platform(call: Callable[[tuple, Optional[int]], tuple], operands: tuple, scratch: Optional[int]) -> tuple:
+    """``call(operands, scratch)`` for the platform it runs on: only a CUDA call carries the device scratch (None: no
+    call can be one). A compiled call has the platform of its lowering. An eager one runs where its committed operands
+    are, else on the default device, which is known here (``platform_dependent`` would read its choice from the device
+    and wait for it)."""
+    if scratch is None:
+        return call(operands, None)
+    default = jnp.zeros((), jnp.int32)
+    if isinstance(default, jax.core.Tracer):
+        return jax.lax.platform_dependent(*operands, cpu=lambda *rows: call(rows, None),
+                                          cuda=lambda *rows: call(rows, scratch))
+    placed = next((x for x in operands if not isinstance(x, jax.core.Tracer) and x.committed), default)
+    return call(operands, scratch if any(d.platform == "gpu" for d in placed.devices()) else None)
+
+
 def _call(handle: int, reg: _Registration, operands: tuple, graphs: int, entities: int, args: int, targets: int,
           history: int, threads: int) -> tuple[dict[str, Any], Any]:
     """One mymyr_encode_flat call: the stored arrays by name and the sizes."""
@@ -780,12 +795,7 @@ def _call(handle: int, reg: _Registration, operands: tuple, graphs: int, entitie
         )  # fmt: skip
         return tuple(out[: len(results)])
 
-    scratch = _scratch(reg, handle, graphs, operands[2].shape[0] != 0)
-    if scratch is None:
-        out = call(operands, None)
-    else:  # only a CUDA lowering carries the device scratch
-        out = jax.lax.platform_dependent(*operands, cpu=lambda *rows: call(rows, None),
-                                         cuda=lambda *rows: call(rows, scratch))
+    out = _on_platform(call, operands, _scratch(reg, handle, graphs, operands[2].shape[0] != 0))
     arrays = {name: out[k] for k, name in enumerate(specs) if reg.layout.present(name)}
     return arrays, out[len(specs)]
 
@@ -881,11 +891,8 @@ def _call_v2(handle: int, reg: _Registration, present: tuple, operands: list, gr
         )(*arrays, **attrs)  # fmt: skip
         return tuple(out[: len(results)])
 
-    scratch = _call_scratch(reg, handle, present, tuple(tuple(int(d) for d in a.shape) for a in rows), caps)
-    if scratch is None:
-        out = call(rows, None)
-    else:  # only a CUDA lowering carries the device scratch
-        out = jax.lax.platform_dependent(*rows, cpu=lambda *a: call(a, None), cuda=lambda *a: call(a, scratch))
+    out = _on_platform(call, rows,
+                       _call_scratch(reg, handle, present, tuple(tuple(int(d) for d in a.shape) for a in rows), caps))
     return dict(zip(v.names[:-1], out[:-1], strict=True)), out[-1]
 
 

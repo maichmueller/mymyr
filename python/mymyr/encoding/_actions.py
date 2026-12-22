@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from mymyr._core._encoding import FlatBatch
+from mymyr._waits import host_wait
 from mymyr.encoding._metadata import (
     _arange,
     _array,
@@ -386,6 +387,7 @@ def action_entities(batch: FlatBatch | DeviceFlatBatch | JaxFlatBatch | SuiteBat
     if batch.implicit_entities:
         return _full(offsets, (0,), 0)
     role = _array(batch, "entity_role")
+    host_wait("action_entities", "the number of action entities", offsets)
     ids = _arange(offsets, role.shape[0])
     return _wide(ids[(role == _ACTION_ROLE) & (ids < _end(batch, offsets))])
 

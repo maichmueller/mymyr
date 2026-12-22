@@ -1,25 +1,37 @@
 """The host waits that mymyr's Python code makes for a CUDA device: announced to the guard of the CUDA backend
 (``mymyr.cuda.sync_debug_mode``) before they begin, and the warnings of that guard. In a build without the CUDA backend
-nothing is announced."""
+nothing is announced.
+
+- :func:`host_wait`: a wait that the caller makes next; :func:`wait_scope`: a call that waits, announced as a whole;
+- :func:`to_numpy`: a read of an array on the host; :func:`host_input`: an argument of a host operation;
+  :func:`to_device`: a torch copy between host and device memory. Every read and copy of mymyr's Python code goes
+  through them or follows a ``host_wait``;
+- :func:`passive_waits` and :func:`first_upload`: the waits of a construction or of a first use, which are counted and
+  neither reported nor refused.
+"""
 
 import contextlib
+import os
 import pathlib
 import sys
 import warnings
 from typing import Any
+
+import numpy as np
 
 try:
     from mymyr._core import _cuda  # type: ignore[attr-defined, unused-ignore]
 except ImportError:
     _cuda = None
 
-__all__ = ["host_wait", "wait_scope"]
+__all__ = ["first_upload", "host_input", "host_wait", "on_device", "passive_waits", "to_device", "to_numpy",
+           "wait_scope"]
 
 
 def host_wait(call: str, why: str, *arrays: Any) -> None:
     """Announces that ``call`` waits for the device next (``why``), if one of ``arrays`` (torch tensors, JAX arrays) is
     on a CUDA device; without ``arrays`` it waits. Several reads that one call makes in a row are one wait."""
-    if _cuda is not None and (not arrays or any(_on_device(a) for a in arrays)):
+    if _cuda is not None and (not arrays or any(on_device(a) for a in arrays)):
         _cuda._host_wait(call, why)
 
 
@@ -29,7 +41,13 @@ def wait_scope(call: str, why: str) -> contextlib.AbstractContextManager[None]:
     return contextlib.nullcontext() if _cuda is None else _cuda._WaitScope(call, why)
 
 
-def _on_device(array: Any) -> bool:
+def passive_waits() -> contextlib.AbstractContextManager[None]:
+    """A ``with`` block whose waits are counted and neither reported nor refused: a construction."""
+    return contextlib.nullcontext() if _cuda is None else _cuda._PassiveWaits()
+
+
+def on_device(array: Any) -> bool:
+    """Whether ``array`` is a torch tensor or a JAX array (no tracer) on a CUDA device."""
     cuda = getattr(array, "is_cuda", None)
     if cuda is not None:
         return bool(cuda)
@@ -39,14 +57,53 @@ def _on_device(array: Any) -> bool:
     return any(d.platform == "gpu" for d in array.devices())
 
 
+def to_numpy(call: str, why: str, array: Any) -> np.ndarray:
+    """``array`` (a torch tensor, a JAX array, or what NumPy converts) as a NumPy array. The read of a device array is
+    announced as a wait of ``call`` for ``why``."""
+    host_wait(call, why, array)
+    torch = sys.modules.get("torch")
+    if torch is not None and isinstance(array, torch.Tensor):
+        return array.detach().cpu().numpy()
+    return np.asarray(array)
+
+
+def host_input(name: str, array: Any, dtype: Any = None) -> np.ndarray:
+    """``np.asarray(array, dtype)`` of the argument ``name`` of an operation on the host. The read of a JAX array on a
+    GPU is announced; a CUDA tensor of torch is NumPy's TypeError."""
+    if not hasattr(array, "is_cuda"):
+        host_wait("a host operation", f"{name} in device memory", array)
+    return np.asarray(array, dtype)
+
+
+def to_device(call: str, what: str, value: Any, device: Any, dtype: Any = None) -> Any:
+    """``value`` (a torch tensor, or what torch converts to one) as a tensor on ``device``, of ``dtype`` if given. torch
+    waits for the GPU when it copies between it and host memory: such a copy of ``what`` is announced as a wait of
+    ``call`` (not under torch.compile, whose trace copies nothing)."""
+    import torch
+
+    tensor = value if isinstance(value, torch.Tensor) else torch.as_tensor(value)
+    if not torch.compiler.is_compiling() and tensor.numel():
+        source, target = tensor.device.type, torch.device(device).type
+        if source != target and "cuda" in (source, target):
+            host_wait(call, f"{what} in {'device' if source == 'cuda' else 'host'} memory")
+    return tensor.to(device=device, dtype=dtype)
+
+
+def first_upload(value: Any, device: Any, dtype: Any = None) -> Any:
+    """:func:`to_device` for a construction or the first use of an object on a device: the wait is only counted."""
+    with passive_waits():
+        return to_device("a first use on a device", "its tables", value, device, dtype)
+
+
 def _prefixes() -> tuple[str, ...]:
-    """The directories of the frames that a warning passes over: mymyr's and those of the frameworks that call it."""
+    """The directories of the frames that a warning passes over: mymyr's and those of the frameworks that call it. Each
+    ends with the separator, so that it is not a prefix of its neighbours (``torch`` of ``torch_geometric``)."""
     paths = [pathlib.Path(__file__).parent]
     for name in ("torch", "jax"):
         file = getattr(sys.modules.get(name), "__file__", None)
         if file is not None:
             paths.append(pathlib.Path(file).parent)
-    return tuple(str(p) for p in paths)
+    return tuple(f"{p}{os.sep}" for p in paths)
 
 
 def _warn(message: str) -> None:

@@ -4,16 +4,25 @@
 - the modes: warnings, nesting, threads, torch's own mode;
 - the paths that the documentation says do not wait run in the mode "error", without a wait, as eager calls and as
   captured replays (more of them in the test files of their features, with conftest.no_host_waits);
+- what a first use uploads is read later without a wait;
 - the sources: no blocking CUDA function outside of cuda/src/waits.cpp, no unannounced wait in mymyr's Python code
   (these run without a GPU).
 
-    env CUDA_VISIBLE_DEVICES=0 .venv-rl/bin/python -m pytest tests/python/test_cuda_sync.py
+    env CUDA_VISIBLE_DEVICES=0 JAX_PLATFORMS=cuda,cpu XLA_PYTHON_CLIENT_PREALLOCATE=false \\
+        .venv-rl/bin/python -m pytest tests/python/test_cuda_sync.py
 """
 
 import ast
+import gc
+import os
+import pathlib
 import re
+import subprocess
+import sys
+import textwrap
 import threading
 import warnings
+import weakref
 
 import numpy as np
 import pytest
@@ -69,38 +78,151 @@ def test_blocking_cuda_functions_are_called_in_the_guard_only():
     assert not found, "wait through mymyr/cuda/waits.hpp:\n" + "\n".join(found)
 
 
-# Python functions that read NumPy arrays only
-HOST_READS = {
+# what reads a device array on the host, whatever it is called on
+READS = {"item", "cpu", "synchronize", "nonzero", "block_until_ready", "tolist"}
+ANNOUNCED = re.compile(r"\b(host_wait|wait_scope|to_numpy|to_device|first_upload)\(")
+# what reads a JAX array on the host, in the modules of JAX (the other modules convert host arrays with them); a
+# function that asks whether its argument is a JAX array converts the others only
+CONVERSIONS = {"np.asarray", "np.array", "np.ascontiguousarray"}
+ASKS = re.compile(r"\bisinstance\([^()]*\bjax\.Array\)")
+# Python functions that read NumPy arrays only, or whose .to() is one of mymyr's
+NO_WAITS = {
     "encoding/_suite.py:_states_of",
-    "rl/__init__.py:decode",
+    "encoding/jax.py:_call_v2",
+    "encoding/jax.py:_packed_words",
+    "rl/jax/_env.py:Env.__init__",
+    "rl/jax/_inputs.py:JaxInputs.__init__",
+    "rl/_match.py:DeviceGoalTemplates.to",
     "rl/gym/_env.py:Env._index",
     "rl/gym/_vector.py:VectorEnv._capture",
     "rl/gym/_vector.py:VectorEnv._final_infos",
 }
 
 
+def python_waits(source):
+    """(line, function, call) of the calls in a Python source that may wait for a device, in functions that announce
+    nothing: reads (READS), NumPy's conversions in a module of JAX (CONVERSIONS), the copies of torch to a named device,
+    and torch's CUDA graph captures."""
+    found = []
+    of_jax = re.search(r"^import jax\b", source, re.M) is not None
+
+    def waits(call, function):
+        name = call.func.attr
+        if of_jax and ast.get_source_segment(source, call.func) in CONVERSIONS:
+            return not ASKS.search(function)
+        arguments = [ast.get_source_segment(source, a) for a in call.args]
+        to_device = any(k.arg == "device" for k in call.keywords)
+        if name in ("tensor", "as_tensor"):
+            return to_device
+        if name == "to":
+            return to_device or any("device" in a or "cuda" in a for a in arguments)
+        return name in READS or name in ("new_tensor", "cuda") or (
+            name == "graph" and ast.get_source_segment(source, call.func) == "torch.cuda.graph")
+
+    def visit(node, function):
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+            function = [*function, node]
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            inner = [f for f in function if isinstance(f, ast.FunctionDef)]
+            text = ast.get_source_segment(source, inner[-1]) if inner else ""
+            if waits(node, text) and not ANNOUNCED.search(text):
+                found.append((node.lineno, ".".join(f.name for f in function), f".{node.func.attr}()"))
+        for child in ast.iter_child_nodes(node):
+            visit(child, function)
+
+    visit(ast.parse(source), [])
+    return found
+
+
+def test_the_source_check_finds_the_waits_of_python_code():
+    checked = """
+def read(x):
+    return x.sum().item()
+
+class Env:
+    def move(self, x, d):
+        a = torch.as_tensor(x, device=d), torch.tensor(3, device=d), x.new_tensor([1]), x.cuda()
+        return x.to(self.device), x.to(device=d, dtype=int), x.to("cuda")
+
+    def capture(self):
+        with torch.cuda.graph(self.graph):
+            pass
+
+def announced(x):
+    host_wait("f", "x", x)
+    return x.cpu()
+
+def device_only(x):
+    return x.to(torch.int64), torch.as_tensor(x), networkx.graph(x)
+"""
+    assert [(line, where) for line, where, _ in python_waits(checked)] == [
+        (3, "read"), *[(7, "Env.move")] * 4, *[(8, "Env.move")] * 3, (11, "Env.capture")]
+    converted = """
+def words(x):
+    return np.ascontiguousarray(np.asarray(x), dtype=np.uint32)
+
+def ids(x):
+    return x if isinstance(x, jax.Array) else jnp.asarray(np.asarray(x))
+
+def announced(x):
+    return np.asarray(to_numpy("f", "x", x))
+"""
+    assert [(line, where) for line, where, _ in python_waits("import jax" + converted)] == [(3, "words")] * 2
+    assert not python_waits("import numpy" + converted)
+
+
 def test_the_waits_of_python_code_are_announced():
-    names = {"item", "cpu", "synchronize", "nonzero", "block_until_ready", "tolist"}
     found = []
     for path in sorted((ROOT / "python/mymyr").rglob("*.py")):
         source = path.read_text()
-        if "torch" not in source and "jax" not in source:
+        if "torch" in source or "jax" in source:
+            name = path.relative_to(ROOT / "python/mymyr")
+            found += [f"{name}:{where} (line {line}): {call}" for line, where, call in python_waits(source)
+                      if f"{name}:{where}" not in NO_WAITS]
+    assert not found, "announce with mymyr._waits, or list the function in NO_WAITS:\n" + "\n".join(found)
+
+
+# ------------------------------------------------------------------------------------------------ without a device
+
+
+def test_a_warning_names_the_line_outside_of_mymyr_and_the_frameworks():
+    """It passes over the frames of mymyr, torch and JAX, and not over those of a package whose directory only begins
+    like theirs (mymyr_agents, torch_geometric, jaxrl)."""
+    from mymyr import _waits
+
+    def function(path):
+        code = {}
+        exec(compile("def call(f, *args):\n    f(*args)\n", str(path), "exec"), code)
+        return code["call"]
+
+    for name in ("mymyr", "torch", "jax"):
+        if name not in sys.modules:
             continue
+        package = pathlib.Path(sys.modules[name].__file__).parent
+        inside, beside = package / "inside.py", package.with_name(f"{name}_agents") / "train.py"
+        for path, expected in ((beside, str(beside)), (inside, __file__)):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                function(path)(function(inside), _waits._warn, "a wait")
+            assert [w.filename for w in caught] == [expected]
 
-        def visit(node, function):
-            if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
-                function = [*function, node]
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in names:
-                inner = [f for f in function if isinstance(f, ast.FunctionDef)]
-                text = ast.get_source_segment(source, inner[-1]) if inner else ""
-                where = f"{path.relative_to(ROOT / 'python/mymyr')}:{'.'.join(f.name for f in function)}"
-                if "host_wait(" not in text and where not in HOST_READS:
-                    found.append(f"{where} (line {node.lineno}): .{node.func.attr}()")
-            for child in ast.iter_child_nodes(node):
-                visit(child, function)
 
-        visit(ast.parse(source), [])
-    assert not found, "announce with mymyr._waits.host_wait, or list the function in HOST_READS:\n" + "\n".join(found)
+def test_torch_true_without_a_device_sets_mymyrs_mode_only(monkeypatch):
+    torch = pytest.importorskip("torch")
+    try:
+        from mymyr import cuda
+    except ImportError:
+        pytest.skip("mymyr was built without the CUDA backend")
+
+    def no_device(*args):
+        raise RuntimeError("No CUDA GPUs are available")
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(torch.cuda, "get_sync_debug_mode", no_device)
+    monkeypatch.setattr(torch.cuda, "set_sync_debug_mode", no_device)
+    with cuda.sync_debug_mode("error", torch=True):
+        assert cuda._impl._sync_mode() == 2
+    assert cuda._impl._sync_mode() == 0
 
 
 # ------------------------------------------------------------------------------------------------ on a device
@@ -120,7 +242,7 @@ def gpu():
 
 
 class Case:
-    """A task, a table of it and device rows of its initial state."""
+    """A task, a table of it, a suite of the table and another domain, and device rows of the task's initial state."""
 
     def __init__(self):
         import torch
@@ -134,6 +256,24 @@ class Case:
         self.rows = torch.as_tensor(self.host.view(np.int64)).to(self.device)
         self.ids = torch.zeros(4, dtype=torch.int32, device=self.device)
         self.states = [self.task.initial_state]
+        self.other = text_task("blocks__probBLOCKS-8-0")
+        self.suite = rl.TaskSuite([self.table, rl.TaskTable([self.other])])
+        self.suite_ids = torch.tensor([1, 0], dtype=torch.int32, device=self.device)
+        rows = np.zeros((2, self.suite.words), np.uint64)
+        for row, task in zip(rows, (self.other, self.task), strict=True):
+            words = task.encode([task.initial_state])[0]
+            row[:len(words)] = words
+        self.suite_rows = torch.as_tensor(rows.view(np.int64)).to(self.device)
+
+    def jax(self, array):
+        """The values of ``array`` as a JAX array on the GPU (uint32 halves for words)."""
+        jax = pytest.importorskip("jax")
+        try:
+            device = jax.devices("gpu")[0]
+        except RuntimeError:
+            pytest.skip("JAX sees no GPU (set JAX_PLATFORMS=cuda,cpu)")
+        array = np.asarray(array.cpu() if hasattr(array, "cpu") else array)
+        return jax.device_put(array.view(np.uint32) if array.dtype.itemsize == 8 else array, device)
 
 
 @pytest.fixture(scope="module")
@@ -180,7 +320,63 @@ def encoder(c, **options):
     return encoding.FlatRelationEncoder(c.table, **options)
 
 
-# the call's name in the refusal -> (the objects it needs, the call)
+def env_of(c, **options):
+    """Environments whose calls do not wait."""
+    from mymyr.rl.torch import BatchedEnv
+
+    return BatchedEnv(c.table, 4, device=c.device, ctx=c.ctx, **options)
+
+
+def env_with_goals(c):
+    env = env_of(c, goals=True)
+    return env, env.goal_pos.cpu(), env.goal_neg.cpu()
+
+
+def cpu_env(c):
+    from mymyr.rl.torch import BatchedEnv
+
+    return BatchedEnv(c.table, 4, device="cpu")
+
+
+def cpu_jax_env(c):
+    c.jax(c.ids)
+    import mymyr.rl.jax as rj
+
+    env = rj.Env(c.table, device="cpu")
+    return env, env.reset(None, np.zeros(4, np.int32))[0]
+
+
+def default_jax(ids):
+    """The ids as JAX makes an array of them: on the GPU, uncommitted."""
+    import jax.numpy as jnp
+
+    return jnp.asarray(ids.cpu().numpy())
+
+
+def on_the_suite(c, name, ids):
+    from mymyr import cuda
+
+    starts = [c.other.initial_state, c.task.initial_state] if name == "multi_iw" else c.suite_rows
+    return getattr(cuda, name)(c.suite, starts, task_ids=ids, ctx=c.ctx)
+
+
+def jax_batch(c):
+    import mymyr.encoding.jax as ej
+
+    return ej.encode(encoder(c), c.jax(c.host), c.jax(c.ids), capacities=dict(CAPS, graphs=4))
+
+
+def constant_goals(c):
+    """Row goals whose constant literals are a host array."""
+    goals = encoding.goal_masks(c.table, [[]] * 4, np.zeros(4, np.int32), instance_constants=True)
+    import torch
+
+    words = tuple(torch.as_tensor(np.asarray(m).view(np.int64)).to(c.device) for m in goals)
+    return encoding.GoalMasks(*words, *[None] * (4 - len(words)), None,
+                              constants=np.zeros((4, 1, 3 + c.table.label_width), np.int32) - 1)
+
+
+# the call's name in the refusal, with a remark after a slash -> (the objects it needs, the call)
 WAITING = {
     "Context.synchronize": (None, lambda c, _: c.ctx.synchronize()),
     "Context.usage": (None, lambda c, _: c.ctx.usage()),
@@ -209,6 +405,8 @@ WAITING = {
     "collate without capacities": (lambda c: encoding.DeviceCollator([encoder(c).encode(c.rows, c.ids)] * 2),
                                    lambda c, collator: collator.encode()),
     "object_entities": (lambda c: encoder(c).encode(c.rows, c.ids), lambda c, b: encoding.object_entities(b)),
+    "action_entities": (lambda c: encoder(c, target_sources=("action",)).encode(c.rows, c.ids, actions=True),
+                        lambda c, b: encoding.action_entities(b)),
     "brfs": (None, lambda c, _: with_cuda("brfs")(c, c.task, ctx=c.ctx, max_states=500)),
     "BrfsResult.plan_to": (lambda c: with_cuda("brfs")(c, c.task, ctx=c.ctx, max_states=500),
                            lambda c, r: r.plan_to(3)),
@@ -226,6 +424,51 @@ WAITING = {
     "DeviceStateSpace.state": (lambda c: with_cuda("state_space")(c, c.task, ctx=c.ctx), lambda c, s: s.state(1)),
     "a host operation": (lambda c: with_cuda("to_memory")(c, c.host, "pinned", ctx=c.ctx),
                          lambda c, pinned: rl.is_goal(c.table, pinned)),
+    "a host operation / JAX ids": (lambda c: c.jax(c.ids), lambda c, ids: rl.goal_masks(c.table, ids, "torch")),
+    # the arrays of torch and JAX that mymyr reads for a call
+    "rl.decode": (None, lambda c, _: rl.decode(c.table, c.rows, c.ids)),
+    "rl.decode / ids": (None, lambda c, _: rl.decode(c.table, c.host, c.ids)),
+    "rl.decode / JAX ids": (lambda c: c.jax(c.ids), lambda c, ids: rl.decode(c.table, c.host, ids)),
+    "rl.decode / a task": (None, lambda c, _: rl.decode(c.task, c.rows)),
+    "rl.jax.as_words": (lambda c: c.jax(c.host), lambda c, x: __import__("mymyr.rl.jax").rl.jax.as_words(x)),
+    "multi_iw / a suite": (None, lambda c, _: on_the_suite(c, "multi_iw", [1, 0])),
+    "multi_iw / a suite, ids": (None, lambda c, _: on_the_suite(c, "multi_iw", c.suite_ids)),
+    "multi_iw / a suite, JAX ids": (lambda c: c.jax(c.suite_ids), lambda c, ids: on_the_suite(c, "multi_iw", ids)),
+    "batched_iw1 / a suite": (None, lambda c, _: on_the_suite(c, "batched_iw1", c.suite_ids)),
+    "a relation's or a collection's counts() or decode()": (
+        lambda c: encoder(c).encode(c.rows, c.ids, capacities=BATCH_CAPS),
+        lambda c, b: b.relation(encoder(c).relation_names[0]).counts()),
+    "a relation's or a collection's counts() or decode() / JAX": (
+        jax_batch, lambda c, b: b.relation(encoder(c).relation_names[0]).counts()),
+    # the device arrays that an environment on the CPU takes
+    "BatchedEnv.reset / CUDA ids for the CPU": (cpu_env, lambda c, env: env.reset(task_ids=c.ids)),
+    "BatchedEnv.step / CUDA actions for the CPU": (cpu_env, lambda c, env: env.step(c.ids)),
+    "Env.reset / JAX ids for the CPU": (cpu_jax_env, lambda c, e: e[0].reset(None, default_jax(c.ids))),
+    "Env.reset_where / a JAX mask for the CPU": (
+        cpu_jax_env, lambda c, e: e[0].reset_where(e[1], default_jax(c.ids) == 0)),
+    "Env.step / JAX actions for the CPU": (cpu_jax_env, lambda c, e: e[0].step(0, e[1], default_jax(c.ids))),
+    "Env.random_actions / a JAX key for the CPU": (
+        cpu_jax_env, lambda c, e: e[0].random_actions(__import__("jax").random.key(0), e[1])),
+    # the host values that a call on a device takes
+    "BatchedEnv.reset / task_ids": (env_of, lambda c, env: env.reset(task_ids=[0] * 4)),
+    "BatchedEnv.reset / mask": (env_of, lambda c, env: env.reset(c.rows.cpu()[:, 0] == 0)),
+    "BatchedEnv.reset / goals": (env_with_goals, lambda c, e: e[0].reset(goal_pos=e[1], goal_neg=e[2])),
+    "BatchedEnv.step / actions": (env_of, lambda c, env: env.step(np.zeros(4, np.int64))),
+    "BatchedEnv.step / next_task_ids": (env_of, lambda c, env: env.step(next_task_ids=[0] * 4)),
+    "BatchedEnv.clear_visited": (lambda c: env_of(c, track_visited=True, max_steps=4),
+                                 lambda c, env: env.clear_visited(c.rows.cpu()[:, 0] == 0)),
+    "BatchedEnv.capture": (env_of, lambda c, env: env.capture(2)),
+    "BatchedEnv.rollout": (lambda c: env_of(c, observation=encoder(c)),
+                           lambda c, env: env.rollout(2, record_obs=False, bootstrap=lambda env, obs: obs.count)),
+    "BatchedEnv.rollout / next_task_ids": (env_of, lambda c, env: env.rollout(2, next_task_ids=[0] * 4)),
+    "Rollout.observed": (lambda c: env_of(c).rollout(2), lambda c, out: out.observed([0, -1])),
+    "InstanceSampler.sample": (None, lambda c, _: rl.InstanceSampler(3).sample(np.zeros(2, np.uint32), c.ids, c.ids)),
+    "StateRows": (None, lambda c, _: datasets.StateRows(c.rows, [0] * 4)),
+    "StateRows.take": (lambda c: datasets.StateRows(c.rows), lambda c, rows: rows.take([2, 1])),
+    "horizon_of_space": (lambda c: with_cuda("state_space")(c, c.task, ctx=c.ctx, labels=True),
+                         lambda c, space: encoding.horizon_of_space(space, [0, 1])),
+    "encode / constant literals": (constant_goals, lambda c, goals: encoder(c).encode(
+        c.rows, c.ids, goals=goals, capacities=BATCH_CAPS)),
 }
 
 
@@ -234,6 +477,7 @@ def test_a_waiting_call_is_refused_by_name_and_can_be_repeated(case, name):
     from mymyr import cuda
 
     make, call = WAITING[name]
+    name = name.split(" / ")[0]
     objects = None if make is None else make(case)
     call(case, objects)  # the first use of a table or an encoder uploads it
     before = cuda.sync_count()
@@ -245,6 +489,49 @@ def test_a_waiting_call_is_refused_by_name_and_can_be_repeated(case, name):
     call(case, objects)
     # (Context.usage waits only for releases that are under way, but is refused at every call)
     assert cuda.sync_count() > before or name == "Context.usage"
+
+
+def test_the_host_values_of_a_call_change_nothing_when_they_are_refused(case):
+    import torch
+    from mymyr import cuda
+
+    env = env_of(case, seed=5)
+    env.step()
+    states, steps, draws = env.states.clone(), env.steps.clone(), env.draws.clone()
+    for call in (lambda: env.step([0] * 4), lambda: env.reset(task_ids=[0] * 4), lambda: env.capture(1),
+                 lambda: env.rollout(2, next_task_ids=[0] * 4)):
+        with pytest.raises(RuntimeError, match="waits for the device"), cuda.sync_debug_mode("error"):
+            call()
+        assert torch.equal(env.states, states) and torch.equal(env.steps, steps) and torch.equal(env.draws, draws)
+    # Python numbers are written on the device, and arrays of the device are read there
+    ids = torch.zeros(4, dtype=torch.int64, device=case.device)
+    with no_host_waits():
+        env.step(ids)
+        env.reset(task_ids=ids)
+        rl.InstanceSampler(3).sample(7, ids, 0)
+
+
+def test_the_first_step_of_a_planning_environment_captures_it(case):
+    pytest.importorskip("torchrl")
+    import torch
+    from mymyr import cuda
+    from mymyr.rl.torch import PlanningEnv
+    from tensordict import TensorDict
+
+    env, other = (PlanningEnv(case.table, 4, device=case.device, ctx=case.ctx, seed=2) for _ in range(2))
+    a, b = env.rand_action(env.reset()), other.rand_action(other.reset())
+    with pytest.raises(RuntimeError, match="mymyr: PlanningEnv.step waits for the device"), \
+            cuda.sync_debug_mode("error"):
+        env.step(a)
+    first, expected = env.step(a)["next"], other.step(b)["next"]
+    assert all(torch.equal(first[key], expected[key]) for key in ("state", "steps", "reward", "done")
+               if key in expected.keys())
+    on_host = TensorDict({"action": a["action"].cpu()}, batch_size=[4])
+    before = cuda.sync_count()
+    env.step(a)  # a replay
+    assert cuda.sync_count() == before
+    env._step(on_host)
+    assert cuda.sync_count() == before + 1
 
 
 def test_a_refused_step_leaves_the_environments_unchanged(case):
@@ -260,17 +547,23 @@ def test_a_refused_step_leaves_the_environments_unchanged(case):
                 assert bool((x == y).all())
 
 
-def test_a_step_with_exact_observations_is_refused_before_it_steps(case):
+def test_a_step_or_rollout_with_exact_observations_is_refused_before_it_steps(case):
     import torch
     from mymyr import cuda
     from mymyr.rl.torch import BatchedEnv
 
     env = BatchedEnv(case.table, 4, device=case.device, observation=encoder(case), ctx=case.ctx)
     states, draws = env.states.clone(), env.draws.clone()
-    with pytest.raises(RuntimeError, match="BatchedEnv.step waits for the device"), cuda.sync_debug_mode("error"):
-        env.step()
-    assert torch.equal(env.states, states) and torch.equal(env.draws, draws)
+    # (the rollout encodes the observation after its last step only)
+    for name, call in (("step", env.step),
+                       ("rollout", lambda: env.rollout(2, record_obs=False, bootstrap=lambda env, obs: obs.count))):
+        with pytest.raises(RuntimeError, match=f"BatchedEnv.{name} waits for the device"), \
+                cuda.sync_debug_mode("error"):
+            call()
+        assert torch.equal(env.states, states) and torch.equal(env.draws, draws)
     assert env.step().obs.num_graphs == 4
+    with no_host_waits():  # nothing reads an observation
+        env.rollout(2, record_obs=False)
 
 
 def test_known_calls_wait_once(case):
@@ -359,6 +652,89 @@ def test_threads_have_their_own_mode_and_count(case):
     assert cuda.sync_count() == before
 
 
+# a call runs Python code (the report of its wait, the allocation of its arrays) under the lock of its object while
+# another thread, which holds the GIL, calls a function that takes that lock
+LOCK_SCRIPT = textwrap.dedent("""
+    import faulthandler, sys, threading, time, warnings
+    faulthandler.dump_traceback_later(300, exit=True)  # a deadlock ends the process, with the stacks
+    sys.path.insert(0, {tests!r})
+    import numpy as np
+    from conftest import text_task
+    from mymyr import cuda, encoding
+
+    assert getattr(sys, "_is_gil_enabled", lambda: True)()
+    task = text_task("gripper__prob05")
+    order, inside = [], threading.Event()
+
+    def python_code():
+        order.append("begin")
+        inside.set()
+        time.sleep(0.5)  # gives the GIL away
+        order.append("end")
+
+    def show(message, *args, **kwargs):
+        if "Env.step waits for the device" in str(message):
+            python_code()
+
+    warnings.simplefilter("always")
+    warnings.showwarning = show
+
+    def torch_environment():
+        from mymyr.rl.torch import BatchedEnv
+
+        env = BatchedEnv(task, 4, device="cuda", path="general")
+        return env.step, env.core._clear_inputs
+
+    def jax_environment():
+        import jax
+        import mymyr.rl.jax as rj
+
+        env = rj.Env(task, device="cuda", path="general")
+        state, _ = env.reset(None, np.zeros(4, np.int32))
+        return lambda: jax.block_until_ready(env.step(0, state)[0].states), lambda: env.set_launch("widest")
+
+    def torch_encoder():
+        import torch
+        from mymyr.encoding import _device
+
+        encoder = encoding.FlatRelationEncoder(task)
+        rows = torch.as_tensor(task.encode([task.initial_state] * 4).view(np.int64)).to("cuda")
+        original = _device._relation_scratch
+        def scratch(*args):
+            if threading.current_thread() is not threading.main_thread():
+                python_code()
+            return original(*args)
+        _device._relation_scratch = scratch
+        return lambda: encoder.encode(rows), lambda: _device.workspace_state(encoder)
+
+    call, other = {make}()
+    call()
+
+    def run():
+        with cuda.sync_debug_mode("warn"):
+            call()
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    assert inside.wait(120)
+    other()
+    order.append("other")
+    thread.join()
+    assert order.index("other") > order.index("end"), order  # it waited for the lock
+    print("ok")
+    """)
+
+
+@pytest.mark.parametrize("make", ["torch_environment", "jax_environment", "torch_encoder"])
+def test_python_code_under_a_lock_does_not_deadlock_with_the_gil(case, make):
+    if make == "jax_environment":
+        case.jax(case.ids)
+    script = LOCK_SCRIPT.format(tests=str(ROOT / "tests/python"), make=make)
+    run = subprocess.run([sys.executable, "-c", script], env=dict(os.environ, PYTHON_GIL="1"), capture_output=True,
+                         text=True, check=False)
+    assert run.returncode == 0 and run.stdout.strip().endswith("ok"), run.stdout[-2000:] + run.stderr[-4000:]
+
+
 def test_torch_true_sets_torchs_mode_too(case):
     import torch
     from mymyr import cuda
@@ -384,11 +760,26 @@ def test_construction_and_destruction_are_counted_not_refused(case):
     with cuda.sync_debug_mode("error"):
         ctx = cuda.Context(0, max_bytes=1 << 30)
         task = cuda.DeviceTask(case.task, ctx=ctx)
-        env = BatchedEnv(case.table, 4, device=case.device, ctx=ctx)
+        env = BatchedEnv(case.table, 4, device=case.device, ctx=ctx, task_ids=[0] * 4)
         heuristic = cuda.Heuristic(case.task, "max", ctx=ctx)
         encoder(case).encode(case.rows, case.ids, capacities=BATCH_CAPS)  # the first use uploads the encoder
         del task, env, heuristic, ctx
     assert cuda.sync_count() > before
+
+
+def test_what_is_built_from_device_arrays_is_refused(case):
+    from mymyr import cuda
+
+    space = cuda.state_space(case.task, ctx=case.ctx)
+    batch = encoder(case, layout="relation").encode(case.rows, case.ids, capacities=BATCH_CAPS)
+    parts = encoding.SuiteEncoder(case.suite).encode(case.suite_rows, case.suite_ids, capacities={
+        d: dict(CAPS, graphs=2) for d in range(2)}).batches  # their graph counts are on the device
+    for name, make in (("DeviceHGraphView", lambda: encoding.hgraph(batch)),
+                       ("StateSpaceSampler", lambda: datasets.StateSpaceSampler(space)),
+                       ("DeviceFlatBatch.num_graphs", lambda: encoding.DeviceCollator([parts[0]] * 2))):
+        make()
+        with pytest.raises(RuntimeError, match=f"^mymyr: {name} waits for the device"), cuda.sync_debug_mode("error"):
+            make()
 
 
 # ------------------------------------------------------------------------------------------------ paths without a wait
@@ -414,6 +805,143 @@ def test_the_fast_path_does_not_wait(case):
                 env.is_goal()
                 env.encode_observation()
         env.check_errors()
+
+
+def table_reads(table, ids):
+    """name -> a call that reads tables of ``table`` at the torch ids; on a device its first use uploads them."""
+    import torch
+
+    counters = torch.zeros_like(ids)
+    sampler = rl.InstanceSampler(3, weights=[1.0, 2.0, 5.0])
+    return {
+        "rl.object_offsets": lambda: rl.object_offsets(table, ids),
+        "rl.goal_masks": lambda: torch.cat(rl.goal_masks(table, ids), 1),
+        "rl.task_domains": lambda: rl.task_domains(table, ids),
+        "InstanceSampler.sample": lambda: sampler.sample(7, ids, counters),
+    }
+
+
+def test_tables_are_uploaded_by_their_first_use(case):
+    """It is counted and not refused; the later uses read the uploaded tables, on every stream and in a capture, and
+    they are the ones of the host."""
+    import torch
+    from mymyr import cuda
+
+    suite = rl.TaskSuite([rl.TaskTable([case.task]), rl.TaskTable([case.other])])
+    ids = torch.tensor([1, 0, 1])
+    host = {name: call().numpy() for name, call in table_reads(suite, ids).items()}
+    parameter = torch.nn.Parameter(ids.to(case.device), requires_grad=False)
+    for name, call in table_reads(suite, ids.to(case.device)).items():
+        stream = torch.cuda.Stream(case.device)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.stream(stream), pytest.raises(ValueError, match=f"^mymyr: {name}: the first call on a device"):
+            with cuda_graph(graph, stream=stream):
+                case.ids.clone()  # (torch warns about an empty graph)
+                call()
+        before = cuda.sync_count()
+        with cuda.sync_debug_mode("error"):
+            expected = call()
+        assert cuda.sync_count() > before
+        np.testing.assert_array_equal(expected.cpu().numpy(), host[name])
+        graph = torch.cuda.CUDAGraph()
+        with no_host_waits():
+            again = call()
+            # (the dict has a new sampler, whose first draw uploads its tables)
+            of_subclass = again if name == "InstanceSampler.sample" else table_reads(suite, parameter)[name]()
+            with torch.cuda.stream(stream):
+                on_stream = call()
+            with cuda_graph(graph, stream=stream):
+                captured = call()
+            with torch.cuda.stream(stream):
+                graph.replay()
+        stream.synchronize()
+        for result in (again, of_subclass, on_stream, captured):
+            assert torch.equal(result, expected), name
+
+
+def test_uploaded_tables_live_as_long_as_their_source(case):
+    import torch
+    from mymyr import _tables
+
+    table = rl.TaskTable([case.other])
+    ids = torch.zeros(2, dtype=torch.int32, device=case.device)
+    rl.object_offsets(table, ids)
+    uploaded = weakref.ref(next(iter(_tables._uploaded[table].values()))[0])
+    assert uploaded() is not None
+    del table
+    gc.collect()
+    assert uploaded() is None
+
+
+def test_exports_and_eager_capacity_calls_do_not_wait(case):
+    spec = encoding.EncodingSpec()
+    hand = spec.state.facts("free", arity=1)
+    spec.relation("free_now", each=hand, slots=hand.objects)
+    custom = encoding.FlatRelationEncoder(case.table, spec=spec)
+    batch = custom.encode(case.rows, case.ids)
+    with no_host_waits():
+        exported = batch.as_dict("torch")
+    expected = custom.encode(case.host, np.zeros(4, np.int32)).as_dict("numpy")
+    np.testing.assert_array_equal(exported["sizes"].cpu().numpy(), expected["sizes"])
+
+
+@pytest.mark.parametrize("custom", [False, True])
+def test_eager_jax_capacity_calls_do_not_wait(case, custom):
+    words, ids = case.jax(case.host), case.jax(case.ids)
+    import jax
+    import mymyr.encoding.jax as ej
+
+    options = {}
+    if custom:
+        spec = encoding.EncodingSpec()
+        hand = spec.state.facts("free", arity=1)
+        spec.relation("free_now", each=hand, slots=hand.objects)
+        options = dict(spec=spec)
+    e = encoder(case, **options)
+    capacities = dict(BATCH_CAPS)
+    ej.encode(e, words, ids, capacities=capacities)
+    with no_host_waits():
+        batch = ej.encode(e, words, ids, capacities=capacities)
+    jitted = jax.jit(lambda w, i: ej.encode(e, w, i, capacities=capacities))(words, ids)
+    cpu = jax.devices("cpu")[0]
+    on_cpu = ej.encode(e, jax.device_put(words, cpu), jax.device_put(ids, cpu), capacities=capacities)
+    for x, y, z in zip(*(jax.tree_util.tree_leaves(b) for b in (batch, jitted, on_cpu)), strict=True):
+        np.testing.assert_array_equal(np.asarray(x), np.asarray(y))
+        np.testing.assert_array_equal(np.asarray(x), np.asarray(z))
+
+
+@pytest.mark.parametrize("suite", [False, True])
+def test_constant_literals_on_the_device_are_taken_in_place(case, suite):
+    """Arrays of torch and of JAX; the ones in host memory give the same batch."""
+    import torch
+
+    static = np.array([case.table.predicate_names.index("room")] * 2, np.int32)
+    host = encoding.literal_masks(case.table, static, np.array([[0], [1]], np.int32), np.array([1, 0], np.uint8),
+                                  np.array([0, 2], np.int32), 4, task_ids=np.zeros(4, np.int32), fixed="encode")
+    assert (host.constants >= 0).any()
+    words = [None if m is None else torch.as_tensor(m.view(np.int64)).to(case.device) for m in
+             (host.pos, host.neg, host.derived_pos, host.derived_neg)]
+    e = encoding.SuiteEncoder(rl.TaskSuite([case.table])) if suite else encoder(case)
+
+    def encode(constants):
+        batch = e.encode(case.rows, case.ids, goals=encoding.GoalMasks(*words, None, constants=constants),
+                         capacities={0: BATCH_CAPS} if suite else BATCH_CAPS)
+        return batch[0] if suite else batch
+
+    read_only = host.constants.copy()
+    read_only.flags.writeable = False
+    expected = encode(read_only)
+    given = {"torch": torch.as_tensor(host.constants).to(case.device), "jax": case.jax(host.constants)}
+    with no_host_waits():
+        batches = {name: encode(constants) for name, constants in given.items()}
+        without = encode(None)
+    assert expected.sizes != without.sizes, "the constant literals are in no relation"
+    arrays = {key: x for key, x in expected.as_dict("torch").items() if isinstance(x, torch.Tensor)}
+    for name, batch in batches.items():
+        assert batch.sizes == expected.sizes, name
+        exported = batch.as_dict("torch")
+        for key, array in arrays.items():
+            assert torch.equal(exported[key], array), (name, key)
 
 
 def test_a_captured_rollout_replays_without_a_wait(case):
@@ -449,13 +977,3 @@ def test_an_encoding_is_captured_in_the_mode_error(case):
         graph.replay()
     stream.synchronize()
     assert batch.sizes == e.encode(case.rows, case.ids, capacities=BATCH_CAPS).sizes
-
-
-def test_datasets_of_a_device_space_name_their_wait(case):
-    from mymyr import cuda
-
-    space = cuda.state_space(case.task, ctx=case.ctx)
-    refused = pytest.raises(RuntimeError, match="mymyr: StateSpaceSampler waits for the device")
-    with refused, cuda.sync_debug_mode("error"):
-        datasets.StateSpaceSampler(space)
-    datasets.StateSpaceSampler(space)

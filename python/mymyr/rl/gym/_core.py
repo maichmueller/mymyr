@@ -11,6 +11,7 @@ from gymnasium import spaces
 from mymyr._core import Action, State, Task, TaskHandle
 from mymyr._core._formalism import GroundAtom, GroundCondition
 from mymyr._core._rl import TaskSuite, TaskTable, successor_bounds
+from mymyr._waits import host_input
 from mymyr.encoding._device import _definition
 from mymyr.rl import decode
 from mymyr.rl._sampling import InstanceSampler, _instance_sampler
@@ -588,7 +589,7 @@ def render_text(problems: Problems, t: int, state: State, steps: int, count: int
 
 
 def as_int_ids(values: Any, n: int, problems: Problems, name: str) -> np.ndarray:
-    ids = np.asarray(values)
+    ids = host_input(name, values)
     if ids.shape != (n,) or not np.issubdtype(ids.dtype, np.integer):
         raise ValueError(f"mymyr: {name} must be {n} ints")
     if ((ids < 0) | (ids >= len(problems))).any():

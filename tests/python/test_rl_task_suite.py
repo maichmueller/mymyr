@@ -230,6 +230,21 @@ def test_suite_expand_equals_domains_apart(sets, key, grouped):
         assert np.array_equal(gp, s.goal_masks()[0][ids])
 
 
+def test_goal_masks_take_read_only_ids_for_torch(sets):
+    """What NumPy makes of a JAX array, for one."""
+    torch = pytest.importorskip("torch")
+    s = suite_of(sets, FAST[0])
+    ids = np.array([1, 0, 1], np.int32)
+    expected = rl.goal_masks(s, ids)
+    ids.flags.writeable = False
+    torch.set_warn_always(True)
+    try:
+        masks = rl.goal_masks(s, ids, "torch")
+    finally:
+        torch.set_warn_always(False)
+    assert all(np.array_equal(m.numpy().view(np.uint64), e) for m, e in zip(masks, expected, strict=True))
+
+
 def test_device_suite_expand_equals_host(sets):
     dev = gpu_device()
     import torch

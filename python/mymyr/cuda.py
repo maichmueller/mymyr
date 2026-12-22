@@ -144,15 +144,19 @@ def sync_debug_mode(mode: Literal["default", "warn", "error"], *, torch: bool = 
     - ``"default"``: waits.
 
     The mode is the calling thread's; the threads that a call starts (``threads=``) take it over, other threads keep
-    theirs. Blocks nest. :func:`sync_count` counts in every mode. Construction and destruction are counted, never
-    reported or refused: they include the first upload of a table or an encoder to a device.
+    theirs. Blocks nest. :func:`sync_count` counts in every mode. The construction and destruction of a
+    :class:`Context`, a table, an encoder, a :class:`Heuristic` or a ``BatchedEnv`` is counted, never reported or
+    refused, and so is the first use of a table or an encoder on a device, which uploads it. What is built from arrays
+    that are on a device (``encoding.hgraph(batch)``, ``datasets.StateSpaceSampler(space)``, a ``DeviceCollator`` over
+    capacity batches with ``device_graphs``) reads them, and is reported and refused like any call that waits.
 
     ``torch=True`` also sets torch's mode for its own waits (``tensor.item()``, ``tensor.cpu()``, ...:
-    ``torch.cuda.set_sync_debug_mode``), which is one mode for the whole process, and restores it. JAX's own waits
-    (``block_until_ready``, ``np.asarray(array)``) are not seen. See docs/cuda.md, "Host waits"."""
+    ``torch.cuda.set_sync_debug_mode``), which is one mode for the whole process, and restores it; without a visible
+    device there is no such mode, and torch is left as it is. JAX's own waits (``block_until_ready``,
+    ``np.asarray(array)``) are not seen. See docs/cuda.md, "Host waits"."""
     if mode not in _SYNC_MODES:
         raise ValueError(f"mymyr: sync_debug_mode: mode must be 'default', 'warn' or 'error', not {mode!r}")
-    torch_previous = _set_torch_mode(_SYNC_MODES.index(mode)) if torch else None
+    torch_previous = _set_torch_mode(_SYNC_MODES.index(mode)) if torch and _torch_sees_a_device() else None
     previous = _impl._sync_mode()
     try:
         _impl._set_sync_mode(_SYNC_MODES.index(mode))
@@ -161,6 +165,12 @@ def sync_debug_mode(mode: Literal["default", "warn", "error"], *, torch: bool = 
         _impl._set_sync_mode(previous)
         if torch_previous is not None:
             _set_torch_mode(torch_previous)
+
+
+def _torch_sees_a_device() -> bool:
+    import torch
+
+    return torch.cuda.is_available()
 
 
 def _set_torch_mode(mode: int) -> int:

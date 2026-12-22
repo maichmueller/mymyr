@@ -410,8 +410,9 @@ assert cuda.sync_count() > before
 A warning is shown while the call runs: a `warnings.showwarning` of the program must not use the object that waits.
 
 `cuda.sync_count()` is the number of waits that mymyr has made for the calling thread since its start, in every mode.
-A call that leaves it unchanged has not waited. The numbers of a waiting call are not part of its interface: a call may
-need more or fewer waits for another input or in another version.
+A call that leaves it unchanged has not waited, apart from the waits listed under "What is not seen" below. The numbers
+of a waiting call are not part of its interface: a call may need more or fewer waits for another input or in another
+version.
 
 **Refused calls.** A refusal comes before the wait and leaves every object usable; the call can be repeated. Calls that
 always wait are refused at their start and have done nothing. A call that finds out on the way whether it waits (an
@@ -424,26 +425,45 @@ work.
 mode, and their waits count for it. Other threads start in `"default"`; blocks nest and restore the mode before them.
 mymyr's worker that frees the memory of captured graphs waits on its own thread, which no mode covers.
 
-**What is seen.** Every wait of the CUDA backend, its bindings and mymyr's Python code: synchronizations of streams,
-events and contexts, copies between device and pageable host memory, reads of pinned or managed arrays by host functions
-(which wait for their producer), and the reads of torch and JAX arrays that mymyr makes for a call (`batch.sizes`,
-`batch.num_graphs` of a live batch, `as_dict("numpy")`, exact encodings). A few cases are counted without being warned
-of or refused:
+**What is seen.** Every wait of the CUDA backend, its bindings and mymyr's Python code:
 
-- construction, and the first use of a table or an encoder on a device or a stream, which upload what they need: the
-  first `encode` of an encoder, the first jitted call that uses it, a new `Context`, `BatchedEnv` or `Heuristic`;
+- synchronizations of streams, events and contexts, and copies between device and pageable host memory;
+- reads of pinned or managed arrays by host functions, which wait for their producer;
+- the reads of torch and JAX arrays that mymyr makes for a call: `batch.sizes`, `batch.num_graphs` of a live batch,
+  `as_dict("numpy")`, exact encodings, `encoding.object_entities` and `encoding.action_entities`, `rl.decode` of device
+  rows, `rl.jax.as_words`, a JAX array on a GPU given to a host operation, arrays on a GPU given to an environment on
+  the CPU;
+- host values given to a call on a torch device: `task_ids`, masks, actions and goals of a `BatchedEnv` or a
+  `PlanningEnv` as lists, NumPy arrays or CPU tensors, `Rollout.observed(rows)` and `StateRows.take(indices)` of a
+  list, a seed array for `InstanceSampler.sample`. torch waits for the device when it copies them; give device tensors
+  to a call that must not wait. A Python integer (a seed, a count) is no copy;
+- `BatchedEnv.capture` and the first step of a `PlanningEnv`: a CUDA graph capture of torch begins with an idle device.
+
+A few cases are counted without being warned of or refused:
+
+- the construction of a `Context`, a table, an encoder, device goal templates, a `BatchedEnv` or a `Heuristic`, and the
+  first use of a table or an encoder on a device or a stream, which uploads what it needs: the first `encode` of an
+  encoder, the first jitted call that uses it, the first `rl.object_offsets`, `rl.task_domains`,
+  `rl.goal_masks(table, task_ids)` or weighted `InstanceSampler.sample` with CUDA ids. The later ones do not wait. Make
+  the first one before a CUDA graph capture, which it cannot be part of;
 - destruction, and the release of page-locked and managed host memory, which CUDA does not free while the device works;
 - the cleanup of a call that failed.
 
+What is built from arrays that are already on a device reads them, and is reported and refused like any other call:
+`encoding.hgraph(batch)`, `datasets.StateSpaceSampler(space)`, `datasets.StateRows` with host labels for device rows, a
+`DeviceCollator` over capacity batches with `device_graphs`.
+
 **What is not seen.**
 
-- torch's own waits: `tensor.item()`, `tensor.cpu()`, a copy from pageable host memory, boolean indexing. torch has its
-  own mode for them, `torch.cuda.set_sync_debug_mode`, which is one mode for the whole process.
-  `cuda.sync_debug_mode(mode, torch=True)` sets both for the block and restores both. The host values given to a call on
-  a device (NumPy `task_ids`, a list of roots, an integer seed) and the tables of a first use are among torch's waits
-  where mymyr uploads them through torch; make the first calls before such a block. `rl.object_offsets`,
-  `rl.task_domains` and `rl.goal_masks(table, task_ids)` upload their table through torch at every call.
-- JAX's own waits, such as `block_until_ready` and `np.asarray(array)`. In a jitted call mymyr's handlers run with the
+- The waits of your own torch calls: `tensor.item()`, `tensor.cpu()`, a copy from pageable host memory, boolean
+  indexing. torch has its own mode for them, `torch.cuda.set_sync_debug_mode`, which is one mode for the whole process.
+  `cuda.sync_debug_mode(mode, torch=True)` sets both for the block and restores both (without a visible device it sets
+  mymyr's alone). torch's mode refuses the uploads of a first use, too: make the first calls before such a block. It
+  does not see `torch.cuda.synchronize()`, nor the one with which `with torch.cuda.graph(...)` begins.
+- The constants of a function compiled with `torch.compile`: host arrays that become part of the trace (host `task_ids`,
+  the tables of `rl.object_offsets`) are copied to the device by the compiled code. Pass device tensors.
+- JAX's own waits, such as `block_until_ready` and `np.asarray(array)`. JAX refuses the reads of its device arrays in a
+  block `with jax.transfer_guard_device_to_host("disallow"):`. In a jitted call mymyr's handlers run with the
   mode of the thread that XLA runs them on. With one GPU that is the thread that makes the call; in other setups XLA may
   use threads of its own, whose mode is `"default"`. A wait refused inside a jitted call fails that call with XLA's
   error type and mymyr's message.
