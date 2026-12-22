@@ -289,7 +289,8 @@ assert len(wl.conflicts(rows.graph[1], distance)) > 0 == len(wl.conflicts(rows.g
 Every row of `print(h)` is a `Step` of `h.steps`, at least as fine as the one before: the rounds of level 1 up to the
 one after which no class changes, marked `*`, then the stable colours of 2 oblivious and 2 folklore. `k=3` adds 3
 oblivious and 3 folklore, `k=1` ends at level 1, and `variant="oblivious"` leaves out the last folklore step. With
-labels the hierarchy ends at the first step that decides them all.
+labels no level or variant follows the one that decides them all. The rounds of level 1 are always all there, so
+`h.needed` may be an earlier row than the last one, which `h.classes()` numbers.
 
 | Column | `Step` | Meaning |
 |---|---|---|
@@ -405,12 +406,14 @@ fit into memory.
   of a batch asks for the batch, and a batch that overflowed its capacities raises `ValueError`.
 - A round takes time linear in the size of the graph at level 1. At level 2 it takes time quadratic in the entities of
   the graph for the oblivious variant and cubic for the folklore one, at level 3 cubic and quartic, and for a tuple of
-  `r` places another `r²` and `r³`. Sets take up to twice as long as multisets, but the folklore variant compares
-  every term of its folds for them, which takes ten times as long and more on large graphs.
-- Levels 2 and 3 refuse graphs of more than 512 and 64 entities. `max_entities=` sets another limit, up to 65,535 and
-  1,625. For `refine` every graph counts. `stable` and `hierarchy` do not count graphs that are settled before the first
-  step of the level, and `hierarchy` none that is alone in its class. Levels 2 and 3 also refuse a relation of more than
-  256 places.
+  `r` places another `r²` and `r³`. A round over sets takes up to twice as long as one over multisets at level 1 and for
+  2 oblivious, and two to four times as long at level 3. For 2 folklore, where every term of a fold is compared, it
+  takes some five times as long for 32 entities and ten times for 256.
+- Levels 2 and 3 refuse graphs of more than 512 and 64 entities. `max_entities=` sets another limit for the level `k` of
+  the call, up to 65,535 and 1,625. For `refine` every graph counts. `stable` and `hierarchy` do not count graphs that
+  are settled before the first step of the level, and `hierarchy` none that is alone in its class. With `k=3` they go
+  through level 2, which takes graphs of up to 512 entities whatever the limit, or of up to `max_entities` if that is
+  more. Levels 2 and 3 also refuse a relation of more than 256 places.
 - `max_rounds=` bounds the rounds of `stable` at each of the steps up to the one asked for. A graph whose classes are
   final after `s` rounds of a step needs `s + 1`; one that needs more has the colours 0 and the round -1, and `status`
   is 8. The other graphs have their colours.
@@ -470,3 +473,7 @@ messages of Python.
 `wl::refine_graph` and `wl::stable_graph` are the bodies of level 1 for one graph, and `wl::refine_tuples` and
 `wl::stable_tuples` of `mymyr/encoding/wl_tuples.hpp` those of the levels above it for both variants. They allocate
 nothing, take their scratch and the lanes that share the graph, and are callable from device code.
+`wl::view_of<I>(schema, graphs, find)` makes the view of a batch that they read from its arrays by name, in the memory
+of a device too, `Rule::view()` has the pointers and extents of what a rule holds, and `wl::arguments_of`,
+`wl::slot_extent`, `wl::work_extent` and `wl::entity_limit` size the scratch. Lanes may go on from one graph to the next
+as they are done.
