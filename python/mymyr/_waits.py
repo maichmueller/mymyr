@@ -3,7 +3,7 @@
 nothing is announced.
 
 - :func:`host_wait`: a wait that the caller makes next; :func:`wait_scope`: a call that waits, announced as a whole;
-- :func:`to_numpy`: a read of an array on the host; :func:`host_input`: an argument of a host operation;
+- :func:`to_numpy`: a read of an array on the host (``mymyr.rl._ops.host_array`` reads the arguments of a call);
   :func:`to_device`: a torch copy between host and device memory. Every read and copy of mymyr's Python code goes
   through them or follows a ``host_wait``;
 - :func:`passive_waits` and :func:`first_upload`: the waits of a construction or of a first use, which are counted and
@@ -24,8 +24,7 @@ try:
 except ImportError:
     _cuda = None
 
-__all__ = ["first_upload", "host_input", "host_wait", "on_device", "passive_waits", "to_device", "to_numpy",
-           "wait_scope"]
+__all__ = ["first_upload", "host_wait", "on_device", "passive_waits", "to_device", "to_numpy", "wait_scope"]
 
 
 def host_wait(call: str, why: str, *arrays: Any) -> None:
@@ -65,14 +64,6 @@ def to_numpy(call: str, why: str, array: Any) -> np.ndarray:
     if torch is not None and isinstance(array, torch.Tensor):
         return array.detach().cpu().numpy()
     return np.asarray(array)
-
-
-def host_input(name: str, array: Any, dtype: Any = None) -> np.ndarray:
-    """``np.asarray(array, dtype)`` of the argument ``name`` of an operation on the host. The read of a JAX array on a
-    GPU is announced; a CUDA tensor of torch is NumPy's TypeError."""
-    if not hasattr(array, "is_cuda"):
-        host_wait("a host operation", f"{name} in device memory", array)
-    return np.asarray(array, dtype)
 
 
 def to_device(call: str, what: str, value: Any, device: Any, dtype: Any = None) -> Any:

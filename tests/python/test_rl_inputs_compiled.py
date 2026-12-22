@@ -336,6 +336,37 @@ def test_torch_suite_observations_of_definitions_with_inputs_of_their_own(suite,
         assert_suite(suite, encoders, r.obs, r.states, r.task_ids, r.inputs, env.words)
 
 
+@pytest.mark.parametrize("capacities", [False, True], ids=["exact", "capacities"])
+@pytest.mark.parametrize("dev", ["cpu", "cuda"])
+@pytest.mark.parametrize("domain", [0, 1])
+def test_a_domain_without_rows_needs_no_inputs(suite, dev, capacities, domain):
+    """While no environment is of a domain, that domain's batch is empty: its definition's inputs have no rows."""
+    torch, rt = torch_or_skip(dev)
+    ids = np.full(4, list(suite.domain_of).index(domain), np.int32)
+    for (encoders, providers), caps in ((suite_encoders(suite), [CAPS, CAPS]), (split_encoders(suite), SPLIT_CAPS)):
+        env = rt.BatchedEnv(suite, 4, device=torch_device(torch, dev), seed=13, max_steps=4, observation=encoders,
+                            obs_inputs=providers, obs_capacities=caps if capacities else None, task_ids=ids)
+        for _ in range(3):
+            r = env.step(next_task_ids=torch.as_tensor(ids, device=env.device))
+            assert [b.num_graphs for b in r.obs.batches] == ([4, 0] if domain == 0 else [0, 4])
+            assert_suite(suite, encoders, r.obs, r.states, r.task_ids, r.inputs, env.words)
+
+
+@pytest.mark.parametrize("capacities", [False, True], ids=["exact", "capacities"])
+@pytest.mark.parametrize("dev", ["cpu", "cuda"])
+def test_no_environments_with_input_providers(table, dev, capacities):
+    torch, rt = torch_or_skip(dev)
+    spec, providers = definition(capacity=3)
+    encoder = encoding.FlatRelationEncoder(table, spec=spec)
+    env = rt.BatchedEnv(table, 0, device=torch_device(torch, dev), sampler=None, observation=encoder,
+                        obs_inputs=providers, obs_capacities=CAPS if capacities else None)
+    assert env.observation().encoding.num_graphs == 0
+    r = env.step(torch.zeros(0, dtype=torch.int64, device=env.device))
+    for batch, inputs in ((r.obs, r.inputs), (r.final_obs, r.final_inputs)):
+        assert batch.num_graphs == 0 and inputs["previous"].shape[0] == 0
+        assert_exact(batch, executor(encoder, r.states, r.task_ids, inputs, env.words), "no environments")
+
+
 # ------------------------------------------------------------------------------------------------ jax
 
 

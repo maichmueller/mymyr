@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import threading
 import weakref
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any, Optional
 
 from mymyr._core import _encoding
@@ -65,8 +65,8 @@ class Template:
     """What the calls of an encoder share: its logical operands, the slots of its inputs and collections, and its
     variants by presence bitmap and form."""
 
-    __slots__ = ("encoder", "names", "index", "inputs", "input_index", "collections", "relations", "variants",
-                 "lock", "__weakref__")
+    __slots__ = ("encoder", "names", "index", "inputs", "input_index", "required", "collections", "relations",
+                 "variants", "lock", "__weakref__")
 
     def __init__(self, encoder: Any) -> None:
         signature = encoder.signature
@@ -82,6 +82,15 @@ class Template:
         else:
             self.inputs, self.collections = (), ()
         self.input_index = {entry[0]: k for k, entry in enumerate(self.inputs)}
+        # per required input the slots of its arrays, and the slot, dtype and shape over no rows of those it must have
+        self.required = []
+        given = signature["operands"]
+        for name, kind, _, fields in self.inputs:
+            slots = [self.index[part] for part in _field_names(name, kind, fields)]
+            arrays = [(k, given[k]["dtype"], tuple(int(e) if e.isdigit() else 0 for e in given[k]["extents"]))
+                      for k in slots if not given[k]["optional"]]
+            if arrays:
+                self.required.append((slots, arrays))
         self.relations = encoder.num_relations
         self.variants: dict = {}
         self.lock = threading.Lock()
@@ -98,6 +107,15 @@ class Template:
             with self.lock:
                 self.variants.setdefault(key, v)
         return v
+
+    def complete(self, slots: list, graphs: Any, empty: Callable[[tuple[int, ...], str], Any]) -> None:
+        """Fills the slots of the required inputs that a call without rows leaves out with arrays without elements
+        (``empty(shape, dtype)``): the call reads no input, and every variant of the signature has its required ones."""
+        missing = [arrays for own, arrays in self.required if all(slots[k] is None for k in own)]
+        if missing and graphs == 0:  # `graphs` may be symbolic: it is only compared where the answer matters
+            for arrays in missing:
+                for k, dtype, shape in arrays:
+                    slots[k] = empty(shape, dtype)
 
     def values(self, graphs: int, capacities: tuple[int, ...]) -> dict[str, int]:
         """The values of the result symbols for `graphs` rows and the capacities (entities, args, targets, history,

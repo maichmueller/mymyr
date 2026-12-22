@@ -12,6 +12,7 @@ from typing import Any, NamedTuple, Optional, Union
 import numpy as np
 
 from mymyr._core import _rl_ops
+from mymyr._waits import host_wait, to_numpy
 
 __all__ = ["her_relabel_lifted", "match_first", "HerBatch", "her_relabel", "novelty_update", "prefix_masks", "schema_masks", "visited_mask"]
 
@@ -66,6 +67,43 @@ _TORCH_DTYPES: dict[Any, tuple[int, int]] = {}
 _VIEW = _rl_ops.TENSOR_VIEW
 
 
+def is_fake(x: Any) -> bool:
+    """Whether ``x`` is a fake torch tensor, which stands for a tensor while torch.compile and torch.export trace: it
+    has a shape and a device but no memory, whatever its data pointer (that of a slice is not null)."""
+    torch = sys.modules.get("torch")
+    return torch is not None and type(x) is not torch.Tensor and isinstance(x, torch.Tensor) and hasattr(x, "fake_mode")
+
+
+def require_memory(x: Any, name: str) -> None:
+    """Raises TypeError for a torch tensor on the CPU or a CUDA device that has elements but no memory (a fake or a
+    functional one), as the native imports do; ``x`` may be anything else."""
+    torch = sys.modules.get("torch")
+    if torch is None or not isinstance(x, torch.Tensor) or not (x.is_cpu or x.is_cuda) or not x.numel():
+        return
+    if is_fake(x) or (x.layout == torch.strided and x.data_ptr() == 0):
+        raise TypeError(f"mymyr: '{name}' must be an array in memory, got one with elements but no memory (a fake "
+                        "tensor, as torch.compile and torch.export trace with: the operations that trace are in "
+                        "torch.ops.mymyr)")
+
+
+def host_array(x: Any, name: str, dtype: Any = None, *, call: Optional[str] = None) -> np.ndarray:
+    """``np.asarray(x, dtype)`` of the argument ``name``, an array in host memory (of any framework) or a sequence;
+    TypeError for a tensor without memory, whose elements NumPy would read all the same (one without elements is an
+    empty array). An array of a GPU is read, too, which waits for the device and is announced: a JAX array by every
+    operation, a CUDA tensor of torch only by a ``call`` that takes arrays of any device (else it is NumPy's
+    TypeError)."""
+    require_memory(x, name)
+    if is_fake(x) and (x.is_cpu or call is not None):  # without elements: torch has no NumPy form of it
+        x = np.empty(tuple(x.shape), str(x.dtype).removeprefix("torch."))
+    elif call is not None:
+        x = to_numpy(call, f"'{name}' in device memory", x)
+    elif not hasattr(x, "is_cuda"):
+        host_wait("a host operation", f"'{name}' in device memory", x)
+    if not hasattr(x, "__array__") and hasattr(x, "__dlpack__"):
+        x = np.from_dlpack(x)
+    return np.asarray(x, dtype)
+
+
 def tensor_view(x: Any) -> Any:
     """A torch tensor in host or CUDA memory as a ``mymyr._typing.TensorView`` for the native helpers (everything else
     as it is, for the DLPack import, which reports what it does not support): its data pointer, DLPack dtype, device
@@ -73,7 +111,7 @@ def tensor_view(x: Any) -> Any:
     dtype, shape, contiguity and device as for DLPack arrays; the caller keeps the tensor alive for the call and runs
     the call on torch's current stream."""
     torch = sys.modules.get("torch")
-    if torch is None or not isinstance(x, torch.Tensor):
+    if torch is None or not isinstance(x, torch.Tensor) or is_fake(x):
         return x
     if x.is_cuda:
         device = x.get_device()

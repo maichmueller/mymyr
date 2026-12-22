@@ -2379,7 +2379,7 @@ void bind_cuda(nb::module_& parent)
         [](ArrayArg array, MemoryArg memory, ContextArg ctx, FrameworkArg framework) -> ArrayOut {
             const cuda::CallScope scope("to_memory");
             nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu> arr;
-            if (!nb::try_cast(array, arr))
+            if (!dl::import_ndarray(array, arr, true))
                 throw nb::type_error("mymyr: to_memory takes a C-contiguous CPU array");
             PyContextPtr c = context_of(ctx);
             const MemoryKind kind = parse_memory(memory);

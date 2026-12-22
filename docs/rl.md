@@ -34,9 +34,22 @@ successor order.
 States travel as rows of atom words followed by numeric words, in the encoding of
 [State encodings](parsing-and-tasks.md#state-encodings). Tables refuse tasks with lazy atom slots and use one numeric
 storage for all instances. A batch's rows are as wide as their widest instance (`words=` fixes the width); each row
-costs its own instance's width, and the words past it are zero padding. `rl.numeric_values` decodes numeric words,
-and `rl.decode(table, rows, task_ids)` turns rows back into States (`Task.decode` reads rows in the task's own
-layout, with only its own numeric words last).
+costs its own instance's width, and the words past it are zero padding. `rl.numeric_values` decodes numeric words, to
+float64 in NumPy and torch and, unless `jax_enable_x64` is on, to float32 in JAX, which has no float64 without it.
+`rl.decode(table, rows, task_ids)` turns rows of any framework, JAX's uint32 halves included, back into States
+(`Task.decode` reads rows in the task's own layout, with only its own numeric words last).
+
+`rl.is_goal(table, states, task_ids)` gives the goal flags of a batch, numeric and derived goals included.
+`rl.goal_test(states, gpos, gneg)` tests goal masks (`rl.goal_masks`) over the atom words, and `rl.goal_count` counts
+the literals of such masks that do **not** hold (0 at the goal), as the heuristic `"goal_count"` does; the searches'
+`layer_order="goal_count"` counts those that do. These three and `rl.numeric_values` read arrays in host memory.
+
+`rl.expand`, the action masks below, `rl.is_goal`, `rl.goal_test`, `rl.goal_count`, `rl.numeric_values`, `rl.decode`,
+`rl.match_first`, `rl.novelty_update`, `rl.prefix_masks`, `rl.schema_masks` and the hindsight helpers read the elements
+of their arrays in native code. A tensor without memory, such as the fake tensors `torch.compile` traces with, raises
+`TypeError` there; compiled code calls the custom ops in `torch.ops.mymyr` instead. The helpers that are made of torch
+operations trace as they are: `rl.object_offsets`, `rl.task_domains`, `rl.popcount`, the `rl.segment_*` functions and
+`rl.gae`, and so does `rl.visited_mask`, which calls its op.
 
 ## Action masks without an expansion
 
@@ -1174,9 +1187,13 @@ assert not result.invalid.any() and torch.equal(result.schema, schema)
 ## Encoded observations
 
 Both environments can hand the policy the [relational encoding](encoding.md) of what it observes instead of the raw
-state words: pass `observation=` a `mymyr.encoding.FlatRelationEncoder` of the environments' table. Every step then
-encodes the rows after the step and the autoreset, on the environments' device: the device encoder on CUDA, the host
-encoder on the CPU, with the same arrays bit for bit as `encoder.encode` of those rows on the host.
+state words: pass `observation=` a `mymyr.encoding.FlatRelationEncoder` of the environments' table, or for a torch
+environment a `SimpleEncoder`. Every step then encodes the rows after the step and the autoreset, on the environments'
+device: the device encoder on CUDA, the host encoder on the CPU, with the same arrays bit for bit as `encoder.encode` of
+those rows on the host. A `mymyr.rl.jax.Env` raises `ValueError` when it is made with an encoder whose batches have [no
+form in JAX](encoding.md#encoding-inside-jax): the Simple graph, shared statics, a table with numeric functions,
+`index_dtype='int64'` without `jax_enable_x64`, or, in a mymyr built with the CUDA backend and on every JAX device,
+derived atoms whose axioms the device encoder cannot evaluate (an environment does not pass `derived=`).
 
 - **What is encoded.** The next observation's states, instances and, with `goals=True`, the per-environment goal
   masks as the goal relations (`goals=(goal_pos, goal_neg)` of `encode`). The reached states before the autoreset are

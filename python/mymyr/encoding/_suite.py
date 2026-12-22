@@ -109,18 +109,19 @@ def _shared(array: Any, rows: int) -> bool:
     return shape is not None and len(shape) > 0 and shape[0] == 1 and rows != 1
 
 
-def _take_input(value: Any, idx: np.ndarray, rows: int) -> Any:
-    """The rows `idx` of a per-row input: an array, or a tuple of arrays (goal masks, subgoal layers, history); a
+def _take_input(value: Any, idx: np.ndarray, rows: int, name: str) -> Any:
+    """The rows `idx` of a per-row input `name`: an array, or a tuple of arrays (goal masks, subgoal layers, history); a
     GoalMasks or LayerMasks stays one, with the rows of its constant literals."""
     if value is None:
         return None
     if isinstance(value, _Masks):
-        pos, neg, *derived = (_take_input(item, idx, rows) for item in value)
-        return type(value)(pos, neg, *(derived or (None, None)), _take_input(value.unsatisfiable, idx, rows),
-                           value.status, _take_input(value.constants, idx, rows))
+        pos, neg, *derived = (_take_input(item, idx, rows, f"{name}[{k}]") for k, item in enumerate(value))
+        return type(value)(pos, neg, *(derived or (None, None)),
+                           _take_input(value.unsatisfiable, idx, rows, f"{name}.unsatisfiable"), value.status,
+                           _take_input(value.constants, idx, rows, f"{name}.constants"))
     if isinstance(value, (tuple, list)):
-        return tuple(_take_input(item, idx, rows) for item in value)
-    return value if _shared(value, rows) else _take(value, idx, None)
+        return tuple(_take_input(item, idx, rows, f"{name}[{k}]") for k, item in enumerate(value))
+    return value if _shared(value, rows) else _take(value, idx, None, name)
 
 
 def _take_inputs(inputs: Mapping[Any, Any] | None, idx: np.ndarray, rows: int) -> dict | None:
@@ -131,18 +132,20 @@ def _take_inputs(inputs: Mapping[Any, Any] | None, idx: np.ndarray, rows: int) -
     if not isinstance(inputs, Mapping):
         raise TypeError(f"mymyr: encoding: inputs must be a dict {{input handle or name: arrays}}, not "
                         f"{type(inputs).__name__}")
-    return {key: _take_part(value, idx, rows) for key, value in inputs.items()}
+    return {key: _take_part(value, idx, rows, str(getattr(key, "key", key))) for key, value in inputs.items()}
 
 
-def _take_part(value: Any, idx: np.ndarray, rows: int) -> Any:
+def _take_part(value: Any, idx: np.ndarray, rows: int, name: str) -> Any:
     from mymyr.encoding._spec import SequenceRing
 
     if isinstance(value, SequenceRing):
-        return SequenceRing(_take_part(value.count, idx, rows), _take_part(value.head, idx, rows),
-                            **{name: _take_part(field, idx, rows) for name, field in value.fields.items()})
+        return SequenceRing(_take_part(value.count, idx, rows, f"{name}.count"),
+                            _take_part(value.head, idx, rows, f"{name}.head"),
+                            **{field: _take_part(part, idx, rows, f"{name}.{field}")
+                               for field, part in value.fields.items()})
     if isinstance(value, Mapping):
-        return {name: _take_part(part, idx, rows) for name, part in value.items()}
-    return _take_input(value, idx, rows)
+        return {key: _take_part(part, idx, rows, f"{name}.{key}") for key, part in value.items()}
+    return _take_input(value, idx, rows, name)
 
 
 class SuiteEncoder:
@@ -154,11 +157,11 @@ class SuiteEncoder:
     with its domain's encoder and returns the batches in a ``SuiteBatch``, which also says where every row went.
 
     ``SuiteEncoder(suite, encoder=FlatRelationEncoder, **options)`` builds ``encoder(table, **options)`` for the table
-    of each domain (``encoder`` is any encoder class that takes a table and options; a ``TaskTable`` is a suite of one
-    domain); ``spec=`` (an ``EncodingSpec``) binds one relation definition to the table of every domain, each with the
-    relation ids of its own domain. ``encoders[d]`` is domain ``d``'s encoder and ``schemas[d]`` its
-    ``EncodingSchema``. The encoder is reentrant like its parts. CUDA rows and task ids are grouped on their device and
-    produce torch batches.
+    of each domain (``encoder`` is any encoder class that takes a table and options; ``encode`` needs one of state rows;
+    a ``TaskTable`` is a suite of one domain); ``spec=`` (an ``EncodingSpec``) binds one relation definition to the
+    table of every domain, each with the relation ids of its own domain. ``encoders[d]`` is domain ``d``'s encoder and
+    ``schemas[d]`` its ``EncodingSchema``. The encoder is reentrant like its parts. CUDA rows and task ids are grouped
+    on their device and produce torch batches.
     """
 
     def __init__(self, suite: TaskSuite | TaskTable, encoder: type = _core.FlatRelationEncoder, **options: Any) -> None:
@@ -226,7 +229,18 @@ class SuiteEncoder:
         including overflow caused by staged rows past the domain's live prefix.
         Warm a capacity call on the capture stream before CUDA graph capture; keep the encoder, inputs and results
         alive through the final replay. Relations and actions use each domain's local task ids.
+
+        The rows are states: a suite of ``FlatHorizonEncoder``s raises ValueError, on the CPU and on a device. Encode
+        the HorizonView of each domain's rows with the domain's encoder, ``encoders[d]``.
         """
+        for d, encoder in enumerate(self.encoders):
+            if isinstance(encoder, _core.FlatHorizonEncoder):
+                raise ValueError("mymyr: encoding: a suite call takes state rows, and "
+                                 f"{type(encoder).__name__} encodes a HorizonView: encode a view of domain {d}'s rows "
+                                 f"with suite_encoder.encoders[{d}]")
+        if not isinstance(states, (list, tuple)) and not hasattr(states, "shape"):
+            raise TypeError(f"mymyr: encoding: a suite call takes state rows, an array [N, W] or a list of States, not "
+                            f"{type(states).__name__}")
         if on_cuda(states, task_ids):
             from mymyr.encoding._suite_device import encode
 
@@ -275,11 +289,11 @@ class SuiteEncoder:
                 if successors is not None and actions is not True:
                     raise ValueError("mymyr: encoding: capacities['successors'] bounds the expansion of actions=True")
             arguments = {
-                "derived": _take_input(derived, idx, rows),
-                "goals": _take_input(goals, idx, rows),
+                "derived": _take_input(derived, idx, rows, "derived"),
+                "goals": _take_input(goals, idx, rows, "goals"),
                 "actions": exp,
-                "subgoals": _take_input(subgoals, idx, rows),
-                "history": _take_input(history, idx, rows),
+                "subgoals": _take_input(subgoals, idx, rows, "subgoals"),
+                "history": _take_input(history, idx, rows, "history"),
                 "inputs": _take_inputs(inputs, idx, rows),
                 "framework": framework,
                 "capacities": caps,
@@ -301,5 +315,5 @@ def _states_of(states: Any, idx: np.ndarray, words: int) -> Any:
     words of a domain's table."""
     if isinstance(states, np.ndarray) and states.dtype == object:
         return states[idx].tolist()
-    return _take(states, idx, words)
+    return _take(states, idx, words, "states")
 

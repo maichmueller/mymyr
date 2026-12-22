@@ -1302,7 +1302,9 @@ Rows in CUDA memory give the same Simple arrays ([Encoding on the device](#encod
 types, in exact and capacity calls, the torch op, device row streams and collation; the fill kernels write the Simple
 graph from the tuples they fill, and a Simple-only batch fills them into private storage that it does not keep. The
 device refuses the Simple graph with numeric relations (`node_value`), and the JAX FFI refuses the Simple graph: its
-fixed result layout has no node or edge arrays.
+fixed result layout has no node or edge arrays. A `SimpleEncoder` is a `FlatRelationEncoder` with `outputs=('simple',)`,
+so it goes wherever such an encoder does, as the `observation=` of a torch [`BatchedEnv`](rl.md#encoded-observations)
+too.
 
 ```python needs-torch_geometric
 import torch_geometric
@@ -1753,12 +1755,13 @@ ascending order of the field names (`(count, act, dt)` for the fields `dt` and `
 head. Declaring another
 field moves the positions of the fields after it, so the named forms are the ones to keep in code. An input declared
 with `optional=True` may be left out or `None`: missing object rows and sequences have no items, missing state words
-no set bit. Every input of a row is checked before it is read: words narrower than the instance or with a bit it does
-not have, a count outside `[0, K]` or `[0, H]`, an object outside the instance's objects or a ring head outside
-`[0, H)`. The host encoder raises `ValueError` naming the input and the row; device calls, the torch op and the JAX
-target encode the row as an empty graph and set the flag 4 of their sizes (`sizes['invalid_input']`). In a rollout,
-providers attached to the environment produce the inputs at every step: see [rollout inputs of relation
-definitions](rl.md#rollout-inputs-of-relation-definitions).
+no set bit. A call without rows reads no input, so it may leave out any of them, on the host and on a device, in a
+stream's `append`, in the torch op and inside JAX. Every input of a row is checked before it is read: words narrower
+than the instance or with a bit it does not have, a count outside `[0, K]` or `[0, H]`, an object outside the instance's
+objects or a ring head outside `[0, H)`. The host encoder raises `ValueError` naming the input and the row; device
+calls, the torch op and the JAX target encode the row as an empty graph and set the flag 4 of their sizes
+(`sizes['invalid_input']`). In a rollout, providers attached to the environment produce the inputs at every step: see
+[rollout inputs of relation definitions](rl.md#rollout-inputs-of-relation-definitions).
 
 ### Every predicate of a domain
 
@@ -1798,10 +1801,11 @@ assert encoding.FlatRelationEncoder(gripper, spec=restored).relation_names == [
 Binding freezes a definition. Its canonical form names every logical choice and no physical one:
 `definition.fingerprint` is its 64-bit hash, `definition.to_dict()` a plain dict that `json` writes and reads back and
 `EncodingSpec.from_dict(record)` rebuilds, and a definition pickles as its canonical form. Equal definitions have equal
-fingerprints whatever the layout or index type of their encoders. Frozen definitions compare and hash by their
-canonical form: a definition equals its copies restored by `pickle` or `from_dict`, and their handles of one kind and
-key are equal, so either keys the same `inputs=` entry or dict (hashing a definition freezes it; an open definition
-equals only itself).
+fingerprints whatever the layout or index type of their encoders. The `schema_fingerprint` of an encoder of a definition
+covers the definition, the catalog it binds to and, with `constant_labels`, the names of the constants, and no other
+physical option. Frozen definitions compare and hash by their canonical form: a definition equals its copies restored by
+`pickle` or `from_dict`, and their handles of one kind and key are equal, so either keys the same `inputs=` entry or
+dict (hashing a definition freezes it; an open definition equals only itself).
 
 `encoder.explain()` tells what the bound encoder does with its definition: per relation a `RelationPlan` (`id`,
 `name`, `lane`, `source`, `slots`, the operator `op`, the `kernel` that writes its tuples, and `bound` / `max_tuples`,
@@ -2030,8 +2034,8 @@ assert not fixed.sizes["overflow"]                       # explicitly reads devi
 [Action inputs](#actions), [subgoals](#subgoals), [history](#history) and [horizons](#horizons-on-the-device) use
 their host forms with device arrays. Missing derived words are evaluated on the encoding stream when needed. Supply
 `derived=` for instances whose axioms exceed the device evaluator's limits; exact calls otherwise raise, and capacity
-calls flag the affected rows as invalid. JAX checks the whole table when tracing and requires supplied words if any
-instance needs them. A schema exceeding a kernel's shared-memory budget is refused before launch.
+calls flag the affected rows as invalid. JAX checks the whole table when tracing a call with rows and requires supplied
+words if any instance needs them. A schema exceeding a kernel's shared-memory budget is refused before launch.
 
 ### Capacities, status and synchronization
 
@@ -2203,9 +2207,10 @@ live rows (int64 `[1]`, or `None` for all rows). A live count is clamped to `[0,
 `min(max(live, 0), N)` rows, so a negative count encodes none and a count past the rows all of them. Every call that
 takes a live count reads it so, here and in JAX, on the CPU and on CUDA, from the host or the device, and a batch's
 `device_graphs` is the clamped count. Which operands are given selects the variant of the call, and a given
-operand may be empty; `encoding.call_signature(encoder, present)` lists a variant's operands and results with their
-dtypes and symbolic extents (the version 2 call signature that the JAX target shares). Word operands are the int64 bit
-patterns of the u64 words, the others int32. `capacities` are entities, args, targets and history, then one per
+operand may be empty. A required input is `None` only in a call without rows, which is then a call of the variant that
+has it, with empty operands. `encoding.call_signature(encoder, present)` lists a variant's operands and results with
+their dtypes and symbolic extents (the version 2 call signature that the JAX target shares). Word operands are the int64
+bit patterns of the u64 words, the others int32. `capacities` are entities, args, targets and history, then one per
 collection of the definition in its order. The results are the arrays the schema stores in the order of the batch,
 each collection's offsets, entity ids and fields, then `sizes` (int64: entities, tuples, args, targets, history, the
 status flags, then the entities of each collection); `DeviceFlatBatch.from_call(encoder, outputs, entity_capacity=None,
@@ -2358,13 +2363,14 @@ overflow. Raw expansion status is preserved for the live rows. A domain's entity
 the successors before `drop_noops=True` drops the no-op rows (default: the same rows). Host capacity calls with
 `actions=True` apply the same bounds, so a batch overflows (`capacity_overflow`, all arrays zero) on the CPU exactly
 when it does on a device.
-Device suites accept Simple output as well as relations, but refuse horizon and transition schemas; encode those
-with a separate view per domain.
-A suite of a relation definition (`SuiteEncoder(suite, spec=spec)`, the definition bound to every domain) takes its
-inputs with the rows: `inputs={input handle or name: arrays}` over the rows of the call, each array's leading axis the
-rows (on the host or on the device, like the states), and each domain's encoder reads its rows' share: exact calls the
-domain's rows, capacity calls the live rows at the front (their inputs moved with them), whose collections take their
-capacities from `capacities[d]["collections"]`.
+Suites take the encoders of states, Simple output included, and on the host the transition encoders; a device suite
+refuses transitions (`ValueError`). A suite of horizon encoders raises `ValueError` on both, since the rows of a call
+are states: encode a `HorizonView` of each domain's rows with that domain's encoder, `suite_encoder.encoders[d]`. A
+suite of a relation definition (`SuiteEncoder(suite, spec=spec)`, the definition bound to every domain) takes its inputs
+with the rows: `inputs={input handle or name: arrays}` over the rows of the call, each array's leading axis the rows (on
+the host or on the device, like the states), and each domain's encoder reads its rows' share: exact calls the domain's
+rows, capacity calls the live rows at the front (their inputs moved with them), whose collections take their capacities
+from `capacities[d]["collections"]`.
 
 [`StateRows` and `EncodingCollate`](datasets.md#training-data-encoded-on-load) use this path for resident datasets.
 [`BatchedEnv`](rl.md#encoded-observations) returns the corresponding domain batches with `domain`/`index` mappings;
@@ -2468,13 +2474,15 @@ assert np.array_equal(np.asarray(jax_batch.history_dt), host.history_dt)
   rows, horizons and transitions, on both platforms: the rows with their goals, subgoal layers and history steps.
   Action relations and action targets are accepted without expansion rows (the action relations then have no tuples);
   `actions=`, horizons and transitions are refused, since the FFI operand list has no expansion labels, node offsets or
-  edges. A schema or input the device refuses raises `ValueError` (`mymyr: encoding: ...`) when the function is
-  traced. Where an instance of the table has axioms the device cannot evaluate, a call
-  without `derived` raises `ValueError` when traced, whatever its rows (the torch path flags those rows in
-  `invalid_input` instead). Otherwise the device evaluates missing derived words, as the CPU encoder does. In
-  a mymyr built without the CUDA backend, only the CPU target exists, and no device refusal applies, except that an
-  encoder of a numeric table (with or without `include_numeric`: the result layout has no numeric buffer), of the
-  Simple graph (it has no node or edge arrays) or with shared statics (`statics='shared'`) has no form on either
+  edges: outside `jax.jit`, `encoder.encode` takes them as JAX arrays. A call encodes the rows of one domain, so a
+  `SuiteEncoder` raises `ValueError`: encode a domain's rows with `suite_encoder.encoders[d]`, or give the suite encoder
+  to `mymyr.rl.jax.Env(observation=)`, which groups the rows. A schema or input the device refuses raises `ValueError`
+  (`mymyr: encoding: ...`) when the function is traced. Where an instance of the table has axioms the device cannot
+  evaluate, a call with rows but without `derived` raises `ValueError` when traced, whichever its rows (the torch path
+  flags those rows in `invalid_input` instead). Otherwise the device evaluates missing derived words, as the CPU encoder
+  does. In a mymyr built without the CUDA backend, only the CPU target exists, and no device refusal applies, except
+  that an encoder of a numeric table (with or without `include_numeric`: the result layout has no numeric buffer), of
+  the Simple graph (it has no node or edge arrays) or with shared statics (`statics='shared'`) has no form on either
   target: registering it raises `ValueError`.
 - **Handles and lifetime.** The target finds its encoder through the handle registry of the FFI targets.
   `ej.register(encoder)` returns the encoder's handle (`encode` registers it on first use, and takes the handle in place

@@ -12,6 +12,7 @@ import numpy as np
 from mymyr._waits import to_device
 from mymyr.encoding import _device as d
 from mymyr.rl import as_table
+from mymyr.rl._ops import require_memory
 
 
 _COLUMNS = ("schema", "binding", "offsets", "parent", "succ", "derived", "index")
@@ -110,8 +111,10 @@ def action_arrays(encoder: Any, actions: Any, device: Any, graphs: int, keep: li
         raise d._error("the expansion needs G + 1 offsets and equally many schema, binding, parent and index rows")
     if arrays["binding"].shape[1] < as_table(encoder.table).label_width:
         raise d._error("the action label width is narrower than the table's")
+    status = getattr(actions, "status", None)
+    require_memory(status, "actions.status")
     return SimpleNamespace(**arrays, capacity=capacity, succ=getattr(actions, "succ", None),
-                           derived=getattr(actions, "derived", None), status=getattr(actions, "status", None))
+                           derived=getattr(actions, "derived", None), status=status)
 
 
 def bind_actions(encoder: Any, rows: Any, actions: Any) -> None:

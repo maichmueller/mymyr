@@ -127,8 +127,8 @@ def encode(encoder: Any, states: Any, task_ids: Any, *, derived: Any, goals: Any
         raise d._error("device suites need torch output and no host thread pool")
     for part_encoder in encoder.encoders:
         if part_encoder.options["horizon_mode"] is not None:
-            raise d._error(f"device suites encode relational schemas; {type(part_encoder).__name__} takes host rows "
-                           "or a HorizonView per domain")
+            raise d._error(f"device suites encode single states; {type(part_encoder).__name__} takes host rows, or a "
+                           "domain's device rows with suite_encoder.encoders[d]")
     for name, wanted in (("drop_noops", drop_noops), ("witness_pruning", witness_pruning)):
         if wanted and actions is not True:
             raise d._error(f"{name} needs actions=True")

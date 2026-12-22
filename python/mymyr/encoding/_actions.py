@@ -25,6 +25,7 @@ from mymyr.encoding._metadata import (
     _wide,
 )
 from mymyr.encoding._suite import SuiteBatch
+from mymyr.rl._ops import host_array, is_fake, require_memory
 
 if TYPE_CHECKING:
     from mymyr._typing import DeviceActionRows, SupportsDLPack
@@ -73,10 +74,10 @@ def _full(reference: Any, shape: Any, value: int) -> Any:
 
 def _host_integers(values: Any, name: str) -> np.ndarray:
     """An array in host memory of any framework, or a sequence, as integers in NumPy."""
-    if not isinstance(values, np.ndarray):
-        if hasattr(values, "__dlpack_device__") and values.__dlpack_device__()[0] == 2:
-            raise _error(f"{name} is on a CUDA device, the batch in host memory")
-        values = np.from_dlpack(values) if hasattr(values, "__dlpack__") else np.asarray(values)
+    require_memory(values, name)
+    if hasattr(values, "__dlpack_device__") and values.__dlpack_device__()[0] == 2:
+        raise _error(f"{name} is on a CUDA device, the batch in host memory")
+    values = host_array(values, name)
     if not np.issubdtype(values.dtype, np.integer) and values.size:
         raise _error(f"{name} must be integers, not {values.dtype}")
     return values.astype(np.int64, copy=False)
@@ -95,6 +96,10 @@ def _given(reference: Any, values: Any, name: str) -> Any:
                 raise _error(f"{name} must be a tensor on {reference.device}, like the batch, not host values "
                              f"({type(values).__name__})")
             values = xp.from_dlpack(values)
+        elif not xp.compiler.is_compiling() and not is_fake(reference):  # (the calls trace)
+            require_memory(values, name)
+            if is_fake(values):  # without elements
+                values = xp.empty(tuple(values.shape), dtype=values.dtype, device=values.device)
         if values.device != reference.device:
             raise _error(f"{name} is on {values.device}, the batch on {reference.device}")
         integral = not (values.is_floating_point() or values.is_complex() or values.dtype == xp.bool)

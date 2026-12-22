@@ -27,7 +27,7 @@ import pytest
 
 import mymyr
 from mymyr import encoding, rl
-from mymyr.encoding import _device
+from mymyr.encoding import EncodingSpec, _device
 from conftest import ROOT, no_host_waits, text_task, walk
 
 jax = pytest.importorskip("jax")
@@ -916,6 +916,44 @@ def test_shared_statics_are_refused_before_tracing_on_every_platform(cases):
     assert ej.registered(encoder) is None
 
 
+def test_a_suite_encoder_is_refused_before_tracing_on_every_platform(cases):
+    """The operands of a call are the rows of one domain; the message names the encoder of a domain."""
+    case = cases["gripper"]
+    rows = halves(case.rows)
+    encoder = encoding.SuiteEncoder(rl.TaskSuite([rl.as_table(case.source)]))
+    caps = exact_capacities(host_encode(encoding.FlatRelationEncoder(case.source), case))
+    message = r"^mymyr: encoding: a call encodes the rows of one domain, .*suite_encoder.encoders\[d\]"
+    for call in (lambda: ej.register(encoder), lambda: ej.encode(encoder, rows, capacities=caps),
+                 lambda: jax.jit(lambda r: ej.encode(encoder, r, capacities=caps))(rows)):
+        with pytest.raises(ValueError, match=message):
+            call()
+    with pytest.raises(TypeError, match="expected a FlatRelationEncoder, not dict"):
+        ej.encode({}, rows, capacities=caps)
+    assert ej.encode(encoder.encoders[0], rows, capacities=caps).num_graphs == len(case.rows)
+
+
+def test_what_a_jitted_call_refuses_the_encoders_take_as_jax_arrays(cases):
+    """The refusals of action rows, horizons, the Simple graph, shared statics and numeric tables name encoder.encode,
+    which takes JAX arrays outside jax.jit."""
+    case = cases["gripper"]
+    task, rows = case.source, jnp.asarray(halves(case.rows))
+    encoder = encoding.FlatRelationEncoder(task)
+    expansion = rl.expand(task, rows)
+    view = encoding.horizon(task, rows)
+    horizons = encoding.FlatHorizonEncoder(task, horizon_mode="full")
+    with pytest.raises(ValueError, match="does not encode action rows: .*outside jax.jit, encoder.encode takes them"):
+        ej.encode(encoder, rows, actions=expansion)
+    with pytest.raises(ValueError, match="does not encode horizons or transitions: .*outside jax.jit, encoder.encode"):
+        ej.register(horizons)
+    n = len(case.rows)
+    assert encoder.encode(rows, actions=expansion).num_graphs == horizons.encode(view).num_graphs == n
+    assert encoding.SimpleEncoder(task).encode(rows).num_graphs == n
+    assert encoding.FlatRelationEncoder(task, statics="shared").encode(rows).num_graphs == n
+    numeric = mymyr.Task.from_text(str(ROOT / "tests/data/numeric_tasks/cs-counters.txt"))
+    numeric_rows = jnp.asarray(halves(numeric.encode([numeric.initial_state])))
+    assert encoding.FlatRelationEncoder(numeric).encode(numeric_rows).num_graphs == 1
+
+
 @pytest.mark.parametrize("lane", ["numeric", "numeric_table", "simple", "simple_numeric_table"])
 def test_numeric_relations_and_the_simple_graph_are_refused_before_tracing_on_every_platform(cases, lane):
     if lane == "simple":
@@ -1340,6 +1378,56 @@ def test_derived_words_are_required_only_where_the_device_cannot_evaluate_the_ax
     plain.__dict__.update(case.__dict__, derived=None)
     with pytest.raises(ValueError, match=r"^mymyr: encoding: the rows' derived words are required"):
         jax_encode(encoder, plain, "cuda", capacities=caps)
+
+
+@pytest.mark.parametrize("platform", ["cpu", "cuda"])
+def test_an_eager_call_runs_where_its_rows_are_whatever_the_default_device(platform):
+    """Rows committed to one platform while JAX's default device is of the other: the call of either target runs where
+    the rows are, exact and with capacities, and gives the host's arrays."""
+    need_gpu()
+    task = text_task("gripper__prob05")
+    words = np.asarray(task.encode([task.initial_state] * 3))
+    spec = EncodingSpec()
+    at = spec.state.facts("at", arity=2)
+    spec.relation("place", each=at, slots=at.objects)
+    with jax.default_device(device("cpu" if platform == "cuda" else "cuda")):
+        rows = put(halves(words), platform)
+        for encoder in (encoding.FlatRelationEncoder(task), encoding.FlatRelationEncoder(task, spec=spec)):
+            exact = encoder.encode(words)
+            batch = ej.encode(encoder, rows)
+            assert batch.relation_args.devices() == {device(platform)}
+            same_batch(exact, batch)
+            caps = exact_capacities(exact, 2)
+            same_batch(encoder.encode(words, capacities=caps), ej.encode(encoder, rows, capacities=caps))
+            if platform == "cpu":  # an eager vmap takes the branch of the default device: the CPU ignores its scratch
+                mapped = jax.vmap(lambda r: ej.encode(encoder, r, capacities=caps).relation_args)(rows[None])
+                assert np.array_equal(mapped[0], encoder.encode(words, capacities=caps).relation_args)
+
+
+@pytest.mark.parametrize("platform", PLATFORMS)
+def test_a_call_without_rows_needs_no_derived_words(platform):
+    """No graph reads a derived atom: the call is that of the host and of the device encoder, whatever the axioms."""
+    if not hasattr(mymyr, "Domain"):
+        pytest.skip("built without the PDDL front end")
+    table = rl.TaskTable([gated_task(3), gated_task(2100)])
+    spec = EncodingSpec()
+    q = spec.state.facts("q", arity=1)
+    spec.relation("gate", each=q, slots=q.objects)
+    none, no_ids = np.zeros((0, table.words), np.uint64), np.zeros(0, np.int32)
+    rows, ids = put(halves(none), platform), put(no_ids, platform)
+    caps = dict(graphs=2, entities=64, args=64)
+    for encoder in (encoding.FlatRelationEncoder(table), encoding.FlatRelationEncoder(table, spec=spec)):
+        for goals in (None, (rows, rows)) if not encoder.custom else (None,):
+            host = None if goals is None else (none, none)
+            same_batch(encoder.encode(none, no_ids, goals=host), ej.encode(encoder, rows, ids, goals=goals))
+            want = encoder.encode(none, no_ids, goals=host, capacities=caps)
+            for call in (lambda f: f, jax.jit):
+                same_batch(want, call(lambda r, i, g: ej.encode(encoder, r, i, goals=g, capacities=caps))(
+                    rows, ids, goals))
+        if _encoding_jax.has_cuda():
+            one = put(halves(np.zeros((1, table.words), np.uint64)), platform)
+            with pytest.raises(ValueError, match=r"^mymyr: encoding: the rows' derived words are required"):
+                ej.encode(encoder, one, put(np.zeros(1, np.int32), platform), capacities=caps)
 
 
 def test_derived_subgoal_masks_need_derived_words_only_where_the_device_cannot_evaluate_the_axioms():

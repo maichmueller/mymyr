@@ -3,6 +3,7 @@
 
 #include "py_evaluator.hpp"
 
+#include "dlpack.hpp"
 #include "py_landmarks.hpp"
 #include "py_task.hpp"
 #include "typing.hpp"
@@ -91,7 +92,7 @@ void read_values(nb::handle result, std::span<f64> out)
 {
     using nb::dlpack::dtype_code;
     nb::ndarray<nb::ro, nb::device::cpu> a;
-    if (!nb::isinstance<nb::list>(result) && !nb::isinstance<nb::tuple>(result) && nb::try_cast(result, a, false))
+    if (!nb::isinstance<nb::list>(result) && !nb::isinstance<nb::tuple>(result) && dl::import_ndarray(result, a, false))
     {
         const bool shape_ok = (a.ndim() == 1 || (a.ndim() == 2 && a.shape(1) == 1));
         if (!shape_ok || a.shape(0) != out.size())

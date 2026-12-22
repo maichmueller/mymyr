@@ -23,7 +23,7 @@ from typing import Any, NamedTuple, Optional
 
 import numpy as np
 
-from mymyr._waits import host_input
+from mymyr.rl._ops import host_array
 
 __all__ = [
     "Attachment",
@@ -180,11 +180,11 @@ class Trace(NamedTuple):
     def logical(self, column: Any) -> Any:
         """A column [N, H, ...] in logical order, oldest item first (a NumPy copy; slots past a row's count hold its
         physical slots past the window)."""
-        array = host_input("a column", column)
+        array = host_array(column, "column")
         n, h = array.shape[:2]
         if h == 0:
             return array.copy()
-        slots = (host_input("head", self.head)[:, None].astype(np.int64) + np.arange(h)) % h
+        slots = (host_array(self.head, "head")[:, None].astype(np.int64) + np.arange(h)) % h
         return np.take_along_axis(array, slots.reshape(n, h, *([1] * (array.ndim - 2))), axis=1)
 
 
@@ -567,7 +567,7 @@ class HostInputs:
 
     def arrays(self, env_ids: Any = None) -> dict[str, Any]:
         """The inputs of the current observations of ``env_ids`` (None: every environment, in env order)."""
-        rows = np.arange(self.num_envs) if env_ids is None else host_input("env_ids", env_ids, np.int64)
+        rows = np.arange(self.num_envs) if env_ids is None else host_array(env_ids, "env_ids", np.int64)
         out: dict[str, Any] = {}
         for a in self.attachments:
             if isinstance(a.provider, PreviousObservation):

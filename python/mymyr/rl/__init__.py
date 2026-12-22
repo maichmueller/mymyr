@@ -59,9 +59,10 @@ requires ``index=`` when any per-successor array is written. The padded hashes/n
 Action masks without an expansion: :func:`applicable_schemas` returns bool [N, S], and
 :func:`applicable_objects` returns bool [N, O] for the next object given a schema and a parameter prefix.
 A bit is true iff an applicable full binding extends it, including numeric effect applicability rules.
-:func:`is_applicable` checks full labels in bool [N]. These functions accept CPU state arrays or States,
-return the input framework's bool arrays, release the GIL and split rows with ``pool=ThreadPool(T)``.
-They search for witnesses without constructing successor rows; CUDA inputs raise ValueError.
+:func:`is_applicable` checks full labels in bool [N]. These functions accept state arrays or States, return the input
+framework's bool arrays, release the GIL and split host rows with ``pool=ThreadPool(T)``. They search for witnesses
+without constructing successor rows. CUDA arrays (``task_ids``, ``schema``, ``prefix`` and ``binding`` then too) give
+the same masks as arrays on their device.
 
 State words: little-endian u64, atom slot i at word i >> 6, bit i & 63. NumPy uses uint64 [N, W], torch int64
 [N, W], JAX uint32 [N, 2W] (the same bytes); inputs may use any of them, outputs follow the input. Inputs are read
@@ -81,7 +82,8 @@ Numeric tasks (``task.numeric_slots > 0``): a row is ``[W + NN]``, the atom word
 ``task.numeric_names`` order; ``State.numeric_words`` / ``State.numeric_values()``). ``expand``, ``expand_into``,
 ``is_goal``, ``task.encode`` and ``task.decode`` read and write such rows; ``words=`` and ``Expansion.words`` count atom
 words, ``Expansion.numeric_words`` the rest. Every numeric instance of a table stores its values alike
-(``table.numeric_storage``), and :func:`numeric_values` decodes the numeric words of rows into float64 values. The mask tests (``goal_test``, ``goal_count``) see atom words only: pass
+(``table.numeric_storage``), and :func:`numeric_values` decodes the numeric words of rows into float64 values (float32
+in JAX unless ``jax_enable_x64`` is on). The mask tests (``goal_test``, ``goal_count``) see atom words only: pass
 ``states[:, :W]`` (numeric goal constraints need ``is_goal``). Classical tasks are unchanged (NN = 0).
 
 Device inputs (CUDA builds): ``expand`` and ``expand_into`` also take CUDA device arrays (torch CUDA tensors, JAX
@@ -89,8 +91,10 @@ GPU arrays, mymyr DLArrays; task_ids then an int32 device array). The expansion 
 the CPU's, and its outputs (a ``mymyr.cuda.DeviceExpansion``, or the caller's device destinations) stay on the device in
 the input's framework. ``stream=`` names the CUDA stream (None: the context's), ``ctx=`` the ``mymyr.cuda.Context``
 (None: the table's default context on the input's device); inputs are imported and outputs exported with the DLPack
-stream semantics of ``mymyr.cuda``. Host inputs take the CPU path unchanged (``stream`` and ``ctx`` are then ignored);
-the other functions here stay on the CPU. ``expand_into(..., status=s, stream=)`` (s an int32 device array [1]) does
+stream semantics of ``mymyr.cuda``. Host inputs take the CPU path unchanged (``stream`` and ``ctx`` are then ignored).
+The action masks take CUDA arrays as described above, and the RL and policy helpers below take their inputs' device;
+``is_goal``, ``goal_test``, ``goal_count`` and ``numeric_values`` read host arrays (a device array raises TypeError).
+``expand_into(..., status=s, stream=)`` (s an int32 device array [1]) does
 not wait for the device, so it needs ``stream=``, the stream that reads its outputs: the total stays in
 ``offsets[N]``, ``s[0]`` gets bit 0 for more successors than the capacity and bit 1 for an invalid row (nothing is
 written then), and the result holds only ``capacity`` (tables whose expansion needs the host wait and return the usual
@@ -132,8 +136,9 @@ For custom encoders and environments (see also :mod:`mymyr.encoding`): ``table.a
 atoms with ``atom_offsets``, table predicate ids), :func:`object_offsets` (PyG ``ptr``), :func:`goal_masks`,
 ``table.initial_states()``, ``task.device_arrays()``, :func:`decode` (table rows to States),
 :func:`successor_bounds` (a bound of every reachable state's successor count, e.g. for a fixed action count), and
-:func:`goal_test`, :func:`goal_count`, :func:`is_goal` here. There is no replay buffer: feed these arrays to TorchRL /
-flashbax buffers. :mod:`mymyr.rl.gym` (needs gymnasium) has Gymnasium environments over these primitives.
+:func:`goal_test`, :func:`goal_count` (the goal literals that do not hold), :func:`is_goal` here. There is no replay
+buffer: feed these arrays to TorchRL / flashbax buffers. :mod:`mymyr.rl.gym` (needs gymnasium) has Gymnasium
+environments over these primitives.
 """
 
 import sys
@@ -166,7 +171,7 @@ from mymyr._core._rl import (
     successor_bounds,
 )
 from mymyr._tables import device_tables
-from mymyr._waits import host_input, on_device, to_numpy, wait_scope
+from mymyr._waits import on_device, wait_scope
 from mymyr.rl._inputs import (
     Attachment,
     ExternalInput,
@@ -177,6 +182,8 @@ from mymyr.rl._inputs import (
     bytes_per_env,
 )
 from mymyr.rl._ops import HerBatch, her_relabel, novelty_update, prefix_masks, schema_masks, visited_mask
+from mymyr.rl._ops import host_array as _host_array
+from mymyr.rl._ops import require_memory as _require_memory
 from mymyr.rl._sampling import InstanceSampler
 from mymyr.rl._segments import (
     PaddedSegments,
@@ -342,28 +349,30 @@ def decode(table: TableLike, rows: Any, task_ids: Optional[Any] = None) -> list:
     one) in the table's layout, ``[W + NN]``: W atom words (at least the instance's) and the table's ``NN =
     table.numeric_words`` numeric words, of which an instance uses its first ``task.numeric_words``. ``Task.decode``
     reads a task's own rows (its numeric words last), so a row of a numeric table whose instances have different
-    numeric word counts decodes here. ``rows``: a NumPy-convertible uint64 (or int64) array [N, W + NN]; a Task or
-    TaskHandle decodes its own rows. ``rows`` and ``task_ids`` may be torch or JAX arrays on a CUDA device: they are
-    read on the host, which waits."""
+    numeric word counts decodes here. ``rows``: an array (NumPy, torch or JAX) of 64-bit words [N, W + NN] or, as JAX
+    holds them, 32-bit halves [N, 2 (W + NN)]; a Task or TaskHandle decodes its own rows. ``rows`` and ``task_ids`` may
+    be on a CUDA device: they are read on the host, which waits."""
     if on_device(rows) or on_device(task_ids):
+        for name, array in (("rows", rows), ("task_ids", task_ids)):
+            _require_memory(array, name)
         with wait_scope("rl.decode", "the rows, for the host"):
-            return decode(table, to_numpy("rl.decode", "the rows", rows),
-                          None if task_ids is None else to_numpy("rl.decode", "the task ids", task_ids))
+            return decode(table, _host_array(rows, "rows", call="rl.decode"),
+                          None if task_ids is None else _host_array(task_ids, "task_ids", call="rl.decode"))
     if isinstance(table, (Task, TaskHandle)):
         return (table.task if isinstance(table, TaskHandle) else table).decode(rows)
     if not isinstance(table, (TaskSuite, TaskTable)):
         raise TypeError(f"mymyr: expected a TaskSuite, a TaskTable or a Task, not {type(table).__name__}")
-    words = np.asarray(rows)
-    if words.dtype == np.int64:
-        words = words.view(np.uint64)
-    if words.ndim != 2 or words.dtype != np.uint64:
-        raise ValueError("mymyr: rows must be a uint64 (or int64) array [N, W + NN]")
+    words = _host_array(rows, "rows")
+    halves = words.dtype in (np.uint32, np.int32)
+    if words.ndim != 2 or not (halves or words.dtype in (np.uint64, np.int64)) or (halves and words.shape[1] % 2):
+        raise ValueError("mymyr: rows must hold 64-bit words [N, W + NN] or 32-bit halves [N, 2 (W + NN)]")
+    words = np.ascontiguousarray(words).view(np.uint64)
     if task_ids is None:
         if len(table) != 1:
             raise ValueError("mymyr: task_ids are needed for a table of several instances")
         ids = np.zeros(len(words), np.int64)
     else:
-        ids = np.asarray(task_ids, np.int64)
+        ids = _host_array(task_ids, "task_ids", np.int64)
         if ids.shape != (len(words),):
             raise ValueError(f"mymyr: task_ids must have one entry per row ({len(words)})")
         if ((ids < 0) | (ids >= len(table))).any():
@@ -410,15 +419,16 @@ def goal_masks(table: TableLike, task_ids: Optional[Any] = None, framework: Opti
 
         # (a copy of other ids: torch warns about read-only memory, which JAX arrays have on the host)
         ids = (task_ids if isinstance(task_ids, torch.Tensor) else
-               torch.as_tensor(np.array(host_input("task_ids", task_ids))))
+               torch.as_tensor(np.array(_host_array(task_ids, "task_ids"))))
         idx = ids.to(torch.int64)
         gpos, gneg = device_tables(table, "rl.goal_masks", lambda: masks("torch"), ids)
         return gpos[idx].contiguous(), gneg[idx].contiguous()
     gpos, gneg = masks(fw)
     if fw == "jax":
-        import jax.numpy as jnp
+        import jax
 
-        ids = jnp.asarray(task_ids)
+        ids = (task_ids if isinstance(task_ids, jax.Array) else
+               jax.numpy.asarray(_host_array(task_ids, "task_ids", call="rl.goal_masks")))
         return gpos[ids], gneg[ids]
-    idx = to_numpy("rl.goal_masks", "the task ids, for NumPy", task_ids).astype(np.int64, copy=False)
+    idx = _host_array(task_ids, "task_ids", call="rl.goal_masks").astype(np.int64, copy=False)
     return gpos[idx], gneg[idx]

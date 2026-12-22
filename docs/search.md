@@ -50,9 +50,11 @@ trees. `generated` counts processed actions; a prechecked action counts as gener
 ladder, either option skips generation below the root, where every successor is pruned. Conditional effects,
 widths above one, landmark novelty and transition ordering raise `ValueError` when either option is requested.
 
-Layer orderings are `"queue"`, `"in_order"`, `"reverse"`, `"randomized"` and `"goal_count"`. `seed=` fixes randomized
-orders. `max_next_layer_states=` caps a generated layer. Ordered IW-family and BrFS searches can use `beam_width=`
-(not with `max_next_layer_states=`) to keep the best states of each next layer; `beam_novelty="all_tested"` marks every
+Layer orderings are `"queue"`, `"in_order"`, `"reverse"`, `"randomized"` and `"goal_count"`, which ranks states by the
+goal literals that hold, most first (`prefer_more_satisfied_goals=False`: fewest first). The heuristic of that name and
+`rl.goal_count` count the literals that do not hold, a distance to the goal. `seed=` fixes randomized orders.
+`max_next_layer_states=` caps a generated layer. Ordered IW-family and BrFS searches can use `beam_width=` (not with
+`max_next_layer_states=`) to keep the best states of each next layer; `beam_novelty="all_tested"` marks every
 novelty-tested successor, while `"survivors_only"` commits novelty only for retained states. The latter is not
 supported by LIW, and the two modes are equivalent for BrFS. `randomize_ties=True` uses `seed=` for equal scores. Every
 search that takes these options raises `ValueError` for a combination it does not support (a `beam_width=` or a

@@ -80,7 +80,7 @@ def test_blocking_cuda_functions_are_called_in_the_guard_only():
 
 # what reads a device array on the host, whatever it is called on
 READS = {"item", "cpu", "synchronize", "nonzero", "block_until_ready", "tolist"}
-ANNOUNCED = re.compile(r"\b(host_wait|wait_scope|to_numpy|to_device|first_upload)\(")
+ANNOUNCED = re.compile(r"\b(host_wait|wait_scope|to_numpy|_?host_array|to_device|first_upload)\(")
 # what reads a JAX array on the host, in the modules of JAX (the other modules convert host arrays with them); a
 # function that asks whether its argument is a JAX array converts the others only
 CONVERSIONS = {"np.asarray", "np.array", "np.ascontiguousarray"}
@@ -165,7 +165,7 @@ def ids(x):
     return x if isinstance(x, jax.Array) else jnp.asarray(np.asarray(x))
 
 def announced(x):
-    return np.asarray(to_numpy("f", "x", x))
+    return np.asarray(to_numpy("f", "x", x)), np.array(host_array(x, "x"))
 """
     assert [(line, where) for line, where, _ in python_waits("import jax" + converted)] == [(3, "words")] * 2
     assert not python_waits("import numpy" + converted)

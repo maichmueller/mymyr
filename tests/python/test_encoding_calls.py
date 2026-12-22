@@ -313,6 +313,68 @@ def test_the_torch_operator_equals_the_cpu_executor(table, dev, compiled):
             torch._dynamo.reset()
 
 
+def without_rows(table, form):
+    """A call without rows: (encoder, state words, task ids, its inputs by name, each without elements, capacities) of
+    the definition above, or of one whose sequence holds signed masks and tagged bindings."""
+    states, ids = np.zeros((0, table.words), np.uint64), np.zeros(0, np.int32)
+    if form == "definition":
+        spec, h = definition()
+        return (FlatRelationEncoder(table, spec=spec), states, ids, named(call_inputs(h, [], 4, 2, True, table.words)),
+                CAPS)
+    spec = EncodingSpec()
+    events = spec.input.sequence("events", keep_last=2)
+    events.signed_atom_masks("seen")
+    events.tagged_bindings("did")
+    spec.entities("moment", each=events, ref=events.source_index)
+    encoder = FlatRelationEncoder(table, spec=spec)
+    masks, bindings = np.zeros((0, 3, table.words), np.uint64), np.zeros((0, 3, 2), np.int32)
+    given = {"count": ids, "seen": {"pos": masks, "neg": masks},
+             "did": {"schema": bindings[:, :, 0], "binding": bindings}}
+    return encoder, states, ids, {"events": given}, dict(CAPS, collections={"moment": 8})
+
+
+@pytest.mark.parametrize("form", ["definition", "events"])
+@pytest.mark.parametrize("dev", torch_devices())
+def test_the_torch_operator_without_rows_needs_no_inputs(table, dev, form):
+    """No row reads an input: the operator and its fake implementation take a call without rows that leaves out some or
+    all inputs as the call with empty ones. With rows, a required input that is missing is refused by its name."""
+    torch = pytest.importorskip("torch")
+    rt = pytest.importorskip("mymyr.rl.torch")
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    device = torch.device("cuda", 0) if dev == "cuda" else torch.device("cpu")
+    encoder, states, ids, inputs, caps = without_rows(table, form)
+    capacities = list(_call.capacities_of(encoder, caps))
+    required = next(op["name"] for op in encoder.signature["operands"][1:] if not op["optional"])
+
+    def forms(outputs):
+        return [(t.dtype, t.device, tuple(t.shape)) for t in outputs]
+
+    handle = rt.register(encoder)
+    try:
+        want = rt.encode_flat_v2(handle, torch_operands(torch, encoder, states, ids, inputs, device), capacities)
+        for some in (None, {}, *({name: value} for name, value in inputs.items())):
+            for live in (None, np.zeros(1, np.int64)):
+                given = torch_operands(torch, encoder, states, ids, some, device, live)
+                if live is not None:
+                    given[-1] = given[-1].to(torch.int64)
+                for call in (rt.encode_flat_v2, torch.ops.mymyr.encode_flat_v2):
+                    out = call(handle, given, capacities)
+                    assert forms(out) == forms(want) and all(torch.equal(a, b) for a, b in zip(out, want))
+                mode = FakeTensorMode()
+                fakes = [None if t is None else mode.from_tensor(t) for t in given]
+                with mode:
+                    assert forms(torch.ops.mymyr.encode_flat_v2(handle, fakes, capacities)) == forms(want)
+        given = torch_operands(torch, encoder, states, ids, None, device)
+        rt.encode_flat_v2(handle, given, capacities)
+        assert given[_call.template(encoder).index[required]] is None  # the caller's operands stay as given
+        _, _, ids, states, _ = make_batch(table, 1, graphs=2)
+        with pytest.raises(ValueError, match=f"'{required}' is required"):
+            rt.encode_flat_v2(handle, torch_operands(torch, encoder, states, ids, None, device), capacities)
+    finally:
+        rt.unregister(handle)
+
+
 @pytest.mark.needs_gil
 @pytest.mark.torch_compile
 @pytest.mark.parametrize("dev", torch_devices())
@@ -583,6 +645,35 @@ def test_jax_jit_scan_and_vmap_equal_the_cpu_executor(table, platform):
     handle = ej.registered(encoder)
     calls = mymyr._core._encoding_jax.calls(handle)
     assert calls["cuda" if platform == "cuda" else "cpu"] >= 3
+
+
+@pytest.mark.parametrize("form", ["definition", "events"])
+@pytest.mark.parametrize("platform", ["cpu", "cuda"])
+def test_jax_calls_without_rows_need_no_inputs(table, platform, form):
+    """As the torch operator: exact and with capacities, eager and under jit."""
+    jax = jax_or_skip(platform)
+    from mymyr.encoding import jax as ej
+
+    encoder, states, ids, inputs, caps = without_rows(table, form)
+    required = next(op["name"] for op in encoder.signature["operands"][1:] if not op["optional"])
+    states = states.view(np.uint32)
+    if form == "definition":
+        inputs = jax_inputs(inputs)
+    else:
+        inputs["events"]["seen"] = {part: x.view(np.uint32) for part, x in inputs["events"]["seen"].items()}
+    device = jax.devices(platform if platform == "cpu" else "gpu")[0]
+    with jax.default_device(device):
+        for capacities in (None, caps):
+            want = ej.encode(encoder, states, ids, inputs=inputs, capacities=capacities).as_dict("numpy")
+            for some in (None, {}, *({name: value} for name, value in inputs.items())):
+                def encode(s, i, x, capacities=capacities):
+                    return ej.encode(encoder, s, i, inputs=x, capacities=capacities)
+
+                for call in (encode,) if capacities is None else (encode, jax.jit(encode)):
+                    assert_same(call(states, ids, some).as_dict("numpy"), want, (capacities, some))
+        _, _, ids, states, _ = make_batch(table, 1, graphs=2)
+        with pytest.raises(ValueError, match=f"'{required}' is required"):
+            ej.encode(encoder, states.view(np.uint32), ids, capacities=caps)
 
 
 @pytest.mark.parametrize("platform", ["cpu", "cuda"])

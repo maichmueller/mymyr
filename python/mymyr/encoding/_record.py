@@ -73,7 +73,8 @@ def schema_to_dict(schema: EncodingSchema) -> dict[str, Any]:
     - ``signature``: ``schema.signature``, the operands and results of an encode call;
     - ``fields``: the exported fields of each collection, by collection name.
 
-    Its fingerprint covers the definition and the domain's resolution of it, not the physical options.
+    Its fingerprint covers the definition, the domain's resolution of it and, with ``constant_labels``, the names of
+    the constants that the labels stand for; it covers no other physical option.
     """
     if schema.custom:
         spec = schema.spec.to_dict()

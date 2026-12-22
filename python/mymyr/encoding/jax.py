@@ -58,6 +58,8 @@ from mymyr._core._encoding import definition_index
 from mymyr._waits import to_numpy
 from mymyr.encoding import _device
 from mymyr.encoding._literals import GoalMasks, LayerMasks
+from mymyr.encoding._suite import SuiteEncoder
+from mymyr.rl._ops import host_array
 from mymyr.rl.jax import _ffi
 
 __all__ = ["JaxFlatBatch", "encode", "register", "registered", "unregister"]
@@ -69,6 +71,10 @@ _ARRAYS = tuple(name for name in _device._ARRAYS
                 if name not in (*_device._SIMPLE_ARRAYS, "numeric_values", *_device._STATIC_ARRAYS))
 _SIZE_FIELDS = _device._SIZE_FIELDS
 _OVERFLOW_WORD = _SIZE_FIELDS.index("overflow")
+# what a refusal of a form that a jitted function cannot encode offers instead
+_OUTSIDE = "outside jax.jit, encoder.encode takes them as JAX arrays"
+_NEEDS_DERIVED = ("the rows' derived words are required: a graph reads derived atoms whose axioms the device cannot "
+                  "evaluate")
 
 
 def _error(message: str) -> ValueError:
@@ -121,10 +127,18 @@ def _release(handle: int) -> None:
 def register(encoder: Any) -> int:
     """The FFI handle of ``encoder``, a ``FlatRelationEncoder`` (the same handle for the same encoder while it is
     registered). The registration lasts while the encoder lives (it does not keep the encoder alive) or until
-    :func:`unregister`; executables compiled with the handle keep the native encoder they call."""
-    if encoder.options["horizon_mode"] is not None:
-        raise _error("the JAX FFI does not encode horizons or transitions: its operands carry no node offsets or "
-                     "edges; use the torch device encoder")
+    :func:`unregister`; executables compiled with the handle keep the native encoder they call. ``ValueError`` for an
+    encoder whose batches have no form in JAX."""
+    if isinstance(encoder, SuiteEncoder):
+        raise _error("a call encodes the rows of one domain, and a SuiteEncoder has an encoder per domain: encode the "
+                     "rows of domain d with suite_encoder.encoders[d], or give the suite encoder to "
+                     "mymyr.rl.jax.Env(observation=)")
+    options = getattr(encoder, "options", None)
+    if not isinstance(options, dict):
+        raise TypeError(f"mymyr: encoding: expected a FlatRelationEncoder, not {type(encoder).__name__}")
+    if options["horizon_mode"] is not None:
+        raise _error(f"the JAX FFI does not encode horizons or transitions: its operands carry no node offsets or "
+                     f"edges; {_OUTSIDE}")
     with _lock:
         handle = _handles.get(encoder)
         if handle is not None and handle in _registrations:
@@ -167,6 +181,26 @@ def unregister(encoder: Any) -> None:
         if finalizer is not None:
             finalizer.detach()
         _release(handle)
+
+
+def _check(reg: _Registration) -> None:
+    """Raises for a registered encoder whose schema the target does not encode, or whose arrays JAX cannot hold."""
+    if reg.info["device_refusal"]:
+        raise ValueError(reg.info["device_refusal"])
+    if reg.options["index_dtype"] == "int64" and not jax.config.read("jax_enable_x64"):
+        raise _error("index_dtype='int64' needs 64-bit JAX arrays: enable jax_enable_x64")
+
+
+def _check_observation(encoder: Any, goals: bool) -> None:
+    """Raises ``ValueError`` for an encoder that no ``encode(encoder, states, task_ids)`` takes, with the goal masks
+    ``(goal_pos, goal_neg)`` (``goals``) or without: what an environment, which gives no derived words, asks before it
+    has rows to encode."""
+    _, reg = _registration(encoder)
+    _check(reg)
+    need = reg.info["needs_derived"]
+    if need and need[int(goals)]:
+        raise _error(_NEEDS_DERIVED + "; without the derived relations (include_derived=False) only a goal over "
+                     "derived atoms does")
 
 
 def _registration(encoder: Any) -> tuple[int, _Registration]:
@@ -458,7 +492,7 @@ def _halves(x: Any, name: str, one_row: bool) -> Any:
         elif x.dtype != jnp.uint32:
             raise _error(f"'{name}' must hold uint32 or int32 halves or uint64 or int64 words, not {x.dtype}")
     else:
-        a = np.asarray(x)
+        a = host_array(x, name)
         if a.dtype in (np.uint64, np.int64):
             a = np.ascontiguousarray(a).view(np.uint32)
         elif a.dtype in (np.uint32, np.int32):
@@ -491,7 +525,7 @@ def _task_ids(task_ids: Any, graphs: int, instances: int) -> Any:
             elif _outside_int32(_read(task_ids, "encode", "the 64-bit task_ids, checked for int32")):
                 raise ValueError("mymyr: 'task_ids' has a value that int32 cannot hold")
     else:
-        a = np.asarray(task_ids)
+        a = host_array(task_ids, "task_ids")
         if a.size and not np.issubdtype(a.dtype, np.integer):
             raise _error(f"task_ids must be integers, not {a.dtype}")
         if _outside_int32(a):
@@ -533,7 +567,7 @@ def _constants(masks: Any, name: str, graphs: int, width: int) -> Any:
             raise _error(f"'{name}' must be int32, not {constants.dtype}")
         c = constants
     else:
-        a = np.asarray(constants)
+        a = host_array(constants, name)
         if a.dtype != np.int32:
             raise _error(f"'{name}' must be int32, not {a.dtype}")
         c = jnp.asarray(a)
@@ -558,7 +592,7 @@ def _layer_halves(x: Any, name: str) -> Any:
         elif x.dtype != jnp.uint32:
             raise _error(f"'{name}' must hold uint32 or int32 halves or uint64 or int64 words, not {x.dtype}")
     else:
-        a = np.asarray(x)
+        a = host_array(x, name)
         if a.dtype in (np.uint64, np.int64, np.uint32, np.int32):
             a = np.ascontiguousarray(a).view(np.uint32)
         else:
@@ -613,7 +647,7 @@ def _ints(x: Any, name: str, shape: tuple[int, ...]) -> tuple[Any, Optional[Any]
                 raise refuse()
         t = x.astype(jnp.int32)
     else:
-        a = np.asarray(x)
+        a = host_array(x, name)
         if a.size and not np.issubdtype(a.dtype, np.integer):
             raise _error(f"'{name}' must be integers, not {a.dtype}")
         if _outside_int32(a):
@@ -806,6 +840,7 @@ def _call(handle: int, reg: _Registration, operands: tuple, graphs: int, entitie
 # (mymyr.encoding._call) with the u64 words of its word operands and its size words as uint32 halves.
 
 _CALL_DTYPES = {"uint32": jnp.uint32, "int32": jnp.int32, "int64": jnp.int64, "uint8": jnp.uint8}
+_CALL_INPUTS = {"uint64": jnp.uint32, "int32": jnp.int32}  # the logical dtype of an input's array: words are halves
 
 
 def _call_words(x: Any, name: str) -> Any:
@@ -818,7 +853,7 @@ def _call_words(x: Any, name: str) -> Any:
         if x.dtype != jnp.uint32:
             raise _error(f"'{name}' must hold uint32 or int32 halves or uint64 or int64 words, not {x.dtype}")
         return x
-    a = np.asarray(x)
+    a = host_array(x, name)
     if a.dtype in (np.uint64, np.int64):
         a = np.ascontiguousarray(a).view(np.uint32)
     elif a.dtype in (np.uint32, np.int32):
@@ -841,7 +876,7 @@ def _call_ints(x: Any, name: str) -> Any:
             if _outside_int32(_read(x, "encode", f"the 64-bit '{name}', checked for int32")):
                 raise ValueError(f"mymyr: '{name}' has a value that int32 cannot hold")
         return x.astype(jnp.int32)
-    a = np.asarray(x)
+    a = host_array(x, name)
     if a.size and not np.issubdtype(a.dtype, np.integer):
         raise _error(f"'{name}' must be integers, not {a.dtype}")
     if _outside_int32(a):
@@ -916,13 +951,13 @@ def _encode_call(handle: int, reg: _Registration, states: Any, task_ids: Any, de
         live_count = jnp.clip(jnp.asarray(live).reshape(()), 0, graphs).astype(jnp.int32)
         live = jnp.stack([live_count.astype(jnp.uint32), jnp.uint32(0)])
     need = reg.info["needs_derived"]
-    if derived is None and need:
+    if derived is None and need and graphs:
         goal_mode = 0 if goals is None else (1 if len(goals) == 2 else 2)
         if need[goal_mode + (3 if subgoals is not None and len(subgoals) == 4 else 0)]:
-            raise _error("the rows' derived words are required: a graph reads derived atoms whose axioms the device "
-                         "cannot evaluate (pass derived=)")
+            raise _error(_NEEDS_DERIVED + " (pass derived=)")
     slots = _call.operands(encoder, rows, task_ids, derived=derived, goals=goals, subgoals=subgoals,
                            history=history, inputs=inputs, live=live)
+    reg.template.complete(slots, graphs, lambda shape, dtype: jnp.zeros(shape, _CALL_INPUTS[dtype]))
     present = tuple(s is not None for s in slots)
     v = reg.template.variant(present, "halves", "halves")
     operands = []
@@ -1010,8 +1045,8 @@ def encode(
     states: uint32 [N, 2 W] (the u64 words of each row as halves, low first), or uint64 / int64 [N, W] words, or one row.
     task_ids: int32 [N], the instance of each row (None: instance 0; required for a table of several instances).
     derived: the derived words of the rows, [N, 2 D] halves or [N, D] words, D at least the table's derived words;
-    required where a graph reads derived atoms whose axioms the device cannot evaluate (otherwise the target evaluates
-    them). goals: ``(goal_pos, goal_neg)`` or ``(goal_pos, goal_neg,
+    required where the graph of a row reads derived atoms whose axioms the device cannot evaluate (otherwise the target
+    evaluates them). goals: ``(goal_pos, goal_neg)`` or ``(goal_pos, goal_neg,
     goal_derived_pos, goal_derived_neg)``, each with N rows or one row for all (halves or words), replacing the
     instances' goals as in ``FlatRelationEncoder.encode``; a ``GoalMasks`` (a pytree) also gives the constant literals
     of its rows (``constants``), and a ``LayerMasks`` those of its layers.
@@ -1045,21 +1080,16 @@ def encode(
     inputs: the inputs of the schema's relation definitions, ``{input handle or name: value}`` as
     ``FlatRelationEncoder.encode`` takes them (state words [N, W] words or [N, 2 W] halves, object rows ``(count,
     objects)``, a sequence ``(count, *fields)``, a dict with an optional ``head`` or a ``SequenceRing``; int32
-    counts, objects and fields), arrays or tracers. Such a schema's capacities name each collection's capacity
-    (``collections``: by name or handle); the goals and subgoal layers take no constant literals."""
+    counts, objects and fields), arrays or tracers; a call without rows (N = 0) may leave them out. Such a schema's
+    capacities name each collection's capacity (``collections``: by name or handle); the goals and subgoal layers take
+    no constant literals."""
     if actions is not None:
-        raise _error("the JAX FFI does not encode action rows: its operands carry no expansion labels or offsets; use "
-                     "the torch device encoder")
+        raise _error(f"the JAX FFI does not encode action rows: its operands carry no expansion labels or offsets; "
+                     f"{_OUTSIDE}")
     _ffi.register()
     handle, reg = _registration(encoder)
     info = reg.info
-    if reg.options["horizon_mode"] is not None:
-        raise _error("the JAX FFI does not encode horizons or transitions: its operands carry no node offsets or "
-                     "edges; use the torch device encoder")
-    if info["device_refusal"]:
-        raise ValueError(info["device_refusal"])
-    if reg.options["index_dtype"] == "int64" and not jax.config.read("jax_enable_x64"):
-        raise _error("index_dtype='int64' needs 64-bit JAX arrays: enable jax_enable_x64")
+    _check(reg)
     if isinstance(threads, bool) or not isinstance(threads, int) or threads < 0:
         raise _error(f"threads must be an int of at least 0, got {threads!r}")
     if reg.layout.custom:
@@ -1079,9 +1109,8 @@ def encode(
         need = info["needs_derived"]
         goal_mode = 0 if goals is None else (1 if len(goals) == 2 else 2)
         derived_layers = layers[2].ndim == 3 and layers[0].shape[1] != 0
-        if need and need[goal_mode + (3 if derived_layers else 0)]:
-            raise _error("the rows' derived words are required: a graph reads derived atoms whose axioms the device "
-                         "cannot evaluate (pass derived=)")
+        if need and graphs and need[goal_mode + (3 if derived_layers else 0)]:
+            raise _error(_NEEDS_DERIVED + " (pass derived=)")
         derived_words = jnp.zeros((0,), jnp.uint32)
     else:
         derived_words = _halves(derived, "derived", True)

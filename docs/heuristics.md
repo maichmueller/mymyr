@@ -1,10 +1,11 @@
 # Heuristics
 
 Create a heuristic with `mymyr.search.Heuristic(task, kind)`. Built-in kinds are `"blind"`, `"goal_count"`, `"max"`,
-`"add"`, `"ff"`, `"h2"`, `"set_additive"`, `"lmcut"` and `"lmcount"`, one name each. Call the object on a state for
-its value. Positive infinity means the heuristic proves the state is a dead end. LM-cut and the landmark count, whose value depends on the path to a state, have their own section in the
-[search guide](search.md#lm-cut-and-the-landmark-count). Option names and defaults follow the
-[API conventions](conventions.md).
+`"add"`, `"ff"`, `"h2"`, `"set_additive"`, `"lmcut"` and `"lmcount"`, one name each. `"goal_count"` is the number of
+fluent and derived goal literals that do not hold. Call the object on a state for its value. Positive infinity means the
+heuristic proves the state is a dead end. LM-cut and the landmark count, whose value depends on the path to a state,
+have their own section in the [search guide](search.md#lm-cut-and-the-landmark-count). Option names and defaults follow
+the [API conventions](conventions.md).
 
 ```python
 from pathlib import Path

@@ -157,7 +157,7 @@ const i32* import_task_ids(nb::handle obj, u64 rows, u32 instances, std::vector<
         copy.resize(rows);
         for (u64 r = 0; r < rows; ++r)
             copy[r] = checked(int_arg<i64>(seq[r], name), r);
-        return copy.data();
+        return rows ? copy.data() : static_cast<const i32*>(dl::no_elements());
     }
     if (!dl::host_accessible(dev.device_type))
         throw nb::type_error((q + " must be a host array, as the states").c_str());
@@ -167,6 +167,8 @@ const i32* import_task_ids(nb::handle obj, u64 rows, u32 instances, std::vector<
         throw nb::type_error((q + " must hold int32 (or int64) instance indices").c_str());
     if (im.shape.size() != 1 || static_cast<u64>(im.shape[0]) != rows)
         throw nb::value_error((q + " must have shape [" + std::to_string(rows) + "] (one instance per row)").c_str());
+    if (rows == 0)
+        return static_cast<const i32*>(dl::no_elements());
     const i64 stride = rows > 1 ? im.strides[0] : 1;
     if (im.dtype.bits == 32 && stride == 1 && im.dtype.code == dl::k_int)
     {
@@ -2300,8 +2302,10 @@ void bind_rl(nb::module_& parent)
             return ArrayOut(export_array(std::move(a), fw, default_words(fw)));
         },
         "table"_a, "states"_a, "task_ids"_a = nb::none(), "framework"_a = nb::none(),
-        "The numeric values of rows [N, S] (float64; S the most numeric slots of any instance): row i holds instance "
-        "task_ids[i]'s values in its numeric_names order, decoded from the table's numeric storage, then NaN.");
+        "The numeric values of rows [N, S] (S the most numeric slots of any instance): row i holds instance "
+        "task_ids[i]'s values in its numeric_names order, decoded from the table's numeric storage, then NaN. float64 "
+        "in NumPy and torch; a JAX array is float32 unless jax_enable_x64 is on, as JAX has no float64 without it "
+        "(each value rounded to the nearest float32).");
     auto goal_fn = [](bool count) {
         return [count](StatesLike states, ArrayArg gpos, ArrayArg gneg, FrameworkArg framework) -> ArrayOut {
             StateBatch in = import_states(states, 0);
@@ -2325,7 +2329,9 @@ void bind_rl(nb::module_& parent)
     m.def("goal_test", goal_fn(false), "states"_a, "gpos"_a, "gneg"_a, "framework"_a = nb::none(),
           "Mask goal test [N] bool: (s & gpos) == gpos and (s & gneg) == 0; masks are one row or one row per state.");
     m.def("goal_count", goal_fn(true), "states"_a, "gpos"_a, "gneg"_a, "framework"_a = nb::none(),
-          "Unsatisfied goal literals per state [N] int32.");
+          "The goal literals that do not hold, per state [N] int32 (0: the goal holds): popcount(gpos & ~s) + "
+          "popcount(gneg & s); masks as for goal_test. A distance to the goal, as Heuristic(task, 'goal_count') is; "
+          "layer_order='goal_count' of the searches ranks by the literals that do hold.");
     m.def(
         "random_walks",
         [](TaskArg task, IntArg steps_in, IntArg episode_in, IntArg seed_in, bool canonical, bool witness) {

@@ -241,7 +241,7 @@ def test_device_array_conversion_accepts_reversed_host_views(dtype, axis):
 
     values = np.arange(12, dtype=dtype).reshape(3, 4)
     reversed_view = values[::-1] if axis == 0 else values[:, ::-1]
-    converted = _device_array(reversed_view, torch.device("cpu"))
+    converted = _device_array(reversed_view, "rows", torch.device("cpu"))
     assert converted.is_contiguous()
     assert np.array_equal(converted.numpy(), reversed_view)
     assert np.array_equal(values, np.arange(12, dtype=dtype).reshape(3, 4))

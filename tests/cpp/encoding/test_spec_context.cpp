@@ -316,6 +316,32 @@ TEST(EncodingSpecContext, ACustomDefinitionNeedsItsInputs)
               FlatEncoder::create(table, relation_major)->schema().fingerprint());
 }
 
+TEST(EncodingSpecContext, TheFingerprintCoversConstantLabelsAndNoOtherPhysicalOption)
+{
+    const auto table = rl::TaskTable::single(test::pddl_task("gripper", "p01"));
+    auto definition = []
+    {
+        EncodingSpec spec;
+        const Facts at = spec.facts({"at", 2});
+        spec.relation("place", at, at.objects());
+        return spec;
+    };
+    auto fingerprint = [&](const EncodingSpec& spec, const PhysicalOptions& physical)
+    { return FlatEncoder::create(table, spec, physical)->schema().fingerprint(); };
+    const u64 plain = fingerprint(definition(), {});
+    PhysicalOptions other;
+    other.layout = Layout::Relation;
+    other.index = IndexType::I64;
+    EXPECT_EQ(fingerprint(definition(), other), plain);
+    PhysicalOptions labelled;
+    labelled.constant_labels = true;
+    const u64 with = fingerprint(definition(), labelled);
+    EXPECT_NE(with, plain);
+    EXPECT_EQ(fingerprint(definition(), labelled), with);
+    // a definition without relations
+    EXPECT_NE(fingerprint(EncodingSpec(), labelled), fingerprint(EncodingSpec(), {}));
+}
+
 TEST(EncodingSpecContext, ExplainShowsTheSourceSlotsOperatorAndBoundOfEachRelation)
 {
     const auto table = rl::TaskTable::single(test::pddl_task("blocks", "smedium"));

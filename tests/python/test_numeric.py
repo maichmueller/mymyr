@@ -101,6 +101,30 @@ def test_rl_rows_carry_the_numeric_words(counters, hydropower):
             rl.expand(task, np.zeros((1, NN), dtype=np.uint64))  # no atom words
 
 
+@pytest.mark.parametrize("name", ["cs-counters", "cs-hydropower"])
+def test_numeric_values_are_float64_or_what_jax_holds(name):
+    """rl.numeric_values gives float64 values, and float32 ones in JAX unless jax_enable_x64 is on."""
+    task = numeric_task(name)
+    arr, _ = rows(task, [task.initial_state, *task.successor_states(task.initial_state)[:3]])
+    values = rl.numeric_values(task, arr)
+    assert values.dtype == np.float64 and values.shape == (len(arr), task.numeric_slots)
+    assert np.array_equal(values[0], task.initial_state.numeric_values())
+    torch = pytest.importorskip("torch")
+    tensor = rl.numeric_values(task, torch.from_numpy(arr.view(np.int64)))
+    assert tensor.dtype == torch.float64 and np.array_equal(tensor.numpy(), values)
+    jax = pytest.importorskip("jax")
+    old = jax.config.read("jax_enable_x64")
+    with jax.default_device(jax.devices("cpu")[0]):
+        try:
+            for x64 in (False, True):
+                jax.config.update("jax_enable_x64", x64)
+                got = np.asarray(rl.numeric_values(task, jax.numpy.asarray(arr.view(np.uint32))))
+                assert got.dtype == (np.float64 if x64 else np.float32)
+                assert np.array_equal(got, values.astype(got.dtype))
+        finally:
+            jax.config.update("jax_enable_x64", old)
+
+
 def test_device_numeric_expand_and_search(counters):
     try:
         import mymyr.cuda as mc

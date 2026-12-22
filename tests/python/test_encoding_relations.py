@@ -313,6 +313,38 @@ def test_a_batch_encoded_into_again_has_the_changed_inputs(table):
     assert decoded(batch) == oracle(changed)
 
 
+@pytest.mark.parametrize("dev", ["cpu", "cuda"])
+def test_a_batch_without_rows_needs_no_inputs(table, dev):
+    """No row reads an input: a call of no rows may leave the inputs out, or give arrays without rows (a tensor
+    without elements has no address)."""
+    from test_rl_table import gpu_device
+
+    torch = pytest.importorskip("torch")
+    device = torch.device("cpu") if dev == "cpu" else gpu_device()
+    spec, h = definition()
+    encoder = FlatRelationEncoder(table, spec=spec)
+    states, ids = np.zeros((0, table.words), np.uint64), np.zeros(0, np.int32)
+
+    def tensors(value):
+        if isinstance(value, SequenceRing):
+            return SequenceRing(tensors(value.count), tensors(value.head),
+                                **{name: tensors(field) for name, field in value.fields.items()})
+        if isinstance(value, tuple):
+            return tuple(tensors(x) for x in value)
+        if value is None:
+            return None
+        return torch.from_numpy(value.view(np.int64) if value.dtype == np.uint64 else value.astype(np.int32)).to(device)
+
+    inputs = call_inputs(h, [], 4, 2, True, table.words)
+    expected = encoder.encode(states, task_ids=ids, inputs=inputs)
+    assert expected.num_graphs == 0
+    given = {key: tensors(value) for key, value in inputs.items()}
+    for some in (given, {}, None, *({key: value} for key, value in given.items())):
+        batch = encoder.encode(tensors(states), task_ids=tensors(ids), inputs=some)
+        for name, value in expected.as_dict("numpy").items():
+            assert np.array_equal(batch.as_dict("numpy")[name], value), name
+
+
 def test_malformed_inputs_raise_naming_the_row_and_the_input(table):
     spec, h = definition()
     encoder = FlatRelationEncoder(table, spec=spec)

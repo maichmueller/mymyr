@@ -13,14 +13,15 @@ import numpy as np
 from mymyr._core import State
 from mymyr._core._encoding import FlatRelationEncoder
 from mymyr._core._rl import TaskTable
+from mymyr.rl._ops import host_array
 
 _native = FlatRelationEncoder.encode
 
 
 def on_cuda(*values: Any) -> bool:
     """Whether one of the arrays is in CUDA memory: the call then encodes on the device."""
-    return any(hasattr(value, "__cuda_array_interface__") or
-               hasattr(value, "__dlpack_device__") and value.__dlpack_device__()[0] == 2 for value in values)
+    return any(value.__dlpack_device__()[0] == 2 if hasattr(value, "__dlpack_device__") else
+               hasattr(value, "__cuda_array_interface__") for value in values)
 
 
 def split_successors(capacities: Mapping[str, Any] | None) -> tuple[dict | None, int | None]:
@@ -37,8 +38,8 @@ def _instances(task_ids: Any, rows: int) -> list[int] | None:
     """The instance of every row, or None for task ids that are not one integer a row."""
     if task_ids is None:
         return [0] * rows
-    if hasattr(task_ids, "__dlpack__") and not isinstance(task_ids, np.ndarray):
-        task_ids = np.from_dlpack(task_ids)
+    if hasattr(task_ids, "__dlpack__"):
+        task_ids = host_array(task_ids, "task_ids")
     if not isinstance(task_ids, Sequence) and getattr(task_ids, "ndim", None) != 1:
         return None
     try:

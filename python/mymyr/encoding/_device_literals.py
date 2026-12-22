@@ -5,6 +5,7 @@ import operator
 import torch
 
 from mymyr.rl import as_table
+from mymyr.rl._ops import require_memory
 from . import _device
 
 
@@ -15,6 +16,7 @@ def _tensor(value, name, dtype, shape, device):
         raise ValueError(f"mymyr: encoding: {name} has shape {value.shape}, expected {shape}")
     if not value.is_contiguous():
         raise ValueError(f"mymyr: encoding: {name} must be contiguous")
+    require_memory(value, name)
 
 
 def _inputs(encoder, predicates, objects, task_ids, rows):

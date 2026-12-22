@@ -177,6 +177,13 @@ def test_decode_reads_table_rows(sets, extra):
         pool = rl.CpuEnvPool(t, len(t), threads=1, sampler=None, autoreset=False, words=t.words + extra)
         batch = pool.reset(task_ids=np.arange(len(t), dtype=np.int32))
         assert rl.decode(t, batch.states, batch.task_ids) == [task.initial_state for task in t.tasks]
+        # 32-bit halves of the words, as JAX has them
+        for dtype in (np.uint32, np.int32):
+            assert rl.decode(t, rows.view(dtype), ids) == states
+        with pytest.raises(ValueError, match="32-bit halves"):
+            rl.decode(t, rows.view(np.uint32)[:, 1:], ids)
+        with pytest.raises(ValueError, match="64-bit words"):
+            rl.decode(t, rows.astype(np.float64), ids)
     t = rl.TaskTable(numeric.tasks[:1])
     rows, _ = table_rows(t, t.words, [walk(t.tasks[0], steps=3)])
     assert rl.decode(t, rows) == rl.decode(t.tasks[0], rows) == walk(t.tasks[0], steps=3)

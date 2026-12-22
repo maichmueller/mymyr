@@ -11,6 +11,7 @@
 // (search/control.hpp): an observer with a make_worker(k) method, or a goal callable with one, gives every worker its
 // own object, called from that worker's thread; without it the batch runs on the calling thread alone.
 
+#include "dlpack.hpp"
 #include "py_datasets.hpp"
 #include "py_evaluator.hpp"
 #include "py_formula.hpp"
@@ -939,7 +940,7 @@ template<class T>
 usize dec_tree_array(Fields& f, std::vector<T>& values, std::initializer_list<usize> shape)
 {
     nb::ndarray<nb::numpy, const T, nb::c_contig, nb::device::cpu> a;
-    if (!nb::try_cast(f.next(), a, false) || a.ndim() != shape.size())
+    if (!dl::import_ndarray(f.next(), a, false) || a.ndim() != shape.size())
         f.corrupt();
     usize d = 0;
     for (usize n : shape)
@@ -2221,7 +2222,8 @@ const char* k_layer_doc =
     "    layer_order: 'queue' (plain BrFS, the default), or layer by layer with each next layer reordered "
     "before it is expanded: 'in_order' (as generated), 'reverse', 'randomized' (seed: the SplitMix64 seed) or "
     "'goal_count' (stable, by the number of satisfied goal literals, most first; "
-    "prefer_more_satisfied_goals=False: fewest first), or an evaluator (mymyr._typing.Evaluator or a "
+    "prefer_more_satisfied_goals=False: fewest first; Heuristic(task, 'goal_count') and rl.goal_count count the "
+    "unsatisfied ones), or an evaluator (mymyr._typing.Evaluator or a "
     "SharedEvaluator): its values score the states of every next layer in one evaluate_batch call at the layer "
     "boundary, on the searching thread, lower first (any number but NaN; inf ranks last), ties as for goal_count; "
     "not with beam_novelty='relaxed_survivors_only'.\n"
@@ -2904,7 +2906,8 @@ void bind_search(nb::module_& parent)
                             "A heuristic of a task: h(state) -> float (+inf: dead end). kind: 'blind', 'goal_count', "
                             "'max', 'add', 'ff', 'set_additive', 'h2', 'lmcut' (LM-cut, admissible), 'lmcount' "
                             "(LAMA's landmark count, path-dependent); the perfect heuristic h* comes from "
-                            "a state space: Heuristic.perfect(space).\n\ncosts: 'auto' (the default: the task's objective, i.e. 'unit' "
+                            "a state space: Heuristic.perfect(space). 'goal_count' is the number of goal literals that "
+                            "do not hold.\n\ncosts: 'auto' (the default: the task's objective, i.e. 'unit' "
                             "for a task without action costs and metric, else 'real'), 'unit' (every action 1) or "
                             "'real' (the task's action costs: zero and fractional costs exact up to 6 decimal places, "
                             "rounded down beyond, 0 for a cost that depends on the state; set-additive then sums the "

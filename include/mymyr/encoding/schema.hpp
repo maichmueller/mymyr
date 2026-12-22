@@ -448,12 +448,13 @@ public:
     [[nodiscard]] std::span<const u32> static_relations() const noexcept { return m_static_relations; }
 
     /// A 64-bit hash of the catalog (names, lanes, arities, slot roles), the rule version, and the options that shape
-    /// the encoded arrays beyond the catalog (of a custom schema: of the catalog, the role names, the definition's
-    /// fingerprint and the kinds of the predicates its operators resolved to, and of no physical option): the layout, the index type, whether relation_counts and the entity arrays
+    /// the encoded arrays beyond the catalog: the layout, the index type, whether relation_counts and the entity arrays
     /// are stored, whether the statics are shared, the target sources, the history lane with its step limit, the horizon
     /// mode and root policy, the outputs and constant labels when they differ from the default (relations only, no
-    /// constant labels), and the numeric dtype of a schema that stores numeric values. It does not depend on the
-    /// declaration order of the domain, on predicate or schema ids, or on the process or the build.
+    /// constant labels), and the numeric dtype of a schema that stores numeric values. Of a custom schema: of the
+    /// catalog, the role names, the definition's fingerprint, the kinds of the predicates its operators resolved to and
+    /// the constant labels when they are on, and of no other physical option. It does not depend on the declaration
+    /// order of the domain, on predicate or schema ids, or on the process or the build.
     [[nodiscard]] u64 fingerprint() const noexcept { return m_fingerprint; }
 
 private:

@@ -44,6 +44,7 @@ import numpy as np
 from mymyr._core._encoding import FlatBatch, definition_index
 from mymyr._tables import device_tables
 from mymyr._waits import first_upload, host_wait, to_device
+from mymyr.rl._ops import require_memory
 
 __all__ = ["DeviceFlatBatch"]
 
@@ -321,6 +322,7 @@ def _cuda_tensor(torch: Any, x: Any, name: str, keep: list) -> Any:
     """``x`` as a torch tensor on a CUDA device: a tensor as it is, another DLPack or CUDA-array-interface producer
     wrapped without a copy (and kept alive until the kernels that read it are done)."""
     if isinstance(x, torch.Tensor):
+        require_memory(x, name)
         t = x
     elif hasattr(x, "__dlpack__"):
         t = torch.from_dlpack(x)
@@ -369,6 +371,7 @@ def _with_constants(masks: Optional[tuple], given: Any) -> Optional[tuple]:
 def _constant_tensor(torch: Any, constants: Any, name: str, device: Any) -> Any:
     """Constant literals as a tensor on ``device``, the rows' device: a CUDA array in place, a host array copied (which
     waits for the device and cannot be captured)."""
+    require_memory(constants, name)
     if isinstance(constants, torch.Tensor):
         c = constants
     elif hasattr(constants, "__cuda_array_interface__") or (
@@ -590,11 +593,12 @@ def _input_extents(layout: _Layout, shapes: Any, encoder: Any) -> list:
     return out
 
 
-def _input_list(encoder: Any, inputs: Any) -> list:
-    """The value of each input of the encoder's definition in ``inputs`` (by handle or name), None when not given."""
+def _input_list(encoder: Any, inputs: Any, required: bool) -> list:
+    """The value of each input of the encoder's definition in ``inputs`` (by handle or name), None when not given;
+    ``required``: a required input that is not given raises ValueError."""
     from mymyr._core._encoding import _definition_inputs
 
-    return _definition_inputs(encoder, inputs)
+    return _definition_inputs(encoder, inputs, required)
 
 
 class _InputRing:
@@ -1961,7 +1965,8 @@ class DeviceFlatStream:
                history: Any = None, inputs: Any = None) -> None:
         """Copy CUDA rows into the ring. Widths and optional inputs match the columns chosen at construction;
         ``history`` takes the forms of ``encode`` with at most the ring's steps (none: the rows have no steps);
-        ``inputs`` the inputs of a custom schema's definition, as ``encode`` takes them."""
+        ``inputs`` the inputs of a custom schema's definition, as ``encode`` takes them (without rows, none is
+        needed)."""
         torch = _torch()
         self._check_stream()
         keep: list = []
@@ -1982,8 +1987,9 @@ class DeviceFlatStream:
             raise _error("inputs are given, but the schema binds no relation definition with inputs")
         given = None
         if self._inputs is not None:
-            given = _input_tensors(torch, self._layout, _input_list(self.encoder, inputs), rows.graphs, self.device,
-                                   keep)
+            # an append without rows reads no input
+            given = _input_tensors(torch, self._layout, _input_list(self.encoder, inputs, rows.graphs > 0),
+                                   rows.graphs, self.device, keep)
         if not rows.graphs:
             return
         narrow = None

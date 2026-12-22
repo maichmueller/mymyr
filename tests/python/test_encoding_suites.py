@@ -8,7 +8,7 @@ import mymyr
 from mymyr import encoding, rl
 from conftest import python_lines, text_task, walk
 from test_encoding_pool import arrays_equal
-from test_rl_table import sets  # noqa: F401  (a fixture: the table instances of several domains)
+from test_rl_table import gpu_device, sets  # noqa: F401  (sets, a fixture: the table instances of several domains)
 from test_rl_task_suite import SUITES, suite_batch, suite_of  # noqa: F401
 
 OPTIONS = dict(target_sources=("action", "goal"), predicate_virtual_nodes=True)
@@ -309,6 +309,33 @@ def test_suite_inputs_are_checked(sets):  # noqa: F811
     with pytest.raises(TypeError, match="TaskSuite or a TaskTable"):
         encoding.SuiteEncoder([1, 2])
 
+
+@pytest.mark.parametrize("dev", ["cpu", "cuda"])
+@pytest.mark.parametrize("kind", ["full", "rooted"])
+def test_a_suite_of_horizon_encoders_is_encoded_by_domain(sets, dev, kind):  # noqa: F811
+    """A suite call splits state rows by their domain, and a horizon encoder takes a HorizonView of one: the call says
+    so for a view and for rows, and the encoder of a domain encodes its view."""
+    suite = suite_of(sets, "gripper+blocks")
+    states, ids = suite_batch(suite)
+    roots, instances = np.asarray(suite.tables[0].initial_states(np.zeros(2, np.int32))), np.zeros(2, np.int32)
+    if dev == "cuda":
+        torch = pytest.importorskip("torch")
+        device = gpu_device()
+        states, roots = (torch.from_numpy(x.view(np.int64).copy()).to(device) for x in (states, roots))
+        ids, instances = (torch.from_numpy(x).to(device) for x in (ids, instances))
+    if kind == "full":
+        encoder = encoding.SuiteEncoder(suite, encoding.FlatHorizonEncoder, horizon_mode="full")
+    else:
+        encoder = encoding.SuiteEncoder(suite, encoding.FlatRootedHorizonEncoder)
+    view = encoding.horizon(suite.tables[0], roots, task_ids=instances)
+    for argument in (view, states):
+        with pytest.raises(ValueError, match="a suite call takes state rows, and .* encodes a HorizonView: .*encoders"):
+            encoder.encode(argument, ids)
+    assert encoder.encoders[0].encode(view).num_graphs == 2
+    # an encoder of rows does not take a view
+    for rows_encoder in (encoding.SuiteEncoder(suite), encoding.SuiteEncoder(suite, encoding.FlatTransitionEncoder)):
+        with pytest.raises(TypeError, match="state rows.*HorizonView"):
+            rows_encoder.encode(view, ids)
 
 
 def test_horizon_encoders_work_per_domain(sets):  # noqa: F811

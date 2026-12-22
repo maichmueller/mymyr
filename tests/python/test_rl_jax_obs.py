@@ -9,8 +9,9 @@ visible GPU, on CUDA (and the two equal), with per-env goals.
 import numpy as np
 import pytest
 
+import mymyr
 from mymyr import encoding, rl
-from conftest import no_host_waits, text_task
+from conftest import ROOT, no_host_waits, text_task
 from test_rl_table import sets  # noqa: F401
 from test_rl_torch_obs import CAPS, assert_same
 
@@ -166,6 +167,59 @@ def test_refusals(gripper, sets):  # noqa: F811
         rj.Env(gripper, device="cpu", obs_capacities=CAPS)
     with pytest.raises(TypeError, match="FlatRelationEncoder"):
         rj.Env(gripper, device="cpu", observation=encoding.FlatTransitionEncoder(gripper))
+
+
+def test_an_encoder_whose_batches_jax_does_not_hold_is_refused_at_construction(gripper, suite):
+    """The environment names the option when it is made, not at the first reset; the suite's encoder too."""
+    numeric = rl.TaskTable([mymyr.Task.from_text(str(ROOT / "tests/data/numeric_tasks/cs-counters.txt"))])
+    refused = [
+        (encoding.SimpleEncoder(gripper), "does not encode Simple.*outputs="),
+        (encoding.FlatRelationEncoder(gripper, outputs=("simple",)), "does not encode Simple.*outputs="),
+        (encoding.FlatRelationEncoder(gripper, outputs=("relations", "simple")), "does not encode Simple.*outputs="),
+        (encoding.FlatRelationEncoder(gripper, statics="shared"), "does not encode shared statics.*statics="),
+        (encoding.FlatRelationEncoder(gripper, index_dtype="int64"), "index_dtype='int64' needs .*jax_enable_x64"),
+        (encoding.FlatRelationEncoder(numeric), "no numeric output buffer.*include_numeric"),
+        (encoding.FlatRelationEncoder(numeric, include_numeric=False), "no numeric output buffer.*include_numeric"),
+    ]
+    for encoder, message in refused:
+        table = numeric if "numeric" in message else gripper
+        for capacities in (CAPS, None):
+            with pytest.raises(ValueError, match=f"^mymyr: observation: .*{message}"):
+                rj.Env(table, device="cpu", observation=encoder, obs_capacities=capacities)
+    encoders = [encoding.FlatRelationEncoder(suite.tables[0]), encoding.SimpleEncoder(suite.tables[1])]
+    for observation in (encoders, encoding.SuiteEncoder(suite, encoding.SimpleEncoder)):
+        with pytest.raises(ValueError, match="^mymyr: observation: encoder [01]: .*does not encode Simple"):
+            rj.Env(suite, device="cpu", observation=observation)
+    old = jax.config.read("jax_enable_x64")
+    jax.config.update("jax_enable_x64", True)
+    try:
+        encoder = encoding.FlatRelationEncoder(gripper, index_dtype="int64")
+        env = rj.Env(gripper, device="cpu", observation=encoder, obs_capacities=CAPS)
+        _, obs = env.reset(jax.random.key(0), 2)
+        assert_same(obs.encoding, host(encoder, obs.state, obs.task_id))
+    finally:
+        jax.config.update("jax_enable_x64", old)
+
+
+def test_an_encoder_whose_axioms_the_device_cannot_evaluate_is_refused_at_construction():
+    """The environment passes no derived words, so a table whose instances need them has no encoded observation; one
+    whose axioms the device evaluates has."""
+    if not hasattr(mymyr, "Domain"):
+        pytest.skip("built without the PDDL front end")
+    try:
+        from mymyr import cuda  # noqa: F401
+    except ImportError:
+        pytest.skip("mymyr was built without the CUDA backend")
+    from test_encoding_jax import gated_task
+
+    table = rl.TaskTable([gated_task(3), gated_task(2100)])
+    for capacities in (CAPS, None):
+        with pytest.raises(ValueError, match="^mymyr: observation: .*derived words are required"):
+            rj.Env(table, device="cpu", observation=encoding.FlatRelationEncoder(table), obs_capacities=capacities)
+    small = rl.TaskTable([gated_task(3), gated_task(5)])
+    encoder = encoding.FlatRelationEncoder(small)
+    _, obs = rj.Env(small, device="cpu", observation=encoder, obs_capacities=CAPS).reset(jax.random.key(0), 4)
+    assert_same(obs.encoding, host(encoder, obs.state, obs.task_id))
 
 
 def test_without_an_encoder_there_is_no_encoding():

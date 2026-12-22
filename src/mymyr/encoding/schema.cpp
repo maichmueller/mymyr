@@ -621,6 +621,21 @@ void SchemaBuilder::assemble(EncodingSchema& target, const DomainSignature& doma
     }
 }
 
+namespace
+{
+/// The names of the constants in the order of their node labels, with constant_labels: hashed only when it is on, so
+/// that the fingerprint of a schema without them does not depend on them.
+void hash_constant_labels(Hasher& hasher, const DomainSignature& domain, const FlatOptions& o)
+{
+    if (!o.constant_labels)
+        return;
+    hasher.text("constant labels");
+    hasher.integer(domain.constants.size());
+    for (const std::string& constant : domain.constants)
+        hasher.text(constant);
+}
+}  // namespace
+
 void SchemaBuilder::hash_legacy(EncodingSchema& target, const DomainSignature& domain)
 {
     EncodingSchema* schema = &target;
@@ -667,13 +682,7 @@ void SchemaBuilder::hash_legacy(EncodingSchema& target, const DomainSignature& d
         hasher.text("outputs");
         hasher.integer(o.outputs.bits());
     }
-    if (o.constant_labels)
-    {
-        hasher.text("constant labels");
-        hasher.integer(domain.constants.size());
-        for (const std::string& constant : domain.constants)
-            hasher.text(constant);
-    }
+    hash_constant_labels(hasher, domain, o);
     hasher.integer(schema->m_relations.size());
     for (u32 id = 0; id < schema->m_relations.size(); ++id)
     {
@@ -1168,6 +1177,7 @@ std::shared_ptr<const EncodingSchema> SchemaBuilder::bind(const DomainSignature&
         if (const CustomRelation* c = schema->custom_relation(id); c && c->predicate >= 0)
             hasher.integer(static_cast<u64>(c->kind));
     }
+    hash_constant_labels(hasher, domain, o);
     schema->m_fingerprint = hasher.value();
     return schema;
 }
@@ -1203,6 +1213,7 @@ std::shared_ptr<const EncodingSchema> EncodingSchema::empty(const DomainSignatur
     Hasher hasher;
     hasher.text("mymyr.encoding.empty_schema");
     hasher.integer(k_schema_version);
+    hash_constant_labels(hasher, domain, schema->m_options);
     schema->m_fingerprint = hasher.value();
     return schema;
 }

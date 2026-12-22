@@ -10,8 +10,8 @@ from gymnasium.vector.utils import batch_space
 
 from mymyr._core import Action, State
 from mymyr._core._rl import CpuEnvPool
-from mymyr._waits import host_input
 from mymyr.rl._inputs import HostInputs, take_rows
+from mymyr.rl._ops import host_array
 
 from ._core import (
     Draws,
@@ -230,7 +230,7 @@ class VectorEnv(gymnasium.vector.VectorEnv):
         if task_ids is None:
             self._next_task_ids[:] = -1
             return
-        ids = host_input("task_ids", task_ids)
+        ids = host_array(task_ids, "task_ids")
         if ids.shape != (self.num_envs,) or not np.issubdtype(ids.dtype, np.integer):
             raise ValueError(f"mymyr: next task ids must be {self.num_envs} ints")
         if ((ids < -1) | (ids >= len(self._problems))).any():
@@ -253,7 +253,7 @@ class VectorEnv(gymnasium.vector.VectorEnv):
                 raise ValueError(f"mymyr: unknown reset options {sorted(unknown)} (the options are 'task_ids' and "
                                  "'reset_mask')")
             if options.get("reset_mask") is not None:
-                mask = host_input("reset_mask", options["reset_mask"])
+                mask = host_array(options["reset_mask"], "reset_mask")
                 if mask.shape != (n,) or mask.dtype != np.bool_:
                     raise ValueError(f"mymyr: reset_mask must be bool [{n}]")
                 if not self._started and not mask.all():
@@ -433,7 +433,7 @@ class VectorEnv(gymnasium.vector.VectorEnv):
                 t, applicable = self._current_actions(i)
                 out[i] = ground_index(self._problems, t, applicable, action, _NO_CAP)
             return out
-        index = host_input("actions", actions)
+        index = host_array(actions, "actions")
         if index.shape != (n,) or not np.issubdtype(index.dtype, np.integer):
             raise ValueError(f"mymyr: index actions must be {n} ints")
         index = index.astype(np.int64)

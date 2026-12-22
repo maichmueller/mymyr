@@ -6,7 +6,8 @@ from typing import Any, Optional, Sequence
 import numpy as np
 
 from mymyr._tables import device_tables
-from mymyr._waits import host_input, to_device
+from mymyr._waits import to_device
+from mymyr.rl._ops import host_array
 
 __all__ = ["InstanceSampler"]
 
@@ -30,7 +31,7 @@ class InstanceSampler:
         self._indices = np.empty(0, np.int32)
         self._thresholds = np.empty(0, np.uint32)
         if weights is not None:
-            values = np.asarray(weights, np.float64)
+            values = host_array(weights, "weights", np.float64)
             if values.shape != (self.num_instances,):
                 raise ValueError("mymyr: sampling weights need one value per instance")
             if not np.isfinite(values).all() or (values < 0).any() or not (values > 0).any():
@@ -95,9 +96,9 @@ class InstanceSampler:
             streams = jnp.asarray(env_ids, jnp.uint32)
             counters = jnp.asarray(reset_counts, jnp.uint32)
         else:
-            seed = host_input("the seed", seed, np.uint64)
-            streams = host_input("env_ids", env_ids, np.uint64)
-            counters = host_input("reset_counts", reset_counts, np.uint64)
+            seed = host_array(seed, "seed", np.uint64)
+            streams = host_array(env_ids, "env_ids", np.uint64)
+            counters = host_array(reset_counts, "reset_counts", np.uint64)
         low, high = halves if seed is None else (seed[..., 0], seed[..., 1])
         value = _mix(low ^ _mix(high ^ 0x53414D50))
         purpose = np.uint32(0x9E3779B9) if framework == "jax" else 0x9E3779B9

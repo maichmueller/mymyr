@@ -45,8 +45,8 @@
 //   attributes  handle; present int64 [operands + 1] (1 for each operand of the logical signature that the call
 //               passes, then 1 for the live rows: the variant); capacities int64 [4 + collections] (entities, args,
 //               targets, history, then one per collection of the definition); threads (the CPU target's workers)
-//   operands    the variant's operands; results: the variant's results, on CUDA then a uint8 scratch of at least
-//               call_scratch_bytes(...) + 255 bytes
+//   operands    the variant's operands; results: the variant's results, then, required on CUDA and ignored on the CPU,
+//               a uint8 scratch of at least call_scratch_bytes(...) + 255 bytes
 // Every call checks the types, ranks and extents of its buffers against the variant, which its first call binds for
 // their shape (on CUDA the initialize stage: the encode is prepared there).
 //
@@ -1064,16 +1064,16 @@ std::vector<std::vector<u64>> call_operands(const ffi::RemainingArgs& ops, const
 }
 
 /// The addresses of the result buffers, checked against the variant's types and the bound extents; the scratch result
-/// (CallForm::scratch) goes to `scratch` and `scratch_bytes`.
+/// (CallForm::scratch) goes to `scratch` and `scratch_bytes`. A CPU call may carry one too, which it does not use.
 std::vector<void*> call_results(const ffi::RemainingRets& rets, const encoding::CallSignature& s,
                                 const std::vector<std::vector<u64>>& want, void** scratch, u64* scratch_bytes)
 {
-    if (rets.size() != s.results.size())
+    const usize arrays = s.results.size() - (s.form.scratch ? 1 : 0);
+    if (rets.size() != s.results.size() && !(rets.size() == arrays + 1 && !s.form.scratch))
         fail("the variant of mymyr_encode_flat_v2 has " + std::to_string(s.results.size()) + " results, not " +
              std::to_string(rets.size()));
-    const usize arrays = s.results.size() - (s.form.scratch ? 1 : 0);
     std::vector<void*> out(arrays, nullptr);
-    for (usize i = 0; i < rets.size(); ++i)
+    for (usize i = 0; i < s.results.size(); ++i)
     {
         const encoding::SignatureArray& a = s.results[i];
         auto r = rets.get<ffi::AnyBuffer>(i);
@@ -1360,14 +1360,17 @@ void bind_encoding_jax(nb::module_& parent)
         [](Arg<ann::Any> encoder) {
             auto flat = flat_encoder_of(encoder);
             if (flat->table().numeric() || flat->schema().has_numeric())
-                throw nb::value_error("mymyr: encoding: the JAX FFI has no numeric output buffer; encode numeric rows "
-                                      "with torch or on the host");
+                throw nb::value_error("mymyr: encoding: the JAX FFI has no numeric output buffer: it does not encode a "
+                                      "table with numeric functions, whatever include_numeric; outside jax.jit, "
+                                      "encoder.encode takes its rows as JAX arrays");
             if (flat->schema().emits_simple())
                 throw nb::value_error("mymyr: encoding: the JAX FFI does not encode Simple: "
-                                      "its fixed result layout has no node or edge arrays");
+                                      "its fixed result layout has no node or edge arrays "
+                                      "(outputs=('relations',) is what it encodes)");
             if (flat->schema().shared_statics())
                 throw nb::value_error("mymyr: encoding: the JAX FFI does not encode shared statics: "
-                                      "its fixed result layout has no static block arrays");
+                                      "its fixed result layout has no static block arrays "
+                                      "(statics='repeat' is what it encodes)");
             auto e = std::make_shared<EncoderEntry>(std::move(flat));
             return ffi_registry().add(std::move(e));
         },
