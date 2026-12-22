@@ -4,8 +4,8 @@
   "ctest_max_skipped": 214,
   "ctest_sanitized_min_total": 2173,
   "ctest_sanitized_max_skipped": 223,
-  "pytest_min_passed_plain": 6128,
-  "pytest_min_passed_rl": 7037,
+  "pytest_min_passed_plain": 6129,
+  "pytest_min_passed_rl": 7038,
   "pytest_linux_only_tests": 17,
   "pytest_free_threaded_only_tests": 1
 }

@@ -1,5 +1,5 @@
-"""What an encoding of one's own shows of the states: the Weisfeiler-Leman hierarchy of a definition over all states of a
-blocks task, with the goal distances as labels, before and after the relation that it misses is added."""
+"""What an encoding of one's own shows of the states: the Weisfeiler-Leman hierarchy of a definition over all states of
+a blocks task, with the goal distances as labels, before and after the relation that it misses is added."""
 
 from pathlib import Path
 
@@ -21,8 +21,8 @@ goal_words = np.repeat(np.asarray(rl.goal_masks(rl.as_table(task))[0]), len(stat
 
 
 def encode(*more):
-    """An encoder and the batch of all states: what lies on what now, in the goal and in both, and the facts of the unary
-    predicates `more`."""
+    """An encoder and the batch of all states: what lies on what now, in the goal and in both, and the facts of the
+    unary predicates `more`."""
     spec = encoding.EncodingSpec()
     goal = spec.input.state_words("goal")
     on, want = spec.state.facts("on", arity=2), goal.facts("on", arity=2)

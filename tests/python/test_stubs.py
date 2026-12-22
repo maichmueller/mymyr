@@ -131,7 +131,8 @@ def test_stubs_parse_and_are_typed():
     assert (f"def refine(batch: mymyr._core._encoding.FlatBatch, rounds: int, k: int = 1, *, {shared}{limits}, "
             "numpy: bool = False) -> tuple[Any, Any, Any | None]:") in wl
     assert (f"def stable(batch: mymyr._core._encoding.FlatBatch, k: int = 1, *, {shared}max_rounds: int | None = None, "
-            f"{limits}, numpy: bool = False, graphs: Any | None = None) -> tuple[Any, Any, Any | None, Any | None]:") in wl
+            f"{limits}, numpy: bool = False, graphs: Any | None = None) -> "
+            "tuple[Any, Any, Any | None, Any | None]:") in wl
     assert "HASH_VERSION: int = 1" in wl and "None | None" not in wl and "object" not in wl
     core = (d / "__init__.pyi").read_text()
     assert "__version__: str" in core

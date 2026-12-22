@@ -369,6 +369,41 @@ def test_golden_colors():
         assert stable.round.tolist() == [1] if k == 1 else stable.round is None
 
 
+LEVELS = """(define (domain n) (:requirements :strips :numeric-fluents) (:predicates (on ?x ?y)) (:functions (level ?x))
+  (:action flip :parameters (?x ?y) :precondition (on ?x ?y)
+   :effect (and (not (on ?x ?y)) (increase (level ?x) 1))))"""
+
+
+def test_golden_colors_of_values():
+    """The value of a tuple and the field of an entity of a collection."""
+    text = lambda *arrays: [f"{c:016x}" for array in arrays for c in np.ravel(array).tolist()]
+    task = task_of(LEVELS, "(define (problem p) (:domain n) (:objects a b) "
+                           "(:init (on a b) (= (level a) 2.5) (= (level b) 0)) (:goal (on b a)))")
+    batch = encoding.FlatRelationEncoder(task, include_actions=False, goal_derivations=()).encode([task.initial_state])
+    names = np.asarray(batch.schema.relation_names)
+    for k, i, wanted in (
+        (1, 0, "c6302bfaefa08879 564239df43e7de64 564239df43e7de64 b0a9df6e07fc3a74 17c9f7b0cfdc8166"),
+        (1, 1, "f0bd9b843018d777 91ccb645883b542c 8fff211f1a654793 8e4b9bb2d13f4229 333001bf3e14e42c"),
+        (2, 1, "91098a9646e71c28 6784b3f7a316d2b0 42206b6f9556df96 7dd586ecd35ccaad 49c3cb5832fc7175"),
+    ):
+        refined = wl.refine(batch, 1, k)
+        level = refined.tuple[i][names[encoding.tuple_relation(batch)] == "[num]level"]
+        assert text(refined.graph[i], refined.entity[i], level) == wanted.split()
+    spec = encoding.EncodingSpec()
+    trace = spec.input.sequence("trace", keep_last=2)
+    step = spec.entities("step", each=trace, ref=trace.source_index, fields={"dt": trace.field("dt")})
+    spec.relation("item", each=trace, slots=step[trace.item])
+    rows_of = {"trace": {"count": np.array([1], np.int32), "dt": np.array([[-3]], np.int32)}}
+    batch = encoding.FlatRelationEncoder(task, spec=spec).encode([task.initial_state], inputs=rows_of)
+    for k, i, wanted in (
+        (1, 0, "fe2be7aeb2d131ae 564239df43e7de64 564239df43e7de64 dd5f4cfa580f6aad e16796836455e3f4"),
+        (1, 1, "77cda2ae114d0c95 3a14c87e3b9ecf71 3a14c87e3b9ecf71 cace61a90f822a73 2ee1dc4eceefe99e"),
+        (2, 1, "ba7fe55799954ea9 50f8e015fc643793 50f8e015fc643793 91e6a7e6f4b53c0f 68f87525f8f38efa"),
+    ):
+        refined = wl.refine(batch, 1, k)
+        assert text(refined.graph[i], refined.entity[i], refined.tuple[i]) == wanted.split()
+
+
 # ------------------------------------------------------------------------------------------------ independence
 
 
@@ -767,7 +802,7 @@ def test_a_batch_of_jax_is_copied_first(layout):
     for capacities in (None, {"graphs": len(states), "entities": 100, "args": 600}):
         batch = encoding_jax.encode(encoder, halves, capacities=capacities)
         for call in (lambda: wl.refine(batch, 1), lambda: wl.stable(batch), lambda: wl.hierarchy(batch)):
-            with pytest.raises(TypeError, match="^mymyr: wl: the batch is a JaxFlatBatch, .* copy it with FlatBatch.from"):
+            with pytest.raises(TypeError, match="^mymyr: wl: the batch is a JaxFlatBatch, .* with FlatBatch.from"):
                 call()
         copy = encoding.FlatBatch.from_arrays(batch.schema, batch.as_dict("numpy"), sizes=batch.sizes)
         stable, live = wl.stable(copy), len(wanted.entity)

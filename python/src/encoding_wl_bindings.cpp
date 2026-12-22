@@ -330,8 +330,8 @@ void bind_encoding_wl(nb::module_& parent)
             { new (self) PyPairs{std::vector<wl::Structure>(2 * int_arg<u64>(pairs, "pairs", 0, u64{1} << 32))}; },
             "pairs"_a)
         .def("read", &PyPairs::read, "batch"_a, "slots"_a, "graphs"_a, "nodes"_a, "kind"_a, "ignore"_a = nb::tuple(),
-             "Puts the graphs of a batch, with the entity or tuple nodes[i] of graph graphs[i], into the slots (int64): "
-             "2 * p and 2 * p + 1 are the pair p.")
+             "Puts the graphs of a batch, with the entity or tuple nodes[i] of graph graphs[i], into the slots "
+             "(int64): 2 * p and 2 * p + 1 are the pair p.")
         .def("same_graph", &PyPairs::same_graph, "threads"_a = 1, "pool"_a = nb::none(),
              "int8 per pair: 1 if the two are one up to the names of the entities, 0 if not, -1 if the search ended "
              "without telling.");
