@@ -56,6 +56,7 @@ from mymyr._core import _encoding_jax
 from mymyr._core._encoding import definition_index
 from mymyr.encoding import _device
 from mymyr.encoding._literals import GoalMasks, LayerMasks
+from mymyr.encoding._suite import SuiteEncoder
 from mymyr.rl.jax import _ffi
 
 __all__ = ["JaxFlatBatch", "encode", "register", "registered", "unregister"]
@@ -67,6 +68,10 @@ _ARRAYS = tuple(name for name in _device._ARRAYS
                 if name not in (*_device._SIMPLE_ARRAYS, "numeric_values", *_device._STATIC_ARRAYS))
 _SIZE_FIELDS = _device._SIZE_FIELDS
 _OVERFLOW_WORD = _SIZE_FIELDS.index("overflow")
+# what a refusal of a form that a jitted function cannot encode offers instead
+_OUTSIDE = "outside jax.jit, encoder.encode takes them as JAX arrays"
+_NEEDS_DERIVED = ("the rows' derived words are required: a graph reads derived atoms whose axioms the device cannot "
+                  "evaluate")
 
 
 def _error(message: str) -> ValueError:
@@ -119,10 +124,18 @@ def _release(handle: int) -> None:
 def register(encoder: Any) -> int:
     """The FFI handle of ``encoder``, a ``FlatRelationEncoder`` (the same handle for the same encoder while it is
     registered). The registration lasts while the encoder lives (it does not keep the encoder alive) or until
-    :func:`unregister`; executables compiled with the handle keep the native encoder they call."""
-    if encoder.options["horizon_mode"] is not None:
-        raise _error("the JAX FFI does not encode horizons or transitions: its operands carry no node offsets or "
-                     "edges; use the torch device encoder")
+    :func:`unregister`; executables compiled with the handle keep the native encoder they call. ``ValueError`` for an
+    encoder whose batches have no form in JAX."""
+    if isinstance(encoder, SuiteEncoder):
+        raise _error("a call encodes the rows of one domain, and a SuiteEncoder has an encoder per domain: encode the "
+                     "rows of domain d with suite_encoder.encoders[d], or give the suite encoder to "
+                     "mymyr.rl.jax.Env(observation=)")
+    options = getattr(encoder, "options", None)
+    if not isinstance(options, dict):
+        raise TypeError(f"mymyr: encoding: expected a FlatRelationEncoder, not {type(encoder).__name__}")
+    if options["horizon_mode"] is not None:
+        raise _error(f"the JAX FFI does not encode horizons or transitions: its operands carry no node offsets or "
+                     f"edges; {_OUTSIDE}")
     with _lock:
         handle = _handles.get(encoder)
         if handle is not None and handle in _registrations:
@@ -165,6 +178,26 @@ def unregister(encoder: Any) -> None:
         if finalizer is not None:
             finalizer.detach()
         _release(handle)
+
+
+def _check(reg: _Registration) -> None:
+    """Raises for a registered encoder whose schema the target does not encode, or whose arrays JAX cannot hold."""
+    if reg.info["device_refusal"]:
+        raise ValueError(reg.info["device_refusal"])
+    if reg.options["index_dtype"] == "int64" and not jax.config.read("jax_enable_x64"):
+        raise _error("index_dtype='int64' needs 64-bit JAX arrays: enable jax_enable_x64")
+
+
+def _check_observation(encoder: Any, goals: bool) -> None:
+    """Raises ``ValueError`` for an encoder that no ``encode(encoder, states, task_ids)`` takes, with the goal masks
+    ``(goal_pos, goal_neg)`` (``goals``) or without: what an environment, which gives no derived words, asks before it
+    has rows to encode."""
+    _, reg = _registration(encoder)
+    _check(reg)
+    need = reg.info["needs_derived"]
+    if need and need[int(goals)]:
+        raise _error(_NEEDS_DERIVED + "; without the derived relations (include_derived=False) only a goal over "
+                     "derived atoms does")
 
 
 def _registration(encoder: Any) -> tuple[int, _Registration]:
@@ -904,8 +937,7 @@ def _encode_call(handle: int, reg: _Registration, states: Any, task_ids: Any, de
     if derived is None and need:
         goal_mode = 0 if goals is None else (1 if len(goals) == 2 else 2)
         if need[goal_mode + (3 if subgoals is not None and len(subgoals) == 4 else 0)]:
-            raise _error("the rows' derived words are required: a graph reads derived atoms whose axioms the device "
-                         "cannot evaluate (pass derived=)")
+            raise _error(_NEEDS_DERIVED + " (pass derived=)")
     slots = _call.operands(encoder, rows, task_ids, derived=derived, goals=goals, subgoals=subgoals,
                            history=history, inputs=inputs, live=live)
     present = tuple(s is not None for s in slots)
@@ -1033,18 +1065,12 @@ def encode(
     counts, objects and fields), arrays or tracers. Such a schema's capacities name each collection's capacity
     (``collections``: by name or handle); the goals and subgoal layers take no constant literals."""
     if actions is not None:
-        raise _error("the JAX FFI does not encode action rows: its operands carry no expansion labels or offsets; use "
-                     "the torch device encoder")
+        raise _error(f"the JAX FFI does not encode action rows: its operands carry no expansion labels or offsets; "
+                     f"{_OUTSIDE}")
     _ffi.register()
     handle, reg = _registration(encoder)
     info = reg.info
-    if reg.options["horizon_mode"] is not None:
-        raise _error("the JAX FFI does not encode horizons or transitions: its operands carry no node offsets or "
-                     "edges; use the torch device encoder")
-    if info["device_refusal"]:
-        raise ValueError(info["device_refusal"])
-    if reg.options["index_dtype"] == "int64" and not jax.config.read("jax_enable_x64"):
-        raise _error("index_dtype='int64' needs 64-bit JAX arrays: enable jax_enable_x64")
+    _check(reg)
     if isinstance(threads, bool) or not isinstance(threads, int) or threads < 0:
         raise _error(f"threads must be an int of at least 0, got {threads!r}")
     if reg.layout.custom:
@@ -1065,8 +1091,7 @@ def encode(
         goal_mode = 0 if goals is None else (1 if len(goals) == 2 else 2)
         derived_layers = layers[2].ndim == 3 and layers[0].shape[1] != 0
         if need and need[goal_mode + (3 if derived_layers else 0)]:
-            raise _error("the rows' derived words are required: a graph reads derived atoms whose axioms the device "
-                         "cannot evaluate (pass derived=)")
+            raise _error(_NEEDS_DERIVED + " (pass derived=)")
         derived_words = jnp.zeros((0,), jnp.uint32)
     else:
         derived_words = _halves(derived, "derived", True)

@@ -115,6 +115,29 @@ def test_step_obs_are_the_host_encoding_of_the_result_rows(gripper, dev, layout,
 
 
 @pytest.mark.parametrize("dev", devices())
+@pytest.mark.parametrize("capacities", [CAPS, None], ids=["capacities", "exact"])
+def test_a_simple_encoder_observes_as_the_flat_encoder_of_its_graph(gripper, suite, dev, capacities):
+    """observation=SimpleEncoder(table) is observation=FlatRelationEncoder(table, outputs=('simple',)): one table, and
+    a suite's encoders as a list or a SuiteEncoder."""
+    device = device_of(dev)
+    simple, flat = encoding.SimpleEncoder(gripper), encoding.FlatRelationEncoder(gripper, outputs=("simple",))
+    options = dict(device=device, seed=3, max_steps=4, obs_capacities=capacities)
+    env, twin = (rt.BatchedEnv(gripper, 6, observation=encoder, **options) for encoder in (simple, flat))
+    assert env.observation_encoders == [simple]
+    for _ in range(5):
+        r, expected = env.step(), twin.step()
+        assert torch.equal(r.states, expected.states)
+        assert_same(r.obs, expected.obs)
+        assert_same(r.final_obs, expected.final_obs)
+        assert_same(r.obs, host(simple, r.states, r.task_ids))
+    encoders = [encoding.SimpleEncoder(t) for t in suite.tables]
+    for observation in (encoders, encoding.SuiteEncoder(suite, encoding.SimpleEncoder)):
+        env = rt.BatchedEnv(suite, 8, observation=observation, **options)
+        r = env.step()
+        suite_check(suite, encoders, r.obs, r.states, r.task_ids)
+
+
+@pytest.mark.parametrize("dev", devices())
 def test_without_autoreset_the_final_obs_is_the_obs(gripper, dev):
     encoder = encoding.FlatRelationEncoder(gripper)
     env = rt.BatchedEnv(gripper, 8, device=device_of(dev), seed=1, autoreset=False, observation=encoder,

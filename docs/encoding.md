@@ -1153,7 +1153,9 @@ Rows in CUDA memory give the same Simple arrays ([Encoding on the device](#encod
 types, in exact and capacity calls, the torch op, device row streams and collation; the fill kernels write the Simple
 graph from the tuples they fill, and a Simple-only batch fills them into private storage that it does not keep. The
 device refuses the Simple graph with numeric relations (`node_value`), and the JAX FFI refuses the Simple graph: its
-fixed result layout has no node or edge arrays.
+fixed result layout has no node or edge arrays. A `SimpleEncoder` is a `FlatRelationEncoder` with `outputs=('simple',)`,
+so it goes wherever such an encoder does, as the `observation=` of a torch [`BatchedEnv`](rl.md#encoded-observations)
+too.
 
 ```python needs-torch_geometric
 import torch_geometric
@@ -2313,14 +2315,16 @@ assert np.array_equal(np.asarray(jax_batch.history_dt), host.history_dt)
   rows, horizons and transitions, on both platforms: the rows with their goals, subgoal layers and history steps.
   Action relations and action targets are accepted without expansion rows (the action relations then have no tuples);
   `actions=`, horizons and transitions are refused, since the FFI operand list has no expansion labels, node offsets or
-  edges. A schema or input the device refuses raises `ValueError` (`mymyr: encoding: ...`) when the function is
-  traced. Where an instance of the table has axioms the device cannot evaluate, a call
-  without `derived` raises `ValueError` when traced, whatever its rows (the torch path flags those rows in
-  `invalid_input` instead). Otherwise the device evaluates missing derived words, as the CPU encoder does. In
-  a mymyr built without the CUDA backend, only the CPU target exists, and no device refusal applies, except that an
-  encoder of a numeric table (with or without `include_numeric`: the result layout has no numeric buffer), of the
-  Simple graph (it has no node or edge arrays) or with shared statics (`statics='shared'`) has no form on either
-  target: registering it raises `ValueError`.
+  edges: outside `jax.jit`, `encoder.encode` takes them as JAX arrays. A call encodes the rows of one domain, so a
+  `SuiteEncoder` raises `ValueError`: encode a domain's rows with `suite_encoder.encoders[d]`, or give the suite encoder
+  to `mymyr.rl.jax.Env(observation=)`, which groups the rows. A schema or input the device refuses raises `ValueError`
+  (`mymyr: encoding: ...`) when the function is traced. Where an instance of the table has axioms the device cannot
+  evaluate, a call without `derived` raises `ValueError` when traced, whatever its rows (the torch path flags those rows
+  in `invalid_input` instead). Otherwise the device evaluates missing derived words, as the CPU encoder does. In a mymyr
+  built without the CUDA backend, only the CPU target exists, and no device refusal applies, except that an encoder of a
+  numeric table (with or without `include_numeric`: the result layout has no numeric buffer), of the Simple graph (it
+  has no node or edge arrays) or with shared statics (`statics='shared'`) has no form on either target: registering it
+  raises `ValueError`.
 - **Handles and lifetime.** The target finds its encoder through the handle registry of the FFI targets.
   `ej.register(encoder)` returns the encoder's handle (`encode` registers it on first use, and takes the handle in place
   of the encoder, so a function can hold the integer only). The registration lasts while the encoder lives: the

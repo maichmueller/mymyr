@@ -167,12 +167,12 @@ class BatchedEnv:
     ``target_entity``; a tuple per domain batch over a suite) whether it is an action entity whose successor is in its
     environment's table, the table after the step and its autoreset (a no-op successor is always visited).
 
-    Encoded observations: ``observation`` is a ``mymyr.encoding.FlatRelationEncoder`` of the environments' table (over a
-    suite of several domains: one encoder per domain, in the suite's order). Every step then encodes the next
-    observation (``StepResult.obs``) and, with ``final=True``, the reached states before the autoreset
-    (``StepResult.final_obs``), from the environment tensors after the step and on torch's current stream; the goal
-    relations hold the per-env goal masks with ``goals=True``. On a device the encoding runs the device encoder; on the
-    CPU the host encoder. ``obs_capacities`` (``dict(entities=, args=)``, plus ``targets=`` for target sources and
+    Encoded observations: ``observation`` is a ``mymyr.encoding.FlatRelationEncoder`` or ``SimpleEncoder`` of the
+    environments' table (over a suite of several domains: one encoder per domain, in the suite's order). Every step
+    then encodes the next observation (``StepResult.obs``) and, with ``final=True``, the reached states before the
+    autoreset (``StepResult.final_obs``), from the environment tensors after the step and on torch's current stream; the
+    goal relations hold the per-env goal masks with ``goals=True``. On a device the encoding runs the device encoder; on
+    the CPU the host encoder. ``obs_capacities`` (``dict(entities=, args=)``, plus ``targets=`` for target sources and
     ``graphs=``, by default N; over a suite one dict for every domain or one per domain) gives the arrays fixed sizes:
     the true sizes are in the batch's ``device_sizes`` (``sizes``), and a batch that does not fit is all zero with its
     overflow flag set. Without capacities each encoding is exact, which on a device waits for the batch's sizes once

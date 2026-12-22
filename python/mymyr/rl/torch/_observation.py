@@ -1,4 +1,5 @@
-"""The encoded observations of a BatchedEnv: its rows through FlatRelationEncoders, on the environments' device."""
+"""The encoded observations of a BatchedEnv: its rows through FlatRelationEncoders (a SimpleEncoder is one), on the
+environments' device."""
 
 import weakref
 from collections.abc import Mapping, Sequence
@@ -163,9 +164,9 @@ class Observer:
             raise ValueError(f"mymyr: observation needs {len(tables)} encoders, one per domain of the environments' "
                              f"{'suite' if self.suite is not None else 'table'}, got {len(encoders)}")
         for d, (encoder, t) in enumerate(zip(encoders, tables, strict=True)):
-            if type(encoder) is not FlatRelationEncoder:
-                raise TypeError(f"mymyr: observation must be a FlatRelationEncoder (or one per domain), not "
-                                f"{type(encoder).__name__}")
+            if not isinstance(encoder, FlatRelationEncoder):
+                raise TypeError(f"mymyr: observation must be a FlatRelationEncoder or a SimpleEncoder (or one per "
+                                f"domain), not {type(encoder).__name__}")
             if encoder.table_fingerprint != t.fingerprint:
                 where = f"domain {d} of the suite" if self.suite is not None else "the environments' table"
                 raise ValueError(f"mymyr: observation: encoder {d} encodes another table than {where} (encode the "

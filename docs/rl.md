@@ -1163,9 +1163,12 @@ assert not result.invalid.any() and torch.equal(result.schema, schema)
 ## Encoded observations
 
 Both environments can hand the policy the [relational encoding](encoding.md) of what it observes instead of the raw
-state words: pass `observation=` a `mymyr.encoding.FlatRelationEncoder` of the environments' table. Every step then
-encodes the rows after the step and the autoreset, on the environments' device: the device encoder on CUDA, the host
-encoder on the CPU, with the same arrays bit for bit as `encoder.encode` of those rows on the host.
+state words: pass `observation=` a `mymyr.encoding.FlatRelationEncoder` of the environments' table, or for a torch
+environment a `SimpleEncoder`. Every step then encodes the rows after the step and the autoreset, on the environments'
+device: the device encoder on CUDA, the host encoder on the CPU, with the same arrays bit for bit as `encoder.encode` of
+those rows on the host. A `mymyr.rl.jax.Env` raises `ValueError` when it is made with an encoder whose batches have [no
+form in JAX](encoding.md#encoding-inside-jax): the Simple graph, shared statics, a table with numeric functions, or
+`index_dtype='int64'` without `jax_enable_x64`.
 
 - **What is encoded.** The next observation's states, instances and, with `goals=True`, the per-environment goal
   masks as the goal relations (`goals=(goal_pos, goal_neg)` of `encode`). The reached states before the autoreset are

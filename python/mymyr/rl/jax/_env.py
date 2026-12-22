@@ -272,7 +272,9 @@ class Env:
     shapes, which ``jax.jit`` and ``lax.scan`` need; the true sizes are in ``encoding.device_sizes``, and a batch that
     does not fit is all zero with its overflow flag set; over a suite one dict serves every domain, or a sequence gives
     one per domain. Without capacities the encodings are exact (eager calls only). The JAX encoding holds no action
-    relations.
+    tuples, and an encoder whose batches JAX does not hold raises ValueError when the environment is made: one with the
+    Simple graph (a ``SimpleEncoder`` or ``outputs`` with ``'simple'``), with ``statics='shared'``, of a table with
+    numeric functions, or with ``index_dtype='int64'`` unless ``jax_enable_x64`` is on.
     """
 
     def __init__(
@@ -344,7 +346,7 @@ class Env:
         rw2 = 2 * self.row_words
         self._initial_states = np.asarray(self.native.initial_states(), dtype=np.uint32).reshape(self.num_instances, rw2)
         self.observation_encoders, self.obs_capacities, self._obs_goals = _observation(
-            table, observation, obs_capacities, obs_actions
+            table, observation, obs_capacities, obs_actions, self.goals
         )
         if self.observation_encoders is not None and len(self.observation_encoders) > 1:
             self._domain_of = np.asarray(table.domain_of, np.int32)
@@ -804,9 +806,10 @@ class Env:
         self.native.check_errors()
 
 
-def _observation(table: Any, observation: Any, capacities: Any, actions: bool) -> tuple[Any, Any, Any]:
+def _observation(table: Any, observation: Any, capacities: Any, actions: bool, goals: bool) -> tuple[Any, Any, Any]:
     """The checked observation encoders (one per domain), their capacities and whether their schemas have goal
-    relations."""
+    relations. ``goals``: whether the environments carry goal masks. An encoder that no observation could be encoded
+    with raises ValueError here, not at the first reset."""
     if observation is None:
         if capacities is not None or actions:
             raise ValueError("mymyr: obs_capacities and obs_actions need an observation encoder")
@@ -816,6 +819,7 @@ def _observation(table: Any, observation: Any, capacities: Any, actions: bool) -
     from mymyr import rl
     from mymyr._core._encoding import FlatRelationEncoder
     from mymyr.encoding import _device
+    from mymyr.encoding import jax as encoding_jax
 
     suite = isinstance(table, _rl.TaskSuite) and table.num_domains > 1
     tables = list(table.tables) if suite else [table.tables[0] if isinstance(table, _rl.TaskSuite) else rl.as_table(table)]
@@ -826,7 +830,7 @@ def _observation(table: Any, observation: Any, capacities: Any, actions: bool) -
         raise ValueError(f"mymyr: observation needs {len(tables)} encoders, one per domain of the environments' "
                          f"{'suite' if suite else 'table'}, got {len(encoders)}")
     for d, (encoder, t) in enumerate(zip(encoders, tables, strict=True)):
-        if type(encoder) is not FlatRelationEncoder:
+        if not isinstance(encoder, FlatRelationEncoder):
             raise TypeError(f"mymyr: observation must be a FlatRelationEncoder (or one per domain), not "
                             f"{type(encoder).__name__}")
         if encoder.table_fingerprint != t.fingerprint:
@@ -845,8 +849,14 @@ def _observation(table: Any, observation: Any, capacities: Any, actions: bool) -
         else:
             raise ValueError(f"mymyr: obs_capacities must be a dict or a sequence of {len(encoders)} dicts (one per "
                              "domain)")
-    goals = [any(lane in _device._GOAL_LANES for lane in e.relation_lanes) for e in encoders]
-    return encoders, caps, goals
+    goal_lanes = [any(lane in _device._GOAL_LANES for lane in e.relation_lanes) for e in encoders]
+    for d, encoder in enumerate(encoders):
+        try:
+            encoding_jax._check_observation(encoder, goals and goal_lanes[d])
+        except ValueError as error:
+            which = f"encoder {d}: " if suite else ""
+            raise ValueError(f"mymyr: observation: {which}{str(error).removeprefix('mymyr: encoding: ')}") from None
+    return encoders, caps, goal_lanes
 
 
 def as_words(x: Union[np.ndarray, Any]) -> np.ndarray:

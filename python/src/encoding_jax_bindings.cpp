@@ -1357,14 +1357,17 @@ void bind_encoding_jax(nb::module_& parent)
         [](Arg<ann::Any> encoder) {
             auto flat = flat_encoder_of(encoder);
             if (flat->table().numeric() || flat->schema().has_numeric())
-                throw nb::value_error("mymyr: encoding: the JAX FFI has no numeric output buffer; encode numeric rows "
-                                      "with torch or on the host");
+                throw nb::value_error("mymyr: encoding: the JAX FFI has no numeric output buffer: it does not encode a "
+                                      "table with numeric functions, whatever include_numeric; outside jax.jit, "
+                                      "encoder.encode takes its rows as JAX arrays");
             if (flat->schema().emits_simple())
                 throw nb::value_error("mymyr: encoding: the JAX FFI does not encode Simple: "
-                                      "its fixed result layout has no node or edge arrays");
+                                      "its fixed result layout has no node or edge arrays "
+                                      "(outputs=('relations',) is what it encodes)");
             if (flat->schema().shared_statics())
                 throw nb::value_error("mymyr: encoding: the JAX FFI does not encode shared statics: "
-                                      "its fixed result layout has no static block arrays");
+                                      "its fixed result layout has no static block arrays "
+                                      "(statics='repeat' is what it encodes)");
             auto e = std::make_shared<EncoderEntry>(std::move(flat));
             return ffi_registry().add(std::move(e));
         },

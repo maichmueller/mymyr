@@ -916,6 +916,44 @@ def test_shared_statics_are_refused_before_tracing_on_every_platform(cases):
     assert ej.registered(encoder) is None
 
 
+def test_a_suite_encoder_is_refused_before_tracing_on_every_platform(cases):
+    """The operands of a call are the rows of one domain; the message names the encoder of a domain."""
+    case = cases["gripper"]
+    rows = halves(case.rows)
+    encoder = encoding.SuiteEncoder(rl.TaskSuite([rl.as_table(case.source)]))
+    caps = exact_capacities(host_encode(encoding.FlatRelationEncoder(case.source), case))
+    message = r"^mymyr: encoding: a call encodes the rows of one domain, .*suite_encoder.encoders\[d\]"
+    for call in (lambda: ej.register(encoder), lambda: ej.encode(encoder, rows, capacities=caps),
+                 lambda: jax.jit(lambda r: ej.encode(encoder, r, capacities=caps))(rows)):
+        with pytest.raises(ValueError, match=message):
+            call()
+    with pytest.raises(TypeError, match="expected a FlatRelationEncoder, not dict"):
+        ej.encode({}, rows, capacities=caps)
+    assert ej.encode(encoder.encoders[0], rows, capacities=caps).num_graphs == len(case.rows)
+
+
+def test_what_a_jitted_call_refuses_the_encoders_take_as_jax_arrays(cases):
+    """The refusals of action rows, horizons, the Simple graph, shared statics and numeric tables name encoder.encode,
+    which takes JAX arrays outside jax.jit."""
+    case = cases["gripper"]
+    task, rows = case.source, jnp.asarray(halves(case.rows))
+    encoder = encoding.FlatRelationEncoder(task)
+    expansion = rl.expand(task, rows)
+    view = encoding.horizon(task, rows)
+    horizons = encoding.FlatHorizonEncoder(task, horizon_mode="full")
+    with pytest.raises(ValueError, match="does not encode action rows: .*outside jax.jit, encoder.encode takes them"):
+        ej.encode(encoder, rows, actions=expansion)
+    with pytest.raises(ValueError, match="does not encode horizons or transitions: .*outside jax.jit, encoder.encode"):
+        ej.register(horizons)
+    n = len(case.rows)
+    assert encoder.encode(rows, actions=expansion).num_graphs == horizons.encode(view).num_graphs == n
+    assert encoding.SimpleEncoder(task).encode(rows).num_graphs == n
+    assert encoding.FlatRelationEncoder(task, statics="shared").encode(rows).num_graphs == n
+    numeric = mymyr.Task.from_text(str(ROOT / "tests/data/numeric_tasks/cs-counters.txt"))
+    numeric_rows = jnp.asarray(halves(numeric.encode([numeric.initial_state])))
+    assert encoding.FlatRelationEncoder(numeric).encode(numeric_rows).num_graphs == 1
+
+
 @pytest.mark.parametrize("lane", ["numeric", "numeric_table", "simple", "simple_numeric_table"])
 def test_numeric_relations_and_the_simple_graph_are_refused_before_tracing_on_every_platform(cases, lane):
     if lane == "simple":
