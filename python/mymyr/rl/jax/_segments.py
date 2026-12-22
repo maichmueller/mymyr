@@ -57,8 +57,9 @@ def _normalized(values: Any, offsets: Any) -> tuple[Any, ...]:
 
 
 def segment_max(values: Any, offsets: Any) -> Any:
+    # at least float32: the gradient counts the equal maxima, and the count of a half-precision sum stops at 256 or 2048
     closed, owner = _segments(values, offsets)
-    return _reduce(jax.ops.segment_max, values, owner, closed.shape[0] - 1)[1:-1]
+    return _reduce(jax.ops.segment_max, _single(values), owner, closed.shape[0] - 1)[1:-1].astype(values.dtype)
 
 
 def segment_logsumexp(values: Any, offsets: Any) -> Any:
@@ -82,20 +83,23 @@ def segment_argmax(values: Any, offsets: Any) -> Any:
     size = values.shape[0]
     closed, owner = _segments(values, offsets)
     segments = closed.shape[0] - 1
-    top = _reduce(jax.ops.segment_max, values, owner, segments)
-    slots = jnp.where(values == top[owner], jnp.arange(size), size)
+    keys = _descending(_single(jax.lax.stop_gradient(values)))
+    least = _reduce(jax.ops.segment_min, keys, owner, segments)
+    slots = jnp.where(keys == least[owner], jnp.arange(size), size)
     first = _reduce(jax.ops.segment_min, slots, owner, segments)
-    return _index(jnp.where(top > -_INF, first - closed[:-1], -1)[1:-1])
+    nan, minus_inf = _descending(jnp.array([math.nan, -_INF], _single(values).dtype))
+    return _index(jnp.where((nan < least) & (least < minus_inf), first - closed[:-1], -1)[1:-1])
 
 
 def _descending(x: Any) -> Any:
-    """Integers in the opposite order of the float32 or float64 x: equal for the two zeros, and least for a NaN."""
-    kind, bits = (jnp.int32, 32) if x.dtype == jnp.float32 else (jnp.int64, 64)
+    """Integers in the opposite order of the float32 or float64 x: equal for the two zeros, and least for a NaN. They
+    come from the bits alone, as XLA's float operations on the CPU take subnormal numbers for zeros."""
+    kind, bits, infinity = (jnp.int32, 32, 0xFF << 23) if x.dtype == jnp.float32 else (jnp.int64, 64, 0x7FF << 52)
     largest = kind((1 << (bits - 1)) - 1)
     raw = jax.lax.bitcast_convert_type(x, kind)
-    raw = raw ^ ((raw >> (bits - 1)) & largest)
-    raw = jnp.where(x == 0, kind(0), raw)
-    return ~jnp.where(jnp.isnan(x), largest, raw)
+    magnitude = raw & largest
+    raw = jnp.where(magnitude == 0, kind(0), raw ^ ((raw >> (bits - 1)) & largest))
+    return ~jnp.where(magnitude > infinity, largest, raw)
 
 
 def segment_topk(values: Any, offsets: Any, k: int) -> tuple[Any, Any]:
@@ -113,12 +117,25 @@ def segment_topk(values: Any, offsets: Any, k: int) -> tuple[Any, Any]:
     return best, _index(jnp.where(best > -_INF, slots - starts, -1))
 
 
+def segment_take(values: Any, offsets: Any, index: Any, fill: float) -> Any:
+    size = values.shape[0]
+    cut = jnp.clip(offsets, 0, size)
+    starts, lengths = cut[:-1], jnp.diff(cut)
+    if index.ndim == 2:
+        starts, lengths = starts[:, None], lengths[:, None]
+    if size == 0:  # an entry for the filled rows to point at
+        values = jnp.zeros((1, *values.shape[1:]), values.dtype)
+    inside = (index >= 0) & (index < lengths)
+    taken = values[jnp.where(inside, starts + index, 0)]
+    return jnp.where(inside.reshape(*index.shape, *(1,) * (values.ndim - 1)), taken, jnp.array(fill, values.dtype))
+
+
 def segment_pad(offsets: Any, width: int, size: Optional[int]) -> tuple[Any, Any, Any]:
     cut = offsets if size is None else jnp.clip(offsets, 0, size)
     slots = jnp.arange(width)
     lengths = jnp.diff(cut)
     mask = slots < lengths[:, None]
-    return _index(jnp.where(mask, cut[:-1, None] + slots, 0)), mask, lengths > width
+    return _index(jnp.where(mask, cut[:-1, None] + slots, 0)), mask, jnp.diff(offsets) > jnp.minimum(lengths, width)
 
 
 # ------------------------------------------------------------------------------------------------ sampling
@@ -201,8 +218,9 @@ def gae(rewards: Any, values: Any, terminated: Any, truncated: Any, final_values
     # of the span takes the place of a loop over the steps
     span = 1
     while span < rewards.shape[0]:
+        if span > 1:
+            carry = carry[: -(span // 2)] * carry[span // 2 :]
         advantages = jnp.concatenate((advantages[:-span] + carry * advantages[span:], advantages[-span:]))
-        carry = carry[:-span] * carry[span:]
         span *= 2
     return advantages, advantages + values
 

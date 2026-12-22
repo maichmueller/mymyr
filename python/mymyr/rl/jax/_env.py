@@ -163,7 +163,9 @@ def key_seed(key: Any) -> Any:
     elif key.ndim == 0 and jnp.issubdtype(key.dtype, jnp.integer):
         # an integer seed (a traced int under jit): the seed itself
         lo = key.astype(jnp.uint32)
-        hi = (key >> 32).astype(jnp.uint32) if key.dtype.itemsize == 8 else jnp.zeros((), jnp.uint32)
+        # the high word of a narrow seed is its sign, as in the 64 bits of a negative int
+        hi = (key >> 32).astype(jnp.uint32) if key.dtype.itemsize == 8 else jnp.where(key < 0, jnp.uint32(0xFFFFFFFF),
+                                                                                     jnp.uint32(0))
         return jnp.stack([lo, hi])
     else:
         data = key  # raw key data (uint32 [..., 2])

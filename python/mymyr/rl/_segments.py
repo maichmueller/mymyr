@@ -7,7 +7,8 @@ the floats up to rounding.
 """
 
 import math
-import operator
+import numbers
+import sys
 from typing import Any, NamedTuple, Optional
 
 import numpy as np
@@ -15,18 +16,19 @@ import numpy as np
 from mymyr.rl._ops import _framework
 
 __all__ = ["PaddedSegments", "gae", "popcount", "segment_argmax", "segment_entropy", "segment_log_softmax",
-           "segment_logsumexp", "segment_max", "segment_pad", "segment_sample", "segment_topk"]
+           "segment_logsumexp", "segment_max", "segment_pad", "segment_sample", "segment_take", "segment_topk"]
 
 _FLOATS = ("float16", "bfloat16", "float32", "float64")
 _OFFSETS = ("int32", "int64")
 _IDS = ("int32", "int64", "uint32", "uint64")
 _WORDS = ("int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64")
+_ENTRIES = (*_FLOATS, *_WORDS, "bool")
 
 
 class PaddedSegments(NamedTuple):
     """The entries of each segment as a row of ``width`` slots: ``index`` int64 [G, W], the position of the entry in
-    the flat arrays (0 where ``mask`` is False), ``mask`` bool [G, W], and ``overflow`` bool [G], the segments with
-    more than W entries, whose first W are listed."""
+    the flat arrays (0 where ``mask`` is False), ``mask`` bool [G, W], and ``overflow`` bool [G], the segments that are
+    not listed as a whole: of more than W entries, or with entries that the flat arrays do not hold."""
 
     index: Any
     mask: Any
@@ -49,29 +51,49 @@ def _same_framework(function: str, fw: str, like: str, x: Any, **arrays: Any) ->
             raise ValueError(f"mymyr: {function}: '{name}' is on {a.device}, '{like}' on {x.device}")
 
 
-def _typed(function: str, name: str, x: Any, dtypes: tuple[str, ...], shape: str, fits: bool) -> None:
+def _typed(function: str, name: str, x: Any, dtypes: tuple[str, ...], fits: bool, shape: str, *sizes: Any) -> None:
+    """ValueError unless x has one of the dtypes and ``fits`` ``shape``, whose ``{}`` stand for ``sizes``: they are
+    formatted for the error only, as torch.compile traces no text of a dynamic size."""
     if not fits or _dtype(x) not in dtypes:
-        raise ValueError(f"mymyr: {function}: '{name}' must be {' / '.join(dtypes)} {shape}, not {_dtype(x)} "
-                         f"{list(x.shape)}")
+        raise ValueError(f"mymyr: {function}: '{name}' must be {' / '.join(dtypes)} {shape.format(*sizes)}, not "
+                         f"{_dtype(x)} {list(x.shape)}")
 
 
 def _check(function: str, values: Any, offsets: Any, name: str = "values") -> str:
     """The framework of flat ``values`` [T] and ``offsets`` [G + 1], checked."""
     fw = _framework(values)
     _same_framework(function, fw, name, values, offsets=offsets)
-    _typed(function, name, values, _FLOATS, "[T]", values.ndim == 1)
-    _typed(function, "offsets", offsets, _OFFSETS, "[G + 1]", offsets.ndim == 1 and offsets.shape[0] >= 1)
+    _typed(function, name, values, _FLOATS, values.ndim == 1, "[T]")
+    _check_offsets(function, offsets)
     return fw
 
 
+def _check_offsets(function: str, offsets: Any) -> None:
+    _typed(function, "offsets", offsets, _OFFSETS, offsets.ndim == 1 and offsets.shape[0] >= 1, "[G + 1]")
+
+
+def _integer(function: str, name: str, value: Any) -> int:
+    """``value`` as an int. An array is refused, because to read one from a device would wait for it."""
+    if isinstance(value, np.integer):
+        return int(value)
+    if not isinstance(value, int):
+        raise TypeError(f"mymyr: {function}: {name} must be an int, not {type(value).__name__}")
+    return value
+
+
 def _count(function: str, name: str, value: Any, least: int = 1) -> int:
-    try:
-        n = operator.index(value)
-    except TypeError:
-        raise TypeError(f"mymyr: {function}: {name} must be an int, not {type(value).__name__}") from None
-    if n < least:
-        raise ValueError(f"mymyr: {function}: {name} must be at least {least}, not {n}")
-    return n
+    torch = sys.modules.get("torch")
+    if torch is None or not isinstance(value, torch.SymInt):  # a dynamic size of a traced tensor stays one
+        value = _integer(function, name, value)
+    if value < least:
+        raise ValueError(f"mymyr: {function}: {name} must be at least {least}, not {value}")
+    return value
+
+
+def _number(function: str, name: str, value: Any) -> float:
+    if not isinstance(value, numbers.Real):
+        raise TypeError(f"mymyr: {function}: {name} must be a number, not {type(value).__name__}")
+    return float(value)
 
 
 def _module(fw: str) -> Any:
@@ -207,13 +229,53 @@ def segment_topk(values: Any, offsets: Any, k: int) -> tuple[Any, Any]:
     return best, np.where(best > -math.inf, slots - starts, -1)
 
 
+def _fill(dtype: str, fill: Any) -> float:
+    if dtype in _FLOATS:
+        return _number("segment_take", "fill", fill)
+    fill = _integer("segment_take", "fill", fill)
+    bits = 1 if dtype == "bool" else int(dtype.lstrip("uint"))
+    least, most = (-(1 << (bits - 1)), (1 << (bits - 1)) - 1) if dtype.startswith("int") else (0, (1 << bits) - 1)
+    if not least <= fill <= most:
+        raise ValueError(f"mymyr: segment_take: fill must be in [{least}, {most}] for {dtype} values, not {fill}")
+    return fill
+
+
+def segment_take(values: Any, offsets: Any, index: Any, fill: float = 0) -> Any:
+    """The entries of ``values`` [T, ...] at positions within the segments, ``values[offsets[g] + index[g]]``: [G, ...]
+    for an ``index`` [G] as :func:`segment_sample` and :func:`segment_argmax` return it, [G, K, ...] for one [G, K] as
+    :func:`segment_topk` returns it (int32 or int64).
+
+    ``fill`` stands where a segment has no such entry: the index is negative, or past the entries that the segment has
+    in ``values``. So every index gives a result, also for states without actions, for ``values`` without entries and
+    for offsets past their end, and none reads an entry of another segment. ``values`` are floats, integers or bools
+    (for the last two ``fill`` is an int of their range). Differentiable in ``values``; a filled row has no gradient."""
+    fw = _framework(values)
+    _same_framework("segment_take", fw, "values", values, offsets=offsets, index=index)
+    _typed("segment_take", "values", values, _ENTRIES, values.ndim >= 1, "[T, ...]")
+    _check_offsets("segment_take", offsets)
+    g = offsets.shape[0] - 1
+    _typed("segment_take", "index", index, _OFFSETS, index.ndim in (1, 2) and index.shape[0] == g, "[{0}] or [{0}, K]",
+           g)
+    fill = _fill(_dtype(values), fill)
+    if fw != "numpy":
+        return _module(fw).segment_take(values, offsets, index, fill)
+    cut, lengths = _cut(offsets, len(values))
+    if index.ndim == 2:
+        cut, lengths = cut[:, None], lengths[:, None]
+    inside = (index >= 0) & (index < lengths)
+    out = np.full((*index.shape, *values.shape[1:]), fill, values.dtype)
+    out[inside] = values[(cut[:-1] + index)[inside]]
+    return out
+
+
 def segment_pad(offsets: Any, width: int, *, size: Optional[int] = None) -> PaddedSegments:
     """The segments as rows of ``width`` slots, for models that need a rectangular batch: ``(index int64 [G, W], mask
     bool [G, W], overflow bool [G])`` (:class:`PaddedSegments`). ``x[index]`` is [G, W, ...] for flat arrays x [T, ...]
     with at least one entry; mask what ``mask`` does not cover. ``size`` is the number of entries the flat arrays hold:
-    offsets past it are cut to it, so the index of an overflowed expansion stays inside its arrays."""
+    offsets past it are cut to it, so the index of an overflowed expansion stays inside its arrays. ``overflow`` marks
+    every segment with fewer slots in use than the offsets count entries, because of the width or of the size."""
     fw = _framework(offsets)
-    _typed("segment_pad", "offsets", offsets, _OFFSETS, "[G + 1]", offsets.ndim == 1 and offsets.shape[0] >= 1)
+    _check_offsets("segment_pad", offsets)
     width = _count("segment_pad", "width", width)
     if size is not None:
         size = _count("segment_pad", "size", size, 0)
@@ -222,7 +284,8 @@ def segment_pad(offsets: Any, width: int, *, size: Optional[int] = None) -> Padd
     cut, lengths = _cut(offsets, np.iinfo(np.int64).max if size is None else size)
     slots = np.arange(width)
     mask = slots < lengths[:, None]
-    return PaddedSegments(np.where(mask, cut[:-1, None] + slots, 0), mask, lengths > width)
+    listed = np.minimum(lengths, width)
+    return PaddedSegments(np.where(mask, cut[:-1, None] + slots, 0), mask, np.diff(offsets.astype(np.int64)) > listed)
 
 
 # ------------------------------------------------------------------------------------------------ sampling
@@ -261,9 +324,12 @@ def segment_sample(logits: Any, offsets: Any, *, seed: Any, env_ids: Any, draws:
     The random bits of segment g are the counter-based RNG's (Philox) at (``seed``, ``env_ids[g]``, ``draws[g]``) with a
     purpose of their own, so a draw does not depend on the batch around it and never shares its bits with an
     environment's draws under the same seed. A policy passes the seed, the env ids and the draw counters of its
-    environments (``BatchedEnv.draws``; ``EnvState.draws``), whose steps advance the counters; the same (seed, env id,
-    draw) gives the same bits again. ``seed`` is an int (JAX: or a key, as ``Env.step`` takes it), ``env_ids`` an
-    integer array [G] of 32-bit ids, ``draws`` an integer array [G] (JAX: or uint32 [G, 2], low and high halves).
+    environments (``BatchedEnv.seed`` and ``draws``; the key and ``EnvState.draws``), whose steps advance the counters;
+    the same (seed, env id, draw) gives the same bits again. ``seed`` is an int; in torch also a 0-d int64 tensor on the
+    device of the logits, and in JAX also a key, as ``Env.step`` takes it. A CUDA graph and a compiled function keep an
+    int as a constant and read a tensor on every run, so a captured policy with the seed of its environment follows
+    ``BatchedEnv.set_seed``. ``env_ids`` is an integer array [G] of 32-bit ids, ``draws`` an integer array [G] (JAX: or
+    uint32 [G, 2], low and high halves).
 
     The result is the same on NumPy, on torch and JAX and on every device for the same logits. Each entry is drawn with
     its softmax probability up to the rounding of float32 logits: entries less likely than about 2**-31 times the
@@ -271,18 +337,17 @@ def segment_sample(logits: Any, offsets: Any, *, seed: Any, env_ids: Any, draws:
     fw = _check("segment_sample", logits, offsets, "logits")
     _same_framework("segment_sample", fw, "logits", logits, env_ids=env_ids, draws=draws)
     g = offsets.shape[0] - 1
-    _typed("segment_sample", "env_ids", env_ids, _IDS, f"[{g}]", tuple(env_ids.shape) == (g,))
+    _typed("segment_sample", "env_ids", env_ids, _IDS, tuple(env_ids.shape) == (g,), "[{}]", g)
     if fw == "jax" and draws.ndim == 2:
-        _typed("segment_sample", "draws", draws, ("uint32",), f"[{g}, 2]", tuple(draws.shape) == (g, 2))
+        _typed("segment_sample", "draws", draws, ("uint32",), tuple(draws.shape) == (g, 2), "[{}, 2]", g)
     else:
-        _typed("segment_sample", "draws", draws, _IDS, f"[{g}]", tuple(draws.shape) == (g,))
-    if fw == "jax":
-        return _module(fw).segment_sample(logits, offsets, seed, env_ids, draws)
-    try:
-        seed = operator.index(seed) & 0xFFFFFFFFFFFFFFFF
-    except TypeError:
-        raise TypeError(f"mymyr: segment_sample: seed must be an int, not {type(seed).__name__}") from None
-    if fw == "torch":
+        _typed("segment_sample", "draws", draws, _IDS, tuple(draws.shape) == (g,), "[{}]", g)
+    if fw == "torch" and isinstance(seed, sys.modules["torch"].Tensor):
+        _same_framework("segment_sample", fw, "logits", logits, seed=seed)
+        _typed("segment_sample", "seed", seed, ("int64",), seed.ndim == 0, "[]")
+    elif fw != "jax":
+        seed = _integer("segment_sample", "seed", seed)
+    if fw != "numpy":
         return _module(fw).segment_sample(logits, offsets, seed, env_ids, draws)
     x = _single(logits)
     cut, lengths = _cut(offsets, len(x))
@@ -304,7 +369,7 @@ def _policy_bits(seed: int, env_ids: np.ndarray, draws: np.ndarray) -> np.ndarra
 
     env, draw = env_ids.astype(np.uint64), draws.astype(np.uint64)
     counters = np.stack([draw & WORD, draw >> np.uint64(32), env & WORD, np.full_like(env, PURPOSE_POLICY)], axis=1)
-    return np.asarray(_rl_torch.philox(counters.astype(np.uint32), seed))[:, 0].astype(np.int64)
+    return np.asarray(_rl_torch.philox(counters.astype(np.uint32), seed & 0xFFFFFFFFFFFFFFFF))[:, 0].astype(np.int64)
 
 
 # ------------------------------------------------------------------------------------------------ advantages
@@ -327,13 +392,13 @@ def gae(rewards: Any, values: Any, terminated: Any, truncated: Any, final_values
     fw = _framework(rewards)
     _same_framework("gae", fw, "rewards", rewards, values=values, terminated=terminated, truncated=truncated,
                     final_values=final_values)
-    _typed("gae", "rewards", rewards, _FLOATS, "[K, N]", rewards.ndim == 2)
+    _typed("gae", "rewards", rewards, _FLOATS, rewards.ndim == 2, "[K, N]")
     shape = tuple(rewards.shape)
     for name, x in (("values", values), ("final_values", final_values)):
-        _typed("gae", name, x, _FLOATS, str(list(shape)), tuple(x.shape) == shape)
+        _typed("gae", name, x, _FLOATS, tuple(x.shape) == shape, "[{}, {}]", *shape)
     for name, x in (("terminated", terminated), ("truncated", truncated)):
-        _typed("gae", name, x, ("bool",), str(list(shape)), tuple(x.shape) == shape)
-    gamma, lam = float(gamma), float(lam)
+        _typed("gae", name, x, ("bool",), tuple(x.shape) == shape, "[{}, {}]", *shape)
+    gamma, lam = _number("gae", "gamma", gamma), _number("gae", "lam", lam)
     for name, x in (("gamma", gamma), ("lam", lam)):
         if not 0.0 <= x <= 1.0:
             raise ValueError(f"mymyr: gae: {name} must be in [0, 1], not {x}")
@@ -357,7 +422,7 @@ def popcount(x: Any) -> Any:
     dtype, so state words count alike as uint64 (NumPy), int64 (torch) and uint32 halves (JAX).
     ``popcount(states & goal_pos).sum(-1)`` is the number of positive goal atoms that hold."""
     fw = _framework(x)
-    _typed("popcount", "x", x, _WORDS, "[...]", True)
+    _typed("popcount", "x", x, _WORDS, True, "[...]")
     if fw != "numpy":
         return _module(fw).popcount(x)
     return np.bitwise_count(x.view(x.dtype.str.replace("i", "u"))).astype(np.int32)

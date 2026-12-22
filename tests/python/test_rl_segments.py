@@ -247,10 +247,93 @@ def test_pad_lists_the_entries_of_each_segment(backend):
     assert mask.tolist() == [[False] * 3, [True] * 3, [True, False, False], [True] * 3]
     assert overflow.tolist() == [False, False, False, True]
     assert index.dtype == (np.int32 if backend.name == "jax" else np.int64)
-    padded = rl.segment_pad(backend.to(offsets), 3, size=8)
+    padded = rl.segment_pad(backend.to(offsets), 5, size=8)
     assert isinstance(padded, rl.PaddedSegments)
-    assert backend.back(padded.index).tolist() == [[0, 0, 0], [2, 3, 4], [5, 0, 0], [6, 7, 0]]
-    assert not backend.back(padded.overflow).any()
+    assert backend.back(padded.index).tolist() == [[0] * 5, [2, 3, 4, 0, 0], [5, 0, 0, 0, 0], [6, 7, 0, 0, 0]]
+    assert backend.back(padded.overflow).tolist() == [False, False, False, True]
+
+
+def test_pad_flags_every_segment_that_is_not_listed_as_a_whole(backend):
+    offsets = np.array([0, 3, 9, 9, 12], np.int32)
+    for width, size, listed, overflow in ((6, None, [3, 6, 0, 3], [0, 0, 0, 0]), (4, None, [3, 4, 0, 3], [0, 1, 0, 0]),
+                                          (4, 12, [3, 4, 0, 3], [0, 1, 0, 0]), (4, 5, [3, 2, 0, 0], [0, 1, 0, 1]),
+                                          (2, 5, [2, 2, 0, 0], [1, 1, 0, 1]), (4, 0, [0] * 4, [1, 1, 0, 1])):
+        pad = rl.segment_pad(backend.to(offsets), width, size=size)
+        assert backend.back(pad.mask).sum(1).tolist() == listed
+        assert backend.back(pad.overflow).tolist() == [bool(x) for x in overflow]
+
+
+def taken(values, offsets, index, fill):
+    """segment_take by a loop: rows of the segments' entries that ``values`` holds."""
+    out = []
+    for g, (a, b) in enumerate(zip(offsets[:-1], offsets[1:])):
+        held = values[a : max(a, min(b, len(values)))]
+        missing = np.full(values.shape[1:], fill, values.dtype)
+        out.append([held[i] if 0 <= i < len(held) else missing for i in np.ravel(index[g])])
+    return np.array(out, values.dtype).reshape(*index.shape, *values.shape[1:])
+
+
+def test_take_reads_entries_of_the_own_segment_only(backend):
+    """Empty segments at the front, in the middle and at the end, offsets past the values, and values without entries:
+    -1 and positions past a segment's entries give the fill."""
+    offsets = np.array([1, 1, 3, 3, 6, 6, 6], np.int32)
+    index = np.array([-1, 1, -1, 2, 0, -1])
+    values = np.arange(1, 8, dtype=np.float32)
+    got = rl.segment_take(backend.to(values), backend.to(offsets), backend.to(index))
+    assert backend.back(got).tolist() == [0, 3, 0, 6, 0, 0] and backend.back(got).dtype == np.float32
+    for size in (7, 6, 5, 2, 1, 0):
+        x = values[:size]
+        for o in (offsets, offsets.astype(np.int64)):
+            for i in (index, index.astype(np.int32), index[:, None], np.array([[0, 5, -1], [1, 2, -7]] * 3),
+                      np.full(6, np.iinfo(np.int32).max, np.int32), np.zeros((6, 0), np.int64)):
+                got = backend.back(rl.segment_take(backend.to(x), backend.to(o), backend.to(i), fill=-INF))
+                np.testing.assert_array_equal(got, taken(x, o, i, -INF))
+    none = rl.segment_take(backend.to(values), backend.to(offsets[:1]), backend.to(index[:0]))
+    assert backend.back(none).shape == (0,)
+    noise = np.where(np.isin(np.arange(7), [2, 5]), values, NAN).astype(np.float32)  # what no index names is not read
+    assert backend.back(rl.segment_take(backend.to(noise), backend.to(offsets), backend.to(index))).tolist() \
+        == [0, 3, 0, 6, 0, 0]
+
+
+@pytest.mark.parametrize("dtype", ["float16", "float64", "bool", "int8", "uint8", "int16", "uint16", "int32", "uint32",
+                                   "int64", "uint64"])
+def test_take_of_rows_keeps_every_dtype(backend, dtype):
+    if backend.name == "jax" and dtype.endswith("64"):
+        pytest.skip("64-bit types need JAX x64")
+    offsets, index = np.array([0, 2, 2, 5, 9], np.int32), np.array([1, -1, 2, 1])
+    if dtype.startswith("float"):
+        fills = -INF, 0.5
+    else:
+        fills = (0, 1) if dtype == "bool" else (0, 7, int(np.iinfo(dtype).min), int(np.iinfo(dtype).max))
+    for size in (9, 4, 0):
+        values = np.arange(9 * 6).reshape(9, 3, 2).astype(dtype)[:size]
+        for fill in fills:
+            got = rl.segment_take(backend.to(values), backend.to(offsets), backend.to(index), fill=fill)
+            assert backend.back(got).dtype == values.dtype
+            np.testing.assert_array_equal(backend.back(got), taken(values, offsets, index, fill))
+    if not dtype.startswith("float"):
+        for fill in (min(fills) - 1, max(fills) + 1):
+            with pytest.raises(ValueError, match=rf"segment_take: fill must be in \[.*\] for {dtype} values, not"):
+                rl.segment_take(backend.to(values), backend.to(offsets), backend.to(index), fill=fill)
+
+
+def test_take_reads_what_the_index_helpers_name(backend):
+    values, offsets = random_batch(12, minus_inf=0.3, lead=1)
+    v, o = backend.to(values), backend.to(offsets)
+    top = backend.back(rl.segment_take(v, o, rl.segment_argmax(v, o), fill=-INF))
+    np.testing.assert_array_equal(top, backend.back(rl.segment_max(v, o)))
+    best, index = rl.segment_topk(v, o, 3)
+    np.testing.assert_array_equal(backend.back(rl.segment_take(v, o, index, fill=-INF)), backend.back(best))
+
+
+def test_indices_of_subnormal_values(backend):
+    """The order of numbers that XLA's float operations on the CPU take for zeros."""
+    offsets = backend.to(np.array([0, 3, 6, 6], np.int32))
+    for sign, first, order in ((1, [1, 2, -1], [[1, 0, 2], [2, 0, 1], [-1] * 3]),
+                               (-1, [2, 0, -1], [[2, 0, 1], [0, 1, 2], [-1] * 3])):
+        values = backend.to(sign * np.array([1e-40, 2e-40, -1e-40, 0, -0.0, 3e-42], np.float32))
+        assert backend.back(rl.segment_argmax(values, offsets)).tolist() == first
+        assert backend.back(rl.segment_topk(values, offsets, 3)[1]).tolist() == order
 
 
 def test_offsets_past_the_values_are_cut_to_them(backend):
@@ -259,7 +342,9 @@ def test_offsets_past_the_values_are_cut_to_them(backend):
     v, o, cut = backend.to(values), backend.to(np.array([0, 2, 7, 9], np.int32)), np.array([0, 2, 5, 5], np.int32)
     for name in REDUCTIONS:
         np.testing.assert_allclose(backend.back(getattr(rl, name)(v, o)), reference(name, values, cut), rtol=1e-6)
-    assert backend.back(rl.segment_topk(v, o, 2)[1]).tolist() == [[1, 0], [1, 2], [-1, -1]]
+    index = rl.segment_topk(v, o, 2)[1]
+    assert backend.back(index).tolist() == [[1, 0], [1, 2], [-1, -1]]
+    assert backend.back(rl.segment_take(v, o, index)).tolist() == [[3, 1], [5, 4], [0, 0]]
     ids = np.arange(3, dtype=np.int32)
     np.testing.assert_array_equal(backend.sample(values, np.array([0, 2, 7, 9], np.int32), 1, ids, ids),
                                   rl.segment_sample(values, cut, seed=1, env_ids=ids, draws=ids))
@@ -375,7 +460,34 @@ def test_device_random_blocks_equal_the_host_generator(device):
             counters = np.stack([draw & 0xFFFFFFFF, (draw >> 32) & 0xFFFFFFFF, env, np.full(500, purpose)], axis=1)
             got = torch.stack(rng.block(seed, backend.to(env), backend.to(draw), purpose), dim=1)
             assert got.device == backend.device and torch.equal(got.cpu(), rng.philox(counters, seed))
+            signed = seed - (seed >> 63 << 64)  # the same 64 bits in an int64 tensor
+            of_tensor = rng.block(backend.to(np.array(signed)), backend.to(env), backend.to(draw), purpose)
+            assert torch.equal(torch.stack(of_tensor, dim=1), got)
     assert [w.shape for w in rng.block(1, backend.to(env[:0]), backend.to(draw[:0]), 0)] == [(0,)] * 4
+
+
+@pytest.mark.parametrize("device", ["torch", "cuda"])
+def test_device_random_blocks_broadcast(device):
+    backend = Backend(device)
+    torch = backend.torch
+    from mymyr.rl.torch import rng
+
+    env, draw = np.arange(3), np.arange(6).reshape(2, 3) + 2**33
+    two, seven = np.array(2), np.array(7)
+    for e, d in ((env, draw), (env, draw[0]), (draw, env), (env[:2, None], draw), (env, seven), (two, env),
+                 (two, seven), (draw[:, :0], env[:0])):
+        full_e, full_d = np.broadcast_arrays(e, d)
+        got = rng.block(3, backend.to(e), backend.to(d), 3)
+        flat = [full_d & 0xFFFFFFFF, full_d >> 32, full_e & 0xFFFFFFFF, np.full(full_e.shape, 3)]
+        want = rng.philox(np.stack([x.ravel() for x in flat], axis=1), 3)
+        assert all(w.shape == full_e.shape and w.device == backend.device for w in got)
+        assert torch.equal(torch.stack([w.reshape(-1) for w in got], dim=1).cpu(), want)
+    ints = backend.to(env)
+    with pytest.raises(ValueError, match="block: 'draw' must be an integer tensor, not torch.float32"):
+        rng.block(0, ints, ints.float(), 0)
+    for seed in (ints, ints[0].int()):
+        with pytest.raises(ValueError, match=r"block: 'seed' must be an int or an int64 tensor \[\] on"):
+            rng.block(seed, ints, ints, 0)
 
 
 def test_jax_and_torch_purposes_agree():
@@ -388,6 +500,20 @@ def test_jax_and_torch_purposes_agree():
     for name in ("PURPOSE_SUCCESSOR", "PURPOSE_HER", "PURPOSE_POLICY"):
         assert getattr(jax_rng, name) == getattr(torch_rng, name)
     assert _segments.PURPOSE_POLICY == torch_rng.PURPOSE_POLICY
+
+
+def test_the_seed_of_an_environment_is_a_tensor():
+    torch = pytest.importorskip("torch")
+    from mymyr.rl.torch import BatchedEnv
+
+    env = BatchedEnv(text_task("gripper__prob05"), 3, seed=2**64 - 5)
+    ids, tensor = torch.arange(3), env.seed
+    logits, offsets = torch.linspace(-1, 1, 30), torch.tensor([0, 10, 20, 30])
+    for seed in (2**64 - 5, 0, 77, 2**63):
+        env.set_seed(seed)
+        assert env.seed is tensor and tensor.dtype == torch.int64 and int(tensor) % 2**64 == env.core.seed == seed
+        got, want = (rl.segment_sample(logits, offsets, seed=s, env_ids=ids, draws=ids) for s in (env.seed, seed))
+        assert torch.equal(got, want)
 
 
 def scores_of(succ_hash):
@@ -496,6 +622,67 @@ def test_batches_without_mass_have_zero_gradients(other, name):
     values = np.array([-INF, -INF, -INF, NAN], np.float32)
     got = gradient(other, name, values, offsets, np.ones(4, np.float32))
     np.testing.assert_array_equal(got, np.zeros(4))
+
+
+@pytest.mark.parametrize("dtype", ["bfloat16", "float16"])
+def test_many_half_precision_ties_share_one_gradient(other, dtype):
+    """A segment of the equal scores of a new network, more than a half-precision sum can count."""
+    values, offsets = np.zeros(5000, np.float32), np.array([0, 4000, 4000, 5000], np.int32)
+    if other.name == "jax":
+        jax = other.jax
+        x, o = other.to(values).astype(dtype), other.to(offsets)
+        got = jax.grad(lambda x: rl.segment_max(x, o)[jax.numpy.array([0, 2])].sum())(x)
+    else:
+        x = other.to(values).to(getattr(other.torch, dtype)).requires_grad_()
+        rl.segment_max(x, other.to(offsets))[[0, 2]].sum().backward()
+        got = x.grad.float()
+    assert str(got.dtype).removeprefix("torch.") == (dtype if other.name == "jax" else "float32")
+    got = other.back(got.astype(np.float32) if other.name == "jax" else got)
+    np.testing.assert_allclose(got, np.repeat([1 / 4000, 1 / 1000], [4000, 1000]), rtol=5e-3)
+
+
+@pytest.mark.parametrize("size", [9, 5, 0])
+def test_take_has_no_gradient_for_missing_entries(other, size):
+    """A state without actions adds nothing to the gradient of its neighbours, also through a function whose derivative
+    at the fill is infinite."""
+    offsets, index = np.array([0, 2, 2, 5, 9, 9], np.int32), np.array([1, -1, 2, 3, -1])
+    values, weight = np.arange(1, size + 1, dtype=np.float32), np.arange(1, 6, dtype=np.float32)
+    want = np.zeros(size)
+    for g, i in enumerate(index):
+        if i >= 0 and offsets[g] + i < size:
+            want[offsets[g] + i] = weight[g] / 2 / np.sqrt(values[offsets[g] + i])
+    if other.name == "jax":
+        loss = lambda x: (other.jax.numpy.sqrt(rl.segment_take(x, other.to(offsets), other.to(index)))  # noqa: E731
+                          * other.to(weight)).sum()
+        got = other.jax.grad(loss)(other.to(values))
+    else:
+        x = other.to(values).requires_grad_()
+        (rl.segment_take(x, other.to(offsets), other.to(index)).sqrt() * other.to(weight)).sum().backward()
+        got = x.grad
+    np.testing.assert_allclose(other.back(got), want, rtol=1e-6)
+
+
+@pytest.mark.parametrize("options", [dict(dead_end_terminal=False), dict(autoreset=False)], ids=str)
+def test_states_without_actions_leave_the_loss_of_a_rollout(options):
+    torch = pytest.importorskip("torch")
+    from mymyr.rl.torch import BatchedEnv
+
+    task = text_task("pegsol-08-strips__p22")
+    env, ids = BatchedEnv(task, 8, seed=3, max_steps=60, **options), torch.arange(8)
+    stuck = 0
+    for _ in range(40):
+        rows = rl.expand(task, env.states.clone())
+        logits = torch.arange(len(rows.schema), dtype=torch.float32).remainder(5).requires_grad_()
+        action = rl.segment_sample(logits, rows.offsets, seed=env.seed, env_ids=ids, draws=env.draws)
+        none = rows.offsets.diff() == 0
+        assert torch.equal(action < 0, none)
+        log_p = rl.segment_take(rl.segment_log_softmax(logits, rows.offsets), rows.offsets, action)
+        assert torch.equal(log_p == 0, none | (rows.offsets.diff() == 1))
+        log_p[none].sum().backward()
+        assert not logits.grad.any()
+        assert not env.step(action).invalid.any()  # no move is asked of a state that has one
+        stuck += int(none.sum())
+    assert stuck > 0
 
 
 # ------------------------------------------------------------------------------------------------ advantages
@@ -633,6 +820,19 @@ def test_arguments_are_checked(backend):
         rl.segment_sample(v, o, seed=0, env_ids=ids, draws=v)
     with pytest.raises(TypeError):
         rl.segment_sample(v, o, seed=0.5, env_ids=ids, draws=ids)
+    with pytest.raises(ValueError, match=r"segment_take: 'index' must be int32 / int64 \[2\] or \[2, K\], not int32 "
+                                         r"\[4\]"):
+        rl.segment_take(v, o, ints)
+    with pytest.raises(ValueError, match=r"segment_take: 'index' must be int32 / int64 .*, not float32 \[4\]"):
+        rl.segment_take(v, o, v)
+    with pytest.raises(ValueError, match=r"segment_take: 'offsets' must be int32 / int64 \[G \+ 1\]"):
+        rl.segment_take(v, v, ids)
+    with pytest.raises(ValueError, match=r"segment_take: 'values' must be .* \[T, ...\], not float32 \[\]"):
+        rl.segment_take(backend.to(np.array(1, np.float32)), o, ids)
+    with pytest.raises(TypeError, match="segment_take: fill must be an int, not float"):
+        rl.segment_take(ints, o, ids, fill=0.5)
+    with pytest.raises(TypeError, match="segment_take: fill must be a number, not str"):
+        rl.segment_take(v, o, ids, fill="0")
     with pytest.raises(ValueError, match="popcount: 'x' must be"):
         rl.popcount(v)
     flags = backend.to(np.zeros((2, 2), bool))
@@ -646,6 +846,28 @@ def test_arguments_are_checked(backend):
         rl.gae(matrix, matrix, flags, flags, matrix, gamma=0.9, lam=1.5)
 
 
+def test_arrays_in_the_place_of_python_numbers_are_refused(other):
+    """To read the number of a device array would wait for the device."""
+    v, o, ids = other.to(np.zeros(4, np.float32)), other.to(np.array([0, 1, 4])), other.to(np.arange(2))
+    two, matrix, flags = other.to(np.array(2)), other.to(np.zeros((2, 2), np.float32)), other.to(np.zeros((2, 2), bool))
+    steps = (matrix, matrix, flags, flags, matrix)
+    for name, call in (("k must be an int", lambda: rl.segment_topk(v, o, two)),
+                       ("width must be an int", lambda: rl.segment_pad(o, two)),
+                       ("size must be an int", lambda: rl.segment_pad(o, 2, size=two)),
+                       ("fill must be a number", lambda: rl.segment_take(v, o, ids, fill=two)),
+                       ("gamma must be a number", lambda: rl.gae(*steps, gamma=two, lam=1)),
+                       ("lam must be a number", lambda: rl.gae(*steps, gamma=1, lam=two))):
+        with pytest.raises(TypeError, match=name):
+            call()
+    if other.name == "jax":
+        return
+    for bad in (two.int(), two.double(), two[None]):
+        with pytest.raises(ValueError, match=r"segment_sample: 'seed' must be int64 \[\], not"):
+            rl.segment_sample(v, o, seed=bad, env_ids=ids, draws=ids)
+    with pytest.raises(TypeError, match="segment_sample: seed must be an int, not Tensor"):
+        rl.segment_sample(np.zeros(4, np.float32), np.array([0, 4]), seed=two, env_ids=np.arange(1), draws=np.arange(1))
+
+
 def test_arrays_of_other_frameworks_and_lists_are_refused(other):
     v, o = np.zeros(4, np.float32), np.array([0, 4], np.int32)
     with pytest.raises(TypeError, match="segment_max: 'offsets' must be an array of the framework of 'values'"):
@@ -657,8 +879,16 @@ def test_arrays_of_other_frameworks_and_lists_are_refused(other):
 def test_tensors_on_two_devices_are_refused():
     torch = pytest.importorskip("torch")
     device = gpu_device()
+    from mymyr.rl.torch import rng
+
     with pytest.raises(ValueError, match="segment_max: 'offsets' is on cpu, 'values' on cuda:0"):
         rl.segment_max(torch.zeros(3, device=device), torch.tensor([0, 3]))
+    ids = torch.zeros(1, dtype=torch.int64, device=device)
+    with pytest.raises(ValueError, match="segment_sample: 'seed' is on cpu, 'logits' on cuda:0"):
+        rl.segment_sample(torch.zeros(3, device=device), torch.tensor([0, 3], device=device), seed=torch.tensor(1),
+                          env_ids=ids, draws=ids)
+    with pytest.raises(ValueError, match="block: 'seed' must be an int or an int64 tensor .* on cuda:0, not .* on cpu"):
+        rng.block(torch.tensor(1), ids, ids, 0)
 
 
 @pytest.mark.parametrize("name", ["segment_max", "segment_argmax", "segment_log_softmax"])
@@ -670,12 +900,18 @@ def test_decreasing_offsets_raise_in_numpy(name):
 # ------------------------------------------------------------------------------------------------ compiled and captured
 
 
-def everything(rl_logits, offsets, envs, draws):
+SEED = 2**35 + 1
+
+
+def everything(rl_logits, offsets, envs, draws, seed=SEED):
     """Every helper of a policy step."""
     x = rl_logits
-    slot = rl.segment_sample(x, offsets, seed=2**35 + 1, env_ids=envs, draws=draws)
+    slot = rl.segment_sample(x, offsets, seed=seed, env_ids=envs, draws=draws)
     index, mask, overflow = rl.segment_pad(offsets, 4, size=x.shape[0])
-    return (slot, rl.segment_argmax(x, offsets), *rl.segment_topk(x, offsets, 3), index, mask, overflow,
+    best, order = rl.segment_topk(x, offsets, 3)
+    return (slot, rl.segment_argmax(x, offsets), best, order, index, mask, overflow,
+            rl.segment_take(x, offsets, slot), rl.segment_take(x, offsets, order, fill=-INF),
+            rl.segment_take(x > 0, offsets, slot, fill=1),
             rl.segment_max(x, offsets), rl.segment_logsumexp(x, offsets), rl.segment_log_softmax(x, offsets),
             rl.segment_entropy(x, offsets))
 
@@ -710,7 +946,8 @@ def test_torch_compile_traces_without_graph_breaks(device, dynamic):
 
         def loss(logits, offsets, rewards, values, terminated, truncated, final, words):
             advantages, _ = rl.gae(rewards, values, terminated, truncated, final, gamma=0.9, lam=0.8)
-            chosen = rl.segment_log_softmax(logits, offsets)[offsets[:-1]]
+            log_p = rl.segment_log_softmax(logits, offsets)
+            chosen = rl.segment_take(log_p, offsets, rl.segment_argmax(logits, offsets))
             top, entropy = rl.segment_max(logits, offsets), rl.segment_entropy(logits, offsets)
             return ((chosen.nan_to_num(neginf=0.0) + top.nan_to_num(neginf=0.0) + entropy) * advantages[0]).sum() \
                 + rl.popcount(words).sum()
@@ -723,6 +960,36 @@ def test_torch_compile_traces_without_graph_breaks(device, dynamic):
         compiled.backward()
         torch.testing.assert_close(compiled, eager)
         torch.testing.assert_close(b.grad, a.grad)
+    finally:
+        torch.compiler.reset()
+
+
+@pytest.mark.needs_gil
+@pytest.mark.torch_compile
+@pytest.mark.parametrize("device", ["torch", "cuda"])
+@pytest.mark.parametrize("dynamic", [None, True])
+def test_compiled_helpers_serve_batches_of_any_size(device, dynamic):
+    """The numbers of entries and environments of a batch are dynamic: after two batches nothing compiles again, and the
+    seed of the environments is an input."""
+    backend = Backend(device)
+    torch = backend.torch
+
+    def policy(logits, offsets, envs, draws, seed, rewards, values, terminated, truncated, final):
+        return (*everything(logits, offsets, envs, draws, seed),
+                *rl.gae(rewards, values, terminated, truncated, final, gamma=0.9, lam=0.8))
+
+    try:
+        run = torch.compile(policy, backend="aot_eager", fullgraph=True, dynamic=dynamic)
+        for batch in range(12):  # torch compiles a function for at most 8 shapes
+            segments = 20 + batch
+            logits, offsets = random_batch(batch, minus_inf=0.2, segments=segments, longest=9 + batch)
+            counters = np.arange(segments, dtype=np.int32) * (batch + 1)
+            data = window(6 + batch % 3, segments, seed=batch)
+            inputs = logits, offsets, counters, counters[::-1].copy()
+            tensors = [backend.to(x) for x in (*inputs, np.array(batch), *data)]
+            with torch.compiler.set_stance("default" if batch < 2 else "fail_on_recompile"):
+                got = run(*tensors)
+            same_step(map(backend.back, got), policy(*inputs, batch, *data))
     finally:
         torch.compiler.reset()
 
@@ -748,13 +1015,12 @@ def test_device_helpers_do_not_wait():
     backend = Backend("cuda")
     inputs = [backend.to(x) for x in step_inputs(3)]
     data = [backend.to(x) for x in window(12, 5)]
-    words = torch.arange(100, device=device)
+    words, seed = torch.arange(100, device=device), torch.tensor(SEED, device=device)
 
     def call():
         x = inputs[0].clone().requires_grad_()
-        out = everything(x, *inputs[1:])
-        (out[-1].sum() + torch.where(out[-2] > -INF, out[-2], 0).sum()
-         + torch.where(out[-4] > -INF, out[-4] + out[-3], 0).sum()).backward()
+        out = everything(x, *inputs[1:], seed)
+        sum(torch.where(y.isfinite(), y, 0).sum() for y in out if y.requires_grad).backward()
         return [y.detach() for y in out] + [x.grad, *rl.gae(*data, gamma=0.9, lam=0.8), rl.popcount(words)]
 
     for _ in range(2):  # torch's allocator
@@ -786,7 +1052,7 @@ def test_captured_steps_replay_with_new_contents():
     first, second = step_inputs(4), step_inputs(5)
     size = max(len(first[0]), len(second[0]))
     first, second = (((np.append(x[0], np.full(size - len(x[0]), NAN, np.float32))), *x[1:]) for x in (first, second))
-    live = [backend.to(x) for x in first]
+    live = [backend.to(x) for x in (*first, np.array(SEED))]
     data = [backend.to(x) for x in window(9, 24)]
 
     def step():
@@ -797,12 +1063,12 @@ def test_captured_steps_replay_with_new_contents():
     graph = torch.cuda.CUDAGraph()
     with cuda_graph(graph):
         out = step()
-    for inputs in (second, first, second):
+    for inputs in ((*second, np.array(7)), (*first, np.array(SEED)), (*second, np.array(8))):
         for x, new in zip(live, inputs):
             x.copy_(backend.to(new))
         graph.replay()
         got = [backend.back(x) for x in out]
-        same_step(got[: len(got) - 3], everything(*inputs))
+        same_step(got[: len(got) - 3], everything(*inputs[:-1], int(inputs[-1])))
         eager = [backend.back(x) for x in step()]
         for a, b in zip(got, eager):
             np.testing.assert_array_equal(a, b)
@@ -831,6 +1097,69 @@ def test_a_captured_rollout_draws_with_the_environments_counters():
         rollout.replay()
         states.append(env.states.cpu())
     assert torch.equal(states[0], want[2][3]) and torch.equal(states[1], want[2][7])
+
+
+def test_a_captured_policy_follows_the_seed_of_its_environments():
+    torch = pytest.importorskip("torch")
+    device = gpu_device()
+    from mymyr.rl.torch import BatchedEnv, expand_flat, register
+
+    task = text_task("gripper__prob05")
+    handle = register(task)
+
+    def policy(env, *_):
+        exp = expand_flat(handle, env.states, env.task_ids, 64 * 6, rows=False, hashes=True)
+        ids = torch.arange(6, device=env.device)
+        return rl.segment_sample(scores_of(exp[7]), exp[5], seed=env.seed, env_ids=ids, draws=env.draws)
+
+    env, twin = (BatchedEnv(task, 6, seed=21, max_steps=50, device=d) for d in (device, "cpu"))
+    rollout = env.capture(8, policy)
+    reached = []
+    for seed in (21, 1234, 2**63 + 9):
+        for e in (env, twin):
+            e.reset()
+            e.set_seed(seed)
+        rollout.replay()
+        for _ in range(8):
+            twin.step(policy(twin))
+        assert torch.equal(env.states.cpu(), twin.states)
+        reached.append(twin.states.clone())
+    assert not torch.equal(reached[0], reached[1])
+
+
+def test_a_captured_step_reads_no_entry_past_an_overflowed_expansion():
+    """The offsets of an expansion with more rows than its capacity count the missing ones: the graph sets the status
+    and gives the states whose entries are not there the fill."""
+    torch = pytest.importorskip("torch")
+    device = gpu_device()
+    from mymyr.rl.torch import BatchedEnv, expand_flat, register
+
+    task = text_task("gripper__prob05")
+    handle, ids = register(task), torch.arange(6, device=device)
+    env = BatchedEnv(task, 6, seed=1, device=device)
+    full = expand_flat(handle, env.states, env.task_ids, 64 * 6, rows=False)[5].tolist()
+
+    def step(capacity):
+        exp = expand_flat(handle, env.states, env.task_ids, capacity, rows=False)
+        offsets, logits = exp[5], exp[2].float()
+        action = rl.segment_sample(logits, offsets, seed=env.seed, env_ids=ids, draws=env.draws)
+        taken = rl.segment_take(rl.segment_log_softmax(logits, offsets), offsets, action, fill=1.0)
+        return exp[10], action, taken, *rl.segment_pad(offsets, 8, size=capacity)
+
+    capacity = full[2] + 1
+    graph, stream = torch.cuda.CUDAGraph(), torch.cuda.Stream(device)
+    stream.wait_stream(torch.cuda.current_stream(device))
+    with torch.cuda.stream(stream):  # a capture takes the expansions that its stream has run before
+        step(capacity)
+    with cuda_graph(graph, stream=stream):
+        out = step(capacity)
+    graph.replay()
+    status, action, taken, index, mask, overflow = (x.cpu() for x in out)
+    held = np.diff(np.minimum(full, capacity)).tolist()
+    assert int(status) == 1 and held[-1] == 0 < full[-1] - full[-2]
+    assert (action >= 0).tolist() == (taken <= 0).tolist() == [n > 0 for n in held] and (taken[action < 0] == 1).all()
+    assert mask.sum(1).tolist() == [min(n, 8) for n in held] and int(index.max()) < capacity
+    assert overflow.tolist() == [min(n, 8) < m for n, m in zip(held, np.diff(full))]
 
 
 # ------------------------------------------------------------------------------------------------ JAX transformations
@@ -870,6 +1199,10 @@ def test_jax_keys_and_state_counters_draw_like_a_seed():
                   jnp.asarray(draws.astype(np.int64).view(np.uint32).reshape(-1, 2))):
             got = jax.jit(lambda s, d: rl.segment_sample(v, o, seed=s, env_ids=e.astype(jnp.uint32), draws=d))(seed, d)
             np.testing.assert_array_equal(got, want)
+    want = rl.segment_sample(logits, offsets, seed=-5, env_ids=envs, draws=draws)
+    for seed in (jnp.int32(-5), jnp.int16(-5)):  # and a seed below 0
+        got = jax.jit(lambda s: rl.segment_sample(v, o, seed=s, env_ids=e, draws=jnp.asarray(draws)))(seed)
+        np.testing.assert_array_equal(got, want)
     negative = -draws.astype(np.int64) - 1  # a counter below 0 has the bits of its two's complement
     got = rl.segment_sample(v, o, seed=1, env_ids=e, draws=jnp.asarray(negative.astype(np.int32)))
     np.testing.assert_array_equal(got, rl.segment_sample(logits, offsets, seed=1, env_ids=envs, draws=negative))

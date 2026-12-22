@@ -287,6 +287,9 @@ def test_keys_seed_the_counter_rng():
     assert np.array_equal(np.asarray(rj.key_seed(jax.random.key(7))), [7, 0])
     assert np.array_equal(np.asarray(rj.key_seed(jax.random.PRNGKey(7))), [7, 0])
     assert np.array_equal(np.asarray(rj.key_seed((1 << 40) + 3)), [3, 1 << 8])
+    for seed in (-5, 5, np.uint32(2**32 - 5)):  # the 64 bits of the int, also of a traced one
+        assert np.array_equal(np.asarray(jax.jit(rj.key_seed)(seed)), np.asarray(rj.key_seed(seed)))
+    assert np.array_equal(np.asarray(rj.key_seed(-5)), [2**32 - 5, 2**32 - 1])
     # per-step keys: each step's draws follow its key
     state, _ = env.reset(None, 16)
     k1, k2 = jax.random.key(1), jax.random.key(2)

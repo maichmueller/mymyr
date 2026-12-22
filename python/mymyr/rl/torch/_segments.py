@@ -17,6 +17,7 @@ from .rng import PURPOSE_POLICY, block
 
 _INF = math.inf
 _BITS = {torch.int8: 8, torch.uint8: 8, torch.int16: 16, torch.uint16: 16, torch.int32: 32, torch.uint32: 32}
+_SIGNED = {torch.uint16: torch.int16, torch.uint32: torch.int32, torch.uint64: torch.int64}
 
 
 def _reduce(x: Tensor, how: str, offsets: Tensor) -> Tensor:
@@ -63,9 +64,11 @@ def segment_max(values: Tensor, offsets: Tensor) -> Tensor:
     closed, owner = _segments(x, offsets)
     top = _reduce(x, "max", closed)
     largest = (x == top[owner]) & x.isfinite()
-    count = _reduce(largest.to(x.dtype), "sum", closed).clamp(min=1.0)
-    zeros = torch.where(largest, values - x, 0.0) / count[owner]
-    return (top + _reduce(zeros, "sum", closed))[1:-1]
+    # at least float32: the count of a half-precision sum stops at 256 or 2048
+    values = _single(values)
+    count = _reduce(largest.to(values.dtype), "sum", closed).clamp(min=1.0)
+    zeros = torch.where(largest, values - values.detach(), 0.0) / count[owner]
+    return (top + _reduce(zeros, "sum", closed).to(top.dtype))[1:-1]
 
 
 def segment_logsumexp(values: Tensor, offsets: Tensor) -> Tensor:
@@ -123,15 +126,34 @@ def segment_topk(values: Tensor, offsets: Tensor, k: int) -> tuple[Tensor, Tenso
     return best, torch.where(best > -_INF, slots - starts, -1)
 
 
+def segment_take(values: Tensor, offsets: Tensor, index: Tensor, fill: float) -> Tensor:
+    signed = _SIGNED.get(values.dtype)
+    if signed is not None:  # torch does not index these on CUDA
+        bits = 8 * values.dtype.itemsize
+        fill = fill - ((fill >> (bits - 1)) << bits)  # the signed number of the same bits
+        return segment_take(values.view(signed), offsets, index, fill).view(values.dtype)
+    size = values.shape[0]
+    cut = offsets.to(torch.int64).clamp(0, size)
+    starts, lengths = cut[:-1], cut.diff()
+    if index.ndim == 2:
+        starts, lengths = starts[:, None], lengths[:, None]
+    if size == 0:  # an entry for the filled rows to point at
+        values = torch.cat((values, values.new_zeros((1, *values.shape[1:]))))
+    inside = (index >= 0) & (index < lengths)
+    taken = values[torch.where(inside, starts + index, 0)]
+    return torch.where(inside.reshape(*index.shape, *(1,) * (values.ndim - 1)), taken, values.new_full((), fill))
+
+
 def segment_pad(offsets: Tensor, width: int, size: int | None) -> tuple[Tensor, Tensor, Tensor]:
-    cut = offsets.to(torch.int64) if size is None else offsets.to(torch.int64).clamp(0, size)
+    offsets = offsets.to(torch.int64)
+    cut = offsets if size is None else offsets.clamp(0, size)
     slots = torch.arange(width, device=cut.device)
     lengths = cut.diff()
     mask = slots < lengths[:, None]
-    return torch.where(mask, cut[:-1, None] + slots, 0), mask, lengths > width
+    return torch.where(mask, cut[:-1, None] + slots, 0), mask, offsets.diff() > lengths.clamp(max=width)
 
 
-def segment_sample(logits: Tensor, offsets: Tensor, seed: int, env_ids: Tensor, draws: Tensor) -> Tensor:
+def segment_sample(logits: Tensor, offsets: Tensor, seed: int | Tensor, env_ids: Tensor, draws: Tensor) -> Tensor:
     x = _single(logits.detach())
     closed, owner = _segments(x, offsets)
     distance = _reduce(x, "max", closed)[owner] - x
@@ -157,8 +179,9 @@ def gae(rewards: Tensor, values: Tensor, terminated: Tensor, truncated: Tensor, 
     # of the span takes the place of a loop over the steps
     span = 1
     while span < rewards.shape[0]:
+        if span > 1:
+            carry = carry[: -(span // 2)] * carry[span // 2 :]
         advantages = torch.cat((torch.addcmul(advantages[:-span], carry, advantages[span:]), advantages[-span:]))
-        carry = carry[:-span] * carry[span:]
         span *= 2
     return advantages, advantages + values
 

@@ -12,6 +12,7 @@ waiting for it. :func:`philox` and :func:`successor_indices` compute on the host
 draw on their own device.
 """
 
+import operator
 from typing import Union
 
 import numpy as np
@@ -26,6 +27,7 @@ PURPOSE_HER = 1  # rl::rng::k_her
 PURPOSE_POLICY = 3  # rl::rng::k_policy
 
 _WORD = 0xFFFFFFFF
+_INTEGERS = (torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8, torch.uint16, torch.uint32, torch.uint64)
 
 ArrayLike = Union[torch.Tensor, np.ndarray, int]
 
@@ -48,23 +50,42 @@ def philox(counters: ArrayLike, seed: int) -> torch.Tensor:
     return torch.from_numpy(np.asarray(_rl_torch.philox(c, int(seed))).astype(np.int64))
 
 
-def block(seed: int, env: torch.Tensor, draw: torch.Tensor, purpose: int) -> tuple[torch.Tensor, ...]:
-    """The Philox blocks of (seed; draw, env, purpose) (``rl::rng::block``) for integer tensors ``env`` and ``draw``
-    [n]: four int64 tensors [n] of 32-bit words, on their device and equal to :func:`philox` of the counters (draw low,
-    draw high, env, purpose). It waits for nothing, traces under ``torch.compile`` and captures into CUDA graphs."""
-    env, draw = env.to(torch.int64), draw.to(torch.int64)
-    keys = [seed & _WORD, (seed >> 32) & _WORD]
-    factors = torch.full((2, 1), 0xD2511F53, device=env.device)
-    factors[1] = 0xCD9E8D57
+def _signed(seed: int) -> int:
+    """The int64 with the 64 bits of ``seed``, as a tensor holds a seed."""
+    return ((operator.index(seed) + (1 << 63)) & ((1 << 64) - 1)) - (1 << 63)
+
+
+def block(seed: Union[int, torch.Tensor], env: torch.Tensor, draw: torch.Tensor, purpose: int
+          ) -> tuple[torch.Tensor, ...]:
+    """The Philox blocks of (seed; draw, env, purpose) (``rl::rng::block``) for integer tensors ``env`` and ``draw`` of
+    any shapes that broadcast: four int64 tensors of 32-bit words in the broadcast shape, on their device and equal to
+    :func:`philox` of the counters (draw low, draw high, env, purpose). ``seed`` is an int or a 0-d int64 tensor on the
+    same device (``BatchedEnv.seed``), which a CUDA graph and a compiled function read on every run, while they keep an
+    int as a constant. It waits for nothing, traces under ``torch.compile`` and captures into CUDA graphs."""
+    for name, x in (("env", env), ("draw", draw)):
+        if x.dtype not in _INTEGERS:
+            raise ValueError(f"mymyr: block: '{name}' must be an integer tensor, not {x.dtype}")
+    if not isinstance(seed, torch.Tensor):
+        seed = torch.full((), _signed(seed), dtype=torch.int64, device=env.device)
+    elif seed.dtype != torch.int64 or seed.ndim or seed.device != env.device:
+        raise ValueError(f"mymyr: block: 'seed' must be an int or an int64 tensor [] on {env.device}, not {seed.dtype} "
+                         f"{list(seed.shape)} on {seed.device}")
+    env, draw = torch.broadcast_tensors(env.to(torch.int64), draw.to(torch.int64))
+    lanes = (2, *(1,) * env.ndim)
+
+    def pair(first: int, second: int) -> torch.Tensor:
+        words = torch.full(lanes, first, dtype=torch.int64, device=env.device)
+        words[1] = second
+        return words
+
+    factors = pair(0xD2511F53, 0xCD9E8D57)
+    rounds = torch.arange(10, device=env.device).reshape(10, *(1,) * len(lanes))
+    keys = (torch.stack((seed, seed >> 32)) & _WORD).reshape(lanes) + rounds * pair(0x9E3779B9, 0xBB67AE85)
     # the words that a round multiplies, and the words it passes on: rows (c0, c2) and (c1, c3), low 32 bits
     high, low = torch.stack((draw, env)), torch.stack((draw >> 32, torch.full_like(env, purpose)))
-    for _ in range(10):
+    for key in keys.unbind():
         product = ((high & _WORD) * factors).flip(0)
-        high = (product >> 32) ^ low
-        high[0].bitwise_xor_(keys[0])
-        high[1].bitwise_xor_(keys[1])
-        low = product
-        keys = [(keys[0] + 0x9E3779B9) & _WORD, (keys[1] + 0xBB67AE85) & _WORD]
+        high, low = (product >> 32) ^ low ^ key, product
     words = torch.cat((high, low)) & _WORD
     return words[0], words[2], words[1], words[3]
 

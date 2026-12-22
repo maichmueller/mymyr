@@ -124,9 +124,9 @@ Policy helpers over the ragged action sets of a batch (one flat array of scores 
 encodings give them), for NumPy arrays, torch tensors on any device and JAX arrays: :func:`segment_max`,
 :func:`segment_logsumexp`, :func:`segment_log_softmax`, :func:`segment_entropy`, :func:`segment_argmax`,
 :func:`segment_topk`, :func:`segment_sample` (draws of the counter-based RNG, equal in every framework and on every
-device) and :func:`segment_pad` (a rectangular view). :func:`gae` makes the advantages of a rollout, :func:`popcount`
-counts the bits of state words. On a device none of them waits; they trace under ``torch.compile`` and ``jax.jit`` and
-capture into CUDA graphs.
+device), :func:`segment_take` (the entries that such indices name, for states without one too) and :func:`segment_pad`
+(a rectangular view). :func:`gae` makes the advantages of a rollout, :func:`popcount` counts the bits of state words.
+On a device none of them waits; they trace under ``torch.compile`` and ``jax.jit`` and capture into CUDA graphs.
 
 For custom encoders and environments (see also :mod:`mymyr.encoding`): ``table.atom_metadata()`` (the instances'
 atoms with ``atom_offsets``, table predicate ids), :func:`object_offsets` (PyG ``ptr``), :func:`goal_masks`,
@@ -186,6 +186,7 @@ from mymyr.rl._segments import (
     segment_max,
     segment_pad,
     segment_sample,
+    segment_take,
     segment_topk,
 )
 from mymyr.rl._her_lifted import HerLiftedBatch, her_relabel_lifted
@@ -243,6 +244,7 @@ __all__ = [
     "segment_max",
     "segment_pad",
     "segment_sample",
+    "segment_take",
     "segment_topk",
     "successor_bounds",
     "task_domains",

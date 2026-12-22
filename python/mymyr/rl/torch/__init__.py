@@ -48,9 +48,10 @@ envs).
 
 Random draws (:mod:`mymyr.rl.torch.rng`): Philox-4x32-10 counters (seed, env id, draw counter), so an environment's
 trajectory does not depend on the batch, the thread count, the device or the launch configuration. A policy draws from
-its scores with ``mymyr.rl.segment_sample``, by the same counters under a purpose of their own; the other policy
-helpers of :mod:`mymyr.rl` (``segment_log_softmax``, ``segment_entropy``, ``segment_argmax``, ``segment_pad``, ``gae``,
-...) take tensors on any device too, without waiting for it.
+its scores with ``mymyr.rl.segment_sample``, by the same counters under a purpose of their own and with the
+environments' own key ``BatchedEnv.seed``; the other policy helpers of :mod:`mymyr.rl` (``segment_log_softmax``,
+``segment_take``, ``segment_entropy``, ``segment_argmax``, ``segment_pad``, ``gae``, ...) take tensors on any device
+too, without waiting for it.
 Instance sampling has independent reset counters: ``sampler="auto"`` samples uniformly unless constructor task ids
 pin the assignment; ``sampler=None`` disables it, ``"uniform"`` always samples, and ``rl.InstanceSampler`` accepts
 weights. PlanningEnv reset TensorDicts use ``next_task_id`` for explicit curricula, separate from observation ids.
