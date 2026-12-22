@@ -174,6 +174,7 @@ def test_jax_task_arrays_and_goals(jax, batch):
     task, states, _, _ = batch
     words = task.encode(states, framework="jax")
     assert words.dtype == jnp.uint32 and task.decode(words) == states
+    assert rl.decode(rl.TaskTable([task]), words) == rl.decode(task, words) == states
     d = task.device_arrays(framework="jax")
     ref = task.device_arrays()
     for k, v in ref.items():

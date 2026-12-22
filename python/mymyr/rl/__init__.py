@@ -334,18 +334,18 @@ def decode(table: TableLike, rows: Any, task_ids: Optional[Any] = None) -> list:
     one) in the table's layout, ``[W + NN]``: W atom words (at least the instance's) and the table's ``NN =
     table.numeric_words`` numeric words, of which an instance uses its first ``task.numeric_words``. ``Task.decode``
     reads a task's own rows (its numeric words last), so a row of a numeric table whose instances have different
-    numeric word counts decodes here. ``rows``: a NumPy-convertible uint64 (or int64) array [N, W + NN]; a Task or
-    TaskHandle decodes its own rows."""
+    numeric word counts decodes here. ``rows``: an array in host memory (NumPy, torch or JAX) of 64-bit words
+    [N, W + NN] or, as JAX holds them, 32-bit halves [N, 2 (W + NN)]; a Task or TaskHandle decodes its own rows."""
     if isinstance(table, (Task, TaskHandle)):
         return (table.task if isinstance(table, TaskHandle) else table).decode(rows)
     if not isinstance(table, (TaskSuite, TaskTable)):
         raise TypeError(f"mymyr: expected a TaskSuite, a TaskTable or a Task, not {type(table).__name__}")
     _require_memory(rows, "rows")
     words = np.asarray(rows)
-    if words.dtype == np.int64:
-        words = words.view(np.uint64)
-    if words.ndim != 2 or words.dtype != np.uint64:
-        raise ValueError("mymyr: rows must be a uint64 (or int64) array [N, W + NN]")
+    halves = words.dtype in (np.uint32, np.int32)
+    if words.ndim != 2 or not (halves or words.dtype in (np.uint64, np.int64)) or (halves and words.shape[1] % 2):
+        raise ValueError("mymyr: rows must hold 64-bit words [N, W + NN] or 32-bit halves [N, 2 (W + NN)]")
+    words = np.ascontiguousarray(words).view(np.uint64)
     if task_ids is None:
         if len(table) != 1:
             raise ValueError("mymyr: task_ids are needed for a table of several instances")
