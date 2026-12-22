@@ -284,12 +284,11 @@ def test_maps_take_transposed_arguments(dev):
     host = encoder.encode(rows, actions=expansion)
     batch = encoder.encode(rows if dev == "cpu" else to_device(torch, rows, device), actions=True, drop_noops=True,
                            framework="torch")
-    kept = rl.expand(task, rows, drop_noops=True, framework="torch") if dev == "cpu" else batch.action_rows
     asked = questions(Loops(host))
     entities = encoding.action_entities_of(host, asked)
     calls = [(encoding.action_of_target, asked), (encoding.target_of_action, asked),
              (encoding.action_entities_of, asked), (encoding.action_indices, entities),
-             (lambda b, e: encoding.action_rows(b, expansion if b is host else kept, e), entities)]
+             (lambda b, e: encoding.action_rows(b, expansion if b is host else None, e), entities)]
     warned = torch.is_warn_always_enabled()
     torch.set_warn_always(True)  # torch gives most warnings once in a process
     try:
@@ -365,8 +364,9 @@ def test_maps_check_their_arguments():
     with pytest.raises(ValueError, match="outside the batch"):
         encoding.action_indices(batch, [-2])
     np.testing.assert_array_equal(encoding.action_indices(batch, [[-1, -1]]), [[-1, -1]])
+    given = encoding.FlatRelationEncoder(task, target_sources=("action",)).encode(rows, actions=rl.expand(task, rows))
     with pytest.raises(ValueError, match="the batch keeps no expansion rows"):
-        encoding.action_rows(batch)
+        encoding.action_rows(given)
 
 
 def test_action_rows_name_the_row_of_every_target():

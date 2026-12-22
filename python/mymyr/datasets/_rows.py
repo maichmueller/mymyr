@@ -14,8 +14,7 @@ if TYPE_CHECKING:
     from mymyr._typing import SupportsDLPack
     from mymyr.datasets._plans import PlanRows
     from mymyr.encoding import DeviceFlatBatch, FlatBatch, SuiteBatch, SuiteEncoder
-    from mymyr.rl import Expansion, ThreadPool
-    from mymyr.rl.torch import ActionRows
+    from mymyr.rl import ActionRows, Expansion, ThreadPool
 
 __all__ = ["EncodedRows", "EncodingCollate", "StateRow", "StateRows"]
 
@@ -42,8 +41,9 @@ class EncodedRows:
     - ``task_ids``: int32 ``[N]``, the rows' instances;
     - ``labels``: the stacked labels, name to array ``[N, ...]``;
     - ``actions``: the expansion the action relations were encoded from (``None`` without ``actions=True``): the
-      ``rl.Expansion`` of rows in host memory, the labels ``mymyr.rl.torch.ActionRows`` of CUDA rows (also
-      ``graphs.action_rows``); for a ``SuiteEncoder`` the expansions are in ``graphs.expansions``.
+      ``rl.Expansion`` of rows in host memory, with their successors, or the labels ``mymyr.rl.ActionRows`` of CUDA
+      rows; ``graphs.action_rows`` has the labels of either. For a ``SuiteEncoder`` the expansions are in
+      ``graphs.expansions``.
     """
 
     graphs: FlatBatch | DeviceFlatBatch | SuiteBatch
@@ -419,7 +419,7 @@ class EncodingCollate:
                 return EncodedRows(graphs, task_ids, labels, graphs.action_rows)
             expansion = rl.expand(encoder.table, rows, task_ids, **options)
             return EncodedRows(encoder.encode(rows, task_ids, actions=expansion, **inputs), task_ids, labels, expansion)
-        # a host batch does not keep its expansion: expanded here and bounded as encode(actions=True) bounds it
+        # expanded here, for the item's successor rows, and bounded as encode(actions=True) bounds it
         expansion = rl.expand(encoder.table, rows, task_ids, threads=self.threads, pool=self.pool, **options)
         successors = None
         if relational and capacities is not None:

@@ -29,7 +29,7 @@ if TYPE_CHECKING:
     from mymyr._typing import DeviceActionRows, SupportsDLPack
     from mymyr.encoding import DeviceFlatBatch
     from mymyr.encoding.jax import JaxFlatBatch
-    from mymyr.rl import Expansion
+    from mymyr.rl import ActionRows, Expansion
     from mymyr.rl.torch import SuiteObservation
 
 __all__ = ["action_entities", "action_entities_of", "action_indices", "action_of_target", "action_rows",
@@ -445,9 +445,10 @@ def _rows_of_domain(batch: Any, actions: Any) -> Any:
 
 
 def action_rows(batch: FlatBatch | DeviceFlatBatch | JaxFlatBatch | SuiteBatch | SuiteObservation,
-                actions: Expansion | DeviceActionRows | None = None, entities: SupportsDLPack | None = None) -> Any:
+                actions: Expansion | ActionRows | DeviceActionRows | None = None,
+                entities: SupportsDLPack | None = None) -> Any:
     """The row of ``actions`` of each target slot, int64 ``[targets]``: ``actions`` is the expansion the batch was
-    encoded with (None: the ``action_rows`` that ``encode(actions=True)`` left on a device batch), so
+    encoded with (None: ``batch.action_rows``, which ``encode(actions=True)`` leaves on the batch), so
     ``actions.schema[row]`` and ``actions.binding[row]`` are the label of the slot's action, ``actions.succ_hash[row]``
     its successor's hash and ``actions.succ[row]`` the successor, where the expansion has them. -1 for the targets that
     are not actions and past the live targets.
@@ -474,8 +475,8 @@ def action_rows(batch: FlatBatch | DeviceFlatBatch | JaxFlatBatch | SuiteBatch |
     if actions is None:
         actions = getattr(batch, "action_rows", None)
         if actions is None:
-            raise _error("the batch keeps no expansion rows (encode(actions=True) keeps them with a device batch): "
-                         "pass the expansion it was encoded with")
+            raise _error("the batch keeps no expansion rows (encode(actions=True) keeps them): pass the expansion it was "
+                         "encoded with")
     offsets = _array(batch, "entity_offsets")
     starts = _given(offsets, actions.offsets, "actions.offsets")
     if starts.shape[0] < offsets.shape[0]:

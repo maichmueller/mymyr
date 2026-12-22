@@ -45,7 +45,7 @@ def _exercise_ops(task_path, traced=None):
     if torch.cuda.is_available() and hasattr(mymyr._core, "_cuda"):
         torch.cuda.set_per_process_memory_fraction(4 * 1024**3 / torch.cuda.get_device_properties(0).total_memory, 0)
         devices.append("cuda:0")
-    cuda_only = {"bounded_actions", "encode_flat", "literal_slots", "literal_masks"}
+    cuda_only = {"encode_flat", "literal_slots", "literal_masks"}
     try:
         for device in devices:
             if device != "cpu":

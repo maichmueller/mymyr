@@ -13,44 +13,9 @@ from mymyr._core import _rl
 from mymyr._core._encoding import FlatRelationEncoder
 from mymyr._waits import host_wait
 from mymyr.encoding import _device
+from mymyr.rl._actions import ActionRows
 
 __all__ = ["ActionRows", "SuiteObservation"]
-
-
-class ActionRows(NamedTuple):
-    """The expansion rows that the action entities of an encoded observation (``Observation.actions``,
-    ``StepResult.actions``) or of a device batch of ``encode(actions=True)`` (``batch.action_rows``) stand for: the
-    successors of the N states, as ``mymyr.rl.expand`` lists them with the environment's (or the call's)
-    ``witness_pruning``, labels only.
-
-    The successors of state ``i`` are the rows ``[offsets[i], offsets[i + 1])``; ``mymyr.encoding.action_rows(obs,
-    actions, entities)`` gives the row of an action entity. ``succ_hash[row]`` is the hash of the successor the action
-    reaches (``State.hash()``, an int64 bit pattern as ``mymyr.hash_rows`` gives it), ``noop[row]`` whether that
-    successor equals its state; an environment gives both, ``encode(actions=True)`` leaves out what it did not compute
-    (None). With ``obs_drop_noops`` the no-op rows are dropped (unless every successor of the state is
-    one) and ``index[row]`` is the row's position in the environment's full successor order, the action it
-    takes (None without the drop: the position is ``row - offsets[parent[row]]``).
-
-    ``offsets`` has N + 1 entries (N the environments; over a suite the entries past a domain batch's graphs repeat
-    its total), on the CPU and on a device alike. With ``obs_capacities`` the row arrays have, on the CPU and on a
-    device alike, the rows that the entity capacity's action entities can stand for (``entities`` times the largest
-    number of schemas that share an action relation), every array zero past ``offsets[-1]``; ``status`` bit 0 reports
-    more kept rows than that or more successors before the drop than ``obs_capacities['successors']`` (default: the
-    same rows), bit 1 an invalid row (a device's; the CPU raises), and the batch's overflow flags report them too. A
-    batch whose expansion overflowed is all zero and so are its sizes (the encoding did not run); the rows and
-    ``offsets`` are then unspecified (``offsets[-1]`` is at least the kept rows). Without capacities the arrays have
-    exactly the rows and ``status`` is 0. Over a suite of several domains ``actions`` is a tuple of these, one per
-    domain batch.
-    """
-
-    parent: Tensor  # int32 [M]: the observed state (row of the observation) of each successor
-    schema: Tensor  # int32 [M]
-    binding: Tensor  # int32 [M, label_width]: the action's objects (-1 padding)
-    offsets: Tensor  # int32 [N + 1]
-    succ_hash: Optional[Tensor]  # int64 [M]
-    noop: Optional[Tensor]  # bool [M]
-    index: Optional[Tensor]  # int32 [M] when no-op rows were dropped, else None
-    status: Tensor  # int32 [1]
 
 
 def _tensor(value: Any, device: torch.device) -> Tensor:
@@ -374,7 +339,7 @@ class Observer:
     def _encode_call(self, k: int, states: Tensor, task_ids: Tensor, goals: Optional[tuple],
                      inputs: Optional[dict], live: Optional[Tensor] = None) -> tuple[Any, Any]:
         """The encoding of a definition's rows through ``mymyr::encode_flat_v2``: the rows, their goals, the bounded
-        expansion of their actions on a device (``obs_actions``) and the providers' arrays ``inputs`` ({input name:
+        expansion of their actions (``obs_actions``) and the providers' arrays ``inputs`` ({input name:
         arrays}) as the call's operands, placed without a native call (so that it traces), ``live`` the live rows."""
         from mymyr.encoding import _call
 
@@ -385,9 +350,6 @@ class Observer:
             actions = self._expand(k, states, task_ids, self.capacities[k], live=live)
             rows = _action_rows(actions, self.device, self.drop_noops)
         elif self.actions:
-            if self.device.type != "cuda":
-                raise ValueError("mymyr: obs_actions with a relation definition is encoded on a device, or eagerly on "
-                                 "the CPU")
             out = _ops.bounded_actions(self._call_handles[k], states, task_ids, self._call_capacities[k][0],
                                        self.successors[k], self.drop_noops, self.witness)
             labels, binding, offsets, succ_hash, noop, status = out

@@ -1,0 +1,427 @@
+"""The rows of an expansion beside the batch that encodes them: ``batch.action_rows`` of host batches, the bounded
+expansion and the definition calls of torch on CPU tensors, and the device ring that holds subgoal layers and expansion
+rows with its states.
+
+    env CUDA_VISIBLE_DEVICES=0 .venv-rl/bin/python -m pytest tests/python/test_encoding_action_rows.py
+"""
+
+import numpy as np
+import pytest
+
+import mymyr
+from mymyr import encoding, rl
+from mymyr.encoding import _call
+from conftest import cuda_graph, no_host_waits, text_task, walk
+from test_encoding_action_maps import (capacities, gpu, idle_task, rows_of, same_batch, suite_case, task_of,
+                                       to_device)
+
+OPTIONS = [{}, {"drop_noops": True}, {"witness_pruning": True}]
+LABELS = ("parent", "schema", "binding", "offsets", "noop", "index")
+
+
+def halves(x):
+    """uint64 words as uint32 halves."""
+    return np.ascontiguousarray(x).view(np.uint32)
+
+
+def same_rows(rows, want, drop, extent=None):
+    """The labels ``rows`` are those of the host expansion ``want``, in arrays of ``extent`` rows, zero past its own."""
+    assert isinstance(rows, rl.ActionRows)
+    total = int(want.total)
+    for name in LABELS:
+        got = getattr(rows, name)
+        if name in ("noop", "index") and not drop:
+            assert got is None, name
+            continue
+        got, expected = np.asarray(got), np.asarray(getattr(want, name))
+        assert got.dtype == expected.dtype, name
+        if name == "offsets":
+            np.testing.assert_array_equal(got, expected)
+            continue
+        assert len(got) == (total if extent is None else extent), name
+        np.testing.assert_array_equal(got[:total], expected, err_msg=name)
+        assert not got[total:].any(), name
+    assert np.asarray(rows.status).tolist() == [0] and np.asarray(rows.status).dtype == np.int32
+
+
+# ------------------------------------------------------------------------------------------------ host batches
+
+
+@pytest.mark.parametrize("options", OPTIONS, ids=lambda o: "_".join(o) or "all")
+@pytest.mark.parametrize("name", ["gripper", "split", "floortile"])
+def test_a_host_batch_keeps_the_labels_of_its_expansion(name, options):
+    from mymyr.encoding._device_actions import action_capacity
+
+    task = idle_task() if name == "floortile" else task_of(name)
+    rows = rows_of(task, steps=6)
+    encoder = encoding.FlatRelationEncoder(task, target_sources=("goal", "action"))
+    want, drop = rl.expand(task, rows, **options), "drop_noops" in options
+    exact = encoder.encode(rows, actions=True, **options)
+    same_rows(exact.action_rows, want, drop)
+    caps = capacities(exact)
+    bounded = encoder.encode(rows, actions=True, capacities=dict(caps, successors=int(want.generated)), **options)
+    same_rows(bounded.action_rows, want, drop, action_capacity(encoder, caps["entities"]))
+    # the maps take them without an argument
+    found = encoding.action_rows(exact, want)
+    for batch in (exact, bounded):
+        np.testing.assert_array_equal(encoding.action_rows(batch)[: len(found)], found)
+        assert (encoding.action_rows(batch)[len(found):] == -1).all()
+        entities = encoding.action_entities(batch)
+        np.testing.assert_array_equal(encoding.action_rows(batch, entities=entities),
+                                      encoding.action_rows(batch, want, entities))
+
+
+@pytest.mark.parametrize("framework", ["torch", "jax", "dlpack"])
+def test_the_labels_of_a_host_batch_are_in_its_framework(framework):
+    if framework != "dlpack":
+        pytest.importorskip(framework)
+    task = task_of("gripper")
+    rows = rows_of(task)
+    encoder = encoding.FlatRelationEncoder(task, target_sources=("action",))
+    want = rl.expand(task, rows, drop_noops=True)
+    module = {"torch": "torch", "jax": "jax", "dlpack": "numpy"}[framework]
+    given = [rows, pytest.importorskip("torch").from_numpy(rows.view(np.int64).copy())] if framework == "torch" else [rows]
+    for states in given:
+        batch = encoder.encode(states, actions=True, drop_noops=True, framework=framework)
+        same_rows(batch.action_rows, want, True)
+        assert {type(x).__module__.split(".")[0].removesuffix("lib")
+                for x in batch.action_rows if x is not None} == {module}
+        np.testing.assert_array_equal(np.asarray(encoding.action_rows(batch)),
+                                      encoding.action_rows(encoder.encode(rows, actions=want), want))
+
+
+def test_only_a_batch_that_expanded_its_rows_keeps_them():
+    task = task_of("gripper")
+    rows = rows_of(task)
+    encoder = encoding.FlatRelationEncoder(task, target_sources=("action",))
+    expansion = rl.expand(task, rows)
+    caps = capacities(encoder.encode(rows, actions=True))
+    given = encoder.encode(rows, actions=expansion, capacities=caps)
+    assert given.action_rows is None and encoder.encode(rows).action_rows is None
+    with pytest.raises(ValueError, match="the batch keeps no expansion rows"):
+        encoding.action_rows(given)
+    with pytest.raises(AttributeError):
+        given.action_rows = expansion
+    # the memory of a batch that is written again is not the one of its rows any more
+    batch = encoder.encode(rows, actions=True, capacities=caps)
+    kept = batch.action_rows
+    again = encoder.encode(rows, actions=expansion, capacities=caps, into=batch)
+    assert again is batch and batch.action_rows is None
+    same_rows(kept, expansion, False, len(kept.parent))
+
+
+def test_the_labels_of_an_overflowed_host_batch_tell_it():
+    task = task_of("gripper")
+    rows = rows_of(task)
+    encoder = encoding.FlatRelationEncoder(task, target_sources=("action",))
+    exact = encoder.encode(rows, actions=True)
+    total = int(exact.action_rows.offsets[-1])
+    for short in (dict(successors=total - 1), dict(entities=total - 1)):
+        batch = encoder.encode(rows, actions=True, capacities={**capacities(exact), **short})
+        assert batch.sizes["capacity_overflow"] and batch.action_rows.status.tolist() == [1]
+        assert batch.action_rows.offsets[-1] == total
+        assert (encoding.action_rows(batch) == -1).all()
+
+
+@pytest.mark.parametrize("bounded", [False, True])
+def test_the_batches_of_a_host_suite_keep_their_labels(bounded):
+    suite, rows, ids = suite_case()
+    encoder = encoding.SuiteEncoder(suite, target_sources=("goal", "action"))
+    exact = encoder.encode(rows, ids, actions=True, drop_noops=True)
+    caps = {d: dict(graphs=len(ids), entities=1 << 11, args=1 << 13, targets=1 << 11) for d in range(4)}
+    result = encoder.encode(rows, ids, actions=True, drop_noops=True, capacities=caps) if bounded else exact
+    for d in exact:
+        want = exact.expansions[d]
+        same_rows(result[d].action_rows, want, True, len(result[d].action_rows.parent) if bounded else None)
+        np.testing.assert_array_equal(encoding.action_rows(result)[d][: len(exact[d].target_entity)],
+                                      encoding.action_rows(exact[d], want))
+
+
+# ------------------------------------------------------------------------------------------------ torch on the CPU
+
+
+def definition(source, layout="graph"):
+    """An encoder of a definition whose catalog is a preset and the atoms that a row's previous state had too, and the
+    handle of its input."""
+    spec = encoding.EncodingSpec.preset(target_sources=("action",))
+    previous = spec.input.state_words("previous")
+    fluent = spec.each_domain_predicate(static=False, derived=False)
+    kept = spec.state.facts(fluent) & previous.facts(fluent)
+    spec.relation("kept_" + fluent.name, each=kept, slots=kept.objects)
+    return encoding.FlatRelationEncoder(source, spec=spec, layout=layout), previous
+
+
+def tensors_of(torch, slots):
+    def tensor(a):
+        a = np.ascontiguousarray(a)
+        return torch.from_numpy((a.view(np.int64) if a.dtype == np.uint64 else a).copy())
+
+    return [None if s is None else s if isinstance(s, torch.Tensor) else tensor(s) for s in slots]
+
+
+@pytest.mark.parametrize("layout", ["graph", "relation"])
+@pytest.mark.parametrize("drop", [False, True])
+@pytest.mark.parametrize("name", ["gripper", "split", "floortile"])
+def test_the_torch_call_of_a_definition_takes_expansion_rows_on_the_cpu(name, drop, layout):
+    torch = pytest.importorskip("torch")
+    rt = pytest.importorskip("mymyr.rl.torch")
+    task = idle_task() if name == "floortile" else task_of(name)
+    rows = rows_of(task, steps=6)
+    previous = np.roll(rows, 1, axis=0)
+    encoder, _ = definition(task, layout)
+    exact = encoder.encode(rows, actions=True, drop_noops=drop, inputs={"previous": previous})
+    total = int(rl.expand(task, rows).total)
+    caps = {**capacities(exact), "successors": total}
+    size = [caps["entities"], caps["args"], caps["targets"], 0]
+    handle = rt.register(encoder)
+    states = torch.from_numpy(rows.view(np.int64).copy())
+    try:
+        out = torch.ops.mymyr.bounded_actions(handle, states, None, caps["entities"], total, drop)
+        labels, binding, offsets, _, _, status = out
+        actions = rl.ActionRows(labels[0], labels[1], binding, offsets, None, None, labels[2] if drop else None, status)
+        slots = tensors_of(torch, _call.operands(encoder, rows, None, actions=actions, inputs={"previous": previous}))
+        batch = encoding.DeviceFlatBatch.from_call(encoder, rt.encode_flat_v2(handle, slots, size), size[0])
+        want = encoder.encode(rows, actions=True, drop_noops=drop, inputs={"previous": previous}, capacities=caps)
+        got = batch.as_dict("numpy")
+        for key, value in want.as_dict("numpy").items():
+            if isinstance(value, np.ndarray) and key != "sizes":
+                np.testing.assert_array_equal(got[key], value, err_msg=key)
+        assert batch.sizes == want.sizes and not batch.sizes["overflow"]
+        np.testing.assert_array_equal(encoding.action_rows(batch, actions).numpy(), encoding.action_rows(want))
+        # an expansion that reports an overflow or an invalid row, and offsets that are no ranges
+        k = encoder.signature["operands"].index(next(o for o in encoder.signature["operands"]
+                                                     if o["name"] == "action_status"))
+        for word, flag in ((1, "capacity_overflow"), (2, "invalid_input"), (3, "capacity_overflow")):
+            flagged = [*slots]
+            flagged[k] = torch.tensor([word], dtype=torch.int32)
+            batch = encoding.DeviceFlatBatch.from_call(encoder, rt.encode_flat_v2(handle, flagged, size), size[0])
+            assert batch.sizes[flag] and not batch.entity_offsets.any()
+    finally:
+        rt.unregister(handle)
+
+
+@pytest.mark.parametrize("drop", [False, True])
+@pytest.mark.parametrize("name", ["gripper", "floortile"])
+def test_bounded_actions_on_cpu_tensors_equal_the_expansion(name, drop):
+    torch = pytest.importorskip("torch")
+    rt = pytest.importorskip("mymyr.rl.torch")
+    task = idle_task() if name == "floortile" else task_of(name)
+    rows = rows_of(task, steps=6)
+    encoder = encoding.FlatRelationEncoder(task, target_sources=("action",))
+    want = rl.expand(task, rows, hashes=True, noops=True, drop_noops=drop)
+    total, generated = int(want.total), int(want.generated)
+    handle = rt.register(encoder)
+    states = torch.from_numpy(rows.view(np.int64).copy())
+    try:
+        for entities, successors, complete in ((total, generated, True), (total + 9, generated, True),
+                                               (total - 1, generated, False), (total + 9, generated - 1, False)):
+            labels, binding, offsets, succ_hash, noop, status = torch.ops.mymyr.bounded_actions(
+                handle, states, None, entities, successors, drop)
+            assert status.tolist() == [0 if complete else 1]
+            assert labels.shape == (3 if drop else 2, entities) and offsets.shape == (len(rows) + 1,)
+            assert int(offsets[-1]) == total
+            if not complete:
+                continue
+            same_rows(rl.ActionRows(labels[0], labels[1], binding, offsets, None, noop if drop else None,
+                                    labels[2] if drop else None, status), want, drop, entities)
+            np.testing.assert_array_equal(succ_hash[:total].numpy().view(np.uint64), want.succ_hash)
+            np.testing.assert_array_equal(noop[:total].numpy(), want.noop)
+        invalid = states.clone()
+        invalid[1, -1] |= torch.iinfo(torch.int64).min  # an atom past the instance's own
+        if task.num_atoms % 64:
+            out = torch.ops.mymyr.bounded_actions(handle, invalid, None, total, None, drop)
+            assert out[-1].tolist() == [2] and not out[0].any()
+    finally:
+        rt.unregister(handle)
+
+
+@pytest.mark.needs_gil
+@pytest.mark.torch_compile
+@pytest.mark.parametrize("drop", [False, True])
+@pytest.mark.parametrize("dev", ["cpu", "cuda"])
+def test_a_compiled_observation_of_a_definition_holds_its_actions(dev, drop):
+    """With a definition the observation of a compiled step goes through ``bounded_actions`` and ``encode_flat_v2`` on
+    either device, and equals the eager one and the host's encoding."""
+    torch = pytest.importorskip("torch")
+    rt = pytest.importorskip("mymyr.rl.torch")
+    device = torch.device("cpu") if dev == "cpu" else gpu()[1]
+    task = idle_task()
+    encoder, handle = definition(task)
+    caps = dict(graphs=5, entities=1 << 11, args=1 << 13, targets=1 << 11)
+    envs = [rt.BatchedEnv(task, 5, device=device, seed=4, max_steps=5, observation=encoder, obs_actions=True,
+                          obs_drop_noops=drop, obs_capacities=caps, obs_inputs={handle: rl.PreviousObservation()})
+            for _ in range(2)]
+    torch._dynamo.reset()
+    try:
+        compiled = torch.compile(lambda: envs[0].step(final=False), fullgraph=True, backend="aot_eager")
+        for _ in range(4):
+            got, eager = compiled(), envs[1].step(final=False)
+            rows = got.states.cpu().numpy().view(np.uint64).copy()
+            want = encoder.encode(rows, actions=True, drop_noops=drop, capacities=caps,
+                                  inputs={"previous": got.inputs["previous"].cpu().numpy().view(np.uint64).copy()})
+            for step in (got, eager):
+                same_batch(step.obs, want)
+                same_rows(rl.ActionRows(*(None if x is None else x.cpu() for x in step.actions))._replace(
+                    noop=step.actions.noop.cpu() if drop else None),
+                    rl.expand(task, rows, drop_noops=drop), drop, len(step.actions.parent))
+    finally:
+        for env in envs:
+            env.close()
+        torch._dynamo.reset()
+
+
+# ------------------------------------------------------------------------------------------------ the device ring
+
+
+def layers_of(masks, change):
+    """The LayerMasks of ``change`` of every array of ``masks``."""
+    arrays = [None if x is None else change(x)
+              for x in (masks.pos, masks.neg, masks.derived_pos, masks.derived_neg, masks.constants)]
+    return encoding.LayerMasks(*arrays[:4], masks.unsatisfiable, constants=arrays[4])
+
+
+class Ring:
+    """States with two subgoal layers and goals, in host memory and on the device, and the encoder of them and of their
+    actions."""
+
+    def __init__(self, torch, device, name="gripper", layout="graph", **options):
+        self.torch, self.device = torch, device
+        self.task = idle_task() if name == "floortile" else task_of(name)
+        self.rows = rows_of(self.task, steps=8)
+        self.encoder = encoding.FlatRelationEncoder(
+            self.task, layout=layout, max_goal_level=2, target_sources=("goal", "subgoal", "action"), **options)
+        states = walk(self.task, steps=8, walks=1, seed=3)
+        layers = [[[str(a) for a in list(states[(i + k) % len(states)].atoms())[:3]] for k in range(1 + i % 2)]
+                  for i in range(len(self.rows))]
+        self.layers = encoding.subgoal_masks(self.encoder, layers, fixed="encode")
+        self.device_rows = to_device(torch, self.rows, device)
+
+    def masks(self, part=slice(None)):
+        """The layers of some rows on the device."""
+        return layers_of(self.layers, lambda x: to_device(self.torch, x[part], self.device))
+
+    def expansion(self, part=slice(None), **options):
+        return rl.expand(self.task, self.device_rows[part], framework="torch", **options)
+
+    def capacities(self, batch, graphs):
+        return {**capacities(batch), "graphs": graphs}
+
+
+@pytest.mark.parametrize("layout", ["graph", "relation"])
+@pytest.mark.parametrize("options", [{}, {"drop_noops": True}], ids=["all", "drop_noops"])
+@pytest.mark.parametrize("name", ["gripper", "split", "floortile"])
+def test_the_device_ring_holds_subgoal_layers_and_expansion_rows(name, options, layout):
+    torch, device = gpu()
+    case = Ring(torch, device, name, layout)
+    n, encoder = len(case.rows), case.encoder
+    want = encoder.encode(case.rows, actions=rl.expand(case.task, case.rows, **options), subgoals=case.layers)
+    total = int(rl.expand(case.task, case.rows, **options).total)
+    ring = encoder.device_stream(n + 2, subgoals=True, actions=total,
+                                 constant_literals=0 if case.layers.constants is None else case.layers.constants.shape[1])
+    caps = case.capacities(want, n + 2)
+    inputs = [(case.device_rows[part], case.masks(part), case.expansion(part, **options))
+              for part in (slice(0, 1), slice(1, 4), slice(4, n))]
+    for _ in range(4):  # the head moves on by n rows a pass and wraps around the ring
+        with no_host_waits():
+            for states, layers, actions in inputs:
+                ring.append(states, subgoals=layers, actions=actions)
+            batch = ring.flush(capacities=caps)
+        same_batch(batch, want)
+        assert len(ring) == 0 and int(ring.device_overflow) == 0
+    # the labels of a bounded observation, with a status, are an expansion as well
+    direct = encoder.encode(case.device_rows, actions=True, capacities=dict(caps, graphs=n, successors=1 << 12),
+                            **options)
+    ring.append(case.device_rows, subgoals=case.masks(), actions=direct.action_rows)
+    same_batch(ring.flush(capacities=caps), want)
+    # rows without layers have empty ones
+    ring.append(case.device_rows, actions=direct.action_rows)
+    same_batch(ring.flush(capacities=caps), encoder.encode(case.rows, actions=True, **options))
+
+
+def test_a_captured_ring_replays_layers_and_actions():
+    torch, device = gpu()
+    case = Ring(torch, device)
+    n, encoder = len(case.rows), case.encoder
+    want = encoder.encode(case.rows, actions=True, subgoals=case.layers)
+    flipped = encoder.encode(case.rows[::-1].copy(), actions=True,
+                             subgoals=layers_of(case.layers, lambda x: np.ascontiguousarray(x[::-1])))
+    caps = {**case.capacities(want, n), "successors": 1 << 11}
+    caps = {k: v if k in ("graphs", "successors") else 2 * v for k, v in caps.items()}
+    flush = {k: v for k, v in caps.items() if k != "successors"}
+    rows, layers = case.device_rows.clone(), case.masks()
+    stream = torch.cuda.Stream()
+
+    def step():
+        batch = encoder.encode(rows, actions=True, capacities=caps)
+        ring.append(rows, subgoals=layers, actions=batch.action_rows)
+        return ring.flush(capacities=flush)
+
+    with torch.cuda.stream(stream):
+        stream.wait_stream(torch.cuda.default_stream())
+        ring = encoder.device_stream(n, subgoals=True, actions=1 << 11)
+        same_batch(step(), want)
+        graph = torch.cuda.CUDAGraph()
+        with cuda_graph(graph, stream=stream):
+            captured = step()
+        for flip, wanted in ((False, want), (True, flipped), (False, want)):
+            rows.copy_(case.device_rows.flip(0) if flip else case.device_rows)
+            for x, y in zip(layers[:2], case.masks()[:2]):
+                x.copy_(y.flip(0) if flip else y)
+            graph.replay()
+            same_batch(captured, wanted)
+    stream.synchronize()
+
+
+def test_the_device_ring_reports_expansion_rows_it_cannot_hold():
+    torch, device = gpu()
+    case = Ring(torch, device)
+    n, encoder = len(case.rows), case.encoder
+    want = encoder.encode(case.rows, actions=True)
+    caps, total = case.capacities(want, n), int(rl.expand(case.task, case.rows).total)
+    first, rest = slice(0, 3), slice(3, n)
+    ring = encoder.device_stream(n, actions=total - 1)
+    ring.append(case.device_rows[first], actions=case.expansion(first))
+    ring.append(case.device_rows[rest], actions=case.expansion(rest))  # one row too many: the append is dropped
+    assert int(ring.device_overflow) == 1 and len(ring) == 3
+    assert ring.flush(capacities=caps).sizes["capacity_overflow"]
+    ring.clear()
+    ring.append(case.device_rows[first], actions=case.expansion(first))
+    same_batch(ring.flush(capacities=caps), encoder.encode(case.rows[first], actions=True))
+    # an expansion past its own capacity, then one of an invalid state
+    ring = encoder.device_stream(n, actions=total)
+    short = encoder.encode(case.device_rows, actions=True, capacities={**caps, "successors": total - 1}).action_rows
+    ring.append(case.device_rows, actions=short)
+    assert int(ring.device_overflow) == 1 and len(ring) == 0
+    ring.clear()
+    status = torch.tensor([2], dtype=torch.int32, device=device)
+    labels = encoder.encode(case.device_rows[first], actions=True, capacities=caps).action_rows
+    ring.append(case.device_rows[first], actions=labels._replace(status=status))
+    sizes = ring.flush(capacities=caps).sizes
+    assert sizes["invalid_input"] and not sizes["capacity_overflow"]
+    ring.append(case.device_rows, actions=case.expansion())
+    same_batch(ring.flush(capacities=caps), want)
+
+
+def test_the_device_ring_refuses_layers_and_actions_it_has_no_columns_for():
+    torch, device = gpu()
+    case = Ring(torch, device)
+    encoder, n = case.encoder, len(case.rows)
+    plain = encoding.FlatRelationEncoder(case.task, include_actions=False)
+    for options, message in ((dict(subgoals=True), "need a schema with subgoal levels"),
+                             (dict(actions=8), "the schema has no action relations"),
+                             (dict(derived_subgoals=True), "derived subgoal masks need subgoal layers"),
+                             (dict(actions=-1), "actions must be an int in"), (dict(actions=True), "actions must be an"),
+                             (dict(constant_literals=1), "need goal masks or subgoal layers")):
+        with pytest.raises(ValueError, match=f"^mymyr: encoding: .*{message}"):
+            plain.device_stream(4, **options)
+    ring = encoder.device_stream(n)
+    with pytest.raises(ValueError, match="holds no subgoal layers: construct it with subgoals=True"):
+        ring.append(case.device_rows, subgoals=case.masks())
+    with pytest.raises(ValueError, match="holds no expansion rows: construct it with actions="):
+        ring.append(case.device_rows, actions=case.expansion())
+    ring = encoder.device_stream(n, actions=1 << 11)
+    with pytest.raises(ValueError, match="every append gives them"):
+        ring.append(case.device_rows)
+    with pytest.raises(ValueError):
+        ring.append(case.device_rows, actions=case.expansion(slice(0, 2)))
+    assert len(ring) == 0

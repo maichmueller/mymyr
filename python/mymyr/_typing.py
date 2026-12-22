@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from mymyr.encoding import GraphDescription as GraphDescription
     from mymyr.encoding import LayerMasks as LayerMasks
     from mymyr.encoding import RelationView as RelationView
+    from mymyr.rl import ActionRows as ActionRows
     from mymyr.rl import DeviceGoalTemplates as DeviceGoalTemplates
     from mymyr.rl import InstanceSampler as InstanceSampler
 

@@ -88,6 +88,9 @@ struct EncodingHorizonModeRequired
 struct EncodingBatch
 {
 };
+struct EncodingActionRows
+{
+};
 struct EncodingArrays
 {
 };
@@ -243,6 +246,11 @@ template<>
 struct type_caster<mymyr::python::ann::EncodingBatch>
 {
     static constexpr auto Name = const_name("FlatBatch | mymyr._typing.DeviceFlatBatch");
+};
+template<>
+struct type_caster<mymyr::python::ann::EncodingActionRows>
+{
+    static constexpr auto Name = const_name("mymyr._typing.ActionRows");
 };
 template<>
 struct type_caster<mymyr::python::ann::EncodingArrays>
@@ -443,6 +451,7 @@ struct PyFlatBatch
     Framework framework = Framework::Numpy;
     std::optional<encoding::FlatSizes> sizes;  // set by an encoding with capacities
     encoding::ExtraSizes extra;                // with sizes: the numeric count and the static block sizes
+    nb::object action_rows{};                  // the mymyr.rl.ActionRows of encode(actions=True), or null
 };
 
 nb::typed<nb::dict, std::string, u64> batch_nbytes_by_array(const PyFlatBatch& batch)
@@ -2241,7 +2250,13 @@ Arg<ann::EncodingBatch> encode(PyFlatEncoder& self, StatesLike state_arg, TaskId
             throw nb::type_error("mymyr: encoding: into must be a FlatBatch");
         if (!capacities)
             throw nb::value_error("mymyr: encoding: into needs capacities");
-        encode_into_batch(self, rows, threads, pool_in, *capacities, nb::cast<PyFlatBatch&>(into));
+        auto& batch = nb::cast<PyFlatBatch&>(into);
+        encode_into_batch(self, rows, threads, pool_in, *capacities, batch);
+        nb::object earlier;  // the rows of the batch's earlier encoding, released after the lock
+        {
+            nb::ft_object_guard guard(into);
+            earlier = std::move(batch.action_rows);
+        }
         return Arg<ann::EncodingBatch>(into);
     }
     return Arg<ann::EncodingBatch>(
@@ -3991,6 +4006,20 @@ void bind_encoding(nb::module_& parent)
             "because of the capacities (`capacity_overflow`) or the index type (`index_overflow`), and for a schema "
             "bound to a relation definition the entities of each collection (`collections`, by name); None "
             "otherwise.")
+        .def_prop_ro(
+            "action_rows",
+            [](const PyFlatBatch& self)
+            {
+                return nb::typed<nb::object, std::optional<ann::EncodingActionRows>>(
+                    self.action_rows.is_valid() ? self.action_rows : nb::none());
+            },
+            "The expansion rows that the action entities of a batch of encode(actions=True) stand for "
+            "(mymyr.rl.ActionRows: their labels, offsets and status, without successor rows), in the batch's framework, "
+            "or None for any other batch. mymyr.encoding.action_rows(batch) gives the row of each target.",
+            nb::lock_self())
+        .def(
+            "_keep_action_rows", [](PyFlatBatch& self, nb::object rows) { std::swap(self.action_rows, rows); },
+            "rows"_a, nb::lock_self())
         .def(
             "as_dict",
             [](const PyFlatBatch& self, Arg<ann::Framework> framework)

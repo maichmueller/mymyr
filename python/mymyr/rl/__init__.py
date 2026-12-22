@@ -173,6 +173,7 @@ from mymyr.rl._inputs import (
     TransitionRecorder,
     bytes_per_env,
 )
+from mymyr.rl._actions import ActionRows
 from mymyr.rl._ops import HerBatch, her_relabel, novelty_update, prefix_masks, schema_masks, visited_mask
 from mymyr.rl._sampling import InstanceSampler
 from mymyr.rl._segments import (
@@ -193,6 +194,7 @@ from mymyr.rl._her_lifted import HerLiftedBatch, her_relabel_lifted
 from mymyr.rl._match import DeviceGoalTemplates, MatchResult, match_first
 
 __all__ = [
+    "ActionRows",
     "Attachment",
     "CpuEnvPool",
     "ExternalInput",

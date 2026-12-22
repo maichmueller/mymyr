@@ -42,6 +42,9 @@ def action_states(encoder: Any, states: Any, ids: Any) -> Any:
     table, device = table_of(encoder), states.device
     if table.numeric or not len(table) or states.shape[1] <= _narrowest_instance(encoder, table):
         return states.contiguous()
+    if device.type == "cpu":
+        return torch.where(torch.arange(states.shape[1]) < _own_words(torch.tensor(table.instance_words), ids,
+                                                                      states.shape[0]), states, 0)
     stream = torch.cuda.current_stream(device)
     capturing = torch.cuda.is_current_stream_capturing()
     with _lock:
@@ -60,17 +63,24 @@ def action_states(encoder: Any, states: Any, ids: Any) -> Any:
         else:
             stream.wait_event(ready)
             streams.add(stream.cuda_stream)
+    return torch.where(torch.arange(states.shape[1], device=device) < _own_words(words, ids, states.shape[0]), states, 0)
+
+
+def _own_words(words: Any, ids: Any, rows: int) -> Any:
+    """The atom words [N, 1] of each row's instance (of instance 0 for an id outside the table)."""
+    torch = d._torch()
     if ids is None:
-        local = torch.zeros(states.shape[0], dtype=torch.int64, device=device)
+        local = torch.zeros(rows, dtype=torch.int64, device=words.device)
     else:
-        local = torch.where((ids >= 0) & (ids < len(table)), ids, 0).to(torch.int64)
-    return torch.where(torch.arange(states.shape[1], device=device) < words[local, None], states, 0)
+        local = torch.where((ids >= 0) & (ids < words.shape[0]), ids, 0).to(torch.int64)
+    return words[local, None]
 
 
 def bounded_actions(encoder: Any, states: Any, ids: Any, capacity: int, *, successors: int | None = None,
                     live: Any = None, hashes: bool = False, noops: bool = False, drop_noops: bool = False,
                     witness_pruning: bool = False) -> Any:
-    """Expand labels into caller-sized device arrays, retaining the backend's overflow and invalid-input flags.
+    """Expand labels into caller-sized arrays on the device of ``states``, retaining the overflow and invalid-input
+    flags.
 
     ``capacity`` is the entity capacity of the encoding: the arrays have ``action_capacity(encoder, capacity)`` rows,
     as many as its action entities can stand for. ``successors`` bounds the successors before ``drop_noops`` drops the
@@ -91,6 +101,9 @@ def bounded_actions(encoder: Any, states: Any, ids: Any, capacity: int, *, succe
     states = action_states(encoder, states, ids)
     rows = action_capacity(encoder, capacity)
     work = expansion_rows(encoder, capacity, successors, drop_noops)
+    if device.type == "cpu":
+        return _bounded_on_host(table, states, ids, rows, work, live, hashes=hashes, noops=noops, drop_noops=drop_noops,
+                                witness_pruning=witness_pruning)
     width = max(rows, work)
     opts = dict(dtype=torch.int32, device=device)
     # parent, schema and index in one block, so that one operation zeroes the padding the drop's compaction writes
@@ -142,6 +155,50 @@ def bounded_actions(encoder: Any, states: Any, ids: Any, capacity: int, *, succe
     return x
 
 
+def _bounded_on_host(table: Any, states: Any, ids: Any, rows: int, work: int, live: Any, *, noops: bool,
+                     drop_noops: bool, **options: Any) -> Any:
+    """:func:`bounded_actions` of rows in host memory: an exact expansion in arrays of ``rows`` rows."""
+    from types import SimpleNamespace
+
+    from mymyr import rl
+    from mymyr.rl.torch._observation import _tensor
+
+    torch = d._torch()
+    if states.dtype != torch.int64 or states.ndim != 2 or states.shape[1] < max(table.instance_words, default=0):
+        raise d._error(f"the rows to expand are int64 [N, {table.words}], not {states.dtype} {list(states.shape)}")
+    if ids is None and len(table) > 1:
+        raise d._error("task_ids are required for a table of several instances")
+    if ids is not None and (ids.dtype != torch.int32 or ids.shape != states.shape[:1]):
+        raise d._error(f"'task_ids' must be int32 [{states.shape[0]}], one per row, not {ids.dtype} {list(ids.shape)}")
+    n = states.shape[0]
+    present = n if live is None else min(max(int(live), 0), n)
+    labels = torch.zeros((3 if drop_noops else 2, rows), dtype=torch.int32)
+    x = SimpleNamespace(succ=None, parent=labels[0], schema=labels[1], labels=labels,
+                        binding=torch.zeros((rows, table.label_width), dtype=torch.int32),
+                        offsets=torch.zeros(n + 1, dtype=torch.int32), status=torch.zeros(1, dtype=torch.int32),
+                        succ_hash=torch.zeros(rows, dtype=torch.int64) if options["hashes"] else None,
+                        noop=torch.zeros(rows, dtype=torch.bool) if noops or drop_noops else None,
+                        index=labels[2] if drop_noops else None)
+    try:
+        exact = rl.expand(table, states[:present], None if ids is None else ids[:present], noops=noops,
+                          drop_noops=drop_noops, **options)
+    except ValueError:  # the arrays are checked: a state or a task id
+        x.status[0] = 2
+        return x
+    except OverflowError:  # more successors than an int32 counts
+        x.status[0] = 1
+        return x
+    total = int(exact.total)
+    x.status[0] = int(int(exact.generated) > work or total > rows)
+    x.offsets[:present + 1] = _tensor(exact.offsets, states.device)
+    x.offsets[present + 1:] = total
+    kept = min(total, rows)
+    for name in ("parent", "schema", "binding", "succ_hash", "noop", "index"):
+        if getattr(x, name) is not None:
+            getattr(x, name)[:kept] = _tensor(getattr(exact, name), states.device)[:kept]
+    return x
+
+
 def action_capacity(encoder: Any, entities: int) -> int:
     """The expansion rows that ``entities`` action entities of ``encoder`` can stand for: split schemas can yield
     several expansion rows for one encoded action entity."""
@@ -180,6 +237,12 @@ def bound_status(encoder: Any, expansion: Any, entities: int, successors: int | 
     return int(int(expansion.generated) > work or int(expansion.total) > action_capacity(encoder, entities))
 
 
+def framework_of(batch: Any) -> str:
+    """The framework of the arrays of a host FlatBatch: "torch", "jax" or "numpy" (also for mymyr.DLArray)."""
+    module = type(batch.task_ids).__module__.split(".")[0]
+    return {"torch": "torch", "jax": "jax", "jaxlib": "jax"}.get(module, "numpy")
+
+
 def overflowed(batch: Any) -> Any:
     """``batch`` (a host FlatBatch encoded with capacities) as a batch whose bounded expansion overflowed: all arrays
     and sizes zero (each collection's too), ``capacity_overflow`` set, as a device reports it (its encoding does not
@@ -196,6 +259,4 @@ def overflowed(batch: Any) -> Any:
     if "sizes" in arrays:  # the size words of a definition's batch: word 5 is its status
         arrays["sizes"][5] = (d._OVERFLOW_CAPACITY | (d._OVERFLOW_INDEX if sizes.get("index_overflow") else 0)
                               | (d._OVERFLOW_INPUT if sizes.get("invalid_input") else 0))
-    module = type(batch.task_ids).__module__.split(".")[0]
-    framework = {"torch": "torch", "jax": "jax", "jaxlib": "jax"}.get(module, "numpy")
-    return FlatBatch.from_arrays(batch.schema, arrays, sizes=sizes, framework=framework)
+    return FlatBatch.from_arrays(batch.schema, arrays, sizes=sizes, framework=framework_of(batch))
