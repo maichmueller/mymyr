@@ -1,7 +1,7 @@
 // mymyr_encoding: the relational encoder on states of a seeded random walk, one JSON line:
 //
 //   mymyr_encoding domain.pddl problem.pddl [N = 1024] [seed = 1] [layout = graph|relation] [threads = 1]
-//   [goals = off|on|targets] [actions = off|on|targets|virtual] [singles = 256] [subgoals = 0] [history = 0]
+//   [goals = off|on|targets|split|parts] [actions = off|on|targets|virtual] [singles = 256] [subgoals = 0] [history = 0]
 //   mymyr_encoding --targets domain.pddl problem.pddl [N = 1024] [seed = 1]
 //
 // --targets reports every CPU path on the same walk: core, actions, derived evaluation and supplied words, single
@@ -16,14 +16,15 @@
 // buffers (into_us_per_state, the capacity form; count_us_per_state and fill_us_per_state split it), and the tuples and
 // tuple arguments of the batch. faults_per_call is the minor page faults of one timed encode, averaged over the timed
 // encodes. goals selects the goal relations: off (none, the default), on (the plain and satisfied relations of the
-// instance goal) or targets (plain, satisfied and unsatisfied, with the goal entities as targets).
+// instance goal), targets (plain, satisfied and unsatisfied, with the goal entities of the plain relation as targets),
+// split (satisfied and unsatisfied) or parts (the same with goal entities in both, as targets).
 // single_us_per_call is one encode per state of the first min(N, singles) states (one row per call; null for
 // singles = 0). actions selects the action lane: off (no expansion is given, so the action relations are empty, the
 // default), on (the expansion of the states is given), targets (and every action tuple's entity is a target) or
 // virtual (and the predicates get virtual nodes); the expansion is made before the timing and its time is not part of
-// the line. subgoals is the number of subgoal layers per row (0 to 3, needs goals on or targets) and history the steps
+// the line. subgoals is the number of subgoal layers per row (0 to 3, needs goal relations) and history the steps
 // of each row's history (the rows have 1 + i % history steps, so they differ); both give every row random literals
-// drawn from the states of the walk, and with goals = targets their entities are targets too.
+// drawn from the states of the walk, and with goals = targets or parts their entities are targets too.
 // horizon = off|full|delta|action turns the rows into root states of horizons (the options in argv[12], argv[13] and
 // argv[14]: depth = 1, max_children = 0 for all, root = include|encode_only|exclude): every graph is a root with the nodes
 // within depth actions, the line reports the time per graph and per node (the rows of the nodes make the batch), and the
@@ -491,8 +492,13 @@ int main(int argc, char** argv)
             options.targets = {encoding::NodeKind::Goal};
             options.goal_node_in = encoding::GoalNodeIn::Plain;
         }
-        else if (goals != "on")
-            throw std::invalid_argument("goals must be off, on or targets");
+        else if (goals == "on")
+            options.goal_derivations = {encoding::GoalDerivation::Plain, encoding::GoalDerivation::Satisfied};
+        else if (goals == "parts")
+            options.targets = {encoding::NodeKind::Goal};
+        else if (goals != "split")
+            throw std::invalid_argument("goals must be off, on, targets, split or parts");
+        const bool targets_goals = goals == "targets" || goals == "parts";
         const std::string actions = argc > 8 ? argv[8] : "off";
         if (actions == "targets" || actions == "virtual")
             options.targets.push_back(encoding::NodeKind::Action);
@@ -502,12 +508,12 @@ int main(int argc, char** argv)
         const u32 levels = argc > 10 ? static_cast<u32>(std::strtoul(argv[10], nullptr, 10)) : 0;
         const u32 steps = argc > 11 ? static_cast<u32>(std::strtoul(argv[11], nullptr, 10)) : 0;
         if (levels > 3 || (levels && goals == "off"))
-            throw std::invalid_argument("subgoals must be at most 3 and needs goals on or targets");
+            throw std::invalid_argument("subgoals must be at most 3 and needs goal relations");
         options.max_goal_level = levels;
         options.history = steps > 0;
-        if (goals == "targets" && levels)
+        if (targets_goals && levels)
             options.targets.push_back(encoding::NodeKind::Subgoal);
-        if (goals == "targets" && steps)
+        if (targets_goals && steps)
             options.targets.push_back(encoding::NodeKind::History);
         const std::string statics = argc > 18 ? argv[18] : "repeat";
         const auto parsed_statics = encoding::parse_statics(statics);

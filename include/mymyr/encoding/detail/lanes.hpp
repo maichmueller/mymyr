@@ -3134,32 +3134,68 @@ struct GoalNodeWalk
     }
 };
 
-/// Writes the goal and subgoal entities that the graph's node cells list, from `entity` on: their roles and references
-/// (unless the entity arrays are not stored) and, from `target` on, the entries of those that are targets.
-template<class I, bool Layered>
-MYMYR_HD_COLD void fill_goal_nodes(const InstanceView& v, const RowInput& in, u64 entity, u64 target,
-                                   const GraphOut<I>& out)
+/// Writes goal and subgoal entities one after the other, from `entity` on: their roles and references (unless the
+/// entity arrays are not stored) and, from `target` on, the entries of those that are targets.
+template<class I>
+struct GoalNodeWriter
 {
-    const CellList nodes = node_cells<Layered>(v, in);
-    for (u32 i = 0; i < nodes.count; ++i)
+    const GraphOut<I>& out;
+    u64 entity, target;
+
+    /// The next node: that of the literal `ref` of a node cell with the codes `codes`.
+    MYMYR_HD_HOT void operator()(u32 codes, bool satisfied, i32 ref)
     {
-        const u32 codes = nodes.cells[i].relation;
-        for (GoalNodeWalk<Layered> node(v, nodes.cells[i], in); node.step(); ++entity)
+        if (out.entity_role)
         {
-            if (out.entity_role)
-            {
-                out.entity_role[entity] = static_cast<u8>(node_role(codes, node.satisfied));
-                out.entity_ref[entity] = static_cast<I>(node.ref);
-            }
-            const u32 group = node_group(codes, node.satisfied);
-            if (group == k_no_code)
-                continue;
+            out.entity_role[entity] = static_cast<u8>(node_role(codes, satisfied));
+            out.entity_ref[entity] = static_cast<I>(ref);
+        }
+        if (const u32 group = node_group(codes, satisfied); group != k_no_code)
+        {
             if (out.target_entity)
             {
                 out.target_entity[target] = static_cast<I>(entity);
                 out.target_group[target] = static_cast<u8>(group);
             }
             ++target;
+        }
+        ++entity;
+    }
+};
+
+/// Writes the goal and subgoal entities that the graph's node cells list, from `entity` on, and their target entries,
+/// from `target` on.
+template<class I, bool Layered>
+MYMYR_HD_COLD void fill_goal_nodes(const InstanceView& v, const RowInput& in, u64 entity, u64 target,
+                                   const GraphOut<I>& out)
+{
+    const CellList nodes = node_cells<Layered>(v, in);
+    const GoalWords g = goal_words(v, in);
+    GoalNodeWriter<I> write{out, entity, target};
+    for (u32 i = 0; i < nodes.count; ++i)
+    {
+        const Cell& c = nodes.cells[i];
+        if (const ConstantRange r = constant_range<Layered, true>(c, g, in); r.first != r.last)
+        {
+            for (GoalNodeWalk<Layered> node(v, c, in); node.step();)
+                write(c.relation, node.satisfied, node.ref);
+            continue;
+        }
+        // the literals over slots alone
+        const GoalCellWords words = goal_cell_words<Layered>(c, g, in);
+        if (!words.mask)
+            continue;
+        const u32 level = goal_op_level(c.op);
+        const bool derived = goal_op_derived(c.op), negative = goal_op_negative(c.op);
+        const u64* state = derived ? in.derived : in.atoms;
+        for (u32 w = words.first_word; w <= words.last_word; ++w)
+        {
+            const u64 holds = (state ? state[w] : u64{0}) ^ (negative ? ~u64{0} : u64{0});
+            for (u64 bits = words.word(w); bits; bits &= bits - 1u)
+            {
+                const u32 bit = lowest_bit64(bits);
+                write(c.relation, ((holds >> bit) & 1u) != 0, literal_key(w * 64u + bit, level, derived, negative));
+            }
         }
     }
 }
