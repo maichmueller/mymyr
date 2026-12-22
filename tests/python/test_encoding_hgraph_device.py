@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 
 from mymyr import encoding
-from conftest import cuda_graph
+from conftest import cuda_graph, no_host_waits
 from test_encoding_cuda import (  # noqa: F401 (cases is a fixture)
     cases,
     device_encode,
@@ -53,6 +53,22 @@ def same_array(host, device):
     a, b = np.asarray(host), device.cpu().numpy()
     assert a.dtype == b.dtype and a.shape == b.shape
     assert np.array_equal(a, b)
+
+
+def view_with_one_wait(batch):
+    """The view of a device batch, for whose creation mymyr and torch each see one wait (the same one)."""
+    from mymyr import cuda
+
+    before = cuda.sync_count()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with cuda.sync_debug_mode("warn", torch=True):
+            view = encoding.hgraph(batch)
+    assert cuda.sync_count() == before + 1
+    messages = [str(w.message) for w in caught]
+    assert len(messages) == 2 and "synchronizing CUDA operation" in messages[1], messages
+    assert messages[0] == "mymyr: DeviceHGraphView waits for the device (the batch's sizes)"
+    return view
 
 
 def expect_same_view(host, device):
@@ -100,17 +116,12 @@ def expect_zero_copy(view, batch):
     if not batch.implicit_entities and view.num_nodes(SYMBOL):
         assert view.entity_role.data_ptr() == batch.entity_role.data_ptr()
     assert torch.cuda.memory_allocated() == allocated  # nothing was copied
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", UserWarning)  # torch calls the sync debug mode a prototype
-        torch.cuda.set_sync_debug_mode("error")
-        try:
-            for edge_type in view.edge_types + view.reverse_edge_types:
-                view.edge_index(edge_type)
-            for node_type in view.node_types:
-                view.ptr(node_type)
-            view.entity_role
-        finally:
-            torch.cuda.set_sync_debug_mode("default")
+    with no_host_waits():
+        for edge_type in view.edge_types + view.reverse_edge_types:
+            view.edge_index(edge_type)
+        for node_type in view.node_types:
+            view.ptr(node_type)
+        view.entity_role
     return rows
 
 
@@ -198,16 +209,7 @@ def batch_form(case, dev, index, form, options="goal_targets"):
 def test_creating_a_device_view_waits_once(cases, form, index, n, options):
     dev = gpu()
     host, batch = batch_form(sliced(cases["gripper"], n), dev, index, form, options)
-    previous = torch.cuda.get_sync_debug_mode()
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always", UserWarning)
-        torch.cuda.set_sync_debug_mode("warn")
-        try:
-            view = encoding.hgraph(batch)
-        finally:
-            torch.cuda.set_sync_debug_mode(previous)
-    waits = [w for w in caught if "synchronizing CUDA operation" in str(w.message)]
-    assert len(waits) == 1, [str(w.message) for w in waits]
+    view = view_with_one_wait(batch)
     expect_same_view(encoding.hgraph(host), view)
     expect_zero_copy(view, batch)
 
@@ -436,16 +438,7 @@ def test_creating_the_view_of_a_device_horizon_batch_waits_once(kind):
     dev = gpu()
     host, batch = horizon_batches(kind, "int32", dev)
     torch.cuda.synchronize(dev)
-    previous = torch.cuda.get_sync_debug_mode()
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always", UserWarning)
-        torch.cuda.set_sync_debug_mode("warn")
-        try:
-            view = encoding.hgraph(batch)
-        finally:
-            torch.cuda.set_sync_debug_mode(previous)
-    waits = [w for w in caught if "synchronizing CUDA operation" in str(w.message)]
-    assert len(waits) == 1, [str(w.message) for w in waits]
+    view = view_with_one_wait(batch)
     expect_same_view(encoding.hgraph(host), view)
 
 

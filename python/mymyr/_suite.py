@@ -13,6 +13,7 @@ from typing import Any
 import numpy as np
 
 from mymyr._core._rl import TaskSuite
+from mymyr._waits import host_wait
 
 __all__ = ["SuiteIwBatch", "batched_iw1", "generate_state_spaces", "multi_iw", "state_spaces"]
 
@@ -21,6 +22,7 @@ def _host_ints(ids: Any) -> np.ndarray:
     """Task ids as host int64 (sequences, NumPy, torch and JAX arrays on any device)."""
     torch = sys.modules.get("torch")
     if torch is not None and isinstance(ids, torch.Tensor):
+        host_wait("a call over a TaskSuite", "the task ids", ids)
         ids = ids.detach().cpu().numpy()
     return np.asarray(ids).astype(np.int64, copy=False).reshape(-1)
 

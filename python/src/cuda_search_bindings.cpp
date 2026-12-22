@@ -15,6 +15,7 @@
 #include "mymyr/core/bitset.hpp"
 #include "mymyr/cuda/multi_iw.hpp"
 #include "mymyr/cuda/rollouts.hpp"
+#include "mymyr/cuda/waits.hpp"
 #include "mymyr/search/goal.hpp"
 #include "mymyr/search/iw.hpp"
 
@@ -308,6 +309,15 @@ void check_start_owners(nb::handle obj, const rl::TaskTable& table, std::span<co
         check(obj);
 }
 
+/// Copies the start rows of `w` to dense host rows after the work on `stream`.
+void download_rows(u64* rows, const WordsLayout& w, cudaStream_t stream)
+{
+    const cuda::HostWait starts("the start states");
+    starts.copy_2d(rows, w.words * sizeof(u64), w.data, w.stride * sizeof(u64), w.words * sizeof(u64), w.rows,
+                   cudaMemcpyDeviceToHost, stream);
+    starts.stream(stream);
+}
+
 /// The task ids of `rows` searches over a table: host ints (import_task_ids), or an int32 CUDA array read after the
 /// work on `stream` (copied to the host); None for a table of one.
 std::vector<u32> search_task_ids(nb::handle obj, u64 rows, const rl::TaskTable& table, cudaStream_t stream, std::intptr_t dl_stream)
@@ -329,9 +339,7 @@ std::vector<u32> search_task_ids(nb::handle obj, u64 rows, const rl::TaskTable& 
         {
             nb::gil_scoped_release release;
             const cuda::DeviceGuard guard(d.device_id);
-            if (rows)
-                cuda::check(cudaMemcpyAsync(out.data(), im.data, rows * 4, cudaMemcpyDeviceToHost, stream), "cudaMemcpyAsync (task_ids)");
-            cuda::check(cudaStreamSynchronize(stream), "cudaStreamSynchronize");
+            cuda::copy_to_host(out.data(), im.data, rows * 4, stream, "the task ids of the searches");
         }
         for (u64 r = 0; r < rows; ++r)
             if (out[r] >= table.size())
@@ -565,6 +573,7 @@ void bind_cuda_search(nb::module_& m, ContextLookup lookup)
            bool optimize_iw1, bool witness_pruning, bool canonical_order, bool exact, IntArg max_states,
            IntArg max_expanded, IntArg max_expanded_local, IntArg max_depth, FloatArg max_seconds, IntArg max_searches,
            IntArg chunk_states, IntArg table_bytes, StrArg unfit_tables, TaskIdsArg task_ids) {
+            const cuda::WaitScope scope("multi_iw", "the searches' progress");
             const u32 max_width = int_arg<u32>(max_width_in, "max_width");
             const cuda::MultiIwOptions opts = options_of(max_width, width_zero, optimize_iw1, witness_pruning, canonical_order,
                                                          exact, max_states, max_expanded, max_expanded_local, max_depth,
@@ -628,6 +637,7 @@ void bind_cuda_search(nb::module_& m, ContextLookup lookup)
            IntArg max_expanded_local, IntArg max_depth, FloatArg max_seconds, IntArg max_searches, IntArg chunk_states,
            IntArg table_bytes, StrArg unfit_tables, TaskIdsArg task_ids, LandmarksArg landmarks, bool disjunctive, bool all_private,
            UnsharedArg unshared_atoms) {
+            const cuda::WaitScope scope("liw", "the searches' progress");
             const u32 max_width = int_arg<u32>(max_width_in, "max_width");
             cuda::MultiIwOptions opts = options_of(max_width, width_zero, false, witness_pruning, canonical_order, exact,
                                                    max_states, max_expanded, max_expanded_local, max_depth, max_seconds,
@@ -689,6 +699,7 @@ void bind_cuda_search(nb::module_& m, ContextLookup lookup)
            bool canonical_order, bool exact, IntArg max_states, IntArg max_expanded, IntArg max_expanded_local,
            IntArg max_depth, FloatArg max_seconds, IntArg max_searches, IntArg chunk_states, IntArg table_bytes,
            StrArg unfit_tables, LandmarksArg landmarks, bool disjunctive, bool all_private, UnsharedArg unshared_atoms) {
+            const cuda::WaitScope scope("rollouts", "the rollouts' progress");
             const u32 max_width = int_arg<u32>(max_width_in, "max_width");
             const Owner o = owner_of(task);
             const TaskPtr& t = o.core->task;
@@ -751,6 +762,7 @@ void bind_cuda_search(nb::module_& m, ContextLookup lookup)
         [](TableArg task, StartsArg starts, ContextArg ctx, StreamArg stream, GoalsArg goals, bool exact,
            IntArg max_states, IntArg max_expanded, IntArg max_depth, FloatArg max_seconds, IntArg max_searches,
            IntArg chunk_states, IntArg table_bytes, StrArg unfit_tables, TaskIdsArg task_ids) {
+            const cuda::WaitScope scope("batched_iw1", "the searches' progress");
             cuda::MultiIwOptions opts = options_of(1, nb::str("expand_depth_one"), true, false, true, exact, max_states,
                                                    max_expanded, nb::none(), max_depth, max_seconds, max_searches,
                                                    chunk_states, table_bytes, unfit_tables);
@@ -797,9 +809,7 @@ void bind_cuda_search(nb::module_& m, ContextLookup lookup)
                     const cuda::DeviceGuard guard(c->device());
                     std::vector<u64> rows(w.rows * w.words);
                     if (!rows.empty())
-                        cuda::check(cudaMemcpy2D(rows.data(), w.words * sizeof(u64), w.data, w.stride * sizeof(u64),
-                                                 w.words * sizeof(u64), w.rows, cudaMemcpyDeviceToHost),
-                                    "cudaMemcpy2D (starts)");
+                        download_rows(rows.data(), w, st);
                     x.starts.reserve(w.rows);
                     for (u64 i = 0; i < w.rows; ++i)
                         x.starts.emplace_back(rows.data() + i * w.words, w.words - ref.table->numeric_words(),
@@ -846,9 +856,7 @@ void bind_cuda_search(nb::module_& m, ContextLookup lookup)
                 const cuda::DeviceGuard guard(c->device());
                 std::vector<u64> rows(w.rows * w.words);
                 if (!rows.empty())
-                    cuda::check(cudaMemcpy2D(rows.data(), w.words * sizeof(u64), w.data, w.stride * sizeof(u64),
-                                             w.words * sizeof(u64), w.rows, cudaMemcpyDeviceToHost),
-                                "cudaMemcpy2D (starts)");
+                    download_rows(rows.data(), w, st);
                 x.starts.reserve(w.rows);
                 for (u64 i = 0; i < w.rows; ++i)
                     x.starts.emplace_back(rows.data() + i * w.words, w.words - t->numeric_words(),

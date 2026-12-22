@@ -6,6 +6,8 @@
 #include "py_task.hpp"
 
 #if defined(MYMYR_HAS_CUDA)
+#include "mymyr/cuda/waits.hpp"
+
 #include <cuda_runtime_api.h>
 #endif
 
@@ -556,6 +558,8 @@ namespace
 dl::Imported import_host_accessible(nb::handle obj)
 {
 #if defined(MYMYR_HAS_CUDA)
+    const cuda::CallScope scope("a host operation");
+    const cuda::HostWait producer("the producer of a pinned or managed array");
     dl::Imported im;
     try
     {
@@ -569,13 +573,14 @@ dl::Imported import_host_accessible(nb::handle obj)
     }
     if (!dl::host_accessible(im.device.device_type))
         device_not_host(im.device.device_type, im.device.device_id);
-    const cudaError_t e = cudaStreamSynchronize(cudaStreamLegacy);
-    if (e != cudaSuccess)
+    try
     {
-        (void)cudaGetLastError();
-        throw nb::type_error((std::string("mymyr: synchronizing with the producer of a CUDA array failed: ") +
-                              cudaGetErrorString(e))
-                                 .c_str());
+        producer.stream(cudaStreamLegacy);
+    }
+    catch (const std::exception& e)
+    {
+        const std::string message = "mymyr: synchronizing with the producer of a CUDA array failed: ";
+        throw nb::type_error((message + e.what()).c_str());
     }
     return im;
 #else

@@ -54,6 +54,7 @@ import numpy as np
 
 from mymyr._core import _encoding_jax
 from mymyr._core._encoding import definition_index
+from mymyr._waits import host_wait
 from mymyr.encoding import _device
 from mymyr.encoding._literals import GoalMasks, LayerMasks
 from mymyr.rl.jax import _ffi
@@ -255,7 +256,7 @@ class JaxFlatBatch:
         """The number of graphs (states) in the batch: its rows, or its live rows (``device_graphs``, read on the
         host)."""
         if self._graphs is not None:
-            return int(np.asarray(self._graphs))
+            return int(_read(self._graphs, "JaxFlatBatch.num_graphs", "device_graphs"))
         return int(self._arrays["task_ids"].shape[-1])
 
     @property
@@ -303,7 +304,8 @@ class JaxFlatBatch:
         if self._sizes is None:
             return None
         custom = len(self._static) > 8
-        return _host_sizes(np.asarray(self._sizes), "history_offsets" in self._static[0],
+        words = _read(self._sizes, "JaxFlatBatch.sizes", "device_sizes")
+        return _host_sizes(words, "history_offsets" in self._static[0],
                            tuple(c.name for c in self._collections) if custom else None)
 
     @property
@@ -346,7 +348,7 @@ class JaxFlatBatch:
         if framework in (None, "jax", "dlpack"):
             return {**scalars, **arrays}
         if framework == "numpy":
-            out = {name: np.asarray(a) for name, a in arrays.items()}
+            out = {name: _read(a, "JaxFlatBatch.as_dict", "the arrays, for NumPy") for name, a in arrays.items()}
             if "sizes" in out:
                 out["sizes"] = _packed_words(out["sizes"])
             return {**scalars, **out}
@@ -439,6 +441,12 @@ def _traced(*values: Any) -> bool:
     return any(isinstance(v, jax.core.Tracer) for v in values)
 
 
+def _read(x: Any, call: str, why: str) -> np.ndarray:
+    """``x`` on the host. A device array waits for its computation (``mymyr.cuda.sync_debug_mode``)."""
+    host_wait(call, why, x)
+    return np.asarray(x)
+
+
 def _halves(x: Any, name: str, one_row: bool) -> Any:
     """``x`` as uint32 [rows, 2 words]: the u64 words of each row as halves, low half first. A single row [2 words]
     becomes [1, 2 words] when ``one_row``."""
@@ -480,7 +488,7 @@ def _task_ids(task_ids: Any, graphs: int, instances: int) -> Any:
             if _traced(task_ids):
                 # a traced id that int32 cannot hold is an invalid id (-1), not its narrowed value
                 ids = jnp.where(_outside_int32_traced(task_ids), jnp.int32(-1), ids)
-            elif _outside_int32(np.asarray(task_ids)):
+            elif _outside_int32(_read(task_ids, "encode", "the 64-bit task_ids, checked for int32")):
                 raise ValueError("mymyr: 'task_ids' has a value that int32 cannot hold")
     else:
         a = np.asarray(task_ids)
@@ -601,7 +609,7 @@ def _ints(x: Any, name: str, shape: tuple[int, ...]) -> tuple[Any, Optional[Any]
         if _wider_than_int32(x.dtype):
             if _traced(x):
                 outside = _outside_int32_traced(x)
-            elif _outside_int32(np.asarray(x)):
+            elif _outside_int32(_read(x, "encode", f"the 64-bit '{name}', checked for int32")):
                 raise refuse()
         t = x.astype(jnp.int32)
     else:
@@ -820,7 +828,7 @@ def _call_ints(x: Any, name: str) -> Any:
             if _traced(x):
                 raise ValueError(f"mymyr: '{name}' is a traced {x.dtype} array: pass int32 (a traced value cannot be "
                                  "checked before it is narrowed to int32)")
-            if _outside_int32(np.asarray(x)):
+            if _outside_int32(_read(x, "encode", f"the 64-bit '{name}', checked for int32")):
                 raise ValueError(f"mymyr: '{name}' has a value that int32 cannot hold")
         return x.astype(jnp.int32)
     a = np.asarray(x)
@@ -960,7 +968,7 @@ def _eager_capacities(handle: int, reg: _Registration, present: tuple, operands:
     collections = tuple(c.name for c in reg.template.collections)
     zero = (0,) * (4 + len(collections))
     _, words = _call_v2(handle, reg, present, operands, graphs, zero, threads)
-    sizes = _host_sizes(np.asarray(words), history, collections)
+    sizes = _host_sizes(_read(words, "encode without capacities", "the batch's sizes"), history, collections)
     _check_sizes(sizes)
     counted = (sizes["entities"], sizes["args"], sizes.get("targets", 0), sizes.get("history", 0),
                *(sizes["collections"][c] for c in collections))
@@ -1125,12 +1133,12 @@ def _eager(handle: int, reg: _Registration, operands: tuple, graphs: int, thread
         held = reg.held.get(graphs)
     if held is None:
         _, counted = _call(handle, reg, operands, graphs, 0, 0, 0, 0, threads)
-        sizes = _host_sizes(np.asarray(counted), history)
+        sizes = _host_sizes(_read(counted, "encode without capacities", "the batch's sizes"), history)
         _check_sizes(sizes)
         held = grown((0, 0, 0, 0), sizes)
     while True:
         arrays, words = _call(handle, reg, operands, graphs, *held, threads)
-        sizes = _host_sizes(np.asarray(words), history)
+        sizes = _host_sizes(_read(words, "encode without capacities", "the batch's sizes"), history)
         _check_sizes(sizes)
         if not sizes["capacity_overflow"]:
             break

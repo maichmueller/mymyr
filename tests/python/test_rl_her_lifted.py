@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 
 import mymyr
-from conftest import ROOT, cuda_graph, text_task, walk
+from conftest import ROOT, cuda_graph, no_host_waits, text_task, walk
 from her_lifted_reference import below, philox4x32_10, subgoals, templates
 from mymyr import rl
 from mymyr._core import _rl_torch
@@ -676,15 +676,16 @@ def test_match_first_device_suite_and_capture(first, via_op):
 
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(stream):
+        with torch.cuda.stream(stream), no_host_waits():
             result = run()
         stream.synchronize()
         for host, gpu in zip(expected, result):
             np.testing.assert_array_equal(host, gpu.cpu().numpy())
         graph = torch.cuda.CUDAGraph()
-        with cuda_graph(graph, stream=stream):
+        with no_host_waits(), cuda_graph(graph, stream=stream):
             captured = run()
-        graph.replay()
+        with no_host_waits():
+            graph.replay()
         for host, gpu in zip(expected, captured):
             np.testing.assert_array_equal(host, gpu.cpu().numpy())
         task_ids.fill_(-1)
@@ -847,7 +848,8 @@ def test_match_first_device_equals_host_on_ipc_walks(domain, distinct):
     d = torch.tensor(derived.view(np.int64), device="cuda:0")
     for first in (False, True):
         expected = rl.match_first(rows, ids, templates, first=first, derived=derived)
-        actual = rl.match_first(x, task_ids, uploaded, first=first, derived=d)
+        with no_host_waits():
+            actual = rl.match_first(x, task_ids, uploaded, first=first, derived=d)
         for host, gpu in zip(expected, actual):
             np.testing.assert_array_equal(host, gpu.cpu().numpy())
 
@@ -1352,8 +1354,10 @@ def test_relabel_lifted_equals_golden_refine_on_ipc_windows(domain, distinct, on
         torch = cuda_match_runtime()
         x, p, flags, dd, pp = [torch.tensor(a, device="cuda:0") for a in
                                (reached.view(np.int64), prev.view(np.int64), done, d.view(np.int64), pd.view(np.int64))]
-        actual = rl.her_relabel_lifted(x, flags, None, t.to("cuda:0"), prev_states=p, max_segments=23,
-                                      derived=dd, prev_derived=pp, step_reward=-0.25, goal_reward=2.0)
+        uploaded = t.to("cuda:0")
+        with no_host_waits():
+            actual = rl.her_relabel_lifted(x, flags, None, uploaded, prev_states=p, max_segments=23,
+                                           derived=dd, prev_derived=pp, step_reward=-0.25, goal_reward=2.0)
         assert_lifted_parity(result, actual)
 
 
@@ -1518,13 +1522,14 @@ def test_relabel_lifted_torch_host_device_and_capture(via_op):
                 continue
             stream = torch.cuda.Stream()
             stream.wait_stream(torch.cuda.current_stream())
-            with torch.cuda.stream(stream):
+            with torch.cuda.stream(stream), no_host_waits():
                 run()
             stream.synchronize()
             graph = torch.cuda.CUDAGraph()
-            with cuda_graph(graph, stream=stream):
+            with no_host_waits(), cuda_graph(graph, stream=stream):
                 captured = run()
-            graph.replay()
+            with no_host_waits():
+                graph.replay()
             assert_lifted_parity(want, captured)
             ids.fill_(-1)
             graph.replay()
@@ -1557,7 +1562,8 @@ def test_relabel_lifted_device_does_not_wait_for_its_stream():
         with torch.cuda.stream(stream):
             torch.cuda._sleep(300_000_000)
             event.record()
-            result = rl.her_relabel_lifted(x, d, None, t, prev_states=p, max_segments=8)
+            with no_host_waits():
+                result = rl.her_relabel_lifted(x, d, None, t, prev_states=p, max_segments=8)
         pending = not event.query()
     finally:
         stream.synchronize()

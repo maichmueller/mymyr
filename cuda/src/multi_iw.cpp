@@ -19,6 +19,7 @@
 #include "mymyr/cuda/numeric_kernels.hpp"
 #include "mymyr/cuda/multi_iw_kernels.hpp"
 #include "mymyr/cuda/state_set.hpp"
+#include "mymyr/cuda/waits.hpp"
 #include "mymyr/heuristics/action_costs.hpp"
 #include "mymyr/search/goal.hpp"
 #include "mymyr/successor/successors.hpp"
@@ -134,14 +135,19 @@ private:
 template<class T>
 void to_device(T* dst, const T* src, u64 n, cudaStream_t s)
 {
-    if (n)
-        check(cudaMemcpyAsync(dst, src, n * sizeof(T), cudaMemcpyHostToDevice, s), "cudaMemcpyAsync (H2D)");
+    enqueue_upload(dst, src, n * sizeof(T), s);
 }
+/// Into pinned memory: there once the stream has been waited for.
+template<class T>
+void to_pinned(T* dst, const T* src, u64 n, cudaStream_t s)
+{
+    copy_pinned(dst, src, n * sizeof(T), cudaMemcpyDeviceToHost, s);
+}
+/// Into pageable memory: there when the call returns.
 template<class T>
 void to_host(T* dst, const T* src, u64 n, cudaStream_t s)
 {
-    if (n)
-        check(cudaMemcpyAsync(dst, src, n * sizeof(T), cudaMemcpyDeviceToHost, s), "cudaMemcpyAsync (D2H)");
+    copy_to_host(dst, src, n * sizeof(T), s, "the searches' states and results");
 }
 
 search::SearchStatus host_status(u32 code)
@@ -398,7 +404,7 @@ struct DeviceMultiIw::Impl
     [[nodiscard]] u32* ctl_d() const { return reinterpret_cast<u32*>(blk_dev.data()); }
     [[nodiscard]] miw::Step* step_d() const { return reinterpret_cast<miw::Step*>(reinterpret_cast<u8*>(blk_dev.data()) + k_blk_step); }
     [[nodiscard]] miw::Loop* loop_d() const { return reinterpret_cast<miw::Loop*>(reinterpret_cast<u8*>(blk_dev.data()) + k_blk_loop); }
-    void sync() { check(cudaStreamSynchronize(s), "cudaStreamSynchronize"); }
+    void sync() { wait(s, "the searches' progress"); }
     u8* staging(u64 bytes)
     {
         if (stage.size() < bytes)
@@ -608,6 +614,7 @@ struct DeviceMultiIw::Impl
 
 DeviceMultiIw::DeviceMultiIw(ContextPtr ctx, TaskPtr task, const MultiIwOptions& options) : m(std::make_unique<Impl>(ctx, task, options))
 {
+    const PassiveWaits passive;
     if (!m->ctx || !m->task)
         throw std::invalid_argument("mymyr: DeviceMultiIw: null context or task");
     if (const std::string why = multi_iw_unsupported(*m->task, m->o); !why.empty())
@@ -633,7 +640,7 @@ DeviceMultiIw::~DeviceMultiIw()
         try
         {
             DeviceGuard g(m->ctx->device());
-            check(cudaStreamSynchronize(m->s), "cudaStreamSynchronize");
+            cleanup_wait(m->s);
         }
         catch (...)
         {
@@ -826,6 +833,7 @@ void DeviceMultiIw::Impl::grow_table(u32 arity)
 MultiIwBatch DeviceMultiIw::run(DeviceStarts starts, std::span<const search::GoalSpec::AtomGoal> goals, std::span<const u64> seeds,
                                 cudaStream_t stream)
 {
+    const WaitScope scope("DeviceMultiIw::run", "the searches' progress");
     DeviceGuard guard(m->ctx->device());
     if (stream && stream != m->s)
         stream_wait(m->s, stream);  // the starts were written on `stream`
@@ -834,6 +842,7 @@ MultiIwBatch DeviceMultiIw::run(DeviceStarts starts, std::span<const search::Goa
 
 MultiIwBatch DeviceMultiIw::run(std::span<const State> starts, std::span<const search::GoalSpec::AtomGoal> goals, std::span<const u64> seeds)
 {
+    const WaitScope scope("DeviceMultiIw::run", "the searches' progress");
     DeviceGuard guard(m->ctx->device());
     u32 w = std::max<u32>(1, m->task->words());
     for (const State& x : starts)
@@ -1252,9 +1261,9 @@ void DeviceMultiIw::Impl::run_group(DeviceStarts starts, u32 g0, u32 count, std:
             pending.clear();
             break;
         }
-        to_host(counters, sv.expanded, 4 * u64{count}, s);
-        to_host(codes, sv.status, count, s);
-        to_host(depth, sv.goal_depth, count, s);
+        to_pinned(counters, sv.expanded, 4 * u64{count}, s);
+        to_pinned(codes, sv.status, count, s);
+        to_pinned(depth, sv.goal_depth, count, s);
         sync();
         const double secs = std::chrono::duration<double>(Clock::now() - tp).count();
         ++st.passes;
@@ -1296,7 +1305,7 @@ void DeviceMultiIw::Impl::run_group(DeviceStarts starts, u32 g0, u32 count, std:
     if (o.track_reached && sv.reached)
     {
         std::vector<u64> r(u64{count} * sv.reached_words);
-        to_host(r.data(), sv.reached, r.size(), s);  // (pageable: returns when the copy is done)
+        to_host(r.data(), sv.reached, r.size(), s);
         put_rows(host.reached, host.reached_w, out.n, g0, r.data(), count, sv.reached_words);
     }
 }
@@ -1323,7 +1332,7 @@ u64 DeviceMultiIw::Impl::extract_plans(const std::vector<u32>& solved, const u32
     host.labels.resize(host.labels.size() + total * LW);
     std::vector<u64> hr(u64{n} * W);
     to_host(host.labels.data() + base * LW, labels, total * LW, s);
-    to_host(hr.data(), rows, hr.size(), s);  // (pageable: returns when the copy is done)
+    to_host(hr.data(), rows, hr.size(), s);
     for (u32 i = 0; i < n; ++i)
     {
         const u32 id = solved[i];
@@ -1363,7 +1372,7 @@ void DeviceMultiIw::Impl::extract_reached(u32 n, u64 total, u32 arity)
             c.flags = c_flags.ensure(ctx, c.n + 1, s);
             check(cudaMemsetAsync(c.flags, miw::k_cand_kept, c.n, s), "cudaMemsetAsync");
             check(miw::launch_reached(g, c, sv, s), "launch_reached");
-            to_host(ctl_host(), ctl_d(), miw::k_ctl_words, s);
+            to_pinned(ctl_host(), ctl_d(), miw::k_ctl_words, s);
             sync();
             const u32* hc = ctl_host();
             learn(hc, P);
@@ -1594,13 +1603,13 @@ bool DeviceMultiIw::Impl::enqueue_expansion(Expansion& x, const miw::Gathered& g
         const auto th = Clock::now();
         if (in.rows_dev)
         {
-            to_host(count_host(), in.rows_dev, 1, s);
+            to_pinned(count_host(), in.rows_dev, 1, s);
             sync();
             in.rows = *count_host();
             in.rows_dev = nullptr;
         }
         h_gathered.resize(u64{in.rows} * W);
-        to_host(h_gathered.data(), x.rows, h_gathered.size(), s);  // (pageable: returns when the copy is done)
+        to_host(h_gathered.data(), x.rows, h_gathered.size(), s);
         in.host_states = h_gathered.data();
         if (overlap)
             gen->begin_device(in, o.witness_pruning, o.canonical_order);
@@ -1758,7 +1767,7 @@ void DeviceMultiIw::Impl::run_pass(DeviceStarts starts, u32 arity, u32 root_rule
         if (cpu_goal)
         {
             h_order.resize(p.next);
-            to_host(h_order.data(), order_b.data(), p.next, s);  // (pageable: returns when the copy is done)
+            to_host(h_order.data(), order_b.data(), p.next, s);
         }
         std::swap(order_a, order_b);
         p = Pos{p.layer + 1, 0, p.next, 0};
@@ -1970,7 +1979,7 @@ bool DeviceMultiIw::Impl::enqueue_chunk(Run& r, u32 pb)
     }
     if (!enqueue_body(r, nullptr, 0))
         return false;  // redo the chunk at the new width
-    to_host(ctl_host(), ctl_d(), miw::k_ctl_words, s);
+    to_pinned(ctl_host(), ctl_d(), miw::k_ctl_words, s);
     return true;
 }
 
@@ -2132,11 +2141,11 @@ bool DeviceMultiIw::Impl::device_loop(u32 arity, Pos& p, bool& done)
     lp->rows = lrows;
     lp->grow_above = pcap < limit ? pcap : k_none;
     lp->emission = r.exact ? 1 : 0;
-    check(cudaMemcpyAsync(step_d(), sp, k_blk_device - k_blk_step, cudaMemcpyHostToDevice, s), "cudaMemcpyAsync");
+    copy_pinned(step_d(), sp, k_blk_device - k_blk_step, cudaMemcpyHostToDevice, s);
     hit->exec.launch(s);
     ++st.replays;
     ++st.device_loops;
-    check(cudaMemcpyAsync(ctl_host(), ctl_d(), k_blk_device, cudaMemcpyDeviceToHost, s), "cudaMemcpyAsync");
+    copy_pinned(ctl_host(), ctl_d(), k_blk_device, cudaMemcpyDeviceToHost, s);
     sync();
     const miw::Loop& l = *loop_host();
     const miw::Step& e = *step_host();
@@ -2287,6 +2296,7 @@ bool DeviceMultiIw::Impl::chunk(u32 arity, u32 rule, u32 layer, u32 pb, u32& row
 std::vector<search::IwResult> multi_iw(ContextPtr ctx, TaskPtr task, std::span<const State> starts, const MultiIwOptions& options,
                                        std::span<const search::GoalSpec::AtomGoal> goals)
 {
+    const WaitScope scope("multi_iw", "the searches' progress");
     DeviceMultiIw x(ctx, task, options);
     const MultiIwBatch b = x.run(starts, goals);
     std::vector<search::IwResult> out;
@@ -2306,6 +2316,7 @@ std::vector<search::IwResult> liw(ContextPtr ctx, TaskPtr task, std::span<const 
 
 MultiIwBatch batched_iw1(ContextPtr ctx, TaskPtr task, DeviceStarts starts, MultiIwOptions options, cudaStream_t stream)
 {
+    const WaitScope scope("batched_iw1", "the searches' progress");
     options.max_width = 1;
     DeviceMultiIw x(std::move(ctx), std::move(task), options);
     return x.run(starts, {}, {}, stream);

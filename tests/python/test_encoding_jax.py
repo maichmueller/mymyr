@@ -28,7 +28,7 @@ import pytest
 import mymyr
 from mymyr import encoding, rl
 from mymyr.encoding import _device
-from conftest import ROOT, text_task, walk
+from conftest import ROOT, no_host_waits, text_task, walk
 
 jax = pytest.importorskip("jax")
 jnp = pytest.importorskip("jax.numpy")
@@ -1041,6 +1041,11 @@ def test_the_cuda_target_runs_on_xla_memory_only(cases):
     assert "mymyr_encode_flat" in text
     need = _encoding_jax.scratch_bytes(handle, case.n, 0, False)
     assert f"tensor<{need + 255}xui8>" in text
+    compiled, rows = jax.jit(lambda r: ej.encode(handle, r, capacities=caps)), put(halves(case.rows), "cuda")
+    compiled(rows)
+    with no_host_waits():
+        compiled(rows)
+        ej.encode(handle, rows, capacities=caps)
     # a CPU lowering of the same function carries no device scratch
     cpu_text = jax.jit(lambda r: ej.encode(handle, r, capacities=caps)).lower(put(halves(case.rows), "cpu")).as_text()
     assert "mymyr_encode_flat" in cpu_text and f"tensor<{need + 255}xui8>" not in cpu_text
@@ -1053,7 +1058,7 @@ COMMAND_BUFFER_SCRIPT = textwrap.dedent(
     import jax, jax.numpy as jnp
     sys.path.insert(0, {tests!r})
     from conftest import text_task, walk
-    from mymyr import encoding
+    from mymyr import cuda, encoding
     from mymyr._core import _encoding_jax
     import mymyr.encoding.jax as ej
 
@@ -1076,6 +1081,9 @@ COMMAND_BUFFER_SCRIPT = textwrap.dedent(
         scan = jax.jit(lambda r: jax.lax.scan(body, jnp.uint32(0), r))
         single = jax.jit(lambda r: ej.encode(handle, r, capacities=caps))
         for _ in range(3):  # traced into command buffers, then replayed
+            total, stacked = scan(steps)
+            batch = single(steps[1])
+        with cuda.sync_debug_mode("error"):  # the replays wait for nothing
             total, stacked = scan(steps)
             batch = single(steps[1])
         jax.block_until_ready((total, stacked, batch))

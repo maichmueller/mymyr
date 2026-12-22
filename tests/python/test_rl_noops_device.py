@@ -5,7 +5,7 @@ import pytest
 
 import mymyr
 from mymyr import rl
-from conftest import ROOT, cuda_graph, text_task, walk
+from conftest import ROOT, cuda_graph, no_host_waits, text_task, walk
 from test_rl_noops import DOMAINS, pddl_task
 
 torch = pytest.importorskip("torch")
@@ -320,9 +320,10 @@ def test_asynchronous_invalid_batch_writes_nothing():
         before = {name: value.clone() for name, value in out.items()}
         status = torch.zeros(1, **opts)
         # a valid call first leaves scratch behind that an invalid one must not copy out
-        rl.expand_into(table, source, torch.zeros(3, **opts), **{k: v.clone() for k, v in out.items()},
-                       offsets=torch.zeros(4, **opts), status=status, drop_noops=drop,
-                       stream=torch.cuda.current_stream())
+        with no_host_waits(first=True):
+            rl.expand_into(table, source, torch.zeros(3, **opts), **{k: v.clone() for k, v in out.items()},
+                           offsets=torch.zeros(4, **opts), status=status, drop_noops=drop,
+                           stream=torch.cuda.current_stream())
         assert int(status.item()) == 0
         rl.expand_into(table, source, bad, **out, offsets=torch.zeros(4, **opts), status=status, drop_noops=drop,
                        stream=torch.cuda.current_stream())

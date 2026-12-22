@@ -7,6 +7,7 @@
 #include "mymyr/cuda/generator.hpp"
 #include "mymyr/cuda/lifted.hpp"
 #include "mymyr/cuda/suite_kernels.hpp"
+#include "mymyr/cuda/waits.hpp"
 #include "table_launch.hpp"
 #include "expand_drop.hpp"
 
@@ -66,8 +67,9 @@ struct SuiteExpander::Impl
             lim[g] = suite->task(g)->atoms().fluent_slots();
         if (limits.size() < u64{I} * sizeof(u32))
             limits = DeviceBuffer(ctx, u64{I} * sizeof(u32), s);
-        check(cudaMemcpyAsync(limits.data(), lim.data(), u64{I} * sizeof(u32), cudaMemcpyHostToDevice, s), "cudaMemcpyAsync");
-        check(cudaStreamSynchronize(s), "cudaStreamSynchronize");  // the pageable source
+        const HostWait wait("the expander's upload");  // (a pageable source)
+        wait.copy(limits.data(), lim.data(), u64{I} * sizeof(u32), cudaMemcpyHostToDevice, s);
+        wait.stream(s);
     }
 
     /// The batch's domains on the device (suitek::launch_classify; validation: lifted::launch_check_multi), one
@@ -90,13 +92,15 @@ struct SuiteExpander::Impl
                   "launch_check_multi");
         }
         auto* h = static_cast<u32*>(host_ctl.data());
-        check(cudaMemcpyAsync(h, d, words * sizeof(u32), cudaMemcpyDeviceToHost, s), "cudaMemcpyAsync");
-        check(cudaStreamSynchronize(s), "cudaStreamSynchronize");
+        copy_pinned(h, d, words * sizeof(u32), cudaMemcpyDeviceToHost, s);
+        wait(s, "the rows of each domain");
         if (h[suitek::k_bad_id] != 0xFFFFFFFFu)
         {
             const u64 r = h[suitek::k_bad_id];
             i32 bad = 0;
-            check(cudaMemcpy(&bad, ids + r, sizeof(i32), cudaMemcpyDeviceToHost), "cudaMemcpy");
+            const HostWait wait("the task id outside the suite");
+            wait.copy(&bad, ids + r, sizeof(i32), cudaMemcpyDeviceToHost, s);
+            wait.stream(s);
             throw std::invalid_argument("mymyr: expand: task id " + std::to_string(bad) + " of row " + std::to_string(r) +
                                         " is outside the suite's " + std::to_string(I) + " instances");
         }
@@ -192,7 +196,7 @@ struct SuiteExpander::Impl
         out.words_needed = need;
         if (out.offsets && in.rows == 0)
             check(cudaMemsetAsync(out.offsets, 0, sizeof(i32), s), "cudaMemsetAsync");
-        check(cudaStreamSynchronize(s), "cudaStreamSynchronize");  // as DeviceExpander::write: the outputs are done
+        wait(s, "the successors");  // as DeviceExpander::write: the outputs are done
     }
 
     void write_gathered(rl::Expansion& out)
@@ -240,6 +244,7 @@ SuiteExpander::SuiteExpander(ContextPtr ctx, rl::TaskSuitePtr suite, cudaStream_
     I.ctx = std::move(ctx);
     I.suite = std::move(suite);
     I.s = stream ? stream : I.ctx->stream();
+    const PassiveWaits constructing;
     const u32 D = I.suite->num_domains();
     for (u32 d = 0; d < D; ++d)
         I.subs.push_back(std::make_unique<DeviceExpander>(I.ctx, I.suite->table(d), I.s));
@@ -255,8 +260,8 @@ SuiteExpander::SuiteExpander(ContextPtr ctx, rl::TaskSuitePtr suite, cudaStream_
     }
     I.dom_of = DeviceBuffer(I.ctx, dom.size() * sizeof(u32), I.s);
     I.loc_of = DeviceBuffer(I.ctx, loc.size() * sizeof(u32), I.s);
-    check(cudaMemcpyAsync(I.dom_of.data(), dom.data(), dom.size() * sizeof(u32), cudaMemcpyHostToDevice, I.s), "cudaMemcpyAsync");
-    check(cudaMemcpyAsync(I.loc_of.data(), loc.data(), loc.size() * sizeof(u32), cudaMemcpyHostToDevice, I.s), "cudaMemcpyAsync");
+    enqueue_upload(I.dom_of.data(), dom.data(), dom.size() * sizeof(u32), I.s);
+    enqueue_upload(I.loc_of.data(), loc.data(), loc.size() * sizeof(u32), I.s);
     I.upload_limits();  // synchronizes (the pageable sources above too)
     I.host_ctl = PinnedBuffer((suitek::k_classify_words + 2 * u64{D}) * sizeof(u32));
 }
@@ -320,6 +325,7 @@ u64 SuiteExpander::count(rl::StateBatchView in, const i32* task_ids, const rl::E
     if (!task_ids && in.rows)
         throw std::invalid_argument("mymyr: expand: a batch over a suite of " + std::to_string(I.suite->size()) +
                                     " instances needs task ids");
+    const WaitScope scope("SuiteExpander::count", "the rows of each domain and their successors");
     I.in = in;
     I.stride = in.stride ? in.stride : in.words + in.numeric_words;
     I.drop_noops = opt.drop_noops;
@@ -361,6 +367,7 @@ void SuiteExpander::write(rl::Expansion& out)
         throw std::length_error("mymyr: expand: more than 2^31 - 1 successors in one batch");
     if (I.drop_noops && out.capacity && !out.index)
         throw std::invalid_argument("mymyr: expand: drop_noops requires index");
+    const WaitScope scope("SuiteExpander::write", "the successors");
     rl::Expansion dest = out;
     if ((I.drop_noops || out.index) && !dest.offsets)
         dest.offsets = scratch_of<i32>(I.digest_offsets, I.ctx, I.in.rows + 1, I.s);
@@ -377,19 +384,21 @@ void SuiteExpander::write(rl::Expansion& out)
     {
         I.drop.compact(raw, dest, I.in.rows, I.ctx, I.s);
         i32 kept = 0;
-        check(cudaMemcpyAsync(&kept, dest.offsets + I.in.rows, sizeof(i32), cudaMemcpyDeviceToHost, I.s), "cudaMemcpyAsync");
-        check(cudaStreamSynchronize(I.s), "cudaStreamSynchronize");
+        const HostWait wait("the number of successors without no-ops");
+        wait.copy(&kept, dest.offsets + I.in.rows, sizeof(i32), cudaMemcpyDeviceToHost, I.s);
+        wait.stream(I.s);
         out.total = static_cast<u32>(kept);
     }
     else if (out.index)
     {
         check(launch_expansion_indices(detail::expansion_rows(dest), I.in.rows, I.s), "launch_expansion_indices");
-        check(cudaStreamSynchronize(I.s), "cudaStreamSynchronize");
+        wait(I.s, "the successors");
     }
 }
 
 void SuiteExpander::expand(rl::StateBatchView in, const i32* task_ids, rl::Expansion& out, const rl::ExpandOptions& options)
 {
+    const WaitScope scope("SuiteExpander::expand", "the number of successors");
     count(in, task_ids, options);
     write(out);
 }

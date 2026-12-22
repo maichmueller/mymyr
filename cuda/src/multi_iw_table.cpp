@@ -3,6 +3,7 @@
 
 #include "mymyr/cuda/lifted.hpp"
 #include "mymyr/cuda/multi_iw.hpp"
+#include "mymyr/cuda/waits.hpp"
 
 #include <algorithm>
 #include <stdexcept>
@@ -207,6 +208,7 @@ const MultiIwOptions& DeviceTableIw::options() const noexcept { return m->o; }
 MultiIwBatch DeviceTableIw::run(DeviceStarts starts, std::span<const u32> task_ids, std::span<const search::GoalSpec::AtomGoal> goals,
                                 std::span<const u64> seeds, cudaStream_t stream)
 {
+    const WaitScope scope("DeviceTableIw::run", "the searches' progress");
     DeviceGuard guard(m->ctx->device());
     const u32 n = starts.rows;
     if (!goals.empty() && goals.size() != n)
@@ -242,8 +244,9 @@ MultiIwBatch DeviceTableIw::run(DeviceStarts starts, std::span<const u32> task_i
             m->rows = DeviceBuffer(m->ctx, k * starts.words * sizeof(u64), s);
         // the group's start rows (stride 0: every search starts from the one row)
         const std::vector<u32> rows_of = starts.stride ? idx : std::vector<u32>(k, 0);
-        check(cudaMemcpyAsync(m->order.data(), rows_of.data(), k * sizeof(u32), cudaMemcpyHostToDevice, s), "cudaMemcpyAsync");
-        check(cudaStreamSynchronize(s), "cudaStreamSynchronize");  // the pageable source
+        const HostWait upload("the upload of the start rows' indices");
+        upload.copy(m->order.data(), rows_of.data(), k * sizeof(u32), cudaMemcpyHostToDevice, s);
+        upload.stream(s);  // the pageable source
         check(lifted::launch_gather_rows(starts.data, starts.stride, starts.words, starts.stride ? n : 1,
                                          static_cast<const u32*>(m->order.data()), k, static_cast<u64*>(m->rows.data()), s),
               "launch_gather_rows");
@@ -262,6 +265,7 @@ MultiIwBatch DeviceTableIw::run(DeviceStarts starts, std::span<const u32> task_i
 MultiIwBatch DeviceTableIw::run(std::span<const State> starts, std::span<const u32> task_ids,
                                 std::span<const search::GoalSpec::AtomGoal> goals, std::span<const u64> seeds)
 {
+    const WaitScope scope("DeviceTableIw::run", "the searches' progress");
     DeviceGuard guard(m->ctx->device());
     const auto n = static_cast<u32>(starts.size());
     if (!goals.empty() && goals.size() != n)
@@ -289,6 +293,7 @@ std::vector<search::IwResult> multi_iw(ContextPtr ctx, rl::TaskTablePtr table, s
                                        std::span<const State> starts, const MultiIwOptions& options,
                                        std::span<const search::GoalSpec::AtomGoal> goals)
 {
+    const WaitScope scope("multi_iw", "the searches' progress");
     DeviceTableIw x(std::move(ctx), table, options);
     const MultiIwBatch b = x.run(starts, task_ids, goals);
     std::vector<search::IwResult> out;
@@ -310,6 +315,7 @@ std::vector<search::IwResult> liw(ContextPtr ctx, rl::TaskTablePtr table, std::s
 MultiIwBatch batched_iw1(ContextPtr ctx, rl::TaskTablePtr table, DeviceStarts starts, std::span<const u32> task_ids,
                          MultiIwOptions options, cudaStream_t stream)
 {
+    const WaitScope scope("batched_iw1", "the searches' progress");
     options.max_width = 1;
     DeviceTableIw x(std::move(ctx), std::move(table), options);
     return x.run(starts, task_ids, {}, {}, stream);

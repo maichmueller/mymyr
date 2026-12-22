@@ -2,6 +2,7 @@
 
 #include "capture_scope.hpp"
 #include "mymyr/cuda/arena.hpp"
+#include "mymyr/cuda/waits.hpp"
 
 
 #include "mymyr/core/checked.hpp"
@@ -31,6 +32,7 @@ DeviceArena::DeviceArena(ContextPtr ctx, u32 record_bytes, u64 capacity, bool ho
 DeviceArena::~DeviceArena()
 {
     detail::RelaxedCaptureScope capture_mode;
+    const PassiveWaits destroying;
     try
     {
         wait();  // the mirror must outlive the copies into it
@@ -136,12 +138,14 @@ void DeviceArena::append_from_host(const void* src, u64 n)
 {
     if (n == 0)
         return;
+    const WaitScope scope("DeviceArena::append_from_host", "the caller's records");
     std::byte* dst = tail(n);
     DeviceGuard g(m_ctx->device());
-    check(cudaMemcpyAsync(dst, src, n * m_rb, cudaMemcpyHostToDevice, m_ctx->stream()), "cudaMemcpyAsync (arena append)");
     // a pageable source is staged before the call returns; a pinned one is read asynchronously: order the caller
     // after it so `src` may be released on return in both cases
-    check(cudaStreamSynchronize(m_ctx->stream()), "cudaStreamSynchronize");
+    const HostWait wait("the caller's records");
+    wait.copy(dst, src, n * m_rb, cudaMemcpyHostToDevice, m_ctx->stream());
+    wait.stream(m_ctx->stream());
     commit(n);
 }
 
@@ -167,9 +171,8 @@ void DeviceArena::sync_to_host(cudaStream_t after)
     const cudaStream_t copy = m_ctx->copy_stream();
     m_after.record(after ? after : m_ctx->stream());
     m_after.wait_on(copy);  // the wait captures the event now: m_after may be re-recorded afterwards
-    check(cudaMemcpyAsync(static_cast<std::byte*>(m_mirror->data()) + lo * m_rb, device_data() + lo * m_rb, (hi - lo) * m_rb,
-                          cudaMemcpyDeviceToHost, copy),
-          "cudaMemcpyAsync (tail sync)");
+    copy_pinned(static_cast<std::byte*>(m_mirror->data()) + lo * m_rb, device_data() + lo * m_rb, (hi - lo) * m_rb,
+                cudaMemcpyDeviceToHost, copy);
     Event done = take_event();
     done.record(copy);
     m_gen->record_stream(copy);
@@ -192,7 +195,8 @@ void DeviceArena::wait()
 {
     if (m_pending.empty())
         return;
-    m_pending.back().done.synchronize();  // the copy stream is in order: the last one landing means all did
+    // the copy stream is in order: the last one landing means all did
+    m_pending.back().done.synchronize("the arena's mirror");
     poll();
 }
 }  // namespace mymyr::cuda

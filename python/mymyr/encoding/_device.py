@@ -42,6 +42,7 @@ from typing import Any, NamedTuple, Optional
 import numpy as np
 
 from mymyr._core._encoding import FlatBatch, definition_index
+from mymyr._waits import host_wait
 
 __all__ = ["DeviceFlatBatch"]
 
@@ -1202,6 +1203,7 @@ def _misordered(torch: Any, encoder: Any, actions: Any, task_ids: Any) -> Option
     object the instance does not have, a parent that is not their state) are the cause first, as on the host: then
     None."""
     offsets = actions.offsets.to(torch.int64)
+    host_wait("encode without capacities", "the invalid action row", offsets)
     total = int(offsets[-1])
     counts = (offsets[1:] - offsets[:-1]).clamp(min=0)
     if total < 1 or int(counts.sum()) != total or total > actions.schema.shape[0]:
@@ -1429,6 +1431,7 @@ class _Host:
 
         if not 0 <= graph < batch.num_graphs:
             raise IndexError(f"mymyr: encoding: graph {graph} is out of range for a batch of {batch.num_graphs} graphs")
+        host_wait("entity_names or describe", "the graph's arrays", batch.task_ids)
         self.schema = batch.schema
         self.num_graphs = 1
         self.num_relations = batch.num_relations
@@ -1551,7 +1554,10 @@ class DeviceFlatBatch:
     @property
     def num_graphs(self) -> int:
         """The number of graphs (states) in the batch."""
-        return self._graphs if self._device_graphs is None else int(self._device_graphs.item())
+        if self._device_graphs is None:
+            return self._graphs
+        host_wait("DeviceFlatBatch.num_graphs", "device_graphs", self._device_graphs)
+        return int(self._device_graphs.item())
 
     @property
     def device_graphs(self) -> Any:
@@ -1591,6 +1597,7 @@ class DeviceFlatBatch:
         ``device_sizes`` on the host, which waits for the device."""
         if self._sizes is None:
             return None
+        host_wait("DeviceFlatBatch.sizes", "device_sizes", self._sizes)
         collections = self._layout.collections
         words = self._sizes
         if self._layout.shared:
@@ -1674,6 +1681,7 @@ class DeviceFlatBatch:
             return {**scalars, **arrays}
         if name in ("numpy", "np"):
             torch = _torch()
+            host_wait("DeviceFlatBatch.as_dict", "the arrays, for NumPy", self.task_ids)
             if self.device.type == "cuda":  # (a call's batch of CPU tensors is complete)
                 torch.cuda.current_stream(self.device).synchronize()
             return {**scalars, **{key: t.cpu().numpy() for key, t in arrays.items()}}
@@ -1935,6 +1943,7 @@ class DeviceFlatStream:
     def __len__(self) -> int:
         """The number of live rows; waits for the device and cannot be read during capture."""
         self._check_stream()
+        host_wait("len(DeviceFlatStream)", "device_status")
         return int(self.device_status[1].item())
 
     def append(self, states: Any, task_ids: Any = None, *, derived: Any = None, goals: Any = None,

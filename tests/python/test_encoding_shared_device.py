@@ -6,7 +6,7 @@ import pytest
 import mymyr
 from mymyr import encoding, rl
 from mymyr.datasets import EncodingCollate, StateRows
-from conftest import ROOT, cuda_graph
+from conftest import ROOT, cuda_graph, no_host_waits
 from test_encoding_cuda import cases, device_encode, exact_capacities, gpu, host_encode, same_batch, to_device
 from test_encoding_statics import OPTION_SETS
 
@@ -83,9 +83,10 @@ def test_shared_stream_collation_and_block_agreement(cases, layout, index):
         captured_collator = encoding.DeviceCollator(pieces)
         captured_collator.encode(capacities=caps)
         graph = torch.cuda.CUDAGraph()
-        with cuda_graph(graph, stream=capture_stream):
+        with cuda_graph(graph, stream=capture_stream), no_host_waits():
             captured = captured_collator.encode(capacities=caps)
-        graph.replay()
+        with no_host_waits():
+            graph.replay()
     torch.cuda.current_stream().wait_stream(capture_stream)
     same_batch(host, captured)
     # Alter a valid local object id while retaining the static block's shape.
@@ -295,9 +296,10 @@ def test_shared_static_torch_op_fake_compile_and_capture(cases, layout, index):
         with torch.cuda.stream(stream):
             call(rows, ids)
             graph = torch.cuda.CUDAGraph()
-            with cuda_graph(graph, stream=stream):
+            with cuda_graph(graph, stream=stream), no_host_waits():
                 captured = call(rows, ids)
-            graph.replay()
+            with no_host_waits():
+                graph.replay()
         torch.cuda.current_stream().wait_stream(stream)
         same_batch(expected, encoding.DeviceFlatBatch.from_arrays(encoder, captured))
     finally:

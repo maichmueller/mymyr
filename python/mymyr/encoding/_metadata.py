@@ -7,6 +7,7 @@ from typing import Any, NamedTuple
 
 import numpy as np
 
+from mymyr._waits import host_wait
 from mymyr.encoding._suite import SuiteBatch
 
 __all__ = ["TupleColumns", "entity_counts", "tuple_counts", "entity_graph", "entity_roles", "object_mask",
@@ -222,6 +223,7 @@ def object_entities(batch: Any) -> Any:
     if _of_suite(batch):
         return _by_domain(object_entities, batch)
     offsets = _array(batch, "entity_offsets")
+    host_wait("object_entities", "the number of objects", offsets)
     return _entities(batch, offsets)[object_mask(batch)]
 
 

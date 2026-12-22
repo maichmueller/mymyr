@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 
 from mymyr import rl
+from conftest import no_host_waits
 from test_rl_inputs import Oracle, check, definition, suite, table  # noqa: F401
 
 jax = pytest.importorskip("jax")
@@ -70,8 +71,9 @@ def test_jitted_rollout_matches_the_oracle(table, dev):
             if changed:
                 oracle.reset([row], words_of(env, state.states)[row : row + 1])
         pre, pre_steps = words_of(env, state.states), np.asarray(state.steps).copy()
-        actions = jnp.asarray(rng.integers(-1, 6, n).astype(np.int32))
-        state, obs, reward, terminated, truncated, info = step(jax.random.key(t), state, actions)
+        actions, key = jnp.asarray(rng.integers(-1, 6, n).astype(np.int32)), jax.random.key(t)
+        with no_host_waits(dev == "cuda" and t > 0):  # the first call compiles the step
+            state, obs, reward, terminated, truncated, info = step(key, state, actions)
         schema = np.asarray(info["schema"])
         done = np.asarray(terminated) | np.asarray(truncated)
         expected = oracle.step(list(range(n)), pre, pre_steps, schema, np.asarray(info["binding"]), done,

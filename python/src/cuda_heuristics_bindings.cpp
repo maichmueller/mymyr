@@ -10,6 +10,7 @@
 #include "mymyr/cuda/astar.hpp"
 #include "mymyr/cuda/gbfs.hpp"
 #include "mymyr/cuda/heuristics.hpp"
+#include "mymyr/cuda/waits.hpp"
 
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/optional.h>
@@ -213,6 +214,7 @@ nb::object host_values(const std::vector<f64>& v)
 
 ArrayOut evaluate(PyDeviceHeuristic& self, StatesLike states, StreamArg stream)
 {
+    const cuda::CallScope scope("Heuristic.evaluate");
     const Task& task = *self.o.core->task;
     if (!is_cuda_array(states))
     {
@@ -310,6 +312,7 @@ PyDeviceSearchResult run_search(bool greedy, TaskArg task, nb::handle heuristic,
                                 nb::handle max_states, nb::handle max_expanded, nb::handle max_depth, nb::handle max_seconds,
                                 nb::handle chunk_states, nb::handle variant)
 {
+    const cuda::WaitScope scope(greedy ? "gbfs" : "astar", "the search's progress");
     const Owner o = owner_of(task);
     const TaskPtr& t = o.core->task;
     const cuda::ContextPtr c = g_lookup(*o.core, ctx, 0);

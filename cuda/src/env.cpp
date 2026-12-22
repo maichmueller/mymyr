@@ -13,12 +13,14 @@
 #include "mymyr/cuda/masks.hpp"
 #include "mymyr/cuda/suite_expand.hpp"
 #include "mymyr/cuda/suite_kernels.hpp"
+#include "mymyr/cuda/waits.hpp"
 #include "table_launch.hpp"
 
 #include <algorithm>
 #include <bit>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -65,8 +67,7 @@ template<class T>
 DeviceBuffer upload(const ContextPtr& ctx, const std::vector<T>& v, cudaStream_t s)
 {
     DeviceBuffer b(ctx, std::max<u64>(v.size(), 1) * sizeof(T), s);
-    if (!v.empty())
-        check(cudaMemcpyAsync(b.data(), v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice, s), "cudaMemcpyAsync");
+    enqueue_upload(b.data(), v.data(), v.size() * sizeof(T), s);
     return b;
 }
 
@@ -302,8 +303,9 @@ struct DeviceEnv::Impl
     {
         u32* d = dctl();
         auto* h = static_cast<u32*>(host_ctl.data());
-        check(cudaMemcpyAsync(h, d, k_ctl_words * sizeof(u32), cudaMemcpyDeviceToHost, s), "cudaMemcpyAsync");
-        check(cudaStreamSynchronize(s), "cudaStreamSynchronize");
+        const HostWait wait("the errors of the calls so far");
+        wait.copy(h, d, k_ctl_words * sizeof(u32), cudaMemcpyDeviceToHost, s);
+        wait.stream(s);
         const u32 err = h[k_err], wide = h[k_words_needed];
         if (arguments_only ? !(err & (4u | 16u)) : !(err || wide))
             return;
@@ -736,16 +738,17 @@ struct DeviceEnv::Impl
         goal_host.resize(batch.rows);
         if (batch.rows)
         {
-            check(cudaMemcpyAsync(goal_rows.data(), batch.states, goal_rows.size() * sizeof(u64), cudaMemcpyDeviceToHost, s),
-                  "cudaMemcpyAsync");
+            const WaitScope scope("DeviceEnv::goal", "the general path tests goals on the host");
+            const HostWait rows("the states");
+            rows.copy(goal_rows.data(), batch.states, goal_rows.size() * sizeof(u64), cudaMemcpyDeviceToHost, s);
             if (batch.task_ids)
-                check(cudaMemcpyAsync(goal_ids.data(), batch.task_ids, goal_ids.size() * sizeof(i32), cudaMemcpyDeviceToHost, s),
-                      "cudaMemcpyAsync");
-            check(cudaStreamSynchronize(s), "cudaStreamSynchronize");
+                rows.copy(goal_ids.data(), batch.task_ids, goal_ids.size() * sizeof(i32), cudaMemcpyDeviceToHost, s);
+            rows.stream(s);
             rl::is_goal(*suite, rl::StateBatchView{goal_rows.data(), batch.rows, W, W + NN, NN},
                         batch.task_ids ? goal_ids.data() : nullptr, goal_host.data());
-            check(cudaMemcpyAsync(goal, goal_host.data(), batch.rows, cudaMemcpyHostToDevice, s), "cudaMemcpyAsync");
-            check(cudaStreamSynchronize(s), "cudaStreamSynchronize");
+            const HostWait flags("the goal flags' upload");
+            flags.copy(goal, goal_host.data(), batch.rows, cudaMemcpyHostToDevice, s);
+            flags.stream(s);
         }
     }
 
@@ -839,9 +842,9 @@ struct DeviceEnv::Impl
                                       static_cast<const i32*>(iota.data())};
         masks->any(rows, nullptr, static_cast<u32*>(got.data()), 1, static_cast<u64*>(views.data()), s);
         std::vector<u32> counts(I);
-        check(cudaMemcpyAsync(counts.data(), got.data(), u64{I} * sizeof(u32), cudaMemcpyDeviceToHost, s),
-              "cudaMemcpyAsync");
-        check(cudaStreamSynchronize(s), "cudaStreamSynchronize");
+        const HostWait wait("the initial states' counts");
+        wait.copy(counts.data(), got.data(), u64{I} * sizeof(u32), cudaMemcpyDeviceToHost, s);
+        wait.stream(s);
         for (u32 g = 0; g < I; ++g)
             if (counts[g] != init_count[g])
                 throw std::logic_error("mymyr: device env: the device finds " + std::string(counts[g] ? "an" : "no") +
@@ -1020,10 +1023,9 @@ struct DeviceEnv::Impl
                              static_cast<const u32*>(init_ids.data()), I, false, false);
         }
         std::vector<u32> cache(u64{I} * C0);
-        if (!cache.empty())
-            check(cudaMemcpyAsync(cache.data(), init_cache.data(), cache.size() * sizeof(u32), cudaMemcpyDeviceToHost, s),
-                  "cudaMemcpyAsync");
-        check(cudaStreamSynchronize(s), "cudaStreamSynchronize");
+        const HostWait wait("the initial states' counts");
+        wait.copy(cache.data(), init_cache.data(), cache.size() * sizeof(u32), cudaMemcpyDeviceToHost, s);
+        wait.stream(s);
         for (u32 g = 0; g < I; ++g)
         {
             u64 sum = 0;
@@ -1081,6 +1083,7 @@ DeviceEnv::DeviceEnv(ContextPtr ctx, rl::TaskSuitePtr suite, const rl::EnvConfig
                                     ": " + why);
     I.fast = path != Path::General && why.empty();
     DeviceGuard g(I.ctx->device());
+    const PassiveWaits constructing;
     if (detail::capturing(I.home))
         throw std::logic_error("mymyr: DeviceEnv: constructed while the context's stream captures a graph");
     // the RNG key and the control words
@@ -1125,7 +1128,7 @@ DeviceEnv::DeviceEnv(ContextPtr ctx, rl::TaskSuitePtr suite, const rl::EnvConfig
         I.inst_fluent_slots = upload(I.ctx, slots, I.s);
         I.init_hash = upload(I.ctx, ih, I.s);
         I.inst_numeric = upload(I.ctx, inn, I.s);
-        check(cudaStreamSynchronize(I.s), "cudaStreamSynchronize");  // the pageable sources
+        wait(I.s, "the environment's upload");  // the pageable sources
     }
     if (!I.fast)
         I.x = std::make_unique<SuiteExpander>(I.ctx, I.suite, I.s);
@@ -1144,7 +1147,7 @@ DeviceEnv::~DeviceEnv()
         try
         {
             DeviceGuard g(m->ctx->device());
-            check(cudaStreamSynchronize(m->s), "cudaStreamSynchronize");
+            cleanup_wait(m->s);
         }
         catch (...)
         {
@@ -1359,6 +1362,7 @@ void DeviceEnv::refresh(rl::EnvBatch& b, i32* count)
         return;
     }
     I.no_capture("refresh");
+    const WaitScope scope("DeviceEnv::refresh", "the general path reads the successor count");
     I.raise_errors(true);  // the general path synchronizes: task ids an earlier call flagged
     auto* off = I.grow<i32>(I.f_offsets2, b.rows + 1);
     (void)I.expand(b.states, b.task_ids, b.rows, false, off);
@@ -1384,8 +1388,12 @@ void DeviceEnv::step(rl::EnvBatch& b, const rl::StepOutputs& out, rl::Actions ac
         return;
     DeviceGuard g(I.ctx->device());
     I.begin_call();
+    std::optional<WaitScope> scope;
     if (!I.fast)
+    {
         I.no_capture("step");
+        scope.emplace("DeviceEnv::step", "the general path reads the successor count");
+    }
     const cudaStream_t s = I.s;
     u32* ctl = I.dctl();
     auto* status = I.grow<u8>(I.status, N);
@@ -1667,6 +1675,7 @@ void DeviceEnv::check_errors()
     DeviceGuard g(I.ctx->device());
     I.begin_call();
     I.no_capture("check_errors");
+    const WaitScope scope("DeviceEnv::check_errors");
     I.raise_errors(false);
 }
 }  // namespace mymyr::cuda

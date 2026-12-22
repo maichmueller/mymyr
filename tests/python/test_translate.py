@@ -8,7 +8,7 @@ import pytest
 
 import mymyr
 from mymyr import rl
-from conftest import ROOT, cuda_graph, walk
+from conftest import ROOT, cuda_graph, no_host_waits, walk
 
 
 def reorder_section(text, name):
@@ -229,12 +229,14 @@ def test_device_rows_and_capture(tmp_path, numeric):
     assert np.array_equal(mapping.translate(rows).cpu().numpy().view(np.uint64), expected)
     stream = torch.cuda.Stream()
     status = torch.empty(3, dtype=torch.int32, device="cuda")
-    mapping.translate(rows, status=status, stream=stream)
+    with no_host_waits():
+        mapping.translate(rows, status=status, stream=stream)
     stream.synchronize()
     graph = torch.cuda.CUDAGraph()
-    with cuda_graph(graph, stream=stream):
+    with cuda_graph(graph, stream=stream), no_host_waits():
         output = source.translate(rows, target, status=status, stream=stream)
-    graph.replay()
+    with no_host_waits():
+        graph.replay()
     torch.cuda.synchronize()
     assert status.tolist() == [0, -1, -1]
     assert np.array_equal(output.cpu().numpy().view(np.uint64), expected)
@@ -262,7 +264,8 @@ def test_device_missing_and_status():
     assert mask.tolist() == [True, False]
     assert names(target.decode(result.cpu().numpy())[1]) == set()
     status = torch.empty(3, dtype=torch.int32, device="cuda")
-    result = mapping.translate(rows, status=status)
+    with no_host_waits():
+        result = mapping.translate(rows, status=status)
     torch.cuda.synchronize()
     assert status[0].item() == 1 and status[1].item() == 1
     assert status[2].item() >= 0

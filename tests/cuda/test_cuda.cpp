@@ -170,7 +170,7 @@ TEST(CudaRuntime, RetiredBuffersKeepTheirLastUseSnapshotAcrossCaptures)
         cuda::check(cudaStreamBeginCapture(side, cudaStreamCaptureModeGlobal), "begin second capture");
         last->record(side);
         gate.open();
-        cuda::detail::drain_releases(*ctx);
+        cuda::detail::drain_releases(*ctx, "the released buffers");
         cudaGraph_t second = nullptr;
         const auto second_end = cudaStreamEndCapture(side, &second);
         if (second)

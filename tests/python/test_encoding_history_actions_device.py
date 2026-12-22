@@ -17,7 +17,7 @@ import pytest
 
 import mymyr
 from mymyr import encoding, rl
-from conftest import ROOT, cuda_graph, text_task
+from conftest import ROOT, cuda_graph, no_host_waits, text_task
 from test_encoding_history_actions import BLOCKS, LIGHTS, LIGHTS_PROBLEM, walked_histories
 
 torch = pytest.importorskip("torch")
@@ -355,7 +355,7 @@ def push_actions(history, schema, binding, restart):
     at = torch.where(full, steps - 1, count).long()
     row = torch.arange(count.shape[0], device=count.device)
     dt.sub_(1)
-    dt[row, at] = 0
+    dt.scatter_(1, at[:, None], 0)
     steps_schema[row, at] = schema
     steps_binding[row, at] = binding[:, : steps_binding.shape[2]]
     count.copy_(torch.clamp(count + 1, max=steps))
@@ -412,16 +412,17 @@ def test_the_steps_of_the_actions_an_environment_takes_are_built_and_streamed_on
         ring.flush(capacities=caps)
         stream.synchronize()
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
+        with cuda_graph(graph, stream=stream), no_host_waits():
             ring.append(rows, ids, history=history)
             batch = ring.flush(capacities=caps)
     for _ in range(3):
-        step = env.step()
-        push_actions(history, step.schema, step.binding, step.terminated | step.truncated)
-        rows.copy_(step.states[:, : table.words])
-        ids.copy_(step.task_ids)
+        with no_host_waits():
+            step = env.step()
+            push_actions(history, step.schema, step.binding, step.terminated | step.truncated)
+            rows.copy_(step.states[:, : table.words])
+            ids.copy_(step.task_ids)
         torch.cuda.synchronize()
-        with torch.cuda.stream(stream):
+        with torch.cuda.stream(stream), no_host_waits():
             graph.replay()
         torch.cuda.synchronize()
         host_history = tuple(None if x is None else x.cpu().numpy() for x in history)
@@ -505,7 +506,8 @@ def test_device_collation_concatenates_the_history_of_its_batches(cases, options
     caps = exact_capacities(host)
     same_batch(host_encode(encoder, case, history=history, capacities=caps), collator.encode(capacities=caps))
     ample = {**exact_capacities(host, 2), "graphs": n + 4}
-    tails = collator.encode(capacities=ample)
+    with no_host_waits():
+        tails = collator.encode(capacities=ample)
     same_batch(host_encode(encoder, case, history=history, capacities=ample), tails)
     sizes = tails.sizes
     assert not torch.count_nonzero(tails._arrays["history_entity"][sizes["history"]:]).item()
@@ -519,8 +521,9 @@ def test_device_collation_concatenates_the_history_of_its_batches(cases, options
         captured.encode(capacities=caps)
         stream.synchronize()
         graph = torch.cuda.CUDAGraph()
-        with cuda_graph(graph, stream=stream):
+        with cuda_graph(graph, stream=stream), no_host_waits():
             batch = captured.encode(capacities=caps)
-        graph.replay()
+        with no_host_waits():
+            graph.replay()
         stream.synchronize()
     same_batch(host, batch)

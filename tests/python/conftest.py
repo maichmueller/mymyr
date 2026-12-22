@@ -1,7 +1,9 @@
 """Shared test setup. JAX and torch (when installed) stay on the CPU unless the caller sets CUDA_VISIBLE_DEVICES (and
 JAX_PLATFORMS) explicitly: only test_cuda.py uses a GPU, and it skips otherwise."""
 
+import contextlib
 import functools
+import gc
 import importlib.util
 import inspect
 import json
@@ -63,6 +65,28 @@ def walk(task, steps=20, seed=0, walks=2):
             s = rng.choice(succ)
             out.append(s)
     return out
+
+
+@contextlib.contextmanager
+def no_host_waits(when=True, *, first=False):
+    """The calls in the block do not wait for a device: neither mymyr's (none is refused, none counted) nor torch's own
+    (with torch loaded). Nothing is checked with ``when=False``. ``first``: a call may be the first that uses a table or
+    an encoder on its stream, whose uploads are counted and not refused."""
+    if not when:
+        yield
+        return
+    from mymyr import cuda
+
+    collecting = gc.isenabled()
+    gc.disable()  # a collection would destroy the device objects of earlier tests here, and count their waits
+    try:
+        before = cuda.sync_count()
+        with cuda.sync_debug_mode("error", torch="torch" in sys.modules):
+            yield
+        assert first or cuda.sync_count() == before, "a call has waited for the device"
+    finally:
+        if collecting:
+            gc.enable()
 
 
 def cuda_graph(graph, **kwargs):

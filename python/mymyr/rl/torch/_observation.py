@@ -11,6 +11,7 @@ from torch import Tensor
 from mymyr import rl
 from mymyr._core import _rl
 from mymyr._core._encoding import FlatRelationEncoder
+from mymyr._waits import host_wait
 from mymyr.encoding import _device
 
 __all__ = ["ActionRows", "SuiteObservation"]
@@ -513,6 +514,7 @@ class Observer:
     def _encode_suite_split(self, states: Tensor, task_ids: Tensor, goals: Optional[tuple],
                             inputs: Optional[dict] = None) -> tuple[SuiteObservation, Any]:
         """Groups the rows on the host (a CPU environment, or exact encodings on a device, which wait anyway)."""
+        host_wait("an observation without capacities", "the rows of each domain", task_ids)
         domain, local = self._suite_ids(task_ids)
         one_hot = (domain.unsqueeze(1) == self._domains).to(torch.int64)  # no host check of the values
         index = (one_hot.cumsum(0) - 1).gather(1, domain.unsqueeze(1)).squeeze(1)

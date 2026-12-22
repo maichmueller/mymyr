@@ -64,6 +64,7 @@
 #include "mymyr/cuda/expand.hpp"
 #include "mymyr/cuda/generator.hpp"
 #include "mymyr/cuda/runtime.hpp"
+#include "mymyr/cuda/waits.hpp"
 #include "mymyr/cuda/suite_expand.hpp"
 #include "mymyr/cuda/rl_ops.hpp"
 #endif
@@ -253,6 +254,7 @@ public:
             throw nb::value_error("mymyr: launch must be 'widest' or 'per_bucket'");
 #if defined(MYMYR_HAS_CUDA)
         const auto l = launch == "widest" ? cuda::BucketLaunch::Widest : cuda::BucketLaunch::PerBucket;
+        nb::gil_scoped_release release;
         std::vector<std::shared_ptr<Entry::Device>> ds;
         {
             std::lock_guard lock(m_entry->devices_mutex);
@@ -281,6 +283,9 @@ public:
             for (auto& [k, d] : m_entry->devices)
                 ds.push_back(d);
         }
+        if (ds.empty())
+            return;
+        const cuda::WaitScope scope("Env.check_errors", "the errors of its calls");
         nb::gil_scoped_release release;
         for (auto& d : ds)
         {
@@ -1364,6 +1369,7 @@ ffi::Error env_init_cuda(cudaStream_t st, i32 ordinal, i64 handle, ffi::AnyBuffe
                          ffi::Result<ffi::AnyBuffer> visited_count, ffi::Result<ffi::AnyBuffer> visited_status)
 {
     return guarded([&] {
+        const cuda::CallScope scope("Env.reset");
         EntryPtr e = entry(handle);
         ffi::Result<ffi::AnyBuffer> res[] = {states, steps, count, counts, views, goal_pos, goal_neg, at_goal,
                                          visited, visited_count, visited_status};
@@ -1401,6 +1407,7 @@ ffi::Error env_reset_cuda(cudaStream_t st, i32 ordinal, i64 handle, bool keep_go
                          ffi::Result<ffi::AnyBuffer> visited_count, ffi::Result<ffi::AnyBuffer> visited_status)
 {
     return guarded([&] {
+        const cuda::CallScope scope("Env.reset");
         EntryPtr e = entry(handle);
         ffi::Result<ffi::AnyBuffer> res[] = {states, steps, count, counts, views, goal_pos, goal_neg, at_goal,
                                          visited, visited_count, visited_status};
@@ -1431,6 +1438,7 @@ ffi::Error env_refresh_cuda(cudaStream_t st, i32 ordinal, i64 handle, ffi::AnyBu
                             ffi::Result<ffi::AnyBuffer> at_goal)
 {
     return guarded([&] {
+        const cuda::CallScope scope("Env.refresh");
         EntryPtr e = entry(handle);
         const StateBufs s = refresh_bufs(*e, states, goal_pos, goal_neg, count, counts, views, at_goal);
         i32* ids = task_ids_of(*e, view(task_ids, "task_ids", ffi::DataType::S32, true), s.states.rows);
@@ -1449,6 +1457,7 @@ ffi::Error env_refresh_cuda(cudaStream_t st, i32 ordinal, i64 handle, ffi::AnyBu
 ffi::Error env_step_cuda(cudaStream_t st, i32 ordinal, i64 handle, MYMYR_STEP_PARAMS)
 {
     return guarded([&] {
+        const cuda::CallScope scope("Env.step");
         EntryPtr e = entry(handle);
         const StepCall c = step_call(*e, capacities, states_in, task_ids_in, steps_in, draws_in, count_in, counts_in, views_in,
                                      goal_pos_in, goal_neg_in, at_goal_in, visited_in, visited_count_in, visited_status_in,
@@ -1529,11 +1538,12 @@ ffi::Error expand_cuda(cudaStream_t st, i32 ordinal, i64 handle, bool hashes, bo
         const View sv = view(states, "states", ffi::DataType::U32, false, 2 * e->row_words());
         const i32* ids = task_ids_of(*e, view(task_ids, "task_ids", ffi::DataType::S32, true), sv.rows);
         const PaddedBufs p = padded_results(*e, sv.rows, succ, schema, binding, goal, mask, count, rest, hashes, noops, drop);
+        if (sv.rows == 0)
+            return;  // no state: every output, the per-state generated counts included, is empty
+        const cuda::WaitScope scope("Env.expand", "the number of successors");
         auto d = e->device(ordinal);
         std::lock_guard lock(d->mutex);
         cuda::DeviceGuard g(ordinal);
-        if (sv.rows == 0)
-            return;  // no state: every output, the per-state generated counts included, is empty
         const rl::Expansion x = device_expand(*e, *d, sv, ids, st, p.derived.has_value(), hashes, noops, drop);
         rl::PaddedExpansion out = make_padded(*e, p);
         d->expander->pad(x, sv.rows, out);
@@ -1558,6 +1568,9 @@ ffi::Error expand_flat_cuda(cudaStream_t st, i32 ordinal, i64 handle, bool hashe
         const View sv = view(states, "states", ffi::DataType::U32, false, 2 * e->row_words());
         const i32* ids = task_ids_of(*e, view(task_ids, "task_ids", ffi::DataType::S32, true), sv.rows);
         const FlatBufs f = flat_results(*e, sv.rows, succ, parent, schema, binding, goal, offsets, rest, hashes, noops, drop);
+        std::optional<cuda::WaitScope> scope;
+        if (sv.rows)
+            scope.emplace("Env.expand_flat", "the number of successors");
         auto d = e->device(ordinal);
         std::lock_guard lock(d->mutex);
         cuda::DeviceGuard g(ordinal);

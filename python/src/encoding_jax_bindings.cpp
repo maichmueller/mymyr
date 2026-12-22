@@ -72,6 +72,7 @@
 #include "deferred_release.hpp"
 #include "mymyr/cuda/encoding.hpp"
 #include "mymyr/cuda/runtime.hpp"
+#include "mymyr/cuda/waits.hpp"
 #endif
 
 #if defined(MYMYR_HAS_XLA_FFI)
@@ -233,13 +234,14 @@ struct EncoderEntry : FfiEntry
         std::shared_ptr<Device>& d = devices[ordinal];
         if (!d && create)
         {
+            const cuda::PassiveWaits constructing;
             auto made = std::make_shared<Device>();
             made->ordinal = ordinal;
             made->ctx = cuda::DeviceContext::create(ordinal);
             made->encoder = std::make_unique<cuda::DeviceEncoder>(made->ctx, encoder);
             made->held.emplace(made->encoder->context().acquire());
             cuda::DeviceGuard guard(ordinal);
-            cuda::check(cudaStreamSynchronize(made->held->stream()), "cudaStreamSynchronize (encoding context)");
+            cuda::wait(made->held->stream(), "the upload of the encoding context");
             d = std::move(made);
         }
         return d;
@@ -896,6 +898,7 @@ ffi::Error encode_cuda(cudaStream_t st, i32 ordinal, CudaCall* call, i64 args, i
                        i64 history, i64 targets, i64 /*threads*/, ffi::RemainingArgs ops, ffi::RemainingRets rets)
 {
     return guarded([&] {
+        const cuda::CallScope scope("encode");
         EncoderEntry& e = *state_of(call)->entry;
         const Call c = call_of(e, args, entities, history, targets, ops, rets, true);
         cuda::DeviceGuard guard(ordinal);

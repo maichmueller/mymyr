@@ -4,6 +4,7 @@
 
 #include "axiom_reads.hpp"
 #include "mymyr/cuda/generator.hpp"
+#include "mymyr/cuda/waits.hpp"
 
 #include <algorithm>
 #include <numeric>
@@ -18,8 +19,7 @@ template<class T>
 DeviceBuffer upload(const ContextPtr& ctx, const std::vector<T>& v, cudaStream_t s)
 {
     DeviceBuffer b(ctx, std::max<u64>(v.size(), 1) * sizeof(T), s);
-    if (!v.empty())
-        check(cudaMemcpyAsync(b.data(), v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice, s), "cudaMemcpyAsync (plan)");
+    enqueue_upload(b.data(), v.data(), v.size() * sizeof(T), s);
     return b;
 }
 }  // namespace
@@ -180,7 +180,7 @@ TableLaunch plan_launches(const ContextPtr& ctx, const DeviceTaskTable& dt, cuda
         kd.n_fc = static_cast<u32>(sets.size()) - n_fixed;
         kd.sorts = sorts;
     }
-    check(cudaStreamSynchronize(s), "cudaStreamSynchronize");  // the pageable sources above
+    wait(s, "the launch plan's upload");  // the pageable sources above
     return p;
 }
 
@@ -197,13 +197,15 @@ void check_order(const ContextPtr& ctx, const u32* inst, u32 instances, lifted::
 #ifndef NDEBUG
     if (n == 0 || capturing(s))
         return;
+    const PassiveWaits checking;  // (debug builds only: a call that does not wait elsewhere is not refused here)
     DeviceBuffer bad(ctx, sizeof(u32), s);
     check(cudaMemsetAsync(bad.data(), 0, sizeof(u32), s), "cudaMemsetAsync");
     check(lifted::launch_check_order_keys(inst, instances, keys, n, order, pos, stride, static_cast<u32*>(bad.data()), s),
           "launch_check_order_keys");
     u32 h = 0;
-    check(cudaMemcpyAsync(&h, bad.data(), sizeof(u32), cudaMemcpyDeviceToHost, s), "cudaMemcpyAsync");
-    check(cudaStreamSynchronize(s), "cudaStreamSynchronize");
+    const HostWait wait("the check of a launch order");
+    wait.copy(&h, bad.data(), sizeof(u32), cudaMemcpyDeviceToHost, s);
+    wait.stream(s);
     if (h)
         throw std::logic_error("mymyr: a launch order is not a stable sort of the batch's rows by key (internal error)");
 #else

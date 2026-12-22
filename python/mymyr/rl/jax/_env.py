@@ -7,6 +7,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from mymyr._core import _rl, _rl_jax
+from mymyr._waits import host_wait
 from mymyr.rl._sampling import _env_range, _instance_sampler, _num_instances
 
 from . import _ffi
@@ -412,7 +413,8 @@ class Env:
             bad = (flat < 0) | (flat >= self.num_instances)
             if isinstance(mask, jax.core.Tracer):
                 bad[:] = False  # a traced mask: the native environment checks the rows it uses
-            elif mask is not None:
+            elif mask is not None and bad.any():
+                host_wait("Env.reset_where", "the mask, to find the rows of invalid task_ids", mask)
                 bad &= np.broadcast_to(np.asarray(mask, np.bool_).reshape(-1), bad.shape)
             if bad.any():
                 r = int(np.flatnonzero(bad)[0])
@@ -492,6 +494,7 @@ class Env:
         index = jnp.take_along_axis(within, domain[:, None], axis=1)[:, 0] - 1
         batches = []
         if self.obs_capacities is None:  # exact batches: the rows of each domain, grouped on the host
+            host_wait("an observation without obs_capacities", "the rows of each domain", domain)
             host = np.asarray(domain)
             for d in range(D):
                 rows = jnp.asarray(np.flatnonzero(host == d))

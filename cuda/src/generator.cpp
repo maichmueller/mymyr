@@ -1,6 +1,7 @@
 // ChunkGenerator: the host driver of the lifted successor kernels (include/mymyr/cuda/generator.hpp).
 
 #include "mymyr/cuda/generator.hpp"
+#include "mymyr/cuda/waits.hpp"
 #include "axiom_reads.hpp"
 #include "mymyr/cuda/numeric_kernels.hpp"
 
@@ -126,8 +127,7 @@ template<class T>
 void upload_vec(const ContextPtr& ctx, Scratch& dst, const std::vector<T>& v, cudaStream_t s)
 {
     void* d = dst.ensure(ctx, v.size() * sizeof(T), s);
-    if (!v.empty())
-        check(cudaMemcpyAsync(d, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice, s), "cudaMemcpyAsync (chunk upload)");
+    enqueue_upload(d, v.data(), v.size() * sizeof(T), s);
 }
 
 /// Why the axioms cannot run on the device (empty: they can), naming the first axiom beyond the kernels by its head.
@@ -293,6 +293,7 @@ ChunkGenerator::ChunkGenerator(ContextPtr ctx, TaskPtr task, cudaStream_t stream
     if (const std::string why = unsupported(*m_task); !why.empty())
         throw std::invalid_argument("mymyr: the CUDA backend cannot run this task: " + why);
     DeviceGuard g(m_ctx->device());
+    const PassiveWaits constructing;
     m_last = std::make_shared<LastUse>(m_ctx->device());
     for (Scratch* x : {&m_dev_derived, &m_goal_views, &m_goal_derived, &m_goal_rows, &m_views, &m_counts, &m_offsets, &m_scan,
                        &m_derived, &m_schema_sets, &m_put_mask, &m_deep_work, &m_missing, &m_h_seg, &m_h_rank, &m_h_bind, &m_h_words, &m_h_counts_seg,
@@ -328,8 +329,7 @@ ChunkGenerator::ChunkGenerator(ContextPtr ctx, TaskPtr task, cudaStream_t stream
                 at += n;
             }
             m_axiom_reads = DeviceBuffer(m_ctx, reads.size() * sizeof(u64), m_s);
-            check(cudaMemcpyAsync(m_axiom_reads.data(), reads.data(), reads.size() * sizeof(u64), cudaMemcpyHostToDevice, m_s),
-                  "cudaMemcpyAsync (axiom reads)");
+            enqueue_upload(m_axiom_reads.data(), reads.data(), reads.size() * sizeof(u64), m_s);
         }
     }
     upload();
@@ -341,7 +341,7 @@ ChunkGenerator::ChunkGenerator(ContextPtr ctx, TaskPtr task, cudaStream_t stream
         void* p = m_missing.ensure(m_ctx, (m_missing_words + 1) * sizeof(u32), m_s);
         check(cudaMemsetAsync(p, 0, (m_missing_words + 1) * sizeof(u32), m_s), "cudaMemsetAsync");
     }
-    check(cudaStreamSynchronize(m_s), "cudaStreamSynchronize");  // the host vectors above may go
+    wait(m_s, "the generator's upload");  // the host vectors above may go
 }
 
 ChunkGenerator::~ChunkGenerator() = default;
@@ -780,8 +780,9 @@ void ChunkGenerator::count_host()
     if (m_task->numeric_slots())
     {
         u32 error = 0;
-        check(cudaMemcpyAsync(&error, m_numeric_error.data(), sizeof(u32), cudaMemcpyDeviceToHost, m_s), "numeric error");
-        check(cudaStreamSynchronize(m_s), "cudaStreamSynchronize");
+        const HostWait wait("the errors of numeric effects");
+        wait.copy(&error, m_numeric_error.data(), sizeof(u32), cudaMemcpyDeviceToHost, m_s);
+        wait.stream(m_s);
         if (error)
             throw std::overflow_error("mymyr: a numeric value is not an int32; build the task with 64-bit float numeric storage");
     }
@@ -937,14 +938,16 @@ bool ChunkGenerator::resolve_missing()
     DeviceGuard g(m_ctx->device());
     auto* bits_dev = static_cast<u32*>(m_missing.data());
     auto* flag = static_cast<u32*>(m_flag.data(0));
-    check(cudaMemcpyAsync(flag, bits_dev + m_missing_words, sizeof(u32), cudaMemcpyDeviceToHost, m_s), "cudaMemcpyAsync");
-    check(cudaStreamSynchronize(m_s), "cudaStreamSynchronize");
+    const HostWait found("the atoms without a slot (atoms='lazy')");
+    found.copy(flag, bits_dev + m_missing_words, sizeof(u32), cudaMemcpyDeviceToHost, m_s);
+    found.stream(m_s);
     if (*flag == 0)
         return false;
     std::vector<u32> bits(m_missing_words);
-    check(cudaMemcpyAsync(bits.data(), bits_dev, m_missing_words * sizeof(u32), cudaMemcpyDeviceToHost, m_s), "cudaMemcpyAsync");
+    const HostWait missing("the atoms without a slot (atoms='lazy')");
+    missing.copy(bits.data(), bits_dev, m_missing_words * sizeof(u32), cudaMemcpyDeviceToHost, m_s);
     check(cudaMemsetAsync(bits_dev, 0, (m_missing_words + 1) * sizeof(u32), m_s), "cudaMemsetAsync");
-    check(cudaStreamSynchronize(m_s), "cudaStreamSynchronize");
+    missing.stream(m_s);
     // canonical order: the slot numbering does not depend on which thread saw an atom first
     for (u64 w = 0; w < m_missing_words; ++w)
         for (u32 x = bits[w]; x; x &= x - 1)
@@ -1105,10 +1108,10 @@ void ChunkGenerator::derived_rows(const u64* rows, u64 stride, u32 words, u64 n,
     if (!m_device_axioms)
     {
         std::vector<u64> src(n * words), res(n * out_words, 0);
-        check(cudaMemcpy2DAsync(src.data(), words * sizeof(u64), rows, stride * sizeof(u64), words * sizeof(u64), n,
-                                cudaMemcpyDeviceToHost, m_s),
-              "cudaMemcpy2DAsync");
-        check(cudaStreamSynchronize(m_s), "cudaStreamSynchronize");
+        const HostWait states("axioms evaluated on the host");
+        states.copy_2d(src.data(), words * sizeof(u64), rows, stride * sizeof(u64), words * sizeof(u64), n,
+                       cudaMemcpyDeviceToHost, m_s);
+        states.stream(m_s);
         const WorkspaceLease lease = m_task->workspace();
         mymyr::detail::Engine& e = lease->engine();
         for (u64 i = 0; i < n; ++i)
@@ -1121,8 +1124,9 @@ void ChunkGenerator::derived_rows(const u64* rows, u64 stride, u32 words, u64 n,
             lease->axioms().evaluate();
             std::copy_n(e.derived(), own, res.begin() + static_cast<std::ptrdiff_t>(i * out_words));
         }
-        check(cudaMemcpyAsync(out, res.data(), res.size() * sizeof(u64), cudaMemcpyHostToDevice, m_s), "cudaMemcpyAsync");
-        check(cudaStreamSynchronize(m_s), "cudaStreamSynchronize");  // pageable source
+        const HostWait derived("the derived atoms' upload");  // (a pageable source)
+        derived.copy(out, res.data(), res.size() * sizeof(u64), cudaMemcpyHostToDevice, m_s);
+        derived.stream(m_s);
         return;
     }
     const u64 dw_guess = std::max<u64>(1, bits::words_for(m_view.derived_slots));
@@ -1154,7 +1158,7 @@ void ChunkGenerator::fold_axiom_events()
     if (m_axiom_event_next == 0)
         return;
     DeviceGuard g(m_ctx->device());
-    m_axiom_events[m_axiom_event_next - 1].synchronize();
+    m_axiom_events[m_axiom_event_next - 1].synchronize("the times of the axiom kernels");
     for (usize i = 0; i + 1 < m_axiom_event_next; i += 2)
         m_stats.device_axiom_ms += m_axiom_events[i + 1].elapsed_ms(m_axiom_events[i]);
     m_axiom_event_next = 0;

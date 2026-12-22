@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 
 from mymyr import rl
+from conftest import no_host_waits
 from test_rl_inputs import Oracle, assert_same_batch, check, definition, suite, table  # noqa: F401
 from test_rl_table import gpu_device
 
@@ -113,7 +114,8 @@ def test_capture_equals_eager_steps(table):
     for _ in range(3):
         for _ in range(K):
             eager.step(policy(eager, None))
-        rollout.replay()
+        with no_host_waits():
+            rollout.replay()
         torch.cuda.synchronize(dev)
         for a, b in zip(buffers(eager), buffers(captured), strict=True):
             assert torch.equal(a, b)
@@ -251,7 +253,10 @@ def test_device_providers_equal_the_cpu_ones(table, copy):
             for env in envs:
                 env.reset(torch.as_tensor(mask, device=env.device), task_ids=torch.as_tensor(ids, device=env.device))
         actions = rng.integers(-1, 6, n)
-        cpu, dev = (env.step(torch.as_tensor(actions, device=env.device), copy=copy) for env in envs)
+        cpu = envs[0].step(torch.as_tensor(actions), copy=copy)
+        on_device = torch.as_tensor(actions, device=envs[1].device)
+        with no_host_waits():
+            dev = envs[1].step(on_device, copy=copy)
         assert torch.equal(cpu.schema, dev.schema.cpu()) and torch.equal(cpu.states, dev.states.cpu())
         assert_same_windows(cpu.final_inputs, dev.final_inputs, f"final {t}")
         assert_same_windows(cpu.inputs, dev.inputs, f"step {t}")

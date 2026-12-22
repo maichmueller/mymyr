@@ -6,6 +6,7 @@
 
 #include "mymyr/cuda/runtime.hpp"
 #include "mymyr/cuda/suite_expand.hpp"
+#include "mymyr/cuda/waits.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -117,10 +118,11 @@ Event& Event::operator=(Event&& o) noexcept
 
 void Event::record(cudaStream_t s) { check(cudaEventRecord(m_e, s), "cudaEventRecord"); }
 void Event::wait_on(cudaStream_t s) const { check(cudaStreamWaitEvent(s, m_e, 0), "cudaStreamWaitEvent"); }
-void Event::synchronize() const
+void Event::synchronize(const char* why) const
 {
+    const HostWait wait(why);
     detail::RelaxedCaptureScope capture_mode;
-    check(cudaEventSynchronize(m_e), "cudaEventSynchronize");
+    wait.event(*this);
 }
 
 bool Event::done() const
@@ -155,15 +157,16 @@ Stream::~Stream()
     detail::RelaxedCaptureScope capture_mode;
     if (m_s)
     {
-        (void)cudaStreamSynchronize(m_s);
+        cleanup_wait(m_s);
         (void)cudaStreamDestroy(m_s);
     }
 }
 
-void Stream::synchronize() const
+void Stream::synchronize(const char* why) const
 {
+    const HostWait wait(why);
     detail::RelaxedCaptureScope capture_mode;
-    check(cudaStreamSynchronize(m_s), "cudaStreamSynchronize");
+    wait.stream(m_s);
 }
 
 // ------------------------------------------------------------------------------------------------ resources
@@ -178,8 +181,9 @@ public:
     {
         if (align > 256)
             throw std::bad_alloc();
+        const HostWait wait("device memory usable on every stream");
         void* p = m_ctx.allocate(bytes, m_ctx.stream());
-        check(cudaStreamSynchronize(m_ctx.stream()), "cudaStreamSynchronize");  // usable on every stream
+        wait.stream(m_ctx.stream());
         return p;
     }
     void deallocate(void* p, usize, usize) noexcept override { m_ctx.deallocate(p, m_ctx.stream()); }
@@ -200,14 +204,7 @@ public:
         DeviceGuard g(m_device);
         return malloc_pinned(std::max<usize>(bytes, 1));
     }
-    void deallocate(void* p, usize, usize) noexcept override
-    {
-        if (p)
-        {
-            detail::RelaxedCaptureScope capture_mode;
-            (void)cudaFreeHost(p);
-        }
-    }
+    void deallocate(void* p, usize, usize) noexcept override { free_pinned(p); }
     [[nodiscard]] MemKind kind() const noexcept override { return MemKind::Pinned; }
 
 private:
@@ -227,14 +224,7 @@ public:
         check(cudaMallocManaged(&p, std::max<usize>(bytes, 1), cudaMemAttachGlobal), "cudaMallocManaged");
         return p;
     }
-    void deallocate(void* p, usize, usize) noexcept override
-    {
-        if (p)
-        {
-            detail::RelaxedCaptureScope capture_mode;
-            (void)cudaFree(p);
-        }
-    }
+    void deallocate(void* p, usize, usize) noexcept override { free_managed(p); }
     [[nodiscard]] MemKind kind() const noexcept override { return MemKind::Managed; }
 
 private:
@@ -357,12 +347,12 @@ DeviceContext::~DeviceContext()
         DeviceGuard g(m_device);
         if (m_stream)
         {
-            (void)cudaStreamSynchronize(m_stream);
+            cleanup_wait(m_stream);
             (void)cudaStreamDestroy(m_stream);
         }
         if (m_copy)
         {
-            (void)cudaStreamSynchronize(m_copy);
+            cleanup_wait(m_copy);
             (void)cudaStreamDestroy(m_copy);
         }
         if (m_pool)
@@ -378,10 +368,16 @@ void* DeviceContext::allocate(u64 bytes, cudaStream_t s)
 {
     if (bytes == 0)
         return nullptr;
-    detail::drain_releases(*this);
     DeviceGuard g(m_device);
     void* p = nullptr;
-    const cudaError_t e = cudaMallocFromPoolAsync(&p, bytes, m_pool, s ? s : m_stream);
+    cudaError_t e = cudaMallocFromPoolAsync(&p, bytes, m_pool, s ? s : m_stream);
+    if (e == cudaErrorMemoryAllocation)
+    {
+        // the memory of finished calls may still be on its way back to the pool, or have arrived there just now
+        (void)cudaGetLastError();
+        detail::drain_releases(*this, "memory of finished calls, for an allocation that does not fit");
+        e = cudaMallocFromPoolAsync(&p, bytes, m_pool, s ? s : m_stream);
+    }
     if (e != cudaSuccess)
     {
         (void)cudaGetLastError();
@@ -412,7 +408,8 @@ void DeviceContext::deallocate(void* p, cudaStream_t s) noexcept
 
 PoolUsage DeviceContext::usage() const
 {
-    detail::drain_releases(*this);
+    const WaitScope scope("DeviceContext::usage", "releases under way");
+    detail::drain_releases(*this, "releases under way");
     PoolUsage u;
     std::uint64_t v = 0;
     check(cudaMemPoolGetAttribute(m_pool, cudaMemPoolAttrReservedMemCurrent, &v), "cudaMemPoolGetAttribute");
@@ -428,6 +425,7 @@ PoolUsage DeviceContext::usage() const
 
 void DeviceContext::trim(u64 keep)
 {
+    const WaitScope scope("DeviceContext::trim");
     detail::RelaxedCaptureScope capture_mode;
     synchronize();
     check(cudaMemPoolTrimTo(m_pool, keep), "cudaMemPoolTrimTo");
@@ -465,11 +463,12 @@ PinnedLease DeviceContext::lease_pinned(u32 n, u64 bytes)
 
 void DeviceContext::synchronize() const
 {
+    const WaitScope scope("DeviceContext::synchronize");
     detail::RelaxedCaptureScope capture_mode;
     DeviceGuard g(m_device);
-    check(cudaStreamSynchronize(m_stream), "cudaStreamSynchronize");
-    check(cudaStreamSynchronize(m_copy), "cudaStreamSynchronize");
-    detail::drain_releases(*this);
+    wait(m_stream, "the compute stream");
+    wait(m_copy, "the copy stream");
+    detail::drain_releases(*this, "releases under way");
 }
 
 // ------------------------------------------------------------------------------------------------ buffers
@@ -655,7 +654,7 @@ CompletedRelease::CompletedRelease(ContextPtr ctx) : m_ctx(std::move(ctx)), m_gu
 
 CompletedRelease::~CompletedRelease()
 {
-    (void)cudaStreamSynchronize(m_stream);
+    cleanup_wait(m_stream);
     completed_release_stream = m_previous;
     // All frees finish before the last context reference can destroy its pool.
     m_ctx.reset();
@@ -676,7 +675,7 @@ void release_completed(std::unique_ptr<SuiteExpander>& expander, const Event& re
     // all graph launches have completed, and ready covers eager work, so frees need no other stream ordering.
     // Relaxed capture mode permits cleanup while unrelated resources are being captured on another thread.
     CompletedRelease release(expander->context());
-    ready.synchronize();
+    ready.synchronize("the work of a released workspace");
     expander.reset();
 }
 }  // namespace detail
@@ -740,14 +739,7 @@ PinnedBuffer::PinnedBuffer(u64 bytes) : m_bytes(bytes)
         m_ptr = malloc_pinned(bytes);
 }
 
-PinnedBuffer::~PinnedBuffer()
-{
-    if (m_ptr)
-    {
-        detail::RelaxedCaptureScope capture_mode;
-        (void)cudaFreeHost(m_ptr);
-    }
-}
+PinnedBuffer::~PinnedBuffer() { free_pinned(m_ptr); }
 
 PinnedLease::~PinnedLease() { give_back(); }
 
@@ -786,11 +778,7 @@ PinnedBuffer& PinnedBuffer::operator=(PinnedBuffer&& o) noexcept
 {
     if (this != &o)
     {
-        if (m_ptr)
-        {
-            detail::RelaxedCaptureScope capture_mode;
-            (void)cudaFreeHost(m_ptr);
-        }
+        free_pinned(m_ptr);
         m_ptr = std::exchange(o.m_ptr, nullptr);
         m_bytes = std::exchange(o.m_bytes, 0);
     }

@@ -17,6 +17,7 @@
 #include "mymyr/cuda/generator.hpp"
 #include "mymyr/cuda/gbfs.hpp"
 #include "mymyr/cuda/state_set.hpp"
+#include "mymyr/cuda/waits.hpp"
 #include "mymyr/heuristics/action_costs.hpp"
 #include "mymyr/successor/successors.hpp"
 #include "mymyr/task/workspace.hpp"
@@ -89,14 +90,13 @@ private:
 template<class T>
 void to_device(T* dst, const T* src, u64 n, cudaStream_t s)
 {
-    if (n)
-        check(cudaMemcpyAsync(dst, src, n * sizeof(T), cudaMemcpyHostToDevice, s), "cudaMemcpyAsync (H2D)");
+    enqueue_upload(dst, src, n * sizeof(T), s);
 }
+/// There once the stream has been waited for.
 template<class T>
 void to_host(T* dst, const T* src, u64 n, cudaStream_t s)
 {
-    if (n)
-        check(cudaMemcpyAsync(dst, src, n * sizeof(T), cudaMemcpyDeviceToHost, s), "cudaMemcpyAsync (D2H)");
+    HostWait("the search's progress").copy(dst, src, n * sizeof(T), cudaMemcpyDeviceToHost, s);
 }
 
 u64 quantize(u64 n) { return std::bit_ceil(std::max<u64>(n, 1024)); }
@@ -231,7 +231,7 @@ struct Driver
         return {run_key.data(), run_begin.data(), run_count.data(), run_key2.data(), run_begin2.data(), run_count2.data(),
                 static_cast<u32>(runs_cap)};
     }
-    void sync() { check(cudaStreamSynchronize(s), "cudaStreamSynchronize"); }
+    void sync() { wait(s, "the search's progress"); }
 
     /// Reads the control block (one synchronization) and raises its errors.
     void read()
@@ -945,8 +945,8 @@ struct Driver
         // the loop's steps and its chunk maximum
         hc->steps_left = loops ? std::max<u32>(1, o.loop_steps) : 1;
         hc->loop_max_M = 0;
-        check(cudaMemcpyAsync(&dctl->steps_left, &hc->steps_left, sizeof(u32), cudaMemcpyHostToDevice, s), "cudaMemcpyAsync");
-        check(cudaMemcpyAsync(&dctl->loop_max_M, &hc->loop_max_M, sizeof(u32), cudaMemcpyHostToDevice, s), "cudaMemcpyAsync");
+        copy_pinned(&dctl->steps_left, &hc->steps_left, sizeof(u32), cudaMemcpyHostToDevice, s);
+        copy_pinned(&dctl->loop_max_M, &hc->loop_max_M, sizeof(u32), cudaMemcpyHostToDevice, s);
         const u64 steps_before = hc->steps;
         step_graph.launch(s);
         if (loops)
@@ -1353,6 +1353,7 @@ DeviceBestFirstResult best_first(ContextPtr ctx, TaskPtr task, const DeviceBestF
 
 DeviceBestFirstResult astar(ContextPtr ctx, TaskPtr task, const DeviceBestFirstOptions& options)
 {
+    const WaitScope scope("astar", "the search's progress");
     return detail::best_first(std::move(ctx), std::move(task), options, false);
 }
 }  // namespace mymyr::cuda

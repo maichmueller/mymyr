@@ -20,7 +20,7 @@ import pytest
 
 import mymyr
 from mymyr import rl
-from conftest import ROOT, SMALL_TASKS, TASKS, text_task
+from conftest import ROOT, SMALL_TASKS, TASKS, no_host_waits, text_task
 
 jax = pytest.importorskip("jax")
 jnp = pytest.importorskip("jax.numpy")
@@ -713,7 +713,8 @@ VISITED_FIELDS = ("states", "task_id", "steps", "count", "at_goal", "visited", "
 @pytest.mark.parametrize("name", ["gripper__prob05", "numeric", "suite"])
 def test_cuda_visited_tables_equal_cpu(name, autoreset, capacity):
     """A CUDA Env keeps the CPU Env's tables word for word: steps (fast and general paths, overflow at H = 2, also
-    after the overflow status is zeroed), reset_where, clear_visited and jitted scans."""
+    after the overflow status is zeroed), reset_where, clear_visited and jitted scans. The compiled calls of the fast
+    path do not wait for the device."""
     need_gpu()
     tasks = [text_task("gripper__prob05")]
     if name in ("numeric", "suite"):
@@ -733,10 +734,14 @@ def test_cuda_visited_tables_equal_cpu(name, autoreset, capacity):
 
     expect_equal(*states, "reset")
     steps = [jax.jit(env.step) for env in envs]
+    clear = [jax.jit(env.clear_visited) for env in envs]
+    fast = name == "gripper__prob05"
     for t in range(24):
         actions = np.full(n, -1, np.int32) if t % 5 == 0 else None
         nxt = 1 - ids if name == "suite" else ids
-        outs = [step(seed, state, actions, next_task_ids=nxt) for step, state in zip(steps, states)]
+        outs = [steps[0](seed, states[0], actions, next_task_ids=nxt)]
+        with no_host_waits(fast and t > 1):  # the first call of each signature compiles
+            outs.append(steps[1](seed, states[1], actions, next_task_ids=nxt))
         states = [out[0] for out in outs]
         expect_equal(*states, t)
         for k, field in ((2, "reward"), (3, "terminated"), (4, "truncated")):
@@ -749,7 +754,8 @@ def test_cuda_visited_tables_equal_cpu(name, autoreset, capacity):
             expect_equal(*states, f"{t} reset_where")
         if t % 6 == 3:
             mask = np.arange(n) % 3 == t % 2
-            states = [jax.jit(env.clear_visited)(state, mask) for env, state in zip(envs, states)]
+            with no_host_waits():
+                states = [call(state, mask) for call, state in zip(clear, states)]
             expect_equal(*states, f"{t} clear_visited")
         if t in (8, 14):
             # an acknowledged overflow: saturated rows set their bit again on the next step

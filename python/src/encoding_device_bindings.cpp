@@ -19,6 +19,7 @@
 
 #include "mymyr/cuda/encoding.hpp"
 #include "mymyr/cuda/runtime.hpp"
+#include "mymyr/cuda/waits.hpp"
 #include "mymyr/encoding/encoder.hpp"
 
 #include <nanobind/nanobind.h>
@@ -645,6 +646,7 @@ public:
             spec_collections_of(collections, std::vector<u64>(capacities.begin() + 8, capacities.end()));
         bind_spec(in, out, spec_inputs, &spec_collections);
         nb::gil_scoped_release release;
+        const cuda::CallScope scope("encode");
         const auto slot = slot_of(stream);
         std::lock_guard lock(slot->mutex);
         ensure_context(*slot, cuda_stream(stream));
@@ -668,12 +670,13 @@ public:
         std::vector<std::uintptr_t> outputs;
         {
             nb::gil_scoped_release release;
-            const auto slot = slot_of(stream);
-            std::lock_guard lock(slot->mutex);
             const cudaStream_t s = cuda_stream(stream);
             if (capturing(m_device, s))
                 refuse("an encode without capacities waits for the batch's sizes and cannot be captured in a CUDA graph: "
                        "pass capacities");
+            const cuda::WaitScope scope("encode without capacities", "the batch's sizes");
+            const auto slot = slot_of(stream);
+            std::lock_guard lock(slot->mutex);
             ensure(*slot, s, rows.input_rows());
             if (!slot->sizes)
             {
@@ -694,9 +697,7 @@ public:
             bind_spec(in, counted, spec_inputs, nullptr);
             m_device_encoder->count(*slot->held, in, counted);
             cuda::DeviceGuard guard(m_device);
-            cuda::check(cudaMemcpyAsync(slot->staging.data(0), device_sizes, counted_bytes, cudaMemcpyDeviceToHost, s),
-                        "cudaMemcpyAsync (sizes)");
-            cuda::check(cudaStreamSynchronize(s), "cudaStreamSynchronize (sizes)");
+            cuda::copy_to_host(slot->staging.data(0), device_sizes, counted_bytes, s, "the batch's sizes");
             ++slot->syncs;
             const auto* words = static_cast<const u64*>(slot->staging.data(0));
             const encoding::FlatSizes sizes = *static_cast<const encoding::FlatSizes*>(slot->staging.data(0));
@@ -730,6 +731,7 @@ public:
     void encode_prepared(const cuda::PreparedEncode& prepared, std::intptr_t stream, std::span<const void* const> ops,
                          std::span<void* const> rets, void* scratch, u64 bytes, const i64* live)
     {
+        const cuda::CallScope scope("encode");
         const auto slot = slot_of(stream);
         std::lock_guard lock(slot->mutex);
         ensure_context(*slot, cuda_stream(stream));
@@ -906,6 +908,7 @@ public:
             spec_collections_of(collections, std::vector<u64>(capacities.begin() + 8, capacities.end()));
         bind_spec_collections(out, spec_collections);
         nb::gil_scoped_release release;
+        const cuda::CallScope scope("collate");
         m_collator->encode(ptr<void>(scratch), bytes, out);
     }
     /// Counts, waits once for the sizes, and calls `allocate` (ExactAllocation) for the output pointers and the arrays
@@ -913,9 +916,10 @@ public:
     void encode_exact(std::uintptr_t scratch, u64 bytes, const ExactAllocation& allocate)
     {
         nb::gil_scoped_release release;
-        std::lock_guard lock(m_mutex);
         cuda::DeviceGuard guard(m_device);
         if (capturing(m_device, m_stream)) refuse("exact collation cannot be captured: pass capacities");
+        const cuda::WaitScope scope("collate without capacities", "the batch's sizes");
+        std::lock_guard lock(m_mutex);
         // the size words of a count: the batch's, one per collection, the numeric size and the static sizes
         const usize K = collections_of();
         const u64 counted_bytes = sizeof(CountedSizes) + 8 * K;
@@ -928,9 +932,7 @@ public:
         auto* words = reinterpret_cast<u64*>(sizes);
         m_collator->count(ptr<void>(scratch), bytes, sizes, words + 6 + K,
                           m_shared ? reinterpret_cast<encoding::StaticSizes*>(words + 7 + K) : nullptr);
-        cuda::check(cudaMemcpyAsync(m_staging.data(0), sizes, counted_bytes, cudaMemcpyDeviceToHost, m_stream),
-                    "copy collated sizes");
-        cuda::check(cudaStreamSynchronize(m_stream), "wait for collated sizes");
+        cuda::copy_to_host(m_staging.data(0), sizes, counted_bytes, m_stream, "the batch's sizes");
         const auto* counts = static_cast<const u64*>(m_staging.data(0));
         const auto counted = *static_cast<const encoding::FlatSizes*>(m_staging.data(0));
         const u64 n = counts[6 + K];

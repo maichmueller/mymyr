@@ -34,6 +34,7 @@
 #include "mymyr/cuda/env.hpp"
 #include "mymyr/cuda/env_kernels.hpp"
 #include "mymyr/cuda/runtime.hpp"
+#include "mymyr/cuda/waits.hpp"
 #endif
 
 #include <nanobind/nanobind.h>
@@ -245,7 +246,7 @@ public:
                nb::handle at_goal, nb::handle stream, nb::handle visited, nb::handle visited_count, nb::handle visited_status,
                nb::handle reset_counts, bool sample, u64 first_env)
     {
-        Call c(*this, stream);
+        Call c(*this, "Env.reset", stream);
         rl::EnvBatch b = batch(c.in, states, task_ids, steps, nb::none(), counts, views, goal_pos, goal_neg, at_goal);
         track(c.in, b, visited, visited_count, visited_status);
         const i64 n = static_cast<i64>(b.rows);
@@ -259,7 +260,7 @@ public:
     void refresh(nb::handle states, nb::handle task_ids, nb::handle counts, nb::handle views, nb::handle goal_pos,
                  nb::handle goal_neg, nb::handle count, nb::handle at_goal, nb::handle stream)
     {
-        Call c(*this, stream);
+        Call c(*this, "Env.refresh", stream);
         rl::EnvBatch b = batch(c.in, states, task_ids, nb::none(), nb::none(), counts, views, goal_pos, goal_neg, at_goal);
         i32* cnt = c.in.get<i32>(count, "count", {i32t}, {static_cast<i64>(b.rows)}, true);
         c.run([&] { run_refresh(b, cnt); });
@@ -268,7 +269,7 @@ public:
     void goal(nb::handle states, nb::handle task_ids, nb::handle goal_pos, nb::handle goal_neg, nb::handle out,
               nb::handle stream)
     {
-        Call call(*this, stream);
+        Call call(*this, "Env.goal", stream);
         const rl::EnvBatch batch = this->batch(call.in, states, task_ids, nb::none(), nb::none(), nb::none(), nb::none(),
                                              goal_pos, goal_neg, nb::none());
         u8* flags = call.in.get<u8>(out, "out", {boolt, u8t}, {static_cast<i64>(batch.rows)}, true);
@@ -288,7 +289,7 @@ public:
               u64 first_env, nb::handle stream, nb::handle visited, nb::handle visited_count,
               nb::handle visited_status, nb::handle revisited, nb::handle reset_counts)
     {
-        Call c(*this, stream);
+        Call c(*this, "Env.step", stream);
         rl::EnvBatch b = batch(c.in, states, task_ids, steps, draws, counts, views, goal_pos, goal_neg, at_goal);
         track(c.in, b, visited, visited_count, visited_status);
         b.first_env = first_env;
@@ -341,7 +342,7 @@ public:
                     u64 first_env)
     {
         check_ptrs(p, 14);
-        Call c(*this, stream);
+        Call c(*this, "Env.reset", stream);
         rl::EnvBatch b = raw_batch(rows, p[0], p[1], p[2], 0, p[3], p[4], p[5], p[6], p[9]);
         track_raw(b, visited_capacity, p[10], p[11], p[12]);
         b.reset_counts = ptr<u32>(p[13]);
@@ -353,7 +354,7 @@ public:
     void refresh_ptrs(u64 rows, const Ptrs& p, StreamArg stream)
     {
         check_ptrs(p, 8);
-        Call c(*this, stream);
+        Call c(*this, "Env.refresh", stream);
         rl::EnvBatch b = raw_batch(rows, p[0], p[1], 0, 0, p[2], p[3], p[4], p[5], p[7]);
         c.run([&] { run_refresh(b, ptr<i32>(p[6])); });
     }
@@ -364,7 +365,7 @@ public:
     void step_ptrs(u64 rows, const Ptrs& p, u32 label_width, u64 first_env, StreamArg stream, u32 binding_stride, u32 visited_capacity)
     {
         check_ptrs(p, 27);
-        Call c(*this, stream);
+        Call c(*this, "Env.step", stream);
         rl::EnvBatch b = raw_batch(rows, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[19]);
         track_raw(b, visited_capacity, p[22], p[23], p[24]);
         b.reset_counts = ptr<u32>(p[26]);
@@ -441,12 +442,14 @@ public:
             R.added = ptr<u64>(q[12]);
             R.removed = ptr<u64>(q[13]);
         }
+        nb::gil_scoped_release release;
         std::lock_guard lock(m_mutex);
         m_inputs = in;
     }
 
     void clear_inputs()
     {
+        nb::gil_scoped_release release;
         std::lock_guard lock(m_mutex);
         m_inputs.reset();
     }
@@ -456,7 +459,7 @@ public:
     void random_actions(nb::handle draws, nb::handle count, nb::handle out, u64 first_env, u32 max_actions,
                         nb::handle stream)
     {
-        Call c(*this, stream);
+        Call c(*this, "Env.random_actions", stream);
         std::vector<i64> ext;
         const u64* d = c.in.get<const u64>(draws, "draws", {i64t, u64t}, {-1}, false, &ext);
         if (!d)
@@ -474,14 +477,14 @@ public:
     {
         check_ptrs(p, 3);
         const u32 max_actions = max_actions_arg(max_actions_in);
-        Call c(*this, stream);
+        Call c(*this, "Env.random_actions", stream);
         c.run([&] { run_random_actions(ptr<const u64>(p[0]), ptr<const i32>(p[1]), rows, first_env, max_actions, ptr<i64>(p[2])); });
     }
 
     void clear_visited(nb::handle states, nb::handle task_ids, nb::handle visited, nb::handle visited_count,
                        nb::handle visited_status, nb::handle mask, nb::handle stream)
     {
-        Call c(*this, stream);
+        Call c(*this, "Env.clear_visited", stream);
         rl::EnvBatch b = batch(c.in, states, task_ids, nb::none(), nb::none(), nb::none(), nb::none(),
                                nb::none(), nb::none(), nb::none());
         track(c.in, b, visited, visited_count, visited_status);
@@ -493,7 +496,7 @@ public:
     void clear_visited_ptrs(u64 rows, const Ptrs& p, StreamArg stream, u32 visited_capacity)
     {
         check_ptrs(p, 6);
-        Call c(*this, stream);
+        Call c(*this, "Env.clear_visited", stream);
         rl::EnvBatch b = raw_batch(rows, p[0], p[1], 0, 0, 0, 0, 0, 0, 0);
         track_raw(b, visited_capacity, p[2], p[3], p[4]);
         c.run([&] { run_clear_visited(b, ptr<const u8>(p[5])); });
@@ -504,6 +507,7 @@ public:
 #if defined(MYMYR_HAS_CUDA)
         if (m_dev)
         {
+            const cuda::WaitScope scope("Env.check_errors", "the errors of its calls");
             {
                 nb::gil_scoped_release release;
                 std::lock_guard lock(m_mutex);
@@ -520,23 +524,35 @@ private:
     class Call
     {
     public:
-        Call(PyEnv& e, nb::handle stream) : m_env(e), m_dl(e.select_stream(stream)), in(e.m_device, m_dl) {}
+        Call(PyEnv& e, [[maybe_unused]] const char* name, nb::handle stream)
+            :
+#if defined(MYMYR_HAS_CUDA)
+              m_scope(name),
+#endif
+              m_env(e), m_dl(e.select_stream(stream)), in(e.m_device, m_dl)
+        {
+        }
         template<class F>
         void run(F&& f)
         {
+            struct Release  // also when the call fails: it may have launched work that reads the imports
             {
-                nb::gil_scoped_release release;
-                std::lock_guard lock(m_env.m_mutex);
+                Call& call;
+                ~Release() { call.m_env.defer(std::move(call.in.keep), call.m_dl); }
+            } release_imports{*this};
+            nb::gil_scoped_release release;
+            std::lock_guard lock(m_env.m_mutex);
 #if defined(MYMYR_HAS_CUDA)
-                if (m_env.m_dev)
-                    m_env.m_dev->set_stream(reinterpret_cast<cudaStream_t>(m_dl));  // DLPack 1, 2: legacy, per-thread
+            if (m_env.m_dev)
+                m_env.m_dev->set_stream(reinterpret_cast<cudaStream_t>(m_dl));  // DLPack 1, 2: legacy, per-thread
 #endif
-                f();
-            }
-            m_env.defer(std::move(in.keep), m_dl);
+            f();
         }
 
     private:
+#if defined(MYMYR_HAS_CUDA)
+        cuda::CallScope m_scope;
+#endif
         PyEnv& m_env;
         std::intptr_t m_dl;  // the call's stream as a DLPack stream value (host Env: k_stream_default)
 
@@ -738,10 +754,12 @@ private:
 
     /// Keeps the call's imports until the work enqueued on its stream so far has completed, or, when the call was
     /// captured into a CUDA graph, until the Env goes (the graph's replays read them).
-    void defer(std::vector<std::shared_ptr<void>> keep, std::intptr_t stream)
+    void defer(std::vector<std::shared_ptr<void>> keep, std::intptr_t stream) noexcept
     {
 #if defined(MYMYR_HAS_CUDA)
-        if (m_dev && !keep.empty())
+        if (!m_dev || keep.empty())
+            return;
+        try
         {
             cuda::DeviceGuard g(m_device);
             if (capturing(stream))
@@ -755,6 +773,10 @@ private:
             e.record(reinterpret_cast<cudaStream_t>(stream));
             std::lock_guard lock(m_pending_mutex);
             m_pending.push_back({std::move(e), std::move(keep)});
+        }
+        catch (...)
+        {
+            cuda::cleanup_wait(reinterpret_cast<cudaStream_t>(stream));
         }
 #else
         (void)keep;
@@ -785,7 +807,7 @@ private:
             while (!m_pending.empty() && (all || m_pending.front().event.done()))
             {
                 if (all)
-                    m_pending.front().event.synchronize();
+                    m_pending.front().event.synchronize("the work that reads the imported arrays");
                 done.push_back(std::move(m_pending.front()));
                 m_pending.pop_front();
             }

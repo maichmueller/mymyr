@@ -8,7 +8,7 @@ import pytest
 
 import mymyr
 from mymyr import encoding, rl
-from conftest import cuda_graph, text_task, walk
+from conftest import cuda_graph, no_host_waits, text_task, walk
 from test_rl_table import sets  # noqa: F401
 
 torch = pytest.importorskip("torch")
@@ -577,7 +577,7 @@ def run_bounded(table, words, ids_t, count, cap, device, stream):
                   parent=torch.full((cap,), -7, dtype=torch.int32, device=device),
                   offsets=torch.full((n + 1,), -7, dtype=torch.int32, device=device),
                   status=torch.full((1,), -7, dtype=torch.int32, device=device))
-    with torch.cuda.stream(stream):
+    with torch.cuda.stream(stream), no_host_waits(first=True):
         result = rl.expand_into(table, words, ids_t, **arrays, stream=stream, row_count=count)
     return arrays, result
 

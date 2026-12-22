@@ -1,6 +1,8 @@
 #include "capture_scope.hpp"
 #include "deferred_release.hpp"
 
+#include "mymyr/cuda/waits.hpp"
+
 #include <algorithm>
 #include <condition_variable>
 #include <cstdio>
@@ -54,12 +56,10 @@ public:
         m_changed.notify_all();
     }
 
-    void drain(const DeviceContext& ctx)
+    void drain(const DeviceContext& ctx, const char* why)
     {
         std::unique_lock lock(m_mutex);
-        const auto ready = [&] {
-            return std::ranges::find_if(m_pending, [&](const auto& r) { return r->ctx.get() == &ctx && r->ready(); });
-        };
+        const auto ready = [&] { return ready_of(ctx); };
         if (s_current == this)
         {
             // Destructors may drain their context. The worker completes ready entries inline, excluding the
@@ -73,12 +73,26 @@ public:
             }
             return;
         }
-        m_changed.wait(lock, [&] {
-            return std::ranges::find(m_active, &ctx) == m_active.end() && ready() == m_pending.end();
-        });
+        if (idle(ctx))
+            return;
+        lock.unlock();  // the report of the wait runs without the lock
+        const HostWait wait(why);
+        lock.lock();
+        wait.until([&] { m_changed.wait(lock, [&] { return idle(ctx); }); });
     }
 
 private:
+    /// (the lock is held)
+    std::vector<std::unique_ptr<Release>>::iterator ready_of(const DeviceContext& ctx)
+    {
+        return std::ranges::find_if(m_pending, [&](const auto& r) { return r->ctx.get() == &ctx && r->ready(); });
+    }
+
+    bool idle(const DeviceContext& ctx)
+    {
+        return std::ranges::find(m_active, &ctx) == m_active.end() && ready_of(ctx) == m_pending.end();
+    }
+
     std::unique_ptr<Release> take(std::vector<std::unique_ptr<Release>>::iterator it)
     {
         m_active.push_back((*it)->ctx.get());
@@ -100,7 +114,7 @@ private:
                 e.wait_on(stream);
             if (release->pointer)
                 check(cudaFreeAsync(release->pointer, stream), "cudaFreeAsync (deferred release)");
-            stream.synchronize();
+            stream.synchronize("a deferred release");
             release.reset();
         }
         catch (const std::exception& e)
@@ -207,9 +221,9 @@ void release_after(ContextPtr ctx, std::shared_ptr<void> owner, void (*on_failur
     start_reclaimer().submit(std::move(release));
 }
 
-void drain_releases(const DeviceContext& ctx)
+void drain_releases(const DeviceContext& ctx, const char* why)
 {
     if (auto* worker = reclaimer.load(std::memory_order_acquire))
-        worker->drain(ctx);
+        worker->drain(ctx, why);
 }
 }  // namespace mymyr::cuda::detail

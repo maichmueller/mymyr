@@ -2069,6 +2069,9 @@ above the host-provided graph capacity raise before encoding. Status stays on th
 | `object_entities`, `action_entities` | Waits to size the result |
 | Creating a device HGraph view | One metadata transfer; recreate it after rewriting the backing batch |
 
+Under `mymyr.cuda.sync_debug_mode("error")` the accesses and calls that wait raise instead ([Host
+waits](cuda.md#host-waits)).
+
 ### Streams and CUDA graphs
 
 Torch encodes allocate and enqueue work on torch's current stream for the input device. Operations on that stream
@@ -2300,7 +2303,7 @@ def push_action(history, schema, binding, restart):
     row = torch.arange(count.shape[0], device=count.device)
     older = torch.arange(steps, device=dt.device) < at[:, None]  # the valid steps before the new one
     dt.sub_(older.to(dt.dtype))
-    dt[row, at] = 0
+    dt.scatter_(1, at[:, None], 0)  # (dt[row, at] = 0 would copy the 0 from the host, a wait)
     steps_schema[row, at] = schema
     steps_binding[row, at] = binding[:, : steps_binding.shape[2]]
     count.copy_(torch.clamp(count + 1, max=steps))

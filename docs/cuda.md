@@ -372,6 +372,90 @@ assert task.is_goal(state)
 ctx.synchronize()
 ```
 
+## Host waits
+
+Every place where mymyr blocks the calling thread until a device gets somewhere goes through one guard. It counts the
+wait and, before the wait begins, warns of it or refuses it in the calling thread's mode. `cuda.sync_debug_mode(mode)`
+sets the mode for a `with` block, so a training loop can prove that its steps do not wait:
+
+```python skip-if-no-cuda
+from pathlib import Path
+
+import mymyr
+from mymyr import cuda, rl
+from mymyr.rl.torch import BatchedEnv
+
+data = Path("tests/data/pddl/gripper")
+task = mymyr.Task.from_pddl(data / "domain.pddl", data / "p01.pddl")
+env = BatchedEnv(task, 64, device="cuda", max_steps=20)
+before = cuda.sync_count()
+with cuda.sync_debug_mode("error"):
+    for _ in range(4):
+        env.step()  # the fast path: enqueued, no wait
+    try:
+        env.check_errors()
+    except RuntimeError as error:
+        assert str(error) == "mymyr: Env.check_errors waits for the device (the errors of its calls)"
+assert cuda.sync_count() == before
+env.check_errors()  # the refused call can be repeated
+assert cuda.sync_count() > before
+```
+
+| Mode | A wait |
+|---|---|
+| `"default"` | happens |
+| `"warn"` | is reported first, by a `RuntimeWarning` at the line that called mymyr (Python shows it once per line) |
+| `"error"` | raises `RuntimeError("mymyr: <call> waits for the device (<reason>)")` instead |
+
+A warning is shown while the call runs: a `warnings.showwarning` of the program must not use the object that waits.
+
+`cuda.sync_count()` is the number of waits that mymyr has made for the calling thread since its start, in every mode.
+A call that leaves it unchanged has not waited. The numbers of a waiting call are not part of its interface: a call may
+need more or fewer waits for another input or in another version.
+
+**Refused calls.** A refusal comes before the wait and leaves every object usable; the call can be repeated. Calls that
+always wait are refused at their start and have done nothing. A call that finds out on the way whether it waits (an
+expansion with `status=` over a table that needs the host, an allocation that fits only after finished calls gave their
+memory back) is refused before it changes an object; device arrays that it was to write may hold a part of its output.
+Work it had already launched completes in stream order, and its scratch and its imported arrays are released after that
+work.
+
+**Threads.** The mode and the count belong to the calling thread. The worker threads that a call starts take over its
+mode, and their waits count for it. Other threads start in `"default"`; blocks nest and restore the mode before them.
+mymyr's worker that frees the memory of captured graphs waits on its own thread, which no mode covers.
+
+**What is seen.** Every wait of the CUDA backend, its bindings and mymyr's Python code: synchronizations of streams,
+events and contexts, copies between device and pageable host memory, reads of pinned or managed arrays by host functions
+(which wait for their producer), and the reads of torch and JAX arrays that mymyr makes for a call (`batch.sizes`,
+`batch.num_graphs` of a live batch, `as_dict("numpy")`, exact encodings). A few cases are counted without being warned
+of or refused:
+
+- construction, and the first use of a table or an encoder on a device or a stream, which upload what they need: the
+  first `encode` of an encoder, the first jitted call that uses it, a new `Context`, `BatchedEnv` or `Heuristic`;
+- destruction, and the release of page-locked and managed host memory, which CUDA does not free while the device works;
+- the cleanup of a call that failed.
+
+**What is not seen.**
+
+- torch's own waits: `tensor.item()`, `tensor.cpu()`, a copy from pageable host memory, boolean indexing. torch has its
+  own mode for them, `torch.cuda.set_sync_debug_mode`, which is one mode for the whole process.
+  `cuda.sync_debug_mode(mode, torch=True)` sets both for the block and restores both. The host values given to a call on
+  a device (NumPy `task_ids`, a list of roots, an integer seed) and the tables of a first use are among torch's waits
+  where mymyr uploads them through torch; make the first calls before such a block. `rl.object_offsets`,
+  `rl.task_domains` and `rl.goal_masks(table, task_ids)` upload their table through torch at every call.
+- JAX's own waits, such as `block_until_ready` and `np.asarray(array)`. In a jitted call mymyr's handlers run with the
+  mode of the thread that XLA runs them on. With one GPU that is the thread that makes the call; in other setups XLA may
+  use threads of its own, whose mode is `"default"`. A wait refused inside a jitted call fails that call with XLA's
+  error type and mymyr's message.
+- Waits inside the CUDA driver that no call asks for. A launch blocks while the queue of its stream is full (about a
+  thousand launches ahead of the device), and creating or growing a memory pool may take the driver's locks.
+- Waits of the program's own CUDA calls and of other libraries.
+
+C++ programs use the guard directly: `mymyr/cuda/waits.hpp` has the modes (`SyncModeScope`), `sync_count()`, the hook
+for warnings (`set_sync_warning`) and the exception (`HostWaitError`). Code that calls the backend names its calls with
+`CallScope`, announces a call that always waits with `WaitScope`, and waits through `HostWait`, `wait` and
+`copy_to_host`. The blocking functions of the CUDA runtime are called in `cuda/src/waits.cpp` only, which a test checks.
+
 ## Action masks and label steps
 
 The action masks `rl.applicable_schemas`, `rl.applicable_objects` and `rl.is_applicable` run on CUDA state arrays.
@@ -415,7 +499,8 @@ assert not rl.is_applicable(task, states, schema, binding).any()
 relations, Simple graphs, numeric values, actions, horizons and shared static blocks, subject to the
 [support table](encoding.md#what-the-device-encodes). Exact calls download output counts. Capacity calls retain
 counts and status on the device and support CUDA graph capture after warm-up. `batch.nbytes` and
-`batch.nbytes_by_array` report capacity payload bytes from host metadata without synchronizing.
+`batch.nbytes_by_array` report capacity payload bytes from host metadata without synchronizing. Whether a call waits can
+be checked: see [Host waits](#host-waits).
 
 Choose the path by where rows arrive:
 
