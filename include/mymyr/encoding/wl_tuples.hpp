@@ -23,8 +23,8 @@ namespace mymyr::encoding::wl
 inline constexpr u32 k_no_entity = ~u32{0};
 
 /// Numbers the entities of a graph that are there, those e of [0, range) with a colour raw[e] != 0, in order:
-/// number[e], k_no_entity for the others, and label[number[e]] = color(raw[e]). Returns their count on every lane. The
-/// lanes may read the arrays after a sync().
+/// number[e], k_no_entity for the others, and label[number[e]] = color(raw[e]). Returns their count on every lane. It
+/// ends with a sync(), so that the lanes may read the arrays.
 template<class Group, class Color>
 MYMYR_HD u32 number_entities(const Group& grp, u32 range, const u64* raw, const Color& color, u32* number, u64* label)
 {
@@ -41,6 +41,7 @@ MYMYR_HD u32 number_entities(const Group& grp, u32 range, const u64* raw, const 
             number[e] = there ? at : k_no_entity;
         n += more;
     }
+    grp.sync();
     return n;
 }
 
@@ -66,7 +67,7 @@ struct TupleScratch
     // stable_tuples
     u32* member = nullptr;  // [N]
     u64* pairs = nullptr;   // [n * n] at level 3
-    // Neighbors::Set, with t the tuples of the largest cell
+    // Neighbors::Set, with t the largest_cell of the graph, or the graph's arguments, which are no fewer
     u64* message = nullptr;  // [t]
     u64* slot = nullptr;     // [slots], slots >= 2 * t: entries of earlier epochs are free
     u64 slots = 0;
@@ -74,6 +75,16 @@ struct TupleScratch
 };
 
 [[nodiscard]] MYMYR_HD constexpr u64 tuples_of(u32 k, u64 n) { return k == 2 ? n * n : n * n * n; }
+/// The tuples of the largest of the listed cells whose relation has places.
+template<class I>
+[[nodiscard]] MYMYR_HD u64 largest_cell(const RuleView& rule, const Cell<I>* cell, u32 cells)
+{
+    u64 largest = 0;
+    for (u32 c = 0; c < cells; ++c)
+        if (rule.arity[cell[c].relation] != 0 && cell[c].tuples > largest)
+            largest = cell[c].tuples;
+    return largest;
+}
 /// The words of TupleScratch::work for a graph of n entities and the steps up to level k: the table of 2 * N slots and
 /// the sums of the oblivious variant behind it, or k copies of the colours for the folklore one.
 [[nodiscard]] MYMYR_HD constexpr u64 work_extent(u32 k, Variant variant, u64 n)
@@ -468,6 +479,7 @@ public:
         u32 first = 0;
         for (u64 e = lane; e < m_n; e += lanes)
             first += m_memory.exchange(m_scratch.heard[m_scratch.member[diagonal(e)]], 0, 1) == 0 ? 1 : 0;
+        m_grp.sync();
         return m_grp.sum(first) == m_n;
     }
 
@@ -566,7 +578,7 @@ private:
                         continue;
                     }
                     m_grp.sync();
-                    const u32 epoch = next_epoch();
+                    const u32 epoch = next_epoch(m_grp, m_scratch);
                     for (u32 i = skew; i < cell.tuples; i += lanes)
                     {
                         const u64 u = held_by(i), entry = u64{epoch} << 32 | i;
@@ -590,19 +602,6 @@ private:
             return false;
         const u32 held = 1u << p | 1u << q | (K == 2 ? 0u : 1u << r);
         return held == (1u << arity) - 1;
-    }
-
-    /// An epoch that no entry of the slots has. The lanes are in step before it.
-    [[nodiscard]] MYMYR_HD u32 next_epoch() const
-    {
-        if (m_scratch.epoch == ~u32{0})
-        {
-            for (u64 at = m_grp.lane(); at < m_scratch.slots; at += m_grp.size())
-                m_scratch.slot[at] = 0;
-            m_grp.sync();
-            m_scratch.epoch = 1;
-        }
-        return m_scratch.epoch++;
     }
 
     /// The K sums of the oblivious fold for every line, mixed with the names of their places. The lanes are in step

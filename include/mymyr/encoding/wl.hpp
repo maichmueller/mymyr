@@ -70,16 +70,19 @@
 
 #include <algorithm>
 #include <bit>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace mymyr::rl
 {
 class ArrayBundle;
+enum class DType : u8;
 }
 
 namespace mymyr::encoding
@@ -96,6 +99,8 @@ inline constexpr u32 k_max_level = 3;
 inline constexpr u64 k_max_node_tuples = u64{1} << 18;
 /// The places of the largest relation that levels 2 and 3 read.
 inline constexpr u32 k_max_tuple_places = 256;
+/// The arguments of the largest graph that Neighbors::Set reads (arguments_of).
+inline constexpr u64 k_max_set_arguments = (u64{1} << 31) - 1;
 /// The most entities that Limits::max_entities allows at level k: their k-tuples are numbered in 32 bits.
 [[nodiscard]] MYMYR_HD constexpr u64 most_entities(u32 k) { return k == 2 ? 65'535 : 1'625; }
 /// The status bit of a graph that was cut by Limits::max_rounds, beside k_overflow_capacity, k_overflow_index and
@@ -156,12 +161,13 @@ struct RuleView
     u32 relations = 0;
     u32 constants = 0;
     u32 max_arity = 0;
+    u32 roles = 0;          // the entity roles of the schema
     u32 fields = 0;         // the entity value arrays of the schema's batches (BatchView::fields)
     u32 first_numeric = 0;  // the relations from this id on are the numeric ones
     bool set = false;       // Neighbors::Set
     bool statics = false;   // a static relation of a schema with shared statics takes part
-    const u64* role = nullptr;          // per entity role: its name
-    const u8* role_flags = nullptr;     // per entity role: k_role_*
+    const u64* role = nullptr;          // [roles] their names
+    const u8* role_flags = nullptr;     // [roles] k_role_*
     const u64* constant = nullptr;      // [constants] the labels of the constants, the first objects of every graph
     const u64* relation = nullptr;      // [relations] their names
     const u8* flags = nullptr;          // [relations] k_relation_*
@@ -252,7 +258,8 @@ struct BatchView
     i32 first_label = 0;
     // values
     ValueView numeric;                     // the values of the numeric tuples, or of the nodes of the Simple graph
-    const u64* numeric_skip = nullptr;     // [graphs] graph layout: graph g's numeric tuple t has the value t - skip[g]
+    // [graphs] graph layout with numeric relations: the sum of other_tuples over the graphs up to g, itself included
+    const u64* numeric_skip = nullptr;
     const FieldView<I>* fields = nullptr;  // [RuleView::fields]
     // shared statics
     u32 static_relations = 0;  // 0: the batch has no static blocks
@@ -276,6 +283,11 @@ struct BatchView
     }
     /// What the entity 0 of graph g is called in relation_args.
     [[nodiscard]] MYMYR_HD I first_entity(u64 g) const { return simple ? node_offsets[g] : entity_offsets[g]; }
+    /// Graph layout: the tuples of graph g of the relations before `first_numeric`.
+    [[nodiscard]] MYMYR_HD u64 other_tuples(u32 first_numeric, u64 g) const
+    {
+        return static_cast<u64>(relation_offsets[g * relations + first_numeric] - relation_offsets[g * relations]);
+    }
     /// The entry of `numeric` for the tuple t of graph g.
     [[nodiscard]] MYMYR_HD u64 value_of(const RuleView& rule, u64 g, u64 t) const
     {
@@ -315,8 +327,33 @@ struct Cell
     bool fixed;      // the cell is of the static block, whose entities are graph-local
 };
 
-/// The scratch of one graph with n entities, a arguments in its cells (the static ones included) and up to `cells`
-/// cells. Only `slot` has to be cleared once, before its first use.
+/// The arguments of graph g's tuples, those of its static block included.
+template<class I>
+[[nodiscard]] MYMYR_HD u64 arguments_of(const RuleView& rule, const BatchView<I>& batch, u64 g)
+{
+    u64 count = 0;
+    if (batch.simple)
+        count = static_cast<u64>(batch.edge_offsets[g + 1] - batch.edge_offsets[g]) / 2;
+    else if (batch.relation_major)
+        for (u32 r = 0; r < batch.relations; ++r)
+        {
+            const u64 s = batch.segment(g, r);
+            count += static_cast<u64>(batch.relation_arg_offsets[s + 1] - batch.relation_arg_offsets[s]);
+        }
+    else
+        count = static_cast<u64>(batch.relation_arg_offsets[(g + 1) * batch.relations] -
+                                 batch.relation_arg_offsets[g * batch.relations]);
+    if (rule.statics && batch.static_relations != 0)
+    {
+        const u64 first = batch.block(g) * batch.static_relations;
+        count += static_cast<u64>(batch.static_arg_offsets[first + batch.static_relations] -
+                                  batch.static_arg_offsets[first]);
+    }
+    return count;
+}
+
+/// The scratch of one graph with n entities and a arguments (arguments_of). Only `slot` has to be cleared, once before
+/// its first use. The lanes that share it may go on from graph to graph without a sync() of their own.
 template<class I>
 struct Scratch
 {
@@ -324,12 +361,15 @@ struct Scratch
     u64* color = nullptr;      // [n]
     u64* next = nullptr;       // [n]
     u64* message = nullptr;    // [a] with Neighbors::Set
-    /// [2 * n] for stable_graph, [2 * a] with Neighbors::Set, the larger for both: entries of earlier epochs are free.
-    u64* slot = nullptr;
-    /// The first epoch that no entry of `slot` has: a call takes at most one for each round, stable_graph two and one
-    /// more. It is left at the first unused one, on every lane.
-    u32 epoch = 1;
+    u64* slot = nullptr;       // [slots], slots >= slot_extent(rule, n, a): entries of earlier epochs are free
+    u64 slots = 0;
+    u32 epoch = 1;  // the first epoch that no entry of `slot` has; left at the first unused one, on every lane
 };
+/// The words of Scratch::slot for a graph of n entities and a arguments.
+[[nodiscard]] MYMYR_HD constexpr u64 slot_extent(const RuleView& rule, u64 n, u64 a)
+{
+    return 2 * (rule.set && a > n ? a : n);
+}
 
 /// The memory operations of the lanes that share a graph. SoloMemory is that of a single lane; a device's are atomic.
 ///   add(at, x)                     at += x
@@ -375,6 +415,21 @@ MYMYR_HD u64 enter(const Memory& memory, u64* slots, u64 size, u64 at, u64 entry
 /// The slot of `size` that a table begins at for a hash. `size` is at most 2^34.
 [[nodiscard]] MYMYR_HD u64 slot_of(u64 hash, u64 size) { return ((hash >> 34) * size) >> 30; }
 
+/// The next epoch of the scratch, one that no entry of its slots has: when the epochs end, the slots are cleared and
+/// they start again. The lanes are in step before it.
+template<class Group, class Table>
+[[nodiscard]] MYMYR_HD u32 next_epoch(const Group& grp, Table& scratch)
+{
+    if (scratch.epoch == ~u32{0})
+    {
+        for (u64 at = grp.lane(); at < scratch.slots; at += grp.size())
+            scratch.slot[at] = 0;
+        grp.sync();
+        scratch.epoch = 1;
+    }
+    return scratch.epoch++;
+}
+
 /// The cells of a batch that holds the Simple graph alone.
 template<class I, class Group>
 MYMYR_HD u32 list_simple_cells(const RuleView& rule, const BatchView<I>& batch, u64 g, const Group& grp, Cell<I>* cells)
@@ -417,10 +472,12 @@ MYMYR_HD u32 list_simple_cells(const RuleView& rule, const BatchView<I>& batch, 
 }
 
 /// Lists the non-empty cells of the participating relations of graph g, those of the static block first, and returns
-/// their number. The lanes may read them after a sync().
+/// their number. The lanes may read them after a sync(). It begins with one, since a lane may still read what the
+/// scratch holds of the graph before.
 template<class I, class Group>
 MYMYR_HD u32 list_cells(const RuleView& rule, const BatchView<I>& batch, u64 g, const Group& grp, Cell<I>* cells)
 {
+    grp.sync();
     if (batch.simple)
         return list_simple_cells(rule, batch, g, grp, cells);
     u32 count = 0, args = 0;
@@ -644,10 +701,11 @@ public:
         return hash::mix64(m_rule.graph + m_grp.sum(sum));
     }
 
-    /// The number of different colours of the entities, and of the entities that are there, on every lane.
+    /// The number of different colours of the entities, and of the entities that are there, on every lane. The lanes
+    /// are in step before it.
     [[nodiscard]] MYMYR_HD u32 distinct(u32& present) const
     {
-        const u32 epoch = m_scratch.epoch++;
+        const u32 epoch = next_epoch(m_grp, m_scratch);
         const u64 size = 2 * u64{m_n};
         u32 mine = 0, there = 0;
         for (u32 e = m_grp.lane(); e < m_n; e += m_grp.size())
@@ -739,7 +797,7 @@ private:
     /// cell's slots. Equal messages of an entity come from one cell, since they name the relation and the position.
     MYMYR_HD void send_distinct() const
     {
-        const u32 lanes = m_grp.size(), epoch = m_scratch.epoch++;
+        const u32 lanes = m_grp.size(), epoch = next_epoch(m_grp, m_scratch);
         u32 skew = m_grp.lane();
         for (u32 c = 0; c < m_cells; ++c)
         {
@@ -816,8 +874,13 @@ enum class Outcome : u8
 struct StableResult
 {
     Outcome outcome = Outcome::Open;
-    u64 color = 0;  // Open: the graph's stable colour of level 1
-    u32 cells = 0;  // Open: the cells that the scratch lists
+    // of a graph that is Open
+    u64 color = 0;  // its stable colour of level 1
+    u32 cells = 0;  // the cells that the scratch lists
+
+    /// The stable colour of level 1 of an entity whose colour in the scratch is `last`, not 0: what stable_tuples reads
+    /// as TupleGraph::label.
+    [[nodiscard]] MYMYR_HD u64 label(u64 last) const { return hash::mix64(color * k_carry + last); }
 };
 
 /// The stable colours of a graph at the step `asked`, over its colours at the end of `step`: the same step, or one at
@@ -852,9 +915,8 @@ struct StableNames
 ///   sink.entity(e, color)              of the entity e of the batch; color 0: it is not there
 ///   sink.tuple(t, color)               with `tuples`, of the tuple t of the batch
 ///
-/// The scratch holds the last colours c of the entities when it returns. With the outcome Open and the graph's colour
-/// S, mix(S * k_carry + c) is the stable colour of an entity that is there (c != 0). The result is the same on every
-/// lane.
+/// The scratch holds the last colours of the entities when it returns, 0 for one that is not there, and
+/// StableResult::label makes the stable ones of them. The result is the same on every lane.
 template<class I, class Group, class Memory, class Sink>
 MYMYR_HD StableResult stable_graph(const RuleView& rule, const BatchView<I>& batch, u64 g, u32 asked, u32 max_rounds,
                                    bool tuples, const Group& grp, const Memory& memory, Scratch<I>& scratch, Sink& sink)
@@ -936,6 +998,25 @@ private:
     std::vector<i32> m_key_position;
     RuleView m_view;
 };
+
+/// An array of a batch, in host or device memory.
+struct ArrayRef
+{
+    const void* data = nullptr;
+    rl::DType dtype;
+    u64 extent = 0;  // its entries
+};
+
+/// The array of a name, or none if the batch does not have it.
+using FindArray = std::function<std::optional<ArrayRef>(std::string_view name)>;
+
+/// The view of a batch of `schema` over the arrays that `find` gives, of which `graphs` graphs are live. I is the
+/// schema's index type, i32 or i64. No array is read, so that they may be in any memory. The view lacks what is no
+/// array of the batch: BatchView::fields, whose entries come beside it, and BatchView::numeric_skip where it needs one.
+/// Throws std::invalid_argument for an array that is missing and for values that no ValueType has.
+template<class I>
+[[nodiscard]] std::pair<BatchView<I>, std::vector<FieldView<I>>> view_of(const EncodingSchema& schema, u64 graphs,
+                                                                         const FindArray& find);
 
 /// The arrays of a host batch with either index type.
 struct BatchArrays

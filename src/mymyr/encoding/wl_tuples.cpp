@@ -132,9 +132,7 @@ public:
             m_scratch.pairs = m_pairs.of(n * n);
         if (rule.set)
         {
-            u64 largest = 0;
-            for (u32 c = 0; c < graph.cells; ++c)
-                largest = std::max<u64>(largest, graph.cell[c].tuples);
+            const u64 largest = largest_cell(rule, graph.cell, graph.cells);
             m_scratch.message = m_message.of(largest);
             if (2 * largest > m_scratch.slots)
             {
@@ -253,7 +251,7 @@ void refine_level(const Rule& rule, const BatchArrays& batch, ThreadPool& pool, 
                     graphs.each(
                         [&](u64 g)
                         {
-                            Scratch<I>& below = scratch.for_rounds(r, view, g, 0);
+                            Scratch<I>& below = scratch.of(r, view, g);
                             const GraphColors<I, SoloGroup, SoloMemory> labels(r, view, g, k_solo, k_memory, below);
                             const TupleGraph<I> graph =
                                 member.take(view, g, below, labels.cells(), [](u64 color) { return color; });
@@ -288,15 +286,14 @@ u32 stable_level(const Rule& rule, const BatchArrays& batch, ThreadPool& pool, u
                             if (!asked.empty() && asked[g] == 0)
                                 return;
                             StableSink sink{out, g};
-                            Scratch<I>& below = scratch.for_stable(r, view, g, max_rounds);
+                            Scratch<I>& below = scratch.of(r, view, g);
                             const StableResult first =
                                 stable_graph(r, view, g, step, max_rounds, tuples, k_solo, k_memory, below, sink);
                             Outcome outcome = first.outcome;
                             if (outcome == Outcome::Open)
                             {
-                                const TupleGraph<I> graph =
-                                    member.take(view, g, below, first.cells, [&](u64 color)
-                                                { return hash::mix64(first.color * k_carry + color); });
+                                const TupleGraph<I> graph = member.take(
+                                    view, g, below, first.cells, [&](u64 color) { return first.label(color); });
                                 const u64 n = graph.entities;
                                 if (!graphs.takes(g, 2, n, entity_limit(2, max_entities)))
                                     return;
@@ -336,7 +333,7 @@ template<class I>
 LocalGraph read_graph(const RuleView& rule, const BatchView<I>& batch, u64 g)
 {
     MemberScratch<I> scratch(rule, batch);
-    Scratch<I>& s = scratch.for_rounds(rule, batch, g, 0);
+    Scratch<I>& s = scratch.of(rule, batch, g);
     const GraphColors<I, SoloGroup, SoloMemory> colors(rule, batch, g, k_solo, k_memory, s);
     LocalGraph out;
     Structure& graph = out.graph;

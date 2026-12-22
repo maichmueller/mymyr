@@ -18,9 +18,11 @@
 #include <array>
 #include <atomic>
 #include <barrier>
+#include <chrono>
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <random>
 #include <set>
@@ -826,19 +828,30 @@ TEST(Wl, ColorsDoNotDependOnHowABatchIsStored)
         });
 }
 
-// The lanes of a group as threads: what a device runs, with the group functions made of a barrier.
+// The lanes of a group as threads, with a group and memories that promise what a device's do and no more: sync() orders
+// the memory of the lanes, while the sums and scans bring them together and order nothing.
 struct Crew
 {
-    explicit Crew(u32 lanes) : barrier(lanes), values(lanes, 0) {}
-    std::barrier<> barrier;
-    Words values;
+    /// `on_sync` runs when all lanes have come to a sync().
+    explicit Crew(u32 lanes, std::function<void()> on_sync = [] {})
+        : barrier(lanes, {std::move(on_sync)}), calls(lanes, 0), halves(4 * usize{lanes})
+    {
+    }
+    struct Completion
+    {
+        std::function<void()> on_sync;
+        void operator()() noexcept { on_sync(); }
+    };
+    std::barrier<Completion> barrier;
+    std::vector<u32> calls;                // of each lane, its sums and scans
+    std::vector<std::atomic<u64>> halves;  // what each lane puts in: 32 bits of it below the call that they are for
 };
 struct CrewGroup
 {
     Crew* crew;
     u32 mine;
     u32 lane() const { return mine; }
-    u32 size() const { return static_cast<u32>(crew->values.size()); }
+    u32 size() const { return static_cast<u32>(crew->calls.size()); }
     void sync() const { crew->barrier.arrive_and_wait(); }
     template<class T>
     T sum(T x) const
@@ -850,19 +863,30 @@ struct CrewGroup
     template<class T>
     T exclusive_scan(T x, T& total) const
     {
-        crew->values[mine] = x;
-        sync();
+        // a lane is at most one call ahead of the others, so that the halves of two calls are enough
+        const u32 call = ++crew->calls[mine];
+        const auto half = [&](u32 k, u32 i) -> std::atomic<u64>& { return crew->halves[4 * k + 2 * (call % 2) + i]; };
+        for (const u32 i : {0u, 1u})
+            half(mine, i).store(u64{call} << 32 | static_cast<u32>(u64{x} >> 32 * i), std::memory_order_relaxed);
         T before = 0;
         total = 0;
         for (u32 k = 0; k < size(); ++k)
         {
-            before += k < mine ? static_cast<T>(crew->values[k]) : T{0};
-            total += static_cast<T>(crew->values[k]);
+            u64 word = 0;
+            for (const u32 i : {0u, 1u})
+            {
+                u64 held = 0;
+                while (((held = half(k, i).load(std::memory_order_relaxed)) >> 32) != call)
+                    std::this_thread::yield();
+                word |= (held & ~u32{0}) << 32 * i;
+            }
+            before += k < mine ? static_cast<T>(word) : T{0};
+            total += static_cast<T>(word);
         }
-        sync();
         return before;
     }
 };
+/// The operations as atomics that order nothing, which a race detector follows.
 struct AtomicMemory
 {
     void add(u64& at, u64 x) const { std::atomic_ref(at).fetch_add(x, std::memory_order_relaxed); }
@@ -870,9 +894,59 @@ struct AtomicMemory
     u64 load(u64& at) const { return std::atomic_ref(at).load(std::memory_order_relaxed); }
     u64 exchange(u64& at, u64 expected, u64 value) const
     {
-        std::atomic_ref(at).compare_exchange_strong(expected, value);
+        std::atomic_ref(at).compare_exchange_strong(expected, value, std::memory_order_relaxed);
         return expected;
     }
+    void land() const {}
+    void tarry(u32) const {}
+};
+/// Writes as late as a device may make them. The lanes see what the operations wrote through the operations alone until
+/// land(), the next sync(), and a lane other than the first takes its time before it writes a label.
+struct LateMemory
+{
+    struct Writes
+    {
+        std::mutex mutex;
+        std::map<u64*, u64> words;
+    };
+    Writes* writes;
+
+    void add(u64& at, u64 x) const
+    {
+        const std::lock_guard lock(writes->mutex);
+        held(at) += x;
+    }
+    void mark(u64& at, u64 bits) const
+    {
+        const std::lock_guard lock(writes->mutex);
+        held(at) |= bits;
+    }
+    u64 load(u64& at) const
+    {
+        const std::lock_guard lock(writes->mutex);
+        const auto found = writes->words.find(&at);
+        return found == writes->words.end() ? at : found->second;
+    }
+    u64 exchange(u64& at, u64 expected, u64 value) const
+    {
+        const std::lock_guard lock(writes->mutex);
+        return wl::SoloMemory{}.exchange(held(at), expected, value);
+    }
+    void land() const
+    {
+        const std::lock_guard lock(writes->mutex);
+        for (const auto& [at, word] : writes->words)
+            *at = word;
+        writes->words.clear();
+    }
+    void tarry(u32 lane) const
+    {
+        if (lane != 0)
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+
+private:
+    u64& held(u64& at) const { return writes->words.try_emplace(&at, at).first->second; }
 };
 
 /// Adds the colours up, so that a node that two lanes report has the sum of two colours.
@@ -899,6 +973,41 @@ struct AddingStableSink
     }
     void entity(u64 e, u64 color) const { AddingSink::put(last.entity[e], color); }
     void tuple(u64 t, u64 color) const { AddingSink::put(last.tuple[t], color); }
+};
+
+/// The scratch of level 1 for each graph of a batch, no larger than the largest one needs. From another first epoch
+/// than 1 on, its slots hold entries of earlier ones that no graph has.
+template<class I>
+struct Below
+{
+    Below(const wl::RuleView& rule, const wl::BatchView<I>& view, u32 first_epoch = 1)
+        : cells(view.relations + view.static_relations), epoch(first_epoch)
+    {
+        for (u64 g = 0; g < view.graphs; ++g)
+        {
+            entities = std::max(entities, static_cast<u64>(view.entity_offsets[g + 1] - view.entity_offsets[g]));
+            arguments = std::max(arguments, wl::arguments_of(rule, view, g));
+        }
+        color.resize(entities);
+        next.resize(entities);
+        message.resize(rule.set ? arguments : 0);
+        slot.resize(wl::slot_extent(rule, entities, arguments), 0);
+        leave_entries(slot, first_epoch);
+    }
+    static void leave_entries(Words& slots, u32 first_epoch)
+    {
+        for (usize at = 0; first_epoch != 1 && at < slots.size(); ++at)
+            slots[at] = u64{at % 5 + 1} << 32 | ~u32{0};
+    }
+    wl::Scratch<I> of_lane()
+    {
+        return {cells.data(), color.data(), next.data(), message.data(), slot.data(), slot.size(), epoch};
+    }
+
+    u64 entities = 0, arguments = 0;  // of the largest graph
+    std::vector<wl::Cell<I>> cells;
+    Words color, next, message, slot;
+    u32 epoch;
 };
 
 TEST(Wl, SeveralLanesPerGraphGiveTheColorsOfOne)
@@ -932,10 +1041,7 @@ TEST(Wl, SeveralLanesPerGraphGiveTheColorsOfOne)
                     SCOPED_TRACE(::testing::Message() << c.name << " " << config.name << " " << to_string(neighbors)
                                                       << " lanes " << lanes);
                     const u64 E = batch.entities;
-                    const u64 args = bundle->find("relation_args")->elements() +
-                                     (bundle->find("static_args") ? bundle->find("static_args")->elements() : 0);
-                    std::vector<wl::Cell<i32>> cells(view.relations + view.static_relations);
-                    Words color(E), next(E), message(args), slot(2 * std::max(args, E), 0);
+                    Below<i32> below(rule->view(), view);
                     Rows got{std::vector(3, Words(batch.graphs, 0)), std::vector(3, Words(E, 0)),
                              std::vector(3, Words(batch.tuples, 0))};
                     Stable last{Words(batch.graphs, 0), Words(E, 0), Words(batch.tuples, 0),
@@ -948,19 +1054,16 @@ TEST(Wl, SeveralLanesPerGraphGiveTheColorsOfOne)
                             {
                                 const CrewGroup group{&crew, lane};
                                 // the epochs go on from graph to graph
-                                wl::Scratch<i32> scratch{cells.data(),   color.data(), next.data(),
-                                                         message.data(), slot.data(),  1};
+                                wl::Scratch<i32> scratch = below.of_lane();
                                 for (u64 g = 0; g < batch.graphs; ++g)
                                 {
                                     AddingSink sink{got, g};
                                     wl::refine_graph(rule->view(), view, g, 2, true, group, AtomicMemory{}, scratch,
                                                      sink);
-                                    group.sync();
                                     AddingStableSink stable_sink{last, g};
                                     const auto found = wl::stable_graph(rule->view(), view, g, 0, ~u32{0}, true, group,
                                                                         AtomicMemory{}, scratch, stable_sink);
                                     EXPECT_EQ(found.outcome, wl::Outcome::Stable);
-                                    group.sync();
                                 }
                             });
                     threads.clear();
@@ -972,6 +1075,152 @@ TEST(Wl, SeveralLanesPerGraphGiveTheColorsOfOne)
             }
         }
     }
+}
+
+TEST(Wl, AViewReadsNoArray)
+{
+    // the arrays at addresses that nothing is at, as those of a device are to the host
+    constexpr std::ptrdiff_t k_away = std::ptrdiff_t{1} << 62;
+    u64 fields = 0, numeric = 0, statics = 0;
+    const auto check = [&](const FlatEncoder& encoder, const rl::ArrayBundle& bundle)
+    {
+        const EncodingSchema& schema = encoder.schema();
+        const auto batch = wl::BatchArrays::of(bundle, schema);
+        const auto away = [](const auto* at) { return reinterpret_cast<std::uintptr_t>(at) + (at ? k_away : 0); };
+        const auto find = [&](std::string_view name) -> std::optional<wl::ArrayRef>
+        {
+            const rl::ArrayInfo* a = bundle.find(name);
+            if (!a)
+                return std::nullopt;
+            return wl::ArrayRef{reinterpret_cast<const void*>(away(bundle.data(*a))), a->dtype, a->elements()};
+        };
+        const auto compare = [&]<class I>(const wl::BatchView<I>& here)
+        {
+            const auto [view, fields_of_view] = wl::view_of<I>(schema, batch.graphs, find);
+            const auto same = [&](const auto* there, const auto* at)
+            { EXPECT_EQ(reinterpret_cast<std::uintptr_t>(there), away(at)); };
+            EXPECT_EQ(view.graphs, here.graphs);
+            EXPECT_EQ(view.relations, here.relations);
+            EXPECT_EQ(view.relation_major, here.relation_major);
+            EXPECT_EQ(view.simple, here.simple);
+            EXPECT_EQ(view.first_label, here.first_label);
+            EXPECT_EQ(view.numeric.type, here.numeric.type);
+            EXPECT_EQ(view.static_relations, here.static_relations);
+            EXPECT_EQ(view.static_instances, here.static_instances);
+            same(view.num_objects, here.num_objects);
+            same(view.entity_offsets, here.entity_offsets);
+            same(view.entity_role, here.entity_role);
+            same(view.entity_ref, here.entity_ref);
+            same(view.relation_offsets, here.relation_offsets);
+            same(view.relation_arg_offsets, here.relation_arg_offsets);
+            same(view.relation_args, here.relation_args);
+            same(view.node_offsets, here.node_offsets);
+            same(view.node_label, here.node_label);
+            same(view.edge_offsets, here.edge_offsets);
+            same(view.numeric.data, here.numeric.data);
+            same(view.task_ids, here.task_ids);
+            same(view.static_task_ids, here.static_task_ids);
+            same(view.static_relation, here.static_relation);
+            same(view.static_offsets, here.static_offsets);
+            same(view.static_arg_offsets, here.static_arg_offsets);
+            same(view.static_args, here.static_args);
+            // what is left to the caller
+            EXPECT_EQ(view.fields, nullptr);
+            EXPECT_EQ(view.numeric_skip, nullptr);
+            EXPECT_EQ(here.numeric_skip != nullptr, schema.has_numeric() && !here.simple && !here.relation_major);
+            for (usize f = 0; f < fields_of_view.size(); ++f)
+            {
+                same(fields_of_view[f].offsets, here.fields[f].offsets);
+                same(fields_of_view[f].entity, here.fields[f].entity);
+                same(fields_of_view[f].values.data, here.fields[f].values.data);
+                EXPECT_EQ(fields_of_view[f].values.type, here.fields[f].values.type);
+            }
+            EXPECT_EQ(fields_of_view.size(), wl::Rule::create(schema)->view().fields);
+            fields += fields_of_view.size();
+            numeric += here.numeric_skip != nullptr;
+            statics += here.static_relations;
+        };
+        batch.index == IndexType::I64 ? compare(batch.wide) : compare(batch.narrow);
+        const auto nothing = [](std::string_view) { return std::optional<wl::ArrayRef>(); };
+        expect_invalid([&] { (void)wl::view_of<i32>(schema, 1, nothing); }, "the batch has no num_objects");
+        const auto bytes = [&](std::string_view name)
+        {
+            auto found = find(name);
+            if (found && name == "history_dt")
+                found->dtype = rl::DType::U8;
+            return found;
+        };
+        if (schema.has_history())
+            expect_invalid([&] { (void)wl::view_of<i32>(schema, 1, bytes); }, "the values of history_dt are neither");
+    };
+    std::vector<rl::TaskTablePtr> tables = {em::table_of("gripper", {"p01", "p02"})};
+    for (const auto& c : em::numeric_corpus())
+        tables.push_back(c.table);
+    for (const auto& table : tables)
+    {
+        const auto states = em::walk_rows(*table, 3, 7);
+        for (const auto layout : {Layout::Graph, Layout::Relation})
+            for (const auto statics_of : {Statics::Repeat, Statics::Shared})
+            {
+                FlatOptions options = em::with(test::encoder_options(), layout, IndexType::I64);
+                options.statics = statics_of;
+                const auto encoder = FlatEncoder::create(table, options);
+                check(*encoder, *encoder->encode(em::input_of(states)));
+            }
+        FlatOptions options = test::encoder_options();
+        options.outputs = {Output::Simple};
+        const auto encoder = FlatEncoder::create(table, options);
+        check(*encoder, *encoder->encode(em::input_of(states)));
+    }
+    auto rows = em::make_batch(tables[0], 3, true, 3);
+    em::add_layered_rows(rows, 3, 4, 14);
+    for (em::Config config : em::layered_configs())
+        if (config.options.history)
+        {
+            config.inputs.constants = false;
+            const auto encoder = FlatEncoder::create(rows.table, config.options);
+            check(*encoder, *encoder->encode(em::host_input(rows, rows.count, config.inputs)));
+        }
+    EXPECT_GT(fields, 0u);
+    EXPECT_GT(numeric, 0u);
+    EXPECT_GT(statics, 0u);
+}
+
+TEST(Wl, TheArgumentsOfAGraphAreThoseOfItsTuples)
+{
+    for_each_batch(
+        [&](const em::Corpus& c, const em::Batch& rows, const em::Config& config)
+        {
+            for (const auto statics : {Statics::Repeat, Statics::Shared})
+                for (const auto layout : {Layout::Graph, Layout::Relation})
+                {
+                    SCOPED_TRACE(::testing::Message() << c.name << " " << config.name << " " << to_string(layout) << " "
+                                                      << to_string(statics));
+                    FlatOptions options = em::with(config.options, layout, IndexType::I32);
+                    options.statics = statics;
+                    const auto encoder = FlatEncoder::create(rows.table, options);
+                    const auto bundle = encoder->encode(em::host_input(rows, rows.count, config.inputs));
+                    const Model model(*bundle, encoder->schema());
+                    const auto batch = wl::BatchArrays::of(*bundle, encoder->schema());
+                    const auto rule = wl::Rule::create(encoder->schema());
+                    std::vector<wl::Cell<i32>> cells(batch.narrow.relations + batch.narrow.static_relations);
+                    for (u64 g = 0; g < model.graphs; ++g)
+                    {
+                        u64 arguments = 0, largest = 0;
+                        std::map<u32, u64> tuples;
+                        for (const Model::Tuple& t : model.cells[g])
+                        {
+                            arguments += t.args.size();
+                            if (!t.args.empty())
+                                largest = std::max(largest, ++tuples[t.relation]);
+                        }
+                        ASSERT_EQ(wl::arguments_of(rule->view(), batch.narrow, g), arguments) << "graph " << g;
+                        const u32 listed = wl::list_cells(rule->view(), batch.narrow, g, encoding::detail::SoloGroup{},
+                                                          cells.data());
+                        ASSERT_EQ(wl::largest_cell(rule->view(), cells.data(), listed), largest) << "graph " << g;
+                    }
+                }
+        });
 }
 
 TEST(Wl, UnusedCapacityHasNoColor)
@@ -1406,61 +1655,55 @@ TEST(WlTuples, EachStepTellsMoreApart)
 }
 
 /// The colours of a call by the bodies of wl.hpp and wl_tuples.hpp as a device runs them: `lanes` threads to a graph,
-/// `wide` of them to a line of the folklore fold. The scratch begins at `epoch`, with entries of all kinds of earlier
-/// ones in its slots.
-template<class I>
+/// `wide` of them to a line of the folklore fold, which go on from graph to graph without a sync() of their own. The
+/// scratch begins at `epoch`, with entries of earlier ones in its slots.
+template<class I, class Memory = AtomicMemory>
 std::pair<Rows, Stable> by_lanes(const wl::Rule& rule, const wl::BatchArrays& batch, const wl::BatchView<I>& view,
-                                 u32 k, Variant variant, u32 rounds, u32 lanes, u32 wide, u32 epoch = 1)
+                                 u32 k, Variant variant, u32 rounds, u32 lanes, u32 wide, u32 epoch = 1,
+                                 const Memory& memory = {})
 {
     const u64 G = batch.graphs, E = batch.entities, T = batch.tuples;
-    u64 most = 0;
-    for (u64 g = 0; g < G; ++g)
-        most = std::max(most, static_cast<u64>(view.entity_offsets[g + 1] - view.entity_offsets[g]));
-    const u64 stored = view.static_relations == 0
-                           ? 0
-                           : static_cast<u64>(view.static_offsets[view.static_instances * view.static_relations]);
-    const u64 size = wl::tuples_of(k, most), args = (T + stored) * std::max(1u, rule.view().max_arity);
-    std::vector<wl::Cell<I>> cells(view.relations + view.static_relations);
-    Words color(most), next(most), message(args), slot(2 * args, 0), label(most);
+    Below<I> below(rule.view(), view, epoch);
+    const u64 most = below.entities, size = wl::tuples_of(k, most), args = rule.view().set ? below.arguments : 0;
     std::vector<u32> number(most), member(size);
-    Words colors(size), heard(size), work(wl::work_extent(k, variant, most)), pairs(most * most), tuple_message(args),
-        tuple_slot(2 * args, 0);
-    if (epoch != 1)
-        for (u64 at = 0; at < tuple_slot.size(); ++at)
-            tuple_slot[at] = u64{at % 5 + 1} << 32 | at % 3;
-    Words lines(u64{lanes / wide} * 2 * most);
+    Words label(most), color(size), heard(size), work(wl::work_extent(k, variant, most)),
+        pairs(k == 3 ? most * most : 0), message(args), slot(2 * args, 0), lines(u64{lanes / wide} * 2 * most);
+    below.leave_entries(slot, epoch);
     Rows rows{std::vector(rounds + 1, Words(G, 0)), std::vector(rounds + 1, Words(E, 0)),
               std::vector(rounds + 1, Words(T, 0))};
     Stable last{Words(G, 0), Words(E, 0), Words(T, 0), std::vector<i32>(G, 0), 0, std::vector<u8>(G, 0)};
-    Crew crew(lanes);
+    const auto crew_of = [&](u32 members) { return std::make_unique<Crew>(members, [&memory] { memory.land(); }); };
+    const std::unique_ptr<Crew> crew = crew_of(lanes);
     std::vector<std::unique_ptr<Crew>> line_crews;
     for (u32 i = 0; i < lanes / wide; ++i)
-        line_crews.push_back(std::make_unique<Crew>(wide));
+        line_crews.push_back(crew_of(wide));
     std::vector<std::jthread> threads;
     for (u32 lane = 0; lane < lanes; ++lane)
         threads.emplace_back(
             [&, lane]
             {
-                const CrewGroup group{&crew, lane}, line{line_crews[lane / wide].get(), lane % wide};
-                const AtomicMemory memory;
-                const wl::LineFold<CrewGroup, AtomicMemory> fold{line, memory, lane / wide, lanes / wide,
-                                                                 lines.data() + u64{lane / wide} * 2 * most};
-                wl::Scratch<I> below{cells.data(), color.data(), next.data(), message.data(), slot.data(), 1};
-                wl::TupleScratch own{colors.data(), heard.data(),         work.data(),
-                                     member.data(), pairs.data(),         tuple_message.data(),
-                                     tuple_slot.data(), tuple_slot.size(), epoch};
+                const CrewGroup group{crew.get(), lane}, line{line_crews[lane / wide].get(), lane % wide};
+                const wl::LineFold<CrewGroup, Memory> fold{line, memory, lane / wide, lanes / wide,
+                                                           lines.data() + u64{lane / wide} * 2 * most};
+                wl::Scratch<I> first_level = below.of_lane();
+                wl::TupleScratch own{color.data(), heard.data(),   work.data(), member.data(), pairs.data(),
+                                     message.data(), slot.data(), slot.size(), epoch};
                 for (u64 g = 0; g < G; ++g)
                 {
                     const u32 range = static_cast<u32>(view.entity_offsets[g + 1] - view.entity_offsets[g]);
-                    wl::TupleGraph<I> graph{g, cells.data(), 0, 0, number.data(), label.data()};
+                    wl::TupleGraph<I> graph{g, below.cells.data(), 0, 0, number.data(), label.data()};
                     {
-                        const wl::GraphColors<I, CrewGroup, AtomicMemory> labels(rule.view(), view, g, group, memory,
-                                                                                 below);
+                        const wl::GraphColors<I, CrewGroup, Memory> labels(rule.view(), view, g, group, memory,
+                                                                           first_level);
                         graph.cells = labels.cells();
-                        graph.entities = wl::number_entities(
-                            group, range, color.data(), [](u64 c) { return c; }, number.data(), label.data());
+                        const auto label_of = [&](u64 c)
+                        {
+                            memory.tarry(lane);
+                            return c;
+                        };
+                        graph.entities = wl::number_entities(group, range, below.color.data(), label_of, number.data(),
+                                                             label.data());
                     }
-                    group.sync();
                     AddingSink sink{rows, g};
                     if (k == 2)
                         wl::refine_tuples<2>(rule.view(), view, graph, variant, rounds, true, group, memory, fold, own,
@@ -1468,30 +1711,26 @@ std::pair<Rows, Stable> by_lanes(const wl::Rule& rule, const wl::BatchArrays& ba
                     else
                         wl::refine_tuples<3>(rule.view(), view, graph, variant, rounds, true, group, memory, fold, own,
                                              sink);
-                    group.sync();
                     AddingStableSink stable_sink{last, g};
                     const u32 step = wl::step_of(k, variant);
-                    const auto first = wl::stable_graph(rule.view(), view, g, step, ~u32{0}, true, group, memory, below,
-                                                        stable_sink);
-                    if (first.outcome == wl::Outcome::Open)
-                    {
-                        graph.cells = first.cells;
-                        graph.entities = wl::number_entities(
-                            group, range, color.data(),
-                            [&](u64 c) { return hash::mix64(first.color * wl::k_carry + c); }, number.data(),
-                            label.data());
-                        group.sync();
-                        const wl::Outcome outcome =
-                            k == 2 ? wl::stable_tuples<2>(rule.view(), view, graph, step, ~u32{0}, true, group, memory,
-                                                          fold, own, stable_sink)
-                                   : wl::stable_tuples<3>(rule.view(), view, graph, step, ~u32{0}, true, group, memory,
-                                                          fold, own, stable_sink);
-                        EXPECT_EQ(outcome, wl::Outcome::Stable);
-                    }
-                    group.sync();
+                    const auto first = wl::stable_graph(rule.view(), view, g, step, ~u32{0}, true, group, memory,
+                                                        first_level, stable_sink);
+                    if (first.outcome != wl::Outcome::Open)
+                        continue;
+                    graph.cells = first.cells;
+                    graph.entities = wl::number_entities(
+                        group, range, below.color.data(), [&](u64 c) { return first.label(c); }, number.data(),
+                        label.data());
+                    const wl::Outcome outcome =
+                        k == 2 ? wl::stable_tuples<2>(rule.view(), view, graph, step, ~u32{0}, true, group, memory,
+                                                      fold, own, stable_sink)
+                               : wl::stable_tuples<3>(rule.view(), view, graph, step, ~u32{0}, true, group, memory,
+                                                      fold, own, stable_sink);
+                    EXPECT_EQ(outcome, wl::Outcome::Stable);
                 }
             });
     threads.clear();
+    memory.land();  // what the lanes wrote after their last sync()
     return {rows, last};
 }
 
@@ -1534,6 +1773,46 @@ TEST(WlTuples, SeveralLanesPerGraphGiveTheColorsOfOne)
     }
 }
 
+TEST(WlTuples, AWriteMayReachTheOtherLanesAsLateAsTheNextSync)
+{
+    ThreadPool pool(1);
+    LateMemory::Writes writes;
+    const auto check = [&](const wl::Rule& rule, const wl::BatchArrays& batch, u32 k, Variant variant)
+    {
+        SCOPED_TRACE(::testing::Message() << "k=" << k << " " << to_string(variant));
+        const auto [rows, last] = by_lanes(rule, batch, batch.narrow, k, variant, 1, 4, 2, 1, LateMemory{&writes});
+        const Rows reference = refine(rule, batch, pool, k, 1, {}, variant);
+        EXPECT_EQ(rows.graph, reference.graph);
+        EXPECT_EQ(rows.entity, reference.entity);
+        EXPECT_EQ(rows.tuple, reference.tuple);
+        EXPECT_EQ(last, stable(rule, batch, pool, k, variant));
+    };
+    const Drawn drawn(drawn_graphs(10, 4, 8));
+    // without the goals, the entities of the history follow entities that are not there
+    auto rows = em::make_batch(em::table_of("gripper", {"p01"}), 2, true, 3);
+    em::add_layered_rows(rows, 3, 4, 6);
+    em::Config config;
+    for (const em::Config& each : em::layered_configs())
+        if (std::string_view(each.name) == "history_targets_with_goal_targets_virtual")
+            config = each;
+    config.inputs.constants = false;
+    const auto encoder = FlatEncoder::create(rows.table, config.options);
+    const auto bundle = encoder->encode(em::host_input(rows, rows.count, config.inputs));
+    const auto history = wl::BatchArrays::of(*bundle, encoder->schema());
+    for (const auto neighbors : {Neighbors::Multiset, Neighbors::Set})
+    {
+        SCOPED_TRACE(to_string(neighbors));
+        for (const auto& [k, variant] : std::span(k_all_steps).subspan(1))
+            check(*drawn.rule(neighbors), drawn.batch, k, variant);
+        const auto without = wl::Rule::create(encoder->schema(), ignoring({"goals"}, neighbors));
+        const Words labels = refine(*without, history, pool, 1, 0).entity[0];
+        const std::span first(labels.data(), static_cast<usize>(history.narrow.entity_offsets[1]));
+        ASSERT_TRUE(std::any_of(std::ranges::find(first, u64{0}), first.end(), [](u64 color) { return color != 0; }));
+        for (const auto variant : {Variant::Oblivious, Variant::Folklore})
+            check(*without, history, 2, variant);
+    }
+}
+
 /// The colours of level K of a graph without tuples, set by hand.
 template<u32 K>
 struct HeldColors
@@ -1551,7 +1830,7 @@ struct HeldColors
     /// The answer of `call(colors)`, which every lane gives.
     bool on_lanes(const auto& call)
     {
-        std::vector<u8> answers(crew.values.size());
+        std::vector<u8> answers(crew.calls.size());
         std::vector<std::jthread> threads;
         for (u32 lane = 0; lane < answers.size(); ++lane)
             threads.emplace_back(
@@ -1659,6 +1938,41 @@ TEST(WlTuples, AClassIsSplitByItsOwnColorsAlone)
             EXPECT_GT(count, 4u);
 }
 
+/// The folklore fold over the set of two terms that differ in the j-th of their K colours alone, whose hashes are
+/// different but have one low half and begin at one slot.
+template<u32 K>
+void expect_whole_terms()
+{
+    constexpr u32 n = 2;
+    const auto entry_of = [](u64 hash) { return std::pair(static_cast<u32>(hash), wl::slot_of(hash, 2 * n)); };
+    std::array<u64, 2> words = {1, u64{1} << 32 | 1};  // of the product, each with a word 1
+    if (K == 3)
+    {
+        std::map<std::pair<u32, u64>, u64> seen;
+        u64 word = 0;
+        while (seen.try_emplace(entry_of(hash::mix64(word)), word).second)
+            ++word;
+        words = {seen.at(entry_of(hash::mix64(word))), word};
+    }
+    const auto hash_of = [](u64 word) { return K == 2 ? word : hash::mix64(word); };
+    ASSERT_NE(hash_of(words[0]), hash_of(words[1]));
+    ASSERT_EQ(entry_of(hash_of(words[0])), entry_of(hash_of(words[1])));
+    const u64 size = wl::tuples_of(K, n);
+    // from w to w + 1 among the k-tuples whose j-th colours the first k-tuple reads
+    const std::array<u64, 3> stride = K == 2 ? std::array<u64, 3>{1, n, 0} : std::array<u64, 3>{n * n, n, 1};
+    for (u32 j = 0; j < K; ++j)
+    {
+        Words mixed(K * size, K == 2 ? 1 : 0), into(size, 0), slot(2 * n);
+        for (u64 w = 0; w < n; ++w)
+            mixed[j * size + w * stride[j]] = words[w];
+        const encoding::detail::SoloGroup solo;
+        const wl::SoloMemory memory;
+        wl::LineFold<encoding::detail::SoloGroup, wl::SoloMemory>{solo, memory, 0, 1, slot.data()}.template add<K>(
+            true, n, mixed.data(), into.data());
+        EXPECT_EQ(into[0], hash_of(words[0]) + hash_of(words[1])) << "k=" << K << " place " << j;
+    }
+}
+
 /// One round of the oblivious variant over sets, against the sets of the colours that each k-tuple has in its lines.
 template<u32 K>
 void expect_sets_of_lines(u32 entities, u32 lanes, u32 seed)
@@ -1695,6 +2009,8 @@ void expect_sets_of_lines(u32 entities, u32 lanes, u32 seed)
 
 TEST(WlTuples, SetsHoldWholeColors)
 {
+    expect_whole_terms<2>();
+    expect_whole_terms<3>();
     for (const u32 lanes : {1u, 3u})
         for (u32 seed = 0; seed < 6; ++seed)
         {
@@ -1753,9 +2069,16 @@ TEST(WlTuples, TheTablesOfAScratchStartAgainWhenItsEpochsEnd)
     const auto rule = drawn.rule(Neighbors::Set);
     for (const auto& [k, variant] : std::span(k_all_steps).subspan(1))
     {
-        const auto [rows, last] = by_lanes(*rule, drawn.batch, drawn.batch.narrow, k, variant, 1, 2, 1, ~u32{0} - 7);
-        EXPECT_EQ(rows.graph, refine(*rule, drawn.batch, pool, k, 1, {}, variant).graph);
-        EXPECT_EQ(last, stable(*rule, drawn.batch, pool, k, variant));
+        const Rows reference = refine(*rule, drawn.batch, pool, k, 1, {}, variant);
+        const Stable final_reference = stable(*rule, drawn.batch, pool, k, variant);
+        // the epochs end at another place of the call each time
+        for (u32 before = 1; before <= 40; ++before)
+        {
+            const auto [rows, last] =
+                by_lanes(*rule, drawn.batch, drawn.batch.narrow, k, variant, 1, 2, 1, ~u32{0} - before);
+            ASSERT_EQ(rows.graph, reference.graph) << before;
+            ASSERT_EQ(last, final_reference) << before;
+        }
     }
 }
 
@@ -1859,6 +2182,43 @@ TEST(WlTuples, ALargeGraphNeedsTheThirdLevelOnlyIfTheSecondDoesNotSettleIt)
     }
 }
 
+/// The stable colours of level 1 by `lanes` lanes to a graph, all but the first of which take their time to report a
+/// tuple.
+template<class I>
+Stable with_late_lanes(const wl::Rule& rule, const wl::BatchArrays& batch, const wl::BatchView<I>& view, u32 lanes)
+{
+    struct LateSink : AddingStableSink
+    {
+        bool late;
+        void tuple(u64 t, u64 color) const
+        {
+            if (late)
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
+            AddingStableSink::tuple(t, color);
+        }
+    };
+    const u64 G = batch.graphs;
+    Below<I> below(rule.view(), view);
+    Stable last{Words(G, 0), Words(batch.entities, 0), Words(batch.tuples, 0), std::vector<i32>(G, 0), 0,
+                std::vector<u8>(G, 0)};
+    Crew crew(lanes);
+    std::vector<std::jthread> threads;
+    for (u32 lane = 0; lane < lanes; ++lane)
+        threads.emplace_back(
+            [&, lane]
+            {
+                wl::Scratch<I> scratch = below.of_lane();
+                for (u64 g = 0; g < G; ++g)
+                {
+                    LateSink sink{{last, g}, lane != 0};
+                    (void)wl::stable_graph(rule.view(), view, g, 0, ~u32{0}, true, CrewGroup{&crew, lane},
+                                           AtomicMemory{}, scratch, sink);
+                }
+            });
+    threads.clear();
+    return last;
+}
+
 TEST(Wl, ABatchOfTheSimpleGraphAloneHasTheColorsOfItsRelations)
 {
     ThreadPool pool(1);
@@ -1899,8 +2259,13 @@ TEST(Wl, ABatchOfTheSimpleGraphAloneHasTheColorsOfItsRelations)
                         EXPECT_EQ(r.tuple, s.tuple);
                         EXPECT_EQ(stable(*x, a, pool, k, variant), stable(*y, b, pool, k, variant));
                     }
-            // the lanes of a graph list its cells together
+            // the lanes of a graph list its cells together, however late one of them is with the graph before
             const auto rule = wl::Rule::create(simple->schema());
+            const auto expect_stable = [&](const auto& view)
+            {
+                EXPECT_EQ(with_late_lanes(*rule, b, view, 3), stable(*rule, b, pool, 1));
+            };
+            index == IndexType::I64 ? expect_stable(b.wide) : expect_stable(b.narrow);
             const auto [rows, last] = index == IndexType::I64
                                           ? by_lanes(*rule, b, b.wide, 2, Variant::Oblivious, 1, 3, 1)
                                           : by_lanes(*rule, b, b.narrow, 2, Variant::Oblivious, 1, 3, 1);
@@ -2090,16 +2455,17 @@ TEST(WlRule, ConstantsLookLikeOtherObjectsUnlessTheSchemaLabelsThem)
 Words contents(const wl::Rule& rule, const EncodingSchema& schema)
 {
     const wl::RuleView& v = rule.view();
-    Words out{v.relations, v.constants, v.max_arity, v.fields, v.first_numeric, v.set, v.statics, v.numeric,
-              v.graph,     v.node,      v.tuple};
+    EXPECT_EQ(v.roles, schema.entity_role_names().size());
+    Words out{v.relations, v.constants, v.max_arity, v.roles, v.fields, v.first_numeric, v.set, v.statics,
+              v.numeric,   v.graph,     v.node,      v.tuple};
     const auto add = [&](const auto* values, usize count)
     {
         out.push_back(count);
         for (usize i = 0; i < count; ++i)
             out.push_back(static_cast<u64>(values[i]));
     };
-    add(v.role, schema.entity_role_names().size());
-    add(v.role_flags, schema.entity_role_names().size());
+    add(v.role, v.roles);
+    add(v.role_flags, v.roles);
     add(v.constant, v.constants);
     add(v.relation, v.relations);
     add(v.flags, v.relations);

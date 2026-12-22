@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <tuple>
 #include <utility>
 
 namespace mymyr::encoding::wl
@@ -254,6 +255,7 @@ std::shared_ptr<const Rule> Rule::create(const EncodingSchema& schema, const Opt
         rule->m_send.push_back(hash::mix64(k_golden * (p + 257)));
     }
     view.relations = relations;
+    view.roles = static_cast<u32>(rule->m_role.size());
     view.constants = static_cast<u32>(rule->m_constant.size());
     view.fields = static_cast<u32>(rule->m_field.size());
     view.set = options.neighbors == Neighbors::Set;
@@ -307,97 +309,108 @@ struct Owned
     std::vector<u64> numeric_skip;
 };
 
-ValueView values_of(const rl::ArrayInfo& info, const void* data)
+ValueView values_of(const ArrayRef& array, std::string_view name)
 {
-    switch (info.dtype)
+    switch (array.dtype)
     {
-        case rl::DType::I32: return {data, ValueType::I32};
-        case rl::DType::I64: return {data, ValueType::I64};
-        case rl::DType::F32: return {data, ValueType::F32};
-        case rl::DType::F64: return {data, ValueType::F64};
-        default: invalid("the values of " + info.name.str() + " are neither int32, int64, float32 nor float64");
+        case rl::DType::I32: return {array.data, ValueType::I32};
+        case rl::DType::I64: return {array.data, ValueType::I64};
+        case rl::DType::F32: return {array.data, ValueType::F32};
+        case rl::DType::F64: return {array.data, ValueType::F64};
+        default: invalid("the values of " + std::string(name) + " are neither int32, int64, float32 nor float64");
     }
 }
 }  // namespace
 
+template<class I>
+std::pair<BatchView<I>, std::vector<FieldView<I>>> view_of(const EncodingSchema& schema, u64 graphs,
+                                                           const FindArray& find)
+{
+    const auto array = [&](std::string_view name)
+    {
+        const std::optional<ArrayRef> found = find(name);
+        if (!found)
+            invalid("the batch has no " + std::string(name));
+        return *found;
+    };
+    const auto indices = [&](std::string_view name) { return static_cast<const I*>(array(name).data); };
+    const bool simple = !schema.emits_relations();
+    BatchView<I> v;
+    v.graphs = graphs;
+    v.relations = schema.num_relations();
+    v.relation_major = !simple && schema.options().layout == Layout::Relation;
+    v.num_objects = indices("num_objects");
+    v.entity_offsets = indices("entity_offsets");
+    if (simple)
+    {
+        v.simple = true;
+        v.node_offsets = indices("node_offsets");
+        v.node_label = static_cast<const i32*>(array("node_label").data);
+        v.edge_offsets = indices("edge_offsets");
+        v.relation_args = indices("edge_index");
+        v.first_label = static_cast<i32>(k_entity_role_names.size());
+    }
+    else
+    {
+        v.relation_offsets = indices("relation_offsets");
+        v.relation_arg_offsets = indices("relation_arg_offsets");
+        v.relation_args = indices("relation_args");
+    }
+    if (!schema.implicit_entity_arrays())
+    {
+        v.entity_role = static_cast<const u8*>(array("entity_role").data);
+        v.entity_ref = indices("entity_ref");
+    }
+    if (schema.has_numeric())
+    {
+        const std::string_view name = simple ? std::string_view("node_value") : k_numeric_values;
+        v.numeric = values_of(array(name), name);
+    }
+    if (schema.shared_statics())
+    {
+        const ArrayRef instances = array("static_task_ids");
+        v.static_relations = static_cast<u32>(schema.static_relations().size());
+        v.static_instances = instances.extent;
+        v.task_ids = static_cast<const i32*>(array("task_ids").data);
+        v.static_task_ids = static_cast<const i32*>(instances.data);
+        v.static_relation = indices("static_relations");
+        v.static_offsets = indices("static_offsets");
+        v.static_arg_offsets = indices("static_arg_offsets");
+        v.static_args = indices("static_args");
+    }
+    std::vector<FieldView<I>> fields;
+    for (const ValueArray& a : value_arrays(schema))
+        fields.push_back({indices(a.offsets), indices(a.entity), values_of(array(a.name), a.name)});
+    return {v, std::move(fields)};
+}
+template std::pair<BatchView<i32>, std::vector<FieldView<i32>>> view_of(const EncodingSchema&, u64, const FindArray&);
+template std::pair<BatchView<i64>, std::vector<FieldView<i64>>> view_of(const EncodingSchema&, u64, const FindArray&);
+
 BatchArrays BatchArrays::of(const rl::ArrayBundle& arrays, const EncodingSchema& schema)
 {
     BatchArrays out;
-    const auto info = [&](std::string_view name) -> const rl::ArrayInfo&
+    const auto find = [&](std::string_view name) -> std::optional<ArrayRef>
     {
         const rl::ArrayInfo* a = arrays.find(name);
-        if (!a)
-            invalid("the batch has no " + std::string(name));
-        return *a;
+        return a ? std::optional(ArrayRef{arrays.data(*a), a->dtype, a->elements()}) : std::nullopt;
     };
-    const auto data = [&](std::string_view name) { return arrays.data(info(name)); };
     out.index = schema.options().index;
     out.graphs = static_cast<u64>(arrays.scalar("num_graphs"));
-    out.graph_extent = info("num_objects").elements();
     const auto fill = [&]<class I>(BatchView<I>& v)
     {
-        const auto indices = [&](std::string_view name) { return static_cast<const I*>(data(name)); };
         const auto owned = std::make_shared<Owned<I>>();
-        const bool simple = !schema.emits_relations();
-        v.graphs = out.graphs;
-        v.relations = schema.num_relations();
-        v.relation_major = !simple && schema.options().layout == Layout::Relation;
-        v.num_objects = indices("num_objects");
-        v.entity_offsets = indices("entity_offsets");
-        if (simple)
-        {
-            v.simple = true;
-            v.node_offsets = indices("node_offsets");
-            v.node_label = static_cast<const i32*>(data("node_label"));
-            v.edge_offsets = indices("edge_offsets");
-            v.relation_args = indices("edge_index");
-            v.first_label = static_cast<i32>(k_entity_role_names.size());
-        }
-        else
-        {
-            v.relation_offsets = indices("relation_offsets");
-            v.relation_arg_offsets = indices("relation_arg_offsets");
-            v.relation_args = indices("relation_args");
-        }
-        out.entities = static_cast<u64>(v.entity_offsets[v.graphs]);
-        out.tuples = v.tuples();
-        if (!schema.implicit_entity_arrays())
-        {
-            v.entity_role = static_cast<const u8*>(data("entity_role"));
-            v.entity_ref = indices("entity_ref");
-            out.entities = info("entity_role").elements();
-        }
-        if (schema.has_numeric())
-        {
-            const std::string_view name = simple ? std::string_view("node_value") : k_numeric_values;
-            v.numeric = values_of(info(name), data(name));
-            if (!simple && !v.relation_major)
-            {
-                const u32 first = schema.first_numeric_relation();
-                u64 skip = 0;
-                for (u64 g = 0; g < v.graphs; ++g)
-                {
-                    const u64 at = g * v.relations;
-                    skip += static_cast<u64>(v.relation_offsets[at + first] - v.relation_offsets[at]);
-                    owned->numeric_skip.push_back(skip);
-                }
-                v.numeric_skip = owned->numeric_skip.data();
-            }
-        }
-        for (const ValueArray& a : value_arrays(schema))
-            owned->fields.push_back({indices(a.offsets), indices(a.entity), values_of(info(a.name), data(a.name))});
+        std::tie(v, owned->fields) = view_of<I>(schema, out.graphs, find);
         v.fields = owned->fields.data();
-        if (schema.shared_statics())
+        if (schema.has_numeric() && !v.simple && !v.relation_major)
         {
-            v.static_relations = static_cast<u32>(schema.static_relations().size());
-            v.static_instances = info("static_task_ids").elements();
-            v.task_ids = static_cast<const i32*>(data("task_ids"));
-            v.static_task_ids = static_cast<const i32*>(data("static_task_ids"));
-            v.static_relation = indices("static_relations");
-            v.static_offsets = indices("static_offsets");
-            v.static_arg_offsets = indices("static_arg_offsets");
-            v.static_args = indices("static_args");
+            u64 skip = 0;
+            for (u64 g = 0; g < v.graphs; ++g)
+                owned->numeric_skip.push_back(skip += v.other_tuples(schema.first_numeric_relation(), g));
+            v.numeric_skip = owned->numeric_skip.data();
         }
+        out.graph_extent = find("num_objects")->extent;
+        out.entities = v.entity_role ? find("entity_role")->extent : static_cast<u64>(v.entity_offsets[v.graphs]);
+        out.tuples = v.tuples();
         out.owned = owned;
     };
     if (out.index == IndexType::I64)
@@ -484,7 +497,7 @@ u32 refine(const Rule& rule, const BatchArrays& batch, ThreadPool& pool, u32 k, 
                {
                    RowSink sink{out, g};
                    refine_graph(rule.view(), view, g, rounds, tuple != nullptr, encoding::detail::SoloGroup{},
-                                SoloMemory{}, scratch.for_rounds(rule.view(), view, g, rounds), sink);
+                                SoloMemory{}, scratch.of(rule.view(), view, g), sink);
                });
     return 0;
 }
@@ -510,7 +523,7 @@ u32 stable(const Rule& rule, const BatchArrays& batch, ThreadPool& pool, u32 k, 
                        return;
                    StableSink sink{out, g};
                    if (stable_graph(rule.view(), view, g, 0, rounds, tuple != nullptr, encoding::detail::SoloGroup{},
-                                    SoloMemory{}, scratch.for_stable(rule.view(), view, g, rounds), sink)
+                                    SoloMemory{}, scratch.of(rule.view(), view, g), sink)
                            .outcome == Outcome::Cut)
                        status.fetch_or(k_cut_rounds, std::memory_order_relaxed);
                });
