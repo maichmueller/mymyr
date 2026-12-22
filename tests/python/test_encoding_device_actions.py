@@ -10,7 +10,7 @@ import mymyr
 from mymyr import encoding, rl
 from conftest import cuda_graph, no_host_waits, text_task, walk
 from test_rl_table import sets  # noqa: F401
-from encoding_options import UNDIVIDED
+from encoding_options import GOAL_FORMS
 
 torch = pytest.importorskip("torch")
 
@@ -49,17 +49,18 @@ def upload(view, device):
                                    for k in fields})
 
 
+@pytest.mark.parametrize("node_in", ["plain", "every"])
 @pytest.mark.parametrize("layout", ["graph", "relation"])
 @pytest.mark.parametrize("index", ["int32", "int64"])
 @pytest.mark.parametrize("count", [1, 5])
 @pytest.mark.parametrize("name", ["blocks__probBLOCKS-8-0", "philosophers__p03-phil4", "logistics00__probLOGISTICS-6-1"])
-def test_expansion_action_entities_targets_and_capacity_match_host(layout, index, count, name):
+def test_expansion_action_entities_targets_and_capacity_match_host(layout, index, count, name, node_in):
     device = gpu()
     task = text_task(name)
     states = walk(task, steps=5, walks=1)[:count]
     rows = np.asarray(task.encode(states))
     encoder = encoding.FlatRelationEncoder(task, layout=layout, index_dtype=index,
-        targets=("goal", "action"), goal_node_in="plain", predicate_virtual_nodes=True,
+        targets=("goal", "action"), goal_node_in=node_in, predicate_virtual_nodes=True,
         goal_derivations=("plain", "satisfied", "unsatisfied"))
     expected = encoder.encode(rows, actions=rl.expand(task, rows))
     words = tensor(rows, device)
@@ -243,8 +244,9 @@ def test_jax_ffi_refuses_action_rows_and_horizons_with_the_operand_reason():
         ej.encode(encoding.FlatTransitionEncoder(task), rows)
 
 
+@pytest.mark.parametrize("division", GOAL_FORMS.values(), ids=GOAL_FORMS.keys())
 @pytest.mark.parametrize("layout", ["graph", "relation"])
-def test_action_rows_combine_with_row_goals_subgoals_and_history(layout):
+def test_action_rows_combine_with_row_goals_subgoals_and_history(layout, division):
     device = gpu()
     task = text_task("gripper__prob05")
     rows = np.asarray(task.encode(walk(task, steps=2, walks=1)))
@@ -253,7 +255,7 @@ def test_action_rows_combine_with_row_goals_subgoals_and_history(layout):
     empty = np.zeros_like(layers)
     dt = np.full((len(rows), 1), 3, np.int32)
     encoder = encoding.FlatRelationEncoder(task, layout=layout, max_goal_level=1, history=True,
-        targets=("goal", "subgoal", "action", "history"), **UNDIVIDED, predicate_virtual_nodes=True)
+        targets=("goal", "subgoal", "action", "history"), **division, predicate_virtual_nodes=True)
     host = encoder.encode(rows, goals=(positive, negative), subgoals=(layers, empty), history=(layers, empty, dt),
                           actions=rl.expand(task, rows))
     words = tensor(rows, device)
@@ -471,10 +473,11 @@ def test_numeric_tables_refuse_device_action_rows_horizons_and_transitions(inclu
         env.encode_transitions(encoder)
 
 
+@pytest.mark.parametrize("division", GOAL_FORMS.values(), ids=GOAL_FORMS.keys())
 @pytest.mark.parametrize("layout", ["graph", "relation"])
 @pytest.mark.parametrize("dtype", ["float32", "float64"])
 @pytest.mark.parametrize("targets", [(), ("goal", "action")], ids=["actions", "action_targets"])
-def test_numeric_relations_with_action_relations_and_targets_without_expansion_rows(layout, dtype, targets):
+def test_numeric_relations_with_action_relations_and_targets_without_expansion_rows(layout, dtype, targets, division):
     """The numeric scan row and the action cursor storage of one scratch layout: device == host, exact and in the
     capacity form."""
     device = gpu()
@@ -483,7 +486,7 @@ def test_numeric_relations_with_action_relations_and_targets_without_expansion_r
     task = mymyr.Task.from_text(str(ROOT / NUMERIC_TASK))
     rows = np.asarray(task.encode(walk(task, steps=4, walks=2)))
     encoder = encoding.FlatRelationEncoder(task, layout=layout, numeric_dtype=dtype, include_actions=True,
-                                           targets=targets, **UNDIVIDED)
+                                           targets=targets, **division)
     expected = encoder.encode(rows)
     assert len(expected.numeric_values) > 0
     words = tensor(rows, device)
@@ -508,9 +511,10 @@ def many_predicate_task(predicates):
         " (:init (p0 o0) (fixed o0 o1)) (:goal (and (link o0 o1) (p1 o1) (armed))))"))
 
 
+@pytest.mark.parametrize("node_in", ["plain", "every"])
 @pytest.mark.parametrize("predicates", [150, 450, 900])
 @pytest.mark.parametrize("index", ["int32", "int64"])
-def test_actions_past_each_shared_memory_limit_equal_host(predicates, index):
+def test_actions_past_each_shared_memory_limit_equal_host(predicates, index, node_in):
     device = gpu()
     task = many_predicate_task(predicates)
     rows = np.asarray(task.encode(walk(task, steps=2, walks=1)))
@@ -518,7 +522,7 @@ def test_actions_past_each_shared_memory_limit_equal_host(predicates, index):
         goals = ("plain", "satisfied", "unsatisfied") if layout == "graph" else ()
         targets = ("goal", "action") if layout == "graph" else ("action",)
         encoder = encoding.FlatRelationEncoder(task, layout=layout, index_dtype=index,
-            targets=targets, goal_node_in="plain", predicate_virtual_nodes=True, goal_derivations=goals)
+            targets=targets, goal_node_in=node_in, predicate_virtual_nodes=True, goal_derivations=goals)
         expected = encoder.encode(rows, actions=rl.expand(task, rows))
         words = tensor(rows, device)
         actions = rl.expand(task, words, framework="torch")

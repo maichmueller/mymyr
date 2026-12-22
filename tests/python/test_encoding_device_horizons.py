@@ -91,6 +91,8 @@ CORPUS_OPTIONS = [
     dict(horizon_mode="full", max_goal_level=1),
     dict(horizon_mode="full", root_policy="encode_only", parent_relation=True),
     dict(horizon_mode="full", root_policy="encode_only", parent_relation=True, sibling_relation=True, cousin_relation=True),
+    *(dict(horizon_mode="full", root_policy=policy, max_goal_level=1, unsatisfied_at="states")
+      for policy in ("include", "exclude", "encode_only")),
 ]
 
 

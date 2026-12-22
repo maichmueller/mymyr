@@ -6,7 +6,7 @@ import pytest
 import mymyr
 from mymyr import rl
 from conftest import ROOT, no_host_waits, text_task
-from encoding_options import UNDIVIDED
+from encoding_options import GOAL_FORMS, UNDIVIDED
 
 
 def task_of(name):
@@ -490,10 +490,11 @@ def noop_ipc_table():
     return ipc_table("floortile")
 
 
+@pytest.mark.parametrize("division", GOAL_FORMS.values(), ids=GOAL_FORMS.keys())
 @pytest.mark.parametrize("drop", [False, True])
 @pytest.mark.parametrize("capacity", [False, True])
 @pytest.mark.parametrize("dev", ["cpu", "cuda"])
-def test_action_visited_matches_state_sets(dev, capacity, drop):
+def test_action_visited_matches_state_sets(dev, capacity, drop, division):
     """Observation.action_visited / StepResult.action_visited against sets of States per episode, aligned with the
     targets (goal targets are not actions: False), with and without dropped no-op actions."""
     torch = pytest.importorskip("torch")
@@ -502,7 +503,7 @@ def test_action_visited_matches_state_sets(dev, capacity, drop):
 
     device = torch.device("cpu") if dev == "cpu" else gpu_device()
     table = noop_ipc_table()
-    encoder = encoding.FlatRelationEncoder(table, targets=("action", "goal"), **UNDIVIDED)
+    encoder = encoding.FlatRelationEncoder(table, targets=("action", "goal"), **division)
     caps = dict(entities=1 << 12, args=1 << 14, targets=1 << 12) if capacity else None
     n = 6
     env = BatchedEnv(table, n, device=device, seed=5, max_steps=6, dead_end="none", track_visited=True,
@@ -538,9 +539,10 @@ def test_action_visited_matches_state_sets(dev, capacity, drop):
         other.close()
 
 
+@pytest.mark.parametrize("division", GOAL_FORMS.values(), ids=GOAL_FORMS.keys())
 @pytest.mark.parametrize("capacity", [False, True])
 @pytest.mark.parametrize("dev", ["cpu", "cuda"])
-def test_action_visited_without_successors(dev, capacity):
+def test_action_visited_without_successors(dev, capacity, division):
     """Every environment is in a dead end: the observation's expansion has no rows, and its targets are goals."""
     torch = pytest.importorskip("torch")
     from mymyr import encoding
@@ -552,7 +554,7 @@ def test_action_visited_without_successors(dev, capacity):
     data = ROOT / "tests/data/benchmarks/small/deadend"
     task = mymyr.Task.from_pddl(data / "domain.pddl", data / "test_problem.pddl")
     env = BatchedEnv(task, 3, device=device, track_visited=8, obs_actions=True,
-                     observation=encoding.FlatRelationEncoder(task, targets=("goal", "action"), **UNDIVIDED),
+                     observation=encoding.FlatRelationEncoder(task, targets=("goal", "action"), **division),
                      obs_capacities=dict(entities=64, args=64, targets=16) if capacity else None)
     for observed in (env.observation(), env.step(torch.zeros(3, dtype=torch.int64, device=device))):
         visited, actions = observed.action_visited, observed.actions

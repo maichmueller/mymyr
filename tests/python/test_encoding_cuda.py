@@ -19,7 +19,7 @@ import mymyr
 from mymyr import encoding, rl
 from mymyr.encoding._device import _POINTER_FIELDS
 from conftest import ROOT, cuda_graph, no_host_waits, text_task, walk
-from encoding_options import UNDIVIDED
+from encoding_options import GOAL_FORMS, GOAL_NODE_SETS, LAYERED_GOAL_NODE_SETS, UNDIVIDED
 
 torch = pytest.importorskip("torch")
 rt = pytest.importorskip("mymyr.rl.torch")
@@ -40,6 +40,7 @@ OPTION_SETS = {
         "targets": ("goal",), "goal_node_in": "plain",
         "predicate_virtual_nodes": True,
     },
+    **GOAL_NODE_SETS,
 }
 ALL_GOALS = ("plain", "satisfied", "unsatisfied")
 LAYERED_OPTION_SETS = {
@@ -61,6 +62,7 @@ LAYERED_OPTION_SETS = {
         "targets": ("goal", "subgoal", "history"), "goal_node_in": "plain",
         "goal_derivations": ALL_GOALS,
     },
+    **LAYERED_GOAL_NODE_SETS,
 }
 
 
@@ -307,18 +309,20 @@ def test_derived_goal_masks_equal_host():
     same_batch(host_encode(encoder, case, goals), device_encode(encoder, case, dev, goals))
 
 
-def test_the_instance_goals_equal_the_goal_masks_of_the_task(cases):
+@pytest.mark.parametrize("division", GOAL_FORMS.values(), ids=GOAL_FORMS.keys())
+def test_the_instance_goals_equal_the_goal_masks_of_the_task(cases, division):
     dev = gpu()
     case = cases["gripper"]
-    encoder = encoding.FlatRelationEncoder(case.source, targets=("goal",), **UNDIVIDED)
+    encoder = encoding.FlatRelationEncoder(case.source, targets=("goal",), **division)
     masks = rl.goal_masks(case.source)
     same_batch(host_encode(encoder, case, masks), device_encode(encoder, case, dev, masks))
 
 
+@pytest.mark.parametrize("node_in", ["plain", "every"])
 @pytest.mark.parametrize("layout", ["graph", "relation"])
 @pytest.mark.parametrize("name", ["gripper", "blocks_table", "philosophers_table"])
 @pytest.mark.parametrize("n", [None, 0, 1], ids=["batch", "empty", "single"])
-def test_capacity_form_equals_host_exact_short_zero_and_ample(cases, layout, name, n):
+def test_capacity_form_equals_host_exact_short_zero_and_ample(cases, layout, name, n, node_in):
     dev = gpu()
     if name not in cases:
         pytest.skip("built without the loki front end")
@@ -330,7 +334,7 @@ def test_capacity_form_equals_host_exact_short_zero_and_ample(cases, layout, nam
         case.derived = None if case.derived is None else case.derived[:n]
     encoder = encoding.FlatRelationEncoder(
         case.source, layout=layout, goal_derivations=("plain", "satisfied", "unsatisfied"), targets=("goal",),
-        goal_node_in="plain",
+        goal_node_in=node_in,
         predicate_virtual_nodes=True,
     )
     exact = exact_capacities(host_encode(encoder, case))
@@ -442,11 +446,12 @@ def test_subgoal_layers_and_history_equal_host_bit_for_bit(cases, layout, index,
             same_batch(host_encode(encoder, case, **one), device_encode(encoder, case, dev, **one))
 
 
+@pytest.mark.parametrize("options", ["levels_history_virtual", "divided_levels_history_virtual"])
 @pytest.mark.parametrize("layout", ["graph", "relation"])
 @pytest.mark.parametrize("policy", [None, "every", "lowest", "highest"])
-def test_subgoal_layers_and_history_with_row_goals_equal_host(cases, layout, policy):
+def test_subgoal_layers_and_history_with_row_goals_equal_host(cases, layout, policy, options):
     dev = gpu()
-    options = LAYERED_OPTION_SETS["levels_history_virtual"]
+    options = LAYERED_OPTION_SETS[options]
     for name in ("gripper", "blocks_table", "philosophers_table"):
         if name not in cases:
             continue
@@ -461,15 +466,16 @@ def test_subgoal_layers_and_history_with_row_goals_equal_host(cases, layout, pol
             same_batch(host_encode(encoder, case, goals, **shared), device_encode(encoder, case, dev, goals, **shared))
 
 
+@pytest.mark.parametrize("options", ["levels_history_virtual", "divided_levels_history_virtual"])
 @pytest.mark.parametrize("layout", ["graph", "relation"])
 @pytest.mark.parametrize("name", ["gripper", "blocks_table", "philosophers_table"])
 @pytest.mark.parametrize("n", [None, 0, 1], ids=["batch", "empty", "single"])
-def test_the_capacity_form_with_history_equals_host(cases, layout, name, n):
+def test_the_capacity_form_with_history_equals_host(cases, layout, name, n, options):
     dev = gpu()
     if name not in cases:
         pytest.skip("built without the loki front end")
     case = cases[name] if n is None else sliced(cases[name], n)
-    options = LAYERED_OPTION_SETS["levels_history_virtual"]
+    options = LAYERED_OPTION_SETS[options]
     encoder = encoding.FlatRelationEncoder(case.source, layout=layout, **options)
     kwargs = layered_kwargs(case, options)
     exact = exact_capacities(host_encode(encoder, case, **kwargs))
@@ -778,10 +784,11 @@ def test_count_index_overflow_is_reported_in_capacity_sizes(cases, monkeypatch):
 # ------------------------------------------------------------------------------------------------ waiting
 
 
-def test_without_capacities_the_device_is_waited_for_once_and_with_capacities_never(cases):
+@pytest.mark.parametrize("division", GOAL_FORMS.values(), ids=GOAL_FORMS.keys())
+def test_without_capacities_the_device_is_waited_for_once_and_with_capacities_never(cases, division):
     dev = gpu()
     case = cases["blocks_table"] if "blocks_table" in cases else cases["gripper"]
-    encoder = encoding.FlatRelationEncoder(case.source, targets=("goal",), **UNDIVIDED)
+    encoder = encoding.FlatRelationEncoder(case.source, targets=("goal",), **division)
     ids = None if case.ids is None else to_device(case.ids, dev)
     rows = to_device(case.rows, dev)
     caps = exact_capacities(host_encode(encoder, case))
@@ -947,12 +954,13 @@ def test_a_device_batch_has_the_accessors_of_a_host_batch(cases):
     assert encoding.DeviceFlatBatch.relation_args.__doc__ == encoding.FlatBatch.relation_args.__doc__
 
 
+@pytest.mark.parametrize("node_in", ["plain", "every"])
 @pytest.mark.parametrize("layout", ["graph", "relation"])
-def test_names_and_descriptions_of_a_device_batch_equal_the_host_ones(cases, layout):
+def test_names_and_descriptions_of_a_device_batch_equal_the_host_ones(cases, layout, node_in):
     dev = gpu()
     case = cases["blocks_table"] if "blocks_table" in cases else cases["gripper"]
     encoder = encoding.FlatRelationEncoder(
-        case.source, layout=layout, targets=("goal",), goal_node_in="plain", predicate_virtual_nodes=True,
+        case.source, layout=layout, targets=("goal",), goal_node_in=node_in, predicate_virtual_nodes=True,
         goal_derivations=("plain", "satisfied"))
     host = host_encode(encoder, case)
     batch = device_encode(encoder, case, dev)
@@ -968,12 +976,13 @@ def test_names_and_descriptions_of_a_device_batch_equal_the_host_ones(cases, lay
         encoder.entity_names(batch, case.n)
 
 
+@pytest.mark.parametrize("node_in", ["plain", "every"])
 @pytest.mark.parametrize("layout", ["graph", "relation"])
-def test_descriptions_of_a_nullary_arity0_device_batch_equal_the_host_ones(cases, layout):
+def test_descriptions_of_a_nullary_arity0_device_batch_equal_the_host_ones(cases, layout, node_in):
     dev = gpu()
     case = cases["blocks_table"] if "blocks_table" in cases else cases["philosophers"]
     encoder = encoding.FlatRelationEncoder(case.source, layout=layout, nullary="arity0", targets=("goal",),
-                                           goal_node_in="plain",
+                                           goal_node_in=node_in,
                                            goal_derivations=("plain", "satisfied", "unsatisfied"))
     assert 0 in list(encoder.relation_arities)
     host = host_encode(encoder, case)
@@ -1062,7 +1071,8 @@ def layered_operands(case, dev, options):
 def test_the_op_equals_encode_with_capacities(cases, layout, n):
     dev = gpu()
     for name, options in (("blocks_table", "goal_targets_virtual"), ("philosophers_table", "default"),
-                          ("gripper", "no_actions")):
+                          ("gripper", "no_actions"), ("blocks_table", "divided_targets"),
+                          ("gripper", "goal_nodes_of_three_relations_virtual")):
         if name not in cases:
             continue
         case = cases[name]
@@ -1085,11 +1095,12 @@ def test_the_op_equals_encode_with_capacities(cases, layout, n):
         rt.unregister(handle)
 
 
+@pytest.mark.parametrize("division", GOAL_FORMS.values(), ids=GOAL_FORMS.keys())
 @pytest.mark.needs_gil
-def test_the_op_takes_row_goals_and_derived_words(cases):
+def test_the_op_takes_row_goals_and_derived_words(cases, division):
     dev = gpu()
     case = cases["gripper"]
-    encoder = encoding.FlatRelationEncoder(case.source, targets=("goal",), **UNDIVIDED)
+    encoder = encoding.FlatRelationEncoder(case.source, targets=("goal",), **division)
     handle = rt.register(encoder)
     goals = fluent_goals(case)
     caps = exact_capacities(host_encode(encoder, case, goals), 2)
@@ -1101,13 +1112,14 @@ def test_the_op_takes_row_goals_and_derived_words(cases):
     rt.unregister(handle)
 
 
+@pytest.mark.parametrize("division", GOAL_FORMS.values(), ids=GOAL_FORMS.keys())
 @pytest.mark.needs_gil
-def test_the_fake_implementation_gives_the_shapes_of_the_capacities(cases):
+def test_the_fake_implementation_gives_the_shapes_of_the_capacities(cases, division):
     dev = gpu()
     from torch._subclasses.fake_tensor import FakeTensorMode
 
     case = cases["gripper"]
-    encoder = encoding.FlatRelationEncoder(case.source, targets=("goal",), **UNDIVIDED)
+    encoder = encoding.FlatRelationEncoder(case.source, targets=("goal",), **division)
     handle = rt.register(encoder)
     caps = {"graphs": len(case.rows), "entities": 70, "args": 500, "targets": 11}
     rows, ids, derived, g = op_inputs(case, dev)
@@ -1120,12 +1132,13 @@ def test_the_fake_implementation_gives_the_shapes_of_the_capacities(cases):
     rt.unregister(handle)
 
 
+@pytest.mark.parametrize("division", GOAL_FORMS.values(), ids=GOAL_FORMS.keys())
 @pytest.mark.needs_gil
 @pytest.mark.torch_compile
-def test_the_op_compiles_without_graph_breaks(cases):
+def test_the_op_compiles_without_graph_breaks(cases, division):
     dev = gpu()
     case = cases["blocks_table"] if "blocks_table" in cases else cases["gripper"]
-    encoder = encoding.FlatRelationEncoder(case.source, targets=("goal",), **UNDIVIDED)
+    encoder = encoding.FlatRelationEncoder(case.source, targets=("goal",), **division)
     handle = rt.register(encoder)
     caps = exact_capacities(host_encode(encoder, case), 2)
     rows, ids, derived, g = op_inputs(case, dev)
@@ -1152,14 +1165,15 @@ def test_the_op_compiles_without_graph_breaks(cases):
     rt.unregister(handle)
 
 
+@pytest.mark.parametrize("division", GOAL_FORMS.values(), ids=GOAL_FORMS.keys())
 @pytest.mark.needs_gil
 @pytest.mark.parametrize("layout", ["graph", "relation"])
 @pytest.mark.filterwarnings("ignore:The CUDA Graph is empty")
-def test_a_captured_cuda_graph_replays_to_the_eager_result(cases, layout):
+def test_a_captured_cuda_graph_replays_to_the_eager_result(cases, layout, division):
     dev = gpu()
     case = cases["blocks_table"] if "blocks_table" in cases else cases["gripper"]
     encoder = encoding.FlatRelationEncoder(
-        case.source, layout=layout, targets=("goal",), **UNDIVIDED)
+        case.source, layout=layout, targets=("goal",), **division)
     handle = rt.register(encoder)
     caps = exact_capacities(host_encode(encoder, case), 2)
     rows, ids, derived, g = op_inputs(case, dev)
@@ -1349,12 +1363,13 @@ def test_a_compiled_function_specializes_each_encoder_handle(cases):
             rt.unregister(handle)
 
 
+@pytest.mark.parametrize("division", GOAL_FORMS.values(), ids=GOAL_FORMS.keys())
 @pytest.mark.parametrize("mode", ["capacities", pytest.param("op", marks=pytest.mark.needs_gil)])
 @pytest.mark.parametrize("layout", ["graph", "relation"])
-def test_captured_scratch_survives_larger_calls_and_a_second_capture(cases, monkeypatch, mode, layout):
+def test_captured_scratch_survives_larger_calls_and_a_second_capture(cases, monkeypatch, mode, layout, division):
     dev = gpu()
     case = cases["gripper"]
-    encoder = encoding.FlatRelationEncoder(case.source, layout=layout, targets=("goal",), **UNDIVIDED)
+    encoder = encoding.FlatRelationEncoder(case.source, layout=layout, targets=("goal",), **division)
     handle = rt.register(encoder)
     stream = torch.cuda.Stream(dev)
     scratch = encoding._device._scratch
@@ -1416,7 +1431,7 @@ def test_captured_scratch_survives_larger_calls_and_a_second_capture(cases, monk
 
 @pytest.mark.parametrize("layout", ["graph", "relation"])
 @pytest.mark.parametrize("index", ["int32", "int64"])
-@pytest.mark.parametrize("options", ["default", "goal_targets_virtual", "no_actions"])
+@pytest.mark.parametrize("options", ["default", "goal_targets_virtual", "no_actions", *GOAL_NODE_SETS])
 def test_capacity_fill_overwrites_dirty_outputs_and_tails(cases, monkeypatch, layout, index, options):
     dev = gpu()
     case = cases["gripper"]
@@ -1431,15 +1446,16 @@ def test_capacity_fill_overwrites_dirty_outputs_and_tails(cases, monkeypatch, la
         same_batch(host_encode(encoder, case, capacities=caps), device_encode(encoder, case, dev, capacities=caps))
 
 
+@pytest.mark.parametrize("options", ["levels_history_virtual", "divided_levels_history_virtual"])
 @pytest.mark.needs_gil
 @pytest.mark.parametrize("layout", ["graph", "relation"])
 @pytest.mark.parametrize("name", ["gripper", "blocks_table", "philosophers_table"])
-def test_the_op_takes_subgoal_layers_and_history(cases, layout, name):
+def test_the_op_takes_subgoal_layers_and_history(cases, layout, name, options):
     dev = gpu()
     if name not in cases:
         pytest.skip("built without the loki front end")
     case = cases[name]
-    options = LAYERED_OPTION_SETS["levels_history_virtual"]
+    options = LAYERED_OPTION_SETS[options]
     encoder = encoding.FlatRelationEncoder(case.source, layout=layout, **options)
     handle = rt.register(encoder)
     kwargs = layered_kwargs(case, options)
@@ -1459,13 +1475,14 @@ def test_the_op_takes_subgoal_layers_and_history(cases, layout, name):
     rt.unregister(handle)
 
 
+@pytest.mark.parametrize("options", ["levels_history_virtual", "divided_levels_history_virtual"])
 @pytest.mark.needs_gil
-def test_the_fake_implementation_gives_the_history_arrays(cases):
+def test_the_fake_implementation_gives_the_history_arrays(cases, options):
     dev = gpu()
     from torch._subclasses.fake_tensor import FakeTensorMode
 
     case = cases["gripper"]
-    options = LAYERED_OPTION_SETS["levels_history_virtual"]
+    options = LAYERED_OPTION_SETS[options]
     encoder = encoding.FlatRelationEncoder(case.source, **options)
     handle = rt.register(encoder)
     caps = {"graphs": case.n, "entities": 400, "args": 3000, "targets": 60, "history": 25}
@@ -1482,14 +1499,15 @@ def test_the_fake_implementation_gives_the_history_arrays(cases):
     rt.unregister(handle)
 
 
+@pytest.mark.parametrize("options", ["levels_history_virtual", "divided_levels_history_virtual"])
 @pytest.mark.parametrize("layout", ["graph", "relation"])
 @pytest.mark.needs_gil
 @pytest.mark.filterwarnings("ignore:The CUDA Graph is empty")
 @pytest.mark.torch_compile
-def test_the_op_with_layers_compiles_and_replays_in_a_cuda_graph(cases, layout):
+def test_the_op_with_layers_compiles_and_replays_in_a_cuda_graph(cases, layout, options):
     dev = gpu()
     case = cases["blocks_table"] if "blocks_table" in cases else cases["gripper"]
-    options = LAYERED_OPTION_SETS["levels_history_virtual"]
+    options = LAYERED_OPTION_SETS[options]
     encoder = encoding.FlatRelationEncoder(case.source, layout=layout, **options)
     handle = rt.register(encoder)
     kwargs = layered_kwargs(case, options)
@@ -1522,15 +1540,16 @@ def test_the_op_with_layers_compiles_and_replays_in_a_cuda_graph(cases, layout):
     rt.unregister(handle)
 
 
+@pytest.mark.parametrize("division", GOAL_FORMS.values(), ids=GOAL_FORMS.keys())
 @pytest.mark.parametrize("layout", ["graph", "relation"])
 @pytest.mark.parametrize("index", ["int32", "int64"])
 @pytest.mark.parametrize("given", [False, True])
-def test_device_row_stream_wraps_and_flushes_live_rows(cases, layout, index, given):
+def test_device_row_stream_wraps_and_flushes_live_rows(cases, layout, index, given, division):
     dev = gpu()
     case = cases["philosophers_table"] if "philosophers_table" in cases else cases["philosophers"]
     n = min(33, case.n)
     encoder = encoding.FlatRelationEncoder(case.source, layout=layout, index_dtype=index, targets=("goal",),
-                                           **UNDIVIDED,
+                                           **division,
                                            predicate_virtual_nodes=True)
     rows = to_device(case.rows[:n], dev)
     ids = None if case.ids is None else to_device(case.ids[:n], dev)
@@ -1563,12 +1582,14 @@ def test_device_row_stream_wraps_and_flushes_live_rows(cases, layout, index, giv
     same_batch(host, ring.flush(capacities=caps))
 
 
+@pytest.mark.parametrize("division", GOAL_FORMS.values(), ids=GOAL_FORMS.keys())
 @pytest.mark.parametrize("layout", ["graph", "relation"])
-def test_device_row_stream_flush_zeroes_the_per_graph_tails_and_leaves_the_variable_tails(cases, layout, monkeypatch):
+def test_device_row_stream_flush_zeroes_the_per_graph_tails_and_leaves_the_variable_tails(
+        cases, layout, monkeypatch, division):
     dev = gpu()
     case = cases["philosophers"]
     n = min(33, case.n)
-    encoder = encoding.FlatRelationEncoder(case.source, layout=layout, targets=("goal",), **UNDIVIDED,
+    encoder = encoding.FlatRelationEncoder(case.source, layout=layout, targets=("goal",), **division,
                                            predicate_virtual_nodes=True)
 
     def outputs(torch_, specs, device):
@@ -1611,11 +1632,12 @@ def test_device_row_stream_refuses_subgoal_layers_and_takes_history(cases):
     assert encoder.device_stream(8, history=3).capacity == 8
 
 
-def test_device_row_stream_append_and_flush_are_capturable(cases):
+@pytest.mark.parametrize("division", GOAL_FORMS.values(), ids=GOAL_FORMS.keys())
+def test_device_row_stream_append_and_flush_are_capturable(cases, division):
     dev = gpu()
     case = cases["philosophers"]
     n = min(33, case.n)
-    encoder = encoding.FlatRelationEncoder(case.source, targets=("goal",), **UNDIVIDED)
+    encoder = encoding.FlatRelationEncoder(case.source, targets=("goal",), **division)
     host = encoder.encode(case.rows[:n])
     rows = to_device(case.rows[:n], dev)
     caps = exact_capacities(host, factor=2)
@@ -1637,14 +1659,15 @@ def test_device_row_stream_append_and_flush_are_capturable(cases):
         same_batch(host, batch)
 
 
+@pytest.mark.parametrize("division", GOAL_FORMS.values(), ids=GOAL_FORMS.keys())
 @pytest.mark.parametrize("layout", ["graph", "relation"])
 @pytest.mark.parametrize("index", ["int32", "int64"])
-def test_device_collation_of_rollout_slices_equals_one_encode(cases, layout, index):
+def test_device_collation_of_rollout_slices_equals_one_encode(cases, layout, index, division):
     dev = gpu()
     case = cases["philosophers_table"] if "philosophers_table" in cases else cases["philosophers"]
     n = min(33, case.n)
     encoder = encoding.FlatRelationEncoder(case.source, layout=layout, index_dtype=index, targets=("goal",),
-                                           **UNDIVIDED,
+                                           **division,
                                            predicate_virtual_nodes=True)
     rows = to_device(case.rows[:n], dev)
     ids = None if case.ids is None else to_device(case.ids[:n], dev)
@@ -1668,7 +1691,7 @@ def test_device_collation_of_rollout_slices_equals_one_encode(cases, layout, ind
     with pytest.raises(ValueError, match="^mymyr: encoding: collate received mixed host and device"):
         encoding.collate([host, batches[0]])
     other = encoding.FlatRelationEncoder(rl.TaskTable(list(case.tasks) * 2),
-                                         layout=layout, index_dtype=index, targets=("goal",), **UNDIVIDED,
+                                         layout=layout, index_dtype=index, targets=("goal",), **division,
                                          predicate_virtual_nodes=True)
     assert other.table_fingerprint != encoder.table_fingerprint
     foreign = other.encode(rows[:3], torch.zeros(3, dtype=torch.int32, device=dev))
@@ -1818,15 +1841,16 @@ def depot_rows(tmp_path):
     return task, np.asarray(task.encode(states)), goals, layers
 
 
+@pytest.mark.parametrize("node_in", ["plain", "every"])
 @pytest.mark.parametrize("nullary", ["auxiliary", "arity0", "omit"])
 @pytest.mark.parametrize("policy", ["every", "lowest", "highest"])
 @pytest.mark.parametrize("layout", ["graph", "relation"])
-def test_constant_literals_of_goals_and_layers_equal_host(tmp_path, layout, policy, nullary):
+def test_constant_literals_of_goals_and_layers_equal_host(tmp_path, layout, policy, nullary, node_in):
     dev = gpu()
     task, rows, goal_rows, layer_rows = depot_rows(tmp_path)
     encoder = encoding.FlatRelationEncoder(task, layout=layout, max_goal_level=2, nullary=nullary,
                                            repeated_literals=policy, goal_derivations=ALL_GOALS,
-                                           targets=("goal", "subgoal"), goal_node_in="plain")
+                                           targets=("goal", "subgoal"), goal_node_in=node_in)
     goals = encoding.goal_masks(encoder, goal_rows, fixed="encode")
     shared = encoding.goal_masks(encoder, goal_rows[:1], fixed="encode", instance_constants=True)
     layers = encoding.subgoal_masks(encoder, layer_rows, fixed="encode")
@@ -1850,10 +1874,11 @@ def test_constant_literals_of_goals_and_layers_equal_host(tmp_path, layout, poli
         assert len(host.relation_args) > len(without.relation_args)
 
 
-def test_constant_literals_that_cannot_be_encoded_are_invalid_input_on_the_device(tmp_path):
+@pytest.mark.parametrize("division", GOAL_FORMS.values(), ids=GOAL_FORMS.keys())
+def test_constant_literals_that_cannot_be_encoded_are_invalid_input_on_the_device(tmp_path, division):
     dev = gpu()
     task, rows, goal_rows, layer_rows = depot_rows(tmp_path)
-    encoder = encoding.FlatRelationEncoder(task, max_goal_level=1, targets=("goal", "subgoal"), **UNDIVIDED)
+    encoder = encoding.FlatRelationEncoder(task, max_goal_level=1, targets=("goal", "subgoal"), **division)
     goals = encoding.goal_masks(encoder, goal_rows, fixed="encode")
     layers = encoding.subgoal_masks(encoder, [rows_[:1] for rows_ in layer_rows], fixed="encode")
     caps = exact_capacities(encoder.encode(rows, goals=goals, subgoals=layers), 2)
@@ -1880,12 +1905,13 @@ def test_constant_literals_that_cannot_be_encoded_are_invalid_input_on_the_devic
             encoder.encode(device_rows, **on_device)
 
 
+@pytest.mark.parametrize("node_in", ["plain", "every"])
 @pytest.mark.needs_gil
-def test_constant_literals_narrower_than_the_widest_predicate_are_refused_before_a_launch(tmp_path):
+def test_constant_literals_narrower_than_the_widest_predicate_are_refused_before_a_launch(tmp_path, node_in):
     dev = gpu()
     task, rows, goal_rows, layer_rows = depot_rows(tmp_path)
     encoder = encoding.FlatRelationEncoder(task, max_goal_level=1, goal_derivations=ALL_GOALS,
-                                           targets=("goal", "subgoal"), goal_node_in="plain")
+                                           targets=("goal", "subgoal"), goal_node_in=node_in)
     goals = encoding.goal_masks(encoder, goal_rows, fixed="encode")
     layers = encoding.subgoal_masks(encoder, [rows_[:1] for rows_ in layer_rows], fixed="encode")
     caps = exact_capacities(encoder.encode(rows, goals=goals, subgoals=layers), 2)
@@ -1911,19 +1937,20 @@ def test_constant_literals_narrower_than_the_widest_predicate_are_refused_before
             goal_constants=to_device(narrow_goals.constants, dev))
     rt.unregister(handle)
     # a ring holds rows without subgoal layers
-    flat = encoding.FlatRelationEncoder(task, goal_derivations=ALL_GOALS, targets=("goal",), goal_node_in="plain")
+    flat = encoding.FlatRelationEncoder(task, goal_derivations=ALL_GOALS, targets=("goal",), goal_node_in=node_in)
     ring = flat.device_stream(len(rows), goals=True, constant_literals=goals.constants.shape[1])
     with pytest.raises(ValueError, match="constant goal literals of the appended rows"):
         ring.append(device_rows, goals=device_masks(narrow_goals, dev))
 
 
+@pytest.mark.parametrize("node_in", ["plain", "every"])
 @pytest.mark.parametrize("layout", ["graph", "relation"])
-def test_a_device_row_stream_holds_rows_with_and_without_constant_literals(tmp_path, layout):
+def test_a_device_row_stream_holds_rows_with_and_without_constant_literals(tmp_path, layout, node_in):
     dev = gpu()
     task, rows, goal_rows, _ = depot_rows(tmp_path)
     n = len(rows)
     encoder = encoding.FlatRelationEncoder(task, layout=layout, goal_derivations=ALL_GOALS, targets=("goal",),
-                                           goal_node_in="plain")
+                                           goal_node_in=node_in)
     goals = encoding.goal_masks(encoder, goal_rows, fixed="encode")
     plain = encoding.goal_masks(encoder, goal_rows, fixed="decide")
     host = encoder.encode(np.concatenate([rows, rows]), goals=encoding.GoalMasks(
@@ -1951,12 +1978,13 @@ def test_a_device_row_stream_holds_rows_with_and_without_constant_literals(tmp_p
         encoder.device_stream(8, constant_literals=2)
 
 
+@pytest.mark.parametrize("node_in", ["plain", "every"])
 @pytest.mark.needs_gil
-def test_the_op_takes_the_constant_literals_of_goals_and_layers(tmp_path):
+def test_the_op_takes_the_constant_literals_of_goals_and_layers(tmp_path, node_in):
     dev = gpu()
     task, rows, goal_rows, layer_rows = depot_rows(tmp_path)
     encoder = encoding.FlatRelationEncoder(task, max_goal_level=2, goal_derivations=ALL_GOALS,
-                                           targets=("goal", "subgoal"), goal_node_in="plain")
+                                           targets=("goal", "subgoal"), goal_node_in=node_in)
     goals = encoding.goal_masks(encoder, goal_rows, fixed="encode")
     layers = encoding.subgoal_masks(encoder, layer_rows, fixed="encode")
     expected = encoder.encode(rows, goals=goals, subgoals=layers)

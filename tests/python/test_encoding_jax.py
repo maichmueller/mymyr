@@ -29,7 +29,7 @@ import mymyr
 from mymyr import encoding, rl
 from mymyr.encoding import _device
 from conftest import ROOT, no_host_waits, text_task, walk
-from encoding_options import UNDIVIDED
+from encoding_options import GOAL_FORMS, GOAL_NODE_SETS, LAYERED_GOAL_NODE_SETS, UNDIVIDED
 
 jax = pytest.importorskip("jax")
 jnp = pytest.importorskip("jax.numpy")
@@ -56,6 +56,7 @@ OPTION_SETS = {
         "targets": ("goal",), "goal_node_in": "plain",
         "predicate_virtual_nodes": True,
     },
+    **GOAL_NODE_SETS,
 }
 ALL_GOALS = ("plain", "satisfied", "unsatisfied")
 LAYERED_OPTION_SETS = {
@@ -77,6 +78,7 @@ LAYERED_OPTION_SETS = {
         "targets": ("goal", "subgoal", "history"), "goal_node_in": "plain",
         "goal_derivations": ALL_GOALS,
     },
+    **LAYERED_GOAL_NODE_SETS,
 }
 
 
@@ -383,7 +385,7 @@ def test_batches_of_every_size_with_exact_ample_short_and_zero_capacities(cases,
 
 
 @pytest.mark.parametrize("layout", ["graph", "relation"])
-@pytest.mark.parametrize("options", ["default", "goal_targets_virtual"])
+@pytest.mark.parametrize("options", ["default", "goal_targets_virtual", *GOAL_NODE_SETS])
 def test_row_goals_equal_the_host(cases, layout, options):
     for name in ("gripper", "blocks_table"):
         if name not in cases:
@@ -443,9 +445,10 @@ def test_jit_equals_eager_and_the_exact_path_equals_the_host(cases):
             assert batch.sizes is None and batch.device_sizes is None and batch.overflow is None
 
 
-def test_lax_scan_encodes_every_step(cases):
+@pytest.mark.parametrize("division", GOAL_FORMS.values(), ids=GOAL_FORMS.keys())
+def test_lax_scan_encodes_every_step(cases, division):
     case = cases["gripper"].resized(60)
-    encoder = encoding.FlatRelationEncoder(case.source, layout="relation", targets=("goal",), **UNDIVIDED)
+    encoder = encoding.FlatRelationEncoder(case.source, layout="relation", targets=("goal",), **division)
     steps = 5
     per_step = 12
     rows = halves(case.rows[: steps * per_step]).reshape(steps, per_step, -1)
@@ -591,10 +594,11 @@ def test_empty_and_single_batches_with_layers_and_history_equal_the_host(cases, 
             same_batch(exact, jax_encode(encoder, case, platform, jit=False, **kwargs))
 
 
+@pytest.mark.parametrize("options", ["levels_history_virtual", "divided_levels_history_virtual"])
 @pytest.mark.parametrize("layout", ["graph", "relation"])
 @pytest.mark.parametrize("policy", [None, "every", "lowest", "highest"])
-def test_subgoal_layers_and_history_with_row_goals_and_shared_layers_equal_the_host(cases, layout, policy):
-    options = LAYERED_OPTION_SETS["levels_history_virtual"]
+def test_subgoal_layers_and_history_with_row_goals_and_shared_layers_equal_the_host(cases, layout, policy, options):
+    options = LAYERED_OPTION_SETS[options]
     for name in ("gripper", "blocks_table", "philosophers_table"):
         if name not in cases:
             continue
@@ -624,9 +628,10 @@ def test_subgoal_layers_and_history_with_row_goals_and_shared_layers_equal_the_h
             same_batch(host_encode(encoder, case, goals, capacities=caps, **kwargs), batch)
 
 
+@pytest.mark.parametrize("options", ["levels_history_virtual", "divided_levels_history_virtual"])
 @pytest.mark.parametrize("layout", ["graph", "relation"])
-def test_the_capacity_form_with_history_equals_the_host(cases, layout):
-    options = LAYERED_OPTION_SETS["levels_history_virtual"]
+def test_the_capacity_form_with_history_equals_the_host(cases, layout, options):
+    options = LAYERED_OPTION_SETS[options]
     for name in ("gripper", "blocks_table", "philosophers_table"):
         if name not in cases:
             continue
@@ -664,9 +669,10 @@ def test_eager_calls_grow_the_held_history_capacity(cases):
     assert len(held) == 4 and held[3] >= int(host_encode(encoder, case, **many).history_offsets[-1])
 
 
-def test_lax_scan_and_vmap_carry_layers_and_history(cases):
+@pytest.mark.parametrize("options", ["levels_history_virtual", "divided_levels_history_virtual"])
+def test_lax_scan_and_vmap_carry_layers_and_history(cases, options):
     case = cases["gripper"].resized(30)
-    options = LAYERED_OPTION_SETS["levels_history_virtual"]
+    options = LAYERED_OPTION_SETS[options]
     encoder = encoding.FlatRelationEncoder(case.source, **options)
     kwargs = layered_kwargs(case, options)
     caps = exact_capacities(host_encode(encoder, case, **kwargs))
@@ -1373,14 +1379,15 @@ def test_derived_subgoal_masks_need_derived_words_only_where_the_device_cannot_e
                 same_batch(want, jax_encode(encoder, plain, platform, capacities=caps, **kwargs))
 
 
+@pytest.mark.parametrize("division", GOAL_FORMS.values(), ids=GOAL_FORMS.keys())
 @pytest.mark.parametrize("platform", PLATFORMS)
 @pytest.mark.parametrize("layout", ["graph", "relation"])
 @pytest.mark.parametrize("count", [0, 2, 4])
-def test_live_rows_with_subgoals_and_history_equal_host_capacity(platform, layout, count):
+def test_live_rows_with_subgoals_and_history_equal_host_capacity(platform, layout, count, division):
     task = text_task("gripper__prob05")
     words = np.asarray(task.encode([task.initial_state] * 4))
     encoder = encoding.FlatRelationEncoder(task, layout=layout, max_goal_level=1, history=True,
-                                           targets=("goal", "subgoal", "history"), **UNDIVIDED)
+                                           targets=("goal", "subgoal", "history"), **division)
     layers = (words[:, None, :].copy(), np.zeros((4, 1, words.shape[1]), np.uint64))
     history = (*layers, np.full((4, 1), -1, np.int32), np.ones(4, np.int32))
     full = encoder.encode(words, subgoals=layers, history=history)
@@ -1395,9 +1402,10 @@ def test_live_rows_with_subgoals_and_history_equal_host_capacity(platform, layou
         assert not np.asarray(batch._arrays[name])[count + 1:].any(), name
 
 
+@pytest.mark.parametrize("node_in", ["plain", "every"])
 @pytest.mark.parametrize("policy", ["every", "highest"])
 @pytest.mark.parametrize("platform", PLATFORMS)
-def test_constant_literals_of_goals_and_layers_equal_the_host(tmp_path, platform, policy):
+def test_constant_literals_of_goals_and_layers_equal_the_host(tmp_path, platform, policy, node_in):
     from test_encoding_layers import DEPOT_GOALS, DEPOT_LAYERS, depot_task
 
     task = depot_task(tmp_path)
@@ -1405,7 +1413,7 @@ def test_constant_literals_of_goals_and_layers_equal_the_host(tmp_path, platform
     rows = np.asarray(task.encode(states))
     encoder = encoding.FlatRelationEncoder(task, max_goal_level=2, repeated_literals=policy,
                                            goal_derivations=("plain", "satisfied", "unsatisfied"),
-                                           targets=("goal", "subgoal"), goal_node_in="plain")
+                                           targets=("goal", "subgoal"), goal_node_in=node_in)
     goal_rows = [DEPOT_GOALS[g % len(DEPOT_GOALS)] for g in range(len(states))]
     goals = encoding.goal_masks(encoder, goal_rows, fixed="encode")
     shared = encoding.goal_masks(encoder, goal_rows[:1], fixed="encode", instance_constants=True)

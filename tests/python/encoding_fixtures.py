@@ -33,9 +33,10 @@ the pickle of a task holds its texts, not its path. A pickle is compared by the 
 of a global as ``{"call": "module.name", "args": [...]}``), which does not depend on how an interpreter memoizes equal
 strings; its stored bytes are an input, and checking loads them and encodes with the encoder they give.
 
-The cases beside those of divided goals (``split/...``) have ``goal_derivations=("plain", "satisfied")`` unless a case
-says otherwise, and their stored options, records and pickles are of the options form 1, which names the targets
-``target_sources``: what a build writes is compared in that form where the form can say it (``in_form_1``).
+The cases beside those of divided goals (``split/...``, ``cuda/split/...``) have ``goal_derivations=("plain",
+"satisfied")`` unless a case says otherwise, and their stored options, records and pickles are of the options form 1,
+which names the targets ``target_sources``: what a build writes is compared in that form where the form can say it
+(``in_form_1``).
 """
 
 import argparse
@@ -734,22 +735,30 @@ SPLIT_FORMS = {
 }
 
 
-def split_case(rec, task_name, options):
-    """The instance's goal, row goals with constants and subgoal layers, their literals in parts with nodes of their
-    own."""
-    from mymyr import encoding, rl
+def split_inputs(rec, source, options):
+    """The encoder of a form of divided goals, rows of a walk, and row goals with constants and subgoal layers."""
+    from mymyr import encoding
 
-    source = task(task_name)
     encoder = encoding.FlatRelationEncoder(source, max_goal_level=2, **options)
     rows = walk_rows(rec, "rows", source, 4, seed=121)
-    actions = rl.expand(rl.as_table(source), rows)
-    standard(rec, encoder, source, rows, actions=actions)
     goals = rec.input("goal_literals", lambda: _goal_literals(source, random.Random(122), 4, 3))
     layers = rec.input("layer_literals",
                        lambda: [_goal_literals(source, random.Random(123 + r), 2, 2) for r in range(4)])
     masks = rec.input("goals", lambda: encoding.goal_masks(encoder, goals, fixed="encode", instance_constants=True),
                       rebuilt=True)
     subgoals = rec.input("subgoals", lambda: encoding.subgoal_masks(encoder, layers), rebuilt=True)
+    return encoder, rows, masks, subgoals
+
+
+def split_case(rec, task_name, options):
+    """The instance's goal, row goals with constants and subgoal layers, their literals in parts with nodes of their
+    own."""
+    from mymyr import rl
+
+    source = task(task_name)
+    encoder, rows, masks, subgoals = split_inputs(rec, source, options)
+    actions = rl.expand(rl.as_table(source), rows)
+    standard(rec, encoder, source, rows, actions=actions)
     record_encode(rec, "own", encoder, lambda: encoder.encode(rows, goals=masks, subgoals=subgoals, actions=actions))
 
 
@@ -1161,6 +1170,13 @@ def on_device(value):
     return torch.as_tensor(value).to("cuda:0")
 
 
+def on_device_masks(masks):
+    """GoalMasks or LayerMasks with their masks and constant literals on CUDA device 0."""
+    arrays = (masks.pos, masks.neg, masks.derived_pos, masks.derived_neg)
+    return type(masks)(*(None if x is None else on_device(x) for x in arrays), masks.unsatisfiable,
+                       constants=None if masks.constants is None else on_device(masks.constants))
+
+
 def record_device_batch(rec, key, encoder, batch, *, names=True):
     """A device batch as record_batch records a host one, with its device sizes words."""
     sizes = batch.device_sizes
@@ -1233,6 +1249,29 @@ def device_derived_case(rec):
     device_encode(rec, "evaluated", encoder, lambda: encoder.encode(on_device(rows), capacities=caps))
     device_encode(rec, "supplied", encoder,
                   lambda: encoder.encode(on_device(rows), derived=on_device(derived), capacities=caps))
+
+
+def device_split_case(rec, options):
+    """Divided goals on the device: the instance's goal with the actions of an expansion, and row goals with constants
+    and subgoal layers, exact, with capacities and with one entity too few."""
+    from mymyr import rl
+
+    source = task("philosophers__p03-phil4")
+    encoder, rows, masks, subgoals = split_inputs(rec, source, options)
+    d_rows = on_device(rows)
+    d_masks, d_subgoals = on_device_masks(masks), on_device_masks(subgoals)
+    device_encode(rec, "exact", encoder, lambda: encoder.encode(d_rows, actions=True))
+    device_encode(rec, "own", encoder, lambda: encoder.encode(d_rows, goals=d_masks, subgoals=d_subgoals))
+    caps = rec.input("capacities", lambda: capacities_of(
+        encoder.encode(rows, goals=masks, subgoals=subgoals, actions=rl.expand(rl.as_table(source), rows)), 3))
+    call = lambda caps: encoder.encode(d_rows, goals=d_masks, subgoals=d_subgoals, actions=True,  # noqa: E731
+                                       capacities=caps)
+    device_encode(rec, "capacity", encoder, lambda: call(caps))
+    device_encode(rec, "short_entities", encoder, lambda: call(dict(caps, entities=caps["entities"] - 4)), names=False)
+
+
+for _label, _options in SPLIT_FORMS.items():
+    register("cuda", f"cuda/split/{_label}", lambda rec, o=_options: device_split_case(rec, o))
 
 
 @case("cuda", "cuda/captured-replay")
@@ -1436,6 +1475,30 @@ def jax_case(rec, platform):
 
 register("jax", "jax/history", lambda rec: jax_case(rec, "cpu"))
 register("jax-cuda", "jax-cuda/history", lambda rec: jax_case(rec, "cuda"))
+
+
+def jax_split_case(rec, platform, options):
+    """mymyr.encoding.jax with divided goals: the instance's goal, and row goals with constants and subgoal layers,
+    under jax.jit with capacities, with one entity too few, and an eager exact call."""
+    import jax
+    import mymyr.encoding.jax as ej
+
+    device = jax_device(platform)
+    encoder, rows, masks, subgoals = split_inputs(rec, task("philosophers__p03-phil4"), options)
+    j_rows = to_jax(rows, device)
+    j_masks, j_subgoals = (jax.tree_util.tree_map(lambda x: to_jax(x, device), m) for m in (masks, subgoals))
+    caps = rec.input("capacities", lambda: capacities_of(encoder.encode(rows, goals=masks, subgoals=subgoals), 3))
+    own = lambda caps: jax.jit(lambda r, g, s: ej.encode(encoder, r, goals=g, subgoals=s,  # noqa: E731
+                                                         capacities=caps))(j_rows, j_masks, j_subgoals)
+    jax_encode(rec, "jit/instance", lambda: jax.jit(lambda r: ej.encode(encoder, r, capacities=caps))(j_rows))
+    jax_encode(rec, "jit/own", lambda: own(caps))
+    jax_encode(rec, "jit/short_entities", lambda: own(dict(caps, entities=caps["entities"] - 4)))
+    jax_encode(rec, "eager/exact", lambda: ej.encode(encoder, j_rows, goals=j_masks, subgoals=j_subgoals))
+
+
+for _label, _options in SPLIT_FORMS.items():
+    register("jax", f"jax/split/{_label}", lambda rec, o=_options: jax_split_case(rec, "cpu", o))
+    register("jax-cuda", f"jax-cuda/split/{_label}", lambda rec, o=_options: jax_split_case(rec, "cuda", o))
 
 
 # ------------------------------------------------------------------------------------------------ running

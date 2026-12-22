@@ -15,7 +15,7 @@ from test_encoding_suites import constant_mask_inputs, definition_inputs, litera
 from test_rl_table import sets  # noqa: F401
 from test_rl_task_suite import suite_batch, suite_of
 from test_rl_torch_obs import assert_same
-from encoding_options import UNDIVIDED
+from encoding_options import GOAL_FORMS
 
 torch = pytest.importorskip("torch")
 
@@ -55,12 +55,13 @@ def compare(actual, expected, n):
             np.testing.assert_array_equal(raw, padded, err_msg=name)
 
 
+@pytest.mark.parametrize("division", GOAL_FORMS.values(), ids=GOAL_FORMS.keys())
 @pytest.mark.parametrize("domains", [1, 2])
 @pytest.mark.parametrize("layout", ["graph", "relation"])
 @pytest.mark.parametrize("actions", [False, True])
 @pytest.mark.parametrize("capacity", [False, True])
 @pytest.mark.parametrize("selection", ["all", "one_domain", "empty"])
-def test_device_suite_batches_equal_cpu(sets, domains, layout, actions, capacity, selection):  # noqa: F811
+def test_device_suite_batches_equal_cpu(sets, domains, layout, actions, capacity, selection, division):  # noqa: F811
     device = gpu()
     suite = suite_of(sets, "gripper+blocks") if domains == 2 else rl.TaskSuite([rl.TaskTable(sets["gripper"])])
     states, ids = suite_batch(suite, per=1)
@@ -69,7 +70,7 @@ def test_device_suite_batches_equal_cpu(sets, domains, layout, actions, capacity
         states, ids = states[mask], ids[mask]
     elif selection == "empty":
         states, ids = states[:0], ids[:0]
-    encoder = encoding.SuiteEncoder(suite, layout=layout, targets=("action", "goal"), **UNDIVIDED)
+    encoder = encoding.SuiteEncoder(suite, layout=layout, targets=("action", "goal"), **division)
     expected = encoder.encode(states, ids, actions=actions)
     caps = capacities(encoder, len(ids)) if capacity else None
     actual = encoder.encode(tensor(states, device), tensor(ids, device), actions=actions, capacities=caps)
@@ -233,13 +234,14 @@ def test_capacity_suite_returns_before_device_work_and_reports_overflow(sets):  
         assert all(not x.any() for x in batch.as_dict("numpy").values() if isinstance(x, np.ndarray))
 
 
+@pytest.mark.parametrize("division", GOAL_FORMS.values(), ids=GOAL_FORMS.keys())
 @pytest.mark.parametrize("layout", ["graph", "relation"])
 @pytest.mark.parametrize("actions", [False, True])
-def test_suite_splits_shared_and_per_row_masks_and_layers(sets, layout, actions):  # noqa: F811
+def test_suite_splits_shared_and_per_row_masks_and_layers(sets, layout, actions, division):  # noqa: F811
     device = gpu()
     suite = suite_of(sets, "gripper+blocks")
     encoder = encoding.SuiteEncoder(suite, layout=layout, max_goal_level=1, history=True,
-                                   targets=("action", "goal", "subgoal", "history"), **UNDIVIDED)
+                                   targets=("action", "goal", "subgoal", "history"), **division)
     states, ids = suite_batch(suite, per=1)
     n, w = states.shape
     pos, neg = np.zeros((n, w), np.uint64), np.zeros((n, w), np.uint64)
@@ -350,16 +352,17 @@ def test_one_domain_exact_calls_download_only_the_flat_encoders_output_sizes(set
     compare(actual, expected, len(ids))
 
 
+@pytest.mark.parametrize("division", GOAL_FORMS.values(), ids=GOAL_FORMS.keys())
 @pytest.mark.parametrize("layout", ["graph", "relation"])
 @pytest.mark.parametrize("index", ["int32", "int64"])
 @pytest.mark.parametrize("live", [0, 3, 6])
-def test_simple_layers_and_history_fill_raw_capacity_tensors(sets, layout, index, live, monkeypatch):  # noqa: F811
+def test_simple_layers_and_history_fill_raw_capacity_tensors(sets, layout, index, live, monkeypatch, division):  # noqa: F811
     from mymyr.encoding import _device
 
     device = gpu()
     suite = suite_of(sets, "gripper+blocks")
     encoder = encoding.SuiteEncoder(suite, layout=layout, index_dtype=index, outputs=("relations", "simple"),
-                                   max_goal_level=1, history=True, targets=("goal", "subgoal", "history"), **UNDIVIDED)
+                                   max_goal_level=1, history=True, targets=("goal", "subgoal", "history"), **division)
     states, ids = suite_batch(suite, per=1)
     states, ids = states[:live], ids[:live]
     n, w = states.shape

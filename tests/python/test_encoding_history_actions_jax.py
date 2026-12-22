@@ -36,6 +36,7 @@ OPTION_SETS = {
     "actions": {"history_actions": True, "targets": ("history",)},
     "actions_order_goal_targets": {"history_actions": True, "history_order": True, "targets": ("goal", "history"),
                                    **UNDIVIDED},
+    "actions_divided_goals": {"history_actions": True, "history_order": True, "targets": ("goal", "history")},
     "newest_relation_major_int64": {"history_actions": True, "history_order": True, "history_max_steps": 2,
                                     "layout": "relation", "index_dtype": "int64"},
     "order_of_literal_steps": {"history_order": True, "nullary": "arity0"},

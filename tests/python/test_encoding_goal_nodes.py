@@ -287,6 +287,11 @@ def test_an_action_without_parameters_and_node_is_encoded_as_a_nullary_atom(null
     relation = schema.schema_relations[reset]
     applicable = [any(a.name == "reset" for a in state.task.applicable_actions(state)) for state in states]
     assert any(applicable) and not all(applicable)
+    # the capacities of the batch bound its expansion, whose rows are no entities and here have no arguments
+    need = dict(graphs=len(states), entities=len(batch.entity_role), args=len(batch.relation_args))
+    tight = encoder.encode(states, actions=True, capacities=need)
+    assert not tight.sizes["overflow"]
+    same_arrays(batch, tight)
     if nullary == "omit":
         assert relation == -1 and "reset" not in schema.relation_names
         return

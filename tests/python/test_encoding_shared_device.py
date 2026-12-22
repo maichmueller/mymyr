@@ -9,7 +9,7 @@ from mymyr.datasets import EncodingCollate, StateRows
 from conftest import ROOT, cuda_graph, no_host_waits
 from test_encoding_cuda import cases, device_encode, exact_capacities, gpu, host_encode, same_batch, to_device
 from test_encoding_statics import OPTION_SETS
-from encoding_options import UNDIVIDED
+from encoding_options import GOAL_FORMS, GOAL_NODE_SETS
 
 torch = pytest.importorskip("torch")
 
@@ -18,7 +18,7 @@ DEVICE_STATIC_OPTIONS = {
         **options, "targets": tuple(source for source in options.get("targets", ()) if source != "action")
     }
     for name, options in OPTION_SETS.items()
-}
+} | GOAL_NODE_SETS
 
 
 def capacities(batch):
@@ -383,16 +383,17 @@ def test_device_data_loader_encodes_stored_goals_and_labels(cases, statics, monk
         assert batch.labels["value"].tolist() == list(range(start, min(start + 5, len(rows))))
 
 
+@pytest.mark.parametrize("division", GOAL_FORMS.values(), ids=GOAL_FORMS.keys())
 @pytest.mark.parametrize("layout", ["graph", "relation"])
 @pytest.mark.parametrize("index", ["int32", "int64"])
-def test_shared_statics_with_layers_history_and_empty_batches(cases, layout, index):
+def test_shared_statics_with_layers_history_and_empty_batches(cases, layout, index, division):
     device = gpu()
     from test_encoding_cuda import layered_rows
 
     case = cases["gripper"]
     encoder = encoding.FlatRelationEncoder(case.source, statics="shared", layout=layout, index_dtype=index,
                                             max_goal_level=3, history=True, predicate_virtual_nodes=True,
-                                            targets=("goal", "subgoal", "history"), **UNDIVIDED)
+                                            targets=("goal", "subgoal", "history"), **division)
     subgoals, history = layered_rows(case)
     host = host_encode(encoder, case, subgoals=subgoals, history=history)
     same_batch(host, device_encode(encoder, case, device, subgoals=subgoals, history=history))
@@ -449,10 +450,12 @@ def test_shared_statics_with_device_action_rows_equal_cpu(cases, layout, index):
                encoder.encode(rows, ids, actions=actions, capacities=caps))
 
 
+@pytest.mark.parametrize("division", GOAL_FORMS.values(), ids=GOAL_FORMS.keys())
 @pytest.mark.parametrize("layout", ["graph", "relation"])
 @pytest.mark.parametrize("actions", [False, True])
 @pytest.mark.parametrize("capacity", [False, True])
-def test_resident_suite_groups_one_42_and_184_word_instances(wide_table, cases, layout, actions, capacity, monkeypatch):
+def test_resident_suite_groups_one_42_and_184_word_instances(
+        wide_table, cases, layout, actions, capacity, monkeypatch, division):
     device = gpu()
     suite = rl.TaskSuite([wide_table, rl.as_table(cases["gripper"].source)])
     ids = np.array([2, 3, 0, 1, 2, 3], np.int32)
@@ -460,7 +463,7 @@ def test_resident_suite_groups_one_42_and_184_word_instances(wide_table, cases, 
     for row, instance in enumerate(ids):
         width = (1, 42, 184, suite[3].words)[instance]
         rows[row, width:] = np.uint64(0xFFFFFFFFFFFFFFFF)
-    encoder = encoding.SuiteEncoder(suite, layout=layout, statics="shared", targets=("action", "goal"), **UNDIVIDED)
+    encoder = encoding.SuiteEncoder(suite, layout=layout, statics="shared", targets=("action", "goal"), **division)
     expected = encoder.encode(rows, ids, actions=actions)
     caps = {k: {**capacities(batch), "graphs": len(ids)} for k, batch in expected.items()} if capacity else None
     dataset = StateRows(to_device(rows, device), to_device(ids, device))

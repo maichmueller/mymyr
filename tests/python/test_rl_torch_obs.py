@@ -16,7 +16,7 @@ import mymyr
 from mymyr import encoding, rl
 from conftest import ROOT, cuda_graph, no_host_waits, text_task
 from test_rl_table import gpu_device, sets  # noqa: F401
-from encoding_options import UNDIVIDED
+from encoding_options import GOAL_FORMS, UNDIVIDED
 
 torch = pytest.importorskip("torch")
 rt = pytest.importorskip("mymyr.rl.torch")
@@ -661,13 +661,14 @@ def test_device_actions_are_the_expansion_of_the_observed_states(gripper, suite,
             assert arrays(batch)["relation_counts"][:, lanes[k]].sum() > 0
 
 
+@pytest.mark.parametrize("division", GOAL_FORMS.values(), ids=GOAL_FORMS.keys())
 @pytest.mark.parametrize("over", ["table", "suite"])
 @pytest.mark.parametrize("layout", ["graph", "relation"])
-def test_capacity_action_observations_capture_without_host_reads(gripper, suite, over, layout, monkeypatch):
+def test_capacity_action_observations_capture_without_host_reads(gripper, suite, over, layout, monkeypatch, division):
     device = gpu_device()
     table = gripper if over == "table" else suite
     tables = [gripper] if over == "table" else suite.tables
-    encoders = [encoding.FlatRelationEncoder(t, layout=layout, targets=("action", "goal"), **UNDIVIDED) for t in tables]
+    encoders = [encoding.FlatRelationEncoder(t, layout=layout, targets=("action", "goal"), **division) for t in tables]
     caps = dict(entities=4096, args=16384, targets=4096)
     ids = [0, len(table) - 1] * 2
     env = rt.BatchedEnv(table, 4, device=device, task_ids=ids, max_steps=3, seed=7, goals=True,

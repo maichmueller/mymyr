@@ -48,16 +48,21 @@ def at(batch, k):
     return jax.tree.map(lambda x: x[k], batch)
 
 
+def caps_of(targets):
+    return {**CAPS, "targets": 1 << 10} if targets else CAPS
+
+
 @pytest.fixture(scope="module")
 def gripper(sets):  # noqa: F811
     return rl.TaskTable(sets["gripper"])
 
 
+@pytest.mark.parametrize("targets", [(), ("goal_unsatisfied",)], ids=["", "goal-nodes"])
 @pytest.mark.parametrize("dev", devices())
 @pytest.mark.parametrize("layout", ["graph", "relation"])
-def test_jitted_step_obs_are_the_host_encoding(gripper, dev, layout):
-    encoder = encoding.FlatRelationEncoder(gripper, layout=layout)
-    env = rj.Env(gripper, device=dev, max_steps=3, observation=encoder, obs_capacities=CAPS)
+def test_jitted_step_obs_are_the_host_encoding(gripper, dev, layout, targets):
+    encoder = encoding.FlatRelationEncoder(gripper, layout=layout, targets=targets)
+    env = rj.Env(gripper, device=dev, max_steps=3, observation=encoder, obs_capacities=caps_of(targets))
     key = jax.random.key(1)
     state, obs = env.reset(key, 16)
     assert_same(obs.encoding, host(encoder, obs.state, obs.task_id))
@@ -253,11 +258,12 @@ def suite_check(suite, encoders, obs, states, task_ids, goals=None):
         assert_same(obs.batches[d], host(encoder, np.asarray(states)[rows], local[rows], goals=g))
 
 
+@pytest.mark.parametrize("targets", [(), ("goal",)], ids=["", "goal-nodes"])
 @pytest.mark.parametrize("dev", devices())
 @pytest.mark.parametrize("goals", [False, True])
-def test_suite_obs_are_one_batch_per_domain(suite, dev, goals):
-    encoders = [encoding.FlatRelationEncoder(t) for t in suite.tables]
-    env = rj.Env(suite, device=dev, goals=goals, max_steps=3, observation=encoders, obs_capacities=CAPS)
+def test_suite_obs_are_one_batch_per_domain(suite, dev, goals, targets):
+    encoders = [encoding.FlatRelationEncoder(t, targets=targets) for t in suite.tables]
+    env = rj.Env(suite, device=dev, goals=goals, max_steps=3, observation=encoders, obs_capacities=caps_of(targets))
     state, obs = env.reset(jax.random.key(7), 20)
 
     def masks(o):
