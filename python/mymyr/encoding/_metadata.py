@@ -63,9 +63,11 @@ def _options(batch: Any) -> Any:
     return batch.schema.options if options is None else options
 
 
-def _relations(batch: Any) -> int:
-    layout = getattr(batch, "_layout", None)
-    return batch.num_relations if layout is None else layout.relations
+def _search(boundaries: Any, values: Any, side: str = "left") -> Any:
+    """``searchsorted`` of values of any memory layout: torch warns about those that are not contiguous, which a
+    transposed argument and what is computed from it are."""
+    xp = _namespace(boundaries)
+    return xp.searchsorted(boundaries, values.contiguous() if xp.__name__ == "torch" else values, side=side)
 
 
 def _of_suite(batch: Any) -> bool:
@@ -102,7 +104,7 @@ def _owner(batch: Any, offsets: Any, ids: Any) -> Any:
     live = _graphs(batch, offsets)
     # Repeated end offsets make empty graphs and unused graph capacity skip correctly in the search.
     boundaries = xp.where(_arange(offsets, offsets.shape[0]) <= live, offsets, _end(batch, offsets))
-    found = xp.searchsorted(boundaries, ids, side="right") - 1
+    found = _search(boundaries, ids, "right") - 1
     return xp.where(found < live, found, live - 1)
 
 
@@ -150,9 +152,9 @@ def tuple_counts(batch: Any) -> Any:
     if hasattr(batch, "relation_counts"):
         counts = _array(batch, "relation_counts").sum(axis=1, dtype=offsets.dtype)
     elif hasattr(batch, "relation_offsets"):
-        relations = _arange(offsets, _relations(batch))
+        relations = _arange(offsets, batch.num_relations)
         cells = (graphs[:, None] + live * relations[None, :] if _options(batch)["layout"] == "relation"
-                 else graphs[:, None] * _relations(batch) + relations[None, :])
+                 else graphs[:, None] * batch.num_relations + relations[None, :])
         tuples = _array(batch, "relation_offsets")
         counts = (tuples[1:] - tuples[:-1])[cells].sum(axis=1, dtype=offsets.dtype)
     else:
@@ -267,7 +269,7 @@ def tuple_columns(batch: Any) -> TupleColumns:
     bounds, tuples = _array(batch, "relation_arg_offsets"), _array(batch, "relation_offsets")
     xp = _namespace(bounds)
     slots = _arange(bounds, _array(batch, "relation_args").shape[0])
-    relations, cells = _relations(batch), bounds.shape[0] - 1
+    relations, cells = batch.num_relations, bounds.shape[0] - 1
     if cells == 0:
         return TupleColumns(*(_wide(slots * 0) for _ in range(3)), slots < 0)
     graphs = _graphs(batch, _array(batch, "entity_offsets"))
@@ -276,7 +278,7 @@ def tuple_columns(batch: Any) -> TupleColumns:
     live = slots < end
     ascending = xp.where(_arange(bounds, cells + 1) <= used, bounds, end)
     # The last cell that starts at or before a slot: cells without arguments repeat their neighbour's offset.
-    cell = xp.where(live, xp.searchsorted(ascending, slots, side="right") - 1, 0)
+    cell = xp.where(live, _search(ascending, slots, "right") - 1, 0)
     offset = xp.where(live, slots - bounds[cell], 0)
     width, count = bounds[cell + 1] - bounds[cell], tuples[cell + 1] - tuples[cell]
     arity = xp.where(live, width // _at_least(1, count), 1)

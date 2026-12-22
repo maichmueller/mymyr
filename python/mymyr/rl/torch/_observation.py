@@ -136,12 +136,14 @@ def _capacities(value: Any, domains: int, rows: int) -> tuple[Optional[list[dict
         value = [value] * domains
     elif not isinstance(value, Sequence) or isinstance(value, str) or len(value) != domains:
         raise ValueError(f"mymyr: obs_capacities must be a dict or a sequence of {domains} dicts (one per domain)")
+    from mymyr.encoding._device_actions import successors_capacity
+
     caps, successors = [], []
     for item in value:
         if not isinstance(item, Mapping):
             raise ValueError("mymyr: obs_capacities must be a dict or a sequence of dicts, one per domain")
         item = dict(item)
-        successors.append(item.pop("successors", None))
+        successors.append(successors_capacity(item.pop("successors", None)))
         caps.append({"graphs": rows, **item})
         if caps[-1]["graphs"] < rows:
             raise ValueError(f"mymyr: obs_capacities['graphs'] must be at least the number of environments ({rows})")
@@ -194,11 +196,6 @@ class Observer:
             raise ValueError("mymyr: obs_drop_noops needs obs_actions=True")
         if not self.actions and any(s is not None for s in self.successors):
             raise ValueError("mymyr: obs_capacities['successors'] bounds the expansion of obs_actions=True")
-        if self.capacities is not None:
-            from mymyr.encoding._device_actions import expansion_rows
-
-            for e, c, s in zip(encoders, self.capacities, self.successors, strict=True):
-                expansion_rows(e, c.get("entities", 0), s, self.drop_noops)  # validates the successors capacity
         if self.actions and self.capacities is not None and self.device.type == "cuda":
             self._warm_rows = (env.states, env.task_ids, (env.goal_pos, env.goal_neg) if env.goals else None)
         self.goals = [_goal_lanes(e) for e in encoders]

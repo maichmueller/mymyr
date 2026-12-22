@@ -678,7 +678,8 @@ and for an action the expansion lacks, where a device batch answers -1. `target_
 
 Over a suite, `action_of_target` and `target_of_action` of a `SuiteBatch` or a `SuiteObservation` take and give one
 value per row of the call (per environment), whatever its domain. `action_indices` and `action_rows` give the results by
-domain, as the metadata helpers do; entity ids belong to one batch, so take `batches[d]` for them.
+domain, as the metadata helpers do, -1 throughout for a domain that was encoded without an expansion; entity ids belong
+to one batch, so take `batches[d]` for them.
 
 ```python
 gripper = mymyr.Task.from_text("tests/data/tasks/gripper__prob05.txt")

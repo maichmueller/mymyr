@@ -359,12 +359,13 @@ class EncodingCollate:
     ``drop_noops=True`` (with ``actions``) leaves out the actions whose successor equals the state, unless every
     successor of the state is one (``rl.expand(..., drop_noops=True)``: the action entities keep their canonical
     successor index as ``entity_ref``), and ``witness_pruning=True`` lists the actions of an environment with that
-    option. ``framework``,
-    ``threads`` and ``pool`` are as in ``encoder.encode``. Rows with their own goal (a dataset made with ``goals``) are
-    encoded with it. CUDA rows stay on the device with either encoder. ``capacities`` optionally supplies output
-    capacities: the arrays are allocated at them, the expansion is bounded by them (``encode(actions=True,
-    capacities=...)``, with the optional key ``successors``) and nothing waits for the device; for a suite it maps every
-    domain to capacities with ``graphs >= N``.
+    option. ``framework``, ``threads`` and ``pool`` are as in ``encoder.encode``. Rows with their own goal (a dataset
+    made with ``goals``) are encoded with it. CUDA rows stay on the device with either encoder. ``capacities``
+    optionally supplies output capacities: the arrays are allocated at them, the expansion is bounded by them
+    (``encode(actions=True, capacities=...)``, with the optional key ``successors``) and nothing waits for the device;
+    for a suite it maps every domain to capacities with ``graphs >= N``. Every batch goes through ``encoder.encode``
+    (that of a subclass, too), called with ``capacities``, ``drop_noops`` and ``witness_pruning`` only where they are
+    given.
     The collate function is a plain callable object: it pickles with its encoder, so it works with data loader worker
     processes.
     """
@@ -396,23 +397,34 @@ class EncodingCollate:
     def __call__(self, items: StateRows | Sequence[StateRow]) -> EncodedRows:
         from mymyr import rl
         from mymyr.encoding import FlatRelationEncoder, SuiteEncoder
-        from mymyr.encoding._flat import encode_expanded
+        from mymyr.encoding._flat import bounded_batch, split_successors
 
         if isinstance(items, StateRows):
             rows, task_ids, labels, goals = items.rows, items.task_ids, items.labels, items.goals
         else:
             rows, task_ids, labels, goals = _pack(items)
-        encoder = self.encoder
-        inputs = dict(goals=goals, framework=self.framework, threads=self.threads, pool=self.pool,
-                      capacities=self.capacities)
+        encoder, capacities = self.encoder, self.capacities
+        inputs: dict[str, Any] = dict(goals=goals, framework=self.framework, threads=self.threads, pool=self.pool)
+        if capacities is not None:  # left out otherwise, as the options below: not every encoder takes them
+            inputs["capacities"] = capacities
         if not self.actions:
             return EncodedRows(encoder.encode(rows, task_ids, **inputs), task_ids, labels)
-        options = dict(drop_noops=self.drop_noops, witness_pruning=self.witness_pruning)
+        options = {name: True for name in ("drop_noops", "witness_pruning") if getattr(self, name)}
         if isinstance(encoder, SuiteEncoder):
             return EncodedRows(encoder.encode(rows, task_ids, actions=True, **inputs, **options), task_ids, labels)
-        if isinstance(encoder, FlatRelationEncoder):
-            graphs, expansion = encode_expanded(encoder, rows, task_ids, **inputs, **options)
-        else:  # an encoder of transitions reads the successors as well
+        relational = isinstance(encoder, FlatRelationEncoder)  # else an encoder of transitions: it reads the successors
+        if _on_device(rows):
+            if relational:
+                graphs = encoder.encode(rows, task_ids, actions=True, **inputs, **options)
+                return EncodedRows(graphs, task_ids, labels, graphs.action_rows)
             expansion = rl.expand(encoder.table, rows, task_ids, **options)
-            graphs = encoder.encode(rows, task_ids, actions=expansion, **inputs)
+            return EncodedRows(encoder.encode(rows, task_ids, actions=expansion, **inputs), task_ids, labels, expansion)
+        # a host batch does not keep its expansion: expanded here and bounded as encode(actions=True) bounds it
+        expansion = rl.expand(encoder.table, rows, task_ids, threads=self.threads, pool=self.pool, **options)
+        successors = None
+        if relational and capacities is not None:
+            inputs["capacities"], successors = split_successors(capacities)
+        graphs = encoder.encode(rows, task_ids, actions=expansion, **inputs)
+        if relational:
+            graphs = bounded_batch(encoder, graphs, expansion, inputs.get("capacities"), successors, self.drop_noops)
         return EncodedRows(graphs, task_ids, labels, expansion)

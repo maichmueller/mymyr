@@ -5,8 +5,10 @@ hands every other call to the native one and expands the rows itself for ``actio
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
+
+import numpy as np
 
 from mymyr._core import State
 from mymyr._core._encoding import FlatRelationEncoder
@@ -23,10 +25,27 @@ def on_cuda(*values: Any) -> bool:
 
 def split_successors(capacities: Mapping[str, Any] | None) -> tuple[dict | None, int | None]:
     """The capacities of an encode call and the bound ``successors`` of its expansion, which they may name."""
-    if capacities is None:
-        return None, None
+    if not isinstance(capacities, Mapping):
+        return capacities, None  # none, or what the encode call refuses
+    from mymyr.encoding._device_actions import successors_capacity
+
     capacities = dict(capacities)
-    return capacities, capacities.pop("successors", None)
+    return capacities, successors_capacity(capacities.pop("successors", None))
+
+
+def _instances(task_ids: Any, rows: int) -> list[int] | None:
+    """The instance of every row, or None for task ids that are not one integer a row."""
+    if task_ids is None:
+        return [0] * rows
+    if hasattr(task_ids, "__dlpack__") and not isinstance(task_ids, np.ndarray):
+        task_ids = np.from_dlpack(task_ids)
+    if not isinstance(task_ids, Sequence) and getattr(task_ids, "ndim", None) != 1:
+        return None
+    try:
+        ids = [int(i) for i in task_ids]
+    except (TypeError, ValueError):
+        return None
+    return ids if len(ids) == rows else None
 
 
 def own_states(encoder: Any, states: Any, task_ids: Any = None) -> Any:
@@ -38,18 +57,20 @@ def own_states(encoder: Any, states: Any, task_ids: Any = None) -> Any:
     if not isinstance(states, (list, tuple)) or not all(isinstance(state, State) for state in states):
         return states
     tasks = encoder.table.tasks if isinstance(encoder.table, TaskTable) else [encoder.table]
-    ids = [0] * len(states) if task_ids is None else [int(i) for i in task_ids]
-    if len(ids) != len(states) or not all(0 <= i < len(tasks) for i in ids):
-        return states  # the expansion refuses them
+    ids = _instances(task_ids, len(states))
+    if ids is None or not all(0 <= i < len(tasks) for i in ids):
+        return states  # the expansion refuses the task ids
     out = []
     for state, i in zip(states, ids):
         task = tasks[i]
         if state.task.uid != task.uid:
-            values = {"values": state.numeric_values()} if task.numeric_slots else {}
             try:
+                values = {"values": state.numeric_values()} if task.numeric_slots else {}
                 state = task.state([str(atom) for atom in state.atoms()], **values)
-            except ValueError:
-                encoder.encode(states, task_ids)  # names the row and the instance whose task is another one
+            except Exception:  # an atom (its predicate, an object) or a numeric value that the task does not have
+                # the encoder's own refusal names the row and the instance whose task is another one
+                plain = _native if isinstance(encoder, FlatRelationEncoder) else type(encoder).encode
+                plain(encoder, states, task_ids)
                 raise
         out.append(state)
     return out
@@ -57,35 +78,41 @@ def own_states(encoder: Any, states: Any, task_ids: Any = None) -> Any:
 
 def encode_expanded(encoder: Any, states: Any, task_ids: Any = None, *, drop_noops: bool = False,
                     witness_pruning: bool = False, capacities: Mapping[str, Any] | None = None, into: Any = None,
-                    threads: int = 1, pool: Any = None, **inputs: Any) -> tuple[Any, Any]:
-    """The encoding of the rows with their actions and the expansion of them: ``rl.expand``'s for rows in host memory,
-    ``mymyr.rl.torch.ActionRows`` (kept as the batch's ``action_rows``) for rows on a CUDA device."""
+                    threads: int = 1, pool: Any = None, **inputs: Any) -> Any:
+    """The encoding of the rows with the actions of their expansion, whose labels a batch on a CUDA device keeps as its
+    ``action_rows``."""
     if not encoder.options["include_actions"]:
         raise ValueError("mymyr: encoding: actions are given, but the schema has no action relations")
     if into is not None:
         raise ValueError("mymyr: encoding: into takes the actions of an expansion, actions=rl.expand(...)")
     capacities, successors = split_successors(capacities)
     if on_cuda(states, task_ids):
-        batch, rows = _expanded_on_device(encoder, states, task_ids, capacities, successors, drop_noops,
-                                          witness_pruning, threads=threads, pool=pool, **inputs)
-        batch._action_rows = rows
-        return batch, rows
+        return _expanded_on_device(encoder, states, task_ids, capacities, successors, drop_noops, witness_pruning,
+                                   threads=threads, pool=pool, **inputs)
     from mymyr import rl
 
     expansion = rl.expand(encoder.table, own_states(encoder, states, task_ids), task_ids, drop_noops=drop_noops,
                           witness_pruning=witness_pruning, threads=threads, pool=pool)
     batch = _native(encoder, states, task_ids, actions=expansion, capacities=capacities, threads=threads, pool=pool,
                     **inputs)
-    if capacities is not None:
-        from mymyr.encoding._device_actions import bound_status, overflowed
+    return bounded_batch(encoder, batch, expansion, capacities, successors, drop_noops)
 
-        if bound_status(encoder, expansion, capacities["entities"], successors, drop_noops):
-            batch = overflowed(batch)
-    return batch, expansion
+
+def bounded_batch(encoder: Any, batch: Any, expansion: Any, capacities: dict | None, successors: int | None,
+                  drop_noops: bool) -> Any:
+    """``batch``, the encoding of rows in host memory with the actions of their ``expansion``, as a device reports it:
+    all zero with ``capacity_overflow`` where the expansion exceeds what the call's ``capacities`` and ``successors``
+    (``split_successors``) allow it."""
+    if capacities is None:
+        return batch
+    from mymyr.encoding._device_actions import bound_status, overflowed
+
+    status = bound_status(encoder, expansion, capacities["entities"], successors, drop_noops)
+    return overflowed(batch) if status else batch
 
 
 def _expanded_on_device(encoder: Any, states: Any, task_ids: Any, capacities: dict | None, successors: int | None,
-                        drop_noops: bool, witness_pruning: bool, **inputs: Any) -> tuple[Any, Any]:
+                        drop_noops: bool, witness_pruning: bool, **inputs: Any) -> Any:
     from mymyr.encoding import _device as d
     from mymyr.encoding._device_actions import action_states, bounded_actions, table_of
     from mymyr.rl.torch._observation import _action_rows
@@ -110,15 +137,15 @@ def _expanded_on_device(encoder: Any, states: Any, task_ids: Any, capacities: di
         actions = bounded_actions(encoder, words, ids, entities, successors=successors, drop_noops=drop_noops,
                                   witness_pruning=witness_pruning)
     batch = _native(encoder, words, ids, actions=actions, capacities=capacities, **inputs)
+    batch._action_rows = _action_rows(actions, words.device, drop_noops)
     d._retain(torch, keep, words.device)
-    return batch, _action_rows(actions, words.device, drop_noops)
+    return batch
 
 
 def encode(self: FlatRelationEncoder, states: Any, task_ids: Any = None, *, actions: Any = None,
            drop_noops: bool = False, witness_pruning: bool = False, **inputs: Any) -> Any:
     if actions is True:
-        return encode_expanded(self, states, task_ids, drop_noops=drop_noops, witness_pruning=witness_pruning,
-                               **inputs)[0]
+        return encode_expanded(self, states, task_ids, drop_noops=drop_noops, witness_pruning=witness_pruning, **inputs)
     if drop_noops or witness_pruning:
         raise ValueError(f"mymyr: encoding: {'drop_noops' if drop_noops else 'witness_pruning'} needs actions=True")
     return _native(self, states, task_ids, actions=None if actions is False else actions, **inputs)

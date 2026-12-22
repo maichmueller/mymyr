@@ -206,8 +206,8 @@ witness_pruning=False)` returns an `EncodedRows`: `graphs`
 `task_ids`, the stacked `labels` and, with `actions=True`, the `actions` that the action entities index: the
 `rl.Expansion` of host rows, the labels `mymyr.rl.torch.ActionRows` of CUDA rows (`graphs.expansions` for a suite;
 [Expanding and encoding in one call](encoding.md#expanding-and-encoding-in-one-call)). `capacities` bound the expansion
-as well. The collate function pickles with its encoder, so it works
-with data loader worker processes. Batches loaded in chunks combine with
+as well. The rows are encoded by the encoder's own `encode`, also that of a subclass. The collate function pickles with
+its encoder, so it works with data loader worker processes. Batches loaded in chunks combine with
 [`encoding.collate`](encoding.md#collation) into the batch of all their rows, with its checks:
 the batches of another table or schema are refused. With PyTorch, a loader encodes each batch to tensors that share
 the batch's memory:

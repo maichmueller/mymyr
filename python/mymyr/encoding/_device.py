@@ -1561,7 +1561,7 @@ class DeviceFlatBatch:
     @property
     def num_relations(self) -> int:
         """The number of relations of the schema the batch was encoded with."""
-        return self._schema.num_relations
+        return self._layout.relations  # not the schema's property, a native call that torch.compile does not trace
 
     @property
     def schema(self) -> Any:
@@ -1571,7 +1571,7 @@ class DeviceFlatBatch:
     @property
     def implicit_entities(self) -> bool:
         """True if the batch has no entity_role and entity_ref (see ``FlatBatch.implicit_entities``)."""
-        return self._schema.implicit_entities
+        return not self._layout.entity_arrays  # as in num_relations
 
     @property
     def device_sizes(self) -> Optional[Any]:

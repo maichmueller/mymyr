@@ -170,7 +170,7 @@ def encode(encoder: Any, states: Any, task_ids: Any, *, derived: Any, goals: Any
         # Only a multi-domain batch's counts cross the device boundary; the permutation and row data stay resident.
         sizes = [n] if suite.num_domains == 1 else counts.cpu().tolist()
     else:
-        missing = set(range(suite.num_domains)) - set(capacities)
+        missing = {k for k in range(suite.num_domains) if capacities.get(k) is None}
         if missing:
             raise d._error(f"capacities has no entry for domain {min(missing)}; device capacity calls need every domain")
         sizes = None

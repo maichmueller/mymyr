@@ -272,6 +272,39 @@ def jax_batch(cls, encoder, host, graphs, caps, live):
     return cls(arrays, None, static, None if live is None else jnp.int32(live), entity_capacity=caps["entities"])
 
 
+@pytest.mark.parametrize("dev", ["cpu", "cuda"])
+def test_maps_take_transposed_arguments(dev):
+    """The actions of a rollout ([T, N]) enter transposed: no memory layout of an argument is copied with a warning."""
+    torch = pytest.importorskip("torch")
+    device = torch.device("cpu") if dev == "cpu" else gpu()[1]
+    task = task_of("gripper")
+    rows = rows_of(task)
+    encoder = encoding.FlatRelationEncoder(task, target_sources=("goal", "action"))
+    expansion = rl.expand(task, rows, drop_noops=True)
+    host = encoder.encode(rows, actions=expansion)
+    batch = encoder.encode(rows if dev == "cpu" else to_device(torch, rows, device), actions=True, drop_noops=True,
+                           framework="torch")
+    kept = rl.expand(task, rows, drop_noops=True, framework="torch") if dev == "cpu" else batch.action_rows
+    asked = questions(Loops(host))
+    entities = encoding.action_entities_of(host, asked)
+    calls = [(encoding.action_of_target, asked), (encoding.target_of_action, asked),
+             (encoding.action_entities_of, asked), (encoding.action_indices, entities),
+             (lambda b, e: encoding.action_rows(b, expansion if b is host else kept, e), entities)]
+    warned = torch.is_warn_always_enabled()
+    torch.set_warn_always(True)  # torch gives most warnings once in a process
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            for function, values in calls:
+                wanted = function(host, values)
+                np.testing.assert_array_equal(function(host, np.asfortranarray(values)), wanted)
+                transposed = torch.from_numpy(values.T.copy()).to(device).T
+                assert not transposed.is_contiguous()
+                np.testing.assert_array_equal(function(batch, transposed).cpu().numpy(), wanted)
+    finally:
+        torch.set_warn_always(warned)
+
+
 def test_maps_of_batches_without_expansion_rows():
     """A schema with action targets encoded without actions has no action: every map answers -1."""
     task = task_of("gripper")
@@ -424,9 +457,41 @@ def test_encoding_with_actions_takes_the_states_that_encode_takes(atoms, suite):
     got, want = encoder.encode(states, ids, actions=True), encoder.encode(own, ids, actions=True)
     for a, b in zip(got.values(), want.values(), strict=True) if suite else [(got, want)]:
         same(a, b)
-    foreign = text_task("logistics00__probLOGISTICS-6-1").initial_state
-    with pytest.raises(ValueError, match="state 1|row 1"):
-        encoder.encode([own[0], foreign], [0, 0], actions=True)
+
+
+@pytest.mark.parametrize("suite", [False, True])
+@pytest.mark.parametrize("foreign", ["logistics", "blocks", "numbers"])
+def test_encoding_with_actions_names_the_state_of_another_task(foreign, suite):
+    """An unknown object, predicate or kind of number: the refusal is that of the call without actions."""
+    if foreign == "numbers":  # halves do not fit into the integers of the table's task
+        if not hasattr(mymyr, "Domain"):
+            pytest.skip("built without the PDDL front end")
+        counters = ROOT / "tests/data/pddl/counters"
+        task, other = (mymyr.Task.from_pddl(counters / "domain.pddl", counters / f"{name}.pddl")
+                       for name in ("p01", "p03-half"))
+    else:
+        task, other = task_of("gripper"), task_of(foreign)
+    states = [task.initial_state, other.initial_state]
+    options = dict(target_sources=("action",))
+    encoder = (encoding.SuiteEncoder(rl.TaskSuite([rl.TaskTable([task])]), **options) if suite
+               else encoding.FlatRelationEncoder(task, **options))
+    with pytest.raises(ValueError, match="state 1 |a state of another task") as plain:
+        encoder.encode(states, [0, 0])
+    with pytest.raises(ValueError) as refused:
+        encoder.encode(states, [0, 0], actions=True)
+    assert str(refused.value) == str(plain.value)
+
+
+@pytest.mark.parametrize("ids", [0, np.int32(0), np.array(0), [[0]], [None], [0.5], [0, 0], [1]], ids=repr)
+def test_encoding_with_actions_refuses_task_ids_as_encode_does(ids):
+    task = task_of("gripper")
+    encoder = encoding.FlatRelationEncoder(task, target_sources=("action",))
+    for states in ([task.initial_state], [task_of("gripper").initial_state]):  # the table's own task and an equal one
+        with pytest.raises((TypeError, ValueError), match="^mymyr: ") as plain:
+            encoder.encode(states, ids)
+        with pytest.raises(plain.type) as refused:
+            encoder.encode(states, ids, actions=True)
+        assert str(refused.value) == str(plain.value)
 
 
 def test_encoding_with_actions_checks_its_options():
@@ -444,6 +509,32 @@ def test_encoding_with_actions_checks_its_options():
         encoder.encode(rows, actions=True, capacities=batch.sizes, into=batch)
     with pytest.raises(ValueError, match="unknown key"):
         encoder.encode(rows, capacities=dict(capacities(batch), successors=9))  # bounds actions=True only
+    for wrong in (-1, 1 << 31, True, 3.0, "3"):
+        with pytest.raises(ValueError, match="the successors capacity must be an int in"):
+            encoder.encode(rows, actions=True, capacities=dict(capacities(batch), successors=wrong))
+
+
+@pytest.mark.parametrize("dev", ["cpu", "cuda"])
+def test_capacities_may_be_numpy_integers(dev):
+    torch = pytest.importorskip("torch")
+    device = torch.device("cpu") if dev == "cpu" else gpu()[1]
+    task = task_of("gripper")
+    rows = rows_of(task)
+    given = rows if dev == "cpu" else to_device(torch, rows, device)
+    encoder = encoding.FlatRelationEncoder(task, target_sources=("action",))
+    want, total = encoder.encode(rows, actions=True), rl.expand(task, rows).total
+    caps = {name: np.int64(size) for name, size in capacities(want).items()}
+    for successors, overflow in ((np.int64(total), False), (np.int32(total - 1), True), (None, False)):
+        batch = encoder.encode(given, actions=True, capacities=dict(caps, successors=successors))
+        assert batch.sizes["capacity_overflow"] is overflow
+        if not overflow:
+            same_batch(batch, want)
+    rt = pytest.importorskip("mymyr.rl.torch")
+    env = rt.BatchedEnv(rl.TaskTable([task]), 2, device=device, seed=1, observation=encoder, obs_actions=True,
+                        obs_capacities=dict(entities=np.int64(4096), args=np.int64(16384), targets=np.int64(1024),
+                                            successors=np.int64(1024)))
+    assert not env.observation().encoding.sizes["overflow"]
+    env.close()
 
 
 @pytest.mark.parametrize("capacity", [False, True])
@@ -467,12 +558,86 @@ def test_a_collate_function_labels_its_batch_with_the_plans_actions(capacity):
         datasets.EncodingCollate(encoder, witness_pruning=True)
 
 
+@pytest.mark.parametrize("dev", ["cpu", "cuda"])
+@pytest.mark.parametrize("options", [{}, {"drop_noops": True}, {"witness_pruning": True}])
+def test_a_collate_function_lists_the_actions_of_its_options(dev, options):
+    pytest.importorskip("torch")
+    task = task_of("hiking")  # where both options leave out actions
+    rows = rows_of(task)
+    ids = np.zeros(len(rows), np.int32)
+    expansion = rl.expand(task, rows, **options)
+    assert bool(options) == (expansion.total < rl.expand(task, rows).total)
+    encoder = encoding.FlatRelationEncoder(task, target_sources=("action",))
+    want = encoder.encode(rows, ids, actions=expansion)
+    dataset = datasets.StateRows(rows, ids)
+    if dev == "cuda":
+        torch, device = gpu()
+        dataset = datasets.StateRows(to_device(torch, rows, device), to_device(torch, ids, device))
+    caps = capacities(want)
+    for given in (None, caps, dict(caps, successors=int(expansion.generated))):
+        loaded = datasets.EncodingCollate(encoder, actions=True, capacities=given, **options)(dataset)
+        same_batch(loaded.graphs, want)
+        for column in ("parent", "schema", "binding"):
+            got = getattr(loaded.actions, column)
+            np.testing.assert_array_equal(got[:expansion.total].tolist(), getattr(expansion, column))
+    for short in (dict(caps, successors=int(expansion.generated) - 1), dict(caps, entities=expansion.total - 1)):
+        loaded = datasets.EncodingCollate(encoder, actions=True, capacities=short, **options)(dataset)
+        assert loaded.graphs.sizes["capacity_overflow"] and not loaded.graphs.entity_offsets.any()
+    suite = encoding.SuiteEncoder(rl.TaskTable([task]), target_sources=("action",))
+    for given in (None, {0: caps}):
+        loaded = datasets.EncodingCollate(suite, actions=True, capacities=given, **options)(dataset)
+        same_batch(loaded.graphs[0], want)
+
+
+@pytest.mark.parametrize("dev", ["cpu", "cuda"])
+def test_a_collate_function_encodes_with_the_encode_of_a_subclass(dev):
+    pytest.importorskip("torch")
+    calls = []
+
+    class Recorded(encoding.FlatRelationEncoder):
+        def encode(self, states, task_ids=None, **inputs):
+            calls.append({name for name, value in inputs.items() if value is not None})
+            return super().encode(states, task_ids, **inputs)
+
+    task = task_of("gripper")
+    rows = rows_of(task)
+    options = dict(target_sources=("action",))
+    encoder, plain = Recorded(task, **options), encoding.FlatRelationEncoder(task, **options)
+    dataset = datasets.StateRows(rows)
+    if dev == "cuda":
+        torch, device = gpu()
+        dataset = datasets.StateRows(to_device(torch, rows, device))
+    given = {"threads"}
+    for actions in (False, True):
+        for drop in {False, actions}:
+            want = plain.encode(rows, actions=actions, drop_noops=drop)
+            for caps in (None, capacities(want)):
+                calls.clear()
+                loaded = datasets.EncodingCollate(encoder, actions=actions, drop_noops=drop, capacities=caps)(dataset)
+                same_batch(loaded.graphs, want)
+                assert len(calls) == 1
+                assert calls[0] == given | ({"actions"} if actions else set()) | ({"capacities"} if caps else set()) | (
+                    {"drop_noops"} if drop and dev == "cuda" else set())  # host rows are expanded before the call
+
+
+def test_a_collate_function_takes_an_encoder_without_capacities():
+    task = task_of("gripper")
+    rows = rows_of(task)
+
+    class Own:
+        def encode(self, rows, task_ids, *, goals, framework, threads, pool):
+            return len(rows)
+
+    assert datasets.EncodingCollate(Own())(datasets.StateRows(rows)).graphs == len(rows)
+
+
 # ------------------------------------------------------------------------------------------------ suites
 
 
 def suite_case():
-    """A suite of three domains (one with split schemas) and interleaved rows of them, one domain without a row."""
-    tasks = [task_of("gripper"), task_of("split"), task_of("logistics"), task_of("blocks")]
+    """A suite of four domains (one with split schemas, one whose states witness pruning takes actions from) and
+    interleaved rows of three of them."""
+    tasks = [task_of("gripper"), task_of("split"), task_of("hiking"), task_of("blocks")]
     suite = rl.TaskSuite([rl.TaskTable([task]) for task in tasks])
     parts = [rows_of(task, steps=3) for task in tasks[:3]]
     rows = np.zeros((sum(map(len, parts)), suite.words), np.uint64)
@@ -533,13 +698,51 @@ def test_host_suite_maps_take_and_give_the_rows_of_the_call(framework):
         encoding.action_indices(host, [0])
     with pytest.raises(ValueError, match="one row per row of the suite's batch"):
         encoding.action_of_target(host, np.zeros(len(ids) + 1, int))
-    pruned = encoder.encode(rows, ids, actions=True, witness_pruning=True)
-    for d in host:
-        want = rl.expand(suite.tables[d], np.ascontiguousarray(rows[host.rows[d]][:, :suite.tables[d].words]),
-                         np.zeros(len(host.rows[d]), np.int32), witness_pruning=True)
-        np.testing.assert_array_equal(pruned.expansions[d].schema, want.schema)
     with pytest.raises(ValueError, match="witness_pruning needs actions=True"):
         encoder.encode(rows, ids, witness_pruning=True)
+    caps = {d: capacities(host[d]) for d in host}
+    with pytest.raises(ValueError, match="capacities has no entry for domain 1"):
+        encoder.encode(rows, ids, actions=True, capacities={**caps, 1: None})
+
+
+@pytest.mark.parametrize("options", [{"drop_noops": True}, {"witness_pruning": True}])
+def test_host_suites_list_the_actions_of_their_options(options):
+    pytest.importorskip("torch")
+    suite, rows, ids = suite_case()
+    encoder = encoding.SuiteEncoder(suite, target_sources=("goal", "action"))
+    every, some = encoder.encode(rows, ids, actions=True), encoder.encode(rows, ids, actions=True, **options)
+    for d in every:
+        part = np.ascontiguousarray(rows[every.rows[d]][:, :suite.tables[d].words])
+        local = np.zeros(len(part), np.int32)
+        want = rl.expand(suite.tables[d], part, local, **options)
+        np.testing.assert_array_equal(some.expansions[d].schema, want.schema)
+        np.testing.assert_array_equal(some.expansions[d].binding, want.binding)
+        same_batch(some[d], encoder.encoders[d].encode(part, local, actions=want))
+    assert some.expansions[2].total < every.expansions[2].total  # hiking
+
+
+@pytest.mark.parametrize("dev", ["cpu", "cuda"])
+def test_action_rows_of_a_suite_with_expansions_of_some_domains(dev):
+    """A domain that was encoded without an expansion has no actions; one that had an expansion needs it."""
+    pytest.importorskip("torch")
+    suite, rows, ids = suite_case()
+    encoder = encoding.SuiteEncoder(suite, target_sources=("goal", "action"))
+    if dev == "cuda":
+        torch, device = gpu()
+        rows, ids = to_device(torch, rows, device), to_device(torch, ids, device)
+    every = encoder.encode(rows, ids, actions=True)
+    some = encoder.encode(rows, ids, actions={1: every.expansions[1]})
+    for given in (None, {1: every.expansions[1]}, every.expansions):
+        got = encoding.action_rows(some, given)
+        assert got.keys() == every.batches.keys()
+        for d in got:
+            np.testing.assert_array_equal(got[d].tolist(), encoding.action_rows(every)[d].tolist() if d == 1
+                                          else np.full(len(some[d].target_entity), -1))
+    np.testing.assert_array_equal(encoding.action_indices(some)[0].tolist(), np.full(len(some[0].target_entity), -1))
+    with pytest.raises(ValueError, match="no expansion for domain 0, whose batch was encoded with one"):
+        encoding.action_rows(every, {1: every.expansions[1]})
+    with pytest.raises(ValueError, match="the suite's batch keeps no expansions"):
+        encoding.action_rows(encoder.encode(rows, ids))
 
 
 # ------------------------------------------------------------------------------------------------ environments
@@ -583,6 +786,9 @@ def test_an_environment_takes_the_action_of_the_chosen_target(dev, suite, capaci
         assert not step.invalid.any()
         assert torch.equal(mymyr.hash_rows(step.final_states), hashes)
         observation = env.observation()
+    if suite:
+        with pytest.raises(ValueError, match="1 expansions are given for the 2 domains"):
+            encoding.action_rows(observation.encoding, observation.actions[:1])
     env.close()
 
 
@@ -634,6 +840,27 @@ def test_device_batches_with_actions_equal_the_host(name, layout, options):
             again = encoder.encode(words[:count], actions=kept, capacities=caps and capacities(want))
             same_batch(again, want)
             assert again.action_rows is None
+
+
+def test_device_rows_enter_the_expansion_without_their_padding():
+    """What a row holds past the words of its instance is no atom of it, whatever memory the rows are a view of."""
+    torch, device = gpu()
+    from mymyr.encoding._device_actions import action_states
+
+    names = ("blocks__probBLOCKS-8-0", "gripper__prob05")
+    for tasks in ([text_task(name)] for name in names):
+        table = rl.TaskTable(tasks)
+        rows = rows_of(tasks[0])
+        encoder = encoding.FlatRelationEncoder(table, target_sources=("action",))
+        want = encoder.encode(rows, actions=True)
+        wide = np.full((2 * len(rows), rows.shape[1] + 3), np.uint64(0xffffffffffffffff))
+        wide[::2, :rows.shape[1]] = rows
+        words = to_device(torch, wide, device)
+        given = {"exact": words[::2, :rows.shape[1]], "padded": words[::2], "own": to_device(torch, rows, device)}
+        for name, chosen in given.items():
+            for caps in (None, capacities(want)):
+                same_batch(encoder.encode(chosen, actions=True, capacities=caps), want)
+        assert action_states(encoder, given["own"], None).data_ptr() == given["own"].data_ptr()  # nothing to clear
 
 
 def test_device_maps_do_not_read_unused_slots():
@@ -690,21 +917,23 @@ def test_device_maps_refuse_arrays_of_another_memory():
                                   torch.from_numpy(zeros).to(device))
 
 
-FIXED = {
+MAPS = {
     "action_indices": lambda batch, values: encoding.action_indices(batch),
     "action_indices of entities": lambda batch, values: encoding.action_indices(
         batch, encoding.action_entities_of(batch, values)),
     "action_of_target": encoding.action_of_target,
     "target_of_action": encoding.target_of_action,
     "target_of_action of sets": lambda batch, values: encoding.target_of_action(batch, values[:, None].expand(-1, 3)),
-    "target_graph": lambda batch, values: encoding.target_graph(batch),
-    "tuple_columns": lambda batch, values: encoding.tuple_columns(batch),
     "action_rows": lambda batch, values: encoding.action_rows(batch),
 }
+METADATA = {name: lambda batch, values, helper=getattr(encoding, name): helper(batch)
+            for name in ("entity_counts", "tuple_counts", "entity_graph", "entity_roles", "object_mask", "target_graph",
+                         "tuple_columns")}
+FIXED = {**MAPS, **METADATA}
 
 
 def leaves(value):
-    return list(value) if isinstance(value, tuple) else [value]
+    return [leaf for part in value for leaf in leaves(part)] if isinstance(value, tuple) else [value]
 
 
 @pytest.mark.parametrize("drop", [False, True])
@@ -789,16 +1018,19 @@ def test_encoding_and_maps_replay_in_a_cuda_graph():
                                           loops.target_of_action(asked))
             np.testing.assert_array_equal(out["tuple_columns"].tuple.cpu().numpy(), [c[0] for c in loops.columns])
             eager = encoder.encode(words, actions=True, drop_noops=True, capacities=caps)
-            assert torch.equal(out["action_rows"], encoding.action_rows(eager))
+            for name, function in FIXED.items():
+                for a, b in zip(leaves(out[name]), leaves(function(eager, values)), strict=True):
+                    assert torch.equal(a, b), name
     stream.synchronize()
 
 
 @pytest.mark.needs_gil
 @pytest.mark.torch_compile
 @pytest.mark.parametrize("dev", ["cpu", "cuda"])
-@pytest.mark.parametrize("layout", ["graph", "relation"])
-def test_compiled_maps_equal_the_eager_ones(dev, layout):
-    """The maps of an observation trace in one graph, and none of their operations keeps it out of a CUDA graph."""
+@pytest.mark.parametrize("form", ["graph", "relation", "implicit", "suite"])
+def test_compiled_maps_equal_the_eager_ones(dev, form):
+    """The maps and metadata of an observation trace in one graph, and none of their operations keeps it out of a CUDA
+    graph."""
     torch = pytest.importorskip("torch")
     rt = pytest.importorskip("mymyr.rl.torch")
     from torch._dynamo.backends.common import aot_autograd
@@ -807,19 +1039,34 @@ def test_compiled_maps_equal_the_eager_ones(dev, layout):
 
     if dev == "cuda":
         gpu()
-    table = noop_table("rovers")
-    encoder = encoding.FlatRelationEncoder(table, layout=layout, target_sources=("goal", "action"))
-    n = 4
-    env = rt.BatchedEnv(table, n, device=dev, seed=1, observation=encoder, obs_actions=True,
-                        obs_capacities=dict(entities=1 << 12, args=1 << 14, targets=1 << 12))
+    n, extent = 4, 1 << 12
+    source, functions = noop_table("rovers"), FIXED
+    options, caps = dict(target_sources=("goal", "action")), dict(entities=extent, args=1 << 14, targets=extent)
+    if form == "implicit":  # no entity arrays, and no counts to add up
+        options = dict(include_actions=False, entity_arrays="auto", emit_counts=False, goal_derivations=())
+        del caps["targets"]
+        functions = {name: METADATA[name] for name in METADATA if name != "target_graph"}
+    if form == "suite":
+        source = rl.TaskSuite([source, noop_table("childsnack")])
+        encoder = encoding.SuiteEncoder(source, **options)
+        functions = {name: FIXED[name] for name in FIXED if "entities" not in name}  # they are of one batch
+    else:
+        encoder = encoding.FlatRelationEncoder(source, layout="relation" if form == "relation" else "graph", **options)
+    env = rt.BatchedEnv(source, n, device=dev, seed=1, observation=encoder, obs_actions=form != "implicit",
+                        obs_capacities=caps)
     observation = env.observation()
-    batch = observation.encoding
-    if not isinstance(batch, encoding.DeviceFlatBatch):  # the arrays of a CPU observation as a traced one has them
-        arrays = [torch.as_tensor(getattr(batch, name)) if hasattr(batch, name) else torch.zeros(0)
+    batch, values, graphs = observation.encoding, torch.arange(n, device=dev), []
+
+    def as_traced(of, host):
+        """The arrays of a CPU observation as a compiled step has them."""
+        arrays = [torch.as_tensor(getattr(host, name)) if hasattr(host, name) else torch.zeros(0)
                   for name in encoding.DeviceFlatBatch.array_names[:-2]]
-        batch = encoding.DeviceFlatBatch.from_arrays(encoder, (*arrays, torch.zeros(3), torch.zeros(6)))
-    values = torch.arange(n, device=dev)
-    graphs = []
+        return encoding.DeviceFlatBatch.from_arrays(of, (*arrays, torch.zeros(3), torch.zeros(6)),
+                                                    entity_capacity=extent)
+
+    if dev == "cpu":
+        batch = as_traced(encoder, batch) if form != "suite" else batch._replace(
+            batches=tuple(as_traced(*pair) for pair in zip(encoder.encoders, batch.batches, strict=True)))
 
     def forward(gm, inputs):
         graphs.append(gm)
@@ -827,13 +1074,13 @@ def test_compiled_maps_equal_the_eager_ones(dev, layout):
 
     torch._dynamo.reset()
     try:
-        for name, function in FIXED.items():
+        for name, function in functions.items():
             if name == "action_rows":
                 function = lambda b, v: encoding.action_rows(b, observation.actions)  # noqa: E731
             compiled = torch.compile(function, fullgraph=True, backend=aot_autograd(fw_compiler=forward))
             for a, b in zip(leaves(compiled(batch, values)), leaves(function(batch, values)), strict=True):
                 assert torch.equal(a, b), name
-        assert len(graphs) >= len(FIXED)
+        assert len(graphs) >= len(functions)
         if dev == "cuda":
             assert all(get_first_incompatible_cudagraph_node(g) is None for g in graphs)
     finally:
@@ -846,8 +1093,10 @@ def test_device_suite_maps_take_and_give_the_rows_of_the_call(capacity):
     torch, device = gpu()
     suite, rows, ids = suite_case()
     encoder = encoding.SuiteEncoder(suite, target_sources=("goal", "action"))
-    for options in ({}, {"witness_pruning": True}):
+    every = encoder.encode(rows, ids, actions=True).expansions
+    for options in ({}, {"drop_noops": True}, {"witness_pruning": True}):
         host = encoder.encode(rows, ids, actions=True, **options)
+        assert bool(options) == (host.expansions[2].total < every[2].total)  # hiking
         caps = {d: dict(graphs=len(ids), entities=1 << 11, args=1 << 13, targets=1 << 11) for d in range(4)}
         result = encoder.encode(to_device(torch, rows, device), to_device(torch, ids, device), actions=True,
                                 capacities=caps if capacity else None, **options)
@@ -859,6 +1108,9 @@ def test_device_suite_maps_take_and_give_the_rows_of_the_call(capacity):
             for got in (encoding.action_rows(result[d]), encoding.action_rows(result)[d]):
                 np.testing.assert_array_equal(got[: len(want)].cpu().numpy(), want)
         check_suite(result, host, put=lambda x: torch.from_numpy(x).to(device), kind=torch.Tensor)
+    with pytest.raises(ValueError, match="capacities has no entry for domain 1"):
+        encoder.encode(to_device(torch, rows, device), to_device(torch, ids, device), actions=True,
+                       capacities={**caps, 1: None})
 
 
 @pytest.mark.parametrize("capacity", [False, True])

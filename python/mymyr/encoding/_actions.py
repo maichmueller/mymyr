@@ -19,6 +19,7 @@ from mymyr.encoding._metadata import (
     _of_suite,
     _options,
     _owner,
+    _search,
     _target_offsets,
     _wide,
 )
@@ -173,7 +174,7 @@ def _find(used: Any, owner: Any, value: Any, valid: Any, wanted_owner: Any, want
             order = xp.argsort(keys)
             keys = keys[order]
         key = xp.where(valid, (wanted_owner << 32) | wanted, _NONE)
-        at = xp.clip(xp.searchsorted(keys, key), 0, size - 1)
+        at = xp.clip(_search(keys, key), 0, size - 1)
         hit = valid & (keys[at] == key)
     else:
         owner = xp.where(used, owner, xp.iinfo(owner.dtype).max)
@@ -418,6 +419,31 @@ def action_entities_of(batch: FlatBatch | DeviceFlatBatch | JaxFlatBatch, indice
                  _along(owner, indices), indices, ascending=False)
 
 
+def _suite_expansions(batch: Any, actions: Any) -> Any:
+    """The expansion of every domain's batch, None for a domain that was encoded without actions."""
+    encoded = getattr(batch, "expansions", None)
+    if actions is None:
+        actions = encoded
+    if not actions and len(batch.batches):
+        raise _error("the suite's batch keeps no expansions: pass those its domains were encoded with")
+    if encoded is None:  # an environment's observation: every domain has its rows
+        if len(actions) != len(batch.batches):
+            raise _error(f"{len(actions)} expansions are given for the {len(batch.batches)} domains of the observation")
+        return actions
+    for domain in batch.batches:
+        if domain in encoded and domain not in actions:
+            raise _error(f"actions has no expansion for domain {domain}, whose batch was encoded with one")
+    return {domain: actions.get(domain) for domain in batch.batches}
+
+
+def _rows_of_domain(batch: Any, actions: Any) -> Any:
+    if actions is not None:
+        return action_rows(batch, actions)
+    _need_targets(batch)
+    entities = _array(batch, "target_entity")
+    return _full(entities, entities.shape, _NONE)
+
+
 def action_rows(batch: FlatBatch | DeviceFlatBatch | JaxFlatBatch | SuiteBatch | SuiteObservation,
                 actions: Expansion | DeviceActionRows | None = None, entities: SupportsDLPack | None = None) -> Any:
     """The row of ``actions`` of each target slot, int64 ``[targets]``: ``actions`` is the expansion the batch was
@@ -437,17 +463,14 @@ def action_rows(batch: FlatBatch | DeviceFlatBatch | JaxFlatBatch | SuiteBatch |
 
     The expansion's arrays, ``entities`` and the result are in the batch's framework and on its device, and nothing is
     read on the host for a ``DeviceFlatBatch`` or a ``JaxFlatBatch``. A ``SuiteBatch`` gives a dict by domain
-    (``actions`` a mapping from the domains, default its ``expansions``), a ``SuiteObservation`` a tuple (``actions``
-    a tuple by domain). ``ValueError`` for an expansion with fewer states than the batch has graphs.
+    (``actions`` a mapping from the domains, default its ``expansions``; -1 for the targets of a domain encoded without
+    an expansion), a ``SuiteObservation`` a tuple (``actions`` a tuple by domain). ``ValueError`` for an expansion with
+    fewer states than the batch has graphs.
     """
     if _of_suite(batch):
         if entities is not None:
             _of_one_batch(batch, "entities")
-        if actions is None:
-            actions = getattr(batch, "expansions", None)
-        if not actions and len(batch.batches):
-            raise _error("the suite's batch keeps no expansions: pass those its domains were encoded with")
-        return _by_domain(action_rows, batch, actions)
+        return _by_domain(_rows_of_domain, batch, _suite_expansions(batch, actions))
     if actions is None:
         actions = getattr(batch, "action_rows", None)
         if actions is None:
@@ -477,8 +500,8 @@ def action_rows(batch: FlatBatch | DeviceFlatBatch | JaxFlatBatch | SuiteBatch |
     else:
         index = _given(offsets, index, "actions.index")
         places = _arange(starts, index.shape[0])
-        rows = _find(places < starts[-1], xp.searchsorted(starts, places, side="right") - 1, index, listed,
-                     _wide(graph), indices, ascending=True)
+        rows = _find(places < starts[-1], _search(starts, places, "right") - 1, index, listed, _wide(graph), indices,
+                     ascending=True)
     if isinstance(batch, FlatBatch):
         if entities is not None:
             _check_entities(batch, chosen, indices)

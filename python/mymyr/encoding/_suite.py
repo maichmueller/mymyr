@@ -10,7 +10,7 @@ import numpy as np
 from mymyr._core import _encoding as _core
 from mymyr._core._rl import TaskSuite, TaskTable
 from mymyr._suite import _Split, _take
-from mymyr.encoding._flat import on_cuda, own_states, split_successors
+from mymyr.encoding._flat import bounded_batch, on_cuda, own_states, split_successors
 from mymyr.encoding._literals import _Masks
 
 if TYPE_CHECKING:
@@ -269,7 +269,7 @@ class SuiteEncoder:
                 expansions[d] = exp
             caps, successors = None, None
             if capacities is not None:
-                if d not in capacities:
+                if capacities.get(d) is None:
                     raise ValueError(f"mymyr: encoding: capacities has no entry for domain {d}, which has rows")
                 caps, successors = split_successors(capacities[d])
                 if successors is not None and actions is not True:
@@ -291,11 +291,8 @@ class SuiteEncoder:
                 pool=pool,
                 **{name: value for name, value in arguments.items() if value is not None},
             )
-            if caps is not None and actions is True:
-                from mymyr.encoding._device_actions import bound_status, overflowed
-
-                if bound_status(encoder, exp, caps.get("entities", 0), successors, drop_noops):
-                    batches[d] = overflowed(batches[d])
+            if actions is True:
+                batches[d] = bounded_batch(encoder, batches[d], exp, caps, successors, drop_noops)
         return SuiteBatch(batches, domain, index, row_ids, global_ids, expansions)
 
 
