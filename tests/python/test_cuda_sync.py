@@ -11,7 +11,9 @@
 """
 
 import ast
+import pathlib
 import re
+import sys
 import threading
 import warnings
 
@@ -101,6 +103,49 @@ def test_the_waits_of_python_code_are_announced():
 
         visit(ast.parse(source), [])
     assert not found, "announce with mymyr._waits.host_wait, or list the function in HOST_READS:\n" + "\n".join(found)
+
+
+# ------------------------------------------------------------------------------------------------ without a device
+
+
+def test_a_warning_names_the_line_outside_of_mymyr_and_the_frameworks():
+    """It passes over the frames of mymyr, torch and JAX, and not over those of a package whose directory only begins
+    like theirs (mymyr_agents, torch_geometric, jaxrl)."""
+    from mymyr import _waits
+
+    def function(path):
+        code = {}
+        exec(compile("def call(f, *args):\n    f(*args)\n", str(path), "exec"), code)
+        return code["call"]
+
+    for name in ("mymyr", "torch", "jax"):
+        if name not in sys.modules:
+            continue
+        package = pathlib.Path(sys.modules[name].__file__).parent
+        inside, beside = package / "inside.py", package.with_name(f"{name}_agents") / "train.py"
+        for path, expected in ((beside, str(beside)), (inside, __file__)):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                function(path)(function(inside), _waits._warn, "a wait")
+            assert [w.filename for w in caught] == [expected]
+
+
+def test_torch_true_without_a_device_sets_mymyrs_mode_only(monkeypatch):
+    torch = pytest.importorskip("torch")
+    try:
+        from mymyr import cuda
+    except ImportError:
+        pytest.skip("mymyr was built without the CUDA backend")
+
+    def no_device(*args):
+        raise RuntimeError("No CUDA GPUs are available")
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(torch.cuda, "get_sync_debug_mode", no_device)
+    monkeypatch.setattr(torch.cuda, "set_sync_debug_mode", no_device)
+    with cuda.sync_debug_mode("error", torch=True):
+        assert cuda._impl._sync_mode() == 2
+    assert cuda._impl._sync_mode() == 0
 
 
 # ------------------------------------------------------------------------------------------------ on a device

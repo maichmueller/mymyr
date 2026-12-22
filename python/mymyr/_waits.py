@@ -11,6 +11,7 @@ from typing import Any
 try:
     from mymyr._core import _cuda  # type: ignore[attr-defined, unused-ignore]
 except ImportError:
+import os
     _cuda = None
 
 __all__ = ["host_wait", "wait_scope"]
@@ -40,13 +41,14 @@ def _on_device(array: Any) -> bool:
 
 
 def _prefixes() -> tuple[str, ...]:
-    """The directories of the frames that a warning passes over: mymyr's and those of the frameworks that call it."""
+    """The directories of the frames that a warning passes over: mymyr's and those of the frameworks that call it. Each
+    ends with the separator, so that it is not a prefix of its neighbours (``torch`` of ``torch_geometric``)."""
     paths = [pathlib.Path(__file__).parent]
     for name in ("torch", "jax"):
         file = getattr(sys.modules.get(name), "__file__", None)
         if file is not None:
             paths.append(pathlib.Path(file).parent)
-    return tuple(str(p) for p in paths)
+    return tuple(f"{p}{os.sep}" for p in paths)
 
 
 def _warn(message: str) -> None:
