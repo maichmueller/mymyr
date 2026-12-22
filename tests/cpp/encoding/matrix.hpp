@@ -509,7 +509,8 @@ using encoding::GoalDerivation;
 using encoding::GoalNodeIn;
 using encoding::NodeKind;
 
-/// The configurations the device encodes. Rows for the first one carry derived words whenever the table has derived atoms.
+/// Configurations without goal nodes, or with nodes that the plain goal relations make. Rows for the first one carry
+/// derived words whenever the table has derived atoms.
 inline std::vector<Config> configs()
 {
     const encoding::GoalDerivations all = {GoalDerivation::Plain, GoalDerivation::Satisfied, GoalDerivation::Unsatisfied};
@@ -692,6 +693,141 @@ inline std::vector<Config> layered_configs()
             o.goal_node_in = GoalNodeIn::Plain;
         },
         Inputs{true, true, true, 2, true, true});
+    return out;
+}
+
+using encoding::NodeName;
+inline constexpr NodeName k_goal_satisfied{NodeKind::Goal, GoalDerivation::Satisfied};
+inline constexpr NodeName k_goal_unsatisfied{NodeKind::Goal, GoalDerivation::Unsatisfied};
+inline constexpr NodeName k_subgoal_satisfied{NodeKind::Subgoal, GoalDerivation::Satisfied};
+inline constexpr NodeName k_subgoal_unsatisfied{NodeKind::Subgoal, GoalDerivation::Unsatisfied};
+
+/// The configurations with goal nodes that the goal relations share: every way in which the counts of the relations
+/// give the nodes and the targets among them.
+inline std::vector<Config> node_configs()
+{
+    constexpr auto plain = GoalDerivation::Plain, satisfied = GoalDerivation::Satisfied,
+                   unsatisfied = GoalDerivation::Unsatisfied;
+    std::vector<Config> out;
+    auto add = [&](const char* name, encoding::GoalDerivations derivations, auto&& change, Inputs inputs = {})
+    {
+        encoding::FlatOptions o = test::encoder_options();
+        o.goal_derivations = std::move(derivations);
+        change(o);
+        out.push_back({name, o, inputs});
+    };
+    add("split_targets", {satisfied, unsatisfied}, [](auto& o) { o.targets = {NodeKind::Goal}; });
+    add("split_nodes_without_targets_virtual", {satisfied, unsatisfied},
+        [](auto& o)
+        {
+            o.nodes = {NodeKind::Object, NodeKind::Goal};
+            o.predicate_virtual_nodes = true;
+        });
+    add("split_open_targets_row_goals", {satisfied, unsatisfied}, [](auto& o) { o.targets = {k_goal_unsatisfied}; },
+        Inputs{true, true, true});
+    add("open_nodes_alone", {satisfied, unsatisfied},
+        [](auto& o)
+        {
+            o.nodes = {NodeKind::Object, k_goal_unsatisfied};
+            o.targets = {k_goal_unsatisfied};
+        });
+    add("satisfied_relation_alone", {satisfied}, [](auto& o) { o.targets = {k_goal_satisfied}; }, Inputs{true, true, true});
+    add("undivided_every", {plain, satisfied}, [](auto& o) { o.targets = {NodeKind::Goal}; });
+    add("undivided_satisfied_targets", {plain, satisfied},
+        [](auto& o)
+        {
+            o.targets = {k_goal_satisfied};
+            o.nullary = encoding::Nullary::Arity0;
+        },
+        Inputs{true, true, false});
+    add("undivided_open_targets_by_difference", {plain, satisfied}, [](auto& o) { o.targets = {k_goal_unsatisfied}; },
+        Inputs{true, true, true});
+    add("plain_relation_satisfied_targets", {plain}, [](auto& o) { o.targets = {k_goal_satisfied}; });
+    add("plain_relation_open_targets_virtual", {plain},
+        [](auto& o)
+        {
+            o.targets = {k_goal_unsatisfied};
+            o.predicate_virtual_nodes = true;
+        },
+        Inputs{true, true, true});
+    add("all_relations_targets_virtual", {plain, satisfied, unsatisfied},
+        [](auto& o)
+        {
+            o.targets = {NodeKind::Goal};
+            o.predicate_virtual_nodes = true;
+            o.nullary = encoding::Nullary::Omit;
+        },
+        Inputs{true, true, true});
+    return out;
+}
+
+/// The same with subgoal levels and history steps, on the batches `add_layered_rows(batch, 3, 4, ...)` makes.
+inline std::vector<Config> layered_node_configs()
+{
+    constexpr auto plain = GoalDerivation::Plain, satisfied = GoalDerivation::Satisfied,
+                   unsatisfied = GoalDerivation::Unsatisfied;
+    std::vector<Config> out;
+    auto add = [&](const char* name, encoding::GoalDerivations derivations, auto&& change, Inputs inputs)
+    {
+        encoding::FlatOptions o = test::encoder_options();
+        o.goal_derivations = std::move(derivations);
+        change(o);
+        out.push_back({name, o, inputs});
+    };
+    add("split_levels_targets", {satisfied, unsatisfied},
+        [](auto& o)
+        {
+            o.max_goal_level = 3;
+            o.targets = {NodeKind::Goal, NodeKind::Subgoal};
+        },
+        Inputs{true, false, false, 3});
+    add("split_levels_targets_by_part_virtual", {satisfied, unsatisfied},
+        [](auto& o)
+        {
+            o.max_goal_level = 2;
+            o.targets = {k_goal_unsatisfied, k_subgoal_satisfied};
+            o.predicate_virtual_nodes = true;
+        },
+        Inputs{true, true, true, 2});
+    add("undivided_levels_nodes_without_targets", {plain, unsatisfied},
+        [](auto& o)
+        {
+            o.max_goal_level = 3;
+            o.nodes = {NodeKind::Object, NodeKind::Goal, NodeKind::Subgoal};
+            o.targets = {k_subgoal_satisfied};
+            o.repeated_literals = encoding::RepeatedLiterals::Every;
+        },
+        Inputs{true, true, true, 3});
+    add("split_levels_and_history_targets", {satisfied, unsatisfied},
+        [](auto& o)
+        {
+            o.max_goal_level = 2;
+            o.history = true;
+            o.history_max_steps = 2;
+            o.targets = {NodeKind::Goal, NodeKind::Subgoal, NodeKind::History};
+            o.nullary = encoding::Nullary::Arity0;
+        },
+        Inputs{true, true, true, 2, true, true});
+    add("open_nodes_and_history_nodes_without_targets", {satisfied, unsatisfied},
+        [](auto& o)
+        {
+            o.max_goal_level = 1;
+            o.history = true;
+            o.nodes = {NodeKind::Object, k_goal_unsatisfied, k_subgoal_unsatisfied, NodeKind::History};
+            o.predicate_virtual_nodes = true;
+        },
+        Inputs{true, false, false, 1, true, true});
+    // nodes that the tuples of the plain relations make, without targets
+    add("plain_nodes_and_history_nodes_without_targets", {plain, satisfied},
+        [](auto& o)
+        {
+            o.max_goal_level = 2;
+            o.history = true;
+            o.nodes = {NodeKind::Object, NodeKind::Goal, NodeKind::Subgoal, NodeKind::History};
+            o.targets = {NodeKind::Subgoal};
+            o.goal_node_in = GoalNodeIn::Plain;
+        },
+        Inputs{true, true, false, 2, true, true});
     return out;
 }
 

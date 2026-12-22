@@ -1,6 +1,9 @@
 #include "matrix.hpp"
 
+#include <array>
+#include <barrier>
 #include <map>
+#include <thread>
 #include <tuple>
 
 using namespace mymyr;
@@ -43,11 +46,57 @@ struct Destination
 auto totals(const ed::GraphTotals& t)
 {
     return std::tuple{t.entities, t.tuples, t.args,  t.targets,        t.goal_entities, t.actions,
-                      t.virtuals, t.flags,  t.subgoal_entities, t.history_steps, t.history_targets};
+                      t.virtuals, t.flags,  t.subgoal_entities, t.history_steps, t.history_targets, t.goal_targets};
 }
 
+/// The lanes of a group as threads: what the lanes of a warp are to a kernel.
+class ThreadGroup
+{
+public:
+    static constexpr u32 k_lanes = 32;
+    struct Shared
+    {
+        std::barrier<> barrier;
+        std::array<u64, k_lanes> slots{};
+        explicit Shared(u32 lanes) : barrier(lanes) {}
+    };
+
+    ThreadGroup(Shared& shared, u32 lane, u32 size) : m_shared(&shared), m_lane(lane), m_size(size) {}
+    u32 lane() const { return m_lane; }
+    u32 size() const { return m_size; }
+    void sync() const { m_shared->barrier.arrive_and_wait(); }
+    u64 sum(u64 x) const { return over_lanes(x, m_size, [](u64 a, u64 b) { return a + b; }); }
+    u32 sum(u32 x) const { return static_cast<u32>(sum(u64{x})); }
+    u32 bit_or(u32 x) const { return static_cast<u32>(over_lanes(x, m_size, [](u64 a, u64 b) { return a | b; })); }
+    u32 exclusive_scan(u32 x, u32& total) const
+    {
+        const u64 before = over_lanes(x, m_lane, [](u64 a, u64 b) { return a + b; });
+        total = sum(x);
+        return static_cast<u32>(before);
+    }
+
+private:
+    /// The words of the lanes [0, end) combined.
+    template<class Op>
+    u64 over_lanes(u64 x, u32 end, Op op) const
+    {
+        m_shared->slots[m_lane] = x;
+        sync();
+        u64 out = 0;
+        for (u32 k = 0; k < end; ++k)
+            out = op(out, m_shared->slots[k]);
+        sync();
+        return out;
+    }
+
+    Shared* m_shared;
+    u32 m_lane, m_size;
+};
+
+/// The arrays that the plain functions and the group functions write for the batch, against the encoder's. `lanes`: 1
+/// for SoloGroup, else a ThreadGroup of as many lanes.
 template<class I>
-void compare(const Batch& batch, const Config& config, encoding::Layout layout)
+void compare(const Batch& batch, const Config& config, encoding::Layout layout, u32 lanes = 1)
 {
     const auto encoder = encoding::FlatEncoder::create(batch.table, with(config.options, layout,
         sizeof(I) == 8 ? encoding::IndexType::I64 : encoding::IndexType::I32));
@@ -82,11 +131,17 @@ void compare(const Batch& batch, const Config& config, encoding::Layout layout)
         u64 args(u64 s, u32) const { return static_cast<u64>(arguments[s]); }
         u64 numeric_before(u64 s, u64 block) const { return static_cast<u64>(offsets[s]) - block; }
     } positions{expected.at<I>("relation_offsets"), expected.at<I>("relation_arg_offsets")};
-    for (u64 g = 0; g < G; ++g)
+    const auto view = encoder->context().view();
+    std::vector<std::vector<u32>> counts(G), group_counts(G), ranks(G);
+    std::vector<std::vector<u64>> levels(G);
+    std::vector<ed::GraphTotals> sizes(G), group_sizes(G * lanes);
+    // the inputs of graph g for one lane of `grp`, with its levels in `storage`, which the lanes share
+    const ed::LayerSource source{in.subgoals, in.history, encoder->schema().options().history_max_steps.value_or(0),
+                                 in.subgoal_constants};
+    const auto row_of = [&](const auto& grp, u64 g, const ed::InstanceView& v, ed::RowLayers& layers, u64* storage)
     {
-        const auto v = ed::instance_view(encoder->context().view(), static_cast<u32>(batch.task_ids[g]));
         ed::RowInput row{batch.states.data() + g * batch.words,
-                        batch.derived_words ? batch.derived.data() + g * batch.derived_words : nullptr};
+                         batch.derived_words ? batch.derived.data() + g * batch.derived_words : nullptr};
         if (config.inputs.row_goals)
         {
             row.goal_pos = batch.goal_pos.data() + g * batch.words;
@@ -96,48 +151,80 @@ void compare(const Batch& batch, const Config& config, encoding::Layout layout)
                 row.goal_derived_pos = batch.goal_derived_pos.data() + g * batch.derived_words;
                 row.goal_derived_neg = batch.goal_derived_neg.data() + g * batch.derived_words;
             }
+            if (in.goal_constants.rows)
+                row.goal_constants = ed::constant_rows(in.goal_constants, g);
         }
-        // the rows' subgoal layers and history steps, and the levels of the layers
-        const ed::LayerSource source{in.subgoals, in.history, encoder->schema().options().history_max_steps.value_or(0)};
-        ed::RowLayers layers;
-        std::vector<u64> storage;
-        if (source.layered())
+        if (source.layered() && ed::bind_layers(source, g, layers))
         {
-            ASSERT_EQ(ed::layer_validity(v, source, g), ed::LayerValidity::Valid);
-            if (ed::bind_layers(source, g, layers))
-            {
-                row.layers = &layers;
-                storage.assign(ed::effective_layer_words(v, layers.subgoals), 0);
-                ed::bind_levels(ed::SoloGroup{}, v, row, layers, storage.data());
-            }
+            row.layers = &layers;
+            ed::bind_levels(grp, v, row, layers, storage);
         }
-        const u64 history = expected.at<I>("history_offsets") ? static_cast<u64>(expected.at<I>("history_offsets")[g]) : 0;
-        const u32 cells = ed::cell_list<true>(v, row).count;
-        std::vector<u32> a(cells), b(cells), va(v.num_virtual), vb(v.num_virtual);
-        const auto ta = ed::count_graph<true>(v, row, a.data(), va.data());
-        const auto tb = ed::count_graph_group<true>(ed::SoloGroup{}, v, row, b.data(), vb.data());
-        ASSERT_EQ(totals(ta), totals(tb));
-        ASSERT_EQ(a, b);
-        const u64 entity = static_cast<u64>(expected.at<I>("entity_offsets")[g]);
-        const u64 target = expected.at<I>("target_offsets") ? static_cast<u64>(expected.at<I>("target_offsets")[g]) : 0;
+        return row;
+    };
+    const auto offset = [&](const char* name, u64 g) { return expected.at<I>(name) ? static_cast<u64>(expected.at<I>(name)[g]) : 0; };
+    // counts and writes graph g with the plain functions (`solo`) or as one lane of `grp`
+    const auto write = [&](const auto& grp, bool solo, u64 g, const ed::GraphOut<I>& out)
+    {
+        const auto v = ed::instance_view(view, static_cast<u32>(batch.task_ids[g]));
+        ed::RowLayers layers;
+        const ed::RowInput row = row_of(grp, g, v, layers, levels[g].data());
+        u32* const cells = (solo ? counts : group_counts)[g].data();
+        u32* const scratch = ranks[g].data();
+        const ed::GraphTotals t = solo ? ed::count_graph<true>(v, row, cells, scratch)
+                                       : ed::count_graph_group<true>(grp, v, row, cells, scratch);
+        (solo ? sizes[g] : group_sizes[g * lanes + grp.lane()]) = t;
+        grp.sync();
+        const u64 entity = offset("entity_offsets", g), target = offset("target_offsets", g),
+                  history = offset("history_offsets", g);
         if (layout == encoding::Layout::Graph)
         {
-            const u64 tuple = static_cast<u64>(expected.at<I>("relation_offsets")[g * R]);
-            const u64 arg = static_cast<u64>(expected.at<I>("relation_arg_offsets")[g * R]);
-            ed::fill_graph<I, true>(v, row, g, tuple, arg, entity, ta, plain.out<I>(G), target, va.data(), a.data(),
-                                    history);
-            ed::fill_graph_group<I, true>(ed::SoloGroup{}, v, row, g, tuple, arg, entity, tb, grouped.out<I>(G),
-                                          target, vb.data(), b.data(), history);
+            const u64 tuple = offset("relation_offsets", g * R), arg = offset("relation_arg_offsets", g * R);
+            if (solo)
+                ed::fill_graph<I, true>(v, row, g, tuple, arg, entity, t, out, target, scratch, cells, history);
+            else
+                ed::fill_graph_group<I, true>(grp, v, row, g, tuple, arg, entity, t, out, target, scratch, cells, history);
         }
+        else if (solo)
+            ed::fill_graph_positioned<I, decltype(positions), true>(v, row, g, entity, t, out, positions, target, scratch,
+                                                                    cells, history);
         else
-        {
-            ed::fill_graph_positioned<I, decltype(positions), true>(v, row, g, entity, ta, plain.out<I>(G), positions,
-                                                                    target, va.data(), a.data(), history);
-            ed::fill_graph_positioned_group<I, decltype(positions), true>(ed::SoloGroup{}, v, row, g, entity, tb,
-                                                                          grouped.out<I>(G), positions, target,
-                                                                          vb.data(), b.data(), history);
-        }
+            ed::fill_graph_positioned_group<I, decltype(positions), true>(grp, v, row, g, entity, t, out, positions,
+                                                                          target, scratch, cells, history);
+        grp.sync();
+    };
+    for (u64 g = 0; g < G; ++g)
+    {
+        const auto v = ed::instance_view(view, static_cast<u32>(batch.task_ids[g]));
+        ASSERT_TRUE(!source.layered() || ed::layer_validity(v, source, g) == ed::LayerValidity::Valid);
+        ed::RowLayers layers;
+        const bool layered = source.layered() && ed::bind_layers(source, g, layers);
+        levels[g].assign(layered ? ed::effective_layer_words(v, layers.subgoals) : 0, 0);
+        const ed::CellList list =
+            ed::cell_list(v, config.inputs.row_goals, false, layered && layers.subgoals.layers != 0,
+                          layered && layers.history.masks.layers != 0, config.inputs.constants);
+        counts[g].assign(list.count, 0);
+        group_counts[g].assign(list.count, 0);
+        ranks[g].assign(v.num_virtual, 0);
+        write(ed::SoloGroup{}, true, g, plain.out<I>(G));
     }
+    const auto lane = [&](const auto& grp)
+    {
+        for (u64 g = 0; g < G; ++g)
+            write(grp, false, g, grouped.out<I>(G));
+    };
+    if (lanes == 1)
+        lane(ed::SoloGroup{});
+    else
+    {
+        ThreadGroup::Shared shared(lanes);
+        std::vector<std::jthread> threads;
+        for (u32 k = 0; k < lanes; ++k)
+            threads.emplace_back([&, k] { lane(ThreadGroup(shared, k, lanes)); });
+    }
+    for (u64 g = 0; g < G; ++g)
+        for (u32 k = 0; k < lanes; ++k)
+            ASSERT_EQ(totals(sizes[g]), totals(group_sizes[g * lanes + k])) << "graph " << g << " lane " << k;
+    ASSERT_EQ(counts, group_counts);
     EXPECT_EQ(plain.arrays, expected.arrays);
     EXPECT_EQ(grouped.arrays, expected.arrays);
 }
@@ -191,6 +278,79 @@ TEST_P(EncodingLaneCorpus, EverySupportedOptionEqualsThePlainForms)
             }
 }
 INSTANTIATE_TEST_SUITE_P(Corpus, EncodingLaneCorpus, ::testing::Range(u32{0}, u32{11}));
+
+TEST(EncodingLaneGroups, GoalNodesEqualThePlainForms)
+{
+    for (const auto& c : corpus())
+    {
+        SCOPED_TRACE(c.name);
+        auto batch = make_batch(c.table, 33, c.walk, 13);
+        add_layered_rows(batch, 3, 4, 14);
+        for (const auto& list : {node_configs(), layered_node_configs()})
+            for (const Config& config : list)
+            {
+                SCOPED_TRACE(config.name);
+                for (const auto layout : {encoding::Layout::Graph, encoding::Layout::Relation})
+                {
+                    compare<i32>(batch, config, layout);
+                    compare<i64>(batch, config, layout);
+                }
+                if (HasFatalFailure())
+                    return;
+            }
+    }
+}
+
+TEST(EncodingLaneGroups, GoalNodesOfConstantLiteralsEqualThePlainForms)
+{
+    for (const auto& c : corpus())
+    {
+        SCOPED_TRACE(c.name);
+        auto batch = make_batch(c.table, 17, c.walk, 17);
+        add_layered_rows(batch, 3, 4, 18);
+        for (const auto& list : {node_configs(), layered_node_configs()})
+            for (Config config : list)
+            {
+                if (!config.inputs.row_goals && config.inputs.layers == 0)
+                    continue;
+                SCOPED_TRACE(config.name);
+                config.inputs.constants = true;
+                add_constant_rows(batch, encoding::FlatEncoder::create(c.table, config.options)->context(),
+                                  config.inputs.layers, 5, 19);
+                for (const u32 lanes : {1u, 8u})
+                    for (const auto layout : {encoding::Layout::Graph, encoding::Layout::Relation})
+                        compare<i32>(batch, config, layout, lanes);
+                if (HasFatalFailure())
+                    return;
+            }
+    }
+}
+
+TEST(EncodingLaneGroups, SeveralLanesWriteWhatOneWrites)
+{
+    // the kernels' groups: 4 lanes count, 8 and 32 fill
+    for (const auto& c : corpus())
+    {
+        SCOPED_TRACE(c.name);
+        auto batch = make_batch(c.table, 9, c.walk, 15);
+        add_layered_rows(batch, 3, 4, 16);
+        for (const auto& list : {configs(), node_configs(), layered_configs(), layered_node_configs()})
+            for (const Config& config : list)
+            {
+                SCOPED_TRACE(config.name);
+                compare<i32>(batch, config, encoding::Layout::Graph, 4);
+                compare<i64>(batch, config, encoding::Layout::Relation, 8);
+                if (HasFatalFailure())
+                    return;
+            }
+        for (const Config& config : {node_configs()[2], layered_node_configs()[1]})
+        {
+            SCOPED_TRACE(config.name);
+            compare<i32>(batch, config, encoding::Layout::Graph, 32);
+            compare<i32>(batch, config, encoding::Layout::Relation, 32);
+        }
+    }
+}
 
 TEST(EncodingLaneGroups, SubgoalLevelsAndHistoryEqualThePlainForms)
 {

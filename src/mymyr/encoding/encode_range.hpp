@@ -240,7 +240,8 @@ void count_range(const FlatPass& p, u32 t)
     m.bad_history_action = k_none;
     m.bad_slice = m.bad_action_order = m.bad_action_label = m.omitted = k_none;
     m.virtual_scratch.resize(p.view.num_virtual);
-    const bool keep_counts = Custom || p.relation_major || p.view.num_virtual != 0 || p.layered || p.simple;
+    const bool keep_counts = Custom || p.relation_major || p.view.num_virtual != 0 || p.view.goal_nodes || p.layered ||
+                             p.simple;
     if constexpr (Custom)
     {
         m.custom_totals.assign(hi - lo, detail::CustomTotals{0, 0, 0, 0, 0});

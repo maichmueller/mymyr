@@ -1404,9 +1404,10 @@ MYMYR_HD void fill_tuple_targets(const Group& grp, u32 n, u64 first, u64 at, u32
 ///
 /// The lanes of `grp` write the graph together (SoloGroup: one lane): they share the entities, the collections' items,
 /// the tuples of the fluent, derived and static native cells, of the item cells (their items in turns) and of the
-/// other custom cells, and the per-tuple targets; lane 0 writes the goal and action cells. `virtual_scratch` is shared
-/// by the lanes. A graph with expansion rows is written by one lane.
-template<class I, bool Layered, bool RelationMajor, class Positions, class Group>
+/// other custom cells, the per-tuple targets, and the goal cells with nodes (GoalRuns); lane 0 writes the other goal
+/// cells and the action cells. `virtual_scratch` is shared by the lanes. A graph with expansion rows is written by one
+/// lane.
+template<class I, bool Layered, bool RelationMajor, bool Nodes = true, class Positions, class Group>
 MYMYR_HD void fill_graph_custom(const Group& grp, const InstanceView& v, const RowInput& in, const SpecCall& call,
                                 u32 instance, u64 g, u64 source, u64 tuple_base, u64 arg_base, u64 entity_base,
                                 const GraphTotals& totals, const GraphOut<I>& out, const CollectionOut<I>* collections,
@@ -1456,6 +1457,7 @@ MYMYR_HD void fill_graph_custom(const Group& grp, const InstanceView& v, const R
     u64 tuples = tuple_base, args = arg_base;
     BoundItems bound;     // the items of the sequence the item cells read
     bound.input = k_unbound;
+    GoalRuns<I, Layered, Group> runs;
     u32 r = 0;
     // the segments from r up to `to` are empty
     const auto gaps = [&](u32 to)
@@ -1504,9 +1506,18 @@ MYMYR_HD void fill_graph_custom(const Group& grp, const InstanceView& v, const R
             const Cell& c = list.cells[entry];
             const bool action = is_action_op(c.op);
             const u32 n = native_counts[entry];
+            const bool noded = Nodes && carries_goal_node(c);
+            if (noded && n == 0u)  // its run may end here
+                runs.add(grp, v, list, c, in, 0, nullptr, entity_base, auxiliary, cursor, out);
             if (!action && n == 0u)
                 continue;
             I* dst = open(c.relation);
+            if (noded)
+            {
+                runs.add(grp, v, list, c, in, n, dst, entity_base, auxiliary, cursor, out);
+                close(c.relation, n, c.arity);
+                continue;
+            }
             if constexpr (solo)
             {
                 if (action)
@@ -1557,6 +1568,8 @@ MYMYR_HD void fill_graph_custom(const Group& grp, const InstanceView& v, const R
         }
         close(c.relation, n, c.arity);
     }
+    if constexpr (Nodes)
+        runs.finish(grp, v, in, entity_base, auxiliary, out);
     gaps(R);
 }
 }  // namespace mymyr::encoding::detail

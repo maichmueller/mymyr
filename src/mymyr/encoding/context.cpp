@@ -90,17 +90,16 @@ struct LevelNodes
     }
 };
 
-/// The goal and subgoal nodes of a schema, and the names that order them.
+/// The goal and subgoal nodes of a schema.
 struct GoalNodeCells
 {
-    std::array<LevelNodes, 2> levels;     // of the goal, of the subgoal levels
-    std::vector<std::string> predicates;  // the names of the domain predicates (empty without node cells)
+    std::array<LevelNodes, 2> levels;  // of the goal, of the subgoal levels
 
     [[nodiscard]] const LevelNodes& at(u32 level) const { return levels[level == 0 ? 0 : 1]; }
 };
 
 /// The nodes that the options of `schema` give the literals of its goal levels.
-GoalNodeCells describe_goal_nodes(const EncodingSchema& schema, const DomainSignature& domain)
+GoalNodeCells describe_goal_nodes(const EncodingSchema& schema)
 {
     GoalNodeCells out;
     for (const bool subgoal : {false, true})
@@ -139,9 +138,6 @@ GoalNodeCells describe_goal_nodes(const EncodingSchema& schema, const DomainSign
                                                         : detail::GoalMode::Unsatisfied;
         level.codes = detail::node_codes(role[0], role[1], group[0], group[1]);
     }
-    if (schema.has_goal_nodes())
-        for (const DomainSignature::Predicate& predicate : domain.predicates)
-            out.predicates.push_back(predicate.name);
     return out;
 }
 
@@ -159,32 +155,81 @@ Cell make_cell(u32 id, u32 op, u32 a, u32 b, const Relation& relation, u32 node 
     return cell;
 }
 
-/// A node cell and the name that its place among the node cells of a list follows (goal_relation_name). While a list is
-/// built, Cell::node of the node cell and of the goal cells whose literals it lists is a key they share.
-struct NodeCell
+/// Links the goal cells of a list to its node cells, which it returns. While a list is built, Cell::node of a node cell
+/// and of the goal cells whose literals it lists is a key they share; it becomes the index of the node cell and what the
+/// cell's count adds to the nodes (detail::NodeLink). `cells` are sorted by relation, so the cells of a key are the
+/// plain, the satisfied and the unsatisfied relation of one predicate, sign and level, side by side. The node cells of
+/// the goal precede those of the subgoal levels, each in the order of the relations; a node cell without a goal cell has
+/// no literal in this list and is left out.
+std::vector<Cell> link_nodes(std::vector<Cell>& cells, const std::vector<Cell>& nodes)
 {
-    std::string name;
-    Cell cell;
-};
-
-/// The node cells of a list with the relation cells `cells`, whose Cell::node it makes from the shared keys: the nodes
-/// of the goal, then those of the subgoal levels, each in the order of their names.
-std::vector<Cell> link_nodes(std::vector<Cell>& cells, std::vector<NodeCell> nodes)
-{
-    std::ranges::sort(nodes, {}, [](const NodeCell& n)
-                      { return std::pair<bool, std::string_view>(detail::goal_op_level(n.cell.op) != 0, n.name); });
-    std::map<u32, u32> index;
+    struct Run
+    {
+        std::array<Cell*, 3> cells{};  // plain, satisfied, unsatisfied
+        Cell* last = nullptr;
+    };
+    std::map<u32, Run> runs;
+    for (Cell& cell : cells)
+    {
+        if (!detail::carries_goal_node(cell))
+            continue;
+        Run& run = runs[cell.node];
+        const detail::GoalMode mode = detail::goal_op_mode(cell.op);
+        run.cells[mode == detail::GoalMode::Satisfied ? 1 : mode == detail::GoalMode::Unsatisfied ? 2 : 0] = &cell;
+        run.last = &cell;
+    }
+    std::vector<std::pair<Run, const Cell*>> order;
+    for (const Cell& node : nodes)
+        if (const auto run = runs.find(node.node); run != runs.end())
+            order.emplace_back(run->second, &node);
+    if (order.size() != runs.size())
+        throw std::logic_error("mymyr: encoding: a goal relation has no node cell");
+    std::ranges::sort(order, {}, [](const auto& entry)
+                      { return std::pair(detail::goal_op_level(entry.second->op) != 0, entry.first.last); });
     std::vector<Cell> out;
-    for (NodeCell& node : nodes)
+    for (const auto& [run, node] : order)
     {
         const u32 at = static_cast<u32>(out.size()) + 1u;
-        index.emplace(node.cell.node, at);
-        node.cell.node = at;
-        out.push_back(node.cell);
+        if (at > detail::k_node_index)
+            throw std::invalid_argument("mymyr: encoding: too many goal relations for goal nodes");
+        const auto& [plain, satisfied, unsatisfied] = run.cells;
+        for (Cell* cell : run.cells)
+            if (cell)
+                cell->node = at;
+        // the plain cell lists every node; without it the two others list each node once
+        for (Cell* cell : {plain, plain ? nullptr : satisfied, plain ? nullptr : unsatisfied})
+            if (cell)
+                cell->node |= detail::k_node_counts;
+        // the targets: those of a truth come from its own cell, or from the plain cell less the other truth's
+        const bool holding = detail::node_group(node->relation, true) != detail::k_no_code;
+        const bool failing = detail::node_group(node->relation, false) != detail::k_no_code;
+        if (plain && holding && failing)
+            plain->node |= detail::k_node_targets;
+        else if (plain && holding != failing)
+        {
+            Cell* const own = holding ? satisfied : unsatisfied;
+            Cell* const other = holding ? unsatisfied : satisfied;
+            if (own)
+                own->node |= detail::k_node_targets;
+            else if (other)
+            {
+                plain->node |= detail::k_node_targets;
+                other->node |= detail::k_node_targets_less;
+            }
+            else
+                plain->node |= holding ? detail::k_node_targets_satisfied : detail::k_node_targets_unsatisfied;
+        }
+        else if (!plain)
+        {
+            if (holding && satisfied)
+                satisfied->node |= detail::k_node_targets;
+            if (failing && unsatisfied)
+                unsatisfied->node |= detail::k_node_targets;
+        }
+        run.last->node |= detail::k_node_last;
+        out.push_back(*node);
+        out.back().node = at;
     }
-    for (Cell& cell : cells)
-        if (detail::is_goal_op(cell.op) && detail::carries_goal_node(cell))
-            cell.node = index.at(cell.node);
     return out;
 }
 
@@ -829,11 +874,11 @@ InstanceRows build_instance(const rl::TaskTable& table, u32 index, const std::ve
         cell.logical_arity = static_cast<u16>(table.predicate_arities()[tp]);
         cell.node = node_key(level, tp, sign);
         cell.c = tp;
-        return NodeCell{goal_relation_name(goal_nodes.predicates[tp], sign == 1, level), cell};
+        return cell;
     };
     // The node cells of the lists: of the instance's goal, of a row's goal, of the subgoal levels, and of the
     // predicates without slots in a row's goal and in the subgoal levels.
-    std::vector<NodeCell> own_nodes, row_nodes, layer_nodes, fixed_goal_nodes, fixed_level_nodes;
+    std::vector<Cell> own_nodes, row_nodes, layer_nodes, fixed_goal_nodes, fixed_level_nodes;
     std::vector<Cell> fixed_goal;  // the goal cells of the predicates without slots, for the fixed lists of row goals
     for (u32 ip = 0; ip < predicates; ++ip)
     {
@@ -871,17 +916,17 @@ InstanceRows build_instance(const rl::TaskTable& table, u32 index, const std::ve
             }
             if (!any || !goal_nodes.at(0).listed)
                 continue;
-            NodeCell nodes = node_cell(0, tp, sign, derived, a, b);
+            Cell nodes = node_cell(0, tp, sign, derived, a, b);
             (a != b ? row_nodes : fixed_goal_nodes).push_back(nodes);
             if (a != b)
             {
                 if (derived && goal_nodes.at(0).classified())
                     out.needs |= k_needs_row_goal;
-                narrow_to_set_bits(masks[derived ? 1 : 0][sign], nodes.cell.a, nodes.cell.b);
+                narrow_to_set_bits(masks[derived ? 1 : 0][sign], nodes.a, nodes.b);
             }
-            std::tie(nodes.cell.c, nodes.cell.d) = run == constant_runs.end() ? std::pair{0u, 0u} : run->second;
-            if (nodes.cell.a != nodes.cell.b || nodes.cell.c != nodes.cell.d)
-                own_nodes.push_back(std::move(nodes));
+            std::tie(nodes.c, nodes.d) = run == constant_runs.end() ? std::pair{0u, 0u} : run->second;
+            if (nodes.a != nodes.b || nodes.c != nodes.d)
+                own_nodes.push_back(nodes);
         }
     }
     build_numeric_cells(task, schema, max_arity, out.numeric_cells, out.numeric_args);
@@ -979,8 +1024,8 @@ InstanceRows build_instance(const rl::TaskTable& table, u32 index, const std::ve
         {
             const bool with_fixed = k >= 16, row_goals = k % 2 == 1;
             const bool subgoals = ((k < 4 ? 0 : with_fixed ? (k - 16) / 4 : (k - 4) / 4 + 1) & 1u) != 0;
-            std::vector<NodeCell> nodes = row_goals ? row_nodes : own_nodes;
-            const auto append = [&nodes](const std::vector<NodeCell>& more)
+            std::vector<Cell> nodes = row_goals ? row_nodes : own_nodes;
+            const auto append = [&nodes](const std::vector<Cell>& more)
             { nodes.insert(nodes.end(), more.begin(), more.end()); };
             if (subgoals)
                 append(layer_nodes);
@@ -988,7 +1033,7 @@ InstanceRows build_instance(const rl::TaskTable& table, u32 index, const std::ve
                 append(fixed_goal_nodes);
             if (with_fixed && subgoals)
                 append(fixed_level_nodes);
-            out.nodes[k] = link_nodes(*lists[k], std::move(nodes));
+            out.nodes[k] = link_nodes(*lists[k], nodes);
         }
     }
     append_slot_rows(out.slot_args, atom_pred, atom_padded, fluent_width, arity, max_arity);
@@ -1389,7 +1434,7 @@ std::shared_ptr<const EncodingContext> EncodingContext::build(rl::TaskTablePtr t
                 virtual_relation[static_cast<u32>(rank)] = static_cast<u32>(own->virtual_key(id));
         }
     }
-    const GoalNodeCells goal_nodes = describe_goal_nodes(*own, DomainSignature::of(*table));
+    const GoalNodeCells goal_nodes = describe_goal_nodes(*own);
     std::vector<InstanceRows> instances;
     instances.reserve(table->size());
     for (u32 i = 0; i < table->size(); ++i)
