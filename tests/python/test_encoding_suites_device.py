@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from mymyr import encoding, rl
-from conftest import cuda_graph, no_host_waits, text_task
+from conftest import cuda_graph, no_host_waits, split_task, text_task
 from test_encoding_device_actions import gpu, tensor, toggle_tasks
 from test_encoding_suites import constant_mask_inputs, definition_inputs, literal_mask_inputs, suite_definition
 from test_rl_table import sets  # noqa: F401
@@ -291,7 +291,7 @@ def test_device_suite_keeps_the_constant_literals_of_mask_objects(shared, capaci
 
 
 def test_split_schema_action_expansion_fits_exact_entity_capacities():
-    from test_encoding_device_actions import split_task, caps
+    from test_encoding_device_actions import caps
     device = gpu()
     suite = rl.TaskSuite([rl.as_table(split_task())])
     encoder = encoding.SuiteEncoder(suite, target_sources=("action",))

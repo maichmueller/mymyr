@@ -10,8 +10,7 @@ import pytest
 
 import mymyr
 from mymyr import datasets, encoding, rl
-from conftest import ROOT, cuda_graph, text_task, walk
-from test_encoding_device_actions import split_task
+from conftest import ROOT, cuda_graph, split_task, text_task, walk
 from test_encoding_layers import same
 
 TASKS = ["gripper", "childsnack", "hiking", "split", "blocks", "logistics"]

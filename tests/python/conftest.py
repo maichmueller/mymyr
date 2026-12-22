@@ -49,6 +49,20 @@ def blocks():
     return mymyr.Task.from_pddl(BLOCKS / "domain.pddl", BLOCKS / "probBLOCKS-8-0.pddl")
 
 
+def split_task():
+    """A task with a disjunctive precondition: two schemas of one relation with common bindings."""
+    import mymyr
+
+    if not hasattr(mymyr, "Domain"):
+        pytest.skip("built without the PDDL front end")
+    domain = mymyr.Domain.from_string("""(define (domain split) (:requirements :strips :typing :disjunctive-preconditions)
+      (:types item) (:predicates (p ?x - item) (q ?x - item) (done ?x - item) (flag))
+      (:action go :parameters (?x - item) :precondition (or (p ?x) (q ?x)) :effect (done ?x))
+      (:action toggle :parameters () :precondition (and) :effect (flag)))""")
+    return mymyr.Task(domain.instantiate_string("""(define (problem p) (:domain split) (:objects a b c - item)
+      (:init (p a) (q a) (p b) (q c)) (:goal (done a)))"""))
+
+
 def walk(task, steps=20, seed=0, walks=2):
     """States of seeded random walks (the initial state first)."""
     import random

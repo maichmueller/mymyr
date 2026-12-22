@@ -8,7 +8,7 @@ import pytest
 
 import mymyr
 from mymyr import encoding, rl
-from conftest import cuda_graph, no_host_waits, text_task, walk
+from conftest import cuda_graph, no_host_waits, split_task, text_task, walk
 from test_rl_table import sets  # noqa: F401
 
 torch = pytest.importorskip("torch")
@@ -74,17 +74,6 @@ def test_expansion_action_entities_targets_and_capacity_match_host(layout, index
     np.testing.assert_array_equal(actual.entity_ref[chosen].cpu().numpy(),
                                   encoding.action_indices(expected, encoding.action_entities(expected)))
     same(expected, encoder.encode(words, actions=actions, capacities=caps(expected)))
-
-
-def split_task():
-    if not hasattr(mymyr, "Domain"):
-        pytest.skip("built without the PDDL front end")
-    domain = mymyr.Domain.from_string("""(define (domain split) (:requirements :strips :typing :disjunctive-preconditions)
-      (:types item) (:predicates (p ?x - item) (q ?x - item) (done ?x - item) (flag))
-      (:action go :parameters (?x - item) :precondition (or (p ?x) (q ?x)) :effect (done ?x))
-      (:action toggle :parameters () :precondition (and) :effect (flag)))""")
-    return mymyr.Task(domain.instantiate_string("""(define (problem p) (:domain split) (:objects a b c - item)
-      (:init (p a) (q a) (p b) (q c)) (:goal (done a)))"""))
 
 
 @pytest.mark.parametrize("layout", ["graph", "relation"])

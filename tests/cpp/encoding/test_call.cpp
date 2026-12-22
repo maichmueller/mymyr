@@ -461,7 +461,9 @@ void expect_zero_arrays(const HostCall& call, const std::vector<std::vector<std:
     {
         const std::string& name = call.signature().results[i].name;
         if (name != "sizes")
+        {
             EXPECT_TRUE(std::ranges::all_of(got[i], [](std::byte b) { return b == std::byte{0}; })) << name;
+        }
     }
 }
 }  // namespace
