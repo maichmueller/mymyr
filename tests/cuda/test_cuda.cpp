@@ -14,10 +14,12 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdlib>
 #include <exception>
 #include <fstream>
@@ -273,6 +275,48 @@ TEST(CudaRuntime, ContextPoolAndBuffers)
     ctx->managed_memory().deallocate(m, 4096, 64);
     ctx->trim(0);
     EXPECT_EQ(ctx->usage().reserved, 0u);
+}
+
+// Buffers freed on a stream the context does not own, whose work is still running when the context ends: the pool
+// serves a later context once the stream passed the frees, and the stream stays usable.
+TEST(CudaRuntime, ContextsEndWhileFreesArePendingOnOtherStreams)
+{
+    SKIP_WITHOUT_GPU();
+    const u64 limit = (u64{64} << 20) + 4096;  // no other test's context has this limit, so the pools are this test's own
+    std::vector<cudaMemPool_t> pools;
+    cuda::Stream other;
+    for (cudaStream_t s : {cudaStreamLegacy, static_cast<cudaStream_t>(other)})
+        for (int round = 0; round < 8; ++round)
+        {
+            auto ctx = cuda::DeviceContext::create(0, {.max_bytes = limit});
+            const auto usage = ctx->usage();
+            EXPECT_EQ(usage.reserved, 0u);
+            EXPECT_EQ(usage.used, 0u);
+            EXPECT_EQ(usage.reserved_high, 0u);
+            EXPECT_EQ(usage.used_high, 0u);
+            const cudaMemPool_t pool = ctx->pool();
+            if (std::find(pools.begin(), pools.end(), pool) == pools.end())
+                pools.push_back(pool);
+            {
+                cuda::DeviceBuffer a(ctx, u64{1} << 20, s);
+                cuda::check(k::launch_iota(static_cast<u64*>(a.data()), 1024, round, s), "iota");
+                cuda::check(cudaLaunchHostFunc(s, [](void*) { std::this_thread::sleep_for(std::chrono::milliseconds(20)); },
+                                               nullptr), "cudaLaunchHostFunc");
+            }
+            EXPECT_EQ(cudaStreamQuery(s), cudaErrorNotReady);
+            ctx.reset();  // the free is pending
+            if (round % 2)
+                cuda::check(cudaStreamSynchronize(s), "cudaStreamSynchronize");
+            // host blocks of the sizes that a driver frees: they must not show up in what the stream refers to
+            std::vector<std::unique_ptr<std::byte[]>> churn;
+            for (usize i = 0; i < 512; ++i)
+                churn.push_back(std::make_unique<std::byte[]>(16 * (1 + i % 32)));
+            if (round % 2)
+                cuda::check(cudaStreamSynchronize(s), "cudaStreamSynchronize");
+        }
+    cuda::check(cudaStreamSynchronize(cudaStreamLegacy), "cudaStreamSynchronize");
+    cuda::check(cudaStreamSynchronize(other), "cudaStreamSynchronize");
+    EXPECT_LE(pools.size(), 4u);  // reused, not created for every context
 }
 
 // Provokes cudaErrorMemoryAllocation on purpose: compute-sanitizer reports it as an API error, so the memcheck

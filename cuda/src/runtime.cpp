@@ -244,6 +244,65 @@ private:
 
 // ------------------------------------------------------------------------------------------------ context
 
+namespace
+{
+/// The memory pools of the contexts that ended, for the next contexts with the same device and limit. No pool is
+/// destroyed: the last buffers of a context may be freed on a caller's stream that has not reached the frees yet, and
+/// a driver may keep a reference from that stream to a pool whose destruction it had to defer (a later wait on the
+/// stream then reads freed host memory). An ended context's pool holds no memory once those streams passed the frees.
+class PoolCache
+{
+public:
+    /// Never destroyed: contexts end as late as the exit of the process.
+    static PoolCache& instance()
+    {
+        static PoolCache* const cache = new PoolCache;
+        return *cache;
+    }
+
+    /// A pool of `device` with the limit `max_bytes` that holds no memory; nullptr without one.
+    [[nodiscard]] cudaMemPool_t take(int device, u64 max_bytes)
+    {
+        std::lock_guard lock(m_mutex);
+        for (auto it = m_pools.begin(); it != m_pools.end(); ++it)
+        {
+            if (it->device != device || it->max_bytes != max_bytes)
+                continue;
+            std::uint64_t reserved = 1;
+            (void)cudaMemPoolTrimTo(it->pool, 0);
+            if (cudaMemPoolGetAttribute(it->pool, cudaMemPoolAttrReservedMemCurrent, &reserved) != cudaSuccess)
+                (void)cudaGetLastError();
+            else if (reserved == 0)
+            {
+                const cudaMemPool_t pool = it->pool;
+                m_pools.erase(it);
+                return pool;
+            }
+        }
+        return nullptr;
+    }
+
+    void put(int device, u64 max_bytes, cudaMemPool_t pool)
+    {
+        std::uint64_t none = 0;  // the memory of the pending frees goes back at the next synchronization
+        (void)cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &none);
+        (void)cudaMemPoolTrimTo(pool, 0);
+        std::lock_guard lock(m_mutex);
+        m_pools.push_back({device, max_bytes, pool});
+    }
+
+private:
+    struct Entry
+    {
+        int device;
+        u64 max_bytes;
+        cudaMemPool_t pool;
+    };
+    std::mutex m_mutex;
+    std::vector<Entry> m_pools;
+};
+}  // namespace
+
 std::shared_ptr<DeviceContext> DeviceContext::create(int device, const ContextOptions& options)
 {
     return std::make_shared<DeviceContext>(Private{}, device, options);
@@ -264,13 +323,23 @@ DeviceContext::DeviceContext(Private, int device, const ContextOptions& options)
     check(cudaDeviceGetAttribute(&pools, cudaDevAttrMemoryPoolsSupported, device), "cudaDeviceGetAttribute");
     if (!pools)
         throw CudaError(cudaErrorNotSupported, "device " + std::to_string(device) + " has no stream-ordered memory pools");
-    cudaMemPoolProps props{};
-    props.allocType = cudaMemAllocationTypePinned;
-    props.handleTypes = cudaMemHandleTypeNone;
-    props.location.type = cudaMemLocationTypeDevice;
-    props.location.id = device;
-    props.maxSize = options.max_bytes;
-    check(cudaMemPoolCreate(&m_pool, &props), "cudaMemPoolCreate");
+    m_pool = PoolCache::instance().take(device, options.max_bytes);
+    if (m_pool)
+    {
+        std::uint64_t zero = 0;  // usage() counts this context's buffers only
+        check(cudaMemPoolSetAttribute(m_pool, cudaMemPoolAttrReservedMemHigh, &zero), "cudaMemPoolSetAttribute");
+        check(cudaMemPoolSetAttribute(m_pool, cudaMemPoolAttrUsedMemHigh, &zero), "cudaMemPoolSetAttribute");
+    }
+    else
+    {
+        cudaMemPoolProps props{};
+        props.allocType = cudaMemAllocationTypePinned;
+        props.handleTypes = cudaMemHandleTypeNone;
+        props.location.type = cudaMemLocationTypeDevice;
+        props.location.id = device;
+        props.maxSize = options.max_bytes;
+        check(cudaMemPoolCreate(&m_pool, &props), "cudaMemPoolCreate");
+    }
     std::uint64_t threshold = options.release_threshold;
     check(cudaMemPoolSetAttribute(m_pool, cudaMemPoolAttrReleaseThreshold, &threshold), "cudaMemPoolSetAttribute");
     check(cudaStreamCreateWithFlags(&m_stream, cudaStreamNonBlocking), "cudaStreamCreate");
@@ -297,7 +366,7 @@ DeviceContext::~DeviceContext()
             (void)cudaStreamDestroy(m_copy);
         }
         if (m_pool)
-            (void)cudaMemPoolDestroy(m_pool);  // released once outstanding frees complete
+            PoolCache::instance().put(m_device, m_options.max_bytes, m_pool);  // frees may be pending on other streams
     }
     catch (...)
     {

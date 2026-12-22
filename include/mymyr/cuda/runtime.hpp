@@ -2,7 +2,8 @@
 // The CUDA backend's runtime layer:
 //   - DeviceContext: a user-owned device context: the device ordinal, its own stream-ordered
 //     memory pool (cudaMemPoolCreate, not the device's default pool), a compute stream and a copy stream. Everything
-//     that allocates device memory holds a shared_ptr to its context, so the pool outlives every buffer;
+//     that allocates device memory holds a shared_ptr to its context, so the pool outlives every buffer. The pool of
+//     an ended context gives its memory back and serves a later context;
 //   - memory resources over the context (core/memory.hpp's MemoryResource: Device, Pinned, Managed);
 //   - DeviceBuffer: RAII stream-ordered device memory (cudaMallocFromPoolAsync / cudaFreeAsync) that may be read on
 //     other streams: record_stream(s) makes the free wait for the work enqueued on s (torch's record_stream rule);
