@@ -1,6 +1,7 @@
 #include "mymyr/encoding/call.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -312,7 +313,38 @@ EncodeInput row_input(const EncodeInput& in, const SpecProgram* program, u64 g, 
     r.inputs = in.num_inputs ? inputs.data() : nullptr;
     return r;
 }
+
+/// The expansion rows of graph g of `x` as those of a batch of one state (`offsets` holds its offsets), or false if the
+/// offsets give g no slice of the rows or a row of the slice belongs to another state.
+bool row_actions(const rl::Expansion& x, u64 g, rl::Expansion& row, std::array<i32, 2>& offsets)
+{
+    const i32 first = x.offsets[g], last = x.offsets[g + 1];
+    if (first < 0 || last < first || static_cast<u64>(last) > x.capacity)
+        return false;
+    if (x.parent)
+        for (i32 i = first; i < last; ++i)
+            if (static_cast<i64>(x.parent[i]) != static_cast<i64>(g))
+                return false;
+    offsets = {0, last - first};
+    row = {};
+    row.capacity = static_cast<u64>(last - first);
+    row.label_width = x.label_width;
+    row.offsets = offsets.data();
+    row.schema = x.schema + first;
+    row.binding = x.binding + static_cast<u64>(first) * x.label_width;
+    row.index = x.index ? x.index + first : nullptr;
+    return true;
+}
 }  // namespace
+
+u32 refused_actions(const i32* offsets, const i32* status) noexcept
+{
+    const u32 bits = status ? static_cast<u32>(*status) : 0u;
+    u32 flags = bits & 1u ? k_overflow_capacity : 0u;
+    if ((bits & 2u) || (!flags && (bits || offsets[0] != 0)))
+        flags |= k_overflow_input;
+    return flags;
+}
 
 FlatSizes invalid_batch_sizes(const FlatEncoder& encoder, const EncodeInput& in, const BatchShape& capacities,
                               std::span<const u64> collection_capacities, ThreadPool& pool, EncodeScratch& scratch,
@@ -324,9 +356,17 @@ FlatSizes invalid_batch_sizes(const FlatEncoder& encoder, const EncodeInput& in,
     std::vector<u64> collections(collection_capacities.size(), 0);
     std::vector<InputArrays> inputs;
     std::vector<std::vector<const i32*>> fields;
+    rl::Expansion actions;
+    std::array<i32, 2> offsets{};
     for (u64 g = 0; g < in.states.rows; ++g)
     {
-        const EncodeInput row = row_input(in, program, g, inputs, fields);
+        EncodeInput row = row_input(in, program, g, inputs, fields);
+        if (in.actions)
+        {
+            if (!row_actions(*in.actions, g, actions, offsets))
+                continue;
+            row.actions = &actions;
+        }
         ExtraSizes e;
         FlatSizes s;
         try
@@ -369,12 +409,7 @@ HostCall::HostCall(std::shared_ptr<const FlatEncoder> encoder, CallSignature sig
     m_graphs = extents.graphs();
     m_results = extents.results();
     for (usize i = 0; i < m_signature.operands.size(); ++i)
-    {
-        const OperandRole role = m_signature.operands[i].role;
-        if (role >= OperandRole::ActionOffsets && role <= OperandRole::ActionStatus)
-            invalid("the host call does not take expansion rows: encode them with FlatRelationEncoder.encode");
         m_logical.push_back(extents.logical(i));
-    }
     const rl::TaskTable& table = m_encoder->table();
     for (usize i = 0; i < m_signature.operands.size(); ++i)
     {
@@ -388,6 +423,11 @@ HostCall::HostCall(std::shared_ptr<const FlatEncoder> encoder, CallSignature sig
         if (role == OperandRole::HistoryActionBinding && e[2] < table.label_width())
             invalid("the history actions have bindings of " + std::to_string(e[2]) +
                     " columns, below the table's largest action arity " + std::to_string(table.label_width()));
+        if (role == OperandRole::ActionBinding && e[1] > std::numeric_limits<u32>::max())
+            invalid("the bindings of the expansion rows are wider than 32 bits count");
+        if (role == OperandRole::ActionBinding && e[1] < table.label_width())
+            invalid("the expansion rows have bindings of " + std::to_string(e[1]) +
+                    " objects, fewer than the table's label width " + std::to_string(table.label_width()));
     }
 }
 
@@ -408,6 +448,8 @@ void HostCall::encode(std::span<const void* const> operands, std::span<void* con
 
     // the operands, by their roles
     EncodeInput in;
+    rl::Expansion actions;
+    const i32* action_status = nullptr;
     std::vector<InputArrays> inputs(num_inputs);
     std::vector<std::vector<const i32*>> input_fields(num_inputs);
     for (usize k = 0; k < num_inputs; ++k)
@@ -490,6 +532,22 @@ void HostCall::encode(std::span<const void* const> operands, std::span<void* con
             in.history.masks.layers = static_cast<u32>(e[1]);
             in.history.action_width = static_cast<u32>(e[2]);
             break;
+        // the expansion rows: read, never written; arrays without entries may be null, which means absent to the encoder
+        case R::ActionOffsets:
+            actions.offsets = const_cast<i32*>(ints);
+            in.actions = &actions;
+            break;
+        case R::ActionSchema:
+            actions.capacity = e[0];
+            actions.schema = p ? const_cast<i32*>(ints) : reinterpret_cast<i32*>(g_empty);
+            break;
+        case R::ActionBinding:
+            actions.label_width = static_cast<u32>(e[1]);
+            actions.binding = p ? const_cast<i32*>(ints) : reinterpret_cast<i32*>(g_empty);
+            break;
+        case R::ActionParent: actions.parent = const_cast<i32*>(ints); break;
+        case R::ActionIndex: actions.index = const_cast<i32*>(ints); break;
+        case R::ActionStatus: action_status = ints; break;
         case R::InputWords:
         {
             InputArrays& arrays = inputs[a.input];
@@ -624,7 +682,13 @@ void HostCall::encode(std::span<const void* const> operands, std::span<void* con
     FlatSizes sizes;
     ExtraSizes extra;
     extra.collections.assign(num_collections, 0);
-    if (graphs == 0)
+    bool refused = false;
+    if (in.actions)
+    {
+        sizes.overflow = refused_actions(actions.offsets, action_status);
+        refused = sizes.overflow != 0;
+    }
+    if (graphs == 0 || refused)
         zero_all();
     else
     {

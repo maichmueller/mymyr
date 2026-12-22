@@ -22,6 +22,8 @@
 // and are zero past its sizes; a batch past a capacity, past its index type or with an invalid row writes only its size
 // words, every other result being zero. An invalid row counts as an empty graph in the size words, which hold the sizes
 // of the batch's valid rows with the status bit 4 (and bit 1 or 2 when those sizes exceed a capacity or the index type).
+// Expansion rows with a status word that is not 0 are not encoded: every array and size is zero, with the status bit 1
+// for an expansion that overflowed its capacity (word bit 0) and 4 for one with an invalid row (word bit 1).
 // With live rows only the first live_graphs(live, G) rows are graphs (the count clamped to [0, G]: a negative count gives
 // none), and the per-graph and per-cell arrays are zero past them.
 //
@@ -135,6 +137,11 @@ private:
     std::vector<std::vector<u64>> m_results;
     std::vector<std::vector<u64>> m_logical;  // per passed operand: its logical extents
 };
+
+/// The overflow flags of a batch whose expansion rows have no graph to encode (0: they do): k_overflow_capacity for an
+/// expansion whose status word (null: 0) says that it overflowed (bit 0), k_overflow_input for one with an invalid row
+/// (bit 1) or whose rows do not start at offset 0.
+[[nodiscard]] u32 refused_actions(const i32* offsets, const i32* status) noexcept;
 
 /// The size words of a batch with an invalid row (`in`, G rows): the sizes of its valid rows, each invalid row an empty
 /// graph, with k_overflow_input and the capacity and index flags of those sizes against `capacities` and
