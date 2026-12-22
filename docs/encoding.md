@@ -102,9 +102,9 @@ raises `ValueError` naming the allowed ones, an option a class does not take `Ty
   `parent_relation`, `sibling_relation`, `cousin_relation` or a `root_policy` other than `include` without a horizon
   mode; a horizon mode over a domain with fluent numeric functions, whatever `include_numeric` says;
 - `statics='shared'` together with a horizon mode or with the `'simple'` output; no `outputs`; `constant_labels`
-  without the `'simple'` output, or for a table whose instances have no common constants; the `'simple'` output with
-  `predicate_virtual_nodes` or `entity_arrays='auto'`; and, without the `'relations'` output, a `layout` other than
-  `'graph'` or `emit_counts=False`.
+  without the `'simple'` output, with a definition (`spec=`), or for a table whose instances have no common constants;
+  the `'simple'` output with `predicate_virtual_nodes` or `entity_arrays='auto'`; and, without the `'relations'` output,
+  a `layout` other than `'graph'` or `emit_counts=False`.
 
 An encoder has the properties of its schema (`schema`, `options`, `relation_names`, `relation_id(name)`,
 `relation_lanes`, ...), its `table` and the `table_fingerprint` of that table.
@@ -1120,8 +1120,8 @@ node_offsets[g]` is the graph's entities plus its tuples. The label of an entity
 8; role 1 is unused without `predicate_virtual_nodes`, which Simple refuses); the label of a tuple's node is
 `9 + the relation id`. With `constant_labels=True` an object that is a constant of the domain has the label `9 + R + c`
 instead of 0, `c` the constant's index in the domain's constant list (`schema.constants`, `schema.simple_constants` of
-them), so that the label means the same object in every problem of the domain. `schema.simple_label_names` lists the role names, then the
-relation names, then the constant names; its length is the vocabulary size of `node_label`.
+them), so that the label means the same object in every problem of the domain. `schema.simple_label_names` lists the
+role names, then the relation names, then the constant names; its length is the vocabulary size of `node_label`.
 
 **Edges.** For every tuple `t` (its node `a`) and every position `k` of its relation (the encoded arity, so a nullary
 atom has one position, its auxiliary entity, and none with `nullary='arity0'`, where its node has no edges), the entity
@@ -1159,10 +1159,12 @@ graph keeps the entity arrays) and `statics='shared'` (the graph holds the stati
 the batch has no relation arrays for them to shape. `constant_labels` needs the `'simple'` output and the constants of
 the domain, the same names in the same order in every instance of the table: `schema.constants` lists them, and is
 `None` when the instances have no common constants (`schema.constants_fault` says why). A task text without a section of
-the constants ([the text format](parsing-and-tasks.md#the-text-format)) does not record them, and domain files that agree
-in their predicates and actions can still declare different constants; a table with such tasks raises `ValueError` with `constant_labels=True`, naming the instance and the
-difference (a PDDL domain without constants has none to label). `entity_names` and `describe` read the
-relation arrays and raise `ValueError` for a Simple-only batch, and `hgraph` views relation arrays.
+the constants ([the text format](parsing-and-tasks.md#the-text-format)) does not record them, and domain files that
+agree in their predicates and actions can still declare different constants; a table with such tasks raises `ValueError`
+with `constant_labels=True`, naming the instance and the difference (a PDDL domain without constants has none to label).
+A [definition](#relation-definitions) has no Simple graph and refuses `constant_labels`: a relation of its own can say
+which objects are constants. `entity_names` and `describe` read the relation arrays and raise `ValueError` for a
+Simple-only batch, and `hgraph` views relation arrays.
 
 Rows in CUDA memory give the same Simple arrays ([Encoding on the device](#encoding-on-the-device)), for both index
 types, in exact and capacity calls, the torch op, device row streams and collation; the fill kernels write the Simple
@@ -1686,7 +1688,7 @@ assert encoding.EncodingSpec.from_dict(record).fingerprint == definition.fingerp
 | | Supported | Refused when the encoder is built |
 |---|---|---|
 | Tables | a `Task` or `TaskTable` of one domain; `SuiteEncoder(suite, spec=definition)` binds it to every domain of a suite | |
-| Outputs | the relation arrays and the collections, both layouts, int32 and int64 indices, with or without counts and entity arrays | the Simple graph and the HGraph view (`outputs=('relations',)` only), shared statics (`statics='repeat'` only) |
+| Outputs | the relation arrays and the collections, both layouts, int32 and int64 indices, with or without counts and entity arrays | the Simple graph with its `constant_labels` and the HGraph view (`outputs=('relations',)` only), shared statics (`statics='repeat'` only) |
 | Options | the physical options of the encoder | the logical options beside `spec=`: a preset goes into the definition (`EncodingSpec.preset(...)`) |
 | Encoders | `FlatRelationEncoder`, `SuiteEncoder` | horizons, transitions and the Simple encoder (they take no definition) |
 | Backends | the CPU encoder; on CUDA exact, capacity and captured calls, streams and collation; the torch op `mymyr::encode_flat_v2`; the JAX target `mymyr_encode_flat_v2` | expansion rows through JAX; on CUDA a definition with more than 64 input and collection arrays |

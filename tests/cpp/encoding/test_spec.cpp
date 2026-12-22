@@ -510,6 +510,9 @@ TEST(EncodingSchema, ACustomDefinitionThatDoesNotBindIsRefused)
     PhysicalOptions shared;
     shared.statics = Statics::Shared;
     expect_refused([&] { (void)bind(over("on", 2), shared); }, "repeats the static tuples");
+    PhysicalOptions labelled;
+    labelled.constant_labels = true;
+    expect_refused([&] { (void)bind(over("on", 2), labelled); }, "has no constant_labels");
 
     // a handle of another definition finds nothing in the schema, also one with the same node index
     const Example e = worked_example();

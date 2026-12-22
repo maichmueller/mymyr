@@ -1050,6 +1050,9 @@ std::shared_ptr<const EncodingSchema> SchemaBuilder::bind(const DomainSignature&
         invalid("a custom schema stores the relation arrays only: outputs=('relations',)");
     if (physical.statics == Statics::Shared)
         invalid("a custom schema repeats the static tuples in every graph: statics='repeat'");
+    if (physical.constant_labels)
+        invalid("a custom schema has no constant_labels, which are node labels of the Simple graph: declare a relation "
+                "that holds the constant");
     schema->m_options = with_physical(program->preset ? normalized(*program->preset) : no_preset_options(), physical);
     const FlatOptions& o = schema->m_options;
     if (o.horizon.mode != HorizonMode::None)
