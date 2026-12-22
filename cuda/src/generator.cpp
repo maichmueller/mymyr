@@ -3,6 +3,7 @@
 #include "mymyr/cuda/generator.hpp"
 #include "mymyr/cuda/waits.hpp"
 #include "axiom_reads.hpp"
+#include "expand_axioms.hpp"
 #include "table_launch.hpp"
 #include "mymyr/cuda/numeric_kernels.hpp"
 
@@ -1161,9 +1162,7 @@ void ChunkGenerator::derived_rows(const u64* rows, u64 stride, u32 words, u64 n,
         auto* views = static_cast<u64*>(m_goal_views.ensure(m_ctx, c * m_view_words * sizeof(u64), m_s));
         u64* der = nullptr;
         const u32 dw = views_and_axioms(p, views, m_goal_derived, &der);
-        check(cudaMemcpy2DAsync(out + b * out_words, out_words * sizeof(u64), der, dw * sizeof(u64), std::min<u64>(dw, out_words) * sizeof(u64), c,
-                                cudaMemcpyDeviceToDevice, m_s),
-              "cudaMemcpy2DAsync");
+        check(detail::launch_derived_rows(der, dw, c, out + b * out_words, out_words, m_s), "launch_derived_rows");
     }
 }
 
