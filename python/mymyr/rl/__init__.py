@@ -129,6 +129,7 @@ flashbax buffers. :mod:`mymyr.rl.gym` (needs gymnasium) has Gymnasium environmen
 """
 
 import sys
+from collections.abc import Callable
 from typing import Any, Optional, Union
 
 import numpy as np
@@ -156,6 +157,8 @@ from mymyr._core._rl import (
     random_walks,
     successor_bounds,
 )
+from mymyr._tables import device_tables
+from mymyr._waits import host_input, on_device, to_numpy, wait_scope
 from mymyr.rl._inputs import (
     Attachment,
     ExternalInput,
@@ -239,17 +242,19 @@ def _num_objects(table: TableLike) -> list[int]:
     raise TypeError(f"mymyr: expected a TaskSuite, a TaskTable, a Task or a TaskHandle, not {type(table).__name__}")
 
 
-def _gather(fw: str, values: Any, ids: Any, like: Any) -> Any:
-    """values[ids] in the framework of ``like`` (values: a NumPy array)."""
+def _gather(call: str, source: TableLike, values: Callable[[], np.ndarray], ids: Any) -> Any:
+    """values()[ids] in the framework and on the device of ``ids``, for ``call``; ``values()`` is an array of
+    ``source``, which a CUDA device keeps for torch."""
+    fw = _framework(ids)
     if fw == "torch":
         import torch
 
-        return torch.as_tensor(values, device=like.device)[ids.to(torch.int64)]
+        return device_tables(source, call, lambda: (values(),), ids)[0][ids.to(torch.int64)]
     if fw == "jax":
         import jax.numpy as jnp
 
-        return jnp.asarray(values)[ids]
-    return values[np.asarray(ids, dtype=np.int64)]
+        return jnp.asarray(values())[ids]
+    return values()[np.asarray(ids, dtype=np.int64)]
 
 
 def _framework(x: Any) -> str:
@@ -266,10 +271,11 @@ def object_offsets(table: TableLike, task_ids: Any) -> Any:
     """The object offsets of a batch (PyG ``ptr``): int32 [N + 1], the exclusive cumsum of the
     rows' object counts ``num_objects[task_ids]``, in the framework (and on the device) of ``task_ids``. A label's
     objects become global node ids by ``binding + object_offsets[parent]``. Pure framework code: it traces under
-    ``jax.jit`` and ``torch.compile``."""
-    counts = np.asarray(_num_objects(table), dtype=np.int32)
+    ``jax.jit`` and ``torch.compile``. On CUDA tensors only the first call on a device waits: it uploads the counts,
+    which the device keeps while ``table`` lives. Make it before a CUDA graph capture, and keep ``table`` until the last
+    replay."""
     fw = _framework(task_ids)
-    per_row = _gather(fw, counts, task_ids, task_ids)
+    per_row = _gather("rl.object_offsets", table, lambda: np.asarray(_num_objects(table), dtype=np.int32), task_ids)
     if fw == "torch":
         import torch
 
@@ -286,12 +292,15 @@ def object_offsets(table: TableLike, task_ids: Any) -> Any:
 def task_domains(table: TableLike, task_ids: Any) -> Any:
     """The domain of each row: int32 [N], ``domain_of[task_ids]`` of a suite (all 0 over a table or a Task), in the
     framework (and on the device) of ``task_ids``; for per-domain encoder weights and policy heads. Pure framework
-    code: it traces under ``jax.jit`` and ``torch.compile``."""
-    if isinstance(table, TaskSuite):
-        domains = np.asarray(table.domain_of, dtype=np.int32)
-    else:
-        domains = np.zeros(len(_num_objects(table)), dtype=np.int32)
-    return _gather(_framework(task_ids), domains, task_ids, task_ids)
+    code: it traces under ``jax.jit`` and ``torch.compile``. On CUDA tensors the first call on a device uploads the
+    table, by the rules of :func:`object_offsets`."""
+
+    def domains() -> np.ndarray:
+        if isinstance(table, TaskSuite):
+            return np.asarray(table.domain_of, dtype=np.int32)
+        return np.zeros(len(_num_objects(table)), dtype=np.int32)
+
+    return _gather("rl.task_domains", table, domains, task_ids)
 
 
 def decode(table: TableLike, rows: Any, task_ids: Optional[Any] = None) -> list:
@@ -346,22 +355,29 @@ def goal_masks(table: TableLike, task_ids: Optional[Any] = None, framework: Opti
     With ``task_ids=None``: the table's (suite's) read-only ``[I, W]`` masks (instance i's goal in row i; a Task:
     ``[1, W]``). With ``task_ids`` [N]: fresh per-env ``[N, W]`` copies (row i: the goal of instance task_ids[i]) that
     may be edited (per-env goals, e.g. relabelled ones), in the framework of ``task_ids`` unless ``framework`` names
-    one. Raises ValueError when an instance's goal has derived literals (a mask test cannot decide it)."""
-    t = table if isinstance(table, (TaskSuite, TaskTable)) else as_table(table)
-    if task_ids is None:
+    one. Raises ValueError when an instance's goal has derived literals (a mask test cannot decide it). For CUDA
+    ``task_ids`` of torch the masks are on their device, and the first call there uploads the table's, by the rules of
+    :func:`object_offsets`."""
+
+    def masks(framework: Optional[str]) -> tuple[Any, Any]:
+        t = table if isinstance(table, (TaskSuite, TaskTable)) else as_table(table)
         return t.goal_masks(framework=framework)
     fw = framework or _framework(task_ids)
-    gpos, gneg = t.goal_masks(framework=fw)
     if fw == "torch":
         import torch
 
-        ids = task_ids if isinstance(task_ids, torch.Tensor) else torch.as_tensor(np.asarray(task_ids))
+
+    if task_ids is None:
+        return masks(framework)
+        ids = task_ids if isinstance(task_ids, torch.Tensor) else torch.as_tensor(host_input("task_ids", task_ids))
         idx = ids.to(torch.int64)
-        return gpos.to(ids.device)[idx].contiguous(), gneg.to(ids.device)[idx].contiguous()
+        gpos, gneg = device_tables(table, "rl.goal_masks", lambda: masks("torch"), ids)
+        return gpos[idx].contiguous(), gneg[idx].contiguous()
+    gpos, gneg = masks(fw)
     if fw == "jax":
         import jax.numpy as jnp
 
         ids = jnp.asarray(task_ids)
         return gpos[ids], gneg[ids]
-    idx = np.asarray(task_ids, dtype=np.int64)
+    idx = to_numpy("rl.goal_masks", "the task ids, for NumPy", task_ids).astype(np.int64, copy=False)
     return gpos[idx], gneg[idx]

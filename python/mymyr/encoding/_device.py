@@ -42,7 +42,8 @@ from typing import Any, NamedTuple, Optional
 import numpy as np
 
 from mymyr._core._encoding import FlatBatch, definition_index
-from mymyr._waits import host_wait
+from mymyr._tables import device_tables
+from mymyr._waits import first_upload, host_wait, upload
 
 __all__ = ["DeviceFlatBatch"]
 
@@ -1244,12 +1245,12 @@ def _valid_labels(torch: Any, encoder: Any, actions: Any, task_ids: Any, parent:
     if task_ids is None:
         instance = torch.zeros_like(parent)
     else:
-        ids = torch.as_tensor(task_ids, device=device).to(torch.int64)
-        instance = ids[parent]
+        instance = task_ids.to(torch.int64)[parent]
         if bool(((instance < 0) | (instance >= len(table))).any()):
             return False
-    objects = torch.as_tensor(list(table.num_objects), dtype=torch.int64, device=device)[instance]
-    arity = torch.as_tensor(list(table.schema_arities), dtype=torch.int64, device=device)[schema]
+    num_objects, arities = device_tables(table, "encode", lambda: (np.asarray(table.num_objects, np.int64),
+                                                                  np.asarray(table.schema_arities, np.int64)), parent)
+    objects, arity = num_objects[instance], arities[schema]
     binding = actions.binding[:total].to(torch.int64)
     used = torch.arange(binding.shape[1], device=device) < arity[:, None]
     return not bool((used & ((binding < 0) | (binding >= objects[:, None]))).any())

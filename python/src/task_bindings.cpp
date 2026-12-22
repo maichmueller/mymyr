@@ -2546,7 +2546,7 @@ void bind_task(nb::module_& m)
     bind_task_api(task);
 
     // --- TaskHandle
-    nb::class_<PyHandle> handle(m, "TaskHandle",
+    nb::class_<PyHandle> handle(m, "TaskHandle", nb::is_weak_referenceable(),
                                 "A per-thread handle of a Task (task.local()): the Task's per-state methods, without "
                                 "sharing a Python object between threads.");
     handle.def_prop_ro("task", [](const PyHandle& h) { return Arg<PyTask>(h.task); },

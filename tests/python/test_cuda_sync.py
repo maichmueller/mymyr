@@ -4,6 +4,7 @@
 - the modes: warnings, nesting, threads, torch's own mode;
 - the paths that the documentation says do not wait run in the mode "error", without a wait, as eager calls and as
   captured replays (more of them in the test files of their features, with conftest.no_host_waits);
+- what a first use uploads is read later without a wait;
 - the sources: no blocking CUDA function outside of cuda/src/waits.cpp, no unannounced wait in mymyr's Python code
   (these run without a GPU).
 
@@ -12,11 +13,13 @@
 """
 
 import ast
+import gc
 import pathlib
 import re
 import sys
 import threading
 import warnings
+import weakref
 
 import numpy as np
 import pytest
@@ -166,7 +169,7 @@ def gpu():
 
 
 class Case:
-    """A task, a table of it and device rows of its initial state."""
+    """A task, a table of it and device rows of its initial state, and a task of another domain."""
 
     def __init__(self):
         import torch
@@ -180,6 +183,7 @@ class Case:
         self.rows = torch.as_tensor(self.host.view(np.int64)).to(self.device)
         self.ids = torch.zeros(4, dtype=torch.int32, device=self.device)
         self.states = [self.task.initial_state]
+        self.other = text_task("blocks__probBLOCKS-8-0")
 
     def jax(self, array):
         """The values of ``array`` as a JAX array on the GPU (uint32 halves for words)."""
@@ -470,6 +474,68 @@ def test_the_fast_path_does_not_wait(case):
                 env.is_goal()
                 env.encode_observation()
         env.check_errors()
+
+
+def table_reads(table, ids):
+    """name -> a call that reads tables of ``table`` at the torch ids; on a device its first use uploads them."""
+    import torch
+
+    counters = torch.zeros_like(ids)
+    sampler = rl.InstanceSampler(3, weights=[1.0, 2.0, 5.0])
+    return {
+        "rl.object_offsets": lambda: rl.object_offsets(table, ids),
+        "rl.goal_masks": lambda: torch.cat(rl.goal_masks(table, ids), 1),
+        "rl.task_domains": lambda: rl.task_domains(table, ids),
+        "InstanceSampler.sample": lambda: sampler.sample(7, ids, counters),
+    }
+
+
+def test_tables_are_uploaded_by_their_first_use(case):
+    """It is counted and not refused; the later uses read the uploaded tables, on every stream and in a capture, and
+    they are the ones of the host."""
+    import torch
+    from mymyr import cuda
+
+    suite = rl.TaskSuite([rl.TaskTable([case.task]), rl.TaskTable([case.other])])
+    ids = torch.tensor([1, 0, 1])
+    host = {name: call().numpy() for name, call in table_reads(suite, ids).items()}
+    for name, call in table_reads(suite, ids.to(case.device)).items():
+        stream = torch.cuda.Stream(case.device)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.stream(stream), pytest.raises(ValueError, match=f"^mymyr: {name}: the first call on a device"):
+            with cuda_graph(graph, stream=stream):
+                call()
+        before = cuda.sync_count()
+        with cuda.sync_debug_mode("error"):
+            expected = call()
+        assert cuda.sync_count() > before
+        np.testing.assert_array_equal(expected.cpu().numpy(), host[name])
+        graph = torch.cuda.CUDAGraph()
+        with no_host_waits():
+            again = call()
+            with torch.cuda.stream(stream):
+                on_stream = call()
+            with cuda_graph(graph, stream=stream):
+                captured = call()
+            with torch.cuda.stream(stream):
+                graph.replay()
+        stream.synchronize()
+        for result in (again, on_stream, captured):
+            assert torch.equal(result, expected), name
+
+
+def test_uploaded_tables_live_as_long_as_their_source(case):
+    import torch
+    from mymyr import _tables
+
+    table = rl.TaskTable([case.other])
+    ids = torch.zeros(2, dtype=torch.int32, device=case.device)
+    rl.object_offsets(table, ids)
+    uploaded = weakref.ref(next(iter(_tables._uploaded[table].values()))[0])
+    assert uploaded() is not None
+    del table
+    gc.collect()
+    assert uploaded() is None
 
 
 @pytest.mark.parametrize("custom", [False, True])

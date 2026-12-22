@@ -1967,6 +1967,17 @@ private:
     std::optional<cuda::WaitScope> m_scope;
 };
 
+/// cuda::PassiveWaits as a context manager (mymyr._waits.passive_waits).
+class PyPassiveWaits
+{
+public:
+    void enter() { m_scope.emplace(); }
+    void exit() { m_scope.reset(); }
+
+private:
+    std::optional<cuda::PassiveWaits> m_scope;
+};
+
 /// SyncMode::Warn: a RuntimeWarning at the line that called mymyr. A warning turned into an exception refuses the wait.
 void warn_of_wait(const std::string& message)
 {
@@ -1983,7 +1994,8 @@ void bind_cuda(nb::module_& parent)
     cuda::set_sync_warning(warn_of_wait);
     m.def("sync_count", [] { return cuda::sync_count(); },
           "The host waits for a device that mymyr has made in this thread so far, those of the worker threads of its "
-          "calls included: a call that leaves the count unchanged has not waited (docs/cuda.md).");
+          "calls included. A call that leaves the count unchanged has not waited, apart from the waits that the guard "
+          "does not see (docs/cuda.md, \"Host waits\").");
     m.def("_sync_mode", [] { return static_cast<int>(cuda::sync_mode()); },
           "The calling thread's mode: 0 default, 1 warn, 2 error");
     m.def("_set_sync_mode", [](int mode) {
@@ -1999,6 +2011,11 @@ void bind_cuda(nb::module_& parent)
         .def(nb::init<std::string, std::string>(), "call"_a, "why"_a)
         .def("__enter__", &PyWaitScope::enter)
         .def("__exit__", [](PyWaitScope& scope, nb::args) { scope.exit(); });
+    nb::class_<PyPassiveWaits>(m, "_PassiveWaits",
+                               "The waits of a construction, counted and never refused (mymyr._waits.passive_waits)")
+        .def(nb::init<>())
+        .def("__enter__", &PyPassiveWaits::enter)
+        .def("__exit__", [](PyPassiveWaits& scope, nb::args) { scope.exit(); });
 
     nb::class_<PyContextObj>(m, "Context",
                              "A device context: the device, its own stream-ordered memory pool (max_bytes caps it), a "

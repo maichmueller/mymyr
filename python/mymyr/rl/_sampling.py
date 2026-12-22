@@ -5,6 +5,9 @@ from typing import Any, Optional, Sequence
 
 import numpy as np
 
+from mymyr._tables import device_tables
+from mymyr._waits import host_input, upload
+
 __all__ = ["InstanceSampler"]
 
 
@@ -51,12 +54,8 @@ class InstanceSampler:
     def _arrays(self, like: Any) -> tuple[Any, Any]:
         framework = _framework(like)
         if framework == "torch":
-            import torch
-
-            return (
-                torch.as_tensor(self._thresholds.astype(np.int64), device=like.device),
-                torch.as_tensor(self._indices, device=like.device),
-            )
+            return device_tables(self, "InstanceSampler.sample",
+                                 lambda: (self._thresholds.astype(np.int64), self._indices), like)
         if framework == "jax":
             import jax.numpy as jnp
 
