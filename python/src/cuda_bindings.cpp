@@ -375,10 +375,10 @@ struct SmokeInputs
 {
     OpStream os;
     Imports keep;
-    DeviceInput states, derived;
-    WordsLayout w, dw;
+    DeviceInput states{}, derived{};
+    WordsLayout w{}, dw{};
     bool has_derived = false;
-    std::shared_ptr<cuda::DeviceBuffer> numeric_rows, numeric_views, numeric_error;
+    std::shared_ptr<cuda::DeviceBuffer> numeric_rows{}, numeric_views{}, numeric_error{};
 };
 
 SmokeInputs smoke_inputs(PyDeviceTask& t, nb::handle states, nb::handle derived, nb::handle stream)

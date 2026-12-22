@@ -22,12 +22,6 @@ using namespace formalism;
 
 namespace
 {
-void check(cudaError_t e, const char* what)
-{
-    if (e != cudaSuccess)
-        throw std::runtime_error(std::string("mymyr: device action costs: ") + what + ": " + cudaGetErrorString(e));
-}
-
 struct Host
 {
     std::vector<u32> begin{0};
