@@ -330,7 +330,7 @@ def test_captured_rollout_survives_cuda_work_of_other_threads(gripper):
     assert env.sampler is not None and env.multi  # the default sampler over a table of several instances
     during = []
 
-    def policy(e):
+    def policy(e, obs):
         capturing = torch.cuda.is_current_stream_capturing()
 
         def work():
@@ -826,7 +826,7 @@ def test_captured_actions_survive_other_stream_steps_expansions_and_captures(gri
         if compiled:
             step = torch.compile(lambda env: env.step(final=False).obs.relation_args,
                                  fullgraph=True, backend="aot_eager")
-            rollout = first.capture(2, policy=lambda env: env.random_actions())
+            rollout = first.capture(2, policy=lambda env, obs: env.random_actions())
             # The custom op's returned storage also owns the workspace when traced.
             stream = torch.cuda.Stream(device=device)
             stream.wait_stream(torch.cuda.current_stream(device))

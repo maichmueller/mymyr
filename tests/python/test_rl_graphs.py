@@ -90,10 +90,10 @@ def test_captured_rollout_equals_eager(name):
     task = text_task(name, atoms="dense")
     n, K = 200, 4
 
-    def policy(e):  # a function of the state: indices in [0, count], count itself invalid
+    def policy(e, obs):  # a function of the state: indices in [0, count], count itself invalid
         return (e.states.sum(1) + e.steps) % (e.count.to(torch.int64) + 1)
 
-    for pol in (None, policy, lambda e: e.random_actions(3)):
+    for pol in (None, policy, lambda e, obs: e.random_actions(3)):
         a = rt.BatchedEnv(task, n, device=dev, seed=11, **CFG)
         b = rt.BatchedEnv(task, n, device=dev, seed=11, **CFG)
         g = a.capture(K, pol, final=True)
@@ -116,7 +116,7 @@ def test_captured_rollout_equals_eager(name):
                 out = g.replay()
             acts, res = [], []
             for _ in range(K):
-                act = None if pol is None else pol(b)
+                act = None if pol is None else pol(b, None)
                 acts.append(act)
                 res.append(b.step(act, final=True))
             expect_equal_results(out, res, (name, r))

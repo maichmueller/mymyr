@@ -175,6 +175,8 @@ class Observer:
         # what the exact expansions run on: the environments' own table, whose device context they share
         self.sources = tables if self.suite is not None else [_source_of(table)]
         self.capacities, self.successors = _capacities(capacities, len(encoders), n)
+        # the size words of each batch of an observation (exact encodings have none)
+        self.size_widths = () if self.capacities is None else tuple(_device.size_width(e) for e in encoders)
         self.actions = bool(actions)
         self.drop_noops = bool(drop_noops)
         self.witness = False  # witness pruning of the action rows
@@ -478,7 +480,7 @@ class Observer:
                 batches.append(batch)
                 rows.append(rows_k)
                 continue
-            if self.actions:
+            if self.actions or not n:  # a ring holds at least one row
                 from mymyr.encoding._device_horizon import bind_actions
 
                 live = counts[k:k + 1].clone()
@@ -489,10 +491,11 @@ class Observer:
                 states_k = torch.where(mask[:, None], self._rows_states[idx, :table.words], 0)
                 ids_k = torch.where(mask, self._rows_ids[idx], 0)
                 goals_k = None if goals is None or not self.goals[k] else tuple(g[idx] for g in self._rows_goals)
-                actions = self._expand(k, states_k, ids_k, self.capacities[k], live=live)
-                rows.append(_action_rows(actions, self.device, self.drop_noops))
-                checked = _device._Rows(torch, states_k, ids_k, None, goals_k)
-                bind_actions(encoder, checked, actions)
+                checked, actions = _device._Rows(torch, states_k, ids_k, None, goals_k), None
+                if self.actions:
+                    actions = self._expand(k, states_k, ids_k, self.capacities[k], live=live)
+                    rows.append(_action_rows(actions, self.device, self.drop_noops))
+                    bind_actions(encoder, checked, actions)
                 arrays = _device._encode_rows(encoder, checked, caps, [actions], graph_count=live)
                 batch = _device.DeviceFlatBatch(encoder, arrays, exact=False)
                 batch._device_graphs = live
@@ -530,6 +533,11 @@ class Observer:
             rows.append(actions)
         observation = SuiteObservation(tuple(batches), domain.to(torch.int32), index.to(torch.int32))
         return observation, tuple(rows) if self.actions else None
+
+    def size_words(self, encoding: Any) -> list[Tensor]:
+        """The size words of each batch of an encoding with capacities (int64, as ``DeviceFlatBatch.device_sizes`` has
+        them, on the CPU too); never waits."""
+        return [_device.size_words(b) for b in (encoding.batches if self.suite is not None else (encoding,))]
 
     # ------------------------------------------------------------------------------------------ visited targets
 

@@ -31,7 +31,8 @@ of one):
 
 CUDA graphs: on a device's fast path the ops synchronize nothing and allocate nothing, so steps capture into CUDA
 graphs and replay byte for byte like the eager calls: :class:`CapturedRollout` (``BatchedEnv.capture(K, policy)``: K
-steps and the policy in one graph, one launch per replay), ``torch.cuda.graph`` around BatchedEnv calls, or
+steps and the policy ``policy(env, obs)`` in one graph, one launch per replay, with the :class:`Rollout` that
+``BatchedEnv.rollout(K, policy)`` gives on every device), ``torch.cuda.graph`` around BatchedEnv calls, or
 ``torch.compile(mode="reduce-overhead")`` of a function that steps a BatchedEnv (its tensors are marked static).
 PlanningEnv replays a captured graph of its step (the env step and the observation) at every TorchRL step.
 

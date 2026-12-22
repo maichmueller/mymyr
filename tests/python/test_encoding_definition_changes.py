@@ -312,7 +312,7 @@ def test_torch_rollouts_encode_the_changed_declaration(blocks_table, variant, de
                         task_ids=np.arange(n, dtype=np.int32) % len(blocks_table))
     oracle = Oracle(n, KEEP, True)
     oracle.reset(range(n), words64(env.states, env.words).copy())
-    policy = lambda e: torch.remainder(e.draws, 7) - 1  # noqa: E731
+    policy = lambda env, obs: torch.remainder(env.draws, 7) - 1  # noqa: E731
     rollout = env.capture(K, policy, final=True) if dev == "cuda" else None
     seen = {"tuples": 0}
 
@@ -338,7 +338,7 @@ def test_torch_rollouts_encode_the_changed_declaration(blocks_table, variant, de
                       out.schema[k], out.binding[k], out.terminated[k] | out.truncated[k])
         else:
             for _ in range(K):
-                r = env.step(policy(env))
+                r = env.step(policy(env, None))
                 check(r.states, r.task_ids, r.final_states, r.obs, r.final_obs, r.schema, r.binding,
                       r.terminated | r.truncated)
     assert seen["tuples"]

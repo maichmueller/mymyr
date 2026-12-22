@@ -1778,6 +1778,26 @@ class DeviceFlatBatch:
         return batch
 
 
+def size_width(encoder: Any) -> int:
+    """The number of size words of a batch of ``encoder`` (``DeviceFlatBatch.device_sizes``)."""
+    collections = len(encoder.signature["collections"]) if encoder.custom else 0
+    return len(_SIZE_FIELDS) + collections + ("numeric" in encoder.relation_lanes)
+
+
+def size_words(batch: Any) -> Any:
+    """The size words of a batch encoded with capacities as an int64 tensor: a device batch's ``device_sizes``, and the
+    same words of a host batch's ``sizes`` on the CPU."""
+    if isinstance(batch, DeviceFlatBatch):
+        return batch.device_sizes
+    sizes = batch.sizes
+    flags = ((_OVERFLOW_CAPACITY if sizes["capacity_overflow"] else 0)
+             | (_OVERFLOW_INDEX if sizes["index_overflow"] else 0) | (_OVERFLOW_INPUT if sizes["invalid_input"] else 0))
+    words = [*(sizes.get(name, 0) for name in _SIZE_FIELDS[:-1]), flags, *sizes.get("collections", {}).values()]
+    if "numeric" in sizes:
+        words.append(sizes["numeric"])
+    return _torch().tensor(words, dtype=_torch().int64)
+
+
 def _array_property(name: str) -> property:
     def get(self: DeviceFlatBatch) -> Any:
         try:

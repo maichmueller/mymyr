@@ -289,13 +289,13 @@ def test_cuda_torch_rollouts_of_a_history_preset_equal_the_cpu_executor(table):
     eager, captured = [rt.BatchedEnv(table, n, device=torch.device("cuda", 0), seed=3, sampler=None, max_steps=5,
                                      observation=encoder, obs_capacities=ROLLOUT_CAPS, task_ids=ids)
                        for _ in range(2)]
-    policy = lambda env: torch.remainder(env.draws, 5) - 1  # noqa: E731
+    policy = lambda env, obs: torch.remainder(env.draws, 5) - 1  # noqa: E731
     rollout = captured.capture(K, policy, final=True)
     for replay in range(2):
         want = []
         for k in range(K):
             before = eager.task_ids.clone()
-            r = eager.step(policy(eager), final=True)
+            r = eager.step(policy(eager, None), final=True)
             assert_padded(r.obs, preset_executor(encoder, r.states, r.task_ids, eager.words, n), (replay, k))
             assert_padded(r.final_obs, preset_executor(encoder, r.final_states, before, eager.words, n),
                           (replay, k, "final"))

@@ -10,7 +10,7 @@ from mymyr._core import _rl, _rl_torch
 from mymyr.rl._sampling import _env_range, _instance_sampler, _num_instances
 
 from . import _ops
-from ._graph import CapturedRollout
+from ._graph import CapturedRollout, Rollout, rollout
 from ._inputs import TorchInputs
 from ._observation import ActionRows, Observer, SuiteObservation
 
@@ -148,9 +148,9 @@ class BatchedEnv:
     enumerating successors. ``count`` is then 0/1 (whether an applicable action exists); ``step(None)`` and
     ``random_actions`` are unavailable. Inapplicable labels do not move and set ``invalid`` in a nonterminal state with
     applicable actions. Padding past a schema's arity is ignored. Labels use each row's domain's schemas and instance's
-    objects. On a device, label steps make no host round trip and can be captured (``capture`` with a policy returning
-    the labels); they need tables without numeric fluents, axioms and conditional effects whose schemas have at most 16
-    parameters (``fast_unsupported(table, actions="label")`` says why not).
+    objects. On a device, label steps make no host round trip and can be captured (``rollout`` and ``capture`` with a
+    policy returning the labels); they need tables without numeric fluents, axioms and conditional effects whose schemas
+    have at most 16 parameters (``fast_unsupported(table, actions="label")`` says why not).
 
     ``track_visited=H`` keeps hash tables ``visited`` int64 [N, H], ``visited_count`` int32 [N], and
     ``visited_status`` int32 [1] (sticky bit 0: overflow) on ``device``. H is a power of two in [2, 2^20]; True selects
@@ -189,6 +189,10 @@ class BatchedEnv:
     rows; with ``obs_drop_noops`` set it to the most successors the observed states have); more of either is an
     overflow, reported alike on the CPU and on a device. Over a suite an observation is a :class:`SuiteObservation`:
     one batch per domain and each row's index in its batch.
+
+    Rollouts: :meth:`rollout` runs steps with a policy ``policy(env, obs)``, which reads each step's encoded observation
+    and may return extras such as log-probabilities, and stacks their outputs; :meth:`capture` runs the same rollout as
+    one CUDA graph.
 
     CUDA graphs: on a device's fast path (``capturable``) reset, refresh, step and random_actions synchronize nothing
     and allocate nothing (the environment's scratch is sized for N at construction), and the state tensors are marked
@@ -237,8 +241,7 @@ class BatchedEnv:
         self.visited_capacity = _rl._visited_capacity(track_visited, max_steps)
         self.actions = actions
         index = _device_index(self.device)
-        if index is not None:
-            self.device = torch.device("cuda", index)
+        self.device = torch.device("cpu") if index is None else torch.device("cuda", index)  # as tensors report it
         self.sampler = _instance_sampler(sampler, _num_instances(table), default_uniform=task_ids is None)
         self.core = _rl_torch.Env(
             table, device=index, ctx=ctx, seed=seed, max_steps=max_steps, step_reward=step_reward,
@@ -343,10 +346,14 @@ class BatchedEnv:
     def observation(self, *, copy: bool = True) -> Observation:
         """Policy inputs that survive later steps/resets by default. ``copy=False`` borrows the live buffers. With an
         observation encoder, ``encoding`` is the encoding of the current rows (new arrays either way)."""
+        return self._observation(copy)
+
+    def _observation(self, copy: bool, encode: bool = True) -> Observation:
+        """:meth:`observation`; ``encode=False`` leaves out the encoding and what belongs to it."""
         keep = (lambda tensor: tensor.clone()) if copy else (lambda tensor: tensor)
         empty = self.states.new_empty((self.num_envs, 0))
         inputs = None if self._inputs is None else self._inputs.arrays(copy)
-        encoding, actions = self._observe(inputs)
+        encoding, actions = self._observe(inputs) if encode else (None, None)
         return Observation(
             keep(self.states), keep(self.task_ids), keep(self.count),
             keep(self.goal_pos) if self.goals else empty, keep(self.goal_neg) if self.goals else empty,
@@ -575,13 +582,15 @@ class BatchedEnv:
         )  # fmt: skip
 
     def _step_into(
-        self, out: StepResult, action: Tensor | tuple[Tensor, Tensor] | None, next_task_ids: Optional[Tensor], final: bool
+        self, out: StepResult, action: Tensor | tuple[Tensor, Tensor] | None, next_task_ids: Optional[Tensor],
+        final: bool, encode: bool = True, encode_final: bool = True,
     ) -> tuple[Any, Any, Any, Any, list[Tensor]]:
-        """step() writing its outputs into ``out``'s tensors (eager only; CapturedRollout's slices of its stacked
-        outputs); returns the step's ``obs``, ``final_obs``, ``actions`` and ``action_visited``, and the environment's
-        tensors it wrote in place."""
+        """step() writing its outputs into ``out``'s tensors (eager only; a rollout's slices of its stacked outputs);
+        returns the step's ``obs``, ``final_obs``, ``actions`` and ``action_visited``, and the environment's tensors it
+        wrote in place. ``encode=False`` encodes no next observation, ``encode_final=False`` no final one."""
         args = self._step_args(action, next_task_ids, final, out.revisited)
-        before = self._before_step(final)
+        encode_final = encode_final and final
+        before = self._before_step(encode_final)
         mutated = [args[i] for i in _STEP_MUTATED if args[i] is not None]
         written = tuple(out)[:8]
         # As mymyr::step does for its mutated arguments: invalidate saved tensors before the step writes them in place
@@ -597,8 +606,10 @@ class BatchedEnv:
             out.goal_pos.copy_(self.goal_pos)
             out.goal_neg.copy_(self.goal_neg)
         final_obs, _ = self._after_step(before, out.final_states, final, owned=False, returned=False)
-        obs, actions = self._observe(None if self._inputs is None else self._inputs.arrays(False))
-        if final and not self._autoreset:
+        obs, actions = None, None
+        if encode:
+            obs, actions = self._observe(None if self._inputs is None else self._inputs.arrays(False))
+        if encode_final and not self._autoreset:
             final_obs = obs
         return obs, final_obs, actions, self._action_visited(obs, actions), env_written
 
@@ -624,20 +635,57 @@ class BatchedEnv:
         self.draws.zero_()
         self.reset_counts.zero_()
 
+    def rollout(
+        self,
+        steps: int,
+        policy: Optional[Callable[["BatchedEnv", Observation], Any]] = None,
+        *,
+        next_task_ids: Optional[Any] = None,
+        final: bool = False,
+        record_obs: bool = True,
+        bootstrap: Optional[Callable[["BatchedEnv", Observation], Any]] = None,
+    ) -> Rollout:
+        """``steps`` steps with a policy, their outputs stacked in a :class:`Rollout`: on the CPU and on every device
+        path. Step k is ``step(policy(self, obs), next_task_ids=next_task_ids, final=final)`` with ``obs`` the
+        :class:`Observation` of the current rows, encoded once by the step before (or before step 0). The rollout
+        continues from the environments' current state, and :meth:`capture` with the same arguments replays the same
+        rollout, byte for byte, as one CUDA graph (of a policy that computes the same bits every time: torch's scattered
+        additions of floating-point numbers on CUDA do not).
+
+        ``policy(env, obs)`` returns the actions, int64 [N] (None instead of a policy: the random policy), or in label
+        mode the labels ``(schema int32 [N], binding int32 [N, L])``; or a pair of these and its **extras**, a dict of
+        tensors [N, ...] such as log-probabilities and values, stacked in ``Rollout.extras``. The extras keep their
+        keys, shapes and dtypes over the calls. ``bootstrap(env, obs)`` gets the observation after the last step; what
+        it returns (a tensor, or a dict or tuple of tensors, e.g. that observation's values) is ``Rollout.bootstrap``.
+        Both run under ``torch.no_grad()``: a rollout's tensors require no grad, and an update runs the policy again on
+        the recorded observations.
+
+        ``obs`` is owned by the rollout; without an observation encoder its ``encoding`` is None. ``final=True`` keeps
+        the reached states before an autoreset. ``record_obs=False`` keeps no encoding in the rollout and frees each one
+        after the policy used it: ``Rollout.observed()`` gives the rows to encode again. An observation that exceeds
+        ``obs_capacities`` is an all-zero batch for the policy, and nothing raises: ``Rollout.obs_sizes`` has the sizes
+        and overflow flags of every observation, recorded or not. ``next_task_ids`` [N] (the same in every step) or
+        [K, N] overrides sampling for autoresetting environments as in :meth:`step`."""
+        return rollout(self, steps, policy, next_task_ids, final, record_obs, bootstrap)
+
     def capture(
         self,
         steps: int,
-        policy: Optional[Callable[["BatchedEnv"], Tensor]] = None,
+        policy: Optional[Callable[["BatchedEnv", Observation], Any]] = None,
         *,
         next_task_ids: Optional[Tensor] = None,
         final: bool = False,
+        record_obs: bool = True,
+        bootstrap: Optional[Callable[["BatchedEnv", Observation], Any]] = None,
         pool: Any = None,
-    ) -> "CapturedRollout":
-        """``steps`` steps (actions from ``policy(self)``, or the random policy) captured into one CUDA graph: a
-        :class:`CapturedRollout`, whose ``replay()`` runs them with one launch and returns their stacked outputs. Needs
-        ``capturable`` (a device environment on the fast path). The capture checks the calls of this thread only
-        (torch's ``capture_error_mode="thread_local"``): other threads may use CUDA on their own streams meanwhile."""
-        return CapturedRollout(self, steps, policy, next_task_ids=next_task_ids, final=final, pool=pool)
+    ) -> CapturedRollout:
+        """:meth:`rollout` captured into one CUDA graph: a :class:`CapturedRollout`, whose ``replay()`` runs the steps
+        and the policy with one launch and returns their stacked outputs. Needs ``capturable`` (a device environment on
+        the fast path) and a capturable policy; building it leaves the environments as they are. The capture checks the
+        calls of this thread only (torch's ``capture_error_mode="thread_local"``): other threads may use CUDA on their
+        own streams meanwhile."""
+        return CapturedRollout(self, steps, policy, next_task_ids=next_task_ids, final=final, record_obs=record_obs,
+                               bootstrap=bootstrap, pool=pool)
 
     def set_launch(self, launch: str) -> None:
         """'widest' or 'per_bucket': how a device environment launches over a table's row-width buckets."""
