@@ -13,7 +13,6 @@ import pytest
 import mymyr
 from mymyr import encoding, rl
 from conftest import ROOT, SMALL_TASKS, text_task, walk
-from encoding_options import UNDIVIDED
 
 MODES = ["auto", "reachable", "dense"]
 AUXILIARY = 8

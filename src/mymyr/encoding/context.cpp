@@ -865,14 +865,7 @@ InstanceRows build_instance(const rl::TaskTable& table, u32 index, const std::ve
                 }
                 else
                     fixed_goal.push_back(cell);
-                if (detail::carries_goal_node(cell))
-                {
-                    // the node of a constant literal is counted among all of them
-                    std::tie(cell.c, cell.d) = run == constant_runs.end() ? std::pair{0u, 0u} : run->second;
-                    if (cell.a == cell.b && cell.c == cell.d)
-                        continue;
-                }
-                else if (!list_constants(cell, ip, sign, variant) && cell.a == cell.b)
+                if (!list_constants(cell, ip, sign, variant) && cell.a == cell.b)
                     continue;  // the instance's goal has no tuple here
                 out.cells.push_back(cell);
             }

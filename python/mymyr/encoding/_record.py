@@ -153,7 +153,8 @@ def schema_from_dict(record: Mapping[str, Any], table: TaskTable | Any) -> Encod
     ``table`` (a Task, TaskHandle or one-domain TaskTable of the domain it was made for) with the record's options
     (of a custom schema's record: its definition, bound with its physical options; ``schema.spec`` then gives the
     definition's handles by name and kind, and ``schema.relation_id`` takes them). A record whose options name
-    ``target_sources``, the ``targets`` of schemas without divided goals, is read with the meaning it was written with.
+    ``target_sources`` describes goal nodes in the plain goal relations alone, and the unsatisfied goals of a horizon at
+    every state node.
 
     Raises ``ValueError`` ("mymyr: encoding: ...") for a malformed record, for a record of another version of the
     catalog rules, and when the schema rebuilt over ``table`` does not have the record's fingerprint or catalog (the

@@ -6,7 +6,6 @@ import pytest
 
 from conftest import TASKS
 from python_children import run_code
-from encoding_options import UNDIVIDED
 
 
 def _exercise_ops(task_path, traced=None):
@@ -17,6 +16,7 @@ def _exercise_ops(task_path, traced=None):
     import torch
 
     import mymyr
+    from encoding_options import UNDIVIDED
     from mymyr import encoding, rl
     from mymyr.encoding import _call
     from mymyr.rl import torch as rt

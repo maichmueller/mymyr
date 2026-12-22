@@ -227,10 +227,10 @@ struct Cell
                         // or k_own_target. Any other goal cell: 0, or 1 + the index of the node cell (among those of
                         // its list) that lists its literals; a node cell: 1 + its own index
     u32 c = 0, d = 0;   // a goal cell of level 0 in a list of the instance's goal: rows [c, d) of the instance's
-                        // goal_constants, without nodes those that it lists, with nodes (and of a node cell) all of its
-                        // predicate and sign (InstanceView::goal_constants); any other goal cell: c is the table domain
-                        // predicate of its literals (the key of the row's constant literals), d is 0; a shared static
-                        // cell: the rows [c, d) of the instance's static tuples
+                        // goal_constants, those that it lists; a node cell: those of its predicate and sign in the
+                        // constant part of the goal (InstanceView::goal_constants); any other goal cell: c is the table
+                        // domain predicate of its literals (the key of the row's constant literals), d is 0; a shared
+                        // static cell: the rows [c, d) of the instance's static tuples
 };
 static_assert(sizeof(Cell) == 32);
 
@@ -1905,8 +1905,9 @@ MYMYR_HD bool constant_listed(const InstanceView& v, const Cell& c, const GoalWo
 
 /// The constant literals goal cell `c` takes in this graph: the rows [first, last) of `rows`, of which those that
 /// constant_listed accepts. A cell of level 0 of the instance's goal takes its rows [c.c, c.d) of the instance's
-/// goal_constants, which its variant lists unless it carries goal nodes (`listed`), so that only the placement can drop
-/// one; any other goal cell takes the run of its layer, predicate and sign among the row's constant literals.
+/// goal_constants, which its variant lists (`listed`), so that only the placement can drop one; any other goal cell
+/// takes the run of its layer, predicate and sign among the row's constant literals. The rows of a node cell (Nodes)
+/// are those of both truths.
 struct ConstantRange
 {
     ConstantRows rows;
@@ -1914,11 +1915,11 @@ struct ConstantRange
     bool listed;  // the variant lists every row of the range
 };
 
-template<bool Layered>
-MYMYR_HD ConstantRange constant_range(const Cell& c, const GoalWords& g, const RowInput& in)
+template<bool Layered, bool Nodes = false>
+MYMYR_HD_HOT ConstantRange constant_range(const Cell& c, const GoalWords& g, const RowInput& in)
 {
     if (g.instance && (!Layered || goal_op_level(c.op) == 0))
-        return {g.constants, c.c, c.d, !carries_goal_node(c)};
+        return {g.constants, c.c, c.d, !Nodes || goal_op_mode(c.op) == GoalMode::Plain};
     i32 layer = 0;
     ConstantRange r{cell_constant_rows<Layered>(c, g, in, layer), 0, 0, false};
     constant_run(c, r.rows, layer, r.first, r.last);
@@ -1934,11 +1935,11 @@ MYMYR_HD bool range_listed(const InstanceView& v, const Cell& c, const GoalWords
                     : constant_listed<Layered>(v, c, g, in, r.rows.row(k));
 }
 
-/// The constant literals goal cell `c` lists in this graph.
-template<bool Layered>
-MYMYR_HD u32 constant_count(const InstanceView& v, const Cell& c, const GoalWords& g, const RowInput& in)
+/// The constant literals goal cell `c` (Nodes: node cell `c`) lists in this graph.
+template<bool Layered, bool Nodes = false>
+MYMYR_HD_HOT u32 constant_count(const InstanceView& v, const Cell& c, const GoalWords& g, const RowInput& in)
 {
-    const ConstantRange r = constant_range<Layered>(c, g, in);
+    const ConstantRange r = constant_range<Layered, Nodes>(c, g, in);
     if (r.listed && !placement_applies<Layered>(v, in))
         return r.last - r.first;
     u32 n = 0;
@@ -2008,11 +2009,12 @@ MYMYR_HD bool has_bad_constants(const InstanceView& v, const RowInput& in)
            constant_fault(v, in.layers->constants, level_count(in.layers->subgoals), at) != ConstantFault::None;
 }
 
-/// The tuples of a goal cell in this graph: those its masks give plus the constant literals it lists.
-template<bool Layered>
-MYMYR_HD u32 goal_cell_count(const InstanceView& v, const Cell& c, const GoalWords& g, const RowInput& in)
+/// The tuples of a goal cell (Nodes: the literals of a node cell) in this graph: those its masks give plus the constant
+/// literals it lists.
+template<bool Layered, bool Nodes = false>
+MYMYR_HD_HOT u32 goal_cell_count(const InstanceView& v, const Cell& c, const GoalWords& g, const RowInput& in)
 {
-    u32 n = constant_count<Layered>(v, c, g, in);
+    u32 n = constant_count<Layered, Nodes>(v, c, g, in);
     const GoalCellWords words = goal_cell_words<Layered>(c, g, in);
     if (words.mask)
         for (u32 w = c.a >> 6, last = (c.b - 1u) >> 6; w <= last; ++w)
@@ -2044,7 +2046,7 @@ MYMYR_HD_COLD void accumulate_goal_nodes(GraphTotals& t, const InstanceView& v, 
     for (u32 i = 0; i < nodes.count; ++i)
     {
         const Cell& c = nodes.cells[i];
-        const u32 n = goal_cell_count<Layered>(v, c, g, in);
+        const u32 n = goal_cell_count<Layered, true>(v, c, g, in);
         (goal_op_level(c.op) == 0 ? t.goal_entities : t.subgoal_entities) += n;
         // the classes of literals with nodes, and those among them that are targets
         bool all = true, any = false;
@@ -2060,7 +2062,7 @@ MYMYR_HD_COLD void accumulate_goal_nodes(GraphTotals& t, const InstanceView& v, 
                 part = satisfied ? GoalMode::Satisfied : GoalMode::Unsatisfied;
         }
         if (any)
-            t.targets += all ? n : goal_cell_count<Layered>(v, with_goal_mode(c, part), g, in);
+            t.targets += all ? n : goal_cell_count<Layered, true>(v, with_goal_mode(c, part), g, in);
     }
 }
 
@@ -2194,7 +2196,6 @@ MYMYR_HD bool cell_present(const Cell& c, u32 n)
 {
     return n != 0 || is_shared_static(c);
 }
-
 
 /// Adds a cell of instance `v` with `n` tuples to the totals of its graph: tuples, arguments, the nodes that the tuples
 /// make (Cell::node: goal, subgoal, action and history nodes) and those of them that are targets, and the auxiliary
@@ -3076,7 +3077,7 @@ struct GoalNodeWalk
     MYMYR_HD GoalNodeWalk(const InstanceView& view, const Cell& cell, const RowInput& input)
         : v(view), c(cell), in(input), goal(goal_words(view, input)),
           words(goal_cell_words<Layered>(cell, goal, input)),
-          constants(constant_range<Layered>(cell, goal, input)),
+          constants(constant_range<Layered, true>(cell, goal, input)),
           table(goal_op_derived(cell.op) ? view.derived_args : view.slot_args),
           state(goal_op_derived(cell.op) ? input.derived : input.atoms)
     {
@@ -3173,7 +3174,7 @@ MYMYR_HD u32 fill_noded_goal_cell_of(const InstanceView& v, const Cell& c, const
     const GoalWords g = goal_words(v, in);
     GoalTupleWriter<I, K, true> emit{dst, 0, K == k_any_arity ? c.logical_arity : K, entity_base, auxiliary, 0, pred};
     // the writer numbers its tuples from `first_node`: the node of the next tuple is given relative to them
-    if (const ConstantRange r = constant_range<Layered>(nodes, g, in); r.first != r.last)
+    if (const ConstantRange r = constant_range<Layered, true>(nodes, g, in); r.first != r.last)
     {
         const GoalMode mode = goal_op_mode(c.op);
         u64 entity = first_node;
@@ -3295,7 +3296,7 @@ MYMYR_HD u64 goal_cell_first_node(const InstanceView& v, const Cell& c, const Ce
         first = block != 0 ? cursor.blocks.subgoal : cursor.blocks.goal;
     }
     for (; at < wanted; ++at)
-        first += goal_cell_count<Layered>(v, nodes.cells[at], goal_words(v, in), in);
+        first += goal_cell_count<Layered, true>(v, nodes.cells[at], goal_words(v, in), in);
     return first;
 }
 
@@ -3583,6 +3584,18 @@ MYMYR_NOINLINE u32 fill_history_cell_at(const InstanceView& v, const Cell& c, co
     return n;
 }
 
+/// Writes a goal cell whose tuples start with the nodes that a node cell lists (see fill_cell_at). Kept out of line:
+/// the goal cells without nodes stay small.
+template<class I, bool Layered>
+MYMYR_HD_COLD u32 fill_noded_goal_cell_at(const InstanceView& v, const Cell& c, const RowInput& in, u64 entity_base,
+                                          u64 auxiliary, u64 pred, FillCursor& cursor, I* dst)
+{
+    const CellList nodes = node_cells<Layered>(v, in);
+    const u64 first_node = goal_cell_first_node<Layered>(v, c, nodes, in, cursor);
+    return fill_noded_goal_cell<I, Layered>(v, c, nodes.cells[c.node - 1u], in, entity_base, auxiliary, first_node,
+                                            pred, dst);
+}
+
 /// Writes a goal or subgoal cell of a graph and, for a PlainNode cell, the entities of its tuples and their target
 /// entries (see fill_cell_at). Kept out of line: the state cells are the hot ones.
 template<class I, bool Layered>
@@ -3591,12 +3604,7 @@ MYMYR_HD_COLD u32 fill_goal_cell_at(const InstanceView& v, const Cell& c, const 
                                      const GraphOut<I>& out, I* dst)
 {
     if (has_goal_nodes(v) && carries_goal_node(c))
-    {
-        const CellList nodes = node_cells<Layered>(v, in);
-        const u64 first_node = goal_cell_first_node<Layered>(v, c, nodes, in, cursor);
-        return fill_noded_goal_cell<I, Layered>(v, c, nodes.cells[c.node - 1u], in, entity_base, auxiliary, first_node,
-                                                pred, dst);
-    }
+        return fill_noded_goal_cell_at<I, Layered>(v, c, in, entity_base, auxiliary, pred, cursor, dst);
     const bool subgoal = Layered && goal_op_level(c.op) != 0;
     const u64 first =
         subgoal ? cursor.blocks.subgoal + cursor.subgoals_written : cursor.blocks.goal + cursor.goals_written;

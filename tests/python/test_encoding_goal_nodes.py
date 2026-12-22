@@ -28,6 +28,7 @@ FORMS = {
     "all-relations-parts": dict(goal_derivations=THREE, targets=("goal_unsatisfied", "subgoal"),
                                 nodes=("object", "goal_satisfied", "goal_unsatisfied", "subgoal", "action")),
     "plain-relation": dict(goal_derivations=("plain",), targets=("goal", "subgoal")),
+    "parts-of-the-plain-relation": dict(goal_derivations=("plain",), targets=("goal_unsatisfied", "subgoal_satisfied")),
     "virtual-predicates": dict(targets=("goal", "subgoal", "action"), predicate_virtual_nodes=True),
     "without-actions": dict(targets=("goal", "subgoal_unsatisfied"), include_actions=False),
     "nullary-arity0": dict(targets=("goal", "subgoal"), nullary="arity0"),
@@ -151,6 +152,26 @@ def test_goal_nodes_over_the_instances_of_a_table():
         encoder = encoding.FlatRelationEncoder(rows.table, max_goal_level=2, **FORMS[form])
         check(encoder, rows, {})
         check(encoder, rows, rows.inputs(encoder, "goals", "subgoals", "actions"))
+
+
+@pytest.mark.skipif(not hasattr(mymyr, "Domain"), reason="built without the PDDL front end")
+@pytest.mark.parametrize("form", FORMS)
+def test_derived_literals_are_divided_by_their_truth(form):
+    """beacons: ``powered`` is derived, and in the goals of the instances, of the rows and of the layers."""
+    from conftest import ROOT
+
+    pddl = ROOT / "tests/data/pddl/beacons"
+    tasks = [mymyr.Task.from_pddl(pddl / "domain.pddl", pddl / name) for name in ("p01.pddl", "p02.pddl")]
+    rows = Rows(tasks, seed=11)
+    encoder = encoding.FlatRelationEncoder(rows.table, max_goal_level=2, **FORMS[form])
+    roles = set()
+    for names in ((), ("goals",), ("goals", "subgoals")):
+        batch = check(encoder, rows, rows.inputs(encoder, *names))
+        derived = (batch.entity_ref >= 0) & (batch.entity_ref & 2 != 0)
+        roles |= {encoder.schema.entity_role_names[code] for code in np.unique(batch.entity_role[derived])}
+    # a derived literal among the nodes of every kind and part the encoder has
+    wanted = {name.removesuffix("_plain") for name in encoder.options["nodes"] if name.startswith(("goal", "subgoal"))}
+    assert wanted <= roles
 
 
 # ------------------------------------------------------------------------------------------------ what a node is

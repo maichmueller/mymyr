@@ -62,13 +62,14 @@ struct GoalCellBound
 {
     u64 slots = 0, constants = 0;
 };
+template<bool Nodes>
 GoalCellBound goal_cell_bound(const detail::InstanceView& inst, const detail::Cell& cell, bool row_goals)
 {
     GoalCellBound out{cell.b - cell.a, 0};
     if (!row_goals && detail::goal_op_level(cell.op) == 0)
     {
         const detail::RowInput row{nullptr, nullptr};
-        out.constants = detail::constant_count<false>(inst, cell, detail::goal_words(inst, row), row);
+        out.constants = detail::constant_count<false, Nodes>(inst, cell, detail::goal_words(inst, row), row);
     }
     return out;
 }
@@ -191,7 +192,7 @@ CapacityBounds capacity_bounds(const EncodingContext& context, const CapacityBou
                 }
                 else if (ed::is_goal_op(cell.op))
                 {
-                    const GoalCellBound bound = goal_cell_bound(inst, cell, row_goals);
+                    const GoalCellBound bound = goal_cell_bound<false>(inst, cell, row_goals);
                     const ed::GoalMode mode = ed::goal_op_mode(cell.op);
                     n = bound.slots + bound.constants;
                     if (mode == ed::GoalMode::PlainNode)
@@ -230,7 +231,7 @@ CapacityBounds capacity_bounds(const EncodingContext& context, const CapacityBou
             const ed::CellList nodes = ed::node_cells(inst, row_goals, actions, levels, history, false);
             for (u32 c = 0; c < nodes.count; ++c)
             {
-                const GoalCellBound all = goal_cell_bound(inst, nodes.cells[c], row_goals);
+                const GoalCellBound all = goal_cell_bound<true>(inst, nodes.cells[c], row_goals);
                 extra_entities = sat_add(extra_entities, all.slots + all.constants);
                 const u32 codes = nodes.cells[c].relation;
                 bool slotted = false;
@@ -241,7 +242,7 @@ CapacityBounds capacity_bounds(const EncodingContext& context, const CapacityBou
                     slotted = true;
                     const ed::Cell part = ed::with_goal_mode(
                         nodes.cells[c], satisfied ? ed::GoalMode::Satisfied : ed::GoalMode::Unsatisfied);
-                    graph_targets = sat_add(graph_targets, goal_cell_bound(inst, part, row_goals).constants);
+                    graph_targets = sat_add(graph_targets, goal_cell_bound<true>(inst, part, row_goals).constants);
                 }
                 graph_targets = sat_add(graph_targets, slotted ? all.slots : 0);
             }
