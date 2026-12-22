@@ -366,6 +366,25 @@ def _with_constants(masks: Optional[tuple], given: Any) -> Optional[tuple]:
     return out
 
 
+def _constant_tensor(torch: Any, constants: Any, name: str, device: Any) -> Any:
+    """Constant literals as a tensor on ``device``, the rows' device: a CUDA array in place, a host array copied (which
+    waits for the device and cannot be captured)."""
+    if isinstance(constants, torch.Tensor):
+        c = constants
+    elif hasattr(constants, "__cuda_array_interface__") or (
+            hasattr(constants, "__dlpack_device__") and constants.__dlpack_device__()[0] == 2):
+        c = torch.from_dlpack(constants)
+    else:
+        c = torch.as_tensor(np.asarray(constants))
+    if c.device == device:
+        return c
+    if c.device.type != "cpu":
+        raise _error(f"'{name}' is on {c.device}, the states on {device}")
+    if torch.cuda.is_current_stream_capturing():
+        raise _error(f"'{name}' is a host array: give CUDA constant literals under capture")
+    return upload("encode", f"'{name}' in host memory", c, device)
+
+
 def _ints(torch: Any, x: Any, name: str, shape: tuple, keep: list) -> Any:
     """``x`` as a contiguous int32 CUDA tensor of ``shape`` (None: any extent)."""
     t = _cuda_tensor(torch, x, name, keep)
@@ -944,19 +963,7 @@ class _Rows:
         it)."""
         if constants is None:
             return [0] * 4
-        if isinstance(constants, torch.Tensor):
-            c = constants
-        elif hasattr(constants, "__cuda_array_interface__") or (
-                hasattr(constants, "__dlpack_device__") and constants.__dlpack_device__()[0] == 2):
-            c = torch.from_dlpack(constants)
-        else:
-            c = torch.as_tensor(np.asarray(constants))
-        if c.device != self.device:
-            if c.device.type != "cpu":
-                raise _error(f"'{name}' is on {c.device}, the states on {self.device}")
-            if torch.cuda.is_current_stream_capturing():
-                raise _error(f"'{name}' is a host array: give CUDA constant literals under capture")
-            c = upload("encode", f"'{name}' in host memory", c, self.device)
+        c = _constant_tensor(torch, constants, name, self.device)
         if c.dtype != torch.int32 or c.ndim != 3:
             raise _error(f"'{name}' must be an int32 array [N, K, C], not a {c.dtype} array of shape {list(c.shape)}")
         rows, capacity, width = c.shape

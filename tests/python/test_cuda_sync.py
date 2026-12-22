@@ -777,6 +777,38 @@ def test_eager_jax_capacity_calls_do_not_wait(case, custom):
         np.testing.assert_array_equal(np.asarray(x), np.asarray(z))
 
 
+@pytest.mark.parametrize("suite", [False, True])
+def test_constant_literals_on_the_device_are_taken_in_place(case, suite):
+    """Arrays of torch and of JAX; the ones in host memory give the same batch."""
+    import torch
+
+    static = np.array([case.table.predicate_names.index("room")] * 2, np.int32)
+    host = encoding.literal_masks(case.table, static, np.array([[0], [1]], np.int32), np.array([1, 0], np.uint8),
+                                  np.array([0, 2], np.int32), 4, task_ids=np.zeros(4, np.int32), fixed="encode")
+    assert (host.constants >= 0).any()
+    words = [None if m is None else torch.as_tensor(m.view(np.int64)).to(case.device) for m in
+             (host.pos, host.neg, host.derived_pos, host.derived_neg)]
+    e = encoding.SuiteEncoder(rl.TaskSuite([case.table])) if suite else encoder(case)
+
+    def encode(constants):
+        batch = e.encode(case.rows, case.ids, goals=encoding.GoalMasks(*words, None, constants=constants),
+                         capacities={0: BATCH_CAPS} if suite else BATCH_CAPS)
+        return batch[0] if suite else batch
+
+    expected = encode(host.constants)
+    given = {"torch": torch.as_tensor(host.constants).to(case.device), "jax": case.jax(host.constants)}
+    with no_host_waits():
+        batches = {name: encode(constants) for name, constants in given.items()}
+        without = encode(None)
+    assert expected.sizes != without.sizes, "the constant literals are in no relation"
+    arrays = {key: x for key, x in expected.as_dict("torch").items() if isinstance(x, torch.Tensor)}
+    for name, batch in batches.items():
+        assert batch.sizes == expected.sizes, name
+        exported = batch.as_dict("torch")
+        for key, array in arrays.items():
+            assert torch.equal(exported[key], array), (name, key)
+
+
 def test_a_captured_rollout_replays_without_a_wait(case):
     from mymyr.rl.torch import BatchedEnv
 

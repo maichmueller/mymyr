@@ -7,9 +7,7 @@ import weakref
 from collections.abc import Mapping
 from typing import Any
 
-import numpy as np
-
-from mymyr._waits import first_upload, host_wait, upload
+from mymyr._waits import first_upload, host_wait
 from mymyr.encoding import _device as d
 from mymyr.encoding._device_actions import action_states, bounded_actions
 
@@ -50,9 +48,7 @@ def _input(value: Any, idx: Any, count: int, keep: list) -> Any:
         if constants is None:
             return taken
         # the constant literals of the rows (GoalMasks, LayerMasks), on the rows' device
-        torch = d._torch()
-        c = constants if isinstance(constants, torch.Tensor) else torch.as_tensor(np.asarray(constants))
-        c = upload("encode", "constant literals in host memory", c, idx.device)
+        c = d._constant_tensor(d._torch(), constants, "constants", idx.device)
         out = d._ConstantMasks(taken)
         out.constants = c if c.shape[0] == 1 and count != 1 else c[idx]
         return out
