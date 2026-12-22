@@ -307,6 +307,28 @@ def test_a_device_stream_flushes_the_batch_of_its_rows_with_their_inputs(table, 
     del graph
 
 
+@pytest.mark.parametrize("layout", ["graph", "relation"])
+def test_a_device_stream_appends_no_rows_without_inputs(table, layout):
+    """No row reads an input: an append without rows may leave out some or all of them, and leaves the ring as it is."""
+    dev = gpu()
+    spec, h = definition()
+    encoder = FlatRelationEncoder(table, spec=spec, layout=layout)
+    H, K = 4, 2
+    ring = encoder.device_stream(6, device=dev, input_shapes={h["candidates"]: K, "picks": K, h["trace"]: H})
+    rows = random_rows(table, random.Random(f"no-rows-{layout}"), 5, H, K, picks=True)
+    call = Call(table, h, rows, H, K, False, dev)
+    none, no_ids = call.device_words[:0], call.device_ids[:0]
+    empty = device_inputs(call_inputs(h, [], H, K, False, table.words), dev)
+    for some in (None, {}, empty, *({key: value} for key, value in empty.items())):
+        ring.append(none, no_ids, inputs=some)
+    assert ring.flush().num_graphs == 0
+    ring.append(call.device_words, call.device_ids, inputs=call.device_inputs)
+    ring.append(none, no_ids)
+    same_arrays(call.device(encoder), ring.flush())
+    with pytest.raises(ValueError, match="candidates"):
+        ring.append(call.device_words, call.device_ids)
+
+
 def masks_definition(keep_last=2):
     """A sequence of signed atom masks per item, whose positive literals are tuples of their item's entity; a
     keep_last of None retains every item (the record's form of such a sequence)."""

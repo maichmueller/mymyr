@@ -822,6 +822,7 @@ def _call(handle: int, reg: _Registration, operands: tuple, graphs: int, entitie
 # (mymyr.encoding._call) with the u64 words of its word operands and its size words as uint32 halves.
 
 _CALL_DTYPES = {"uint32": jnp.uint32, "int32": jnp.int32, "int64": jnp.int64, "uint8": jnp.uint8}
+_CALL_INPUTS = {"uint64": jnp.uint32, "int32": jnp.int32}  # the logical dtype of an input's array: words are halves
 
 
 def _call_words(x: Any, name: str) -> Any:
@@ -941,6 +942,7 @@ def _encode_call(handle: int, reg: _Registration, states: Any, task_ids: Any, de
             raise _error(_NEEDS_DERIVED + " (pass derived=)")
     slots = _call.operands(encoder, rows, task_ids, derived=derived, goals=goals, subgoals=subgoals,
                            history=history, inputs=inputs, live=live)
+    reg.template.complete(slots, graphs, lambda shape, dtype: jnp.zeros(shape, _CALL_INPUTS[dtype]))
     present = tuple(s is not None for s in slots)
     v = reg.template.variant(present, "halves", "halves")
     operands = []
@@ -1063,8 +1065,9 @@ def encode(
     inputs: the inputs of the schema's relation definitions, ``{input handle or name: value}`` as
     ``FlatRelationEncoder.encode`` takes them (state words [N, W] words or [N, 2 W] halves, object rows ``(count,
     objects)``, a sequence ``(count, *fields)``, a dict with an optional ``head`` or a ``SequenceRing``; int32
-    counts, objects and fields), arrays or tracers. Such a schema's capacities name each collection's capacity
-    (``collections``: by name or handle); the goals and subgoal layers take no constant literals."""
+    counts, objects and fields), arrays or tracers; a call without rows (N = 0) may leave them out. Such a schema's
+    capacities name each collection's capacity (``collections``: by name or handle); the goals and subgoal layers take
+    no constant literals."""
     if actions is not None:
         raise _error(f"the JAX FFI does not encode action rows: its operands carry no expansion labels or offsets; "
                      f"{_OUTSIDE}")

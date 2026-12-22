@@ -571,11 +571,12 @@ def _input_extents(layout: _Layout, shapes: Any, encoder: Any) -> list:
     return out
 
 
-def _input_list(encoder: Any, inputs: Any) -> list:
-    """The value of each input of the encoder's definition in ``inputs`` (by handle or name), None when not given."""
+def _input_list(encoder: Any, inputs: Any, required: bool) -> list:
+    """The value of each input of the encoder's definition in ``inputs`` (by handle or name), None when not given;
+    ``required``: a required input that is not given raises ValueError."""
     from mymyr._core._encoding import _definition_inputs
 
-    return _definition_inputs(encoder, inputs)
+    return _definition_inputs(encoder, inputs, required)
 
 
 class _InputRing:
@@ -1934,7 +1935,8 @@ class DeviceFlatStream:
                history: Any = None, inputs: Any = None) -> None:
         """Copy CUDA rows into the ring. Widths and optional inputs match the columns chosen at construction;
         ``history`` takes the forms of ``encode`` with at most the ring's steps (none: the rows have no steps);
-        ``inputs`` the inputs of a custom schema's definition, as ``encode`` takes them."""
+        ``inputs`` the inputs of a custom schema's definition, as ``encode`` takes them (without rows, none is
+        needed)."""
         torch = _torch()
         self._check_stream()
         keep: list = []
@@ -1955,8 +1957,9 @@ class DeviceFlatStream:
             raise _error("inputs are given, but the schema binds no relation definition with inputs")
         given = None
         if self._inputs is not None:
-            given = _input_tensors(torch, self._layout, _input_list(self.encoder, inputs), rows.graphs, self.device,
-                                   keep)
+            # an append without rows reads no input
+            given = _input_tensors(torch, self._layout, _input_list(self.encoder, inputs, rows.graphs > 0),
+                                   rows.graphs, self.device, keep)
         if not rows.graphs:
             return
         narrow = None

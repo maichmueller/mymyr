@@ -1606,12 +1606,13 @@ ascending order of the field names (`(count, act, dt)` for the fields `dt` and `
 head. Declaring another
 field moves the positions of the fields after it, so the named forms are the ones to keep in code. An input declared
 with `optional=True` may be left out or `None`: missing object rows and sequences have no items, missing state words
-no set bit. A call without rows reads no input, so any of them may be left out. Every input of a row is checked before
-it is read: words narrower than the instance or with a bit it does not have, a count outside `[0, K]` or `[0, H]`, an
-object outside the instance's objects or a ring head outside `[0, H)`. The host encoder raises `ValueError` naming the
-input and the row; device calls, the torch op and the JAX target encode the row as an empty graph and set the flag 4 of
-their sizes (`sizes['invalid_input']`). In a rollout, providers attached to the environment produce the inputs at every
-step: see [rollout inputs of relation definitions](rl.md#rollout-inputs-of-relation-definitions).
+no set bit. A call without rows reads no input, so it may leave out any of them, on the host and on a device, in a
+stream's `append`, in the torch op and inside JAX. Every input of a row is checked before it is read: words narrower
+than the instance or with a bit it does not have, a count outside `[0, K]` or `[0, H]`, an object outside the instance's
+objects or a ring head outside `[0, H)`. The host encoder raises `ValueError` naming the input and the row; device
+calls, the torch op and the JAX target encode the row as an empty graph and set the flag 4 of their sizes
+(`sizes['invalid_input']`). In a rollout, providers attached to the environment produce the inputs at every step: see
+[rollout inputs of relation definitions](rl.md#rollout-inputs-of-relation-definitions).
 
 ### Every predicate of a domain
 
@@ -2052,9 +2053,10 @@ live rows (int64 `[1]`, or `None` for all rows). A live count is clamped to `[0,
 `min(max(live, 0), N)` rows, so a negative count encodes none and a count past the rows all of them. Every call that
 takes a live count reads it so, here and in JAX, on the CPU and on CUDA, from the host or the device, and a batch's
 `device_graphs` is the clamped count. Which operands are given selects the variant of the call, and a given
-operand may be empty; `encoding.call_signature(encoder, present)` lists a variant's operands and results with their
-dtypes and symbolic extents (the version 2 call signature that the JAX target shares). Word operands are the int64 bit
-patterns of the u64 words, the others int32. `capacities` are entities, args, targets and history, then one per
+operand may be empty. A required input is `None` only in a call without rows, which is then a call of the variant that
+has it, with empty operands. `encoding.call_signature(encoder, present)` lists a variant's operands and results with
+their dtypes and symbolic extents (the version 2 call signature that the JAX target shares). Word operands are the int64
+bit patterns of the u64 words, the others int32. `capacities` are entities, args, targets and history, then one per
 collection of the definition in its order. The results are the arrays the schema stores in the order of the batch,
 each collection's offsets, entity ids and fields, then `sizes` (int64: entities, tuples, args, targets, history, the
 status flags, then the entities of each collection); `DeviceFlatBatch.from_call(encoder, outputs, entity_capacity=None,

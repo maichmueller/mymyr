@@ -3847,16 +3847,16 @@ void bind_encoding(nb::module_& parent)
                "The task id, the predicate, an object or the -1 padding is out of range.");
     module.def(
         "_definition_inputs",
-        [](PyFlatEncoder& self, const InputsArg& inputs)
+        [](PyFlatEncoder& self, const InputsArg& inputs, bool required)
         {
             if (!self.encoder->schema().custom())
                 throw nb::value_error("mymyr: encoding: the encoder's schema binds no relation definition with inputs");
             const nb::dict given = inputs ? nb::dict(*inputs) : nb::dict();
-            return definition_inputs(self.encoder->schema(), &given, true);
+            return definition_inputs(self.encoder->schema(), &given, required);
         },
-        "encoder"_a, "inputs"_a.none(),
-        "The value of each input of the encoder's definition in `inputs` (by handle or name), None for an optional one "
-        "it does not give, in definition order.");
+        "encoder"_a, "inputs"_a.none(), "required"_a,
+        "The value of each input of the encoder's definition in `inputs` (by handle or name), None for one it does not "
+        "give, in definition order. With `required`, a required input that it does not give raises ValueError.");
     module.def(
         "_constant_width",
         [](LiteralSourceArg source)

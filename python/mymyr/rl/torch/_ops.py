@@ -1159,15 +1159,21 @@ _calls: "weakref.WeakKeyDictionary[Any, dict]" = weakref.WeakKeyDictionary()
 _CALLS_PER_ENCODER = 64
 
 
-def _call_variant(enc: Any, operands: list) -> tuple[Any, Any, tuple]:
+def _call_variant(enc: Any, operands: list) -> tuple[Any, Any, tuple, list]:
+    """The encoder's call template, the variant of ``operands``, its presence bitmap and its operands: those given,
+    with the required inputs that a call without rows leaves out as empty tensors."""
     from mymyr.encoding import _call
 
     t = _call.template(enc)
     if len(operands) != len(t.names) + 1:
         raise ValueError(f"mymyr: encoding: encode_flat_v2 takes {len(t.names) + 1} operands, the encoder's logical "
                          f"operands ({', '.join(t.names)}) and the live rows, not {len(operands)}")
+    states = operands[t.index["states"]]
+    if states is not None and t.required:
+        operands = list(operands)
+        t.complete(operands, states.shape[0], lambda shape, dtype: states.new_empty(shape, dtype=_CALL_DTYPES[dtype]))
     present = tuple(o is not None for o in operands)
-    return t, t.variant(present), present
+    return t, t.variant(present), present, operands
 
 
 def _call_capacities(t: Any, capacities: list) -> tuple[int, ...]:
@@ -1199,17 +1205,18 @@ def encode_flat_v2(encoder: int, operands: list[Optional[Tensor]], capacities: l
     """``mymyr::encode_flat_v2``: the encoding of rows by a ``FlatRelationEncoder`` (``register`` handle) through its
     call signature (``mymyr.encoding.call_signature``, version 2, with u64 words and sizes). ``operands`` has one entry
     per operand of the encoder's logical signature (``encoder.signature["operands"]``: the core arrays, then the
-    definition's inputs by name), then the live rows; None for an absent operand (which operands are given selects the variant; a given
-    operand may be empty). Word operands are int64 bit patterns, counts, ids, objects and fields int32, the live rows
-    int64 [1] (only the first ``clamp(live, 0, N)`` rows are graphs). ``capacities``: entities, args, targets, history, then one
-    per collection of the definition in its order. Returns the variant's results: the arrays the schema stores in the
+    definition's inputs by name), then the live rows; None for an absent operand (which operands are given selects the
+    variant; a given operand may be empty, and a call without rows may leave out the definition's required inputs).
+    Word operands are int64 bit patterns, counts, ids, objects and fields int32, the live rows int64 [1] (only the
+    first ``clamp(live, 0, N)`` rows are graphs). ``capacities``: entities, args, targets, history, then one per
+    collection of the definition in its order. Returns the variant's results: the arrays the schema stores in the
     order of the flat batch, each collection's offsets, entity ids and fields, then ``sizes`` int64 (the six size
     words, then each collection's entities), all on the rows' device (CPU or CUDA). ``threads`` is the CPU encoder's
     worker count (0: one per hardware thread). Nothing waits for the device, and a CUDA call captures in a CUDA graph
     once its shape has been called outside the capture; keep the encoder registered and the inputs alive while a
     graph can replay. A batch past a capacity, its index type or with an invalid row is zero but for ``sizes``."""
     enc = lookup(encoder)
-    t, v, present = _call_variant(enc, operands)
+    t, v, present, operands = _call_variant(enc, operands)
     caps = _call_capacities(t, capacities)
     states = operands[t.index["states"]]
     device = states.device
@@ -1249,7 +1256,7 @@ def encode_flat_v2(encoder: int, operands: list[Optional[Tensor]], capacities: l
 
 @encode_flat_v2.register_fake
 def _(encoder, operands, capacities, threads=1):
-    t, v, _ = _call_variant(lookup(int(encoder)), operands)
+    t, v, _, operands = _call_variant(lookup(int(encoder)), operands)
     caps = _call_capacities(t, capacities)
     states = operands[t.index["states"]]
     values = t.values(states.shape[0], caps)
