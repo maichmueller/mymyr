@@ -526,6 +526,30 @@ def test_action_visited_matches_state_sets(dev, capacity, drop):
         other.close()
 
 
+@pytest.mark.parametrize("capacity", [False, True])
+@pytest.mark.parametrize("dev", ["cpu", "cuda"])
+def test_action_visited_without_successors(dev, capacity):
+    """Every environment is in a dead end: the observation's expansion has no rows, and its targets are goals."""
+    torch = pytest.importorskip("torch")
+    from mymyr import encoding
+    from mymyr.rl.torch import BatchedEnv
+
+    if not hasattr(mymyr, "Domain"):
+        pytest.skip("built without the loki front end")
+    device = torch.device("cpu") if dev == "cpu" else gpu_device()
+    data = ROOT / "tests/data/benchmarks/small/deadend"
+    task = mymyr.Task.from_pddl(data / "domain.pddl", data / "test_problem.pddl")
+    env = BatchedEnv(task, 3, device=device, track_visited=8, obs_actions=True,
+                     observation=encoding.FlatRelationEncoder(task, target_sources=("goal", "action")),
+                     obs_capacities=dict(entities=64, args=64, targets=16) if capacity else None)
+    for observed in (env.observation(), env.step(torch.zeros(3, dtype=torch.int64, device=device))):
+        visited, actions = observed.action_visited, observed.actions
+        assert not observed.count.any() and not actions.offsets.any()
+        assert actions.succ_hash.shape == ((64,) if capacity else (0,))
+        assert visited.shape == ((16,) if capacity else (3,)) and visited.device == device and not visited.any()
+    env.close()
+
+
 @pytest.mark.parametrize("dev", ["cpu", "cuda"])
 def test_suite_action_visited_per_domain_batch(dev):
     """Over a suite of two domains action_visited has one mask per domain batch; graph g of domain d's batch is the

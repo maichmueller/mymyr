@@ -832,6 +832,21 @@ def test_no_environments(gripper, dev):
     assert not rt._ops.visited_mask(env.visited, env.visited_count, padding.long(), padding).any()
 
 
+@pytest.mark.parametrize("dev", DEVICES)
+@pytest.mark.parametrize("actions", [False, True])
+def test_a_suite_without_environments(suite, actions, dev):
+    encoders = [encoding.FlatRelationEncoder(t) for t in suite.tables]
+    env = rt.BatchedEnv(suite, 0, device=device_of(dev), max_steps=3, observation=encoders, obs_actions=actions,
+                        obs_capacities=CAPS)
+    outs = [env.rollout(2, rotating, final=True)]
+    if dev == "cuda":
+        outs.append(env.capture(2, rotating, final=True).replay())
+    for out in outs:
+        assert [batch.num_graphs for obs in (out.initial.encoding, *out.obs, *out.final_obs) for batch in obs.batches] \
+            == [0] * 10
+        assert [x.shape for x in out.obs_sizes] == [(3, 6)] * 2 and not torch.stack(out.obs_sizes).any()
+        assert_equal(out, outs[0])
+
 
 # ------------------------------------------------------------------------------------------------ synchronization
 

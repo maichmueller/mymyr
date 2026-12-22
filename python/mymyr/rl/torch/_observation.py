@@ -480,7 +480,7 @@ class Observer:
                 batches.append(batch)
                 rows.append(rows_k)
                 continue
-            if self.actions:
+            if self.actions or not n:  # a ring holds at least one row
                 from mymyr.encoding._device_horizon import bind_actions
 
                 live = counts[k:k + 1].clone()
@@ -491,10 +491,11 @@ class Observer:
                 states_k = torch.where(mask[:, None], self._rows_states[idx, :table.words], 0)
                 ids_k = torch.where(mask, self._rows_ids[idx], 0)
                 goals_k = None if goals is None or not self.goals[k] else tuple(g[idx] for g in self._rows_goals)
-                actions = self._expand(k, states_k, ids_k, self.capacities[k], live=live)
-                rows.append(_action_rows(actions, self.device, self.drop_noops))
-                checked = _device._Rows(torch, states_k, ids_k, None, goals_k)
-                bind_actions(encoder, checked, actions)
+                checked, actions = _device._Rows(torch, states_k, ids_k, None, goals_k), None
+                if self.actions:
+                    actions = self._expand(k, states_k, ids_k, self.capacities[k], live=live)
+                    rows.append(_action_rows(actions, self.device, self.drop_noops))
+                    bind_actions(encoder, checked, actions)
                 arrays = _device._encode_rows(encoder, checked, caps, [actions], graph_count=live)
                 batch = _device.DeviceFlatBatch(encoder, arrays, exact=False)
                 batch._device_graphs = live
