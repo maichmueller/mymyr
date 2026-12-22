@@ -375,7 +375,7 @@ def _constant_tensor(torch: Any, constants: Any, name: str, device: Any) -> Any:
             hasattr(constants, "__dlpack_device__") and constants.__dlpack_device__()[0] == 2):
         c = torch.from_dlpack(constants)
     else:
-        c = torch.as_tensor(np.asarray(constants))
+        c = torch.as_tensor(np.array(constants))  # (a copy: torch warns about read-only memory)
     if c.device == device:
         return c
     if c.device.type != "cpu":

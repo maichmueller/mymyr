@@ -405,7 +405,7 @@ WAITING = {
     # the arrays of torch and JAX that mymyr reads for a call
     "rl.decode": (None, lambda c, _: rl.decode(c.table, c.rows, c.ids)),
     "rl.decode / ids": (None, lambda c, _: rl.decode(c.table, c.host, c.ids)),
-    "rl.decode / JAX rows": (lambda c: c.jax(c.host), lambda c, rows: rl.decode(c.table, rows, [0] * 4)),
+    "rl.decode / JAX ids": (lambda c: c.jax(c.ids), lambda c, ids: rl.decode(c.table, c.host, ids)),
     "rl.decode / a task": (None, lambda c, _: rl.decode(c.task, c.rows)),
     "rl.jax.as_words": (lambda c: c.jax(c.host), lambda c, x: __import__("mymyr.rl.jax").rl.jax.as_words(x)),
     "multi_iw / a suite": (None, lambda c, _: on_the_suite(c, "multi_iw", [1, 0])),
@@ -423,7 +423,7 @@ WAITING = {
     "BatchedEnv.reset / goals": (env_with_goals, lambda c, e: e[0].reset(goal_pos=e[1], goal_neg=e[2])),
     "BatchedEnv.step / actions": (env_of, lambda c, env: env.step(np.zeros(4, np.int64))),
     "BatchedEnv.step / next_task_ids": (env_of, lambda c, env: env.step(next_task_ids=[0] * 4)),
-    "BatchedEnv.clear_visited": (lambda c: env_of(c, track_visited=True),
+    "BatchedEnv.clear_visited": (lambda c: env_of(c, track_visited=True, max_steps=4),
                                  lambda c, env: env.clear_visited(c.rows.cpu()[:, 0] == 0)),
     "BatchedEnv.capture": (env_of, lambda c, env: env.capture(2)),
     "InstanceSampler.sample": (None, lambda c, _: rl.InstanceSampler(3).sample(np.zeros(2, np.uint32), c.ids, c.ids)),
@@ -479,6 +479,7 @@ def test_the_first_step_of_a_planning_environment_captures_it(case):
     import torch
     from mymyr import cuda
     from mymyr.rl.torch import PlanningEnv
+    from tensordict import TensorDict
 
     env, other = (PlanningEnv(case.table, 4, device=case.device, ctx=case.ctx, seed=2) for _ in range(2))
     a, b = env.rand_action(env.reset()), other.rand_action(other.reset())
@@ -488,12 +489,11 @@ def test_the_first_step_of_a_planning_environment_captures_it(case):
     first, expected = env.step(a)["next"], other.step(b)["next"]
     assert all(torch.equal(first[key], expected[key]) for key in ("state", "steps", "reward", "done")
                if key in expected.keys())
-    b = a.clone()
+    on_host = TensorDict({"action": a["action"].cpu()}, batch_size=[4])
     before = cuda.sync_count()
     env.step(a)  # a replay
-    b["action"] = b["action"].cpu()
     assert cuda.sync_count() == before
-    env._step(b)
+    env._step(on_host)
     assert cuda.sync_count() == before + 1
 
 
@@ -793,6 +793,7 @@ def test_tables_are_uploaded_by_their_first_use(case):
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.stream(stream), pytest.raises(ValueError, match=f"^mymyr: {name}: the first call on a device"):
             with cuda_graph(graph, stream=stream):
+                case.ids.clone()  # (torch warns about an empty graph)
                 call()
         before = cuda.sync_count()
         with cuda.sync_debug_mode("error"):
@@ -875,6 +876,7 @@ def test_constant_literals_on_the_device_are_taken_in_place(case, suite):
     host = encoding.literal_masks(case.table, static, np.array([[0], [1]], np.int32), np.array([1, 0], np.uint8),
                                   np.array([0, 2], np.int32), 4, task_ids=np.zeros(4, np.int32), fixed="encode")
     assert (host.constants >= 0).any()
+    host.constants.flags.writeable = False
     words = [None if m is None else torch.as_tensor(m.view(np.int64)).to(case.device) for m in
              (host.pos, host.neg, host.derived_pos, host.derived_neg)]
     e = encoding.SuiteEncoder(rl.TaskSuite([case.table])) if suite else encoder(case)

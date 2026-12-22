@@ -374,7 +374,9 @@ def goal_masks(table: TableLike, task_ids: Optional[Any] = None, framework: Opti
     if fw == "torch":
         import torch
 
-        ids = task_ids if isinstance(task_ids, torch.Tensor) else torch.as_tensor(host_input("task_ids", task_ids))
+        # (a copy of other ids: torch warns about read-only memory, which JAX arrays have on the host)
+        ids = (task_ids if isinstance(task_ids, torch.Tensor) else
+               torch.as_tensor(np.array(host_input("task_ids", task_ids))))
         idx = ids.to(torch.int64)
         gpos, gneg = device_tables(table, "rl.goal_masks", lambda: masks("torch"), ids)
         return gpos[idx].contiguous(), gneg[idx].contiguous()
