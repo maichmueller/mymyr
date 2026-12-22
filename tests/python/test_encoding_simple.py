@@ -463,8 +463,19 @@ def test_constants_have_labels_of_their_own_when_asked():
     assert pickle.loads(pickle.dumps(labelled)).options["constant_labels"] is True
 
 
+def test_constant_labels_survive_the_text_format(tmp_path):
+    task = pddl_task("gripper", "p01")
+    path = tmp_path / "gripper.txt"
+    path.write_text(task.to_text())
+    again = mymyr.Task.from_text(path)
+    a, b = (encoding.SimpleEncoder(t, constant_labels=True) for t in (task, again))
+    assert a.schema.constants == b.schema.constants != []
+    assert a.schema_fingerprint == b.schema_fingerprint and a.schema.simple_label_names == b.schema.simple_label_names
+    assert np.array_equal(a.encode(task.initial_state).node_label, b.encode(again.initial_state).node_label)
+
+
 def test_constant_labels_refuse_a_task_without_recorded_constants():
-    # the text format does not record which objects are constants of the domain
+    # a text without the section of the constants does not say which objects are constants of the domain
     task = text_task("gripper__prob05")
     schema = encoding.SimpleEncoder(task).schema
     assert schema.simple_constants == 0 and schema.constants is None and "does not record" in schema.constants_fault

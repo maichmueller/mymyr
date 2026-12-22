@@ -66,7 +66,7 @@ public:
         for (const Type& ty : t.types)
             if (const std::string_view n = t.str(ty.name); n != "object" && n != "number")
                 m_typing = true;
-        // constants: the objects declared so, and those the domain names (a task read from text marks none)
+        // constants: the objects declared so, and those the domain names (a task without recorded constants marks none)
         m_constant.resize(t.objects.size());
         for (u32 i = 0; i < t.objects.size(); ++i)
             m_constant[i] = t.objects[i].constant;

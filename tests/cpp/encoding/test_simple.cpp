@@ -11,6 +11,7 @@
 #include "mymyr/encoding/horizon_graphs.hpp"
 #include "mymyr/encoding/stream.hpp"
 #include "mymyr/encoding/validate.hpp"
+#include "mymyr/formalism/text_format.hpp"
 #include "mymyr/frontend/domain.hpp"
 
 #include <gtest/gtest.h>
@@ -19,6 +20,7 @@
 #include <cstring>
 #include <functional>
 #include <random>
+#include <sstream>
 
 using namespace mymyr;
 using namespace mymyr::encoding;
@@ -814,8 +816,8 @@ TEST(Simple, ConstantsGetLabelsOfTheirOwnWhenAsked)
 
 TEST(Simple, ConstantLabelsRefuseATaskWithoutRecordedConstants)
 {
-    // the text format does not record which objects are constants of the domain; a PDDL domain without constants is
-    // a domain with none
+    // a text without the section of the constants does not record which objects are constants of the domain; a PDDL
+    // domain without constants is a domain with none
     const auto text = Task::from_text_file(std::string(MYMYR_TEST_DATA_DIR) + "/tasks/gripper__prob05.txt");
     FlatOptions options = test::encoder_options();
     options.outputs = k_both;
@@ -838,6 +840,15 @@ TEST(Simple, ConstantLabelsRefuseATaskWithoutRecordedConstants)
     }
     const auto blocks = FlatEncoder::create(rl::TaskTable::single(test::pddl_task("blocks", "smedium")), options);
     EXPECT_EQ(blocks->schema().simple_constants(), 0u);
+    // a text with the section gives the labels of the task it was written from
+    const TaskPtr from_pddl = test::pddl_task("gripper", "p01");
+    std::istringstream in(formalism::write_task_text(from_pddl->data()));
+    const TaskPtr again = Task::create(formalism::read_task_text(in));
+    const auto a = FlatEncoder::create(rl::TaskTable::single(from_pddl), options);
+    const auto b = FlatEncoder::create(rl::TaskTable::single(again), options);
+    EXPECT_GT(a->schema().simple_constants(), 0u);
+    EXPECT_EQ(a->schema().fingerprint(), b->schema().fingerprint());
+    EXPECT_EQ(a->schema().simple_label_names(), b->schema().simple_label_names());
 }
 
 TEST(Simple, ConstantLabelsRefuseInstancesWithOtherConstants)

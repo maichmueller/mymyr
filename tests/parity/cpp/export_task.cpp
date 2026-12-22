@@ -65,7 +65,7 @@ int main(int argc, char** argv)
             best = std::min(best, std::chrono::duration<double>(clock::now() - t1).count());
         }
         if (pos.size() >= 3)
-            std::ofstream(pos[2]) << mymyr::formalism::write_task_text(*task);
+            std::ofstream(pos[2]) << mymyr::formalism::write_task_text(*task, {.constants = false});
         if (debug_axioms)
         {
             const auto& t = *task;

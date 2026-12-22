@@ -1146,9 +1146,9 @@ graph keeps the entity arrays) and `statics='shared'` (the graph holds the stati
 `ValueError` with Simple, and so do `layout='relation'` and `emit_counts=False` without the `'relations'` output, since
 the batch has no relation arrays for them to shape. `constant_labels` needs the `'simple'` output and the constants of
 the domain, the same names in the same order in every instance of the table: `schema.constants` lists them, and is
-`None` when the instances have no common constants (`schema.constants_fault` says why). A task read from mymyr's text
-format does not record them, and domain files that agree in their predicates and actions can still declare different
-constants; a table with such tasks raises `ValueError` with `constant_labels=True`, naming the instance and the
+`None` when the instances have no common constants (`schema.constants_fault` says why). A task text without a section of
+the constants ([the text format](parsing-and-tasks.md#the-text-format)) does not record them, and domain files that agree
+in their predicates and actions can still declare different constants; a table with such tasks raises `ValueError` with `constant_labels=True`, naming the instance and the
 difference (a PDDL domain without constants has none to label). `entity_names` and `describe` read the
 relation arrays and raise `ValueError` for a Simple-only batch, and `hgraph` views relation arrays.
 

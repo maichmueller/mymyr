@@ -426,8 +426,9 @@ DomainSignature DomainSignature::of(const rl::TaskTable& table)
         const std::string instance = "instance " + std::to_string(i);
         if (!data.constants_recorded)
         {
-            domain.constants_fault = instance + " does not record them (a task read from mymyr's text format): load "
-                                                "the task from PDDL";
+            domain.constants_fault = instance + " does not record them (it was read from a task text without a section "
+                                                "of the constants): load the task from PDDL, or from a text written by "
+                                                "Task.to_text of the task from PDDL";
             break;
         }
         std::vector<std::string> constants;

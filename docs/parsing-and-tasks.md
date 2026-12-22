@@ -203,6 +203,15 @@ as the PDDL is written. `Domain.formalism` is the domain as parsed, without coll
   spaces and pickles made with one setting do not load against a task made with the other. The text format
   (`Task.to_text`, `Task.from_text`) records it, and pickles and saved datasets rebuild PDDL tasks with it.
 
+## The text format
+
+`task.to_text()` writes the normalized task as plain text and `Task.from_text(path)` reads it back. The text names the
+predicates, functions, action schemas and the constants of the domain; the other objects become `o<i>` (`i` their index)
+and the parameters `x<i>`. The constants are a section of their own, `K <k> <name>...`: the first `k` objects of the task.
+A text without that section does not say which objects are constants: `task.formalism.constants_recorded` is then `False`,
+`Object.is_constant` is `False` for every object, and what tells constants apart (`constant_labels=True` of the
+[encodings](encoding.md)) refuses the task. `NormalizedTask.to_text(constants=False)` leaves the section out.
+
 Witness pruning (`witness_pruning=True` of the searches and environments) is a different, broader reduction: it keeps
 one witness among the bindings of the parameters that the effects do not mention, also when the precondition does.
 

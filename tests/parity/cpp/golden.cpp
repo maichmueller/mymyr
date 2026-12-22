@@ -275,7 +275,7 @@ std::string canonical_text(const TaskData& in, const std::set<std::string>& type
     sort_runs(t.static_init.begin(), t.static_init.end(), atom_key, atom_name);
     sort_runs(t.fluent_init.begin(), t.fluent_init.end(), atom_key, atom_name);
 
-    return write_task_text(t);
+    return write_task_text(t, {.constants = false});  // the exports do not record them
 }
 
 std::optional<std::string> first_difference(const std::vector<std::string>& a, const std::vector<std::string>& b)
