@@ -251,11 +251,11 @@ def target_tuples(batch: Any) -> Any:
     targets, args = _array(batch, "target_entity"), _array(batch, "relation_args")
     xp = _namespace(targets)
     index = _arange(targets, targets.shape[0])
-    if args.shape[0] == 0 or targets.shape[0] == 0:
-        return index * 0 - 1
-    offsets, arg_offsets = _array(batch, "relation_offsets"), _array(batch, "relation_arg_offsets")
     entity_role = _array(batch, "entity_role")
     entities = entity_role.shape[0]
+    if 0 in (args.shape[0], targets.shape[0], entities):  # no target is live, and nothing can be gathered
+        return index * 0 - 1
+    offsets, arg_offsets = _array(batch, "relation_offsets"), _array(batch, "relation_arg_offsets")
     after = xp.where(used, cell + 1, 0)  # a batch without graphs has no second offset
     arity = (arg_offsets[after] - arg_offsets[cell]) // xp.where(used, offsets[after] - offsets[cell], 1)
     used = used & (arity > 0)

@@ -1,5 +1,7 @@
 """Batch metadata across layouts, omitted arrays, frameworks and live capacity prefixes."""
 
+import itertools
+
 import numpy as np
 import pytest
 
@@ -320,14 +322,15 @@ def test_tuple_helpers_use_the_export_framework(case, framework):
 
 class PaddedBatch:
     """The arrays of a host batch in the shapes of a device batch, in host memory: ``graphs`` graphs and room in every
-    other array, with zeros past the live entries."""
+    other array, with zeros past the live entries. The arrays named in ``without`` have no entry at all."""
 
-    def __init__(self, batch, graphs, framework):
+    def __init__(self, batch, graphs, framework, without=()):
         live, relations, index = batch.num_graphs, batch.num_relations, batch.entity_offsets.dtype
         extents = {"entity_offsets": graphs + 1, "num_objects": graphs, "target_offsets": graphs + 1,
                    "relation_offsets": graphs * relations + 1, "relation_arg_offsets": graphs * relations + 1,
                    "relation_args": len(batch.relation_args) + 11, "entity_role": len(batch.entity_role) + 7,
                    "target_entity": len(batch.target_entity) + 3}
+        extents |= dict.fromkeys(without, 0)
         arrays = {"device_graphs": np.array([live], np.int64)}
         for name, extent in extents.items():
             source = getattr(batch, name)
@@ -358,6 +361,24 @@ def test_tuple_helpers_of_device_shapes(case, layout, nullary, index, framework)
             wanted = expected_tuples(reference, tuples=len(batch.relation_args) + nullaries * graphs,
                                      targets=len(batch.target_entity))
             assert_tuples([helper(batch) for helper in TUPLE_HELPERS], wanted)
+
+
+@pytest.mark.parametrize("without", [names for n in range(1, 4) for names in itertools.combinations(
+    ("relation_args", "entity_role", "target_entity"), n)], ids="-".join)
+@pytest.mark.parametrize("nullary", ["auxiliary", "arity0"])
+@pytest.mark.parametrize("framework", ["numpy", "torch"])
+def test_tuple_helpers_of_device_shapes_without_room(case, without, nullary, framework):
+    if framework == "torch":
+        pytest.importorskip("torch")
+    task, rows = case
+    encoder = encoding.FlatRelationEncoder(task, nullary=nullary, include_actions=False, target_sources=("goal",))
+    nullaries = sum(arity == 0 for arity in encoder.schema.relation_arities)
+    reference = encoder.encode(rows[:0])
+    for graphs in (0, 2):
+        batch = PaddedBatch(reference, graphs, framework, without)
+        wanted = expected_tuples(reference, tuples=len(batch.relation_args) + nullaries * graphs,
+                                 targets=len(batch.target_entity))
+        assert_tuples([helper(batch) for helper in TUPLE_HELPERS], wanted)
 
 
 @pytest.mark.parametrize("layout", ["graph", "relation"])
