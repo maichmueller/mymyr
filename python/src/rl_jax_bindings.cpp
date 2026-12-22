@@ -1899,6 +1899,7 @@ Successors::Expander sized_expander(const Successors::Device& d, const FlatBufs&
     const cuda::DeviceGuard guard(d.ctx->device());
     Successors::Expander e = d.make();
     const cudaStream_t s = d.ctx->stream();
+    const cuda::HostWait sized("the scratch of a captured expansion");
     std::vector<cuda::DeviceBuffer> arrays;
     auto own = [&]<class T>(T*& at, u64 n) {
         if (!at)
@@ -1918,13 +1919,11 @@ Successors::Expander sized_expander(const Successors::Device& d, const FlatBufs&
     for (u64 i = 0; states && i < f.N; ++i)
         d.suite->initial_row(0, rows.data() + i * RW, f.W, f.NN);
     const u32 all = static_cast<u32>(f.N);
-    if (states)
-        cuda::check(cudaMemcpyAsync(states, rows.data(), rows.size() * sizeof(u64), cudaMemcpyHostToDevice, s),
-                    "cudaMemcpyAsync");
+    sized.copy(states, rows.data(), rows.size() * sizeof(u64), cudaMemcpyHostToDevice, s);
     if (ids)
         cuda::check(cudaMemsetAsync(ids, 0, f.N * sizeof(i32), s), "cudaMemsetAsync");
     if (live)
-        cuda::check(cudaMemcpyAsync(live, &all, sizeof(u32), cudaMemcpyHostToDevice, s), "cudaMemcpyAsync");
+        sized.copy(live, &all, sizeof(u32), cudaMemcpyHostToDevice, s);
     f.states = states;
     f.ids = ids;
     f.live = live;
@@ -1942,7 +1941,7 @@ Successors::Expander sized_expander(const Successors::Device& d, const FlatBufs&
     own(f.status, 1);
     own(f.generated, 1);
     expand_flat_async(*e.x, f, options);
-    cuda::wait(s, "the scratch of a captured expansion");
+    sized.stream(s);
     return e;
 }
 

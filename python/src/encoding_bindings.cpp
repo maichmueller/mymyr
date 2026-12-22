@@ -4018,8 +4018,10 @@ void bind_encoding(nb::module_& parent)
             "or None for any other batch. mymyr.encoding.action_rows(batch) gives the row of each target.",
             nb::lock_self())
         .def(
-            "_keep_action_rows", [](PyFlatBatch& self, nb::object rows) { std::swap(self.action_rows, rows); },
-            "rows"_a, nb::lock_self())
+            "_keep_action_rows",
+            [](PyFlatBatch& self, nb::typed<nb::object, ann::EncodingActionRows> rows)
+            { std::swap(self.action_rows, static_cast<nb::object&>(rows)); },
+            "rows"_a.none(), nb::lock_self())
         .def(
             "as_dict",
             [](const PyFlatBatch& self, Arg<ann::Framework> framework)
