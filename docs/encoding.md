@@ -2467,8 +2467,8 @@ assert np.array_equal(np.asarray(jax_batch.action_rows.schema)[found], host.acti
 - **Actions.** `actions=True` expands the rows and encodes their actions ([Expanding and encoding in one
   call](#expanding-and-encoding-in-one-call)), bounded by the entity capacity and the key `successors`; the batch keeps
   the labels as `batch.action_rows`, a `mymyr.rl.ActionRows` of JAX arrays. `actions=` also takes the rows of an
-  expansion that the caller made: `mymyr.rl.jax.expand_flat` in [canonical order](rl.md#jax-expansions), an
-  environment's `Observation.actions`, or `(schema, binding, offsets)`, whose `status` the batch's flags report. The
+  expansion that the caller made: `mymyr.rl.jax.expand_flat` in [canonical order](rl.md#jax-expansions) or an
+  environment's `Observation.actions`, whose `status` the batch's flags report, or `(schema, binding, offsets)`. The
   [maps](#targets-actions-and-rows) take the batch inside `jit`. On a CUDA device the expansion waits for nothing where
   `mymyr.rl.jax.expand_unsupported(table, rows)` is empty; elsewhere the same call reads the number of successors back.
 - **Capacities.** Shapes are static under `jax.jit`, so a traced call needs `capacities=dict(graphs=, entities=,

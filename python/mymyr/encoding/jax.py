@@ -1026,9 +1026,12 @@ def _split(capacities: dict, actions: Any) -> tuple[dict, Optional[int]]:
 
 def _given_rows(actions: Any, graphs: int, label_width: int) -> ActionRows:
     """The rows of an expansion that the caller made, as int32 arrays checked against the call's rows."""
-    if isinstance(actions, (str, bytes)) or any(not hasattr(actions, name) for name in ("offsets", "schema", "binding")):
-        raise _error("actions must be True or the rows of an expansion (mymyr.rl.jax.expand_flat, ActionRows, rl.expand: "
-                     f"offsets, schema and binding), not {type(actions).__name__}")
+    if any(not hasattr(actions, name) for name in ("offsets", "schema", "binding")):
+        if not isinstance(actions, (tuple, list)) or len(actions) != 3:
+            raise _error("actions must be True or the rows of an expansion (mymyr.rl.jax.expand_flat, ActionRows, "
+                         f"rl.expand or (schema, binding, offsets)), not {type(actions).__name__}")
+        schema, binding, offsets = actions
+        actions = ActionRows(None, schema, binding, offsets)
     arrays = {}
     for name in ("parent", "schema", "binding", "offsets", "index", "status"):
         value = getattr(actions, name, None)
@@ -1043,8 +1046,8 @@ def _given_rows(actions: Any, graphs: int, label_width: int) -> ActionRows:
         raise _error(f"'actions.schema' must be [rows], not {list(arrays['schema'].shape)}")
     rows, width = arrays["schema"].shape[0], arrays["binding"].shape
     if len(width) != 2 or width[0] != rows or width[1] < label_width:
-        raise _error(f"'actions.binding' must be [{rows}, objects] with at least the table's label width {label_width}, "
-                     f"not {list(width)}")
+        raise _error(f"'actions.binding' must be [{rows}, objects] with at least the table's label width "
+                     f"{label_width}, not {list(width)}")
     for name in ("parent", "index"):
         if name in arrays and arrays[name].shape != (rows,):
             raise _error(f"'actions.{name}' must be [{rows}], one per expansion row, not {list(arrays[name].shape)}")
@@ -1164,8 +1167,9 @@ def encode(
     CUDA device it waits for nothing unless ``mymyr.rl.jax.expand_unsupported`` gives a reason for the encoder's table.
     Otherwise ``actions`` are the rows of an expansion in canonical order: ``offsets`` [N + 1], ``schema`` [M],
     ``binding`` [M, L] and, where they have them, ``parent``, ``index`` and ``status`` (a ``FlatExpansion``, an
-    :class:`ActionRows`, an ``rl.Expansion``). Rows whose status is not 0 are not encoded: the batch is all zero, with the
-    capacity flag for an expansion that overflowed and the input flag for one with an invalid row. False is None.
+    :class:`ActionRows`, an ``rl.Expansion``), or ``(schema, binding, offsets)``. Rows whose status is not 0 are not
+    encoded: the batch is all zero, with the capacity flag for an expansion that overflowed and the input flag for one
+    with an invalid row. False is None.
 
     capacities: ``dict(graphs=, entities=, args=, targets=, history=)`` (``targets`` only with target sources,
     ``history`` only with history steps; ``graphs`` at least N), required under ``jax.jit``: the arrays have static

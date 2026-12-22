@@ -1,7 +1,7 @@
-"""mymyr.rl.jax: the successors of states and the actions of encodings inside ``jax.jit``, ``lax.scan`` and ``jax.vmap``:
-``expand_flat`` and ``expand`` with a capacity, ``mymyr.encoding.jax.encode(actions=...)`` and the observations of an
-``Env`` with ``obs_actions``, against the host's expansions and encodings, bit for bit, on the CPU and, with a visible
-GPU, on CUDA.
+"""mymyr.rl.jax: the successors of states and the actions of encodings inside ``jax.jit``, ``lax.scan`` and
+``jax.vmap``: ``expand_flat`` and ``expand`` with a capacity, ``mymyr.encoding.jax.encode(actions=...)`` and the
+observations of an ``Env`` with ``obs_actions``, against the host's expansions and encodings, bit for bit, on the CPU
+and, with a visible GPU, on CUDA.
 
     env CUDA_VISIBLE_DEVICES=0 JAX_PLATFORMS=cuda,cpu XLA_PYTHON_CLIENT_PREALLOCATE=false \\
         .venv-rl/bin/python -m pytest tests/python/test_rl_jax_actions.py
@@ -47,8 +47,8 @@ def put(x, dev):
 
 
 def settled(run, *args, when=True):
-    """The result of a jitted call that waits for no device (``when`` it runs on one): after the runs that set it up, the
-    first, which uploads the tables, and the second, in which XLA records its command buffers."""
+    """The result of a jitted call that waits for no device (``when`` it runs on one): after the runs that set it up,
+    the first, which uploads the tables, and the second, in which XLA records its command buffers."""
     run(*args), run(*args)
     with no_host_waits(when):
         return jax.block_until_ready(run(*args))
@@ -138,7 +138,8 @@ def test_an_expansion_in_any_order_has_the_same_successors(dev):
     table, states, ids = rows_of("gripper")
     want = rl.expand(table, states, ids, hashes=True)
     total = int(want.total)
-    run = jax.jit(lambda s, t: rj.expand_flat(table, s, t, capacity=total, hashes=True, canonical_order=False, device=dev))
+    run = jax.jit(lambda s, t: rj.expand_flat(table, s, t, capacity=total, hashes=True, canonical_order=False,
+                                              device=dev))
     got = run(put(halves(states), dev), put(ids, dev))
     np.testing.assert_array_equal(got.offsets, want.offsets)
     np.testing.assert_array_equal(got.parent, want.parent)
@@ -158,7 +159,8 @@ def test_an_expansion_past_its_capacity_reports_it(name, dev):
         assert int(got.status[0]) == 1 and int(got.generated) == total
         np.testing.assert_array_equal(got.offsets, want.offsets)  # what the batch needs
         same_rows(got, want, capacity)
-        dropped = jax.jit(lambda s, t: rj.expand_flat(table, s, t, capacity=capacity, drop_noops=True, device=dev))(x, i)
+        dropped = jax.jit(lambda s, t: rj.expand_flat(table, s, t, capacity=capacity, drop_noops=True,
+                                                      device=dev))(x, i)
         assert int(dropped.status[0]) == 1 and (np.asarray(dropped.parent) == -1).all()
         assert int(dropped.offsets[-1]) == int(dropped.generated) == total
         padded = jax.jit(lambda s, t: rj.expand(table, s, 3, t, capacity=capacity, device=dev))(x, i)
@@ -280,7 +282,8 @@ def test_the_reasons_of_an_expansion_that_waits(sets, dev):  # noqa: F811
     assert rj.expand_unsupported(table, len(states), device=dev) == ""
     suite = rl.TaskSuite([rl.TaskTable(sets["gripper"][:2]), rl.TaskTable(sets["blocks"][:2])])
     task = numeric_task()
-    reasons = {"suite": rj.expand_unsupported(suite, 4, device=dev), "numeric": rj.expand_unsupported(task, 4, device=dev),
+    reasons = {"suite": rj.expand_unsupported(suite, 4, device=dev),
+               "numeric": rj.expand_unsupported(task, 4, device=dev),
                "chunks": rj.expand_unsupported(table, 1 << 30, device=dev)}
     if dev == "cpu":
         assert set(reasons.values()) == {""}
@@ -366,12 +369,12 @@ def same_labels(rows, want, encoder, entities):
 def definition_of(table, layout="graph", **options):
     """An encoder of a definition, a preset with relations of its own over the rows' previous states, and the handle of
     that input."""
-    spec = encoding.EncodingSpec.preset(layout=layout, **options)
+    spec = encoding.EncodingSpec.preset(**options)
     previous = spec.input.state_words("previous")
     fluent = spec.each_domain_predicate(static=False, derived=False)
     kept = spec.state.facts(fluent) & previous.facts(fluent)
     spec.relation("kept_" + fluent.name, each=kept, slots=kept.objects)
-    return encoding.FlatRelationEncoder(table, spec=spec), previous
+    return encoding.FlatRelationEncoder(table, spec=spec, layout=layout), previous
 
 
 @pytest.mark.parametrize("dev", devices())
@@ -412,10 +415,12 @@ def test_encoded_actions_are_the_hosts(name, layout, dev):
 
 
 @pytest.mark.parametrize("dev", devices())
+@pytest.mark.parametrize("layout", ["graph", "relation"])
 @pytest.mark.parametrize("name", ["gripper", "split", "table"])
-def test_encoded_actions_of_a_definition_are_the_hosts(name, dev):
+def test_encoded_actions_of_a_definition_are_the_hosts(name, layout, dev):
     table, states, ids = rows_of(name)
-    encoder, _ = definition_of(table, target_sources=SOURCES)
+    encoder, _ = definition_of(table, layout, target_sources=SOURCES)
+    assert encoder.options["layout"] == layout
     inputs = {"previous": states}
     exact = encoder.encode(states, ids, actions=True, inputs=inputs)
     caps = {"graphs": len(states), **capacities(exact)}
@@ -431,6 +436,34 @@ def test_encoded_actions_of_a_definition_are_the_hosts(name, dev):
         same_batch(ej.encode(encoder, x, i, actions=True, inputs={"previous": x}), exact, sizes=False)
         small = ej.encode(encoder, x, i, actions=True, capacities={**caps, "successors": 2}, inputs={"previous": x})
         assert small.sizes["capacity_overflow"] and not np.asarray(small.entity_offsets).any()
+
+
+@pytest.mark.parametrize("dev", devices())
+@pytest.mark.parametrize("definition", [False, True])
+def test_encoded_actions_of_label_arrays_are_those_of_their_action_rows(definition, dev):
+    """``actions=(schema, binding, offsets)`` is the ActionRows of these arrays: eager, jitted, exact, with room."""
+    table, states, ids = rows_of("table")
+    encoder = (definition_of(table, target_sources=SOURCES)[0] if definition else
+               encoding.FlatRelationEncoder(table, target_sources=SOURCES))
+    host = {"inputs": {"previous": states}} if definition else {}
+    exact = encoder.encode(states, ids, actions=True, **host)
+    caps = {"graphs": len(states), **capacities(exact)}
+    want = encoder.encode(states, ids, actions=True, capacities=caps, **host)
+    x, i = put(halves(states), dev), put(ids, dev)
+    with jax.default_device(jax.devices("gpu" if dev == "cuda" else dev)[0]):
+        inputs = {"inputs": {"previous": x}} if definition else {}
+        rows = rj.expand_flat(table, x, i, capacity=300, rows=False, device=dev)
+        labels = rows.schema, rows.binding, rows.offsets
+        run = jax.jit(lambda s, t, a: ej.encode(encoder, s, t, actions=a, capacities=caps, **inputs))
+        expansion = rl.expand(table, states, ids)
+        for actions in (labels, [*labels], (expansion.schema, expansion.binding, expansion.offsets)):
+            for batch in (run(x, i, actions), ej.encode(encoder, x, i, actions=actions, capacities=caps, **inputs)):
+                same_batch(batch, want)
+                assert batch.action_rows is None
+            same_batch(ej.encode(encoder, x, i, actions=actions, **inputs), exact, sizes=False)
+        same_batch(run(x, i, encoding.jax.ActionRows(None, *labels)), want)
+        with pytest.raises(ValueError, match="'actions.offsets' must be"):
+            ej.encode(encoder, x, i, actions=(rows.schema, rows.binding, rows.offsets[1:]), capacities=caps, **inputs)
 
 
 @pytest.mark.parametrize("dev", devices())
@@ -488,7 +521,7 @@ def test_encoded_actions_of_live_rows_under_scan_and_vmap(dev):
                 for key in ("entity_role", "entity_ref", "relation_args", "target_entity", "entity_offsets"):
                     np.testing.assert_array_equal(a[key], b[key], err_msg=key)
             offsets = np.asarray(got.action_rows.offsets)
-            np.testing.assert_array_equal(offsets, np.minimum(np.asarray(rl.expand(table, states, ids).offsets), offsets[-1]))
+            np.testing.assert_array_equal(offsets, np.minimum(rl.expand(table, states, ids).offsets, offsets[-1]))
 
         def one(s, t):
             return ej.encode(encoder, s, t, actions=True, capacities={**caps, "graphs": 4})
@@ -536,9 +569,10 @@ def test_encodings_refuse_actions_they_cannot_take():
         ej.encode(encoder, x, ids, actions=True, capacities={**caps, "successors": -1})
     with pytest.raises(ValueError, match="unknown key 'successors'"):
         ej.encode(encoder, x, ids, capacities={**caps, "successors": 5})
-    with pytest.raises(ValueError, match="actions must be True or the rows of an expansion"):
-        ej.encode(encoder, x, ids, actions=3, capacities=caps)
     rows = rj.expand_flat(table, x, ids, capacity=200, rows=False)
+    for actions in (3, "all", (rows.schema, rows.binding), dict(schema=rows.schema)):
+        with pytest.raises(ValueError, match="actions must be True or the rows of an expansion"):
+            ej.encode(encoder, x, ids, actions=actions, capacities=caps)
     for change, match in ((dict(offsets=rows.offsets[1:]), "one per state and one more"),
                           (dict(binding=rows.binding[:, :0]), "label width"),
                           (dict(binding=rows.binding[1:]), "'actions.binding' must be"),
@@ -897,7 +931,8 @@ def results(device):
         def body(carry, _):
             state, obs = carry
             score = jnp.where(obs.action_visited, -5.0, 0.0)
-            slot = rl.segment_sample(score, obs.encoding.target_offsets, seed=9, env_ids=state.env_id, draws=state.draws)
+            slot = rl.segment_sample(score, obs.encoding.target_offsets, seed=9, env_ids=state.env_id,
+                                     draws=state.draws)
             state, obs, reward, *_ = env.step(9, state, encoding.action_of_target(obs.encoding, slot))
             return (state, obs), (obs, reward)
         return jax.lax.scan(body, carry, None, length=5)
