@@ -27,7 +27,7 @@ import pytest
 
 import mymyr
 from mymyr import encoding, rl
-from mymyr.encoding import _device
+from mymyr.encoding import EncodingSpec, _device
 from conftest import ROOT, text_task, walk
 
 jax = pytest.importorskip("jax")
@@ -1370,6 +1370,32 @@ def test_derived_words_are_required_only_where_the_device_cannot_evaluate_the_ax
     plain.__dict__.update(case.__dict__, derived=None)
     with pytest.raises(ValueError, match=r"^mymyr: encoding: the rows' derived words are required"):
         jax_encode(encoder, plain, "cuda", capacities=caps)
+
+
+@pytest.mark.parametrize("platform", PLATFORMS)
+def test_a_call_without_rows_needs_no_derived_words(platform):
+    """No graph reads a derived atom: the call is that of the host and of the device encoder, whatever the axioms."""
+    if not hasattr(mymyr, "Domain"):
+        pytest.skip("built without the PDDL front end")
+    table = rl.TaskTable([gated_task(3), gated_task(2100)])
+    spec = EncodingSpec()
+    q = spec.state.facts("q", arity=1)
+    spec.relation("gate", each=q, slots=q.objects)
+    none, no_ids = np.zeros((0, table.words), np.uint64), np.zeros(0, np.int32)
+    rows, ids = put(halves(none), platform), put(no_ids, platform)
+    caps = dict(graphs=2, entities=64, args=64)
+    for encoder in (encoding.FlatRelationEncoder(table), encoding.FlatRelationEncoder(table, spec=spec)):
+        for goals in (None, (rows, rows)) if not encoder.custom else (None,):
+            host = None if goals is None else (none, none)
+            same_batch(encoder.encode(none, no_ids, goals=host), ej.encode(encoder, rows, ids, goals=goals))
+            want = encoder.encode(none, no_ids, goals=host, capacities=caps)
+            for call in (lambda f: f, jax.jit):
+                same_batch(want, call(lambda r, i, g: ej.encode(encoder, r, i, goals=g, capacities=caps))(
+                    rows, ids, goals))
+        if _encoding_jax.has_cuda():
+            one = put(halves(np.zeros((1, table.words), np.uint64)), platform)
+            with pytest.raises(ValueError, match=r"^mymyr: encoding: the rows' derived words are required"):
+                ej.encode(encoder, one, put(np.zeros(1, np.int32), platform), capacities=caps)
 
 
 def test_derived_subgoal_masks_need_derived_words_only_where_the_device_cannot_evaluate_the_axioms():

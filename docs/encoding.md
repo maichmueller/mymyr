@@ -1885,8 +1885,8 @@ assert not fixed.sizes["overflow"]                       # explicitly reads devi
 [Action inputs](#actions), [subgoals](#subgoals), [history](#history) and [horizons](#horizons-on-the-device) use
 their host forms with device arrays. Missing derived words are evaluated on the encoding stream when needed. Supply
 `derived=` for instances whose axioms exceed the device evaluator's limits; exact calls otherwise raise, and capacity
-calls flag the affected rows as invalid. JAX checks the whole table when tracing and requires supplied words if any
-instance needs them. A schema exceeding a kernel's shared-memory budget is refused before launch.
+calls flag the affected rows as invalid. JAX checks the whole table when tracing a call with rows and requires supplied
+words if any instance needs them. A schema exceeding a kernel's shared-memory budget is refused before launch.
 
 ### Capacities, status and synchronization
 
@@ -2323,12 +2323,12 @@ assert np.array_equal(np.asarray(jax_batch.history_dt), host.history_dt)
   `SuiteEncoder` raises `ValueError`: encode a domain's rows with `suite_encoder.encoders[d]`, or give the suite encoder
   to `mymyr.rl.jax.Env(observation=)`, which groups the rows. A schema or input the device refuses raises `ValueError`
   (`mymyr: encoding: ...`) when the function is traced. Where an instance of the table has axioms the device cannot
-  evaluate, a call without `derived` raises `ValueError` when traced, whatever its rows (the torch path flags those rows
-  in `invalid_input` instead). Otherwise the device evaluates missing derived words, as the CPU encoder does. In a mymyr
-  built without the CUDA backend, only the CPU target exists, and no device refusal applies, except that an encoder of a
-  numeric table (with or without `include_numeric`: the result layout has no numeric buffer), of the Simple graph (it
-  has no node or edge arrays) or with shared statics (`statics='shared'`) has no form on either target: registering it
-  raises `ValueError`.
+  evaluate, a call with rows but without `derived` raises `ValueError` when traced, whichever its rows (the torch path
+  flags those rows in `invalid_input` instead). Otherwise the device evaluates missing derived words, as the CPU encoder
+  does. In a mymyr built without the CUDA backend, only the CPU target exists, and no device refusal applies, except
+  that an encoder of a numeric table (with or without `include_numeric`: the result layout has no numeric buffer), of
+  the Simple graph (it has no node or edge arrays) or with shared statics (`statics='shared'`) has no form on either
+  target: registering it raises `ValueError`.
 - **Handles and lifetime.** The target finds its encoder through the handle registry of the FFI targets.
   `ej.register(encoder)` returns the encoder's handle (`encode` registers it on first use, and takes the handle in place
   of the encoder, so a function can hold the integer only). The registration lasts while the encoder lives: the

@@ -936,7 +936,7 @@ def _encode_call(handle: int, reg: _Registration, states: Any, task_ids: Any, de
         live_count = jnp.clip(jnp.asarray(live).reshape(()), 0, graphs).astype(jnp.int32)
         live = jnp.stack([live_count.astype(jnp.uint32), jnp.uint32(0)])
     need = reg.info["needs_derived"]
-    if derived is None and need:
+    if derived is None and need and graphs:
         goal_mode = 0 if goals is None else (1 if len(goals) == 2 else 2)
         if need[goal_mode + (3 if subgoals is not None and len(subgoals) == 4 else 0)]:
             raise _error(_NEEDS_DERIVED + " (pass derived=)")
@@ -1030,8 +1030,8 @@ def encode(
     states: uint32 [N, 2 W] (the u64 words of each row as halves, low first), or uint64 / int64 [N, W] words, or one row.
     task_ids: int32 [N], the instance of each row (None: instance 0; required for a table of several instances).
     derived: the derived words of the rows, [N, 2 D] halves or [N, D] words, D at least the table's derived words;
-    required where a graph reads derived atoms whose axioms the device cannot evaluate (otherwise the target evaluates
-    them). goals: ``(goal_pos, goal_neg)`` or ``(goal_pos, goal_neg,
+    required where the graph of a row reads derived atoms whose axioms the device cannot evaluate (otherwise the target
+    evaluates them). goals: ``(goal_pos, goal_neg)`` or ``(goal_pos, goal_neg,
     goal_derived_pos, goal_derived_neg)``, each with N rows or one row for all (halves or words), replacing the
     instances' goals as in ``FlatRelationEncoder.encode``; a ``GoalMasks`` (a pytree) also gives the constant literals
     of its rows (``constants``), and a ``LayerMasks`` those of its layers.
@@ -1094,7 +1094,7 @@ def encode(
         need = info["needs_derived"]
         goal_mode = 0 if goals is None else (1 if len(goals) == 2 else 2)
         derived_layers = layers[2].ndim == 3 and layers[0].shape[1] != 0
-        if need and need[goal_mode + (3 if derived_layers else 0)]:
+        if need and graphs and need[goal_mode + (3 if derived_layers else 0)]:
             raise _error(_NEEDS_DERIVED + " (pass derived=)")
         derived_words = jnp.zeros((0,), jnp.uint32)
     else:
