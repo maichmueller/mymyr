@@ -221,9 +221,8 @@ class SuiteEncoder:
         Warm a capacity call on the capture stream before CUDA graph capture; keep the encoder, inputs and results
         alive through the final replay. Relations and actions use each domain's local task ids.
         """
-        if any(hasattr(value, "__cuda_array_interface__") or
-               hasattr(value, "__dlpack_device__") and value.__dlpack_device__()[0] == 2
-               for value in (states, task_ids)):
+        if any(value.__dlpack_device__()[0] == 2 if hasattr(value, "__dlpack_device__") else
+               hasattr(value, "__cuda_array_interface__") for value in (states, task_ids)):
             from mymyr.encoding._suite_device import encode
 
             return encode(self, states, task_ids, derived=derived, goals=goals, actions=actions, subgoals=subgoals,

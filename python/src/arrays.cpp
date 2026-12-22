@@ -13,6 +13,7 @@
 #include <nanobind/stl/string_view.h>
 #include <nanobind/stl/vector.h>
 
+#include <algorithm>
 #include <bit>
 #include <cstdint>
 #include <cstring>
@@ -435,8 +436,28 @@ Device dlpack_device(nb::handle obj)
     return {nb::cast<int32_t>(t[0]), nb::cast<int32_t>(t[1])};
 }
 
+void throw_no_memory()
+{
+    // a Python error, which also passes through a search whose Python heuristic returned the array
+    PyErr_SetString(PyExc_TypeError,
+                    "mymyr: expected an array in memory, got one with elements but no memory (a fake tensor, as "
+                    "torch.compile and torch.export trace with: the operations that trace are in torch.ops.mymyr)");
+    throw nb::python_error();
+}
+
+void refuse_fake_tensor(nb::handle obj)
+{
+    // a Python class has its bare name here (see framework_of)
+    if (std::string_view(Py_TYPE(obj.ptr())->tp_name) != "FakeTensor")
+        return;
+    i64 elements = 0;
+    if (!nb::try_cast(obj.attr("numel")(), elements) || elements != 0)  // a symbolic count is no int
+        throw_no_memory();
+}
+
 Imported import_dlpack(nb::handle obj, std::intptr_t stream)
 {
+    refuse_fake_tensor(obj);
     nb::object f = nb::getattr(obj, "__dlpack__", nb::none());
     if (f.is_none())
         throw nb::type_error("mymyr: expected an array that speaks DLPack (__dlpack__)");
@@ -484,6 +505,8 @@ Imported import_dlpack(nb::handle obj, std::intptr_t stream)
     }
     else
         throw nb::type_error("mymyr: __dlpack__ did not return a DLPack capsule");
+    if (!t->data && std::find(t->shape, t->shape + t->ndim, int64_t{0}) == t->shape + t->ndim)
+        throw_no_memory();
     im.data = static_cast<std::byte*>(t->data) + t->byte_offset;
     im.device = t->device;
     im.dtype = t->dtype;
@@ -626,7 +649,7 @@ StateBatch import_states(nb::handle obj, u32 task_words)
         return b;
     }
     nb::ndarray<nb::ro> arr;
-    if (!nb::try_cast(obj, arr))
+    if (!dl::import_ndarray(obj, arr, true))
         throw nb::type_error("mymyr: expected an array of state words (NumPy, torch or JAX; [N, W] 64-bit or [N, 2W] "
                              "32-bit integers), a State, or a sequence of States");
     WordsLayout w;
@@ -669,7 +692,7 @@ Dest import_dest(nb::handle obj, const char* name)
                               "' is a JAX array; JAX arrays are immutable, use rl.expand(..., framework='jax')")
                                  .c_str());
     nb::ndarray<> arr;
-    if (!nb::try_cast(obj, arr))
+    if (!dl::import_ndarray(obj, arr, true))
         throw nb::type_error((std::string("mymyr: '") + name + "' must be a writable CPU array").c_str());
     if (arr.device_type() != nb::device::cpu::value)
         throw nb::type_error((std::string("mymyr: '") + name +

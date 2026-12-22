@@ -174,6 +174,7 @@ from mymyr.rl._inputs import (
     bytes_per_env,
 )
 from mymyr.rl._ops import HerBatch, her_relabel, novelty_update, prefix_masks, schema_masks, visited_mask
+from mymyr.rl._ops import require_memory as _require_memory
 from mymyr.rl._sampling import InstanceSampler
 from mymyr.rl._segments import (
     PaddedSegments,
@@ -339,6 +340,7 @@ def decode(table: TableLike, rows: Any, task_ids: Optional[Any] = None) -> list:
         return (table.task if isinstance(table, TaskHandle) else table).decode(rows)
     if not isinstance(table, (TaskSuite, TaskTable)):
         raise TypeError(f"mymyr: expected a TaskSuite, a TaskTable or a Task, not {type(table).__name__}")
+    _require_memory(rows, "rows")
     words = np.asarray(rows)
     if words.dtype == np.int64:
         words = words.view(np.uint64)

@@ -42,6 +42,7 @@ from typing import Any, NamedTuple, Optional
 import numpy as np
 
 from mymyr._core._encoding import FlatBatch, definition_index
+from mymyr.rl._ops import require_memory
 
 __all__ = ["DeviceFlatBatch"]
 
@@ -319,6 +320,7 @@ def _cuda_tensor(torch: Any, x: Any, name: str, keep: list) -> Any:
     """``x`` as a torch tensor on a CUDA device: a tensor as it is, another DLPack or CUDA-array-interface producer
     wrapped without a copy (and kept alive until the kernels that read it are done)."""
     if isinstance(x, torch.Tensor):
+        require_memory(x, name)
         t = x
     elif hasattr(x, "__dlpack__"):
         t = torch.from_dlpack(x)

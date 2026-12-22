@@ -11,6 +11,7 @@
 // (search/control.hpp): an observer with a make_worker(k) method, or a goal callable with one, gives every worker its
 // own object, called from that worker's thread; without it the batch runs on the calling thread alone.
 
+#include "dlpack.hpp"
 #include "py_datasets.hpp"
 #include "py_evaluator.hpp"
 #include "py_formula.hpp"
@@ -939,7 +940,7 @@ template<class T>
 usize dec_tree_array(Fields& f, std::vector<T>& values, std::initializer_list<usize> shape)
 {
     nb::ndarray<nb::numpy, const T, nb::c_contig, nb::device::cpu> a;
-    if (!nb::try_cast(f.next(), a, false) || a.ndim() != shape.size())
+    if (!dl::import_ndarray(f.next(), a, false) || a.ndim() != shape.size())
         f.corrupt();
     usize d = 0;
     for (usize n : shape)

@@ -2571,7 +2571,7 @@ std::vector<i64> index_list(nb::handle obj)
     // a contiguous int64 array is copied as it is; any other array or sequence is read item by item
     using Array = nb::ndarray<const i64, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
     Array array;
-    if (nb::try_cast(obj, array, false))
+    if (dl::import_ndarray(obj, array, false))
         return std::vector<i64>(array.data(), array.data() + array.shape(0));
     if (nb::isinstance<nb::str>(obj) || !nb::isinstance<nb::sequence>(obj))
         throw nb::type_error("mymyr: encoding: indices must be an int, a sequence of ints or an integer array");
@@ -2958,7 +2958,7 @@ i64 batch_scalar_value(nb::handle value, const std::string& name)
 void add_batch_array(rl::ArrayBundle::Builder& builder, const std::string& name, nb::handle value)
 {
     nb::ndarray<nb::ro> array;
-    if (!nb::try_cast(value, array, false) || array.device_type() != nb::device::cpu::value)
+    if (!dl::import_ndarray(value, array, false) || array.device_type() != nb::device::cpu::value)
         throw nb::type_error(
             ("mymyr: encoding: the batch's '" + name + "' must be an array in host memory (NumPy, or a DLPack array on the CPU)")
                 .c_str());
@@ -3610,7 +3610,7 @@ using I32Vector = nb::ndarray<const i32, nb::ndim<1>, nb::c_contig, nb::device::
 using I32Matrix = nb::ndarray<const i32, nb::ndim<2>, nb::c_contig, nb::device::cpu>;
 using U8Vector = nb::ndarray<const u8, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
 
-std::span<const i32> span_of(const I32Vector& a) { return {a.data(), a.shape(0)}; }
+std::span<const i32> span_of(const I32Vector& a) { return {dl::with_memory(a).data(), a.shape(0)}; }
 std::span<const i32> span_of(const std::optional<I32Vector>& a)
 {
     return a ? span_of(*a) : std::span<const i32>{};
@@ -3666,7 +3666,7 @@ nb::typed<nb::tuple, ann::Any, ann::Any> literal_slots(LiteralSourceArg source, 
         throw nb::value_error("mymyr: encoding: task_ids are required for a table of several instances");
     std::vector<encoding::LiteralKind> kinds(n);
     std::vector<i32> slots(n);
-    const encoding::LiteralArrays literals{span_of(predicates), {objects.data(), n * objects.shape(1)},
+    const encoding::LiteralArrays literals{span_of(predicates), {dl::with_memory(objects).data(), n * objects.shape(1)},
                                            static_cast<u32>(objects.shape(1))};
     encoding::resolve_literals(*s.context, literals, span_of(task_ids), kinds, slots);
     std::vector<u8> kind_codes(n);
@@ -3684,11 +3684,11 @@ MasksTuple literal_masks(LiteralSourceArg source, I32Vector predicates, I32Matri
     const usize n = predicates.shape(0);
     if (objects.shape(0) != n)
         throw nb::value_error("mymyr: encoding: predicates and objects must have one entry per literal");
-    const encoding::LiteralArrays literals{span_of(predicates), {objects.data(), n * objects.shape(1)},
+    const encoding::LiteralArrays literals{span_of(predicates), {dl::with_memory(objects).data(), n * objects.shape(1)},
                                            static_cast<u32>(objects.shape(1))};
-    const encoding::LiteralPlacement placement{{positive.data(), positive.shape(0)}, span_of(rows), num_rows,
-                                               span_of(layers), layers ? num_layers : 1, span_of(task_ids),
-                                               instance_constants};
+    const encoding::LiteralPlacement placement{{dl::with_memory(positive).data(), positive.shape(0)},
+                                               span_of(rows), num_rows, span_of(layers), layers ? num_layers : 1,
+                                               span_of(task_ids), instance_constants};
     return masks_tuple(encoding::literal_masks(*s.context, literals, placement, fixed_of(fixed)), layers.has_value());
 }
 

@@ -66,6 +66,25 @@ _TORCH_DTYPES: dict[Any, tuple[int, int]] = {}
 _VIEW = _rl_ops.TENSOR_VIEW
 
 
+def is_fake(x: Any) -> bool:
+    """Whether ``x`` is a fake torch tensor, which stands for a tensor while torch.compile and torch.export trace: it
+    has a shape and a device but no memory, whatever its data pointer (that of a slice is not null)."""
+    torch = sys.modules.get("torch")
+    return torch is not None and type(x) is not torch.Tensor and isinstance(x, torch.Tensor) and hasattr(x, "fake_mode")
+
+
+def require_memory(x: Any, name: str) -> None:
+    """Raises TypeError for a torch tensor on the CPU or a CUDA device that has elements but no memory (a fake or a
+    functional one), as the native imports do; ``x`` may be anything else."""
+    torch = sys.modules.get("torch")
+    if torch is None or not isinstance(x, torch.Tensor) or not (x.is_cpu or x.is_cuda) or not x.numel():
+        return
+    if is_fake(x) or (x.layout == torch.strided and x.data_ptr() == 0):
+        raise TypeError(f"mymyr: '{name}' must be an array in memory, got one with elements but no memory (a fake "
+                        "tensor, as torch.compile and torch.export trace with: the operations that trace are in "
+                        "torch.ops.mymyr)")
+
+
 def tensor_view(x: Any) -> Any:
     """A torch tensor in host or CUDA memory as a ``mymyr._typing.TensorView`` for the native helpers (everything else
     as it is, for the DLPack import, which reports what it does not support): its data pointer, DLPack dtype, device
@@ -73,7 +92,7 @@ def tensor_view(x: Any) -> Any:
     dtype, shape, contiguity and device as for DLPack arrays; the caller keeps the tensor alive for the call and runs
     the call on torch's current stream."""
     torch = sys.modules.get("torch")
-    if torch is None or not isinstance(x, torch.Tensor):
+    if torch is None or not isinstance(x, torch.Tensor) or is_fake(x):
         return x
     if x.is_cuda:
         device = x.get_device()

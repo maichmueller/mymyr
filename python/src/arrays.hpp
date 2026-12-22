@@ -19,9 +19,9 @@
 // are made visible on the consumer's stream s through an event (s = None or 1: the legacy default stream, 2: the
 // per-thread default stream, -1: no synchronization, 0: rejected), and s is recorded as a user of the memory, so the
 // memory is freed only after the consumer's work enqueued before the release (DeviceSync).
-// Inputs of host operations (rl.expand, encode, goal tests, ...): pinned-host and managed CUDA memory is read in place
-// after the producer's stream handoff (CUDA builds); device memory raises a TypeError, since these operations run on
-// the CPU until the device expand.
+// Inputs of host operations (goal tests, numeric values, decoding, ...): pinned-host and managed CUDA memory is read in
+// place after the producer's stream handoff (CUDA builds); device memory raises a TypeError. An array of any framework
+// that has elements but no memory (a fake tensor of torch's tracing) raises a TypeError everywhere.
 
 #include "mymyr/core/block_cache.hpp"
 #include "mymyr/core/checked.hpp"
@@ -149,7 +149,7 @@ struct StateBatch
     std::vector<TaskPtr> owner_tasks;
 };
 
-/// `task_words` is used to pack State sequences.
+/// `task_words` is used to pack State sequences. TypeError for arrays that hold no state words, or no memory.
 [[nodiscard]] StateBatch import_states(nb::handle obj, u32 task_words);
 
 /// State words described by a DLPack-style array (dtype code/bits/lanes, shape, strides in elements), validated as

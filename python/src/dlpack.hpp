@@ -8,6 +8,7 @@
 #include "mymyr/core/types.hpp"
 
 #include <nanobind/nanobind.h>
+#include <nanobind/ndarray.h>
 
 #include <cstdint>
 #include <memory>
@@ -93,10 +94,39 @@ struct Imported
     return none;
 }
 
+/// The TypeError of an array with elements but no memory. An array without elements may have none.
+[[noreturn]] void throw_no_memory();
+
+/// throw_no_memory() if `obj` is a fake tensor with elements (what torch.compile and torch.export trace with). Every
+/// import asks before it exports the array: a view of a fake tensor gives its offset as its address, not null.
+void refuse_fake_tensor(nb::handle obj);
+
+/// `array`, as nanobind imported it, if it has memory or no elements (else throw_no_memory()).
+template<class Array>
+const Array& with_memory(const Array& array)
+{
+    if (!array.data() && array.size())
+        throw_no_memory();
+    return array;
+}
+
+/// obj as `array` through nanobind's import (`convert`: with conversions), refused if it has no memory to read. False
+/// if obj is no such array.
+template<class Array>
+[[nodiscard]] bool import_ndarray(nb::handle obj, Array& array, bool convert)
+{
+    refuse_fake_tensor(obj);
+    if (!nb::try_cast(obj, array, convert))
+        return false;
+    with_memory(array);
+    return true;
+}
+
 /// The (device type, device id) of obj.__dlpack_device__(), or {-1, -1} if obj has no such method.
 [[nodiscard]] Device dlpack_device(nb::handle obj);
 
 /// Imports obj through obj.__dlpack__(stream=stream, max_version=(1, 1)) (without max_version for producers that
-/// predate it; stream=None for k_stream_default) and consumes the capsule. Raises TypeError if obj speaks no DLPack.
+/// predate it; stream=None for k_stream_default) and consumes the capsule. Raises TypeError if obj speaks no DLPack, or
+/// if it has elements but no memory.
 [[nodiscard]] Imported import_dlpack(nb::handle obj, std::intptr_t stream);
 }  // namespace mymyr::python::dl

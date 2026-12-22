@@ -7,6 +7,7 @@
 // validates their contents (std::invalid_argument: ValueError).
 
 #include "arrays.hpp"
+#include "dlpack.hpp"
 
 #include "mymyr/core/types.hpp"
 
@@ -112,7 +113,7 @@ inline void check_keys(nb::handle arrays, std::initializer_list<std::string_view
 inline nb::ndarray<nb::ro> host_array(nb::handle obj, const std::string& name)
 {
     nb::ndarray<nb::ro> a;
-    if (!nb::try_cast(obj, a, false) || a.device_type() != nb::device::cpu::value)
+    if (!dl::import_ndarray(obj, a, false) || a.device_type() != nb::device::cpu::value)
         throw nb::type_error(("mymyr: " + name + " must be an array in host memory (NumPy, or a DLPack array on the CPU)").c_str());
     return a;
 }
