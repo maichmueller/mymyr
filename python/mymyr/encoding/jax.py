@@ -967,7 +967,7 @@ def _encode_call(handle: int, reg: _Registration, states: Any, task_ids: Any, de
         return JaxFlatBatch(arrays, sizes, static, live_count, entity_capacity=caps[0], action_rows=kept)
     if _traced(*operands):
         raise _need_capacities(reg)
-    caps, sizes = _eager_capacities(handle, reg, present, operands, graphs, threads)
+    caps, sizes = _eager_capacities(handle, reg, present, operands, graphs, threads, actions is not None)
     arrays, words = _call_v2(handle, reg, present, operands, graphs, caps, threads)
     extents = {"entity_role": "entities", "entity_ref": "entities", "relation_args": "args",
                "target_entity": "targets", "target_group": "targets", "history_entity": "history",
@@ -986,7 +986,7 @@ def _encode_call(handle: int, reg: _Registration, states: Any, task_ids: Any, de
 
 
 def _eager_capacities(handle: int, reg: _Registration, present: tuple, operands: list, graphs: int,
-                      threads: int) -> tuple[tuple, dict]:
+                      threads: int, actions: bool) -> tuple[tuple, dict]:
     """The capacities of an eager call without capacities and the batch's sizes: the call runs at zero capacities to
     count the batch (its size words are the true sizes), then at the counted ones rounded up to powers of two, held
     per number of rows so that batches of similar sizes reuse one compiled call."""
@@ -995,7 +995,7 @@ def _eager_capacities(handle: int, reg: _Registration, present: tuple, operands:
     zero = (0,) * (4 + len(collections))
     _, words = _call_v2(handle, reg, present, operands, graphs, zero, threads)
     sizes = _host_sizes(_read(words, "encode without capacities", "the batch's sizes"), history, collections)
-    _check_sizes(sizes)
+    _check_sizes(sizes, actions)
     counted = (sizes["entities"], sizes["args"], sizes.get("targets", 0), sizes.get("history", 0),
                *(sizes["collections"][c] for c in collections))
     with _lock:
@@ -1271,14 +1271,15 @@ def encode(
         return JaxFlatBatch(arrays, sizes, static, live_count, entity_capacity=caps[1], action_rows=kept)
     if _traced(*operands):
         raise _need_capacities(reg)
-    arrays, sizes = _eager(handle, reg, operands, graphs, threads)
+    arrays, sizes = _eager(handle, reg, operands, graphs, threads, actions is not None)
     cut = {"entity_role": "entities", "entity_ref": "entities", "relation_args": "args", "target_entity": "targets",
            "target_group": "targets", "history_entity": "history", "history_dt": "history"}  # fmt: skip
     arrays = {name: a[: sizes[cut[name]]] if name in cut else a for name, a in arrays.items()}
     return JaxFlatBatch(arrays, None, static, entity_capacity=sizes["entities"], action_rows=kept)
 
 
-def _eager(handle: int, reg: _Registration, operands: tuple, graphs: int, threads: int) -> tuple[dict[str, Any], dict]:
+def _eager(handle: int, reg: _Registration, operands: tuple, graphs: int, threads: int,
+           actions: bool) -> tuple[dict[str, Any], dict]:
     """The arrays and sizes of an eager call without capacities. The call runs at the capacities held for this encoder
     and number of rows (the first call counts the batch at zero capacities to find them), reads its sizes and, if the
     batch did not fit, runs once more at capacities that hold it; the held capacities only grow, so that batches of
@@ -1294,12 +1295,12 @@ def _eager(handle: int, reg: _Registration, operands: tuple, graphs: int, thread
     if held is None:
         _, counted = _call(handle, reg, operands, graphs, 0, 0, 0, 0, threads)
         sizes = _host_sizes(_read(counted, "encode without capacities", "the batch's sizes"), history)
-        _check_sizes(sizes)
+        _check_sizes(sizes, actions)
         held = grown((0, 0, 0, 0), sizes)
     while True:
         arrays, words = _call(handle, reg, operands, graphs, *held, threads)
         sizes = _host_sizes(_read(words, "encode without capacities", "the batch's sizes"), history)
-        _check_sizes(sizes)
+        _check_sizes(sizes, actions)
         if not sizes["capacity_overflow"]:
             break
         held = grown(held, sizes)
@@ -1309,16 +1310,16 @@ def _eager(handle: int, reg: _Registration, operands: tuple, graphs: int, thread
     return arrays, sizes
 
 
-def _check_sizes(sizes: dict) -> None:
-    """Raises for a batch with an invalid row, one whose expansion rows are not complete, or one that its index type
-    cannot hold."""
+def _check_sizes(sizes: dict, actions: bool) -> None:
+    """Raises for a batch with an invalid row, one whose expansion rows (``actions``: it has some) are not complete, or
+    one that its index type cannot hold."""
     if sizes["invalid_input"]:
+        rows = ", or offsets that give a state no slice of the expansion rows" if actions else ""
         raise _error("a row is invalid: a task id outside the table, a state row, goal mask, subgoal layer or history "
                      "step narrower than its instance, a history count outside [0, steps], a bit that its instance "
-                     "has no atom for, a constant literal that it cannot encode, a derived literal over a helper "
-                     "predicate that include_derived='domain' leaves out, or offsets that give a state no slice of the "
-                     "expansion rows")
-    if sizes["capacity_overflow"] and not sizes["entities"] and not sizes["tuples"]:
+                     "has no atom for, a constant literal that it cannot encode, or a derived literal over a helper "
+                     f"predicate that include_derived='domain' leaves out{rows}")
+    if actions and sizes["capacity_overflow"] and not sizes["entities"] and not sizes["tuples"]:
         # a batch that does not fit has sizes
         raise _error("the expansion rows are not complete: the expansion overflowed its capacity (its status bit 0)")
     if sizes["index_overflow"]:
