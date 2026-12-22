@@ -8,7 +8,7 @@ import pytest
 import mymyr
 from mymyr import encoding, rl
 from mymyr.encoding import _device_horizon
-from conftest import ROOT, cuda_graph, text_task, walk
+from conftest import ROOT, cuda_graph, no_host_waits, text_task, walk
 from test_encoding_device_actions import caps, gpu, same, tensor
 
 torch = pytest.importorskip("torch")
@@ -32,12 +32,14 @@ def blocks_table():
 
 
 def returns_before_the_device(call):
-    """Runs call() behind a long device sleep: whether it returned before the sleep ended, and its result."""
+    """Runs call() behind a long device sleep, with every host wait refused: whether it returned before the sleep
+    ended, and its result."""
     torch.cuda.synchronize()
     torch.cuda._sleep(SLEEP_CYCLES)
     sentinel = torch.cuda.Event()
     sentinel.record()
-    result = call()
+    with no_host_waits():
+        result = call()
     early = not sentinel.query()
     torch.cuda.synchronize()
     return early, result
@@ -117,7 +119,8 @@ def test_expand_into_with_status_returns_before_the_device_and_flags_overflow_an
                    binding=torch.full((capacity, table.label_width), -1, dtype=torch.int32, device=device),
                    offsets=torch.empty(len(rows) + 1, dtype=torch.int32, device=device),
                    status=torch.full((1,), -1, dtype=torch.int32, device=device))
-        result = rl.expand_into(table, words, task_ids, **out, stream=torch.cuda.current_stream(device))
+        with no_host_waits(first=True):
+            result = rl.expand_into(table, words, task_ids, **out, stream=torch.cuda.current_stream(device))
         return result, out
 
     into(total)
@@ -162,10 +165,11 @@ def test_an_expansion_warmed_on_the_capture_stream_captures_and_replays(kind):
         encoder.encode(words, actions=expansion, capacities=capacity)
     stream.synchronize()
     graph = torch.cuda.CUDAGraph()
-    with cuda_graph(graph, stream=stream):
+    with cuda_graph(graph, stream=stream), no_host_waits():
         batch = encoder.encode(words, actions=expansion, capacities=capacity)
     for _ in range(3):
-        graph.replay()
+        with no_host_waits():
+            graph.replay()
         torch.cuda.synchronize()
         same(expected, batch)
 

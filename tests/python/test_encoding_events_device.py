@@ -14,7 +14,7 @@ import pytest
 
 from mymyr.encoding import EncodingSpec, FlatRelationEncoder
 
-from conftest import cuda_graph
+from conftest import cuda_graph, no_host_waits
 from test_encoding_cuda import gpu, same_batch, to_device, torch
 from test_encoding_events import OPTIONS, declare, events_of, walked
 
@@ -70,9 +70,11 @@ def test_device_event_batches_equal_the_cpu_executor_exact_and_with_capacities(l
         host = call.host(encoder)
         same_batch(host, call.device(encoder))
         caps = capacities_of(host)
-        bounded = call.device(encoder, capacities=caps)
+        with no_host_waits():
+            bounded = call.device(encoder, capacities=caps)
         same_batch(call.host(encoder, capacities=caps), bounded)
         assert not bounded.sizes["overflow"]
+        del bounded  # not in the next round's block: it holds the encoder, whose destruction waits
 
 
 @pytest.mark.parametrize("layout", ["graph", "relation"])
@@ -90,9 +92,10 @@ def test_a_captured_encode_replays_the_events_changed_in_place(layout):
         call.device(encoder, capacities=caps)
     stream.synchronize()
     graph = torch.cuda.CUDAGraph()
-    with cuda_graph(graph, stream=stream):
+    with cuda_graph(graph, stream=stream), no_host_waits():
         batch = call.device(encoder, capacities=caps)
-    graph.replay()
+    with no_host_waits():
+        graph.replay()
     torch.cuda.synchronize()
     same_batch(call.host(encoder, capacities=caps), batch)
     change_in_place(call, dev)
@@ -155,10 +158,11 @@ def test_the_prepared_operator_of_the_events_equals_the_eager_encode_and_the_hos
         with torch.cuda.stream(stream):
             op(handle, static, capacities)  # binds the shape outside the capture
             graph = torch.cuda.CUDAGraph()
-            with cuda_graph(graph, stream=stream):
+            with cuda_graph(graph, stream=stream), no_host_waits():
                 out = op(handle, static, capacities)
         torch.cuda.current_stream(dev).wait_stream(stream)
-        graph.replay()
+        with no_host_waits():
+            graph.replay()
         torch.cuda.synchronize()
         same_arrays(host, DeviceFlatBatch.from_call(encoder, out, capacities[0]))
         change_in_place(call, dev)
