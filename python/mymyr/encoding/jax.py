@@ -55,7 +55,7 @@ import numpy as np
 
 from mymyr._core import _encoding_jax
 from mymyr._core._encoding import definition_index
-from mymyr._waits import host_wait
+from mymyr._waits import to_numpy
 from mymyr.encoding import _device
 from mymyr.encoding._literals import GoalMasks, LayerMasks
 from mymyr.rl.jax import _ffi
@@ -444,8 +444,7 @@ def _traced(*values: Any) -> bool:
 
 def _read(x: Any, call: str, why: str) -> np.ndarray:
     """``x`` on the host. A device array waits for its computation (``mymyr.cuda.sync_debug_mode``)."""
-    host_wait(call, why, x)
-    return np.asarray(x)
+    return to_numpy(call, why, x)
 
 
 def _halves(x: Any, name: str, one_row: bool) -> Any:
@@ -762,6 +761,7 @@ def _scratch(reg: _Registration, handle: int, graphs: int, derived: bool) -> Opt
         n = reg.scratch[key] = _encoding_jax.scratch_bytes(handle, graphs, ordinal, derived) + 255
     return n
 
+
 def _on_platform(call: Callable[[tuple, Optional[int]], tuple], operands: tuple, scratch: Optional[int]) -> tuple:
     """``call(operands, scratch)`` for the platform it runs on: only a CUDA call carries the device scratch (None: no
     call can be one). A compiled call has the platform of its lowering. An eager one runs where its committed operands
@@ -775,7 +775,6 @@ def _on_platform(call: Callable[[tuple, Optional[int]], tuple], operands: tuple,
                                           cuda=lambda *rows: call(rows, scratch))
     placed = next((x for x in operands if not isinstance(x, jax.core.Tracer) and x.committed), default)
     return call(operands, scratch if any(d.platform == "gpu" for d in placed.devices()) else None)
-
 
 
 def _call(handle: int, reg: _Registration, operands: tuple, graphs: int, entities: int, args: int, targets: int,

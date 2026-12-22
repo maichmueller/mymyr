@@ -13,25 +13,21 @@ from typing import Any
 import numpy as np
 
 from mymyr._core._rl import TaskSuite
-from mymyr._waits import host_wait
+from mymyr._waits import to_numpy, upload, wait_scope
 
 __all__ = ["SuiteIwBatch", "batched_iw1", "generate_state_spaces", "multi_iw", "state_spaces"]
 
 
 def _host_ints(ids: Any) -> np.ndarray:
     """Task ids as host int64 (sequences, NumPy, torch and JAX arrays on any device)."""
-    torch = sys.modules.get("torch")
-    if torch is not None and isinstance(ids, torch.Tensor):
-        host_wait("a call over a TaskSuite", "the task ids", ids)
-        ids = ids.detach().cpu().numpy()
-    return np.asarray(ids).astype(np.int64, copy=False).reshape(-1)
+    return to_numpy("a search over a TaskSuite", "the task ids", ids).astype(np.int64, copy=False).reshape(-1)
 
 
 def _take(rows: Any, idx: np.ndarray, cols: int | None) -> Any:
     """rows[idx] (and its first `cols` 64-bit words) in the rows' framework and on their device."""
     torch = sys.modules.get("torch")
     if torch is not None and isinstance(rows, torch.Tensor):
-        out = rows[torch.as_tensor(idx, device=rows.device)]
+        out = rows[upload("a search over a TaskSuite", "the rows of each domain", idx, rows.device)]
     else:
         jax = sys.modules.get("jax")
         if jax is not None and isinstance(rows, jax.Array):
@@ -238,11 +234,17 @@ def _unfit_domains(suite: TaskSuite, split: _Split, width: int, kwargs: dict[str
     return {d for d, _, _ in split.parts if _cuda._novelty_table_bytes(1, max(suite.tables[d].words, 1)) > budget}
 
 
-def _searches(run: Callable[..., Any], task: Any, starts: Any, task_ids: Any, goals: Any, device_rows: bool,
-              width: int, kwargs: dict[str, Any]) -> Any:
+def _searches(name: str, run: Callable[..., Any], task: Any, starts: Any, task_ids: Any, goals: Any,
+              device_rows: bool, width: int, kwargs: dict[str, Any]) -> Any:
     task = _one_domain(task)
     if not isinstance(task, TaskSuite):
         return run(task, starts, task_ids=task_ids, goals=goals, **kwargs)
+    with wait_scope(name, "the searches' progress"):  # one wait of one call, whatever its domains need
+        return _suite_searches(run, task, starts, task_ids, goals, device_rows, width, kwargs)
+
+
+def _suite_searches(run: Callable[..., Any], task: TaskSuite, starts: Any, task_ids: Any, goals: Any,
+                    device_rows: bool, width: int, kwargs: dict[str, Any]) -> SuiteIwBatch:
     split = _Split(task, task_ids, _rows(starts))
     if goals is not None and len(goals) != len(split.ids):
         raise ValueError(f"mymyr: {len(goals)} goals for {len(split.ids)} searches (pass None, or one per search)")
@@ -263,13 +265,13 @@ def _searches(run: Callable[..., Any], task: Any, starts: Any, task_ids: Any, go
 def multi_iw(run: Callable[..., Any], task: Any, starts: Any, *, task_ids: Any = None, goals: Any = None,
              **kwargs: Any) -> Any:
     """mymyr.cuda.multi_iw over a TaskSuite: search i on global instance task_ids[i] (a SuiteIwBatch)."""
-    return _searches(run, task, starts, task_ids, goals, False, int(kwargs.get("max_width", 1)), kwargs)
+    return _searches("multi_iw", run, task, starts, task_ids, goals, False, int(kwargs.get("max_width", 1)), kwargs)
 
 
 def batched_iw1(run: Callable[..., Any], task: Any, starts: Any, *, task_ids: Any = None, goals: Any = None,
                 **kwargs: Any) -> Any:
     """mymyr.cuda.batched_iw1 over a TaskSuite (device starts: rows of the suite's width, cut to each domain's)."""
-    return _searches(run, task, starts, task_ids, goals, True, 1, kwargs)
+    return _searches("batched_iw1", run, task, starts, task_ids, goals, True, 1, kwargs)
 
 
 def _spaces(run: Callable[..., Any], table: Any, kwargs: dict[str, Any]) -> list[Any]:

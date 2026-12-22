@@ -309,7 +309,12 @@ def decode(table: TableLike, rows: Any, task_ids: Optional[Any] = None) -> list:
     table.numeric_words`` numeric words, of which an instance uses its first ``task.numeric_words``. ``Task.decode``
     reads a task's own rows (its numeric words last), so a row of a numeric table whose instances have different
     numeric word counts decodes here. ``rows``: a NumPy-convertible uint64 (or int64) array [N, W + NN]; a Task or
-    TaskHandle decodes its own rows."""
+    TaskHandle decodes its own rows. ``rows`` and ``task_ids`` may be torch or JAX arrays on a CUDA device: they are
+    read on the host, which waits."""
+    if on_device(rows) or on_device(task_ids):
+        with wait_scope("rl.decode", "the rows, for the host"):
+            return decode(table, to_numpy("rl.decode", "the rows", rows),
+                          None if task_ids is None else to_numpy("rl.decode", "the task ids", task_ids))
     if isinstance(table, (Task, TaskHandle)):
         return (table.task if isinstance(table, TaskHandle) else table).decode(rows)
     if not isinstance(table, (TaskSuite, TaskTable)):
@@ -362,13 +367,13 @@ def goal_masks(table: TableLike, task_ids: Optional[Any] = None, framework: Opti
     def masks(framework: Optional[str]) -> tuple[Any, Any]:
         t = table if isinstance(table, (TaskSuite, TaskTable)) else as_table(table)
         return t.goal_masks(framework=framework)
+
+    if task_ids is None:
+        return masks(framework)
     fw = framework or _framework(task_ids)
     if fw == "torch":
         import torch
 
-
-    if task_ids is None:
-        return masks(framework)
         ids = task_ids if isinstance(task_ids, torch.Tensor) else torch.as_tensor(host_input("task_ids", task_ids))
         idx = ids.to(torch.int64)
         gpos, gneg = device_tables(table, "rl.goal_masks", lambda: masks("torch"), ids)

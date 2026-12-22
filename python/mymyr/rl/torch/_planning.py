@@ -8,7 +8,7 @@ from tensordict import TensorDict, TensorDictBase
 from torchrl.data import Categorical, Composite, Unbounded
 from torchrl.envs import EnvBase
 
-from mymyr._waits import wait_scope
+from mymyr._waits import host_wait, upload, wait_scope
 
 from ._batched import BatchedEnv
 
@@ -50,11 +50,11 @@ class PlanningEnv(EnvBase):
     subprocesses. Over a suite, ``task_id`` is global (``mymyr.rl.task_domains`` gives the rows' domains).
 
     CUDA graphs: on a device environment whose steps can be captured (``batched.capturable``: the fast path), a step
-    replays a CUDA graph of the environment step and the observation (captured at the first step; ``graph=False``: eager
-    steps), then copies its outputs into the step's TensorDict: the same tensors, with a fraction of the host's launch
-    work (TorchRL's own per-step work stays). The graph reads the environments' tensors in place, so resets,
-    ``set_seed`` and writes into ``batched``'s tensors between steps apply as with eager steps. Steps traced by
-    torch.compile, or captured into an enclosing CUDA graph, are eager.
+    replays a CUDA graph of the environment step and the observation (captured at the first step, which waits for the
+    device; ``graph=False``: eager steps), then copies its outputs into the step's TensorDict: the same tensors, with a
+    fraction of the host's launch work (TorchRL's own per-step work stays). The graph reads the environments' tensors in
+    place, so resets, ``set_seed`` and writes into ``batched``'s tensors between steps apply as with eager steps. Steps
+    traced by torch.compile, or captured into an enclosing CUDA graph, are eager.
     """
 
     def __init__(
@@ -151,6 +151,7 @@ class PlanningEnv(EnvBase):
     def _capture(self) -> None:
         """Captures the step (an action buffer in, the outputs as the graph's tensors: the environments' tensors
         themselves where the observation is one) into a CUDA graph; the capture runs nothing."""
+        host_wait("PlanningEnv.step", "the capture of its CUDA graph, at the first step, begins with an idle device")
         e = self._env
         self._action = torch.zeros(e.num_envs, dtype=torch.int64, device=e.device)
         self._graph = torch.cuda.CUDAGraph()
@@ -189,7 +190,8 @@ class PlanningEnv(EnvBase):
         if self._graph_on and not torch.compiler.is_compiling() and not torch.cuda.is_current_stream_capturing():
             if self._graph is None:
                 self._capture()
-            self._action.copy_(action.reshape(self._env.num_envs))
+            self._action.copy_(upload("PlanningEnv.step", "actions in host memory", action.reshape(self._env.num_envs),
+                                      self._env.device))
             self._graph.replay()
             out = {k: v.clone() for k, v in self._static.items()}
         else:

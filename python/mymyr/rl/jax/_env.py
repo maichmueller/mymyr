@@ -7,7 +7,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from mymyr._core import _rl, _rl_jax
-from mymyr._waits import host_wait
+from mymyr._waits import host_wait, to_numpy
 from mymyr.rl._sampling import _env_range, _instance_sampler, _num_instances
 
 from . import _ffi
@@ -536,11 +536,12 @@ class Env:
         external inputs for the observation."""
         if isinstance(task_ids, (int, np.integer)):
             n, first_env = _env_range(task_ids, first_env)
-            env_id = jnp.arange(first_env, first_env + n, dtype=jnp.uint32)
-            seed = jnp.broadcast_to(key_seed(0 if key is None else key), (n, 2))
-            ids = jnp.zeros((n,), jnp.int32) if self.sampler is None else self.sampler.sample(
-                seed, env_id, jnp.zeros(n, jnp.uint32)
-            )
+            with self._dev():
+                env_id = jnp.arange(first_env, first_env + n, dtype=jnp.uint32)
+                seed = jnp.broadcast_to(key_seed(0 if key is None else key), (n, 2))
+                ids = jnp.zeros((n,), jnp.int32) if self.sampler is None else self.sampler.sample(
+                    seed, env_id, jnp.zeros(n, jnp.uint32)
+                )
         else:
             ids = self._ids(task_ids)
         n, first_env = _env_range(ids.shape[0], first_env)
@@ -852,5 +853,5 @@ def _observation(table: Any, observation: Any, capacities: Any, actions: bool) -
 
 def as_words(x: Union[np.ndarray, Any]) -> np.ndarray:
     """uint32 halves [..., 2W] as NumPy uint64 [..., W] (host copy)."""
-    a = np.ascontiguousarray(np.asarray(x), dtype=np.uint32)
+    a = np.ascontiguousarray(to_numpy("rl.jax.as_words", "the halves, for the host", x), dtype=np.uint32)
     return a.view(np.uint64)

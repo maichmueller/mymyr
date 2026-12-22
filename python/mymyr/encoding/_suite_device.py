@@ -9,7 +9,7 @@ from typing import Any
 
 import numpy as np
 
-from mymyr._waits import host_wait
+from mymyr._waits import first_upload, host_wait, upload
 from mymyr.encoding import _device as d
 from mymyr.encoding._device_actions import action_states, bounded_actions
 
@@ -26,8 +26,8 @@ def _catalog(encoder: Any, device: Any) -> tuple:
         if device not in devices:
             if capturing:
                 raise d._error("warm the suite encoder before CUDA graph capture to upload its domain catalog")
-            domain = torch.tensor(encoder.suite.domain_of, dtype=torch.int64, device=device)
-            local = torch.tensor(encoder.suite.local_ids, dtype=torch.int32, device=device)
+            domain = first_upload(encoder.suite.domain_of, device, torch.int64)
+            local = first_upload(encoder.suite.local_ids, device, torch.int32)
             ready = torch.cuda.Event()
             ready.record(stream)
             devices[device] = (domain, local, ready, set())
@@ -52,7 +52,7 @@ def _input(value: Any, idx: Any, count: int, keep: list) -> Any:
         # the constant literals of the rows (GoalMasks, LayerMasks), on the rows' device
         torch = d._torch()
         c = constants if isinstance(constants, torch.Tensor) else torch.as_tensor(np.asarray(constants))
-        c = c.to(idx.device)
+        c = upload("encode", "constant literals in host memory", c, idx.device)
         out = d._ConstantMasks(taken)
         out.constants = c if c.shape[0] == 1 and count != 1 else c[idx]
         return out

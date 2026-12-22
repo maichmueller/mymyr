@@ -599,10 +599,9 @@ class _InputRing:
         self.table = rl.as_table(table)
         # the atom words and derived words of each instance, which an append's narrower arrays must cover
         instances = range(len(self.table))
-        self._instance_words = torch.as_tensor(list(self.table.instance_words), dtype=torch.int32, device=device)
+        self._instance_words = first_upload(list(self.table.instance_words), device, torch.int32)
         masks = any(dtype == "signed_atom_masks" for *_, fields in layout.inputs for _, dtype in fields)
-        self._instance_derived = (torch.as_tensor([self.table[i].derived_words for i in instances],
-                                                  dtype=torch.int32, device=device)
+        self._instance_derived = (first_upload([self.table[i].derived_words for i in instances], device, torch.int32)
                                   if masks and self.table.derived_words else None)
         self.inputs: list = []
         for (name, kind, arity, fields), extent in zip(layout.inputs, shapes, strict=True):
@@ -957,7 +956,7 @@ class _Rows:
                 raise _error(f"'{name}' is on {c.device}, the states on {self.device}")
             if torch.cuda.is_current_stream_capturing():
                 raise _error(f"'{name}' is a host array: give CUDA constant literals under capture")
-            c = c.to(self.device)
+            c = upload("encode", f"'{name}' in host memory", c, self.device)
         if c.dtype != torch.int32 or c.ndim != 3:
             raise _error(f"'{name}' must be an int32 array [N, K, C], not a {c.dtype} array of shape {list(c.shape)}")
         rows, capacity, width = c.shape
@@ -1664,9 +1663,13 @@ class DeviceFlatBatch:
                       for key, value in arrays.items()}
         if self._layout.custom:
             torch = _torch()
-            words = 6 + len(self._layout.collections)
-            arrays = {**arrays, "sizes": self._sizes[:words].view(torch.uint64) if self._sizes is not None else
-                      torch.tensor(self._size_words, dtype=torch.uint64, device=self.device)}
+            if self._sizes is not None:
+                words = self._sizes[: 6 + len(self._layout.collections)]
+            else:  # filled word by word: a copy of a host array would wait for the device
+                words = torch.empty(len(self._size_words), dtype=torch.int64, device=self.device)
+                for word, value in zip(words, self._size_words, strict=True):
+                    word.fill_(value)
+            arrays = {**arrays, "sizes": words.view(torch.uint64)}
         name = "torch" if framework is None else framework
         if name in ("torch", "pytorch", "dlpack", "array_api"):
             return {**scalars, **arrays}

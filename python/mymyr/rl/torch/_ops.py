@@ -808,7 +808,7 @@ def expand_flat(
         return (x.succ if rows else states.new_empty((0, 0)), x.parent, x.schema, x.binding,
                 x.goal if rows else empty.bool(), x.offsets, x.derived if derived else states.new_empty((0, 0)),
                 x.succ_hash if hashes else empty, x.noop if noops or drop_noops else empty.bool(),
-                x.index if drop_noops else empty.int(), states.new_tensor([int(x.overflow)], dtype=torch.int32))
+                x.index if drop_noops else empty.int(), states.new_full((1,), int(x.overflow), dtype=torch.int32))
     out = _expansion_outputs(t, states, capacity, derived, rows, hashes, noops, drop_noops)
     succ, parent, schema, binding, goal, offsets, der, digest, noop, index, status = out
     result = mymyr.rl.expand_into(

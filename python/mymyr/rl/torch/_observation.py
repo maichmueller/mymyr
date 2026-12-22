@@ -11,7 +11,7 @@ from torch import Tensor
 from mymyr import rl
 from mymyr._core import _rl
 from mymyr._core._encoding import FlatRelationEncoder
-from mymyr._waits import host_wait
+from mymyr._waits import first_upload, host_wait, upload
 from mymyr.encoding import _device
 
 __all__ = ["ActionRows", "SuiteObservation"]
@@ -53,12 +53,12 @@ class ActionRows(NamedTuple):
 
 def _tensor(value: Any, device: torch.device) -> Tensor:
     """An expansion array as a torch tensor on ``device`` (a uint64 host array as its int64 bit pattern)."""
-    if isinstance(value, Tensor):
-        return value.to(device)
-    array = np.asarray(value)
-    if array.dtype == np.uint64:
-        array = array.view(np.int64)
-    return torch.from_numpy(np.ascontiguousarray(array)).to(device)
+    if not isinstance(value, Tensor):
+        array = np.asarray(value)
+        if array.dtype == np.uint64:
+            array = array.view(np.int64)
+        value = torch.from_numpy(np.ascontiguousarray(array))
+    return upload("an observation without capacities", "an expansion in host memory", value, device)
 
 
 def _action_rows(x: Any, device: torch.device, drop: bool, rows: Optional[int] = None, status: int = 0) -> ActionRows:
@@ -76,7 +76,7 @@ def _action_rows(x: Any, device: torch.device, drop: bool, rows: Optional[int] =
 
     given = getattr(x, "status", None)
     if given is None:
-        given = torch.tensor([status], dtype=torch.int32, device=device)
+        given = torch.full((1,), status, dtype=torch.int32, device=device)
     return ActionRows(*(take(name) for name in ("parent", "schema", "binding")), _tensor(x.offsets, device),
                       *(take(name) for name in ("succ_hash", "noop")), take("index") if drop else None, given)
 
@@ -254,8 +254,8 @@ class Observer:
         if self.suite is not None:
             domain_of = np.asarray(self.suite.domain_of, np.int32)
             local = np.asarray(self.suite.local_ids, np.int32)
-            self._domain_of = torch.as_tensor(domain_of, device=self.device)
-            self._local_ids = torch.as_tensor(local, device=self.device)
+            self._domain_of = first_upload(domain_of, self.device)
+            self._local_ids = first_upload(local, self.device)
             self._domains = torch.arange(len(encoders), dtype=torch.int64, device=self.device)
 
     def warm(self, rows: int) -> None:
@@ -569,9 +569,10 @@ def _target_arrays(batch: Any, device: torch.device) -> tuple[Tensor, Tensor, Te
         sizes = batch.device_sizes
         return (*arrays, None if sizes is None else sizes[3:4])
     columns = batch.as_dict("torch")
-    arrays = [columns[name].to(device) for name in ("target_entity", "entity_role", "entity_ref", "entity_offsets")]
+    arrays = [upload("action_visited", "a batch in host memory", columns[name], device)
+              for name in ("target_entity", "entity_role", "entity_ref", "entity_offsets")]
     sizes = batch.sizes
-    live = None if sizes is None else torch.tensor([int(sizes["targets"])], dtype=torch.int64, device=device)
+    live = None if sizes is None else torch.full((1,), int(sizes["targets"]), dtype=torch.int64, device=device)
     return (*arrays, live)
 
 

@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Any, Callable, NamedTuple, Optional
 import torch
 from torch import Tensor
 
+from mymyr._waits import host_wait
 from mymyr.encoding._device import DeviceFlatBatch
 
 if TYPE_CHECKING:
@@ -84,6 +85,8 @@ class CapturedRollout:
     replaced (assign into them in place). The graph owns its expansion workspaces until its last replay completes.
     Two instantiations of one capture share its workspace, so do not launch them concurrently.
     ``pool`` shares a memory pool with other graphs (``torch.cuda.graph``).
+
+    Making one waits for all work on the device (``torch.cuda.graph`` synchronizes it); a replay waits for nothing.
     """
 
     def __init__(
@@ -114,6 +117,7 @@ class CapturedRollout:
             n = env.num_envs
             if next_task_ids.dtype != torch.int32 or next_task_ids.device != env.device or tuple(next_task_ids.shape) != (n,):
                 raise ValueError(f"mymyr: next_task_ids must be an int32 tensor of shape [{n}] on {env.device}")
+        host_wait("BatchedEnv.capture", "a CUDA graph capture begins with an idle device")
         self.env = env
         self.steps = int(steps)
         self.policy = policy
