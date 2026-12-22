@@ -7,7 +7,7 @@ from torch import Tensor
 
 from mymyr import rl
 from mymyr._core import _rl, _rl_torch
-from mymyr._waits import passive_waits, to_numpy, upload, wait_scope
+from mymyr._waits import passive_waits, to_device, to_numpy, wait_scope
 from mymyr.rl._sampling import _env_range, _instance_sampler, _num_instances
 
 from . import _ops
@@ -111,7 +111,7 @@ def _task_ids(core: Any, ids: Any, mask: Optional[Tensor], n: int, device: torch
             raise ValueError(
                 f"mymyr: {name}: task id {int(flat[r])} of row {r} is outside the {noun}'s {instances} instances"
             )
-    return upload(call, f"{name} in host memory", t.reshape(n), device, torch.int32).contiguous()
+    return to_device(call, name, t.reshape(n), device, torch.int32).contiguous()
 
 
 def _where(mask: Optional[Tensor], new: Tensor, old: Tensor) -> Tensor:
@@ -457,7 +457,7 @@ class BatchedEnv:
 
     def _mask(self, call: str, mask: Tensor) -> Tensor:
         """The rows ``mask`` of ``call`` as bool [N] on ``device``."""
-        return upload(call, "a mask in host memory", mask.reshape(self.num_envs), self.device, torch.bool).contiguous()
+        return to_device(call, "a mask", mask.reshape(self.num_envs), self.device, torch.bool).contiguous()
 
     def _counters(self) -> Optional[Tensor]:
         """The reset counters the native reset and step advance (None without a sampler: nothing to count)."""
@@ -487,7 +487,7 @@ class BatchedEnv:
         if keep:
             if not self.goals or goal_pos is None or goal_neg is None:
                 raise ValueError("mymyr: per-env goals need goals=True and both goal_pos and goal_neg")
-            new_pos, new_neg = (upload("BatchedEnv.reset", "goals in host memory", g, self.device, pos.dtype)
+            new_pos, new_neg = (to_device("BatchedEnv.reset", "goals", g, self.device, pos.dtype)
                                 for g in (goal_pos, goal_neg))
             pos = _where(mask, new_pos.expand_as(pos), pos).contiguous()
             neg = _where(mask, new_neg.expand_as(neg), neg).contiguous()
@@ -582,8 +582,8 @@ class BatchedEnv:
             action = torch.as_tensor(action)
             if action.dtype.is_floating_point or action.dtype.is_complex or action.dtype == torch.bool:
                 raise TypeError(f"mymyr: actions must be integer successor indices, not {action.dtype}")
-            action = upload("BatchedEnv.step", "actions in host memory", action.reshape(self.num_envs), self.device,
-                            torch.int64).contiguous()
+            action = to_device("BatchedEnv.step", "actions", action.reshape(self.num_envs), self.device,
+                               torch.int64).contiguous()
         if next_task_ids is not None:
             next_task_ids = _task_ids(self.core, next_task_ids, None, self.num_envs, self.device, "next_task_ids")
             if not self.multi:

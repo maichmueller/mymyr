@@ -43,7 +43,7 @@ import numpy as np
 
 from mymyr._core._encoding import FlatBatch, definition_index
 from mymyr._tables import device_tables
-from mymyr._waits import first_upload, host_wait, upload
+from mymyr._waits import first_upload, host_wait, to_device
 
 __all__ = ["DeviceFlatBatch"]
 
@@ -382,7 +382,7 @@ def _constant_tensor(torch: Any, constants: Any, name: str, device: Any) -> Any:
         raise _error(f"'{name}' is on {c.device}, the states on {device}")
     if torch.cuda.is_current_stream_capturing():
         raise _error(f"'{name}' is a host array: give CUDA constant literals under capture")
-    return upload("encode", f"'{name}' in host memory", c, device)
+    return to_device("encode", f"'{name}'", c, device)
 
 
 def _ints(torch: Any, x: Any, name: str, shape: tuple, keep: list) -> Any:

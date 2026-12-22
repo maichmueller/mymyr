@@ -6,7 +6,7 @@ from typing import Any, Optional, Sequence
 import numpy as np
 
 from mymyr._tables import device_tables
-from mymyr._waits import host_input, upload
+from mymyr._waits import host_input, to_device
 
 __all__ = ["InstanceSampler"]
 
@@ -81,7 +81,7 @@ class InstanceSampler:
             import torch
 
             def tensor(x: Any, name: str) -> Any:
-                return upload("InstanceSampler.sample", f"{name} in host memory", x, env_ids.device, torch.int64)
+                return to_device("InstanceSampler.sample", name, x, env_ids.device, torch.int64)
 
             # integers enter the operations below as they are: a tensor of them would be copied from the host
             seed = None if halves is not None else tensor(seed, "the seed")

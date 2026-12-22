@@ -9,7 +9,7 @@ from typing import Any
 
 import numpy as np
 
-from mymyr._waits import upload
+from mymyr._waits import to_device
 from mymyr.encoding import _device as d
 from mymyr.rl import as_table
 
@@ -330,7 +330,7 @@ def build_space_horizons(space: Any, roots: Any, depth: int, max_nodes: int | No
         values = [operator.index(x) for x in roots]
         if any(x < 0 or x >= space.num_states for x in values):
             raise d._error("a root is outside the state space")
-        ids = upload("horizon_of_space", "the roots in host memory", np.asarray(values, np.int32), device)
+        ids = to_device("horizon_of_space", "the roots", np.asarray(values, np.int32), device)
     graphs = ids.numel()
     nodes = graphs * min(limit or space.num_states, space.num_states)
     edges = graphs * space.num_transitions

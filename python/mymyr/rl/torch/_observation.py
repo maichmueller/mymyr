@@ -11,7 +11,7 @@ from torch import Tensor
 from mymyr import rl
 from mymyr._core import _rl
 from mymyr._core._encoding import FlatRelationEncoder
-from mymyr._waits import first_upload, host_wait, upload
+from mymyr._waits import first_upload, host_wait, to_device
 from mymyr.encoding import _device
 
 __all__ = ["ActionRows", "SuiteObservation"]
@@ -58,7 +58,7 @@ def _tensor(value: Any, device: torch.device) -> Tensor:
         if array.dtype == np.uint64:
             array = array.view(np.int64)
         value = torch.from_numpy(np.ascontiguousarray(array))
-    return upload("an observation without capacities", "an expansion in host memory", value, device)
+    return to_device("an observation without capacities", "an expansion", value, device)
 
 
 def _action_rows(x: Any, device: torch.device, drop: bool, rows: Optional[int] = None, status: int = 0) -> ActionRows:
@@ -569,7 +569,7 @@ def _target_arrays(batch: Any, device: torch.device) -> tuple[Tensor, Tensor, Te
         sizes = batch.device_sizes
         return (*arrays, None if sizes is None else sizes[3:4])
     columns = batch.as_dict("torch")
-    arrays = [upload("action_visited", "a batch in host memory", columns[name], device)
+    arrays = [to_device("action_visited", "a batch", columns[name], device)
               for name in ("target_entity", "entity_role", "entity_ref", "entity_offsets")]
     sizes = batch.sizes
     live = None if sizes is None else torch.full((1,), int(sizes["targets"]), dtype=torch.int64, device=device)

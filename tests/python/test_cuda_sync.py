@@ -80,7 +80,7 @@ def test_blocking_cuda_functions_are_called_in_the_guard_only():
 
 # what reads a device array on the host, whatever it is called on
 READS = {"item", "cpu", "synchronize", "nonzero", "block_until_ready", "tolist"}
-ANNOUNCED = re.compile(r"\b(host_wait|wait_scope|to_numpy|upload|first_upload)\(")
+ANNOUNCED = re.compile(r"\b(host_wait|wait_scope|to_numpy|to_device|first_upload)\(")
 # what reads a JAX array on the host, in the modules of JAX (the other modules convert host arrays with them); a
 # function that asks whether its argument is a JAX array converts the others only
 CONVERSIONS = {"np.asarray", "np.array", "np.ascontiguousarray"}
@@ -332,6 +332,27 @@ def env_with_goals(c):
     return env, env.goal_pos.cpu(), env.goal_neg.cpu()
 
 
+def cpu_env(c):
+    from mymyr.rl.torch import BatchedEnv
+
+    return BatchedEnv(c.table, 4, device="cpu")
+
+
+def cpu_jax_env(c):
+    c.jax(c.ids)
+    import mymyr.rl.jax as rj
+
+    env = rj.Env(c.table, device="cpu")
+    return env, env.reset(None, np.zeros(4, np.int32))[0]
+
+
+def default_jax(ids):
+    """The ids as JAX makes an array of them: on the GPU, uncommitted."""
+    import jax.numpy as jnp
+
+    return jnp.asarray(ids.cpu().numpy())
+
+
 def on_the_suite(c, name, ids):
     from mymyr import cuda
 
@@ -417,6 +438,15 @@ WAITING = {
         lambda c, b: b.relation(encoder(c).relation_names[0]).counts()),
     "a relation's or a collection's counts() or decode() / JAX": (
         jax_batch, lambda c, b: b.relation(encoder(c).relation_names[0]).counts()),
+    # the device arrays that an environment on the CPU takes
+    "BatchedEnv.reset / CUDA ids for the CPU": (cpu_env, lambda c, env: env.reset(task_ids=c.ids)),
+    "BatchedEnv.step / CUDA actions for the CPU": (cpu_env, lambda c, env: env.step(c.ids)),
+    "Env.reset / JAX ids for the CPU": (cpu_jax_env, lambda c, e: e[0].reset(None, default_jax(c.ids))),
+    "Env.reset_where / a JAX mask for the CPU": (
+        cpu_jax_env, lambda c, e: e[0].reset_where(e[1], default_jax(c.ids) == 0)),
+    "Env.step / JAX actions for the CPU": (cpu_jax_env, lambda c, e: e[0].step(0, e[1], default_jax(c.ids))),
+    "Env.random_actions / a JAX key for the CPU": (
+        cpu_jax_env, lambda c, e: e[0].random_actions(__import__("jax").random.key(0), e[1])),
     # the host values that a call on a device takes
     "BatchedEnv.reset / task_ids": (env_of, lambda c, env: env.reset(task_ids=[0] * 4)),
     "BatchedEnv.reset / mask": (env_of, lambda c, env: env.reset(c.rows.cpu()[:, 0] == 0)),

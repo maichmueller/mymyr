@@ -8,7 +8,7 @@ from tensordict import TensorDict, TensorDictBase
 from torchrl.data import Categorical, Composite, Unbounded
 from torchrl.envs import EnvBase
 
-from mymyr._waits import host_wait, upload, wait_scope
+from mymyr._waits import host_wait, to_device, wait_scope
 
 from ._batched import BatchedEnv
 
@@ -190,8 +190,8 @@ class PlanningEnv(EnvBase):
         if self._graph_on and not torch.compiler.is_compiling() and not torch.cuda.is_current_stream_capturing():
             if self._graph is None:
                 self._capture()
-            self._action.copy_(upload("PlanningEnv.step", "actions in host memory", action.reshape(self._env.num_envs),
-                                      self._env.device))
+            self._action.copy_(to_device("PlanningEnv.step", "actions", action.reshape(self._env.num_envs),
+                                         self._env.device))
             self._graph.replay()
             out = {k: v.clone() for k, v in self._static.items()}
         else:

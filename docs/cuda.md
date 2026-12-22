@@ -431,7 +431,7 @@ mymyr's worker that frees the memory of captured graphs waits on its own thread,
 - reads of pinned or managed arrays by host functions, which wait for their producer;
 - the reads of torch and JAX arrays that mymyr makes for a call: `batch.sizes`, `batch.num_graphs` of a live batch,
   `as_dict("numpy")`, exact encodings, `rl.decode` of device rows, `rl.jax.as_words`, a JAX array on a GPU given to a
-  host operation;
+  host operation, arrays on a GPU given to an environment on the CPU;
 - host values given to a call on a torch device: `task_ids`, masks, actions and goals of a `BatchedEnv` or a
   `PlanningEnv` as lists, NumPy arrays or CPU tensors, `StateRows.take(indices)` of a list, a seed array for
   `InstanceSampler.sample`. torch waits for the device when it copies them; give device tensors to a call that must not

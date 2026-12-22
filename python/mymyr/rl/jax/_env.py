@@ -389,6 +389,11 @@ class Env:
     def _dev(self):
         return jax.default_device(self.device)
 
+    def _reads(self, call: str, *given: Any) -> None:
+        """Announces the wait of ``call`` for the arrays on a GPU that an environment on the CPU is given (pytrees)."""
+        if self.device.platform == "cpu":
+            host_wait(call, "an environment on the CPU reads arrays of a GPU", *jax.tree_util.tree_leaves(given))
+
     def _goal_cols(self) -> int:
         return 2 * self.words if self.goals else 0
 
@@ -437,8 +442,9 @@ class Env:
             return None
         from ._inputs import external_inputs
 
-        return self._inputs.arrays(provided, external_inputs(self._inputs.attachments, *self._external_keys, inputs),
-                                   final)
+        with self._dev():
+            external = external_inputs(self._inputs.attachments, *self._external_keys, inputs)
+            return self._inputs.arrays(provided, external, final)
 
     def encode(self, states: Any, task_ids: Any, goal_pos: Any = None, goal_neg: Any = None,
                inputs: Optional[dict] = None) -> Any:
@@ -449,6 +455,7 @@ class Env:
         encoders = self.observation_encoders
         if encoders is None:
             return None
+        self._reads("Env.encode", states, task_ids, goal_pos, goal_neg, inputs)
         from mymyr.encoding import jax as encoding_jax
 
         with self._dev():
@@ -534,6 +541,7 @@ class Env:
         set the goals (default: the instances'). The key and counters are retained in the functional state. The
         input providers start every environment (``previous`` = its state, empty rings); ``inputs`` gives the arrays of
         external inputs for the observation."""
+        self._reads("Env.reset", key, task_ids, goal_pos, goal_neg)
         if isinstance(task_ids, (int, np.integer)):
             n, first_env = _env_range(task_ids, first_env)
             with self._dev():
@@ -543,7 +551,8 @@ class Env:
                     seed, env_id, jnp.zeros(n, jnp.uint32)
                 )
         else:
-            ids = self._ids(task_ids)
+            with self._dev():
+                ids = self._ids(task_ids)
         n, first_env = _env_range(ids.shape[0], first_env)
         with self._dev():
             ids = jnp.asarray(ids)
@@ -558,8 +567,9 @@ class Env:
         if goal_pos is not None or goal_neg is not None:
             if not self.goals or goal_pos is None or goal_neg is None:
                 raise ValueError("mymyr: per-env goals need goals=True and both goal_pos and goal_neg")
-            gpos = jnp.asarray(goal_pos, jnp.uint32).reshape(gpos.shape)
-            gneg = jnp.asarray(goal_neg, jnp.uint32).reshape(gneg.shape)
+            with self._dev():
+                gpos = jnp.asarray(goal_pos, jnp.uint32).reshape(gpos.shape)
+                gneg = jnp.asarray(goal_neg, jnp.uint32).reshape(gneg.shape)
         state = EnvState(
             states, ids, steps, draws, env_id, count, counts, views, gpos, gneg, reset_counts, sampling_seed, at_goal,
             visited, visited_count, visited_status,
@@ -599,30 +609,33 @@ class Env:
         reset rows, restarting their sampling counters. Otherwise the retained sampling keys are used, independent
         of action keys. ``goal_pos`` / ``goal_neg`` [N, 2 words] set their goals (default: their instances'). The input
         providers of the reset rows start over; ``inputs`` gives the arrays of external inputs."""
-        m = jnp.asarray(mask, jnp.bool_)
-        sampling_seed = state.sampling_seed if key is None else jnp.broadcast_to(key_seed(key), state.sampling_seed.shape)
-        reset_counts = state.reset_counts if key is None else jnp.where(m, jnp.uint32(0), state.reset_counts)
-        if task_ids is None and self.sampler is not None:
-            task_ids = self.sampler.sample(sampling_seed, state.env_id, reset_counts)
-        ids = state.task_id if task_ids is None else jnp.where(m, self._checked(task_ids, "task_ids", mask), state.task_id)
-        keep = goal_pos is not None or goal_neg is not None
-        gpos, gneg = state.goal_pos, state.goal_neg
-        if keep:
-            if not self.goals or goal_pos is None or goal_neg is None:
-                raise ValueError("mymyr: per-env goals need goals=True and both goal_pos and goal_neg")
-            gpos = jnp.where(m[:, None], jnp.asarray(goal_pos, jnp.uint32), gpos)
-            gneg = jnp.where(m[:, None], jnp.asarray(goal_neg, jnp.uint32), gneg)
+        self._reads("Env.reset_where", state, mask, task_ids, key, goal_pos, goal_neg)
         with self._dev():
+            m = jnp.asarray(mask, jnp.bool_)
+            sampling_seed = (state.sampling_seed if key is None
+                             else jnp.broadcast_to(key_seed(key), state.sampling_seed.shape))
+            reset_counts = state.reset_counts if key is None else jnp.where(m, jnp.uint32(0), state.reset_counts)
+            if task_ids is None and self.sampler is not None:
+                task_ids = self.sampler.sample(sampling_seed, state.env_id, reset_counts)
+            ids = (state.task_id if task_ids is None
+                   else jnp.where(m, self._checked(task_ids, "task_ids", mask), state.task_id))
+            keep = goal_pos is not None or goal_neg is not None
+            gpos, gneg = state.goal_pos, state.goal_neg
+            if keep:
+                if not self.goals or goal_pos is None or goal_neg is None:
+                    raise ValueError("mymyr: per-env goals need goals=True and both goal_pos and goal_neg")
+                gpos = jnp.where(m[:, None], jnp.asarray(goal_pos, jnp.uint32), gpos)
+                gneg = jnp.where(m[:, None], jnp.asarray(goal_neg, jnp.uint32), gneg)
             states, steps, count, counts, views, gpos, gneg, at_goal, visited, visited_count, visited_status = _ffi.env_reset(
                 self.handle, state.states, ids, state.steps, state.count, state.counts, state.views, gpos, gneg,
                 state.at_goal, state.visited, state.visited_count, state.visited_status, m, keep,
             )  # fmt: skip
-        s = state._replace(
-            states=states, task_id=ids, steps=steps, count=count, counts=counts, views=views, goal_pos=gpos, goal_neg=gneg,
-            at_goal=at_goal, visited=visited, visited_count=visited_count, visited_status=visited_status,
-            reset_counts=reset_counts + m.astype(jnp.uint32),
-            sampling_seed=jnp.where(m[:, None], sampling_seed, state.sampling_seed),
-        )
+            s = state._replace(
+                states=states, task_id=ids, steps=steps, count=count, counts=counts, views=views, goal_pos=gpos,
+                goal_neg=gneg, at_goal=at_goal, visited=visited, visited_count=visited_count,
+                visited_status=visited_status, reset_counts=reset_counts + m.astype(jnp.uint32),
+                sampling_seed=jnp.where(m[:, None], sampling_seed, state.sampling_seed),
+            )
         if self._inputs is not None:
             with self._dev():
                 s = s._replace(inputs=self._inputs.clear(state.inputs, m, states, steps, ids))
@@ -636,8 +649,9 @@ class Env:
         """
         if not self.visited_capacity:
             return state
-        m = jnp.ones(state.task_id.shape, jnp.bool_) if mask is None else jnp.asarray(mask, jnp.bool_)
+        self._reads("Env.clear_visited", state, mask)
         with self._dev():
+            m = jnp.ones(state.task_id.shape, jnp.bool_) if mask is None else jnp.asarray(mask, jnp.bool_)
             *_, visited, visited_count, visited_status = _ffi.env_reset(
                 self.handle, state.states, state.task_id, state.steps, state.count, state.counts, state.views,
                 state.goal_pos, state.goal_neg, state.at_goal, state.visited, state.visited_count, state.visited_status,
@@ -650,6 +664,7 @@ class Env:
         caller wrote into ``state``. Goal masks stay in the current instance's slot layout; bits outside its fluent
         slots raise an FFI error on the CPU or set a device error reported by :meth:`check_errors`. The input providers
         of rows whose task id changed start over."""
+        self._reads("Env.refresh", state)
         with self._dev():
             count, counts, views, at_goal = _ffi.env_refresh(
                 self.handle, state.states, state.task_id, state.counts, state.views, state.goal_pos, state.goal_neg
@@ -680,6 +695,7 @@ class Env:
         observation after an autoreset has empty rings and previous = its state. The step's own FFI call updates them
         (its pre-step columns are the states staged by the step, reset or refresh before). ``inputs`` gives the arrays
         of external inputs for both observations."""
+        self._reads("Env.step", key, state, action, next_task_ids)
         n = state.states.shape[:-1]
         with self._dev():
             seed = jnp.broadcast_to(key_seed(key), (*n, 2))
@@ -749,16 +765,18 @@ class Env:
         random_actions(key, state))`` equals ``step(key, state)`` when no count exceeds max_actions."""
         from . import rng
 
+        self._reads("Env.random_actions", key, state)
         n = state.count.shape
-        seed = jnp.broadcast_to(key_seed(key), (*n, 2))
-        count = state.count.astype(jnp.int32)
-        if max_actions is not None:
-            if int(max_actions) < 1:
-                raise ValueError("mymyr: max_actions must be None or positive")
-            count = jnp.minimum(count, jnp.int32(max_actions))
-        lo, hi = rng.bits64(seed, state.env_id, state.draws, rng.PURPOSE_SUCCESSOR)
-        pick = rng.below(lo, hi, jnp.maximum(count, 1).astype(jnp.uint32)).astype(jnp.int32)
-        return jnp.where(count > 0, pick, 0)
+        with self._dev():
+            seed = jnp.broadcast_to(key_seed(key), (*n, 2))
+            count = state.count.astype(jnp.int32)
+            if max_actions is not None:
+                if int(max_actions) < 1:
+                    raise ValueError("mymyr: max_actions must be None or positive")
+                count = jnp.minimum(count, jnp.int32(max_actions))
+            lo, hi = rng.bits64(seed, state.env_id, state.draws, rng.PURPOSE_SUCCESSOR)
+            pick = rng.below(lo, hi, jnp.maximum(count, 1).astype(jnp.uint32)).astype(jnp.int32)
+            return jnp.where(count > 0, pick, 0)
 
     # ---------------------------------------------------------------------------------------------- expansions
 
@@ -769,6 +787,7 @@ class Env:
         words, as uint32 pairs), the result's ``derived`` field. ``hashes``, ``noops`` and ``drop_noops`` add
         ``succ_hash`` (uint32 pairs), ``noop`` and ``canonical`` (each kept successor's position in its parent's full
         order) as :func:`mymyr.rl.expand` does; ``generated`` counts the successors before dropping."""
+        self._reads("Env.expand", states, task_ids)
         with self._dev():
             ids = self._ids(task_ids, states.shape[0])
             dw = self.derived_words if derived else None
@@ -786,6 +805,7 @@ class Env:
     ) -> FlatExpansion:
         """The flat expansion of states [N, 2 row_words] of instances ``task_ids`` into ``capacity`` rows (see
         :class:`FlatExpansion`)."""
+        self._reads("Env.expand_flat", states, task_ids)
         with self._dev():
             ids = self._ids(task_ids, states.shape[0])
             dw = self.derived_words if derived else None

@@ -13,7 +13,7 @@ from typing import Any
 import numpy as np
 
 from mymyr._core._rl import TaskSuite
-from mymyr._waits import to_numpy, upload, wait_scope
+from mymyr._waits import to_device, to_numpy, wait_scope
 
 __all__ = ["SuiteIwBatch", "batched_iw1", "generate_state_spaces", "multi_iw", "state_spaces"]
 
@@ -27,7 +27,7 @@ def _take(rows: Any, idx: np.ndarray, cols: int | None) -> Any:
     """rows[idx] (and its first `cols` 64-bit words) in the rows' framework and on their device."""
     torch = sys.modules.get("torch")
     if torch is not None and isinstance(rows, torch.Tensor):
-        out = rows[upload("a search over a TaskSuite", "the rows of each domain", idx, rows.device)]
+        out = rows[to_device("a search over a TaskSuite", "the rows of each domain", idx, rows.device)]
     else:
         jax = sys.modules.get("jax")
         if jax is not None and isinstance(rows, jax.Array):

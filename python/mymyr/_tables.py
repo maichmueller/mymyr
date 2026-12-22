@@ -18,11 +18,11 @@ def device_tables(source: Any, call: str, make: Callable[[], tuple], like: Any) 
     """The arrays ``make()`` of ``source`` (NumPy arrays or CPU tensors; the ones that ``call`` reads) as tensors on the
     device of the torch tensor ``like``. A CUDA device keeps them while ``source`` lives, for the streams of all
     threads. A CUDA graph capture reads tables that an earlier call has uploaded, and its replays need ``source``; the
-    first use in a capture raises ValueError. In a trace of torch.compile or of fake tensors the arrays are constants."""
+    first use in a capture raises ValueError. In a trace of torch.compile or of FakeTensors they are constants."""
     import torch
 
     device = like.device
-    if device.type != "cuda" or torch.compiler.is_compiling() or hasattr(like, "fake_mode"):  # (a FakeTensor)
+    if device.type != "cuda" or torch.compiler.is_compiling() or hasattr(like, "fake_mode"):
         return tuple(torch.as_tensor(a, device=device) for a in make())
     key = (call, device)
     with _lock:

@@ -4,8 +4,8 @@ nothing is announced.
 
 - :func:`host_wait`: a wait that the caller makes next; :func:`wait_scope`: a call that waits, announced as a whole;
 - :func:`to_numpy`: a read of an array on the host; :func:`host_input`: an argument of a host operation;
-  :func:`upload`: a torch copy of host values to a device. Every read and upload of mymyr's Python code goes through
-  them or follows a ``host_wait``;
+  :func:`to_device`: a torch copy between host and device memory. Every read and copy of mymyr's Python code goes
+  through them or follows a ``host_wait``;
 - :func:`passive_waits` and :func:`first_upload`: the waits of a construction or of a first use, which are counted and
   neither reported nor refused.
 """
@@ -24,7 +24,8 @@ try:
 except ImportError:
     _cuda = None
 
-__all__ = ["first_upload", "host_input", "host_wait", "on_device", "passive_waits", "to_numpy", "upload", "wait_scope"]
+__all__ = ["first_upload", "host_input", "host_wait", "on_device", "passive_waits", "to_device", "to_numpy",
+           "wait_scope"]
 
 
 def host_wait(call: str, why: str, *arrays: Any) -> None:
@@ -74,23 +75,24 @@ def host_input(name: str, array: Any, dtype: Any = None) -> np.ndarray:
     return np.asarray(array, dtype)
 
 
-def upload(call: str, why: str, value: Any, device: Any, dtype: Any = None) -> Any:
+def to_device(call: str, what: str, value: Any, device: Any, dtype: Any = None) -> Any:
     """``value`` (a torch tensor, or what torch converts to one) as a tensor on ``device``, of ``dtype`` if given. torch
-    waits for the device when it copies from host memory: such a copy is announced as a wait of ``call`` for ``why``
-    (not under torch.compile, whose trace copies nothing)."""
+    waits for the GPU when it copies between it and host memory: such a copy of ``what`` is announced as a wait of
+    ``call`` (not under torch.compile, whose trace copies nothing)."""
     import torch
 
     tensor = value if isinstance(value, torch.Tensor) else torch.as_tensor(value)
-    if not torch.compiler.is_compiling() and tensor.device.type == "cpu" and torch.device(device).type == "cuda" \
-            and tensor.numel():
-        host_wait(call, why)
+    if not torch.compiler.is_compiling() and tensor.numel():
+        source, target = tensor.device.type, torch.device(device).type
+        if source != target and "cuda" in (source, target):
+            host_wait(call, f"{what} in {'device' if source == 'cuda' else 'host'} memory")
     return tensor.to(device=device, dtype=dtype)
 
 
 def first_upload(value: Any, device: Any, dtype: Any = None) -> Any:
-    """:func:`upload` for a construction or the first use of an object on a device: the wait is only counted."""
+    """:func:`to_device` for a construction or the first use of an object on a device: the wait is only counted."""
     with passive_waits():
-        return upload("a first use on a device", "its tables", value, device, dtype)
+        return to_device("a first use on a device", "its tables", value, device, dtype)
 
 
 def _prefixes() -> tuple[str, ...]:

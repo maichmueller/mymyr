@@ -21,6 +21,7 @@ import pytest
 import mymyr
 from mymyr import rl
 from conftest import ROOT, SMALL_TASKS, TASKS, no_host_waits, text_task
+from python_children import run_code
 
 jax = pytest.importorskip("jax")
 jnp = pytest.importorskip("jax.numpy")
@@ -805,6 +806,44 @@ def test_visited_overflow_clear_reset_and_scan():
     moved = jax.jit(env.clear_visited)(moved)
     np.testing.assert_array_equal(moved.visited, start.visited)
     np.testing.assert_array_equal(moved.visited_count, start.visited_count)
+
+
+HOST_VALUES = """
+import jax
+import numpy as np
+import mymyr.rl.jax as rj
+from mymyr import encoding, rl
+from conftest import text_task
+
+gripper = text_task("gripper__prob05")
+suite = rl.TaskSuite([rl.TaskTable([gripper] * 2), rl.TaskTable([text_task("blocks__probBLOCKS-8-0")])])
+encoders = [encoding.FlatRelationEncoder(t) for t in suite.tables]
+device = jax.devices()[1]
+ids, mask, actions = np.array([1, 0, 1, 2], np.int32), np.array([True, False, True, False]), np.array([0, 1, 0, 0])
+goals = dict(zip(("goal_pos", "goal_neg"), (g.view(np.uint32) for g in rl.goal_masks(suite, ids)), strict=True))
+for capacities in (None, dict(entities=1 << 10, args=1 << 12)):
+    env = rj.Env(suite, device=device, goals=True, track_visited=True, max_steps=8, observation=encoders,
+                 obs_capacities=capacities, final_state=True)
+    with jax.transfer_guard_device_to_device("disallow_explicit"):
+        env.reset(3, 4)
+        state, obs = env.reset(3, ids, **goals)
+        state, obs = env.reset_where(state, mask)
+        state, obs = env.reset_where(state, mask, ids, key=4, **goals)
+        state = env.refresh(env.clear_visited(state, mask))
+        chosen = env.random_actions(5, state)
+        step = env.step(6, state, actions, next_task_ids=ids)
+        expansion = env.expand(state.states, 8, ids)
+    assert {d for x in jax.tree.leaves((state, obs, chosen, step, expansion)) for d in x.devices()} == {device}
+print("ok")
+"""
+
+
+def test_host_values_go_to_the_device_of_the_environment():
+    """They are not on the default device in between, from which another device's environment would read them back."""
+    run = run_code(HOST_VALUES, capture_output=True, check=False, timeout=600, env={
+        **os.environ, "CUDA_VISIBLE_DEVICES": "", "JAX_PLATFORMS": "cpu",
+        "XLA_FLAGS": "--xla_force_host_platform_device_count=2"})
+    assert run.returncode == 0 and run.stdout.strip() == "ok", run.stderr[-4000:]
 
 
 def test_visited_vmap_keeps_each_batch_status():

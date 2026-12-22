@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from mymyr._waits import host_input, upload
+from mymyr._waits import host_input, to_device
 
 if TYPE_CHECKING:
     from mymyr._core._datasets import KnowledgeBase, StateSpace
@@ -83,7 +83,7 @@ def _device_array(value: Any, device: Any, dtype: Any = None, *, call: str = "St
         value = torch.from_dlpack(value)
     if device is None:
         return torch.as_tensor(value, dtype=dtype)
-    return upload(call, f"{name} in host memory", value, device, dtype)
+    return to_device(call, name, value, device, dtype)
 
 
 def _words(values: Any, what: str) -> Any:
@@ -275,7 +275,7 @@ class StateRows:
             return cls(rows, task_ids, labels=labels)
 
         def placed(values: np.ndarray) -> Any:
-            return upload("StateRows.from_plans", "the plans' rows, in host memory", values, device)
+            return to_device("StateRows.from_plans", "the plans' rows", values, device)
 
         return cls(placed(rows.view(np.int64)), placed(task_ids),
                    labels={name: placed(values) for name, values in labels.items()})
