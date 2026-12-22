@@ -1372,6 +1372,30 @@ def test_derived_words_are_required_only_where_the_device_cannot_evaluate_the_ax
         jax_encode(encoder, plain, "cuda", capacities=caps)
 
 
+@pytest.mark.parametrize("platform", ["cpu", "cuda"])
+def test_an_eager_call_runs_where_its_rows_are_whatever_the_default_device(platform):
+    """Rows committed to one platform while JAX's default device is of the other: the call of either target runs where
+    the rows are, exact and with capacities, and gives the host's arrays."""
+    need_gpu()
+    task = text_task("gripper__prob05")
+    words = np.asarray(task.encode([task.initial_state] * 3))
+    spec = EncodingSpec()
+    at = spec.state.facts("at", arity=2)
+    spec.relation("place", each=at, slots=at.objects)
+    with jax.default_device(device("cpu" if platform == "cuda" else "cuda")):
+        rows = put(halves(words), platform)
+        for encoder in (encoding.FlatRelationEncoder(task), encoding.FlatRelationEncoder(task, spec=spec)):
+            exact = encoder.encode(words)
+            batch = ej.encode(encoder, rows)
+            assert batch.relation_args.devices() == {device(platform)}
+            same_batch(exact, batch)
+            caps = exact_capacities(exact, 2)
+            same_batch(encoder.encode(words, capacities=caps), ej.encode(encoder, rows, capacities=caps))
+            if platform == "cpu":  # an eager vmap takes the branch of the default device: the CPU ignores its scratch
+                mapped = jax.vmap(lambda r: ej.encode(encoder, r, capacities=caps).relation_args)(rows[None])
+                assert np.array_equal(mapped[0], encoder.encode(words, capacities=caps).relation_args)
+
+
 @pytest.mark.parametrize("platform", PLATFORMS)
 def test_a_call_without_rows_needs_no_derived_words(platform):
     """No graph reads a derived atom: the call is that of the host and of the device encoder, whatever the axioms."""

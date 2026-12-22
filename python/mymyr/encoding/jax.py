@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import threading
 import weakref
+from collections.abc import Callable
 from typing import Any, Optional
 
 import jax
@@ -788,6 +789,21 @@ def _scratch(reg: _Registration, handle: int, graphs: int, derived: bool) -> Opt
     return n
 
 
+def _on_platform(call: Callable[[tuple, Optional[int]], tuple], operands: tuple, scratch: Optional[int]) -> tuple:
+    """``call(operands, scratch)``, with the device scratch on CUDA alone. A traced call takes the branch of the
+    platform it is lowered for. An eager one runs where its operands are committed, which need not be the platform of
+    JAX's default device, whose branch ``platform_dependent`` takes outside a trace."""
+    if scratch is None:
+        return call(operands, None)
+    if not _traced(*operands):
+        for array in operands:
+            if array.committed:
+                on_cpu = all(device.platform == "cpu" for device in array.devices())
+                return call(operands, None if on_cpu else scratch)
+    return jax.lax.platform_dependent(*operands, cpu=lambda *rows: call(rows, None),
+                                      cuda=lambda *rows: call(rows, scratch))
+
+
 def _call(handle: int, reg: _Registration, operands: tuple, graphs: int, entities: int, args: int, targets: int,
           history: int, threads: int) -> tuple[dict[str, Any], Any]:
     """One mymyr_encode_flat call: the stored arrays by name and the sizes."""
@@ -806,12 +822,7 @@ def _call(handle: int, reg: _Registration, operands: tuple, graphs: int, entitie
         )  # fmt: skip
         return tuple(out[: len(results)])
 
-    scratch = _scratch(reg, handle, graphs, operands[2].shape[0] != 0)
-    if scratch is None:
-        out = call(operands, None)
-    else:  # only a CUDA lowering carries the device scratch
-        out = jax.lax.platform_dependent(*operands, cpu=lambda *rows: call(rows, None),
-                                         cuda=lambda *rows: call(rows, scratch))
+    out = _on_platform(call, operands, _scratch(reg, handle, graphs, operands[2].shape[0] != 0))
     arrays = {name: out[k] for k, name in enumerate(specs) if reg.layout.present(name)}
     return arrays, out[len(specs)]
 
@@ -909,10 +920,7 @@ def _call_v2(handle: int, reg: _Registration, present: tuple, operands: list, gr
         return tuple(out[: len(results)])
 
     scratch = _call_scratch(reg, handle, present, tuple(tuple(int(d) for d in a.shape) for a in rows), caps)
-    if scratch is None:
-        out = call(rows, None)
-    else:  # only a CUDA lowering carries the device scratch
-        out = jax.lax.platform_dependent(*rows, cpu=lambda *a: call(a, None), cuda=lambda *a: call(a, scratch))
+    out = _on_platform(call, rows, scratch)
     return dict(zip(v.names[:-1], out[:-1], strict=True)), out[-1]
 
 
