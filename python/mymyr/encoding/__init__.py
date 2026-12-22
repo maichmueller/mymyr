@@ -46,6 +46,8 @@ batch (``SuiteBatch``). ``encode(..., capacities=..., into=batch)`` writes into 
 same capacities (the arrays it exported change with it). ``schema_to_dict`` and ``schema_from_dict`` serialize a
 schema as options, catalog, fingerprint and version and check it when it is rebuilt over a table;
 ``FlatBatch.from_arrays(schema, arrays)`` reads back a batch from ``batch.as_dict()`` and checks it against the schema.
+``mymyr.encoding.wl`` tells which graphs, entities and tuples of an encoding the Weisfeiler-Leman hierarchy tells apart,
+and after how many rounds.
 ``encoder.capacity_bounds(table, graphs)`` gives capacities that no batch of that many rows exceeds, per relation too
 (``CapacityBounds``), computed from the instances and the schema without encoding a state.
 
@@ -145,6 +147,7 @@ from mymyr.encoding._spec import (
     event_relations,
 )
 from mymyr.encoding._suite import SuiteBatch, SuiteEncoder
+from mymyr.encoding import wl
 
 __all__ = [
     "ActionFamily",
@@ -224,6 +227,7 @@ __all__ = [
     "tuple_counts",
     "tuple_graph",
     "tuple_relation",
+    "wl",
 ]
 
 

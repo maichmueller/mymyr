@@ -1,5 +1,6 @@
 #include "arrays.hpp"
 #include "device_hooks.hpp"
+#include "encoding_batch.hpp"
 #include "encoding_spec.hpp"
 #include "py_expansion.hpp"
 #include "py_datasets.hpp"
@@ -3580,6 +3581,14 @@ std::shared_ptr<const encoding::FlatEncoder> flat_encoder_of(nb::handle obj)
     if (nb::isinstance<PyFlatTransitionEffectsEncoder>(obj))
         return nb::cast<const PyFlatTransitionEffectsEncoder&>(obj).encoder;
     return nb::cast<const PyFlatEncoder&>(obj).encoder;
+}
+
+HostBatch host_batch_of(nb::handle obj)
+{
+    if (!nb::isinstance<PyFlatBatch>(obj))
+        return {};
+    const PyFlatBatch& batch = nb::cast<const PyFlatBatch&>(obj);
+    return {batch.arrays, batch.schema, batch.framework, batch.sizes && batch.sizes->overflowed()};
 }
 
 // ------------------------------------------------------------------------------------------------ literals

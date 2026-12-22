@@ -1,0 +1,339 @@
+// mymyr._core._encoding_wl: the Weisfeiler-Leman hierarchy of host batches (mymyr.encoding.wl).
+
+#include "arrays.hpp"
+#include "encoding_batch.hpp"
+#include "named_arrays.hpp"
+#include "py_pool.hpp"
+#include "typing.hpp"
+
+#include "mymyr/core/threads.hpp"
+#include "mymyr/encoding/wl.hpp"
+
+#include <nanobind/nanobind.h>
+#include <nanobind/ndarray.h>
+#include <nanobind/stl/optional.h>
+#include <nanobind/stl/string.h>
+#include <nanobind/stl/tuple.h>
+#include <nanobind/stl/vector.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+namespace mymyr::python::ann
+{
+struct WlBatch
+{
+};
+struct WlNeighbors
+{
+};
+struct WlKind
+{
+};
+}  // namespace mymyr::python::ann
+
+namespace nanobind::detail
+{
+template<>
+struct type_caster<mymyr::python::ann::WlBatch>
+{
+    static constexpr auto Name = const_name("mymyr._core._encoding.FlatBatch");
+};
+template<>
+struct type_caster<mymyr::python::ann::WlNeighbors>
+{
+    static constexpr auto Name = const_name("typing.Literal['multiset', 'set']");
+};
+template<>
+struct type_caster<mymyr::python::ann::WlKind>
+{
+    static constexpr auto Name = const_name("typing.Literal['graph', 'entity', 'tuple']");
+};
+}  // namespace nanobind::detail
+
+namespace mymyr::python
+{
+namespace
+{
+namespace wl = encoding::wl;
+using namespace nb::literals;
+
+using ArrayOut = Arg<ann::Any>;
+using ArrayIn = Arg<ann::Any>;
+using PoolArg = Arg<PyPool>;
+using BatchArg = Arg<ann::WlBatch>;
+using NamesArg = Arg<std::vector<std::string>>;
+using NeighborsArg = Arg<ann::WlNeighbors>;
+
+[[noreturn]] void refuse(const std::string& why) { throw nb::value_error(("mymyr: wl: " + why).c_str()); }
+[[noreturn]] void refuse_type(const std::string& why) { throw nb::type_error(("mymyr: wl: " + why).c_str()); }
+
+std::string class_name_of(nb::handle obj) { return nb::cast<std::string>(nb::str(obj.type().attr("__name__"))); }
+
+// ------------------------------------------------------------------------------------------------ arrays
+
+/// An array of `shape` in memory of its own, filled with the GIL released.
+struct Output
+{
+    std::shared_ptr<Block> block;
+    rl::DType dtype;
+    std::vector<i64> shape;
+
+    Output(rl::DType dtype_, std::vector<u64> extents) : dtype(dtype_)
+    {
+        u64 count = 1;
+        for (const u64 extent : extents)
+        {
+            count = checked_mul({count, extent}, "an output array");
+            shape.push_back(static_cast<i64>(extent));
+        }
+        block = Block::make(checked_mul({count, rl::dtype_bytes(dtype)}, "an output array"));
+    }
+    template<class T>
+    [[nodiscard]] T* data() const
+    {
+        return reinterpret_cast<T*>(block->data());
+    }
+    /// Colours reach torch as int64 (the same bits) and JAX as uint32 halves [..., 2], the low one first.
+    [[nodiscard]] ArrayOut out(Framework fw) const
+    {
+        ArraySpec spec{block, block->data(), dtype, shape, {}, false, false};
+        const bool colors = dtype == rl::DType::U64;
+        if (colors && fw == Framework::Torch)
+            spec.dtype = rl::DType::I64;
+        if (colors && fw == Framework::Jax)
+        {
+            spec.shape.push_back(1);
+            spec.words = true;
+        }
+        return ArrayOut(export_array(std::move(spec), fw, default_words(fw)));
+    }
+};
+
+/// The entries of a one-dimensional host array of T, in order.
+template<class T>
+std::vector<T> read_vector(nb::handle array, const char* name)
+{
+    const nb::ndarray<nb::ro> a = host_array(array, name);
+    if (a.dtype() != nb::dtype<T>() || a.ndim() != 1)
+        refuse_type(std::string(name) + " must be a one-dimensional array of " + dtype_name<T>());
+    std::vector<T> out(a.shape(0));
+    const auto* base = static_cast<const std::byte*>(a.data());
+    for (usize i = 0; i < out.size(); ++i)
+        std::memcpy(&out[i], base + static_cast<i64>(i) * a.stride(0) * static_cast<i64>(sizeof(T)), sizeof(T));
+    return out;
+}
+
+// ------------------------------------------------------------------------------------------------ arguments
+
+std::vector<std::string> names_arg(nb::handle value, const char* name)
+{
+    if (nb::isinstance<nb::str>(value) || !PyObject_HasAttrString(value.ptr(), "__iter__"))
+        refuse_type(std::string(name) + " must be a collection of strings, not " + class_name_of(value));
+    std::vector<std::string> out;
+    for (nb::handle item : value)
+    {
+        if (!nb::isinstance<nb::str>(item))
+            refuse_type(std::string(name) + " must be a collection of strings, not of " + class_name_of(item));
+        out.push_back(nb::cast<std::string>(item));
+    }
+    return out;
+}
+
+wl::Neighbors neighbors_arg(nb::handle value)
+{
+    for (const wl::Neighbors n : {wl::Neighbors::Multiset, wl::Neighbors::Set})
+        if (nb::isinstance<nb::str>(value) && nb::cast<std::string>(value) == wl::to_string(n))
+            return n;
+    refuse("neighbors must be 'multiset' or 'set', got " + nb::cast<std::string>(nb::repr(value)));
+}
+
+u32 level_arg(nb::handle value)
+{
+    const i64 k = int_arg<i64>(value, "wl: k");
+    if (k < 1 || k > wl::k_max_level)
+        refuse("k must be 1, 2 or 3, got " + std::to_string(k));
+    return static_cast<u32>(k);
+}
+
+/// A batch with the rule that reads it.
+struct Input
+{
+    HostBatch host;
+    wl::BatchArrays arrays;
+    std::shared_ptr<const wl::Rule> rule;
+};
+
+Input input_of(nb::handle batch, nb::handle ignore, nb::handle neighbors)
+{
+    Input in;
+    in.host = host_batch_of(batch);
+    if (!in.host.arrays)
+        refuse_type("the batch must be a mymyr.encoding.FlatBatch (a batch in host memory), not " +
+                    class_name_of(batch));
+    if (in.host.overflowed)
+        refuse("the batch overflowed its capacities, so its arrays are all zero: encode it with the capacities that "
+               "batch.sizes names");
+    in.rule = wl::Rule::create(*in.host.schema, {names_arg(ignore, "ignore"), neighbors_arg(neighbors)});
+    in.arrays = wl::BatchArrays::of(*in.host.arrays, *in.host.schema);
+    return in;
+}
+
+/// Runs `work(pool)` with the GIL released, on `pool` or on `threads` members (0: one per hardware thread; no more than
+/// there are graphs for).
+template<class Work>
+void run(u32 k, u64 graphs, nb::handle threads_in, nb::handle pool_in, Work&& work)
+{
+    const u32 threads = threads_arg(threads_in);
+    PyPool* held = pool_arg(pool_in);
+    nb::gil_scoped_release release;
+    if (held)
+    {
+        std::lock_guard lock(held->mutex);
+        work(*held->pool);
+        return;
+    }
+    ThreadPool own(wl::threads_for(k, graphs, threads == 0 ? hardware_threads() : threads));
+    work(own);
+}
+
+// ------------------------------------------------------------------------------------------------ calls
+
+using Rows = std::tuple<ArrayOut, ArrayOut, std::optional<ArrayOut>>;
+
+Rows refine(BatchArg batch, IntArg rounds_in, IntArg k_in, NamesArg ignore, NeighborsArg neighbors, bool tuples,
+            IntArg max_entities, IntArg threads, PoolArg pool, bool numpy)
+{
+    const Input in = input_of(batch, ignore, neighbors);
+    const u32 k = level_arg(k_in);
+    const u32 rounds = int_arg<u32>(rounds_in, "wl: rounds", 0, u32{1} << 30);
+    const wl::Limits limits{std::nullopt, opt_int_arg<u64>(max_entities, "wl: max_entities", 1).value_or(0)};
+    in.rule->check_level(k);
+    const wl::BatchArrays& b = in.arrays;
+    const Output graph(rl::DType::U64, {u64{rounds} + 1, b.graph_extent});
+    const Output entity(rl::DType::U64, {u64{rounds} + 1, b.entities});
+    const std::optional<Output> tuple =
+        tuples ? std::optional<Output>(std::in_place, rl::DType::U64, std::vector<u64>{u64{rounds} + 1, b.tuples})
+               : std::nullopt;
+    run(k, b.graphs, threads, pool,
+        [&](ThreadPool& p)
+        {
+            wl::refine(*in.rule, b, p, k, rounds, limits, graph.data<u64>(), entity.data<u64>(),
+                       tuple ? tuple->data<u64>() : nullptr);
+        });
+    const Framework fw = numpy ? Framework::Numpy : in.host.framework;
+    return {graph.out(fw), entity.out(fw), tuple ? std::optional<ArrayOut>(tuple->out(fw)) : std::nullopt};
+}
+
+using StableRows = std::tuple<ArrayOut, ArrayOut, std::optional<ArrayOut>, std::optional<ArrayOut>>;
+
+StableRows stable(BatchArg batch, IntArg k_in, NamesArg ignore, NeighborsArg neighbors, bool tuples, IntArg max_rounds,
+                  IntArg max_entities, IntArg threads, PoolArg pool, bool numpy, ArrayIn graphs)
+{
+    const Input in = input_of(batch, ignore, neighbors);
+    const u32 k = level_arg(k_in);
+    const wl::Limits limits{opt_int_arg<u32>(max_rounds, "wl: max_rounds", 1),
+                            opt_int_arg<u64>(max_entities, "wl: max_entities", 1).value_or(0)};
+    in.rule->check_level(k);
+    const wl::BatchArrays& b = in.arrays;
+    const std::vector<u8> asked = graphs.is_none() ? std::vector<u8>{} : read_vector<u8>(graphs, "graphs");
+    const Output graph(rl::DType::U64, {b.graph_extent}), entity(rl::DType::U64, {b.entities});
+    const std::optional<Output> tuple =
+        tuples ? std::optional<Output>(std::in_place, rl::DType::U64, std::vector<u64>{b.tuples}) : std::nullopt;
+    const std::optional<Output> round =
+        k == 1 ? std::optional<Output>(std::in_place, rl::DType::I32, std::vector<u64>{b.graph_extent})
+               : std::nullopt;
+    run(k, b.graphs, threads, pool,
+        [&](ThreadPool& p)
+        {
+            wl::stable(*in.rule, b, p, k, limits, asked, graph.data<u64>(), entity.data<u64>(),
+                       tuple ? tuple->data<u64>() : nullptr, round ? round->data<i32>() : nullptr);
+        });
+    const Framework fw = numpy ? Framework::Numpy : in.host.framework;
+    return {graph.out(fw), entity.out(fw), tuple ? std::optional<ArrayOut>(tuple->out(fw)) : std::nullopt,
+            round ? std::optional<ArrayOut>(round->out(fw)) : std::nullopt};
+}
+
+/// Pairs of graphs apart from their batches: the slots 2p and 2p + 1 hold the pair p. An object of one call of
+/// mymyr.encoding.wl.hierarchy, which no two threads share.
+struct PyPairs
+{
+    std::vector<wl::Structure> slots;
+
+    void read(BatchArg batch, ArrayIn slots_in, ArrayIn graphs_in, ArrayIn nodes_in, Arg<ann::WlKind> kind_in,
+              NamesArg ignore)
+    {
+        const Input in = input_of(batch, ignore, nb::str("multiset"));
+        const auto at = read_vector<i64>(slots_in, "slots"), graphs = read_vector<i64>(graphs_in, "graphs"),
+                   nodes = read_vector<i64>(nodes_in, "nodes");
+        const std::string text = nb::cast<std::string>(nb::handle(kind_in));
+        const wl::Item::Kind kind = text == "graph"    ? wl::Item::Kind::Graph
+                                    : text == "entity" ? wl::Item::Kind::Entity
+                                                       : wl::Item::Kind::Tuple;
+        if (at.size() != graphs.size() || at.size() != nodes.size())
+            refuse("slots, graphs and nodes are of one length");
+        for (const i64 slot : at)
+            if (slot < 0 || static_cast<usize>(slot) >= slots.size())
+                refuse("slot " + std::to_string(slot) + " of " + std::to_string(slots.size()));
+        nb::gil_scoped_release release;
+        for (usize i = 0; i < at.size(); ++i)
+            slots[static_cast<usize>(at[i])] =
+                wl::structure_of(*in.rule, in.arrays, {static_cast<u64>(graphs[i]), kind, static_cast<u64>(nodes[i])});
+    }
+
+    ArrayOut same_graph(IntArg threads, PoolArg pool) const
+    {
+        const u64 pairs = slots.size() / 2;
+        const Output out(rl::DType::I8, {pairs});
+        run(wl::k_max_level, pairs, threads, pool,
+            [&](ThreadPool& p)
+            {
+                std::atomic<u64> next = 0;
+                p.run(
+                    [&](u32)
+                    {
+                        for (u64 i; (i = next.fetch_add(1, std::memory_order_relaxed)) < pairs;)
+                            out.data<i8>()[i] = static_cast<i8>(wl::same_graph(slots[2 * i], slots[2 * i + 1]));
+                    });
+            });
+        return out.out(Framework::Numpy);
+    }
+};
+}  // namespace
+
+void bind_encoding_wl(nb::module_& parent)
+{
+    nb::module_ m = parent.def_submodule("_encoding_wl",
+                                         "The Weisfeiler-Leman hierarchy of encoded batches (mymyr.encoding.wl)");
+    m.attr("HASH_VERSION") = wl::k_hash_version;
+    m.def("refine", &refine, "batch"_a, "rounds"_a, "k"_a = 1, nb::kw_only(), "ignore"_a = nb::tuple(),
+          "neighbors"_a = "multiset", "tuples"_a = true, "max_entities"_a.none() = nb::none(), "threads"_a = 1,
+          "pool"_a = nb::none(), "numpy"_a = false,
+          "See mymyr.encoding.wl.refine. numpy: NumPy arrays whatever the batch's framework.");
+    m.def("stable", &stable, "batch"_a, "k"_a = 1, nb::kw_only(), "ignore"_a = nb::tuple(), "neighbors"_a = "multiset",
+          "tuples"_a = true, "max_rounds"_a.none() = nb::none(), "max_entities"_a.none() = nb::none(), "threads"_a = 1,
+          "pool"_a = nb::none(), "numpy"_a = false, "graphs"_a = nb::none(),
+          "See mymyr.encoding.wl.stable. numpy: NumPy arrays whatever the batch's framework. graphs: uint8 [G], the "
+          "graphs asked for; the others have the colours 0 and the round -1.");
+    nb::class_<PyPairs>(m, "Pairs", "Pairs of graphs, or of entities or tuples in them, to compare up to names.")
+        .def(
+            "__init__",
+            [](PyPairs* self, IntArg pairs)
+            { new (self) PyPairs{std::vector<wl::Structure>(2 * int_arg<u64>(pairs, "pairs", 0, u64{1} << 32))}; },
+            "pairs"_a)
+        .def("read", &PyPairs::read, "batch"_a, "slots"_a, "graphs"_a, "nodes"_a, "kind"_a, "ignore"_a = nb::tuple(),
+             "Puts the graphs of a batch, with the entity or tuple nodes[i] of graph graphs[i], into the slots (int64): "
+             "2 * p and 2 * p + 1 are the pair p.")
+        .def("same_graph", &PyPairs::same_graph, "threads"_a = 1, "pool"_a = nb::none(),
+             "int8 per pair: 1 if the two are one up to the names of the entities, 0 if not, -1 if the search ended "
+             "without telling.");
+}
+}  // namespace mymyr::python
