@@ -241,8 +241,7 @@ class BatchedEnv:
         self.visited_capacity = _rl._visited_capacity(track_visited, max_steps)
         self.actions = actions
         index = _device_index(self.device)
-        if index is not None:
-            self.device = torch.device("cuda", index)
+        self.device = torch.device("cpu") if index is None else torch.device("cuda", index)  # as tensors report it
         self.sampler = _instance_sampler(sampler, _num_instances(table), default_uniform=task_ids is None)
         self.core = _rl_torch.Env(
             table, device=index, ctx=ctx, seed=seed, max_steps=max_steps, step_reward=step_reward,
@@ -663,8 +662,10 @@ class BatchedEnv:
 
         ``obs`` is owned by the rollout; without an observation encoder its ``encoding`` is None. ``final=True`` keeps
         the reached states before an autoreset. ``record_obs=False`` keeps no encoding in the rollout and frees each one
-        after the policy used it: ``Rollout.observed()`` gives the rows to encode again. ``next_task_ids`` [N] (the same
-        in every step) or [K, N] overrides sampling for autoresetting environments as in :meth:`step`."""
+        after the policy used it: ``Rollout.observed()`` gives the rows to encode again. An observation that exceeds
+        ``obs_capacities`` is an all-zero batch for the policy, and nothing raises: ``Rollout.obs_sizes`` has the sizes
+        and overflow flags of every observation, recorded or not. ``next_task_ids`` [N] (the same in every step) or
+        [K, N] overrides sampling for autoresetting environments as in :meth:`step`."""
         return rollout(self, steps, policy, next_task_ids, final, record_obs, bootstrap)
 
     def capture(

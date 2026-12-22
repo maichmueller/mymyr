@@ -2,8 +2,8 @@
 handed on, on the CPU and, with a visible GPU, on both device paths, and ``BatchedEnv.capture(...).replay()`` equals
 ``rollout`` on every field byte for byte: index and label mode, relational policies, input providers, axioms, visited
 tables, per-env goals, a suite. The recorded rows and inputs encode again to the recorded observations, a policy network
-computes the recorded log-probabilities again on them, building a capture changes nothing, and nothing waits for the
-device.
+computes the recorded log-probabilities again on them, the recorded sizes report every observation that did not fit,
+building a capture changes nothing, and nothing waits for the device.
 
     env CUDA_VISIBLE_DEVICES=0 .venv-rl/bin/python -m pytest tests/python/test_rl_rollout.py
 """
@@ -71,6 +71,25 @@ def state_of(env):
     return out
 
 
+def size_words(batch):
+    """The words of ``DeviceFlatBatch.device_sizes`` from the ``sizes`` of a host or device batch."""
+    s = batch.sizes
+    flags = s["capacity_overflow"] + 2 * s["index_overflow"] + 4 * s["invalid_input"]
+    words = [s["entities"], s["tuples"], s["args"], s["targets"], s.get("history", 0), flags,
+             *s.get("collections", {}).values()]
+    return words + ([s["numeric"]] if "numeric" in s else [])
+
+
+def sizes_of(encodings, device):
+    """``Rollout.obs_sizes`` of these encodings (None: exact ones, or no encoder)."""
+    if hasattr(encodings[0], "batches"):
+        columns = tuple(sizes_of(list(x), device) for x in zip(*(e.batches for e in encodings), strict=True))
+        return None if columns[0] is None else columns
+    if encodings[0] is None or encodings[0].sizes is None:
+        return None
+    return torch.tensor([size_words(batch) for batch in encodings], dtype=torch.int64, device=device)
+
+
 def by_steps(env, steps, policy=None, *, next_task_ids=None, final=False, bootstrap=None):
     """The rollout as a loop of BatchedEnv.step, every observation handed to the policy, stacked afterwards."""
     fields = ("states", "task_ids", "count", "goal_pos", "goal_neg", "at_goal")
@@ -111,6 +130,7 @@ def by_steps(env, steps, policy=None, *, next_task_ids=None, final=False, bootst
         action_visited=kept("action_visited"), initial=initial, inputs=stack([r.inputs for r in results]),
         final_inputs=stack([r.final_inputs for r in results]), extras=stack(extras) if extras else None,
         bootstrap=None if bootstrap is None else bootstrap(env, obs),
+        obs_sizes=sizes_of([initial.encoding, *(r.obs for r in results)], env.device),
     )
 
 
@@ -567,6 +587,67 @@ def test_unrecorded_observations_share_the_memory_of_one(gripper):
     assert reserved(12, True) - reserved(2, True) >= 9 * size
 
 
+def counting(env, obs):
+    """``rotating`` with the tuples that the observation's encoding shows each environment as its only extra."""
+    batches = obs.encoding.batches if hasattr(obs.encoding, "batches") else (obs.encoding,)
+    tuples = sum(column(batch, "relation_counts").sum().to(torch.int64) for batch in batches)
+    return rotating(env, obs)[0], {"tuples": tuples.expand(env.num_envs)}
+
+
+@pytest.mark.parametrize("dev", DEVICES)
+@pytest.mark.parametrize("over", ["table", "suite", "expansion"])
+def test_the_sizes_of_a_rollout_report_the_observations_that_did_not_fit(gripper, suite, over, dev):
+    """A policy reads zeros instead of an observation past the capacities, and with ``record_obs=False`` only
+    ``obs_sizes`` tells: the needed sizes with the overflow flag (an expansion that does not fit: the flag alone)."""
+    source = suite if over == "suite" else gripper
+    encoder = [encoding.FlatRelationEncoder(t) for t in (suite.tables if over == "suite" else (gripper,))]
+    options = dict(seed=3, max_steps=4, observation=encoder, obs_actions=over == "expansion")
+
+    def run(device, record_obs, **caps):
+        env = rt.BatchedEnv(source, N, device=device, obs_capacities=dict(CAPS, **caps), **options)
+        args = dict(record_obs=record_obs, bootstrap=lambda env, obs: counting(env, obs)[1])
+        out = env.rollout(K, counting, **args) if device.type == "cpu" else env.capture(K, counting, **args).replay()
+        env.check_errors()  # an overflow is no error of the environments
+        sizes = out.obs_sizes if over == "suite" else (out.obs_sizes,)
+        return out, torch.stack(sizes), torch.cat((out.extras["tuples"][:, 0], out.bootstrap["tuples"][:1]))
+
+    _, roomy, seen = run(device_of(dev), False)
+    assert roomy.dtype == torch.int64 and roomy.shape == (len(encoder), K + 1, 6)
+    assert not roomy[..., 5].any() and torch.equal(roomy[..., 1].sum(0), seen)
+    name, at = ("entities", 0) if over == "expansion" else ("args", 2)
+    limit = int(roomy[..., at].sort().values.flatten()[K // 2])
+    fits = roomy[..., at] <= limit
+    assert fits.any() and not fits.all()
+    out, sizes, seen = run(device_of(dev), False, **{name: limit})
+    assert out.obs is None and torch.equal(sizes[..., 5], (~fits).long())
+    assert torch.equal(seen, torch.where(fits, roomy[..., 1], 0).sum(0))
+    if over != "expansion":
+        assert torch.equal(sizes[..., :5], roomy[..., :5])  # what the capacities would have to be
+    assert torch.equal(run(device_of(dev), True, **{name: limit})[1], sizes)
+    if dev == "cuda":
+        assert torch.equal(run(torch.device("cpu"), False, **{name: limit})[1], sizes.cpu())
+
+
+@pytest.mark.parametrize("dev", DEVICES)
+def test_the_sizes_of_a_rollout_without_capacities_or_readers(gripper, dev):
+    """Exact encodings have no size words, an observation that nothing reads is not encoded, and a numeric table adds
+    its value count."""
+    device = device_of(dev)
+    encoder = encoding.FlatRelationEncoder(gripper)
+    exact = rt.BatchedEnv(gripper, N, device=device, seed=1, observation=encoder)
+    assert exact.rollout(2).obs_sizes is None and rt.BatchedEnv(gripper, N, device=device).rollout(2).obs_sizes is None
+    env = rt.BatchedEnv(gripper, N, device=device, seed=1, observation=encoder, obs_capacities=CAPS)
+    for args, encoded in ((dict(), [False] * 3), (dict(policy=rotating), [True, True, False]),
+                          (dict(bootstrap=last_state), [False, False, True])):
+        assert env.rollout(2, record_obs=False, **args).obs_sizes[:, 0].bool().tolist() == encoded
+    counters = mymyr.Task.from_text(str(ROOT / "tests/data/numeric_tasks/cs-counters.txt"))
+    env, twin = (rt.BatchedEnv(counters, N, device=device, seed=1, observation=encoding.FlatRelationEncoder(counters),
+                               obs_capacities=dict(CAPS, numeric=1 << 12)) for _ in range(2))
+    out = env.rollout(2)
+    assert_equal(out, by_steps(twin, 2))
+    assert out.obs_sizes.shape == (3, 7) and (out.obs_sizes[:, 6] > 0).all()
+
+
 # ------------------------------------------------------------------------------------------------ building a capture
 
 
@@ -620,14 +701,116 @@ def test_a_capture_with_visited_tables_and_goals_changes_nothing(gripper):
     assert_equal(state_of(env), held)
 
 
-def test_an_expanded_external_array_is_left_alone(table):  # noqa: F811
+def test_building_a_capture_puts_back_an_external_row_that_the_environments_share(table):  # noqa: F811
+    """The external arrays repeat one row over the environments (Tensor.expand), and the policy writes that row."""
     device = gpu_device()
-    spec, providers = definition(external=True)
-    value = (torch.ones(1, dtype=torch.int32, device=device).expand(N),
-             torch.zeros((1, 3, 1), dtype=torch.int32, device=device).expand(N, 3, 1))
-    providers[spec.input["candidates"]] = rl.ExternalInput(value)
-    env, twin = (rt.BatchedEnv(table, N, device=device, seed=4, obs_inputs=providers) for _ in range(2))
-    assert_equal(env.capture(3, rotating).replay(), twin.rollout(3, rotating))
+
+    def make():
+        spec, providers = definition(external=True)
+        count, objects = (torch.ones(1, dtype=torch.int32, device=device),
+                          torch.zeros((1, 3, 1), dtype=torch.int32, device=device))
+        providers[spec.input["candidates"]] = rl.ExternalInput((count.expand(N), objects.expand(N, 3, 1)))
+
+        def policy(env, obs):
+            count.add_(1).remainder_(4)
+            objects[0, 1] += 1
+            objects.remainder_(2)
+            return rotating(env, obs)[0], {"candidates": obs.inputs["candidates"][0].clone()}
+
+        return rt.BatchedEnv(table, N, device=device, seed=4, obs_inputs=providers), policy
+
+    (env, policy), (twin, other) = make(), make()
+    held = state_of(env)
+    graph = env.capture(3, policy)
+    assert_equal(state_of(env), held)
+    for _ in range(2):
+        out = graph.replay()
+        assert_equal(out, twin.rollout(3, other))
+        assert_equal(state_of(env), state_of(twin))
+        assert out.extras["candidates"].unique().numel() == 3  # the row changed in every step
+
+
+def test_a_graph_keeps_python_values_and_reads_tensors(gripper):
+    """A policy's Python value is the capture's in every replay; the one in a device tensor is read by each replay."""
+    device = gpu_device()
+    env = rt.BatchedEnv(gripper, N, device=device, seed=1)
+
+    class Schedule:
+        frozen, live = 0.25, torch.full((), 0.25, device=device)
+
+        def __call__(self, env, obs):
+            ones = torch.ones(N, device=device)
+            return env.random_actions(), {"frozen": ones * self.frozen, "live": ones * self.live}
+
+    policy = Schedule()
+    graph = env.capture(2, policy)
+    policy.frozen = 0.5
+    policy.live.fill_(0.5)
+    out = graph.replay()
+    assert (out.extras["frozen"] == 0.25).all() and (out.extras["live"] == 0.5).all()
+    assert (env.rollout(2, policy).extras["frozen"] == 0.5).all()
+
+
+# ------------------------------------------------------------------------------------------------ rows and devices
+
+
+@pytest.mark.parametrize("steps", [1, K])
+@pytest.mark.parametrize("dev", DEVICES)
+def test_observed_rows(make, steps, dev):
+    """Every index picks the rows it picks of all K * N, also from the providers' arrays."""
+    ((env, policy, _),) = make("history", device_of(dev))
+    out = env.rollout(steps, policy)
+    seen, rows = out.observed(), torch.arange(steps * N, device=env.device)
+    picks = [rows.flip(0), torch.tensor([0, -1, N - 1, -N, -steps * N, 0], device=env.device), rows[:0], rows[::3] * 1,
+             torch.stack((rows[:4], rows[-4:])), slice(None), slice(N // 2, None, 5), slice(-3, None)]
+    for pick in picks:
+        def take(value):
+            if isinstance(value, torch.Tensor):
+                return value[pick]
+            return {k: take(v) for k, v in value.items()} if isinstance(value, dict) else [take(v) for v in value]
+
+        part = out.observed(pick)
+        assert part.states.shape[-1] == env.row_words
+        for got, want in ((part[:6], seen[:6]), (part.inputs, seen.inputs)):
+            assert_equal(got, take({k: v._asdict() if hasattr(v, "_asdict") else v for k, v in want.items()}
+                                   if isinstance(want, dict) else want))
+    if dev == "cpu":  # a device reports an index past the rows by an assertion in its kernel
+        for bad in (steps * N, -steps * N - 1):
+            with pytest.raises(IndexError):
+                out.observed(torch.tensor([bad]))
+
+
+def test_observed_rows_copy_only_these_rows(make):
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    ((env, policy, _),) = make("history", torch.device("cpu"))
+    out = env.rollout(64, policy)
+
+    class Written(TorchDispatchMode):
+        """The bytes of the tensors that the operations make (views have their argument's storage)."""
+
+        bytes = 0
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            result = func(*args, **(kwargs or {}))
+            given = {x.untyped_storage().data_ptr() for x in args if isinstance(x, torch.Tensor)}
+            if isinstance(result, torch.Tensor) and result.untyped_storage().data_ptr() not in given:
+                self.bytes += result.nbytes
+            return result
+
+    with Written() as every:
+        out.observed()
+    with Written() as few:
+        out.observed(torch.arange(4))
+    assert few.bytes < every.bytes / 8
+
+
+def test_a_cpu_device_with_an_index(make):
+    """``cpu:0`` is the device ``cpu``, as its tensors report it: a policy's outputs and an external input fit."""
+    device = torch.device("cpu", 0)
+    ((a, policy, _),), ((b, other, _),) = make("history", device), make("history", torch.device("cpu"))
+    assert a.device == a.states.device == torch.device("cpu")
+    assert_equal(a.rollout(K, policy, final=True), b.rollout(K, other, final=True))
 
 
 # ------------------------------------------------------------------------------------------------ synchronization

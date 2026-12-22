@@ -33,7 +33,13 @@ class Rollout(NamedTuple):
     ``collate([o.batches[d] for o in rollout.obs])``). With ``obs_actions``, ``obs_actions`` holds step k's
     ``StepResult.actions``: the expansion rows of the action entities of ``obs[k]``, and with visited tables
     ``action_visited`` step k's ``StepResult.action_visited``. With ``record_obs=False`` these four are None, and so is
-    ``initial.encoding``: ``states``, ``task_ids``, the goal masks and ``inputs`` encode again to the same arrays."""
+    ``initial.encoding``: ``states``, ``task_ids``, the goal masks and ``inputs`` encode again to the same arrays.
+
+    With ``obs_capacities``, ``obs_sizes`` holds the size words of the K + 1 observations' encodings, recorded or not,
+    as ``DeviceFlatBatch.device_sizes`` has them: row 0 for ``initial``, row k + 1 for the observation after step k.
+    ``obs_sizes[:, 5]`` are the overflow flags: a nonzero one says that the policy (or ``bootstrap``) saw an all-zero
+    batch. The row of an observation that was not encoded (``record_obs=False``, and neither function reads it) is
+    zero."""
 
     action: Optional[Tensor]  # int64 [K, N]: the policy's actions (None: the random policy, or label mode)
     reward: Tensor  # float32 [K, N]
@@ -62,19 +68,29 @@ class Rollout(NamedTuple):
     final_inputs: Optional[dict] = None  # those of the final observations (obs_inputs, final=True)
     extras: Optional[dict] = None  # the policy's extras, {name: [K, N, ...]} (None: it returns none)
     bootstrap: Any = None  # what ``bootstrap`` returned for the observation after the last step
+    obs_sizes: Any = None  # int64 [K + 1, 6 + ...]: the observations' size words (obs_capacities; a tuple per domain)
 
     def observed(self, rows: Any = None) -> "Observation":
         """The K observations that the policy acted on (``initial``, then those after steps 0 .. K - 2) as one
         Observation of K * N rows in step order: row ``k * N + i`` is environment i before step k, the row of
         ``action.flatten(0, 1)`` and of every extra. ``rows`` (an int64 tensor of these row numbers, or a slice) takes a
-        minibatch. ``encoding``, ``actions`` and ``action_visited`` are None: encode ``states``, ``task_ids``, the goal
-        masks and ``inputs``, or collate ``initial.encoding`` and ``obs[:-1]``. The tensors are new; nothing waits for
-        the device."""
+        minibatch and copies its rows only. ``encoding``, ``actions`` and ``action_visited`` are None: encode
+        ``states``, ``task_ids``, the goal masks and ``inputs``, or collate ``initial.encoding`` and ``obs[:-1]``. The
+        tensors are new; nothing waits for the device."""
         from ._batched import Observation
 
+        steps, n = self.reward.shape
+        if rows is not None:
+            rows = torch.arange(steps * n, device=self.reward.device)[rows]  # any index as row numbers in range
+            initial, first_row, later_row = rows < n, rows.clamp(max=n - 1), (rows - n).clamp(min=0)
+
         def take(first: Tensor, later: Tensor) -> Tensor:
-            seen = torch.cat((first[None], later[:-1])).flatten(0, 1)
-            return seen if rows is None else seen[rows]
+            if rows is None:
+                return torch.cat((first[None], later[:-1])).flatten(0, 1)
+            if steps == 1:
+                return first[rows]
+            where = initial.reshape(initial.shape + (1,) * (first.dim() - 1))
+            return torch.where(where, first[first_row], later[:-1].flatten(0, 1)[later_row])
 
         start = self.initial
         fields = ("states", "task_ids", "count", "goal_pos", "goal_neg", "at_goal")
@@ -196,6 +212,28 @@ class _InputStack:
         return map_arrays(lambda stack: stack[k], self.arrays)
 
 
+class _SizeStack:
+    """The size words [count, W] of a rollout's observations, for each batch of an observation with capacities: zero for
+    an observation that is not encoded."""
+
+    def __init__(self, count: int, observer: Any) -> None:
+        self.observer = observer
+        self._stacks = () if observer is None else tuple(
+            torch.zeros((count, width), dtype=torch.int64, device=observer.device) for width in observer.size_widths)
+
+    def store(self, k: int, encoding: Any) -> None:
+        if encoding is not None and self._stacks:
+            for stack, words in zip(self._stacks, self.observer.size_words(encoding), strict=True):
+                stack[k].copy_(words)
+
+    @property
+    def arrays(self) -> Any:
+        """A tensor, over a suite of several domains a tuple of them; None without capacities."""
+        if not self._stacks:
+            return None
+        return self._stacks if self.observer.suite is not None else self._stacks[0]
+
+
 def _run(env: "BatchedEnv", steps: int, policy: _Policy, next_task_ids: Optional[Tensor], final: bool, record_obs: bool,
          bootstrap: Optional[Callable]) -> tuple[Rollout, list[Tensor]]:
     """``steps`` times the policy and the step, on torch's current stream. The steps write into slices of the stacked
@@ -225,8 +263,10 @@ def _run(env: "BatchedEnv", steps: int, policy: _Policy, next_task_ids: Optional
     actions = schemas = bindings = None
     extras: dict[Any, Tensor] = {}
     encodings, finals, rows, visited = [], [], [], []
+    sizes = _SizeStack(K + 1, observer)
 
-    obs = env._observation(True, encode=record_obs or acting or bootstrap is not None)
+    obs = env._observation(True, encode=record_obs or acting)
+    sizes.store(0, obs.encoding)
     initial = obs if record_obs else obs._replace(encoding=None, actions=None, action_visited=None)
     for k in range(K):
         action = None
@@ -251,6 +291,7 @@ def _run(env: "BatchedEnv", steps: int, policy: _Policy, next_task_ids: Optional
         needed = record_obs or (acting if k + 1 < K else bootstrap is not None)
         encoding, final_encoding, action_rows, action_visited, env_written = env._step_into(
             step, action, ids, final, encode=needed, encode_final=record_obs)
+        sizes.store(k + 1, encoding)
         if final_inputs is not None and final_inputs is not inputs:
             final_inputs.store(k)
         obs = Observation(step.states, step.task_ids, step.count, step.goal_pos, step.goal_neg, step.at_goal, encoding,
@@ -267,7 +308,7 @@ def _run(env: "BatchedEnv", steps: int, policy: _Policy, next_task_ids: Optional
         out.revisited, schemas, bindings, tuple(rows) if recorded and observer.actions else None,
         tuple(visited) if recorded and visited[0] is not None else None, initial,
         None if inputs is None else inputs.arrays, None if final_inputs is None else final_inputs.arrays,
-        extras or None, None if bootstrap is None else _bootstrapped(env, bootstrap, obs, policy.what),
+        extras or None, None if bootstrap is None else _bootstrapped(env, bootstrap, obs, policy.what), sizes.arrays,
     ), env_written  # fmt: skip
 
 
@@ -297,6 +338,14 @@ def rollout(env: "BatchedEnv", steps: int, policy: Optional[Callable], next_task
                     bootstrap)[0]
 
 
+def _distinct(tensor: Tensor) -> Tensor:
+    """The elements of ``tensor`` once each: a view with length 1 along every dimension that an expansion repeats."""
+    for dim, (size, stride) in enumerate(zip(tensor.shape, tensor.stride(), strict=True)):
+        if stride == 0 and size > 1:
+            tensor = tensor.narrow(dim, 0, 1)
+    return tensor
+
+
 def _warm_up(env: "BatchedEnv", policy: _Policy, bootstrap: Optional[Callable]) -> None:
     """What a capture needs done before it, on torch's current stream: the device contexts and workspaces of the
     observation encoders, and two calls of the policy and the bootstrap with the current observation (lazy
@@ -306,9 +355,8 @@ def _warm_up(env: "BatchedEnv", policy: _Policy, bootstrap: Optional[Callable]) 
     if env._inputs is not None:
         _collect_tensors(env._inputs.tensors(), held)
         _collect_tensors(env._inputs.arrays(False), held)
-    # an expanded array (an external input's) cannot be written in place
-    kept = [(t, t.clone()) for t in held.values()
-            if not any(stride == 0 and size > 1 for stride, size in zip(t.stride(), t.shape, strict=True))]
+    # an external input's array may repeat rows (Tensor.expand), which only their own elements can be copied into
+    kept = [(t, t.clone()) for t in map(_distinct, held.values())]
     try:
         with torch.random.fork_rng(devices=[env.device.index], device_type="cuda"):
             if env._observer is not None:
@@ -343,7 +391,8 @@ class CapturedRollout:
     steps nothing and leaves every tensor of the environments and torch's random number generators as they are; only
     state of the policy's own that its calls change is not put back. The graph reads the policy's parameters where they
     are: an optimizer's in-place updates and ``load_state_dict`` act on the next replay, a parameter replaced by another
-    tensor does not.
+    tensor does not. Python values and branches (an exploration rate, a training flag) are those of the capture in every
+    replay: keep a value that changes in a tensor on the device and write it in place between replays.
 
     Needs a device environment whose calls can be captured (``env.capturable``: the fast path) and, with an observation
     encoder, ``obs_capacities``. The graph keeps pointers into the environments' tensors and its scratch: it holds the

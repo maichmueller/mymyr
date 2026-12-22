@@ -1176,8 +1176,9 @@ encoder on the CPU, with the same arrays bit for bit as `encoder.encode` of thos
   the number of environments) gives every array a fixed size, so nothing waits for the device and the encoding is
   captured with the step (`CapturedRollout`, `torch.cuda.graph`, `torch.compile`, `jax.jit`, `lax.scan`). The true
   sizes are in the batch's `device_sizes` (`sizes` reads them on the host); a batch that does not fit is all zero with
-  its overflow flag set. Without capacities every encoding is exact: on a device it waits for the batch's sizes once,
-  and it cannot be captured or jitted. `obs.nbytes` and `obs.nbytes_by_array` report the allocated output payload,
+  its overflow flag set (a torch [`Rollout`](#rollouts-with-a-policy) stacks these words in `obs_sizes`). Without
+  capacities every encoding is exact: on a device it waits for the batch's sizes once, and it cannot be captured or
+  jitted. `obs.nbytes` and `obs.nbytes_by_array` report the allocated output payload,
   including unused capacity and device counters, without waiting. The same API covers `SuiteObservation`, including
   its domain/index mappings. See
   [observation bytes](encoding.md#observation-bytes) and [device status](encoding.md#capacities-status-and-synchronization).
@@ -1354,13 +1355,20 @@ single launch and gives what `rollout` gives, byte for byte.
 - **Memory.** A rollout holds K + 1 encodings, and K more with `final=True`. `record_obs=False` keeps none of them:
   each is freed once the policy has read it, and a captured rollout then needs the memory of one. The state rows, task
   ids, goal masks and inputs stay, and encoding them again gives the same arrays.
+- **Overflow.** An observation that exceeds `obs_capacities` is an all-zero batch for the policy too, and nothing
+  raises. `Rollout.obs_sizes` tells, with `record_obs=False` as well: int64 `[K + 1, 6]`, the
+  [`device_sizes`](encoding.md#capacities-status-and-synchronization) of the K + 1 observations, `initial` first (a
+  definition's collections and numeric values add columns; over a suite there is one array per domain). Column 5 is the
+  status, nonzero for an observation that did not fit. The other columns are the sizes it needs, or zero when already
+  the expansion of its actions did not fit. The row of an observation that is not encoded, because neither the policy
+  nor `bootstrap` nor the recording reads it, is zero.
 
 **The update.** The tensors of a rollout, eager or replayed, carry no autograd history: `extras` are the numbers of the
 policy that acted. An update therefore runs the network again on what the policy saw. Either collate the recorded
-encodings, `encoding.collate([out.initial.encoding, *out.obs[:-1]])`, or encode the rows of `out.observed(rows)`, where
-`rows` picks a minibatch: pass `inputs=seen.inputs` for a relation definition with inputs,
-`goals=(seen.goal_pos, seen.goal_neg)` with `goals=True`, and the expansion of the rows as `actions=` when the
-observations hold actions. A suite's rows are encoded by a
+encodings, `encoding.collate([out.initial.encoding, *out.obs[:-1]])`, or encode the rows of
+`seen = out.observed(rows)`, where `rows` picks a minibatch (only its rows are copied): pass `inputs=seen.inputs` for a
+relation definition with inputs, `goals=(seen.goal_pos, seen.goal_neg)` with `goals=True`, and the expansion of the rows
+as `actions=` when the observations hold actions. A suite's rows are encoded by a
 [`SuiteEncoder`](encoding.md#several-domains-and-resident-datasets).
 
 The actor-critic below scores the first 64 successors from the number of tuples of each relation. It computes returns
@@ -1455,6 +1463,9 @@ operations with fixed shapes that never wait for the device. Read the arrays of 
 - The graph reads the parameters where they are. An optimizer's in-place updates and `load_state_dict` act on the next
   replay; a parameter replaced by another tensor does not. Under `torch.autocast` the graph casts the weights again at
   every replay.
+- Python values and branches of the policy, such as an exploration rate, a temperature or `module.training`, are
+  recorded as they were at the capture: changing them later changes `rollout`, but no replay. Keep a schedule in a
+  tensor on the device and write it in place (`epsilon.fill_(0.1)`) between replays.
 - `replay()` returns the same tensors every time, and the next replay overwrites them: finish or copy what an update
   needs before it. `rollout` returns new tensors.
 - Random numbers that the policy draws on the device come from torch's CUDA generator, as they do in `rollout`.
@@ -1470,12 +1481,14 @@ net = ActorCritic(encoder.schema.num_relations).to(gpu)
 optimizer = torch.optim.Adam(net.parameters(), lr=1e-3)
 graph = env.capture(K, net.act, record_obs=False, bootstrap=net.critic)
 sizes = dict(graphs=2048, entities=1 << 17, args=1 << 19)  # of a minibatch
+overflow = torch.zeros((), dtype=torch.bool, device=gpu)
 for update in range(3):
     out = graph.replay()  # acts with the parameters of the last update
     target = returns(out, torch.zeros_like(out.reward)).flatten()  # a truncated episode ends here
     rows = torch.randint(K * N, (sizes["graphs"],), device=gpu)
     seen = out.observed(rows)
     batch = encoder.encode(seen.states, seen.task_ids, capacities=sizes)
+    overflow |= out.obs_sizes[:, 5].any() | (batch.device_sizes[5] != 0)  # read after the loop: a read waits
     logits, value = net(batch)
     chosen = log_probs(logits, seen.count).gather(1, out.action.flatten()[rows, None]).squeeze(1)
     advantage = target[rows] - out.extras["value"].flatten()[rows]
@@ -1483,7 +1496,7 @@ for update in range(3):
     optimizer.zero_grad()
     loss.backward()
     optimizer.step()
-assert not batch.sizes["overflow"]
+assert not overflow  # every observation fitted, the policy's and the update's
 ```
 
 ## Rollout inputs of relation definitions
@@ -1499,7 +1512,8 @@ and give the encoder ready arrays; `Observation.inputs` and `StepResult.inputs` 
 `info["final_inputs"]`) hold them as `{input name: arrays}`, so a replay buffer can store them and an offline call
 can pass the same arrays explicitly (an encode call takes them by input name, a recorder's `rl.Trace` as it is, on
 the host and on a device). A torch `Rollout` stacks every step's arrays in `inputs` / `final_inputs`.
-`env.input_attachments` lists the resolved attachments (`rl.Attachment`: the row mapping `"env"`, the task mapping `"row"`, the dtypes, the device and the time of observation).
+`env.input_attachments` lists the resolved attachments (`rl.Attachment`: the row mapping `"env"`, the task mapping
+`"row"`, the dtypes, the device and the time of observation).
 
 - **`rl.PreviousObservation()`** (a `state_words` input): each environment's previous observed state words on its
   task. A step makes the observed state the previous one, moving or not; a reset (partial, autoreset, into another
