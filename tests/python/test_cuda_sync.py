@@ -787,7 +787,7 @@ def test_tables_are_uploaded_by_their_first_use(case):
     suite = rl.TaskSuite([rl.TaskTable([case.task]), rl.TaskTable([case.other])])
     ids = torch.tensor([1, 0, 1])
     host = {name: call().numpy() for name, call in table_reads(suite, ids).items()}
-    subclass = table_reads(suite, torch.nn.Parameter(ids.to(case.device), requires_grad=False))
+    parameter = torch.nn.Parameter(ids.to(case.device), requires_grad=False)
     for name, call in table_reads(suite, ids.to(case.device)).items():
         stream = torch.cuda.Stream(case.device)
         graph = torch.cuda.CUDAGraph()
@@ -803,8 +803,8 @@ def test_tables_are_uploaded_by_their_first_use(case):
         graph = torch.cuda.CUDAGraph()
         with no_host_waits():
             again = call()
-            if not name.startswith("InstanceSampler"):  # (each of the two has a sampler)
-                assert torch.equal(subclass[name](), expected), name
+            # (the dict has a new sampler, whose first draw uploads its tables)
+            of_subclass = again if name == "InstanceSampler.sample" else table_reads(suite, parameter)[name]()
             with torch.cuda.stream(stream):
                 on_stream = call()
             with cuda_graph(graph, stream=stream):
@@ -812,7 +812,7 @@ def test_tables_are_uploaded_by_their_first_use(case):
             with torch.cuda.stream(stream):
                 graph.replay()
         stream.synchronize()
-        for result in (again, on_stream, captured):
+        for result in (again, of_subclass, on_stream, captured):
             assert torch.equal(result, expected), name
 
 
@@ -876,7 +876,6 @@ def test_constant_literals_on_the_device_are_taken_in_place(case, suite):
     host = encoding.literal_masks(case.table, static, np.array([[0], [1]], np.int32), np.array([1, 0], np.uint8),
                                   np.array([0, 2], np.int32), 4, task_ids=np.zeros(4, np.int32), fixed="encode")
     assert (host.constants >= 0).any()
-    host.constants.flags.writeable = False
     words = [None if m is None else torch.as_tensor(m.view(np.int64)).to(case.device) for m in
              (host.pos, host.neg, host.derived_pos, host.derived_neg)]
     e = encoding.SuiteEncoder(rl.TaskSuite([case.table])) if suite else encoder(case)
@@ -886,7 +885,9 @@ def test_constant_literals_on_the_device_are_taken_in_place(case, suite):
                          capacities={0: BATCH_CAPS} if suite else BATCH_CAPS)
         return batch[0] if suite else batch
 
-    expected = encode(host.constants)
+    read_only = host.constants.copy()
+    read_only.flags.writeable = False
+    expected = encode(read_only)
     given = {"torch": torch.as_tensor(host.constants).to(case.device), "jax": case.jax(host.constants)}
     with no_host_waits():
         batches = {name: encode(constants) for name, constants in given.items()}
