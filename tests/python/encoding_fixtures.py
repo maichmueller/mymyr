@@ -1,7 +1,7 @@
 """Golden fixtures of the flat relational encoder: the complete outputs of a fixed, seeded set of encodings, and their
 comparison with what the build that imports ``mymyr`` gives, byte for byte.
 
-    python tests/python/encoding_fixtures.py write [--groups G,...] [--directory DIR]
+    python tests/python/encoding_fixtures.py write [--groups G,...] [--directory DIR] [--cases SUBSTRING]
     python tests/python/encoding_fixtures.py check [--groups G,...] [--directory DIR] [--cases SUBSTRING] [--require]
     python tests/python/encoding_fixtures.py list
 
@@ -9,7 +9,7 @@ A case encodes small tasks of tests/data with some options and inputs and record
 batch with its dtype and shape, ``sizes`` and the device status words, the entity names and described relations of
 every graph, the schema record, fingerprints and catalog, capacity bounds, and the encoder's pickle with what loading
 it gives. A call that raises records the exception's type and message instead. ``write`` stores the inputs of every
-case and its outputs; ``check`` encodes the stored inputs again and compares the outputs. Inputs that a literal helper
+case and its outputs (with ``--cases`` those of the named cases beside the stored others); ``check`` encodes the stored inputs again and compares the outputs. Inputs that a literal helper
 builds (``goal_masks``, ``subgoal_masks``, ``history_masks``) are rebuilt from their stored literals as well and
 compared with the stored masks; states come from seeded walks and are only stored.
 
@@ -33,9 +33,9 @@ the pickle of a task holds its texts, not its path. A pickle is compared by the 
 of a global as ``{"call": "module.name", "args": [...]}``), which does not depend on how an interpreter memoizes equal
 strings; its stored bytes are an input, and checking loads them and encodes with the encoder they give.
 
-The cases have undivided goals (``goal_derivations=("plain", "satisfied")`` unless a case says otherwise), and the
-stored options, records and pickles are of the options form 1, which names the targets ``target_sources``: what a build
-writes is compared in that form (``in_form_1``).
+The cases beside those of divided goals (``split/...``) have ``goal_derivations=("plain", "satisfied")`` unless a case
+says otherwise, and their stored options, records and pickles are of the options form 1, which names the targets
+``target_sources``: what a build writes is compared in that form where the form can say it (``in_form_1``).
 """
 
 import argparse
@@ -428,9 +428,11 @@ def record_batch(rec, key, encoder, batch, *, names=True, arrays=None):
 
 
 def in_form_1(options, *, stored):
-    """The options of a schema whose goals have no parts, by the names of the options form 1; `stored`: as a record or a
-    pickle of that form holds them, without the history actions and order that are off."""
-    assert options["goal_node_in"] == ("plain" if {"goal", "subgoal"} & set(options["targets"]) else "every")
+    """The options of a schema by the names of the options form 1, unless its goal nodes are in more than the plain
+    relations, which that form does not say; `stored`: as a record or a pickle of the form holds them, without the
+    history actions and order that are off."""
+    if options["goal_node_in"] == "every" and any("goal" in name for name in options["nodes"]):
+        return dict(options)
     out = {}
     for name, value in options.items():
         if name in ("nodes", "targets", "goal_node_in", "unsatisfied_at"):
@@ -717,6 +719,68 @@ def subgoals_case(rec):
         record_schema(rec, f"{placement}/schema", encoder)
         record_encode(rec, f"{placement}/exact", encoder, lambda: encoder.encode(rows, subgoals=masks))
     record_pickle(rec, "pickle", encoder, lambda e: e.encode(rows, subgoals=masks))
+
+
+# --- divided goals
+
+
+SPLIT_FORMS = {
+    "default": {},
+    "targets": {"targets": ("goal", "subgoal", "action")},
+    "open-goals": {"nodes": ("object", "goal_unsatisfied", "subgoal"), "targets": ("goal_unsatisfied",)},
+    "all-relations": {"goal_derivations": ("plain", "satisfied", "unsatisfied"),
+                      "targets": ("goal_satisfied", "subgoal_unsatisfied"), "layout": "relation"},
+    "undivided": {"goal_derivations": ("plain", "satisfied"), "targets": ("goal", "subgoal")},
+}
+
+
+def split_case(rec, task_name, options):
+    """The instance's goal, row goals with constants and subgoal layers, their literals in parts with nodes of their
+    own."""
+    from mymyr import encoding, rl
+
+    source = task(task_name)
+    encoder = encoding.FlatRelationEncoder(source, max_goal_level=2, **options)
+    rows = walk_rows(rec, "rows", source, 4, seed=121)
+    actions = rl.expand(rl.as_table(source), rows)
+    standard(rec, encoder, source, rows, actions=actions)
+    goals = rec.input("goal_literals", lambda: _goal_literals(source, random.Random(122), 4, 3))
+    layers = rec.input("layer_literals",
+                       lambda: [_goal_literals(source, random.Random(123 + r), 2, 2) for r in range(4)])
+    masks = rec.input("goals", lambda: encoding.goal_masks(encoder, goals, fixed="encode", instance_constants=True),
+                      rebuilt=True)
+    subgoals = rec.input("subgoals", lambda: encoding.subgoal_masks(encoder, layers), rebuilt=True)
+    record_encode(rec, "own", encoder, lambda: encoder.encode(rows, goals=masks, subgoals=subgoals, actions=actions))
+
+
+for _task_name in ("blocks__probBLOCKS-8-0", "philosophers__p03-phil4"):
+    for _label, _options in SPLIT_FORMS.items():
+        register("cpu", f"split/{_task_name}/{_label}",
+                 lambda rec, t=_task_name, o=_options: split_case(rec, t, o))
+
+
+HORIZON_VIEW = ("nodes", "node_offsets", "edge_offsets", "edge_src", "edge_dst", "edge_schema", "edge_binding")
+
+
+def split_horizon_case(rec, unsatisfied_at):
+    """Full horizons with the unsatisfied goals at the root and at every node, for each root policy."""
+    from mymyr import encoding
+
+    source = task("blocks__probBLOCKS-8-0")
+    roots = walk_rows(rec, "roots", source, 3, seed=131)
+    built = rec.input("view", lambda: tuple(np.asarray(getattr(encoding.horizon(source, roots, 2), name))
+                                            for name in HORIZON_VIEW))
+    view = encoding.HorizonView(**dict(zip(HORIZON_VIEW, built)))
+    for policy in ("include", "encode_only", "exclude"):
+        encoder = encoding.FlatHorizonEncoder(source, horizon_mode="full", root_policy=policy,
+                                              unsatisfied_at=unsatisfied_at)
+        rec.out(f"{policy}/relation_names", list(encoder.relation_names))
+        rec.out(f"{policy}/encoder_fingerprint", encoder.schema_fingerprint)
+        record_encode(rec, policy, encoder, lambda: encoder.encode(view))
+
+
+for _where in ("root", "states"):
+    register("cpu", f"split/horizon/{_where}", lambda rec, w=_where: split_horizon_case(rec, w))
 
 
 # --- history
@@ -1433,19 +1497,20 @@ def fixture_path(directory, group):
     return Path(directory) / f"{group}.fixtures.xz"
 
 
-def write(directory=DIRECTORY, groups=GROUPS):
-    """Runs every case of `groups` and stores the fixtures; returns {group: path} of the written files."""
+def write(directory=DIRECTORY, groups=GROUPS, *, cases=None):
+    """Runs every case of `groups` and stores the fixtures; with `cases` the cases whose name contains it, beside the
+    stored ones. Returns {group: path} of the written files."""
     written = {}
     for group in groups:
         reason = unavailable(group) or (without_frontend() and "this mymyr build has no PDDL front end")
         if reason:
             raise RuntimeError(f"cannot write the {group} fixtures: {reason}")
-        records = {}
+        path = fixture_path(directory, group)
+        records = load(path) if cases is not None else {}
         for name, (case_group, _, _) in CASES.items():
-            if case_group == group:
+            if case_group == group and (cases is None or cases in name):
                 rec = run_case(name)
                 records[name] = {"inputs": rec.inputs, "outputs": rec.outputs}
-        path = fixture_path(directory, group)
         dump(records, path)
         check_round_trip(records, path)
         written[group] = path
@@ -1501,7 +1566,7 @@ def main(argv=None):
     parser.add_argument("command", choices=("write", "check", "list"))
     parser.add_argument("--groups", default=",".join(GROUPS), help="comma-separated groups (default: all)")
     parser.add_argument("--directory", type=Path, default=DIRECTORY)
-    parser.add_argument("--cases", help="check only the cases whose name contains this text")
+    parser.add_argument("--cases", help="write or check only the cases whose name contains this text")
     parser.add_argument("--require", action="store_true", help="a group that cannot run here is an error (exit 3)")
     args = parser.parse_args(argv)
     groups = [g for g in args.groups.split(",") if g]
@@ -1513,7 +1578,7 @@ def main(argv=None):
                 print(f"{group} {name}")
         return 0
     if args.command == "write":
-        for group, path in write(args.directory, groups).items():
+        for group, path in write(args.directory, groups, cases=args.cases).items():
             print(f"{group}: {path} ({path.stat().st_size} bytes)")
         return 0
     lines, skipped = check(args.directory, groups, cases=args.cases)
