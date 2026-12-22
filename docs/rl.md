@@ -1361,7 +1361,8 @@ single launch and gives what `rollout` gives, byte for byte.
   definition's collections and numeric values add columns; over a suite there is one array per domain). Column 5 is the
   status, nonzero for an observation that did not fit. The other columns are the sizes it needs, or zero when already
   the expansion of its actions did not fit. The row of an observation that is not encoded, because neither the policy
-  nor `bootstrap` nor the recording reads it, is zero.
+  nor `bootstrap` nor the recording reads it, is zero. The batches of `final_obs` tell their own overflow (`sizes`,
+  on a device also `device_sizes`).
 
 **The update.** The tensors of a rollout, eager or replayed, carry no autograd history: `extras` are the numbers of the
 policy that acted. An update therefore runs the network again on what the policy saw. Either collate the recorded

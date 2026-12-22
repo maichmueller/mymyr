@@ -762,7 +762,8 @@ def test_observed_rows(make, steps, dev):
     out = env.rollout(steps, policy)
     seen, rows = out.observed(), torch.arange(steps * N, device=env.device)
     picks = [rows.flip(0), torch.tensor([0, -1, N - 1, -N, -steps * N, 0], device=env.device), rows[:0], rows[::3] * 1,
-             torch.stack((rows[:4], rows[-4:])), slice(None), slice(N // 2, None, 5), slice(-3, None)]
+             torch.stack((rows[:4], rows[-4:])), rows[-1], slice(None), slice(N // 2, None, 5), slice(-3, None),
+             slice(4, 2)]
     for pick in picks:
         def take(value):
             if isinstance(value, torch.Tensor):
@@ -778,13 +779,17 @@ def test_observed_rows(make, steps, dev):
         for bad in (steps * N, -steps * N - 1):
             with pytest.raises(IndexError):
                 out.observed(torch.tensor([bad]))
+    for bad in (torch.ones(steps * N, dtype=torch.bool, device=env.device), torch.zeros(2, device=env.device)):
+        with pytest.raises(ValueError, match="mymyr: observed: rows must be int64 row numbers or a slice, not a torch"):
+            out.observed(bad)
 
 
-def test_observed_rows_copy_only_these_rows(make):
+@pytest.mark.parametrize("case", ["states", "history"])
+@pytest.mark.parametrize("rows", [torch.arange(8) * 3, slice(0, 24, 3)], ids=["tensor", "slice"])
+def test_a_minibatch_costs_its_rows_whatever_the_length_of_the_rollout(make, case, rows):
     from torch.utils._python_dispatch import TorchDispatchMode
 
-    ((env, policy, _),) = make("history", torch.device("cpu"))
-    out = env.rollout(64, policy)
+    ((env, policy, _),) = make(case, torch.device("cpu"))
 
     class Written(TorchDispatchMode):
         """The bytes of the tensors that the operations make (views have their argument's storage)."""
@@ -798,11 +803,13 @@ def test_observed_rows_copy_only_these_rows(make):
                 self.bytes += result.nbytes
             return result
 
-    with Written() as every:
-        out.observed()
-    with Written() as few:
-        out.observed(torch.arange(4))
-    assert few.bytes < every.bytes / 8
+    written = []
+    for steps in (2, 64):
+        out = env.rollout(steps, policy)
+        with Written() as made:
+            out.observed(rows)
+        written.append(made.bytes)
+    assert written[0] == written[1] > 0
 
 
 def test_a_cpu_device_with_an_index(make):
@@ -857,6 +864,7 @@ def test_rollouts_and_replays_never_wait(make, case):
 
     device = gpu_device()
     ((env, policy, bootstrap),) = make(case, device)
+    rows = torch.tensor([0, N, -1], device=device)
     graph = env.capture(2, policy, final=True, bootstrap=bootstrap)
     env.rollout(2, policy, final=True, bootstrap=bootstrap)
     graph.replay()
@@ -867,9 +875,12 @@ def test_rollouts_and_replays_never_wait(make, case):
         try:
             env.rollout(2, policy, final=True, bootstrap=bootstrap)
             graph.replay().observed()
+            graph.result.observed(rows)
+            graph.result.observed(slice(3, N))
         finally:
             torch.cuda.set_sync_debug_mode("default")
-    for call in (graph.replay, lambda: env.rollout(1, policy, bootstrap=bootstrap), graph.result.observed):
+    for call in (graph.replay, lambda: env.rollout(1, policy, bootstrap=bootstrap), graph.result.observed,
+                 lambda: graph.result.observed(rows)):
         early, _ = returns_before_the_device(call)
         assert early
 

@@ -74,14 +74,14 @@ class Rollout(NamedTuple):
         """The K observations that the policy acted on (``initial``, then those after steps 0 .. K - 2) as one
         Observation of K * N rows in step order: row ``k * N + i`` is environment i before step k, the row of
         ``action.flatten(0, 1)`` and of every extra. ``rows`` (an int64 tensor of these row numbers, or a slice) takes a
-        minibatch and copies its rows only. ``encoding``, ``actions`` and ``action_visited`` are None: encode
-        ``states``, ``task_ids``, the goal masks and ``inputs``, or collate ``initial.encoding`` and ``obs[:-1]``. The
-        tensors are new; nothing waits for the device."""
+        minibatch, whose cost does not depend on the length of the rollout. ``encoding``, ``actions`` and
+        ``action_visited`` are None: encode ``states``, ``task_ids``, the goal masks and ``inputs``, or collate
+        ``initial.encoding`` and ``obs[:-1]``. The tensors are new; nothing waits for the device."""
         from ._batched import Observation
 
         steps, n = self.reward.shape
         if rows is not None:
-            rows = torch.arange(steps * n, device=self.reward.device)[rows]  # any index as row numbers in range
+            rows = _row_numbers(rows, steps * n, self.reward.device)
             initial, first_row, later_row = rows < n, rows.clamp(max=n - 1), (rows - n).clamp(min=0)
 
         def take(first: Tensor, later: Tensor) -> Tensor:
@@ -96,6 +96,19 @@ class Rollout(NamedTuple):
         fields = ("states", "task_ids", "count", "goal_pos", "goal_neg", "at_goal")
         return Observation(*(take(getattr(start, name), getattr(self, name)) for name in fields),
                            inputs=None if self.inputs is None else map_arrays(take, start.inputs, self.inputs))
+
+
+def _row_numbers(rows: Any, total: int, device: torch.device) -> Tensor:
+    """The numbers of the rows that ``rows`` (integers, a negative one counting from the end, or a slice) picks of
+    ``total`` rows: int64 on ``device``, a number past either end as one of at least ``total``."""
+    if isinstance(rows, slice):
+        picked = range(total)[rows]
+        return torch.arange(len(picked), device=device) * picked.step + picked.start
+    rows = torch.as_tensor(rows, device=device)
+    if rows.dtype == torch.bool or rows.is_floating_point():
+        raise ValueError(f"mymyr: observed: rows must be int64 row numbers or a slice, not {_describe(rows)}")
+    rows = rows.to(torch.int64)
+    return torch.where(rows < -total, total, torch.where(rows < 0, rows + total, rows))
 
 
 def _collect_tensors(value: Any, out: dict[int, Tensor]) -> None:
