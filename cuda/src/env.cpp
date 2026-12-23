@@ -86,9 +86,10 @@ std::string fast_why(const Task& task, const rl::EnvConfig& config)
     for (const plan::Schema& ps : C.schemas)
     {
         const plan::Matcher& m = ps.pre[wi];
-        if (!ps.ces.empty() || m.total > lifted::k_max_depth || m.steps.size() > lifted::k_max_depth ||
-            ps.arity > lifted::k_max_label || (m.use_fc && C.ow > lifted::k_max_fc_ow))
-            return "a schema on the CPU fallback (conditional effects or a matcher beyond the device limits)";
+        if (!ps.ces.empty() || ps.cost_decides || m.total > lifted::k_max_depth ||
+            m.steps.size() > lifted::k_max_depth || ps.arity > lifted::k_max_label || (m.use_fc && C.ow > lifted::k_max_fc_ow))
+            return "a schema on the CPU fallback (conditional effects, a total-cost effect that decides in the state "
+                   "whether its action applies, or a matcher beyond the device limits)";
         if (config.canonical_order && ps.arity > 1 && !m.binds_in_order && !lifted::pick_keys_fit(ps.arity, C.num_objects))
             return "canonical-order keys wider than 64 bits";
     }

@@ -18,6 +18,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace mymyr;
@@ -364,6 +365,84 @@ TEST(PddlSemantics, RelaxedCostsStayLowerBounds)
     ASSERT_EQ(r.status, search::SearchStatus::Solved) << r.message;
     EXPECT_DOUBLE_EQ(r.cost, 0.6234567);
     EXPECT_LE(h, r.cost);
+}
+
+/// An action whose total-cost effect has no value is not applicable. For an unconditional effect over static functions
+/// the compiled preconditions say so: where the schema's own static literals do not imply that the value is there, a
+/// literal over a static relation of the plan's own does.
+TEST(PddlSemantics, UndefinedCostsAreStaticPreconditions)
+{
+    auto trip = [](const std::string& effect, const std::string& init, const std::string& actions = "")
+    {
+        return make("(define (domain trip) (:requirements :strips :typing :numeric-fluents :conditional-effects :action-costs)"
+                    " (:types place)"
+                    " (:predicates (at ?p - place) (road ?a ?b - place) (wet ?p - place))"
+                    " (:functions (total-cost) (toll ?a ?b - place) (lanes ?a - place) (fee))"
+                    " (:action go :parameters (?a ?b - place) :precondition (and (at ?a) (road ?a ?b))"
+                    " :effect (and (at ?b) (not (at ?a)) " + effect + "))" + actions + ")",
+                    "(define (problem p) (:domain trip) (:objects l0 l1 l2 l3 - place)"
+                    " (:init (at l0) (road l0 l1) (road l0 l2) (road l0 l3) (road l3 l0) (= (total-cost) 0) " + init + ")"
+                    " (:goal (at l3)))");
+    };
+    auto rows = [](const Task& t, bool witness)  // the matcher's own bindings, without the effects' values
+    {
+        const plan::Matcher& m = t.compiled().schemas[0].pre[witness ? 0 : 1];
+        return m.never;
+    };
+    const std::string tolls = "(= (toll l0 l1) 2) (= (toll l0 l3) 0) (= (toll l3 l0) 1)";
+    const std::set<std::string> known{"(go l0 l1)", "(go l0 l3)"};
+    const auto plain = trip("", tolls);  // the static relations and literals of a plan without costs
+    const usize relations = plain->compiled().statics.size(), literals = plain->compiled().schemas[0].pre_lits.size();
+    EXPECT_EQ(applicable(*plain, plain->initial_state().view()).size(), 3u);
+
+    // the value of a function: its arguments become a static relation of the plan
+    const auto toll = trip("(increase (total-cost) (toll ?a ?b))", tolls);
+    ASSERT_EQ(toll->numeric_slots(), 0u);
+    EXPECT_EQ(applicable(*toll, toll->initial_state().view()), known);
+    EXPECT_EQ(toll->compiled().statics.size(), relations + 1);
+    EXPECT_EQ(toll->compiled().schemas[0].pre_lits.size(), literals + 1);
+    EXPECT_FALSE(toll->compiled().schemas[0].cost_decides);
+    // where every road has a toll, the plan is the one without the literal
+    const auto all = trip("(increase (total-cost) (toll ?a ?b))", tolls + " (= (toll l0 l2) 5)");
+    EXPECT_EQ(all->compiled().statics.size(), relations);
+    EXPECT_EQ(all->compiled().schemas[0].pre_lits.size(), literals);
+    EXPECT_EQ(applicable(*all, all->initial_state().view()).size(), 3u);
+    // a divisor and the factor of a scale-down must not be 0 either
+    const auto divided = trip("(increase (total-cost) (/ 6 (toll ?a ?b)))", tolls);
+    EXPECT_EQ(applicable(*divided, divided->initial_state().view()), (std::set<std::string>{"(go l0 l1)"}));
+    EXPECT_EQ(divided->compiled().statics.size(), relations + 1);
+    EXPECT_FALSE(divided->compiled().schemas[0].cost_decides);
+    const auto scaled = trip("(scale-down (total-cost) (lanes ?b))", "(= (lanes l1) 0) (= (lanes l2) 4)");
+    EXPECT_EQ(applicable(*scaled, scaled->initial_state().view()), (std::set<std::string>{"(go l0 l2)"}));
+    // no binding has a value: the schema has no action
+    const auto fee = trip("(increase (total-cost) (fee))", tolls);
+    EXPECT_TRUE(applicable(*fee, fee->initial_state().view()).empty());
+    EXPECT_TRUE(rows(*fee, true) && rows(*fee, false));
+    // nor has one whose effects on total-cost exclude each other (the front end keeps one of them)
+    formalism::TaskData data = all->data();
+    formalism::ConditionalEffect assign = data.effects_of(data.schemas[0]).back();
+    ASSERT_TRUE(assign.auxiliary);
+    assign.effects = assign.numeric_effects = {};
+    assign.auxiliary->op = formalism::AssignOp::Assign;
+    data.conditional_effects.push_back(assign);
+    ++data.schemas[0].effects.count;
+    const auto twice = Task::create(std::move(data));
+    EXPECT_TRUE(applicable(*twice, twice->initial_state().view()).empty());
+    EXPECT_TRUE(rows(*twice, true) && rows(*twice, false));
+
+    // a conditional effect decides in the state: no literal, and a flag for the kernels that do not evaluate it
+    const std::string rain = " (:action rain :parameters (?p - place) :precondition (and) :effect (wet ?p))";
+    const auto wet = trip("(when (wet ?b) (increase (total-cost) (toll ?a ?b)))", tolls + " (wet l1) (wet l2)", rain);
+    EXPECT_EQ(wet->compiled().statics.size(), relations);
+    EXPECT_TRUE(wet->compiled().schemas[0].cost_decides);
+    std::set<std::string> dry = applicable(*wet, wet->initial_state().view());
+    std::erase_if(dry, [](const std::string& a) { return a.starts_with("(rain"); });
+    EXPECT_EQ(dry, known);  // (go l0 l2) would pay a toll it does not have, (go l0 l3) pays none
+    // unless its condition implies the value
+    const auto safe = trip("(when (wet ?b) (increase (total-cost) (toll ?a ?b)))",
+                           tolls + " (= (toll l0 l2) 5) (wet l1) (wet l2)", rain);
+    EXPECT_FALSE(safe->compiled().schemas[0].cost_decides);
+    EXPECT_FALSE(safe->compiled().schemas[1].cost_decides);
 }
 
 /// A goal literal over an atom no state holds (no effect adds it, the initial state lacks it): negative, it always

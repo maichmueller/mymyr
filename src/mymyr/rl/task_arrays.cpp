@@ -375,7 +375,7 @@ public:
 
     void write(ArrayBundle::Builder& b)
     {
-        const u32 P = static_cast<u32>(C.arity.size());
+        const u32 P = static_cast<u32>(C.statics.size());  // the predicates, then the plan's own static relations
         compact_view();
         // position tables: the canonical layout's, then every static relation's
         m_rs = C.layout.rs;
@@ -386,7 +386,7 @@ public:
         {
             u64* r = static_rel.data() + static_cast<usize>(p) * dev::k_sr_count;
             r[dev::k_sr_bits] = r[dev::k_sr_table] = dev::k_none64;
-            if (C.kinds[p] != formalism::PredKind::Static)
+            if (p < C.kinds.size() && C.kinds[p] != formalism::PredKind::Static)
                 continue;
             const plan::StaticRelation& R = C.statics[p];
             m_static_rs[p] = m_rs.size();
@@ -528,6 +528,7 @@ public:
             write_numeric(b, schema);
 
         b.scalar("section_plan", k_section_plan_version);
+        b.scalar("plan_static_relations", P);
         b.scalar("plan_max_bind", C.max_bind);
         b.scalar("plan_view_rows", m_view_rows);
         b.scalar("plan_atom_total", static_cast<i64>(L.total));
@@ -986,7 +987,7 @@ dev::TaskView task_view(const ArrayBundle& bundle, const void* base)
     v.num_objects = u32s("num_objects");
     v.ow = u32s("object_words");
     v.state_words = u32s("state_words");
-    v.num_preds = u32s("num_predicates");
+    v.num_preds = u32s("plan_static_relations");
     v.num_schemas = u32s("num_schemas");
     v.max_bind = u32s("plan_max_bind");
     v.view_rows = u32s("plan_view_rows");

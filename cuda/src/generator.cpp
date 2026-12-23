@@ -248,6 +248,9 @@ std::string ChunkGenerator::host_reason(const Task& task, u32 schema, bool witne
     if (m.use_fc && C.ow > lifted::k_max_fc_ow)
         return "forward checking over object bitsets of " + std::to_string(C.ow) + " words (the device kernels take at most " +
                std::to_string(lifted::k_max_fc_ow) + ")";
+    if (!task.numeric_slots() && ps.cost_decides)
+        return "a total-cost effect that decides in the state whether its action applies (the device kernels evaluate "
+               "it only alongside numeric state values)";
     if (ps.ces.empty())
         return {};
     if (ps.bind_size > lifted::k_max_depth)

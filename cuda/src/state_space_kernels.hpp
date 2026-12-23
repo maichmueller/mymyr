@@ -72,9 +72,8 @@ cudaError_t launch_chunk_ids(const u32* inst, const u32* live, u64 n, u32* ids, 
 /// State-independent action costs (heuristics::ActionCosts::cost) of the transitions of a chunk: the program of
 /// (instance inst_base + inst[parent], schema) at the transition's binding (mymyr/cuda/cost_program.hpp), the exact
 /// transition cost the CPU generator records (heuristics::ActionCosts::transition).
-/// An undefined (NaN) cost sets *error.
 cudaError_t launch_costs(const costs::Program& programs, u32 inst_base, const u32* schema, const u32* binding, u32 label_width,
-                         const u32* parent, const u32* inst, u64 n, f64* out, u32* error, cudaStream_t s);
+                         const u32* parent, const u32* inst, u64 n, f64* out, cudaStream_t s);
 
 // ------------------------------------------------------------------------------------------------ post-processing
 

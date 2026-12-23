@@ -971,8 +971,7 @@ private:
             if (m_multi)
                 admit_more();
         }
-        read_control(0);
-        check_costs_flag();
+        sync(m_s);
         m_st.generate_ms += ms_since(tg);
         m_st.states += w.count;
         m_st.transitions += w.edges;
@@ -1292,7 +1291,6 @@ private:
             read_control(m_multi ? w.k : 0);
             if (m_hctl[k_ctl_sort])
                 throw std::logic_error("mymyr: device state space: a sorted segment found no scratch (internal error)");
-            check_costs_flag();
             fresh = m_hctl[k_ctl_fresh];
             if (w.count + fresh > state_set::k_max_states)
                 throw std::length_error("mymyr: device state space: more than 2^31 - 2 states");
@@ -1310,11 +1308,9 @@ private:
             check(ssk::launch_compact(w.tab(), cm, M, m_s), "launch_compact");
             check(ssk::launch_resolve(w.tab(), result, M, m_s), "launch_resolve");
             if (m_cost_mode == CostMode::Device)
-            {
                 check(ssk::launch_costs(m_programs.view, w.first, sch, bnd, m_L, parent, w.inst.data(), M,
-                                        w.costs.data() + w.edges, dctl + k_ctl_cost, m_s),
+                                        w.costs.data() + w.edges, m_s),
                       "launch_costs");
-            }
         }
         check(ssk::launch_forward_offsets(seg, m_S, ns, w.edges, w.off.data() + b, m_s), "launch_forward_offsets");
         w.offsets = b + ns + 1;
@@ -1341,7 +1337,7 @@ private:
     }
 
     // control ------------------------------------------------------------------------------------
-    static constexpr u32 k_ctl_sort = 0, k_ctl_cost = 1, k_ctl_fresh = 2, k_ctl_counts = 8;
+    static constexpr u32 k_ctl_sort = 0, k_ctl_fresh = 1, k_ctl_counts = 8;
     [[nodiscard]] u32* counts_dev() const { return ptr<u32>(m_dctl) + k_ctl_counts; }
 
     /// Copies the control block (with `members` counts) to the host; waits for the stream (a pageable copy).
@@ -1358,13 +1354,6 @@ private:
         download(p, 1, &v, m_s);
         sync(m_s);
         return v;
-    }
-
-    void check_costs_flag() const
-    {
-        if (m_cost_mode == CostMode::Device && m_hctl[k_ctl_cost])
-            throw std::domain_error("mymyr: device state space: an action's cost is undefined (a static function value is "
-                                    "missing); the CPU successor generator drops such actions, the device does not");
     }
 
     // ------------------------------------------------------------------------------------------ post-processing

@@ -1039,6 +1039,77 @@ TEST(DeviceGoals, AtomsNoStateHolds)
 /// Numeric conditions and effects in a task without numeric state values (its fluent function has no value and no
 /// assign effect, the other one is static): the device refuses the task instead of ignoring them. With an assign
 /// effect the function has a slot, and the device runs the task as the CPU does.
+/// An action whose total-cost effect has no value is not applicable: in every expansion, search, state space and
+/// environment of the device as on the CPU, whether the static preconditions say it (the environment keeps its fast
+/// path) or only the state (the schema runs on the CPU).
+TEST(DeviceNumericRules, ActionsWithoutACostAreNotApplicable)
+{
+    if (cuda::device_count() == 0) GTEST_SKIP();
+    const auto ctx = context();
+    auto trip = [](const std::string& effect)
+    {
+        const auto domain = frontend::Domain::from_string(
+            "(define (domain trip) (:requirements :strips :typing :numeric-fluents :conditional-effects :action-costs)"
+            " (:types place)"
+            " (:predicates (at ?p - place) (road ?a ?b - place) (wet ?p - place) (seen ?p - place))"
+            " (:functions (total-cost) (toll ?a ?b - place))"
+            " (:action go :parameters (?a ?b - place) :precondition (and (at ?a) (road ?a ?b))"
+            " :effect (and (at ?b) (not (at ?a)) (seen ?b) " + effect + "))"
+            " (:action rain :parameters (?p - place) :precondition (at ?p) :effect (wet ?p)))",
+            "d.pddl");
+        std::string init;
+        for (u32 a = 0; a < 5; ++a)
+            for (u32 b = 0; b < 5; ++b)
+                if (a != b)
+                {
+                    const std::string pair = " l" + std::to_string(a) + " l" + std::to_string(b);
+                    init += " (road" + pair + ")";
+                    if ((a * 3 + b) % 4)  // the other roads have no toll
+                        init += " (= (toll" + pair + ") " + std::to_string((a + b) % 3) + ")";
+                }
+        return Task::create(*domain->instantiate_string("(define (problem p) (:domain trip) (:objects l0 l1 l2 l3 l4 - place)"
+                                                        " (:init (at l0) (= (total-cost) 0)" + init +
+                                                            ") (:goal (and (seen l1) (seen l2) (seen l3) (seen l4))))",
+                                                        "p.pddl"));
+    };
+    struct Case
+    {
+        const char* name;
+        const char* effect;
+        bool fast;
+        bool integral = false;  // what the device's A* takes
+    };
+    for (const Case& c : {Case{"a toll", "(increase (total-cost) (toll ?a ?b))", true, true},
+                          Case{"a divisor", "(increase (total-cost) (/ 2 (toll ?a ?b)))", true},
+                          Case{"a conditional toll", "(when (wet ?b) (increase (total-cost) (toll ?a ?b)))", false}})
+    {
+        SCOPED_TRACE(c.name);
+        const TaskPtr task = trip(c.effect);
+        ASSERT_EQ(task->numeric_slots(), 0u);
+        EXPECT_EQ(cuda::ChunkGenerator::place(*task, false).host_count, c.fast ? 0u : 1u);
+        for (const bool witness : {false, true})
+            compare_expand(ctx, task, walks(*task, 24), witness);
+        BrfsOptions cpu; cpu.stop_at_goal = false;
+        cuda::DeviceBrfsOptions device; device.stop_at_goal = false;
+        const BrfsResult want = brfs(*task, cpu), got = cuda::brfs(ctx, task, device).result;
+        ASSERT_TRUE(want.exhausted);
+        EXPECT_EQ(got.states, want.states);
+        EXPECT_EQ(got.generated, want.generated);
+        EXPECT_EQ(got.num_goal_states, want.num_goal_states);
+        if (c.integral)
+        {
+            const auto a = search::astar_eager(*task);
+            const auto b = cuda::astar(ctx, task);
+            ASSERT_EQ(a.status, search::SearchStatus::Solved) << a.message;
+            EXPECT_EQ(b.result.status, a.status) << b.result.message;
+            EXPECT_EQ(b.result.cost, a.cost);
+        }
+        rl::EnvConfig config;
+        EXPECT_EQ(cuda::DeviceEnv(ctx, rl::TaskTable::single(task), config).fast(), c.fast);
+        compare_env_and_rollouts(ctx, task);
+    }
+}
+
 TEST(DeviceNumericRules, NumericSemanticsWithoutSlotsAreRefused)
 {
     if (cuda::device_count() == 0) GTEST_SKIP();

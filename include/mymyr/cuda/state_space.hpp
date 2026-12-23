@@ -51,8 +51,7 @@
 //     cost from its instance's cost program, any number of cost parameters and any static function key space:
 //     mymyr/cuda/cost_program.hpp) on the device, at every transition of the chunk; other costs (conditional or
 //     several total-cost effects, metrics) regenerate the transitions of each state on the CPU (space.threads threads)
-//     with the host's formula (heuristics::ActionCosts::transition). A transition whose cost is
-//     undefined (the CPU drops such actions; the device kernels do not) throws std::domain_error.
+//     with the host's formula (heuristics::ActionCosts::transition).
 //
 // Device arrays live in buffers shared by the instances of a wave (DeviceStateSpace::storage() keeps them alive) and
 // are written on the result's stream; to_host() downloads one space into a datasets::StateSpace. Numeric tasks are
@@ -209,7 +208,7 @@ struct DeviceStateSpaces
 [[nodiscard]] std::string state_space_unsupported(const Task& task);
 
 /// The state space of one task. Throws std::invalid_argument for tasks the device cannot run, std::length_error beyond
-/// 2^31 - 2 states or 2^32 - 1 transitions, std::domain_error for negative, NaN or undefined transition costs.
+/// 2^31 - 2 states or 2^32 - 1 transitions, std::domain_error for negative or NaN transition costs.
 [[nodiscard]] DeviceStateSpaceResult state_space(ContextPtr ctx, TaskPtr task, const DeviceStateSpaceOptions& options = {},
                                                  DeviceStateSpaceStats* stats = nullptr);
 

@@ -311,6 +311,9 @@ has a numeric comparison or more parameters than the device kernels take; then t
 The device evaluates numeric conditions and effects only in tasks with numeric state values: a task whose numeric
 conditions or effects read only static functions and functions that never get a value (no initial value, no `assign`
 effect) is refused with `ValueError`; run it on the CPU.
+An action whose `total-cost` effect has no value is [not applicable](parsing-and-tasks.md#semantics). For effects
+over static functions this is part of the compiled preconditions, which every device kernel tests; an action whose
+conditional `total-cost` effects may lack a value in some state takes the CPU fallback.
 
 This BrFS example runs the repository's classical blocks fixture on device 0:
 
@@ -487,7 +490,8 @@ parameters after it. Schema masks take a thread per (row, schema) and stop at th
 warp per row whose lanes split the candidates of the asked parameter. Label checks take a thread per row. The results
 equal the host's bit for bit. The mask matchers are part of the device task layout, so the first call per table and
 context uploads the table and later calls allocate nothing beyond their outputs and scratch. Tasks with numeric
-fluents or axioms, or schemas of more than 16 parameters, are computed on the host from copies of the rows.
+fluents or axioms, schemas of more than 16 parameters, or conditional `total-cost` effects that may lack a value are
+computed on the host from copies of the rows.
 
 `BatchedEnv(..., actions="label", device="cuda")` (C++: `DeviceEnv` with `rl::EnvConfig::actions =
 rl::ActionSpace::Label` and `DeviceEnv::step(batch, outputs, rl::Labels{schema, binding, stride})`) applies each row's
