@@ -7,8 +7,8 @@ from typing import Any, NamedTuple
 
 from mymyr._core import _encoding_wl as _core
 
-__all__ = ["HIERARCHY", "TOO_LARGE", "Call", "Handles", "Rule", "checked", "cut", "entities_of", "may_be_too_large", "rule_of",
-           "too_large"]
+__all__ = ["HIERARCHY", "TOO_LARGE", "Call", "Handles", "Rule", "checked", "cut", "entities_of", "may_be_too_large",
+           "rule_of", "too_large"]
 
 HIERARCHY = "encoding.wl.hierarchy"  # the call that its waits for a device are announced as (mymyr._waits)
 TOO_LARGE = 1  # the status bit of a graph above the limit of the entities, and of a batch above its capacities

@@ -316,11 +316,11 @@ it cannot run under `jax.jit` or CUDA graph capture, and selecting objects on CU
 Use `object_mask` inside compiled or captured computations.
 
 The tuple indices of `tuple_columns`, `tuple_graph`, `tuple_relation` and `target_tuples` count the batch's tuples in
-its order, whatever the layout and with or without the counts. `T` is the number of tuples of a host batch. For a device or JAX batch it is
-a bound that the shapes give: the extent of `relation_args`, and that of `num_objects` for every relation without
-arguments. An index without a tuple has relation 0 and the last live graph, and a target past the live ones the tuple
--1. The tuples of [shared static blocks](#shared-statics) have no index. `target_tuples` raises `ValueError` for a
-batch without targets and for a horizon batch, whose targets are states.
+its order, whatever the layout and with or without the counts. `T` is the number of tuples of a host batch. For a device
+or JAX batch it is a bound that the shapes give: the extent of `relation_args`, and that of `num_objects` for every
+relation without arguments. An index without a tuple has relation 0 and the last live graph, and a target past the live
+ones the tuple -1. The tuples of [shared static blocks](#shared-statics) have no index. `target_tuples` raises
+`ValueError` for a batch without targets and for a horizon batch, whose targets are states.
 
 Per-graph object sizes are already `batch.num_objects`; the source of each relation is `batch.schema.relation_lanes`
 ([Lanes](#lanes)).
