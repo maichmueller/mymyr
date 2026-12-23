@@ -163,6 +163,8 @@ def test_every_kind_of_batch(kind, kinds, place):
         assert isinstance(batch, encoding.DeviceFlatBatch if place.platform == "CUDA" else encoding.FlatBatch)
     if no is not None and place.framework == "JAX" and place.platform == "CUDA":
         return  # a batch of tensors on the device, as for the arrays of torch
+    if "relations" in batch.schema.options["outputs"]:
+        assert len(wl.stable(batch).tuple) == len(encoding.tuple_relation(batch))
     limit = {"max_entities": max(64, int(np.diff(host.entity_offsets).max(initial=0)))}
     for how in every_way():
         how = {**how, **(limit if how["k"] == 3 else {})}
@@ -535,7 +537,8 @@ def test_the_waits_of_a_hierarchy(kinds, place):
 
 
 def test_hierarchies_of_shared_batches_in_many_threads(kinds, place):
-    """The first calls of the rules of the names to ignore and the later ones from sixteen threads."""
+    """The first calls of the rules of the names to ignore and the later ones from sixteen threads, which share a pool
+    where the batches are in host memory."""
     encoder, host, _ = kinds("graphs")
     batches = [host, place.of(encoder, host), place.of(encoder, host, spare=4)]
     labels = np.arange(3 * host.num_graphs) % 4
@@ -544,12 +547,13 @@ def test_hierarchies_of_shared_batches_in_many_threads(kinds, place):
     for call in calls:
         call["labels"] = labels if call["of"] == "graph" else None
     want = [wl.hierarchy([host] * 3, **call) for call in calls]
+    shared = {"pool": rl.ThreadPool(3)} if place.framework == "NumPy" else {}
     meeting = threading.Barrier(16)
 
     def run(i):
         meeting.wait()
         at = (i % len(calls), (i + 5) % len(calls))
-        return [(k, wl.hierarchy(batches, **calls[k])) for k in at]
+        return [(k, wl.hierarchy(batches, **calls[k], **shared)) for k in at]
 
     with ThreadPoolExecutor(16) as pool:
         for results in pool.map(run, range(16)):
