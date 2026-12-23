@@ -401,12 +401,14 @@ class BitsObserver:
         return {"atoms": bits, "numeric": np.ascontiguousarray(values[:, : self.num_values])}
 
 
-_GRAPH_DEFAULTS = {"goal_derivations": (), "include_actions": False, "emit_counts": False, "entity_arrays": "auto"}
+_GRAPH_DEFAULTS = {"include_actions": False, "emit_counts": False, "entity_arrays": "auto"}
 # the defaults that are physical options, which an encoder of a relation definition (spec=) takes
 _GRAPH_PHYSICAL = ("emit_counts", "entity_arrays")
 # per-graph arrays of the encoder's batch and their sizes per graph (n graphs: n * size, plus one for the offsets)
-_GRAPH_FIXED = {"task_ids": 1, "num_objects": 1, "entity_offsets": 1, "relation_offsets": "R", "relation_arg_offsets": "R"}
-_GRAPH_VARIABLE = ("entity_role", "entity_ref", "relation_args")
+_GRAPH_FIXED = {"task_ids": 1, "num_objects": 1, "entity_offsets": 1, "relation_offsets": "R",
+                "relation_arg_offsets": "R", "goal_complete": 1, "target_offsets": 1}
+_GRAPH_VARIABLE = ("entity_role", "entity_ref", "relation_args", "target_entity", "target_group")
+_GRAPH_ENTITIES = ("relation_args", "target_entity")  # batch-global entity ids
 
 
 def _input_extents(definition: dict, attachments: tuple, probe: dict) -> dict[str, Optional[int]]:
@@ -471,16 +473,16 @@ class GraphObserver:
         self.dtypes = {k: v.dtype for k, v in arrays.items()}
         self.sizes_shape = arrays["sizes"].shape if "sizes" in arrays else None
         self.max_objects = max(int(task.num_objects) for task in problems.tasks)
-        self.max_entities = self.max_objects + 1  # the auxiliary entity of the nullary atoms
-        self.max_ref = self.max_objects - 1  # entity_ref: instance-local object ids (-1 for the auxiliary entity)
+        self.num_target_groups = len(self.encoder.schema.target_group_names)
+        self.max_entities, self.min_ref, self.max_ref = self._bounds()
         self.collection_entity: set[str] = set()
         self.collection_values: set[str] = set()
         self.collection_offsets: set[str] = set()
         if options.get("spec") is not None:
             definition = self.encoder.spec.to_dict()
             extents = _input_extents(definition, self.attachments, initial)
-            # the entities of one graph (objects, the auxiliary entity and the collections' entities); entity_ref of
-            # a collection's entity is its item's index in the window of its sequence
+            # the entities of one graph with the collections' entities; entity_ref of a collection's entity is its
+            # item's index in the window of its sequence
             bound = None
             if None not in extents.values():
                 bound = self.encoder.capacity_bounds(problems.domain_table(), 1, actions=False,
@@ -492,6 +494,23 @@ class GraphObserver:
                 self.collection_entity.add(collection.entity)
                 self.collection_values.update(collection.arrays[2:])
 
+    def _bounds(self) -> tuple[int, int, int]:
+        """The most entities of a graph, which has its instance's goal and no actions, subgoals or history: the objects,
+        the goal nodes (a goal literal has one, in one of the parts), the predicate nodes and the auxiliary entity; and
+        the least and the largest ``entity_ref``: an object's instance-local id, a goal's literal key (-2 or less for a
+        goal literal of fixed truth), a predicate's relation id, -1 for the auxiliary entity."""
+        from mymyr.encoding._goals import _slots_of
+
+        goals = predicates = 0
+        for plan in self.encoder.explain().nodes:
+            if plan.role.startswith("goal"):
+                goals = max(goals, plan.max_nodes or 0)
+            elif plan.role == "predicate_virtual":
+                predicates = plan.max_nodes or 0
+        keys = 16 * max(_slots_of(self.encoder).most) if goals else 0
+        return (self.max_objects + goals + predicates + 1, -1 - goals,
+                max(self.max_objects, keys, self.num_relations if predicates else 0) - 1)
+
     def _shape(self, key: str, n: int) -> tuple:
         if key == "relation_counts":
             return (n, self.num_relations)
@@ -501,19 +520,22 @@ class GraphObserver:
         return (n * (self.num_relations if size == "R" else 1) + (1 if key.endswith("offsets") else 0),)
 
     def space(self, n: int = 1) -> spaces.Dict:
-        """The space of the observations of ``n`` rows (one graph per row). The entity ids of relation_args and of each
-        collection's ``<name>_entity`` are batch-global; a collection's field values ``<name>_<field>`` are any int32;
-        ``sizes`` (a definition's batch: its size words) has one shape for every ``n``."""
+        """The space of the observations of ``n`` rows (one graph per row). The entity ids of relation_args,
+        target_entity and of each collection's ``<name>_entity`` are batch-global; a collection's field values
+        ``<name>_<field>`` are any int32; ``sizes`` (a definition's batch: its size words) has one shape for every
+        ``n``."""
         out: dict[str, spaces.Space] = {}
         for key in self.keys:
             dtype = self.dtypes[key]
             high = np.iinfo(dtype).max if np.issubdtype(dtype, np.integer) else 1
             if key in _GRAPH_VARIABLE or key in self.collection_entity or key in self.collection_values:
                 # Discrete elements: the stacked sequence's items are NumPy integer scalars, which Discrete takes
-                if key == "relation_args" or key in self.collection_entity:  # batch-global entity ids
+                if key in _GRAPH_ENTITIES or key in self.collection_entity:
                     item = spaces.Discrete(min(n * self.max_entities, _INT32_MAX + 1))
-                elif key == "entity_ref":  # instance-local object ids, -1 for the auxiliary entity
-                    item = spaces.Discrete(self.max_ref + 2, start=-1)
+                elif key == "entity_ref":
+                    item = spaces.Discrete(self.max_ref - self.min_ref + 1, start=self.min_ref)
+                elif key == "target_group":
+                    item = spaces.Discrete(self.num_target_groups)
                 elif key in self.collection_values:
                     item = spaces.Discrete(2 * (_INT32_MAX + 1), start=-(_INT32_MAX + 1))
                 else:
@@ -524,6 +546,8 @@ class GraphObserver:
                 out[key] = spaces.Box(0, max(1, len(self.problems) - 1), (n,), dtype)
             elif key == "num_objects":
                 out[key] = spaces.Box(0, max(1, self.max_objects), (n,), dtype)
+            elif key == "goal_complete":
+                out[key] = spaces.Box(0, 1, (n,), dtype)
             elif key == "sizes":
                 out[key] = spaces.Box(0, high, self.sizes_shape, dtype)
             else:
