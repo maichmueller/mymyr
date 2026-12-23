@@ -15,6 +15,7 @@ namespace
 {
 constexpr u32 k_block = 256;
 constexpr u32 k_warp = 32;
+static_assert(wl::Tuning{}.lanes == k_warp && wl::Tuning{}.line_lanes == k_warp);
 
 /// The memory operations of lanes that share a graph, and those of the workers of a launch.
 struct AtomicMemory
@@ -55,12 +56,13 @@ struct OtherTuples
     }
 };
 
-template<class I, u32 Lanes, bool Stable>
+/// A warp for each worker of level 1.
+template<class I, bool Stable>
 __global__ void level_one_kernel(const __grid_constant__ wl::Launch<I> p)
 {
-    const u64 worker = (u64{blockIdx.x} * blockDim.x + threadIdx.x) / Lanes;
+    const u64 worker = (u64{blockIdx.x} * blockDim.x + threadIdx.x) / k_warp;
     if (worker < p.plan.workers)
-        wl::level_one_worker<Stable>(p, worker, LaneGroup<Lanes>{}, AtomicMemory{});
+        wl::level_one_worker<Stable>(p, worker, LaneGroup<k_warp>{}, AtomicMemory{});
 }
 
 /// A block for each worker of the size class.
@@ -85,13 +87,8 @@ __global__ void tuple_kernel(const __grid_constant__ wl::Launch<I> p, u32 index)
 template<class I, bool Stable>
 cudaError_t launch_level_one(const wl::Launch<I>& p, cudaStream_t stream)
 {
-    const u32 lanes = p.plan.lanes, blocks = static_cast<u32>((p.plan.workers * lanes + k_block - 1) / k_block);
-    if (lanes == 8)
-        level_one_kernel<I, 8, Stable><<<blocks, k_block, 0, stream>>>(p);
-    else if (lanes == 32)
-        level_one_kernel<I, 32, Stable><<<blocks, k_block, 0, stream>>>(p);
-    else
-        return cudaErrorInvalidValue;
+    const u32 blocks = static_cast<u32>((p.plan.workers * k_warp + k_block - 1) / k_block);
+    level_one_kernel<I, Stable><<<blocks, k_block, 0, stream>>>(p);
     return cudaPeekAtLastError();
 }
 

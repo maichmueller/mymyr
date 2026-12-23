@@ -83,20 +83,21 @@ struct SizeClass
 /// What the plans are made with. It decides how fast a call is and how much scratch it takes, never what it gives.
 struct Tuning
 {
-    // level 1: the lanes of a worker, few of them for graphs that are small on average
-    u32 few_lanes = 8;
-    u32 lanes = 32;
-    u64 few_entities = 32;
-    // levels 2 and 3: the first bounds of the size classes, which then double, and the lanes for those up to `small`
-    // entities and above
-    u64 bounds[2][6] = {{32, 64, 128, 256, 512, 0}, {16, 32, 48, 64, 0, 0}};
-    u64 small[2] = {32, 16};
-    u32 small_lanes = 32;
-    u32 large_lanes = 256;
-    u32 line_lanes = 32;            // that share a line of the folklore fold over sets
-    u64 local_bytes = 40u << 10;    // of the slots of the lines that the memory of the lanes of a worker holds
-    u64 all_lanes = u64{1} << 18;   // of a launch
-    u64 budget = u64{256} << 20;    // the bytes of scratch for the workers of a launch, unless a single one needs more
+    /// The graphs up to `bound` entities that are in no class before, and the lanes of a worker for them.
+    struct Class
+    {
+        u64 bound = 0;
+        u32 lanes = 0;
+    };
+
+    u32 lanes = 32;  // of a worker of level 1
+    // the first size classes of level 2 and those of level 3, up to one without lanes. Those after them double the
+    // bound and have the same lanes as the last one
+    Class classes[2][4] = {{{32, 64}, {64, 256}}, {{16, 128}, {32, 256}, {48, 256}, {64, 256}}};
+    u32 line_lanes = 32;           // that share a line of the folklore fold over sets
+    u64 local_bytes = 40u << 10;   // of the slots of the lines that the memory of the lanes of a worker holds
+    u64 all_lanes = u64{1} << 17;  // of a launch, somewhat more than a device runs at a time
+    u64 budget = u64{256} << 20;   // the bytes of scratch for the workers of a launch, unless a single one needs more
 };
 
 /// The launches of a request and where the parts of the scratch begin, in bytes.
@@ -105,7 +106,6 @@ struct Plan
     u32 classes = 0;  // the launches of tuple_worker
     SizeClass size_class[k_max_size_classes];
     u64 workers = 0;  // of level 1
-    u32 lanes = 32;   // of a worker of level 1
     u64 pool = 0;          // the messages of a launch that are taken from the pool, for Neighbors::Set
     u64 fixed = 0;         // level 1: the messages of a worker for graphs with static blocks
     u64 head = 0, skip = 0, scan = 0, messages = 0, message_slots = 0, number = 0, label = 0, count = 0, queue = 0;
@@ -209,17 +209,20 @@ struct TupleParts
         {
             SizeClass& c = p.size_class[p.classes++];
             c.level = request.k == 3 && (below < triples || largest == 0) ? 3 : 2;
-            const u64* bounds = tuning.bounds[c.level - 2];
-            const u64 end_of_level = c.level == 3 ? triples : largest;
-            u64 bound = below == 0 ? bounds[0] : 2 * below;
-            for (u32 i = 0; i < 6 && bounds[i] != 0; ++i)
-                if (bounds[i] > below)
+            Tuning::Class next{2 * below, 0};
+            for (const Tuning::Class& listed : tuning.classes[c.level - 2])
+            {
+                if (listed.lanes == 0)
+                    break;
+                next.lanes = listed.lanes;
+                if (listed.bound > below)
                 {
-                    bound = bounds[i];
+                    next.bound = listed.bound;
                     break;
                 }
-            c.bound = least(bound, end_of_level);
-            c.lanes = c.bound <= tuning.small[c.level - 2] ? tuning.small_lanes : tuning.large_lanes;
+            }
+            c.bound = least(next.bound, c.level == 3 ? triples : largest);
+            c.lanes = next.lanes;
             const u64 lines = set && request.folds() ? most(1, c.lanes / tuning.line_lanes) : 0;
             c.local = lines != 0 && 16 * lines * c.bound <= tuning.local_bytes;
             c.lines = c.local ? 0 : lines;
@@ -235,10 +238,7 @@ struct TupleParts
     }
     const u64 shared = end;
     if (G != 0)
-    {
-        p.lanes = E / G <= tuning.few_entities ? tuning.few_lanes : tuning.lanes;
-        p.workers = workers_for(G, p.lanes, cells + 24 * p.fixed, tuning);
-    }
+        p.workers = workers_for(G, tuning.lanes, cells + 24 * p.fixed, tuning);
     const bool slots = messages || request.stable;
     p.cells = reserve(end, p.workers * cells);
     p.color = reserve(end, 8 * E);
@@ -451,7 +451,7 @@ MYMYR_HD void level_one_worker(const Launch<I>& p, u64 worker, const Group& grp,
             continue;
         const u64 base = static_cast<u64>(batch.entity_offsets[g]);
         const u32 range = static_cast<u32>(static_cast<u64>(batch.entity_offsets[g + 1]) - base);
-        // a lane may still be at the graph before, whose cells and messages the next one overwrites
+        // the cells and messages of this graph go over those of the graph before, which other lanes have written
         grp.sync();
         scratch.color = p.template at<u64>(plan.color) + base;
         scratch.next = p.template at<u64>(plan.next) + base;

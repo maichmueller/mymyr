@@ -361,8 +361,8 @@ del graph
 
 **Memory.** A call takes scratch from torch's allocator: at level 1 a few tens of bytes for every entity and relation of
 the batch. Level 2 takes a few times 8 n² bytes, and level 3 a few times 8 n³, for every graph of n entities that is
-computed at the same time; as many are as fit into 256 MB, or one if a single graph takes more. The sizes follow from
-`max_entities` and the capacity of the entities, so a lower `max_entities` saves memory for batches with capacities.
+computed at the same time: at most as many as fit into 256 MB, or one if a single graph takes more. The sizes follow
+from `max_entities` and the capacity of the entities, so a lower `max_entities` saves memory for batches with capacities.
 
 **Ops.** The calls run `mymyr::wl_refine` and `mymyr::wl_stable`, which have fakes for tracing. `threads=` holds for
 tensors in CPU memory. A `pool=` computes host batches alone.

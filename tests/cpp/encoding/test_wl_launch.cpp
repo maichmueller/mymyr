@@ -86,7 +86,7 @@ Result by_launches(const wl::Rule& rule, const Batch& batch, const wl::Request& 
     for (u64 g = 0; g < p.head().graphs; ++g)
         skip[g + 1] = skip[g] + (view.simple || view.relation_major ? 0 : view.other_tuples(p.rule.first_numeric, g));
     if (p.extents.graphs != 0)
-        run_launch(p.plan.workers, p.plan.lanes, p.plan.lanes, memory,
+        run_launch(p.plan.workers, tuning.lanes, tuning.lanes, memory,
                    [&](u64 worker, const CrewGroup& group, const CrewGroup&, u32)
                    {
                        if (request.stable)
@@ -131,23 +131,19 @@ Result by_launches(const wl::Rule& rule, const Batch& batch, const wl::Request& 
 std::vector<wl::Tuning> tunings()
 {
     wl::Tuning several;
-    several.few_lanes = 2;
     several.lanes = 3;
-    several.few_entities = 3;
-    several.small[0] = 3;
-    several.small[1] = 2;
-    several.small_lanes = 2;
-    several.large_lanes = 4;
     several.line_lanes = 2;
     several.local_bytes = 16 * 2 * 4;
     several.all_lanes = 8;
-    const u64 bounds[2][6] = {{2, 3, 4, 6, 0, 0}, {1, 2, 4, 0, 0, 0}};
-    std::memcpy(several.bounds, bounds, sizeof bounds);
+    const wl::Tuning::Class classes[2][4] = {{{2, 2}, {3, 2}, {4, 4}, {6, 4}}, {{1, 2}, {2, 2}, {4, 4}}};
+    std::memcpy(several.classes, classes, sizeof classes);
     wl::Tuning one = several;
     one.budget = 1;  // a worker for each launch
-    one.large_lanes = 6;
+    one.lanes = 2;
     one.line_lanes = 3;
-    one.small_lanes = 3;
+    for (auto& level : one.classes)
+        for (wl::Tuning::Class& c : level)
+            c.lanes += c.lanes / 2;
     one.local_bytes = 0;
     return {several, one};
 }
