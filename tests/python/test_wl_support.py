@@ -1,0 +1,557 @@
+"""The tables of docs/wl.md that say which calls of mymyr.encoding.wl run where and which batches they take: every "yes"
+gives what the host gives for the batch in host memory, colours bit for bit and hierarchies step by step, on the arrays
+of NumPy, torch and JAX and in compiled functions; every "no" raises the error that says why. Whatever an encoder makes
+has colours, so an encoder that learns a kind of batch fails here until the table says so.
+
+The parts for torch and JAX need them, and those for a CUDA device one that is visible (conftest.py hides GPUs by
+default)."""
+
+import contextlib
+import re
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+
+import numpy as np
+import pytest
+
+from conftest import ROOT, cuda_graph, text_task
+from mymyr import encoding, rl
+from mymyr.encoding import wl
+from mymyr.encoding._device import layout_of
+from test_wl import BLOCKS, every_way, rows, suite  # noqa: F401  (fixture)
+from wl_support import (
+    BATCHES,
+    CALLS,
+    COMPILED,
+    FRAMEWORKS,
+    KINDS,
+    PLACES,
+    SIMPLE_ON_DEVICES,
+    Except,
+    assert_colors,
+    cases,
+    device_or_skip,
+    extents_of,
+    jax_device_or_skip,
+    jax_of,
+    table,
+    tensors_of,
+    wanted,
+)
+
+CAPTURE, COMPILE, TRANSFORMED = COMPILED
+
+
+@pytest.fixture(scope="module")
+def kinds():
+    return cases()
+
+
+class Place:
+    """The arrays of a framework on a device: how the arguments of an encoder get there, and what encodes them."""
+
+    def __init__(self, name):
+        self.name = name
+        self.framework, _, self.platform = name.partition(", ")
+        self.device = None
+        if self.framework == "torch":
+            pytest.importorskip("torch")
+            self.device = device_or_skip(self.platform.lower())
+        elif self.framework == "JAX":
+            pytest.importorskip("jax")
+            self.device = jax_device_or_skip(self.platform.lower())
+
+    def bits(self):
+        """The types of 64 bits, for a test of JAX with index_dtype="int64" and with values."""
+        import jax
+
+        return jax.enable_x64(True)
+
+    def put(self, array):
+        if array.dtype == np.int64:  # what the host takes for an int32 array
+            array = array.astype(np.int32)
+        if self.framework == "torch":
+            import torch
+
+            array = np.array(array.view(np.int64) if array.dtype == np.uint64 else array)
+            return torch.from_numpy(array).to(self.device)
+        if self.framework == "JAX":
+            import jax
+
+            return jax.device_put(array, self.device)
+        return array
+
+    def encode(self, case, **more):
+        """The batch of the encoder for arrays of this place: for JAX that of mymyr.encoding.jax."""
+        encode = case.encoder.encode
+        if self.framework == "JAX":
+            from mymyr.encoding import jax as encoding_jax
+
+            encode = partial(encoding_jax.encode, case.encoder)
+        return case.encode(self.put, lambda *args, **options: encode(*args, **options, **more))
+
+    def of(self, encoder, batch, **room):
+        """A host batch as arrays of this place."""
+        if self.framework == "NumPy":
+            return batch
+        return (tensors_of if self.framework == "torch" else jax_of)(encoder, batch, self.device, **room)
+
+
+@pytest.fixture(params=PLACES)
+def place(request):
+    it = Place(request.param)
+    with it.bits() if it.framework == "JAX" else contextlib.nullcontext():
+        yield it
+
+
+def assert_same_colors(place, host, batch, call):
+    """The colours of a batch are those of the host batch, as arrays of the place."""
+    want, got = call(host), call(batch)
+    if place.framework == "NumPy":
+        want = (want.graph, want.entity, want.tuple, *want[3:])
+        assert all(type(x) is np.ndarray for x in got[:3])
+        for mine, other in zip(got, want, strict=True):
+            np.testing.assert_array_equal(mine, other)
+        return
+    exact = tuple(colors.shape[-1] for colors in want[:3])
+    extents = exact if isinstance(batch, encoding.FlatBatch) else extents_of(batch)
+    assert_colors(got, wanted(want, extents), place.device)
+
+
+def assert_same_hierarchy(want, got):
+    assert got.steps == want.steps and str(got) == str(want)
+    for step in want.steps:
+        which = step.k, step.round, step.variant
+        np.testing.assert_array_equal(got.classes(*which), want.classes(*which))
+    np.testing.assert_array_equal(got.same_graph, want.same_graph)
+
+
+def items_of(batch):
+    """What a hierarchy of the batch can be of: its graphs, its targets if it has some, a relation with tuples."""
+    schema, arrays = batch.schema, batch.as_dict("numpy")
+    if "relation_counts" in arrays:
+        relations = np.flatnonzero(arrays["relation_counts"].sum(0))
+    else:  # the Simple graph alone, whose labels are those of the entities and then the relations
+        relations = np.unique(arrays["node_label"]) - len(schema.entity_role_names)
+    names = [f"relation:{schema.relation_names[r]}" for r in relations[relations >= 0]]
+    return ["graph", *(["target"] if "target_entity" in arrays else []), *names[-1:]]
+
+
+# ------------------------------------------------------------------------------------------------ the tables
+
+
+def test_the_tables_of_the_docs():
+    text = (ROOT / "docs/wl.md").read_text()
+    assert table("Call", (*PLACES, *COMPILED), CALLS) in text
+    assert table("Batch", FRAMEWORKS, BATCHES) in text
+    assert {row for row, _ in KINDS.values()} >= set(BATCHES) - {list(BATCHES)[2], "suites"}
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_every_kind_of_batch(kind, kinds, place):
+    """The batch that the encoder makes of the arrays of a framework, or the error that it raises."""
+    _, host, case = kinds(kind)
+    no = BATCHES[KINDS[kind][0]].get(place.framework)
+    if no is not None and not isinstance(no, Except):
+        with pytest.raises(ValueError, match=no.error):
+            place.encode(case)
+        batch = case.encode(place.put)  # the encoder itself takes the arrays, outside of compiled functions
+    else:
+        batch = place.encode(case)
+    if place.framework != "NumPy" and not type(batch).__name__ == "JaxFlatBatch":
+        assert isinstance(batch, encoding.DeviceFlatBatch if place.platform == "CUDA" else encoding.FlatBatch)
+    if no is not None and place.framework == "JAX" and place.platform == "CUDA":
+        return  # a batch of tensors on the device, as for the arrays of torch
+    limit = {"max_entities": max(64, int(np.diff(host.entity_offsets).max(initial=0)))}
+    for how in every_way():
+        how = {**how, **(limit if how["k"] == 3 else {})}
+        if how["k"] == 3 and limit["max_entities"] > 64 and how["variant"] == "folklore":
+            continue
+        for call in (lambda b: wl.refine(b, 2, **how), lambda b: wl.stable(b, **how)):  # noqa: B023
+            assert_same_colors(place, host, batch, call)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_the_hierarchy_of_every_kind_of_batch(kind, kinds, place):
+    """Of exact arrays and of arrays with room for more, with the same classes, counts and pairs as in host memory."""
+    encoder, host, _ = kinds(kind)
+    if place.framework == "JAX" and BATCHES[KINDS[kind][0]].get("JAX") is not None:
+        pytest.skip("JAX has no such batches")
+    batches = [place.of(encoder, host)]
+    if place.framework != "NumPy":
+        batches += [place.of(encoder, host, spare=7), place.of(encoder, host, spare=0, live=False)]
+    for neighbors in ("multiset", "set"):
+        for of in items_of(host):
+            plain = wl.hierarchy(host, of=of, neighbors=neighbors)
+            labels = np.arange(len(plain.classes())) % 3
+            want = wl.hierarchy(host, labels, of=of, neighbors=neighbors)
+            for batch in batches:
+                assert_same_hierarchy(want, wl.hierarchy(batch, labels, of=of, neighbors=neighbors))
+                assert wl.hierarchy(batch, of=of, neighbors=neighbors).steps == plain.steps
+
+
+def test_capacities_and_live_rows(kinds, place):
+    """The encoder with capacities, and in JAX with a count of its live rows."""
+    encoder, host, case = kinds("goals and subgoals of the rows")
+    room = {"graphs": host.num_graphs, "entities": len(host.entity_role) + 9, "args": len(host.relation_args) + 5,
+            "targets": len(host.target_entity) + 3}
+    labels = np.arange(host.num_graphs) % 2
+    batch = place.encode(case, capacities=room)
+    for call in (lambda b: wl.stable(b, 2), lambda b: wl.refine(b, 1, 2, variant="oblivious")):
+        if place.framework != "NumPy" and not isinstance(batch, encoding.FlatBatch):
+            assert_same_colors(place, host, batch, call)
+        got = call(batch)
+        assert int(got.status) == 0
+    assert_same_hierarchy(wl.hierarchy(host, labels), wl.hierarchy(batch, labels))
+    if place.framework == "JAX":
+        live = place.encode(case, capacities=room, live=host.num_graphs - 1)
+        states, goals, subgoals = case.args[0], case.options["goals"], case.options["subgoals"]
+        part = encoder.encode(states[:-1], goals=tuple(x[:-1] for x in goals), subgoals=tuple(x[:-1] for x in subgoals))
+        assert_same_colors(place, part, live, lambda b: wl.stable(b, 2))
+        assert_same_hierarchy(wl.hierarchy(part, labels[:-1]), wl.hierarchy(live, labels[:-1]))
+
+
+@pytest.mark.parametrize("outputs", [("simple",), ("relations", "simple")])
+def test_the_simple_graphs_that_a_device_does_not_encode(outputs):
+    import mymyr
+
+    counters = mymyr.Task.from_text(ROOT / "tests/data/numeric_tasks/cs-counters.txt")
+    task = text_task(BLOCKS)
+    for encoder, batch in (
+            (encoding.FlatRelationEncoder(counters, outputs=outputs), [counters.initial_state]),
+            (encoding.FlatHorizonEncoder(task, horizon_mode="full", outputs=outputs),
+             encoding.horizon(task, rows(task, steps=1), depth=1))):
+        with pytest.raises(ValueError, match=SIMPLE_ON_DEVICES.error):
+            layout_of(encoder)
+        assert wl.stable(encoder.encode(batch)).graph.all()
+
+
+def test_suites(suite, place):  # noqa: F811
+    """The batch of a suite's encoder, or the observation of environments over one."""
+    tables, states, ids = suite
+    encoder = encoding.SuiteEncoder(tables, include_actions=False)
+    if place.framework == "JAX":
+        from mymyr.rl import jax as rj
+
+        room = {"graphs": 6, "entities": 400, "args": 3000}
+        env = rj.Env(tables, device=place.platform.lower(), max_steps=3, observation=encoder.encoders,
+                     obs_capacities=room)
+        import jax
+
+        _, observation = env.reset(jax.random.key(3), 6)
+        states = np.asarray(observation.state)
+        states = states.astype(np.uint32).view(np.uint64) if states.dtype == np.uint32 else states.view(np.uint64)
+        ids, batch = np.asarray(observation.task_id), observation.encoding
+        parts = dict(enumerate(batch.batches))
+    else:
+        batch = encoder.encode(place.put(states), place.put(ids))
+        parts = dict(batch.items())
+    host = encoder.encode(np.ascontiguousarray(states), np.asarray(ids, np.int32))
+    labels = {d: np.arange(part.num_graphs) % 2 for d, part in host.items()}
+    for call in (lambda b: wl.refine(b, 2), lambda b: wl.stable(b, 2), lambda b: wl.stable(b, 2, variant="oblivious")):
+        colors = call(batch)
+        assert set(colors) >= set(host)
+        for d, part in host.items():
+            assert_same_colors(place, part, parts[d], call)
+            np.testing.assert_array_equal(np.asarray(colors[d].graph.cpu() if place.framework == "torch" else
+                                                     colors[d].graph),
+                                          np.asarray(call(parts[d]).graph.cpu() if place.framework == "torch" else
+                                                     call(parts[d]).graph))
+    got = wl.hierarchy(batch, {d: labels.get(d, []) for d in parts})
+    want = wl.hierarchy(host, labels)
+    for d in host:
+        assert_same_hierarchy(want[d], got[d])
+
+
+# ------------------------------------------------------------------------------------------------ calls in functions
+
+
+CALLS_OF = dict(zip(CALLS, ("refine", "stable", "hierarchy", "conflicts"), strict=True))
+
+
+@pytest.fixture(scope="module")
+def few(kinds):
+    """An encoder and a host batch of a few graphs, on which every step is quick."""
+    return kinds("preset")[:2]
+
+
+def colored(batch, call):
+    """All colours of a call, in every variant."""
+    return [colors for how in every_way() for colors in
+            (wl.refine(batch, 2, **how) if call == "refine" else wl.stable(batch, **how))]
+
+
+def on_the_host(batch, call):
+    """A call that reads its arguments on the host."""
+    if call == "hierarchy":
+        return wl.hierarchy(batch)
+    return wl.conflicts(wl.stable(batch).graph, np.zeros(len(batch.num_objects), np.int64))
+
+
+def assert_all_colors(got, encoder, host, batch, call, device):
+    want = [each for how in every_way()
+            for each in wanted((wl.refine(host, 2, **how) if call == "refine" else wl.stable(host, **how)),
+                               extents_of(batch))]
+    names = ("graph", "entity", "tuple", *(("status",) if call == "refine" else ("round", "status")))
+    assert len(got) == len(want)
+    for i, (mine, other) in enumerate(zip(got, want, strict=True)):
+        kind = wl.Refinement if call == "refine" else wl.Stable
+        fields = dict.fromkeys(names)
+        name = names[i % len(names)]
+        assert_colors(kind(**{**fields, name: mine}), [other if each == name else None for each in names], device)
+
+
+@pytest.mark.parametrize("name", CALLS)
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("how", ["jit", "scan", "vmap"])
+def test_calls_that_jax_transforms(name, device, how, few):
+    jax = pytest.importorskip("jax")
+    device, call = jax_device_or_skip(device), CALLS_OF[name]
+    encoder, host = few
+    batch = jax_of(encoder, host, device, spare=2)
+    one = jax.tree_util.tree_map(lambda array: array[None], batch)
+
+    def transformed(function):
+        if how == "jit":
+            return jax.jit(function)(batch)
+        out = (jax.lax.scan(lambda carry, b: (carry, function(b)), 0, one)[1] if how == "scan" else
+               jax.vmap(function)(one))
+        return jax.tree_util.tree_map(lambda array: array[0], out)
+
+    no = CALLS[name].get(TRANSFORMED)
+    if no is None:
+        assert_all_colors(jax.device_put(transformed(lambda b: colored(b, call)), device), encoder, host, batch, call,
+                          device)
+        return
+    with pytest.raises(ValueError, match=no.error.format(call=call) + "a function that JAX transforms"):
+        transformed(lambda b: on_the_host(b, call))
+
+
+@pytest.mark.parametrize("name", CALLS)
+def test_calls_in_a_cuda_graph_capture(name, few):
+    torch = pytest.importorskip("torch")
+    device, call = device_or_skip("cuda"), CALLS_OF[name]
+    encoder, host = few
+    batch = tensors_of(encoder, host, device, spare=2)
+    colored(batch, "stable")  # uploads the rules
+    no, graph = CALLS[name].get(CAPTURE), torch.cuda.CUDAGraph()
+    with cuda_graph(graph):
+        if no is None:
+            out = colored(batch, call)
+        else:
+            batch.entity_offsets + 1  # torch warns of a graph without kernels
+            with pytest.raises(ValueError, match=no.error.format(call=call) + "a CUDA graph capture"):
+                on_the_host(batch, call)
+    if no is None:
+        graph.replay()
+        torch.cuda.synchronize()
+        assert_all_colors(out, encoder, host, batch, call, device)
+
+
+@pytest.mark.needs_gil
+@pytest.mark.torch_compile
+@pytest.mark.parametrize("name", CALLS)
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_calls_that_torch_compiles(name, device, few):
+    torch = pytest.importorskip("torch")
+    device, call = device_or_skip(device), CALLS_OF[name]
+    encoder, host = few
+    batch = tensors_of(encoder, host, device, spare=2)
+    no = CALLS[name].get(COMPILE)
+    torch._dynamo.reset()
+    try:
+        if no is None:
+            out = torch.compile(partial(colored, call=call), fullgraph=True, backend="aot_eager")(batch)
+            assert_all_colors(out, encoder, host, batch, call, device)
+            return
+        message = no.error.format(call=call).removeprefix("^") + "a function that torch.compile traces"
+        with pytest.raises(Exception) as error:
+            torch.compile(partial(on_the_host, call=call), fullgraph=True, backend="eager")(batch)
+        assert re.search(message, str(error.value))
+    finally:
+        torch._dynamo.reset()
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_suites_in_functions_that_jax_transforms(device, few):
+    jax = pytest.importorskip("jax")
+    from mymyr.rl.jax import SuiteObservation
+
+    device = jax_device_or_skip(device)
+    encoder, host = few
+    parts = tuple(jax_of(encoder, host, device, spare=k) for k in (2, 5))
+    got = jax.jit(lambda observation: wl.stable(observation, 2))(SuiteObservation(parts, None, None))
+    assert list(got) == [0, 1]
+    for d, part in enumerate(parts):
+        assert_colors(got[d], wanted(wl.stable(host, 2), extents_of(part)), device)
+
+
+@pytest.mark.needs_gil
+@pytest.mark.torch_compile
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_suites_in_functions_that_torch_compiles(device, few):
+    torch = pytest.importorskip("torch")
+    from mymyr.rl.torch import SuiteObservation
+
+    device = device_or_skip(device)
+    encoder, host = few
+    parts = tuple(tensors_of(encoder, host, device, spare=k) for k in (2, 5))
+    torch._dynamo.reset()
+    try:
+        got = torch.compile(lambda observation: wl.stable(observation, 2), fullgraph=True, backend="aot_eager")(
+            SuiteObservation(parts, None, None))
+    finally:
+        torch._dynamo.reset()
+    assert list(got) == [0, 1]
+    for d, part in enumerate(parts):
+        assert_colors(got[d], wanted(wl.stable(host, 2), extents_of(part)), device)
+
+
+# ------------------------------------------------------------------------------------------------ sets of batches
+
+
+def test_a_hierarchy_of_batches_from_several_frameworks(kinds):
+    encoder, host, _ = kinds("graphs")
+    places = []
+    for name in PLACES[1:]:
+        with contextlib.suppress(pytest.skip.Exception):
+            places.append(Place(name))
+    if not places:
+        pytest.skip("needs torch or JAX")
+    batches = [host, *(place.of(encoder, host, spare=k) for k, place in enumerate(places))]
+    for of in ("graph", "g"):
+        count = len(batches) * len(wl.hierarchy(host, of=of).classes())
+        labels = np.arange(count) % 4
+        assert_same_hierarchy(wl.hierarchy([host] * len(batches), labels, of=of, k=3),
+                              wl.hierarchy(batches, labels, of=of, k=3))
+
+
+def test_the_batches_of_an_iterable_are_compared_where_they_are_live(kinds, place, monkeypatch):
+    """What a batch has behind its graphs may differ from pass to pass, and only the graphs of the batch count."""
+    if place.framework == "NumPy":
+        pytest.skip("a host batch has nothing behind its graphs")
+    import wl_support
+
+    encoder, host, case = kinds("graphs")
+    labels = np.arange(2 * host.num_graphs) % 4
+
+    class Encoded:
+        def __init__(self, *batches):
+            self.batches, self.passes = batches, 0
+
+        def __iter__(self):
+            self.passes += 1
+            monkeypatch.setattr(wl_support, "GARBAGE", self.passes)
+            for batch in self.batches:
+                yield place.of(encoder, batch, spare=5)
+
+    lazy = Encoded(host, host)
+    assert_same_hierarchy(wl.hierarchy([host, host], labels), wl.hierarchy(lazy, labels))
+    assert lazy.passes == 4
+
+    class Changing(Encoded):
+        def __iter__(self):
+            self.passes += 1
+            yield place.of(encoder, self.batches[min(self.passes, 2) - 1], spare=5)
+
+    fewer = {name: (np.minimum(count, 1), objects) for name, (count, objects) in case.options["inputs"].items()}
+    few = encoder.encode(*case.args, inputs=fewer)
+    with pytest.raises(ValueError, match="mymyr: wl: .*the iterable must give the same batches each time"):
+        wl.hierarchy(Changing(host, few))
+
+
+def test_what_a_hierarchy_refuses(kinds, place):
+    if place.framework == "NumPy":
+        pytest.skip("the refusals of host batches are in test_wl.py")
+    encoder, host, _ = kinds("graphs")
+    good = place.of(encoder, host, spare=2)
+    for bits, why in ((1, "the batch overflowed its capacities, so its arrays are all zero: encode it with the "),
+                      (2, "the batch overflowed its index type, .* index_dtype='int64'"),
+                      (4, "a row of the batch was invalid"), (5, "a row of the batch was invalid")):
+        bad = place.of(encoder, host, spare=2, overflow=bits)
+        with pytest.raises(ValueError, match=f"^mymyr: wl: {why}"):
+            wl.hierarchy(bad)
+        with pytest.raises(ValueError, match=f"^mymyr: wl: batch 1: {why}"):
+            wl.hierarchy([good, bad])
+    with pytest.raises(ValueError) as want:
+        wl.hierarchy([host, host], max_entities=2)
+    for batches in ([good, good], [place.of(encoder, host)] * 2):
+        with pytest.raises(ValueError, match=f"^{re.escape(str(want.value))}$"):
+            wl.hierarchy(batches, max_entities=2)
+    with pytest.raises(ValueError, match="^mymyr: wl: pool= computes the colours of batches in host memory"):
+        wl.hierarchy(good, pool=rl.ThreadPool(2))
+    with pytest.raises(ValueError, match="^mymyr: wl: of='target' needs the targets of the encoding"):
+        wl.hierarchy(good, of="target")
+    with pytest.raises(ValueError, match="^mymyr: wl: ignore leaves out .* that of='e' asks for"):
+        wl.hierarchy(good, of="e", ignore=("e",))
+
+
+def test_only_the_batches_of_compared_pairs_are_copied(kinds, place, monkeypatch):
+    if place.framework == "NumPy":
+        pytest.skip("a host batch is not copied")
+    from mymyr.encoding import _wl_source
+
+    encoder, host, _ = kinds("graphs")
+    copies = []
+    native = _wl_source.ArraySource.host
+    monkeypatch.setattr(_wl_source.ArraySource, "host", lambda self: copies.append(self.batch) or native(self))
+    batches = [place.of(encoder, host, spare=k) for k in range(3)]
+    count = host.num_graphs
+    # the graphs of one batch have a label each, and those of the others the class
+    plain = wl.hierarchy([host] * 3)
+    labels = plain.classes().astype(np.int64)
+    assert wl.hierarchy(batches, labels).needed is not None and not copies
+    twice = np.flatnonzero(np.bincount(plain.classes()[:count]) > 1)
+    assert len(twice)
+    first, second = np.flatnonzero(plain.classes()[:count] == twice[0])[:2]
+    labels[[first, count + first, 2 * count + first]] = 1000
+    h = wl.hierarchy(batches, labels)
+    assert h.pairs().tolist() == [[first, second]] and h.same_graph.tolist() == [1]
+    assert copies == batches[:1]
+
+
+def test_the_waits_of_a_hierarchy(kinds, place):
+    """Each is announced, as a call of the hierarchy or of what it reads, so that the guard finds all of them."""
+    if place.platform != "CUDA":
+        pytest.skip("only a device is waited for")
+    import mymyr.cuda
+
+    encoder, host, _ = kinds("graphs")
+    batches = [place.of(encoder, host), place.of(encoder, host, spare=3)]
+    labels = np.arange(2 * host.num_graphs) % 4
+    for of in ("graph", "g"):
+        items = labels if of == "graph" else None
+        wl.hierarchy(batches, items, of=of)  # uploads the rules
+        for batch in batches:
+            wl.hierarchy(batch, of=of)
+            with mymyr.cuda.sync_debug_mode("error"), pytest.raises(RuntimeError, match="encoding.wl.hierarchy|sizes|"
+                                                                    "num_graphs"):
+                wl.hierarchy(batch, of=of)
+        before = mymyr.cuda.sync_count()
+        got = wl.hierarchy(batches, items, of=of)
+        assert mymyr.cuda.sync_count() > before
+        assert_same_hierarchy(wl.hierarchy([host, host], items, of=of), got)
+
+
+def test_hierarchies_of_shared_batches_in_many_threads(kinds, place):
+    """The first calls of the rules of the names to ignore and the later ones from sixteen threads."""
+    encoder, host, _ = kinds("graphs")
+    batches = [host, place.of(encoder, host), place.of(encoder, host, spare=4)]
+    labels = np.arange(3 * host.num_graphs) % 4
+    calls = [{"of": of, "ignore": ignore, "k": k} for of in ("graph", "g") for ignore in ((), ("p",), ("p", "f"))
+             for k in (1, 3)]
+    for call in calls:
+        call["labels"] = labels if call["of"] == "graph" else None
+    want = [wl.hierarchy([host] * 3, **call) for call in calls]
+    meeting = threading.Barrier(16)
+
+    def run(i):
+        meeting.wait()
+        at = (i % len(calls), (i + 5) % len(calls))
+        return [(k, wl.hierarchy(batches, **calls[k])) for k in at]
+
+    with ThreadPoolExecutor(16) as pool:
+        for results in pool.map(run, range(16)):
+            for k, got in results:
+                assert_same_hierarchy(want[k], got)

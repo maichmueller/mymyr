@@ -5,8 +5,8 @@ actions or facts it tells apart, after how many layers, and whether a stronger k
 the graphs, entities and tuples of a batch by the Weisfeiler-Leman hierarchy, round by round up to the colours that no
 further round refines: at level 1, and at the levels 2 and 3 in an oblivious and in a folklore variant. Every batch has
 colours, those of a [definition](encoding.md#relation-definitions) of your own as those of a preset, and nothing has to
-be declared for it. The colours of a batch on a GPU are [computed there](#tensors-and-devices), bit for bit those of the
-host.
+be declared for it. The batches of NumPy, torch and JAX have them, [computed where the batch is](#tensors-and-devices),
+on the CPU or on a GPU, with the same bits everywhere.
 
 ```python
 from pathlib import Path
@@ -287,38 +287,75 @@ assert len(wl.conflicts(rows.graph[1], distance)) > 0 == len(wl.conflicts(rows.g
 
 ## Tensors and devices
 
-`refine` and `stable` take a `DeviceFlatBatch`, the batch of tensors that an encoder gives for CUDA tensors, a device
-stream, a collator or an environment, and compute its colours where the tensors are: at every level, in both variants,
-over multisets and sets, with every option. The results are int64 tensors on that device with the bits of the host's
-colours, as they are for a batch encoded from CPU tensors.
+The calls take the batches of every framework: a `FlatBatch` in host memory, a `DeviceFlatBatch` of torch tensors, which
+an encoder gives for CUDA tensors, a device stream, a collator or an environment, and a `JaxFlatBatch` of
+[`mymyr.encoding.jax`](encoding.md#encoding-inside-jax). The colours are computed where the arrays are and have the same
+bits everywhere. `refine` and `stable` give them as arrays of the batch's framework on its device, int64 in torch and
+uint32 halves in JAX; `hierarchy` and `conflicts` count classes on the host.
 
 ```python needs-torch
 import torch
 
 tensors = torch.tensor(states.view(np.int64))  # .to("cuda") for a batch and colours on the GPU
-of_tensors = encoding.FlatRelationEncoder(task, include_actions=False)
-colors = wl.refine(of_tensors.encode(tensors), 2)
+plain_goals = encoding.FlatRelationEncoder(task, include_actions=False)
+colors = wl.refine(plain_goals.encode(tensors), 2)
 assert colors.graph.shape == (3, 125) and colors.graph.dtype == torch.int64
-same = wl.refine(of_tensors.encode(states), 2)
+same = wl.refine(plain_goals.encode(states), 2)
 assert np.array_equal(colors.graph.numpy().view(np.uint64), same.graph)
+assert wl.hierarchy(plain_goals.encode(tensors), distance).needed is not None
 ```
 
-`hierarchy` counts the classes of a set of batches on the host. Copy a batch of tensors for it, or give the colours of
-`refine` and `stable` to `conflicts`, which takes tensors.
+Where the calls run, with every option and the same results:
 
-**Waits.** A CUDA call enqueues its kernels on torch's current stream and returns. It
-[waits](cuda.md#host-waits) for the device in two cases:
+| Call | NumPy | torch, CPU | torch, CUDA | JAX, CPU | JAX, CUDA | CUDA graph capture | `torch.compile` | `jax.jit`, `lax.scan`, `jax.vmap` |
+|---|---|---|---|---|---|---|---|---|
+| `refine`, `k` 1, 2 and 3 in both variants, over multisets and sets | yes | yes | yes | yes | yes | yes | yes | yes |
+| `stable`, the same | yes | yes | yes | yes | yes | yes | yes | yes |
+| `hierarchy`, the same | yes | yes | yes | yes | yes | no (a) | no (a) | no (a) |
+| `conflicts` | yes | yes | yes | yes | yes | no (a) | no (a) | no (a) |
+
+- (a) How many steps, classes or pairs there are depends on the colours, and the result is on the host. Take `refine` or
+  `stable` there, and make this call on their colours or on the batch outside.
+
+And the batches that they take. Whatever an encoder makes has colours, so a "no" here is one of the encoder in JAX.
+Outside of compiled functions `encoder.encode` takes JAX arrays for those rows, and gives a `FlatBatch`, or for arrays
+on a CUDA device a batch of torch tensors.
+
+| Batch | NumPy | torch | JAX |
+|---|---|---|---|
+| relations in both layouts and index types, with goals, targets, virtual nodes and derived atoms | yes | yes | yes |
+| subgoal layers and history steps | yes | yes | yes |
+| exact, with capacities, and with a count of live rows | yes | yes | yes |
+| a definition (`spec=`) with collections and their fields | yes | yes | yes |
+| action rows (`actions=`) | yes | yes | no (a) |
+| horizons and transitions | yes | yes | no (b) |
+| numeric functions | yes | yes | no (c) |
+| the Simple graph, alone and beside the relations | yes | yes (d) | no (e) |
+| shared statics | yes | yes | no (f) |
+| suites | yes | yes | yes |
+
+- (a) The encoder in JAX has no operands for the rows of an expansion.
+- (b) The encoder in JAX has no operands for the nodes and edges of a horizon or the actions of a transition.
+- (c) The encoder in JAX has no array for the values.
+- (d) The encoder does not make the Simple graph with numeric functions or of a horizon on a device.
+- (e) The encoder in JAX has no arrays for the nodes and edges.
+- (f) The encoder in JAX has no arrays for the blocks of the instances.
+
+**Waits.** A CUDA call of `refine` or `stable` enqueues its kernels, on torch's current stream or on XLA's, and returns.
+It [waits](cuda.md#host-waits) for the device in two cases:
 
 - the first call on a device for a schema with an `ignore` and a kind of `neighbors`, which uploads the names of the
   relations, a few KB;
-- a call at level 2 or 3 on a batch encoded without `capacities=`, to raise `ValueError` for a graph with more than
-  `max_entities` entities as on the host. It does not wait if the whole batch has no more entities than that.
+- an eager call at level 2 or 3 on a batch encoded without `capacities=`, to raise `ValueError` for a graph with more
+  than `max_entities` entities as on the host. It does not wait if the whole batch has no more entities than that.
+
+`hierarchy` waits for the colours of every step, and `conflicts` for the arrays it is given.
 
 **Capacities.** A batch with [capacities](encoding.md#capacities-and-buffer-reuse) gives results of its fixed shapes,
 `G` the row capacity, `E` the capacity of the entities and `T` the bound on the tuples that `encoding.tuple_relation`
 has too, with the colour 0 (and the round -1) where nothing is. The number of live graphs is read on the device. Its
 calls do not wait, nor do those of any batch in a capture or a compiled function, so what they cannot raise is in
-`status`, an int64 tensor without axes, with these bits:
+`status`, an array without axes (int64 in torch, uint32 in JAX) with these bits:
 
 | Bit | Meaning | Colours |
 |---|---|---|
@@ -326,10 +363,11 @@ calls do not wait, nor do those of any batch in a capture or a compiled function
 | 1 | or a graph has more than `max_entities` entities | that graph has none |
 | 8 | `max_rounds` cut off a graph | that graph has none |
 
-A batch of tensors made with `DeviceFlatBatch.from_arrays` from an encoding with `omit={"entities"}` has to know its
+`hierarchy` raises `ValueError` for a batch that overflowed or is invalid, and otherwise reads the live graphs alone. A
+batch of tensors made with `DeviceFlatBatch.from_arrays` from an encoding with `omit={"entities"}` has to know its
 `entity_capacity=`.
 
-**Capture and compile.** The calls can be part of a CUDA graph capture and of a function under
+**Capture and compile.** `refine` and `stable` can be part of a CUDA graph capture and of a function under
 `torch.compile(fullgraph=True)`; the options are constants of the compiled function. Make the first call of a schema
 and its options before a capture. A replay colours what the captured batch holds then:
 
@@ -339,7 +377,7 @@ room = dict(graphs=64, entities=2048, args=8192)
 
 
 def look():
-    return wl.stable(of_tensors.encode(rows, capacities=room), k=2)
+    return wl.stable(plain_goals.encode(rows, capacities=room), k=2)
 
 
 stream = torch.cuda.Stream()
@@ -354,18 +392,52 @@ torch.cuda.synchronize()
 graph.replay()
 torch.cuda.synchronize()
 assert int(captured.status) == 0
-again = wl.stable(of_tensors.encode(states[61:125]), k=2)
+again = wl.stable(plain_goals.encode(states[61:125]), k=2)
 assert np.array_equal(captured.graph.cpu().numpy().view(np.uint64), again.graph)
 del graph
 ```
 
-**Memory.** A call takes scratch from torch's allocator: at level 1 a few tens of bytes for every entity and relation of
-the batch. Level 2 takes a few times 8 n² bytes, and level 3 a few times 8 n³, for every graph of n entities that is
-computed at the same time: at most as many as fit into 256 MB, or one if a single graph takes more. The sizes follow
-from `max_entities` and the capacity of the entities, so a lower `max_entities` saves memory for batches with capacities.
+**In JAX** the two can be part of `jax.jit`, `lax.scan` and `jax.vmap`, on the CPU and on CUDA. The options are
+constants of the compiled function here too, and `index_dtype="int64"` needs `jax_enable_x64`. Under `jax.vmap` the
+batches are coloured one after another, with scratch for one. For a batch that `lax.scan` or `jax.vmap` stacked, map the
+call over it. On CUDA the calls take their memory from XLA and enqueue kernels alone, so XLA may trace them into its
+command buffers.
 
-**Ops.** The calls run `mymyr::wl_refine` and `mymyr::wl_stable`, which have fakes for tracing. `threads=` holds for
-tensors in CPU memory. A `pool=` computes host batches alone.
+```python needs-jax
+import jax
+
+from mymyr.encoding import jax as encoding_jax
+
+in_jax = encoding.FlatRelationEncoder(task, include_actions=False)
+halves = jax.numpy.asarray(states[:120].view(np.uint32).reshape(4, 30, -1))  # four batches of 30 states
+
+
+@jax.jit
+def colored(rows):
+    batch = encoding_jax.encode(in_jax, rows, capacities=dict(graphs=30, entities=1024, args=4096))
+    return wl.stable(batch, k=2)
+
+
+each = jax.vmap(colored)(halves)
+assert each.graph.shape == (4, 30, 2) and not each.status.any()
+low, high = np.moveaxis(np.asarray(each.graph, np.uint64), -1, 0)
+assert np.array_equal((high << 32 | low).ravel(), wl.stable(in_jax.encode(states[:120]), k=2).graph)
+```
+
+**Memory.** A call takes scratch from the allocator of its framework: at level 1 a few tens of bytes for every entity
+and relation of the batch. Level 2 takes a few times 8 n² bytes, and level 3 a few times 8 n³, for every graph of n
+entities that is computed at the same time: at most as many as fit into 256 MB, or one if a single graph takes more. The
+sizes follow from `max_entities` and the capacity of the entities, so a lower `max_entities` saves memory for batches
+with capacities.
+
+**Hierarchies.** `hierarchy` takes a list with batches of several frameworks and devices, as long as their schema is
+one. It copies the colours to the host, the arrays that say which entities or tuples the items are, and whole batches
+only where they have a pair for `same_graph`. For an iterable that is no list or tuple it copies every batch once per
+pass, to see that the iterable gives the same ones each time.
+
+**Ops.** The calls on tensors run `mymyr::wl_refine` and `mymyr::wl_stable`, which have fakes for tracing, those on JAX
+arrays the XLA FFI targets `mymyr_wl_refine` and `mymyr_wl_stable`. `threads=` holds for arrays in CPU memory. A `pool=`
+computes batches in host memory alone.
 
 ## Reading the table
 
@@ -477,17 +549,17 @@ assert len(wl.conflicts(two.classes(), one.classes())) == 0  # and none the othe
 ```
 
 **Suites.** The batch of a [suite](rl.md#several-domains), or the observation of a pool of environments of several
-domains, gives a dict of results by domain, and `hierarchy` takes its labels as a dict by domain. The graphs of a domain
-are in the order of the rows, so labels with an entry per row, in NumPy, are `{d: labels[batch.domain == d] for d in
-batch}` for a `SuiteBatch`, and the same over `range(len(observation.batches))` for a `SuiteObservation`. An iterable of
-suites' batches is read once to find the domains, and then for each domain as often as above: pass a list if the batches
-fit into memory.
+domains, in torch and in JAX, gives a dict of results by domain, and `hierarchy` takes its labels as a dict by domain.
+The graphs of a domain are in the order of the rows, so labels with an entry per row, in NumPy, are `{d:
+labels[batch.domain == d] for d in batch}` for a `SuiteBatch`, and the same over `range(len(observation.batches))` for a
+`SuiteObservation`. An iterable of suites' batches is read once to find the domains, and then for each domain as often
+as above: pass a list if the batches fit into memory.
 
 ## Limits
 
-- `refine` and `stable` read batches in host memory and of torch tensors, `hierarchy` those in host memory. Another one
-  raises `TypeError` that says how to copy it, and a view of a batch asks for the batch. A host batch that overflowed
-  its capacities raises `ValueError`; the colours of tensors have its [status](#tensors-and-devices).
+- The calls read a batch as the encoder made it. A view of one raises `TypeError` that asks for the batch, and so does
+  anything else. A host batch that overflowed its capacities raises `ValueError`; for the arrays of torch and JAX
+  `refine` and `stable` have its [status](#tensors-and-devices).
 - A round takes time linear in the size of the graph at level 1. At level 2 it takes time quadratic in the entities of
   the graph for the oblivious variant and cubic for the folklore one, at level 3 cubic and quartic, and for a tuple of
   `r` places another `r²` and `r³`. A round over sets takes up to twice as long as one over multisets at level 1 and for
@@ -504,7 +576,7 @@ fit into memory.
   final after `s` rounds of a step needs `s + 1`; one that needs more has the colours 0 and the round -1, and `status`
   is 8. The other graphs have their colours.
 - `threads=` or a `mymyr.rl.ThreadPool` as `pool=` compute the graphs in parallel, with the same result. The functions
-  hold no state, and batches and pools may be shared between threads.
+  may be called from any number of threads at once, which may share batches and pools.
 
 ## The hash
 

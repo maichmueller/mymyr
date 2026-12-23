@@ -173,15 +173,16 @@ def refine(batch: Any, rounds: int, k: int = 1, *, variant: Variant = "folklore"
     - ``tuples=False`` leaves the colours of the tuples out. Tuples that the batch stores once per instance
       (``statics="shared"``) take part, but have no entry.
     - ``max_entities``: the most entities of a graph at level ``k``, 2 or 3 (None: 512 for k=2, 64 for k=3; at most
-      65,535 and 1,625). A larger graph raises ``ValueError``; in a batch of tensors with capacities it has no colours
-      and sets the bit 1 of ``status``.
+      65,535 and 1,625). A larger graph raises ``ValueError``; in a batch of tensors or JAX arrays with capacities it
+      has no colours and sets the bit 1 of ``status``.
     - ``threads`` (0: one per hardware thread) or a ``mymyr.rl.ThreadPool`` compute the graphs in parallel in host
-      memory; a pool takes no tensors.
+      memory; a pool takes no tensors and no JAX arrays.
 
-    The colours of a ``DeviceFlatBatch`` are computed where its tensors are, on torch's current stream, also in a CUDA
-    graph capture and under ``torch.compile``. A CUDA call waits for the device when it is the first one of a schema and
-    its options there, and at the levels 2 and 3 for a batch without capacities that may hold a graph above
-    ``max_entities``, to raise for it (not in a capture or a compiled function, where ``status`` says it).
+    The colours of a batch of tensors or JAX arrays are computed where these are, on torch's current stream or XLA's,
+    also in a CUDA graph capture, under ``torch.compile``, and in ``jax.jit``, ``lax.scan`` and ``jax.vmap``. A CUDA
+    call waits for the device when it is the first one of a schema and its options there, and at the levels 2 and 3 for
+    a batch without capacities that may hold a graph above ``max_entities``, to raise for it (not in a capture or a
+    compiled function, where ``status`` says it).
     """
     parts, ignore = _domains(batch), _names(ignore)
     if parts is not None:
@@ -208,7 +209,7 @@ def stable(batch: Any, k: int = 1, *, variant: Variant = "folklore", ignore: Ite
 
     ``max_rounds``: the most rounds of each of these steps. A step whose classes are final after ``s`` rounds needs ``s
     + 1`` of them; a graph that needs more in one of them has the colours 0 and the round -1, and the ``status`` its bit
-    8. The other arguments are those of ``refine``.
+    8. The other arguments are those of ``refine``, and so is where the call runs and when it waits for a device.
     """
     parts, ignore = _domains(batch), _names(ignore)
     if parts is not None:
@@ -291,7 +292,8 @@ def conflicts(colors: Any, labels: Any) -> np.ndarray:
     ``colors``: a colour per item, as ``refine`` and ``stable`` give them in any framework, or class numbers
     (``Hierarchy.classes``) in any other integer dtype. ``labels``: numbers or strings, compared for equality; NaN
     equals NaN. An item with the colour 0, which stands for no colour, raises ``ValueError``. Arrays on a CUDA device
-    are copied to the host."""
+    are copied to the host, so that the call cannot be part of a CUDA graph capture or a compiled function
+    (``ValueError``)."""
     refuse_traced("conflicts", colors, labels)
     ids, values = _colors(colors), _labels(labels)
     if len(ids) != len(values):
@@ -674,11 +676,11 @@ def hierarchy(batches: Any, labels: Any = None, *, k: int | None = None, variant
     oblivious variant of each and then the folklore one: a ``Hierarchy``, or a dict of them by domain for the batches of
     a suite.
 
-    - ``batches``: one batch, or an iterable of batches of one schema. An iterator is turned into a list; anything else
-      is iterated once for level 1, once per step above it with classes to split and once more for ``same_graph``, so
-      that a sequence that encodes its batches when it is iterated needs the memory of one. An iterable of the batches
-      of suites is iterated once to find the domains and then that often for each of them: a list is faster where the
-      batches fit in memory.
+    - ``batches``: one batch, or an iterable of batches of one schema, of any frameworks and on any devices. An iterator
+      is turned into a list; anything else is iterated once for level 1, once per step above it with classes to split
+      and once more for ``same_graph``, so that a sequence that encodes its batches when it is iterated needs the memory
+      of one. An iterable of the batches of suites is iterated once to find the domains and then that often for each of
+      them: a list is faster where the batches fit in memory.
     - ``labels``: one per item, batch after batch, compared for equality (NaN equals NaN): numbers or strings. For the
       batches of a suite a dict by domain: ``{d: labels[batch.rows[d]] for d in batch}`` with a label per row of a
       ``SuiteBatch``. With labels no level or variant follows the one that decides them all; the rounds of level 1 are
@@ -691,7 +693,10 @@ def hierarchy(batches: Any, labels: Any = None, *, k: int | None = None, variant
       their class and whose entities do not all differ at the step before count. With k=3, level 2 takes graphs of up
       to 512 entities, or of ``max_entities`` if that is more.
 
-    ``ignore``, ``neighbors``, ``threads`` and ``pool`` are those of ``refine``.
+    ``ignore``, ``neighbors``, ``threads`` and ``pool`` are those of ``refine``. The colours are computed where a batch
+    is and copied to the host, which counts the classes: the call waits for a device and cannot be part of a CUDA graph
+    capture or a compiled function (``ValueError``). A batch that overflowed its capacities or is invalid raises
+    ``ValueError``.
     """
     refuse_traced("hierarchy")
     k = _level(k)

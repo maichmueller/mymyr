@@ -40,7 +40,8 @@ The encoder is used by the other modules as well:
   [encoders, schemas and batches](datasets.md#encoders-schemas-and-batches).
 - [State spaces and search frontiers](search.md#encoding-the-states-of-a-search) as encoder input, and horizons built
   from a state space's arrays.
-- [The Weisfeiler-Leman hierarchy](wl.md) of the graphs of any encoder: what a network can tell apart in them.
+- [The Weisfeiler-Leman hierarchy](wl.md) of the graphs of any encoder: what a network can tell apart in them, for the
+  [batches of NumPy, torch and JAX](wl.md#tensors-and-devices).
 
 ## Encoders and options
 

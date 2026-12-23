@@ -5,6 +5,7 @@ arrays, exact or with room for more, where the entries past the batch hold anyth
 its colours with those of the batch in host memory."""
 
 import random
+import textwrap
 from typing import Any, NamedTuple
 
 import numpy as np
@@ -41,13 +42,14 @@ class Except(NamedTuple):
     cell = "yes"
 
 
-ON_THE_HOST = No("How many steps, classes or pairs there are depends on the colours, and the result is of the host. "
+ON_THE_HOST = No("How many steps, classes or pairs there are depends on the colours, and the result is on the host. "
                  "Take `refine` or `stable` there, and make this call on their colours or on the batch outside.",
                  "^mymyr: wl: {call} counts classes on the host, .* so it cannot be part of ")
 NOT_IN_JAX = {
     "actions": No("The encoder in JAX has no operands for the rows of an expansion.",
                   "the JAX FFI does not encode action rows"),
-    "horizons": No("The encoder in JAX has no operands for the nodes and edges of a horizon; a transition is one.",
+    "horizons": No("The encoder in JAX has no operands for the nodes and edges of a horizon or the actions of a "
+                   "transition.",
                    "the JAX FFI does not encode (horizons|action rows)"),
     "numeric": No("The encoder in JAX has no array for the values.", "the JAX FFI has no numeric output buffer"),
     "simple": No("The encoder in JAX has no arrays for the nodes and edges.", "the JAX FFI does not encode Simple"),
@@ -95,7 +97,10 @@ def table(first, columns, data):
     lines = [f"| {' | '.join((first, *columns))} |", "|---" * (1 + len(columns)) + "|"]
     for name, cells in data.items():
         lines.append(f"| {' | '.join((name, *(cell(cells.get(column)) for column in columns)))} |")
-    return "\n".join((*lines, "", *(f"- ({'abcdefgh'[i]}) {why}" for i, why in enumerate(notes))))
+    lines.append("")
+    for letter, why in zip("abcdefgh", notes, strict=False):
+        lines += textwrap.wrap(f"- ({letter}) {why}", 120, subsequent_indent="  ", break_on_hyphens=False)
+    return "\n".join(lines)
 
 
 # ------------------------------------------------------------------------------------------------ kinds of batches
