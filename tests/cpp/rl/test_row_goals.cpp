@@ -16,6 +16,7 @@
 #include "mymyr/frontend/domain.hpp"
 #include "mymyr/heuristics/heuristic.hpp"
 #include "mymyr/rl/env.hpp"
+#include "mymyr/rl/row_goal_arrays.hpp"
 #include "mymyr/rl/row_goals.hpp"
 #include "mymyr/rl/row_status.hpp"
 #include "mymyr/rl/task_arrays.hpp"
@@ -24,6 +25,7 @@
 #include "mymyr/successor/successors.hpp"
 #include "mymyr/task/task.hpp"
 #include "mymyr/task/workspace.hpp"
+#include "row_goal_cases.hpp"
 
 #include <gtest/gtest.h>
 
@@ -34,97 +36,10 @@
 #include <vector>
 
 using namespace mymyr;
+using namespace mymyr::test::goals;
 
 namespace
 {
-// Things are switched on and off; switching on raises a level. (never ?x) is a fluent that no reachable state has,
-// (fixed ?x) is static, (limit ?x) a static function, and (ready ?x) and (dead ?x) are derived.
-constexpr const char* k_domain = R"((define (domain parts)
- (:requirements :strips :typing :negative-preconditions :derived-predicates :numeric-fluents)
- (:types thing)
- (:predicates (on ?x - thing) (fixed ?x - thing) (never ?x - thing) (ready ?x - thing) (dead ?x - thing))
- (:functions (level ?x - thing) (limit ?x - thing))
- (:derived (ready ?x - thing) (and (on ?x) (fixed ?x)))
- (:derived (dead ?x - thing) (never ?x))
- (:action switch-on :parameters (?x - thing) :precondition (not (on ?x)) :effect (and (on ?x) (increase (level ?x) 1)))
- (:action switch-off :parameters (?x - thing) :precondition (on ?x) :effect (not (on ?x)))
- (:action spread :parameters (?x ?y - thing) :precondition (never ?x) :effect (never ?y))))";
-
-std::string problem(const std::string& goal)
-{
-    return "(define (problem p) (:domain parts) (:objects a b c - thing)\n"
-           " (:init (on c) (fixed a) (fixed c) (= (level a) 0) (= (level b) 0) (= (level c) 0)\n"
-           "  (= (limit a) 2) (= (limit b) 1) (= (limit c) 0))\n (:goal " + goal + "))";
-}
-
-/// The task of a goal, with the slots of the reachable atoms alone (Atoms::Auto gives so small a task a slot per atom).
-std::shared_ptr<const Task> make(const std::string& goal, TaskOptions::Atoms atoms = TaskOptions::Atoms::Reachable)
-{
-    static const auto domain = frontend::Domain::from_string(k_domain, "parts.pddl");
-    return Task::create(*domain->instantiate_string(problem(goal), "p.pddl"), {.atoms = atoms});
-}
-
-/// A state by name: the atoms that are on and the levels.
-struct Named
-{
-    bool on[3] = {false, false, true};
-    f64 level[3] = {0, 0, 0};
-};
-
-Named read(const Task& t, StateView s)
-{
-    Named n{{false, false, false}, {0, 0, 0}};
-    const formalism::TaskData& d = t.data();
-    for (const test::Atom& a : test::atoms_of(t, s))
-        if (d.str(d.predicates[a[0]].name) == "on")
-            n.on[d.str(d.objects[a[1]].name)[0] - 'a'] = true;
-    for (u32 i = 0; i < t.numeric_slots(); ++i)
-        for (u32 k = 0; k < 3; ++k)
-            if (t.numeric_name(i) == "(level " + std::string(1, static_cast<char>('a' + k)) + ")")
-                n.level[k] = t.numeric_value(s, i);
-    return n;
-}
-
-struct GoalCase
-{
-    std::string goal;
-    std::function<u32(const Named&)> open;  // the parts that do not hold, by definition
-    std::string undecided;                  // GoalMasks::undecided
-};
-
-const std::vector<GoalCase>& cases()
-{
-    static const std::string derived = "derived literals", numeric = "numeric constraints",
-                             fixed = "a statically false part",
-                             unreachable = "a positive literal over an atom that no reachable state has";
-    static const std::vector<GoalCase> all = {
-        {"(and)", [](const Named&) { return 0; }, ""},
-        {"(and (on a) (on b) (not (on c)))", [](const Named& s) { return !s.on[0] + !s.on[1] + s.on[2]; }, ""},
-        {"(and (on a) (on a) (not (on c)) (not (on c)) (on a))", [](const Named& s) { return !s.on[0] + s.on[2]; }, ""},
-        {"(and (fixed a) (not (fixed b)) (on b))", [](const Named& s) { return !s.on[1]; }, ""},
-        {"(and (not (never a)) (on b))", [](const Named& s) { return !s.on[1]; }, ""},
-        {"(and (ready a) (ready a) (not (ready c)) (not (ready b)) (on b))",
-         [](const Named& s) { return !s.on[0] + s.on[2] + !s.on[1]; }, derived},
-        {"(and (ready b) (dead a) (on a))", [](const Named& s) { return 2u + !s.on[0]; }, unreachable},
-        {"(and (on a) (>= (level a) 2) (<= (level c) (level b)) (= (level b) 1))",
-         [](const Named& s) { return !s.on[0] + (s.level[0] < 2) + (s.level[2] > s.level[1]) + (s.level[1] != 1); },
-         numeric},
-        {"(and (>= (level a) (limit a)) (on c))", [](const Named& s) { return (s.level[0] < 2) + !s.on[2]; }, numeric},
-        {"(and (ready c) (not (on b)) (> (level c) 0))",
-         [](const Named& s) { return !s.on[2] + s.on[1] + !(s.level[2] > 0); }, derived},
-        {"(and (> (limit a) (limit b)) (on a))", [](const Named& s) { return !s.on[0]; }, ""},
-        {"(and (< (limit a) (limit b)) (on a))", [](const Named& s) { return 1u + !s.on[0]; }, fixed},
-        {"(and (< (limit a) (limit b)) (fixed b) (on a) (not (on c)))",
-         [](const Named& s) { return 1u + !s.on[0] + s.on[2]; }, fixed},
-        {"(and (never a) (on b))", [](const Named& s) { return 1u + !s.on[1]; }, unreachable},
-        {"(and (never a) (never b) (not (on b)))", [](const Named& s) { return 2u + s.on[1]; }, unreachable},
-        {"(and (fixed b) (on a) (not (on c)))", [](const Named& s) { return 1u + !s.on[0] + s.on[2]; }, fixed},
-        {"(and (fixed b) (not (fixed a)) (on a))", [](const Named& s) { return 1u + !s.on[0]; }, fixed},
-        {"(and (on a) (not (on a)))", [](const Named& s) { return 1u + !s.on[0] + s.on[0]; }, fixed},
-    };
-    return all;
-}
-
 std::unique_ptr<heuristics::Heuristic> heuristic(const Task& t, heuristics::Kind kind,
                                                  heuristics::Evaluation evaluation = heuristics::Evaluation::Auto)
 {
@@ -132,23 +47,6 @@ std::unique_ptr<heuristics::Heuristic> heuristic(const Task& t, heuristics::Kind
     o.kind = kind;
     o.evaluation = evaluation;
     return heuristics::make_heuristic(t, o);
-}
-
-/// Calls f on the states of a seeded walk (no longer than `steps`) from the initial state.
-void walk(const Task& t, u64 seed, u32 steps, const std::function<void(StateView)>& f)
-{
-    const WorkspaceLease ws = t.workspace();
-    State s = t.initial_state();
-    f(s.view());
-    SplitMix64 rng(seed);
-    for (u32 i = 0; i < steps; ++i)
-    {
-        const std::vector<Action> actions = ws->successors().applicable_actions(s.view());
-        if (actions.empty())
-            return;
-        s = ws->successors().apply(s.view(), actions[rng.bounded(actions.size())].label());
-        f(s.view());
-    }
 }
 }  // namespace
 
@@ -159,7 +57,7 @@ TEST(RowGoals, TheGoalCountIsTheNumberOfOpenParts)
         for (const GoalCase& c : cases())
         {
             SCOPED_TRACE(c.goal);
-            const auto t = make(c.goal, atoms);
+            const auto t = make(c.goal, {.atoms = atoms});
             const WorkspaceLease ws = t->workspace(), other = t->workspace();
             Successors& succ = ws->successors();
             const auto h = heuristic(*t, heuristics::Kind::GoalCount);
@@ -190,7 +88,7 @@ TEST(RowGoals, TheGoalCountIsTheNumberOfOpenParts)
             EXPECT_TRUE(seen.size() > 1 || c.goal == "(and)" || c.goal == "(and (on a) (not (on a)))");
         }
     // with a slot per atom, masks decide a goal over an atom that no reachable state has
-    EXPECT_EQ(rl::goal_masks(*make("(and (never a) (on b))", Atoms::Dense)).undecided, "");
+    EXPECT_EQ(rl::goal_masks(*make("(and (never a) (on b))", {.atoms = Atoms::Dense})).undecided, "");
 }
 
 TEST(RowGoals, TheGoalCountOfTheSuite)
@@ -341,51 +239,6 @@ TEST(RowGoals, ForeignSlotsAreTheBitsPastTheLastSlotInItsWord)
 
 namespace
 {
-/// Rows of random instances of one table over every goal, with their goal counts by definition.
-struct Rows
-{
-    rl::TaskSuitePtr suite;
-    std::vector<u64> words;
-    std::vector<i32> ids, open;
-
-    Rows()
-    {
-        std::vector<TaskPtr> tasks;
-        std::vector<std::vector<std::pair<std::vector<u64>, i32>>> states;
-        for (const GoalCase& c : cases())
-            tasks.push_back(make(c.goal));
-        suite = rl::TaskSuite::of(rl::TaskTable::create(tasks));
-        const u32 W = suite->words(), NN = suite->numeric_words();
-        for (usize g = 0; g < tasks.size(); ++g)
-        {
-            auto& of = states.emplace_back();
-            walk(*tasks[g], g, 60,
-                 [&](StateView s)
-                 {
-                     std::vector<u64> row(W + NN);
-                     std::copy_n(s.w, s.nw, row.begin());
-                     std::copy_n(s.num, s.nnum, row.begin() + W);
-                     of.emplace_back(std::move(row), static_cast<i32>(cases()[g].open(read(*tasks[g], s))));
-                 });
-        }
-        SplitMix64 rng(1);
-        for (u32 i = 0; i < 3000; ++i)
-        {
-            const usize g = rng.bounded(tasks.size());
-            const auto& [row, count] = states[g][rng.bounded(states[g].size())];
-            words.insert(words.end(), row.begin(), row.end());
-            ids.push_back(static_cast<i32>(g));
-            open.push_back(count);
-        }
-    }
-    [[nodiscard]] u64 size() const { return ids.size(); }
-    [[nodiscard]] rl::StateBatchView view() const
-    {
-        const u32 W = suite->words(), NN = suite->numeric_words();
-        return {words.data(), size(), W, W + NN, NN};
-    }
-};
-
 struct Got
 {
     std::vector<u8> holds, status;
@@ -393,7 +246,67 @@ struct Got
     explicit Got(u64 rows) : holds(rows, 7), status(rows, 7), count(rows, 7) {}
     [[nodiscard]] rl::RowGoalOutputs out() { return {holds.data(), count.data(), status.data()}; }
 };
+
+/// The parts of the goal of each row that do not hold, from the arrays that a device tests rows with.
+void expect_the_arrays_count(const rl::TaskSuite& suite, rl::StateBatchView in, const std::vector<i32>& ids,
+                             const std::vector<i32>& want)
+{
+    const rl::RowGoalArrays arrays(suite);
+    const rl::dev::RowGoalView v = arrays.view();
+    ASSERT_EQ(v.count, suite.size());
+    for (u64 i = 0; i < in.rows; ++i)
+    {
+        const auto g = static_cast<u32>(ids[i]);
+        const Task& task = *suite.task(g);
+        std::vector<u64> derived;  // of a goal without derived literals: none, which nothing reads
+        const WorkspaceLease ws = task.workspace();
+        if (arrays.uses_derived(g))
+        {
+            ws->successors().prepare({in.row(i), task.words(), in.row(i) + in.words, task.numeric_words()});
+            const detail::Engine& e = ws->successors().engine();
+            derived.assign(e.derived(), e.derived() + e.derived_words());
+        }
+        ASSERT_EQ(rl::row_status(in.row(i), in.words, v.instances[g].words, v.instances[g].slots, nullptr, nullptr, 0), 0);
+        ASSERT_EQ(rl::dev::open_parts<false>(v, g, in.row(i), in.words, derived.data()), want[i]) << "row " << i;
+        ASSERT_EQ(rl::dev::open_parts<true>(v, g, in.row(i), in.words, derived.data()) == 0, want[i] == 0) << "row " << i;
+    }
+}
 }  // namespace
+
+TEST(RowGoals, TheArraysOfTheGoalsCountTheirOpenParts)
+{
+    const Rows b;
+    expect_the_arrays_count(*b.suite, b.view(), b.ids, b.open);
+
+    // rows wider than the states, with numeric values in both storages and both arithmetics
+    const std::string goal = "(and (>= (level a) 1) (< (/ 1 (level b)) (level c)) (ready c) (not (on b)))";
+    using Storage = TaskOptions::NumericStorageMode;
+    for (const Storage storage : {Storage::F64, Storage::I32})
+        for (const bool tolerant : {false, true})
+        {
+            const TaskOptions o{.atoms = TaskOptions::Atoms::Reachable, .numeric_storage = storage,
+                                .numeric_tolerant = tolerant};
+            const auto t = make(goal, o);
+            const auto suite = rl::TaskSuite::of(rl::TaskTable::create({make("(on a)", o), t}));
+            const u32 W = suite->words() + 1, NN = suite->numeric_words();  // wider than the states
+            std::vector<u64> rows;
+            std::vector<i32> ids, want;
+            const WorkspaceLease ws = t->workspace();
+            walk(*t, 5, 200,
+                 [&](StateView s)
+                 {
+                     std::vector<u64> row(W + NN, ~u64{0});  // nothing reads the padding
+                     std::fill_n(row.begin(), t->words(), u64{0});
+                     std::copy_n(s.w, s.nw, row.begin());
+                     std::copy_n(s.num, s.nnum, row.begin() + W);
+                     rows.insert(rows.end(), row.begin(), row.end());
+                     ids.push_back(1);
+                     want.push_back(static_cast<i32>(ws->successors().unsatisfied_goals(s)));
+                 });
+            EXPECT_GT(std::set<i32>(want.begin(), want.end()).size(), 2u);
+            expect_the_arrays_count(*suite, {rows.data(), ids.size(), W, W + NN, NN}, ids, want);
+        }
+}
 
 TEST(RowGoals, RowsHaveTheGoalsOfTheirInstances)
 {

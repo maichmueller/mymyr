@@ -104,17 +104,20 @@ struct AxiomClosure
     u32 words = 0;
 
     /// The instances g in [0, n): `device_view(g)` (device pointers) and `host_view(g)` (host pointers) of the arrays of
-    /// task `task(g)`. Uploads on stream s.
+    /// task `task(g)`. Uploads on stream s. An instance with `needed(g)` false (null: none) has no arrays: run() leaves
+    /// its rows as they are.
     [[nodiscard]] static AxiomClosure create(const ContextPtr& ctx, u32 n,
                                              const std::function<rl::dev::TaskView(u32)>& device_view,
                                              const std::function<rl::dev::TaskView(u32)>& host_view,
-                                             const std::function<const Task&(u32)>& task, cudaStream_t s);
+                                             const std::function<const Task&(u32)>& task, cudaStream_t s,
+                                             const std::function<bool(u32)>& needed = nullptr);
     /// Rows [0, n) of `states` (rows `stride` words apart, `row_words` atom words; task ids `ids`, null: instance 0)
     /// closed under their instances' axioms: their derived words into derived [n, derived_stride] (0: `words`; at
     /// least `words`, the rest of a row zero), their matcher views (fluent and derived atoms; the instance's view words
-    /// of each row) into views (rows `view_words` apart). Rows with a task id outside the instances, and rows at or past
-    /// *live (device; null: none), are left as they are. `invalid` (one device word) is the evaluator's flag for
-    /// instances it refuses (never set here). Stream-ordered on s, no synchronization: capturable.
+    /// of each row) into views (rows `view_words` apart). Rows with a task id outside the instances, rows of instances
+    /// that are not needed, and rows at or past *live (device; null: none), are left as they are. `invalid` (one device
+    /// word) is the evaluator's flag for instances it refuses (never set here). Stream-ordered on s, no
+    /// synchronization: capturable.
     void run(const u64* states, u64 stride, u32 row_words, u64 n, const i32* ids, u64* views, u64 view_words,
              u64* derived, u32* invalid, cudaStream_t s, u32 derived_stride = 0, const u64* live = nullptr) const;
 };

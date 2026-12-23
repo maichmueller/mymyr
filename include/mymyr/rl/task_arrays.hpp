@@ -236,8 +236,10 @@ struct GoalMasks
 {
     std::vector<u64> pos, neg;              // fluent goal literals as state words (trimmed to the assigned width)
     std::vector<u32> derived_pos, derived_neg;  // derived goal literals, as derived slots
-    // the goal is statically false (plan::Goal::unsatisfiable), or asks for an atom that no reachable state has
-    bool unsatisfiable = false;
+    // the parts of the goal that hold in no reachable state: its positive literals over atoms without a slot, and one
+    // part for a goal that is statically false (plan::Goal::unsatisfiable)
+    u32 open = 0;
+    bool unsatisfiable = false;  // open > 0
     // why a mask test of (pos, neg) does not decide the goal: "derived literals", "numeric constraints", "a statically
     // false part" or "a positive literal over an atom that no reachable state has"; empty: it does
     std::string undecided;

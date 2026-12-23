@@ -211,6 +211,12 @@ if(TARGET mymyr_cuda)
         target_compile_definitions(mymyr_device_masks_tests PRIVATE MYMYR_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
         gtest_discover_tests(mymyr_device_masks_tests DISCOVERY_TIMEOUT 60
             PROPERTIES TIMEOUT 1800 LABELS cuda ENVIRONMENT "CUDA_VISIBLE_DEVICES=0")
+        # the goals of state rows on the device against rl::row_goals
+        add_executable(mymyr_device_row_goals_tests ${PROJECT_SOURCE_DIR}/tests/cuda/test_device_row_goals.cpp)
+        target_link_libraries(mymyr_device_row_goals_tests PRIVATE mymyr::cuda mymyr::frontend mymyr_warnings GTest::gtest_main)
+        target_compile_definitions(mymyr_device_row_goals_tests PRIVATE MYMYR_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+        gtest_discover_tests(mymyr_device_row_goals_tests DISCOVERY_TIMEOUT 60
+            PROPERTIES TIMEOUT 1800 LABELS cuda ENVIRONMENT "CUDA_VISIBLE_DEVICES=0")
         # the derived words of the device expand against rl::expand
         add_executable(mymyr_device_derived_tests ${PROJECT_SOURCE_DIR}/tests/cuda/test_device_derived.cpp)
         target_link_libraries(mymyr_device_derived_tests PRIVATE mymyr::cuda mymyr::encoding mymyr::frontend mymyr_warnings GTest::gtest_main)

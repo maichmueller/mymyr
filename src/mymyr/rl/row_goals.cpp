@@ -1,12 +1,12 @@
 #include "mymyr/rl/row_goals.hpp"
 
+#include "mymyr/rl/row_goals_view.hpp"
 #include "mymyr/rl/task_suite.hpp"
 #include "mymyr/successor/successors.hpp"
 #include "mymyr/task/workspace.hpp"
 
 #include <algorithm>
 #include <atomic>
-#include <bit>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -179,23 +179,6 @@ private:
     std::vector<Instance> m_instances;  // of a batch with a row for each: all of them
 };
 
-/// The literals of a goal given as masks that do not hold in a state of `words` words; with Stop, any positive number
-/// for a goal that does not hold.
-template<bool Stop>
-i32 open_literals(const u64* s, u32 words, const u64* pos, const u64* neg, u32 goal_words)
-{
-    i32 n = 0;
-    for (u32 w = 0; w < goal_words; ++w)
-    {
-        const u64 x = w < words ? s[w] : 0;
-        const u64 open = (pos[w] & ~x) | (neg[w] & x);
-        if (Stop && open)
-            return 1;
-        n += std::popcount(open);
-    }
-    return n;
-}
-
 /// The goals of the rows of a batch, for one thread. It holds the workspace of the last instance whose goal needs one
 /// (derived literals, numeric constraints), which its next rows share.
 class RowGoals
@@ -211,9 +194,9 @@ public:
         const StateBatchView& in = m_batch.in;
         const u64* row = in.row(i);
         if (m_batch.goals)
-            return open_literals<Stop>(row, in.words, m_batch.pos(i), m_batch.neg(i), m_batch.goals->pos.words);
+            return dev::open_literals<Stop>(row, in.words, m_batch.pos(i), m_batch.neg(i), m_batch.goals->pos.words);
         if (at.pos)
-            return open_literals<Stop>(row, at.words, at.pos, at.neg, at.words);
+            return dev::open_literals<Stop>(row, at.words, at.pos, at.neg, at.words);
         if (at.id != m_instance)
         {
             m_ws = at.task->workspace();
