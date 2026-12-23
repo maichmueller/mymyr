@@ -26,6 +26,7 @@ from wl_support import (
     COMPILED,
     FRAMEWORKS,
     KINDS,
+    ON_THE_HOST,
     PLACES,
     SIMPLE_ON_DEVICES,
     Except,
@@ -286,7 +287,8 @@ def test_numbers_of_every_kind(kind, kinds, place):
     values.view(bits)[::15] = 0x7F800123 if dtype == np.float32 else 0x7FF0000000000123  # another NaN
     host = encoding.FlatBatch.from_arrays(host.schema, {**arrays, "numeric_values": values})
     given = [place.of(encoder, host), *([] if place.framework == "NumPy" else [place.of(encoder, host, spare=3)])]
-    want = [(call, call(host)) for call in (partial(wl.refine, rounds=2), wl.stable, partial(wl.stable, neighbors="set"))]
+    calls = partial(wl.refine, rounds=2), wl.stable, partial(wl.stable, neighbors="set")
+    want = [(call, call(host)) for call in calls]
     flush = contextlib.nullcontext()
     if place.name == "torch, CPU":
         import torch
@@ -600,6 +602,73 @@ def test_what_a_hierarchy_refuses(kinds, place):
         wl.hierarchy(good, of="target")
     with pytest.raises(ValueError, match="^mymyr: wl: ignore leaves out .* that of='e' asks for"):
         wl.hierarchy(good, of="e", ignore=("e",))
+
+
+class Batches:
+    """An iterable of batches that is no list."""
+
+    def __init__(self, *batches):
+        self.batches = batches
+
+    def __iter__(self):
+        return iter(self.batches)
+
+
+def test_an_error_names_the_batch(few, place):
+    """Also that of a batch that cannot be read where the call is, alone, in a list and in any other iterable."""
+    if place.framework == "NumPy":
+        pytest.skip("the errors of host batches are in test_wl_hierarchy.py")
+    encoder, host = few
+    good = place.of(encoder, host)
+    refused = re.escape(ON_THE_HOST.error.format(call="hierarchy").removeprefix("^mymyr: wl: ").partition(",")[0])
+
+    def refusals(batch, message, error=ValueError):
+        for batches, which in ((batch, ""), ([batch], "batch 0: "), ([host, batch], "batch 1: "),
+                               ((host, host, batch), "batch 2: "), (Batches(host, batch), "batch 1: ")):
+            with pytest.raises(error, match=f"^mymyr: wl: {which}{message}" if which else f"^mymyr: (wl: )?{message}"):
+                wl.hierarchy(batches)
+
+    refusals(place.of(encoder, host, spare=1, overflow=1), "the batch overflowed its capacities")
+    if place.framework == "JAX":
+        import jax
+
+        jax.jit(lambda batch: refusals(batch, refused))(good)
+        # the colours of a batch that a traced function closes over are of the trace, too
+        jax.jit(lambda x: (refusals(good, refused), refusals(jax.device_get(good), refused), x)[-1])(0)
+        return
+    import torch
+
+    traced = place.of(encoder, host)
+    traced._arrays["relation_args"] = torch._to_functional_tensor(traced._arrays["relation_args"])
+    refusals(traced, "'relation_args' must be an array in memory", TypeError)
+    if place.platform == "CUDA":
+        with cuda_graph(torch.cuda.CUDAGraph()):
+            good.entity_offsets + 1  # torch warns of a graph without kernels
+            refusals(good, refused)
+
+
+@pytest.mark.parametrize("kind", ["graphs", "implicit entities", "actions", "collections in the relation layout"])
+def test_a_jax_batch_that_was_copied_to_numpy(kind, kinds, place):
+    """The arrays of a batch that jax.device_get copied are NumPy's: it has the same colours, made on JAX's default
+    device."""
+    if place.framework != "JAX":
+        pytest.skip("a batch of JAX")
+    import jax
+
+    encoder, host, _ = kinds(kind)
+    for room in ({}, {"spare": 5}, {"spare": 0, "live": False}):
+        batch = place.of(encoder, host, **room)
+        with jax.default_device(place.device):
+            copied = jax.device_get(batch)
+            assert type(copied) is type(batch) and type(copied._arrays["num_objects"]) is np.ndarray
+            for of in items_of(host):
+                labels = np.arange(len(wl.hierarchy(host, of=of).classes())) % 3
+                want = wl.hierarchy(host, labels, of=of)
+                assert_same_hierarchy(want, wl.hierarchy(copied, labels, of=of))
+                assert_same_hierarchy(want, wl.hierarchy(Batches(copied), labels, of=of))
+                assert kind != "graphs" or want.steps[-1].k == 2
+            for call in (lambda b: wl.refine(b, 2, 2), lambda b: wl.stable(b, 2)):
+                assert_same_colors(place, host, copied, call)
 
 
 def test_only_the_batches_of_compared_pairs_are_copied(kinds, place, monkeypatch):

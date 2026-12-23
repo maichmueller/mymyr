@@ -23,7 +23,7 @@ from mymyr.encoding._wl_call import Call, Rule
 from mymyr.rl.jax import _ffi
 from mymyr.rl.jax._expand import live_count
 
-__all__ = ["colors", "read", "refine", "require_one", "stable"]
+__all__ = ["colors", "place", "read", "refine", "require_one", "stable"]
 
 _handle = _wl_call.Handles(lambda rule: _core.register_rule(rule.native))
 
@@ -127,6 +127,14 @@ def stable(batch: Any, k: Any, variant: Any, ignore: Iterable[str], neighbors: A
 # ------------------------------------------------------------------------------------------------ for hierarchies
 
 
+@_where_it_is
+def place(batch: Any) -> Any:
+    """An array without elements that is where the colours of the batch are computed. Of a batch of NumPy arrays
+    (``jax.device_get``) that is JAX's default device, and in a function that ``jax.jit`` traces it is an array of the
+    trace, also for a batch that the function closes over."""
+    return jnp.zeros((0,), jnp.uint32)
+
+
 def read(what: str, arrays: dict[str, Any], extents: dict[str, int]) -> dict[str, np.ndarray]:
     """The entries in use of arrays of a batch, on the host, for a hierarchy; ``what`` they are there."""
     host_wait(_wl_call.HIERARCHY, what, *arrays.values())
@@ -142,7 +150,8 @@ def colors(batch: Any, rule: Rule, call: Call, kind: str, node: Optional[np.ndar
     if graphs is not None:
         mask = np.zeros(len(batch._arrays["num_objects"]), np.uint8)
         mask[: len(graphs)] = graphs
-        asked = jax.device_put(mask, batch._arrays["num_objects"].sharding)
+        # (the arrays of a batch that jax.device_get copied are NumPy's: None is JAX's default device, as for them)
+        asked = jax.device_put(mask, getattr(batch._arrays["num_objects"], "sharding", None))
     out = _run(rule, call, batch, kind == "entity", kind == "tuple", threads, asked)
     host_wait(_wl_call.HIERARCHY, "the colours of the items", out[0])
     own = None if node is None else _words(np.asarray(out[1 if kind == "entity" else 2])[..., node, :])

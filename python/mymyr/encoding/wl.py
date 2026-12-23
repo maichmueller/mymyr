@@ -29,7 +29,7 @@ from __future__ import annotations
 import itertools
 import operator
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeAlias
 
@@ -45,6 +45,7 @@ from mymyr.encoding._wl_source import (
     HostSource,
     calls_of,
     host_batch,
+    place_of,
     read_arrays,
     refuse_traced,
     source_of,
@@ -580,6 +581,18 @@ def _is_one(batches: Any) -> bool:
     return _domains(batches) is not None or not isinstance(batches, Iterable)
 
 
+@contextmanager
+def _naming(batch: int | None) -> Iterator[None]:
+    """Errors about one of several batches name it: its number, None for one batch alone."""
+    try:
+        yield
+    except (TypeError, ValueError) as error:
+        if batch is None or not str(error).startswith("mymyr: "):
+            raise
+        said = str(error).removeprefix("mymyr: ").removeprefix("wl: ")
+        raise type(error)(f"mymyr: wl: batch {batch}: {said}") from None
+
+
 class _Batches:
     """The batches of a call, for a pass over level 1 and one per step above it: what the first pass finds holds for the
     later ones."""
@@ -638,15 +651,9 @@ class _Batches:
         return _bad("the batches are not those of the first pass over them: they are read once per level and variant, "
                     "so the iterable must give the same batches each time")
 
-    @contextmanager
-    def within(self, i: int) -> Iterator[None]:
-        """Errors about one of several batches name it."""
-        try:
-            yield
-        except (TypeError, ValueError) as error:
-            if self.single or not str(error).startswith("mymyr: wl: "):
-                raise
-            raise type(error)(f"mymyr: wl: batch {i}: {str(error).removeprefix('mymyr: wl: ')}") from None
+    def within(self, i: int) -> AbstractContextManager[None]:
+        """The calls for a batch, whose errors name it."""
+        return _naming(None if self.single else i)
 
 
 class _DomainOf:
@@ -742,10 +749,16 @@ def hierarchy(batches: Any, labels: Any = None, *, k: int | None = None, variant
                "max_entities": _max_entities(max_entities, k), "threads": threads, "pool": pool}
     if isinstance(batches, Iterator):
         batches = list(batches)
-    # one wait for the batches that are there; those that an iterable makes are announced as they are read
-    held = [batches] if _is_one(batches) else batches if isinstance(batches, (list, tuple)) else ()
-    given = [array for batch in held for part in _parts(batch) for array in read_arrays("hierarchy", part)]
-    given += labels.values() if isinstance(labels, Mapping) else [labels]
+    single = _is_one(batches)
+    if not single and not isinstance(batches, (list, tuple)):
+        # the iterable makes its batches in code of its own, whose waits are not those of this call: what this one reads
+        # is announced as it is read
+        return _hierarchies(batches, labels, of, pool, options)
+    given = [*labels.values()] if isinstance(labels, Mapping) else [labels]
+    for i, batch in enumerate([batches] if single else batches):
+        with _naming(None if single else i):
+            for part in _parts(batch):
+                given += [*read_arrays("hierarchy", part), place_of(part)]
     with read_scope(HIERARCHY, "the colours of the items", *given):
         return _hierarchies(batches, labels, of, pool, options)
 

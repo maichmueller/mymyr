@@ -18,7 +18,8 @@ from mymyr.encoding import _wl_call
 from mymyr.encoding._device import DeviceFlatBatch
 from mymyr.rl._ops import require_memory
 
-__all__ = ["ArraySource", "Colors", "HostSource", "calls_of", "host_batch", "read_arrays", "refuse_traced", "source_of"]
+__all__ = ["ArraySource", "Colors", "HostSource", "calls_of", "host_batch", "place_of", "read_arrays", "refuse_traced",
+           "source_of"]
 
 _ARRAYS = {"torch": "tensors", "jax": "JAX arrays"}
 
@@ -86,13 +87,23 @@ def refuse_traced(call: str, *arrays: Any) -> None:
                    f"part of {where}: take refine or stable there, and call {call} outside")
 
 
+def place_of(batch: Any) -> Any:
+    """For a batch of JAX arrays an empty array where its colours are computed, which the arrays of the batch do not
+    always say (``_wl_jax.place``); None for any other batch."""
+    if _framework(batch) != "jax":
+        return None
+    from mymyr.encoding import _wl_jax
+
+    return _wl_jax.place(batch)
+
+
 def read_arrays(call: str, batch: Any) -> list[Any]:
     """The arrays of a batch of a framework (none of any other one), for a call that reads them on the host: refused
     where it cannot."""
     if _framework(batch) is None:
         return []
     held = {**batch._arrays, "device_graphs": batch.device_graphs, "device_sizes": batch.device_sizes}
-    refuse_traced(call, *held.values())
+    refuse_traced(call, *held.values(), place_of(batch))
     for name, array in held.items():
         require_memory(array, name)
     return list(held.values())

@@ -352,7 +352,8 @@ It [waits](cuda.md#host-waits) for the device in two cases:
   than `max_entities` entities as on the host. It does not wait if the whole batch has no more entities than that.
 
 `hierarchy` waits for the colours of every step, and `conflicts` for the arrays it is given. The guard of the waits
-reports either as one wait. For an iterable that makes its batches on the way it reports those of each batch.
+reports either as one wait. An iterable that is no list or tuple makes its batches in code of its own: the guard then
+reports the waits of that code, those for each batch and the one for labels on a device by themselves.
 
 **Capacities.** A batch with [capacities](encoding.md#capacities-and-buffer-reuse) gives results of its fixed shapes,
 `G` the row capacity, `E` the capacity of the entities and `T` the bound on the tuples that `encoding.tuple_relation`
@@ -411,7 +412,7 @@ constants of the compiled function here too, and `index_dtype="int64"` needs `ja
 batches are coloured one after another, with scratch for one. For a batch that `lax.scan` or `jax.vmap` stacked, map
 `refine` or `stable` over it, and give `hierarchy` the list of its batches, `[jax.tree_util.tree_map(lambda x: x[i],
 batch) for i in range(n)]`. On CUDA the calls take their memory from XLA and enqueue kernels alone, so XLA may trace
-them into its command buffers.
+them into its command buffers. A batch that `jax.device_get` copied to NumPy arrays is coloured on JAX's default device.
 
 A call outside of `jax.jit` is compiled at its first batch, once for the shapes of the arrays, the schema and the
 options, and so is every step of a `hierarchy`. Batches with one set of capacities share all of that, where exact ones

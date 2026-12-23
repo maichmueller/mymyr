@@ -376,6 +376,14 @@ def jax_batch(c):
     return ej.encode(encoder(c), c.jax(c.host), c.jax(c.ids), capacities=dict(CAPS, graphs=4))
 
 
+def numpy_jax_batch(c):
+    """The batch of the rows that JAX encoded, copied to NumPy arrays."""
+    batch = jax_batch(c)
+    import jax
+
+    return jax.device_get(batch)
+
+
 def cpu_jax_rows(c):
     """The rows as JAX halves committed to host memory, and an encoder of them."""
     c.jax(c.ids)
@@ -555,6 +563,7 @@ WAITING = {
     "encoding.wl.hierarchy / with capacities": (
         lambda c: encoder(c).encode(c.rows, c.ids, capacities=BATCH_CAPS), lambda c, b: wl.hierarchy([b])),
     "encoding.wl.hierarchy / JAX": (jax_batch, lambda c, b: wl.hierarchy(b)),
+    "encoding.wl.hierarchy / a JAX batch in NumPy": (numpy_jax_batch, lambda c, b: wl.hierarchy(b)),
     "encoding.wl.hierarchy / batches made on the way": (each_time, lambda c, b: wl.hierarchy(b)),
     "encoding.wl.hierarchy / labels": (
         lambda c: encoder(c).encode(c.host), lambda c, b: wl.hierarchy(b, c.ids)),
@@ -768,12 +777,12 @@ def test_a_call_that_reads_device_arrays_is_reported_once(case):
     from mymyr import cuda
 
     ids = default_jax(case.ids)
-    exact, bounded = e.encode(case.rows, case.ids), jax_batch(case)
+    exact, bounded, in_numpy = e.encode(case.rows, case.ids), jax_batch(case), numpy_jax_batch(case)
     suite = encoding.SuiteEncoder(case.suite).encode(case.suite_rows, case.suite_ids)
     calls = {
         "encoding.wl.hierarchy": (lambda: wl.hierarchy(exact, case.ids), lambda: wl.hierarchy([exact, bounded], k=3),
                                   lambda: wl.hierarchy(suite, {0: case.ids[:1], 1: case.ids[:1]}),
-                                  lambda: wl.hierarchy([suite, suite])),
+                                  lambda: wl.hierarchy([suite, suite]), lambda: wl.hierarchy(in_numpy)),
         "encoding.wl.conflicts": (lambda: wl.conflicts(wl.stable(exact).graph, case.ids),
                                   lambda: wl.conflicts(wl.stable(bounded).graph, ids)),
         "a host operation": (lambda: jax_expand(case, rows, ids, capacity=99),
@@ -792,6 +801,33 @@ def test_a_call_that_reads_device_arrays_is_reported_once(case):
                     call()
             assert [str(w.message).split(" waits for")[0] for w in caught] == [f"mymyr: {name}"], (name, k)
             assert caught[0].filename == __file__
+
+
+def test_an_iterable_of_batches_reports_its_own_waits(case):
+    """The waits of its code are reported under their names, whether the labels are on the device or not."""
+    import torch
+    from mymyr import cuda
+
+    e = encoder(case)
+
+    class Encoded:
+        passes = 0
+
+        def __iter__(self):
+            self.passes += 1
+            yield e.encode(case.rows, case.ids)
+
+    wl.hierarchy(Encoded(), k=1)
+    reported = []
+    for labels in (np.arange(4), torch.arange(4, device=case.device)):
+        batches = Encoded()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with cuda.sync_debug_mode("warn"):
+                wl.hierarchy(batches, labels, k=1)
+        reported.append([str(w.message).removeprefix("mymyr: ").split(" waits for")[0] for w in caught])
+        assert reported[-1].count("encode without capacities") == batches.passes
+    assert sorted(reported[1]) == sorted([*reported[0], "encoding.wl.hierarchy"])
 
 
 def test_modes_nest_and_end_with_their_block(case):
