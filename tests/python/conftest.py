@@ -129,6 +129,19 @@ def assert_same(batch, expected):
 
 
 @contextlib.contextmanager
+def no_garbage_collection():
+    """No collection runs in the block, which would destroy the device objects of earlier tests there: their waits would
+    be counted, and a CUDA graph that is destroyed during a capture invalidates it."""
+    collecting = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if collecting:
+            gc.enable()
+
+
+@contextlib.contextmanager
 def no_host_waits(when=True, *, first=False):
     """The calls in the block do not wait for a device: neither mymyr's (none is refused, none counted), nor torch's own
     (with torch loaded), nor JAX's reads of its arrays (with JAX loaded). Nothing is checked with ``when=False``.
@@ -139,22 +152,19 @@ def no_host_waits(when=True, *, first=False):
         return
     from mymyr import cuda
 
-    collecting = gc.isenabled()
-    gc.disable()  # a collection would destroy the device objects of earlier tests here, and count their waits
-    try:
+    with no_garbage_collection():
         before = cuda.sync_count()
         jax = sys.modules.get("jax")
         reads = contextlib.nullcontext() if jax is None else jax.transfer_guard_device_to_host("disallow")
         with cuda.sync_debug_mode("error", torch="torch" in sys.modules), reads:
             yield
         assert first or cuda.sync_count() == before, "a call has waited for the device"
-    finally:
-        if collecting:
-            gc.enable()
 
 
+@contextlib.contextmanager
 def cuda_graph(graph, **kwargs):
-    """``torch.cuda.graph(graph, **kwargs)`` in ``capture_error_mode="thread_local"``: the capture of a test.
+    """``torch.cuda.graph(graph, **kwargs)`` in ``capture_error_mode="thread_local"`` and with
+    :func:`no_garbage_collection`: the capture of a test.
 
     Under torch's default mode, "global", a CUDA call that is unsafe during a capture fails on every thread of the
     process and invalidates the capture. Once a test has used JAX on the GPU, JAX's runtime synchronizes its own streams
@@ -165,7 +175,8 @@ def cuda_graph(graph, **kwargs):
     (``jax_on_cpu``)."""
     import torch
 
-    return torch.cuda.graph(graph, capture_error_mode="thread_local", **kwargs)
+    with no_garbage_collection(), torch.cuda.graph(graph, capture_error_mode="thread_local", **kwargs):
+        yield
 
 
 class ThreadMeeting:
