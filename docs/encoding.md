@@ -2460,15 +2460,15 @@ assert np.array_equal(np.asarray(jax_batch.action_rows.schema)[found], host.acti
 
 - **Rows.** JAX has no 64-bit types by default, so rows are the u64 words of each state as `uint32` halves, low half
   first (`[N, 2 W]`, or one row `[2 W]`), as `mymyr.rl.jax` takes them; `uint64` or `int64` words (`[N, W]`, with
-  `jax_enable_x64` or as NumPy arrays) and `int32` halves are accepted too. `task_ids` is `int32` `[N]` (required for a
-  table of several instances), `derived` the rows' derived words, and `goals` the masks `(goal_pos, goal_neg)` or all
-  four, with `N` rows or one row for all, as in `encoder.encode`. `subgoals` (`(pos, neg)` or all four masks, `[N, L,
-  2 W]` halves or `[N, L, W]` words, or one row `[1, L, ...]` for all) and `history` (`(pos, neg, dt)`, `(pos, neg,
-  dt, count)`, all six, or all eight with the [steps' actions](#actions-of-history-steps), masks `[N, H, ...]`, `dt`
-  `int32` `[N, H]`, `count` `int32` `[N]`, `action_schema` `int32` `[N, H]` and `action_binding` `int32` `[N, H, B]`;
-  the masks may be `None` beside actions) are the subgoal layers and history steps of `encoder.encode`, on both
-  platforms. A wider integer `dt`, `count` or action is taken where int32 holds its values: a concrete value outside
-  int32 raises `ValueError`, a traced one marks its row invalid, as does an invalid action.
+  `jax_enable_x64` or as NumPy arrays) and `int32` halves are accepted too. `task_ids` is `int32` `[N]` (required for
+  the rows of a table of several instances), `derived` the rows' derived words, and `goals` the masks `(goal_pos,
+  goal_neg)` or all four, with `N` rows or one row for all, as in `encoder.encode`. `subgoals` (`(pos, neg)` or all four
+  masks, `[N, L, 2 W]` halves or `[N, L, W]` words, or one row `[1, L, ...]` for all) and `history` (`(pos, neg, dt)`,
+  `(pos, neg, dt, count)`, all six, or all eight with the [steps' actions](#actions-of-history-steps), masks `[N, H,
+  ...]`, `dt` `int32` `[N, H]`, `count` `int32` `[N]`, `action_schema` `int32` `[N, H]` and `action_binding` `int32`
+  `[N, H, B]`; the masks may be `None` beside actions) are the subgoal layers and history steps of `encoder.encode`, on
+  both platforms. A wider integer `dt`, `count` or action is taken where int32 holds its values: a concrete value
+  outside int32 raises `ValueError`, a traced one marks its row invalid, as does an invalid action.
   The constant literals of a `GoalMasks` or `LayerMasks` (`constants`, int32 `[N or 1, K, C]`) are two more operands,
   taken as `encoder.encode` takes them.
   With `live=`, subgoal layers and history steps are read only for the live prefix on both platforms; their unused

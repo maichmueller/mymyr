@@ -251,6 +251,47 @@ def test_an_environments_expansion_with_a_capacity_is_the_one_without(sets, dev,
                                       np.asarray(exact.schema)[np.asarray(exact.mask)])
 
 
+@pytest.mark.parametrize("dev", devices())
+def test_expansions_of_no_states_need_no_task_ids(dev):
+    """As ``rl.expand``, over a table of several instances, too."""
+    table, states, ids = rows_of("table")
+    x = put(halves(states[:0]), dev)
+    env = rj.Env(table, device=dev)
+    assert rl.expand(table, states[:0]).total == 0
+    for call in (lambda s: rj.expand_flat(table, s, capacity=4), lambda s: env.expand_flat(s, 4)):
+        for run in (call, jax.jit(call)):
+            got = run(x)
+            assert np.asarray(got.offsets).tolist() == [0] and np.asarray(got.status).tolist() == [0]
+            assert (np.asarray(got.parent) == -1).all()
+    for call in (lambda s: rj.expand(table, s, 3, capacity=4), lambda s: env.expand(s, 3),
+                 lambda s: env.expand(s, 3, capacity=4)):
+        for run in (call, jax.jit(call)):
+            got = run(x)
+            assert got.mask.shape == (0, 3) and got.count.shape == (0,) and np.asarray(got.status).tolist() == [0]
+    one = put(halves(states[:1]), dev)
+    for call in (lambda: rj.expand_flat(table, one, capacity=4), lambda: env.expand(one, 3)):
+        with pytest.raises(ValueError, match="needs task ids"):
+            call()
+
+
+@pytest.mark.parametrize("dev", devices())
+def test_a_number_of_live_states_is_clamped(dev):
+    """Whatever integer type holds it: it is not narrowed to int32 first."""
+    table, states, ids = rows_of("gripper")
+    x, i = put(halves(states), dev), put(ids, dev)
+    encoder = encoding.FlatRelationEncoder(table)
+    caps = {"graphs": len(states), **capacities(encoder.encode(states, ids, actions=True))}
+    offsets = np.asarray(rl.expand(table, states, ids).offsets)
+    with jax.default_device(jax.devices("gpu" if dev == "cuda" else dev)[0]):
+        every = len(states)
+        for live, n in ((1 << 40, every), (np.int64(1 << 40), every), (np.uint64((1 << 63) + 5), every),
+                        (jnp.uint32((1 << 31) + 1), every), (-(1 << 40), 0), (np.int8(-1), 0), (jnp.int32(-5), 0),
+                        (np.uint8(3), 3), ([4], 4)):
+            np.testing.assert_array_equal(rj.expand_flat(table, x, i, capacity=300, live=live).offsets,
+                                          np.minimum(offsets, offsets[n]))
+            assert ej.encode(encoder, x, i, actions=True, capacities=caps, live=live).num_graphs == n
+
+
 def test_expansions_refuse_what_they_cannot_take():
     table, states, ids = rows_of("table")
     x = jnp.asarray(halves(states))
@@ -681,6 +722,29 @@ def test_the_maps_take_jitted_batches(dev):
                       call=lambda function, *arguments: jitted(function)(*arguments))
 
 
+@pytest.mark.parametrize("dev", devices())
+@pytest.mark.parametrize("definition", [False, True])
+def test_encoded_actions_of_no_rows_need_no_task_ids(definition, dev):
+    """Over a table of several instances, too, as the host's encode: exact and with capacities, eager and jitted."""
+    table, states, _ = rows_of("table")
+    encoder = (definition_of(table, target_sources=SOURCES)[0] if definition else
+               encoding.FlatRelationEncoder(table, target_sources=SOURCES))
+    caps = dict(graphs=0, entities=40, args=40, targets=4)
+    x = put(halves(states[:0]), dev)
+    with jax.default_device(jax.devices("gpu" if dev == "cuda" else dev)[0]):
+        labels = rj.expand_flat(table, x, capacity=4)
+        for given in (True, labels):
+            same_batch(ej.encode(encoder, x, actions=given), encoder.encode(states[:0], actions=True), sizes=False)
+
+            def encode(s, actions=given):
+                return ej.encode(encoder, s, actions=actions, capacities=caps)
+
+            for call in (encode, jax.jit(encode)):
+                same_batch(call(x), encoder.encode(states[:0], actions=True, capacities=caps))
+        with pytest.raises(ValueError, match="task_ids are required for a table of several instances"):
+            ej.encode(encoder, put(halves(states[:1]), dev), actions=True, capacities=dict(caps, graphs=1))
+
+
 def test_encodings_refuse_actions_they_cannot_take():
     table, states, ids = rows_of("table")
     x = jnp.asarray(halves(states))
@@ -1052,8 +1116,7 @@ print("ok")
 def test_a_cuda_backend_that_is_not_the_default_one_has_the_targets():
     import os
 
-    from python_children import run_code
-
+    
     if "cuda" not in devices():
         pytest.skip("no visible CUDA device for JAX")
     run = run_code(SECOND_BACKEND, str(ROOT / "tests/python"), env=dict(os.environ, JAX_PLATFORMS="cpu,cuda"),
@@ -1137,8 +1200,7 @@ def test_command_buffers_hold_the_expansions(mode):
     of steps with observed actions give the CPU's arrays, and the replays wait for nothing."""
     import os
 
-    from python_children import run_code
-
+    
     if "cuda" not in devices():
         pytest.skip("no visible CUDA device for JAX")
     flags = ("--xla_gpu_enable_command_buffer=FUSION,CUSTOM_CALL,WHILE,CONDITIONAL --xla_gpu_graph_min_graph_size=1"

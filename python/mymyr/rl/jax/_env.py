@@ -397,7 +397,7 @@ class Env:
 
     def _ids(self, task_ids: Any, n: Optional[int] = None) -> Any:
         if task_ids is None:
-            if self.num_instances > 1:
+            if self.num_instances > 1 and n != 0:
                 raise ValueError(
                     f"mymyr: a batch over a table of {self.num_instances} instances needs task ids"
                 )

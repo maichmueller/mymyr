@@ -297,10 +297,11 @@ such states by `count > K`).
 `jax.vmap`: the successors of `states` (uint32 halves `[N, 2 * row_words]`) of a table, suite or task as a
 `FlatExpansion` of `M` rows, the same bits on the CPU, on CUDA and from torch. It takes `derived`, `hashes`, `noops`,
 `drop_noops`, `canonical_order` and `witness_pruning` as `rl.expand` does, `rows=False` for labels and digests alone and
-`live=` for a number of leading states that a traced value gives. `expand(table, states, k, capacity=M)` gives the same
-successors as a `PaddedExpansion` of `k` per state. `Env.expand_flat(states, M)` and `Env.expand(states, k,
-capacity=M)` are these calls over the environment's table in its own successor order, so that a row's position is an
-action (without `capacity`, `Env.expand` reads the number of successors back).
+`live=` for a number of leading states (an integer, eager or traced, clamped to `[0, N]`). `task_ids` are required for
+the states of a table of several instances. `expand(table, states, k, capacity=M)` gives the same successors as a
+`PaddedExpansion` of `k` per state. `Env.expand_flat(states, M)` and `Env.expand(states, k, capacity=M)` are these calls
+over the environment's table in its own successor order, so that a row's position is an action (without `capacity`,
+`Env.expand` reads the number of successors back).
 
 `status` (int32 `[1]`) tells what a traced call cannot raise. Bit 0: there are more than `M` successors before
 `drop_noops` drops any, or a state has more than `k`; the first `M` are there, none with `drop_noops`, and `generated`

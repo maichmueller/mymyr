@@ -168,7 +168,7 @@ def _bounded_on_host(table: Any, states: Any, ids: Any, rows: int, work: int, li
     torch = d._torch()
     if states.dtype != torch.int64 or states.ndim != 2 or states.shape[1] < max(table.instance_words, default=0):
         raise d._error(f"the rows to expand are int64 [N, {table.words}], not {states.dtype} {list(states.shape)}")
-    if ids is None and len(table) > 1:
+    if ids is None and len(table) > 1 and states.shape[0]:
         raise d._error("task_ids are required for a table of several instances")
     if ids is not None and (ids.dtype != torch.int32 or ids.shape != states.shape[:1]):
         raise d._error(f"'task_ids' must be int32 [{states.shape[0]}], one per row, not {ids.dtype} {list(ids.shape)}")

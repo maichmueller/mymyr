@@ -171,6 +171,13 @@ def _capacity(capacity: Any) -> int:
     return capacity.__index__()
 
 
+def live_count(live: Any, rows: int) -> Any:
+    """The argument ``live`` of a call over ``rows`` rows, clamped to [0, rows], as an int32 scalar."""
+    if not isinstance(live, jax.Array):
+        return jnp.asarray(min(max(int(host_array(live, "live").reshape(())), 0), rows), jnp.int32)
+    return jnp.clip(live.reshape(()), 0, rows).astype(jnp.int32)
+
+
 def _padded(x: Any, used: Any, fill: Any) -> Any:
     return jnp.where(used.reshape(used.shape + (1,) * (x.ndim - used.ndim)), x, jnp.asarray(fill, x.dtype))
 
@@ -182,16 +189,16 @@ def expand_flat(
     canonical_order: bool = True, witness_pruning: bool = False, device: Any = None,
 ) -> FlatExpansion:
     """The successors of the states (uint32 [N, 2 row_words]) of the instances ``task_ids`` (int32 [N]; None: a table
-    of one) of ``table`` (a TaskTable, a TaskSuite or a Task) in arrays of ``capacity`` rows: a
+    of one, or no states) of ``table`` (a TaskTable, a TaskSuite or a Task) in arrays of ``capacity`` rows: a
     :class:`FlatExpansion` whose ``status`` reports an overflow or an invalid state, on the CPU and on CUDA bit for bit
     the same.
 
     It runs under ``jax.jit``, ``lax.scan`` and ``jax.vmap`` (one expansion per batch element, each with its capacity)
     and waits for nothing on a CUDA device, except where :func:`expand_unsupported` gives a reason. ``live`` (an integer
-    scalar): only the first ``live`` states are present. ``rows=False`` leaves ``succ`` and ``goal`` out (None): labels
-    and digests alone. ``derived``, ``hashes``, ``noops``, ``drop_noops``, ``canonical_order`` and ``witness_pruning``
-    are :func:`mymyr.rl.expand`'s; an environment's own order and pruning list its successors by action index.
-    ``capacity`` bounds the successors before ``drop_noops`` drops any.
+    scalar, clamped to [0, N]): only the first ``live`` states are present. ``rows=False`` leaves ``succ`` and ``goal``
+    out (None): labels and digests alone. ``derived``, ``hashes``, ``noops``, ``drop_noops``, ``canonical_order`` and
+    ``witness_pruning`` are :func:`mymyr.rl.expand`'s; an environment's own order and pruning list its successors by
+    action index. ``capacity`` bounds the successors before ``drop_noops`` drops any.
 
     JAX places the call, by its arrays or by the arguments of the jitted function around it. A trace does not know
     that place: it holds for the CPU and for CUDA, and where JAX has a CUDA device it uploads the table there to ask
@@ -210,7 +217,7 @@ def expand_flat(
         raise ValueError(f"mymyr: the state rows have {states.shape[1]} uint32 columns; the table's rows need {least}")
     states, n = jnp.asarray(states), states.shape[0]
     if task_ids is None:
-        if x.num_instances > 1:
+        if x.num_instances > 1 and n:
             raise ValueError(f"mymyr: a batch over a table of {x.num_instances} instances needs task ids")
         ids = jnp.zeros((0,), jnp.int32)
     else:
@@ -219,7 +226,7 @@ def expand_flat(
         ids = jnp.asarray(task_ids).astype(jnp.int32)
         if ids.shape != (n,):
             raise ValueError(f"mymyr: task_ids must be [{n}], one per state, not {list(ids.shape)}")
-    count = None if live is None else jnp.clip(jnp.asarray(live).reshape(()), 0, n).astype(jnp.int32)
+    count = None if live is None else live_count(live, n)
     present = jnp.zeros((0,), jnp.uint32) if count is None else count.astype(jnp.uint32).reshape(1)
     (succ, parent, schema, binding, goal, offsets, status, generated, der, digest, noop, at) = _ffi.expand_flat(
         x.handle, states, ids, present, m, x.label_width, x.derived_words, rows=rows, derived=derived, hashes=hashes,

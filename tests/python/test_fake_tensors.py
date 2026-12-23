@@ -197,7 +197,13 @@ JAX_CALLS = {
     "inputs": lambda ej, c, f: ej.encode(c.custom, c.rows, inputs={"previous": f(c.rows)}),
     "actions.offsets": lambda ej, c, f: ej.encode(c.encoder, c.rows, actions=labels(c, f, "offsets")),
     "actions.binding": lambda ej, c, f: ej.encode(c.encoder, c.rows, actions=labels(c, f, "binding")),
+    "live": lambda ej, c, f: ej.encode(c.encoder, c.rows, capacities=JAX_CAPS, live=f(torch.tensor([3]))),
+    "live of a definition": lambda ej, c, f: ej.encode(
+        c.custom, c.rows, inputs={"previous": c.rows}, capacities=JAX_CAPS, live=f(torch.tensor([3]))),
+    "live of the actions": lambda ej, c, f: ej.encode(
+        c.encoder, c.rows, actions=True, capacities=JAX_CAPS, live=f(torch.tensor([3]))),
 }
+JAX_CAPS = dict(graphs=N, entities=400, args=4000)
 
 
 @pytest.mark.parametrize("call", JAX_CALLS)
@@ -237,6 +243,10 @@ def test_the_host_arrays_of_jax_expansions_need_memory(case, make):
     calls = (lambda f: rl_jax.expand_flat(case.table, f(case.rows).view(torch.uint32), case.ids, capacity=400),
              lambda f: rl_jax.expand_flat(case.table, case.rows.view(torch.uint32), f(case.ids), capacity=400),
              lambda f: rl_jax.expand(case.table, case.rows.view(torch.uint32), 32, f(case.ids), capacity=400),
+             lambda f: rl_jax.expand_flat(case.table, case.rows.view(torch.uint32), case.ids, capacity=400,
+                                          live=f(torch.tensor([3]))),
+             lambda f: rl_jax.expand(case.table, case.rows.view(torch.uint32), 32, case.ids, capacity=400,
+                                     live=f(torch.tensor([3]))),
              lambda f: env.expand(case.rows.view(torch.uint32).numpy(), 32, f(case.ids)),
              lambda f: env.expand_flat(case.rows.view(torch.uint32).numpy(), 400, f(case.ids)))
     for call in calls:

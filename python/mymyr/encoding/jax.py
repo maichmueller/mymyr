@@ -69,7 +69,7 @@ from mymyr.encoding._suite import SuiteEncoder
 from mymyr.rl._actions import ActionRows
 from mymyr.rl._ops import host_array
 from mymyr.rl.jax import _ffi
-from mymyr.rl.jax._expand import bounded_rows, exact_rows, where_its_arrays_are
+from mymyr.rl.jax._expand import bounded_rows, exact_rows, live_count, where_its_arrays_are
 from mymyr.rl.jax._expand import rounded as _rounded
 
 __all__ = ["ActionRows", "JaxFlatBatch", "encode", "register", "registered", "unregister"]
@@ -952,12 +952,12 @@ def _encode_call(handle: int, reg: _Registration, states: Any, task_ids: Any, de
     graphs = int(rows.shape[0])
     if task_ids is None and reg.info["instances"] > 1 and graphs:
         raise _error("task_ids are required for a table of several instances")
-    live_count = None
+    count = None
     if live is not None:
         if capacities is None:
             raise _error("live rows need capacities (the arrays keep the entries of every row)")
-        live_count = jnp.clip(jnp.asarray(live).reshape(()), 0, graphs).astype(jnp.int32)
-        live = jnp.stack([live_count.astype(jnp.uint32), jnp.uint32(0)])
+        count = live_count(live, graphs)
+        live = jnp.stack([count.astype(jnp.uint32), jnp.uint32(0)])
     need = reg.info["needs_derived"]
     if derived is None and need and graphs:
         goal_mode = 0 if goals is None else (1 if len(goals) == 2 else 2)
@@ -971,9 +971,9 @@ def _encode_call(handle: int, reg: _Registration, states: Any, task_ids: Any, de
             raise _error(f"the batch has {graphs} graphs, more than the capacity {capacities['graphs']}")
     kept = None
     if actions is not None:
-        ids = None if task_ids is None else _task_ids(task_ids, graphs, reg.info["instances"])
-        actions, kept = _action_operands(encoder, reg, actions, rows, ids, live_count,
-                                         None if caps is None else caps[0], successors, expansion)
+        ids = _task_ids(task_ids, graphs, reg.info["instances"])
+        actions, kept = _action_operands(encoder, reg, actions, rows, ids, count, None if caps is None else caps[0],
+                                         successors, expansion)
     slots = _call.operands(encoder, rows, task_ids, derived=derived, goals=goals, subgoals=subgoals,
                            history=history, actions=actions, inputs=inputs, live=live)
     reg.template.complete(slots, graphs, lambda shape, dtype: jnp.zeros(shape, _CALL_INPUTS[dtype]))
@@ -996,7 +996,7 @@ def _encode_call(handle: int, reg: _Registration, states: Any, task_ids: Any, de
               collections)
     if caps is not None:
         arrays, sizes = _call_v2(handle, reg, present, operands, graphs, caps, threads)
-        return JaxFlatBatch(arrays, sizes, static, live_count, entity_capacity=caps[0], action_rows=kept)
+        return JaxFlatBatch(arrays, sizes, static, count, entity_capacity=caps[0], action_rows=kept)
     if _traced(*operands):
         raise _need_capacities(reg)
     caps, sizes = _eager_capacities(handle, reg, present, operands, graphs, threads, actions is not None)
@@ -1174,7 +1174,7 @@ def encode(
     lives.
 
     states: uint32 [N, 2 W] (the u64 words of each row as halves, low first), or uint64 / int64 [N, W] words, or one row.
-    task_ids: int32 [N], the instance of each row (None: instance 0; required for a table of several instances).
+    task_ids: int32 [N], the instance of each row (None: instance 0; rows of a table of several instances need them).
     derived: the derived words of the rows, [N, 2 D] halves or [N, D] words, D at least the table's derived words;
     required where the graph of a row reads derived atoms whose axioms the device cannot evaluate (otherwise the target
     evaluates them). goals: ``(goal_pos, goal_neg)`` or ``(goal_pos, goal_neg,
@@ -1264,12 +1264,12 @@ def encode(
         if derived_words.shape[1] // 2 < info["derived_words"]:
             raise _error(f"'derived' needs at least {info['derived_words']} words per row")
     if live is None:
-        live_count, live_words = None, jnp.zeros((0,), jnp.uint32)
+        count, live_words = None, jnp.zeros((0,), jnp.uint32)
     else:
         if capacities is None:
             raise _error("live rows need capacities (the arrays keep the entries of every row)")
-        live_count = jnp.clip(jnp.asarray(live).reshape(()), 0, graphs).astype(jnp.int32)
-        live_words = jnp.stack([live_count.astype(jnp.uint32), jnp.uint32(0)])
+        count = live_count(live, graphs)
+        live_words = jnp.stack([count.astype(jnp.uint32), jnp.uint32(0)])
     caps = successors = kept = None
     if capacities is not None:
         capacities, successors = _split(capacities, actions)
@@ -1282,7 +1282,7 @@ def encode(
         own = reg.encoder()
         if own is None:
             raise _error(f"the encoder of handle {handle} was collected")
-        given, kept = _action_operands(own, reg, actions, rows, ids, live_count, None if caps is None else caps[1],
+        given, kept = _action_operands(own, reg, actions, rows, ids, count, None if caps is None else caps[1],
                                        successors, expansion)
         action_operands = tuple(none if a is None else a for a in (given.offsets, given.schema, given.binding,
                                                                    given.parent, given.index, given.status))
@@ -1302,7 +1302,7 @@ def encode(
     )
     if caps is not None:
         arrays, sizes = _call(handle, reg, operands, graphs, *caps[1:], threads)
-        return JaxFlatBatch(arrays, sizes, static, live_count, entity_capacity=caps[1], action_rows=kept)
+        return JaxFlatBatch(arrays, sizes, static, count, entity_capacity=caps[1], action_rows=kept)
     if _traced(*operands):
         raise _need_capacities(reg)
     arrays, sizes = _eager(handle, reg, operands, graphs, threads, actions is not None)

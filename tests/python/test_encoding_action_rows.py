@@ -335,6 +335,36 @@ def test_the_torch_call_of_a_definition_takes_expansion_rows_on_the_cpu(name, dr
         rt.unregister(handle)
 
 
+@pytest.mark.parametrize("custom", [False, True])
+@pytest.mark.parametrize("dev", ["cpu", "cuda"])
+def test_bounded_actions_of_no_rows_need_no_task_ids(dev, custom):
+    """Over a table of several instances: the operator and its fake implementation take the call on either device."""
+    torch = pytest.importorskip("torch")
+    rt = pytest.importorskip("mymyr.rl.torch")
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    device = torch.device("cpu") if dev == "cpu" else gpu()[1]
+    table = rl.TaskTable([task_of("gripper"), text_task("gripper__prob05", atoms="dense")])
+    encoder = definition(table)[0] if custom else encoding.FlatRelationEncoder(table, target_sources=("action",))
+    none = torch.zeros((0, table.words), dtype=torch.int64, device=device)
+    handle = rt.register(encoder)
+    try:
+        for ids in (None, torch.zeros(0, dtype=torch.int32, device=device)):
+            out = torch.ops.mymyr.bounded_actions(handle, none, ids, 40, None, False)
+            assert out[0].shape == (2, 40) and out[2].tolist() == [0] and out[-1].tolist() == [0]
+            assert not any(x.any() for x in out)
+            mode = FakeTensorMode()
+            with mode:
+                fake = torch.ops.mymyr.bounded_actions(
+                    handle, mode.from_tensor(none), None if ids is None else mode.from_tensor(ids), 40, None, False)
+            assert [(x.shape, x.dtype, x.device) for x in fake] == [(x.shape, x.dtype, x.device) for x in out]
+        one = torch.zeros((1, table.words), dtype=torch.int64, device=device)
+        with pytest.raises(ValueError, match="task.ids"):
+            torch.ops.mymyr.bounded_actions(handle, one, None, 40, None, False)
+    finally:
+        rt.unregister(handle)
+
+
 @pytest.mark.parametrize("drop", [False, True])
 @pytest.mark.parametrize("name", ["gripper", "floortile"])
 def test_bounded_actions_on_cpu_tensors_equal_the_expansion(name, drop):
