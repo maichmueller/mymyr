@@ -23,4 +23,6 @@ struct HostBatch
 
 /// The batch that a FlatBatch object holds, or one without arrays for any other object.
 [[nodiscard]] HostBatch host_batch_of(nb::handle obj);
+/// The schema that an EncodingSchema object holds, or none for any other object.
+[[nodiscard]] std::shared_ptr<const encoding::EncodingSchema> schema_of(nb::handle obj);
 }  // namespace mymyr::python

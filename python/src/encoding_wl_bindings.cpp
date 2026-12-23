@@ -2,6 +2,7 @@
 
 #include "arrays.hpp"
 #include "encoding_batch.hpp"
+#include "encoding_wl.hpp"
 #include "named_arrays.hpp"
 #include "py_pool.hpp"
 #include "typing.hpp"
@@ -12,6 +13,7 @@
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/optional.h>
+#include <nanobind/stl/pair.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/tuple.h>
 #include <nanobind/stl/vector.h>
@@ -33,6 +35,9 @@ namespace mymyr::python::ann
 struct WlBatch
 {
 };
+struct WlSchema
+{
+};
 struct WlNeighbors
 {
 };
@@ -50,6 +55,11 @@ template<>
 struct type_caster<mymyr::python::ann::WlBatch>
 {
     static constexpr auto Name = const_name("mymyr._core._encoding.FlatBatch");
+};
+template<>
+struct type_caster<mymyr::python::ann::WlSchema>
+{
+    static constexpr auto Name = const_name("mymyr._core._encoding.EncodingSchema");
 };
 template<>
 struct type_caster<mymyr::python::ann::WlNeighbors>
@@ -317,6 +327,84 @@ StableRows stable(BatchArg batch, IntArg k_in, VariantArg variant_in, NamesArg i
             settled.out(Framework::Numpy)};
 }
 
+// ------------------------------------------------------------------------------------------------ calls by address
+
+PyWlRule rule_of(nb::handle schema, NamesArg ignore, NeighborsArg neighbors)
+{
+    PyWlRule out;
+    out.schema = schema_of(schema);
+    if (!out.schema)
+        refuse_type("the schema must be a mymyr.encoding.EncodingSchema, not " + class_name_of(schema));
+    out.rule = wl::Rule::create(*out.schema, {names_arg(ignore, "ignore"), neighbors_arg(neighbors)});
+    out.arrays = wl::array_names(*out.schema);
+    return out;
+}
+
+std::vector<std::pair<std::string, std::string>> arrays_of(const PyWlRule& rule)
+{
+    std::vector<std::pair<std::string, std::string>> out;
+    for (const auto& [name, dtype] : rule.arrays)
+        out.emplace_back(name, dtype == rl::DType::U8    ? "uint8"
+                               : dtype == rl::DType::I32 ? "int32"
+                               : dtype == rl::DType::I64 ? "int64"
+                               : dtype == rl::DType::F32 ? "float32"
+                                                         : "float64");
+    return out;
+}
+
+WlRequestArg request_of(const PyWlRule& rule, bool stable, IntArg k_in, VariantArg variant_in, IntArg rounds_in,
+                        IntArg max_rounds, IntArg max_entities, bool tuples, IntArg threads)
+{
+    (void)threads_arg(threads);
+    const u32 k = level_arg(k_in);
+    const bool oblivious = variant_arg(variant_in) == wl::Variant::Oblivious;
+    const u32 rounds = stable ? opt_int_arg<u32>(max_rounds, "wl: max_rounds", 1).value_or(~u32{0})
+                              : int_arg<u32>(rounds_in, "wl: rounds", 0, u32{1} << 30);
+    const u64 entities = max_entities_arg(max_entities, k);
+    rule.rule->check_level(k);
+    return {stable, k, oblivious, rounds, entities, tuples};
+}
+
+void run_rule(const PyWlRule& rule, const WlRequestArg& request_in, const WlArraysArg& arrays,
+              const WlExtentsArg& extents, const WlCountsArg& counts, const WlResultsArg& results, IntArg threads)
+{
+    const wl::Request request = wl_request(request_in);
+    const wl::Outputs out = wl_outputs(extents, results);
+    const auto* live = reinterpret_cast<const i64*>(std::get<0>(counts));
+    const auto* sizes = reinterpret_cast<const i64*>(std::get<1>(counts));
+    const auto* asked = reinterpret_cast<const u8*>(std::get<2>(counts));
+    auto* status = reinterpret_cast<u64*>(std::get<5>(results));
+    const u64 rows = request.stable ? 1 : u64{request.rounds} + 1;
+    const i64 graphs = std::clamp<i64>(live ? *live : static_cast<i64>(out.graphs), 0, static_cast<i64>(out.graphs));
+    status[0] = sizes ? static_cast<u64>(sizes[5]) & 7 : 0;
+    status[1] = wl::k_no_graph;
+    // the colours of what a batch does not have
+    std::fill_n(out.graph, rows * out.graphs, u64{0});
+    std::fill_n(out.entity, rows * out.entities, u64{0});
+    std::fill_n(out.tuple, out.tuple ? rows * out.tuples : 0, u64{0});
+    std::fill_n(out.round, out.round ? out.graphs : 0, -1);
+    std::fill_n(out.settled, out.settled ? out.graphs : 0, u8{0});
+    if (status[0] != 0)
+        return;
+    wl::BatchArrays batch = wl::BatchArrays::over(*rule.schema, static_cast<u64>(graphs), wl_find(rule, arrays));
+    batch.graph_extent = out.graphs;
+    batch.entities = out.entities;
+    batch.tuples = out.tuples;
+    run(request.k, batch.graphs, threads, nb::none(),
+        [&](ThreadPool& pool)
+        {
+            const wl::Limits limits{request.stable && request.rounds != ~u32{0} ? std::optional(request.rounds)
+                                                                                : std::nullopt,
+                                    request.max_entities};
+            const std::span<const u8> of(asked, asked ? batch.graphs : 0);
+            status[0] = request.stable
+                            ? wl::stable(*rule.rule, batch, pool, request.k, request.variant, limits, of, out.graph,
+                                         out.entity, out.tuple, out.round, out.settled, &status[1])
+                            : wl::refine(*rule.rule, batch, pool, request.k, request.variant, request.rounds, limits,
+                                         out.graph, out.entity, out.tuple, &status[1]);
+        });
+}
+
 /// Pairs of graphs apart from their batches: the slots 2p and 2p + 1 hold the pair p. An object of one call of
 /// mymyr.encoding.wl.hierarchy, which no two threads share.
 struct PyPairs
@@ -384,6 +472,25 @@ void bind_encoding_wl(nb::module_& parent)
           "See mymyr.encoding.wl.stable. numpy and entities as in refine. graphs: uint8 [G], the graphs asked for; the "
           "others have the colours 0 and the round -1. The last array, in NumPy uint8 [G], says which graphs have "
           "entities that all differ: two of them with one colour have one at every later step.");
+    nb::class_<PyWlRule>(m, "Rule", nb::is_weak_referenceable(),
+                         "How the graphs of the batches of a schema are read (mymyr.encoding._wl_torch). Immutable.")
+        .def(
+            "__init__",
+            [](PyWlRule* self, nb::typed<nb::handle, ann::WlSchema> schema, NamesArg ignore, NeighborsArg neighbors)
+            { new (self) PyWlRule(rule_of(schema, ignore, neighbors)); },
+            "schema"_a, "ignore"_a = nb::tuple(), "neighbors"_a = "multiset")
+        .def_prop_ro("arrays", &arrays_of, "The arrays of a batch that a call takes, with their dtypes, in this order.")
+        .def("request", &request_of, "stable"_a, nb::kw_only(), "k"_a = 1, "variant"_a = "folklore", "rounds"_a = 0,
+             "max_rounds"_a.none() = nb::none(), "max_entities"_a.none() = nb::none(), "tuples"_a = true,
+             "threads"_a = 1,
+             "The checked options of a call: stable, k, oblivious, the rounds, max_entities (0: the default), tuples.")
+        .def("run", &run_rule, "request"_a, "arrays"_a, "extents"_a, "counts"_a, "results"_a, "threads"_a = 1,
+             "Refines a batch in host memory. arrays: the address and the entries of each of the arrays. extents: the "
+             "graphs, entities and tuples of the results. counts: the addresses of the live graphs (int64), the size "
+             "words of a batch encoded with capacities, and the uint8 mask of the graphs asked for; 0 for none. "
+             "results: the addresses of graph, entity, tuple (0 without tuples), round and settled (0 for refine) and "
+             "status, int64 [2]: the bits, and for a graph above max_entities, which the call leaves without colours, "
+             "its number and its entities as (graph << 32 | entities), those of the first one, or -1.");
     nb::class_<PyPairs>(m, "Pairs", "Pairs of graphs, or of entities or tuples in them, to compare up to names.")
         .def(
             "__init__",

@@ -3588,6 +3588,11 @@ HostBatch host_batch_of(nb::handle obj)
     return {batch.arrays, batch.schema, batch.framework, batch.sizes && batch.sizes->overflowed()};
 }
 
+std::shared_ptr<const encoding::EncodingSchema> schema_of(nb::handle obj)
+{
+    return nb::isinstance<PyEncodingSchema>(obj) ? nb::cast<const PyEncodingSchema&>(obj).schema : nullptr;
+}
+
 // ------------------------------------------------------------------------------------------------ literals
 
 namespace

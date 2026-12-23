@@ -133,14 +133,20 @@ def _native() -> Any:
 
 
 class _Layout:
-    """Which arrays a batch of an encoder stores, and their dtypes."""
+    """Which arrays a batch of a schema stores, and their dtypes, with the schema itself: one object for all encoders of
+    equal schemas (:func:`layout_of`), so that what a trace of torch.compile reads of a batch is the same object for
+    every batch of the schema."""
 
-    __slots__ = ("counts", "entity_arrays", "goal_complete", "history", "index", "relations", "targets",
+    __slots__ = ("__weakref__", "schema", "fingerprint", "options", "target_roles",
+                 "counts", "entity_arrays", "goal_complete", "history", "index", "relations", "targets",
                  "numeric", "numeric_dtype", "numeric_relations", "emits_relations", "simple", "shared",
                  "static_relations", "argumentless_relations", "custom", "inputs", "collections")
 
     def __init__(self, encoder: Any):
-        options = encoder.options
+        self.schema = encoder.schema
+        self.fingerprint = encoder.schema_fingerprint
+        self.options = options = encoder.options
+        self.target_roles = target_roles(encoder)
         numeric_relations = encoder.relation_lanes.count("numeric")
         # the refusals of the device encoder (DeviceEncoder::check_schema), also where the build has no CUDA backend
         if numeric_relations and "simple" in options["outputs"]:
@@ -295,12 +301,35 @@ _devices: "weakref.WeakKeyDictionary[Any, dict[int, Any]]" = weakref.WeakKeyDict
 _lock = threading.Lock()
 
 
+# the layouts by the value of their schemas, while an encoder or a batch has them
+_interned: "weakref.WeakValueDictionary[tuple, _Layout]" = weakref.WeakValueDictionary()
+
+
+def _schema_key(encoder: Any) -> tuple:
+    """What two encoders with equal schemas agree in: the fingerprint has the relations or the definition, but neither
+    the options that decide how a batch stores them nor what is known of the constants."""
+    constants = encoder.constants
+    return (encoder.schema_fingerprint, repr(sorted(encoder.options.items())),
+            None if constants is None else tuple(constants), encoder.constants_fault)
+
+
 def layout_of(encoder: Any) -> _Layout:
+    """The layout of the encoder's schema."""
     with _lock:
         layout = _layouts.get(encoder)
         if layout is None:
-            layout = _layouts[encoder] = _Layout(encoder)
+            key = _schema_key(encoder)
+            layout = _interned.get(key)
+            if layout is None:
+                layout = _interned[key] = _Layout(encoder)
+            _layouts[encoder] = layout
         return layout
+
+
+def target_roles(schema: Any) -> tuple[int, ...]:
+    """The entity roles of the targets of a schema (or encoder) that stand for tuples, ascending."""
+    return tuple(sorted({role for name, (role, _) in zip(schema.target_group_names, schema.target_group_roles,
+                                                         strict=True) if name != "state"}))
 
 
 def _device_encoder(encoder: Any, index: int) -> Any:
@@ -1512,13 +1541,13 @@ class DeviceFlatBatch:
     _action_rows: Any = None
 
     def __init__(self, encoder: Any, arrays: dict[str, Any], exact: bool):
+        layout = layout_of(encoder)
         self._encoder = encoder
         self._device_graphs = None
-        self._schema = encoder.schema
-        self._fingerprint = encoder.schema_fingerprint
+        self._schema = layout.schema
+        self._fingerprint = layout.fingerprint
         self._table_fingerprint = encoder.table_fingerprint
-        self._options = encoder.options
-        layout = layout_of(encoder)
+        self._options = layout.options
         self._layout = layout
         self._arrays = {name: arrays[name] for name in _ARRAYS if layout.present(name)}
         for name in layout.collection_arrays():
@@ -1752,8 +1781,7 @@ class DeviceFlatBatch:
         """What every capacity batch of ``encoder`` shares, for :meth:`_of`."""
         layout = layout_of(encoder)
         present = tuple((k, name) for k, name in enumerate(_ARRAYS) if layout.present(name))
-        return (encoder, encoder.schema, encoder.schema_fingerprint, encoder.table_fingerprint, encoder.options, layout,
-                present)
+        return (encoder, layout.schema, layout.fingerprint, encoder.table_fingerprint, layout.options, layout, present)
 
     @classmethod
     def _of(cls, template: tuple, outputs: Any, entity_capacity: Optional[int] = None) -> "DeviceFlatBatch":

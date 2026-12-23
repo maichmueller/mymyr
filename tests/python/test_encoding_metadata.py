@@ -439,6 +439,31 @@ def test_tuple_helpers_of_device_batches(case, layout, nullary, index):
     stream.synchronize()
 
 
+@pytest.mark.needs_gil
+@pytest.mark.torch_compile
+@pytest.mark.parametrize("layout", ["graph", "relation"])
+@pytest.mark.parametrize("nullary", ["auxiliary", "arity0"])
+def test_tuple_helpers_compiled(case, layout, nullary):
+    torch = pytest.importorskip("torch")
+    task, rows = case
+    encoder = encoding.FlatRelationEncoder(task, layout=layout, nullary=nullary, include_actions=False,
+                                           target_sources=("goal",))
+    from wl_support import tensors_of
+
+    reference = encoder.encode(rows)
+    batch = tensors_of(encoder, reference, torch.device("cpu"), spare=2)
+    nullaries = sum(arity == 0 for arity in encoder.schema.relation_arities)
+    wanted = expected_tuples(reference, tuples=len(batch.relation_args) + nullaries * len(batch.num_objects),
+                             targets=len(batch.target_entity))
+    assert_tuples([helper(batch) for helper in TUPLE_HELPERS], wanted)
+
+    @torch.compile(fullgraph=True, backend="aot_eager")
+    def helpers(batch):
+        return tuple(helper(batch) for helper in TUPLE_HELPERS)
+
+    assert_tuples(helpers(batch), wanted)
+
+
 @pytest.mark.parametrize("layout", ["graph", "relation"])
 @pytest.mark.parametrize("nullary", ["auxiliary", "arity0"])
 def test_tuple_helpers_under_jit(case, layout, nullary):

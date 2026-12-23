@@ -55,6 +55,7 @@ void bind_encoding_wl(nb::module_& parent);
 void bind_cuda(nb::module_& parent);
 void bind_cuda_datasets(nb::module_& parent);
 void bind_encoding_device(nb::module_& parent);
+void bind_encoding_wl_device(nb::module_& parent);
 #endif
 }  // namespace mymyr::python
 
@@ -209,6 +210,7 @@ NB_MODULE(_core, m)
     mymyr::python::bind_cuda(m);
     mymyr::python::bind_cuda_datasets(m);
     mymyr::python::bind_encoding_device(m);
+    mymyr::python::bind_encoding_wl_device(m);
 #endif
     defer_refcounts(m);
 }

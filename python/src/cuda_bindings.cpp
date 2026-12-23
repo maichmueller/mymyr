@@ -1337,19 +1337,23 @@ nb::dict device_expand_into(const ExpandIntoArgs& a)
     return r;
 }
 
+/// The context of a device for what belongs to no table.
+PyContextPtr shared_context(int device)
+{
+    static std::mutex mutex;
+    static std::map<int, PyContextPtr> contexts;
+    const std::lock_guard lock(mutex);
+    PyContextPtr& c = contexts[device];
+    if (!c)
+        c = std::make_shared<PyContext>(cuda::DeviceContext::create(device));
+    return c;
+}
+
 nb::object device_hash_rows(nb::handle states, unsigned numeric_words, nb::handle stream)
 {
     const cuda::CallScope scope("rl.hash_rows");
     const int device = dl::dlpack_device(states).device_id;
-    static std::mutex mutex;
-    static std::map<int, PyContextPtr> contexts;
-    PyContextPtr c;
-    {
-        std::lock_guard lock(mutex);
-        auto& entry = contexts[device];
-        if (!entry) entry = std::make_shared<PyContext>(cuda::DeviceContext::create(device));
-        c = entry;
-    }
+    const PyContextPtr c = shared_context(device);
     const OpStream os = c->stream_of(stream);
     cudaStreamCaptureStatus capture;
     {
@@ -1951,6 +1955,9 @@ cuda::ContextPtr table_device_context(nb::handle table, nb::handle ctx, int devi
 {
     return table_context(suite_of(table), ctx, device)->ctx;
 }
+
+/// The device context of what belongs to no table: the rules of encoding_wl_device_bindings.cpp.
+cuda::ContextPtr process_context(int device) { return shared_context(device)->ctx; }
 
 // ------------------------------------------------------------------------------------------------ bindings
 

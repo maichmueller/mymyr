@@ -17,8 +17,10 @@ batches of a schema are comparable. Level 1 is the refinement that bounds messag
 2 and 3 colour pairs and triples of entities, each in an oblivious and a finer folklore variant.
 
 A graph is what the batch holds: entities with their roles and fields, and the tuples of the relations with their
-values. The functions read batches in host memory (``FlatBatch``) of every encoder, and give the batch of a suite
-(``SuiteBatch``) as a dict of results by domain. docs/wl.md explains the levels and how to read the table.
+values. ``refine`` and ``stable`` take the batches of every encoder, in host memory (``FlatBatch``) and as torch tensors
+(``DeviceFlatBatch``), whose colours they compute where the tensors are and give as tensors; ``hierarchy`` reads batches
+in host memory. The batch of a suite (``SuiteBatch``, or the observation of an environment over one) gives a dict of
+results by domain. docs/wl.md explains the levels and how to read the table.
 """
 
 from __future__ import annotations
@@ -36,6 +38,7 @@ import numpy as np
 from mymyr._core import _encoding
 from mymyr._core import _encoding_wl as _core
 from mymyr._core._encoding_wl import HASH_VERSION
+from mymyr.encoding._device import DeviceFlatBatch
 from mymyr.encoding._suite import SuiteBatch
 from mymyr.rl._ops import host_array
 
@@ -71,8 +74,10 @@ class Refinement(NamedTuple):
     ``[rounds + 1, E]`` and ``tuple`` ``[rounds + 1, T]`` (None with ``tuples=False``), the batch's own tuples in its
     order. At the levels 2 and 3 the colour of an entity is that of the pair or triple of it alone. 0 is no colour.
     uint64 in NumPy, int64 with the same bits in torch, and in JAX uint32 with a last axis of 2 for the halves of a
-    colour, the low one first. ``status`` is 0: a batch in host memory that has colours has them for every graph. It is
-    an int64 (in JAX uint32) scalar."""
+    colour, the low one first. ``status`` is an int64 (in JAX uint32) scalar, 0 for a batch in host memory, which has
+    colours for every graph or raises. A call on tensors that does not wait for the device puts there what it cannot
+    raise: the bits 1, 2 and 4 of a batch that overflowed or is invalid, which has no colours, 1 also for graphs above
+    ``max_entities``, which have none."""
 
     graph: Any
     entity: Any
@@ -86,8 +91,9 @@ class Stable(NamedTuple):
     iff no number of rounds tells the two apart in their graphs. ``round`` int32 ``[G]`` is the number of rounds of the
     level and variant that gave a graph more classes: at level 1 the first round with the final ones; at the levels 2
     and 3, whose refinement starts from the stable colours of the step before, 0 also for a graph whose entities all
-    differ there; -1 for a graph that ``max_rounds`` cut off. ``status`` has the bit 8 if there is such a graph. 0 is no
-    colour. The dtypes are those of ``Refinement``."""
+    differ there; -1 for a graph that ``max_rounds`` cut off, or that has no colours. ``status`` has the bit 8 if a
+    graph was cut off, and for tensors the bits of ``Refinement``. 0 is no colour. The dtypes are those of
+    ``Refinement``."""
 
     graph: Any
     entity: Any
@@ -145,6 +151,18 @@ def _host(batch: Any) -> Any:
     raise _bad_type(f"the batch must be a mymyr.encoding.FlatBatch (a batch in host memory), not {name}")
 
 
+def _device(batch: Any, pool: Any) -> Any:
+    """The functions of mymyr.encoding._wl_torch if the batch is one of tensors, else None."""
+    if not isinstance(batch, DeviceFlatBatch):
+        return None
+    if pool is not None:
+        raise _bad("pool= computes the colours of batches in host memory, and the batch is one of tensors: threads= "
+                   "holds for tensors on the CPU, and a CUDA device needs neither")
+    from mymyr.encoding import _wl_torch
+
+    return _wl_torch
+
+
 def _names(ignore: Any) -> Any:
     """The names to ignore, which are read for every batch and level, also those of an iterator."""
     return tuple(ignore) if isinstance(ignore, Iterable) and not isinstance(ignore, (str, bytes)) else ignore
@@ -181,13 +199,23 @@ def refine(batch: Any, rounds: int, k: int = 1, *, variant: Variant = "folklore"
     - ``tuples=False`` leaves the colours of the tuples out. Tuples that the batch stores once per instance
       (``statics="shared"``) take part, but have no entry.
     - ``max_entities``: the most entities of a graph at level ``k``, 2 or 3 (None: 512 for k=2, 64 for k=3; at most
-      65,535 and 1,625). A larger graph raises ``ValueError``.
-    - ``threads`` (0: one per hardware thread) or a ``mymyr.rl.ThreadPool`` compute the graphs in parallel.
+      65,535 and 1,625). A larger graph raises ``ValueError``; in a batch of tensors with capacities it has no colours
+      and sets the bit 1 of ``status``.
+    - ``threads`` (0: one per hardware thread) or a ``mymyr.rl.ThreadPool`` compute the graphs in parallel in host
+      memory; a pool takes no tensors.
+
+    The colours of a ``DeviceFlatBatch`` are computed where its tensors are, on torch's current stream, also in a CUDA
+    graph capture and under ``torch.compile``. A CUDA call waits for the device when it is the first one of a schema and
+    its options there, and at the levels 2 and 3 for a batch without capacities that may hold a graph above
+    ``max_entities``, to raise for it (not in a capture or a compiled function, where ``status`` says it).
     """
     parts, ignore = _domains(batch), _names(ignore)
     if parts is not None:
         return {domain: refine(part, rounds, k, variant=variant, ignore=ignore, neighbors=neighbors, tuples=tuples,
                                max_entities=max_entities, threads=threads, pool=pool) for domain, part in parts.items()}
+    device = _device(batch, pool)
+    if device is not None:
+        return Refinement(*device.refine(batch, rounds, k, variant, ignore, neighbors, tuples, max_entities, threads))
     return Refinement(*_core.refine(_host(batch), rounds, k, variant=variant, ignore=ignore, neighbors=neighbors,
                                     tuples=tuples, max_entities=max_entities, threads=threads, pool=pool))
 
@@ -213,6 +241,9 @@ def stable(batch: Any, k: int = 1, *, variant: Variant = "folklore", ignore: Ite
         return {domain: stable(part, k, variant=variant, ignore=ignore, neighbors=neighbors, tuples=tuples,
                                max_rounds=max_rounds, max_entities=max_entities, threads=threads, pool=pool)
                 for domain, part in parts.items()}
+    device = _device(batch, pool)
+    if device is not None:
+        return Stable(*device.stable(batch, k, variant, ignore, neighbors, tuples, max_rounds, max_entities, threads))
     out = _core.stable(_host(batch), k, variant=variant, ignore=ignore, neighbors=neighbors, tuples=tuples,
                        max_rounds=max_rounds, max_entities=max_entities, threads=threads, pool=pool)
     return Stable(*out[:5])

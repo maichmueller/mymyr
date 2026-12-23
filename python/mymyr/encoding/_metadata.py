@@ -8,6 +8,7 @@ from typing import Any, NamedTuple
 import numpy as np
 
 from mymyr._waits import host_wait
+from mymyr.encoding._device import target_roles
 from mymyr.encoding._suite import SuiteBatch
 
 __all__ = ["TupleColumns", "entity_counts", "tuple_counts", "entity_graph", "entity_roles", "object_mask",
@@ -126,7 +127,9 @@ def _tuples(batch: Any, offsets: Any) -> Any:
     """The tuple indices 0, 1, ...: up to the last tuple of a host batch. Of a device or JAX batch up to a bound that
     the shapes give without a wait: a tuple per argument, and one per graph for each relation without arguments."""
     if hasattr(batch, "device_graphs"):
-        nullary = sum(1 for arity in batch.schema.relation_arities if arity == 0)
+        layout = getattr(batch, "_layout", None)  # torch.compile traces no property of a schema
+        nullary = (sum(1 for arity in batch.schema.relation_arities if arity == 0) if layout is None else
+                   layout.argumentless_relations)
         return _arange(offsets, batch.relation_args.shape[0] + nullary * batch.num_objects.shape[0])
     return _arange(offsets, int(batch.as_dict("numpy")["relation_offsets"][-1]))
 
@@ -134,7 +137,7 @@ def _tuples(batch: Any, offsets: Any) -> Any:
 def _cells(batch: Any) -> tuple[Any, Any, Any, Any]:
     """Per tuple index whether a tuple has it, the segment of its cell and its place among the cell's tuples (both 0 for
     an index without a tuple), and the live graphs of the batch."""
-    if "relations" not in batch.schema.options["outputs"]:
+    if "relations" not in _options(batch)["outputs"]:
         raise ValueError("mymyr: encoding: the batch stores no relation arrays (outputs=('simple',))")
     offsets = _array(batch, "relation_offsets")
     xp = _namespace(offsets)
@@ -361,11 +364,10 @@ def target_tuples(batch: Any) -> Any:
     """
     if _of_suite(batch):
         return _by_domain(target_tuples, batch)
-    schema = batch.schema
-    if schema.options["horizon_mode"] is not None:
+    if _options(batch)["horizon_mode"] is not None:
         raise ValueError("mymyr: encoding: the targets of a horizon batch are its states, which are no tuples")
-    roles = sorted({role for name, (role, _) in zip(schema.target_group_names, schema.target_group_roles, strict=True)
-                    if name != "state"})
+    layout = getattr(batch, "_layout", None)
+    roles = target_roles(batch.schema) if layout is None else layout.target_roles
     if not hasattr(batch, "target_entity"):
         raise ValueError("mymyr: encoding: the batch has no targets (target_sources)")
     used, cell, place, _ = _cells(batch)

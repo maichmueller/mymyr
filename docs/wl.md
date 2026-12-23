@@ -3,9 +3,10 @@
 `mymyr.encoding.wl` tells what a network can see in an [encoding](encoding.md) before one is trained: which states,
 actions or facts it tells apart, after how many layers, and whether a stronger kind of network would help. It colours
 the graphs, entities and tuples of a batch by the Weisfeiler-Leman hierarchy, round by round up to the colours that no
-further round refines: at level 1, and at the levels 2 and 3 in an oblivious and in a folklore variant. Every host batch
-has colours, those of a [definition](encoding.md#relation-definitions) of your own as those of a preset, and nothing has
-to be declared for it.
+further round refines: at level 1, and at the levels 2 and 3 in an oblivious and in a folklore variant. Every batch has
+colours, those of a [definition](encoding.md#relation-definitions) of your own as those of a preset, and nothing has to
+be declared for it. The colours of a batch on a GPU are [computed there](#tensors-and-devices), bit for bit those of the
+host.
 
 ```python
 from pathlib import Path
@@ -284,6 +285,88 @@ assert len(np.unique(rows.graph[2])) == len(np.unique(final.graph)) == whole.ste
 assert len(wl.conflicts(rows.graph[1], distance)) > 0 == len(wl.conflicts(rows.graph[2], distance))
 ```
 
+## Tensors and devices
+
+`refine` and `stable` take a `DeviceFlatBatch`, the batch of tensors that an encoder gives for CUDA tensors, a device
+stream, a collator or an environment, and compute its colours where the tensors are: at every level, in both variants,
+over multisets and sets, with every option. The results are int64 tensors on that device with the bits of the host's
+colours, as they are for a batch encoded from CPU tensors.
+
+```python needs-torch
+import torch
+
+tensors = torch.tensor(states.view(np.int64))  # .to("cuda") for a batch and colours on the GPU
+of_tensors = encoding.FlatRelationEncoder(task, include_actions=False)
+colors = wl.refine(of_tensors.encode(tensors), 2)
+assert colors.graph.shape == (3, 125) and colors.graph.dtype == torch.int64
+same = wl.refine(of_tensors.encode(states), 2)
+assert np.array_equal(colors.graph.numpy().view(np.uint64), same.graph)
+```
+
+`hierarchy` counts the classes of a set of batches on the host. Copy a batch of tensors for it, or give the colours of
+`refine` and `stable` to `conflicts`, which takes tensors.
+
+**Waits.** A CUDA call enqueues its kernels on torch's current stream and returns. It
+[waits](cuda.md#host-waits) for the device in two cases:
+
+- the first call on a device for a schema with an `ignore` and a kind of `neighbors`, which uploads the names of the
+  relations, a few KB;
+- a call at level 2 or 3 on a batch encoded without `capacities=`, to raise `ValueError` for a graph with more than
+  `max_entities` entities as on the host. It does not wait if the whole batch has no more entities than that.
+
+**Capacities.** A batch with [capacities](encoding.md#capacities-and-buffer-reuse) gives results of its fixed shapes,
+`G` the row capacity, `E` the capacity of the entities and `T` the bound on the tuples that `encoding.tuple_relation`
+has too, with the colour 0 (and the round -1) where nothing is. The number of live graphs is read on the device. Its
+calls do not wait, nor do those of any batch in a capture or a compiled function, so what they cannot raise is in
+`status`, an int64 tensor without axes, with these bits:
+
+| Bit | Meaning | Colours |
+|---|---|---|
+| 1, 2, 4 | the batch itself overflowed or is invalid, with the [bits of its own status](encoding.md#capacities-status-and-synchronization) | none |
+| 1 | or a graph has more than `max_entities` entities | that graph has none |
+| 8 | `max_rounds` cut off a graph | that graph has none |
+
+A batch of tensors made with `DeviceFlatBatch.from_arrays` from an encoding with `omit={"entities"}` has to know its
+`entity_capacity=`.
+
+**Capture and compile.** The calls can be part of a CUDA graph capture and of a function under
+`torch.compile(fullgraph=True)`; the options are constants of the compiled function. Make the first call of a schema
+and its options before a capture. A replay colours what the captured batch holds then:
+
+```python skip-if-no-cuda needs-torch
+rows = tensors[:64].cuda()
+room = dict(graphs=64, entities=2048, args=8192)
+
+
+def look():
+    return wl.stable(of_tensors.encode(rows, capacities=room), k=2)
+
+
+stream = torch.cuda.Stream()
+stream.wait_stream(torch.cuda.current_stream())
+with torch.cuda.stream(stream):
+    look()  # uploads the encoder and the names
+graph = torch.cuda.CUDAGraph()
+with torch.cuda.graph(graph, stream=stream, capture_error_mode="thread_local"):
+    captured = look()
+rows.copy_(tensors[61:])
+torch.cuda.synchronize()
+graph.replay()
+torch.cuda.synchronize()
+assert int(captured.status) == 0
+again = wl.stable(of_tensors.encode(states[61:125]), k=2)
+assert np.array_equal(captured.graph.cpu().numpy().view(np.uint64), again.graph)
+del graph
+```
+
+**Memory.** A call takes scratch from torch's allocator: at level 1 a few tens of bytes for every entity and relation of
+the batch. Level 2 takes a few times 8 n² bytes, and level 3 a few times 8 n³, for every graph of n entities that is
+computed at the same time; as many are as fit into 256 MB, or one if a single graph takes more. The sizes follow from
+`max_entities` and the capacity of the entities, so a lower `max_entities` saves memory for batches with capacities.
+
+**Ops.** The calls run `mymyr::wl_refine` and `mymyr::wl_stable`, which have fakes for tracing. `threads=` holds for
+tensors in CPU memory. A `pool=` computes host batches alone.
+
 ## Reading the table
 
 Every row of `print(h)` is a `Step` of `h.steps`, at least as fine as the one before: the rounds of level 1 up to the
@@ -402,8 +485,9 @@ fit into memory.
 
 ## Limits
 
-- The functions read batches in host memory. A device or JAX batch raises `TypeError` that says how to copy it, a view
-  of a batch asks for the batch, and a batch that overflowed its capacities raises `ValueError`.
+- `refine` and `stable` read batches in host memory and of torch tensors, `hierarchy` those in host memory. Another one
+  raises `TypeError` that says how to copy it, and a view of a batch asks for the batch. A host batch that overflowed
+  its capacities raises `ValueError`; the colours of tensors have its [status](#tensors-and-devices).
 - A round takes time linear in the size of the graph at level 1. At level 2 it takes time quadratic in the entities of
   the graph for the oblivious variant and cubic for the folklore one, at level 3 cubic and quartic, and for a tuple of
   `r` places another `r²` and `r³`. A round over sets takes up to twice as long as one over multisets at level 1 and for
@@ -414,6 +498,8 @@ fit into memory.
   are settled before the first step of the level, and `hierarchy` none that is alone in its class. With `k=3` they go
   through level 2, which takes graphs of up to 512 entities whatever the limit, or of up to `max_entities` if that is
   more. Levels 2 and 3 also refuse a relation of more than 256 places.
+- A CUDA call takes batches of up to 2³¹ - 1 graphs with up to 64 value arrays, and with `neighbors="set"` of up to 2³⁰
+  tuple arguments.
 - `max_rounds=` bounds the rounds of `stable` at each of the steps up to the one asked for. A graph whose classes are
   final after `s` rounds of a step needs `s + 1`; one that needs more has the colours 0 and the round -1, and `status`
   is 8. The other graphs have their colours.
@@ -477,3 +563,10 @@ nothing, take their scratch and the lanes that share the graph, and are callable
 of a device too, `Rule::view()` has the pointers and extents of what a rule holds, and `wl::arguments_of`,
 `wl::slot_extent`, `wl::work_extent` and `wl::entity_limit` size the scratch. Lanes may go on from one graph to the next
 as they are done.
+
+`mymyr/cuda/wl.hpp`, linked with `mymyr::cuda`, computes a batch in device memory. `cuda::WlDeviceRule(context, rule)`
+is a rule with its arrays on the device, `cuda::wl_scratch_bytes(rule, call)` says how much scratch a `cuda::WlCall`
+takes, and `cuda::wl_enqueue(device_rule, call, scratch, bytes, stream)` enqueues it without a wait or an allocation:
+the sequence of launches follows from the extents of the arrays alone. `mymyr/encoding/wl_launch.hpp` has that sequence,
+`wl::plan_of`, and what a worker of each launch does, `wl::begin_launch`, `wl::level_one_worker` and `wl::tuple_worker`,
+for kernels of your own.
