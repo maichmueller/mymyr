@@ -317,6 +317,7 @@ class BatchedEnv:
         self.at_goal = torch.zeros(n, dtype=torch.bool, device=d)
         self.goal_pos: Optional[Tensor] = None
         self.goal_neg: Optional[Tensor] = None
+        self._no_goals = self.states.new_empty((n, 0))  # the goal masks of observations without goals
         if goals:
             self.goal_pos = torch.zeros((n, self.core.words), dtype=torch.int64, device=d)
             self.goal_neg = torch.zeros((n, self.core.words), dtype=torch.int64, device=d)
@@ -412,12 +413,11 @@ class BatchedEnv:
     def _observation(self, copy: bool, encode: bool = True) -> Observation:
         """:meth:`observation`; ``encode=False`` leaves out the encoding and what belongs to it."""
         keep = (lambda tensor: tensor.clone()) if copy else (lambda tensor: tensor)
-        empty = self.states.new_empty((self.num_envs, 0))
         inputs = None if self._inputs is None else self._inputs.arrays(copy)
         encoding, actions = self._observe(inputs) if encode else (None, None)
         return Observation(
             keep(self.states), keep(self.task_ids), keep(self.count),
-            keep(self.goal_pos) if self.goals else empty, keep(self.goal_neg) if self.goals else empty,
+            keep(self.goal_pos) if self.goals else self._no_goals, keep(self.goal_neg) if self.goals else self._no_goals,
             keep(self.at_goal), encoding, actions, self._action_visited(encoding, actions), inputs,
         )
 
@@ -647,7 +647,7 @@ class BatchedEnv:
     def _step_args(self, action: Tensor | tuple[Tensor, Tensor] | None, next_task_ids: Optional[Tensor], final: bool,
                    revisited: Optional[Tensor] = None) -> tuple:
         if revisited is None:
-            revisited = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+            revisited = torch.empty_like(self.at_goal)  # every step writes all of it
         schema, binding = None, None
         if self.actions == "label":
             if not isinstance(action, tuple) or len(action) != 2:

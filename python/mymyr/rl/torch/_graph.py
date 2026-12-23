@@ -12,6 +12,7 @@ from mymyr._waits import as_tensor, host_wait, to_device, wait_scope
 from mymyr.encoding._device import DeviceFlatBatch
 
 from ._inputs import map_arrays
+from ._ops import check_step_outputs
 
 if TYPE_CHECKING:
     from ._batched import BatchedEnv, Observation
@@ -260,7 +261,7 @@ def _run(env: "BatchedEnv", steps: int, policy: _Policy, next_task_ids: Optional
     """``steps`` times the policy and the step, on torch's current stream. The steps write into slices of the stacked
     outputs, and a state is encoded only for the policy, the bootstrap or the recording: once. Returns the rollout and
     the environments' tensors that the steps wrote in place."""
-    from ._batched import _STACKED, Observation, StepResult
+    from ._batched import _STACKED, _WRITTEN, Observation, StepResult
 
     K, n, dev = steps, env.num_envs, env.device
     acting, labels = policy.policy is not None, env.actions == "label"
@@ -310,6 +311,9 @@ def _run(env: "BatchedEnv", steps: int, policy: _Policy, next_task_ids: Optional
             del extra
         obs = None  # an encoding that is not recorded is freed before the next one is made
         step = StepResult(*(None if x is None else x[k] for x in out[:_STACKED]), revisited=out.revisited[k])
+        if k == 0:  # the slices of the later steps are like these
+            check_step_outputs(env.handle, env.states, final, env.costs,
+                               tuple(x for x in step[:_WRITTEN] if x is not None))
         ids = next_task_ids if next_task_ids is None or next_task_ids.dim() == 1 else next_task_ids[k]
         needed = record_obs or (acting if k + 1 < K else bootstrap is not None)
         encoding, final_encoding, action_rows, action_visited, env_written = env._step_into(

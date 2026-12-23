@@ -137,6 +137,7 @@ for _backend in ("CPU", "MTIA", "MAIA", "XPU", "IPU", "HPU", "XLA", "MPS", "CUDA
 
 
 _not_eager_tensor_keys = ~_eager_tensor_keys
+_inplace_key = _keyset(_key.ADInplaceOrView).raw_repr()  # of every plain tensor but those of inference mode
 _dispatch_keys = torch._C._dispatch_keys
 
 
@@ -171,12 +172,10 @@ class _EagerOp(torch.library.CustomOpDef):
             values += tuple([kwargs.get(name, default) for name, default in self._eager_arguments[len(args):]])
         inference = torch.is_inference_mode_enabled()
         for tensor in _tensors_at(values, self._eager_tensors):
-            if (
-                type(tensor) is not Tensor
-                or _dispatch_keys(tensor).raw_repr() & _not_eager_tensor_keys
-                or tensor.requires_grad
-                or (not inference and tensor.is_inference())
-            ):
+            if type(tensor) is not Tensor or tensor.requires_grad:
+                return super().__call__(*args, **kwargs)
+            keys = _dispatch_keys(tensor).raw_repr()
+            if keys & _not_eager_tensor_keys or not (inference or keys & _inplace_key):
                 return super().__call__(*args, **kwargs)
         if mutated := self._mutated(values):
             # Invalidate saved tensors before the implementation can write and then raise.
@@ -280,8 +279,10 @@ def lookup(handle: int) -> Any:
 
 
 def _stream(t: Tensor | torch.device) -> Optional[int]:
-    device = t if isinstance(t, torch.device) else t.device
-    return torch.cuda.current_stream(device).cuda_stream if device.type == "cuda" else None
+    """The current stream of a tensor's or a CUDA device, None on the CPU."""
+    if isinstance(t, torch.device):
+        return torch.cuda.current_stream(t).cuda_stream if t.type == "cuda" else None
+    return torch._C._cuda_getCurrentRawStream(t.get_device()) if t.is_cuda else None  # without a Stream object
 
 
 # ------------------------------------------------------------------------------------------------ environments
@@ -452,26 +453,51 @@ def _input_ptrs(env: int, inputs: list[Tensor], device: torch.device) -> list[in
     return [_ptr(t, "inputs", dtype, shape, device) for t, (dtype, shape) in zip(inputs, forms)]
 
 
-def _step_outputs(label_width: int, states: Tensor, final: bool, costs: bool) -> tuple[Tensor, ...]:
+def _step_outputs(label_width: int, states: Tensor, final: bool) -> tuple[Tensor, ...]:
+    """New tensors for the outputs of a step before ``cost`` and ``final_cost``."""
     n = states.shape[0]
-    priced = n if costs else 0
-    b = torch.empty(n, dtype=torch.bool, device=states.device)
+    f = states.new_empty(n, dtype=torch.float32)
+    b = states.new_empty(n, dtype=torch.bool)
+    i = states.new_empty(n, dtype=torch.int32)
     return (
-        states.new_empty(n, dtype=torch.float32),  # reward
+        f,  # reward
         b,  # terminated
         torch.empty_like(b),  # truncated
         torch.empty_like(b),  # goal
         torch.empty_like(b),  # invalid
-        states.new_empty(n, dtype=torch.int32),  # schema
+        i,  # schema
         states.new_empty((n, label_width), dtype=torch.int32),  # binding
         states.new_empty((n if final else 0, states.shape[1])),  # final_states
-        states.new_empty(n, dtype=torch.uint8),  # outcome
-        states.new_empty(n, dtype=torch.int32),  # final_task_ids
-        states.new_empty(n, dtype=torch.int32),  # final_steps
-        states.new_empty(n, dtype=torch.float32),  # final_return
-        states.new_empty(priced, dtype=torch.float32),  # cost
-        states.new_empty(priced, dtype=torch.float32),  # final_cost
+        torch.empty_like(b, dtype=torch.uint8),  # outcome
+        torch.empty_like(i),  # final_task_ids
+        torch.empty_like(i),  # final_steps
+        torch.empty_like(f),  # final_return
     )
+
+
+def _cost_outputs(states: Tensor, costs: bool) -> tuple[Tensor, Tensor]:
+    """New tensors for the outputs ``cost`` and ``final_cost`` of a step, of shape [0] without costs."""
+    cost = states.new_empty(states.shape[0] if costs else 0, dtype=torch.float32)
+    return cost, torch.empty_like(cost)
+
+
+@functools.lru_cache(maxsize=None)
+def _no_costs(device: torch.device) -> tuple[Tensor, Tensor]:
+    """The outputs ``cost`` and ``final_cost`` of all steps without costs on a device: nothing is ever in them."""
+    with torch.inference_mode(False):
+        return _cost_outputs(torch.empty(0, device=device), False)
+
+
+def check_step_outputs(env: int, states: Tensor, final: bool, costs: bool, out: tuple[Tensor, ...]) -> None:
+    """Raises ValueError unless ``out`` can take the outputs of :func:`step_impl`: contiguous tensors of
+    :func:`_step_outputs`' shapes and dtypes, and with costs of :func:`_cost_outputs`'."""
+    n, L = states.shape[0], _env_info(env)[1][5]
+    shapes = [(n,)] * 6 + [(n, L), (n if final else 0, states.shape[1])] + [(n,)] * (6 if costs else 4)
+    dtypes = [torch.float32] + [torch.bool] * 4 + [torch.int32] * 2 + [
+        states.dtype, torch.uint8, torch.int32, torch.int32] + [torch.float32] * (3 if costs else 1)
+    for x, shape, dtype in zip(out, shapes, dtypes, strict=True):
+        if tuple(x.shape) != shape or x.dtype != dtype or x.device != states.device or not x.is_contiguous():
+            raise ValueError("mymyr: a step's output destinations must match its outputs")
 
 
 def step_impl(
@@ -504,9 +530,9 @@ def step_impl(
     instance_thresholds: Optional[Tensor] = None,
     out: Optional[tuple[Tensor, ...]] = None,
 ) -> tuple[Tensor, ...]:
-    """The body of ``mymyr::step``; ``out``: the outputs' destinations (contiguous, of _step_outputs' shapes and
-    dtypes, without cost and final_cost where the environment has none; CapturedRollout's slices of its stacked
-    outputs), else new tensors."""
+    """The body of ``mymyr::step``; ``out``: the outputs' destinations (a rollout's slices of its stacked outputs, which
+    :func:`check_step_outputs` accepts; without cost and final_cost where the environment has none), else new
+    tensors."""
     e, info = _env_info(env)
     dev, L = info[0], info[5]
     n, costs = states.shape[0], episode_cost is not None
@@ -518,14 +544,7 @@ def step_impl(
             raise ValueError("mymyr: action_binding must have shape [N, L]")
         stride = action_binding.shape[1]
     if out is None:
-        out = _step_outputs(L, states, final, costs)
-    else:
-        shapes = [(n,)] * 6 + [(n, L), (n if final else 0, states.shape[1])] + [(n,)] * (6 if costs else 4)
-        dtypes = [torch.float32] + [torch.bool] * 4 + [torch.int32] * 2 + [
-            states.dtype, torch.uint8, torch.int32, torch.int32] + [torch.float32] * (3 if costs else 1)
-        for x, shape, dtype in zip(out, shapes, dtypes, strict=True):
-            if tuple(x.shape) != shape or x.dtype != dtype or x.device != states.device or not x.is_contiguous():
-                raise ValueError("mymyr: a step's output destinations must match its outputs")
+        out = _step_outputs(L, states, final) + (_cost_outputs(states, True) if costs else _no_costs(dev))
     reward, terminated, truncated, goal, invalid, schema, binding, final_states = out[:8]
     p = _batch_ptrs(info, states, task_ids, steps, draws, counts, views, goal_pos, goal_neg)
     p += [
@@ -831,7 +850,7 @@ def _(
     goal_pos, goal_neg, action, next_task_ids, first_env, final, inputs, action_schema=None, action_binding=None,
     visited=None, visited_count=None, visited_status=None, revisited=None, reset_counts=None, instance_thresholds=None,
 ):  # fmt: skip
-    return _step_outputs(lookup(env).label_width, states, final, episode_cost is not None)
+    return _step_outputs(lookup(env).label_width, states, final) + _cost_outputs(states, episode_cost is not None)
 
 
 @_op(
@@ -889,7 +908,7 @@ def _(
     goal_pos, goal_neg, action, next_task_ids, first_env, final, inputs, action_schema=None, action_binding=None,
     visited=None, visited_count=None, visited_status=None, revisited=None, reset_counts=None, instance_thresholds=None,
 ):  # fmt: skip
-    return _step_outputs(lookup(env).label_width, states, final, episode_cost is not None)
+    return _step_outputs(lookup(env).label_width, states, final) + _cost_outputs(states, episode_cost is not None)
 
 
 @_op("mymyr::random_actions", mutates_args=())
