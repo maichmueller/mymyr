@@ -159,10 +159,12 @@ to warm-up outputs collected during capture on a torch side stream. Reclamation 
 graph can keep the context's `usage()["used"]` elevated even after `synchronize()`. Release the graph and its
 executables to return that storage to the pool; subsequent context calls observe completed reclamation.
 
-The encoding helpers `literal_slots` and `literal_masks` resolve CUDA torch arrays of table predicate ids and
-instance-local object ids into slots and goal or subgoal masks. They support both frozen atom layouts and CUDA graph
-capture after warming the encoder on the capture stream; invalid inputs report value 4 in a device status scalar.
-See [Encoding on the device](encoding.md#encoding-on-the-device) for shapes and the torch custom ops.
+The encoding helpers `literal_slots`, `literal_keys` and `literal_masks` resolve CUDA torch arrays of table predicate
+ids and instance-local object ids into slots, literal keys and goal or subgoal masks. They support both frozen atom
+layouts and CUDA graph capture after warming the encoder on the capture stream; invalid inputs report value 4 in a
+device status scalar. `goal_of_target` and `goal_masks_of` make the goal target that a policy picked the goal of
+another encoding, without a host wait. See [Encoding on the device](encoding.md#encoding-on-the-device) for shapes and
+the torch custom ops.
 
 `rl.match_first` matches lifted goal templates using the same canonical binding order as the host. Upload the packed
 templates and sorted literal index once with `templates.to("cuda:0")` (or `upload(stream)`). The result's flags,

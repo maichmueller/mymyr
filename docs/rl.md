@@ -726,7 +726,9 @@ The [relational encoder](encoding.md) reads the arrays of a `CpuEnvPool` batch w
 `goals=True` carries the goal of every environment as masks (`goal_pos`, `goal_neg`), and the expansion of the batch's
 states, which `rl.expand` makes, is what the policy's actions index. Goals of the caller's own, such as a manager's
 subgoals decoded as literals, become such masks with `encoding.goal_masks(table, literals, task_ids)`
-([Goals](encoding.md#goals)). One call encodes all of it:
+([Goals](encoding.md#goals)), and the goal targets that a manager picks in its own graphs with
+`encoding.goal_masks_of(table, encoding.goal_of_target(batch, slots), task_ids)`
+([Goals a policy chooses](encoding.md#goals-a-policy-chooses)). One call encodes all of it:
 
 ```python
 import numpy as np
@@ -940,11 +942,13 @@ standard Gymnasium space holds sets of atoms. `Text` would reduce the atoms to s
 edges, not atoms of any arity. Its `contains` checks the fields and that the atoms are fluent atoms. Its `sample`
 returns the initial observation of a random instance.
 
-The graph mode builds observations with the native encoder (with `goal_derivations=()`, `include_actions=False`,
-`emit_counts=False` and `entity_arrays="auto"` by default; `graph_options=` passes other encoder options), so the
-arrays are the ones that [native encoding](encoding.md) documents. The space is a `Dict` of `Box` for the arrays of
-fixed length and of `Sequence(..., stack=True)` for the arrays whose length depends on the state, such as
-`relation_args`. With a relation definition (`graph_options={"spec": spec}`) it also holds each collection's
+The graph mode builds observations with the native encoder (with `include_actions=False`, `emit_counts=False` and
+`entity_arrays="auto"` by default; `graph_options=` passes other encoder options), so the arrays are the ones that
+[native encoding](encoding.md) documents. The graph holds the instance's goal, split into the literals that hold in the
+state and those that do not; `graph_options={"targets": ("goal",)}` gives every goal literal a node and lists it as a
+target (`"goal_unsatisfied"`: the open ones alone), and `{"goal_derivations": ()}` leaves the goal out. The space is a
+`Dict` of `Box` for the arrays of fixed length and of `Sequence(..., stack=True)` for the arrays whose length depends
+on the state, such as `relation_args`. With a relation definition (`graph_options={"spec": spec}`) it also holds each collection's
 `<name>_offsets` (a `Box`), `<name>_entity` (batch-global entity ids up to the encoder's `capacity_bounds` for the
 providers' capacities) and `<name>_<field>` (int32 values), and the batch's size words `sizes`. A Gymnasium `Graph`
 space has nodes and binary edges, while the encoder's relations have any arity. It

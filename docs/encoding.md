@@ -248,7 +248,7 @@ For `G` graphs and `R = schema.num_relations` relations, with `I` the index type
 | `goal_complete` | uint8 `[G]` | 1 iff the goal relations hold the whole goal; present iff the schema has goal relations |
 | `target_offsets` | I `[G + 1]` | graph `g`'s targets are `[target_offsets[g], target_offsets[g + 1])`; present iff the schema has targets |
 | `target_entity` | I `[T]` | the entity of each target, graph after graph, in entity order |
-| `target_group` | uint8 `[T]` | the group of each target, an index into `encoder.target_group_names`: 0 goal, 1 subgoal, 2 action, 3 history, 4 state |
+| `target_group` | uint8 `[T]` | the group of each target, an index into `encoder.target_group_names`: 0 goal, 1 subgoal, 2 action, 3 history, 4 state, and with goals [divided](#nodes-and-targets) by whether they hold the groups of their parts, from 5 |
 | `history_offsets` | I `[G + 1]` | graph `g`'s history steps are `[history_offsets[g], history_offsets[g + 1])`; present iff the schema has history |
 | `history_entity` | I `[S]` | the entity of each history step, graph after graph, oldest first |
 | `history_dt` | int32 `[S]` | the `dt` of each history step |
@@ -291,6 +291,7 @@ a tuple; entity and graph ids are local to each domain's batch. They compute arr
 | `object_mask(batch)` | `[E]`, bool | whether each entity is an object |
 | `object_entities(batch)` | `[sum(num_objects)]`, I | batch-global object entity ids, graph after graph |
 | `target_graph(batch)` | `[targets]`, int64 | the graph of each target slot, for a softmax or a sum over each graph's targets |
+| `target_mask(batch, *names)` | `[targets]`, bool | whether each target slot is one of the targets `names` ([Goals a policy chooses](#goals-a-policy-chooses)) |
 | `tuple_columns(batch)` | four arrays `[args]` | `TupleColumns(tuple, position, relation, live)`: the tuple, the position in it and the relation of each entry of `relation_args` (int64), and whether the entry is used (bool) |
 
 ```python
@@ -612,6 +613,59 @@ assert all(np.array_equal(expected[k], array) for k, array in as_rows.as_dict().
 other_goal = encoding.goal_masks(goal_task, [["(lit b)"]], instance_constants=True)
 assert np.array_equal(other_goal.constants, own_goal.constants)
 ```
+
+#### Goals a policy chooses
+
+The `entity_ref` of a goal node is the [key](#nodes-and-targets) of its literal, so a policy that picks a goal target
+names a literal, and that literal can be the goal of another encoder, of an environment or of a subgoal. These
+functions go from a choice to its literal and back:
+
+| Function | Result | Meaning |
+|---|---|---|
+| `target_mask(batch, *names)` | bool `[targets]` | the target slots of the kinds `names`: any name of `targets`, `"goal"` standing for every goal in whichever groups the batch has them; also `"state"` for a horizon and the target groups of a [relation definition](#relation-definitions) |
+| `goal_of_target(batch, slots)` | int64 `[G]` or `[G, K]` | the key of the goal or subgoal at slot `slots[g]`, counted within graph `g` as for [`action_of_target`](#targets-actions-and-rows); -1 for a slot of -1, past the graph's targets or of another kind |
+| `goal_masks_of(source, keys, task_ids=None)` | `GoalMasks` of `[N]` rows | the literal of each key as the whole goal of its row, for `encode(goals=)`; an empty goal for a key of -1 |
+| `literal_keys(source, predicates, objects, positive=True, level=0, task_ids=None)` | int32 `[N]` | the keys of literals given as arrays, as `literal_slots` takes them; -1 for a literal without a slot |
+| `literal_text(source, keys, task=0)` | list of `str` | the literals as `Task.literal` reads them, for keys of instance `task` |
+
+A key names the same literal of its instance in every state, so keys of different steps can be compared, stored and
+counted. It is no position in `Task.encoding_goal`, and the keys of two instances are not related. A goal literal of
+fixed truth has no slot and no action changes it: its reference is -2 or less, `goal_of_target` gives it as it is,
+`goal_masks_of` refuses it, and `encoder.entity_names` names its node. `targets=("goal_unsatisfied",)` keeps the
+literals that hold out of the choice; a constant literal that fails is then still a target. With
+`goal_node_in="plain"` the goal nodes have no keys, and `goal_of_target` raises `ValueError`.
+
+`source` is an encoder, a `TaskTable`, a `Task`, a `SuiteEncoder` or a `TaskSuite`; for a suite `task_ids` and `task`
+are global and the predicate ids those of each row's domain. The level of a key does not matter to `goal_masks_of`.
+Without `task_ids` it checks a key against the largest instance of the source; `encode` refuses a bit that the row's
+instance does not have.
+
+```python
+gripper_task = mymyr.Task.from_text("tests/data/tasks/gripper__prob05.txt")
+high = encoding.FlatRelationEncoder(gripper_task, targets=("goal_unsatisfied",))   # chooses one of the open goals
+low = encoding.FlatRelationEncoder(gripper_task, targets=("action",))              # acts towards one goal
+states = [gripper_task.initial_state, gripper_task.successor_states(gripper_task.initial_state)[0]]
+choices = high.encode(states)
+assert encoding.target_mask(choices, "goal").all()
+picked = np.array([0, 3])                                   # a target of each graph, by its place in the graph
+keys = encoding.goal_of_target(choices, picked)
+texts = encoding.literal_text(high, keys)
+print(texts)                                                # two of the balls, at the other room
+acting = low.encode(states, goals=encoding.goal_masks_of(low, keys), actions=True)
+goal_tuples = [n for n in low.describe(acting, 0).relations if "[g]" in n]
+assert goal_tuples == ["[+]at[g][unsat]"]                   # the chosen literal is the whole goal
+
+atom = gripper_task.literal(texts[0]).atom                  # the same key from the literal's arrays
+predicate = rl.as_table(gripper_task).predicate_names.index(atom.predicate.name)
+assert encoding.literal_keys(high, [predicate], [list(atom.object_indices)]).tolist() == keys[:1].tolist()
+```
+
+The results are arrays of the framework and device of the batch, or of the keys and literals given. Arrays in host
+memory raise `ValueError` for a key or literal that is invalid. On a device and in JAX nothing is read on the host:
+`literal_keys` returns `(keys, status)` and `goal_masks_of` sets `GoalMasks.status`, a scalar that is 4 if a key or
+literal was invalid, whose row then has the key -1 or an empty goal. `literal_text` runs on the host and waits for keys
+on a device. See [Encoding on the device](#encoding-on-the-device) for CUDA graphs and `torch.compile`, and
+[Encoding inside JAX](#encoding-inside-jax) for `jax.jit`.
 
 ### Actions
 
@@ -1873,16 +1927,24 @@ canonical form: a definition equals its copies restored by `pickle` or `from_dic
 key are equal, so either keys the same `inputs=` entry or dict (hashing a definition freezes it; an open definition
 equals only itself).
 
-`encoder.explain()` tells what the bound encoder does with its definition: per relation a `RelationPlan` (`id`,
-`name`, `lane`, `source`, `slots`, the operator `op`, the `kernel` that writes its tuples, and `bound` / `max_tuples`,
-the most tuples one graph can hold), the inputs a call takes with their dtypes and shapes, and the instances whose
-derived words are evaluated; `str(explanation)` prints it all.
+`encoder.explain()` tells what a bound encoder does, with a definition or with the options of a preset: per relation a
+`RelationPlan` (`id`, `name`, `lane`, `source`, `slots`, the operator `op`, the `kernel` that writes its tuples, and
+`bound` / `max_tuples`, the most tuples one graph can hold); per kind of [node](#nodes-and-targets) a `NodePlan`
+(`name`, `source` the items it stands for, `role`, `targets` the groups these are targets of, `bound` / `max_nodes`,
+the most one graph can have, and `relations`, those whose tuples hold one); the inputs a call takes with their dtypes
+and shapes; and the instances whose derived words are evaluated. `explanation.relation(name)` and `explanation.node(name)`
+look one up, and `str(explanation)` prints it all. `max_nodes` of the goals is for graphs that keep the goal of their
+instance.
 
 ```python
 plan = defined.explain().relation("next_step")
 assert (plan.op, plan.kernel, plan.max_tuples) == ("sequence_pairs", "left_right", 2)
 record = definition.to_dict()
 assert encoding.EncodingSpec.from_dict(record).fingerprint == definition.fingerprint
+
+nodes = open_goals.explain().node("goal_unsatisfied")
+assert nodes.targets == ("goal_unsatisfied",) and all(name.endswith("[unsat]") for name in nodes.relations)
+print(nodes.source, nodes.max_nodes)                        # the goal literals that do not hold 12
 ```
 
 ### What a definition encodes
@@ -2023,7 +2085,8 @@ values, for both layouts and index widths. Inputs must share one device. State w
 DLPack and CUDA array interface inputs are imported in place. `framework` is `None` or `"torch"`; `pool` and `into`
 are refused for device rows, and `threads` has no effect.
 
-`literal_slots` and `literal_masks` also accept CUDA torch tensors, with an encoder as their source. They resolve
+`literal_slots`, `literal_masks` and [`literal_keys`](#goals-a-policy-chooses) also accept CUDA torch tensors, with an
+encoder as their source. They resolve
 table domain predicate ids (`table.predicate_names`; `schema.relation_predicates` maps decoded relation ids to
 predicates) and instance-local objects with the same semantics as the host helpers, under both `reachable` and
 `dense` atom layouts. They allocate through torch on the current stream and perform no host synchronization.
@@ -2032,8 +2095,9 @@ predicates) and instance-local objects with the same semantics as the host helpe
 | --- | --- |
 | `predicates`, `objects` | contiguous int32 `[K]`, `[K, k]`, objects padded with -1 |
 | `positive`, `rows`, optional `layers` | bool `[K]`, int32 `[K]`, int32 `[K]` |
-| `task_ids` | int32 `[K]` for slots, `[num_rows]` for masks; required for several instances |
+| `task_ids` | int32 `[K]` for slots and keys, `[num_rows]` for masks; required for several instances |
 | slots result | `(kinds, slots, status)`: uint8 `[K]`, int32 `[K]` (-1 without a slot), int64 scalar |
+| keys result | `(keys, status)`: int32 `[K]` (-1 without a slot or for an invalid literal), int64 scalar |
 | mask result | `GoalMasks` or `LayerMasks`, int64 words, bool `unsatisfiable`, int64 scalar `status` |
 
 Mask shapes come from the host integer `num_rows`, the table's word counts, and an explicit host integer
@@ -2064,6 +2128,35 @@ encoder, input buffers and outputs alive through the last replay. Importing `mym
 Their first argument is a registered encoder handle. The mask op returns six tensors: positive and negative fluent
 masks, positive and negative derived masks (width zero without derived slots), `unsatisfiable`, and `status`.
 
+A policy's choice of a goal stays on the device as well. `target_mask` and `goal_of_target` of a `DeviceFlatBatch` and
+`goal_masks_of(source, keys, task_ids)` of CUDA keys (int64 words and an int64 `status`) have fixed shapes and wait for
+nothing, so a step that encodes, chooses and encodes again for the chosen goal is one CUDA graph. `goal_masks_of` with
+`task_ids` uploads the slot counts of the instances on its first call: make one on the capture stream. Under
+`torch.compile` the functions of a batch trace as they are, and those of a source are
+`mymyr.rl.torch.goal_masks_of(handle, keys, task_ids=None)`, five tensors (the four masks, width zero without derived
+slots, and `status`; CPU tensors too), and
+`mymyr.rl.torch.literal_keys(handle, predicates, objects, positive, level, task_ids)`.
+
+```python needs-torch skip-if-no-cuda
+import torch
+
+high = encoding.FlatRelationEncoder(gripper_task, targets=("goal_unsatisfied",))
+low = encoding.FlatRelationEncoder(gripper_task, targets=("action",))
+high_sizes, low_sizes = (e.capacity_bounds(rl.as_table(gripper_task), len(states)) for e in (high, low))
+
+
+def act_towards_a_goal(words, slots):
+    """The encoding for the low-level policy of the open goal at place ``slots[g]`` of each graph."""
+    choices = high.encode(words, capacities=high_sizes)
+    goals = encoding.goal_masks_of(low, encoding.goal_of_target(choices, slots))
+    return low.encode(words, goals=goals, actions=True, capacities=low_sizes), goals.status
+
+
+words = torch.as_tensor(np.asarray(gripper_task.encode(states)).view(np.int64).copy(), device="cuda:0")
+acting, status = act_towards_a_goal(words, torch.tensor([0, 3], device="cuda:0"))
+assert not acting.sizes["overflow"] and status.item() == 0
+```
+
 ```python needs-torch skip-if-no-cuda
 import torch
 
@@ -2087,6 +2180,7 @@ assert not fixed.sizes["overflow"]                       # explicitly reads devi
 | Output or input | Torch device path | JAX FFI, CPU and CUDA |
 |---|---|---|
 | Relations, goals, derived atoms, subgoal layers, [nodes and targets](#nodes-and-targets) by part | Yes | Yes |
+| [Literals](#goals-a-policy-chooses) to slots, keys and masks, targets to goals (`literal_slots`, `literal_keys`, `literal_masks`, `target_mask`, `goal_of_target`, `goal_masks_of`) | Yes; masks with `fixed='decide'` | Yes; masks with `fixed='decide'` |
 | History steps: literals, actions (`history_actions`), order (`history_order`) | Yes, also in device rows streams and collation | Yes |
 | Graph/relation layouts, int32/int64 indices, omitted counts/entities | Yes | Yes; int64 needs `jax_enable_x64` |
 | Numeric relations and values | Yes | Numeric tables refused |
@@ -2134,8 +2228,8 @@ above the host-provided graph capacity raise before encoding. Status stays on th
 | Array properties, `device_sizes`, `device_graphs`, `nbytes`, `nbytes_by_array` | None |
 | `sizes`, `num_graphs` with a live device count | Reads device counters |
 | `as_dict()` of a live batch | Reads counts and returns compact live arrays |
-| `as_dict('numpy')`, `entity_names`, `describe` | Copies requested data to the host |
-| The [metadata helpers](#the-batch) but `object_entities`, the [action maps](#targets-actions-and-rows) but `action_entities`, `action_rows` of the batch | None |
+| `as_dict('numpy')`, `entity_names`, `describe`, `literal_text` | Copies requested data to the host |
+| The [metadata helpers](#the-batch) but `object_entities`, the [action maps](#targets-actions-and-rows) but `action_entities`, `action_rows` of the batch, the [goals of targets](#goals-a-policy-chooses) but `literal_text` | None |
 | `object_entities`, `action_entities` | Waits to size the result |
 | Creating a device HGraph view | One metadata transfer; recreate it after rewriting the backing batch |
 
@@ -2466,6 +2560,21 @@ assert isinstance(jax_batch, ej.JaxFlatBatch) and jax_batch.relation_args.shape 
 assert int(jax_batch.overflow) == 0                       # usable inside jit; jax_batch.sizes reads it on the host
 assert np.array_equal(np.asarray(jax_batch.relation_args)[: jax_batch.sizes["args"]], host.relation_args)
 
+# an encoder's open goal at a chosen place, as the only goal of a second encoder, in one compiled function
+chooser = encoding.FlatRelationEncoder(gripper, targets=("goal_unsatisfied",))
+sizes = chooser.capacity_bounds(rl.as_table(gripper), len(words))
+
+
+@jax.jit
+def towards(rows, slots):
+    choices = ej.encode(chooser, rows, capacities=sizes)
+    goals = encoding.goal_masks_of(gripper_encoder, encoding.goal_of_target(choices, slots))
+    return ej.encode(gripper_encoder, rows, goals=goals, capacities=sizes), goals.status
+
+
+acting, status = towards(rows, jnp.zeros(len(words), jnp.int32))
+assert int(acting.overflow) == int(status) == 0
+
 # two history steps per row: the row's own atoms, then none
 history_encoder = encoding.FlatRelationEncoder(gripper, history=True)
 steps = np.zeros((len(words), 2, words.shape[1]), np.uint64)
@@ -2533,6 +2642,12 @@ assert np.array_equal(np.asarray(jax_batch.history_dt), host.history_dt)
   fingerprint included). It is returned from jitted functions and stacked by
   `lax.scan`; under `jax.vmap` every vmapped batch is encoded on its own with the same capacities (the target loops over
   the mapped axis), and every array gains the leading axis. `index_dtype='int64'` needs `jax_enable_x64`.
+- **Literals and chosen goals.** `encoding.literal_slots`, `literal_masks`, `literal_keys`, `target_mask`,
+  `goal_of_target` and `goal_masks_of` ([Goals a policy chooses](#goals-a-policy-chooses)) take JAX arrays and batches
+  and give JAX arrays, under `jax.jit` too: uint32 halves for the masks, and a uint32 `status` that is 4 for invalid
+  input. The lookup of literals is the FFI target `mymyr_literal_slots`, which takes any flat encoder, also one that the
+  encode targets refuse. `literal_masks` needs an explicit `num_layers` with `layers` and makes masks with
+  `fixed='decide'`; constant literals are made on the host.
 - **What it encodes.** What [the device encodes](#what-the-device-encodes) but numeric tables, the Simple graph, action
   rows, horizons and transitions, on both platforms: the rows with their goals, subgoal layers and history steps.
   Action relations and action targets are accepted without expansion rows (the action relations then have no tuples);
@@ -2657,6 +2772,8 @@ The name of an entity follows its role:
 | predicate virtual node | `predicate:on` |
 
 The names are a function of the batch and the task: they do not depend on the layout, the process or the hash seed.
+[`literal_text`](#goals-a-policy-chooses) writes the literal of a goal's key as `Task.literal` reads it
+(`(not (clear a))` for `[-](clear a)[g]`), which needs no batch.
 
 **Pickling.** A `FlatRelationEncoder` (or any other flat encoder: `SimpleEncoder`, the horizon, rooted horizon and
 transition encoders) pickles as its class, its table (or task), its options and the fingerprint of its schema, so an
@@ -2702,6 +2819,9 @@ loops: `resolve_literals` over arrays of literals and `literal_masks`, the goal 
 (`LiteralMasks` with `unsatisfiable`), with `FixedLiterals::Decide`, `Raise` or `Encode` for the literals of fixed
 truth; `Encode` and `LiteralPlacement::instance_constants` fill `LiteralMasks::constants`, the rows that
 `EncodeInput::goal_constants` and `subgoal_constants` take as a `ConstantInput` (`mymyr/encoding/layers.hpp`).
+`mymyr/encoding/literal_key.hpp` has the key of a goal node: `literal_key(slot, level, derived, negative)` and
+`parse_literal_key`; `literal_text(context, instance, key)` writes the literal a key names, and `explain(context)`
+(`mymyr/encoding/explain.hpp`) the plans of the relations and nodes.
 `cuda::DeviceEncoder::worst_case(graphs, history_steps, constant_literals)` and `bytes_needed` bound a batch whose
 rows carry up to `constant_literals` constant literals each (of the goal and the layers together).
 
