@@ -15,16 +15,15 @@
 //
 // Device-code subset: included by .cu files compiled by nvcc as C++23; POD, raw pointers and cudaStream_t.
 
+#include "mymyr/rl/row_status.hpp"
 #include "mymyr/rl/task_arrays_view.hpp"
 
 #include <cuda_runtime_api.h>
 
 namespace mymyr::cuda::maskk
 {
-/// Status bits of the launches (OR-ed into *status; the host functions raise for the same conditions).
-inline constexpr u32 k_bad_task_id = 1;      // a task id outside [0, instances)
-inline constexpr u32 k_bad_row = 2;          // a row sets atom slots its instance does not have
-inline constexpr u32 k_narrow_rows = 4;      // the rows have fewer words than some row's instance
+/// Status bits of the launches (OR-ed into *status; the host functions raise for the same conditions): those of the
+/// rows (rl::RowStatus k_row_task_id, k_row_slots and k_row_narrow) and those of the arguments.
 inline constexpr u32 k_bad_depth = 8;        // the depth is not below a selected schema's arity (object masks)
 inline constexpr u32 k_narrow_binding = 16;  // the binding columns are fewer than a selected schema's arity
 
@@ -55,9 +54,8 @@ struct SchemaArg
     i32 value = -1;
 };
 
-/// The checks of the rows (rl::schema_masks' validation): task ids (k_bad_task_id), rows narrower than their
-/// instance's atom words (k_narrow_rows; words [instances]) and, in the word of the instance's last atom slot, bits past
-/// it (k_bad_row; slots [instances], the instances' fluent slots).
+/// The checks of the rows (rl::schema_masks' validation): rl::row_status of each. words [instances]: the instances'
+/// atom words; slots [instances]: their fluent slots.
 cudaError_t launch_check(const Rows& r, const u32* words, const u32* slots, u32* status, cudaStream_t s);
 
 /// out[i * num_schemas + k] = 1 iff some full binding of schema k is applicable in row i (rows of width class `ow`;

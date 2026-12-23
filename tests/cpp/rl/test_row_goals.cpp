@@ -4,15 +4,20 @@
 //     reachable state has, and statically false parts. It is 0 exactly in goal states.
 //   - The heuristic, the layer order, SIW and the subproblem goal test use this number.
 //   - A statically false goal is a dead end of every relaxation.
+//   - rl::row_goals gives a batch the goals of its instances or of masks, the same with every number of threads;
+//     padding rows get the marker values, and one other invalid row refuses the batch before anything is written.
 //   - GoalMasks::undecided names why a mask test cannot decide a goal, and the environments refuse such goals per env.
 
 #include "../../../src/mymyr/search/iw_detail.hpp"
 #include "../../../src/mymyr/search/layer_order_detail.hpp"
 #include "../support/suite.hpp"
 #include "mymyr/core/random.hpp"
+#include "mymyr/core/thread_pool.hpp"
 #include "mymyr/frontend/domain.hpp"
 #include "mymyr/heuristics/heuristic.hpp"
 #include "mymyr/rl/env.hpp"
+#include "mymyr/rl/row_goals.hpp"
+#include "mymyr/rl/row_status.hpp"
 #include "mymyr/rl/task_arrays.hpp"
 #include "mymyr/rl/task_table.hpp"
 #include "mymyr/search/siw.hpp"
@@ -309,4 +314,203 @@ TEST(RowGoals, MasksNameWhatTheyCannotDecide)
                  });
         }
     }
+}
+
+TEST(RowGoals, ForeignSlotsAreTheBitsPastTheLastSlotInItsWord)
+{
+    for (const u32 slots : {0u, 1u, 63u, 64u, 65u, 127u, 128u})
+        for (u32 words = 1; words <= 3; ++words)
+            for (u32 bit = 0; bit < 64 * words; ++bit)
+            {
+                std::vector<u64> row(words);
+                bits::set(row.data(), bit);
+                const bool want = slots % 64 != 0 && bit / 64 == slots / 64 && bit >= slots;
+                EXPECT_EQ(rl::foreign_slots(row.data(), words, slots), want) << slots << " slots, bit " << bit;
+                EXPECT_EQ(rl::row_status(row.data(), words, words, slots, nullptr, nullptr, 0),
+                          want ? rl::k_row_slots : 0);
+                // a goal mask takes no bit past the slots, whatever its word
+                const std::vector<u64> none(words), state(words);
+                const u8 mask = bit >= slots ? rl::k_row_goal : 0;
+                EXPECT_EQ(rl::row_status(state.data(), words, words, slots, row.data(), none.data(), words), mask);
+                EXPECT_EQ(rl::row_status(state.data(), words, words, slots, none.data(), row.data(), words), mask);
+            }
+    const u64 row[2] = {};
+    EXPECT_EQ(rl::row_status(row, 1, 2, 65, nullptr, nullptr, 0), rl::k_row_narrow);
+    EXPECT_EQ(rl::row_status(row, 2, 2, 65, nullptr, nullptr, 0), 0);
+}
+
+namespace
+{
+/// Rows of random instances of one table over every goal, with their goal counts by definition.
+struct Rows
+{
+    rl::TaskSuitePtr suite;
+    std::vector<u64> words;
+    std::vector<i32> ids, open;
+
+    Rows()
+    {
+        std::vector<TaskPtr> tasks;
+        std::vector<std::vector<std::pair<std::vector<u64>, i32>>> states;
+        for (const GoalCase& c : cases())
+            tasks.push_back(make(c.goal));
+        suite = rl::TaskSuite::of(rl::TaskTable::create(tasks));
+        const u32 W = suite->words(), NN = suite->numeric_words();
+        for (usize g = 0; g < tasks.size(); ++g)
+        {
+            auto& of = states.emplace_back();
+            walk(*tasks[g], g, 60,
+                 [&](StateView s)
+                 {
+                     std::vector<u64> row(W + NN);
+                     std::copy_n(s.w, s.nw, row.begin());
+                     std::copy_n(s.num, s.nnum, row.begin() + W);
+                     of.emplace_back(std::move(row), static_cast<i32>(cases()[g].open(read(*tasks[g], s))));
+                 });
+        }
+        SplitMix64 rng(1);
+        for (u32 i = 0; i < 3000; ++i)
+        {
+            const usize g = rng.bounded(tasks.size());
+            const auto& [row, count] = states[g][rng.bounded(states[g].size())];
+            words.insert(words.end(), row.begin(), row.end());
+            ids.push_back(static_cast<i32>(g));
+            open.push_back(count);
+        }
+    }
+    [[nodiscard]] u64 size() const { return ids.size(); }
+    [[nodiscard]] rl::StateBatchView view() const
+    {
+        const u32 W = suite->words(), NN = suite->numeric_words();
+        return {words.data(), size(), W, W + NN, NN};
+    }
+};
+
+struct Got
+{
+    std::vector<u8> holds, status;
+    std::vector<i32> count;
+    explicit Got(u64 rows) : holds(rows, 7), status(rows, 7), count(rows, 7) {}
+    [[nodiscard]] rl::RowGoalOutputs out() { return {holds.data(), count.data(), status.data()}; }
+};
+}  // namespace
+
+TEST(RowGoals, RowsHaveTheGoalsOfTheirInstances)
+{
+    const Rows b;
+    std::vector<u8> holds;
+    for (const i32 n : b.open)
+        holds.push_back(n == 0);
+    for (const u32 threads : {0u, 1u, 2u, 7u})  // 0: without a pool
+    {
+        std::unique_ptr<ThreadPool> pool;
+        if (threads)
+            pool = std::make_unique<ThreadPool>(threads);
+        Got all(b.size()), flags(b.size());
+        rl::row_goals(*b.suite, b.view(), b.ids.data(), nullptr, all.out(), rl::Invalid::Throw, pool.get());
+        EXPECT_EQ(all.count, b.open);
+        EXPECT_EQ(all.holds, holds);
+        EXPECT_EQ(all.status, std::vector<u8>(b.size()));
+        rl::row_goals(*b.suite, b.view(), b.ids.data(), nullptr, {.holds = flags.holds.data()}, rl::Invalid::Throw,
+                      pool.get());
+        EXPECT_EQ(flags.holds, holds);
+        EXPECT_EQ(flags.count, std::vector<i32>(b.size(), 7));  // a null output is not written
+    }
+}
+
+TEST(RowGoals, MasksReplaceTheGoalsOfTheInstances)
+{
+    const Rows b;
+    const u32 W = b.suite->words(), slots = b.suite->task(0u)->atoms().fluent_slots();
+    ASSERT_LT(slots, 64u);
+    SplitMix64 rng(3);
+    std::vector<u64> pos(b.size() * 2), neg(b.size() * 2);  // wider than the states
+    std::vector<i32> open;
+    for (u64 i = 0; i < b.size(); ++i)
+    {
+        pos[2 * i] = rng.bounded(u64{1} << slots);
+        neg[2 * i] = rng.bounded(u64{1} << slots) & ~pos[2 * i];
+        const u64 x = b.view().row(i)[0];
+        i32 n = 0;
+        for (u32 s = 0; s < slots; ++s)
+            n += ((pos[2 * i] >> s & 1) && !(x >> s & 1)) + ((neg[2 * i] >> s & 1) && (x >> s & 1));
+        open.push_back(n);
+    }
+    const auto mask = [&](const std::vector<u64>& m) { return rl::StateBatchView{m.data(), b.size(), 2, 2}; };
+    const rl::RowGoalMasks goals{mask(pos), mask(neg)};
+    ThreadPool pool(3);
+    for (ThreadPool* p : {static_cast<ThreadPool*>(nullptr), &pool})
+    {
+        Got got(b.size()), flags(b.size());
+        rl::row_goals(*b.suite, b.view(), b.ids.data(), &goals, got.out(), rl::Invalid::Throw, p);
+        EXPECT_EQ(got.count, open);
+        rl::row_goals(*b.suite, b.view(), b.ids.data(), &goals, {.holds = flags.holds.data()}, rl::Invalid::Throw, p);
+        for (u64 i = 0; i < b.size(); ++i)
+            ASSERT_TRUE(got.holds[i] == (open[i] == 0) && flags.holds[i] == got.holds[i]) << i;
+    }
+    // one row for all states: a mask of no words is the empty goal
+    ASSERT_GE(W, 1u);
+    const rl::RowGoalMasks empty{rl::StateBatchView{nullptr, 1, 0, 0}, rl::StateBatchView{nullptr, 1, 0, 0}};
+    Got got(b.size());
+    rl::row_goals(*b.suite, b.view(), b.ids.data(), &empty, got.out());
+    EXPECT_EQ(got.count, std::vector<i32>(b.size()));
+}
+
+TEST(RowGoals, InvalidRowsAreMarkedOrRefuseTheBatch)
+{
+    Rows b;
+    const u64 last = b.size() - 1;
+    ThreadPool pool(4);
+    for (ThreadPool* p : {static_cast<ThreadPool*>(nullptr), &pool})
+    {
+        // padding rows get the marker values, whatever they hold
+        auto ids = b.ids;
+        for (u64 i = 0; i < b.size(); i += 3)
+            ids[i] = -1;
+        Got got(b.size());
+        rl::row_goals(*b.suite, b.view(), ids.data(), nullptr, got.out(), rl::Invalid::Throw, p);
+        for (u64 i = 0; i < b.size(); ++i)
+        {
+            const bool padding = i % 3 == 0;
+            ASSERT_EQ(got.status[i], padding ? rl::k_row_task_id : 0);
+            ASSERT_EQ(got.count[i], padding ? -1 : b.open[i]);
+            ASSERT_EQ(got.holds[i], !padding && b.open[i] == 0);
+        }
+        // another id outside the suite refuses the batch, also as its last row, and nothing is written
+        for (const i32 bad : {-2, static_cast<i32>(b.suite->size())})
+        {
+            ids = b.ids;
+            ids[last] = bad;
+            Got untouched(b.size());
+            EXPECT_THROW(rl::row_goals(*b.suite, b.view(), ids.data(), nullptr, untouched.out(), rl::Invalid::Throw, p),
+                         std::invalid_argument);
+            EXPECT_EQ(untouched.holds, std::vector<u8>(b.size(), 7));
+            EXPECT_EQ(untouched.count, std::vector<i32>(b.size(), 7));
+            EXPECT_EQ(untouched.status, std::vector<u8>(b.size(), 7));
+            Got marked(b.size());
+            rl::row_goals(*b.suite, b.view(), ids.data(), nullptr, marked.out(), rl::Invalid::Mark, p);
+            EXPECT_EQ(marked.status[last], rl::k_row_task_id);
+            EXPECT_EQ(marked.count[last], -1);
+            EXPECT_EQ(marked.holds[last], 0);
+            EXPECT_EQ(marked.count[0], b.open[0]);
+        }
+    }
+    // the first invalid row is the one that the message names
+    auto ids = b.ids;
+    ids[700] = ids[2000] = 1000;
+    std::string error;
+    try
+    {
+        rl::row_goals(*b.suite, b.view(), ids.data(), nullptr, Got(b.size()).out(), rl::Invalid::Throw, &pool,
+                      "a call");
+    }
+    catch (const std::invalid_argument& e)
+    {
+        error = e.what();
+    }
+    EXPECT_EQ(error, "mymyr: a call: task id 1000 of row 700 is outside the table's " +
+                         std::to_string(b.suite->size()) + " instances (-1 names a padding row)");
+    Got none(0);
+    const rl::StateBatchView no_rows{nullptr, 0, b.suite->words(), 0, b.suite->numeric_words()};
+    rl::row_goals(*b.suite, no_rows, nullptr, nullptr, none.out());  // and no ids
 }

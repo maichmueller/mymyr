@@ -165,17 +165,18 @@ def test_goal_masks_and_tests(name):
     assert gpos.dtype == np.uint64 and not gpos.flags.writeable
     flags = np.array([s.is_goal() for s in states])
     assert np.array_equal(rl.is_goal(task, words), flags)
-    assert np.array_equal(rl.goal_test(words, gpos, gneg), flags)
-    counts = rl.goal_count(words, gpos, gneg)  # the literals that do not hold, as the heuristic counts them
+    assert np.array_equal(rl.is_goal(task, words, goals=(gpos[None], gneg[None])), flags)
+    counts = rl.num_unsatisfied_goals(task, words)
     assert counts.tolist() == [search.Heuristic(task, "goal_count")(s) for s in states]
     assert np.array_equal(counts == 0, flags) and counts.dtype == np.int32
+    assert np.array_equal(rl.num_unsatisfied_goals(task, words, goals=(gpos[None], gneg[None])), counts)
     per_env_pos, per_env_neg = rl.goal_masks(task, np.zeros(len(states), np.int32))  # one row per env
     assert per_env_pos.shape == (len(states), task.max_words) and per_env_pos.flags.writeable
     assert (per_env_pos[:, : gpos.shape[0]] == gpos).all() and not per_env_pos[:, gpos.shape[0]:].any()
-    assert np.array_equal(rl.goal_test(words, per_env_pos, per_env_neg), flags)
+    assert np.array_equal(rl.is_goal(task, words, goals=(per_env_pos, per_env_neg)), flags)
     per_env_pos[0] = 0  # relabel env 0: an empty goal holds everywhere
     per_env_neg[0] = 0
-    assert rl.goal_test(words, per_env_pos, per_env_neg)[0]
+    assert rl.is_goal(task, words, goals=(per_env_pos, per_env_neg))[0]
 
 
 def test_derived_goals_refuse_masks():

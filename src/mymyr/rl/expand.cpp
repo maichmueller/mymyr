@@ -3,6 +3,7 @@
 #include "mymyr/core/bitset.hpp"
 #include "mymyr/core/hash.hpp"
 #include "mymyr/core/memory.hpp"
+#include "mymyr/rl/row_status.hpp"
 #include "mymyr/successor/successors.hpp"
 #include "mymyr/task/workspace.hpp"
 
@@ -54,8 +55,7 @@ void check_rows(const Table& table, StateBatchView in, const i32* ids, bool cont
             throw std::invalid_argument(std::string("mymyr: ") + what + ": state rows of " + std::to_string(in.words) +
                                         " atom words; the states of instance " + std::to_string(ids ? ids[i] : 0) +
                                         " have " + std::to_string(t.words()));
-        const u32 limit = t.atoms().fluent_slots();
-        if (content && (limit & 63) && (limit >> 6) < in.words && (in.row(i)[limit >> 6] >> (limit & 63)))
+        if (content && foreign_slots(in.row(i), in.words, t.atoms().fluent_slots()))
             throw std::invalid_argument(std::string("mymyr: ") + what + ": state row " + std::to_string(i) +
                                         " sets atom slots its instance does not have (a state of another task?)");
     }
@@ -874,18 +874,6 @@ void pad(const Expansion& flat, u64 rows, PaddedExpansion& out)
     }
 }
 
-void is_goal(const TaskSuite& table, StateBatchView in, const i32* ids, u8* out)
-{
-    check_numeric(table, in.numeric_words, "the states");
-    if (!ids && in.rows && table.size() > 1)
-        throw std::invalid_argument(std::string("mymyr: is_goal: a batch over a ") + table.noun() + " of " +
-                                    std::to_string(table.size()) + " instances needs task ids");
-    table.check_task_ids(ids, in.rows);
-    check_rows(table, in, ids, true, "is_goal");
-    for (u64 i = 0; i < in.rows; ++i)
-        out[i] = goal_of(table.task_of(ids, i), in.row(i), in.words, in.numeric_words);
-}
-
 u32 max_numeric_slots(const TaskSuite& suite) noexcept
 {
     u32 n = 0;
@@ -917,58 +905,6 @@ void numeric_values(const TaskSuite& suite, StateBatchView in, const i32* ids, f
             o[k] = task.numeric_value(s, k);
         std::fill(o + n, o + slots, std::numeric_limits<f64>::quiet_NaN());
     }
-}
-
-namespace
-{
-template<class F>
-void for_each_goal_row(StateBatchView in, StateBatchView gpos, StateBatchView gneg, F&& f)
-{
-    if ((gpos.rows != 1 && gpos.rows != in.rows) || (gneg.rows != 1 && gneg.rows != in.rows))
-        throw std::invalid_argument("mymyr: goal masks need one row or one row per state");
-    for (u64 i = 0; i < in.rows; ++i)
-    {
-        const u64* s = in.row(i);
-        const u64* p = gpos.row(gpos.rows == 1 ? 0 : i);
-        const u64* n = gneg.row(gneg.rows == 1 ? 0 : i);
-        const u32 W = std::max({in.words, gpos.words, gneg.words});
-        f(i, s, p, n, W);
-    }
-}
-}  // namespace
-
-void goal_test(StateBatchView in, StateBatchView gpos, StateBatchView gneg, u8* out)
-{
-    for_each_goal_row(in, gpos, gneg,
-                      [&](u64 i, const u64* s, const u64* p, const u64* n, u32 W)
-                      {
-                          bool ok = true;
-                          for (u32 w = 0; w < W && ok; ++w)
-                          {
-                              const u64 sw = w < in.words ? s[w] : 0;
-                              const u64 pw = w < gpos.words ? p[w] : 0;
-                              const u64 nw = w < gneg.words ? n[w] : 0;
-                              ok = (sw & pw) == pw && (sw & nw) == 0;
-                          }
-                          out[i] = ok ? 1 : 0;
-                      });
-}
-
-void goal_count(StateBatchView in, StateBatchView gpos, StateBatchView gneg, i32* out)
-{
-    for_each_goal_row(in, gpos, gneg,
-                      [&](u64 i, const u64* s, const u64* p, const u64* n, u32 W)
-                      {
-                          i32 c = 0;
-                          for (u32 w = 0; w < W; ++w)
-                          {
-                              const u64 sw = w < in.words ? s[w] : 0;
-                              const u64 pw = w < gpos.words ? p[w] : 0;
-                              const u64 nw = w < gneg.words ? n[w] : 0;
-                              c += std::popcount(pw & ~sw) + std::popcount(nw & sw);
-                          }
-                          out[i] = c;
-                      });
 }
 
 WalkStats random_walks(const Task& task, u64 steps, u64 episode, u64 seed, const ExpandOptions& opt)

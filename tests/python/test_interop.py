@@ -150,14 +150,16 @@ def test_torch_task_arrays_and_goals(torch, batch):
     assert d["init"].dtype == torch.int64 and task.state(d["init"]) == task.initial_state
     gpos, gneg = task.goal_masks(framework="torch")
     flags = torch.tensor([s.is_goal() for s in states])
-    assert torch.equal(rl.goal_test(words, gpos, gneg), flags)
     assert torch.equal(rl.is_goal(task, words), flags)
-    assert torch.equal(rl.goal_count(words, gpos, gneg) == 0, flags)
+    assert torch.equal(rl.is_goal(task, words, goals=(gpos[None], gneg[None])), flags)
+    counts = rl.num_unsatisfied_goals(task, words)
+    assert counts.dtype == torch.int32 and torch.equal(counts == 0, flags)
+    assert torch.equal(rl.row_status(task, words), torch.zeros(len(states), dtype=torch.uint8))
     envs = rl.goal_masks(task, torch.zeros(len(states), dtype=torch.int32))  # per-env rows, the table's width
     assert envs[0].shape == (len(states), task.max_words) and torch.equal(envs[0][:, : gpos.shape[0]], gpos.expand(len(states), -1))
     envs[0][1:] = 0
     envs[1][1:] = 0
-    assert rl.goal_test(words, *envs)[1:].all()
+    assert rl.is_goal(task, words, goals=envs)[1:].all()
 
 
 def test_torch_destinations(torch, batch):
@@ -237,8 +239,12 @@ def test_jax_task_arrays_and_goals(jax, batch):
     gpos, gneg = task.goal_masks(framework="jax")
     assert gpos.dtype == jnp.uint32
     flags = np.array([s.is_goal() for s in states])
-    assert np.array_equal(np.asarray(rl.goal_test(words, gpos, gneg)), flags)
     assert np.array_equal(np.asarray(rl.is_goal(task, words)), flags)
+    assert np.array_equal(np.asarray(rl.is_goal(task, words, goals=(gpos[None], gneg[None]))), flags)
+    counts, status = rl.num_unsatisfied_goals(task, words), rl.row_status(task, words)
+    assert isinstance(counts, jax.Array) and counts.dtype == jnp.int32
+    assert np.array_equal(np.asarray(counts) == 0, flags)
+    assert isinstance(status, jax.Array) and status.dtype == jnp.uint8 and not np.asarray(status).any()
     envs = rl.goal_masks(task, jnp.zeros(len(states), jnp.int32))  # per-env rows, the table's width (uint32 halves)
     assert envs[0].shape == (len(states), 2 * task.max_words) and envs[0].dtype == jnp.uint32
     # jitted code consumes the arrays as they come (a mask goal test in JAX agrees with ours)

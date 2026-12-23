@@ -216,7 +216,7 @@ TEST(DeviceMasks, EqualHostMasks)
             const cuda::DeviceBuffer dbad = to_device(ctx, bad, s);
             masks.schemas({b.states, N, W, W, static_cast<const i32*>(dbad.data())}, static_cast<u8*>(out.data()),
                           static_cast<u64*>(views.data()), static_cast<u32*>(st.data()), s);
-            EXPECT_EQ(status(), cuda::maskk::k_bad_task_id);
+            EXPECT_EQ(status(), u32{rl::k_row_task_id});
         }
 }
 

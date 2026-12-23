@@ -56,19 +56,11 @@ __global__ void k_check(Rows r, const u32* words, const u32* slots, u32* status)
     for (u64 i = u64{blockIdx.x} * blockDim.x + threadIdx.x; i < r.rows; i += u64{gridDim.x} * blockDim.x)
     {
         const u32 k = instance_of(r, i);
-        if (k >= r.instances)
-        {
-            atomicOr(status, k_bad_task_id);
-            continue;
-        }
-        if (r.words < words[k])
-        {
-            atomicOr(status, k_narrow_rows);
-            continue;
-        }
-        const u32 limit = slots[k];
-        if ((limit & 63) && (r.data[i * r.stride + (limit >> 6)] >> (limit & 63)))
-            atomicOr(status, k_bad_row);
+        const u32 bits = k < r.instances
+                             ? rl::row_status(r.data + i * r.stride, r.words, words[k], slots[k], nullptr, nullptr, 0)
+                             : rl::k_row_task_id;
+        if (bits)
+            atomicOr(status, bits);
     }
 }
 

@@ -47,8 +47,7 @@
 //     (`numeric_words` = table.numeric_words(); instance i uses the first numeric_words of its own, as in
 //     task/numeric.hpp: two int32 per word or one double per word, and the rest stay zero). Inputs, flat and padded
 //     outputs carry them; `words` and `words_needed` count atom words only. Classical tables have numeric_words == 0
-//     and rows are unchanged. The mask goal tests below see the atom words only (numeric goal constraints need
-//     is_goal()).
+//     and rows are unchanged.
 //
 // Thread safety: expand() uses the calling thread's workspaces of the instances, so any number of threads may expand
 // batches of one shared table at once. The pool variant splits one batch over a ThreadPool.
@@ -73,6 +72,13 @@ struct StateBatchView
     u32 numeric_words = 0;  // numeric tables: the numeric words after the atom words of each row
 
     [[nodiscard]] const u64* row(u64 i) const noexcept { return data + i * (stride ? stride : words + numeric_words); }
+};
+
+/// What a function of rows does with a row that has no value (a task id or a state that does not fit its instance).
+enum class Invalid : u8
+{
+    Throw,  // std::invalid_argument, before anything is written
+    Mark,   // the row gets the marker value that the function documents
 };
 
 struct ExpandOptions
@@ -185,28 +191,13 @@ struct PaddedExpansion
 /// succ, goal, derived, succ_hash and noop).
 void pad(const Expansion& flat, u64 rows, PaddedExpansion& out);
 
-/// Goal flags of a batch (evaluates axioms when the goal mentions derived predicates): out[i] = the goal test of
-/// instance task_ids[i] (null: a table of one instance) on row i. Throws std::invalid_argument for malformed buffers,
-/// states or task ids (as expand with validate on).
-void is_goal(const TaskSuite& suite, StateBatchView in, const i32* task_ids, u8* out);
-inline void is_goal(const TaskTable& table, StateBatchView in, const i32* task_ids, u8* out)
-{
-    is_goal(*TaskSuite::of(table), in, task_ids, out);
-}
-
 /// The most numeric slots any instance of the suite has (the columns of numeric_values).
 [[nodiscard]] u32 max_numeric_slots(const TaskSuite& suite) noexcept;
 /// The numeric values of a batch: out [rows, slots] row-major, row i holding the values of instance task_ids[i]'s
 /// numeric slots (Task::numeric_value, in its numeric_names order, decoded from its storage) and NaN past them.
-/// `slots` is at least max_numeric_slots(suite). Throws std::invalid_argument as is_goal does.
+/// `slots` is at least max_numeric_slots(suite). Throws std::invalid_argument for malformed buffers, states or task
+/// ids (as expand with validate on).
 void numeric_values(const TaskSuite& suite, StateBatchView in, const i32* task_ids, f64* out, u32 slots);
-
-/// Pure mask goal test: out[i] = (s & gpos) == gpos && (s & gneg) == 0 over the words of row i.
-/// gpos / gneg hold one row (shared by every state) or in.rows rows (one goal per env); rows may differ in width.
-void goal_test(StateBatchView in, StateBatchView gpos, StateBatchView gneg, u8* out);
-/// The goal literals that do not hold, per row: popcount(gpos & ~s) + popcount(gneg & s) (goal-count shaping; 0 at the
-/// goal). As search::Heuristic's GoalCount counts; the layer ordering GoalCount counts the literals that hold.
-void goal_count(StateBatchView in, StateBatchView gpos, StateBatchView gneg, i32* out);
 
 /// Native random walks (the python_ft `native_walks` reference loop): from the initial state, expand, move to a
 /// uniformly random successor; restart after `episode` steps or at a dead end.

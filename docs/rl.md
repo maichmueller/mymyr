@@ -39,18 +39,43 @@ float64 in NumPy and torch and, unless `jax_enable_x64` is on, to float32 in JAX
 `rl.decode(table, rows, task_ids)` turns rows of any framework, JAX's uint32 halves included, back into States
 (`Task.decode` reads rows in the task's own layout, with only its own numeric words last).
 
-`rl.is_goal(table, states, task_ids)` gives the goal flags of a batch, numeric and derived goals included.
-`rl.goal_test(states, gpos, gneg)` tests goal masks (`rl.goal_masks`) over the atom words, and `rl.goal_count` counts
-the literals of such masks that do **not** hold (0 at the goal), as the heuristic `"goal_count"` does; the searches'
-`layer_order="goal_count"` counts those that do. These three and `rl.numeric_values` read arrays in host memory.
+`rl.is_goal(table, states, task_ids)` tells whether each row satisfies the goal of its instance, with its fluent and
+derived literals and its numeric constraints (bool `[N]`), and `rl.num_unsatisfied_goals` gives each row's goal count,
+how many parts of that goal do not hold (int32 `[N]`, 0 exactly at the goal): the number that the heuristic
+`"goal_count"` and the searches' `layer_order="goal_count"` use. With `goals=(goal_pos, goal_neg)`, masks over the
+fluent atom slots with one row per state or one row for all, both test each row against its masks instead of the
+instance's goal; `rl.goal_masks` gives the masks of the instances' goals. A row with task id -1 is **padding**: it gives
+False and -1. Another row that does not fit its instance raises `ValueError`; `rl.row_status(table, states, task_ids)`
+never does and says what is wrong with each row (uint8 `[N]`, 0 for a valid one):
 
-`rl.expand`, the action masks below, `rl.is_goal`, `rl.goal_test`, `rl.goal_count`, `rl.numeric_values`, `rl.decode`,
-`rl.match_first`, `rl.novelty_update`, `rl.prefix_masks`, `rl.schema_masks` and the hindsight helpers read the elements
-of their arrays in native code. A tensor without memory, such as the fake tensors `torch.compile` traces with, raises
-`TypeError` there, and a tensor that `torch.func.vmap` maps over is an error; compiled code calls the custom ops in
-`torch.ops.mymyr` instead. The helpers that are made of torch operations trace as they are: `rl.object_offsets`,
-`rl.task_domains`, `rl.popcount`, the `rl.segment_*` functions and `rl.gae`, and so does `rl.visited_mask`, which calls
-its op.
+| Bit | Meaning |
+| --- | --- |
+| 1 | the task id is outside the table (-1: a padding row) |
+| 2 | the row sets an atom slot that its instance does not have |
+| 4 | the rows have fewer atom words than the instance |
+| 32 | a goal mask sets a bit outside the fluent slots of the instance |
+
+```python
+import numpy as np
+
+goals = rl.is_goal(task, states)
+assert (goals == (rl.num_unsatisfied_goals(task, states) == 0)).all()
+gpos, gneg = rl.goal_masks(task, np.zeros(len(states), np.int32))  # one goal per row, to edit
+gpos[0], gneg[0] = 0, 0  # the empty goal holds in every state
+assert rl.is_goal(task, states, goals=(gpos, gneg))[0]
+padded = rl.num_unsatisfied_goals(task, states, np.where(goals, -1, 0).astype(np.int32))
+assert ((padded == -1) == goals).all()
+```
+
+These three functions and `rl.numeric_values` read arrays in host memory.
+
+`rl.expand`, the action masks below, `rl.is_goal`, `rl.num_unsatisfied_goals`, `rl.row_status`, `rl.numeric_values`,
+`rl.decode`, `rl.match_first`, `rl.novelty_update`, `rl.prefix_masks`, `rl.schema_masks` and the hindsight helpers
+read the elements of their arrays in native code. A tensor without memory, such as the fake tensors `torch.compile`
+traces with, raises `TypeError` there, and a tensor that `torch.func.vmap` maps over is an error; compiled code calls
+the custom ops in `torch.ops.mymyr` instead. The helpers that are made of torch operations trace as they are:
+`rl.object_offsets`, `rl.task_domains`, `rl.popcount`, the `rl.segment_*` functions and `rl.gae`, and so does
+`rl.visited_mask`, which calls its op.
 
 ## Action masks without an expansion
 

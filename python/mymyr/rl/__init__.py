@@ -83,8 +83,7 @@ Numeric tasks (``task.numeric_slots > 0``): a row is ``[W + NN]``, the atom word
 ``is_goal``, ``task.encode`` and ``task.decode`` read and write such rows; ``words=`` and ``Expansion.words`` count atom
 words, ``Expansion.numeric_words`` the rest. Every numeric instance of a table stores its values alike
 (``table.numeric_storage``), and :func:`numeric_values` decodes the numeric words of rows into float64 values (float32
-in JAX unless ``jax_enable_x64`` is on). The mask tests (``goal_test``, ``goal_count``) see atom words only: pass
-``states[:, :W]`` (numeric goal constraints need ``is_goal``). Classical tasks are unchanged (NN = 0).
+in JAX unless ``jax_enable_x64`` is on). Classical tasks are unchanged (NN = 0).
 
 Device inputs (CUDA builds): ``expand`` and ``expand_into`` also take CUDA device arrays (torch CUDA tensors, JAX
 GPU arrays, mymyr DLArrays; task_ids then an int32 device array). The expansion then runs on the device, byte-equal to
@@ -93,7 +92,8 @@ the input's framework. ``stream=`` names the CUDA stream (None: the context's), 
 (None: the table's default context on the input's device); inputs are imported and outputs exported with the DLPack
 stream semantics of ``mymyr.cuda``. Host inputs take the CPU path unchanged (``stream`` and ``ctx`` are then ignored).
 The action masks take CUDA arrays as described above, and the RL and policy helpers below take their inputs' device;
-``is_goal``, ``goal_test``, ``goal_count`` and ``numeric_values`` read host arrays (a device array raises TypeError).
+``is_goal``, ``num_unsatisfied_goals``, ``row_status`` and ``numeric_values`` read host arrays (a device array raises
+TypeError).
 ``expand_into(..., status=s, stream=)`` (s an int32 device array [1]) does
 not wait for the device, so it needs ``stream=``, the stream that reads its outputs: the total stays in
 ``offsets[N]``, ``s[0]`` gets bit 0 for more successors than the capacity and bit 1 for an invalid row (nothing is
@@ -132,12 +132,15 @@ device), :func:`segment_take` (the entries that such indices name, for states wi
 (a rectangular view). :func:`gae` makes the advantages of a rollout, :func:`popcount` counts the bits of state words.
 On a device none of them waits; they trace under ``torch.compile`` and ``jax.jit`` and capture into CUDA graphs.
 
+Goals of rows: :func:`is_goal` (whether each row satisfies the goal of its instance, or goal masks of its own),
+:func:`num_unsatisfied_goals` (its goal count, how many parts of that goal do not hold) and :func:`row_status` (why a
+row has no value).
+
 For custom encoders and environments (see also :mod:`mymyr.encoding`): ``table.atom_metadata()`` (the instances'
 atoms with ``atom_offsets``, table predicate ids), :func:`object_offsets` (PyG ``ptr``), :func:`goal_masks`,
-``table.initial_states()``, ``task.device_arrays()``, :func:`decode` (table rows to States),
-:func:`successor_bounds` (a bound of every reachable state's successor count, e.g. for a fixed action count), and
-:func:`goal_test`, :func:`goal_count` (the goal literals that do not hold), :func:`is_goal` here. There is no replay
-buffer: feed these arrays to TorchRL / flashbax buffers. :mod:`mymyr.rl.gym` (needs gymnasium) has Gymnasium
+``table.initial_states()``, ``task.device_arrays()``, :func:`decode` (table rows to States) and
+:func:`successor_bounds` (a bound of every reachable state's successor count, e.g. for a fixed action count). There is
+no replay buffer: feed these arrays to TorchRL / flashbax buffers. :mod:`mymyr.rl.gym` (needs gymnasium) has Gymnasium
 environments over these primitives.
 """
 
@@ -162,9 +165,6 @@ from mymyr._core._rl import (
     is_applicable,
     expand,
     expand_into,
-    goal_count,
-    goal_test,
-    is_goal,
     lifted_goal_templates,
     numeric_values,
     random_walks,
@@ -185,6 +185,7 @@ from mymyr.rl._actions import ActionRows
 from mymyr.rl._ops import HerBatch, her_relabel, novelty_update, prefix_masks, schema_masks, visited_mask
 from mymyr.rl._ops import host_array as _host_array
 from mymyr.rl._ops import require_memory as _require_memory
+from mymyr.rl._rows import TableLike, is_goal, num_unsatisfied_goals, row_status
 from mymyr.rl._sampling import InstanceSampler
 from mymyr.rl._segments import (
     PaddedSegments,
@@ -234,20 +235,20 @@ __all__ = [
     "expand",
     "expand_into",
     "gae",
-    "goal_count",
     "goal_masks",
-    "goal_test",
     "her_relabel",
     "her_relabel_lifted",
     "HerLiftedBatch",
     "is_goal",
     "lifted_goal_templates",
     "novelty_update",
+    "num_unsatisfied_goals",
     "numeric_values",
     "object_offsets",
     "popcount",
     "prefix_masks",
     "random_walks",
+    "row_status",
     "schema_masks",
     "segment_argmax",
     "segment_entropy",
@@ -262,8 +263,6 @@ __all__ = [
     "task_domains",
     "visited_mask",
 ]
-
-TableLike = Union[TaskSuite, TaskTable, Task, TaskHandle]
 
 
 def as_table(table: Union[TaskTable, Task, TaskHandle]) -> TaskTable:

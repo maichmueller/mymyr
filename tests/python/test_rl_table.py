@@ -722,5 +722,5 @@ def test_per_env_goals_are_mask_tests(sets):
     env.reset(goal_pos=torch.from_numpy(new_pos.view(np.int64)), goal_neg=torch.zeros_like(env.goal_neg))
     for _ in range(4):
         r = env.step(final=True)
-        want = rl.goal_test(r.final_states.numpy().view(np.uint64), new_pos, np.zeros_like(new_pos))
+        want = rl.is_goal(t, r.final_states.numpy().view(np.uint64), ids, goals=(new_pos, np.zeros_like(new_pos)))
         assert np.array_equal(r.goal.numpy(), want)

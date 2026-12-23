@@ -5,6 +5,7 @@
 #include "mymyr/core/thread_pool.hpp"
 #include "mymyr/heuristics/action_costs.hpp"
 #include "mymyr/rl/expand.hpp"
+#include "mymyr/rl/row_goals.hpp"
 #include "mymyr/search/aiw.hpp"
 #include "mymyr/search/best_first.hpp"
 #include "mymyr/search/brfs.hpp"
@@ -491,9 +492,9 @@ TEST(NumericRl, ExpandRowsCarryTheNumericWords)
         EXPECT_EQ(y.total, x.total);
         EXPECT_TRUE(std::equal(out.begin(), out.begin() + static_cast<std::ptrdiff_t>(x.total * RW), out2.begin())) << name;
         EXPECT_TRUE(std::equal(goal.begin(), goal.begin() + static_cast<std::ptrdiff_t>(x.total), goal2.begin())) << name;
-        // is_goal over the batch rows
+        // the goals of the batch rows
         std::vector<u8> g(batch.size());
-        rl::is_goal(*rl::TaskTable::single(task), in, nullptr, g.data());
+        rl::row_goals(*rl::TaskTable::single(task), in, nullptr, nullptr, {.holds = g.data()});
         for (usize i = 0; i < batch.size(); ++i)
             EXPECT_EQ(g[i] != 0, task->is_goal(batch[i].view())) << name;
         // padded rows keep the numeric words after the (wider) atom words

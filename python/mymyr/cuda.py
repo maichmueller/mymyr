@@ -58,8 +58,8 @@ device outputs are produced on the operation's stream (``stream=None``: the cont
 consumer's ``__dlpack__(stream=s)`` makes ``s`` wait for them; device inputs are imported with
 ``__dlpack__(stream=<the operation's stream>)`` and read in place.
 
-The other host operations (``rl.is_goal``, ``rl.goal_test``, ...) stay on the CPU: they read pinned-host and managed
-CUDA memory in place and reject device memory with a TypeError.
+The other host operations (``rl.is_goal``, ``rl.numeric_values``, ...) stay on the CPU: they read pinned-host and
+managed CUDA memory in place and reject device memory with a TypeError.
 """
 
 import contextlib

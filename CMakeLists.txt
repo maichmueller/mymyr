@@ -109,6 +109,7 @@ add_library(mymyr_core STATIC
     src/mymyr/formalism/fingerprint.cpp
     src/mymyr/rl/expand.cpp
     src/mymyr/rl/masks.cpp
+    src/mymyr/rl/row_goals.cpp
     src/mymyr/rl/task_arrays.cpp
     src/mymyr/rl/device_search.cpp
     # task tables (many instances of one domain) and the CPU env pool

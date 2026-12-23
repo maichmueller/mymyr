@@ -1,12 +1,14 @@
 """Tasks and rows of the tests of row functions (goals, goal counts, instance arrays): a small domain whose goals mix
 fluent and derived literals, numeric constraints, atoms that no reachable state has and statically false parts, with the
-goal count of every goal by definition."""
+goal count of every goal by definition, and a batch of rows over a table of all of them."""
 
 import functools
 from typing import NamedTuple
 
 import numpy as np
 import pytest
+
+from conftest import walk
 
 # Things are switched on and off; switching on raises a level. (never ?x) is a fluent that no reachable state has,
 # (fixed ?x) is static, (limit ?x) a static function, and (ready ?x) and (dead ?x) are derived.
@@ -72,5 +74,53 @@ def parts_task(name, extra=0, *, atoms="reachable", **options):
 def open_parts(name, state):
     """The goal count of a State of ``parts_task(name)``, by definition."""
     atoms = {str(a) for a in state.atoms()}
-    values = dict(zip(state.task.numeric_names, state.numeric_values()))
+    values = dict(zip(state.task.numeric_names, map(float, state.numeric_values())))
     return int(GOALS[name].count({x: f"(on {x})" in atoms for x in "abc"}, {x: values[f"(level {x})"] for x in "abc"}))
+
+
+class Rows(NamedTuple):
+    """A batch of rows of the table of every goal: the states, their words and task ids, and the number of open goal
+    parts by definition."""
+    table: object
+    states: list
+    words: np.ndarray  # uint64 [N, W + NN]
+    ids: np.ndarray
+    open: np.ndarray
+
+
+@functools.cache
+def rows_of_every_goal(steps=40):
+    """States of walks in every task of GOALS, in a random order. The instances differ in width: the k-th has k more
+    things than the first, so most rows are padded."""
+    from mymyr import rl
+
+    names = list(GOALS)
+    tasks = [parts_task(name, extra=12 * k) for k, name in enumerate(names)]
+    states, ids = [], []
+    for g, task in enumerate(tasks):
+        found = walk(task, steps=steps, seed=g, walks=2)
+        states += found
+        ids += [g] * len(found)
+    order = np.random.default_rng(0).permutation(len(states))
+    states, ids = [states[i] for i in order], np.asarray(ids, np.int32)[order]
+    table = rl.TaskTable(tasks)
+    assert table.words > tasks[0].words  # padded rows
+    words = np.zeros((len(states), table.words + table.numeric_words), np.uint64)
+    for row, s in zip(words, states):
+        row[:len(s.words)] = s.words
+        row[table.words:table.words + len(s.numeric_words)] = s.numeric_words
+    open_ = np.array([open_parts(names[g], s) for g, s in zip(ids, states)], np.int32)
+    return Rows(table, states, words, ids, open_)
+
+
+def in_framework(array, framework):
+    """A NumPy array of rows, masks or ids as an array of ``framework`` on the CPU, uint64 words in its encoding."""
+    array = np.asarray(array)
+    if framework == "torch":
+        torch = pytest.importorskip("torch")
+        return torch.from_numpy((array.view(np.int64) if array.dtype == np.uint64 else array).copy())
+    if framework == "jax":
+        jax = pytest.importorskip("jax")
+        halves = np.ascontiguousarray(array).view(np.uint32) if array.dtype == np.uint64 else array
+        return jax.device_put(halves, jax.devices("cpu")[0])
+    return array

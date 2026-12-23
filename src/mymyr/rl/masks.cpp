@@ -1,5 +1,6 @@
 #include "mymyr/rl/masks.hpp"
 
+#include "mymyr/rl/row_status.hpp"
 #include "mymyr/successor/successors.hpp"
 #include "mymyr/task/workspace.hpp"
 
@@ -27,8 +28,7 @@ void validate(const TaskSuite& suite, StateBatchView rows, const i32* ids)
         const Task& task = suite.task_of(ids, i);
         if (rows.words < task.words())
             throw std::invalid_argument("mymyr: action masks: state rows truncate an instance's atom words");
-        const u32 limit = task.atoms().fluent_slots();
-        if ((limit & 63) && (rows.row(i)[limit >> 6] >> (limit & 63)))
+        if (foreign_slots(rows.row(i), rows.words, task.atoms().fluent_slots()))
             throw std::invalid_argument("mymyr: action masks: state row sets atom slots its instance does not have");
     }
 }
