@@ -88,8 +88,8 @@ ASKS = re.compile(r"\bisinstance\([^()]*\bjax\.Array\)")
 # Python functions that read NumPy arrays only, or whose .to() is one of mymyr's
 NO_WAITS = {
     "encoding/_suite.py:_states_of",
-    "encoding/jax.py:_call_v2",
     "encoding/jax.py:_packed_words",
+    "encoding/jax.py:_target_call.call",
     "rl/jax/_env.py:Env.__init__",
     "rl/jax/_inputs.py:JaxInputs.__init__",
     "rl/_match.py:DeviceGoalTemplates.to",
