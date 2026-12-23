@@ -30,6 +30,7 @@
 #include "mymyr/cuda/kernels.hpp"
 #include "mymyr/cuda/lifted.hpp"
 #include "mymyr/cuda/masks.hpp"
+#include "mymyr/cuda/row_goals.hpp"
 #include "mymyr/cuda/runtime.hpp"
 #include "mymyr/cuda/translate.hpp"
 #include "mymyr/cuda/suite_expand.hpp"
@@ -641,8 +642,8 @@ void retain_workspace(cudaGraph_t graph, const std::shared_ptr<ExpansionWorkspac
 }
 
 /// Per-table CUDA state (a Task's on its core, a TaskTable's on the table, a TaskSuite's on the suite): a default
-/// context per device, and per context the idle device expanders and the device masks (they keep their context alive
-/// until the table goes).
+/// context per device with the goals of rows on it, and per context the idle device expanders and the device masks
+/// (they keep their context alive until the table goes).
 struct TranslateUpload;
 
 struct TaskCuda
@@ -653,6 +654,7 @@ struct TaskCuda
     std::map<std::pair<const cuda::DeviceContext*, unsigned long long>, std::weak_ptr<ExpansionWorkspace>> captures;
     std::optional<std::string> masks_why;  // DeviceMasks::unsupported of the suite
     std::map<const cuda::DeviceContext*, std::shared_ptr<const cuda::DeviceMasks>> masks;
+    std::map<int, std::shared_ptr<const cuda::RowGoals>> goals;
 };
 
 TaskCuda& slot_cuda(std::shared_ptr<void>& slot)  // with the slot's mutex held
@@ -1626,6 +1628,50 @@ nb::object device_action_masks(const MaskArgs& a)
     return export_buffer(out, os, rl::DType::Bool, std::move(shape), false, fw, enc);
 }
 
+// ------------------------------------------------------------------------------------------------ goals of rows
+
+/// The goals of a suite in its default context on a device, which the table keeps. The first use makes both: ValueError
+/// while s is capturing.
+std::shared_ptr<const cuda::RowGoals> table_goals(const SuiteRef& ref, int device, cudaStream_t s, const char* call)
+{
+    {
+        std::lock_guard lock(ref.cuda_mutex());
+        if (const auto& g = slot_cuda(ref.cuda()).goals[device])
+            return g;
+    }
+    cuda::DeviceGuard guard(device);
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    cuda::check(cudaStreamIsCapturing(s, &capture), "cudaStreamIsCapturing");
+    if (capture != cudaStreamCaptureStatusNone)
+        throw std::invalid_argument(std::string("mymyr: ") + call + ": the first call on a device uploads tables: make "
+                                    "one before the CUDA graph capture");
+    const PyContextPtr c = table_context(ref, nb::none(), device);
+    std::lock_guard lock(ref.cuda_mutex());
+    std::shared_ptr<const cuda::RowGoals>& g = slot_cuda(ref.cuda()).goals[device];
+    if (!g)
+        g = std::make_shared<const cuda::RowGoals>(c->ctx, ref.suite);
+    return g;
+}
+
+/// What a call over the goals of rows writes besides the status.
+enum class RowGoalValue : int
+{
+    Holds,
+    Count,
+    None,
+};
+
+const char* goals_call(int value)
+{
+    switch (value)
+    {
+    case static_cast<int>(RowGoalValue::Holds): return "rl.is_goal";
+    case static_cast<int>(RowGoalValue::Count): return "rl.num_unsatisfied_goals";
+    case static_cast<int>(RowGoalValue::None): return "rl.row_status";
+    default: throw nb::value_error("mymyr: unknown value of the goals of rows");
+    }
+}
+
 // ------------------------------------------------------------------------------------------------ device BrFS
 
 struct PyDeviceBrfs
@@ -2506,6 +2552,55 @@ void bind_cuda(nb::module_& parent)
         "The mask ops' native entry on device pointers (kind 0 for schemas, 1 for objects, 2 for applicable), on "
         "`stream`: status bits instead of errors on the device; the host functions (waiting, raising) for tables the "
         "kernels do not run.");
+    m.def(
+        "_row_goals_scratch",
+        [](SuiteArg table, int value, int device, std::intptr_t stream, u64 rows) {
+            const char* call = goals_call(value);
+            const cuda::CallScope scope(call);
+            const SuiteRef ref = suite_of(table);
+            const auto goals = table_goals(ref, device, cuda_stream(stream), call);
+            return value == static_cast<int>(RowGoalValue::None) ? u64{0} : goals->scratch_bytes(rows);
+        },
+        "table"_a, "value"_a, "device"_a, "stream"_a, "rows"_a,
+        "The bytes of scratch that _row_goals_ptrs takes for `rows` rows under the instances' goals (`value` 0 for "
+        "is_goal, 1 for num_unsatisfied_goals, 2 for row_status). The first call on a device uploads the table's goals: "
+        "ValueError while `stream` is capturing.");
+    m.def(
+        "_row_goals_ptrs",
+        [](SuiteArg table, int value, int device, std::intptr_t stream, u64 rows, u32 row_words, std::uintptr_t states,
+           std::uintptr_t task_ids, std::uintptr_t goal_pos, std::uintptr_t goal_neg, u64 goal_rows, i64 goal_words,
+           std::uintptr_t out, std::uintptr_t status, std::uintptr_t scratch) {
+            const char* call = goals_call(value);
+            const cuda::CallScope scope(call);
+            const SuiteRef ref = suite_of(table);
+            const u32 NN = ref.suite->numeric_words();
+            if (row_words < NN)
+                throw nb::value_error("mymyr: numeric states have no numeric block");
+            const cuda::RowGoals::Batch b{reinterpret_cast<const u64*>(states), rows, row_words - NN, row_words,
+                                          reinterpret_cast<const i32*>(task_ids)};
+            const cuda::RowGoals::Masks masks{reinterpret_cast<const u64*>(goal_pos),
+                                              reinterpret_cast<const u64*>(goal_neg), goal_rows,
+                                              static_cast<u32>(std::max<i64>(goal_words, 0))};
+            rl::RowGoalOutputs o{.status = reinterpret_cast<u8*>(status)};
+            if (value == static_cast<int>(RowGoalValue::Holds))
+                o.holds = reinterpret_cast<u8*>(out);
+            if (value == static_cast<int>(RowGoalValue::Count))
+                o.count = reinterpret_cast<i32*>(out);
+            const cudaStream_t s = cuda_stream(stream);
+            const auto goals = table_goals(ref, device, s, call);
+            nb::gil_scoped_release release;
+            cuda::DeviceGuard g(device);
+            const bool given = goal_words >= 0;
+            if (!given && (o.holds || o.count) && !goals->unsupported().empty())
+                goals->run_on_host(b, o, s, call);
+            else
+                goals->run(b, given ? &masks : nullptr, o, reinterpret_cast<void*>(scratch), s);
+        },
+        "table"_a, "value"_a, "device"_a, "stream"_a, "rows"_a, "row_words"_a, "states"_a, "task_ids"_a, "goal_pos"_a,
+        "goal_neg"_a, "goal_rows"_a, "goal_words"_a, "out"_a, "status"_a, "scratch"_a,
+        "The goals of rows on device pointers, on `stream` (`value` as in _row_goals_scratch; goal_words -1: the goals of "
+        "the rows' instances). Invalid rows get marker values and status bits, and nothing waits, except for instances "
+        "whose goals have derived literals that the device does not evaluate: their values come from the host.");
     m.def("_check_async_expansion",
           [](TableArg table, u64 rows, int device, std::intptr_t stream, bool witness)
           {

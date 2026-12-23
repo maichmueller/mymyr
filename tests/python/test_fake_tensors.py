@@ -91,11 +91,6 @@ def rng():
 
 # Each reads one array through `f`, which makes it a tensor without memory: (c, f) -> the result.
 CALLS = {
-    "is_goal": lambda c, f: rl.is_goal(c.table, f(c.rows)),
-    "is_goal task_ids": lambda c, f: rl.is_goal(c.table, c.rows, f(c.ids)),
-    "is_goal goals": lambda c, f: rl.is_goal(c.table, c.rows, goals=(f(c.pos), c.neg)),
-    "num_unsatisfied_goals": lambda c, f: rl.num_unsatisfied_goals(c.table, f(c.rows)),
-    "row_status": lambda c, f: rl.row_status(c.table, f(c.rows)),
     "goal_masks": lambda c, f: rl.goal_masks(c.table, f(c.ids), framework="numpy"),
     "expand": lambda c, f: rl.expand(c.table, f(c.rows)),
     "expand task_ids": lambda c, f: rl.expand(c.table, c.rows, f(c.ids)),
@@ -268,6 +263,11 @@ OFFSETS = torch.arange(0, 2 * N + 1, 2, dtype=torch.int32)
 # The helpers that are made of torch operations, and those that call their ops: (c, x) -> the result, of tensors given
 # through `x`.
 TRACED = {
+    "is_goal": lambda c, x: rl.is_goal(c.table, x(c.rows)),
+    "is_goal task_ids": lambda c, x: rl.is_goal(c.table, x(c.rows), x(c.ids)),
+    "is_goal goals": lambda c, x: rl.is_goal(c.table, x(c.rows), goals=(x(c.pos), x(c.neg))),
+    "num_unsatisfied_goals": lambda c, x: rl.num_unsatisfied_goals(c.table, x(c.rows)),
+    "row_status": lambda c, x: rl.row_status(c.table, x(c.rows)),
     "initial_states": lambda c, x: rl.initial_states(c.table, x(c.ids)),
     "goal_masks": lambda c, x: rl.goal_masks(c.table, x(c.ids)),
     "numeric_values": lambda c, x: rl.numeric_values(c.table, x(c.rows)),
@@ -312,7 +312,7 @@ def test_without_elements_it_is_an_empty_array(case, make):
     c = case
     none = make(c.rows[:0])
     no_ids = make(c.ids[:0])
-    assert rl.is_goal(c.table, none, no_ids).shape == rl.is_goal(c.table, none, goals=(c.pos, c.neg)).shape == (0,)
+    assert rl.is_goal(c.table, none).shape == rl.is_goal(c.table, none, goals=(none, none)).shape == (0,)
     assert rl.num_unsatisfied_goals(c.table, none, goals=(none, none)).shape == (0,)
     assert rl.row_status(c.table, none).shape == (0,)
     assert rl.numeric_values(c.table, none).shape == (0, 0)

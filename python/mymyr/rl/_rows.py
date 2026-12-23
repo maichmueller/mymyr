@@ -7,9 +7,8 @@ row function has one marker value for rows that have no value: False for :func:`
 :func:`numeric_values`, no objects for :func:`object_offsets` and -1 for :func:`task_domains`. :func:`row_status` says
 why a row has it.
 
-The arrays of instances (:func:`_instance_rows`) and the numeric values come from native code (``_rl_rows``) for arrays
-in host memory, from :mod:`mymyr.rl.torch._rows` for CUDA tensors and traced ones, and from :mod:`mymyr.rl.jax._rows`
-for JAX arrays on a device and traced ones."""
+The values come from native code (``_rl_rows``) for arrays in host memory, from :mod:`mymyr.rl.torch._rows` for CUDA
+tensors and traced ones, and from :mod:`mymyr.rl.jax._rows` for JAX arrays on a device and traced ones."""
 
 import sys
 from typing import Any, Optional, Union
@@ -27,6 +26,35 @@ TableLike = Union[TaskSuite, TaskTable, Task, TaskHandle]
 # the arrays of the instances that _rl_rows.instance_rows reads
 INITIAL_STATES, GOAL_POS, GOAL_NEG, OBJECTS, DOMAINS, NUMERIC_SLOTS, WORDS = range(7)
 
+# what the functions of the rows' goals give (_cuda._row_goals_ptrs, the FFI target mymyr_row_goals)
+HOLDS, COUNT, STATUS = range(3)
+_HOST_GOALS = (_rl_rows.is_goal, _rl_rows.num_unsatisfied_goals, _rl_rows.row_status)
+
+
+def _goals(what: int, table: TableLike, states: Any, task_ids: Any, goals: Optional[tuple[Any, Any]], *pool: Any) -> Any:
+    """:func:`is_goal`, :func:`num_unsatisfied_goals` or :func:`row_status`, where the arrays are."""
+    masks = tuple(goals) if isinstance(goals, (tuple, list)) else ()
+    if _framework_of(states) == "torch":
+        from mymyr.rl.torch import _rows as ops
+
+        plain = ops.plain(states, task_ids, *masks)
+        if not plain or states.is_cuda:
+            pos, neg = _goal_pair(goals)
+            if plain:
+                return ops.goals_of(what, table, states, task_ids, pos, neg)[0]
+            out = ops.GOAL_OPS[what](ops.handle(table), states, task_ids, pos, neg)
+            return out if what == STATUS else out[0]
+    return _HOST_GOALS[what](table, states, task_ids, goals, *pool)
+
+
+def _goal_pair(goals: Optional[tuple[Any, Any]]) -> tuple[Any, Any]:
+    """The masks (goal_pos, goal_neg) of a call; (None, None): the goals of the rows' instances."""
+    if goals is None:
+        return None, None
+    if not isinstance(goals, (tuple, list)) or len(goals) != 2 or any(mask is None for mask in goals):
+        raise ValueError("mymyr: goals must be a pair (goal_pos, goal_neg) of masks over the fluent atoms")
+    return goals[0], goals[1]
+
 
 def is_goal(table: TableLike, states: Any, task_ids: Optional[Any] = None, *, goals: Optional[tuple[Any, Any]] = None,
             pool: Optional[ThreadPool] = None) -> Any:
@@ -38,10 +66,18 @@ def is_goal(table: TableLike, states: Any, task_ids: Optional[Any] = None, *, go
     the instances'), row i is tested against its masks instead of the whole instance goal; they may be wider or narrower
     than the states, and missing words are zero.
 
-    A row with task id -1 is padding and gives False. Another invalid row raises ValueError: a task id outside the
-    table, an atom slot that its instance does not have, fewer atom words than its instance, or a goal bit outside the
-    fluent slots of its instance. The members of ``pool`` share the rows."""
-    return _rl_rows.is_goal(table, states, task_ids, goals, pool)
+    A row with task id -1 is padding and gives False. In host memory another invalid row raises ValueError: a task id
+    outside the table, an atom slot that its instance does not have, fewer atom words than its instance, or a goal bit
+    outside the fluent slots of its instance. The members of ``pool`` share the rows there.
+
+    CUDA tensors are read on their device, where every invalid row gives False, as nothing waits for the rows;
+    :func:`row_status` says why. The first use of a table on a device uploads its goals, which waits; the device keeps
+    them while ``table`` lives, so make that call before a CUDA graph capture and keep ``table`` until the last replay.
+    The device evaluates the axioms of goals over derived atoms, unless a rule has more than 16 parameters or numeric
+    constraints, or an instance has more than 2048 objects. The rows of a table with such a goal go to the host, which
+    waits and which a CUDA graph capture refuses. The call traces under ``torch.compile`` and maps under
+    ``torch.func.vmap``."""
+    return _goals(HOLDS, table, states, task_ids, goals, pool)
 
 
 def num_unsatisfied_goals(table: TableLike, states: Any, task_ids: Optional[Any] = None, *,
@@ -51,9 +87,10 @@ def num_unsatisfied_goals(table: TableLike, states: Any, task_ids: Optional[Any]
 
     The parts are the distinct fluent and derived literals and the numeric constraints of the goal, and one part for a
     goal that is statically false. ``Heuristic(task, "goal_count")``, ``layer_order="goal_count"`` of the searches and
-    SIW use this number. With ``goals`` it counts the literals of the row's masks that do not hold. The arguments and
-    the errors are those of :func:`is_goal`; a padding row (task id -1) gives -1."""
-    return _rl_rows.num_unsatisfied_goals(table, states, task_ids, goals, pool)
+    SIW use this number. With ``goals`` it counts the literals of the row's masks that do not hold. The arguments, the
+    devices and the errors are those of :func:`is_goal`; a padding row (task id -1), and on a device every invalid row,
+    gives -1."""
+    return _goals(COUNT, table, states, task_ids, goals, pool)
 
 
 def row_status(table: TableLike, states: Any, task_ids: Optional[Any] = None, *,
@@ -71,8 +108,9 @@ def row_status(table: TableLike, states: Any, task_ids: Optional[Any] = None, *,
 
     The first three are also the bits of the action masks' status. Of an atom slot past the instance's, the bit is found
     in the word of its last slot; the words after that one are padding, which nothing reads. ``goals`` are the masks
-    of :func:`is_goal`. The arrays' shapes and types are checked as there."""
-    return _rl_rows.row_status(table, states, task_ids, goals)
+    of :func:`is_goal`. The arrays' shapes and types are checked as there, and arrays on a device and in a trace are read
+    by its rules, for every table without a wait."""
+    return _goals(STATUS, table, states, task_ids, goals)
 
 
 def _in_jax(*arrays: Any) -> bool:

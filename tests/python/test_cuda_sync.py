@@ -986,6 +986,7 @@ def table_reads(table, ids):
         "rl.object_offsets": lambda: rl.object_offsets(table, ids),
         "rl.goal_masks": lambda: torch.cat(rl.goal_masks(table, ids), 1),
         "rl.task_domains": lambda: rl.task_domains(table, ids),
+        "rl.is_goal": lambda: rl.is_goal(table, rl.initial_states(table, ids), ids),
         "InstanceSampler.sample": lambda: sampler.sample(7, ids, counters),
     }
 

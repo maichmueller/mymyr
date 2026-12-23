@@ -72,6 +72,10 @@ per-env counters, as uint32 bits).
 - ``mymyr::instance_rows(table, what, task_ids)`` / ``mymyr::numeric_values(table, states, task_ids=None)``: an array of
   each row's instance and the numeric values of rows, what the row functions of ``mymyr.rl`` run in compiled code
   (``mymyr.rl.torch._rows``).
+- ``mymyr::is_goal(table, states, task_ids=None, goal_pos=None, goal_neg=None)`` /
+  ``mymyr::num_unsatisfied_goals(...)``: whether each row satisfies the goal of its instance or its masks (bool [N]),
+  and how many parts of it do not hold (int32 [N]), each with the rows' status (uint8 [N]); ``mymyr::row_status(...)``:
+  the status alone.
 - ``mymyr::literal_slots`` / ``mymyr::literal_masks``: CUDA lookup of table predicate ids and instance-local objects
   on a registered encoder; kinds and slots, or goal/subgoal masks, with a device status scalar for invalid input.
 The expansion ops take ``derived``, ``rows``, ``hashes``, ``noops`` and ``drop_noops`` flags and return the same
