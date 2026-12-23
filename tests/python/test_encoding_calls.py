@@ -647,6 +647,41 @@ def test_jax_jit_scan_and_vmap_equal_the_cpu_executor(table, platform):
     assert calls["cuda" if platform == "cuda" else "cpu"] >= 3
 
 
+@pytest.mark.parametrize("platform", ["cpu", "cuda"])
+def test_a_sequence_ring_is_a_jax_pytree(table, platform):
+    """An argument of a jitted, mapped and scanned function, like the dict of its arrays."""
+    jax = jax_or_skip(platform)
+    import jax.numpy as jnp
+    from mymyr.encoding import jax as ej
+
+    spec, _ = definition()
+    encoder = FlatRelationEncoder(table, spec=spec)
+    caps = {"graphs": 6, **CAPS}
+    batches = [make_batch(table, seed, graphs=6, ring=True) for seed in (31, 32)]
+    leaves, structure = jax.tree_util.tree_flatten(batches[0][4]["trace"])
+    assert len(leaves) == 4
+    again = jax.tree_util.tree_unflatten(structure, leaves)
+    assert isinstance(again, SequenceRing) and list(again.fields) == ["act", "dt"]
+
+    def arguments(batch):
+        _, _, ids, states, inputs = batch
+        return states.view(np.uint32), ids, {**jax_inputs(inputs), "trace": inputs["trace"]}
+
+    def encode(s, i, x):
+        assert isinstance(x["trace"], SequenceRing)
+        return ej.encode(encoder, s, i, inputs=x, capacities=caps)
+
+    with jax.default_device(jax.devices(platform if platform == "cpu" else "gpu")[0]):
+        stacked = jax.tree_util.tree_map(lambda *a: jnp.stack(a), *map(arguments, batches))
+        mapped = jax.jit(jax.vmap(encode))(*stacked)
+        _, scanned = jax.jit(lambda xs: jax.lax.scan(lambda carry, x: (carry, encode(*x)), 0, xs))(stacked)
+        for k, batch in enumerate(batches):
+            want = host(encoder, batch[1], batch[2], batch[4])
+            assert_same(jax.jit(encode)(*arguments(batch)).as_dict("numpy"), want)
+            for out in (mapped, scanned):
+                assert_same(jax.tree_util.tree_map(lambda a, k=k: a[k], out).as_dict("numpy"), want)
+
+
 @pytest.mark.parametrize("form", ["definition", "events"])
 @pytest.mark.parametrize("platform", ["cpu", "cuda"])
 def test_jax_calls_without_rows_need_no_inputs(table, platform, form):

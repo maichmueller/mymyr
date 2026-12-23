@@ -8,6 +8,7 @@ and, with a visible GPU, on CUDA.
 """
 
 import functools
+import os
 
 import numpy as np
 import pytest
@@ -15,6 +16,7 @@ import pytest
 import mymyr
 from mymyr import encoding, rl
 from conftest import ROOT, assert_same, no_host_waits, text_task, walk
+from python_children import run_code
 from test_encoding_action_maps import TASKS, Loops, check, task_of
 from test_rl_table import mixed_batch, sets  # noqa: F401
 
@@ -290,6 +292,80 @@ def test_a_number_of_live_states_is_clamped(dev):
             np.testing.assert_array_equal(rj.expand_flat(table, x, i, capacity=300, live=live).offsets,
                                           np.minimum(offsets, offsets[n]))
             assert ej.encode(encoder, x, i, actions=True, capacities=caps, live=live).num_graphs == n
+
+
+def test_the_calls_take_every_argument_by_name():
+    table, states, ids = rows_of("gripper")
+    encoder = encoding.FlatRelationEncoder(table)
+    x = halves(states)
+    given = dict(states=x, task_ids=ids)
+    for named, want in (
+            (rj.expand_flat(table=table, capacity=300, **given), rj.expand_flat(table, x, ids, capacity=300)),
+            (rj.expand(table=table, k=9, capacity=300, **given), rj.expand(table, x, 9, ids, capacity=300)),
+            (ej.encode(encoder=encoder, actions=True, **given), ej.encode(encoder, x, ids, actions=True))):
+        for a, b in zip(jax.tree.leaves(named), jax.tree.leaves(want), strict=True):
+            np.testing.assert_array_equal(a, b)
+    for call, name in ((rj.expand_flat, "table"), (rj.expand, "table"), (ej.encode, "encoder")):
+        with pytest.raises(TypeError, match=f"{call.__name__}\\(\\) missing .*'{name}'"):
+            call(states=x)
+
+
+ON_ANOTHER_DEVICE = """
+import jax, numpy as np
+import mymyr.encoding.jax as ej
+import mymyr.rl.jax as rj
+from conftest import jax_operands, text_task
+from mymyr import encoding, rl
+
+first, second = jax.devices()
+task = text_task("gripper__prob05")
+table = rl.TaskTable([task])
+words, ids = np.asarray(task.encode([task.initial_state] * 3)), np.zeros(3, np.int32)
+rows = words.view(np.uint32)
+spec = encoding.EncodingSpec.preset(target_sources=("action",))
+events = spec.input.sequence("events", keep_last=2)
+spec.entities("moment", each=events, ref=events.source_index, fields={"dt": events.field("dt")})
+custom = encoding.FlatRelationEncoder(table, spec=spec)
+encoder = encoding.FlatRelationEncoder(table, target_sources=("action",))
+arrays = np.array([1, 2, 0], np.int32), np.array([1, 0, 0], np.int32), np.arange(6, dtype=np.int32).reshape(3, 2)
+host = {"events": encoding.SequenceRing(arrays[0], arrays[1], dt=arrays[2])}
+far = lambda x: jax.device_put(x, second)
+ring = {"events": encoding.SequenceRing(far(arrays[0]), far(arrays[1]), dt=far(arrays[2]))}
+caps = dict(graphs=3, entities=400, args=4000, targets=200)
+more = dict(caps, collections={"moment": 9})
+# (JAX's default device, where the arrays of the call are, the call of an array or an input there, both given as NumPy)
+calls = [
+    *((first, second, call, far(rows), rows) for call in (
+        lambda x: rj.expand_flat(table, x, ids, capacity=99, live=2),
+        lambda x: rj.expand(table, x, 9, ids, capacity=99),
+        lambda x: ej.encode(encoder, x, ids, capacities=caps),
+        lambda x: ej.encode(encoder, x, ids, actions=True, capacities=caps, live=2),
+        lambda x: ej.encode(encoder, x, ids, actions=True),
+        lambda x: ej.encode(custom, x, ids, inputs=host))),
+    # arrays that only a sequence input or an expansion holds
+    (first, second, lambda x: ej.encode(custom, rows, ids, inputs=x, capacities=more), ring, host),
+    (first, second, lambda x: ej.encode(custom, rows, ids, actions=True, inputs=x), ring, host),
+    (second, first, lambda x: ej.encode(encoder, rows, ids, actions=x, capacities=caps),
+     rl.expand(table, words, framework="jax"), rl.expand(table, words)),
+]
+for k, (default, device, call, own, same) in enumerate(calls):
+    with jax.default_device(default), jax_operands() as operands:
+        got = call(own)
+    assert operands == {device}, (k, operands)
+    assert {d for x in jax.tree.leaves(got) for d in x.devices()} == {device}, k
+    for a, b in zip(jax.tree.leaves(got), jax.tree.leaves(call(same)), strict=True):
+        np.testing.assert_array_equal(a, b)
+print("ok")
+"""
+
+
+def test_the_arrays_of_a_call_are_made_where_it_runs():
+    """Not on JAX's default device, from which they would have to be copied: the ids and counts from NumPy, and what
+    the calls make themselves."""
+    run = run_code(ON_ANOTHER_DEVICE, capture_output=True, check=False, timeout=600, env={
+        **os.environ, "CUDA_VISIBLE_DEVICES": "", "JAX_PLATFORMS": "cpu", "PYTHONPATH": str(ROOT / "tests/python"),
+        "XLA_FLAGS": "--xla_force_host_platform_device_count=2"})
+    assert run.returncode == 0 and run.stdout.strip() == "ok", run.stderr[-4000:]
 
 
 def test_expansions_refuse_what_they_cannot_take():
@@ -1116,7 +1192,8 @@ print("ok")
 def test_a_cuda_backend_that_is_not_the_default_one_has_the_targets():
     import os
 
-    
+    from python_children import run_code
+
     if "cuda" not in devices():
         pytest.skip("no visible CUDA device for JAX")
     run = run_code(SECOND_BACKEND, str(ROOT / "tests/python"), env=dict(os.environ, JAX_PLATFORMS="cpu,cuda"),
@@ -1200,7 +1277,8 @@ def test_command_buffers_hold_the_expansions(mode):
     of steps with observed actions give the CPU's arrays, and the replays wait for nothing."""
     import os
 
-    
+    from python_children import run_code
+
     if "cuda" not in devices():
         pytest.skip("no visible CUDA device for JAX")
     flags = ("--xla_gpu_enable_command_buffer=FUSION,CUSTOM_CALL,WHILE,CONDITIONAL --xla_gpu_graph_min_graph_size=1"

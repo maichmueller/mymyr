@@ -69,7 +69,7 @@ from mymyr.encoding._suite import SuiteEncoder
 from mymyr.rl._actions import ActionRows
 from mymyr.rl._ops import host_array
 from mymyr.rl.jax import _ffi
-from mymyr.rl.jax._expand import bounded_rows, exact_rows, live_count, where_its_arrays_are
+from mymyr.rl.jax._expand import ROWS, bounded_rows, exact_rows, live_count, where_its_arrays_are
 from mymyr.rl.jax._expand import rounded as _rounded
 
 __all__ = ["ActionRows", "JaxFlatBatch", "encode", "register", "registered", "unregister"]
@@ -1058,18 +1058,18 @@ def _split(capacities: dict, actions: Any) -> tuple[dict, Optional[int]]:
 
 def _given_rows(actions: Any, graphs: int, label_width: int) -> ActionRows:
     """The rows of an expansion that the caller made, as int32 arrays checked against the call's rows."""
-    if any(not hasattr(actions, name) for name in ("offsets", "schema", "binding")):
+    if any(not hasattr(actions, name) for name in ROWS[:3]):
         if not isinstance(actions, (tuple, list)) or len(actions) != 3:
             raise _error("actions must be True or the rows of an expansion (mymyr.rl.jax.expand_flat, ActionRows, "
                          f"rl.expand or (schema, binding, offsets)), not {type(actions).__name__}")
         schema, binding, offsets = actions
         actions = ActionRows(None, schema, binding, offsets)
     arrays = {}
-    for name in ("parent", "schema", "binding", "offsets", "index", "status"):
+    for name in ROWS:
         value = getattr(actions, name, None)
         if value is not None:
             arrays[name] = _call_ints(value, f"actions.{name}")
-        elif name in ("schema", "binding", "offsets"):
+        elif name in ROWS[:3]:
             raise _error(f"'actions.{name}' must be an array, not None")
     if arrays["offsets"].shape != (graphs + 1,):
         raise _error(f"'actions.offsets' must be [{graphs + 1}], one per state and one more, not "

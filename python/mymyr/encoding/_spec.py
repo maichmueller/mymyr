@@ -154,7 +154,8 @@ class SequenceRing:
     full. The retained items are the newest ``min(count, keep_last)`` of the logical window, and a collection's
     entity_ref (``source_index``) is the logical position, never the physical slot. The plain form (oldest first) is
     the ring with ``head`` 0. The arrays are checked as in the plain form: a count outside [0, H] or a head outside
-    [0, H) raises ValueError naming the row and the input.
+    [0, H) raises ValueError naming the row and the input. Importing ``mymyr.rl.jax`` or ``mymyr.encoding.jax``
+    registers it as a JAX pytree.
     """
 
     __slots__ = ("count", "head", "fields")
@@ -163,6 +164,14 @@ class SequenceRing:
         self.count = count
         self.head = head
         self.fields = fields
+
+    def tree_flatten(self) -> tuple[tuple[Any, Any, dict[str, Any]], None]:
+        return (self.count, self.head, self.fields), None
+
+    @classmethod
+    def tree_unflatten(cls, _: None, children: tuple[Any, Any, dict[str, Any]]) -> SequenceRing:
+        count, head, fields = children
+        return cls(count, head, **fields)
 
     def __repr__(self) -> str:
         return f"SequenceRing(fields={sorted(self.fields)})"

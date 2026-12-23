@@ -2473,7 +2473,8 @@ assert np.array_equal(np.asarray(jax_batch.action_rows.schema)[found], host.acti
   taken as `encoder.encode` takes them.
   With `live=`, subgoal layers and history steps are read only for the live prefix on both platforms; their unused
   per-graph entries and variable output tails are zero.
-  A call runs where its arrays are, inside a jitted function and outside one, whatever JAX's default device is.
+  A call runs where its arrays are, inside a jitted function and outside one, whatever JAX's default device is; that
+  one takes a call without an array that is committed to a device.
 - **Actions.** `actions=True` expands the rows and encodes their actions ([Expanding and encoding in one
   call](#expanding-and-encoding-in-one-call)), bounded by the entity capacity and the key `successors`; the batch keeps
   the labels as `batch.action_rows`, a `mymyr.rl.ActionRows` of JAX arrays. `actions=` also takes the rows of an
@@ -2499,18 +2500,18 @@ assert np.array_equal(np.asarray(jax_batch.action_rows.schema)[found], host.acti
   including subgoal layers and history; per-graph entries beyond it and variable output tails are zero.
   `device_graphs` retains the live scalar. Array properties and byte reports keep capacity shapes without a host
   read; `num_graphs` and compact `as_dict()` read the count.
-- **Relation definitions.** An encoder with a [relation definition](#relation-definitions) (`spec=`) encodes
-  through the target `mymyr_encode_flat_v2`, whose operands and results are those of the encoder's call (`encoding.call_signature`, the
-  version 2 signature of the torch op `mymyr::encode_flat_v2`): the rows, task ids, derived words, goal and history
-  masks as above, and the definition's inputs, `inputs={input handle or name: arrays}` in the forms of
-  `encoder.encode` (state words as halves `[N, 2 W]` or 64-bit words, counts, objects and fields int32, a sequence as
-  `{"count": ..., field: ...}` oldest first or as a `SequenceRing`). The capacities add `collections` (each collection's
-  capacity by name or handle); the batch holds each collection's arrays (`batch.step_offsets`, ...) and its
-  `device_sizes` a size word per collection after the six of the base arrays. The variant (which optional operands a
-  call passes), the capacities and the encoder's handle are static attributes of the call, so every variant and shape
-  compiles its own call, and a compiled call holds its encoder like the target above. Actions, live rows, `lax.scan`,
-  `jax.vmap` and the invalid-row rule are as above. Where mymyr has the CUDA backend, a definition whose inputs and
-  collections pass more than the 64 arrays of one launch is refused.
+- **Relation definitions.** An encoder with a [relation definition](#relation-definitions) (`spec=`) encodes through the
+  target `mymyr_encode_flat_v2`, whose operands and results are those of the encoder's call (`encoding.call_signature`,
+  the version 2 signature of the torch op `mymyr::encode_flat_v2`): the rows, task ids, derived words, goal and history
+  masks as above, and the definition's inputs, `inputs={input handle or name: arrays}` in the forms of `encoder.encode`
+  (state words as halves `[N, 2 W]` or 64-bit words, counts, objects and fields int32, a sequence as `{"count": ...,
+  field: ...}` oldest first or as a `SequenceRing`, which is a pytree like the other forms and so may be an argument of
+  the jitted function). The capacities add `collections` (each collection's capacity by name or handle); the batch holds
+  each collection's arrays (`batch.step_offsets`, ...) and its `device_sizes` a size word per collection after the six
+  of the base arrays. The variant (which optional operands a call passes), the capacities and the encoder's handle are
+  static attributes of the call, so every variant and shape compiles its own call, and a compiled call holds its encoder
+  like the target above. Actions, live rows, `lax.scan`, `jax.vmap` and the invalid-row rule are as above. Where mymyr
+  has the CUDA backend, a definition whose inputs and collections pass more than the 64 arrays of one launch is refused.
 - **`JaxFlatBatch`** is a pytree with the arrays of `FlatBatch` under the same names, dtypes and shapes (an array the
   schema does not store raises `AttributeError`), `num_graphs`, `num_relations`, `schema`, `implicit_entities`,
   `nbytes`, `nbytes_by_array` and

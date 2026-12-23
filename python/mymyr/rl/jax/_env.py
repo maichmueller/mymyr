@@ -7,7 +7,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from mymyr._core import _rl, _rl_jax
-from mymyr._waits import host_wait
+from mymyr._waits import host_wait, read_scope
 from mymyr.rl._actions import ActionRows
 from mymyr.rl._ops import host_array
 from mymyr.rl._sampling import _env_range, _instance_sampler, _num_instances
@@ -387,10 +387,16 @@ class Env:
     def _dev(self):
         return jax.default_device(self.device)
 
+    def _reading(self, call: str, *given: Any) -> read_scope:
+        """The scope of ``call``, which waits for the arrays on a GPU that an environment on the CPU is given
+        (pytrees)."""
+        arrays = jax.tree_util.tree_leaves(given) if self.device.platform == "cpu" else ()
+        return read_scope(call, "an environment on the CPU reads arrays of a GPU", *arrays)
+
     def _reads(self, call: str, *given: Any) -> None:
-        """Announces the wait of ``call`` for the arrays on a GPU that an environment on the CPU is given (pytrees)."""
-        if self.device.platform == "cpu":
-            host_wait(call, "an environment on the CPU reads arrays of a GPU", *jax.tree_util.tree_leaves(given))
+        """Announces the wait of :meth:`_reading`, for a call that makes no other of mymyr's over these arrays."""
+        with self._reading(call, *given):
+            pass
 
     def _goal_cols(self) -> int:
         return 2 * self.words if self.goals else 0
@@ -464,10 +470,9 @@ class Env:
         encoders = self.observation_encoders
         if encoders is None:
             return None, None
-        self._reads("Env.encode", states, task_ids, goal_pos, goal_neg, inputs)
         from mymyr.encoding import jax as encoding_jax
 
-        with self._dev():
+        with self._reading("Env.encode", states, task_ids, goal_pos, goal_neg, inputs), self._dev():
             if len(encoders) == 1:
                 extra = {}
                 if inputs:
@@ -838,8 +843,7 @@ class Env:
         ``hashes``, ``noops`` and ``drop_noops`` add ``succ_hash`` (uint32 pairs), ``noop`` and ``canonical`` (each kept
         successor's position in its parent's full order) as :func:`mymyr.rl.expand` does; ``generated`` counts the
         successors before dropping."""
-        self._reads("Env.expand", states, task_ids)
-        with self._dev():
+        with self._reading("Env.expand", states, task_ids), self._dev():
             ids = self._ids(task_ids, states.shape[0])
             if capacity is not None:
                 return expand(self.table, states, k, ids, capacity=capacity, derived=derived, hashes=hashes,
@@ -861,8 +865,7 @@ class Env:
         """:func:`mymyr.rl.jax.expand_flat` of states [N, 2 row_words] of instances ``task_ids`` into ``capacity``
         rows, in the environments' successor order: the rows of a state are its actions. On a CUDA device it waits only
         where :func:`mymyr.rl.jax.expand_unsupported` gives a reason."""
-        self._reads("Env.expand_flat", states, task_ids)
-        with self._dev():
+        with self._reading("Env.expand_flat", states, task_ids), self._dev():
             return expand_flat(self.table, states, self._ids(task_ids, states.shape[0]), capacity=capacity,
                                derived=derived, hashes=hashes, noops=noops, drop_noops=drop_noops, device=self.device,
                                **self._order())

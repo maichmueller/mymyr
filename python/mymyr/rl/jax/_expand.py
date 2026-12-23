@@ -1,5 +1,6 @@
 """The successors of a batch of states in arrays of a fixed capacity, inside ``jax.jit`` and ``lax.scan``."""
 
+import contextlib
 import functools
 import threading
 import weakref
@@ -11,13 +12,16 @@ import jax.numpy as jnp
 import numpy as np
 
 from mymyr._core import _rl_jax
-from mymyr._waits import host_wait
+from mymyr._waits import host_wait, read_scope
+from mymyr.encoding._spec import SequenceRing
 from mymyr.rl._actions import ActionRows
 from mymyr.rl._ops import host_array
 
 from . import _ffi
 
 __all__ = ["FlatExpansion", "PaddedExpansion", "expand", "expand_flat", "expand_unsupported"]
+
+jax.tree_util.register_pytree_node_class(SequenceRing)
 
 
 class PaddedExpansion(NamedTuple):
@@ -101,32 +105,38 @@ def _place_of(arrays: tuple) -> Optional[jax.Device]:
     return _device_of(None)
 
 
+# the arrays of an expansion's rows that an encoding reads (``mymyr.encoding.jax.encode(actions=)``)
+ROWS = ("offsets", "schema", "binding", "parent", "index", "status")
+
+
 def _arrays_in(values: Any) -> Iterator[jax.Array]:
-    """The JAX arrays of a call's arguments (pytrees, and mappings with keys of any kind)."""
+    """The JAX arrays of a call's arguments: of pytrees, mappings with keys of any kind and the rows of an expansion."""
     for x in jax.tree_util.tree_leaves(values, is_leaf=lambda x: isinstance(x, Mapping)):
-        if isinstance(x, Mapping):
-            yield from _arrays_in(list(x.values()))
-        elif isinstance(x, jax.Array):
+        if isinstance(x, jax.Array):
             yield x
+        elif isinstance(x, Mapping):
+            yield from _arrays_in(list(x.values()))
+        elif all(hasattr(x, name) for name in ROWS[:3]):
+            yield from _arrays_in([getattr(x, name, None) for name in ROWS])
 
 
 def where_its_arrays_are(function: _Function) -> _Function:
-    """``function(source, ...)``, which runs on the device that its arrays are committed to. JAX makes the arrays that
-    depend on no other (ranges, constants, the arguments from NumPy) on its default device: for a call in host memory
-    that may be a GPU, from which they would have to come back. The wait for an argument that JAX itself put there is
-    announced. A call inside a trace, or without a committed array, runs as it is."""
+    """``function`` as a call that runs on the device its arrays are committed to, or else on JAX's default device. JAX
+    makes the arrays that depend on no other (ranges, constants, the arguments from NumPy) on its default device: for a
+    call in host memory that may be a GPU, from which they would have to come back. Arguments on a GPU, where JAX itself
+    has put them (they are not committed), are copied to a call in host memory, which is announced as one wait. A call
+    inside a trace runs as it is."""
 
     @functools.wraps(function)
-    def call(source: Any, *arguments: Any, **options: Any) -> Any:
+    def call(*arguments: Any, **options: Any) -> Any:
         given = tuple(_arrays_in((arguments, options)))
-        place = None if any(isinstance(a, jax.core.Tracer) for a in given) else next(
-            (next(iter(a.devices())) for a in given if a.committed), None)
-        if place is None or place == _device_of(None):
-            return function(source, *arguments, **options)
-        if place.platform == "cpu":
-            host_wait("a host operation", "arguments in device memory", *given)
-        with jax.default_device(place):
-            return function(source, *arguments, **options)
+        place = _place_of(given)
+        if place is None:
+            return function(*arguments, **options)
+        read = given if place.platform == "cpu" else ()
+        with (read_scope("a host operation", "arguments in device memory", *read),
+              contextlib.nullcontext() if place == _device_of(None) else jax.default_device(place)):
+            return function(*arguments, **options)
 
     return cast(_Function, call)
 

@@ -162,6 +162,36 @@ def no_host_waits(when=True, *, first=False):
 
 
 @contextlib.contextmanager
+def jax_operands():
+    """Yields a set that fills with the devices of the arrays that mymyr gives the compiled calls behind
+    ``mymyr.encoding.jax.encode`` and the JAX expansions in the block (outside a trace). JAX copies one that is on
+    another device than the call itself, without a word in mymyr's guard."""
+    import jax
+    import mymyr.encoding.jax as encoding_jax
+    from mymyr.rl.jax import _ffi
+
+    devices = set()
+
+    def seen(function):
+        def call(*arguments, **options):
+            for x in jax.tree_util.tree_leaves((arguments, options)):
+                if isinstance(x, jax.Array) and not isinstance(x, jax.core.Tracer):
+                    devices.update(x.devices())
+            return function(*arguments, **options)
+        return call
+
+    targets = [(encoding_jax, "_target_call"), (_ffi, "expand_flat")]
+    originals = [getattr(module, name) for module, name in targets]
+    try:
+        for (module, name), function in zip(targets, originals, strict=True):
+            setattr(module, name, seen(function))
+        yield devices
+    finally:
+        for (module, name), function in zip(targets, originals, strict=True):
+            setattr(module, name, function)
+
+
+@contextlib.contextmanager
 def cuda_graph(graph, **kwargs):
     """``torch.cuda.graph(graph, **kwargs)`` in ``capture_error_mode="thread_local"`` and with
     :func:`no_garbage_collection`: the capture of a test.

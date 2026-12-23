@@ -11,7 +11,7 @@ domain and rings that wrap.
 import numpy as np
 import pytest
 
-from mymyr import rl
+from mymyr import encoding, rl
 from conftest import no_host_waits
 from test_rl_inputs import Oracle, check, definition, suite, table  # noqa: F401
 
@@ -221,6 +221,32 @@ def test_external_inputs_come_with_each_call(table):
     providers[spec.input["candidates"]] = rl.ExternalInput(arrays)
     with pytest.raises(ValueError, match="with each call"):
         rj.Env(table, device="cpu", obs_inputs=providers)
+
+
+@pytest.mark.parametrize("dev", devices())
+def test_an_external_sequence_may_be_a_ring(suite, dev):  # noqa: F811
+    """Over a suite, whose rows go to the batches of their domains with their inputs, and in a jitted function: the
+    observation is that of the window oldest first."""
+    spec = encoding.EncodingSpec()
+    events = spec.input.sequence("events", keep_last=2)
+    spec.entities("moment", each=events, ref=events.source_index, fields={"dt": events.field("dt")})
+    encoders = [encoding.FlatRelationEncoder(t, spec=spec) for t in suite.tables]
+    env = rj.Env(suite, device=dev, sampler=None, obs_inputs={events: rl.ExternalInput()}, observation=encoders,
+                 obs_capacities=dict(entities=200, args=40, collections={"moment": 16}))
+    n = 6
+    ids = np.arange(n, dtype=np.int32) % len(suite)
+    assert len(set(np.asarray(suite.domain_of)[ids])) == 2
+    count, head = np.array([0, 1, 2, 3, 3, 2], np.int32), np.array([0, 2, 1, 1, 2, 0], np.int32)
+    dt = np.arange(3 * n, dtype=np.int32).reshape(n, 3)
+    plain = {"count": count, "dt": np.take_along_axis(dt, (head[:, None] + np.arange(3)) % 3, axis=1)}
+    ring = jax.tree.map(jnp.asarray, encoding.SequenceRing(count, head, dt=dt))
+    state, want = env.reset(jax.random.key(0), ids, inputs={"events": jax.tree.map(jnp.asarray, plain)})
+    jitted = jax.jit(lambda s, r: env.observation(s, inputs={"events": r}))(state, ring)
+    for obs in (env.observation(state, inputs={"events": ring}), jitted):
+        assert isinstance(obs.inputs["events"], encoding.SequenceRing)
+        for a, b in zip(jax.tree.leaves(obs.encoding), jax.tree.leaves(want.encoding), strict=True):
+            np.testing.assert_array_equal(a, b)
+    assert sum(int(b.sizes["collections"]["moment"]) for b in want.encoding.batches) == int(np.minimum(count, 2).sum())
 
 
 @pytest.mark.parametrize("dev", devices())

@@ -433,7 +433,8 @@ mymyr's worker that frees the memory of captured graphs waits on its own thread,
 - the reads of torch and JAX arrays that mymyr makes for a call: `batch.sizes`, `batch.num_graphs` of a live batch,
   `as_dict("numpy")`, exact encodings and the exact expansions of their actions, `encoding.object_entities` and
   `encoding.action_entities`, `rl.decode` of device rows, `rl.jax.as_words`, a JAX array on a GPU given to a host
-  operation or to a JAX call whose other arrays are in host memory, arrays on a GPU given to an environment on the CPU;
+  operation or to a JAX call that runs in host memory (another of its arrays is committed there, or no array is
+  committed and JAX's default device is the CPU), arrays on a GPU given to an environment on the CPU;
 - host values given to a call on a torch device: `task_ids`, masks, actions and goals of a `BatchedEnv` or a
   `PlanningEnv` as lists, NumPy arrays or CPU tensors, `Rollout.observed(rows)` and `StateRows.take(indices)` of a
   list, a seed array for `InstanceSampler.sample`. torch waits for the device when it copies them; give device tensors

@@ -3,6 +3,7 @@
 nothing is announced.
 
 - :func:`host_wait`: a wait that the caller makes next; :func:`wait_scope`: a call that waits, announced as a whole;
+  :class:`read_scope`: a call that waits if it is given device arrays;
 - :func:`to_numpy`: a read of an array on the host (``mymyr.rl._ops.host_array`` reads the arguments of a call);
   :func:`to_device`: a torch copy between host and device memory. Every read and copy of mymyr's Python code goes
   through them or follows a ``host_wait``. :func:`as_numpy` and :func:`as_tensor` are their conversions, which copy
@@ -25,8 +26,8 @@ try:
 except ImportError:
     _cuda = None
 
-__all__ = ["as_numpy", "as_tensor", "first_upload", "host_wait", "on_device", "passive_waits", "to_device", "to_numpy",
-           "wait_scope"]
+__all__ = ["as_numpy", "as_tensor", "first_upload", "host_wait", "on_device", "passive_waits", "read_scope",
+           "to_device", "to_numpy", "wait_scope"]
 
 
 def host_wait(call: str, why: str, *arrays: Any) -> None:
@@ -40,6 +41,25 @@ def wait_scope(call: str, why: str) -> contextlib.AbstractContextManager[None]:
     """A ``with`` block of ``call``, which waits for the device (``why``): announced as a whole on entry, before it
     changes anything; the waits in the block are then only counted."""
     return contextlib.nullcontext() if _cuda is None else _cuda._WaitScope(call, why)
+
+
+class read_scope:
+    """A ``with`` block of ``call``, which reads those of ``arrays`` that are on a CUDA device (``why``), if one is: a
+    :func:`host_wait` on entry. What the calls in the block announce is then only counted, so that a call that passes
+    its arrays on to others is reported once, by its name."""
+
+    def __init__(self, call: str, why: str, *arrays: Any) -> None:
+        self._given = call, why
+        self._scope = wait_scope(call, why) if any(on_device(a) for a in arrays) else None
+
+    def __enter__(self) -> None:
+        if self._scope is not None:
+            self._scope.__enter__()
+            host_wait(*self._given)
+
+    def __exit__(self, *error: Any) -> None:
+        if self._scope is not None:
+            self._scope.__exit__(*error)
 
 
 def passive_waits() -> contextlib.AbstractContextManager[None]:

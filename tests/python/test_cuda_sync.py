@@ -29,7 +29,7 @@ import pytest
 
 import mymyr
 from mymyr import datasets, encoding, rl
-from conftest import ROOT, cuda_graph, no_host_waits, text_task
+from conftest import ROOT, cuda_graph, jax_operands, no_host_waits, text_task
 
 GRIPPER = ROOT / "tests/data/pddl/gripper"
 CAPS = dict(entities=1 << 12, args=1 << 14)
@@ -80,7 +80,7 @@ def test_blocking_cuda_functions_are_called_in_the_guard_only():
 
 # what reads a device array on the host, whatever it is called on
 READS = {"item", "cpu", "synchronize", "nonzero", "block_until_ready", "tolist"}
-ANNOUNCED = re.compile(r"\b(host_wait|wait_scope|to_numpy|_?host_array|to_device|first_upload)\(")
+ANNOUNCED = re.compile(r"\b(host_wait|wait_scope|read_scope|to_numpy|_?host_array|to_device|first_upload)\(")
 # what reads a JAX array on the host, in the modules that import JAX, also inside a function (the other modules convert
 # host arrays with them); a function that asks whether its argument is a JAX array converts the others only
 CONVERSIONS = {"np.asarray", "np.array", "np.ascontiguousarray"}
@@ -355,11 +355,11 @@ def cpu_jax_env(c, **options):
     return env, env.reset(None, np.zeros(4, np.int32))[0]
 
 
-def default_jax(ids):
-    """The ids as JAX makes an array of them: on the GPU, uncommitted."""
+def default_jax(array):
+    """The values of ``array`` as JAX makes an array of them: on the GPU, uncommitted."""
     import jax.numpy as jnp
 
-    return jnp.asarray(ids.cpu().numpy())
+    return jnp.asarray(array.cpu().numpy() if hasattr(array, "cpu") else array)
 
 
 def on_the_suite(c, name, ids):
@@ -387,6 +387,34 @@ def jax_encode(e, *args, **options):
     import mymyr.encoding.jax as ej
 
     return ej.encode(e, *args, **options)
+
+
+def on_a_cpu_default(call):
+    """``call`` while JAX's default device is the CPU."""
+    import jax
+
+    with jax.default_device(jax.devices("cpu")[0]):
+        return call()
+
+
+def sequence_encoder(c):
+    """The rows as JAX halves committed to host memory, an encoder of a definition with a sequence input, the sequence
+    as a SequenceRing on the GPU, and an environment on the CPU with this observation."""
+    rows, _ = cpu_jax_rows(c)
+    import mymyr.rl.jax as rj
+
+    spec = encoding.EncodingSpec()
+    events = spec.input.sequence("events", keep_last=2)
+    spec.entities("moment", each=events, ref=events.source_index, fields={"dt": events.field("dt")})
+    count, head, dt = np.full(4, 2, np.int32), np.array([0, 1, 1, 0], np.int32), np.arange(8, dtype=np.int32)
+    ring = encoding.SequenceRing(default_jax(count), default_jax(head), dt=default_jax(dt.reshape(4, 2)))
+    e = encoding.FlatRelationEncoder(c.table, spec=spec)
+    env = rj.Env(c.table, device="cpu", observation=e, obs_inputs={events: rl.ExternalInput()},
+                     obs_capacities=dict(CAPS, collections=RING_CAPS["collections"]))
+    return rows, e, {"events": ring}, env
+
+
+RING_CAPS = dict(BATCH_CAPS, collections={"moment": 16})
 
 
 def recorded_jax_encoder(c):
@@ -479,6 +507,18 @@ WAITING = {
         cpu_jax_rows, lambda c, r: jax_encode(r[1], r[0], default_jax(c.ids), capacities=BATCH_CAPS)),
     "a host operation / JAX ids for an expansion in host memory": (
         cpu_jax_rows, lambda c, r: jax_expand(c, r[0], default_jax(c.ids), capacity=99)),
+    "a host operation / a ring for an encoding in host memory": (
+        sequence_encoder, lambda c, r: jax_encode(r[1], r[0], inputs=r[2], capacities=RING_CAPS)),
+    # (the arrays that place the call are on JAX's default device already, or there are none)
+    "a host operation / JAX ids for an encoding on the default device, the CPU": (
+        cpu_jax_rows, lambda c, r: (ids := default_jax(c.ids), on_a_cpu_default(
+            lambda: jax_encode(r[1], r[0], ids, capacities=BATCH_CAPS)))),
+    "a host operation / JAX ids for an expansion on the default device, the CPU": (
+        cpu_jax_rows, lambda c, r: (ids := default_jax(c.ids), on_a_cpu_default(
+            lambda: jax_expand(c, r[0], ids, capacity=99)))),
+    "a host operation / JAX ids for NumPy rows on the default device, the CPU": (
+        cpu_jax_rows, lambda c, r: (ids := default_jax(c.ids), on_a_cpu_default(
+            lambda: jax_encode(r[1], c.host, ids, capacities=BATCH_CAPS)))),
     # the arrays of torch and JAX that mymyr reads for a call
     "rl.decode": (None, lambda c, _: rl.decode(c.table, c.rows, c.ids)),
     "rl.decode / ids": (None, lambda c, _: rl.decode(c.table, c.host, c.ids)),
@@ -509,6 +549,8 @@ WAITING = {
     "Env.encode / JAX ids for the CPU": (
         lambda c: cpu_jax_env(c, observation=encoder(c), obs_capacities=CAPS, obs_actions=True),
         lambda c, e: e[0].encode(e[1].states, default_jax(c.ids))),
+    "Env.encode / a ring for the CPU": (
+        sequence_encoder, lambda c, r: r[3].encode(r[0], np.zeros(4, np.int32), inputs=r[2])),
     # the host values that a call on a device takes
     "BatchedEnv.reset / task_ids": (env_of, lambda c, env: env.reset(task_ids=[0] * 4)),
     "BatchedEnv.reset / mask": (env_of, lambda c, env: env.reset(c.rows.cpu()[:, 0] == 0)),
@@ -690,6 +732,33 @@ def test_warnings_name_the_line_that_called_mymyr(case):
             case.ctx.synchronize()
     assert cuda.sync_count() == before
     case.ctx.synchronize()
+
+
+def test_a_call_that_reads_device_arrays_is_reported_once(case):
+    """Whatever calls of mymyr it makes itself."""
+    rows, e = cpu_jax_rows(case)
+    env, state = cpu_jax_env(case, observation=e, obs_capacities=CAPS, obs_actions=True)
+    import mymyr.rl.jax as rj
+    from mymyr import cuda
+
+    ids = default_jax(case.ids)
+    calls = {
+        "a host operation": (lambda: jax_expand(case, rows, ids, capacity=99),
+                             lambda: rj.expand(case.table, rows, 8, ids, capacity=99),
+                             lambda: jax_encode(e, rows, ids, actions=True, capacities=BATCH_CAPS),
+                             lambda: jax_encode(e, rows, ids, actions=True)),
+        "Env.expand": (lambda: env.expand(state.states, 8, ids), lambda: env.expand(state.states, 8, ids, capacity=99)),
+        "Env.expand_flat": (lambda: env.expand_flat(state.states, 99, ids),),
+        "Env.encode": (lambda: env.encode(state.states, ids),),
+    }
+    for name, own in calls.items():
+        for k, call in enumerate(own):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                with cuda.sync_debug_mode("warn"):
+                    call()
+            assert [str(w.message).split(" waits for")[0] for w in caught] == [f"mymyr: {name}"], (name, k)
+            assert caught[0].filename == __file__
 
 
 def test_modes_nest_and_end_with_their_block(case):
@@ -1011,7 +1080,7 @@ def test_eager_jax_capacity_calls_do_not_wait(case, custom):
 def test_eager_jax_expansions_with_a_capacity_do_not_wait(case):
     """Nor do the encodings of their actions. The first runs, in which the table is uploaded and XLA records its command
     buffers, are counted and not refused. The arrays of a call in host memory do not go through JAX's default device,
-    the GPU."""
+    the GPU: its compiled calls get arrays in host memory only."""
     words, ids = case.jax(case.host), case.jax(case.ids)
     import jax
     import mymyr.encoding.jax as ej
@@ -1038,8 +1107,9 @@ def test_eager_jax_expansions_with_a_capacity_do_not_wait(case):
         on_device = run(words, ids)
     on_host = [jax.device_put(a, jax.devices("cpu")[0]) for a in (words, ids)]
     zeros = np.zeros(4, np.int32)
-    with no_host_waits(), jax.transfer_guard_device_to_host("disallow_explicit"):
+    with no_host_waits(), jax.transfer_guard_device_to_host("disallow_explicit"), jax_operands() as operands:
         in_host_memory, of_numpy_ids = run(*on_host), run(on_host[0], zeros)
+    assert {d.platform for d in operands} == {"cpu"}
     for x, y, z in zip(*map(jax.tree_util.tree_leaves, (on_device, in_host_memory, of_numpy_ids)), strict=True):
         assert {d.platform for d in x.devices()} == {"gpu"}
         assert {d.platform for a in (y, z) for d in a.devices()} == {"cpu"}
