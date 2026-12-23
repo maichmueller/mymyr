@@ -25,15 +25,15 @@ class PlanningEnv(EnvBase):
     and the sum of its rewards) and ``outcome`` [N] uint8 (how the last step ended the episode,
     :class:`mymyr.rl.Outcome`; 0: it did not), and with ``costs=True`` ``cost`` and ``episode_cost`` [N] float32 (the
     cost of the last step's action and the sum of the episode's), all 0 in the rows that a reset starts; with
-    ``max_actions=K`` also
-    ``action_mask`` [N, K] bool (successor k exists); with ``goals=True`` also ``goal_pos`` / ``goal_neg`` [N, words]
-    int64 (the env's goal as word masks: its instance's goal after a reset, or the one given; the step's goal test is
-    then the mask test). TorchRL resets in a call of its own, so in ``td["next"]`` the instance, the steps and the
-    return are those of the episode that the step belongs to.
+    ``track_visited`` also ``revisited`` [N] bool (the last step reached a state that the episode had visited; the
+    tables are ``batched.visited``); with ``max_actions=K`` also ``action_mask`` [N, K] bool (successor k exists); with
+    ``goals=True`` also ``goal_pos`` / ``goal_neg`` [N, words] int64 (the env's goal as word masks: its instance's goal
+    after a reset, or the one given; the step's goal test is then the mask test). TorchRL resets in a call of its own,
+    so in ``td["next"]`` the instance, the steps and the return are those of the episode that the step belongs to.
 
-    Action: ``action`` [N] int64, an index into the state's successors in canonical order (schema, then binding),
-    Categorical(K) with ``max_actions=K`` (successors past K are out of reach), otherwise unbounded (an index outside
-    [0, count) does not move).
+    Action: ``action`` [N] int64, an index into the state's successors in canonical order (schema, then binding; in the
+    order of the generation with ``canonical_order=False``), Categorical(K) with ``max_actions=K`` (successors past K
+    are out of reach), otherwise unbounded (an index outside [0, count) does not move).
 
     Reward [N, 1] float32: step_reward, plus goal_reward on reaching a goal, plus dead_end_reward on reaching (or being
     stuck in) a dead end. ``terminated`` = goal or dead end (``dead_end_terminal``), ``truncated`` = max_steps reached
@@ -45,8 +45,9 @@ class PlanningEnv(EnvBase):
     Every reset waits for the device work and raises the device environment's errors (``BatchedEnv.check_errors``: a
     ``task_id`` outside the table, states written into ``batched`` without ``refresh``).
 
-    ``device="cpu"`` runs the host environments (any table, numeric ones included; ``threads`` splits a batch),
-    ``"cuda[:i]"`` the device ones, including numeric tables, with identical trajectories for the same actions.
+    ``device``: ``"cpu"`` runs the host environments (any table, numeric ones included; ``threads`` splits a batch),
+    ``"cuda[:i]"`` the device ones, including numeric tables, with identical trajectories for the same actions; None:
+    torch's default device.
 
     Random actions (:meth:`rand_action`, used by ``rollout`` without a policy) are the environments' counter-based
     random policy (the seed of ``set_seed``, env id, draw counter) through the custom op ``mymyr::random_actions``:
@@ -78,7 +79,7 @@ class PlanningEnv(EnvBase):
         *,
         task_ids: Optional[Any] = None,
         sampler: Any = "auto",
-        device: Union[str, torch.device] = "cpu",
+        device: Union[str, torch.device, None] = None,
         max_actions: Optional[int] = None,
         goals: bool = False,
         seed: int = 0,
@@ -88,20 +89,22 @@ class PlanningEnv(EnvBase):
         dead_end: str = "no_successors",
         dead_end_reward: float = 0.0,
         dead_end_terminal: bool = True,
+        canonical_order: bool = True,
         witness_pruning: bool = False,
         path: str = "auto",
         threads: int = 1,
         ctx: Any = None,
         first_env: int = 0,
         graph: bool = True,
+        track_visited: bool | int = False,
         costs: bool = False,
     ) -> None:
         env = BatchedEnv(
             table, num_envs, task_ids=task_ids, sampler=sampler, device=device, goals=goals, seed=seed,
             max_steps=max_steps, step_reward=step_reward, goal_reward=goal_reward, dead_end=dead_end,
             dead_end_reward=dead_end_reward, dead_end_terminal=dead_end_terminal, autoreset=False,
-            witness_pruning=witness_pruning, path=path, threads=threads, ctx=ctx,
-            first_env=first_env, costs=costs,
+            canonical_order=canonical_order, witness_pruning=witness_pruning, path=path, threads=threads, ctx=ctx,
+            first_env=first_env, track_visited=track_visited, costs=costs,
         )  # fmt: skip
         super().__init__(device=env.device, batch_size=torch.Size([num_envs]), allow_done_after_reset=True)
         self._env = env
@@ -113,6 +116,7 @@ class PlanningEnv(EnvBase):
         # of the last step, 0 after a reset
         self._outcome = torch.zeros(n, dtype=torch.uint8, device=d)
         self._cost = torch.zeros(n, dtype=torch.float32, device=d) if env.costs else None
+        self._revisited = torch.zeros(n, dtype=torch.bool, device=d) if env.visited_capacity else None
         if self._K is not None and self._K <= 0:
             raise ValueError("mymyr: max_actions must be positive")
         obs = {
@@ -126,6 +130,8 @@ class PlanningEnv(EnvBase):
         if env.costs:
             obs["cost"] = Unbounded(shape=(n,), dtype=torch.float32, device=d)
             obs["episode_cost"] = Unbounded(shape=(n,), dtype=torch.float32, device=d)
+        if env.visited_capacity:
+            obs["revisited"] = Categorical(n=2, shape=(n,), dtype=torch.bool, device=d)
         if self._K is not None:
             obs["action_mask"] = Categorical(n=2, shape=(n, self._K), dtype=torch.bool, device=d)
         if env.goals:
@@ -158,6 +164,8 @@ class PlanningEnv(EnvBase):
                "outcome": keep(self._outcome)}
         if e.costs:
             obs["cost"], obs["episode_cost"] = keep(self._cost), keep(e.episode_cost)
+        if self._revisited is not None:
+            obs["revisited"] = keep(self._revisited)
         if self._K is not None:
             obs["action_mask"] = torch.arange(self._K, device=e.device).unsqueeze(0) < e.count.unsqueeze(1)
         if e.goals:
@@ -170,6 +178,8 @@ class PlanningEnv(EnvBase):
         self._outcome.copy_(r.outcome)
         if self._cost is not None:
             self._cost.copy_(r.cost)
+        if self._revisited is not None:
+            self._revisited.copy_(r.revisited)
         out = self._observation(copy)
         out.update(
             reward=r.reward.unsqueeze(-1),
@@ -209,16 +219,15 @@ class PlanningEnv(EnvBase):
             env.reset(mask, task_ids=task_ids, goal_pos=goal_pos, goal_neg=goal_neg)
             env.check_errors()  # device errors (task ids outside the table, ...) surface here
         rows = None if mask is None else env._mask("PlanningEnv.reset", mask)
-        for last in (self._outcome, self._cost):
-            if last is not None:
-                last.zero_() if rows is None else last.masked_fill_(rows, 0)
+        for last in self._last().values():
+            last.zero_() if rows is None else last.masked_fill_(rows, 0)
         return self._present(torch.zeros_like(env.episode_over))  # the flags of the other rows are the caller's
 
     def observe(self) -> TensorDictBase:
         """The observation of the environments' present states and their ``done``, ``terminated`` and ``truncated``, as
         a reset returns them, but without a reset: after ``load_state_dict()``, or a ``restore`` or a write of
         ``batched``. ``truncated``: the episode is over in a state that is not terminal. What a step reports
-        (``outcome``, ``cost``) is that of the last one."""
+        (``outcome``, ``cost``, ``revisited``) is that of the last one."""
         return self._present(self._env.episode_over)
 
     def _present(self, over: torch.Tensor) -> TensorDictBase:
@@ -252,11 +261,12 @@ class PlanningEnv(EnvBase):
 
     def _last(self) -> dict[str, torch.Tensor]:
         """The environment's own tensors by name: what the observations hold of the last step."""
-        return {"outcome": self._outcome} | ({} if self._cost is None else {"cost": self._cost})
+        last = {"outcome": self._outcome, "cost": self._cost, "revisited": self._revisited}
+        return {name: t for name, t in last.items() if t is not None}
 
     def get_extra_state(self) -> dict[str, Any]:
-        """The environments' part of ``state_dict()``: ``batched.state_dict()`` with the outcome and cost of the last
-        step."""
+        """The environments' part of ``state_dict()``: ``batched.state_dict()`` with what the observation holds of the
+        last step (``outcome``, ``cost``, ``revisited``)."""
         return _state.state_dict(self._env, **self._last())
 
     def set_extra_state(self, state: Any) -> None:

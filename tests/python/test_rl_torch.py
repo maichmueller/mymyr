@@ -387,14 +387,15 @@ def check_planning_env(task, dev):
     pytest.importorskip("torchrl")
     from torchrl.envs.utils import check_env_specs
 
-    for kwargs in [{}, {"max_actions": 8, "goals": True}]:
+    for kwargs in [{}, {"max_actions": 8, "goals": True}, {"track_visited": True, "canonical_order": False}]:
         env = rt.PlanningEnv(task, 16, device=dev, max_steps=4, goal_reward=1.0, **kwargs)
         check_env_specs(env, seed=3)
         td = env.rollout(12, break_when_any_done=False)
         assert td.batch_size == (16, 12)
         assert torch.all(td["action"] < td["count"].clamp(min=1))
         assert torch.all(td["next", "truncated"].sum(1) >= 2)  # max_steps 4 in 12 steps
-        if "action_mask" in kwargs or kwargs:
+        assert ("revisited" in td.keys()) == ("track_visited" in kwargs)
+        if "max_actions" in kwargs:
             assert torch.equal(td["action_mask"].sum(-1), td["count"].clamp(max=8))
             assert td["goal_pos"].shape == (16, 12, env.batched.core.words)
         env.close()
@@ -426,7 +427,72 @@ def test_planning_env_partial_reset(blocks):
     assert torch.equal(env.batched.states, out["state"])
 
 
+def check_planning_env_options(task, dev):
+    """The order of the actions and the visited states of the steps are those of a BatchedEnv with the same options."""
+    pytest.importorskip("torchrl")
+    options = dict(device=dev, seed=5, max_steps=9, track_visited=64, costs=True)
+    for canonical in (True, False):
+        env = rt.PlanningEnv(task, 24, canonical_order=canonical, **options)
+        twin = rt.BatchedEnv(task, 24, canonical_order=canonical, autoreset=False, **options)
+        td = env.rollout(9, break_when_any_done=False)
+        assert not td["revisited"][:, 0].any() and td["next", "revisited"].any()
+        for t in range(9):
+            r = twin.step(td["action"][:, t])
+            for name, x in (("revisited", r.revisited), ("cost", r.cost), ("state", r.states)):
+                assert torch.equal(td["next", name][:, t], x), (canonical, t, name)
+        assert torch.equal(env.batched.visited, twin.visited)
+        assert not env.reset()["revisited"].any()
+        env.close()
+
+
+@pytest.mark.needs_gil
+def test_planning_env_options(blocks):
+    check_planning_env_options(blocks, "cpu")
+
+
+def test_environments_live_on_the_default_device_of_torch(blocks):
+    assert rt.BatchedEnv(blocks, 2).device == torch.device("cpu")
+    with torch.device("cpu"):
+        assert rt.BatchedEnv(blocks, 2).step().reward.device.type == "cpu"
+    with torch.device("meta"):
+        with pytest.raises(ValueError, match="not meta"):
+            rt.BatchedEnv(blocks, 2)
+        assert rt.BatchedEnv(blocks, 2, device="cpu").states.device.type == "cpu"
+
+
 # ------------------------------------------------------------------------------------------------ device
+
+
+@pytest.mark.needs_gil
+def test_device_planning_env_options(blocks):
+    check_planning_env_options(blocks, gpu())
+
+
+@pytest.mark.needs_gil
+def test_device_environments_live_on_the_default_device_of_torch(blocks):
+    """The calls take host values as they do with device= given, whose tensors the same default would put elsewhere."""
+    pytest.importorskip("torchrl")
+    dev, n = gpu(), 32
+    given = rt.BatchedEnv(blocks, n, device=dev, seed=2, max_steps=5, goals=True)
+    with torch.device(dev):
+        env = rt.BatchedEnv(blocks, n, seed=2, max_steps=5, goals=True)
+        assert env.device == dev
+        for k in range(12):
+            action = None if k % 2 else np.arange(n) % 5
+            a, b = env.step(action, next_task_ids=np.zeros(n, np.int32)), given.step(action, next_task_ids=[0] * n)
+            assert torch.equal(a.states, b.states) and torch.equal(a.final_return, b.final_return)
+        env.reset(np.arange(n) % 3 == 0, task_ids=[0] * n)
+        given.reset(np.arange(n) % 3 == 0, task_ids=[0] * n)
+        saved = env.snapshot()
+        env.restore(saved, index=list(range(n))[::-1], mask=np.arange(n) > 3)
+        given.restore(given.snapshot(), index=list(range(n))[::-1], mask=np.arange(n) > 3)
+        assert torch.equal(env.states, given.states) and torch.equal(env.rollout(3).states, given.rollout(3).states)
+        host = rt.BatchedEnv(blocks, n, device="cpu", seed=2, max_steps=5)
+        assert host.step().states.device.type == "cpu"
+        planning = rt.PlanningEnv(blocks, n, seed=2, max_steps=5)
+        assert planning.device == dev and planning.rollout(4)["state"].device == dev
+        planning.close()
+    env.check_errors()
 
 
 def trajectories_equal(task, dev, n=256, steps=40, **cfg):

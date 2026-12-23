@@ -141,21 +141,21 @@ def _where(mask: Optional[Tensor], new: Tensor, old: Tensor) -> Tensor:
 class BatchedEnv:
     """N environments over a TaskSuite or a TaskTable (or a Task), stepped in lockstep (see mymyr.rl.torch).
 
-    The environments' state is held in tensors on ``device``: ``states`` [N, row_words] int64 (rows over a
-    table are the table's words wide, over a suite the widest domain's), ``task_ids`` [N] int32 (each env's instance;
-    global ids over a suite), ``steps`` [N] int32 (the episode's steps), ``episode_return`` [N] float32 (the sum of its
-    rewards), with ``costs=True`` ``episode_cost`` [N] float32 (the sum of its steps' costs), ``episode_over`` [N] bool
-    (it has ended and the row was not reset; written without autoreset only), ``draws`` [N] int64 (the RNG draw
-    counters), ``reset_counts`` [N] int32 (with a sampler: each env's instance draw counter, uint32 bits),
-    ``seed`` [] int64 (the 64 bits of the RNG key, which :meth:`set_seed` changes: a policy that samples with this
-    tensor is reseeded with the environments, in a captured rollout too),
-    ``count`` [N] int32 (successors of the current state), ``at_goal`` [N] bool (the current state is a goal: reset,
-    step and refresh keep it, a step absorbs those rows), with ``goals=True`` the per-env goal masks ``goal_pos`` /
-    ``goal_neg`` [N, words] int64 (the step's goal test is then the mask test; reset sets the instances' goals unless
-    given), and, on a device's fast path, the cache ``counts`` / ``views``. The methods run the custom ops
-    ``mymyr::reset`` / ``mymyr::step`` / ``mymyr::refresh`` on these tensors in place (on torch's current stream), so
-    they trace under ``torch.compile``. Writing ``states``, ``task_ids`` or the goal masks directly needs
-    :meth:`refresh`; the seed is written by :meth:`set_seed` only.
+    The environments' state is held in tensors on ``device`` (None: torch's default device, the CPU unless the program
+    set another): ``states`` [N, row_words] int64 (rows over a table are the table's words wide, over a suite the widest
+    domain's), ``task_ids`` [N] int32 (each env's instance; global ids over a suite), ``steps`` [N] int32 (the episode's
+    steps), ``episode_return`` [N] float32 (the sum of its rewards), with ``costs=True`` ``episode_cost`` [N] float32
+    (the sum of its steps' costs), ``episode_over`` [N] bool (it has ended and the row was not reset; written without
+    autoreset only), ``draws`` [N] int64 (the RNG draw counters), ``reset_counts`` [N] int32 (with a sampler: each env's
+    instance draw counter, uint32 bits), ``seed`` [] int64 (the 64 bits of the RNG key, which :meth:`set_seed` changes:
+    a policy that samples with this tensor is reseeded with the environments, in a captured rollout too), ``count`` [N]
+    int32 (successors of the current state), ``at_goal`` [N] bool (the current state is a goal: reset, step and refresh
+    keep it, a step absorbs those rows), with ``goals=True`` the per-env goal masks ``goal_pos`` / ``goal_neg`` [N,
+    words] int64 (the step's goal test is then the mask test; reset sets the instances' goals unless given), and, on a
+    device's fast path, the cache ``counts`` / ``views``. The methods run the custom ops ``mymyr::reset`` /
+    ``mymyr::step`` / ``mymyr::refresh`` on these tensors in place (on torch's current stream), so they trace under
+    ``torch.compile``. Writing ``states``, ``task_ids`` or the goal masks directly needs :meth:`refresh`; the seed is
+    written by :meth:`set_seed` only.
 
     ``max_steps`` truncates an episode after that many steps: one limit, or one per instance (a sequence or an array
     [num_instances] of ints; None: never).
@@ -245,7 +245,7 @@ class BatchedEnv:
         *,
         task_ids: Optional[Any] = None,
         sampler: Any = "auto",
-        device: Union[str, torch.device] = "cpu",
+        device: Union[str, torch.device, None] = None,
         goals: bool = False,
         seed: int = 0,
         max_steps: int | ArrayLike | None = None,
@@ -270,7 +270,7 @@ class BatchedEnv:
         obs_inputs: Any = None,
         costs: bool = False,
     ) -> None:
-        self.device = torch.device(device)
+        self.device = torch.get_default_device() if device is None else torch.device(device)
         self.num_envs, self.first_env = _env_range(num_envs, first_env)
         if actions not in ("index", "label"):
             raise ValueError("mymyr: actions must be 'index' or 'label'")

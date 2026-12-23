@@ -255,6 +255,12 @@ jax_seen = mymyr.rl.jax.visited_mask(jax_state.visited, jax_state.visited_count,
 assert jax_seen.shape == jax_flat.parent.shape
 ```
 
+A torch environment and a pool keep their seed; a JAX environment holds no random state, so its key is an argument:
+`reset(key, task_ids)` seeds the instance draws, whose counters travel in the state, and `step(key, state)` the random
+policy. The same key in every step continues one random stream, because the state counts the draws. `BatchedEnv` and
+`PlanningEnv` live on `device=`, by default torch's default device (`torch.set_default_device`, `with
+torch.device("cuda")`), a JAX `Env` on JAX's.
+
 Goal states and terminal dead ends are absorbing until reset. Stepping them preserves the state and episode step
 counter, returns zero reward and a terminal flag, and reports no action label (`schema=-1`). Reaching a goal or dead
 end from a nonterminal state still receives the configured transition reward once. Draw counters advance once per
@@ -600,7 +606,8 @@ assert jnp.array_equal(branching.load_state_dict(saved).states, wide_state.state
 fixed-capacity hash table per environment. `H` is a power of two from 2 to 2²⁰. With `track_visited=True`, set
 `max_steps`: the capacity is the next power of two at least `2 * (max_steps + 1)` (of the largest limit, where every
 instance has its own), up to 2²⁰. Tracking is disabled by default. Disabled tracking reports all-false `revisited`
-flags, including the `[K, N]` tensor in captured torch rollouts.
+flags, including the `[K, N]` tensor in captured torch rollouts. `PlanningEnv(..., track_visited=H)` adds the key
+`revisited` to its TensorDicts, false in the rows that a reset starts; its tables are those of `env.batched`.
 
 Reset inserts the initial state. Each step reports `revisited`, whether the reached state was present before that
 step, then inserts it. This includes invalid actions that stay in place. Absorbing rows without autoreset report
