@@ -231,6 +231,11 @@ private:
 };
 }  // namespace
 
+void check_rows(const TaskSuite& suite, StateBatchView in, const i32* task_ids, const char* what)
+{
+    Batch(suite, in, task_ids, nullptr, what).check_rows(nullptr);
+}
+
 void row_goals(const TaskSuite& suite, StateBatchView in, const i32* task_ids, const RowGoalMasks* goals,
                const RowGoalOutputs& out, Invalid invalid, ThreadPool* pool, const char* what)
 {

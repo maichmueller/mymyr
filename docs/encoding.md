@@ -1339,7 +1339,7 @@ assert collated.num_graphs == 3 and collated.x.shape == (int(torch_batch.node_of
 ## Numeric functions
 
 A numeric task is encoded like any other: its `State`s are packed, and its rows `[N, W + NN]`
-(`table.initial_states()`, `rl.expand`, `rl.CpuEnvPool`) are read as they are. For every **fluent** numeric function
+(`rl.initial_states`, `rl.expand`, `rl.CpuEnvPool`) are read as they are. For every **fluent** numeric function
 `f` of the domain (a function that effects change and that states give values to; `total-cost` is no part of a state,
 and a static function never changes) the schema has a relation `[num]f` (lane `numeric`). The numeric relations follow
 all other relations of the catalog, sorted by name among themselves, so a schema without numeric functions has the

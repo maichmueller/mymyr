@@ -72,8 +72,8 @@ Row width: a batch's rows have W atom words, at least the widest of its rows' in
 (``table.instance_words``) and at most ``table.words`` (the widest instance's). A row's words past its own instance's
 are padding: never read, and written zero, so the cost of a row follows its own instance's width, not the table's.
 Outputs are as wide as the widest instance among the batch's rows: ``expand`` successors (``words=`` fixes the
-width), ``table.initial_states(task_ids)``, and each ``CpuEnvPool`` batch (``CpuEnvPool(words=)`` fixes it); with
-every instance (``initial_states()``) that is ``table.words``. The slot layout of a row is the task's encoding, a
+width) and each ``CpuEnvPool`` batch (``CpuEnvPool(words=)`` fixes it). :func:`initial_states` and :func:`goal_masks`
+give rows of ``table.words`` words, whatever instances they are of. The slot layout of a row is the task's encoding, a
 function of the task and its options (``Task.from_pddl``: atoms, numeric_storage); tables refuse tasks with lazy
 atom slots.
 
@@ -91,9 +91,10 @@ the CPU's, and its outputs (a ``mymyr.cuda.DeviceExpansion``, or the caller's de
 the input's framework. ``stream=`` names the CUDA stream (None: the context's), ``ctx=`` the ``mymyr.cuda.Context``
 (None: the table's default context on the input's device); inputs are imported and outputs exported with the DLPack
 stream semantics of ``mymyr.cuda``. Host inputs take the CPU path unchanged (``stream`` and ``ctx`` are then ignored).
-The action masks take CUDA arrays as described above, and the RL and policy helpers below take their inputs' device;
-``is_goal``, ``num_unsatisfied_goals``, ``row_status`` and ``numeric_values`` read host arrays (a device array raises
-TypeError).
+The action masks take CUDA arrays as described above, and the RL and policy helpers below take their inputs' device,
+as do :func:`numeric_values` and the arrays of the rows' instances, :func:`initial_states`, :func:`goal_masks`,
+:func:`object_offsets` and :func:`task_domains`; ``is_goal``, ``num_unsatisfied_goals`` and ``row_status`` read host
+arrays (a device array raises TypeError).
 ``expand_into(..., status=s, stream=)`` (s an int32 device array [1]) does
 not wait for the device, so it needs ``stream=``, the stream that reads its outputs: the total stays in
 ``offsets[N]``, ``s[0]`` gets bit 0 for more successors than the capacity and bit 1 for an invalid row (nothing is
@@ -138,14 +139,12 @@ row has no value).
 
 For custom encoders and environments (see also :mod:`mymyr.encoding`): ``table.atom_metadata()`` (the instances'
 atoms with ``atom_offsets``, table predicate ids), :func:`object_offsets` (PyG ``ptr``), :func:`goal_masks`,
-``table.initial_states()``, ``task.device_arrays()``, :func:`decode` (table rows to States) and
+:func:`initial_states`, ``task.device_arrays()``, :func:`decode` (table rows to States) and
 :func:`successor_bounds` (a bound of every reachable state's successor count, e.g. for a fixed action count). There is
 no replay buffer: feed these arrays to TorchRL / flashbax buffers. :mod:`mymyr.rl.gym` (needs gymnasium) has Gymnasium
 environments over these primitives.
 """
 
-import sys
-from collections.abc import Callable
 from typing import Any, Optional, Union
 
 import numpy as np
@@ -166,12 +165,10 @@ from mymyr._core._rl import (
     expand,
     expand_into,
     lifted_goal_templates,
-    numeric_values,
     random_walks,
     successor_bounds,
 )
-from mymyr._tables import device_tables
-from mymyr._waits import as_tensor, on_device, wait_scope
+from mymyr._waits import on_device, wait_scope
 from mymyr.rl._inputs import (
     Attachment,
     ExternalInput,
@@ -185,7 +182,17 @@ from mymyr.rl._actions import ActionRows
 from mymyr.rl._ops import HerBatch, her_relabel, novelty_update, prefix_masks, schema_masks, visited_mask
 from mymyr.rl._ops import host_array as _host_array
 from mymyr.rl._ops import require_memory as _require_memory
-from mymyr.rl._rows import TableLike, is_goal, num_unsatisfied_goals, row_status
+from mymyr.rl._rows import (
+    TableLike,
+    goal_masks,
+    initial_states,
+    is_goal,
+    num_unsatisfied_goals,
+    numeric_values,
+    object_offsets,
+    row_status,
+    task_domains,
+)
 from mymyr.rl._sampling import InstanceSampler
 from mymyr.rl._segments import (
     PaddedSegments,
@@ -238,6 +245,7 @@ __all__ = [
     "goal_masks",
     "her_relabel",
     "her_relabel_lifted",
+    "initial_states",
     "HerLiftedBatch",
     "is_goal",
     "lifted_goal_templates",
@@ -273,76 +281,6 @@ def as_table(table: Union[TaskTable, Task, TaskHandle]) -> TaskTable:
     if isinstance(table, (Task, TaskHandle)):
         return TaskTable([table])
     raise TypeError(f"mymyr: expected a TaskTable, a Task or a TaskHandle, not {type(table).__name__}")
-
-
-def _num_objects(table: TableLike) -> list[int]:
-    if isinstance(table, (TaskSuite, TaskTable)):
-        return table.num_objects
-    if isinstance(table, (Task, TaskHandle)):
-        task = table.task if isinstance(table, TaskHandle) else table
-        return [int(task.num_objects)]
-    raise TypeError(f"mymyr: expected a TaskSuite, a TaskTable, a Task or a TaskHandle, not {type(table).__name__}")
-
-
-def _gather(call: str, source: TableLike, values: Callable[[], np.ndarray], ids: Any) -> Any:
-    """values()[ids] in the framework and on the device of ``ids``, for ``call``; ``values()`` is an array of
-    ``source``, which a CUDA device keeps for torch."""
-    fw = _framework(ids)
-    if fw == "torch":
-        import torch
-
-        return device_tables(source, call, lambda: (values(),), ids)[0][ids.to(torch.int64)]
-    if fw == "jax":
-        import jax.numpy as jnp
-
-        return jnp.asarray(values())[ids]
-    return values()[_host_array(ids, "task_ids", np.int64)]
-
-
-def _framework(x: Any) -> str:
-    torch = sys.modules.get("torch")
-    if torch is not None and isinstance(x, torch.Tensor):
-        return "torch"
-    jax = sys.modules.get("jax")
-    if jax is not None and isinstance(x, jax.Array):
-        return "jax"
-    return "numpy"
-
-
-def object_offsets(table: TableLike, task_ids: Any) -> Any:
-    """The object offsets of a batch (PyG ``ptr``): int32 [N + 1], the exclusive cumsum of the
-    rows' object counts ``num_objects[task_ids]``, in the framework (and on the device) of ``task_ids``. A label's
-    objects become global node ids by ``binding + object_offsets[parent]``. Pure framework code: it traces under
-    ``jax.jit`` and ``torch.compile``. On CUDA tensors only the first call on a device waits: it uploads the counts,
-    which the device keeps while ``table`` lives. Make it before a CUDA graph capture, and keep ``table`` until the last
-    replay."""
-    fw = _framework(task_ids)
-    per_row = _gather("rl.object_offsets", table, lambda: np.asarray(_num_objects(table), dtype=np.int32), task_ids)
-    if fw == "torch":
-        import torch
-
-        out = torch.zeros(per_row.shape[0] + 1, dtype=torch.int32, device=per_row.device)
-        out[1:] = torch.cumsum(per_row, 0)
-        return out
-    if fw == "jax":
-        import jax.numpy as jnp
-
-        return jnp.concatenate([jnp.zeros(1, jnp.int32), jnp.cumsum(per_row, dtype=jnp.int32)])
-    return np.concatenate([np.zeros(1, np.int32), np.cumsum(per_row, dtype=np.int32)])
-
-
-def task_domains(table: TableLike, task_ids: Any) -> Any:
-    """The domain of each row: int32 [N], ``domain_of[task_ids]`` of a suite (all 0 over a table or a Task), in the
-    framework (and on the device) of ``task_ids``; for per-domain encoder weights and policy heads. Pure framework
-    code: it traces under ``jax.jit`` and ``torch.compile``. On CUDA tensors the first call on a device uploads the
-    table, by the rules of :func:`object_offsets`."""
-
-    def domains() -> np.ndarray:
-        if isinstance(table, TaskSuite):
-            return np.asarray(table.domain_of, dtype=np.int32)
-        return np.zeros(len(_num_objects(table)), dtype=np.int32)
-
-    return _gather("rl.task_domains", table, domains, task_ids)
 
 
 def decode(table: TableLike, rows: Any, task_ids: Optional[Any] = None) -> list:
@@ -396,40 +334,3 @@ def decode(table: TableLike, rows: Any, task_ids: Optional[Any] = None) -> list:
         for i, state in zip(where.tolist(), task.decode(np.ascontiguousarray(part))):
             out[i] = state
     return out
-
-
-def goal_masks(table: TableLike, task_ids: Optional[Any] = None, framework: Optional[str] = None) -> tuple[Any, Any]:
-    """The goals as state-word masks ``(gpos, gneg)``.
-
-    With ``task_ids=None``: the table's (suite's) read-only ``[I, W]`` masks (instance i's goal in row i; a Task:
-    ``[1, W]``). With ``task_ids`` [N]: fresh per-env ``[N, W]`` copies (row i: the goal of instance task_ids[i]) that
-    may be edited (per-env goals, e.g. relabelled ones), in the framework of ``task_ids`` unless ``framework`` names
-    one. Raises ValueError when an instance has a goal that a mask test does not decide: a goal with derived literals,
-    numeric constraints, a statically false part or a positive literal over an atom that no reachable state has.
-    :func:`is_goal` decides every goal, and :func:`mymyr.encoding.goal_masks` makes the goal inputs of encoders. For
-    CUDA ``task_ids`` of torch the masks are on their device, and the first call there uploads the table's, by the
-    rules of :func:`object_offsets`."""
-
-    def masks(framework: Optional[str]) -> tuple[Any, Any]:
-        t = table if isinstance(table, (TaskSuite, TaskTable)) else as_table(table)
-        return t.goal_masks(framework=framework)
-
-    if task_ids is None:
-        return masks(framework)
-    fw = framework or _framework(task_ids)
-    if fw == "torch":
-        import torch
-
-        ids = task_ids if isinstance(task_ids, torch.Tensor) else as_tensor(_host_array(task_ids, "task_ids"))
-        idx = ids.to(torch.int64)
-        gpos, gneg = device_tables(table, "rl.goal_masks", lambda: masks("torch"), ids)
-        return gpos[idx].contiguous(), gneg[idx].contiguous()
-    gpos, gneg = masks(fw)
-    if fw == "jax":
-        import jax
-
-        ids = (task_ids if isinstance(task_ids, jax.Array) else
-               jax.numpy.asarray(_host_array(task_ids, "task_ids", call="rl.goal_masks")))
-        return gpos[ids], gneg[ids]
-    idx = _host_array(task_ids, "task_ids", call="rl.goal_masks").astype(np.int64, copy=False)
-    return gpos[idx], gneg[idx]

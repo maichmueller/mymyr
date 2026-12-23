@@ -25,6 +25,11 @@ struct RowGoalOutputs
     u8* status = nullptr;  // RowStatus bits; 0 for a valid row
 };
 
+/// Throws std::invalid_argument for the arrays of a batch of states with the wrong shapes, for several instances
+/// without task ids and for the first invalid row (rl/row_status.hpp) that is no padding row, a row with task id -1.
+/// `what` names the call in the messages.
+void check_rows(const TaskSuite& suite, StateBatchView in, const i32* task_ids, const char* what);
+
 /// The goals of a batch of states: row i under the goal of instance task_ids[i] (null: a suite of one instance), or
 /// under its masks alone where `goals` is given, which then replace the whole instance goal. A row with task id -1 is
 /// padding: it gets the values of an invalid row. Other invalid rows throw std::invalid_argument, before anything is

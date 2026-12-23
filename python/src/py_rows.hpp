@@ -78,6 +78,17 @@ struct TaskIds
     TaskIds& operator=(const TaskIds&) = delete;
 };
 
+/// ValueError unless masks over the fluent slots decide the goal of every instance (Instance::goal_undecided).
+inline void check_goal_masks(const rl::TaskSuite& s)
+{
+    for (u32 g = 0; g < s.size(); ++g)
+        if (const std::string& why = s.instance(g).goal_undecided; !why.empty())
+            throw nb::value_error(("mymyr: the goal of instance " + std::to_string(g) + " has " + why +
+                                   "; a mask test cannot decide it (rl.is_goal does; encoding.goal_masks makes goal "
+                                   "inputs of encoders)")
+                                      .c_str());
+}
+
 /// An array of a batch's rows in the framework of the states (NumPy for State objects).
 [[nodiscard]] inline Arg<ann::Any> row_array(std::shared_ptr<Block> block, rl::DType dtype, std::vector<i64> shape,
                                              const StateBatch& in)

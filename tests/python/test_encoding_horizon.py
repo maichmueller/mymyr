@@ -182,7 +182,7 @@ def test_a_table_of_several_instances_takes_task_ids():
     tasks = [text_task("blocks__probBLOCKS-8-0"), text_task("gripper__prob05")]
     first = text_task("blocks__probBLOCKS-8-0")
     table = rl.TaskTable([first, tasks[0]])
-    roots = table.initial_states([0, 1])
+    roots = rl.initial_states(table, [0, 1])
     view = expand_horizons(table, np.asarray(roots), [0, 1], depth=1, max_children=2)
     encoder = encoding.FlatHorizonEncoder(table, horizon_mode="action", goal_derivations=())
     batch = encoder.encode(view)

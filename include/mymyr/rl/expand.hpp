@@ -194,9 +194,9 @@ void pad(const Expansion& flat, u64 rows, PaddedExpansion& out);
 /// The most numeric slots any instance of the suite has (the columns of numeric_values).
 [[nodiscard]] u32 max_numeric_slots(const TaskSuite& suite) noexcept;
 /// The numeric values of a batch: out [rows, slots] row-major, row i holding the values of instance task_ids[i]'s
-/// numeric slots (Task::numeric_value, in its numeric_names order, decoded from its storage) and NaN past them.
-/// `slots` is at least max_numeric_slots(suite). Throws std::invalid_argument for malformed buffers, states or task
-/// ids (as expand with validate on).
+/// numeric slots (Task::numeric_value, in its numeric_names order, decoded from its storage) and NaN past them. A row
+/// with task id -1 is a padding row and holds NaN. `slots` is at least max_numeric_slots(suite). Throws
+/// std::invalid_argument for malformed buffers, states or other task ids (check_rows, rl/row_goals.hpp).
 void numeric_values(const TaskSuite& suite, StateBatchView in, const i32* task_ids, f64* out, u32 slots);
 
 /// Native random walks (the python_ft `native_walks` reference loop): from the initial state, expand, move to a

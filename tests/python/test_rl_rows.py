@@ -6,8 +6,9 @@ import re
 import numpy as np
 import pytest
 
+import mymyr
 from mymyr import rl, search
-from conftest import text_task, walk
+from conftest import ROOT, text_task, walk
 from row_tasks import GOALS, in_framework, parts_task, rows_of_every_goal
 
 FRAMEWORKS = ["numpy", "torch", "jax"]
@@ -265,3 +266,151 @@ def test_an_episode_ends_where_the_whole_goal_holds():
                  torch.tensor([[thing, -1]], dtype=torch.int32))
         ended.append(bool(env.step(label).terminated))
     assert ended == [False, False, False, False, True]
+
+
+# ---------------------------------------------------------------------------------------------- arrays of the instances
+def suite_of_three():
+    """A suite of three domains, one of them with two instances, whose rows differ in width and objects."""
+    files = ("tasks/gripper__prob05", "tasks_iw/ipc__blocksworld-ipc__p20-easy", "tasks/logistics00__probLOGISTICS-6-1",
+             "tasks_iw/ipc__blocksworld-ipc__p30-easy")
+    suite = rl.TaskSuite.group([mymyr.Task.from_text(str(ROOT / "tests/data" / f"{name}.txt")) for name in files])
+    assert suite.num_domains == 3 and len(suite.tables[1]) == 2 and len(set(suite.num_objects)) == 4
+    return suite
+
+
+def of_instances(source, ids):
+    """name -> the array of each instance's row at ``ids`` by definition, with the marker for the id -1."""
+    whole = {"initial_states": (np.asarray(source.initial_states()), 0),
+             "goal_pos": (np.asarray(source.goal_masks()[0]), 0), "goal_neg": (np.asarray(source.goal_masks()[1]), 0),
+             "objects": (np.asarray(source.num_objects, np.int32), 0),
+             "domains": (np.asarray(getattr(source, "domain_of", np.zeros(len(source))), np.int32), -1)}
+    out = {}
+    for name, (values, marker) in whole.items():
+        rows = values[ids].copy()
+        rows[np.asarray(ids) == -1] = marker
+        out[name] = rows
+    objects = out.pop("objects")
+    out["object_offsets"] = np.concatenate([[0], np.cumsum(objects)]).astype(np.int32)
+    return out
+
+
+def instance_arrays(source, ids):
+    pos, neg = rl.goal_masks(source, ids)
+    return {"initial_states": rl.initial_states(source, ids), "goal_pos": pos, "goal_neg": neg,
+            "domains": rl.task_domains(source, ids), "object_offsets": rl.object_offsets(source, ids)}
+
+
+def native(x):
+    """An array of a framework as NumPy, its state words as uint64."""
+    x = np.asarray(x)
+    if x.ndim == 2 and x.dtype in (np.int64, np.uint32):
+        return np.ascontiguousarray(x).view(np.uint64)
+    return x
+
+
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+def test_arrays_of_the_rows_instances(framework):
+    suite = suite_of_three()
+    ids = np.array([3, 0, -1, 2, 3, 1, -1], np.int32)
+    for source, rows in ((suite, ids), (suite.tables[1], np.array([1, -1, 0], np.int32)),
+                         (suite.tables[0].tasks[0], np.array([0, 0, -1], np.int32))):
+        table = rl.as_table(source) if not isinstance(source, rl.TaskSuite) else source
+        want = of_instances(table, rows)
+        got = instance_arrays(source, in_framework(rows, framework))
+        for name, array in got.items():
+            assert type(array) is type(in_framework(rows, framework))
+            assert np.array_equal(native(array), want[name]) and native(array).dtype == want[name].dtype, name
+        assert got["initial_states"].shape[0] == len(rows)
+        # rows of any ids are as wide as the source, and new arrays, which may be written
+        assert native(got["initial_states"]).shape[1] == table.words + table.numeric_words
+        if framework == "numpy":
+            got["goal_pos"][:] = 0
+            assert np.array_equal(rl.goal_masks(source, rows)[0], want["goal_pos"])
+        if framework != "jax":  # (JAX has no int64 without jax_enable_x64)
+            for name, array in instance_arrays(source, in_framework(rows.astype(np.int64), framework)).items():
+                assert np.array_equal(native(array), want[name]), name
+    for name, array in instance_arrays(suite, ids.tolist()).items():
+        assert isinstance(array, np.ndarray) and np.array_equal(array, of_instances(suite, ids)[name]), name
+
+
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+def test_ids_outside_the_table_raise(framework):
+    suite = suite_of_three()
+    for bad in ([0, 4], [-2, 0]):
+        ids = in_framework(np.array(bad, np.int32), framework)
+        worst = max(bad, key=abs)
+        message = f"task id {worst} of row {bad.index(worst)} is outside the suite's 4 instances"
+        for call in (rl.initial_states, rl.goal_masks, rl.object_offsets, rl.task_domains):
+            with pytest.raises(ValueError, match=message):
+                call(suite, ids)
+    for ids in (in_framework(np.zeros((1, 2), np.int32), framework), in_framework(np.zeros(2, np.float32), framework)):
+        for call in (rl.initial_states, rl.goal_masks, rl.object_offsets, rl.task_domains):
+            with pytest.raises((TypeError, ValueError)):
+                call(suite, ids)
+
+
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+def test_no_ids(framework):
+    suite = suite_of_three()
+    got = instance_arrays(suite, in_framework(np.zeros(0, np.int32), framework))
+    assert {name: native(x).shape for name, x in got.items()} == {
+        "initial_states": (0, suite.words), "goal_pos": (0, suite.words), "goal_neg": (0, suite.words),
+        "domains": (0,), "object_offsets": (1,)}
+    if framework == "numpy":
+        assert rl.initial_states(suite, []).shape == (0, suite.words) and rl.object_offsets(suite, []).tolist() == [0]
+
+
+def test_the_arrays_of_all_instances():
+    suite = suite_of_three()
+    for source in (suite, suite.tables[1]):
+        rows = source.initial_states()
+        assert rows.shape == (len(source), source.words + source.numeric_words) and not rows.flags.writeable
+        assert np.array_equal(rows, rl.initial_states(source, np.arange(len(source), dtype=np.int32)))
+        for given, whole in zip(rl.goal_masks(source), source.goal_masks(), strict=True):
+            assert np.array_equal(given, whole) and not given.flags.writeable
+        with pytest.raises(TypeError):
+            source.initial_states(np.zeros(1, np.int32), "numpy")
+    task = suite.tables[0].tasks[0]
+    assert np.array_equal(rl.goal_masks(task)[0], [task.goal_masks()[0]])
+    torch = pytest.importorskip("torch")
+    for given, whole in zip(rl.goal_masks(suite, framework="torch"), suite.goal_masks(), strict=True):
+        assert given.dtype == torch.int64 and np.array_equal(native(given), whole)
+    for given, whole in zip(rl.goal_masks(suite, [1, -1], framework="torch"), suite.goal_masks(), strict=True):
+        assert isinstance(given, torch.Tensor) and np.array_equal(native(given), [whole[1], np.zeros(suite.words)])
+
+
+# ------------------------------------------------------------------------------------------------ numeric values
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+def test_numeric_values_of_rows(framework):
+    """The rows of instances with different numbers of slots: each one's values, NaN past them and in padding rows."""
+    c = rows_of_every_goal()
+    table, W = c.table, c.table.words
+    slots = [t.numeric_slots for t in table.tasks]
+    want = np.full((len(c.ids), max(slots)), np.nan)
+    padding = np.arange(len(c.ids)) % 5 == 0
+    for i, (g, state) in enumerate(zip(c.ids, c.states)):
+        if not padding[i]:
+            want[i, : slots[g]] = state.numeric_values()
+    assert len(set(slots)) > 2 and np.isnan(want[~padding]).any()
+    ids = in_framework(np.where(padding, -1, c.ids).astype(np.int32), framework)
+    dtype = np.float32 if framework == "jax" else np.float64
+    wide = np.concatenate([c.words[:, :W], np.zeros((len(c.ids), 3), np.uint64), c.words[:, W:]], axis=1)
+    for words in (c.words, wide):
+        got = np.asarray(rl.numeric_values(table, in_framework(words, framework), ids))
+        assert got.dtype == dtype and np.array_equal(got, want.astype(dtype), equal_nan=True)
+    assert rl.numeric_values(table, in_framework(c.words[:0], framework)).shape == (0, max(slots))
+
+
+def test_numeric_values_refuse_what_is_no_row_of_the_table():
+    c = rows_of_every_goal()
+    table, W = c.table, c.table.words
+    with pytest.raises(ValueError, match="needs task ids"):
+        rl.numeric_values(table, c.words)
+    with pytest.raises(ValueError, match="task id 99 of row 1 is outside"):
+        rl.numeric_values(table, c.words[:2], [0, 99])
+    wide = len(table) - 1
+    rows = c.words[c.ids == wide]
+    with pytest.raises(ValueError, match=f"rows of {W - 1} atom words"):
+        rl.numeric_values(table, np.concatenate([rows[:, : W - 1], rows[:, W:]], axis=1), [wide] * len(rows))
+    assert np.array_equal(rl.numeric_values(table, [c.states[0]], [int(c.ids[0])])[0][:3],
+                          c.states[0].numeric_values()[:3])

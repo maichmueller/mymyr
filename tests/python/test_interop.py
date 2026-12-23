@@ -65,6 +65,7 @@ def of(framework, name):
 # (task, rows, ids, f) -> the result of a call that takes host arrays through `f`
 READERS = {
     "rl.decode": lambda task, rows, ids, f: [str(s) for s in rl.decode(task, f(rows), f(ids))],
+    "rl.initial_states": lambda task, rows, ids, f: rl.initial_states(task, f(ids)),
     "rl.object_offsets": lambda task, rows, ids, f: rl.object_offsets(task, f(ids)),
     "rl.task_domains": lambda task, rows, ids, f: rl.task_domains(task, f(ids)),
     "rl.goal_masks": lambda task, rows, ids, f: rl.goal_masks(task, f(ids), "numpy"),

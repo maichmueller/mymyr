@@ -69,6 +69,9 @@ per-env counters, as uint32 bits).
 - ``mymyr::target_visited(target, role, ref, entity_offsets, live, row_offsets, row_index, succ_hash, status, table,
   count, env_rows)``: whether each action target of an encoded batch reaches a visited successor (bool [T]; one
   thread per target, the observations' ``action_visited``).
+- ``mymyr::instance_rows(table, what, task_ids)`` / ``mymyr::numeric_values(table, states, task_ids=None)``: an array of
+  each row's instance and the numeric values of rows, what the row functions of ``mymyr.rl`` run in compiled code
+  (``mymyr.rl.torch._rows``).
 - ``mymyr::literal_slots`` / ``mymyr::literal_masks``: CUDA lookup of table predicate ids and instance-local objects
   on a registered encoder; kinds and slots, or goal/subgoal masks, with a device status scalar for invalid input.
 The expansion ops take ``derived``, ``rows``, ``hashes``, ``noops`` and ``drop_noops`` flags and return the same
@@ -126,31 +129,40 @@ for _backend in ("CPU", "MTIA", "MAIA", "XPU", "IPU", "HPU", "XLA", "MPS", "CUDA
     _eager_excluded_keys |= _keyset(torch._C._parse_dispatch_key(f"Autocast{_backend}")).raw_repr()
 
 
+def _ordinary_state() -> bool:
+    """Whether this thread dispatches ordinary eager calls: no mode, transform, functionalization or tracing is
+    active."""
+    return not (
+        # Modes, transforms and functionalization add keys to the thread's dispatch state.
+        torch._C._dispatch_tls_local_include_set().raw_repr() & ~_eager_tls_keys
+        or torch._C._dispatch_tls_local_exclude_set().raw_repr() & ~_eager_excluded_keys
+        or torch._C._len_torch_dispatch_stack()
+        or torch._C._are_functorch_transforms_active()
+        or torch._C._is_torch_function_mode_enabled()
+        or torch.jit.is_tracing()
+    )
+
+
+def _ordinary_tensor(tensor: Tensor) -> bool:
+    """Whether an implementation may read ``tensor`` itself: a CPU or CUDA tensor with data and without a gradient."""
+    return not (
+        type(tensor) is not Tensor
+        or torch._C._dispatch_keys(tensor).raw_repr() & ~_eager_tensor_keys
+        or tensor.requires_grad
+        or (tensor.is_inference() and not torch.is_inference_mode_enabled())
+    )
+
+
 class _EagerOp(torch.library.CustomOpDef):
     """A custom op with direct execution for plain CPU/CUDA tensors in ordinary dispatch state."""
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        if (
-            torch.compiler.is_compiling()
-            or self._eager_disabled
-            # Modes, transforms and functionalization add keys to the thread's dispatch state.
-            or torch._C._dispatch_tls_local_include_set().raw_repr() & ~_eager_tls_keys
-            or torch._C._dispatch_tls_local_exclude_set().raw_repr() & ~_eager_excluded_keys
-            or torch._C._len_torch_dispatch_stack()
-            or torch._C._are_functorch_transforms_active()
-            or torch._C._is_torch_function_mode_enabled()
-            or torch.jit.is_tracing()
-        ):
+        if torch.compiler.is_compiling() or self._eager_disabled or not _ordinary_state():
             return super().__call__(*args, **kwargs)
         for index, name, default in self._eager_tensors:
             value = args[index] if index < len(args) else kwargs.get(name, default)
             for tensor in value if type(value) is list else (value,):
-                if tensor is not None and (
-                    type(tensor) is not Tensor
-                    or torch._C._dispatch_keys(tensor).raw_repr() & ~_eager_tensor_keys
-                    or tensor.requires_grad
-                    or (tensor.is_inference() and not torch.is_inference_mode_enabled())
-                ):
+                if tensor is not None and not _ordinary_tensor(tensor):
                     return super().__call__(*args, **kwargs)
         if self._eager_mutations:
             # Invalidate saved tensors before the implementation can write and then raise.

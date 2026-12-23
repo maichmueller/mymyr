@@ -1,16 +1,31 @@
-"""Functions of batches of state rows (use them through :mod:`mymyr.rl`): the goals of rows, their goal counts, and why
-a row has no value.
+"""Functions of batches of state rows and of task ids (use them through :mod:`mymyr.rl`): the goals of rows, their goal
+counts, why a row has no value, the numeric values of rows, and the arrays of the rows' instances.
 
 A row is one state of an instance as words, the instance's id is its task id, and a row with task id -1 is padding. A
 row function has one marker value for rows that have no value: False for :func:`is_goal`, -1 for
-:func:`num_unsatisfied_goals`. :func:`row_status` says why a row has it."""
+:func:`num_unsatisfied_goals`, zeros for :func:`initial_states` and :func:`goal_masks`, NaN for
+:func:`numeric_values`, no objects for :func:`object_offsets` and -1 for :func:`task_domains`. :func:`row_status` says
+why a row has it.
 
+The arrays of instances (:func:`_instance_rows`) and the numeric values come from native code (``_rl_rows``) for arrays
+in host memory, from :mod:`mymyr.rl.torch._rows` for CUDA tensors and traced ones, and from :mod:`mymyr.rl.jax._rows`
+for JAX arrays on a device and traced ones."""
+
+import sys
 from typing import Any, Optional, Union
+
+import numpy as np
 
 from mymyr._core import Task, TaskHandle, _rl_rows
 from mymyr._core._rl import TaskSuite, TaskTable, ThreadPool
+from mymyr._waits import on_device
+
+from ._ops import _framework, host_array
 
 TableLike = Union[TaskSuite, TaskTable, Task, TaskHandle]
+
+# the arrays of the instances that _rl_rows.instance_rows reads
+INITIAL_STATES, GOAL_POS, GOAL_NEG, OBJECTS, DOMAINS, NUMERIC_SLOTS, WORDS = range(7)
 
 
 def is_goal(table: TableLike, states: Any, task_ids: Optional[Any] = None, *, goals: Optional[tuple[Any, Any]] = None,
@@ -58,3 +73,126 @@ def row_status(table: TableLike, states: Any, task_ids: Optional[Any] = None, *,
     in the word of its last slot; the words after that one are padding, which nothing reads. ``goals`` are the masks
     of :func:`is_goal`. The arrays' shapes and types are checked as there."""
     return _rl_rows.row_status(table, states, task_ids, goals)
+
+
+def _in_jax(*arrays: Any) -> bool:
+    """Whether a call on these arrays runs in JAX: one of them is traced or on a device."""
+    jax = sys.modules.get("jax")
+    return jax is not None and any(
+        isinstance(a, jax.core.Tracer) or (isinstance(a, jax.Array) and on_device(a)) for a in arrays)
+
+
+def _framework_of(x: Any) -> str:
+    """The framework of the rows of a call on ``x``: that of ``x``, NumPy for States, lists and other arrays."""
+    try:
+        return _framework(x)
+    except TypeError:
+        return "numpy"
+
+
+def _instance_rows(table: TableLike, what: int, task_ids: Any) -> Any:
+    """Row i: the array ``what`` of instance ``task_ids[i]``, in the framework and on the device of ``task_ids``."""
+    fw = _framework_of(task_ids)
+    if fw == "torch":
+        from mymyr.rl.torch import _rows as ops
+
+        if ops.plain(task_ids):
+            return ops.rows_of(table, what, task_ids)
+        return ops.instance_rows(ops.handle(table), what, task_ids)
+    if _in_jax(task_ids):
+        from mymyr.rl.jax import _rows
+
+        return _rows.instance_rows(table, what, task_ids)
+    if fw == "numpy" and not isinstance(task_ids, (list, tuple, np.ndarray)):
+        task_ids = host_array(task_ids, "task_ids")
+    return _rl_rows.instance_rows(table, what, task_ids, fw)
+
+
+def initial_states(table: TableLike, task_ids: Any) -> Any:
+    """The initial state of instance ``task_ids[i]`` as row i: [N, table.words + numeric_words], in the framework and on
+    the device of ``task_ids`` (NumPy for a list).
+
+    The rows are as wide as the table's widest instance, whatever ids they have. A row with task id -1 is padding and
+    zero; every other id outside the table raises ValueError. ``table.initial_states()`` has the rows of all instances.
+
+    CUDA tensors and JAX arrays on a GPU or in a trace are read on their device: an id outside the table gives a zero
+    row there, as nothing waits for the ids. Their first use of a table on a device uploads its rows, which waits; the
+    device keeps them while ``table`` lives, so make that call before a CUDA graph capture and keep ``table`` until the
+    last replay. The call traces under ``torch.compile`` and ``jax.jit`` (the rows are then constants of the compiled
+    function) and maps under ``vmap``."""
+    return _instance_rows(table, INITIAL_STATES, task_ids)
+
+
+def numeric_values(table: TableLike, states: Any, task_ids: Optional[Any] = None) -> Any:
+    """The numeric values of each row in its instance's slot order (``task.numeric_names``): float64 [N, S], ``S`` the
+    most numeric slots of any instance of ``table``, NaN past an instance's slots, in the framework and on the device
+    of ``states`` (NumPy for States).
+
+    ``task_ids`` [N] are the rows' instances (None: a source of one instance). The numeric words are the last
+    ``table.numeric_words`` columns of a row, whatever the width of its atom words. JAX has no float64 unless
+    ``jax_enable_x64`` is on: without it the values are float32, each the nearest one, ties to even.
+
+    A row with task id -1 is padding and NaN. In host memory another row that does not fit its instance raises
+    ValueError, as in :func:`is_goal`. CUDA tensors and JAX arrays on a GPU or in a trace are read on their device by
+    the rules of :func:`initial_states`: a row with an id outside the table or with fewer atom words than its instance
+    is NaN there, and the atom words are not looked at."""
+    if _framework_of(states) == "torch":
+        from mymyr.rl.torch import _rows as ops
+
+        if ops.plain(states, task_ids):
+            return ops.values_of(table, states, task_ids)
+        return ops.numeric_values(ops.handle(table), states, task_ids)
+    if _in_jax(states, task_ids):
+        from mymyr.rl.jax import _rows
+
+        return _rows.numeric_values(table, states, task_ids)
+    return _rl_rows.numeric_values(table, states, task_ids)
+
+
+def goal_masks(table: TableLike, task_ids: Optional[Any] = None, framework: Optional[str] = None) -> tuple[Any, Any]:
+    """The goals as state-word masks ``(gpos, gneg)``.
+
+    With ``task_ids=None``: the table's (suite's) read-only ``[I, W]`` masks (instance i's goal in row i; a Task:
+    ``[1, W]``). With ``task_ids`` [N]: fresh per-env ``[N, W]`` copies (row i: the goal of instance task_ids[i]) that
+    may be edited (per-env goals, e.g. relabelled ones), in the framework of ``task_ids``, or in host memory for another
+    ``framework``. Raises ValueError when an instance has a goal that a mask test does not decide: a goal with derived
+    literals, numeric constraints, a statically false part or a positive literal over an atom that no reachable state
+    has. :func:`is_goal` decides every goal, and :func:`mymyr.encoding.goal_masks` makes the goal inputs of encoders.
+
+    A row with task id -1 is padding and gets zero masks, the empty goal. The ids of CUDA tensors and of JAX arrays on a
+    GPU or in a trace are read on their device, where every id outside the table gives them, by the rules of
+    :func:`initial_states`."""
+    if task_ids is None:
+        return (_rl_rows.instance_rows(table, GOAL_POS, None, framework),
+                _rl_rows.instance_rows(table, GOAL_NEG, None, framework))
+    if framework is None or framework == _framework_of(task_ids):
+        return _instance_rows(table, GOAL_POS, task_ids), _instance_rows(table, GOAL_NEG, task_ids)
+    ids = host_array(task_ids, "task_ids", call="rl.goal_masks")
+    return (_rl_rows.instance_rows(table, GOAL_POS, ids, framework),
+            _rl_rows.instance_rows(table, GOAL_NEG, ids, framework))
+
+
+def object_offsets(table: TableLike, task_ids: Any) -> Any:
+    """The object offsets of a batch (PyG ``ptr``): int32 [N + 1], the exclusive cumsum of the
+    rows' object counts ``num_objects[task_ids]``, in the framework (and on the device) of ``task_ids``. A label's
+    objects become global node ids by ``binding + object_offsets[parent]``. A row with task id -1 is padding and has no
+    objects. It takes arrays on a device and in a trace by the rules of :func:`initial_states`."""
+    counts = _instance_rows(table, OBJECTS, task_ids)
+    fw = _framework(counts)
+    if fw == "torch":
+        import torch
+
+        return torch.cat([counts.new_zeros(1), torch.cumsum(counts, 0, dtype=torch.int32)])
+    if fw == "jax":
+        import jax.numpy as jnp
+
+        return jnp.concatenate([jnp.zeros_like(counts, shape=1), jnp.cumsum(counts, dtype=jnp.int32)])
+    return np.concatenate([np.zeros(1, np.int32), np.cumsum(counts, dtype=np.int32)])
+
+
+def task_domains(table: TableLike, task_ids: Any) -> Any:
+    """The domain of each row: int32 [N], ``domain_of[task_ids]`` of a suite (all 0 over a table or a Task), in the
+    framework (and on the device) of ``task_ids``; for per-domain encoder weights and policy heads. A row with task id
+    -1 is padding and has domain -1. It takes arrays on a device and in a trace by the rules of
+    :func:`initial_states`."""
+    return _instance_rows(table, DOMAINS, task_ids)

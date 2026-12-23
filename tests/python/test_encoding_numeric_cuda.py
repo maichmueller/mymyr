@@ -165,7 +165,7 @@ def test_numeric_rounding_undefined_values_and_torch_op(numeric_cases, layout, i
     case = numeric_cases["counters_f64"]
     table = case.table
     ids = np.zeros(5, np.int32)
-    rows = np.array(table.initial_states(ids), copy=True)
+    rows = rl.initial_states(table, ids)
     values = np.array([1 + 2**-24, 1 + 3 * 2**-24, -(1 + 2**-24), 2**-149,
                        2**-150, -0.0, float("nan"), 16777217.0, -16777217.0, 0.0], np.float64)
     for g in range(len(rows)):
@@ -302,7 +302,7 @@ def test_packed_int32_values_round_identically_on_device(numeric_cases, layout, 
         pytest.skip("PDDL front end required")
     table = numeric_cases["counters_i32"].table
     ids = np.array([1, 0, 1], np.int32)
-    rows = np.array(table.initial_states(ids), copy=True)
+    rows = rl.initial_states(table, ids)
     limits = np.array([16777217, -16777217, 2147483647, -2147483648], np.int32)
     values = np.stack([np.resize(np.roll(limits, -g), 2 * table.numeric_words) for g in range(len(rows))])
     rows[:, table.words:] = values.view(np.uint64)

@@ -91,10 +91,10 @@ NO_WAITS = {
     "encoding/_suite.py:_states_of",
     "encoding/jax.py:_packed_words",
     "encoding/jax.py:_target_call.call",
-    "rl/__init__.py:object_offsets",
-    "rl/__init__.py:task_domains.domains",
+    "rl/_rows.py:object_offsets",
     "rl/jax/_env.py:Env.__init__",
     "rl/jax/_inputs.py:JaxInputs.__init__",
+    "rl/jax/_rows.py:_instances.upload",
     "rl/_match.py:DeviceGoalTemplates.to",
     "rl/gym/_env.py:Env._index",
     "rl/gym/_vector.py:VectorEnv._capture",
@@ -500,7 +500,8 @@ WAITING = {
     "DeviceStateSpace.state": (lambda c: with_cuda("state_space")(c, c.task, ctx=c.ctx), lambda c, s: s.state(1)),
     "a host operation": (lambda c: with_cuda("to_memory")(c, c.host, "pinned", ctx=c.ctx),
                          lambda c, pinned: rl.is_goal(c.table, pinned)),
-    "a host operation / JAX ids": (lambda c: c.jax(c.ids), lambda c, ids: rl.goal_masks(c.table, ids, "torch")),
+    "rl.goal_masks / JAX ids for tensors": (
+        lambda c: c.jax(c.ids), lambda c, ids: rl.goal_masks(c.table, ids, "torch")),
     "a host operation / JAX ids for a host batch": (
         host_jax_batch, lambda c, b: encoding.action_of_target(b[0], default_jax(c.ids))),
     "a host operation / JAX ids for an encoding in host memory": (
@@ -981,6 +982,7 @@ def table_reads(table, ids):
     counters = torch.zeros_like(ids)
     sampler = rl.InstanceSampler(3, weights=[1.0, 2.0, 5.0])
     return {
+        "rl.initial_states": lambda: rl.initial_states(table, ids),
         "rl.object_offsets": lambda: rl.object_offsets(table, ids),
         "rl.goal_masks": lambda: torch.cat(rl.goal_masks(table, ids), 1),
         "rl.task_domains": lambda: rl.task_domains(table, ids),

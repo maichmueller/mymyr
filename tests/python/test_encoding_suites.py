@@ -317,7 +317,8 @@ def test_a_suite_of_horizon_encoders_is_encoded_by_domain(sets, dev, kind):  # n
     so for a view and for rows, and the encoder of a domain encodes its view."""
     suite = suite_of(sets, "gripper+blocks")
     states, ids = suite_batch(suite)
-    roots, instances = np.asarray(suite.tables[0].initial_states(np.zeros(2, np.int32))), np.zeros(2, np.int32)
+    instances = np.zeros(2, np.int32)
+    roots = rl.initial_states(suite.tables[0], instances)
     if dev == "cuda":
         torch = pytest.importorskip("torch")
         device = gpu_device()

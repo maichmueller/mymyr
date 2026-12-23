@@ -3,6 +3,7 @@
 #include "mymyr/core/bitset.hpp"
 #include "mymyr/core/hash.hpp"
 #include "mymyr/core/memory.hpp"
+#include "mymyr/rl/row_goals.hpp"
 #include "mymyr/rl/row_status.hpp"
 #include "mymyr/successor/successors.hpp"
 #include "mymyr/task/workspace.hpp"
@@ -884,17 +885,17 @@ u32 max_numeric_slots(const TaskSuite& suite) noexcept
 
 void numeric_values(const TaskSuite& suite, StateBatchView in, const i32* ids, f64* out, u32 slots)
 {
-    check_numeric(suite, in.numeric_words, "the states");
     if (slots < max_numeric_slots(suite))
         throw std::invalid_argument("mymyr: numeric_values: " + std::to_string(slots) + " columns; the " + suite.noun() +
                                     " has instances of " + std::to_string(max_numeric_slots(suite)) + " numeric slots");
-    if (!ids && in.rows && suite.size() > 1)
-        throw std::invalid_argument(std::string("mymyr: numeric_values: a batch over a ") + suite.noun() + " of " +
-                                    std::to_string(suite.size()) + " instances needs task ids");
-    suite.check_task_ids(ids, in.rows);
-    check_rows(suite, in, ids, true, "numeric_values");
+    check_rows(suite, in, ids, "numeric_values");
     for (u64 i = 0; i < in.rows; ++i)
     {
+        if (ids && ids[i] < 0)
+        {
+            std::fill_n(out + i * slots, slots, std::numeric_limits<f64>::quiet_NaN());
+            continue;
+        }
         const Task& task = suite.task_of(ids, i);
         const u64* row = in.row(i);
         const StateView s{row, std::min(in.words, task.words()), in.numeric_words ? row + in.words : nullptr,

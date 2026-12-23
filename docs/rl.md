@@ -67,15 +67,41 @@ padded = rl.num_unsatisfied_goals(task, states, np.where(goals, -1, 0).astype(np
 assert ((padded == -1) == goals).all()
 ```
 
-These three functions and `rl.numeric_values` read arrays in host memory.
+These three functions read arrays in host memory.
 
-`rl.expand`, the action masks below, `rl.is_goal`, `rl.num_unsatisfied_goals`, `rl.row_status`, `rl.numeric_values`,
-`rl.decode`, `rl.match_first`, `rl.novelty_update`, `rl.prefix_masks`, `rl.schema_masks` and the hindsight helpers
-read the elements of their arrays in native code. A tensor without memory, such as the fake tensors `torch.compile`
+`rl.initial_states(table, task_ids)` gathers the initial states of the rows' instances (`table.initial_states()` has
+those of all instances, `[I, W + NN]`), `rl.goal_masks(table, task_ids)` their goals as masks, `rl.object_offsets` the
+offsets of their objects and `rl.task_domains` their domains. These arrays and
+`rl.numeric_values(table, states, task_ids)` are in the framework and on the device of the ids or the states: NumPy,
+torch on the CPU and CUDA, JAX on the CPU and a GPU, and traced arrays of `torch.compile`, `jax.jit`,
+`torch.func.vmap` and `jax.vmap`. The rows have `table.words` atom words whatever their ids are, so a compiled function
+has one shape. A padding row (task id -1) is zero, has no objects and the domain -1, and its numeric values are NaN. In
+host memory every other id outside the table raises `ValueError`; on a device and in a traced JAX function, where
+nothing waits for the values, its row is a padding row.
+
+```python
+table = rl.TaskTable([task, task])
+ids = np.array([1, -1, 0], np.int32)
+starts = rl.initial_states(table, ids)
+assert starts.shape == (3, table.words + table.numeric_words) and not starts[1].any()
+assert rl.is_goal(table, starts, ids).tolist() == [False] * 3
+assert rl.object_offsets(table, ids).tolist() == [0, *np.cumsum([task.num_objects, 0, task.num_objects])]
+values = rl.numeric_values(table, starts, ids)  # [3, S], in the order of task.numeric_names
+assert np.isnan(values[1]).all() and (values[0] == task.initial_state.numeric_values()).all()
+```
+
+A function that reads the arrays of a table on a CUDA device uploads them with its first use there, by the rules of
+[CUDA](cuda.md): that call waits, the device keeps the arrays while the table lives, and it comes before a CUDA graph
+capture.
+
+`rl.expand`, the action masks below, `rl.is_goal`, `rl.num_unsatisfied_goals`, `rl.row_status`, `rl.decode`,
+`rl.match_first`, `rl.novelty_update`, `rl.prefix_masks`, `rl.schema_masks` and the hindsight helpers read the
+elements of their arrays in native code. A tensor without memory, such as the fake tensors `torch.compile`
 traces with, raises `TypeError` there, and a tensor that `torch.func.vmap` maps over is an error; compiled code calls
 the custom ops in `torch.ops.mymyr` instead. The helpers that are made of torch operations trace as they are:
-`rl.object_offsets`, `rl.task_domains`, `rl.popcount`, the `rl.segment_*` functions and `rl.gae`, and so does
-`rl.visited_mask`, which calls its op.
+`rl.popcount`, the `rl.segment_*` functions and `rl.gae`. So do `rl.visited_mask`, `rl.initial_states`,
+`rl.goal_masks`, `rl.object_offsets`, `rl.task_domains` and `rl.numeric_values`, which call their ops, and
+`torch.func.vmap` maps the last five.
 
 ## Action masks without an expansion
 

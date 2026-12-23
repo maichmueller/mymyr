@@ -97,7 +97,6 @@ CALLS = {
     "num_unsatisfied_goals": lambda c, f: rl.num_unsatisfied_goals(c.table, f(c.rows)),
     "row_status": lambda c, f: rl.row_status(c.table, f(c.rows)),
     "goal_masks": lambda c, f: rl.goal_masks(c.table, f(c.ids), framework="numpy"),
-    "numeric_values": lambda c, f: rl.numeric_values(c.table, f(c.rows)),
     "expand": lambda c, f: rl.expand(c.table, f(c.rows)),
     "expand task_ids": lambda c, f: rl.expand(c.table, c.rows, f(c.ids)),
     "expand_into succ": lambda c, f: rl.expand_into(
@@ -266,9 +265,13 @@ def zeros(*shape, dtype=torch.float32):
 
 OFFSETS = torch.arange(0, 2 * N + 1, 2, dtype=torch.int32)
 
-# The helpers that are made of torch operations, and the one that calls its op: (c, x) -> the result, of tensors given
+# The helpers that are made of torch operations, and those that call their ops: (c, x) -> the result, of tensors given
 # through `x`.
 TRACED = {
+    "initial_states": lambda c, x: rl.initial_states(c.table, x(c.ids)),
+    "goal_masks": lambda c, x: rl.goal_masks(c.table, x(c.ids)),
+    "numeric_values": lambda c, x: rl.numeric_values(c.table, x(c.rows)),
+    "numeric_values task_ids": lambda c, x: rl.numeric_values(c.table, x(c.rows), x(c.ids)),
     "object_offsets": lambda c, x: rl.object_offsets(c.table, x(c.ids)),
     "task_domains": lambda c, x: rl.task_domains(c.table, x(c.ids)),
     "popcount": lambda c, x: rl.popcount(x(c.rows)),

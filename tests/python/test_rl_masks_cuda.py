@@ -148,7 +148,7 @@ def test_device_masks_tables_and_suites():
     # a suite with an instance the kernels do not run: the host functions
     mixed = rl.TaskSuite.group([text_task("gripper__prob05"), text_task("openstacks-opt08-adl__p03")])
     ids = np.array([0, 1, 1, 0], np.int32)
-    compare(mixed, mixed.initial_states(ids), ids)
+    compare(mixed, rl.initial_states(mixed, ids), ids)
 
 
 def test_device_masks_errors_and_status():
