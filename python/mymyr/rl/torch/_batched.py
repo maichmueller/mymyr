@@ -174,7 +174,7 @@ class BatchedEnv:
     observation (``StepResult.obs``) and, with ``final=True``, the reached states before the autoreset
     (``StepResult.final_obs``), from the environment tensors after the step and on torch's current stream; the goal
     relations hold the per-env goal masks with ``goals=True``. On a device the encoding runs the device encoder; on the
-    CPU the host encoder. ``obs_capacities`` (``dict(entities=, args=)``, plus ``targets=`` for target sources and
+    CPU the host encoder. ``obs_capacities`` (``dict(entities=, args=)``, plus ``targets=`` if it has targets and
     ``graphs=``, by default N; over a suite one dict for every domain or one per domain) gives the arrays fixed sizes:
     the true sizes are in the batch's ``device_sizes`` (``sizes``), and a batch that does not fit is all zero with its
     overflow flag set. Without capacities each encoding is exact, which on a device waits for the batch's sizes once

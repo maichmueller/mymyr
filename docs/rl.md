@@ -727,8 +727,10 @@ The [relational encoder](encoding.md) reads the arrays of a `CpuEnvPool` batch w
 states, which `rl.expand` makes, is what the policy's actions index. Goals of the caller's own, such as a manager's
 subgoals decoded as literals, become such masks with `encoding.goal_masks(table, literals, task_ids)`
 ([Goals](encoding.md#goals)), and the goal targets that a manager picks in its own graphs with
-`encoding.goal_masks_of(table, encoding.goal_of_target(batch, slots), task_ids)`
-([Goals a policy chooses](encoding.md#goals-a-policy-chooses)). One call encodes all of it:
+`encoding.goal_masks_of(table, encoding.goal_of_target(batch, slots), task_ids, fluent_only=True)`
+([Goals a policy chooses](encoding.md#goals-a-policy-chooses)). The goals of every environment are masks over the fluent
+atoms, so a goal over a derived predicate can be encoded (`encode(goals=)`) but not given to an environment:
+`fluent_only=True` refuses it, where its fluent masks alone would be the empty goal. One call encodes all of it:
 
 ```python
 import numpy as np
@@ -946,14 +948,16 @@ The graph mode builds observations with the native encoder (with `include_action
 `entity_arrays="auto"` by default; `graph_options=` passes other encoder options), so the arrays are the ones that
 [native encoding](encoding.md) documents. The graph holds the instance's goal, split into the literals that hold in the
 state and those that do not; `graph_options={"targets": ("goal",)}` gives every goal literal a node and lists it as a
-target (`"goal_unsatisfied"`: the open ones alone), and `{"goal_derivations": ()}` leaves the goal out. The space is a
-`Dict` of `Box` for the arrays of fixed length and of `Sequence(..., stack=True)` for the arrays whose length depends
-on the state, such as `relation_args`. With a relation definition (`graph_options={"spec": spec}`) it also holds each collection's
-`<name>_offsets` (a `Box`), `<name>_entity` (batch-global entity ids up to the encoder's `capacity_bounds` for the
-providers' capacities) and `<name>_<field>` (int32 values), and the batch's size words `sizes`. A Gymnasium `Graph`
-space has nodes and binary edges, while the encoder's relations have any arity. It
-supports the classical tasks of one domain. The bits mode gives a fixed-size vector for standard networks; slot `i` is
-atom slot `i` of the current instance, and the instances of a table number their atoms independently.
+target (`"goal_unsatisfied"`: the open ones alone), and `{"goal_derivations": ()}` leaves the goal out. An observation
+holds the state and the goal, not the state's applicable actions: with `include_actions=True` its action relations are
+empty and `"action"` among the targets lists none, and `env.applicable_actions()` has the actions. The space is a `Dict`
+of `Box` for the arrays of fixed length and of `Sequence(..., stack=True)` for the arrays whose length depends on the
+state, such as `relation_args`. With a relation definition (`graph_options={"spec": spec}`) it also holds each
+collection's `<name>_offsets` (a `Box`), `<name>_entity` (batch-global entity ids up to the encoder's `capacity_bounds`
+for the providers' capacities) and `<name>_<field>` (int32 values), and the batch's size words `sizes`. A Gymnasium
+`Graph` space has nodes and binary edges, while the encoder's relations have any arity. It supports the classical tasks
+of one domain. The bits mode gives a fixed-size vector for standard networks; slot `i` is atom slot `i` of the current
+instance, and the instances of a table number their atoms independently.
 
 ### Actions
 
@@ -1185,8 +1189,8 @@ encoder on the CPU, with the same arrays bit for bit as `encoder.encode` of thos
   encoded too, with the instances and goal masks they were reached in: torch `StepResult.final_obs` (with
   `final=True`) and JAX `info["final_obs"]` (with `final_state=True`), for bootstrapping truncated episodes. Without
   autoreset the final observation is the observation itself.
-- **Capacities.** `obs_capacities=dict(entities=, args=)` (plus `targets=` for target sources; `graphs=` defaults to
-  the number of environments) gives every array a fixed size, so nothing waits for the device and the encoding is
+- **Capacities.** `obs_capacities=dict(entities=, args=)` (plus `targets=` for a schema with targets; `graphs=` defaults
+  to the number of environments) gives every array a fixed size, so nothing waits for the device and the encoding is
   captured with the step (`CapturedRollout`, `torch.cuda.graph`, `torch.compile`, `jax.jit`, `lax.scan`). The true
   sizes are in the batch's `device_sizes` (`sizes` reads them on the host); a batch that does not fit is all zero with
   its overflow flag set (a torch [`Rollout`](#rollouts-with-a-policy) stacks these words in `obs_sizes`). Without

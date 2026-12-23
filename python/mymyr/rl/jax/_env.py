@@ -269,7 +269,7 @@ class Env:
     and a step with ``final_state=True`` the encoding of the reached states before the autoreset, with the instances
     and goal masks they were reached in (``info["final_obs"]``; the observation's encoding without autoreset). The goal
     relations hold the per-env goal masks with ``goals=True``. ``obs_capacities`` (``dict(entities=, args=)``, plus
-    ``targets=`` for target sources and ``graphs=``, by default the number of environments) gives the arrays static
+    ``targets=`` if it has targets and ``graphs=``, by default the number of environments) gives the arrays static
     shapes, which ``jax.jit`` and ``lax.scan`` need; the true sizes are in ``encoding.device_sizes``, and a batch that
     does not fit is all zero with its overflow flag set; over a suite one dict serves every domain, or a sequence gives
     one per domain. Without capacities the encodings are exact (eager calls only). The JAX encoding holds no action

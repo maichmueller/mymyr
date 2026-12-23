@@ -9,13 +9,12 @@ uint64 and int64 words are accepted too, and int32 halves. Subgoal layers and hi
 per layer, ``[N, L, 2 W]`` (or ``[N, L, W]`` words), with the forms of ``FlatRelationEncoder.encode``.
 
 Capacities: shapes are static under ``jax.jit``, so a traced call needs ``capacities=dict(graphs=, entities=, args=,
-targets=, history=)`` (``targets`` only with target sources, ``history`` only with history steps): the variable-size
-arrays have the capacities' sizes, the true
-sizes and the overflow flags are in ``batch.device_sizes``, and a batch that does not fit is all zero with its flag
-set. An eager call without capacities waits once for the batch's sizes: it encodes at the capacities held for the encoder
-and the number of rows (the first call counts the batch to find them, rounded up to powers of two), encodes again at
-larger ones if the batch did not fit, and cuts the arrays to the batch. The held capacities only grow, so batches of
-similar sizes share one compiled call.
+targets=, history=)`` (``targets`` only for a schema with targets, ``history`` only with history steps): the
+variable-size arrays have the capacities' sizes, the true sizes and the overflow flags are in ``batch.device_sizes``,
+and a batch that does not fit is all zero with its flag set. An eager call without capacities waits once for the batch's
+sizes: it encodes at the capacities held for the encoder and the number of rows (the first call counts the batch to find
+them, rounded up to powers of two), encodes again at larger ones if the batch did not fit, and cuts the arrays to the
+batch. The held capacities only grow, so batches of similar sizes share one compiled call.
 
 Handles: the target finds the encoder through the FFI handle registry. :func:`register` enters an encoder (``encode``
 does so on first use) for as long as the encoder lives: the registry does not keep it alive, and collecting the encoder
@@ -1130,7 +1129,7 @@ def encode(
     traced one makes its row invalid (its ``invalid_input`` flag). Both as in ``FlatRelationEncoder.encode``; the
     schema needs subgoal levels or history.
 
-    capacities: ``dict(graphs=, entities=, args=, targets=, history=)`` (``targets`` only with target sources,
+    capacities: ``dict(graphs=, entities=, args=, targets=, history=)`` (``targets`` only for a schema with targets,
     ``history`` only with history steps; ``graphs`` at least N), required under ``jax.jit``: the arrays have static
     shapes, the true sizes are in ``batch.device_sizes`` and a batch that does not fit is all zero with its flag set.
     Without capacities (eager calls only) the call waits once for the batch's sizes, raises ``ValueError`` for an

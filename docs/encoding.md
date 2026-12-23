@@ -148,19 +148,21 @@ instances of a table, so tables over one domain give the same relation ids to th
   keeps the mark (predicate kind `C`). Nullary predicates have relations of
   arity 1 (slot role `auxiliary_slot`); with `nullary='arity0'` they have no argument slot, only the leading slots of
   their relation (a state relation without predicate virtual nodes has arity 0); with `nullary='omit'` they have none.
-  `slot_role_names` and `entity_role_names` always list all nine roles. An action relation holds the schema's full
-  parameter list (the written parameters and the ones normalization adds for existential variables). Schemas of one name
-  and arity (a disjunctive precondition splits an action) share one relation; a name with several arities has one
-  relation `name#arity` per arity. The catalog lists only relations a graph can have tuples in.
+  `slot_role_names` and `entity_role_names` list the nine basic roles each, whether or not a relation has them; with
+  nodes or targets of a [part](#nodes-and-targets) of the goals they list all built-in ones, 12 slot and 24 entity
+  roles. An action relation holds the schema's full parameter list (the written parameters and the ones normalization
+  adds for existential variables). Schemas of one name and arity (a disjunctive precondition splits an action) share one
+  relation; a name with several arities has one relation `name#arity` per arity. The catalog lists only relations a
+  graph can have tuples in.
 - **Fingerprint.** `schema_fingerprint` hashes the catalog (names, lanes, arities, slot roles) and the options that
-  shape the output but not the catalog (target sources, layout, index type, `numeric_dtype` where values are stored,
-  history, `history_max_steps`, `history_actions` and `history_order`, horizon mode and root policy),
-  `repeated_literals` (always with subgoal relations,
-  otherwise only for a nondefault value), `statics='shared'` (the repeated form adds nothing to
-  the hash), the outputs and, with `constant_labels`, the names of the constants, and which arrays are omitted:
-  `relation_counts` (`emit_counts=False`) and `entity_role` / `entity_ref` (implicit entity arrays); an encoding that
-  stores every array has one fingerprint however it was asked for. It does not depend on declaration order, on
-  predicate ids, on the process or on the build.
+  shape the output but not the catalog (`targets`, with `nodes` and `goal_node_in` where the targets alone do not say
+  them, layout, index type, `numeric_dtype` where values are stored, history, `history_max_steps`, `history_actions` and
+  `history_order`, horizon mode, root policy and, for a full horizon that lists the unsatisfied goals,
+  `unsatisfied_at`), `repeated_literals` (always with subgoal relations, otherwise only for a nondefault value),
+  `statics='shared'` (the repeated form adds nothing to the hash), the outputs and, with `constant_labels`, the names of
+  the constants, and which arrays are omitted: `relation_counts` (`emit_counts=False`) and `entity_role` / `entity_ref`
+  (implicit entity arrays); an encoding that stores every array has one fingerprint however it was asked for. It does
+  not depend on declaration order, on predicate ids, on the process or on the build.
 
 The philosophers domain declares the derived predicates `blocked` and `blocked-trans`; its universal quantifiers
 become the helpers `@domain-0` and `@domain-1`:
@@ -304,7 +306,7 @@ is_object = object_mask(batch)
 ```
 
 All but `object_entities` support `jax.jit`, `torch.compile` and CUDA graph capture without reading device values on the
-host. Their
+host. Inside `torch.compile` the batch must be a `DeviceFlatBatch`, not a `FlatBatch` in host memory. Their
 shapes include capacity: per-graph entries past the live graph count are zero; unused entity entries point to
 the last live graph (live count − 1, or -1 with no live graphs), with role 0 and object mask False. `E` is the stored entity
 extent, or the scalar entity capacity retained by a device/JAX batch with implicit arrays. Host batches with
@@ -624,7 +626,7 @@ functions go from a choice to its literal and back:
 |---|---|---|
 | `target_mask(batch, *names)` | bool `[targets]` | the target slots of the kinds `names`: any name of `targets`, `"goal"` standing for every goal in whichever groups the batch has them; also `"state"` for a horizon and the target groups of a [relation definition](#relation-definitions) |
 | `goal_of_target(batch, slots)` | int64 `[G]` or `[G, K]` | the key of the goal or subgoal at slot `slots[g]`, counted within graph `g` as for [`action_of_target`](#targets-actions-and-rows); -1 for a slot of -1, past the graph's targets or of another kind |
-| `goal_masks_of(source, keys, task_ids=None)` | `GoalMasks` of `[N]` rows | the literal of each key as the whole goal of its row, for `encode(goals=)`, or for the `reset(goal_pos=goals.pos, goal_neg=goals.neg)` of environments with `goals=True`; an empty goal for a key of -1 |
+| `goal_masks_of(source, keys, task_ids=None, fluent_only=False)` | `GoalMasks` of `[N]` rows | the literal of each key as the whole goal of its row, for `encode(goals=)`, or with `fluent_only=True` for the `reset(goal_pos=goals.pos, goal_neg=goals.neg)` of environments with `goals=True`; an empty goal for a key of -1 |
 | `literal_keys(source, predicates, objects, positive=True, level=0, task_ids=None)` | int32 `[N]` | the keys of literals given as arrays, as `literal_slots` takes them; -1 for a literal without a slot |
 | `literal_text(source, keys, task=0)` | list of `str` | the literals as `Task.literal` reads them, for keys of instance `task` |
 
@@ -638,20 +640,22 @@ literals that hold out of the choice; a constant literal that fails is then stil
 `source` is an encoder, a `TaskTable`, a `Task`, a `SuiteEncoder` or a `TaskSuite`; for a suite `task_ids` and `task`
 are global and the predicate ids those of each row's domain. The level of a key does not matter to `goal_masks_of`.
 Without `task_ids` it checks a key against the largest instance of the source; `encode` refuses a bit that the row's
-instance does not have.
+instance does not have. The goals of environments have literals of fluent predicates only: the bit of a derived literal
+is in `goals.derived_pos` or `goals.derived_neg`, which no environment takes, and `goals.pos` and `goals.neg` alone are
+then an empty goal. `fluent_only=True` refuses its key instead, as it refuses one that names no literal.
 
 ```python
 gripper_task = mymyr.Task.from_text("tests/data/tasks/gripper__prob05.txt")
 high = encoding.FlatRelationEncoder(gripper_task, targets=("goal_unsatisfied",))   # chooses one of the open goals
 low = encoding.FlatRelationEncoder(gripper_task, targets=("action",))              # acts towards one goal
-states = [gripper_task.initial_state, gripper_task.successor_states(gripper_task.initial_state)[0]]
-choices = high.encode(states)
+gripper_states = [gripper_task.initial_state, gripper_task.successor_states(gripper_task.initial_state)[0]]
+choices = high.encode(gripper_states)
 assert encoding.target_mask(choices, "goal").all()
 picked = np.array([0, 3])                                   # a target of each graph, by its place in the graph
 keys = encoding.goal_of_target(choices, picked)
 texts = encoding.literal_text(high, keys)
 print(texts)                                                # two of the balls, at the other room
-acting = low.encode(states, goals=encoding.goal_masks_of(low, keys), actions=True)
+acting = low.encode(gripper_states, goals=encoding.goal_masks_of(low, keys), actions=True)
 goal_tuples = [n for n in low.describe(acting, 0).relations if "[g]" in n]
 assert goal_tuples == ["[+]at[g][unsat]"]                   # the chosen literal is the whole goal
 
@@ -1377,12 +1381,13 @@ assert not hasattr(simple_batch, "relation_args") and hasattr(full, "relation_ar
 
 **Nodes.** Graph `g` has one node per entity in entity order, so the node of entity `j` is `node_offsets[g] + j`,
 followed by one node per tuple in graph-major tuple order (relation id, then tuple order). So `node_offsets[g + 1] -
-node_offsets[g]` is the graph's entities plus its tuples. The label of an entity node is its role (`entity_role`: 0 to
-8; role 1 is unused without `predicate_virtual_nodes`, which Simple refuses); the label of a tuple's node is
-`9 + the relation id`. With `constant_labels=True` an object that is a constant of the domain has the label `9 + R + c`
-instead of 0, `c` the constant's index in the domain's constant list (`schema.simple_constants` of them), so that the
-label means the same object in every problem of the domain. `schema.simple_label_names` lists the role names, then the
-relation names, then the constant names; its length is the vocabulary size of `node_label`.
+node_offsets[g]` is the graph's entities plus its tuples. The label of an entity node is its role (`entity_role`), and
+the label of a tuple's node is `len(schema.entity_role_names)` plus the relation id: 9 plus it, or 24 plus it for a
+schema with nodes or targets of a [part](#nodes-and-targets) of the goals. With `constant_labels=True` an object that is
+a constant of the domain has the label `len(schema.entity_role_names) + R + c` instead of 0, `c` the constant's index in
+the domain's constant list (`schema.simple_constants` of them), so that the label means the same object in every problem
+of the domain. `schema.simple_label_names` lists the name of every label, the roles, then the relations, then the
+constants; its length is the vocabulary size of `node_label`.
 
 **Edges.** For every tuple `t` (its node `a`) and every position `k` of its relation (the encoded arity, so a nullary
 atom has one position, its auxiliary entity, and none with `nullary='arity0'`, where its node has no edges), the entity
@@ -1930,9 +1935,9 @@ equals only itself).
 `encoder.explain()` tells what a bound encoder does, with a definition or with the options of a preset: per relation a
 `RelationPlan` (`id`, `name`, `lane`, `source`, `slots`, the operator `op`, the `kernel` that writes its tuples, and
 `bound` / `max_tuples`, the most tuples one graph can hold); per kind of [node](#nodes-and-targets) a `NodePlan`
-(`name`, `source` the items it stands for, `role`, `targets` the groups these are targets of, `bound` / `max_nodes`,
-the most one graph can have, and `relations`, those whose tuples hold one); the inputs a call takes with their dtypes
-and shapes; and the instances whose derived words are evaluated. `explanation.relation(name)` and `explanation.node(name)`
+(`name`, `source` the items it stands for, `role`, `targets` the groups these are targets of, `bound` / `max_nodes`, the
+most one graph can have, and `relations`, those whose tuples hold one); the inputs a call takes with their dtypes and
+shapes; and the instances whose derived words are evaluated. `explanation.relation(name)` and `explanation.node(name)`
 look one up, and `str(explanation)` prints it all. `max_nodes` of the goals is for graphs that keep the goal of their
 instance.
 
@@ -2132,9 +2137,9 @@ A policy's choice of a goal stays on the device as well. `target_mask` and `goal
 `goal_masks_of(source, keys, task_ids)` of CUDA keys (int64 words and an int64 `status`) have fixed shapes and wait for
 nothing, so a step that encodes, chooses and encodes again for the chosen goal is one CUDA graph. `goal_masks_of` with
 `task_ids` uploads the slot counts of the instances on its first call: make one on the capture stream. Under
-`torch.compile` the functions of a batch trace as they are, and those of a source are
-`mymyr.rl.torch.goal_masks_of(handle, keys, task_ids=None)`, five tensors (the four masks, width zero without derived
-slots, and `status`; CPU tensors too), and
+`torch.compile` the functions of a `DeviceFlatBatch` trace as they are, and those of a source are
+`mymyr.rl.torch.goal_masks_of(handle, keys, task_ids=None, fluent_only=False)`, five tensors (the four masks, width
+zero without derived slots or with `fluent_only`, and `status`; CPU tensors too), and
 `mymyr.rl.torch.literal_keys(handle, predicates, objects, positive, level, task_ids)`.
 
 ```python needs-torch skip-if-no-cuda
@@ -2142,7 +2147,7 @@ import torch
 
 high = encoding.FlatRelationEncoder(gripper_task, targets=("goal_unsatisfied",))
 low = encoding.FlatRelationEncoder(gripper_task, targets=("action",))
-high_sizes, low_sizes = (e.capacity_bounds(rl.as_table(gripper_task), len(states)) for e in (high, low))
+high_sizes, low_sizes = (e.capacity_bounds(rl.as_table(gripper_task), len(gripper_states)) for e in (high, low))
 
 
 def act_towards_a_goal(words, slots):
@@ -2152,7 +2157,7 @@ def act_towards_a_goal(words, slots):
     return low.encode(words, goals=goals, actions=True, capacities=low_sizes), goals.status
 
 
-words = torch.as_tensor(np.asarray(gripper_task.encode(states)).view(np.int64).copy(), device="cuda:0")
+words = torch.as_tensor(np.asarray(gripper_task.encode(gripper_states)).view(np.int64).copy(), device="cuda:0")
 acting, status = act_towards_a_goal(words, torch.tensor([0, 3], device="cuda:0"))
 assert not acting.sizes["overflow"] and status.item() == 0
 ```
@@ -2606,7 +2611,7 @@ assert np.array_equal(np.asarray(jax_batch.history_dt), host.history_dt)
   With `live=`, subgoal layers and history steps are read only for the live prefix on both platforms; their unused
   per-graph entries and variable output tails are zero.
 - **Capacities.** Shapes are static under `jax.jit`, so a traced call needs `capacities=dict(graphs=, entities=,
-  args=, targets=, history=)` (`targets` only with target sources, `history` only with history steps; `graphs` at
+  args=, targets=, history=)` (`targets` only for a schema with targets, `history` only with history steps; `graphs` at
   least `N`): the per-graph arrays have `N` entries, the variable-size arrays (`history_entity` and `history_dt` among
   them) the capacities' sizes, zero past the batch. `batch.device_sizes` is `uint32` `[S,
   2]`, the `S` 64-bit words of `DeviceFlatBatch.sizes` (entities, tuples, args, targets, history and the overflow

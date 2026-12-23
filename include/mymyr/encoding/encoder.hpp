@@ -1,13 +1,14 @@
 #pragma once
 
 // The relational encoder: state rows of a task table to one array bundle of graphs, one graph per row. A graph has the
-// instance's objects as entities (plus one auxiliary entity iff some nullary tuple exists, one goal entity per goal
-// literal with goal targets, one subgoal entity per subgoal literal with subgoal targets, one history entity per
-// history step and one history-target entity per history literal with history targets) and, for every relation of the
-// schema, the tuples of the row's atoms: fluent atoms from the state, derived atoms, the instance's static atoms, the
-// goal literals of the instance (or of the row) in the plain variant and as the literals that hold or do not hold in
-// the row, the literals of the row's subgoal layers likewise, and the literals of the row's history steps. Every
-// per-graph decision lives in detail/lanes.hpp; this file only loops, scans, allocates and checks.
+// instance's objects as entities, one auxiliary entity iff some nullary tuple exists, one history entity per history
+// step, and one entity for each item of a kind that FlatOptions::nodes names: the literals of the goal and of the
+// subgoal layers (all of them, or those that hold or do not hold in the row), the ground actions and the history
+// literals. For every relation of the schema it has the tuples of the row's atoms: fluent atoms from the state, derived
+// atoms, the instance's static atoms, the goal literals of the instance (or of the row), those that hold in the row
+// apart from those that do not and all of them in the plain relation (whichever FlatOptions::goal_derivations names),
+// the literals of the row's subgoal layers likewise, and the literals of the row's history steps. Every per-graph
+// decision lives in detail/lanes.hpp; this file only loops, scans, allocates and checks.
 //
 // The bundle holds (G graphs, R = schema().num_relations(), I the index type of the options: int32 or int64; every
 // entity id is batch-global, the graph's first entity is entity_offsets[g]):
@@ -15,14 +16,19 @@
 //   num_objects          I   [G]       the instance's objects (the auxiliary entity is not counted)
 //   entity_offsets       I   [G + 1]   graph g's entities are [entity_offsets[g], entity_offsets[g + 1])
 //   entity_role          u8  [E]       the EntityRole: 0 object, 1 predicate virtual node, 2 goal, 3 subgoal, 4 action,
-//                                      5 history step, 6 history target, 8 auxiliary (omitted: see below)
-//   entity_ref           I   [E]       object: its instance-local id; goal, subgoal and history target: the index of
-//                                      its tuple among the graph's tuples in graph-major order (the tuples of the
-//                                      graph's cells in relation order); action: the canonical successor index of its
-//                                      ground action (the expansion's `index` of its row, else the row counted from
-//                                      the graph's first row: the same for an expansion that dropped no row); history
-//                                      step: its index among the row's valid history steps; predicate virtual node: the
-//                                      id of the predicate's key relation; auxiliary: -1 (omitted: see below)
+//                                      5 history step, 6 history target, 7 horizon state, 8 auxiliary; where the nodes
+//                                      or targets are divided by whether the literals hold, 9 a goal that holds, 10 one
+//                                      that does not, 15 and 16 the subgoals likewise (omitted: see below)
+//   entity_ref           I   [E]       object: its instance-local id; goal and subgoal: the key of its literal
+//                                      (literal_key), the same in every state, or -2 - k for the literal in row k of
+//                                      the constant literals of its graph and level; history target: the index of its
+//                                      tuple among the graph's tuples in graph-major order (the tuples of the graph's
+//                                      cells in relation order), as of goals and subgoals with GoalNodeIn::Plain;
+//                                      action: the canonical successor index of its ground action (the expansion's
+//                                      `index` of its row, else the row counted from the graph's first row: the same
+//                                      for an expansion that dropped no row); history step: its index among the row's
+//                                      valid history steps; predicate virtual node: the id of the predicate's key
+//                                      relation; auxiliary: -1 (omitted: see below)
 //   relation_counts      I   [G, R]    the tuples of cell (g, r), indexed (g, r) in both layouts (omitted: see below)
 //   relation_offsets     I   [G * R + 1]      cell (g, r) is segment s: its tuples are [offsets[s], offsets[s + 1])
 //   relation_arg_offsets I   [G * R + 1]      the same for the argument array
@@ -30,9 +36,11 @@
 //   goal_complete        u8  [G]       1 iff the graph's goal literals are its whole goal (present iff the schema has goal
 //                                      relations)
 //   target_offsets       I   [G + 1]   graph g's targets are [target_offsets[g], target_offsets[g + 1]) (present iff the
-//                                      options name target sources)
+//                                      schema has targets: EncodingSchema::has_targets)
 //   target_entity        I   [T]       the entity of each target, in entity order
-//   target_group         u8  [T]       the group of each target (TargetGroup: 0 goal, 1 subgoal, 2 action, 3 history)
+//   target_group         u8  [T]       the group of each target (TargetGroup: 0 goal, 1 subgoal, 2 action, 3 history,
+//                                      4 horizon state; of divided goals 5 for one that holds and 6 for one that does
+//                                      not, of divided subgoals 11 and 12)
 //   history_offsets      I   [G + 1]   graph g's history steps are [history_offsets[g], history_offsets[g + 1])
 //                                      (present iff the options have history)
 //   history_entity       I   [S]       the entity of each history step, graph after graph in step order
@@ -62,9 +70,10 @@
 // entity -> atom with the label k (the position) and atom -> entity with the label K + k, K the largest arity of a
 // relation (EncodingSchema::simple_max_arity): the graph's edges are all its forward edges in (tuple, position) order,
 // then all its reverse edges in the same order, so there are twice as many edges as tuple arguments. A node's label is
-// the role of its entity (0 to 8), or 9 + R + j for the j-th object when FlatOptions::constant_labels is set and the
-// object is the j-th constant of the domain, and 9 + r for an atom of relation r. The graph is the same in both layouts
-// and in every call form: the tuples are the ones above.
+// the role of its entity, or n + R + c for an object that is constant c of the domain when FlatOptions::constant_labels
+// is set, and n + r for an atom of relation r, where n is the number of entity roles that the schema lists (the size of
+// EncodingSchema::entity_role_names: 9, or 24 where the nodes or targets are parts of the goals). The graph is the same
+// in both layouts and in every call form: the tuples are the ones above.
 //
 // Numeric tuples. A numeric function of the domain that states give values to (a fluent function, not total-cost) is a
 // relation `[num]f`, with one tuple per ground term of f in the instance: the instance's numeric slots of f, in the
@@ -96,10 +105,10 @@
 // task_ids[g] to (the block is found by searching task_ids[g] in static_task_ids). With predicate virtual nodes the
 // predicate slot of a static tuple is not an entity id but the predicate's key, the entity_ref of its virtual node: the
 // node is the entity of the graph with role predicate_virtual and that entity_ref. The graph's entities, and with them
-// every other array, are those of the repeated form (the auxiliary entity and the virtual nodes of the static tuples are
-// there), except that the tuples of a graph do not include the static ones: the entity_ref of a goal, subgoal or history
-// target entity indexes the graph's tuples of this batch. A horizon schema has no shared form (FlatOptions::statics must
-// be Repeat), and neither has the Simple graph; the numeric relations are never static relations.
+// every other array, are those of the repeated form (the auxiliary entity and the virtual nodes of the static tuples
+// are there), except that the tuples of a graph do not include the static ones: an entity_ref that is a tuple index
+// counts the graph's tuples of this batch. A horizon schema has no shared form (FlatOptions::statics must be Repeat),
+// and neither has the Simple graph; the numeric relations are never static relations.
 //
 // Layouts. The segment of cell (g, r) is s = g * R + r in the graph-major layout and s = r * G + g in the
 // relation-major one: the relation-major layout holds the tuples of a relation contiguously across the graphs. The two
@@ -109,15 +118,16 @@
 // counts in segment order, and relation_args is the concatenation of the cells' arguments in segment order. So the cell
 // at relation-major segment r * G + g is the cell at graph-major segment g * R + r.
 //
-// Entity references. Every entity_ref is graph-local or intrinsic to the catalog, so it does not depend on the layout
-// or on the graph's place in the batch. The tuple of a goal (subgoal, history target) entity with reference k in graph
-// g is, in the graph-major layout, tuple relation_offsets[g * R] + k; in the relation-major layout subtract the counts
-// of the graph's cells (relation_counts[g, 0], relation_counts[g, 1], ...) from k until the rest j falls into a cell
-// (g, r), and the tuple is relation_offsets[r * G + g] + j. An action entity with reference k stands for the k-th
-// successor of graph g's state in canonical order: row offsets[g] + k of an expansion given as `actions` that dropped no
-// row, else the row of graph g whose `index` is k. The history step with reference k of graph g is the k-th valid
-// step of the row's history input (counted before FlatOptions::history_max_steps drops the oldest steps): its dt is
-// history.dt[g * history.masks.layers + k] and its masks are at index k of the row's history masks.
+// Entity references. Every entity_ref is graph-local or intrinsic to the instance or the catalog, so it does not depend
+// on the layout or on the graph's place in the batch. The tuple of a history target entity (and with GoalNodeIn::Plain
+// of a goal or subgoal entity) with reference k in graph g is, in the graph-major layout, tuple relation_offsets[g * R]
+// + k; in the relation-major layout subtract the counts of the graph's cells (relation_counts[g, 0], relation_counts[g,
+// 1], ...) from k until the rest j falls into a cell (g, r), and the tuple is relation_offsets[r * G + g] + j. An
+// action entity with reference k stands for the k-th successor of graph g's state in canonical order: row offsets[g] +
+// k of an expansion given as `actions` that dropped no row, else the row of graph g whose `index` is k. The history
+// step with reference k of graph g is the k-th valid step of the row's history input (counted before
+// FlatOptions::history_max_steps drops the oldest steps): its dt is history.dt[g * history.masks.layers + k] and its
+// masks are at index k of the row's history masks.
 //
 // Omitted arrays. With FlatOptions::emit_counts = false a batch has no relation_counts: the tuples of segment s are
 // relation_offsets[s + 1] - relation_offsets[s]. When EncodingSchema::implicit_entity_arrays() holds, a batch has no
@@ -126,23 +136,24 @@
 // The tuples of a cell are the atoms of its predicate in the order of the instance's atom slots, which is the
 // lexicographic order of their objects; a nullary atom is the unary tuple [auxiliary entity]. The tuples of a goal cell
 // are the goal literals of its predicate and sign (plain), or those that hold or do not hold in the row, in the same
-// order; with goal targets a plain goal tuple starts with its goal entity. The goal entities follow the objects and the
-// auxiliary entity in the order the plain goal cells are filled: relation order, then tuple order, so the entity of the
-// k-th plain goal tuple of a graph has local index num_objects + has_auxiliary + k. A graph contains nothing that its
-// row and instance do not have. Encoding a slice of a batch gives the slice of the batch's encoding, with the
-// offsets rebased (in the graph-major layout; the cells of a relation-major slice are the same cells, in the order of
-// their own segments); no entity_ref needs a rebase.
+// order. A tuple of a goal (subgoal) relation starts with the entity of its literal if every literal the relation can
+// hold is a node; with GoalNodeIn::Plain the tuples of the plain relation alone do. The goal entities follow the
+// objects and the auxiliary entity, the subgoal entities follow the goal entities, and either are in the order of the
+// names of their literals' plain relations, then of the literals' objects, whichever relations and parts the schema
+// has. A graph contains nothing that its row and instance do not have. Encoding a slice of a batch gives the slice of
+// the batch's encoding, with the offsets rebased (in the graph-major layout; the cells of a relation-major slice are
+// the same cells, in the order of their own segments); no entity_ref needs a rebase.
 //
 // Relation definitions. A custom schema (EncodingSchema::custom: the binding of an EncodingSpec) has the relations of
 // its preset, encoded as above, and the relations of its definition, sorted together in one catalog. The tuples of a
 // definition's relation come from the row's state words (its fluent, derived and static facts, and differences and
-// intersections of them with state-words inputs) or from the call's inputs (EncodeInput::inputs: object rows,
-// sequences and the pairs of their retained positions); detail/relations.hpp has the rules. Graph g's cells of both
-// kinds are written in relation order, so the graph-major tuple ordinal of a goal or history target counts the tuples
-// of a definition's relations before it. After the entities above, a graph has one block per collection of the
-// definition, in collection order: one entity per retained item of the collection's sequence, oldest first, with the
-// collection's entity role and its item's source index as entity_ref. Such a batch has the arrays of
-// logical_signature(schema) in its result order: the arrays above, then per collection (in name order)
+// intersections of them with state-words inputs) or from the call's inputs (EncodeInput::inputs: object rows, sequences
+// and the pairs of their retained positions); detail/relations.hpp has the rules. Graph g's cells of both kinds are
+// written in relation order, so an entity_ref that is a tuple index counts the tuples of a definition's relations
+// before it. After the entities above, a graph has one block per collection of the definition, in collection order: one
+// entity per retained item of the collection's sequence, oldest first, with the collection's entity role and its item's
+// source index as entity_ref. Such a batch has the arrays of logical_signature(schema) in its result order: the arrays
+// above, then per collection (in name order)
 //   <name>_offsets       I   [G + 1]   graph g's entities of the collection are entries [offsets[g], offsets[g + 1])
 //   <name>_entity        I   [C]       the batch-global id of each
 //   <name>_<field>       i32 [C]       per exported field (in name order), the value of the entity's item

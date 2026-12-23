@@ -4423,10 +4423,10 @@ void bind_encoding(nb::module_& parent)
         "its entity or, after the roles, the relation of its tuple (schema.simple_label_names); an edge's label is its "
         "position k, or K + k for the reverse edge, K the largest arity of a relation. The graph is exactly the "
         "relational encoding's tuples: nothing is merged or renumbered, and a graph holds nothing that its state and "
-        "instance do not have. A batch has the arrays node_offsets, node_label, edge_offsets, edge_index and edge_label "
-        "next to task_ids, num_objects, entity_offsets, entity_role and entity_ref, and no relation arrays. It is a "
-        "FlatRelationEncoder with outputs=('simple',): encode, stream and the capacity form are the same (the device "
-        "does not encode Simple).");
+        "instance do not have. A batch has the arrays node_offsets, node_label, edge_offsets, edge_index and "
+        "edge_label next to task_ids, num_objects, entity_offsets, entity_role and entity_ref, and no relation arrays. "
+        "It is a FlatRelationEncoder with outputs=('simple',): encode, stream and the capacity form are the same, on "
+        "the host and on a CUDA device, which refuses numeric relations (include_numeric=False leaves them out).");
     static const std::string simple_doc =
         std::string("The Simple encoder of a Task, TaskHandle or one-domain TaskTable under the options of "
                     "FlatRelationEncoder, except outputs, which is fixed. A layout other than 'graph' and emit_counts=False "

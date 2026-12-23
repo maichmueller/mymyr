@@ -1773,7 +1773,7 @@ void DeviceEncoder::run(Phase phase, const detail::EncodingExecution& execution,
             invalid("goal_complete must be given iff the schema has goal relations");
         if ((a.target_offsets != nullptr) != arrays.targets ||
             (!arrays.targets && (a.target_entity != nullptr || a.target_group != nullptr)))
-            invalid("the target arrays must be given iff the schema has target sources");
+            invalid("the target arrays must be given iff the schema has targets");
         if (out.capacities.args && !(arrays.relations ? a.relation_args : out.scratch_relation_args))
             invalid("relation arguments are null");
         if (!arrays.relations && (a.relation_offsets || a.relation_arg_offsets || a.relation_args))

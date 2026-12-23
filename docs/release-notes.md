@@ -44,6 +44,11 @@ restored = encoding.FlatRelationEncoder(
 assert restored.schema_fingerprint == encoder.schema_fingerprint
 ```
 
+The other encoders take the options of a record too, less those that they fix or have no use for. `SimpleEncoder` takes
+no `outputs` and none of `of_horizons`. The horizon encoders take `of_horizons` but not `history`, `history_max_steps`,
+`history_actions` and `history_order`; of them `FlatTransitionEncoder` and `FlatTransitionEffectsEncoder` do not take
+`horizon_mode`, `sibling_relation` and `cousin_relation` either.
+
 Schema records, pickled encoders and relation definitions that were stored by an earlier release keep their relations,
 arrays and fingerprints: reading them translates the options below.
 
@@ -59,9 +64,12 @@ arrays and fingerprints: reading them translates the options below.
 
 `nodes=` chooses which items have an entity of their own: goals, subgoals, one of their parts, actions, history items.
 `targets` lists the open goals alone with `"goal_unsatisfied"`. [Goals a policy
-chooses](encoding.md#goals-a-policy-chooses) has the functions that make a chosen target the goal of another encoder.
-An encoder whose goals are split and have nodes lists the roles and target groups of the parts after the ones of other
-encoders: read `schema.entity_role_names` and `schema.target_group_names` rather than codes.
+chooses](encoding.md#goals-a-policy-chooses) has the functions that make a chosen target the goal of another encoder. An
+encoder whose goals are split and have nodes lists the roles and target groups of the parts after the ones of other
+encoders: read `schema.entity_role_names` and `schema.target_group_names` rather than codes. The node labels of a
+[Simple graph](encoding.md#the-simple-graph) are the entity roles followed by the relations, so with these encoders the
+label of a tuple is `24 + relation id` instead of `9 + relation id`: use `len(schema.entity_role_names)`, or the names
+in `schema.simple_label_names`.
 
 ### Sizes
 
@@ -72,8 +80,8 @@ small or too large: take them from `encoder.capacity_bounds(...)` or measure the
 
 ### Horizons
 
-A `horizon_mode="full"` horizon lists the goal literals that do not hold at its root alone. `unsatisfied_at="states"`
-lists them at every node, as with `"unsatisfied"` in the old `goal_derivations`.
+A `horizon_mode="full"` horizon lists the unsatisfied goal literals only at its root. `unsatisfied_at="states"` lists
+them at every node, as with `"unsatisfied"` in the old `goal_derivations`.
 
 ### Environments and operators
 

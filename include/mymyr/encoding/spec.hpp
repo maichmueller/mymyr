@@ -798,7 +798,7 @@ public:
     /// history cells when the preset's history runs as declarations: the sequence `history` (keep_last the
     /// history_max_steps, or every step) with the fields `dt`, `observed` (SignedMasks) and, with history_actions,
     /// `taken` (TaggedBinding); the collection `history` of its steps (the built-in history steps and arrays); the
-    /// relations of event_relations with EventNames::history() (history targets with "history" target sources); and
+    /// relations of event_relations with EventNames::history() (targets if the preset's `targets` name "history"); and
     /// with history_order `_hist_next_` over the pairs (0, 1). Throws std::invalid_argument for options without
     /// history.
     [[nodiscard]] static EncodingSpec preset_history(const FlatOptions& options);
