@@ -790,7 +790,8 @@ def _on_platform(call: Callable[[tuple, Optional[int]], tuple], operands: tuple,
     call can be one). A compiled call has the platform of its lowering. An eager one runs where its committed operands
     are, else on the default device, which is known here (``platform_dependent`` would read its choice from the device
     and wait for it). Of a batched call (``jax.vmap``) the whole of it is what runs once per batch, so that the calls
-    share one scratch instead of stacking theirs."""
+    share one scratch: with a loop around the target alone, theirs would be stacked unless XLA finds that nothing reads
+    them."""
     if scratch is None:
         return call(operands, None)
     default = jnp.zeros((), jnp.int32)
