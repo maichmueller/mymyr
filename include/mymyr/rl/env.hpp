@@ -58,12 +58,14 @@
 #include "mymyr/core/types.hpp"
 #include "mymyr/rl/expand.hpp"
 #include "mymyr/rl/outcome.hpp"
+#include "mymyr/rl/restore.hpp"
 #include "mymyr/rl/sampling.hpp"
 #include "mymyr/rl/task_suite.hpp"
 #include "mymyr/rl/task_table.hpp"
 
 #include <algorithm>
 #include <memory>
+#include <span>
 #include <vector>
 
 namespace mymyr::rl
@@ -222,6 +224,15 @@ void check_env(const TaskSuite& suite, const EnvBatch& b, const StepOutputs* out
 /// Throws std::invalid_argument when a step of the batch lacks an array that the configuration or an output needs: the
 /// step counters, the episode's record, the costs. Reads no array.
 void check_records(const EnvConfig& config, const EnvBatch& b, const StepOutputs& out);
+
+/// Throws std::invalid_argument when rows cannot be copied between the columns' arrays: without an index the source has
+/// `rows` rows, a source of no rows fills no rows, and the arrays do not overlap. No rows are always copied. Reads no
+/// array.
+void check_restore(std::span<const RestoreColumn> columns, u64 rows, u64 source_rows, bool indexed);
+/// Row i of every column takes row index[i] of its source (null: row i) where mask[i] != 0 (null: everywhere). Throws
+/// std::invalid_argument, and copies nothing, where check_restore() does and for an index of such a row outside
+/// [0, source_rows).
+void restore_rows(std::span<const RestoreColumn> columns, u64 rows, u64 source_rows, const i64* index, const u8* mask);
 
 /// The host environment step (single-threaded, or split over a ThreadPool: the same results bit for bit).
 class HostEnv

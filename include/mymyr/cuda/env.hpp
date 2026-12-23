@@ -86,6 +86,7 @@
 #include "mymyr/rl/task_table.hpp"
 
 #include <memory>
+#include <span>
 #include <string>
 
 namespace mymyr::cuda
@@ -185,6 +186,13 @@ public:
     /// device, null: all rows) hold their current states' keys only; the overflow status is kept. A task id outside the suite
     /// hashes as instance 0 and is reported by check_errors(). Capturable on every path.
     void clear_visited(rl::EnvBatch& b, const u8* mask = nullptr);
+    /// rl::restore_rows on device arrays (index, mask: device): the rows of a batch of this env continue from those of
+    /// saved arrays. `columns`: every array of the batch, its cache included. Over several instances the cached launch
+    /// order of the batch, whose task ids and counts (null on the general path) are `task_ids` and `counts`, is made
+    /// anew, unless every row takes its own. A row whose index is outside [0, source_rows) stays as it is and is
+    /// reported by check_errors(). Capturable on every path.
+    void restore(std::span<const rl::RestoreColumn> columns, u64 rows, u64 source_rows, const i64* index,
+                 const u8* mask, const i32* task_ids, u32* counts);
     void goal(const rl::EnvBatch& b, u8* goal);
     /// rl::HostEnv::step on device arrays; action [rows] (device, none: the random policy); next_task_ids [rows]
     /// (device, optional: the instance an autoresetting row restarts in, of any domain of the suite; an id outside it,
@@ -201,9 +209,9 @@ public:
     void random_actions(const u64* draws, const i32* count, u64 rows, u64 first_env, u32 max_actions, i64* out);
     /// Synchronizes the stream; throws std::logic_error if a fast-path step found a state whose cache did not match it
     /// (states written without refresh()), std::invalid_argument for task ids outside the suite (reset, next_task_ids),
-    /// per-env goal masks outside their instance's fluent slots or invalid instance weights.
-    /// Not during a capture (the flags of replayed graphs accumulate until the next check). The general path's step()
-    /// and refresh() synchronize anyway: they raise the flagged arguments first.
+    /// per-env goal masks outside their instance's fluent slots, invalid instance weights or restored rows outside
+    /// their source. Not during a capture (the flags of replayed graphs accumulate until the next check). The general
+    /// path's step() and refresh() synchronize anyway: they raise the flagged arguments first.
     void check_errors();
 
     struct Impl;

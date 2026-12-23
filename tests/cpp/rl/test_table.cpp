@@ -1140,3 +1140,141 @@ TEST(TablePool, InstanceThresholdsAreChecked)
     uniform.instance_thresholds = rl::uniform_thresholds(I);
     EXPECT_THROW(rl::HostEnv(s.table, uniform).reset(e.b, nullptr, nullptr, false, true), std::invalid_argument);
 }
+
+namespace
+{
+/// The columns of a pool's saved state.
+struct SavedPool
+{
+    std::vector<u64> states, draws, goal_pos, goal_neg, visited;
+    std::vector<i32> task_ids, steps, visited_count, visited_status, count;
+    std::vector<u32> reset_counts;
+    std::vector<f32> episode_return, episode_cost;
+    std::vector<u8> episode_over, at_goal;
+    rl::PoolState view;
+
+    explicit SavedPool(const rl::CpuEnvPool& pool)
+    {
+        const u64 N = pool.num_envs(), W = pool.suite()->words(), H = pool.visited_capacity();
+        const auto column = [](auto& v, u64 n, auto*& p)
+        {
+            v.resize(n);
+            p = v.data();
+        };
+        view.rows = N;
+        column(states, N * (W + pool.numeric_words()), view.states);
+        column(draws, N, view.draws);
+        column(task_ids, N, view.task_ids);
+        column(steps, N, view.steps);
+        column(reset_counts, N, view.reset_counts);
+        column(goal_pos, pool.goals() ? N * W : 0, view.goal_pos);
+        column(goal_neg, pool.goals() ? N * W : 0, view.goal_neg);
+        column(visited, N * H, view.visited);
+        column(visited_count, H ? N : 0, view.visited_count);
+        column(visited_status, H ? N : 0, view.visited_status);
+        column(episode_return, N, view.episode_return);
+        column(episode_cost, pool.config().costs ? N : 0, view.episode_cost);
+        column(episode_over, N, view.episode_over);
+        column(count, N, view.count);
+        column(at_goal, N, view.at_goal);
+        pool.save(view);
+    }
+
+    bool operator==(const SavedPool& o) const
+    {
+        return states == o.states && draws == o.draws && task_ids == o.task_ids && steps == o.steps &&
+               reset_counts == o.reset_counts && goal_pos == o.goal_pos && goal_neg == o.goal_neg &&
+               visited == o.visited && visited_count == o.visited_count && visited_status == o.visited_status &&
+               episode_return == o.episode_return && episode_cost == o.episode_cost &&
+               episode_over == o.episode_over && count == o.count && at_goal == o.at_goal;
+    }
+};
+}  // namespace
+
+TEST(TablePool, SavedStatesContinue)
+{
+    const Set s = sets(TaskOptions::Atoms::Dense).front();
+    const u32 I = s.table->size(), N = 5 * I;
+    rl::EnvConfig cfg = config();
+    cfg.max_steps = {7};
+    cfg.costs = true;
+    cfg.instance_thresholds = rl::uniform_thresholds(I);
+    for (const u32 threads : {1u, 3u})
+    {
+        rl::PoolOptions options{.threads = threads};
+        options.goals = true;
+        options.visited_capacity = 32;
+        rl::CpuEnvPool pool(s.table, cfg, N, options);
+        const auto steps = [](rl::CpuEnvPool& p, int n)
+        {
+            std::vector<f32> rewards;
+            for (int t = 0; t < n; ++t)
+            {
+                const rl::PoolBatch b = p.step(nullptr, 0, {}, nullptr);
+                std::vector<f32> row(b.rows);
+                for (u64 k = 0; k < b.rows; ++k)
+                    row[b.env_ids[k]] = b.reward[k] + b.final_cost[k];
+                rewards.insert(rewards.end(), row.begin(), row.end());
+            }
+            return rewards;
+        };
+        steps(pool, 9);
+        const SavedPool saved(pool);
+        const auto want = steps(pool, 12);
+        const SavedPool after(pool);
+        const rl::PoolBatch seen = pool.restore(saved.view, nullptr, 0, nullptr);
+        ASSERT_EQ(seen.rows, N);
+        EXPECT_TRUE(std::equal(saved.count.begin(), saved.count.end(), seen.count.begin()));
+        EXPECT_TRUE(SavedPool(pool) == saved);
+        EXPECT_EQ(steps(pool, 12), want);
+        EXPECT_TRUE(SavedPool(pool) == after);
+        // a pool of another seed and other weights, without what follows from the state
+        rl::EnvConfig other = cfg;
+        other.seed = cfg.seed + 1;
+        other.instance_thresholds = rl::instance_thresholds(std::vector<double>(I, 1.0));
+        rl::CpuEnvPool loaded(s.table, other, N, options);
+        rl::PoolState bare = saved.view;
+        bare.count = nullptr;
+        bare.at_goal = nullptr;
+        loaded.load(bare, cfg.seed, *pool.instance_thresholds());
+        EXPECT_EQ(loaded.seed(), cfg.seed);
+        EXPECT_TRUE(SavedPool(loaded) == saved);
+        EXPECT_EQ(steps(loaded, 12), want);
+        // rows of others, with the env's own counters
+        const std::vector<u32> envs{3, 0};
+        const std::vector<i64> index{1, 4};
+        const SavedPool before(pool);
+        pool.restore(saved.view, envs.data(), 2, index.data(), false);
+        const SavedPool mixed(pool);
+        for (usize k = 0; k < envs.size(); ++k)
+        {
+            EXPECT_EQ(mixed.task_ids[envs[k]], saved.task_ids[static_cast<usize>(index[k])]);
+            EXPECT_EQ(mixed.steps[envs[k]], saved.steps[static_cast<usize>(index[k])]);
+            EXPECT_EQ(mixed.draws[envs[k]], before.draws[envs[k]]);
+            EXPECT_EQ(mixed.reset_counts[envs[k]], before.reset_counts[envs[k]]);
+        }
+        EXPECT_EQ(mixed.task_ids[1], before.task_ids[1]);
+        // what does not fit changes nothing
+        const std::vector<i64> outside{1, static_cast<i64>(N)};
+        EXPECT_THROW(pool.restore(saved.view, envs.data(), 2, outside.data()), std::invalid_argument);
+        rl::PoolState missing = saved.view;
+        missing.visited = nullptr;
+        EXPECT_THROW(pool.restore(missing, nullptr, 0, nullptr), std::invalid_argument);
+        std::vector<i32> ids = saved.task_ids;
+        ids.back() = static_cast<i32>(I);
+        rl::PoolState bad = saved.view;
+        bad.task_ids = ids.data();
+        EXPECT_THROW(pool.load(bad, 99, {}), std::invalid_argument);
+        EXPECT_EQ(pool.seed(), cfg.seed);
+        bad = saved.view;
+        bad.rows = N - 1;
+        EXPECT_THROW(pool.load(bad, 99, {}), std::invalid_argument);
+        EXPECT_THROW(pool.save(bad), std::invalid_argument);
+        EXPECT_THROW(pool.load(saved.view, 99, std::vector<u32>(I + 1, 1)), std::invalid_argument);
+        EXPECT_TRUE(SavedPool(pool) == mixed);
+        (void)pool.send(nullptr, 0, {}, nullptr);
+        EXPECT_THROW(pool.save(saved.view), std::invalid_argument);
+        EXPECT_THROW(pool.restore(saved.view, nullptr, 0, nullptr), std::invalid_argument);
+        (void)pool.recv(N);
+    }
+}

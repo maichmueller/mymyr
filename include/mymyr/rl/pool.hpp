@@ -38,6 +38,7 @@
 
 #include <memory>
 #include <new>
+#include <span>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -120,6 +121,30 @@ struct PoolBatch
     [[nodiscard]] u32 row_words() const noexcept { return words + numeric_words; }
 };
 
+/// The state of environments of a pool, column by column: caller-owned arrays of `rows` entries, which save() writes
+/// and restore() reads. The rows are as wide as the suite's widest instance, whatever PoolOptions::words is. An array
+/// of something the pool does not have (goals, costs, visited tables) is null.
+struct PoolState
+{
+    u64 rows = 0;
+    u64* states = nullptr;  // [rows, words + numeric_words]
+    i32* task_ids = nullptr;
+    i32* steps = nullptr;
+    u64* draws = nullptr;
+    u32* reset_counts = nullptr;
+    u64* goal_pos = nullptr;  // [rows, words]
+    u64* goal_neg = nullptr;
+    u64* visited = nullptr;  // [rows, visited_capacity]
+    i32* visited_count = nullptr;
+    i32* visited_status = nullptr;
+    f32* episode_return = nullptr;
+    f32* episode_cost = nullptr;
+    u8* episode_over = nullptr;
+    // what follows from the others: restore() computes it where the array is null
+    i32* count = nullptr;   // the successors of the state
+    u8* at_goal = nullptr;  // whether it is a goal
+};
+
 class CpuEnvPool
 {
 public:
@@ -133,7 +158,10 @@ public:
     CpuEnvPool& operator=(const CpuEnvPool&) = delete;
 
     [[nodiscard]] const TaskSuitePtr& suite() const noexcept;
+    /// The configuration the pool was made with; seed() and instance_thresholds() are what load() and
+    /// set_instance_weights() made of its.
     [[nodiscard]] const EnvConfig& config() const noexcept;
+    [[nodiscard]] u64 seed() const;
     [[nodiscard]] u32 num_envs() const noexcept;
     /// The env id of env 0 (PoolOptions::first_env).
     [[nodiscard]] u64 first_env() const noexcept;
@@ -165,6 +193,19 @@ public:
     /// Throws if one of them has a step in flight.
     PoolBatch reset(const u32* env_ids, u64 n, const i32* task_ids, const u64* goal_pos = nullptr,
                     const u64* goal_neg = nullptr, u32 goal_words = 0);
+    /// Copies the state of every env into `out` (num_envs rows; every array of something the pool has). Throws if one
+    /// has a step in flight.
+    void save(const PoolState& out) const;
+    /// Envs `env_ids` [n] (null: every env, n ignored) continue from rows `index` [n] of `from` (null: env e from row
+    /// e) and return their observations, as reset does. `rng`: with their draw and reset counters, else each env keeps
+    /// its own. The pool's seed, env ids and distribution of the instances stay. Throws, and changes nothing, for an
+    /// env with a step in flight, a row outside `from`, a task id outside the suite, and states or goal masks with
+    /// slots their instance does not have.
+    PoolBatch restore(const PoolState& from, const u32* env_ids, u64 n, const i64* index, bool rng = true);
+    /// restore() of every env from its own row, with the seed of the random streams and, unless `thresholds` is empty
+    /// or the pool does not sample, the distribution that resets and later sends draw instances from
+    /// (instance_thresholds()).
+    PoolBatch load(const PoolState& from, u64 seed, std::span<const u32> thresholds);
     /// Enqueues one step of envs `env_ids` [n] (null: every env): `actions` [n] (none: the random policy),
     /// `next_task_ids` [n] (optional: the instances autoresetting envs restart in; null: sampled ones with
     /// a distribution, else their own). Returns the send's ticket.

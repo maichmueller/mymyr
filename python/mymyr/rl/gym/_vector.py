@@ -1,5 +1,6 @@
 """VectorEnv: N planning environments as a gymnasium.vector.VectorEnv, stepped natively by one CpuEnvPool."""
 
+from collections.abc import Mapping
 from typing import Any, Optional, Union
 
 import gymnasium
@@ -26,8 +27,10 @@ from ._core import (
     check_seed,
     env_config,
     ground_index,
+    load_state,
     make_observer,
     render_text,
+    save_state,
     shortest_limit,
 )
 
@@ -366,6 +369,34 @@ class VectorEnv(gymnasium.vector.VectorEnv):
             self._final_infos(infos, *final)
         return self._observe(), rewards, terminated, truncated, infos
 
+    def state_dict(self) -> dict[str, Any]:
+        """The state to save: a dict of NumPy arrays and plain values (nested), which pickles, with the envs' states,
+        the seeds and counters of their instance draws, the instance weights, the pending autoresets and next task ids
+        and the ``graph_inputs`` providers. Not in it: the arrays of external inputs, the random generators of the
+        action space, and the options of the constructor. Raises RuntimeError before the first reset."""
+        self._require_reset("state_dict()")
+        return save_state(self._open_pool(), self._draws, self._inputs, self._layout(),
+                          next_task_ids=self._next_task_ids.copy(), autoreset=self._autoreset.copy(),
+                          cost=None if self._cost is None else self._cost.copy())
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> tuple[Any, dict]:
+        """Continues from the :meth:`state_dict` of an environment over the same problems with as many envs and the same
+        ``autoreset_mode``, also before the first reset, and returns the current (observations, infos), as reset does.
+        ``first_env`` and the options of the constructor are no state. ValueError, and nothing changes, for a state of
+        other environments."""
+        next_task_ids, autoreset, cost = load_state(
+            "VectorEnv.load_state_dict", state, self._open_pool(), self._draws, self._inputs, self._layout(),
+            ("next_task_ids", "autoreset", "cost"), lambda batch: self._capture(slice(None), batch))
+        self._next_task_ids[:] = next_task_ids
+        self._autoreset = np.array(autoreset, np.bool_)
+        if self._cost is not None:
+            self._cost[:] = cost
+        self._started = True
+        return self._observe(), self._infos()
+
+    def _layout(self) -> dict[str, Any]:
+        return {"autoreset_mode": self._mode.value}
+
     def render(self) -> Optional[tuple[str, ...]]:
         """Per env, its state's atoms and the goal as text under ``render_mode="ansi"``, else None."""
         if self.render_mode != "ansi":
@@ -388,9 +419,9 @@ class VectorEnv(gymnasium.vector.VectorEnv):
             raise RuntimeError("mymyr: the environment is closed")
         return self._pool
 
-    def _require_reset(self) -> None:
+    def _require_reset(self, call: str = "step()") -> None:
         if not self._started:
-            raise RuntimeError("mymyr: call reset() before step()")
+            raise RuntimeError(f"mymyr: call reset() before {call}")
 
     def _capture(self, envs: Union[np.ndarray, slice], batch: Any) -> None:
         if self._inputs is not None:

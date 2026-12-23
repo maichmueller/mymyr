@@ -41,6 +41,9 @@ an instance sampler, ``reset_counts`` [N] int32 (the sampler's per-env counters,
 - ``mymyr::set_instance_weights(env, weights, thresholds)``: the distribution of the weights [I] float32 or float64
   into ``thresholds`` in place. Weights that are negative, not finite or all zero raise on the CPU; on a device they
   leave the table as it is and set an error that ``Env.check_errors`` reports.
+- ``mymyr::restore(env, dst, src, index, mask)``: the environments' tensors ``dst`` continue from the rows of the saved
+  tensors ``src`` in place: row i from row ``index[i]`` (int64 [N]; None: row i) where ``mask[i]`` (None: everywhere).
+  ``dst[0]`` is task_ids and ``dst[1]`` counts; the rest are the other tensors of the state in any order.
 - ``mymyr::random_actions(env, draws, count, first_env, max_actions)``: the random policy's next choices [N] int64
   (the counter-based RNG at the draw counters; no step).
 - ``mymyr::expand(table, states, task_ids, k, witness_pruning, canonical_order)``: the padded expansion [N, k] with the same fields as expand_flat.
@@ -87,6 +90,7 @@ are empty tensors; a capacity keeps counts and status on the device.
 
 import functools
 import itertools
+import math
 import threading
 import weakref
 from typing import Any, List, Optional
@@ -114,6 +118,7 @@ __all__ = [
     "refresh_sync",
     "register",
     "reset",
+    "restore",
     "set_instance_weights",
     "step",
     "step_sync",
@@ -740,6 +745,32 @@ def set_instance_weights(env: int, weights: Tensor, thresholds: Tensor) -> None:
 
 @set_instance_weights.register_fake
 def _(env, weights, thresholds):
+    return None
+
+
+@_op("mymyr::restore", mutates_args=("dst",))
+def restore(env: int, dst: List[Tensor], src: List[Tensor], index: Optional[Tensor], mask: Optional[Tensor]) -> None:
+    """``mymyr::restore``: row i of each of the environments' tensors ``dst`` (``task_ids``, ``counts``, then the other
+    tensors of the state) takes row ``index[i]`` (int64 [N]; None: row i) of its saved tensor in ``src`` where
+    ``mask[i]`` (bool [N]; None: everywhere). ``env`` is a :func:`register` handle; all tensors are contiguous and on
+    its device, where the op waits for nothing and captures into CUDA graphs. An index outside ``src``: ValueError on
+    the CPU, and nothing changes; on a device its row stays as it is and ``check_errors`` reports it."""
+    e, info = _env_info(env)
+    dev, S = info[0], info[3]
+    if len(dst) < 2 or len(dst) != len(src):
+        raise ValueError("mymyr: restore takes task_ids, counts and the other tensors of the state, and a saved tensor "
+                         "for each")
+    n, m = dst[0].shape[0], src[0].shape[0]
+    to = [_ptr(dst[0], "task_ids", torch.int32, (n,), dev), _ptr(dst[1], "counts", torch.int32, (n, S), dev)]
+    to += [_ptr(t, "dst", t.dtype, (n, *t.shape[1:]), dev) for t in dst[2:]]
+    of = [_ptr(t, "src", like.dtype, (m, *like.shape[1:]), dev) for t, like in zip(src, dst)]
+    row_bytes = [math.prod(t.shape[1:]) * t.element_size() for t in dst]
+    e._restore_ptrs(n, m, to, of, row_bytes, _ptr(index, "index", torch.int64, (n,), dev),
+                    _ptr(mask, "mask", torch.bool, (n,), dev), to[0], to[1], _stream(dev))
+
+
+@restore.register_fake
+def _(env, dst, src, index, mask):
     return None
 
 

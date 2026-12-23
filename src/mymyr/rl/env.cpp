@@ -12,8 +12,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <cstring>
 #include <limits>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -151,6 +153,51 @@ void check_records(const EnvConfig& config, const EnvBatch& b, const StepOutputs
         throw std::invalid_argument("mymyr: env: the steps have no costs (EnvConfig::costs)");
     if (out.final_cost && !b.episode_cost)
         throw std::invalid_argument("mymyr: env: final_cost needs the episodes' running costs (episode_cost)");
+}
+
+void check_restore(std::span<const RestoreColumn> columns, u64 rows, u64 source_rows, bool indexed)
+{
+    if (rows && !indexed && source_rows != rows)
+        throw std::invalid_argument("mymyr: env: restoring " + std::to_string(rows) + " environments from " +
+                                    std::to_string(source_rows) + " rows needs an index");
+    if (rows && !source_rows)
+        throw std::invalid_argument("mymyr: env: restoring " + std::to_string(rows) + " environments from no rows");
+    for (const RestoreColumn& c : columns)
+    {
+        if (!c.bytes || !rows)
+            continue;
+        if (!c.dst || !c.src)
+            throw std::invalid_argument("mymyr: env: a restored array is missing");
+        const auto dst = reinterpret_cast<std::uintptr_t>(c.dst), src = reinterpret_cast<std::uintptr_t>(c.src);
+        if (dst < src + source_rows * c.bytes && src < dst + rows * c.bytes)
+            throw std::invalid_argument("mymyr: env: the rows to restore from are the environments' own arrays");
+    }
+}
+
+void restore_rows(std::span<const RestoreColumn> columns, u64 rows, u64 source_rows, const i64* index, const u8* mask)
+{
+    check_restore(columns, rows, source_rows, index != nullptr);
+    if (index)
+        for (u64 i = 0; i < rows; ++i)
+            if ((!mask || mask[i]) && (index[i] < 0 || static_cast<u64>(index[i]) >= source_rows))
+                throw std::invalid_argument("mymyr: env: restore: index " + std::to_string(index[i]) + " of row " +
+                                            std::to_string(i) + " is outside the " + std::to_string(source_rows) +
+                                            " rows to restore from");
+    for (const RestoreColumn& c : columns)
+    {
+        if (!c.bytes || !rows)
+            continue;
+        auto* dst = static_cast<u8*>(c.dst);
+        const auto* src = static_cast<const u8*>(c.src);
+        if (!index && !mask)
+        {
+            std::memcpy(dst, src, rows * c.bytes);
+            continue;
+        }
+        for (u64 i = 0; i < rows; ++i)
+            if (!mask || mask[i])
+                std::memcpy(dst + i * c.bytes, src + (index ? static_cast<u64>(index[i]) : i) * c.bytes, c.bytes);
+    }
 }
 
 HostEnv::HostEnv(TaskSuitePtr suite, const EnvConfig& config) : m_suite(std::move(suite)), m_config(config)

@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from mymyr.encoding import RelationView as RelationView
     from mymyr.rl import ActionRows as ActionRows
     from mymyr.rl import DeviceGoalTemplates as DeviceGoalTemplates
+    from mymyr.rl import EnvSnapshot as EnvSnapshot
     from mymyr.rl import InstanceSampler as InstanceSampler
 
 __all__ = ["Evaluator", "SupportsCudaStream", "SupportsDLPack", "SupportsHorizonView", "DeviceActionRows",

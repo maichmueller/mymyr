@@ -20,9 +20,11 @@
 
 #include <algorithm>
 #include <cstring>
+#include <initializer_list>
 #include <memory>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 using namespace mymyr;
@@ -738,11 +740,42 @@ TEST(DeviceEnvVisited, FinishInsertsEqualHost)
                 }
 }
 
-// Resets, steps and clear_visited captured into a CUDA graph: every replay equals the same calls made eagerly on a
-// second batch.
+// Resets, steps, clear_visited and restored rows captured into a CUDA graph: every replay equals the same calls made
+// eagerly on a second batch.
 namespace
 {
-/// A captured reset, steps (with autoresets) and clear_visited replay as the same eager calls, with tables of H words.
+/// Copies of a batch's state in device memory.
+struct DeviceSaved
+{
+    std::vector<rl::RestoreColumn> own;  // the batch's arrays
+    std::vector<cuda::DeviceBuffer> copies;
+
+    DeviceSaved(const cuda::ContextPtr& ctx, const DeviceBatch& d, const DeviceVisited& v)
+    {
+        for (const auto& [buffer, bytes] : std::initializer_list<std::pair<const cuda::DeviceBuffer*, u64>>{
+                 {&d.states, d.W * 8}, {&d.draws, 8}, {&d.steps, 4}, {&d.count, 4}, {&d.counts, d.S * 4},
+                 {&d.views, d.V * 8}, {&d.at_goal, 1}, {&d.episode_return, 4}, {&d.episode_over, 1},
+                 {&v.table, v.H * 8}, {&v.count, 4}, {&v.status, 4}})
+        {
+            own.push_back({buffer->data(), nullptr, bytes});
+            copies.emplace_back(ctx, std::max<u64>(d.N * bytes, 1), d.s);
+        }
+    }
+    /// The columns of a restore into the batch (`save`: of the batch into the copies).
+    [[nodiscard]] std::vector<rl::RestoreColumn> columns(bool save) const
+    {
+        std::vector<rl::RestoreColumn> out = own;
+        for (usize k = 0; k < out.size(); ++k)
+        {
+            out[k].dst = save ? copies[k].data() : own[k].dst;
+            out[k].src = save ? own[k].dst : copies[k].data();
+        }
+        return out;
+    }
+};
+
+/// A captured reset, steps (with autoresets), clear_visited, copies and restored rows replay as the same eager calls,
+/// with tables of H words.
 void expect_captured_tables_equal_eager(u32 H)
 {
     const auto task = load("blocks__probBLOCKS-8-0", true);
@@ -760,6 +793,24 @@ void expect_captured_tables_equal_eager(u32 H)
         mask[i] = i % 5 == 1;
     to_device(a.mask, mask, a.s);
     to_device(g.mask, mask, g.s);
+    std::vector<i64> index(N);
+    for (u64 i = 0; i < N; ++i)
+        index[i] = static_cast<i64>(hash::mix64(i) % N);
+    to_device(a.action, index, a.s);  // no step below is given actions
+    to_device(g.action, index, g.s);
+    const DeviceSaved as(ctx, a, av), gs(ctx, g, gv);
+    const auto branch = [N](cuda::DeviceEnv& env, DeviceBatch& d, const DeviceSaved& saved)
+    {
+        const u8* chosen = static_cast<const u8*>(d.mask.data());
+        const i64* rows = static_cast<const i64*>(d.action.data());
+        env.restore(saved.columns(true), N, N, nullptr, nullptr, nullptr, d.b.counts);
+        env.step(d.b, d.out);
+        env.step(d.b, d.out);
+        env.restore(saved.columns(false), N, N, rows, nullptr, nullptr, d.b.counts);
+        env.step(d.b, d.out);
+        env.restore(saved.columns(false), N, N, rows, chosen, nullptr, d.b.counts);
+        env.step(d.b, d.out);
+    };
     eager.reset(a.b);
     graph.reset(g.b);
     graph.reserve(N);  // the steps' scratch, sized before the capture
@@ -773,6 +824,7 @@ void expect_captured_tables_equal_eager(u32 H)
         graph.step(g.b, g.out);
     graph.clear_visited(g.b, static_cast<const u8*>(g.mask.data()));
     graph.step(g.b, g.out);
+    branch(graph, g, gs);
     cuda::check(cudaStreamEndCapture(capture, &cg), "end capture");
     cudaGraphExec_t exec = nullptr;
     cuda::check(cudaGraphInstantiate(&exec, cg, 0), "instantiate");
@@ -783,6 +835,7 @@ void expect_captured_tables_equal_eager(u32 H)
             eager.step(a.b, a.out);
         eager.clear_visited(a.b, static_cast<const u8*>(a.mask.data()));
         eager.step(a.b, a.out);
+        branch(eager, a, as);
         cuda::check(cudaGraphLaunch(exec, capture), "launch");
         cuda::check(cudaStreamSynchronize(capture), "sync");
         ASSERT_TRUE(g.snapshot() == a.snapshot()) << "replay " << replay;
@@ -801,6 +854,88 @@ TEST(DeviceEnvVisited, CaptureReplaysEqualEagerCalls)
     SKIP_WITHOUT_GPU();
     expect_captured_tables_equal_eager(32);
     expect_captured_tables_equal_eager(cuda::envk::k_wide_visited);  // the restarts' own kernel
+}
+
+// The rows of columns of every width, alignment and number, against rl::restore_rows; an index outside the source
+// leaves its row alone and is reported.
+TEST(DeviceEnvRestore, RowsEqualHost)
+{
+    SKIP_WITHOUT_GPU();
+    auto ctx = context();
+    cuda::DeviceEnv env(ctx, rl::TaskTable::single(load("gripper__prob05", true)), config(1, true));
+    const cudaStream_t s = env.stream();
+    const u64 widths[] = {1, 4, 8, 12, 16, 3, 40, 0};
+    for (const auto& [rows, sources] : {std::pair<u64, u64>{1000, 1000}, {1000, 7}, {5, 300}, {1, 1}, {0, 4}, {0, 0}})
+        for (const u32 repeats : {1u, 30u})  // 90 narrow columns: more than one launch takes
+            for (const bool indexed : {true, false})
+                for (const bool masked : {true, false})
+                {
+                    if (!indexed && rows != sources)
+                        continue;
+                    SCOPED_TRACE(std::to_string(rows) + " of " + std::to_string(sources) + " rows, " +
+                                 std::to_string(repeats) + (indexed ? " indexed" : "") + (masked ? " masked" : ""));
+                    std::vector<rl::RestoreColumn> host, device;
+                    std::vector<std::vector<u8>> dst, src;
+                    std::vector<cuda::DeviceBuffer> ddst, dsrc;
+                    dst.reserve(8 * repeats);
+                    src.reserve(8 * repeats);
+                    for (u32 k = 0; k < 8 * repeats; ++k)
+                    {
+                        const u64 bytes = widths[k % 8], pad = bytes % 8 == 4 ? 4 : bytes % 4 ? 1 : 0;
+                        const auto noise = [k](u64 n, u64 salt)
+                        {
+                            std::vector<u8> v(n);
+                            for (u64 i = 0; i < n; ++i)
+                                v[i] = static_cast<u8>(hash::mix64(i ^ (u64{k} << 32) ^ salt));
+                            return v;
+                        };
+                        dst.push_back(noise(rows * bytes + pad, 0));
+                        src.push_back(noise(sources * bytes + pad, u64{1} << 60));
+                        for (auto [host_side, out] : {std::pair{&dst, &ddst}, {&src, &dsrc}})
+                        {
+                            out->emplace_back(ctx, std::max<u64>(host_side->back().size(), 1), s);
+                            to_device(out->back(), host_side->back(), s);
+                        }
+                        host.push_back({dst.back().data() + pad, src.back().data() + pad, bytes});
+                        device.push_back({static_cast<u8*>(ddst.back().data()) + pad,
+                                          static_cast<const u8*>(dsrc.back().data()) + pad, bytes});
+                    }
+                    std::vector<i64> index(rows);
+                    std::vector<u8> mask(rows);
+                    for (u64 i = 0; i < rows; ++i)
+                    {
+                        index[i] = static_cast<i64>(hash::mix64(i) % std::max<u64>(sources, 1));
+                        mask[i] = hash::mix64(~i) % 3 != 0;
+                    }
+                    bool outside = false;
+                    std::vector<u8> chosen = masked ? mask : std::vector<u8>(rows, 1);
+                    if (indexed)
+                        for (const auto& [row, value] : {std::pair<u64, i64>{rows / 3, static_cast<i64>(sources)},
+                                                         {rows / 2, -1}, {rows / 7, i64{1} << 40}})
+                            if (row < rows)
+                            {
+                                index[row] = value;
+                                outside |= chosen[row] != 0;
+                                chosen[row] = 0;  // what the host refuses as a whole
+                            }
+                    cuda::DeviceBuffer di(ctx, std::max<u64>(rows, 1) * 8, s), dm(ctx, std::max<u64>(rows, 1), s);
+                    to_device(di, index, s);
+                    to_device(dm, mask, s);
+                    rl::restore_rows(host, rows, sources, indexed ? index.data() : nullptr, chosen.data());
+                    env.restore(device, rows, sources, indexed ? static_cast<const i64*>(di.data()) : nullptr,
+                                masked ? static_cast<const u8*>(dm.data()) : nullptr, nullptr, nullptr);
+                    for (usize k = 0; k < dst.size(); ++k)
+                        ASSERT_EQ(to_host<u8>(ddst[k], dst[k].size(), s), dst[k]) << "column " << k;
+                    if (outside)
+                    {
+                        EXPECT_THROW(env.check_errors(), std::invalid_argument);
+                    }
+                    EXPECT_NO_THROW(env.check_errors());
+                }
+    const u8 none = 0;
+    const std::vector<rl::RestoreColumn> column{{nullptr, &none, 1}};
+    EXPECT_THROW(env.restore(column, 2, 2, nullptr, nullptr, nullptr, nullptr), std::invalid_argument);
+    EXPECT_THROW(env.restore({}, 2, 3, nullptr, nullptr, nullptr, nullptr), std::invalid_argument);
 }
 
 TEST(DeviceEnvGoals, DirectInstanceWritesValidateMasks)

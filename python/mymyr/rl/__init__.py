@@ -116,7 +116,9 @@ retained.
 Environments: :mod:`mymyr.rl.torch` (needs torch) has batched planning environments on the CPU or a CUDA device
 (``BatchedEnv``, the TorchRL ``PlanningEnv``), torch custom ops for the step and the expansion, and the counter-based
 RNG of the random policy; :mod:`mymyr.rl.jax` the functional JAX environment; :class:`CpuEnvPool` EnvPool-style
-asynchronous environments on the CPU (send / recv from any number of Python threads).
+asynchronous environments on the CPU (send / recv from any number of Python threads). They continue from saved states:
+``snapshot`` and ``restore`` branch and go back within a program (:class:`EnvSnapshot` for the pool), ``state_dict`` and
+``load_state_dict`` make checkpoints.
 
 RL helpers: :func:`prefix_masks` / :func:`schema_masks` (factored action masks from an expansion's labels),
 :func:`novelty_update` (width-1 novelty rewards over per-environment atom tables) and :func:`her_relabel` (hindsight
@@ -189,6 +191,7 @@ from mymyr.rl._ops import HerBatch, her_relabel, novelty_update, prefix_masks, s
 from mymyr.rl._ops import host_array as _host_array
 from mymyr.rl._ops import require_memory as _require_memory
 from mymyr.rl._sampling import InstanceSampler
+from mymyr.rl._state import EnvSnapshot
 from mymyr.rl._segments import (
     PaddedSegments,
     gae,
@@ -216,6 +219,7 @@ __all__ = [
     "Trace",
     "TransitionRecorder",
     "bytes_per_env",
+    "EnvSnapshot",
     "EpisodeStats",
     "EpisodeTotals",
     "Expansion",

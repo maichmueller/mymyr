@@ -11,6 +11,7 @@ from torchrl.envs import EnvBase
 
 from mymyr._waits import host_wait, to_device, wait_scope
 
+from . import _state
 from ._batched import BatchedEnv
 
 __all__ = ["PlanningEnv"]
@@ -55,6 +56,12 @@ class PlanningEnv(EnvBase):
 
     A TaskSuite, a TaskTable and a Task pickle, so ``ParallelEnv`` and collectors can build PlanningEnvs in
     subprocesses. Over a suite, ``task_id`` is global (``mymyr.rl.task_domains`` gives the rows' domains).
+
+    Saving: ``state_dict()`` and ``load_state_dict()`` of the module hold the environments' state
+    (``BatchedEnv.state_dict``), also as a part of another module. A ``TransformedEnv`` saves its transforms only: save
+    ``env.base_env.state_dict()`` beside it. ``batched.snapshot()`` and ``batched.restore()`` branch. After either,
+    :meth:`observe` gives the TensorDict that a rollout goes on from:
+    ``env.rollout(100, auto_reset=False, tensordict=env.observe())``.
 
     CUDA graphs: on a device environment whose steps can be captured (``batched.capturable``: the fast path), a step
     replays a CUDA graph of the environment step and the observation (captured at the first step, which waits for the
@@ -205,12 +212,25 @@ class PlanningEnv(EnvBase):
         for last in (self._outcome, self._cost):
             if last is not None:
                 last.zero_() if rows is None else last.masked_fill_(rows, 0)
+        return self._present(torch.zeros_like(env.episode_over))  # the flags of the other rows are the caller's
+
+    def observe(self) -> TensorDictBase:
+        """The observation of the environments' present states and their ``done``, ``terminated`` and ``truncated``, as
+        a reset returns them, but without a reset: after ``load_state_dict()``, or a ``restore`` or a write of
+        ``batched``. ``truncated``: the episode is over in a state that is not terminal. What a step reports
+        (``outcome``, ``cost``) is that of the last one."""
+        return self._present(self._env.episode_over)
+
+    def _present(self, over: torch.Tensor) -> TensorDictBase:
+        """:meth:`observe` with ``truncated`` where ``over`` in a state that is not terminal."""
+        env = self._env
         terminated = env.at_goal.clone()
         if env.core.dead_end == "no_successors" and env.core.dead_end_terminal:
             terminated = terminated | (env.count == 0)
+        truncated = over & ~terminated
         out = self._observation()
-        out.update(done=terminated.unsqueeze(-1), terminated=terminated.unsqueeze(-1).clone(),
-                   truncated=torch.zeros((env.num_envs, 1), dtype=torch.bool, device=env.device))
+        out.update(done=(terminated | truncated).unsqueeze(-1), terminated=terminated.unsqueeze(-1),
+                   truncated=truncated.unsqueeze(-1))
         return TensorDict(out, batch_size=self.batch_size, device=self.device)
 
     def _step(self, tensordict: TensorDictBase) -> TensorDictBase:
@@ -229,6 +249,19 @@ class PlanningEnv(EnvBase):
     def _set_seed(self, seed: Optional[int]) -> None:
         s = 0 if seed is None else int(seed)
         self._env.set_seed(s)
+
+    def _last(self) -> dict[str, torch.Tensor]:
+        """The environment's own tensors by name: what the observations hold of the last step."""
+        return {"outcome": self._outcome} | ({} if self._cost is None else {"cost": self._cost})
+
+    def get_extra_state(self) -> dict[str, Any]:
+        """The environments' part of ``state_dict()``: ``batched.state_dict()`` with the outcome and cost of the last
+        step."""
+        return _state.state_dict(self._env, **self._last())
+
+    def set_extra_state(self, state: Any) -> None:
+        """Loads :meth:`get_extra_state` (``load_state_dict()`` calls it), as ``batched.load_state_dict``."""
+        _state.load_state_dict(self._env, state, "PlanningEnv.load_state_dict", **self._last())
 
     def rand_action(self, tensordict: Optional[TensorDictBase] = None) -> TensorDictBase:
         """A uniform successor index of each environment's current state (0 where there is none), from the counter-based

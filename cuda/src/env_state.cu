@@ -1,5 +1,6 @@
-// The device kernels of the distribution that an environment draws its instances from
-// (include/mymyr/cuda/env_kernels.hpp): the table of weights, rl::instance_thresholds (rl/sampling.hpp) bit for bit.
+// The device kernels over an environment's state (include/mymyr/cuda/env_kernels.hpp): the distribution that it draws
+// its instances from (the table of weights, rl::instance_thresholds of rl/sampling.hpp bit for bit) and the rows that
+// continue from saved ones (rl::restore_rows).
 
 #include "mymyr/cuda/env_kernels.hpp"
 #include "mymyr/rl/sampling.hpp"
@@ -104,7 +105,102 @@ u64 scan_bytes(u32 n)
           "cub::DeviceScan::InclusiveSum (instance weights)");
     return std::max<u64>(bytes, 1);
 }
+
+/// The columns of a launch_restore_narrow, by value.
+struct NarrowColumns
+{
+    rl::RestoreColumn at[k_restore_columns];
+};
+
+/// The row that row i continues from, -1: it stays as it is.
+__device__ __forceinline__ i64 source_row(const Restore& p, u64 i)
+{
+    if (p.mask && !p.mask[i])
+        return -1;
+    const i64 r = p.index ? p.index[i] : static_cast<i64>(i);
+    return static_cast<u64>(r) < p.source_rows ? r : -1;
+}
+
+template<class T>
+__device__ __forceinline__ void copy_entry(const rl::RestoreColumn& c, u64 dst, u64 src)
+{
+    static_cast<T*>(c.dst)[dst] = static_cast<const T*>(c.src)[src];
+}
+
+__global__ void k_restore_narrow(NarrowColumns columns, u32 n, Restore p)
+{
+    for (u64 i = u64{blockIdx.x} * blockDim.x + threadIdx.x; i < p.rows; i += u64{gridDim.x} * blockDim.x)
+    {
+        const i64 r = source_row(p, i);
+        if (r < 0)
+        {
+            if (!p.mask || p.mask[i])
+                atomicOr(p.error, 64u);
+            continue;
+        }
+        for (u32 k = 0; k < n; ++k)
+        {
+            const rl::RestoreColumn& c = columns.at[k];
+            if (c.bytes == 8)
+                copy_entry<u64>(c, i, static_cast<u64>(r));
+            else if (c.bytes == 4)
+                copy_entry<u32>(c, i, static_cast<u64>(r));
+            else
+                copy_entry<u8>(c, i, static_cast<u64>(r));
+        }
+    }
+}
+
+/// One entry of `units` Ts per row, a thread per T.
+template<class T>
+__global__ void k_restore_wide(T* dst, const T* src, u64 units, Restore p)
+{
+    const u64 total = p.rows * units;
+    for (u64 at = u64{blockIdx.x} * blockDim.x + threadIdx.x; at < total; at += u64{gridDim.x} * blockDim.x)
+    {
+        const u64 i = at / units;
+        const i64 r = source_row(p, i);
+        if (r >= 0)
+            dst[at] = src[static_cast<u64>(r) * units + (at - i * units)];
+    }
+}
+
+template<class T>
+cudaError_t launch_wide(const rl::RestoreColumn& c, const Restore& p, cudaStream_t s)
+{
+    const u64 units = c.bytes / sizeof(T);
+    k_restore_wide<T><<<grid_for(p.rows * units), k_block, 0, s>>>(static_cast<T*>(c.dst), static_cast<const T*>(c.src),
+                                                                   units, p);
+    return cudaGetLastError();
+}
 }  // namespace
+
+cudaError_t launch_restore_narrow(const rl::RestoreColumn* columns, u32 n, const Restore& p, cudaStream_t s)
+{
+    if (p.rows == 0)
+        return cudaSuccess;
+    if (n > k_restore_columns || !p.error)
+        return cudaErrorInvalidValue;
+    NarrowColumns c{};
+    for (u32 k = 0; k < n; ++k)
+    {
+        if (columns[k].bytes != 1 && columns[k].bytes != 4 && columns[k].bytes != 8)
+            return cudaErrorInvalidValue;
+        c.at[k] = columns[k];
+    }
+    k_restore_narrow<<<grid_for(p.rows), k_block, 0, s>>>(c, n, p);
+    return cudaGetLastError();
+}
+
+cudaError_t launch_restore_wide(const rl::RestoreColumn& c, const Restore& p, cudaStream_t s)
+{
+    if (p.rows == 0 || c.bytes == 0)
+        return cudaSuccess;
+    const u64 alignment = reinterpret_cast<u64>(c.dst) | reinterpret_cast<u64>(c.src) | c.bytes;
+    if (alignment % sizeof(u64) == 0)
+        return launch_wide<u64>(c, p, s);
+    return alignment % sizeof(u32) == 0 ? launch_wide<u32>(c, p, s) : launch_wide<u8>(c, p, s);
+}
 
 u64 instance_thresholds_scratch(u32 n) { return n ? sums_end(n) + scan_bytes(n) : 0; }
 

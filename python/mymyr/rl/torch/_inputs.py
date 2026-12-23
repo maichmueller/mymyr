@@ -25,6 +25,9 @@ __all__ = ["TorchInputs", "map_arrays"]
 
 # the most recorders an environment's step serves
 _MAX_RINGS = 4
+# the buffers of a ring in the order in which an environment registers them
+_RING_COLUMNS = ("count", "head", "executed", "final_count", "final_head", "clock", "age", "timestamp", "words",
+                 "schema", "binding", "added", "removed")
 
 
 def _rows_where(mask: Tensor, new: Tensor, old: Tensor) -> None:
@@ -60,10 +63,8 @@ class _Ring:
         self.removed = masks() if recorder.effects else None
 
     def columns(self) -> list[Optional[Tensor]]:
-        """count, head, executed, final_count, final_head, clock, age, timestamp, words, schema, binding, added and
-        removed (the environment's registration order)."""
-        return [self.count, self.head, self.executed, self.final_count, self.final_head, self.clock, self.age,
-                self.timestamp, self.words, self.schema, self.binding, self.added, self.removed]
+        """The :data:`_RING_COLUMNS` (None: not kept)."""
+        return [getattr(self, name) for name in _RING_COLUMNS]
 
     def clear(self, mask: Optional[Tensor]) -> None:
         for t in (self.count, self.head, self.executed):
@@ -112,10 +113,12 @@ class TorchInputs:
         for a in attachments:
             if isinstance(a.provider, ExternalInput):
                 check_external(a, n, lambda t: isinstance(t, Tensor) and t.device == device)
-        columns = [self.task, self.stage, self.pre_steps, self.previous, self.final_previous]
-        for ring in self.rings.values():
+        names = ["task", "stage", "pre_steps", "previous", "final_previous"]
+        columns = [getattr(self, name) for name in names]
+        for name, ring in self.rings.items():
+            names += [f"{name}.{column}" for column in _RING_COLUMNS]
             columns += ring.columns()
-        self._tensors = [t for t in columns if t is not None]
+        self._columns = {f"inputs.{name}": t for name, t in zip(names, columns) if t is not None}
         self.env = env
         _ops.set_inputs(env, n, words, row_words, label_width, autoreset,
                         [ring.recorder.capacity for ring in self.rings.values()], columns)
@@ -130,7 +133,11 @@ class TorchInputs:
 
     def tensors(self) -> list[Tensor]:
         """The tensors the updates write in place (``inputs`` of ``mymyr::step``)."""
-        return list(self._tensors)
+        return list(self._columns.values())
+
+    def columns(self) -> dict[str, Tensor]:
+        """:meth:`tensors` by column name, as in a saved state."""
+        return dict(self._columns)
 
     def close(self) -> None:
         """Unregisters the providers from the environment."""

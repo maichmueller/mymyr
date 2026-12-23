@@ -1,5 +1,6 @@
 """Env: one planning environment as a gymnasium.Env."""
 
+from collections.abc import Mapping
 from typing import Any, Optional
 
 import gymnasium
@@ -22,8 +23,10 @@ from ._core import (
     check_seed,
     env_config,
     ground_index,
+    load_state,
     make_observer,
     render_text,
+    save_state,
 )
 
 __all__ = ["Env"]
@@ -276,6 +279,24 @@ class Env(gymnasium.Env):
         info["invalid"] = invalid
         return self._observe(), reward, terminated, truncated, info
 
+    def state_dict(self) -> dict[str, Any]:
+        """The state to save: a dict of NumPy arrays and plain values (nested), which pickles, with the environment's
+        state, the seed and counter of its instance draws, the instance weights and the ``graph_inputs`` providers. Not
+        in it: the arrays of external inputs, the random generators ``np_random`` and of the action space, and the
+        options of the constructor. Raises RuntimeError before the first reset."""
+        self._require_reset("state_dict()")
+        return save_state(self._open_pool(), self._draws, self._inputs, {}, cost=self._cost if self._costs else None)
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> tuple[Any, dict]:
+        """Continues from the :meth:`state_dict` of an environment over the same problems, also before the first reset,
+        and returns the current (observation, info), as reset does. ``env_id`` and the options of the constructor are
+        no state. ValueError, and nothing changes, for a state of another environment."""
+        cost, = load_state("Env.load_state_dict", state, self._open_pool(), self._draws, self._inputs, {}, ("cost",),
+                           self._capture)
+        if self._costs:
+            self._cost = float(cost)
+        return self._observe(), self._info()
+
     def render(self) -> Optional[str]:
         """The state's atoms and the goal as text under ``render_mode="ansi"``, else None."""
         if self.render_mode != "ansi":
@@ -295,9 +316,9 @@ class Env(gymnasium.Env):
             raise RuntimeError("mymyr: the environment is closed")
         return self._pool
 
-    def _require_reset(self) -> None:
+    def _require_reset(self, call: str = "step()") -> None:
         if self._rows is None:
-            raise RuntimeError("mymyr: call reset() before step()")
+            raise RuntimeError(f"mymyr: call reset() before {call}")
 
     def _capture(self, batch: Any) -> None:
         if self._inputs is not None:

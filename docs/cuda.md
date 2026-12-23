@@ -439,8 +439,9 @@ mymyr's worker that frees the memory of captured graphs waits on its own thread,
   `as_dict("numpy")`, exact encodings and the exact expansions of their actions, `encoding.object_entities` and
   `encoding.action_entities`, `rl.decode` of device rows, `rl.jax.as_words`, a JAX array on a GPU given to a host
   operation or to a JAX call whose other arrays are in host memory, arrays on a GPU given to an environment on the CPU;
-- host values given to a call on a torch device: `task_ids`, masks, actions, goals and instance weights of a
-  `BatchedEnv` or a `PlanningEnv` as lists, NumPy arrays or CPU tensors, `Rollout.observed(rows)` and
+- host values given to a call on a torch device: `task_ids`, masks, actions, goals, instance weights and the `index` of
+  a `restore` of a `BatchedEnv` or a `PlanningEnv` as lists, NumPy arrays or CPU tensors, the CPU tensors of a state
+  that `load_state_dict` loads (which waits on the general path in any case), `Rollout.observed(rows)` and
   `StateRows.take(indices)` of a list, a seed array for `InstanceSampler.sample`. torch waits for the device when it
   copies them; give device tensors to a call that must not wait. A Python integer (a seed, a count) is no copy;
 - `BatchedEnv.capture` and the first step of a `PlanningEnv`: a CUDA graph capture of torch begins with an idle device.

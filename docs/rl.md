@@ -498,6 +498,82 @@ of `td["next"]`: `stats.update({"outcome": td["next", "outcome"], "final_task_id
 - An episode of an instance outside the table (an `EpisodeStats` with the wrong number of instances) raises ValueError in
   NumPy and in eager calls of torch on the CPU. Elsewhere it is not counted and sets bit 0 of `status`, until `reset()`.
 
+## Saving, restoring and branching
+
+`snapshot()` copies the state of environments and `restore(snapshot)` continues from it: the rows, instances, step and
+draw counters, goal masks, visited tables, episode sums and the input providers' arrays. The steps that follow are those
+that followed the snapshot, bit for bit. `mymyr.rl.torch.BatchedEnv` keeps an `EnvSnapshot` of tensors on its device and
+`CpuEnvPool` one of NumPy arrays; both have the columns by name.
+
+`index` says which row of the snapshot each environment continues from, so a snapshot of N environments starts K
+continuations of each of them in an environment with N * K rows, and `mask` which environments take part:
+
+```python needs-torch
+import mymyr
+import torch
+from mymyr import rl
+from mymyr.rl.torch import BatchedEnv
+
+N, K = 8, 4
+problems = rl.TaskTable.from_pddl("tests/data/pddl/gripper/domain.pddl", ["tests/data/pddl/gripper/p01.pddl"])
+env = BatchedEnv(problems, N, seed=0, max_steps=50)
+wide = BatchedEnv(problems, N * K, seed=0, max_steps=50)  # the same options, any number of environments
+for _ in range(5):
+    env.step()
+saved = env.snapshot()
+wide.restore(saved, index=torch.arange(N).repeat_interleave(K))
+ahead = wide.rollout(10)
+best = ahead.reward.sum(0).reshape(N, K).argmax(1)            # the best of the K continuations of each environment
+env.restore(wide.snapshot(), index=torch.arange(N) * K + best)  # goes on from its end
+env.restore(saved, mask=env.at_goal)                          # the solved ones go back
+```
+
+- **Random numbers.** An environment keeps its seed and its id, so rows that continue from one source draw different
+  random actions and instances. The draw counters are part of the state: a rollout from the same snapshot is the same
+  again. With `restore(snapshot, rng=False)` the environments keep their own counters, and repeated rollouts from one
+  snapshot differ.
+- **What a snapshot fits.** Environments over the same tasks with the same options that decide about the state: goals,
+  visited tables, autoreset, costs, input providers, and on a device the same path. The `ValueError` names the first
+  difference. Rewards, `max_steps` and the dead-end options may differ.
+- **Where an index is outside the snapshot**, the host raises `ValueError` and changes nothing. On a CUDA device that
+  environment stays as it is and `check_errors()` reports it.
+- **On a CUDA device** `snapshot` and `restore` wait for nothing with tensors on the device. Both may be part of a
+  captured graph, where `snapshot(out)` writes into the tensors of an earlier snapshot, and of a compiled function. A
+  policy of [`capture`](#rollouts-with-a-policy) that looks ahead in a second environment begins with its `restore`,
+  because only its own environment is put back after the capture.
+- **States written by hand** need `refresh()` before a snapshot, which copies the successor counts and the cache as they
+  are.
+- `CpuEnvPool.restore(snapshot, env_ids, index=...)` selects environments by their ids, as its other calls do, and
+  returns their observations. The environments must be idle. The providers of a pool are an object of their own,
+  `rl.HostInputs`, with the same two methods.
+
+To save a run, `state_dict()` gives a dict of tensors (of a pool: NumPy arrays) and plain values that `torch.save` and
+`torch.load(..., weights_only=True)` take. `load_state_dict(state)` continues it in environments over the same tasks, in
+another process, on another device or another path: the parts that follow from the others (successor counts, goal flags,
+the device's cache) are left out and computed again.
+
+```python needs-torch
+from io import BytesIO
+
+file = BytesIO()
+torch.save(env.state_dict(), file)
+file.seek(0)
+resumed = BatchedEnv(problems, N, seed=123, max_steps=50)
+resumed.load_state_dict(torch.load(file, weights_only=True))
+assert torch.equal(resumed.rollout(20).reward, env.rollout(20).reward)
+```
+
+- The seed and the instance weights are in a state dict (not in a snapshot); `first_env`, the options of the constructor
+  and the arrays of external inputs are not. Build the environments with the ones you want, and as many of them.
+- A pool and a `BatchedEnv` load each other's state dicts.
+- `PlanningEnv` saves as the `torch.nn.Module` that it is, also as a part of another module. TorchRL's `TransformedEnv`
+  saves its transforms only: save `env.base_env.state_dict()` beside them. `env.observe()` returns the TensorDict of the
+  present states, with which a rollout goes on after loading or after a `restore` of `env.batched`:
+  `env.rollout(steps, auto_reset=False, tensordict=env.observe())`.
+- The [Gymnasium environments](#gymnasium) have `state_dict()` and `load_state_dict(state)`, which returns the current
+  observations and infos. The state holds what the next calls depend on: the seeds, the fixed and the next instances and
+  the pending resets of the autoreset mode `"next_step"`.
+
 ## Revisit avoidance
 
 `CpuEnvPool(..., track_visited=H)` and torch `BatchedEnv(..., track_visited=H)`, on the CPU or a CUDA device, keep one
@@ -1245,6 +1321,10 @@ in `info["final_obs"]` and `info["final_info"]`. In `"disabled"`, finished envir
 environment's next autoreset, in whichever step it comes (-1 keeps an environment's draw), and
 `reset(options={"task_ids": ids})` chooses the instances of a reset.
 
+`state_dict()` saves an environment or a vector of them in the middle of its episodes, and `load_state_dict(state)`
+continues it in another one, before or after its first reset
+([Saving, restoring and branching](#saving-restoring-and-branching)).
+
 ### Registration
 
 Importing `mymyr.rl.gym` registers `mymyr/PDDL-v0`: `gymnasium.make("mymyr/PDDL-v0", domain=..., problems=...,
@@ -1340,8 +1420,9 @@ assert torch.equal(rollout.reward.cpu(), torch.stack([s.reward for s in cpu_step
 assert torch.equal(env.states.cpu(), cpu.states) and torch.equal(env.visited.cpu(), cpu.visited)
 ```
 
-On the fast path `step`, `rollout`, `reset`, `refresh`, `clear_visited`, `random_actions`, `is_goal`, the updates of
-`EpisodeStats` and the observations with `obs_capacities` enqueue their work and return without waiting for the device.
+On the fast path `step`, `rollout`, `reset`, `refresh`, `clear_visited`, `snapshot`, `restore`, `state_dict`,
+`random_actions`, `is_goal`, the updates of `EpisodeStats` and the observations with `obs_capacities` enqueue their work
+and return without waiting for the device.
 `check_errors`, observations without capacities, and `step`, `rollout`, `refresh` and `is_goal` of the general path
 wait. So does a call that is given host values (`task_ids`, masks, actions or goals as lists, NumPy arrays or CPU
 tensors), because torch waits when it copies them, and `capture`, because a CUDA graph capture begins with an idle

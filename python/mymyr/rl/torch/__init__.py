@@ -13,9 +13,11 @@ of one):
 
 - :class:`BatchedEnv`: the same environments without TorchRL: state tensors on the device plus ``reset(mask,
   task_ids=...)``, ``step(action, next_task_ids=...)`` (``action=None``: the random policy of the counter-based RNG)
-  and ``refresh()``. The device step makes no host round trip.
+  and ``refresh()``. The device step makes no host round trip. ``snapshot()`` copies the state of the environments and
+  ``restore(snapshot, index=..., mask=...)`` continues them from any of its rows (:class:`EnvSnapshot`);
+  ``state_dict()`` and ``load_state_dict()`` save them, for any device.
 
-- torch custom ops (``torch.library``; :mod:`mymyr.rl.torch._ops`): ``reset / refresh / step /
+- torch custom ops (``torch.library``; :mod:`mymyr.rl.torch._ops`): ``reset / refresh / step / restore /
   random_actions`` on an environment handle, and ``expand`` (padded [N, K]) / ``expand_flat`` (CSR;
   ``capacity=None``: the row count is an unbacked symbolic size under ``torch.compile``; ``derived=True``
   includes the derived words of the successors) on a table or suite handle
@@ -93,11 +95,13 @@ from ._ops import (
     refresh_sync,
     register,
     reset,
+    restore,
     set_instance_weights,
     step,
     step_sync,
     unregister,
 )
+from ._state import EnvSnapshot
 
 __all__ = [
     "applicable_objects",
@@ -111,6 +115,7 @@ __all__ = [
     "BatchedEnv",
     "CapturedRollout",
     "Env",
+    "EnvSnapshot",
     "EpisodeStats",
     "Observation",
     "PlanningEnv",
@@ -127,6 +132,7 @@ __all__ = [
     "refresh_sync",
     "register",
     "reset",
+    "restore",
     "rng",
     "set_instance_weights",
     "step",

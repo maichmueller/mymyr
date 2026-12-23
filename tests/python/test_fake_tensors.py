@@ -165,6 +165,10 @@ CALLS = {
         encoders=[c.custom]).arrays(f(torch.arange(N))),
     "CpuEnvPool.step": lambda c, f: c.pool.step(f(torch.arange(N))),
     "CpuEnvPool.set_instance_weights": lambda c, f: rl.CpuEnvPool(c.table, 2).set_instance_weights(f(torch.ones(1))),
+    "CpuEnvPool.restore": lambda c, f: c.pool.restore(c.pool.snapshot(), index=f(torch.arange(N))),
+    "CpuEnvPool.restore env_ids": lambda c, f: c.pool.restore(c.pool.snapshot(), f(torch.arange(N))),
+    "CpuEnvPool.load_state_dict": lambda c, f: c.pool.load_state_dict(
+        c.pool.state_dict() | {"steps": f(torch.zeros(N, dtype=torch.int32))}),
     "Python heuristic": lambda c, f: search.astar(
         c.task, heuristic=SimpleNamespace(evaluate_batch=lambda batch: f(torch.zeros(len(batch))))),
 }

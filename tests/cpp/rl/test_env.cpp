@@ -908,3 +908,36 @@ TEST(HostEnv, ClearVisitedOnlyReadsSelectedRows)
     EXPECT_EQ(count[1], 1);
     EXPECT_EQ(visited, before);
 }
+
+TEST(HostEnv, RestoredRows)
+{
+    const std::vector<u8> small{1, 2, 3};
+    const std::vector<u32> wide{10, 11, 12, 20, 21, 22, 30, 31, 32};  // 3 rows of 12 bytes
+    const std::vector<i64> index{2, 0, 2, 7};
+    const std::vector<u8> mask{1, 1, 0, 0};
+    std::vector<u8> a(4, 9);
+    std::vector<u32> b(12, 99);
+    const std::vector<rl::RestoreColumn> columns{{a.data(), small.data(), 1}, {b.data(), wide.data(), 12},
+                                                 {nullptr, nullptr, 0}};
+    // an index outside the source raises before anything is copied, unless its row is not selected
+    EXPECT_THROW(rl::restore_rows(columns, 4, 3, index.data(), nullptr), std::invalid_argument);
+    const std::vector<i64> negative{0, -1, 0, 0};
+    EXPECT_THROW(rl::restore_rows(columns, 4, 3, negative.data(), nullptr), std::invalid_argument);
+    EXPECT_EQ(a, std::vector<u8>(4, 9));
+    rl::restore_rows(columns, 4, 3, index.data(), mask.data());
+    EXPECT_EQ(a, (std::vector<u8>{3, 1, 9, 9}));
+    EXPECT_EQ(b, (std::vector<u32>{30, 31, 32, 10, 11, 12, 99, 99, 99, 99, 99, 99}));
+    // without an index row by row
+    EXPECT_THROW(rl::restore_rows(columns, 4, 3, nullptr, mask.data()), std::invalid_argument);
+    rl::restore_rows(columns, 3, 3, nullptr, nullptr);
+    EXPECT_EQ(a, (std::vector<u8>{1, 2, 3, 9}));
+    EXPECT_TRUE(std::equal(wide.begin(), wide.end(), b.begin()));
+    // rows of nothing: into none only
+    rl::restore_rows(columns, 0, 0, index.data(), mask.data());
+    rl::restore_rows(columns, 0, 3, nullptr, nullptr);
+    EXPECT_THROW(rl::restore_rows(columns, 1, 0, index.data(), nullptr), std::invalid_argument);
+    // the source is not the arrays themselves, and none is missing
+    const std::vector<rl::RestoreColumn> own{{a.data(), a.data() + 1, 1}}, missing{{a.data(), nullptr, 1}};
+    EXPECT_THROW(rl::restore_rows(own, 3, 3, index.data(), mask.data()), std::invalid_argument);
+    EXPECT_THROW(rl::restore_rows(missing, 3, 3, nullptr, nullptr), std::invalid_argument);
+}

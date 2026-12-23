@@ -224,7 +224,8 @@ def op_cases(env, task, dev):
     h = rt.register(task)
     s = env.states.clone()
     a = torch.zeros(env.num_envs, dtype=torch.int64, device=dev)
-    m = torch.arange(env.num_envs, device=dev) % 2 == 0
+    rows = torch.arange(env.num_envs, device=dev)
+    m = rows % 2 == 0
     ids = env.task_ids if env.multi else None
     base = (
         env.handle, env.states, ids, env.steps, env.episode_return, env.episode_cost, env.episode_over, env.draws,
@@ -244,6 +245,10 @@ def op_cases(env, task, dev):
         (torch.ops.mymyr.step_sync.default, base + (a, None, 0, True, [])),
         (torch.ops.mymyr.refresh_sync.default, refresh),
         (torch.ops.mymyr.set_instance_weights.default, (env.handle, weights, table)),
+        (torch.ops.mymyr.restore.default, (env.handle, [env.task_ids, env.counts, s],
+                                           [env.task_ids.clone(), env.counts.clone(), s.clone()], rows.flip(0), m)),
+        (torch.ops.mymyr.restore.default, (env.handle, [env.task_ids, env.counts], [env.task_ids.clone(),
+                                                                                    env.counts.clone()], None, None)),
         (torch.ops.mymyr.random_actions.default, (env.handle, env.draws, env.count, 0, 3)),
         (torch.ops.mymyr.random_actions.default, (env.handle, env.draws, env.count, 0, None)),
         (torch.ops.mymyr.expand.default, (h, s, ids, 8, False)),
@@ -264,7 +269,7 @@ def check_ops(env, task, dev):
         from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
         with FakeTensorMode(shape_env=ShapeEnv()) as mode:
-            fargs = tuple(mode.from_tensor(x) if isinstance(x, torch.Tensor) else x for x in args)
+            fargs = torch.utils._pytree.tree_map_only(torch.Tensor, mode.from_tensor, args)
             fake = op(*fargs)
         real = () if real is None else real
         fake = () if fake is None else fake

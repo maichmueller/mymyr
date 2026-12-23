@@ -2,6 +2,7 @@
 observation builders."""
 
 import copy
+from collections.abc import Callable, Mapping
 from typing import Any, NamedTuple, Optional, Union
 
 import gymnasium
@@ -16,6 +17,7 @@ from mymyr.encoding._device import _definition
 from mymyr.rl import decode
 from mymyr.rl._ops import host_array
 from mymyr.rl._sampling import InstanceSampler, _host_weights, _instance_sampler
+from mymyr.rl._state import EnvSnapshot, check_layout, saved_columns
 
 OBSERVATION_MODES = ("symbolic", "graph", "bits")
 ACTION_MODES = ("index", "ground")
@@ -143,6 +145,48 @@ class Draws:
         """Counts the episodes of envs that start in instances ids."""
         self.counters[envs] += np.uint64(1)
         self.current[envs] = ids
+
+    def state_dict(self) -> dict[str, Any]:
+        """The state of the draws: new arrays and plain values."""
+        return {"seeds": self.seeds.copy(), "counters": self.counters.copy(), "current": self.current.copy(),
+                "seeded": self.seeded, "fixed": self.fixed,
+                "instance_thresholds": None if self.sampler is None else self.sampler.thresholds.copy()}
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        """Continues from :meth:`state_dict`; the distribution only where both draw the instances."""
+        for own, name in ((self.seeds, "seeds"), (self.counters, "counters"), (self.current, "current")):
+            own[:] = state[name]
+        self.seeded = bool(state["seeded"])
+        self.fixed = None if state["fixed"] is None else self.problems.check_task_id(state["fixed"])
+        if self.sampler is not None and state["instance_thresholds"] is not None:
+            thresholds = np.array(state["instance_thresholds"], np.uint32)
+            thresholds.setflags(write=False)
+            self.sampler = InstanceSampler._of(thresholds)
+
+
+# ------------------------------------------------------------------------------------------------ saved states
+
+
+def save_state(pool: Any, draws: Draws, inputs: Any, layout: Mapping[str, Any], **own: Any) -> dict[str, Any]:
+    """The state dict of an environment over ``pool``: the pool's, the ``draws``', the providers' (``inputs``, a
+    HostInputs or None) and the environment's ``own`` values. ``layout``: what the state fits beside the pool's."""
+    saved = None if inputs is None else inputs.snapshot()
+    return {"pool": pool.state_dict(), "draws": draws.state_dict(), "inputs": {} if saved is None else saved.arrays,
+            **own, "layout": {**layout, "inputs": {} if saved is None else saved.layout}}
+
+
+def load_state(call: str, state: Any, pool: Any, draws: Draws, inputs: Any, layout: Mapping[str, Any], own: tuple,
+               take: Callable[[Any], None]) -> list[Any]:
+    """Loads a :func:`save_state` into the pool, the draws and the providers, and returns the values ``own`` of it.
+    ``take`` gets the PoolBatch of the pool's observations, which starts the providers over, before they are loaded."""
+    saved = saved_columns(call, state, ["pool", "draws", "inputs", "layout", *own])
+    providers = None if inputs is None else inputs.snapshot().layout
+    check_layout(call, saved["layout"], {**layout, "inputs": providers or {}})
+    take(pool.load_state_dict(saved["pool"]))
+    draws.load_state_dict(saved["draws"])
+    if inputs is not None:
+        inputs.restore(EnvSnapshot(pool.num_envs, dict(saved["inputs"]), providers))
+    return [saved[name] for name in own]
 
 
 def check_seed(seed: Any) -> int:

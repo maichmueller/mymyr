@@ -39,6 +39,14 @@ struct Sampler
 struct InstanceSampler
 {
 };
+/// A mymyr.rl.EnvSnapshot.
+struct EnvSnapshot
+{
+};
+/// The state_dict() of an environment, to load.
+struct StateMapping
+{
+};
 /// The step limits of an environment (an argument whose default None the stubs add): one, or one per instance.
 struct StepLimits
 {
@@ -94,6 +102,16 @@ template<>
 struct type_caster<mymyr::python::ann::InstanceSampler>
 {
     static constexpr auto Name = const_name("mymyr._typing.InstanceSampler");
+};
+template<>
+struct type_caster<mymyr::python::ann::EnvSnapshot>
+{
+    static constexpr auto Name = const_name("mymyr._typing.EnvSnapshot");
+};
+template<>
+struct type_caster<mymyr::python::ann::StateMapping>
+{
+    static constexpr auto Name = const_name("collections.abc.Mapping[str, typing.Any]");
 };
 template<>
 struct type_caster<mymyr::python::ann::StepLimits>

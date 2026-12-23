@@ -10,6 +10,7 @@ from torch import Tensor
 
 from mymyr._waits import as_tensor, host_wait, to_device, wait_scope
 from mymyr.encoding._device import DeviceFlatBatch
+from mymyr.rl._inputs import ExternalInput
 
 from ._inputs import map_arrays
 from ._ops import check_step_outputs
@@ -382,10 +383,13 @@ def _warm_up(env: "BatchedEnv", policy: _Policy, bootstrap: Optional[Callable]) 
     observation encoders, and two calls of the policy and the bootstrap with the current observation (lazy
     initializations such as cuBLAS handles). Leaves every tensor of the environments (the input providers' and an
     external input's included) and torch's random number generators as they are, whatever these calls did to them."""
-    held: dict[int, Tensor] = {id(t): t for t in env._tensors()}
+    saved = env.snapshot()
+    held: dict[int, Tensor] = {}  # what a snapshot leaves out: the instance weights and the arrays of external inputs
+    if env._thresholds is not None:
+        held[id(env._thresholds)] = env._thresholds
     if env._inputs is not None:
-        _collect_tensors(env._inputs.tensors(), held)
-        _collect_tensors(env._inputs.arrays(False), held)
+        external = [a.provider.value for a in env.input_attachments if isinstance(a.provider, ExternalInput)]
+        _collect_tensors(external, held)
     # an external input's array may repeat rows (Tensor.expand), which only their own elements can be copied into
     kept = [(t, t.clone()) for t in map(_distinct, held.values())]
     try:
@@ -401,6 +405,7 @@ def _warm_up(env: "BatchedEnv", policy: _Policy, bootstrap: Optional[Callable]) 
                 if bootstrap is not None:
                     _bootstrapped(env, bootstrap, obs, policy.what)
     finally:
+        env.restore(saved)
         for tensor, values in kept:
             tensor.copy_(values)
 

@@ -19,6 +19,7 @@
 #include "table_launch.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <limits>
 #include <numeric>
@@ -311,8 +312,8 @@ struct DeviceEnv::Impl
 
     [[nodiscard]] u32* dctl() const { return static_cast<u32*>(ctl.data()); }
 
-    /// Waits for the stream and raises pending argument errors (task ids, goal masks or instance weights), clearing the
-    /// flags.
+    /// Waits for the stream and raises pending argument errors (task ids, goal masks, instance weights or restored
+    /// rows), clearing the flags.
     /// Unless `arguments_only`, also reports stale caches and over-wide successors (std::logic_error).
     void raise_errors(bool arguments_only)
     {
@@ -322,7 +323,7 @@ struct DeviceEnv::Impl
         wait.copy(h, d, k_ctl_words * sizeof(u32), cudaMemcpyDeviceToHost, s);
         wait.stream(s);
         const u32 err = h[k_err], wide = h[k_words_needed];
-        if (arguments_only ? !(err & (4u | 16u | 32u)) : !(err || wide))
+        if (arguments_only ? !(err & (4u | 16u | 32u | 64u)) : !(err || wide))
             return;
         check(cudaMemsetAsync(d + k_err, 0, 2 * sizeof(u32), s), "cudaMemsetAsync");
         if (err & 4u)
@@ -334,6 +335,9 @@ struct DeviceEnv::Impl
         if (err & 32u)
             throw std::invalid_argument("mymyr: device env: instance weights that are negative, not finite or all zero "
                                         "(the distribution before stays)");
+        if (err & 64u)
+            throw std::invalid_argument("mymyr: device env: a restore index outside the rows to restore from (those "
+                                        "environments stay as they were)");
         if (err)
             throw std::logic_error("mymyr: device env: a step found a state whose cached counts do not belong to it "
                                    "(states written without refresh())");
@@ -1424,6 +1428,55 @@ void DeviceEnv::set_instance_weights(const void* weights, bool f64, u32* thresho
     check(envk::launch_instance_thresholds(weights, f64, I.I, thresholds, I.weight_scratch.data(),
                                            I.weight_scratch.size(), I.dctl() + k_err, I.s),
           "launch_instance_thresholds");
+}
+
+void DeviceEnv::restore(std::span<const rl::RestoreColumn> columns, u64 rows, u64 source_rows, const i64* index,
+                        const u8* mask, const i32* task_ids, u32* counts)
+{
+    Impl& I = *m;
+    rl::check_restore(columns, rows, source_rows, index != nullptr);
+    const bool ordered = I.multi() && I.fast && !I.label;
+    if (rows && ordered && (!task_ids || !counts))
+        throw std::invalid_argument("mymyr: device env: restore needs the task ids and the count cache");
+    if (rows == 0)
+        return;
+    DeviceGuard g(I.ctx->device());
+    I.begin_call();
+    envk::Restore p;
+    p.rows = rows;
+    p.source_rows = source_rows;
+    p.index = index;
+    p.mask = mask;
+    p.error = I.dctl() + k_err;
+    std::array<rl::RestoreColumn, envk::k_restore_columns> narrow;
+    u32 n = 0;
+    bool checked = !index;  // the narrow columns' launch reports the indices
+    const auto launch_narrow = [&]
+    {
+        check(envk::launch_restore_narrow(narrow.data(), n, p, I.s), "launch_restore_narrow");
+        n = 0;
+        checked = true;
+    };
+    for (const rl::RestoreColumn& c : columns)
+        if (c.bytes == 1 || c.bytes == 4 || c.bytes == 8)
+        {
+            narrow[n++] = c;
+            if (n == narrow.size())
+                launch_narrow();
+        }
+    if (n || !checked)
+        launch_narrow();
+    for (const rl::RestoreColumn& c : columns)
+    {
+        if (c.bytes == 0 || c.bytes == 1 || c.bytes == 4 || c.bytes == 8)
+            continue;
+        if (index || mask)
+            check(envk::launch_restore_wide(c, p, I.s), "launch_restore_wide");
+        else
+            check(cudaMemcpyAsync(c.dst, c.src, rows * c.bytes, cudaMemcpyDeviceToDevice, I.s), "cudaMemcpyAsync");
+    }
+    if (index || mask)
+        I.order_rows(task_ids, rows, counts);
 }
 
 std::string DeviceEnv::capture_unsupported() const

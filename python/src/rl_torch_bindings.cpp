@@ -532,6 +532,24 @@ public:
         c.run([&] { run_set_instance_weights(ptr<const void>(weights), f64, ptr<u32>(thresholds)); });
     }
 
+    // per column of the batch its array [rows, bytes], the array [source_rows, bytes] to restore from and the bytes of
+    // a row; index [rows], mask [rows]; the batch's task_ids and counts
+    void restore_ptrs(u64 rows, u64 source_rows, const Ptrs& dst, const Ptrs& src, const std::vector<u64>& bytes,
+                      std::uintptr_t index, std::uintptr_t mask, std::uintptr_t task_ids, std::uintptr_t counts,
+                      StreamArg stream)
+    {
+        check_ptrs(src, dst.size());
+        check_ptrs(dst, bytes.size());
+        std::vector<rl::RestoreColumn> columns(dst.size());
+        for (usize k = 0; k < columns.size(); ++k)
+            columns[k] = {ptr<void>(dst[k]), ptr<const void>(src[k]), bytes[k]};
+        Call c(*this, "Env.restore", stream);
+        c.run([&] {
+            run_restore(columns, rows, source_rows, ptr<const i64>(index), ptr<const u8>(mask),
+                        ptr<const i32>(task_ids), ptr<u32>(counts));
+        });
+    }
+
     void check_errors()
     {
 #if defined(MYMYR_HAS_CUDA)
@@ -689,6 +707,15 @@ private:
             return m_dev->set_instance_weights(weights, f64, thresholds);
 #endif
         m_host->set_instance_weights(weights, f64, thresholds);
+    }
+    void run_restore(const std::vector<rl::RestoreColumn>& columns, u64 rows, u64 source_rows, const i64* index,
+                     const u8* mask, [[maybe_unused]] const i32* task_ids, [[maybe_unused]] u32* counts)
+    {
+#if defined(MYMYR_HAS_CUDA)
+        if (m_dev)
+            return m_dev->restore(columns, rows, source_rows, index, mask, task_ids, counts);
+#endif
+        rl::restore_rows(columns, rows, source_rows, index, mask);
     }
     void run_random_actions(const u64* d, const i32* cnt, u64 rows, u64 first_env, u32 max_actions, i64* o)
     {
@@ -966,6 +993,8 @@ void bind_rl_torch(nb::module_& parent)
                      "The Task, TaskTable or TaskSuite of the instances.")
         .def_prop_ro("num_instances", &PyEnv::num_instances,
                      "The number of instances an episode can start in (task ids 0 .. num_instances - 1).")
+        .def_prop_ro("fingerprint", [](const PyEnv& e) { return e.ref.suite->fingerprint(); },
+                     "The fingerprint of the instances (rl.TaskTable.fingerprint, rl.TaskSuite.fingerprint).")
         .def_prop_ro("device", &PyEnv::device, "The CUDA device index, or None (the CPU).")
         .def_prop_ro("fast", &PyEnv::fast, "Whether a device Env takes the fast path (the per-environment cache).")
         .def_prop_ro("words", &PyEnv::words, "Atom words per state row (the table's words, at least 1).")
@@ -1013,6 +1042,11 @@ void bind_rl_torch(nb::module_& parent)
         .def("_set_instance_weights_ptrs", &PyEnv::set_instance_weights_ptrs, "weights"_a, "float64"_a, "thresholds"_a,
              "stream"_a = nb::none(),
              "set_instance_weights() on data pointers of checked tensors (weights float64 or float32).")
+        .def("_restore_ptrs", &PyEnv::restore_ptrs, "rows"_a, "source_rows"_a, "dst"_a, "src"_a, "row_bytes"_a,
+             "index"_a, "mask"_a, "task_ids"_a, "counts"_a, "stream"_a = nb::none(),
+             "The rows of a batch's arrays (dst) continue from those of saved arrays (src), on data pointers of "
+             "checked tensors: row i from row index[i] (int64; 0: row i) where mask[i] (0: everywhere). task_ids and "
+             "counts are the batch's, for the launch order of its cache.")
         .def("reserve", &PyEnv::reserve, "rows"_a,
              "Sizes a device Env's scratch for batches of up to `rows` rows, so that its calls allocate nothing (a call "
              "captured into a CUDA graph cannot allocate; a call of more rows grows the scratch). A no-op on the CPU.")
@@ -1162,8 +1196,8 @@ void bind_rl_torch(nb::module_& parent)
             "A step with these actions takes the same successors as the random policy's step (count <= max_actions).")
         .def("check_errors", &PyEnv::check_errors,
              "Device Env: waits for its work and raises RuntimeError if a fast-path step met a state its cache did not "
-             "describe (states written without refresh()), ValueError for task ids outside the table and for invalid "
-             "instance weights. A no-op on the CPU.")
+             "describe (states written without refresh()), ValueError for task ids outside the table, for "
+             "invalid instance weights and for restored rows outside their source. A no-op on the CPU.")
         .def("__repr__", [](const PyEnv& e) {
             return std::string("Env(") + (e.on_device() ? "cuda:" + std::to_string(*e.device()) : std::string("cpu")) +
                    (e.fast() ? ", fast" : "") + ", instances=" + std::to_string(e.num_instances()) +

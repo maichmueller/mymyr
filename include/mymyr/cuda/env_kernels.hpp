@@ -9,6 +9,7 @@
 
 #include "mymyr/cuda/cost_program.hpp"
 #include "mymyr/rl/inputs.hpp"
+#include "mymyr/rl/restore.hpp"
 #include "mymyr/rl/task_arrays_view.hpp"
 
 #include <cuda_runtime_api.h>
@@ -330,6 +331,23 @@ cudaError_t launch_copy_words(u64* dst, u64 dst_stride, const u64* src, u64 src_
 u64 instance_thresholds_scratch(u32 n);
 cudaError_t launch_instance_thresholds(const void* weights, bool f64, u32 n, u32* thresholds, void* scratch,
                                        u64 scratch_bytes, u32* error, cudaStream_t s);
+
+/// rl::restore_rows of `rows` rows on the device: row i of a column's `dst` takes row index[i] of its `src` (null: row
+/// i) where mask[i] != 0 (null: everywhere).
+struct Restore
+{
+    u64 rows = 0;
+    u64 source_rows = 0;
+    const i64* index = nullptr;  // [rows] an index outside [0, source_rows) in a selected row copies nothing
+    const u8* mask = nullptr;    // [rows]
+    u32* error = nullptr;        // value 64: such an index
+};
+/// The most columns of one launch_restore_narrow.
+inline constexpr u32 k_restore_columns = 64;
+/// The `n` columns of 1, 4 or 8 bytes a row in one launch, which sets `error`.
+cudaError_t launch_restore_narrow(const rl::RestoreColumn* columns, u32 n, const Restore& p, cudaStream_t s);
+/// A column of any width, which leaves `error` alone.
+cudaError_t launch_restore_wide(const rl::RestoreColumn& column, const Restore& p, cudaStream_t s);
 
 /// *dst = value, stream-ordered (the value is the launch's parameter: a later host change does not reach it).
 cudaError_t launch_store(u64* dst, u64 value, cudaStream_t s);

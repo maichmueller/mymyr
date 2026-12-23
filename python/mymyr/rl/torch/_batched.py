@@ -1,5 +1,6 @@
 """BatchedEnv: N planning environments whose state lives in torch tensors, stepped through the custom ops."""
 
+from collections.abc import Mapping
 from typing import Any, Callable, Literal, NamedTuple, Optional, Union
 
 import numpy as np
@@ -12,10 +13,11 @@ from mymyr._core import _rl, _rl_torch
 from mymyr._waits import as_tensor, first_upload, passive_waits, to_device, to_numpy, wait_scope
 from mymyr.rl._sampling import InstanceSampler, _device_weights, _env_range, _instance_sampler, _num_instances
 
-from . import _ops, rng
+from . import _ops, _state, rng
 from ._graph import CapturedRollout, Rollout, rollout
 from ._inputs import TorchInputs
 from ._observation import ActionRows, Observer, SuiteObservation
+from ._state import EnvSnapshot
 
 __all__ = ["ActionRows", "BatchedEnv", "Observation", "StepResult", "SuiteObservation"]
 
@@ -321,12 +323,10 @@ class BatchedEnv:
         if goals:
             self.goal_pos = torch.zeros((n, self.core.words), dtype=torch.int64, device=d)
             self.goal_neg = torch.zeros((n, self.core.words), dtype=torch.int64, device=d)
-        # CUDA graphs: the scratch of N rows, and the tensors that change in place at fixed addresses
+        # CUDA graphs: the scratch of N rows
         self.capturable = index is not None and not self.core.capture_unsupported
         if index is not None:
             self.core.reserve(n)
-            for t in (*self._tensors(), self.seed):
-                _mark_static(t)
         if observation is None and (obs_capacities is not None or obs_actions or obs_drop_noops):
             raise ValueError("mymyr: obs_capacities, obs_actions and obs_drop_noops need an observation encoder")
         self._observer = None if observation is None else Observer(self, observation, obs_capacities, obs_actions,
@@ -340,9 +340,10 @@ class BatchedEnv:
             # updated by the step itself (registered with the environment)
             self._inputs = TorchInputs(attachments, n, self.core.words, self.core.label_width, d, self.handle,
                                        self.core.row_words, self._autoreset)
-            if index is not None:
-                for t in self._inputs.tensors():
-                    _mark_static(t)
+        if index is not None:  # CUDA graphs: the tensors that change in place at fixed addresses
+            for t in (*self._tensors(), self.seed):
+                _mark_static(t)
+        self._layout, self._cache_layout = _state.layout(self), _state.cache_layout(self)
         with passive_waits():
             if task_ids is not None:
                 task_ids = _task_ids(self.core, "BatchedEnv", task_ids, None, n, d, "task_ids")
@@ -518,15 +519,8 @@ class BatchedEnv:
         return out
 
     def _tensors(self) -> list[Tensor]:
-        t = [self.states, self.task_ids, self.steps, self.episode_return, self.episode_over, self.draws, self.counts,
-             self.views, self.count, self.at_goal, self.reset_counts]
-        if self._thresholds is not None:
-            t.append(self._thresholds)
-        if self.costs:
-            t.append(self.episode_cost)
-        return t + ([self.goal_pos, self.goal_neg] if self.goals else []) + (
-            [self.visited, self.visited_count, self.visited_status] if self.visited_capacity else []
-        )
+        """The tensors that the environments' calls write in place."""
+        return [*_state.columns(self).values(), *(() if self._thresholds is None else (self._thresholds,))]
 
     def _mask(self, call: str, mask: Tensor) -> Tensor:
         """The rows ``mask`` of ``call`` as bool [N] on ``device``."""
@@ -603,14 +597,18 @@ class BatchedEnv:
         the host or set a device error reported by :meth:`check_errors`. The episode goes on: who starts one by writing
         states also zeroes the rows of ``steps``, ``episode_return``, ``episode_cost`` and ``episode_over`` (and clears
         the visited tables, :meth:`clear_visited`)."""
+        self._refresh_rows()
+        if self._inputs is not None:
+            self._inputs.refresh(self.states, self.task_ids, self.steps)
+        return self.count
+
+    def _refresh_rows(self) -> None:
+        """:meth:`refresh` without the input providers."""
         args = (
             self.handle, self.states, self._ids(), self.counts, self.views, self.goal_pos, self.goal_neg, self.count,
             self.at_goal,
         )  # fmt: skip
         (_ops.refresh if self.capturable else _ops.refresh_sync)(*args)
-        if self._inputs is not None:
-            self._inputs.refresh(self.states, self.task_ids, self.steps)
-        return self.count
 
     def step(
         self, action: Tensor | tuple[Tensor, Tensor] | None = None, *, next_task_ids: Optional[Tensor] = None, final: bool = True,
@@ -747,6 +745,51 @@ class BatchedEnv:
         weights = _device_weights("BatchedEnv.set_instance_weights", weights, self._thresholds.shape[0], self.device)
         _ops.set_instance_weights(self.handle, weights, self._thresholds)
 
+    def snapshot(self, out: Optional[EnvSnapshot] = None) -> EnvSnapshot:
+        """Copies the state of every environment: rows, counters, goals, visited tables, the episodes' records, the
+        input providers' buffers and the device's cache. ``out``, a snapshot of these environments, is overwritten and
+        returned: nothing is allocated. Waits for nothing and may be captured into a CUDA graph.
+
+        Not in it: the seed, the instance weights and the arrays of external inputs. After writing ``states`` call
+        :meth:`refresh` first: the cache is copied as it is."""
+        return _state.snapshot(self, out)
+
+    def restore(self, snapshot: EnvSnapshot, *, index: Optional[Any] = None, mask: Optional[Tensor] = None,
+                rng: bool = True) -> None:
+        """Environment ``i`` continues from row ``index[i]`` of ``snapshot`` (integers [N]; None: row ``i``) where
+        ``mask[i]`` (bool [N]; None: everywhere). In place, so captured graphs stay valid; waits for nothing with
+        tensors on the device, and may be captured itself.
+
+        The snapshot may be of other environments over the same tasks with the same options, in any number: with
+        another number of rows than N, ``index`` is needed. Without ``index`` and ``mask`` every byte of the state is
+        the snapshot's.
+
+        An environment keeps its seed and its id, so two of them that continue from one row draw different random
+        actions and instances. ``rng=False`` keeps the present draw counters too: repeated rollouts from one snapshot
+        then differ from each other. After a :meth:`set_seed` the restored rows draw with the new seed.
+
+        An index outside the snapshot raises ValueError on the CPU, and nothing changes; on a device that environment
+        stays as it is and :meth:`check_errors` reports it. A snapshot of other tasks or options raises ValueError
+        with the first difference."""
+        _state.restore(self, snapshot, index, mask, rng)
+
+    def state_dict(self) -> dict[str, Any]:
+        """The state to save: new tensors on ``device`` by column name, without those that follow from the others
+        (``count``, ``at_goal`` and the device's cache), with ``seed`` (int), ``instance_thresholds`` (int32
+        [num_instances], None without sampling) and ``layout`` (a dict that says what the state fits). Plain types:
+        ``torch.save`` and ``torch.load(weights_only=True)`` take it. Waits for nothing. The arrays of external inputs
+        are the caller's to save."""
+        return _state.state_dict(self)
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        """Continues from the :meth:`state_dict` of as many environments over the same tasks, on this or another
+        device (of a ``CpuEnvPool`` too): every environment's state in place, the seed and, where these environments
+        sample, the instance weights; then what follows from them. ``first_env`` and the options of the constructor are
+        no state: make the environments with those you want. A state of other tasks, or of options that change what a
+        state holds, raises ValueError before anything changes. On a device, tensors in host memory are uploaded, which
+        waits, and so does the general path."""
+        _state.load_state_dict(self, state)
+
     def rollout(
         self,
         steps: int,
@@ -807,7 +850,8 @@ class BatchedEnv:
         """Waits for the device work and raises if a fast-path step met states written without :meth:`refresh`, or
         met task ids outside the table (device ``task_ids`` / ``next_task_ids``; host values are checked when given;
         the general path's step and refresh raise such ids themselves), goal masks outside the instance's fluent slots,
-        or invalid weights (:meth:`set_instance_weights`). A no-op on the CPU."""
+        invalid weights (:meth:`set_instance_weights`) or an index outside a snapshot (:meth:`restore`). A no-op on the
+        CPU."""
         self.core.check_errors()
 
     def close(self) -> None:

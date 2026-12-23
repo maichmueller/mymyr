@@ -509,6 +509,10 @@ WAITING = {
         cpu_jax_env, lambda c, e: e[0].instance_thresholds(default_jax(c.ids[:1] + 1))),
     "Env.random_actions / a JAX key for the CPU": (
         cpu_jax_env, lambda c, e: e[0].random_actions(__import__("jax").random.key(0), e[1])),
+    "BatchedEnv.restore / a CUDA index for the CPU": (
+        cpu_env, lambda c, env: env.restore(env.snapshot(), index=c.ids)),
+    "BatchedEnv.load_state_dict / a state on a device for the CPU": (
+        lambda c: (cpu_env(c), env_of(c).state_dict()), lambda c, e: e[0].load_state_dict(e[1])),
     "Env.expand / JAX ids for the CPU": (cpu_jax_env, lambda c, e: e[0].expand(e[1].states, 8, default_jax(c.ids))),
     "Env.expand_flat / JAX ids for the CPU": (
         cpu_jax_env, lambda c, e: e[0].expand_flat(e[1].states, 99, default_jax(c.ids))),
@@ -524,6 +528,10 @@ WAITING = {
     "BatchedEnv.set_instance_weights": (env_of, lambda c, env: env.set_instance_weights([1.0])),
     "BatchedEnv.clear_visited": (lambda c: env_of(c, track_visited=True, max_steps=4),
                                  lambda c, env: env.clear_visited(c.rows.cpu()[:, 0] == 0)),
+    "BatchedEnv.restore": (env_of, lambda c, env: env.restore(env.snapshot(), index=[0, 0, 1, 3])),
+    "BatchedEnv.restore / mask": (env_of, lambda c, env: env.restore(env.snapshot(), mask=c.rows.cpu()[:, 0] == 0)),
+    "BatchedEnv.load_state_dict": (lambda c: (env_of(c), cpu_env(c).state_dict()),
+                                   lambda c, e: e[0].load_state_dict(e[1])),
     "BatchedEnv.capture": (env_of, lambda c, env: env.capture(2)),
     "BatchedEnv.rollout": (lambda c: env_of(c, observation=encoder(c)),
                            lambda c, env: env.rollout(2, record_obs=False, bootstrap=lambda env, obs: obs.count)),
@@ -889,6 +897,7 @@ def test_the_fast_path_does_not_wait(case, costs):
         mask = torch.arange(8, device=case.device) % 2 == 0
         weights = torch.ones(env.num_instances, device=case.device)
         env.step()  # the first calls allocate the scratch of the stream
+        kept, index = env.snapshot(), torch.arange(7, -1, -1, device=case.device)
         with no_host_waits():
             for _ in range(6):
                 env.step(env.random_actions())
@@ -896,6 +905,9 @@ def test_the_fast_path_does_not_wait(case, costs):
                 env.refresh()
                 env.clear_visited(mask)
                 env.set_instance_weights(weights)
+                env.snapshot(kept)
+                env.restore(kept, index=index, mask=mask, rng=False)
+                env.state_dict()
                 env.is_goal()
                 env.encode_observation()
         env.check_errors()
