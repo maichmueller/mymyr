@@ -197,7 +197,9 @@ struct Stratum
 
 struct Goal
 {
-    std::vector<Check> lits;  // fluent and derived literals (static ones are folded)
+    std::vector<Check> lits;  // the distinct fluent and derived literals (static ones are folded)
+    // no state is a goal: a static literal or a numeric constraint over static functions fails, or the goal wants an
+    // atom both true and false
     bool unsatisfiable = false;
     bool uses_derived = false;
 };

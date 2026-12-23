@@ -57,51 +57,17 @@ GoalTest GoalTest::counter(const Task& task, u32 threshold)
     const plan::Goal& goal = task.compiled().goal;
     g.m_static_false = goal.unsatisfiable;
     g.m_view = goal.uses_derived;
-    // each distinct literal once
-    for (const plan::Check& c : goal.lits)
-    {
-        const bool dup = std::any_of(g.m_lits.begin(), g.m_lits.end(),
-                                     [&](const plan::Check& d)
-                                     { return d.pos == c.pos && d.pat.kind == c.pat.kind && d.pat.pred == c.pat.pred && d.pat.base == c.pat.base; });
-        if (!dup)
-            g.m_lits.push_back(c);
-    }
     return g;
-}
-
-void GoalTest::point(Successors& succ, StateView s, bool prepared) const
-{
-    if (prepared)
-        return;
-    if (m_view)
-        succ.prepare(s);
-    else
-    {
-        succ.engine().set_state(s.w, s.nw);
-        succ.engine().set_numeric(s.num);
-    }
 }
 
 bool GoalTest::test(Successors& succ, StateView s, bool prepared) const
 {
     switch (m_kind)
     {
-        case Kind::Task:
-        {
-            if (m_static_false)
-                return false;
-            point(succ, s, prepared);
-            for (const plan::Check& c : m_lits)
-                if (!succ.engine().holds(c))
-                    return false;
-            for (const plan::NumCheck& c : succ.engine().compiled().num.goal)
-                if (!succ.engine().holds(c))
-                    return false;
-            return true;
-        }
+        case Kind::Task: return prepared ? succ.goal_holds() : succ.is_goal(s);
         case Kind::AnyOf:
-            if (m_view)
-                point(succ, s, prepared);
+            if (m_view && !prepared)
+                succ.prepare(s);
             for (const GoalSpec::AtomGoal& g : m_spec->goals)
                 if (holds(g, succ, s))
                     return true;
@@ -114,11 +80,7 @@ bool GoalTest::test(Successors& succ, StateView s, bool prepared) const
 
 u32 GoalTest::unsatisfied(Successors& succ, StateView s, bool prepared) const
 {
-    point(succ, s, prepared);
-    u32 c = 0;
-    for (const plan::Check& l : m_lits)
-        c += succ.engine().holds(l) ? 0 : 1;
-    return c;
+    return prepared ? succ.unsatisfied_goals() : succ.unsatisfied_goals(s);
 }
 
 // ------------------------------------------------------------------------------------------------- BlockedSet

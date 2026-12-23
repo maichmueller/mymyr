@@ -12,7 +12,7 @@
 //       [pred_slot_offsets[p], pred_slot_offsets[p + 1]) (derived ones likewise). Under lazy slots the groups list the
 //       slots of each predicate in ascending slot order.
 //   - goal_masks(task): gpos / gneg as state words. Positive and negative fluent goal literals; the goal's
-//     derived literals, if any, are listed separately (a mask test cannot decide them).
+//     derived literals, if any, are listed separately. GoalMasks::undecided says whether the masks are the whole goal.
 //   - device_arrays(task): the flat, versioned POD export: scalars plus named arrays, a superset of the above
 //     with the initial state and the typed-dense canonical layout. Version 1 holds what the host already fixes.
 //     Version 2 (the default) is a strict superset: it appends section "plan" (arrays plan_*, scalars plan_*),
@@ -236,7 +236,11 @@ struct GoalMasks
 {
     std::vector<u64> pos, neg;              // fluent goal literals as state words (trimmed to the assigned width)
     std::vector<u32> derived_pos, derived_neg;  // derived goal literals, as derived slots
-    bool unsatisfiable = false;             // a goal literal is statically false, or asks for an atom no state holds
+    // the goal is statically false (plan::Goal::unsatisfiable), or asks for an atom that no reachable state has
+    bool unsatisfiable = false;
+    // why a mask test of (pos, neg) does not decide the goal: "derived literals", "numeric constraints", "a statically
+    // false part" or "a positive literal over an atom that no reachable state has"; empty: it does
+    std::string undecided;
     [[nodiscard]] bool uses_derived() const noexcept { return !derived_pos.empty() || !derived_neg.empty(); }
 };
 

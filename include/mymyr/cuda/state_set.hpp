@@ -107,7 +107,7 @@ struct ChunkCtl
 inline constexpr u32 k_no_goal = 0xFFFFFFFFu;
 struct ChunkRecord
 {
-    u32 goals = 0;          // goal states among the parents (with first: lifted::launch_goal_count's out)
+    u32 goals = 0;          // goal states among the parents (with first: lifted::launch_count_goal_states' out)
     u32 first = k_no_goal;  // row of the first goal state
     u32 candidates = 0;     // the chunk's successors (its count's total; 0 when the group halted before it)
     u32 fresh = 0;          // new states (launch_advance)
@@ -169,7 +169,7 @@ struct LoopLimits
 cudaError_t launch_loop_plan(LoopCtl* ctl, LoopLimits lim, cudaStream_t s);
 /// The chunk's parent rows [b, b + ns) of the arena into out (rows of the arena's width, at most `chunk` of them).
 cudaError_t launch_gather_parents(Rows arena, LoopCtl* ctl, u64* out, u32 chunk, cudaStream_t s);
-/// launch_chunk_size in a loop, after the chunk's count and goal count (one thread): the chunk keeps its first
+/// launch_chunk_size in a loop, after the chunk's count and goal-state count (one thread): the chunk keeps its first
 /// parents whose candidates fit limits.capacity (ns shrinks; the rest are the next chunk's), so the capacity need not
 /// bound the candidates of a chunk. A chunk whose first parent alone exceeds the capacity, or one with goal states
 /// among its parents (their count is the whole chunk's), is not cut: it halts for room, and the host redoes it.

@@ -12,7 +12,7 @@ from conftest import ROOT, text_task
 def suite(request):
     tasks = [text_task("blocks__probBLOCKS-8-0", atoms="dense"), text_task("gripper__prob05", atoms="dense")]
     if request.param == "numeric":
-        tasks[1] = mymyr.Task.from_text(str(ROOT / "tests/data/numeric_tasks/cs-counters.txt"))
+        tasks[1] = mymyr.Task.from_text(str(ROOT / "tests/data/numeric_tasks/cs-delivery.txt"))
     assert tasks[0].words != tasks[1].words
     return rl.TaskSuite.group(tasks)
 
@@ -24,8 +24,7 @@ def masks(suite, ids, mode):
         pos[:] = 0
         neg[:] = 0
         common = min(task.num_atoms for task in suite.tasks)
-        if common:
-            pos[:, (common - 1) // 64] = np.uint64(1) << np.uint64((common - 1) % 64)
+        pos[:, (common - 1) // 64] = np.uint64(1) << np.uint64((common - 1) % 64)
     elif mode == "stale":
         pos[:], neg[:] = rl.goal_masks(suite, 1 - ids)
         pos[1] = 0

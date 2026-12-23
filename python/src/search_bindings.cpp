@@ -1877,6 +1877,12 @@ std::unique_ptr<heuristics::Heuristic> perfect_of_task(const Owner& o, heuristic
         nb::gil_scoped_release release;
         r = datasets::generate_state_space(o.core->task, so);
     }
+    if (r.status == search::SearchStatus::Unsolvable)
+    {
+        heuristics::Options dead_end;  // no state space for a statically false goal, a dead end for every relaxation
+        dead_end.kind = heuristics::Kind::Max;
+        return heuristics::make_heuristic(*o.core->task, dead_end);
+    }
     if (!r.space)
         throw nb::value_error((std::string("mymyr: heuristic='perfect' needs the task's whole state space, and its generation stopped (") +
                                search::to_string(r.status) + " after " + std::to_string(r.states) +
@@ -2221,9 +2227,8 @@ const char* k_layer_doc =
     "Layer arguments:\n"
     "    layer_order: 'queue' (plain BrFS, the default), or layer by layer with each next layer reordered "
     "before it is expanded: 'in_order' (as generated), 'reverse', 'randomized' (seed: the SplitMix64 seed) or "
-    "'goal_count' (stable, by the number of satisfied goal literals, most first; "
-    "prefer_more_satisfied_goals=False: fewest first; Heuristic(task, 'goal_count') and rl.goal_count count the "
-    "unsatisfied ones), or an evaluator (mymyr._typing.Evaluator or a "
+    "'goal_count' (stable, by the goal count, the value of Heuristic(task, 'goal_count'): fewest unsatisfied goals "
+    "first; prefer_more_satisfied_goals=False: most first), or an evaluator (mymyr._typing.Evaluator or a "
     "SharedEvaluator): its values score the states of every next layer in one evaluate_batch call at the layer "
     "boundary, on the searching thread, lower first (any number but NaN; inf ranks last), ties as for goal_count; "
     "not with beam_novelty='relaxed_survivors_only'.\n"
@@ -2463,12 +2468,13 @@ void bind_search(nb::module_& parent)
                    ", generated_in_tree=" + std::to_string(x.p.generated_in_tree) + ")";
         });
     auto subproblem = nb::class_<PySiwSubproblem>(
-        m, "SiwSubproblem", "One subproblem of SIW: reach a state with fewer unsatisfied goal literals.");
+        m, "SiwSubproblem", "One subproblem of SIW: reach a state with a smaller goal count (Heuristic(task, "
+                            "'goal_count')).");
     subproblem.def("__reduce__", [](const PySiwSubproblem& x) { return result_reduce("siw_subproblem", x.o, enc(x.o, x.p)); });
     subproblem.def_prop_ro("status", [](const PySiwSubproblem& x) { return x.p.status; },
                            "How its IW ladder ended (Status).");
     subproblem.def_prop_ro("unsatisfied_at_start", [](const PySiwSubproblem& x) { return x.p.unsatisfied_at_start; },
-                           "Goal literals unsatisfied in the subproblem's start state.");
+                           "The goal count of the subproblem's start state: how many parts of the goal do not hold.");
     subproblem.def_prop_ro("plan_length", [](const PySiwSubproblem& x) { return x.p.plan_length; },
                            "Actions of its subplan.");
     subproblem.def_prop_ro("effective_width", [](const PySiwSubproblem& x) { return x.p.effective_width; },
@@ -2906,8 +2912,10 @@ void bind_search(nb::module_& parent)
                             "A heuristic of a task: h(state) -> float (+inf: dead end). kind: 'blind', 'goal_count', "
                             "'max', 'add', 'ff', 'set_additive', 'h2', 'lmcut' (LM-cut, admissible), 'lmcount' "
                             "(LAMA's landmark count, path-dependent); the perfect heuristic h* comes from "
-                            "a state space: Heuristic.perfect(space). 'goal_count' is the number of goal literals that "
-                            "do not hold.\n\ncosts: 'auto' (the default: the task's objective, i.e. 'unit' "
+                            "a state space: Heuristic.perfect(space). 'goal_count' is the number of parts of the goal "
+                            "that do not hold: its distinct fluent and derived literals, its numeric constraints, and "
+                            "one part for a goal that is statically false.\n\n"
+                            "costs: 'auto' (the default: the task's objective, i.e. 'unit' "
                             "for a task without action costs and metric, else 'real'), 'unit' (every action 1) or "
                             "'real' (the task's action costs: zero and fractional costs exact up to 6 decimal places, "
                             "rounded down beyond, 0 for a cost that depends on the state; set-additive then sums the "
@@ -3355,8 +3363,8 @@ void bind_search(nb::module_& parent)
         },
         MYMYR_IW_ARGS,
         paragraphs({"Serialized IW: IW ladders from subgoal to subgoal, each subproblem ending where "
-                     "fewer goal literals are unsatisfied. Unsolved, the plan is empty and partial_plan holds the "
-                     "subplans of the subproblems solved before the one that failed. ",
+                     "the goal count (Heuristic(task, 'goal_count')) is smaller. Unsolved, the plan is empty and "
+                     "partial_plan holds the subplans of the subproblems solved before the one that failed. ",
                     k_layer_doc,
                     k_tree_doc,
                     k_control_doc,

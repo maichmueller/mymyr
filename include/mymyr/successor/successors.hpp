@@ -100,17 +100,17 @@ public:
         return b.build();
     }
 
-    /// Goal test of s (evaluates the axioms when the task has any).
+    /// Goal test of s (evaluates the axioms when the goal has derived literals).
     [[nodiscard]] bool is_goal(StateView s)
     {
-        if (needs_view_for_goal())
-            prepare(s);
-        else
-        {
-            m_e.set_state(s.w, s.nw);
-            m_e.set_numeric(s.num);
-        }
+        point_at(s);
         return goal_holds();
+    }
+    /// The goal count of s: how many parts of the goal do not hold (see unsatisfied_goals() below).
+    [[nodiscard]] u32 unsatisfied_goals(StateView s)
+    {
+        point_at(s);
+        return unsatisfied_goals();
     }
 
     // ------------------------------------------------------------------------------------------ low-level API
@@ -140,7 +140,27 @@ public:
                 return false;
         return true;
     }
+    /// How many parts of the goal do not hold in the prepared state: its distinct fluent and derived literals, its
+    /// numeric constraints, and one part for a goal that is statically false. 0 iff goal_holds().
+    [[nodiscard]] u32 unsatisfied_goals() const noexcept
+    {
+        const plan::Goal& g = m_e.compiled().goal;
+        u32 n = g.unsatisfiable ? 1 : 0;
+        for (const plan::Check& c : g.lits)
+            n += m_e.holds(c) ? 0 : 1;
+        for (const plan::NumCheck& c : m_e.compiled().num.goal)
+            n += m_e.holds(c) ? 0 : 1;
+        return n;
+    }
     [[nodiscard]] bool needs_view_for_goal() const noexcept { return m_e.compiled().goal.uses_derived; }
+    /// Prepares s for the goal test alone: the view and the axioms only where the goal has derived literals.
+    void point_at(StateView s)
+    {
+        if (needs_view_for_goal())
+            return prepare(s);
+        m_e.set_state(s.w, s.nw);
+        m_e.set_numeric(s.num);
+    }
 
     /// Calls emit(u32 schema, const ObjectId* binding, const Delta& delta) -> bool for every applicable action of the
     /// prepared state. With Stop, emit returning false ends the enumeration and generate returns false.

@@ -6,9 +6,9 @@
 //   mymyr::search::SiwResult r = mymyr::search::siw(*task, o);
 //
 // SIW runs the IW ladder (search/iw.hpp, with all of its conventions and options) repeatedly: each subproblem starts
-// at the state the previous one reached and ends at the first state in which fewer of the task's goal literals are
-// unsatisfied than at its start (fluent and derived, positive and
-// negative goal literals, each counted once; goals achieved earlier may be undone). It stops when the search goal
+// at the state the previous one reached and ends at the first state with a smaller goal count than its start: fewer of
+// the distinct fluent and derived literals and the numeric constraints of the task's goal are unsatisfied
+// (Successors::unsatisfied_goals; goals achieved earlier may be undone). It stops when the search goal
 // (SearchControl::goal, the task goal by default) holds, or when a subproblem's ladder exhausts every pass
 // (status Exhausted) or stops on a budget. A solved SIW's plan is the concatenation of the subplans;
 // an unsolved one has an empty plan, and partial_plan holds the subplans of the subproblems solved before the one
@@ -29,7 +29,7 @@ using SiwOptions = IwOptions;
 struct SiwSubproblem
 {
     SearchStatus status = SearchStatus::Exhausted;
-    u32 unsatisfied_at_start = 0;  // goal literals unsatisfied in the subproblem's start state
+    u32 unsatisfied_at_start = 0;  // the goal count of the subproblem's start state
     u32 plan_length = 0;
     u32 effective_width = 0;       // arity of the pass that solved it
     std::vector<IwPassStatistics> passes;

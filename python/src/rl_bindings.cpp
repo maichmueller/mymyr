@@ -895,9 +895,10 @@ std::shared_ptr<const rl::ArrayBundle> suite_metadata(PySuite& t)
 nb::object goal_rows(const rl::TaskSuite& s, bool pos, Framework fw)
 {
     for (u32 g = 0; g < s.size(); ++g)
-        if (s.instance(g).goal_derived)
-            throw nb::value_error(("mymyr: the goal of instance " + std::to_string(g) +
-                                   " mentions derived predicates; a mask test cannot decide it (use rl.is_goal)")
+        if (const std::string& why = s.instance(g).goal_undecided; !why.empty())
+            throw nb::value_error(("mymyr: the goal of instance " + std::to_string(g) + " has " + why +
+                                   "; a mask test cannot decide it (rl.is_goal does; encoding.goal_masks makes goal "
+                                   "inputs of encoders)")
                                       .c_str());
     const u64 I = s.size(), W = s.words();
     auto block = Block::make(std::max<u64>(I * W, 1) * sizeof(u64));
@@ -1794,8 +1795,9 @@ void bind_rl(nb::module_& parent)
         .def(
             "goal_masks", [](const PyTable& t, FrameworkArg framework) { return goal_masks_of(*t.suite, framework); },
             "framework"_a = nb::none(),
-            "(gpos, gneg) [I, words]: each instance's positive and negative fluent goal literals as state words "
-            "(read-only). rl.goal_masks(table, task_ids) gathers per-env copies.")
+            "(gpos, gneg) [I, words]: each instance's goal as masks over the state words, its positive and its "
+            "negative fluent atoms (read-only); rl.goal_masks(table, task_ids) gathers per-env copies. Raises "
+            "ValueError when an instance has a goal that the masks do not decide (Task.goal_masks).")
         .def(
             "initial_states",
             [](const PyTable& t, TaskIdsArg task_ids, FrameworkArg framework) {
@@ -1948,7 +1950,9 @@ void bind_rl(nb::module_& parent)
         .def(
             "goal_masks", [](const PySuite& t, FrameworkArg framework) { return goal_masks_of(*t.suite, framework); },
             "framework"_a = nb::none(),
-            "(gpos, gneg) [I, words]: each instance's fluent goal literals as state words (read-only).")
+            "(gpos, gneg) [I, words]: each instance's goal as masks over the state words, its positive and its "
+            "negative fluent atoms (read-only); rl.goal_masks(table, task_ids) gathers per-env copies. Raises "
+            "ValueError when an instance has a goal that the masks do not decide (Task.goal_masks).")
         .def(
             "initial_states",
             [](const PySuite& t, TaskIdsArg task_ids, FrameworkArg framework) {

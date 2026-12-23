@@ -478,24 +478,25 @@ entity), numbered in the order of the plain goal relations (relation id, then tu
 is 0 under `nullary='arity0'`). The entity is the first argument of its tuple, its `entity_ref` the tuple's [graph-major
 index](#entities), and the batch lists the goal entities as targets of group 0.
 
-**`goals=`** gives every row a goal of its own instead of its instance's: `(goal_pos, goal_neg)` or `(goal_pos,
-goal_neg, goal_derived_pos, goal_derived_neg)`, masks over the fluent (derived) atom slots as `rl.goal_masks` returns
-them. The arrays are `[N, W]` (`[N, D]` for the derived pair), u64 words or u32 halves, or `[1, W]` for one goal that
-every row shares. These masks and the row's constant literals (below) define the row's whole goal, and its
-`goal_complete` is 1. Under `include_derived='domain'` the helpers that normalization introduces have no relation, so
-a derived mask bit of a helper atom (in a row's goal, its subgoal layers or the history steps it encodes) would leave
-part of the goal out: the host raises `ValueError` naming the literal and saying that `'domain'` leaves the helpers
-out, the device and the JAX targets flag the row invalid (`invalid_input`); `goal_masks`, `subgoal_masks`,
-`history_masks` and `literal_masks` of such an encoder raise for the literal at once (CUDA `literal_masks` sets status
-4 and skips it). Masks built from a `Task` or `TaskTable` know no options and hold the helper's bit; under
-`include_derived=True` it is encoded.
-With subgoal layers, `repeated_literals` decides which [levels](#subgoals) hold these literals. The masks of a row may be wider than its instance needs (the extra words are padding); a mask
-that is narrower, or one that sets an atom bit its instance does not have, raises `ValueError`. Without the derived
-pair a row's derived goal part is empty. The masks of `rl.goal_masks` (`table.goal_masks()`) are the instance's goal
-over fluent slots only: they give no derived masks, and a goal with such a part keeps only its fluent literals. A call
-with these masks gives the same batch as a call without `goals` only for an instance whose goal is complete and has no
-literal over a static predicate, over a derived predicate or over an atom without a slot (the constant part, the
-derived part), so that the masks are the whole goal; `goal_masks` below gives any goal its constant part.
+**`goals=`** gives every row a goal of its own instead of its instance's: `(goal_pos, goal_neg)` or
+`(goal_pos, goal_neg, goal_derived_pos, goal_derived_neg)`, masks over the fluent (derived) atom slots, the fluent pair
+as `rl.goal_masks` returns it. The arrays are `[N, W]` (`[N, D]` for the derived pair), u64 words or u32 halves, or
+`[1, W]` for one goal that every row shares. These masks and the row's constant literals (below) define the row's whole
+goal, and its `goal_complete` is 1. Under `include_derived='domain'` the helpers that normalization introduces have no
+relation, so a derived mask bit of a helper atom (in a row's goal, its subgoal layers or the history steps it encodes)
+would leave part of the goal out: the host raises `ValueError` naming the literal and saying that `'domain'` leaves the
+helpers out, the device and the JAX targets flag the row invalid (`invalid_input`); `goal_masks`, `subgoal_masks`,
+`history_masks` and `literal_masks` of such an encoder raise for the literal at once (CUDA `literal_masks` sets status 4
+and skips it). Masks built from a `Task` or `TaskTable` know no options and hold the helper's bit; under
+`include_derived=True` it is encoded. With subgoal layers, `repeated_literals` decides which [levels](#subgoals) hold
+these literals. The masks of a row may be wider than its instance needs (the extra words are padding); a mask that is
+narrower, or one that sets an atom bit its instance does not have, raises `ValueError`. Without the derived pair a row's
+derived goal part is empty. The masks of `rl.goal_masks` (`table.goal_masks()`) are the instance's goal over fluent
+slots, for the goals that such masks decide: they raise `ValueError` for a goal with derived literals, numeric
+constraints, a statically false part or a positive literal over an atom that no reachable state has. A call with these
+masks gives the same batch as a call without `goals` for an instance whose goal is complete and has no literal over a
+static predicate or over an atom without a slot (literals that hold in every state, its constant part); `goal_masks`
+below makes the masks of any goal, with its constant part.
 
 **Goals from literals.** `mymyr.encoding.goal_masks(source, goals, task_ids=None, fixed="decide")` builds the goals of
 rows from lists of literals (anything `Task.literal` takes, read in the task of the row's instance) as a `GoalMasks`:

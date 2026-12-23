@@ -28,7 +28,7 @@ struct SaturatingAdd
 
 // ------------------------------------------------------------------------------------------------ goals, checks
 
-__global__ void k_goal_count(TaskView t, Parents p, u32* out)
+__global__ void k_count_goal_states(TaskView t, Parents p, u32* out)
 {
     for (u64 i = u64{blockIdx.x} * blockDim.x + threadIdx.x, n = live_rows(p); i < n; i += u64{gridDim.x} * blockDim.x)
     {
@@ -189,10 +189,10 @@ cudaError_t launch_view(const rl::dev::TaskView& t, Parents p, Views v, cudaStre
     return launch_view_any<false>(t, Multi{}, p, v, s);
 }
 
-cudaError_t launch_goal_count(const rl::dev::TaskView& t, Parents p, u32* out, cudaStream_t s)
+cudaError_t launch_count_goal_states(const rl::dev::TaskView& t, Parents p, u32* out, cudaStream_t s)
 {
     if (p.rows)
-        k_goal_count<<<grid_for(p.rows), k_block, 0, s>>>(t, p, out);
+        k_count_goal_states<<<grid_for(p.rows), k_block, 0, s>>>(t, p, out);
     return cudaGetLastError();
 }
 

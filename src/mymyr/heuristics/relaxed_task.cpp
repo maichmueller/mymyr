@@ -716,6 +716,7 @@ private:
                 R.m_zero_ops.push_back(o);
 
         // goal
+        R.m_goal_unreachable = m_task.compiled().goal.unsatisfiable;
         for (u32 e : m_goal_raw)
         {
             const u32 a = e & ~k_neg_bit;

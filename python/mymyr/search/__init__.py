@@ -72,9 +72,9 @@ is not admissible on a task with zero-cost actions.
 
 IW, SIW, iw_pass, brfs and the IW family variants expand layer by layer in a chosen order (layer ordering
 strategies): ``layer_order`` is ``"queue"`` (plain breadth-first, the default), ``"in_order"``, ``"reverse"``,
-``"randomized"`` (with ``seed``) or ``"goal_count"`` (most satisfied goal literals first;
-``prefer_more_satisfied_goals=False``: fewest first; ``Heuristic(task, "goal_count")`` and ``mymyr.rl.goal_count`` count
-the unsatisfied ones), and ``max_next_layer_states`` stops expanding a layer once the next one holds that many states:
+``"randomized"`` (with ``seed``) or ``"goal_count"`` (by the goal count, the value of ``Heuristic(task, "goal_count")``:
+fewest unsatisfied goals first; ``prefer_more_satisfied_goals=False``: most first), and ``max_next_layer_states`` stops
+expanding a layer once the next one holds that many states:
 
     r = mymyr.search.brfs(task, layer_order="goal_count", max_next_layer_states=100)
 

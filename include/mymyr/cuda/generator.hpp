@@ -186,10 +186,10 @@ public:
     /// refresh, and the uploads.
     void begin(const ChunkInput& in, bool witness, bool canonical);
     /// begin() and count() in two steps each, so that the host work of a chunk runs while the device
-    /// computes its views and counts: begin_device() takes the chunk without the host work; views(), goal_count() and
-    /// count_device() may follow; then host_work() (the calling thread and the host pool) and count_host() complete
-    /// it. Only where the views do not need the host work and it interns nothing: can_defer_host() (frozen slots, no
-    /// axioms on the CPU).
+    /// computes its views and counts: begin_device() takes the chunk without the host work; views(),
+    /// count_goal_states() and count_device() may follow; then host_work() (the calling thread and the host pool) and
+    /// count_host() complete it. Only where the views do not need the host work and it interns nothing:
+    /// can_defer_host() (frozen slots, no axioms on the CPU).
     [[nodiscard]] bool can_defer_host() const noexcept;
     void begin_device(const ChunkInput& in, bool witness, bool canonical);
     void host_work();
@@ -202,8 +202,9 @@ public:
     {
         return {static_cast<u64*>(m_views.data()), m_view_words};
     }
-    /// The goal test of the chunk's parents into out[0] (count, added) and out[1] (first goal row, min): device u32s.
-    void goal_count(u32* out);
+    /// The goal states among the chunk's parents into out[0] (count, added) and out[1] (first goal row, min): device
+    /// u32s.
+    void count_goal_states(u32* out);
     /// Counts and scans: seg_offsets() [rows * S + 1] holds every (state, schema) segment's first row; the last entry
     /// is the chunk's total.
     void count();

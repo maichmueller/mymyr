@@ -22,7 +22,7 @@
 namespace mymyr::search::detail
 {
 /// The ordering state of one search: its kind, the beam, the generator (Randomized and random tie tokens; it
-/// persists across layers and passes), the goal literals (GoalCount) and the scorer (Scored).
+/// persists across layers and passes), the goal count (GoalCount) and the scorer (Scored).
 class LayerOrderer
 {
 public:
@@ -85,7 +85,6 @@ public:
     /// threads at once with one Successors each.
     [[nodiscard]] u32 key(Successors& succ, StateView s) const
     {
-        // the literal count is fixed: more satisfied literals = fewer unsatisfied ones
         const u32 unsat = m_goal.unsatisfied(succ, s, false);
         return m_prefer_more ? unsat : ~unsat;
     }

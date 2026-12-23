@@ -121,11 +121,10 @@ void check_env(const TaskSuite& table, const EnvBatch& b, const StepOutputs* out
         throw std::invalid_argument("mymyr: env: per-env goals need both goal_pos and goal_neg");
     if (b.goals())
         for (u32 i = 0; i < table.size(); ++i)
-            if (table.instance(i).goal_derived || table.instance(i).goal_unsatisfiable)
-                throw std::invalid_argument(
-                    "mymyr: env: per-env goal masks cannot express the goal of instance " + std::to_string(i) +
-                    (table.instance(i).goal_derived ? " (it has derived literals)" : " (it is statically unsatisfiable)") +
-                    "; use the instances' goal tests (no goal masks)");
+            if (const std::string& why = table.instance(i).goal_undecided; !why.empty())
+                throw std::invalid_argument("mymyr: env: per-env goal masks cannot express the goal of instance " +
+                                            std::to_string(i) + " (it has " + why +
+                                            "); use the instances' goal tests (no goal masks)");
     if (!b.task_ids && b.rows && table.size() > 1)
         throw std::invalid_argument(std::string("mymyr: env: a batch over a ") + table.noun() + " of " +
                                     std::to_string(table.size()) + " instances needs task ids");

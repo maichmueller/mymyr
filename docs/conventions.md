@@ -64,8 +64,11 @@ Boolean options name the feature they switch on (`canonical_order=`, `witness_pr
 Names are lower case (`k=`, `PaddedExpansion.k`), and a string option value has exactly one spelling: heuristics are
 `"blind"`, `"goal_count"`, `"max"`, `"add"`, `"ff"`, `"set_additive"`, `"h2"`, `"lmcut"` and `"lmcount"`, action
 orderings the names of `search.ActionOrdering` (`"direct_goal_achiever_first"`, ...); other spellings raise
-`ValueError`. The C++ API uses the same names: `threads`, `seed`, `max_width` and `width` in its options, `stats` (a
-`search::SearchStatistics`) in its results, and `search::SearchStatus` as its one status enum.
+`ValueError`. "Goal count" has one meaning everywhere, the number of parts of the goal that do not hold: its distinct
+fluent and derived literals, its numeric constraints, and one part for a goal that is statically false, so it is 0
+exactly in the goal states. The heuristic `"goal_count"`, `layer_order="goal_count"` of the searches and the subproblems
+of SIW use this number. The C++ API uses the same names: `threads`, `seed`, `max_width` and `width` in its options,
+`stats` (a `search::SearchStatistics`) in its results, and `search::SearchStatus` as its one status enum.
 
 ## Results
 
@@ -100,4 +103,4 @@ are integers, times are seconds as floats unless the name says otherwise (`*_ms`
 | `OUT_OF_MEMORY` | `max_bytes` was hit |
 | `CANCELLED` | the `CancelToken` was set or an observer stopped the search |
 | `FAILED` | the search cannot run on this task; `message` says why |
-| `UNSOLVABLE` | the goal can never hold (a static goal literal is false), or a space without goal states was dropped |
+| `UNSOLVABLE` | the goal can never hold (a static goal literal or a constraint over static functions is false), or a space without goal states was dropped |

@@ -682,7 +682,7 @@ TEST(TaskSuiteEnv, NextTaskIdsAcrossDomainsAndPerEnvGoals)
         // per-env goals: equal to the instances' goals they give the same episodes (suites without derived goals)
         bool derived = false;
         for (u32 g = 0; g < I; ++g)
-            derived = derived || S->instance(g).goal_derived || S->instance(g).goal_unsatisfiable;
+            derived = derived || !S->instance(g).goal_undecided.empty();
         if (derived)
         {
             Envs g(W, L, ids, true);

@@ -405,9 +405,11 @@ def goal_masks(table: TableLike, task_ids: Optional[Any] = None, framework: Opti
     With ``task_ids=None``: the table's (suite's) read-only ``[I, W]`` masks (instance i's goal in row i; a Task:
     ``[1, W]``). With ``task_ids`` [N]: fresh per-env ``[N, W]`` copies (row i: the goal of instance task_ids[i]) that
     may be edited (per-env goals, e.g. relabelled ones), in the framework of ``task_ids`` unless ``framework`` names
-    one. Raises ValueError when an instance's goal has derived literals (a mask test cannot decide it). For CUDA
-    ``task_ids`` of torch the masks are on their device, and the first call there uploads the table's, by the rules of
-    :func:`object_offsets`."""
+    one. Raises ValueError when an instance has a goal that a mask test does not decide: a goal with derived literals,
+    numeric constraints, a statically false part or a positive literal over an atom that no reachable state has.
+    :func:`is_goal` decides every goal, and :func:`mymyr.encoding.goal_masks` makes the goal inputs of encoders. For
+    CUDA ``task_ids`` of torch the masks are on their device, and the first call there uploads the table's, by the
+    rules of :func:`object_offsets`."""
 
     def masks(framework: Optional[str]) -> tuple[Any, Any]:
         t = table if isinstance(table, (TaskSuite, TaskTable)) else as_table(table)

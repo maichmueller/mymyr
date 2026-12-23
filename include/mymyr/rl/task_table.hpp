@@ -58,8 +58,9 @@ public:
         u32 ow = 1;             // object-bitset words (the device kernels' OW)
         std::vector<u64> init;  // the initial state as a table row [table words + table numeric words]
         std::vector<u64> goal_pos, goal_neg;  // the fluent goal literals as masks [table words]
-        bool goal_derived = false;            // the goal has derived literals (a mask test cannot decide it)
-        bool goal_unsatisfiable = false;      // the goal holds a statically false literal
+        bool goal_derived = false;            // the goal has derived literals
+        bool goal_unsatisfiable = false;      // no reachable state is a goal (GoalMasks::unsatisfiable)
+        std::string goal_undecided;           // why the masks do not decide the goal (GoalMasks::undecided)
         std::vector<u32> pred_map;            // instance predicate id -> table predicate id
     };
 

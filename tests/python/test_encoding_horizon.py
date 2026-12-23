@@ -230,10 +230,7 @@ def test_a_per_graph_goal_replaces_the_instances(blocks):
     table, view = horizon_of(blocks, depth=1, max_children=2, roots=roots)
     encoder = encoder_of(blocks, goal_derivations=("plain", "satisfied"))
     own = encoder.encode(view)
-    goal = rl.goal_masks(table, [0, 0]) if hasattr(rl, "goal_masks") else None
-    if goal is None:
-        pytest.skip("no goal masks")
-    shared = tuple(np.ascontiguousarray(g[:1]) for g in goal)
+    shared = tuple(np.ascontiguousarray(g[:1]) for g in rl.goal_masks(table, [0, 0]))
     batch = encoder.encode(view, goals=shared)
     assert batch.num_graphs == own.num_graphs == len(roots)
     with pytest.raises(ValueError, match="goals\\[0\\] \\(goal_pos\\) has 5 rows"):

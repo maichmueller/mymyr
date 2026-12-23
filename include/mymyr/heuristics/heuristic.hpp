@@ -6,8 +6,9 @@
 //
 // Kinds:
 //   Blind      0 in every state.
-//   GoalCount  the number of fluent and derived goal literals that do not hold. The
-//              complement of the goal-count layer ordering score.
+//   GoalCount  how many parts of the goal do not hold (Successors::unsatisfied_goals): its distinct fluent and derived
+//              literals, its numeric constraints, and one part for a goal that is statically false. 0 exactly in the
+//              goal states. The goal-count layer order and SIW use the same number.
 //   Max, Add   h_max and h_add over the delete relaxation (relaxed_task.hpp): generalized Dijkstra with per-operator
 //              counters of unsatisfied preconditions; an axiom combines its preconditions by max in both ; unit action costs by default.
 //   FF         the relaxed plan: best supporters by h_max cost (the first operator reaching an atom's
@@ -51,8 +52,10 @@
 //   Perfect    h* from a state space (heuristics/perfect.hpp: heuristics::perfect); make_heuristic refuses it.
 //   Custom     a Heuristic subclass of the caller (BestFirstOptions::evaluator), e.g. a learned value function.
 // Numeric tasks. The relaxation heuristics ignore numeric conditions
-// (of actions, effects and the goal) and numeric effects: they see the task's atoms only. Goal count counts the
-// fluent and derived goal literals; numeric goal constraints are not counted.
+// (of actions, effects and the goal) and numeric effects: they see the task's atoms only.
+// Statically false goals (plan::Goal::unsatisfiable: a static literal or a constraint over static functions fails, or
+// the goal wants an atom both true and false) are a dead end: every heuristic over the relaxation is +inf in every
+// state.
 // Costs. Auto (the default): the task's objective, i.e. Unit for a task without action costs and metric, Real
 // otherwise. Unit: every action costs 1 and every axiom 0. Real: the task's action costs as the
 // relaxation sees them (ActionCosts::relaxed_cost, heuristics/action_costs.hpp): exact for integral and decimal costs
