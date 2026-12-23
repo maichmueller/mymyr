@@ -176,7 +176,8 @@ void compare(const Batch& batch, const Config& config, encoding::Layout layout, 
         }
         return row;
     };
-    const auto offset = [&](const char* name, u64 g) { return expected.at<I>(name) ? static_cast<u64>(expected.at<I>(name)[g]) : 0; };
+    const auto offset = [&](const char* name, u64 g)
+    { return expected.at<I>(name) ? static_cast<u64>(expected.at<I>(name)[g]) : 0; };
     // counts and writes graph g with the plain functions (`solo`) or as one lane of `grp`
     const auto write = [&](const auto& grp, bool solo, u64 g, const ed::GraphOut<I>& out)
     {
@@ -197,11 +198,12 @@ void compare(const Batch& batch, const Config& config, encoding::Layout layout, 
             if (solo)
                 ed::fill_graph<I, true>(v, row, g, tuple, arg, entity, t, out, target, scratch, cells, history);
             else
-                ed::fill_graph_group<I, true>(grp, v, row, g, tuple, arg, entity, t, out, target, scratch, cells, history);
+                ed::fill_graph_group<I, true>(grp, v, row, g, tuple, arg, entity, t, out, target, scratch, cells,
+                                              history);
         }
         else if (solo)
-            ed::fill_graph_positioned<I, decltype(positions), true>(v, row, g, entity, t, out, positions, target, scratch,
-                                                                    cells, history);
+            ed::fill_graph_positioned<I, decltype(positions), true>(v, row, g, entity, t, out, positions, target,
+                                                                    scratch, cells, history);
         else
             ed::fill_graph_positioned_group<I, decltype(positions), true>(grp, v, row, g, entity, t, out, positions,
                                                                           target, scratch, cells, history);
@@ -316,14 +318,14 @@ TEST(EncodingLaneGroups, GoalNodesEqualThePlainForms)
     }
 }
 
-TEST(EncodingLaneGroups, GoalNodesOfConstantLiteralsEqualThePlainForms)
+TEST(EncodingLaneGroups, GoalsOfConstantLiteralsEqualThePlainForms)
 {
     for (const auto& c : corpus())
     {
         SCOPED_TRACE(c.name);
         auto batch = make_batch(c.table, 17, c.walk, 17);
         add_layered_rows(batch, 3, 4, 18);
-        for (const auto& list : {node_configs(), layered_node_configs()})
+        for (const auto& list : {configs(), node_configs(), layered_configs(), layered_node_configs()})
             for (Config config : list)
             {
                 if (!config.inputs.row_goals && config.inputs.layers == 0)
@@ -358,13 +360,23 @@ TEST(EncodingLaneGroups, SeveralLanesWriteWhatOneWrites)
                 if (HasFatalFailure())
                     return;
             }
-        for (const Config& config : {node_configs()[2], layered_node_configs()[1]})
+        for (const Config& config : {configs()[1], configs().back(), node_configs()[2], layered_configs()[7],
+                                     layered_node_configs()[1]})
         {
             SCOPED_TRACE(config.name);
             compare<i32>(batch, config, encoding::Layout::Graph, 32);
             compare<i32>(batch, config, encoding::Layout::Relation, 32);
         }
     }
+}
+
+TEST(EncodingLaneGroups, TheLanesShareTheWordsOrDealTheLiteralsOfAGoalCell)
+{
+    EXPECT_TRUE(ed::shares_goal_words(1, 40, 32));    // one literal somewhere in many words
+    EXPECT_TRUE(ed::shares_goal_words(100, 40, 8));
+    EXPECT_FALSE(ed::shares_goal_words(1, 1, 8));     // one word is read by every lane at once
+    EXPECT_FALSE(ed::shares_goal_words(60, 1, 32));
+    EXPECT_FALSE(ed::shares_goal_words(120, 2, 32));  // two lanes would write what 32 can
 }
 
 TEST(EncodingLaneGroups, SubgoalLevelsAndHistoryEqualThePlainForms)

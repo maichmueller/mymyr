@@ -31,6 +31,11 @@ namespace
 {
 constexpr u32 k_block = k_encode_block;
 constexpr u32 k_warp = 32;
+/// The blocks of the count and fill kernels that a multiprocessor is to hold at a time, for __launch_bounds__. The lanes
+/// mostly wait for memory, so a block more is worth more than the registers of its lanes, unless those spill much: the
+/// kernels of goal relations that share nodes keep more values (Nodes).
+template<bool Nodes>
+constexpr u32 k_resident_blocks = Nodes ? 3 : 4;
 /// The blocks of a live fill launch that stay to zero the tails when the live graphs need fewer: enough to keep the
 /// memory system busy, few enough that each one's sizes computation costs little.
 constexpr u64 k_zero_blocks = 256;
@@ -348,7 +353,7 @@ __device__ __forceinline__ void count_graphs(const EncodeParams& p)
 
 /// A live launch with subgoal layers or history runs the structured kernels (launch_counts), not this one.
 template<u32 Lanes, bool Live, bool Layered, bool Nodes>
-__global__ void __launch_bounds__(k_block) count_kernel(const EncodeParams p)
+__global__ void __launch_bounds__(k_block, k_resident_blocks<Nodes>) count_kernel(const EncodeParams p)
 {
     static_assert(!(Live && Layered));
     if constexpr (Live)
@@ -992,7 +997,7 @@ __device__ __forceinline__ void fill_graphs(const EncodeParams& p, u64 blocks)
 /// A live launch is sized for the capacity: the blocks past those of the live graphs (and past the k_zero_blocks that
 /// zero the tails) exit at once.
 template<class I, u32 Lanes, bool RelationMajor, bool Live, bool Layered, bool Nodes>
-__global__ void __launch_bounds__(k_block) fill_kernel(const EncodeParams p)
+__global__ void __launch_bounds__(k_block, k_resident_blocks<Nodes>) fill_kernel(const EncodeParams p)
 {
     static_assert(!(Live && Layered));
     if constexpr (Live)
