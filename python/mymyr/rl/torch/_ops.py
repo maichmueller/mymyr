@@ -1296,17 +1296,19 @@ def literal_keys(encoder: int, predicates: Tensor, objects: Tensor, positive: An
 
 
 @_op("mymyr::goal_masks_of", mutates_args=())
-def goal_masks_of(source: int, keys: Tensor, task_ids: Optional[Tensor] = None) -> list[Tensor]:
+def goal_masks_of(source: int, keys: Tensor, task_ids: Optional[Tensor] = None,
+                  fluent_only: bool = False) -> list[Tensor]:
     """``mymyr.encoding.goal_masks_of`` of a registered encoder or task source: pos, neg, derived_pos, derived_neg
-    (int64 [N, W/D], width zero without derived slots) and status, an int64 scalar.
+    (int64 [N, W/D], width zero without derived slots or with ``fluent_only``) and status, an int64 scalar.
 
-    A key that names no literal raises ValueError on the CPU; on CUDA it sets the status to 4 and gives an empty goal.
+    A key that names no literal, and with ``fluent_only`` (the goals of an environment) one of a derived predicate,
+    raises ValueError on the CPU; on CUDA it sets the status to 4 and gives an empty goal.
     The first CUDA call with ``task_ids`` uploads a table: warm it on the capture stream before CUDA graph capture, and
     retain the registered source through the last replay. No host synchronization occurs.
     """
     from mymyr.encoding._goals import goal_masks_of as masks_of
 
-    goals = masks_of(lookup(source), keys, task_ids)
+    goals = masks_of(lookup(source), keys, task_ids, fluent_only=fluent_only)
     empty = keys.new_empty((keys.shape[0], 0), dtype=torch.int64)
     derived = goals[2:] or (empty, empty.clone())
     status = goals.status
@@ -1314,12 +1316,13 @@ def goal_masks_of(source: int, keys: Tensor, task_ids: Optional[Tensor] = None) 
 
 
 @goal_masks_of.register_fake
-def _(source, keys, task_ids=None):
+def _(source, keys, task_ids=None, fluent_only=False):
     from mymyr.encoding._goals import _slots_of
 
     info = _slots_of(lookup(int(source)))
+    derived = 0 if fluent_only else info.derived_words
     return [*(keys.new_empty((keys.shape[0], words), dtype=torch.int64)
-              for words in (info.words, info.words, info.derived_words, info.derived_words)),
+              for words in (info.words, info.words, derived, derived)),
             keys.new_empty((), dtype=torch.int64)]
 
 

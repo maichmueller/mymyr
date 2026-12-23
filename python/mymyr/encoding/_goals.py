@@ -98,19 +98,23 @@ def target_mask(batch: FlatBatch | DeviceFlatBatch | JaxFlatBatch | SuiteBatch |
     the state nodes of a horizon, and the target groups of a relation definition. ValueError for a name that the batch
     does not list: a part of goals that are one undivided group, or targets that its schema does not have.
 
-    Reads nothing on the host: supports JAX JIT, torch.compile and CUDA graph capture. A SuiteBatch gives a dict by
-    domain, a SuiteObservation a tuple.
+    Reads nothing on the host: supports JAX JIT, torch.compile (of a DeviceFlatBatch) and CUDA graph capture. A
+    SuiteBatch gives a dict by domain, a SuiteObservation a tuple.
     """
+    for name in names:
+        if not isinstance(name, str):
+            raise TypeError(f"mymyr: encoding: target_mask: the names are strings, each an argument of its own, not "
+                            f"{type(name).__name__}: for a tuple of names write target_mask(batch, *names)")
     if _of_suite(batch):
         return _by_domain(lambda part: target_mask(part, *names), batch)
     _target_offsets(batch)
     if not names:
         raise _error("target_mask: name at least one kind of target, for example target_mask(batch, 'goal')")
     options = _options(batch)
-    # the options name divided goals by their parts: "goal" among them is one undivided group
-    listed = {name: _codes(f"{name}_plain" if name in ("goal", "subgoal") else name) for name in options["targets"]} \
-        if options["horizon_mode"] is None else {"state": _codes("state")}
-    held = frozenset().union(*listed.values())
+    # the group of each target listed; the options name divided goals by their parts, so "goal" is one undivided group
+    listed = {name: _CODES[name.removesuffix("_plain")]
+              for name in (options["targets"] if options["horizon_mode"] is None else ("state",))}
+    held = frozenset(listed.values())
     codes: set[int] = set()
     for name in names:
         kind, found = name.partition("_")[0], _codes(name) & held
@@ -158,7 +162,7 @@ def goal_of_target(batch: FlatBatch | DeviceFlatBatch | JaxFlatBatch | SuiteBatc
     ``G`` is the length of ``target_offsets`` less one (the row capacity of a batch with ``device_graphs``). Over a
     ``SuiteBatch`` or ``SuiteObservation`` the rows are those of the call (or the environments), whatever their
     domain. The arguments and the result are in the batch's framework and on its device, and nothing is read on the
-    host: supports JAX JIT, torch.compile and CUDA graph capture.
+    host: supports JAX JIT, torch.compile (of a DeviceFlatBatch) and CUDA graph capture.
     """
     if _of_suite(batch):
         parts = batch.batches.values() if isinstance(batch, SuiteBatch) else batch.batches
@@ -211,14 +215,17 @@ def _suite_of(source: Any) -> Any:
 
 
 def _slots_of(source: Any) -> _Slots:
-    with _lock:
-        found = _slots.get(source)
+    try:
+        with _lock:
+            found = _slots.get(source)
+    except TypeError:  # an object without weak references is no source: _literal_slot_counts says so
+        found = None
     if found is None:
         from mymyr.rl import as_table
 
         suite = _suite_of(source)
+        counts = [_literal_slot_counts(part) for part in ([source] if suite is None else suite.tables)]
         tables = [as_table(getattr(source, "table", source))] if suite is None else suite.tables
-        counts = [_literal_slot_counts(source if suite is None else table) for table in tables]
         if suite is not None:
             local = np.asarray(suite.local_ids)
             counts = [np.stack([counts[d][k] for d, k in zip(suite.domain_of, local, strict=True)])
@@ -263,10 +270,15 @@ def _is_torch(array: Any) -> bool:
 # ------------------------------------------------------------------------------------------------ keys to goals
 
 
-def goal_masks_of(source: Any, keys: SupportsDLPack, task_ids: SupportsDLPack | None = None) -> GoalMasks:
-    """The goals that literal keys name, one literal per row: ``GoalMasks`` for ``encode(goals=...)`` or an environment,
-    so that a goal that one policy chooses is the goal of another
-    (``goal_masks_of(source, goal_of_target(batch, slots))``).
+def goal_masks_of(source: Any, keys: SupportsDLPack, task_ids: SupportsDLPack | None = None, *,
+                  fluent_only: bool = False) -> GoalMasks:
+    """The goals that literal keys name, one literal per row: ``GoalMasks`` for ``encode(goals=...)``, so that a goal
+    that one policy chooses is the goal of another (``goal_masks_of(source, goal_of_target(batch, slots))``).
+
+    An environment takes them as ``reset(goal_pos=goals.pos, goal_neg=goals.neg)``. Its goals have no literals of
+    derived predicates, whose bits are in ``derived_pos`` and ``derived_neg``: make them with ``fluent_only=True``,
+    which refuses the key of a derived literal and gives no derived masks. Without it such a row's ``pos`` and ``neg``
+    are empty, the goal that every state satisfies.
 
     ``source`` is an encoder, a ``mymyr.rl.TaskTable``, a Task, or a SuiteEncoder or ``mymyr.rl.TaskSuite``. ``keys``
     ``[N]`` integers: a key of -1 gives an empty goal, which every state satisfies; the level of a key does not matter,
@@ -274,9 +286,9 @@ def goal_masks_of(source: Any, keys: SupportsDLPack, task_ids: SupportsDLPack | 
     literal. ``task_ids`` ``[N]`` (global ones of a suite) checks each key against the slots of its row's instance;
     without it a key is checked against the largest instance, and an encoder refuses what an instance does not have.
 
-    NumPy keys give uint64 words, torch keys int64 words, both ValueError for a key that names no literal. CUDA torch
-    keys give int64 words, JAX arrays uint32 halves, and both a ``status`` scalar that is 4 if a key names no literal,
-    whose row then has an empty goal. The shapes are fixed and nothing is read on the host: supports JAX JIT and CUDA
+    NumPy keys give uint64 words, torch keys int64 words, both ValueError for a key that is refused. CUDA torch
+    keys give int64 words, JAX arrays uint32 halves, and both a ``status`` scalar that is 4 if a key is refused, whose
+    row then has an empty goal. The shapes are fixed and nothing is read on the host: supports JAX JIT and CUDA
     graph capture (the first call with ``task_ids`` on a device uploads a table; make it before the capture). In
     ``torch.compile`` use ``mymyr.rl.torch.goal_masks_of``.
     """
@@ -295,8 +307,10 @@ def goal_masks_of(source: Any, keys: SupportsDLPack, task_ids: SupportsDLPack | 
     slot = keys >> 4
     limit, known = _limits(source, info, keys, task_ids, derived, host)
     valid = (keys >= 0) & known & (slot < limit)
+    if fluent_only:
+        valid = valid & ~derived
     if host:
-        _check_keys(np.asarray(keys), np.asarray(valid), np.asarray(limit), task_ids)
+        _check_keys(np.asarray(keys), np.asarray(valid), np.asarray(limit), task_ids, fluent_only)
     masks = _bits(xp, keys, valid & ~derived, info.words), _bits(xp, keys, valid & derived, info.derived_words)
     negative = (keys & 1 == 1)[:, None]
     pos, neg, derived_pos, derived_neg = (
@@ -306,7 +320,7 @@ def goal_masks_of(source: Any, keys: SupportsDLPack, task_ids: SupportsDLPack | 
         bad = (~valid & (keys != -1)).any()
         status = xp.where(bad, _INVALID, 0)
         status = status.to(xp.int64) if xp.__name__ == "torch" else status.astype(xp.uint32)
-    given = info.derived_words > 0
+    given = info.derived_words > 0 and not fluent_only
     return GoalMasks(pos, neg, derived_pos if given else None, derived_neg if given else None, keys != keys, status)
 
 
@@ -348,7 +362,7 @@ def _bits(xp: Any, keys: Any, where: Any, words: int) -> Any:
     return xp.where(at & where[:, None], bit[:, None], xp.zeros_like(bit)[:, None])
 
 
-def _check_keys(keys: np.ndarray, valid: np.ndarray, limit: np.ndarray, task_ids: Any) -> None:
+def _check_keys(keys: np.ndarray, valid: np.ndarray, limit: np.ndarray, task_ids: Any, fluent_only: bool) -> None:
     wrong = np.flatnonzero(~valid & (keys != -1))
     if not wrong.size:
         return
@@ -356,6 +370,9 @@ def _check_keys(keys: np.ndarray, valid: np.ndarray, limit: np.ndarray, task_ids
     if key < 0:
         raise _error(f"goal_masks_of: the key {key} of row {row} is a goal literal of fixed truth: no action changes "
                      "it, and it has no slot that a goal mask could hold")
+    if fluent_only and key >> 1 & 1:
+        raise _error(f"goal_masks_of: the key {key} of row {row} is a literal of a derived predicate, which goals of "
+                     "fluent literals alone (fluent_only=True), such as an environment's, cannot hold")
     kind = "derived" if key >> 1 & 1 else "fluent"
     whose = "the source's largest instance" if task_ids is None else f"task {int(np.asarray(task_ids)[row])}"
     raise _error(f"goal_masks_of: the key {key} of row {row} names no literal: its slot {key >> 4} is not one of the "

@@ -188,16 +188,22 @@ def test_names_and_batches_that_are_refused(rows_of):  # noqa: F811
     divided = batch(targets=("goal",))
     with pytest.raises(ValueError, match="^mymyr: encoding: target_mask: name at least one kind of target"):
         encoding.target_mask(divided)
-    for name in ("subgoal", "action", "goals", "goal_open", "goal_plain", "state", ""):
+    for name in ("subgoal", "action", "goals", "goal_open", "goal_plain", "goal_added_satisfied",
+                 "goal_kept_unsatisfied", "state", ""):
         with pytest.raises(ValueError, match="no targets .*: its targets are 'goal_satisfied', 'goal_unsatisfied'$"):
             encoding.target_mask(divided, "goal", name)
     with pytest.raises(ValueError, match="'goal_satisfied' is a part of the goals, and the goals of this batch are one "
                                          "undivided group: name 'goal'"):
         encoding.target_mask(batch(targets=("goal",), goal_derivations=("plain", "satisfied")), "goal_satisfied")
+    for names in (("goal", "action"), ["goal"], None, 0):
+        with pytest.raises(TypeError, match=r"^mymyr: encoding: target_mask: the names are strings.*, not "
+                                            rf"{type(names).__name__}: .* write target_mask\(batch, \*names\)$"):
+            encoding.target_mask(divided, names)
     only = batch(targets=("goal_unsatisfied",))
     assert encoding.target_mask(only, "goal").all()
-    with pytest.raises(ValueError, match="no targets 'goal_satisfied': its targets are 'goal_unsatisfied'"):
-        encoding.target_mask(only, "goal_satisfied")
+    for name in ("goal_satisfied", "goal_added_unsatisfied"):
+        with pytest.raises(ValueError, match=f"no targets '{name}': its targets are 'goal_unsatisfied'$"):
+            encoding.target_mask(only, name)
 
     with pytest.raises(ValueError, match="no targets"):
         encoding.target_mask(batch(), "goal")
@@ -360,7 +366,7 @@ def test_a_chosen_goal_is_the_goal_of_an_environment(rows_of, framework):  # noq
 
     def goals_for(batch, put):
         keys = encoding.goal_of_target(batch, put([0, 2, 5, -1]))  # -1: no target
-        return encoding.goal_masks_of(table, keys + put([0, 0, 0, held + 1]))
+        return encoding.goal_masks_of(table, keys + put([0, 0, 0, held + 1]), fluent_only=True)
 
     if framework == "torch":
         from torch import tensor as put
@@ -406,6 +412,34 @@ def test_keys_without_a_goal_and_levels_give_the_same_masks(rows_of):  # noqa: F
     assert encoding.literal_keys(source, np.zeros(0, int), np.zeros((0, 3), int)).shape == (0,)
 
 
+@pytest.mark.parametrize("framework", ["numpy", "torch", "jax"])
+def test_the_goals_of_an_environment_are_refused_a_derived_literal(rows_of, framework):  # noqa: F811
+    """Its masks have no bit for one: the fluent masks alone would be the empty goal, which every state satisfies."""
+    rows = rows_of("philosophers__p03-phil4")
+    encoder, task = encoding.FlatRelationEncoder(rows.table), rows.table.tasks[0]
+    keys = np.array([key_by_hand(task, text) for text in literals_of(rows)])
+    derived = (keys >= 0) & (keys >> 1 & 1 == 1)
+    assert derived.any() and (~derived).any()
+    put = np.asarray if framework == "numpy" else getattr(pytest.importorskip(
+        {"torch": "torch", "jax": "jax.numpy"}[framework]), "asarray")
+    masks = encoding.goal_masks_of(encoder, put(keys))
+    assert not np.asarray(masks.pos)[derived].any() and not np.asarray(masks.neg)[derived].any()
+    fluent = encoding.goal_masks_of(encoder, put(keys[~derived]), fluent_only=True)
+    assert len(fluent) == 2 and fluent.derived_pos is None and fluent.derived_neg is None
+    for a, b in zip(encoding.goal_masks_of(encoder, put(keys[~derived])), fluent):
+        np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+    row, some = int(derived.argmax()), np.where(np.arange(len(keys)) < derived.argmax(), -1, keys)
+    if framework == "jax":
+        refused = encoding.goal_masks_of(encoder, put(some), fluent_only=True)
+        assert int(fluent.status) == 0 and int(refused.status) == 4
+        set_rows = (np.asarray(refused.pos) | np.asarray(refused.neg)).any(1)
+        np.testing.assert_array_equal(set_rows, ~derived & (some >= 0))
+        return
+    with pytest.raises(ValueError, match=f"^mymyr: encoding: goal_masks_of: the key {keys[row]} of row {row} is a "
+                                         "literal of a derived predicate"):
+        encoding.goal_masks_of(encoder, put(some), fluent_only=True)
+
+
 def test_invalid_keys_and_literals_are_refused(rows_of):  # noqa: F811
     rows = rows_of("philosophers__p03-phil4")
     source = encoding.FlatRelationEncoder(rows.table)
@@ -422,6 +456,10 @@ def test_invalid_keys_and_literals_are_refused(rows_of):  # noqa: F811
             helper(source, [0, -3])
         with pytest.raises((TypeError, ValueError), match="keys"):
             helper(source, [0.5])
+    for wrong in ("gripper", 0, [source], np.zeros(1, np.int32), Rows):
+        with pytest.raises(TypeError, match="^mymyr: encoding: expected an encoder, a mymyr.rl.TaskTable, a Task or a "
+                                            "TaskHandle, not "):
+            encoding.goal_masks_of(wrong, [0])
     with pytest.raises(ValueError, match="task id 1 is not in"):
         encoding.goal_masks_of(source, [0], [1])
     with pytest.raises(ValueError, match=r"task_ids must be \[2\]"):

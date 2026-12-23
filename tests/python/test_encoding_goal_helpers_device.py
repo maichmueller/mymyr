@@ -101,6 +101,10 @@ def test_the_keys_and_masks_of_device_arrays_equal_the_host(rows_of, name):  # n
     bad = np.array([wanted.max(), -1, 1 << 28, -5])
     same_masks(encoding.goal_masks_of(encoder, np.where(bad == wanted.max(), bad, -1)),
                encoding.goal_masks_of(encoder, to_device(bad, dev)), status=4)
+    fluent = (wanted < 0) | (wanted >> 1 & 1 == 0)
+    masks = encoding.goal_masks_of(encoder, to_device(np.where(wanted < 0, -1, wanted), dev), fluent_only=True)
+    same_masks(encoding.goal_masks_of(encoder, np.where(fluent & (wanted >= 0), wanted, -1), fluent_only=True), masks,
+               status=0 if fluent.all() else 4)
     outside = torch.ones(1, dtype=torch.int64, device=dev)
     same_masks(encoding.goal_masks_of(encoder, bad[1:2]),
                encoding.goal_masks_of(encoder, to_device(bad[:1], dev), outside), 4)
@@ -282,6 +286,23 @@ def test_compiled_helpers_equal_the_eager_ones(rows_of, dev):  # noqa: F811
                 fake = op(given[0], *(mode.from_tensor(x) for x in given[1:]))
             assert [(f.shape, f.dtype, f.device) for f in fake] == [(r.shape, r.dtype, r.device) for r in real]
             torch.library.opcheck(op.default, given)
+        # a key without a literal, and with fluent_only one of a derived literal: status 4 and an empty goal in its row
+        derived = (keys >= 0) & (keys >> 1 & 1 == 1)
+        assert derived.any()
+        for spoiled, options in ((torch.where(torch.arange(len(keys), device=dev) == 1, 1 << 28, keys), {}),
+                                 (keys, dict(fluent_only=True))):
+            wrong = derived if options else spoiled == 1 << 28
+            for task_ids in (None, torch.zeros_like(keys, dtype=torch.int32)):
+                if dev == "cpu":
+                    with pytest.raises(ValueError, match="derived predicate" if options else "names no literal"):
+                        torch.ops.mymyr.goal_masks_of(handle, spoiled, task_ids, **options)
+                    continue
+                *masks, status = torch.ops.mymyr.goal_masks_of(handle, spoiled, task_ids, **options)
+                assert status.item() == 4
+                assert torch.cat(masks, 1).any(1).tolist() == ((keys >= 0) & ~wrong).tolist()
+                *right, status = torch.ops.mymyr.goal_masks_of(handle, torch.where(wrong, -1, spoiled), task_ids,
+                                                               **options)
+                assert status.item() == 0 and all(map(torch.equal, masks, right))
     finally:
         env.close()
         rt.unregister(handle)
