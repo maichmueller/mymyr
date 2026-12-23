@@ -178,8 +178,7 @@ void fill_range(const FlatPass& p, const FlatBuffers& b, u32 t)
         if constexpr (Layered)
             history += totals.history_steps;
     };
-    const auto cells_of = [&](u64 g)
-    { return p.cells_of<Layered>(detail::instance_view(p.view, p.instance_of(g)), g); };
+    const auto cells_of = [&](u64 g) { return p.cells_of<Layered>(views.of(p.instance_of(g)), g); };
     detail::fill_member<I>(m, {p.graphs, p.R, p.relation_major, p.s.arity.data()}, lo, hi, out.relation_offsets,
                            out.relation_arg_offsets, fill_one, cells_of);
 }
