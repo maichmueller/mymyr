@@ -301,7 +301,7 @@ plain_goals = encoding.FlatRelationEncoder(task, include_actions=False)
 colors = wl.refine(plain_goals.encode(tensors), 2)
 assert colors.graph.shape == (3, 125) and colors.graph.dtype == torch.int64
 same = wl.refine(plain_goals.encode(states), 2)
-assert np.array_equal(colors.graph.numpy().view(np.uint64), same.graph)
+assert np.array_equal(colors.graph.cpu().numpy().view(np.uint64), same.graph)
 assert wl.hierarchy(plain_goals.encode(tensors), distance).needed is not None
 ```
 
@@ -381,7 +381,7 @@ that says so for a `FlatBatch`. Make the first call of a schema and its options 
 the captured batch holds then:
 
 ```python skip-if-no-cuda needs-torch
-rows = tensors[:64].cuda()
+rows = tensors[:64].to("cuda", copy=True)
 room = dict(graphs=64, entities=2048, args=8192)
 
 
@@ -438,11 +438,20 @@ low, high = np.moveaxis(np.asarray(each.graph, np.uint64), -1, 0)
 assert np.array_equal((high << 32 | low).ravel(), wl.stable(in_jax.encode(states[:120]), k=2).graph)
 ```
 
-**Memory.** A call takes scratch from the allocator of its framework: at level 1 a few tens of bytes for every entity
-and relation of the batch. Level 2 takes a few times 8 n² bytes, and level 3 a few times 8 n³, for every graph of n
-entities that is computed at the same time: at most as many as fit into 256 MB, or one if a single graph takes more. The
-sizes follow from `max_entities` and the capacity of the entities, so a lower `max_entities` saves memory for batches
-with capacities.
+**Memory.** A call takes scratch from the allocator of its framework. At level 1 it is a few tens of bytes for every
+entity and relation of the batch, and for sets 24 bytes for every tuple argument too. Level 2 takes a few times 8 n²
+bytes, and level 3 a few times 8 n³, for every graph of n entities that is computed at the same time: as many as fit
+into 256 MB, or one if a single graph takes more. The sizes follow from the shapes and options of the call alone, so n
+is not the size of the largest graph but `max_entities`, by default the limit of the level, or the entities of the whole
+batch if those are fewer. A `max_entities` near the size of your largest graph saves most of the memory, with capacities
+and without: 1,024 graphs of 16 entities take 11 MB at level 2 with `max_entities=16`, and all of the 256 MB without it.
+`stable` with `k=3` goes through level 2 for graphs of up to 512 entities whatever the limit, and takes the memory of
+that.
+
+What the calls on tensors and JAX arrays know of a schema and an `ignore`, a few tens of KB in host memory and a few KB
+on each device, stays until the process ends, since a compiled function or a captured graph may use it at any time.
+Encoders with one definition share it, however many there are. A search over thousands of definitions can colour their
+batches in host memory, where nothing stays.
 
 **Hierarchies.** `hierarchy` takes a list with batches of several frameworks and devices, as long as their schema is
 one. It copies the colours to the host, the arrays that say which entities or tuples the items are, and the arrays of
