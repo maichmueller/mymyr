@@ -7,6 +7,7 @@
 namespace mymyr::cuda::detail
 {
 template struct EncodeKernels<false>;
+extern template struct EncodeKernels<true>;  // encoding_goal_nodes.cu
 
 namespace
 {

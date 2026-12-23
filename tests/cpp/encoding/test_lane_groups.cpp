@@ -1,8 +1,10 @@
 #include "matrix.hpp"
 
+#include <algorithm>
 #include <array>
 #include <barrier>
 #include <map>
+#include <string>
 #include <thread>
 #include <tuple>
 
@@ -33,6 +35,19 @@ struct Destination
         const auto it = arrays.find(name);
         if (it != arrays.end())
             std::fill(it->second.begin(), it->second.end(), std::byte{0xa5});
+    }
+    /// The first byte of each array that differs from `other`'s, or nothing.
+    std::string difference(const Destination& other) const
+    {
+        std::string out;
+        for (const auto& [name, bytes] : arrays)
+        {
+            const auto& expected = other.arrays.at(name);
+            const auto at = std::ranges::mismatch(bytes, expected).in1 - bytes.begin();
+            if (bytes != expected)
+                out += name + " at byte " + std::to_string(at) + " of " + std::to_string(expected.size()) + "; ";
+        }
+        return out;
     }
     template<class I> ed::GraphOut<I> out(u64 graphs)
     {
@@ -225,8 +240,8 @@ void compare(const Batch& batch, const Config& config, encoding::Layout layout, 
         for (u32 k = 0; k < lanes; ++k)
             ASSERT_EQ(totals(sizes[g]), totals(group_sizes[g * lanes + k])) << "graph " << g << " lane " << k;
     ASSERT_EQ(counts, group_counts);
-    EXPECT_EQ(plain.arrays, expected.arrays);
-    EXPECT_EQ(grouped.arrays, expected.arrays);
+    EXPECT_EQ(plain.difference(expected), "");
+    EXPECT_EQ(grouped.difference(expected), "");
 }
 
 class EncodingLaneCorpus : public ::testing::TestWithParam<u32> {};
