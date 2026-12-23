@@ -74,9 +74,9 @@ class Refinement(NamedTuple):
     order. At the levels 2 and 3 the colour of an entity is that of the pair or triple of it alone. 0 is no colour.
     uint64 in NumPy, int64 with the same bits in torch, and in JAX uint32 with a last axis of 2 for the halves of a
     colour, the low one first. ``status`` is an int64 (in JAX uint32) scalar, 0 for a batch in host memory, which has
-    colours for every graph or raises. A call on tensors that does not wait for the device puts there what it cannot
-    raise: the bits 1, 2 and 4 of a batch that overflowed or is invalid, which has no colours, 1 also for graphs above
-    ``max_entities``, which have none."""
+    colours for every graph or raises. A call on tensors or JAX arrays that does not wait for the device puts there what
+    it cannot raise: the bits 1, 2 and 4 of a batch that overflowed or is invalid, which has no colours, 1 also for
+    graphs above ``max_entities``, which have none."""
 
     graph: Any
     entity: Any
@@ -91,8 +91,8 @@ class Stable(NamedTuple):
     level and variant that gave a graph more classes: at level 1 the first round with the final ones; at the levels 2
     and 3, whose refinement starts from the stable colours of the step before, 0 also for a graph whose entities all
     differ there; -1 for a graph that ``max_rounds`` cut off, or that has no colours. ``status`` has the bit 8 if a
-    graph was cut off, and for tensors the bits of ``Refinement``. 0 is no colour. The dtypes are those of
-    ``Refinement``."""
+    graph was cut off, and for tensors and JAX arrays the bits of ``Refinement``. 0 is no colour. The dtypes are those
+    of ``Refinement``."""
 
     graph: Any
     entity: Any
