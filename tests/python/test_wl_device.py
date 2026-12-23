@@ -4,9 +4,12 @@ above the limit gets; which calls wait for the device; captured and compiled cal
 
 The tests of a CUDA device run only when a GPU is made visible explicitly (conftest.py hides GPUs by default)."""
 
+import contextlib
 import gc
 import random
 import re
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pytest
@@ -445,6 +448,36 @@ def test_encoders_of_equal_schemas_share_a_rule(arena):
     encoder = encoding.FlatRelationEncoder(task, max_goal_level=3)
     batches = [tensors_of(encoder, encoder.encode(rows(task, steps=1)), torch.device("cpu")) for _ in range(2)]
     assert batches[0].schema is batches[1].schema and batches[0]._options is batches[1]._options
+
+
+def test_threads_share_batches_and_rules(device):
+    """The first calls of a rule and the later ones from eight threads, each on a stream of its own."""
+    arities = {**ARITIES, "of_all_threads": 1}
+    arena, rng = Arena(6), random.Random(3)
+    encoder, batch = arena.encoder(arities), arena.encode([random_graph(rng, 6) for _ in range(40)], arities)
+    tensors = tensors_of(encoder, batch, device, spare=5)
+    ways = every_way()
+    whole = [wanted(wl.stable(batch, **how), extents_of(tensors)) for how in ways]
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    meeting = threading.Barrier(8)
+
+    def colors(thread):
+        own = torch.cuda.Stream(device) if device.type == "cuda" else None
+        meeting.wait()
+        out = []
+        for i in range(3 * len(ways)):
+            at = (i + thread) % len(ways)
+            with torch.cuda.stream(own) if own is not None else contextlib.nullcontext():
+                out.append((at, wl.stable(tensors, **ways[at])))
+        if own is not None:
+            own.synchronize()
+        return out
+
+    with ThreadPoolExecutor(8) as threads:
+        for out in threads.map(colors, range(8)):
+            for at, got in out:
+                assert_colors(got, whole[at], device)
 
 
 @pytest.mark.parametrize("change, message", [
