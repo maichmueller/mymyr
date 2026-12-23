@@ -14,6 +14,8 @@
 //     both dead-end modes, the batch's rows rearranged in the middle (a stale launch order), tiny chunks, a stream
 //     switch; interleaved and grouped batches;
 //   - the fast path over a suite captured into CUDA graphs and replayed equals the eager calls and the host;
+//   - the steps' costs (rl::EnvConfig::costs) equal the host's on every path: constants, static functions, several
+//     increases of total-cost, unit costs in another domain of the suite, and costs that depend on the state;
 //   - which suites the fast path runs, and why not ("domain d (name): ...");
 //   - axioms on the fast path (tests/data/pddl/linking: universal preconditions with implications and quantified goals,
 //     compiled into axioms; tests/data/pddl/beacons: a recursive :derived predicate in preconditions of both signs and
@@ -21,6 +23,7 @@
 //     the general path and the host, eagerly and captured; goal queries; axioms beyond the device's evaluator are
 //     refused by the name of their derived predicate.
 
+#include "../cpp/support/wide_costs.hpp"
 #include "env_harness.hpp"
 #include "mymyr/cuda/generator.hpp"
 #include "mymyr/cuda/lifted.hpp"
@@ -75,6 +78,74 @@ std::vector<NamedSuite> suites(TaskOptions::Atoms atoms)
         out.push_back({name + atoms_name(atoms), rl::TaskSuite::create(tables), fast});
     }
     return out;
+}
+
+/// Suites whose actions have costs: tolls between places (static function values that differ between the instances,
+/// some negative; a sum as one or as two increases of total-cost; a constant), alone and beside a domain of unit costs;
+/// with costs that depend on the state, by a condition or as the change of a metric over a fluent (`by_state`).
+struct CostSuite
+{
+    std::string name;
+    rl::TaskSuitePtr suite;
+    bool by_state = false;
+};
+
+std::vector<CostSuite> cost_suites(TaskOptions::Atoms atoms)
+{
+    TaskOptions options;
+    options.atoms = atoms;
+    auto table = [&](const std::string& domain, const std::string& facts, const std::string& metric, bool split)
+    {
+        const auto d = frontend::Domain::from_string(domain, "d.pddl");
+        std::vector<TaskPtr> tasks;
+        for (const int n : {5, 8, 3})
+        {
+            std::string objects, init, tolls;
+            for (int i = 0; i < n; ++i)
+            {
+                const std::string a = " l" + std::to_string(i), b = " l" + std::to_string((i + 1) % n);
+                objects += a;
+                init += " (road" + a + b + ") (road" + b + a + ")";
+                tolls += " (= (toll" + a + b + ") " + std::to_string(i * n - 6) + ".3) (= (toll" + b + a + ") 0." +
+                         std::to_string(i + n) + ")";
+            }
+            const formalism::TaskData data = *d->instantiate_string(
+                "(define (problem p) (:domain toll) (:objects" + objects + " - place) (:init (at l0)" + init + tolls +
+                    " (= (base) " + std::to_string(n) + ") (= (total-cost) 0) " + facts + ") (:goal (at l" +
+                    std::to_string(n / 2) + ")) " + metric + ")",
+                "p.pddl");
+            tasks.push_back(Task::create(split ? split_increases(data) : data, options));
+        }
+        return rl::TaskTable::create(tasks);
+    };
+    auto domain = [](const std::string& effect, const std::string& actions)
+    {
+        return "(define (domain toll) (:requirements :strips :typing :numeric-fluents :conditional-effects :action-costs)"
+               " (:types place)"
+               " (:predicates (at ?p - place) (road ?a ?b - place) (wet ?p - place))"
+               " (:functions (total-cost) (toll ?a ?b - place) (base) (used))"
+               " (:action go :parameters (?a ?b - place) :precondition (and (at ?a) (road ?a ?b))"
+               "  :effect (and (not (at ?a)) (at ?b) " + effect + "))"
+               " (:action wait :parameters (?a - place) :precondition (at ?a)"
+               "  :effect (and (at ?a) (increase (total-cost) 0.1)))" + actions + ")";
+    };
+    const std::string sum = "(increase (total-cost) (+ (toll ?a ?b) (base)))", total = "(:metric minimize (total-cost))";
+    const auto one = table(domain(sum, ""), "", total, false), two = table(domain(sum, ""), "", total, true);
+    const auto rain = table(domain(sum + " (when (wet ?b) (increase (total-cost) 4))",
+                                   " (:action rain :parameters (?p - place) :precondition (at ?p) :effect (wet ?p))"),
+                            "", total, false);
+    const auto metric = table(domain("(increase (used) (toll ?a ?b))", ""), "(= (used) 1)", "(:metric minimize (* 3 (used)))",
+                              false);
+    rl::TaskTablePtr unit;
+    for (Set& s : sets(atoms))
+        if (s.name == "blocks")
+            unit = s.table;
+    return {{"tolls", rl::TaskSuite::of(one)},
+            {"two increases", rl::TaskSuite::of(two)},
+            {"tolls+blocks", rl::TaskSuite::create({two, unit})},
+            {"rain", rl::TaskSuite::of(rain), true},
+            {"metric", rl::TaskSuite::of(metric), true},
+            {"blocks+rain+tolls", rl::TaskSuite::create({unit, rain, one}), true}};
 }
 
 // ------------------------------------------------------------------------------------------------ expand
@@ -309,6 +380,7 @@ struct RunOptions
     bool grouped = false;
     u64 chunk_rows = 0;
     int steps = 36;
+    bool crosses = true;  // over several domains some row restarts in another one
 };
 
 /// Steps a batch over a suite on the host and on the device side by side and compares every step. Every fourth step
@@ -327,7 +399,7 @@ void run_env(const cuda::ContextPtr& ctx, const rl::TaskSuitePtr& suite, const r
         ASSERT_EQ(env.initial_count(i), host.initial_count(i));
     if (r.chunk_rows)
         env.set_chunk_rows(r.chunk_rows);
-    HostEnvs h(S, ids, r.goals);
+    HostEnvs h(S, ids, r.goals, cfg.costs);
     DeviceEnvs d(ctx, env, ids, r.goals);
     host.reset(h.b, nullptr, h.out.count);
     env.reset(d.b, nullptr, d.out.count);
@@ -361,6 +433,8 @@ void run_env(const cuda::ContextPtr& ctx, const rl::TaskSuitePtr& suite, const r
             permute_host(h.v.at_goal, perm, 1);
             permute_host(h.v.episode_return, perm, 1);
             permute_host(h.v.episode_over, perm, 1);
+            if (cfg.costs)
+                permute_host(h.v.episode_cost, perm, 1);
             if (r.goals)
             {
                 permute_host(h.v.gpos, perm, W);
@@ -374,6 +448,8 @@ void run_env(const cuda::ContextPtr& ctx, const rl::TaskSuitePtr& suite, const r
             permute_device<u8>(d.at_goal, N, 1, perm, d.s);
             permute_device<f32>(d.episode_return, N, 1, perm, d.s);
             permute_device<u8>(d.episode_over, N, 1, perm, d.s);
+            if (cfg.costs)
+                permute_device<f32>(d.episode_cost, N, 1, perm, d.s);
             permute_device<u32>(d.counts, N, d.C, perm, d.s);
             permute_device<u64>(d.views, N, d.V, perm, d.s);
             if (r.goals)
@@ -402,7 +478,7 @@ void run_env(const cuda::ContextPtr& ctx, const rl::TaskSuitePtr& suite, const r
         for (u64 i = 0; i < N; ++i)
             crossed += S.domain_of(static_cast<u32>(before[i])) != S.domain_of(static_cast<u32>(h.v.task_ids[i])) ? 1 : 0;
     }
-    if (S.num_domains() > 1)
+    if (S.num_domains() > 1 && r.crosses)
     {
         EXPECT_GT(crossed, 0u);  // some rows restarted in another domain
     }
@@ -465,7 +541,7 @@ void run_graph(const cuda::ContextPtr& ctx, const rl::TaskSuitePtr& suite, const
     rl::HostEnv host(suite, cfg);
     EXPECT_TRUE(ge.capture_unsupported().empty()) << ge.capture_unsupported();
     ge.set_stream(cs);
-    HostEnvs h(S, ids, goals);
+    HostEnvs h(S, ids, goals, cfg.costs);
     DeviceEnvs g(ctx, ge, ids, goals), e(ctx, ee, ids, goals);
     cuda::DeviceBuffer g_act(ctx, K * N * 8, g.s), g_next(ctx, K * N * 4, g.s), e_act(ctx, K * N * 8, e.s),
         e_next(ctx, K * N * 4, e.s), g_mask(ctx, N, g.s), e_mask(ctx, N, e.s);
@@ -1005,6 +1081,45 @@ TEST(DeviceTaskSuiteEnv, LaunchOrderGroupsTheRowsByDomain)
                     return;
             }
     }
+}
+
+/// The costs of the steps on every path equal the host's (tests/cpp/rl/test_env.cpp: the host's equal the sums of the
+/// effects), and never decide the path; suites of the label mode, which reads the costs from the given labels, are in
+/// tests/python/test_rl_costs.py.
+TEST(DeviceTaskSuiteEnv, StepCostsEqualHost)
+{
+    SKIP_WITHOUT_GPU();
+    const auto ctx = context();
+    for (const auto atoms : {TaskOptions::Atoms::Dense, TaskOptions::Atoms::Reachable})
+        for (const CostSuite& c : cost_suites(atoms))
+        {
+            rl::EnvConfig cfg = config(0xc057);
+            cfg.max_steps = instance_limits(c.suite->size());
+            const std::string why = cuda::DeviceEnv::fast_unsupported(*c.suite, cfg);
+            cfg.costs = true;
+            EXPECT_EQ(cuda::DeviceEnv::fast_unsupported(*c.suite, cfg), why) << c.name;
+            EXPECT_EQ(why.empty(), !c.by_state) << c.name << ": " << why;
+            EXPECT_EQ(rl::StepCosts(c.suite).needs_state(), c.by_state) << c.name;
+            for (const auto path : {cuda::DeviceEnv::Path::Auto, cuda::DeviceEnv::Path::General})
+                for (const bool autoreset : {true, false})
+                {
+                    SCOPED_TRACE(c.name + atoms_name(atoms) + (path == cuda::DeviceEnv::Path::Auto ? " auto" : " general") +
+                                 (autoreset ? "" : " manual"));
+                    cfg.autoreset = autoreset;
+                    RunOptions r;
+                    r.steps = 24;
+                    r.rearrange = autoreset && !c.suite->numeric_words();
+                    r.crosses = autoreset;
+                    run_env(ctx, c.suite, cfg, path, r);
+                    if (::testing::Test::HasFatalFailure())
+                        return;
+                }
+            if (!c.by_state)
+            {
+                cfg.autoreset = true;
+                run_graph(ctx, c.suite, cfg, false, 3, false);
+            }
+        }
 }
 
 TEST(DeviceTaskSuiteEnv, TaskIdsAreChecked)

@@ -200,13 +200,13 @@ def test_numeric_tasks_on_the_cpu():
 def test_argument_errors(blocks):
     env = rt.BatchedEnv(blocks, 4)
     with pytest.raises(ValueError, match="int64"):
-        rt._ops.step_impl(env.handle, env.states.to(torch.int32), None, env.steps, env.episode_return,
+        rt._ops.step_impl(env.handle, env.states.to(torch.int32), None, env.steps, env.episode_return, None,
                           env.episode_over, env.draws, env.counts, env.views, env.count, env.at_goal, None, None, None, None, 0, False, [])  # fmt: skip
     with pytest.raises(ValueError, match="shape"):
-        rt._ops.step_impl(env.handle, env.states, None, env.steps, env.episode_return, env.episode_over,
+        rt._ops.step_impl(env.handle, env.states, None, env.steps, env.episode_return, None, env.episode_over,
                           env.draws, env.counts, env.views, env.count, env.at_goal, None, None, torch.zeros(5, dtype=torch.int64), None, 0, False, [])  # fmt: skip
     with pytest.raises(ValueError, match="0 buffers of its environment's input providers, not 1"):
-        rt._ops.step_impl(env.handle, env.states, None, env.steps, env.episode_return, env.episode_over,
+        rt._ops.step_impl(env.handle, env.states, None, env.steps, env.episode_return, None, env.episode_over,
                           env.draws, env.counts, env.views, env.count, env.at_goal, None, None, None, None, 0, False, [env.steps])  # fmt: skip
     with pytest.raises(ValueError):
         rt.Env(blocks, path="fast")
@@ -227,8 +227,8 @@ def op_cases(env, task, dev):
     m = torch.arange(env.num_envs, device=dev) % 2 == 0
     ids = env.task_ids if env.multi else None
     base = (
-        env.handle, env.states, ids, env.steps, env.episode_return, env.episode_over, env.draws, env.counts, env.views,
-        env.count, env.at_goal, env.goal_pos, env.goal_neg,
+        env.handle, env.states, ids, env.steps, env.episode_return, env.episode_cost, env.episode_over, env.draws,
+        env.counts, env.views, env.count, env.at_goal, env.goal_pos, env.goal_neg,
     )  # fmt: skip
     nxt = torch.zeros(env.num_envs, dtype=torch.int32, device=dev) if env.multi else None
     weights = torch.arange(1, env.num_instances + 1, dtype=torch.float32, device=dev)
@@ -237,7 +237,7 @@ def op_cases(env, task, dev):
     return [
         (torch.ops.mymyr.step.default, base + (None, nxt, 0, True, [])),
         (torch.ops.mymyr.step.default, base + (a, None, 0, False, [])),
-        (torch.ops.mymyr.reset.default, (env.handle, env.states, ids, env.steps, env.episode_return,
+        (torch.ops.mymyr.reset.default, (env.handle, env.states, ids, env.steps, env.episode_return, env.episode_cost,
                                          env.episode_over, env.counts, env.views, env.goal_pos, env.goal_neg, env.count,
                                          env.at_goal, m, False)),
         (torch.ops.mymyr.refresh.default, refresh),
@@ -278,8 +278,9 @@ def check_ops(env, task, dev):
 
 
 @pytest.mark.needs_gil
-def test_ops_fake_implementations_agree_with_real(blocks):
-    check_ops(rt.BatchedEnv(blocks, 12, max_steps=4), blocks, torch.device("cpu"))
+@pytest.mark.parametrize("costs", [False, True])
+def test_ops_fake_implementations_agree_with_real(blocks, costs):
+    check_ops(rt.BatchedEnv(blocks, 12, max_steps=4, costs=costs), blocks, torch.device("cpu"))
 
 
 @pytest.mark.needs_gil
@@ -303,35 +304,37 @@ def test_expand_ops_equal_rl_expand(blocks):
 
 
 def step_state(env):
-    return (env.states, env.steps, env.episode_return, env.episode_over, env.draws, env.counts, env.views, env.count,
-            env.at_goal)
+    return (env.states, env.steps, env.episode_return, env.episode_cost, env.episode_over, env.draws, env.counts,
+            env.views, env.count, env.at_goal)
 
 
 def rollout_fn(handle):
-    def run(states, steps, episode_return, episode_over, draws, counts, views, count, at_goal):
+    def run(states, steps, episode_return, episode_cost, episode_over, draws, counts, views, count, at_goal):
         total = torch.zeros((), device=states.device)
         for _ in range(5):
-            r = torch.ops.mymyr.step(handle, states, None, steps, episode_return, episode_over, draws, counts, views,
-                                     count, at_goal, None, None, None, None, 0, False, [])
-            total = total + r[0].sum() + r[1].sum() + r[11].sum()
+            r = torch.ops.mymyr.step(handle, states, None, steps, episode_return, episode_cost, episode_over, draws,
+                                     counts, views, count, at_goal, None, None, None, None, 0, False, [])
+            total = total + r[0].sum() + r[1].sum() + r[11].sum() + r[12].sum() + r[13].sum()
         return total
 
     return run
 
 
 def check_compile(task, dev):
-    a = rt.BatchedEnv(task, 32, device=dev, max_steps=4, seed=5)
-    b = rt.BatchedEnv(task, 32, device=dev, max_steps=4, seed=5)
+    options = dict(device=dev, max_steps=4, seed=5, costs=True)
+    a = rt.BatchedEnv(task, 32, **options)
+    b = rt.BatchedEnv(task, 32, **options)
     fn = rollout_fn(a.handle)
     ex = torch._dynamo.explain(fn)(*step_state(a))
     assert ex.graph_break_count == 0 and ex.graph_count == 1
-    a = rt.BatchedEnv(task, 32, device=dev, max_steps=4, seed=5)
+    a = rt.BatchedEnv(task, 32, **options)
     compiled = torch.compile(rollout_fn(a.handle), fullgraph=True, backend="aot_eager")
     for _ in range(3):
         x = compiled(*step_state(a))
         y = rollout_fn(b.handle)(*step_state(b))
         assert torch.equal(x, y) and torch.equal(a.states, b.states) and torch.equal(a.draws, b.draws)
         assert torch.equal(a.at_goal, b.at_goal) and torch.equal(a.episode_return, b.episode_return)
+        assert torch.equal(a.episode_cost, b.episode_cost) and a.episode_cost.any()
 
     def env_loop(env):
         total = torch.zeros((), device=dev)
@@ -422,10 +425,10 @@ def test_planning_env_partial_reset(blocks):
 
 
 def trajectories_equal(task, dev, n=256, steps=40, **cfg):
-    """Device env == CPU env: random policy and given actions (with invalid ones), labels, final states."""
+    """Device env == CPU env: random policy and given actions (with invalid ones), labels, final states, costs."""
     gen = torch.Generator().manual_seed(17)
-    cpu = rt.BatchedEnv(task, n, device="cpu", **cfg)
-    gpu_env = rt.BatchedEnv(task, n, device=dev, **cfg)
+    cpu = rt.BatchedEnv(task, n, device="cpu", costs=True, **cfg)
+    gpu_env = rt.BatchedEnv(task, n, device=dev, costs=True, **cfg)
     assert torch.equal(gpu_env.count.cpu(), cpu.count)
     for t in range(steps):
         action = None
@@ -439,6 +442,7 @@ def trajectories_equal(task, dev, n=256, steps=40, **cfg):
         assert torch.equal(cpu.states, gpu_env.states.cpu()) and torch.equal(cpu.draws, gpu_env.draws.cpu())
         assert torch.equal(cpu.steps, gpu_env.steps.cpu())
         assert torch.equal(cpu.episode_return, gpu_env.episode_return.cpu())
+        assert torch.equal(cpu.episode_cost, gpu_env.episode_cost.cpu())
         assert torch.equal(cpu.episode_over, gpu_env.episode_over.cpu())
     gpu_env.check_errors()
     return gpu_env
@@ -536,7 +540,7 @@ def test_device_refusals():
         rt.BatchedEnv(lazy, 4, device=dev)
     env = rt.BatchedEnv(text_task("blocks__probBLOCKS-8-0", atoms="dense"), 4, device=dev)
     with pytest.raises(ValueError, match="cuda"):  # a CPU action for a device env (BatchedEnv.step moves it)
-        rt._ops.step_impl(env.handle, env.states, None, env.steps, env.episode_return, env.episode_over,
+        rt._ops.step_impl(env.handle, env.states, None, env.steps, env.episode_return, None, env.episode_over,
                           env.draws, env.counts, env.views, env.count, env.at_goal, None, None, torch.zeros(4, dtype=torch.int64), None, 0, False, [])  # fmt: skip
     with pytest.raises(TypeError, match="cuda"):
         env.core.step(env.states.cpu())

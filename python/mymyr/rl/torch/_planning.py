@@ -22,7 +22,9 @@ class PlanningEnv(EnvBase):
     Observation: ``state`` [N, row_words] int64 (the state words), ``task_id`` [N] int64 (the env's instance) and
     ``count`` [N] int64 (its successors); ``steps`` [N] int64 and ``episode_return`` [N] float32 (the episode's steps
     and the sum of its rewards) and ``outcome`` [N] uint8 (how the last step ended the episode,
-    :class:`mymyr.rl.Outcome`; 0: it did not), all 0 in the rows that a reset starts; with ``max_actions=K`` also
+    :class:`mymyr.rl.Outcome`; 0: it did not), and with ``costs=True`` ``cost`` and ``episode_cost`` [N] float32 (the
+    cost of the last step's action and the sum of the episode's), all 0 in the rows that a reset starts; with
+    ``max_actions=K`` also
     ``action_mask`` [N, K] bool (successor k exists); with ``goals=True`` also ``goal_pos`` / ``goal_neg`` [N, words]
     int64 (the env's goal as word masks: its instance's goal after a reset, or the one given; the step's goal test is
     then the mask test). TorchRL resets in a call of its own, so in ``td["next"]`` the instance, the steps and the
@@ -85,13 +87,14 @@ class PlanningEnv(EnvBase):
         ctx: Any = None,
         first_env: int = 0,
         graph: bool = True,
+        costs: bool = False,
     ) -> None:
         env = BatchedEnv(
             table, num_envs, task_ids=task_ids, sampler=sampler, device=device, goals=goals, seed=seed,
             max_steps=max_steps, step_reward=step_reward, goal_reward=goal_reward, dead_end=dead_end,
             dead_end_reward=dead_end_reward, dead_end_terminal=dead_end_terminal, autoreset=False,
             witness_pruning=witness_pruning, path=path, threads=threads, ctx=ctx,
-            first_env=first_env,
+            first_env=first_env, costs=costs,
         )  # fmt: skip
         super().__init__(device=env.device, batch_size=torch.Size([num_envs]), allow_done_after_reset=True)
         self._env = env
@@ -100,7 +103,9 @@ class PlanningEnv(EnvBase):
         self._graph: Any = None  # the step's torch.cuda.CUDAGraph, captured at the first step
         self._static: Optional[dict] = None
         n, d = int(num_envs), env.device
-        self._outcome = torch.zeros(n, dtype=torch.uint8, device=d)  # of the last step, 0 after a reset
+        # of the last step, 0 after a reset
+        self._outcome = torch.zeros(n, dtype=torch.uint8, device=d)
+        self._cost = torch.zeros(n, dtype=torch.float32, device=d) if env.costs else None
         if self._K is not None and self._K <= 0:
             raise ValueError("mymyr: max_actions must be positive")
         obs = {
@@ -111,6 +116,9 @@ class PlanningEnv(EnvBase):
             "episode_return": Unbounded(shape=(n,), dtype=torch.float32, device=d),
             "outcome": Unbounded(shape=(n,), dtype=torch.uint8, device=d),
         }
+        if env.costs:
+            obs["cost"] = Unbounded(shape=(n,), dtype=torch.float32, device=d)
+            obs["episode_cost"] = Unbounded(shape=(n,), dtype=torch.float32, device=d)
         if self._K is not None:
             obs["action_mask"] = Categorical(n=2, shape=(n, self._K), dtype=torch.bool, device=d)
         if env.goals:
@@ -141,6 +149,8 @@ class PlanningEnv(EnvBase):
         obs = {"state": keep(e.states), "task_id": e.task_ids.to(torch.int64), "count": e.count.to(torch.int64),
                "steps": e.steps.to(torch.int64), "episode_return": keep(e.episode_return),
                "outcome": keep(self._outcome)}
+        if e.costs:
+            obs["cost"], obs["episode_cost"] = keep(self._cost), keep(e.episode_cost)
         if self._K is not None:
             obs["action_mask"] = torch.arange(self._K, device=e.device).unsqueeze(0) < e.count.unsqueeze(1)
         if e.goals:
@@ -151,6 +161,8 @@ class PlanningEnv(EnvBase):
         """The step's outputs: the observation after stepping with ``action``, reward and flags."""
         r = self._env.step(action, final=False, copy=False)
         self._outcome.copy_(r.outcome)
+        if self._cost is not None:
+            self._cost.copy_(r.cost)
         out = self._observation(copy)
         out.update(
             reward=r.reward.unsqueeze(-1),
@@ -189,10 +201,10 @@ class PlanningEnv(EnvBase):
         with wait_scope("PlanningEnv.reset", "the errors of the reset") if on_device else nullcontext():
             env.reset(mask, task_ids=task_ids, goal_pos=goal_pos, goal_neg=goal_neg)
             env.check_errors()  # device errors (task ids outside the table, ...) surface here
-        if mask is None:
-            self._outcome.zero_()
-        else:
-            self._outcome.masked_fill_(env._mask("PlanningEnv.reset", mask), 0)
+        rows = None if mask is None else env._mask("PlanningEnv.reset", mask)
+        for last in (self._outcome, self._cost):
+            if last is not None:
+                last.zero_() if rows is None else last.masked_fill_(rows, 0)
         terminated = env.at_goal.clone()
         if env.core.dead_end == "no_successors" and env.core.dead_end_terminal:
             terminated = terminated | (env.count == 0)

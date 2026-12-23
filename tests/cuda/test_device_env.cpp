@@ -94,6 +94,7 @@ struct Snapshot
     std::vector<f32> episode_return, final_return;
     std::vector<u8> episode_over, outcome;
     std::vector<i32> final_task_ids, final_steps;
+    std::vector<f32> episode_cost, cost, final_cost;  // with rl::EnvConfig::costs
     static bool same_bits(const std::vector<f32>& a, const std::vector<f32>& b)
     {
         return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(f32)) == 0;
@@ -105,7 +106,8 @@ struct Snapshot
                truncated == o.truncated && invalid == o.invalid && goal == o.goal && at_goal == o.at_goal &&
                same_bits(reward, o.reward) && same_bits(episode_return, o.episode_return) &&
                same_bits(final_return, o.final_return) && episode_over == o.episode_over && outcome == o.outcome &&
-               final_task_ids == o.final_task_ids && final_steps == o.final_steps;
+               final_task_ids == o.final_task_ids && final_steps == o.final_steps &&
+               same_bits(episode_cost, o.episode_cost) && same_bits(cost, o.cost) && same_bits(final_cost, o.final_cost);
     }
 };
 
@@ -117,7 +119,7 @@ struct HostBatch
     rl::EnvBatch b;
     rl::StepOutputs out;
 
-    HostBatch(u32 words, u32 label_width, u64 rows, u64 first_env) : W(words), L(label_width)
+    HostBatch(u32 words, u32 label_width, u64 rows, u64 first_env, bool costs = false) : W(words), L(label_width)
     {
         v.states.assign(rows * W, 0);
         v.final_states.assign(rows * W, 0);
@@ -154,6 +156,14 @@ struct HostBatch
         out.final_task_ids = v.final_task_ids.data();
         out.final_steps = v.final_steps.data();
         out.final_return = v.final_return.data();
+        if (costs)
+        {
+            for (std::vector<f32>* c : {&v.episode_cost, &v.cost, &v.final_cost})
+                c->assign(rows, 0);
+            b.episode_cost = v.episode_cost.data();
+            out.cost = v.cost.data();
+            out.final_cost = v.final_cost.data();
+        }
     }
 };
 
@@ -166,7 +176,7 @@ struct DeviceBatch
     cudaStream_t s;
     cuda::DeviceBuffer states, final_states, draws, steps, count, schema, binding, reward, terminated, truncated, invalid,
         goal, counts, views, action, mask, at_goal, episode_return, episode_over, outcome, final_task_ids, final_steps,
-        final_return;
+        final_return, episode_cost, cost, final_cost;
     rl::EnvBatch b;
     rl::StepOutputs out;
 
@@ -178,7 +188,8 @@ struct DeviceBatch
           counts(ctx, std::max<u64>(rows * S, 1) * 4, s), views(ctx, std::max<u64>(rows * V, 1) * 8, s),
           action(ctx, rows * 8, s), mask(ctx, rows, s), at_goal(ctx, std::max<u64>(rows, 1), s),
           episode_return(ctx, rows * 4, s), episode_over(ctx, rows, s), outcome(ctx, rows, s),
-          final_task_ids(ctx, rows * 4, s), final_steps(ctx, rows * 4, s), final_return(ctx, rows * 4, s)
+          final_task_ids(ctx, rows * 4, s), final_steps(ctx, rows * 4, s), final_return(ctx, rows * 4, s),
+          episode_cost(ctx, rows * 4, s), cost(ctx, rows * 4, s), final_cost(ctx, rows * 4, s)
     {
         cuda::check(cudaMemsetAsync(draws.data(), 0, rows * 8, s), "memset");
         b = rl::EnvBatch{};
@@ -202,6 +213,12 @@ struct DeviceBatch
         out.final_task_ids = static_cast<i32*>(final_task_ids.data());
         out.final_steps = static_cast<i32*>(final_steps.data());
         out.final_return = static_cast<f32*>(final_return.data());
+        if (env.config().costs)
+        {
+            b.episode_cost = static_cast<f32*>(episode_cost.data());
+            out.cost = static_cast<f32*>(cost.data());
+            out.final_cost = static_cast<f32*>(final_cost.data());
+        }
     }
 
     [[nodiscard]] Snapshot snapshot() const
@@ -226,6 +243,12 @@ struct DeviceBatch
         v.final_task_ids = to_host<i32>(final_task_ids, N, s);
         v.final_steps = to_host<i32>(final_steps, N, s);
         v.final_return = to_host<f32>(final_return, N, s);
+        if (b.episode_cost)
+        {
+            v.episode_cost = to_host<f32>(episode_cost, N, s);
+            v.cost = to_host<f32>(cost, N, s);
+            v.final_cost = to_host<f32>(final_cost, N, s);
+        }
         return v;
     }
 };
@@ -335,9 +358,12 @@ TEST_P(DeviceEnvStepSuite, DeviceStepEqualsHostStep)
     rl::EnvConfig cfg = config(0x5eed0000 + N, true);
     if (sanitizer_size())
         cfg.max_steps = {5};
+    const std::string without = cuda::DeviceEnv::fast_unsupported(*rl::TaskTable::single(task), cfg);
+    cfg.costs = dense;
     // the device envs: the fast path where the task allows it, and the general path
     std::vector<std::unique_ptr<cuda::DeviceEnv>> envs;
     const std::string why = cuda::DeviceEnv::fast_unsupported(*rl::TaskTable::single(task), cfg);
+    EXPECT_EQ(why, without) << "costs decide the path";
     if (why.empty())
         envs.push_back(std::make_unique<cuda::DeviceEnv>(ctx, rl::TaskTable::single(task), cfg, cuda::DeviceEnv::Path::Fast));
     envs.push_back(std::make_unique<cuda::DeviceEnv>(ctx, rl::TaskTable::single(task), cfg, cuda::DeviceEnv::Path::General));
@@ -345,7 +371,7 @@ TEST_P(DeviceEnvStepSuite, DeviceStepEqualsHostStep)
     rl::HostEnv host(rl::TaskTable::single(task), cfg);
     ASSERT_EQ(host.words(), envs[0]->words());
     ASSERT_EQ(host.initial_count(0), envs[0]->initial_count(0));
-    HostBatch h(host.words(), envs[0]->label_width(), N, 0);
+    HostBatch h(host.words(), envs[0]->label_width(), N, 0, cfg.costs);
     std::vector<std::unique_ptr<DeviceBatch>> dev;
     for (auto& e : envs)
         dev.push_back(std::make_unique<DeviceBatch>(ctx, *e, N, 0));

@@ -5,24 +5,32 @@
 //   - truncation, autoreset (final states), goal termination along a BrFS plan given as actions, dead ends and stuck
 //     environments (pegsol), invalid actions;
 //   - the episodes' records (outcome, instance, steps, return) against a loop of their own, with a limit per instance;
+//   - the costs of the steps against the searches' costs of the same transitions;
 //   - a ThreadPool gives the same results, and an environment's trajectory does not depend on its batch.
 
 #include "../support/suite.hpp"
+#include "mymyr/core/bitset.hpp"
 #include "mymyr/core/thread_pool.hpp"
 #include "mymyr/formalism/text_format.hpp"
+#include "mymyr/heuristics/action_costs.hpp"
 #include "mymyr/rl/env.hpp"
 #include "mymyr/rl/expand.hpp"
 #include "mymyr/rl/rng.hpp"
 #include "mymyr/rl/visited.hpp"
 #include "mymyr/search/brfs.hpp"
+#include "mymyr/successor/successors.hpp"
 #include "mymyr/task/task.hpp"
+#include "mymyr/task/workspace.hpp"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <array>
+#include <filesystem>
+#include <map>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace mymyr;
@@ -49,6 +57,7 @@ struct Batch
     std::vector<f32> episode_return, final_return;
     std::vector<u8> episode_over, outcome;
     std::vector<i32> final_task_ids, final_steps;
+    std::vector<f32> episode_cost, cost, final_cost;  // with rl::EnvConfig::costs
     rl::EnvBatch b;
     rl::StepOutputs out;
 
@@ -97,6 +106,15 @@ struct Batch
         out.final_task_ids = final_task_ids.data();
         out.final_steps = final_steps.data();
         out.final_return = final_return.data();
+        if (env.config().costs)
+        {
+            episode_cost.assign(rows, 0);
+            cost.assign(rows, 0);
+            final_cost.assign(rows, 0);
+            b.episode_cost = episode_cost.data();
+            out.cost = cost.data();
+            out.final_cost = final_cost.data();
+        }
     }
     [[nodiscard]] const u64* row(u64 i) const { return states.data() + i * RW; }
 };
@@ -465,6 +483,17 @@ TEST(HostEnv, RecordsNeedTheirArrays)
     b = x.b;
     b.steps = nullptr;
     raises(manual, b, x.out, "final_steps");
+    // the costs: with EnvConfig::costs only
+    out = x.out;
+    out.cost = x.reward.data();
+    raises(env, x.b, out, "no costs");
+    cfg.autoreset = true;
+    cfg.costs = true;
+    rl::HostEnv priced(table, cfg);
+    EXPECT_NO_THROW(priced.step(x.b, x.out));
+    EXPECT_NO_THROW(priced.step(x.b, out));
+    out.final_cost = x.reward.data();
+    raises(priced, x.b, out, "episode_cost");
     // one limit, or one per instance
     cfg.max_steps = {3, 4};
     EXPECT_THROW(rl::HostEnv(table, cfg), std::invalid_argument);
@@ -664,6 +693,85 @@ TEST(HostEnv, NumericTasks)
         env.step(x.b, x.out);
         check_random_step(env, x, before, draws, 0, 8);  // rows [bits | numeric slots]
     }
+}
+
+// The costs of the steps are those that the searches count for the same transitions (heuristics::ActionCosts), for
+// indexed and for label actions, in every kind of objective; the episodes add them up. A task whose steps have no cost
+// of their own is refused.
+TEST(HostEnv, StepsCostWhatTheSearchesCount)
+{
+    std::vector<std::string> paths{task_path("gripper__prob05")};
+    for (const auto& e : std::filesystem::directory_iterator(std::string(MYMYR_TEST_DATA_DIR) + "/numeric_tasks"))
+        if (e.path().extension() == ".txt")
+            paths.push_back(e.path().string());
+    std::sort(paths.begin(), paths.end());
+    using Kind = heuristics::ActionCosts::Kind;
+    std::map<std::pair<Kind, bool>, u32> seen;  // (objective, a cost depends on the state) -> tasks
+    for (const std::string& path : paths)
+    {
+        SCOPED_TRACE(path);
+        const auto task = Task::from_text_file(path);
+        const auto table = rl::TaskTable::single(task);
+        const heuristics::ActionCosts costs(*task);
+        rl::EnvConfig cfg;
+        cfg.seed = 3;
+        cfg.max_steps = {7};
+        cfg.costs = true;
+        try
+        {
+            costs.check_step_costs();
+        }
+        catch (const std::invalid_argument&)
+        {
+            EXPECT_THROW(rl::HostEnv(table, cfg), std::invalid_argument);
+            continue;
+        }
+        ++seen[{costs.kind(), costs.step_needs_state()}];
+        rl::HostEnv index(table, cfg);
+        cfg.actions = rl::ActionSpace::Label;
+        rl::HostEnv label(table, cfg);
+        Batch x(index, 6), y(label, 6);
+        index.reset(x.b);
+        label.reset(y.b);
+        std::vector<f32> sum(6, 0);
+        const WorkspaceLease lease = task->workspace();
+        for (int t = 0; t < 16; ++t)
+        {
+            const std::vector<u64> before = x.states;
+            index.step(x.b, x.out);
+            label.step(y.b, y.out, rl::Labels{x.schema.data(), x.binding.data(), x.L});
+            for (usize i = 0; i < sum.size(); ++i)
+            {
+                f32 want = 0;
+                if (x.schema[i] >= 0)
+                {
+                    const u64* row = before.data() + i * x.RW;
+                    const u32 nn = task->numeric_words();
+                    const StateView from{row, bits::trimmed_size(row, index.words()), nn ? row + index.words() : nullptr, nn};
+                    std::vector<ObjectId> objects;
+                    for (u32 k = 0; k < lease->successors().arity(static_cast<u32>(x.schema[i])); ++k)
+                        objects.push_back(ObjectId{static_cast<u32>(x.binding[i * x.L + k])});
+                    StateBuilder next;
+                    const Delta d = lease->successors().apply_with_delta(
+                        from, ActionLabel{SchemaId{static_cast<u32>(x.schema[i])}, objects}, next);
+                    want = static_cast<f32>(costs.transition(costs.initial(from), d));
+                }
+                sum[i] += want;
+                EXPECT_EQ(x.cost[i], want);
+                EXPECT_EQ(x.final_cost[i], sum[i]);
+                if (x.outcome[i])
+                    sum[i] = 0;
+                EXPECT_EQ(x.episode_cost[i], sum[i]);
+            }
+            EXPECT_EQ(x.cost, y.cost);
+            EXPECT_EQ(x.final_cost, y.final_cost);
+            EXPECT_EQ(x.episode_cost, y.episode_cost);
+        }
+    }
+    EXPECT_GT((seen[{Kind::Unit, false}]), 0u);
+    EXPECT_GT((seen[{Kind::TotalCost, false}]), 0u);
+    EXPECT_GT((seen[{Kind::TotalCost, true}]), 0u);
+    EXPECT_GT((seen[{Kind::StateMetric, true}]), 0u);
 }
 
 TEST(HostEnv, LabelsFollowIndexedTransitions)

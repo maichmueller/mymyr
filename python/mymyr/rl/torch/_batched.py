@@ -19,10 +19,10 @@ from ._observation import ActionRows, Observer, SuiteObservation
 
 __all__ = ["ActionRows", "BatchedEnv", "Observation", "StepResult", "SuiteObservation"]
 
-_REVISITED = 23  # the position of ``revisited`` in BatchedEnv._step_args
+_REVISITED = 24  # the position of ``revisited`` in BatchedEnv._step_args
 _FINAL_STATES, _FINAL_TASK_IDS = 7, 9  # the positions of these fields in StepResult
-_WRITTEN = 12  # the first fields of StepResult, reward to final_return: the outputs of mymyr::step
-_STACKED = 18  # these and count to at_goal, copies of the next observation: the tensors of every step
+_WRITTEN = 14  # the first fields of StepResult, reward to final_cost: the outputs of mymyr::step
+_STACKED = 20  # these and count to at_goal, copies of the next observation: the tensors of every step
 
 
 class Observation(NamedTuple):
@@ -52,7 +52,8 @@ class StepResult(NamedTuple):
     including it, before the autoreset; they are valid in every row, whatever ``final`` is. ``outcome`` is nonzero in
     the one step that ends an episode (:class:`mymyr.rl.Outcome`), so ``final_return[outcome != 0]`` are the returns of
     the episodes that ended. Without autoreset the steps after the end report 0 and keep the episode's return, while
-    ``terminated`` and ``truncated`` repeat.
+    ``terminated`` and ``truncated`` repeat. With ``costs=True``, ``cost`` is the cost of the step's action and
+    ``final_cost`` the sum of the episode's, this one included.
 
     With an ``observation`` encoder, ``obs`` is the encoding of the next observation (the rows after the step and the
     autoreset) and ``final_obs`` the encoding of the reached states before the autoreset, with the instances and goal
@@ -72,6 +73,8 @@ class StepResult(NamedTuple):
     final_task_ids: Tensor  # int32: the instance the step was taken in
     final_steps: Tensor  # int32: the episode's steps, this one included
     final_return: Tensor  # float32: the sum of the episode's rewards, this one's included
+    cost: Optional[Tensor]  # float32: the cost of the step's action, 0 for no move (costs=True, else None)
+    final_cost: Optional[Tensor]  # float32: the sum of the episode's costs, this one included (costs=True, else None)
     count: Tensor  # int32: successors of the state after the step (Label: 0/1; a copy)
     states: Tensor
     task_ids: Tensor
@@ -139,9 +142,9 @@ class BatchedEnv:
     The environments' state is held in tensors on ``device``: ``states`` [N, row_words] int64 (rows over a
     table are the table's words wide, over a suite the widest domain's), ``task_ids`` [N] int32 (each env's instance;
     global ids over a suite), ``steps`` [N] int32 (the episode's steps), ``episode_return`` [N] float32 (the sum of its
-    rewards), ``episode_over`` [N] bool (it has ended and the row was not reset; written without autoreset only),
-    ``draws`` [N] int64 (the RNG draw counters),
-    ``reset_counts`` [N] int32 (with a sampler: each env's instance draw counter, uint32 bits),
+    rewards), with ``costs=True`` ``episode_cost`` [N] float32 (the sum of its steps' costs), ``episode_over`` [N] bool
+    (it has ended and the row was not reset; written without autoreset only), ``draws`` [N] int64 (the RNG draw
+    counters), ``reset_counts`` [N] int32 (with a sampler: each env's instance draw counter, uint32 bits),
     ``seed`` [] int64 (the 64 bits of the RNG key, which :meth:`set_seed` changes: a policy that samples with this
     tensor is reseeded with the environments, in a captured rollout too),
     ``count`` [N] int32 (successors of the current state), ``at_goal`` [N] bool (the current state is a goal: reset,
@@ -154,6 +157,13 @@ class BatchedEnv:
 
     ``max_steps`` truncates an episode after that many steps: one limit, or one per instance (a sequence or an array
     [num_instances] of ints; None: never).
+
+    ``costs=True`` gives every step a cost, that of its action under the instance's objective (``StepResult.cost``): 1 in
+    a task without action costs, the sum of what the action adds to ``total-cost``, or the change of a metric over the
+    state's numeric fluents. A row that does not move costs 0; the reward does not include the cost. ValueError for a
+    metric that is maximized or adds other terms to ``total-cost``, and for actions that decrease, assign or scale it.
+    Costs of conditional effects and of numeric fluents depend on the state: they need tables whose steps synchronize
+    anyway (the general path).
 
     ``sampler="auto"`` samples instances uniformly unless constructor ``task_ids`` pin the assignment. ``sampler=None``
     keeps instances, ``"uniform"`` always samples, and ``rl.InstanceSampler(I, weights)`` specifies a weighted
@@ -256,6 +266,7 @@ class BatchedEnv:
         actions: Literal["index", "label"] = "index",
         track_visited: bool | int = False,
         obs_inputs: Any = None,
+        costs: bool = False,
     ) -> None:
         self.device = torch.device(device)
         self.num_envs, self.first_env = _env_range(num_envs, first_env)
@@ -270,7 +281,7 @@ class BatchedEnv:
             goal_reward=goal_reward, dead_end=dead_end, dead_end_reward=dead_end_reward,
             dead_end_terminal=dead_end_terminal, autoreset=autoreset, canonical_order=canonical_order,
             witness_pruning=witness_pruning, path=path,
-            threads=threads, actions=actions, sampler=given,
+            threads=threads, actions=actions, sampler=given, costs=costs,
         )  # fmt: skip
         limits = self.core.max_steps
         self.visited_capacity = _rl._visited_capacity(track_visited, None if limits is None else int(np.max(limits)))
@@ -296,6 +307,7 @@ class BatchedEnv:
         self.visited_status = torch.zeros(n, dtype=torch.int32, device=d) if H else None
         self.steps = torch.zeros(n, dtype=torch.int32, device=d)
         self.episode_return = torch.zeros(n, dtype=torch.float32, device=d)
+        self.episode_cost = torch.zeros(n, dtype=torch.float32, device=d) if costs else None
         self.episode_over = torch.zeros(n, dtype=torch.bool, device=d)
         self.draws = torch.zeros(n, dtype=torch.int64, device=d)
         self.seed = torch.full((), rng._signed(self.core.seed), dtype=torch.int64, device=d)
@@ -371,6 +383,11 @@ class BatchedEnv:
     def goals(self) -> bool:
         """Whether the environments carry per-env goal masks (``goals=True``)."""
         return self.goal_pos is not None
+
+    @property
+    def costs(self) -> bool:
+        """Whether the steps have costs (``costs=True``)."""
+        return self.episode_cost is not None
 
     def _ids(self) -> Optional[Tensor]:
         return self.task_ids if self.multi else None
@@ -505,6 +522,8 @@ class BatchedEnv:
              self.views, self.count, self.at_goal, self.reset_counts]
         if self._thresholds is not None:
             t.append(self._thresholds)
+        if self.costs:
+            t.append(self.episode_cost)
         return t + ([self.goal_pos, self.goal_neg] if self.goals else []) + (
             [self.visited, self.visited_count, self.visited_status] if self.visited_capacity else []
         )
@@ -551,9 +570,9 @@ class BatchedEnv:
             neg = _where(mask, new_neg.expand_as(neg), neg).contiguous()
         # Host reset validates every selected mask against the proposed ids before mutating any output.
         args = (
-            self.handle, self.states, ids if self.multi else None, self.steps, self.episode_return, self.episode_over,
-            self.counts, self.views, pos, neg, self.count, self.at_goal, mask, keep, self.visited, self.visited_count,
-            self.visited_status, self._counters(), sample, self.first_env, self._distribution(),
+            self.handle, self.states, ids if self.multi else None, self.steps, self.episode_return, self.episode_cost,
+            self.episode_over, self.counts, self.views, pos, neg, self.count, self.at_goal, mask, keep, self.visited,
+            self.visited_count, self.visited_status, self._counters(), sample, self.first_env, self._distribution(),
         )  # fmt: skip
         _ops.reset(*args)
         if ids is not self.task_ids:
@@ -582,8 +601,8 @@ class BatchedEnv:
         """Recomputes the cache, ``count`` and ``at_goal`` after the caller wrote ``states``, ``task_ids`` or the goal
         masks. Goals stay in the written instance's slot layout; bits outside its fluent slots raise ValueError on
         the host or set a device error reported by :meth:`check_errors`. The episode goes on: who starts one by writing
-        states also zeroes the rows of ``steps``, ``episode_return`` and ``episode_over`` (and clears the visited
-        tables, :meth:`clear_visited`)."""
+        states also zeroes the rows of ``steps``, ``episode_return``, ``episode_cost`` and ``episode_over`` (and clears
+        the visited tables, :meth:`clear_visited`)."""
         args = (
             self.handle, self.states, self._ids(), self.counts, self.views, self.goal_pos, self.goal_neg, self.count,
             self.at_goal,
@@ -619,7 +638,8 @@ class BatchedEnv:
         observation = self.observation(copy=copy)
         if final and not self._autoreset:  # without autoreset the reached states are the next observation
             final_obs, final_inputs = observation.encoding, observation.inputs
-        return StepResult(*r, observation.count, observation.states, observation.task_ids,
+        priced = r[12:] if self.costs else (None, None)
+        return StepResult(*r[:12], *priced, observation.count, observation.states, observation.task_ids,
                           observation.goal_pos, observation.goal_neg, observation.at_goal, observation.encoding,
                           final_obs, args[_REVISITED], observation.actions, observation.action_visited,
                           observation.inputs, final_inputs)
@@ -651,9 +671,9 @@ class BatchedEnv:
             if not self.multi:
                 next_task_ids = None  # a table of one: every instance is 0
         return (
-            self.handle, self.states, self._ids(), self.steps, self.episode_return, self.episode_over, self.draws,
-            self.counts, self.views, self.count, self.at_goal, self.goal_pos, self.goal_neg, action, next_task_ids,
-            self.first_env, final, [] if self._inputs is None else self._inputs.tensors(), schema, binding,
+            self.handle, self.states, self._ids(), self.steps, self.episode_return, self.episode_cost,
+            self.episode_over, self.draws, self.counts, self.views, self.count, self.at_goal, self.goal_pos,
+            self.goal_neg, action, next_task_ids, self.first_env, final, [] if self._inputs is None else self._inputs.tensors(), schema, binding,
             self.visited, self.visited_count, self.visited_status, revisited, self._counters(), self._distribution(),
         )  # fmt: skip
 
@@ -668,7 +688,7 @@ class BatchedEnv:
         encode_final = encode_final and final
         before = self._before_step(encode_final)
         mutated = _ops.step._mutated(args)
-        written = tuple(out)[:_WRITTEN]
+        written = tuple(out)[:_WRITTEN if self.costs else 12]
         # As mymyr::step does for its mutated arguments: invalidate saved tensors before the step writes them in place
         # (the copies below bump their destinations themselves).
         torch.autograd.graph.increment_version(mutated + list(written))

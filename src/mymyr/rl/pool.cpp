@@ -56,13 +56,14 @@ struct Job
     std::exception_ptr error;      // the first step error (under the pool's lock)
 };
 
-void size_batch(PoolBatch& b, u64 n, u32 W, u32 NN, u32 L, bool goals, bool step)
+void size_batch(PoolBatch& b, u64 n, u32 W, u32 NN, u32 L, bool goals, bool costs, bool step)
 {
     b.rows = n;
     b.words = W;
     b.numeric_words = NN;
     b.label_width = L;
     b.goals = goals;
+    b.costs = costs;
     b.step = step;
     b.env_ids.resize(n);
     b.states.resize(n * (W + NN));
@@ -70,6 +71,7 @@ void size_batch(PoolBatch& b, u64 n, u32 W, u32 NN, u32 L, bool goals, bool step
     b.count.resize(n);
     b.steps.resize(n);
     b.episode_return.resize(n);
+    b.episode_cost.resize(costs ? n : 0);
     b.goal_pos.resize(goals ? n * W : 0);
     b.goal_neg.resize(goals ? n * W : 0);
     b.reward.resize(step ? n : 0);
@@ -86,6 +88,8 @@ void size_batch(PoolBatch& b, u64 n, u32 W, u32 NN, u32 L, bool goals, bool step
     b.final_task_ids.resize(step ? n : 0);
     b.final_steps.resize(step ? n : 0);
     b.final_return.resize(step ? n : 0);
+    b.cost.resize(costs && step ? n : 0);
+    b.final_cost.resize(costs && step ? n : 0);
 }
 
 template<class V>
@@ -133,7 +137,8 @@ struct CpuEnvPool::Impl
     std::vector<u64> states, draws, gpos, gneg;
     std::vector<i32> task_ids, steps;
     std::vector<u8> at_goal;  // per env: its state is a goal (EnvBatch::at_goal)
-    std::vector<f32> episode_return;  // per env: the running episode's record (EnvBatch's arrays of these names)
+    // per env: the running episode's record (EnvBatch's arrays of these names; episode_cost: empty without costs)
+    std::vector<f32> episode_return, episode_cost;
     std::vector<u8> episode_over;
     std::vector<u64> visited;
     std::vector<i32> visited_count;
@@ -241,6 +246,8 @@ struct CpuEnvPool::Impl
         out.task_ids[pos] = task_ids[e];
         out.steps[pos] = steps[e];
         out.episode_return[pos] = episode_return[e];
+        if (!episode_cost.empty())
+            out.episode_cost[pos] = episode_cost[e];
         out.at_goal[pos] = at_goal[e];
         out.env_ids[pos] = e;
         if (goals)
@@ -361,6 +368,7 @@ struct CpuEnvPool::Impl
             append(out.count, o.count);
             append(out.steps, o.steps);
             append(out.episode_return, o.episode_return);
+            append(out.episode_cost, o.episode_cost);
             append(out.goal_pos, o.goal_pos);
             append(out.goal_neg, o.goal_neg);
             append(out.reward, o.reward);
@@ -377,6 +385,8 @@ struct CpuEnvPool::Impl
             append(out.final_task_ids, o.final_task_ids);
             append(out.final_steps, o.final_steps);
             append(out.final_return, o.final_return);
+            append(out.cost, o.cost);
+            append(out.final_cost, o.final_cost);
             put_spare(std::move(o));
         }
         return out;
@@ -464,6 +474,7 @@ CpuEnvPool::CpuEnvPool(TaskSuitePtr suite, const EnvConfig& config, u32 num_envs
     I.steps.assign(I.N, 0);
     I.at_goal.assign(I.N, 0);
     I.episode_return.assign(I.N, 0.0f);
+    I.episode_cost.assign(config.costs ? I.N : 0, 0.0f);
     I.episode_over.assign(I.N, 0);
     if (I.goals)
     {
@@ -503,6 +514,7 @@ CpuEnvPool::CpuEnvPool(TaskSuitePtr suite, const EnvConfig& config, u32 num_envs
     b.draws = I.draws.data();
     b.at_goal = I.at_goal.data();
     b.episode_return = I.episode_return.data();
+    b.episode_cost = config.costs ? I.episode_cost.data() : nullptr;
     b.episode_over = I.episode_over.data();
     b.first_env = options.first_env;
     check_env(tt, b, nullptr);
@@ -616,7 +628,7 @@ PoolBatch CpuEnvPool::reset(const u32* env_ids, u64 n, const i32* task_ids, cons
                 throw std::invalid_argument("mymyr: CpuEnvPool.reset: goal masks set fluent slots their instance does not have");
         }
     PoolBatch out = I.take_spare();
-    size_batch(out, ids.size(), W, I.NN, I.L, I.goals, false);
+    size_batch(out, ids.size(), W, I.NN, I.L, I.goals, I.env.config().costs, false);
     for (u64 p = 0; p < ids.size(); ++p)
     {
         const u32 e = ids[p];
@@ -693,7 +705,7 @@ u64 CpuEnvPool::send(const u32* env_ids, u64 n, Actions actions, const i32* next
         }
         const u32 W =
             I.batch_words(job->all ? nullptr : job->env_ids.data(), B, job->next.empty() ? nullptr : job->next.data(), true);
-        size_batch(job->out, B, W, I.NN, I.L, I.goals, true);
+        size_batch(job->out, B, W, I.NN, I.L, I.goals, I.env.config().costs, true);
         PoolBatch& o = job->out;
         job->so = StepOutputs{.reward = o.reward.data(),
                               .terminated = o.terminated.data(),
@@ -710,7 +722,9 @@ u64 CpuEnvPool::send(const u32* env_ids, u64 n, Actions actions, const i32* next
                               .outcome = o.outcome.data(),
                               .final_task_ids = o.final_task_ids.data(),
                               .final_steps = o.final_steps.data(),
-                              .final_return = o.final_return.data()};
+                              .final_return = o.final_return.data(),
+                              .final_cost = I.env.config().costs ? o.final_cost.data() : nullptr,
+                              .cost = I.env.config().costs ? o.cost.data() : nullptr};
         job->ticket = I.next_ticket++;
         if (job->all)
             std::fill(I.busy.begin(), I.busy.end(), u8{1});

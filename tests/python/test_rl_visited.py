@@ -657,7 +657,7 @@ def test_replay_invalidates_saved_tensors():
     device = gpu_device()
     table = rl.TaskTable([text_task("gripper__prob05"), text_task("gripper__prob05")])
     encoder = encoding.FlatRelationEncoder(table, target_sources=("action",))
-    env = BatchedEnv(table, 8, device=device, seed=3, max_steps=3, goals=True, track_visited=True,
+    env = BatchedEnv(table, 8, device=device, seed=3, max_steps=3, goals=True, track_visited=True, costs=True,
                      observation=encoder, obs_actions=True,
                      obs_capacities=dict(entities=1 << 10, args=1 << 12, targets=1 << 10))
     rollout = env.capture(2, final=True)
@@ -710,7 +710,7 @@ def test_compiled_device_steps_keep_tables():
 
     device = gpu_device()
     task = task_of("gripper__prob05")
-    opts = dict(track_visited=32, max_steps=5, seed=3, device=device)
+    opts = dict(track_visited=32, max_steps=5, seed=3, device=device, costs=True)
     eager, compiled = BatchedEnv(task, 8, **opts), BatchedEnv(task, 8, **opts)
 
     def loop(env):
@@ -741,13 +741,13 @@ def test_compiled_device_steps_keep_tables():
         (ops.visited_mask.default, (eager.visited, eager.visited_count, hashes, parents % 4, rows)),
         (ops.clear_visited.default, (eager.handle, eager.states, None, eager.visited, eager.visited_count,
                                      eager.visited_status, parents % 3 == 0)),
-        (ops.step.default, (eager.handle, eager.states, None, eager.steps, eager.episode_return, eager.episode_over,
-                            eager.draws, eager.counts, eager.views, eager.count, eager.at_goal, None, None, None, None, 0,
-                            True, [], None, None, eager.visited, eager.visited_count, eager.visited_status,
-                            torch.zeros(8, dtype=torch.bool, device=device))),
-        (ops.reset.default, (eager.handle, eager.states, None, eager.steps, eager.episode_return, eager.episode_over,
-                             eager.counts, eager.views, None, None, eager.count, eager.at_goal, parents % 2 == 0, False, eager.visited, eager.visited_count,
-                             eager.visited_status)),
+        (ops.step.default, (eager.handle, eager.states, None, eager.steps, eager.episode_return, eager.episode_cost,
+                            eager.episode_over, eager.draws, eager.counts, eager.views, eager.count, eager.at_goal, None,
+                            None, None, None, 0, True, [], None, None, eager.visited, eager.visited_count,
+                            eager.visited_status, torch.zeros(8, dtype=torch.bool, device=device))),
+        (ops.reset.default, (eager.handle, eager.states, None, eager.steps, eager.episode_return, eager.episode_cost,
+                             eager.episode_over, eager.counts, eager.views, None, None, eager.count, eager.at_goal,
+                             parents % 2 == 0, False, eager.visited, eager.visited_count, eager.visited_status)),
     ]
     for op, args in cases:
         result = torch.library.opcheck(op, args)

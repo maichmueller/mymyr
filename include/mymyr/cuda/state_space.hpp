@@ -49,9 +49,9 @@
 //     the order of relaxations does not matter. Negative or NaN costs throw std::domain_error (as the host's Dijkstra);
 //   - transition costs: Unit tasks have none; state-independent total-cost tasks get the host's cost (the action's
 //     cost from its instance's cost program, any number of cost parameters and any static function key space:
-//     mymyr/cuda/cost_program.hpp) on the device, at every transition of the chunk; other costs (conditional or
-//     several total-cost effects, metrics) regenerate the transitions of each state on the CPU (space.threads threads)
-//     with the host's formula (heuristics::ActionCosts::transition).
+//     mymyr/cuda/cost_program.hpp) on the device, at every transition of the chunk; other costs (conditional
+//     total-cost effects, metrics) regenerate the transitions of each state on the CPU (space.threads threads) with the
+//     host's formula (heuristics::ActionCosts::transition).
 //
 // Device arrays live in buffers shared by the instances of a wave (DeviceStateSpace::storage() keeps them alive) and
 // are written on the result's stream; to_host() downloads one space into a datasets::StateSpace. Numeric tasks are

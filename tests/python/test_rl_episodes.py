@@ -19,6 +19,7 @@ BACKENDS = ["pool-1", "pool-3", "torch-cpu", "torch-cuda-auto", "torch-cuda-gene
 OUTPUTS = ("reward", "terminated", "truncated", "goal", "invalid", "schema", "outcome", "final_task_ids", "final_steps",
            "final_return")
 CURRENT = ("task_ids", "steps", "episode_return", "count", "at_goal")
+COSTS = ("cost", "final_cost")  # further outputs of environments with costs, which have the column episode_cost
 REWARDS = dict(step_reward=-0.1, goal_reward=2.7, dead_end_reward=-0.3)
 SEED = 5
 
@@ -67,20 +68,34 @@ def rings():
 # ------------------------------------------------------------------------------------------------ the environments
 
 
+def fields(options):
+    """The outputs of a step and the columns of the environments with ``options``."""
+    return (OUTPUTS + COSTS, (*CURRENT, "episode_cost")) if options.get("costs") else (OUTPUTS, CURRENT)
+
+
 class Pool:
     """A pool's batches in the order of the environments, and the states after its last reset or step."""
 
     def __init__(self, table, n, options, *, threads):
         self.table, self.env = table, rl.CpuEnvPool(table, n, threads=threads, seed=SEED, **options)
+        self.outputs, self.columns = fields(options)
+        self.rows = np.zeros((n, table.words + table.numeric_words), np.uint64)
         self.now = dict(task_ids=np.zeros(n, np.int32), steps=np.zeros(n, np.int32), count=np.zeros(n, np.int32),
                         episode_return=np.zeros(n, np.float32), at_goal=np.zeros(n, np.bool_), episode_over=None)
+        if options.get("costs"):
+            self.now["episode_cost"] = np.zeros(n, np.float32)
 
     def _follow(self, batch, outputs=()):
         rows = np.asarray(batch.env_ids)
         self.now = {k: v if v is None else v.copy() for k, v in self.now.items()}
-        for field in ("task_ids", "steps", "count", "episode_return"):
-            self.now[field][rows] = np.asarray(getattr(batch, field))
-        at_goal = rl.is_goal(self.table, np.asarray(batch.states), np.asarray(batch.task_ids))
+        for field in self.columns:
+            if field != "at_goal":
+                self.now[field][rows] = np.asarray(getattr(batch, field))
+        states = np.asarray(batch.states)
+        self.rows[rows] = 0  # a batch is as wide as its widest instance
+        self.rows[rows, :batch.words] = states[:, :batch.words]
+        self.rows[rows, self.table.words:] = states[:, batch.words:]
+        at_goal = rl.is_goal(self.table, states, np.asarray(batch.task_ids))
         self.now["at_goal"][rows] = np.asarray(at_goal)
         order = np.argsort(rows)
         return self.now | {f: np.asarray(getattr(batch, f))[order] for f in outputs}
@@ -94,7 +109,11 @@ class Pool:
         return self._follow(batch)
 
     def step(self, action):
-        return self._follow(self.env.step(actions=action), OUTPUTS)
+        return self._follow(self.env.step(actions=action), self.outputs)
+
+    def states(self):
+        """The state words [N, row_words], uint64."""
+        return self.rows.copy()
 
 
 class Torch:
@@ -102,10 +121,14 @@ class Torch:
         torch = pytest.importorskip("torch")
         rt = pytest.importorskip("mymyr.rl.torch")
         self.torch, self.table = torch, table
+        self.outputs, self.columns = fields(options)
         self.env = rt.BatchedEnv(table, n, device=device, path=path, actions=actions, seed=SEED, **options)
 
     def _current(self):
-        return {f: getattr(self.env, f).cpu().numpy().copy() for f in (*CURRENT, "episode_over")}
+        return {f: getattr(self.env, f).cpu().numpy().copy() for f in (*self.columns, "episode_over")}
+
+    def states(self):
+        return self.env.states.cpu().numpy().astype(np.uint64)
 
     def reset(self, task_ids=None):
         env = self.env
@@ -122,7 +145,7 @@ class Torch:
 
     def step(self, action):
         r = self.env.step(self._action(action))
-        return {f: getattr(r, f).cpu().numpy() for f in OUTPUTS} | self._current()
+        return {f: getattr(r, f).cpu().numpy() for f in self.outputs} | self._current()
 
 
 class Label(Torch):
@@ -160,12 +183,17 @@ class Jax:
         import mymyr.rl.jax as rj
 
         self.n, self.env = n, rj.Env(table, device=device, path=path, **options)
+        self.outputs, self.columns = fields(options)
         self._step = self.jax.jit(self.env.step)
         self.state = None
 
     def _current(self):
         s = self.state
-        return {f: np.asarray(getattr(s, f)) for f in (*CURRENT, "episode_over")}
+        return {f: np.asarray(getattr(s, f)) for f in (*self.columns, "episode_over")}
+
+    def states(self):
+        halves = np.asarray(self.state.states).astype(np.uint64)
+        return halves[:, ::2] | halves[:, 1::2] << np.uint64(32)
 
     def reset(self, task_ids=None):
         self.state, _ = self.env.reset(SEED, self.n if task_ids is None else task_ids)
@@ -178,7 +206,7 @@ class Jax:
 
     def step(self, action):
         self.state, _, reward, terminated, truncated, info = self._step(0, self.state, action.astype(np.int32))
-        out = dict(reward=reward, terminated=terminated, truncated=truncated, **{f: info[f] for f in OUTPUTS[3:]})
+        out = dict(reward=reward, terminated=terminated, truncated=truncated, **{f: info[f] for f in self.outputs[3:]})
         return {f: np.asarray(x) for f, x in out.items()} | self._current()
 
 

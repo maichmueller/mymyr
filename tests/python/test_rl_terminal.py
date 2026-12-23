@@ -453,7 +453,7 @@ def test_captured_sampled_rollout_equals_host(absorbing_tables):
         for r in range(R):
             out = graph.replay()
             skipped = ("obs", "final_obs", "actions", "action_visited", "inputs", "final_inputs")
-            for field in (f for f in rt.StepResult._fields if f not in skipped):
+            for field in (f for f in rt.StepResult._fields if f not in skipped and getattr(out, f) is not None):
                 got = getattr(out, field).cpu().numpy()
                 for k in range(K):
                     want = ref[r * K + k][field]

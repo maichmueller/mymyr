@@ -325,8 +325,22 @@ __device__ __forceinline__ u32 sample_row(const Sampling& p, u64 i)
     return static_cast<u32>(rl::rng::instance_draw(key, env, p.reset_counts[i], p.instances, p.thresholds));
 }
 
+/// The cost of the move of row i, which instance k's program gives at its label (rl::StepCosts).
+__device__ __forceinline__ f32 move_cost(const Finish& p, u64 i, u32 k)
+{
+    if (p.move_cost)
+        return p.move_cost[i];
+    const costs::Program& program = p.programs[p.domain_of ? p.domain_of[k] : 0u];
+    const u32 schema = static_cast<u32>(p.move_schema[i]);
+    if (schema >= program.num_schemas)
+        return 0.0f;  // a row whose pick failed (reported in `error`) has no label
+    return static_cast<f32>(costs::evaluate(program, p.local_of ? p.local_of[k] : k, schema,
+                                            reinterpret_cast<const u32*>(p.move_binding) + i * p.move_width));
+}
+
 /// Row i of k_finish; returns the instance that the row's visited table restarts with (an autoreset with visited
 /// tables), else k_keep.
+template<bool Costs>
 __device__ __forceinline__ u32 finish_row(rl::dev::TaskView t, const Finish& p, u64 i)
 {
     if (i == 0 && p.order_bad)
@@ -361,6 +375,19 @@ __device__ __forceinline__ u32 finish_row(rl::dev::TaskView t, const Finish& p, 
     f32 total = p.episode_return ? p.episode_return[i] : 0.0f;
     if (!over)
         total += reward;
+    f32 cost = 0.0f, total_cost = 0.0f;
+    if constexpr (Costs)
+    {
+        if (st == k_ok)
+            cost = move_cost(p, i, k);
+        total_cost = p.episode_cost ? p.episode_cost[i] : 0.0f;
+        if (!over)
+            total_cost += cost;
+        if (p.cost)
+            p.cost[i] = cost;
+        if (p.final_cost)
+            p.final_cost[i] = total_cost;
+    }
     if (p.reward)
         p.reward[i] = reward;
     if (p.terminated)
@@ -412,6 +439,8 @@ __device__ __forceinline__ u32 finish_row(rl::dev::TaskView t, const Finish& p, 
             p.steps[i] = 0;
         if (p.episode_return)
             p.episode_return[i] = 0.0f;
+        if (Costs && p.episode_cost)
+            p.episode_cost[i] = 0.0f;
         if (p.episode_over)
             p.episode_over[i] = 0;
         if (p.count)
@@ -428,6 +457,8 @@ __device__ __forceinline__ u32 finish_row(rl::dev::TaskView t, const Finish& p, 
         p.steps[i] = t2;
     if (p.episode_return)
         p.episode_return[i] = total;
+    if (Costs && p.episode_cost)
+        p.episode_cost[i] = total_cost;
     if (!p.autoreset)
         p.episode_over[i] = over || outcome != rl::Outcome::Ongoing ? 1 : 0;
     if (p.count)
@@ -439,7 +470,8 @@ __device__ __forceinline__ u32 finish_row(rl::dev::TaskView t, const Finish& p, 
 
 /// A block's rows per round (a thread each); with final_states, the round's rows are first copied there by the whole
 /// block, consecutive words to consecutive threads (coalesced, before any of them autoresets). Launched with k_block
-/// threads per block.
+/// threads per block. `Costs`: with the steps' costs (their programs' evaluation needs a stack).
+template<bool Costs>
 __global__ void k_finish(rl::dev::TaskView t, Finish p)
 {
     for (u64 b = u64{blockIdx.x} * blockDim.x; b < p.rows; b += u64{gridDim.x} * blockDim.x)
@@ -452,7 +484,7 @@ __global__ void k_finish(rl::dev::TaskView t, Finish p)
             __syncthreads();
         }
         const u64 i = b + threadIdx.x;
-        const u32 next = i < p.rows ? finish_row(t, p, i) : k_keep;
+        const u32 next = i < p.rows ? finish_row<Costs>(t, p, i) : k_keep;
         if (p.visited.capacity && p.autoreset)
             restart_tables(p.visited, b, p.rows, next, p.in.init_hash, p.restarts);
     }
@@ -513,6 +545,8 @@ __global__ void k_reset(Reset p)
             p.steps[i] = 0;
         if (p.episode_return)
             p.episode_return[i] = 0.0f;
+        if (p.episode_cost)
+            p.episode_cost[i] = 0.0f;
         if (p.episode_over)
             p.episode_over[i] = 0;
         if (p.count)
@@ -713,11 +747,18 @@ cudaError_t launch_finish(const rl::dev::TaskView& t, const Finish& p, cudaStrea
         (p.visited.capacity && p.autoreset && !p.in.init_hash) || (p.derived_words && !p.derived) ||
         (!p.autoreset && !p.episode_over) || (p.final_return && !p.episode_return) || (p.final_steps && !p.steps))
         return cudaErrorInvalidValue;
+    const bool costs = p.cost || p.final_cost || p.episode_cost;
+    if (costs && ((p.final_cost && !p.episode_cost) ||
+                  (!p.move_cost && (!p.programs || !p.move_schema || (p.move_width && !p.move_binding)))))
+        return cudaErrorInvalidValue;
     const bool wide = p.restarts && p.visited.capacity && p.autoreset;
     Finish f = p;
     if (!wide)
         f.restarts = nullptr;
-    k_finish<<<grid_for(p.rows), k_block, 0, s>>>(t, f);
+    if (costs)
+        k_finish<true><<<grid_for(p.rows), k_block, 0, s>>>(t, f);
+    else
+        k_finish<false><<<grid_for(p.rows), k_block, 0, s>>>(t, f);
     if (wide)
     {
         // a fixed grid (the count is on the device): enough blocks to fill the memory bandwidth

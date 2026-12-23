@@ -1,6 +1,7 @@
 // PDDL semantics against hand-evaluated values: union types, numeric expressions in every position, numeric values
-// without an initial value, conditional numeric effects, metrics, and the heuristics' default costs.
+// without an initial value, conditional numeric effects, metrics, action costs, and the heuristics' default costs.
 
+#include "../support/wide_costs.hpp"
 #include "mymyr/frontend/domain.hpp"
 #include "mymyr/heuristics/action_costs.hpp"
 #include "mymyr/heuristics/heuristic.hpp"
@@ -15,6 +16,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
+#include <map>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -365,6 +368,152 @@ TEST(PddlSemantics, RelaxedCostsStayLowerBounds)
     ASSERT_EQ(r.status, search::SearchStatus::Solved) << r.message;
     EXPECT_DOUBLE_EQ(r.cost, 0.6234567);
     EXPECT_LE(h, r.cost);
+}
+
+/// The cost of an action with several increases of total-cost is their sum, for every search and heuristic: a task whose
+/// sums are written as two effects has the costs of the task that adds them in one.
+TEST(PddlSemantics, SeveralIncreasesOfTotalCostAreAddedUp)
+{
+    const auto d = frontend::Domain::from_string(R"((define (domain d) (:requirements :strips :typing :action-costs)
+ (:types place) (:predicates (at ?p - place) (road ?a ?b - place))
+ (:functions (total-cost) (toll ?a ?b - place))
+ (:action go :parameters (?a ?b - place) :precondition (and (at ?a) (road ?a ?b))
+  :effect (and (at ?b) (not (at ?a)) (increase (total-cost) (+ (toll ?a ?b) 0.25))))
+ (:action fly :parameters (?b - place) :precondition (and) :effect (and (at ?b) (increase (total-cost) (+ 3 4)))))))",
+                                                  "d.pddl");
+    const formalism::TaskData data = *d->instantiate_string(R"((define (problem p) (:domain d) (:objects a b c - place)
+ (:init (at a) (road a b) (road b c) (road a c) (= (total-cost) 0) (= (toll a b) 1) (= (toll b c) 1.5) (= (toll a c) 3))
+ (:goal (at c)) (:metric minimize (total-cost))))", "p.pddl");
+    const auto one = Task::create(data), two = Task::create(test::split_increases(data));
+    const heuristics::ActionCosts merged(*one), split(*two);
+    for (u32 s = 0; s < 2; ++s)
+    {
+        ASSERT_EQ(one->data().effects_of(one->data().schemas[s]).size(), 1u);
+        ASSERT_EQ(two->data().effects_of(two->data().schemas[s]).size(), 2u);
+        EXPECT_EQ(split.constant(s), merged.constant(s));
+        EXPECT_EQ(split.cost_parameters(s), merged.cost_parameters(s));
+        EXPECT_EQ(split.cost_terms(s).size(), 2 * merged.cost_terms(s).size());
+    }
+    EXPECT_TRUE(split.state_independent());
+    EXPECT_FALSE(split.integral());
+    EXPECT_EQ(split.relaxed_scale(), 100);
+    EXPECT_TRUE(split.relaxed_exact());
+    std::map<std::string, f64> costs;
+    const WorkspaceLease ws = two->workspace();
+    ws->successors().for_each_applicable(two->initial_state().view(),
+                                         [&](const ActionLabel& a, const Delta& x)
+                                         {
+                                             EXPECT_EQ(x.aux.size(), 2u);
+                                             const f64 c = split.cost(a.schema.v, a.binding.data());
+                                             EXPECT_EQ(c, split.transition(0, x));
+                                             EXPECT_EQ(c, split.step_cost(a.schema.v, a.binding.data()));
+                                             EXPECT_EQ(c, split.step_cost(x, 0));
+                                             EXPECT_EQ(c, merged.cost(a.schema.v, a.binding.data()));
+                                             EXPECT_EQ(split.relaxed_cost(a.schema.v, a.binding.data()), 100 * c);
+                                             costs.emplace(two->format(a), c);
+                                         });
+    EXPECT_EQ(costs, (std::map<std::string, f64>{{"(go a b)", 1.25}, {"(go a c)", 3.25}, {"(fly a)", 7}, {"(fly b)", 7},
+                                                 {"(fly c)", 7}}));
+    // the way over b costs 1.25 + 1.75: the heuristics count both increases, and so do the searches
+    for (heuristics::Evaluation e : {heuristics::Evaluation::Grounded, heuristics::Evaluation::Lifted})
+    {
+        heuristics::Options o;
+        o.kind = heuristics::Kind::Max;
+        o.evaluation = e;
+        EXPECT_EQ(heuristics::make_heuristic(*two, o)->evaluate(two->initial_state().view()), 3);
+    }
+    const auto r = search::astar_eager(*two);
+    ASSERT_EQ(r.status, search::SearchStatus::Solved) << r.message;
+    EXPECT_EQ(r.cost, 3);
+    EXPECT_EQ(r.plan.size(), 2u);
+}
+
+/// The cost of a step: a function of the action where it can be one, else of the transition; tasks whose steps have
+/// no cost of their own are refused by the name of the action.
+TEST(PddlSemantics, TheCostOfAStep)
+{
+    auto task = [](const std::string& effect, const std::string& metric = "(:metric minimize (total-cost))",
+                   const std::string& init = "")
+    {
+        return make("(define (domain d) (:requirements :strips :numeric-fluents :conditional-effects :action-costs)"
+                    " (:predicates (p) (q)) (:functions (total-cost) (fee) (x))"
+                    " (:action act :parameters () :precondition (and) :effect (and (q) " + effect + ")))",
+                    "(define (problem p) (:domain d) (:init (p) (= (total-cost) 5) (= (fee) -2.5) " + init + ")"
+                    " (:goal (q)) " + metric + ")");
+    };
+    // the cost of the one action, by its label and by its transition
+    auto cost = [](const Task& t)
+    {
+        const heuristics::ActionCosts costs(t);
+        costs.check_step_costs();
+        const State s = t.initial_state();
+        const WorkspaceLease ws = t.workspace();
+        f64 c = std::numeric_limits<f64>::infinity();
+        ws->successors().for_each_applicable(s.view(),
+                                             [&](const ActionLabel& a, const Delta& d)
+                                             {
+                                                 c = costs.step_cost(d, costs.value(s.view()));
+                                                 EXPECT_EQ(costs.step_needs_state(0), costs.step_needs_state());
+                                                 if (!costs.step_needs_state(0))
+                                                 {
+                                                     const f64 l = costs.step_cost(a.schema.v, a.binding.data());
+                                                     EXPECT_TRUE(l == c || (std::isnan(l) && std::isnan(c))) << l << " " << c;
+                                                 }
+                                             });
+        return c;
+    };
+    auto needs_state = [](const Task& t) { return heuristics::ActionCosts(t).step_needs_state(); };
+    const auto constant = task("(increase (total-cost) 3)");
+    EXPECT_EQ(cost(*constant), 3);
+    EXPECT_FALSE(needs_state(*constant));
+    EXPECT_EQ(cost(*task("(p)")), 0);  // no effect on total-cost
+    const auto negative = task("(increase (total-cost) (fee))");  // reported as it is
+    EXPECT_EQ(cost(*negative), -2.5);
+    EXPECT_FALSE(needs_state(*negative));
+    EXPECT_FALSE(std::signbit(cost(*task("(increase (total-cost) (* (fee) 0))"))));  // 0, never -0
+    const auto conditional = task("(increase (total-cost) 3) (when (p) (increase (total-cost) 4))");
+    EXPECT_EQ(cost(*conditional), 7);
+    EXPECT_TRUE(needs_state(*conditional));
+    const auto fluent = task("(increase (total-cost) (x)) (increase (x) 1)", "(:metric minimize (total-cost))", "(= (x) 8)");
+    EXPECT_EQ(cost(*fluent), 8);
+    EXPECT_TRUE(needs_state(*fluent));
+    // a metric over the fluents: its change; one that no action changes has none
+    const auto metric = task("(increase (x) 1)", "(:metric minimize (* 2 (x)))", "(= (x) 8)");
+    EXPECT_EQ(cost(*metric), 2);
+    EXPECT_TRUE(needs_state(*metric));
+    const auto fixed = task("(increase (total-cost) 1)", "(:metric minimize (fee))");
+    EXPECT_EQ(cost(*fixed), 0);
+    EXPECT_FALSE(needs_state(*fixed));
+    const auto undefined = task("(increase (total-cost) 1)", "(:metric minimize (/ (fee) 0))");
+    EXPECT_TRUE(std::isnan(cost(*undefined)));
+    EXPECT_FALSE(needs_state(*undefined));
+    // an action that is never applicable has no cost and does not count
+    const auto never = task("(increase (total-cost) (x))");  // x has no value, ever
+    EXPECT_EQ(cost(*never), std::numeric_limits<f64>::infinity());
+    const heuristics::ActionCosts none(*never);
+    EXPECT_FALSE(none.step_needs_state());
+    EXPECT_TRUE(none.state_independent());
+    EXPECT_TRUE(std::isnan(none.step_cost(0, nullptr)));
+    EXPECT_EQ(none.relaxed_cost(0, nullptr), heuristics::ActionCosts::k_undefined);
+    // refused, naming the action
+    for (const auto& [effect, why] : {std::pair{"(assign (total-cost) 1)", "depend on the total cost before it"},
+                                      std::pair{"(scale-up (total-cost) 2)", "depend on the total cost before it"},
+                                      std::pair{"(scale-down (total-cost) 2)", "depend on the total cost before it"},
+                                      std::pair{"(when (p) (assign (total-cost) 1))", "depend on the total cost before it"},
+                                      std::pair{"(decrease (total-cost) 1)", "decreases total-cost"}})
+        try
+        {
+            const auto t = task(effect);
+            heuristics::ActionCosts(*t).check_step_costs();
+            ADD_FAILURE() << effect;
+        }
+        catch (const std::invalid_argument& e)
+        {
+            EXPECT_TRUE(std::string(e.what()).starts_with("mymyr: action 'act' ")) << e.what();
+            EXPECT_NE(std::string(e.what()).find(why), std::string::npos) << e.what();
+        }
+    // under another metric these effects cost nothing
+    EXPECT_EQ(cost(*task("(assign (total-cost) 1) (increase (x) 1)", "(:metric minimize (x))", "(= (x) 0)")), 1);
 }
 
 /// An action whose total-cost effect has no value is not applicable. For an unconditional effect over static functions

@@ -168,7 +168,7 @@ def env_refresh(handle: int, states, task_ids, counts, views, goal_pos, goal_neg
     return call(states, task_ids, counts, views, goal_pos, goal_neg, handle=np.int64(handle))
 
 
-STEP_OUTPUTS = 13  # the results of mymyr_env_step after the state arrays, before the input providers'
+STEP_OUTPUTS = 15  # the results of mymyr_env_step after the state arrays, before the input providers'
 
 
 def env_step(
@@ -178,12 +178,13 @@ def env_step(
 ):  # fmt: skip
     """The results of mymyr_env_step. ``state``: the environments' arrays that it updates in place (states, task_ids,
     steps, draws, count, counts, views, goal_pos, goal_neg, at_goal, visited, visited_count, visited_status,
-    reset_counts, episode_return, episode_over), its first results; then follow reward, terminated, truncated, goal,
-    invalid, schema, binding, final_states, revisited, outcome, final_task_ids, final_steps and final_return.
+    reset_counts, episode_return, episode_cost, episode_over), its first results; then follow reward, terminated,
+    truncated, goal, invalid, schema, binding, final_states, revisited, outcome, final_task_ids, final_steps,
+    final_return, cost and final_cost (these two empty where episode_cost is, in environments without costs).
     ``label_width`` None: no binding labels (an empty [0, 1] output), else their columns (0 when every schema is
     nullary). ``provided``: the input providers' operands (updated in place: aliased results follow the step's own),
     ``capacities`` their recorders' capacities and ``provided_results`` the shapes of their further results."""
-    states, counts = state[0], state[5]
+    states, counts, episode_cost = state[0], state[5], state[15]
     n = states.shape[:-1]
 
     def same(arrays: Sequence[Any]) -> tuple:
@@ -203,6 +204,7 @@ def env_step(
         _i32(n),
         _i32(n),
         _f32(n),
+        *(_f32(n if episode_cost.shape == n else (0,)) for _ in range(2)),
     )
     inputs = (env_ids, seed, sampling_seeds, action, next_task_ids)
     first_operand, first_result = len(state) + len(inputs), len(state) + STEP_OUTPUTS

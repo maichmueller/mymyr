@@ -25,7 +25,9 @@
 //      final_task_ids, final_steps and final_return describe the episode up to and including this step, before an
 //      autoreset. outcome is nonzero in the one step that ends the episode. Without autoreset the episode is then over
 //      (episode_over) until the row is reset: later steps report outcome 0 and leave episode_return as it is, while
-//      states, steps, reward, terminated and truncated go on as the rules above say;
+//      states, steps, reward, terminated and truncated go on as the rules above say. With EnvConfig::costs the step has
+//      a cost, too (rl/step_costs.hpp; 0 for a row that does not move), which episode_cost adds up and final_cost
+//      reports likewise;
 //   7. count: the successors of s' in Index mode; in Label mode 0/1 (whether an applicable action exists);
 //   8. autoreset (SAME_STEP): a terminated or truncated environment restarts in the same
 //      step from the initial state of next_task_ids[i] when the step is given next_task_ids (the caller's curriculum;
@@ -66,6 +68,8 @@
 
 namespace mymyr::rl
 {
+class StepCosts;
+
 /// What makes a state a dead end.
 enum class DeadEnd : u8
 {
@@ -99,6 +103,10 @@ struct EnvConfig
     /// (EnvBatch::reset_counts): a table of rl/sampling.hpp over the suite's instances (instance_thresholds(weights),
     /// uniform_thresholds(instances)). Empty: no sampling.
     std::vector<u32> instance_thresholds = {};
+    /// Steps have costs (StepOutputs::cost, final_cost, EnvBatch::episode_cost): the task's action costs, 1 without
+    /// (rl/step_costs.hpp). The reward does not include them. The environments' constructors throw
+    /// std::invalid_argument for a task whose steps have no cost of their own.
+    bool costs = false;
 
     /// The step limit of an instance's episodes (0: none).
     [[nodiscard]] u32 limit(u32 instance) const noexcept
@@ -153,6 +161,7 @@ struct EnvBatch
     /// The running episode's record, zeroed by reset and autoreset and updated by step. refresh and clear_visited leave
     /// it alone: who starts an episode by writing states zeroes steps and these too.
     f32* episode_return = nullptr;  // [rows] the sum of the episode's rewards (required for StepOutputs::final_return)
+    f32* episode_cost = nullptr;    // [rows] the sum of its costs (EnvConfig::costs; required for final_cost)
     u8* episode_over = nullptr;     // [rows] the episode has ended and the row was not reset (required without
                                     // autoreset; with autoreset a step does not read it)
 
@@ -181,6 +190,8 @@ struct StepOutputs
     i32* final_task_ids = nullptr;  // [rows]: the instance the step was taken in
     i32* final_steps = nullptr;     // [rows]: the episode's steps
     f32* final_return = nullptr;    // [rows]: the sum of the episode's rewards
+    f32* final_cost = nullptr;      // [rows]: the sum of the episode's costs (EnvConfig::costs)
+    f32* cost = nullptr;            // [rows]: the cost of the step's action (EnvConfig::costs; 0: no move)
 };
 
 /// The given actions of a step: [rows] indices into the canonical successor order, as int64 or int32 (at most one of
@@ -209,7 +220,7 @@ struct Labels
 /// arrays may be device memory): HostEnv checks the task ids itself (TaskSuite::check_task_ids).
 void check_env(const TaskSuite& suite, const EnvBatch& b, const StepOutputs* out);
 /// Throws std::invalid_argument when a step of the batch lacks an array that the configuration or an output needs: the
-/// step counters, the episode's record. Reads no array.
+/// step counters, the episode's record, the costs. Reads no array.
 void check_records(const EnvConfig& config, const EnvBatch& b, const StepOutputs& out);
 
 /// The host environment step (single-threaded, or split over a ThreadPool: the same results bit for bit).
@@ -268,6 +279,7 @@ public:
     {
         std::vector<u64> succ;
         std::vector<i32> schema, binding;
+        std::vector<f64> cost;  // costs that depend on the state
         std::vector<ObjectId> label;
         StateBuilder next;
     };
@@ -321,6 +333,7 @@ private:
     std::vector<u8> m_init_goal;
     std::vector<u64> m_init_hash;        // per instance
     std::vector<const Task*> m_tasks;    // per instance: its task (the rows' lookup without the suite's indirections)
+    std::unique_ptr<const StepCosts> m_costs;  // EnvConfig::costs
     u32 m_label_width = 0;               // the suite's label width (0: every schema is nullary)
     std::vector<Scratch> m_scratch;      // per pool member
 };

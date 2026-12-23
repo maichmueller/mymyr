@@ -21,7 +21,8 @@ __all__ = ["Env", "EnvState", "Observation", "SuiteObservation", "key_seed"]
 
 # the fields of EnvState that a step updates in place, in the order of its FFI call
 _STEPPED = ("states", "task_ids", "steps", "draws", "count", "counts", "views", "goal_pos", "goal_neg", "at_goal",
-            "visited", "visited_count", "visited_status", "reset_counts", "episode_return", "episode_over")
+            "visited", "visited_count", "visited_status", "reset_counts", "episode_return", "episode_cost",
+            "episode_over")
 
 
 class EnvState(NamedTuple):
@@ -33,6 +34,7 @@ class EnvState(NamedTuple):
         task_ids: each environment's instance (int32; 0 over a table of one).
         steps: the steps of the current episode.
         episode_return: the sum of its rewards (float32).
+        episode_cost: the sum of its steps' costs (float32; [N, 0] in environments without costs).
         episode_over: whether it has ended and the row was not reset (bool; steps with autoreset leave it False).
         draws: the counter-based RNG's draw counters (uint32 [N, 2]: low, high).
         env_ids: each environment's RNG stream.
@@ -56,12 +58,13 @@ class EnvState(NamedTuple):
     ``jnp.concatenate``).
 
     Writing ``states`` or the goal masks needs :meth:`Env.refresh`. Who starts an episode by writing states also zeroes
-    the rows of ``steps``, ``episode_return`` and ``episode_over``."""
+    the rows of ``steps``, ``episode_return``, ``episode_cost`` and ``episode_over``."""
 
     states: Any
     task_ids: Any
     steps: Any
     episode_return: Any
+    episode_cost: Any
     episode_over: Any
     draws: Any
     env_ids: Any
@@ -220,11 +223,13 @@ class Env:
     terminated and the episode reached max_steps (one limit, or one per instance: a sequence or an array of ints; None:
     never). With ``autoreset`` (SAME_STEP) a finished environment restarts within the step from the initial state of
     ``next_task_ids[i]`` where given, else of its next sampled instance, else (with ``sampler=None``) of its own
-    instance, and ``info["final_states"]`` holds the state it reached (for bootstrapping truncated episodes); ``autoreset=False`` leaves resets to :meth:`reset_where`. ``sampler`` (``"auto"`` and
-    ``"uniform"``: uniform, an ``rl.InstanceSampler``: weighted, None: no sampling) draws the instances of resets
-    without task ids and of autoresets: the draw of the state's ``sampling_seeds``, ``env_ids`` and ``reset_counts``
-    (``InstanceSampler.sample``, the draws of a torch BatchedEnv and a CpuEnvPool with that seed), inside the native
-    step; every reset and autoreset advances the environment's counter. Weights that change while the environments run
+    instance, and ``info["final_states"]`` holds the state it reached (for bootstrapping truncated episodes);
+    ``autoreset=False`` leaves resets to :meth:`reset_where`. ``costs=True`` gives every step a cost, that of its action
+    under the instance's objective (``info["cost"]``; the reward does not include it), as in a torch BatchedEnv.
+    ``sampler`` (``"auto"`` and ``"uniform"``: uniform, an ``rl.InstanceSampler``: weighted, None: no sampling) draws
+    the instances of resets without task ids and of autoresets: the draw of the state's ``sampling_seeds``, ``env_ids``
+    and ``reset_counts`` (``InstanceSampler.sample``, the draws of a torch BatchedEnv and a CpuEnvPool with that seed),
+    inside the native step; every reset and autoreset advances the environment's counter. Weights that change while the environments run
     are an argument, since the environment holds no state: :meth:`instance_thresholds` makes their table and reset,
     reset_where and step draw from it (``instance_thresholds=``) instead of from ``sampler``.
     With ``goals=True`` each environment carries goal masks (the goal test is then the mask test; reset sets its
@@ -309,6 +314,7 @@ class Env:
         obs_drop_noops: bool = False,
         track_visited: bool | int = False,
         obs_inputs: Any = None,
+        costs: bool = False,
     ) -> None:
         numeric = _numeric(table)
         self._sampler = _instance_sampler(sampler, _num_instances(table))
@@ -333,6 +339,7 @@ class Env:
             path=path,
             track_visited=track_visited,
             sampler=self._sampler,
+            costs=costs,
         )
         _ffi.register()
         self.table = table
@@ -340,6 +347,7 @@ class Env:
         self.handle: int = self.native.handle
         self.num_instances: int = self.native.num_instances
         self.autoreset = bool(autoreset)
+        self.costs: bool = self.native.costs
         self.words: int = self.native.words
         self.row_words: int = self.native.row_words
         self.label_width: int = self.native.label_width
@@ -678,6 +686,7 @@ class Env:
                 self.visited_capacity,
             )
             episode_return, over = jnp.zeros(n, jnp.float32), jnp.zeros(n, jnp.bool_)
+            episode_cost = jnp.zeros(n if self.costs else (n, 0), jnp.float32)
             draws = jnp.zeros((n, 2), jnp.uint32)
             env_ids = jnp.arange(first_env, first_env + n, dtype=jnp.uint32)
             sampling_seeds = jnp.broadcast_to(key_seed(0 if key is None else key), (n, 2))
@@ -689,8 +698,8 @@ class Env:
                 gpos = jnp.asarray(goal_pos, jnp.uint32).reshape(gpos.shape)
                 gneg = jnp.asarray(goal_neg, jnp.uint32).reshape(gneg.shape)
         state = EnvState(
-            states, ids, steps, episode_return, over, draws, env_ids, count, counts, views, gpos, gneg, reset_counts,
-            sampling_seeds, at_goal, visited, visited_count, visited_status,
+            states, ids, steps, episode_return, episode_cost, over, draws, env_ids, count, counts, views, gpos, gneg,
+            reset_counts, sampling_seeds, at_goal, visited, visited_count, visited_status,
         )
         if not isinstance(states, jax.core.Tracer):
             # committed to the environment's device: jitted steps of this state run there, whatever the default device
@@ -758,6 +767,7 @@ class Env:
                 visited_status=visited_status, reset_counts=reset_counts + m.astype(jnp.uint32),
                 sampling_seeds=jnp.where(m[:, None], sampling_seeds, state.sampling_seeds),
                 episode_return=jnp.where(m, jnp.float32(0), state.episode_return),
+                episode_cost=jnp.where(m, jnp.float32(0), state.episode_cost) if self.costs else state.episode_cost,
                 episode_over=state.episode_over & ~m,
             )
         if self._inputs is not None:
@@ -818,8 +828,9 @@ class Env:
         this step, before the autoreset, whatever ``final`` is: ``outcome`` uint8 [N] (how the step ended it,
         :class:`mymyr.rl.Outcome`: nonzero in the one step that does), ``final_task_ids`` int32 [N] (its instance),
         ``final_steps`` int32 [N] and ``final_return`` float32 [N] (the sum of its rewards). Without autoreset the steps
-        after the end report outcome 0 and keep the return. With an observation encoder and final=True, ``final_obs``
-        (the encoding of the final states).
+        after the end report outcome 0 and keep the return. With ``costs=True`` also ``cost`` float32 [N] (of this step's
+        action, 0 for no move) and ``final_cost`` float32 [N] (the sum of the episode's). With an observation encoder
+        and final=True, ``final_obs`` (the encoding of the final states).
 
         Input providers (``obs_inputs``): the step's executed transitions (``schema`` >= 0) are appended to the rings
         and the pre-step states become the previous observations; ``info["final_inputs"]`` (final=True) holds
@@ -850,11 +861,13 @@ class Env:
             )  # fmt: skip
         own = len(_STEPPED) + _ffi.STEP_OUTPUTS
         (reward, terminated, truncated, goal, invalid, schema, binding, final_states, revisited, outcome, final_task_ids,
-         final_steps, final_return) = outs[len(_STEPPED):own]
+         final_steps, final_return, cost, final_cost) = outs[len(_STEPPED):own]
         s = state._replace(**dict(zip(_STEPPED, outs)))
         info: dict[str, Any] = {"goal": goal, "invalid": invalid, "schema": schema, "revisited": revisited,
                                 "outcome": outcome, "final_task_ids": final_task_ids, "final_steps": final_steps,
                                 "final_return": final_return}
+        if self.costs:
+            info.update(cost=cost, final_cost=final_cost)
         if self.labels:
             info["binding"] = binding
         if final:

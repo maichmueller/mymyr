@@ -380,13 +380,13 @@ def test_captured_suite_rollout_equals_host(sets):
         assert env.capturable
         nxt = torch.zeros(n, dtype=torch.int32, device=dev)
         g = env.capture(K, next_task_ids=nxt, final=True)
-        skipped = ("obs", "final_obs", "actions", "action_visited", "inputs", "final_inputs")
+        skipped = ("obs", "final_obs", "actions", "action_visited", "inputs", "final_inputs", "cost", "final_cost")
         fields = [f for f in rt.StepResult._fields if f not in skipped]
         for r in range(R):
             nxt.copy_(torch.from_numpy(ROT(n, I)(r)))
             out = g.replay()
             for k in range(K):
-                got = step_arrays(rt.StepResult(**{f: getattr(out, f)[k] for f in fields}))
+                got = step_arrays(rt.StepResult(cost=None, final_cost=None, **{f: getattr(out, f)[k] for f in fields}))
                 for f, v in got.items():
                     assert np.array_equal(v, ref[r * K + k + 1][f]), (key, r, k, f)
             for f, v in env_arrays(env).items():

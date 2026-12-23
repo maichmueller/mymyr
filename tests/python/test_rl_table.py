@@ -309,8 +309,8 @@ def env_arrays(env):
 
 
 def step_arrays(r):
-    out = {f: getattr(r, f).cpu().numpy().copy() for f in r._fields
-           if f not in ("obs", "final_obs", "actions", "action_visited", "inputs", "final_inputs")}
+    out = {f: x.cpu().numpy().copy() for f, x in r._asdict().items()
+           if x is not None and f not in ("obs", "final_obs", "actions", "action_visited", "inputs", "final_inputs")}
     for field in ("final_states", "states", "goal_pos", "goal_neg"):
         out[field] = out[field].view(np.uint64)
     return out

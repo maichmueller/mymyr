@@ -585,10 +585,10 @@ def shortest_limit(max_steps: Any, max_episode_steps: Optional[int]) -> Any:
 
 
 def env_config(max_steps: int | ArrayLike | None, step_reward: float, goal_reward: float, dead_end: str,
-               dead_end_reward: float, dead_end_terminal: bool) -> dict:
+               dead_end_reward: float, dead_end_terminal: bool, costs: bool) -> dict:
     """The CpuEnvPool keywords of the RL contract."""
     return dict(max_steps=max_steps, step_reward=step_reward, goal_reward=goal_reward, dead_end=dead_end,
-                dead_end_reward=dead_end_reward, dead_end_terminal=dead_end_terminal)
+                dead_end_reward=dead_end_reward, dead_end_terminal=dead_end_terminal, costs=costs)
 
 
 def render_text(problems: Problems, t: int, state: State, steps: int, count: int) -> str:

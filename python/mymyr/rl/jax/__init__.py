@@ -4,7 +4,7 @@
   global task ids) or a Task (its table of one) as pure functions over a pytree state (:class:`EnvState`): ``reset(key, task_ids)`` (or ``reset(key, N)``: N sampled instances),
   ``step(key, state, action, next_task_ids=None)`` with SAME_STEP autoreset (into ``next_task_ids`` where given) and
   ``info["final_states"]`` and the ended episode's record (``info["outcome"]``, a :class:`mymyr.rl.Outcome`,
-  ``final_task_ids``, ``final_steps``, ``final_return``), ``reset_where``, ``refresh``, ``expand`` (padded) and
+  ``final_task_ids``, ``final_steps``, ``final_return``, with ``costs=True`` ``final_cost``), ``reset_where``, ``refresh``, ``expand`` (padded) and
   ``expand_flat``. They are XLA FFI calls (CPU: ``rl::HostEnv``, CUDA: ``cuda::DeviceEnv`` on
   XLA's stream), so they run inside ``jax.jit``, ``jax.vmap`` and ``lax.scan``; JAX keys seed the counter-based RNG
   (:func:`key_seed`), and a jitted rollout equals the native environments for the same seeds::

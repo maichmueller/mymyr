@@ -139,7 +139,7 @@ std::string best_first_unsupported(const Task& task, const DeviceBestFirstOption
     }
     catch (const std::invalid_argument&)
     {
-        return {};  // a negative or undefined constant cost: the search fails (status Failed), as on the CPU
+        return {};  // a negative constant cost: the search fails (status Failed), as on the CPU
     }
     if (!task.numeric_slots() && !costs->unit() && (!costs->state_independent() || !costs->integral()))
         return costs->state_independent() ? "action costs that are not integral" : "action costs that depend on the state";

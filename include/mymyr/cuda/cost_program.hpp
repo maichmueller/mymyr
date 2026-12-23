@@ -1,15 +1,15 @@
 #pragma once
-// Device action costs: the state-independent cost of an action (heuristics::ActionCosts::cost) evaluated on
+// Device action costs: the state-independent cost of an action (heuristics::ActionCosts::step_cost) evaluated on
 // the device from its binding, as a postfix program per (instance, schema) over numbers and static function values,
-// with each instance's static values in a hash table. Any number of cost parameters, any key space (the tables over
-// the cost parameters' objects they replace held at most 4 parameters and 2^24 entries). The device state space
-// (cuda/state_space.hpp) and the best-first searches (cuda/astar.hpp, cuda/gbfs.hpp) share them; the builder is
-// cuda/src/cost_program_build.hpp.
+// with each instance's static values in a hash table. Any number of cost parameters, any key space. The device state
+// space (cuda/state_space.hpp), the best-first searches (cuda/astar.hpp, cuda/gbfs.hpp) and the environments
+// (cuda/env.hpp) share them; the builder is cuda/src/cost_program_build.hpp.
 //
-// Semantics: ActionCosts::evaluate's, operation by operation in IEEE double precision (round to nearest, no
+// Semantics: ActionCosts::step_cost's, operation by operation in IEEE double precision (round to nearest, no
 // contraction): a static function value that is undefined (missing, an argument beyond the objects, more than 64
-// arguments) is NaN, so is a division by zero, and NaN propagates. evaluate() returns the value as is; the callers decide about NaN and negative
-// costs (ActionCosts::cost throws std::domain_error for both). Unit instances cost 1.
+// arguments) is NaN, so is a division by zero, and NaN propagates; several increases of one action are added in the
+// order of its effects; the result is never -0. The callers decide about NaN and negative costs (ActionCosts::cost
+// throws std::domain_error for both). Unit instances cost 1.
 //
 // Device-code subset: included by .cu files compiled by nvcc as C++23, and by the host builder.
 
@@ -32,7 +32,7 @@ enum : u32
     k_op_rdiv = 8,
 };
 inline constexpr u32 k_param = 0x80000000u;  // a term that is a parameter (the low bits), else an object id
-inline constexpr u32 k_stack = 32;          // operands held at once, at most (deeper first: log2(leaves) + 1)
+inline constexpr u32 k_stack = 32;          // operands held at once, at most (deeper first: log2(leaves) + 2)
 inline constexpr u32 k_max_arity = 64;      // function arguments at most (ActionCosts::evaluate: more is undefined)
 
 struct Ins
@@ -43,7 +43,7 @@ struct Ins
     u32 ar = 0;
 };
 
-/// The device view of the programs of I instances of one domain (S schemas, F functions).
+/// The device view of the programs of I instances of one domain (S schemas, at most F functions).
 struct Program
 {
     const u32* begin = nullptr;      // [I * S + 1] the instructions of (instance, schema): code[begin[i * S + s] ..)
@@ -108,7 +108,7 @@ MYMYR_HD f64 lookup(const Program& p, u32 i, u32 f, const u32* args, u32 arity)
     }
 }
 
-/// The cost of action (schema s, binding) of instance i: ActionCosts::evaluate's value (NaN: undefined).
+/// The cost of action (schema s, binding) of instance i: ActionCosts::step_cost's value (NaN: undefined).
 MYMYR_HD f64 evaluate(const Program& p, u32 i, u32 s, const u32* binding)
 {
     f64 st[k_stack];
@@ -140,6 +140,6 @@ MYMYR_HD f64 evaluate(const Program& p, u32 i, u32 s, const u32* binding)
             default: st[sp - 1] = -st[sp - 1]; break;  // k_op_neg
         }
     }
-    return st[0];
+    return add(0.0, st[0]);
 }
 }  // namespace mymyr::cuda::costs

@@ -2537,6 +2537,9 @@ void bind_rl(nb::module_& parent)
         .def_prop_ro("episode_return", [](const PyPoolBatch& p) {
             return ArrayOut(p.array(p.b->episode_return, rl::DType::F32, {p.rows()}));
         }, "[B] float32 the sums of the episodes' rewards (0 where an episode starts)")
+        .def_prop_ro("episode_cost", [opt](const PyPoolBatch& p) {
+            return opt(p.b->costs, [&] { return p.array(p.b->episode_cost, rl::DType::F32, {p.rows()}); });
+        }, "[B] float32 the sums of the episodes' step costs (0 where an episode starts; pools with costs=True), else None")
         .def_prop_ro("goal_pos", [opt](const PyPoolBatch& p) {
             return opt(p.b->goals, [&] {
                 return p.array(p.b->goal_pos, rl::DType::U64, {p.rows(), static_cast<i64>(p.b->words)}, true);
@@ -2587,6 +2590,13 @@ void bind_rl(nb::module_& parent)
             return opt(p.stepped(), [&] { return p.array(p.b->final_return, rl::DType::F32, {p.rows()}); });
         }, "[B] float32 the sums of the episodes' rewards, these steps' included, before the autoreset (None after a "
            "reset)")
+        .def_prop_ro("cost", [opt](const PyPoolBatch& p) {
+            return opt(p.stepped() && p.b->costs, [&] { return p.array(p.b->cost, rl::DType::F32, {p.rows()}); });
+        }, "[B] float32 the costs of the actions, 0 for no move (pools with costs=True), else None (after a reset, too)")
+        .def_prop_ro("final_cost", [opt](const PyPoolBatch& p) {
+            return opt(p.stepped() && p.b->costs, [&] { return p.array(p.b->final_cost, rl::DType::F32, {p.rows()}); });
+        }, "[B] float32 the sums of the episodes' step costs, these steps' included, before the autoreset (pools with "
+           "costs=True), else None (after a reset, too)")
         .def_prop_ro("schema", [opt](const PyPoolBatch& p) {
             return opt(p.stepped(), [&] { return p.array(p.b->schema, rl::DType::I32, {p.rows()}); });
         }, "[B] int32 the actions' schemas (-1: no move; None after a reset)")
@@ -2613,7 +2623,8 @@ void bind_rl(nb::module_& parent)
             [](PyCpuPool* self, SuiteArg table, IntArg num_envs_in, IntArg threads_in, bool goals, IntArg seed_in,
                Arg<ann::StepLimits> max_steps, f32 step_reward, f32 goal_reward, Arg<ann::DeadEnd> dead_end,
                f32 dead_end_reward, bool dead_end_terminal, bool autoreset, bool canonical, bool witness, FrameworkArg framework, SizeArg words_in,
-               Arg<ann::SamplerArg> sampler, Arg<std::variant<bool, int>> track_visited, IntArg first_env_in) {
+               Arg<ann::SamplerArg> sampler, Arg<std::variant<bool, int>> track_visited, IntArg first_env_in,
+               bool costs) {
                 const u32 num_envs = int_arg<u32>(num_envs_in, "num_envs", 1, 0x7FFFFFFF);
                 // the env ids are 32-bit RNG streams
                 const u64 first_env = int_arg<u64>(first_env_in, "first_env", 0, (u64{1} << 32) - num_envs);
@@ -2632,6 +2643,7 @@ void bind_rl(nb::module_& parent)
                 c.autoreset = autoreset;
                 c.canonical_order = canonical;
                 c.witness_pruning = witness;
+                c.costs = costs;
                 rl::PoolOptions o;
                 o.visited_capacity = visited_capacity_arg(track_visited, c.largest_limit());
                 o.threads = threads;
@@ -2647,7 +2659,7 @@ void bind_rl(nb::module_& parent)
             "step_reward"_a = 0.0f, "goal_reward"_a = 1.0f, "dead_end"_a = "no_successors", "dead_end_reward"_a = 0.0f,
             "dead_end_terminal"_a = true, "autoreset"_a = true, "canonical_order"_a = true, "witness_pruning"_a = false,
             "framework"_a = nb::none(), "words"_a = nb::none(), "sampler"_a.none() = "auto", "track_visited"_a = false,
-            "first_env"_a = 0,
+            "first_env"_a = 0, "costs"_a = false,
             "threads 0: the hardware's; max_steps: the steps after which an episode is truncated, one limit or one per "
             "instance; goals: per-env goal masks (the step's goal test is then the mask test); the "
             "results come as `framework` arrays (None: NumPy). sampler (\"auto\" and \"uniform\": uniform, or an "
@@ -2659,7 +2671,8 @@ void bind_rl(nb::module_& parent)
             "into), so a step costs each env's own instance width; "
             "words fixes the width of every batch instead (at least table.words). first_env: env e's RNG stream "
             "(successor and instance draws) is first_env + e, as row e of a BatchedEnv or JAX Env with that first_env "
-            "(the env ids of calls stay 0 .. num_envs - 1).")
+            "(the env ids of calls stay 0 .. num_envs - 1). costs: the steps have costs, the task's action costs "
+            "(PoolBatch.cost, final_cost and episode_cost), as those of a torch BatchedEnv with costs=True.")
         .def_prop_ro("table", [](const PyCpuPool& p) { return SuiteArg(p.ref().obj); },
                      "The TaskTable or TaskSuite the environments run on.")
         .def_prop_ro("visited_capacity", [](const PyCpuPool& p) { return p.pool().visited_capacity(); },
@@ -2708,6 +2721,7 @@ void bind_rl(nb::module_& parent)
                      "instance, or None (never).")
         .def_prop_ro("dead_end", [](const PyCpuPool& p) { return std::string(dead_end_name(p.pool().config().dead_end)); },
                      "Which states are dead ends: 'no_successors' or 'none'.")
+        .def_prop_ro("costs", [](const PyCpuPool& p) { return p.pool().config().costs; }, "Whether the steps have costs.")
         .def_prop_ro("pending", [](const PyCpuPool& p) { return p.pool().pending(); }, "Sends not yet received.")
         .def(
             "reset",

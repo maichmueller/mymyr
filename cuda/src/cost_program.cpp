@@ -93,14 +93,14 @@ u32 compile(const TaskData& T, u32 e, Host& h, std::vector<Ins>& code)
 }
 
 /// The instance's function keys (ActionCosts::function_key: the first key of each function, then the mixed radix over
-/// max(1, objects)) and its static values (none for unit costs) in a hash table. ActionCosts' constructor has checked
-/// the key space.
-void add_values(const TaskData& T, bool unit, Host& h)
+/// max(1, objects); F functions, at least the instance's) and its static values (`none`: its costs read none) in a hash
+/// table. ActionCosts' constructor has checked the key space of costs that read them.
+void add_values(const TaskData& T, bool none, u32 F, Host& h)
 {
     const u32 objects = T.num_objects();
     const u64 n = std::max<u32>(1, objects);
-    std::vector<u64> base(T.functions.size() + 1, 0);
-    for (usize f = 0; !unit && f < T.functions.size(); ++f)
+    std::vector<u64> base(usize{F} + 1, 0);
+    for (usize f = 0; !none && f < T.functions.size(); ++f)
     {
         u64 size = 1;
         for (u32 i = 0; i < T.functions[f].arity; ++i)
@@ -109,7 +109,7 @@ void add_values(const TaskData& T, bool unit, Host& h)
     }
     h.func_base.insert(h.func_base.end(), base.begin(), base.end());
     h.objects.push_back(objects);
-    const usize count = unit ? 0 : T.static_values.size();
+    const usize count = none ? 0 : T.static_values.size();
     const u64 slots = std::bit_ceil(std::max<u64>(2 * count, 2));
     const u64 first = h.keys.size();
     h.table.push_back(first);
@@ -160,40 +160,38 @@ Programs build(const ContextPtr& ctx, std::span<const Task* const> tasks,
     if (tasks.empty() || tasks.size() != costs.size())
         throw std::invalid_argument("mymyr: device action costs: one ActionCosts per task");
     const u32 S = static_cast<u32>(tasks.front()->data().schemas.size());
-    const u32 F = static_cast<u32>(tasks.front()->data().functions.size());
+    u32 F = 0;
+    for (const Task* t : tasks)
+        F = std::max(F, static_cast<u32>(t->data().functions.size()));
     Host h;
     for (usize i = 0; i < tasks.size(); ++i)
     {
         const TaskData& T = tasks[i]->data();
         const heuristics::ActionCosts& c = *costs[i];
-        if (T.schemas.size() != S || T.functions.size() != F)
-            throw std::invalid_argument("mymyr: device action costs: the instances' schemas or functions differ");
-        if (!c.unit() && !(c.kind() == heuristics::ActionCosts::Kind::TotalCost && c.state_independent()))
+        if (T.schemas.size() != S)
+            throw std::invalid_argument("mymyr: device action costs: the instances' schemas differ");
+        if (c.step_needs_state())
         {
             out.why = "action costs that depend on the state";
             return out;
         }
         out.integral = out.integral && c.integral();
-        add_values(T, c.unit(), h);
+        add_values(T, c.kind() != heuristics::ActionCosts::Kind::TotalCost, F, h);
         for (u32 x = 0; x < S; ++x)
         {
-            if (c.unit() || c.constant(x))
+            // the sum of the schema's increases, or its constant
+            const std::vector<u32>& terms = c.cost_terms(x);
+            if (terms.empty())
             {
                 h.code.push_back({k_op_num, static_cast<u32>(h.nums.size()), 0, 0});
-                h.nums.push_back(c.unit() ? 1.0 : c.cost(x, nullptr));
+                h.nums.push_back(c.step_cost(x, nullptr));
             }
-            else
+            for (usize k = 0; k < terms.size(); ++k)
             {
-                // the schema's one unconditional increase of total-cost (ActionCosts: Cost::Expr)
-                u32 expr = ~u32{0};
-                for (const ConditionalEffect& ce : T.effects_of(T.schemas[x]))
-                    if (ce.auxiliary)
-                        expr = ce.auxiliary->expr;
-                if (expr == ~u32{0})
-                    throw std::logic_error("mymyr: device action costs: a schema's cost expression is missing "
-                                           "(internal error)");
-                if (compile(T, expr, h, h.code) > k_stack)
-                    throw std::length_error("mymyr: device action costs: an expression of more than 2^31 operands");
+                if ((k != 0) + compile(T, terms[k], h, h.code) > k_stack)
+                    throw std::length_error("mymyr: device action costs: an expression of more than 2^30 operands");
+                if (k)
+                    h.code.push_back({k_op_add, 0, 0, 0});
             }
             h.begin.push_back(static_cast<u32>(h.code.size()));
         }

@@ -245,7 +245,7 @@ public:
                nb::handle goal_pos, nb::handle goal_neg, nb::handle count, nb::handle mask, bool keep_goals,
                nb::handle at_goal, nb::handle stream, nb::handle visited, nb::handle visited_count, nb::handle visited_status,
                nb::handle reset_counts, bool sample, u64 first_env, nb::handle instance_thresholds,
-               nb::handle episode_return, nb::handle episode_over)
+               nb::handle episode_return, nb::handle episode_cost, nb::handle episode_over)
     {
         Call c(*this, "Env.reset", stream);
         rl::EnvBatch b = batch(c.in, states, task_ids, steps, nb::none(), counts, views, goal_pos, goal_neg, at_goal);
@@ -254,7 +254,7 @@ public:
         b.reset_counts = c.in.get<u32>(reset_counts, "reset_counts", {u32t, i32t}, {n}, true);
         b.first_env = first_env;
         b.instance_thresholds = thresholds_in(c.in, instance_thresholds, false);
-        record(c.in, b, episode_return, episode_over);
+        record(c.in, b, episode_return, episode_cost, episode_over);
         const u8* m = c.in.get<const u8>(mask, "mask", {boolt, u8t}, {n}, false);
         i32* cnt = c.in.get<i32>(count, "count", {i32t}, {n}, true);
         c.run([&] { run_reset(b, m, cnt, keep_goals, sample); });
@@ -291,8 +291,9 @@ public:
               nb::handle schema, nb::handle binding, nb::handle invalid, nb::handle goal, nb::handle at_goal,
               u64 first_env, nb::handle stream, nb::handle visited, nb::handle visited_count,
               nb::handle visited_status, nb::handle revisited, nb::handle reset_counts, nb::handle instance_thresholds,
-              nb::handle episode_return, nb::handle episode_over, nb::handle outcome, nb::handle final_task_ids,
-              nb::handle final_steps, nb::handle final_return)
+              nb::handle episode_return, nb::handle episode_cost, nb::handle episode_over, nb::handle outcome,
+              nb::handle final_task_ids, nb::handle final_steps, nb::handle final_return, nb::handle cost,
+              nb::handle final_cost)
     {
         Call c(*this, "Env.step", stream);
         rl::EnvBatch b = batch(c.in, states, task_ids, steps, draws, counts, views, goal_pos, goal_neg, at_goal);
@@ -301,7 +302,7 @@ public:
         const i64 n = static_cast<i64>(b.rows);
         b.reset_counts = c.in.get<u32>(reset_counts, "reset_counts", {u32t, i32t}, {n}, true);
         b.instance_thresholds = thresholds_in(c.in, instance_thresholds, false);
-        record(c.in, b, episode_return, episode_over);
+        record(c.in, b, episode_return, episode_cost, episode_over);
         const i64* act = nullptr;
         rl::Labels labels{nullptr, nullptr, 0};
         const bool labelled = config().actions == rl::ActionSpace::Label;
@@ -338,6 +339,8 @@ public:
         o.final_task_ids = c.in.get<i32>(final_task_ids, "final_task_ids", {i32t}, {n}, true);
         o.final_steps = c.in.get<i32>(final_steps, "final_steps", {i32t}, {n}, true);
         o.final_return = c.in.get<f32>(final_return, "final_return", {f32t}, {n}, true);
+        o.cost = c.in.get<f32>(cost, "cost", {f32t}, {n}, true);
+        o.final_cost = c.in.get<f32>(final_cost, "final_cost", {f32t}, {n}, true);
         c.run([&] { run_step(b, o, act, next, labelled ? &labels : nullptr); });
     }
 
@@ -359,18 +362,19 @@ public:
     using Ptrs = std::vector<std::uintptr_t>;
 
     // states, task_ids, steps, counts, views, goal_pos, goal_neg, count, mask, at_goal, visited, visited_count,
-    // visited_status, reset_counts, instance_thresholds, episode_return, episode_over
+    // visited_status, reset_counts, instance_thresholds, episode_return, episode_cost, episode_over
     void reset_ptrs(u64 rows, const Ptrs& p, bool keep_goals, StreamArg stream, u32 visited_capacity, bool sample,
                     u64 first_env)
     {
-        check_ptrs(p, 17);
+        check_ptrs(p, 18);
         Call c(*this, "Env.reset", stream);
         rl::EnvBatch b = raw_batch(rows, p[0], p[1], p[2], 0, p[3], p[4], p[5], p[6], p[9]);
         track_raw(b, visited_capacity, p[10], p[11], p[12]);
         b.reset_counts = ptr<u32>(p[13]);
         b.instance_thresholds = ptr<const u32>(p[14]);
         b.episode_return = ptr<f32>(p[15]);
-        b.episode_over = ptr<u8>(p[16]);
+        b.episode_cost = ptr<f32>(p[16]);
+        b.episode_over = ptr<u8>(p[17]);
         b.first_env = first_env;
         c.run([&] { run_reset(b, ptr<const u8>(p[8]), ptr<i32>(p[7]), keep_goals, sample); });
     }
@@ -387,19 +391,20 @@ public:
     // states, task_ids, steps, draws, counts, views, goal_pos, goal_neg, action, next_task_ids, reward, terminated,
     // truncated, count, final_states, schema, binding, invalid, goal, at_goal, action_schema, action_binding,
     // visited, visited_count, visited_status, revisited, reset_counts, instance_thresholds, episode_return,
-    // episode_over, outcome, final_task_ids, final_steps, final_return; `inputs`: the arrays of the rollout inputs that
-    // set_inputs() registered, in its order
+    // episode_cost, episode_over, outcome, final_task_ids, final_steps, final_return, cost, final_cost; `inputs`: the
+    // arrays of the rollout inputs that set_inputs() registered, in its order
     void step_ptrs(u64 rows, const Ptrs& p, u32 label_width, const Ptrs& inputs, u64 first_env, StreamArg stream,
                    u32 binding_stride, u32 visited_capacity)
     {
-        check_ptrs(p, 34);
+        check_ptrs(p, 37);
         Call c(*this, "Env.step", stream);
         rl::EnvBatch b = raw_batch(rows, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[19]);
         track_raw(b, visited_capacity, p[22], p[23], p[24]);
         b.reset_counts = ptr<u32>(p[26]);
         b.instance_thresholds = ptr<const u32>(p[27]);
         b.episode_return = ptr<f32>(p[28]);
-        b.episode_over = ptr<u8>(p[29]);
+        b.episode_cost = ptr<f32>(p[29]);
+        b.episode_over = ptr<u8>(p[30]);
         b.first_env = first_env;
         const i64* act = ptr<const i64>(p[8]);
         if (config().actions == rl::ActionSpace::Index && !act && !b.draws && rows > 0)
@@ -416,10 +421,12 @@ public:
         o.invalid = ptr<u8>(p[17]);
         o.goal = ptr<u8>(p[18]);
         o.revisited = ptr<u8>(p[25]);
-        o.outcome = ptr<u8>(p[30]);
-        o.final_task_ids = ptr<i32>(p[31]);
-        o.final_steps = ptr<i32>(p[32]);
-        o.final_return = ptr<f32>(p[33]);
+        o.outcome = ptr<u8>(p[31]);
+        o.final_task_ids = ptr<i32>(p[32]);
+        o.final_steps = ptr<i32>(p[33]);
+        o.final_return = ptr<f32>(p[34]);
+        o.cost = ptr<f32>(p[35]);
+        o.final_cost = ptr<f32>(p[36]);
         const rl::Labels labels{ptr<const i32>(p[20]), ptr<const i32>(p[21]), binding_stride};
         if (act && config().actions == rl::ActionSpace::Label)
             throw nb::value_error("mymyr: label mode requires explicit labels, not action indices");
@@ -746,10 +753,12 @@ private:
     }
 
     /// The columns of the episodes' records.
-    static void record(Imports& in, rl::EnvBatch& b, nb::handle episode_return, nb::handle episode_over)
+    static void record(Imports& in, rl::EnvBatch& b, nb::handle episode_return, nb::handle episode_cost,
+                       nb::handle episode_over)
     {
         const i64 n = static_cast<i64>(b.rows);
         b.episode_return = in.get<f32>(episode_return, "episode_return", {f32t}, {n}, true);
+        b.episode_cost = in.get<f32>(episode_cost, "episode_cost", {f32t}, {n}, true);
         b.episode_over = in.get<u8>(episode_over, "episode_over", {boolt, u8t}, {n}, true);
     }
 
@@ -922,7 +931,7 @@ void bind_rl_torch(nb::module_& parent)
             [](PyEnv* self, SuiteArg table, Arg<int> device, ContextArg ctx, IntArg seed_in,
                Arg<ann::StepLimits> max_steps, f32 step_reward, f32 goal_reward, Arg<ann::DeadEnd> dead_end,
                f32 dead_end_reward, bool dead_end_terminal, bool autoreset, bool canonical, bool witness, PathArg path, IntArg threads_in, Arg<ann::ActionSpace> actions,
-               Arg<ann::InstanceSampler> sampler) {
+               Arg<ann::InstanceSampler> sampler, bool costs) {
                 const u64 seed = int_arg<u64>(seed_in, "seed");
                 const u32 threads = threads_arg(threads_in);
                 rl::EnvConfig c;
@@ -940,15 +949,17 @@ void bind_rl_torch(nb::module_& parent)
                 c.autoreset = autoreset;
                 c.canonical_order = canonical;
                 c.witness_pruning = witness;
+                c.costs = costs;
                 c.instance_thresholds = thresholds_of(sampler);
                 new (self) PyEnv(std::move(table), std::move(device), std::move(ctx), c, std::move(path), threads);
             },
             "table"_a, nb::kw_only(), "device"_a = nb::none(), "ctx"_a = nb::none(), "seed"_a = 0, "max_steps"_a = nb::none(),
             "step_reward"_a = 0.0f, "goal_reward"_a = 1.0f, "dead_end"_a = "no_successors", "dead_end_reward"_a = 0.0f,
             "dead_end_terminal"_a = true, "autoreset"_a = true, "canonical_order"_a = true, "witness_pruning"_a = false,
-            "path"_a = "auto", "threads"_a = 1, "actions"_a = "index", "sampler"_a = nb::none(),
+            "path"_a = "auto", "threads"_a = 1, "actions"_a = "index", "sampler"_a = nb::none(), "costs"_a = false,
             "sampler (an rl.InstanceSampler over the table's instances, or None) draws the instances of sampling resets "
-            "and of the autoresets of steps given reset_counts and no next_task_ids.")
+            "and of the autoresets of steps given reset_counts and no next_task_ids. costs: the steps have costs, the "
+            "task's action costs (step()'s cost, final_cost and episode_cost).")
         .def_prop_ro("actions", [](const PyEnv& e) { return e.config().actions == rl::ActionSpace::Label ? "label" : "index"; },
                      "Action representation: 'index' (successor count) or 'label' (0/1 applicability count).")
         .def_prop_ro("table", [](const PyEnv& e) { return SuiteArg(e.ref.obj); },
@@ -984,6 +995,7 @@ void bind_rl_torch(nb::module_& parent)
                      "Whether successors come in canonical order (schema, then binding).")
         .def_prop_ro("witness_pruning", [](const PyEnv& e) { return e.config().witness_pruning; },
                      "Whether bindings are enumerated with witness pruning.")
+        .def_prop_ro("costs", [](const PyEnv& e) { return e.config().costs; }, "Whether the steps have costs.")
         .def("set_seed", &PyEnv::set_seed, "seed"_a, nb::kw_only(), "stream"_a = nb::none(),
              "The key of the successor draws; the draw counters are the caller's (zero them to restart the streams). A "
              "device Env writes it on `stream` (None: the Env's context's stream) in stream order: steps enqueued "
@@ -1025,18 +1037,18 @@ void bind_rl_torch(nb::module_& parent)
                ArrayArg goal_pos, ArrayArg goal_neg, ArrayArg count, ArrayArg mask, bool keep_goals, ArrayArg at_goal,
                StreamArg stream, ArrayArg visited, ArrayArg visited_count, ArrayArg visited_status,
                ArrayArg reset_counts, bool sample, IntArg first_env_in, ArrayArg instance_thresholds,
-               ArrayArg episode_return, ArrayArg episode_over) {
+               ArrayArg episode_return, ArrayArg episode_cost, ArrayArg episode_over) {
                 const u64 first_env = int_arg<u64>(first_env_in, "first_env");
                 e.reset(states, task_ids, steps, counts, views, goal_pos, goal_neg, count, mask, keep_goals, at_goal,
                         stream, visited, visited_count, visited_status, reset_counts, sample, first_env,
-                        instance_thresholds, episode_return, episode_over);
+                        instance_thresholds, episode_return, episode_cost, episode_over);
             },
             "states"_a, "task_ids"_a = nb::none(), "steps"_a = nb::none(), nb::kw_only(), "counts"_a = nb::none(),
             "views"_a = nb::none(), "goal_pos"_a = nb::none(), "goal_neg"_a = nb::none(), "count"_a = nb::none(),
             "mask"_a = nb::none(), "keep_goals"_a = false, "at_goal"_a = nb::none(), "stream"_a = nb::none(),
             "visited"_a = nb::none(), "visited_count"_a = nb::none(), "visited_status"_a = nb::none(),
             "reset_counts"_a = nb::none(), "sample"_a = false, "first_env"_a = 0, "instance_thresholds"_a = nb::none(),
-            "episode_return"_a = nb::none(), "episode_over"_a = nb::none(),
+            "episode_return"_a = nb::none(), "episode_cost"_a = nb::none(), "episode_over"_a = nb::none(),
             "Resets the rows with mask[i] (all rows without a mask) to the initial states of their instances "
             "(task_ids [N] int32, set by the caller first; None over a table of one): states [N, row_words], steps [N] "
             "int32 (0), the fast path's cache counts [N, cache_schemas] and views [N, cache_view_words], per-env goal "
@@ -1045,7 +1057,8 @@ void bind_rl_torch(nb::module_& parent)
             "The draw counters are kept. reset_counts [N] (u)int32: the sampler's counters, advanced for every reset "
             "row; sample=True first draws the reset rows' task ids from the sampler (the draw of the seed, env id "
             "first_env + i and reset_counts[i]), or from the distribution instance_thresholds [I] (u)int32. "
-            "episode_return [N] float32 and episode_over [N] bool, the record of the episode, become 0 and False.")
+            "episode_return and episode_cost [N] float32 and episode_over [N] bool, the record of the episode, become 0 "
+            "and False.")
         .def(
             "refresh",
             [](PyEnv& e, ArrayArg states, ArrayArg task_ids, ArrayArg counts, ArrayArg views, ArrayArg goal_pos,
@@ -1064,13 +1077,15 @@ void bind_rl_torch(nb::module_& parent)
                ArrayArg reward, ArrayArg terminated, ArrayArg truncated, ArrayArg count, ArrayArg final_states,
                ArrayArg schema, ArrayArg binding, ArrayArg invalid, ArrayArg goal, ArrayArg at_goal, IntArg first_env_in,
                StreamArg stream, ArrayArg visited, ArrayArg visited_count, ArrayArg visited_status, ArrayArg revisited,
-               ArrayArg reset_counts, ArrayArg instance_thresholds, ArrayArg episode_return, ArrayArg episode_over,
-               ArrayArg outcome, ArrayArg final_task_ids, ArrayArg final_steps, ArrayArg final_return) {
+               ArrayArg reset_counts, ArrayArg instance_thresholds, ArrayArg episode_return, ArrayArg episode_cost,
+               ArrayArg episode_over, ArrayArg outcome, ArrayArg final_task_ids, ArrayArg final_steps,
+               ArrayArg final_return, ArrayArg cost, ArrayArg final_cost) {
                 const u64 first_env = int_arg<u64>(first_env_in, "first_env");
                 e.step(states, task_ids, steps, draws, counts, views, goal_pos, goal_neg, action, next_task_ids, reward,
                        terminated, truncated, count, final_states, schema, binding, invalid, goal, at_goal, first_env,
                        stream, visited, visited_count, visited_status, revisited, reset_counts, instance_thresholds,
-                       episode_return, episode_over, outcome, final_task_ids, final_steps, final_return);
+                       episode_return, episode_cost, episode_over, outcome, final_task_ids, final_steps, final_return,
+                       cost, final_cost);
             },
             "states"_a, "task_ids"_a = nb::none(), "steps"_a = nb::none(), "draws"_a = nb::none(), nb::kw_only(),
             "counts"_a = nb::none(), "views"_a = nb::none(), "goal_pos"_a = nb::none(), "goal_neg"_a = nb::none(),
@@ -1080,20 +1095,23 @@ void bind_rl_torch(nb::module_& parent)
             "goal"_a = nb::none(), "at_goal"_a = nb::none(), "first_env"_a = 0, "stream"_a = nb::none(),
             "visited"_a = nb::none(), "visited_count"_a = nb::none(), "visited_status"_a = nb::none(), "revisited"_a = nb::none(),
             "reset_counts"_a = nb::none(), "instance_thresholds"_a = nb::none(), "episode_return"_a = nb::none(),
-            "episode_over"_a = nb::none(), "outcome"_a = nb::none(), "final_task_ids"_a = nb::none(),
-            "final_steps"_a = nb::none(), "final_return"_a = nb::none(),
+            "episode_cost"_a = nb::none(), "episode_over"_a = nb::none(), "outcome"_a = nb::none(),
+            "final_task_ids"_a = nb::none(), "final_steps"_a = nb::none(), "final_return"_a = nb::none(),
+            "cost"_a = nb::none(), "final_cost"_a = nb::none(),
             "One step of every environment: in index mode action [N] int64 indexes the canonical successor order "
             "(None: the random policy, drawing from draws [N] (u)int64 with the env ids first_env + i); next_task_ids "
             "[N] int32 names the instances autoresetting rows restart in; without them, given reset_counts [N] "
             "(u)int32 and a sampler or the distribution instance_thresholds [I] (u)int32, the rows restart in their next "
             "sampled instances (every autoreset advances its row's counter). In place: states, task_ids, steps, draws, "
             "the cache, the goal masks, at_goal [N] bool (the rows at a goal, which the step absorbs; required on a "
-            "device) and the episodes' records, episode_return [N] float32 (the sum of the rewards) and episode_over "
-            "[N] bool (the episode ended and the row was not reset; required without autoreset); outputs (None: not "
-            "written): reward [N] float32, terminated, truncated, invalid and goal [N] bool, count [N] int32, "
+            "device) and the episodes' records, episode_return [N] float32 (the sum of the rewards), episode_cost [N] "
+            "float32 (the sum of the step costs; environments with costs=True) and episode_over [N] bool (the episode "
+            "ended and the row was not reset; required without autoreset); outputs (None: not written): reward [N] "
+            "float32, terminated, truncated, invalid and goal [N] bool, count [N] int32, "
             "final_states [N, row_words], schema [N] int32, binding [N, >= label_width] int32, and of the episode up "
             "to this step, before an autoreset, outcome [N] uint8 (rl.Outcome), final_task_ids and final_steps [N] int32 "
-            "and final_return [N] float32. Label mode takes action=(schema int32 [N], binding int32 [N, L]); "
+            "and final_return [N] float32; with costs=True cost [N] float32 (of this step's action) and final_cost [N] "
+            "float32 (of the episode up to it). Label mode takes action=(schema int32 [N], binding int32 [N, L]); "
             "inapplicable labels do not move, count is 0/1, and action=None is refused.")
         .def("clear_visited", [](PyEnv& e, ArrayArg states, ArrayArg task_ids, ArrayArg visited,
                                  ArrayArg visited_count, ArrayArg visited_status, ArrayArg mask, StreamArg stream) {
@@ -1109,8 +1127,8 @@ void bind_rl_torch(nb::module_& parent)
         .def("_reset_ptrs", &PyEnv::reset_ptrs, "rows"_a, "ptrs"_a, "keep_goals"_a = false, "stream"_a = nb::none(),
              "visited_capacity"_a = 0, "sample"_a = false, "first_env"_a = 0,
              "reset() on data pointers (states, task_ids, steps, counts, views, goal_pos, goal_neg, count, mask, at_goal, "
-             "visited, visited_count, visited_status, reset_counts, instance_thresholds, episode_return, episode_over; "
-             "0: None) of checked tensors; the torch ops' entry point.")
+             "visited, visited_count, visited_status, reset_counts, instance_thresholds, episode_return, episode_cost, "
+             "episode_over; 0: None) of checked tensors; the torch ops' entry point.")
         .def("_refresh_ptrs", &PyEnv::refresh_ptrs, "rows"_a, "ptrs"_a, "stream"_a = nb::none(),
              "refresh() on data pointers (states, task_ids, counts, views, goal_pos, goal_neg, count, at_goal; 0: "
              "None) of checked tensors.")
@@ -1119,9 +1137,9 @@ void bind_rl_torch(nb::module_& parent)
              "step() on data pointers (states, task_ids, steps, draws, counts, views, goal_pos, goal_neg, action, "
              "next_task_ids, reward, terminated, truncated, count, final_states, schema, binding, invalid, goal, "
              "at_goal, action_schema, action_binding, visited, visited_count, visited_status, revisited, reset_counts, "
-             "instance_thresholds, episode_return, episode_over, outcome, final_task_ids, final_steps, final_return; "
-             "0: None) of checked tensors, and those of the rollout inputs' arrays (_set_inputs); "
-             "binding_stride is the input binding width.")
+             "instance_thresholds, episode_return, episode_cost, episode_over, outcome, final_task_ids, final_steps, "
+             "final_return, cost, final_cost; 0: None) of checked tensors, and those of the rollout inputs' arrays "
+             "(_set_inputs); binding_stride is the input binding width.")
         .def("_set_inputs", &PyEnv::set_inputs, "rows"_a, "words"_a, "row_words"_a, "label_width"_a, "autoreset"_a,
              "capacities"_a, "present"_a,
              "Registers the rollout inputs that the environment's steps update natively: the capacity of each ring, and "

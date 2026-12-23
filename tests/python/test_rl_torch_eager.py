@@ -52,12 +52,12 @@ def _exercise_ops(task_path, traced=None):
                 template_handle = rt.register(templates.to(device))
                 handles.append(template_handle)
             env = rt.BatchedEnv(table, 2, device=device, track_visited=32, observation=encoder, obs_actions=True,
-                                obs_capacities=dict(entities=256, args=1024, targets=256))
+                                obs_capacities=dict(entities=256, args=1024, targets=256), costs=True)
             states = env.states
             schema = torch.zeros(2, dtype=torch.int32, device=device)
             binding = torch.zeros((2, table.label_width), dtype=torch.int32, device=device)
             refresh = (env.handle, states, None, env.counts, env.views, None, None, env.count, env.at_goal)
-            step = (env.handle, states, None, env.steps, env.episode_return, env.episode_over,
+            step = (env.handle, states, None, env.steps, env.episode_return, env.episode_cost, env.episode_over,
                     env.draws, env.counts, env.views, env.count, env.at_goal, None, None, None, None, 0, True, [])
             hashes = torch.ones(2, dtype=torch.int64, device=device)
             parents = torch.arange(2, dtype=torch.int32, device=device)
@@ -68,7 +68,7 @@ def _exercise_ops(task_path, traced=None):
             operands = [None] * (len(call.names) + 1)
             operands[call.index["states"]] = states
             args = {
-                "reset": (env.handle, states, None, env.steps, env.episode_return, env.episode_over,
+                "reset": (env.handle, states, None, env.steps, env.episode_return, env.episode_cost, env.episode_over,
                           env.counts, env.views, None, None, env.count, env.at_goal, None, False, env.visited,
                           env.visited_count, env.visited_status),
                 "set_instance_weights": (env.handle, torch.ones(1, device=device),

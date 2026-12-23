@@ -419,6 +419,51 @@ The Gymnasium environments have `episode_return` beside `steps` in their infos, 
 `steps`, `episode_return` and `task_id` of `td["next"]` describe the step's episode, because TorchRL resets in a step of
 its own; the rows that a reset starts have outcome, steps and return 0.
 
+### Action costs
+
+With `costs=True` every environment also reports what the steps cost under the objective of their instance, the costs
+that the searches count:
+
+| field | dtype, shape | meaning |
+|---|---|---|
+| `cost` | float32 `[N]` | the cost of the step |
+| `final_cost` | float32 `[N]` | the sum of the episode's costs, up to and including the step and before an autoreset |
+
+The running sum is the column `episode_cost`, which starts, ends and keeps its value like `episode_return`. Without
+`costs` the fields of `CpuEnvPool` and `BatchedEnv` are None, and JAX's `info` does not have them. The infos of the
+Gymnasium environments have `cost` and `episode_cost` (`final_info` the `episode_cost` of the ended episode), the
+TensorDicts of `PlanningEnv` the same keys.
+
+- An action costs the sum of its `increase` effects on `total-cost`, those of its conditional effects that fire
+  included. In a task without action costs every action costs 1.
+- Under a metric over the state's numeric fluents a step costs the change of the metric's value, which may be negative.
+- A step that does not move costs 0: an action outside the applicable ones, or a goal or terminal dead end.
+- The costs are computed in float64 and reported as float32. A cost without a value (a metric that divides by a fluent
+  that is 0) is NaN, and so are the sums from there on.
+- The reward does not include the cost. A training loop computes `reward - w * cost` with any weight `w`.
+
+The constructor raises ValueError, which names the metric or the action, where a step has no cost of its own: a metric
+that is maximized or that combines `total-cost` with other terms, a negative constant cost, and an action that changes
+`total-cost` by something else than an increase.
+
+```python
+domain = Path("tests/data/pddl/counters")
+counters = rl.TaskTable.from_pddl(domain / "domain.pddl", [domain / "p01.pddl", domain / "p02.pddl"])
+pool = rl.CpuEnvPool(counters, num_envs=8, seed=0, max_steps=20, costs=True)
+running = pool.reset().episode_cost.copy()
+for _ in range(50):
+    step = pool.step()
+    running += step.cost
+    assert np.array_equal(step.final_cost, running)
+    running[step.outcome != rl.Outcome.ONGOING] = 0
+    assert np.array_equal(step.episode_cost, running)
+```
+
+On a CUDA device `costs=True` keeps an environment on the path that it takes without costs: the costs of the fast path
+and of label steps are functions of the instance and the action, which the step evaluates on the device, so it waits
+for nothing and can be captured. Costs that depend on the state come from conditional effects and numeric fluents, whose
+tasks take the general path; the host evaluates them there.
+
 ## Revisit avoidance
 
 `CpuEnvPool(..., track_visited=H)` and torch `BatchedEnv(..., track_visited=H)`, on the CPU or a CUDA device, keep one
@@ -1135,7 +1180,8 @@ goals and terminal dead ends, and `truncated` holds after `max_steps` steps of a
 default, never truncates). Goals and terminal dead ends are absorbing: a further step does not move, pays nothing and
 stays terminated. A reset into a goal (a solved instance) reports `info["is_goal"]` and `info["terminated"]`, and its
 first step is absorbing. `info` also carries `task_id`, `num_actions`, `steps`, `episode_return` (the sum of the
-episode's rewards) and `action_mask`. `max_steps` may hold one limit per instance.
+episode's rewards) and `action_mask`, and with `costs=True` the step's `cost` and the episode's `episode_cost` ([Action
+costs](#action-costs)). `max_steps` may hold one limit per instance.
 
 The problems are a task, a table or a suite, or `domain=` and `problems=` (a file, a directory, a glob or a list), which
 build `TaskTable.from_pddl(domain, problems)`. Each reset draws the instance with `sampler=`: uniform (`"auto"`,

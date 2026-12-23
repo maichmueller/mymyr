@@ -28,8 +28,9 @@ struct Programs
     bool integral = true;  // ActionCosts::integral of every instance
 };
 
-/// The programs of instances `tasks` with their costs (one per task; Unit, or TotalCost with state-independent costs,
-/// else `why`; the instances have the same schemas and functions), uploaded on stream s (the call waits for it).
+/// The programs of instances `tasks` with their costs (one per task; `why` when a cost depends on the state,
+/// ActionCosts::step_needs_state; the instances have the same schemas), uploaded on stream s (the call
+/// waits for it).
 [[nodiscard]] Programs build(const ContextPtr& ctx, std::span<const Task* const> tasks,
                              std::span<const heuristics::ActionCosts* const> costs, cudaStream_t s);
 }  // namespace mymyr::cuda::costs

@@ -380,6 +380,16 @@ TEST(DeviceStateSpace, CostProgramsEqualHost)
             expect_equal(*cpu[i].space, *all.results[i].host, true, "wide table " + std::to_string(i));
         }
         EXPECT_EQ(all.stats.host_cost_ms, 0.0);
+        // the same costs as two increases of total-cost
+        const TaskPtr split = Task::create(test::split_increases(tasks[0]->data()));
+        ASSERT_EQ(heuristics::ActionCosts(*split).cost_terms(0).size(), 2u);
+        const StateSpaceResult two = generate_state_space(split, cpu_options());
+        ASSERT_EQ(two.status, search::SearchStatus::Exhausted);
+        expect_equal(*cpu[0].space, *two.space, true, "two increases, CPU");
+        expect_device_equals(ctx, split, two, dev_options(cpu_options()), true, "two increases");
+        cuda::DeviceStateSpaceStats st;
+        (void)cuda::state_space(ctx, split, dev_options(cpu_options()), &st);
+        EXPECT_EQ(st.host_cost_ms, 0.0);
     }
     // a negative cost: the host's error (the post-processing), as with the CPU's costs
     const std::string negative = test::wide_domain(test::k_wide_negative);

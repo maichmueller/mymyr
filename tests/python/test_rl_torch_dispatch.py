@@ -190,7 +190,7 @@ def test_step_into_invalidates_saved_tensors(final):
     inputs = {spec.input.state_words("previous"): rl.PreviousObservation(),
               spec.input.sequence("trace", keep_last=2): rl.TransitionRecorder(3)}
     table = rl.TaskTable([text_task("gripper__prob05"), text_task("gripper__prob05")])
-    env = rt.BatchedEnv(table, 4, goals=True, track_visited=True, max_steps=3, obs_inputs=inputs)
+    env = rt.BatchedEnv(table, 4, goals=True, track_visited=True, max_steps=3, obs_inputs=inputs, costs=True)
     try:
         n, W = env.num_envs, env.row_words
         b = torch.zeros(n, dtype=torch.bool)
@@ -203,7 +203,8 @@ def test_step_into_invalidates_saved_tensors(final):
 
         out = rt.StepResult(
             torch.zeros(n), b, b.clone(), b.clone(), b.clone(), i32(n), i32(n, env.label_width),
-            i64(n if final else 0, W), torch.zeros(n, dtype=torch.uint8), i32(n), i32(n), torch.zeros(n), i32(n), i64(n, W), i32(n), i64(n, env.words), i64(n, env.words), b.clone(),
+            i64(n if final else 0, W), torch.zeros(n, dtype=torch.uint8), i32(n), i32(n), torch.zeros(n),
+            torch.zeros(n), torch.zeros(n), i32(n), i64(n, W), i32(n), i64(n, env.words), i64(n, env.words), b.clone(),
             revisited=b.clone(),
         )
         schema = torch.ops.mymyr.step.default._schema

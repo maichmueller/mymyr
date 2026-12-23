@@ -57,6 +57,10 @@
 // initial state's key, a step's finish tests and inserts the reached state's (StepOutputs::revisited) unless the row's
 // episode is over without autoreset, and an autoreset restarts the table with the new initial state; overflow sets
 // the status on the device (no host read). The keys are State::hash of the rows (an instance's own numeric words).
+// Costs (rl::EnvConfig::costs): a step's finish evaluates the cost program (mymyr/cuda/cost_program.hpp) of the row's
+// instance at the label of its move. A cost that depends on the state (conditional total-cost effects, costs or metrics
+// over numeric fluents: tasks of the general path) is computed on the host from the states before the move, for every
+// row of the batch; the costs never decide the path.
 // The results do not depend on the path, the chunk sizes, the bucket launches or the launch configuration, and an
 // environment's trajectory does not depend on the batch it runs in (its RNG stream is its id, EnvBatch::first_env +
 // row, or env_ids[row]).

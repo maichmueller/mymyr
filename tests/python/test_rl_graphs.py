@@ -36,6 +36,12 @@ def stacked(results, field):
     return torch.stack([getattr(r, field) for r in results])
 
 
+def step_of(rollout, k):
+    """Step k of a rollout."""
+    values = {f: getattr(rollout, f) for f in FIELDS}
+    return rt.StepResult(**{f: None if x is None else x[k] for f, x in values.items()})
+
+
 def expect_equal_envs(a, b, where):
     for f in ("states", "task_ids", "steps", "episode_return", "episode_over", "draws", "counts", "views", "count",
               "goal_pos", "goal_neg"):
@@ -45,7 +51,11 @@ def expect_equal_envs(a, b, where):
 
 def expect_equal_results(rollout, results, where):
     for f in FIELDS:
-        assert torch.equal(getattr(rollout, f), stacked(results, f)), (where, f)
+        got = getattr(rollout, f)
+        if got is None:
+            assert all(getattr(r, f) is None for r in results), (where, f)
+        else:
+            assert torch.equal(got, stacked(results, f)), (where, f)
 
 
 # ------------------------------------------------------------------------------------------------ torch: CUDAGraph
@@ -73,7 +83,7 @@ def test_captured_rollout_equals_host_on_tables(sets, name):
                 out = g.replay()
             for k in range(K):
                 want = ref[r * K + k + 1]
-                got = step_arrays(rt.StepResult(**{f: getattr(out, f)[k] for f in FIELDS}))
+                got = step_arrays(step_of(out, k))
                 for f, v in got.items():
                     assert np.array_equal(v, want[f]), (launch, r, k, f)
             a = env_arrays(env)
@@ -413,9 +423,10 @@ def test_jax_scan_with_command_buffers_equals_without(name, path, tmp_path):
     keys = sorted(k[4:] for k in runs["off"] if k.startswith("cpu_") and k != "cpu_fast")
     # the final state's leaves (one per field; no input providers, so ``inputs`` has none), then two scans of 18
     assert len(keys) == len(rj.EnvState._fields) - 1 + 2 * 18
+    cache = [f"{rj.EnvState._fields.index(name):02d}" for name in ("counts", "views")]  # ([N, 0] on the CPU)
     for mode, a in runs.items():
         for k in keys:
-            if k not in ("08", "09"):  # counts, views: the device cache ([N, 0] on the CPU)
+            if k not in cache:
                 assert np.array_equal(a[f"gpu_{k}"], a[f"cpu_{k}"]), (mode, k)
             assert np.array_equal(a[f"gpu_{k}"], runs["off"][f"gpu_{k}"]), (mode, k)
 

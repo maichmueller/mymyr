@@ -9,11 +9,15 @@
 #include "mymyr/cuda/env.hpp"
 #include "mymyr/cuda/runtime.hpp"
 #include "mymyr/rl/env.hpp"
+#include "mymyr/rl/step_costs.hpp"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <bit>
+#include <cmath>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -100,11 +104,19 @@ struct Snapshot
     std::vector<f32> episode_return, final_return;
     std::vector<u8> episode_over, outcome;
     std::vector<i32> final_task_ids, final_steps;
+    std::vector<f32> episode_cost, cost, final_cost;  // empty without costs (rl::EnvConfig::costs)
 };
 
 inline bool same_bits(const std::vector<f32>& a, const std::vector<f32>& b)
 {
     return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(f32)) == 0;
+}
+
+/// Equal bit for bit, or both undefined (the NaNs of different processors differ in their bits).
+inline bool same_costs(const std::vector<f32>& a, const std::vector<f32>& b)
+{
+    return std::ranges::equal(a, b, [](f32 x, f32 y)
+                              { return std::bit_cast<u32>(x) == std::bit_cast<u32>(y) || (std::isnan(x) && std::isnan(y)); });
 }
 
 inline void expect_equal(const Snapshot& d, const Snapshot& h, int t)
@@ -131,6 +143,9 @@ inline void expect_equal(const Snapshot& d, const Snapshot& h, int t)
     ASSERT_TRUE(same_bits(d.final_return, h.final_return)) << "step " << t;
     ASSERT_TRUE(same_bits(d.episode_return, h.episode_return)) << "step " << t;
     ASSERT_EQ(d.episode_over, h.episode_over) << "step " << t;
+    ASSERT_TRUE(same_costs(d.cost, h.cost)) << "step " << t;
+    ASSERT_TRUE(same_costs(d.final_cost, h.final_cost)) << "step " << t;
+    ASSERT_TRUE(same_costs(d.episode_cost, h.episode_cost)) << "step " << t;
 }
 
 /// A batch on the host (rl::HostEnv).
@@ -140,9 +155,10 @@ struct HostEnvs
     rl::EnvBatch b;
     rl::StepOutputs out;
 
-    /// Over a table or a suite (rl::TaskTable, rl::TaskSuite: rows of its words(), labels of its label_width()).
+    /// Over a table or a suite (rl::TaskTable, rl::TaskSuite: rows of its words(), labels of its label_width());
+    /// `costs`: rl::EnvConfig::costs of the environment.
     template<class Table>
-    HostEnvs(const Table& T, const std::vector<i32>& ids, bool goals)
+    HostEnvs(const Table& T, const std::vector<i32>& ids, bool goals, bool costs = false)
     {
         const u64 n = ids.size();
         const u32 W = T.words(), NN = T.numeric_words(), L = T.label_width();
@@ -166,6 +182,8 @@ struct HostEnvs
         v.outcome.assign(n, 0);
         v.final_task_ids.assign(n, 0);
         v.final_steps.assign(n, 0);
+        for (std::vector<f32>* c : {&v.episode_cost, &v.cost, &v.final_cost})
+            c->assign(costs ? n : 0, 0);
         if (goals)
         {
             v.gpos.assign(n * W, 0);
@@ -179,6 +197,8 @@ struct HostEnvs
         out.final_task_ids = v.final_task_ids.data();
         out.final_steps = v.final_steps.data();
         out.final_return = v.final_return.data();
+        out.cost = costs ? v.cost.data() : nullptr;
+        out.final_cost = costs ? v.final_cost.data() : nullptr;
     }
 
     void bind(u32 W)
@@ -195,6 +215,7 @@ struct HostEnvs
         b.at_goal = v.at_goal.data();
         b.episode_return = v.episode_return.data();
         b.episode_over = v.episode_over.data();
+        b.episode_cost = v.episode_cost.empty() ? nullptr : v.episode_cost.data();
     }
 };
 
@@ -207,8 +228,8 @@ struct DeviceEnvs
     cudaStream_t s;
     cuda::DeviceBuffer states, final_states, draws, task_ids, steps, count, schema, binding, reward, terminated, truncated,
         invalid, goal, counts, views, gpos, gneg, action, next, at_goal, episode_return, episode_over, outcome,
-        final_task_ids, final_steps, final_return;
-    bool goals;
+        final_task_ids, final_steps, final_return, episode_cost, cost, final_cost;
+    bool goals, costs;
     rl::EnvBatch b;
     rl::StepOutputs out;
 
@@ -221,12 +242,14 @@ struct DeviceEnvs
           views(ctx, std::max<u64>(N * V, 1) * 8, s), gpos(ctx, N * W * 8, s), gneg(ctx, N * W * 8, s),
           action(ctx, N * 8, s), next(ctx, N * 4, s), at_goal(ctx, std::max<u64>(N, 1), s),
           episode_return(ctx, N * 4, s), episode_over(ctx, N, s), outcome(ctx, N, s), final_task_ids(ctx, N * 4, s),
-          final_steps(ctx, N * 4, s), final_return(ctx, N * 4, s), goals(with_goals)
+          final_steps(ctx, N * 4, s), final_return(ctx, N * 4, s), episode_cost(ctx, N * 4, s), cost(ctx, N * 4, s),
+          final_cost(ctx, N * 4, s), goals(with_goals), costs(env.config().costs)
     {
         cuda::check(cudaMemsetAsync(draws.data(), 0, N * 8, s), "memset");
         cuda::check(cudaMemsetAsync(steps.data(), 0, N * 4, s), "memset");
         cuda::check(cudaMemsetAsync(episode_return.data(), 0, N * 4, s), "memset");
         cuda::check(cudaMemsetAsync(episode_over.data(), 0, N, s), "memset");
+        cuda::check(cudaMemsetAsync(episode_cost.data(), 0, N * 4, s), "memset");
         // the views cache as a caller allocates it (torch.zeros): the env writes a row's own instance's V_i words of
         // the widest V, and the row permutation below copies whole rows
         cuda::check(cudaMemsetAsync(views.data(), 0, std::max<u64>(N * V, 1) * 8, s), "memset");
@@ -240,6 +263,8 @@ struct DeviceEnvs
         out.final_task_ids = static_cast<i32*>(final_task_ids.data());
         out.final_steps = static_cast<i32*>(final_steps.data());
         out.final_return = static_cast<f32*>(final_return.data());
+        out.cost = costs ? static_cast<f32*>(cost.data()) : nullptr;
+        out.final_cost = costs ? static_cast<f32*>(final_cost.data()) : nullptr;
     }
 
     void bind()
@@ -259,6 +284,7 @@ struct DeviceEnvs
         b.at_goal = static_cast<u8*>(at_goal.data());
         b.episode_return = static_cast<f32*>(episode_return.data());
         b.episode_over = static_cast<u8*>(episode_over.data());
+        b.episode_cost = costs ? static_cast<f32*>(episode_cost.data()) : nullptr;
     }
 
     [[nodiscard]] Snapshot snapshot() const
@@ -284,6 +310,12 @@ struct DeviceEnvs
         v.final_task_ids = to_host<i32>(final_task_ids.data(), N, s);
         v.final_steps = to_host<i32>(final_steps.data(), N, s);
         v.final_return = to_host<f32>(final_return.data(), N, s);
+        if (costs)
+        {
+            v.episode_cost = to_host<f32>(episode_cost.data(), N, s);
+            v.cost = to_host<f32>(cost.data(), N, s);
+            v.final_cost = to_host<f32>(final_cost.data(), N, s);
+        }
         if (goals)
         {
             v.gpos = to_host<u64>(gpos.data(), N * W, s);
@@ -336,6 +368,20 @@ inline rl::EnvConfig config(u64 seed)
     cfg.goal_reward = 5.0f;
     cfg.dead_end_reward = -3.0f;
     return cfg;
+}
+
+/// Whether the steps of a suite have costs (rl::StepCosts refuses e.g. a metric that is maximized).
+inline bool has_step_costs(const rl::TaskSuitePtr& suite)
+{
+    try
+    {
+        const rl::StepCosts costs(suite);
+        return true;
+    }
+    catch (const std::invalid_argument&)
+    {
+        return false;
+    }
 }
 
 /// A step limit per instance: 3 to 9, neighbours differ, and none for every sixth instance.

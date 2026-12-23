@@ -876,7 +876,8 @@ def test_what_is_built_from_device_arrays_is_refused(case):
 # ------------------------------------------------------------------------------------------------ paths without a wait
 
 
-def test_the_fast_path_does_not_wait(case):
+@pytest.mark.parametrize("costs", [False, True], ids=["", "costs"])
+def test_the_fast_path_does_not_wait(case, costs):
     import torch
     from mymyr.rl.torch import BatchedEnv
 
@@ -884,7 +885,7 @@ def test_the_fast_path_does_not_wait(case):
     per_domain = [encoding.FlatRelationEncoder(t) for t in suite.tables]
     for table, encoders in ((case.table, encoder(case)), (suite, per_domain)):
         env = BatchedEnv(table, 8, device=case.device, seed=3, max_steps=4, track_visited=True, observation=encoders,
-                         obs_capacities=CAPS)
+                         obs_capacities=CAPS, costs=costs)
         mask = torch.arange(8, device=case.device) % 2 == 0
         weights = torch.ones(env.num_instances, device=case.device)
         env.step()  # the first calls allocate the scratch of the stream

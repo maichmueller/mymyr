@@ -245,6 +245,8 @@ assert batch.expanded[0] == sum(p.expanded for p in reference.passes)
 
 Numeric searches and environments do not capture CUDA graphs, and numeric environments use the general path rather
 than the environment fast path, because these paths synchronize for counts, lazy atoms and overflow checks.
+Environments with `costs=True` stay on the path of their tables. Where the costs of a step depend on its state, which
+only tasks of the general path have, that path also copies the rows to the host, which evaluates the costs.
 Expansion and environments run states of any width on the device, and tasks of up to 2048 objects (object bitsets of
 up to 32 words). Classical BrFS, IW, LIW(1), rollouts, A*/GBFS and state spaces accept rows of any width that fits memory.
 Arenas keep power-of-two widths through 64 words and round wider rows to 64-word chunks; successors are built

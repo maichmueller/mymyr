@@ -193,6 +193,7 @@ void compare_env_and_rollouts(const cuda::ContextPtr& ctx, const TaskPtr& task)
         {
             if (custom && task->compiled().goal.uses_derived) continue;
             rl::EnvConfig cfg; cfg.autoreset = autoreset; cfg.max_steps = {7}; cfg.seed = 17;
+            cfg.costs = test::has_step_costs(rl::TaskSuite::of(table));
             cuda::DeviceEnv device(ctx, table, cfg);
             if (task->numeric_slots())
             {
@@ -200,7 +201,7 @@ void compare_env_and_rollouts(const cuda::ContextPtr& ctx, const TaskPtr& task)
             }
             rl::HostEnv host(table, cfg);
             const std::vector<i32> ids(4, 0);
-            test::HostEnvs h(*table, ids, custom);
+            test::HostEnvs h(*table, ids, custom, cfg.costs);
             test::DeviceEnvs d(ctx, device, ids, custom);
             host.reset(h.b, nullptr, h.v.count.data());
             device.reset(d.b, nullptr, static_cast<i32*>(d.count.data()));
@@ -729,9 +730,10 @@ void mixed_expand(const cuda::ContextPtr& ctx, const rl::TaskSuitePtr& suite, co
         }
     }
     rl::EnvConfig config; config.max_steps = {5}; config.seed = 271;
+    config.costs = test::has_step_costs(suite);
     cuda::DeviceEnv device(ctx, suite, config);
     rl::HostEnv host(suite, config);
-    test::HostEnvs h(*suite, ids, false);
+    test::HostEnvs h(*suite, ids, false, config.costs);
     test::DeviceEnvs d(ctx, device, ids, false);
     host.reset(h.b, nullptr, h.v.count.data());
     ASSERT_NO_THROW(device.reset(d.b, nullptr, static_cast<i32*>(d.count.data())));

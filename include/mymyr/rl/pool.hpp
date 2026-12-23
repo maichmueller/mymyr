@@ -95,6 +95,7 @@ struct PoolBatch
     u64 rows = 0;
     u32 words = 0, numeric_words = 0, label_width = 0;  // words: PoolOptions::words, or the batch's widest instance's
     bool goals = false;  // per-env goal masks (goal_pos, goal_neg) are set
+    bool costs = false;  // the steps have costs (EnvConfig::costs): episode_cost and a step's cost and final_cost are set
     bool step = false;   // step results (reward ... binding) are set: a send's, not a reset's
     PoolArray<u32> env_ids;       // [B]
     PoolArray<u64> states;        // [B, words + numeric_words]: the states after the step (and the autoreset)
@@ -102,6 +103,7 @@ struct PoolBatch
     PoolArray<i32> count;         // [B]: their successor counts
     PoolArray<i32> steps;         // [B]: the episodes' step counts
     PoolArray<f32> episode_return;  // [B]: the sums of the episodes' rewards
+    PoolArray<f32> episode_cost;    // [B] with costs, else empty: the sums of their steps' costs
     PoolArray<u64> goal_pos, goal_neg;  // [B, words] with per-env goals, else empty
     PoolArray<f32> reward;         // [B]
     PoolArray<u8> terminated, truncated, invalid, goal, revisited;  // [B]; terminated and goal also report reset states
@@ -113,6 +115,7 @@ struct PoolBatch
     PoolArray<u8> outcome;                     // [B]
     PoolArray<i32> final_task_ids, final_steps;  // [B]
     PoolArray<f32> final_return;               // [B]
+    PoolArray<f32> cost, final_cost;           // [B] with costs, else empty
 
     [[nodiscard]] u32 row_words() const noexcept { return words + numeric_words; }
 };

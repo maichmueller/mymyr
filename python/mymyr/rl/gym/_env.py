@@ -81,7 +81,9 @@ class Env(gymnasium.Env):
     trajectory of a sequence of actions in every process.
 
     ``info``: ``task_id`` (the instance), ``num_actions`` (applicable actions of the observed state), ``is_goal``
-    (the observed state is a goal), ``steps`` (the episode's steps), ``episode_return`` (the sum of its rewards),
+    (the observed state is a goal), ``steps`` (the episode's steps), ``episode_return`` (the sum of its rewards), with
+    ``costs=True`` ``cost`` (of the step's action under the task's objective, as ``CpuEnvPool`` with ``costs=True`` has
+    it; 0 for a reset and for no move) and ``episode_cost`` (the sum of the episode's),
     ``action_mask`` (index actions), ``invalid`` (steps), ``terminated`` (resets: the initial state is terminal, a
     goal or a terminal dead end, so the first step is absorbing). ``render_mode="ansi"``: :meth:`render` returns the state's atoms and the goal as text.
     """
@@ -114,6 +116,7 @@ class Env(gymnasium.Env):
         dead_end_terminal: bool = True,
         render_mode: Optional[str] = None,
         graph_inputs: Optional[dict] = None,
+        costs: bool = False,
     ) -> None:
         if render_mode is not None and render_mode not in self.metadata["render_modes"]:
             raise ValueError(f"mymyr: render_mode must be None or 'ansi', not {render_mode!r}")
@@ -139,7 +142,7 @@ class Env(gymnasium.Env):
         words = self._problems.words or None
         self._pool: Optional[CpuEnvPool] = CpuEnvPool(
             self._problems.table, 1, threads=1, autoreset=False, sampler=None, words=words,
-            **env_config(max_steps, step_reward, goal_reward, dead_end, dead_end_reward, dead_end_terminal),
+            **env_config(max_steps, step_reward, goal_reward, dead_end, dead_end_reward, dead_end_terminal, costs),
         )  # fmt: skip
         self._inputs: Optional[HostInputs] = None
         if getattr(self._observer, "attachments", ()):
@@ -160,6 +163,8 @@ class Env(gymnasium.Env):
         self._count = 0
         self._steps = 0
         self._return = 0.0
+        self._costs = bool(costs)
+        self._cost = self._episode_cost = 0.0  # of the last step (0 after a reset), of the episode
         self._at_goal = False
         self._state: Optional[State] = None
         self._actions: Optional[list[Action]] = None
@@ -305,6 +310,9 @@ class Env(gymnasium.Env):
         self._count = int(batch.count[0])
         self._steps = int(batch.steps[0])
         self._return = float(batch.episode_return[0])
+        if self._costs:
+            self._cost = float(batch.cost[0]) if batch.stepped else 0.0
+            self._episode_cost = float(batch.episode_cost[0])
         self._at_goal = bool(batch.at_goal[0])
         self._state = None
         self._actions = None
@@ -342,6 +350,8 @@ class Env(gymnasium.Env):
     def _info(self) -> dict:
         info = {"task_id": self._task_id, "num_actions": self._count, "is_goal": self._at_goal, "steps": self._steps,
                 "episode_return": self._return}
+        if self._costs:
+            info.update(cost=self._cost, episode_cost=self._episode_cost)
         if self.max_actions is not None:
             info["action_mask"] = (np.arange(self.max_actions) < self._count).astype(np.int8)
         return info

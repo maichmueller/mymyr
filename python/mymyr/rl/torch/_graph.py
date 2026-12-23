@@ -56,6 +56,8 @@ class Rollout(NamedTuple):
     final_task_ids: Tensor  # int32 [K, N]: the instance each step was taken in
     final_steps: Tensor  # int32 [K, N]: the episode's steps up to each step, before its autoreset
     final_return: Tensor  # float32 [K, N]: the sum of the episode's rewards up to each step, before its autoreset
+    cost: Optional[Tensor]  # float32 [K, N]: the cost of each step's action (costs=True, else None)
+    final_cost: Optional[Tensor]  # float32 [K, N]: the sum of the episode's costs up to each step (likewise)
     count: Tensor  # int32 [K, N]: successors after each step
     states: Tensor
     task_ids: Tensor
@@ -272,6 +274,7 @@ def _run(env: "BatchedEnv", steps: int, policy: _Policy, next_task_ids: Optional
         stacked(torch.float32, n), *(stacked(torch.bool, n) for _ in range(4)), stacked(torch.int32, n),
         stacked(torch.int32, n, env.label_width), stacked(words, n if final else 0, env.row_words),
         stacked(torch.uint8, n), stacked(torch.int32, n), stacked(torch.int32, n), stacked(torch.float32, n),
+        *(stacked(torch.float32, n) if env.costs else None for _ in range(2)),
         stacked(torch.int32, n), stacked(words, n, env.row_words), stacked(torch.int32, n),
         stacked(words, n, goal_words), stacked(words, n, goal_words), stacked(torch.bool, n),
         revisited=torch.zeros((K, n), dtype=torch.bool, device=dev),
@@ -306,7 +309,7 @@ def _run(env: "BatchedEnv", steps: int, policy: _Policy, next_task_ids: Optional
                 extras[name][k].copy_(value)
             del extra
         obs = None  # an encoding that is not recorded is freed before the next one is made
-        step = StepResult(*(x[k] for x in out[:_STACKED]), revisited=out.revisited[k])
+        step = StepResult(*(None if x is None else x[k] for x in out[:_STACKED]), revisited=out.revisited[k])
         ids = next_task_ids if next_task_ids is None or next_task_ids.dim() == 1 else next_task_ids[k]
         needed = record_obs or (acting if k + 1 < K else bootstrap is not None)
         encoding, final_encoding, action_rows, action_visited, env_written = env._step_into(

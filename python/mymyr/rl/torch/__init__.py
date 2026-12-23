@@ -44,7 +44,8 @@ dead end (``dead_end="no_successors"``, terminal unless ``dead_end_terminal=Fals
 truncated = not terminated and max_steps is set and the episode reached max_steps steps (of its instance: one limit,
 or one per instance). Every step also reports the record of the episode it was taken in, before the autoreset:
 ``outcome`` (:class:`mymyr.rl.Outcome`, nonzero in the one step that ends the episode), ``final_task_ids``,
-``final_steps`` and ``final_return``. With autoreset (BatchedEnv's default) a finished environment restarts from the
+``final_steps`` and ``final_return``, and with ``costs=True`` ``cost``, the cost of its action under the task's
+objective, and ``final_cost``. With autoreset (BatchedEnv's default) a finished environment restarts from the
 initial state of a sampled instance (or of ``next_task_ids[i]``) within the step (``final=True`` returns the reached
 states); PlanningEnv leaves resets to TorchRL. With ``goals=True`` each
 env carries goal masks (``goal_pos`` / ``goal_neg``) and the goal test is the mask test (relabelled or multi-goal

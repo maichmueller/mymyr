@@ -7,6 +7,7 @@
 //
 // Device-code subset: included by .cu files compiled by nvcc as C++23; POD, raw pointers and cudaStream_t.
 
+#include "mymyr/cuda/cost_program.hpp"
 #include "mymyr/rl/inputs.hpp"
 #include "mymyr/rl/task_arrays_view.hpp"
 
@@ -224,9 +225,21 @@ struct Finish
     i32* final_task_ids = nullptr;
     i32* final_steps = nullptr;
     f32* final_return = nullptr;
+    f32* final_cost = nullptr;
+    f32* cost = nullptr;            // the cost of the row's move (0: none)
     // the running episode's record [rows] (rl::EnvBatch: required as there)
     f32* episode_return = nullptr;
+    f32* episode_cost = nullptr;
     u8* episode_over = nullptr;
+    // where the costs come from (read with cost, final_cost or episode_cost only): given, or the cost program of the
+    // row's instance at the label of its move (each row that moved has one; other rows' labels are not read)
+    const f32* move_cost = nullptr;             // [rows]
+    const costs::Program* programs = nullptr;   // [domains] (device)
+    const u32* domain_of = nullptr;             // [instances] (null: one domain, whose ids are the instances')
+    const u32* local_of = nullptr;
+    const i32* move_schema = nullptr;           // [rows]
+    const i32* move_binding = nullptr;          // [rows, move_width]
+    u32 move_width = 0;
     u8* at_goal = nullptr;   // [rows]: whether the state after the step (and the autoreset) is a goal
     i32* schema = nullptr;   // written for non-moves only (-1)
     i32* binding = nullptr;  // idem
@@ -263,6 +276,7 @@ struct Reset
     u64* states = nullptr;
     i32* steps = nullptr;
     f32* episode_return = nullptr;  // [rows] (null: not written)
+    f32* episode_cost = nullptr;    // [rows] (null: not written)
     u8* episode_over = nullptr;     // [rows] (null: not written)
     const u8* mask = nullptr;
     i32* count = nullptr;

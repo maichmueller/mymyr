@@ -5,6 +5,7 @@
 #include "mymyr/core/bitset.hpp"
 #include "mymyr/rl/goal_masks.hpp"
 #include "mymyr/rl/rng.hpp"
+#include "mymyr/rl/step_costs.hpp"
 #include "mymyr/rl/visited.hpp"
 #include "mymyr/successor/successors.hpp"
 #include "mymyr/task/workspace.hpp"
@@ -146,6 +147,10 @@ void check_records(const EnvConfig& config, const EnvBatch& b, const StepOutputs
         throw std::invalid_argument("mymyr: env: final_return needs the episodes' running returns (episode_return)");
     if (!config.autoreset && !b.episode_over)
         throw std::invalid_argument("mymyr: env: steps without autoreset need the episodes' ends (episode_over)");
+    if ((out.cost || out.final_cost) && !config.costs)
+        throw std::invalid_argument("mymyr: env: the steps have no costs (EnvConfig::costs)");
+    if (out.final_cost && !b.episode_cost)
+        throw std::invalid_argument("mymyr: env: final_cost needs the episodes' running costs (episode_cost)");
 }
 
 HostEnv::HostEnv(TaskSuitePtr suite, const EnvConfig& config) : m_suite(std::move(suite)), m_config(config)
@@ -165,6 +170,8 @@ HostEnv::HostEnv(TaskSuitePtr suite, const EnvConfig& config) : m_suite(std::mov
     m_init_hash.resize(m_suite->size());
     m_tasks.resize(m_suite->size());
     m_label_width = m_suite->label_width();
+    if (m_config.costs)
+        m_costs = std::make_unique<const StepCosts>(m_suite);
     for (u32 i = 0; i < m_suite->size(); ++i)
     {
         const Task& task = *m_suite->task(i);
@@ -189,6 +196,8 @@ u32 HostEnv::reset_row(EnvBatch& b, u64 i, u32 instance, bool keep_goals, u32 di
         b.steps[i] = 0;
     if (b.episode_return)
         b.episode_return[i] = 0.0f;
+    if (b.episode_cost)
+        b.episode_cost[i] = 0.0f;
     if (b.episode_over)
         b.episode_over[i] = 0;
     if (b.goals() && !keep_goals)
@@ -392,6 +401,11 @@ void HostEnv::step_row_impl(EnvBatch& b, u64 i, const StepOutputs& out, u64 o, i
     S.succ.clear();
     S.schema.clear();
     S.binding.clear();
+    S.cost.clear();
+    // a cost that depends on the state is computed with its successor, whose delta lives only there
+    const heuristics::ActionCosts* costs = m_costs ? &m_costs->of(inst) : nullptr;
+    const bool state_costs = costs && costs->step_needs_state();
+    const f64 metric = state_costs ? costs->value(StateView{row, nw, nn ? row + W : nullptr, nn}) : 0;
     u32 c = 0;
     if (labels)
     {
@@ -413,6 +427,8 @@ void HostEnv::step_row_impl(EnvBatch& b, u64 i, const StepOutputs& out, u64 o, i
                 S.schema.push_back(schema);
                 for (u32 k = 0; k < L; ++k)
                     S.binding.push_back(k < arity ? static_cast<i32>(S.label[k].v) : -1);
+                if (state_costs)
+                    S.cost.push_back(costs->step_cost(d, metric));
             }
         }
     }
@@ -428,6 +444,8 @@ void HostEnv::step_row_impl(EnvBatch& b, u64 i, const StepOutputs& out, u64 o, i
                 const u32 arity = succ.arity(schema);
                 for (u32 k = 0; k < L; ++k)
                     S.binding.push_back(k < arity ? static_cast<i32>(binding[k].v) : -1);
+                if (state_costs)
+                    S.cost.push_back(costs->step_cost(d, metric));
                 ++c;
                 return true;
             },
@@ -468,6 +486,18 @@ void HostEnv::step_row_impl(EnvBatch& b, u64 i, const StepOutputs& out, u64 o, i
     }
     if (out.invalid)
         out.invalid[o] = st == k_invalid ? 1 : 0;
+    f32 cost = 0.0f;
+    if (costs && st == k_ok)
+    {
+        const u32 schema = static_cast<u32>(S.schema[a]);
+        if (!state_costs)
+        {
+            S.label.resize(succ.arity(schema));
+            for (u32 k = 0; k < S.label.size(); ++k)
+                S.label[k] = ObjectId{static_cast<u32>(S.binding[a * L + k])};
+        }
+        cost = static_cast<f32>(state_costs ? S.cost[a] : costs->step_cost(schema, S.label.data()));
+    }
 
     // 3. goal and successor count of the reached state (s' = s without a move): its w atom words at s2, its numeric
     // words at s2n
@@ -494,7 +524,8 @@ void HostEnv::step_row_impl(EnvBatch& b, u64 i, const StepOutputs& out, u64 o, i
                                       (dead ? m_config.dead_end_reward : 0.0f);
     const bool over = !m_config.autoreset && b.episode_over[i];  // an earlier step ended the episode
     const Outcome outcome = outcome_of(over, term, g, trunc);
-    const f32 total = !b.episode_return ? 0.0f : over ? b.episode_return[i] : b.episode_return[i] + reward;
+    auto sum = [&](const f32* running, f32 x) { return !running ? 0.0f : over ? running[i] : running[i] + x; };
+    const f32 total = sum(b.episode_return, reward), total_cost = sum(b.episode_cost, cost);
     if (out.reward)
         out.reward[o] = reward;
     if (out.terminated)
@@ -511,6 +542,10 @@ void HostEnv::step_row_impl(EnvBatch& b, u64 i, const StepOutputs& out, u64 o, i
         out.final_steps[o] = t2;
     if (out.final_return)
         out.final_return[o] = total;
+    if (out.cost)
+        out.cost[o] = cost;
+    if (out.final_cost)
+        out.final_cost[o] = total_cost;
     if (out.final_states)
     {
         u64* f = out.final_states + o * (FW + NN);
@@ -558,6 +593,8 @@ void HostEnv::step_row_impl(EnvBatch& b, u64 i, const StepOutputs& out, u64 o, i
         b.steps[i] = t2;
     if (b.episode_return)
         b.episode_return[i] = total;
+    if (b.episode_cost)
+        b.episode_cost[i] = total_cost;
     if (!m_config.autoreset)
         b.episode_over[i] = over || outcome != Outcome::Ongoing ? 1 : 0;
     if (out.count)

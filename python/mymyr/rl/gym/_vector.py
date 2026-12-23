@@ -66,7 +66,8 @@ class VectorEnv(gymnasium.vector.VectorEnv):
       env's next step ignores its action and returns the reset observation with reward 0 and no termination;
     - ``"same_step"``: the native autoreset (one pool call per step): an ending step returns the reset observation,
       and ``info["final_obs"]`` / ``info["final_info"]`` (with the masks ``_final_obs`` / ``_final_info``) the final
-      ones, of the episode that ended (``task_id``, ``is_goal``, ``steps`` and ``episode_return``);
+      ones, of the episode that ended (``task_id``, ``is_goal``, ``steps`` and ``episode_return``, with ``costs=True``
+      also ``episode_cost``);
     - ``"disabled"``: finished envs stay in their terminal states (absorbing, per the contract) until
       ``reset(options={"reset_mask": mask})``.
 
@@ -74,7 +75,8 @@ class VectorEnv(gymnasium.vector.VectorEnv):
     these envs; the others keep their episodes). :meth:`set_next_task_ids` names the instance of each env's next
     autoreset (a curriculum); :meth:`fix_problem_index` fixes the instance of every episode. ``info``: per-env arrays
     ``task_id``, ``num_actions``, ``is_goal``, ``steps``, ``episode_return`` (the sum of the episode's rewards,
-    float32), ``action_mask`` (index actions), ``invalid`` (steps) and ``terminated`` (resets: the reset envs' initial
+    float32), with ``costs=True`` ``cost`` and ``episode_cost`` (the cost of the step's action under the task's
+    objective, 0 for a reset and for no move, and the sum of the episode's, float32), ``action_mask`` (index actions), ``invalid`` (steps) and ``terminated`` (resets: the reset envs' initial
     states are terminal), each with its ``_key`` mask.
     ``max_episode_steps`` (what ``gymnasium.make_vec`` passes for a registered time limit) truncates natively, like
     ``max_steps`` (the smaller one when both are given, for each instance).
@@ -112,6 +114,7 @@ class VectorEnv(gymnasium.vector.VectorEnv):
         render_mode: Optional[str] = None,
         max_episode_steps: Optional[int] = None,
         graph_inputs: Optional[dict] = None,
+        costs: bool = False,
     ) -> None:
         if render_mode is not None and render_mode not in self.metadata["render_modes"]:
             raise ValueError(f"mymyr: render_mode must be None or 'ansi', not {render_mode!r}")
@@ -151,7 +154,7 @@ class VectorEnv(gymnasium.vector.VectorEnv):
         self._pool: Optional[CpuEnvPool] = CpuEnvPool(
             self._problems.table, n, threads=threads, autoreset=mode == AutoresetMode.SAME_STEP, sampler=None,
             words=words,
-            **env_config(max_steps, step_reward, goal_reward, dead_end, dead_end_reward, dead_end_terminal),
+            **env_config(max_steps, step_reward, goal_reward, dead_end, dead_end_reward, dead_end_terminal, costs),
         )  # fmt: skip
 
         if isinstance(self._observer, SymbolicObserver):
@@ -183,6 +186,8 @@ class VectorEnv(gymnasium.vector.VectorEnv):
         self._count = np.zeros(n, np.int32)
         self._steps = np.zeros(n, np.int32)
         self._returns = np.zeros(n, np.float32)
+        self._cost = np.zeros(n, np.float32) if costs else None  # of the last step, 0 after a reset
+        self._costs = np.zeros(n, np.float32) if costs else None
         self._at_goal = np.zeros(n, np.bool_)
         self._autoreset = np.zeros(n, np.bool_)
         self._next_task_ids = np.full(n, -1, np.int32)  # per env: the instance of its next autoreset, -1: drawn
@@ -398,6 +403,9 @@ class VectorEnv(gymnasium.vector.VectorEnv):
         self._count[envs] = batch.count
         self._steps[envs] = batch.steps
         self._returns[envs] = batch.episode_return
+        if self._costs is not None:
+            self._cost[envs] = batch.cost if batch.stepped else 0
+            self._costs[envs] = batch.episode_cost
         self._at_goal[envs] = batch.at_goal
         if isinstance(envs, slice):
             self._states = [None] * self.num_envs
@@ -486,6 +494,9 @@ class VectorEnv(gymnasium.vector.VectorEnv):
             "steps": self._steps.copy(), "_steps": everyone.copy(),
             "episode_return": self._returns.copy(), "_episode_return": everyone.copy(),
         }  # fmt: skip
+        if self._costs is not None:
+            infos["cost"], infos["_cost"] = self._cost.copy(), everyone.copy()
+            infos["episode_cost"], infos["_episode_cost"] = self._costs.copy(), everyone.copy()
         if self.max_actions is not None:
             infos["action_mask"] = (np.arange(self.max_actions)[None, :] < self._count[:, None]).astype(np.int8)
             infos["_action_mask"] = everyone.copy()
@@ -503,8 +514,11 @@ class VectorEnv(gymnasium.vector.VectorEnv):
             final_obs[i] = obs
         infos["final_obs"], infos["_final_obs"] = final_obs, mask
         infos["final_info"] = {}
-        for name, values in (("task_id", batch.final_task_ids), ("is_goal", batch.goal), ("steps", batch.final_steps),
-                             ("episode_return", batch.final_return)):
+        record = {"task_id": batch.final_task_ids, "is_goal": batch.goal, "steps": batch.final_steps,
+                  "episode_return": batch.final_return}
+        if self._costs is not None:
+            record["episode_cost"] = batch.final_cost
+        for name, values in record.items():
             values = np.asarray(values)
             infos["final_info"][name] = np.where(mask, values, np.zeros((), values.dtype))
             infos["final_info"]["_" + name] = mask.copy()

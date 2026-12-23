@@ -4,6 +4,7 @@
 // (SuiteExpander: a table's DeviceExpander, or one per domain), over the kernels of cuda/env_kernels.hpp.
 
 #include "capture_scope.hpp"
+#include "cost_program_build.hpp"
 #include "mymyr/cuda/env.hpp"
 #include "mymyr/core/hash.hpp"
 #include "mymyr/cuda/env_kernels.hpp"
@@ -14,6 +15,7 @@
 #include "mymyr/cuda/suite_expand.hpp"
 #include "mymyr/cuda/suite_kernels.hpp"
 #include "mymyr/cuda/waits.hpp"
+#include "mymyr/rl/step_costs.hpp"
 #include "table_launch.hpp"
 
 #include <algorithm>
@@ -223,6 +225,13 @@ struct DeviceEnv::Impl
     std::vector<u64> goal_rows;
     std::vector<i32> goal_ids;
     std::vector<u8> goal_host;
+    // rl::EnvConfig::costs: every domain's cost programs and their views on the device, unless a cost depends on the
+    // state (general path only: the host computes the costs of every row then)
+    std::unique_ptr<const rl::StepCosts> step_costs;
+    std::vector<costs::Programs> programs;
+    DeviceBuffer program_views;
+    // scratch: the labels of the moves (when the caller wants none) and the costs the host computed
+    DeviceBuffer move_schema, move_binding, move_cost;
     DeviceBuffer f_succ, f_schema, f_binding, f_goal, f_offsets, f_offsets2;
     PinnedBuffer host_ctl{k_ctl_words * sizeof(u32)};
     detail::Fanout lanes;  // several domains: one stream per domain, forked from s and joined back
@@ -251,11 +260,13 @@ struct DeviceEnv::Impl
                                      &pick_row,    &status,      &goal_flag,   &order_temp, &part_ids,  &f_succ,
                                      &f_schema,    &f_binding,   &f_goal,      &f_offsets,  &f_offsets2,
                                      &label_views, &init_hash,   &inst_numeric, &restarts, &thresholds, &weight_scratch,
-                                     &max_steps,
+                                     &max_steps, &program_views, &move_schema, &move_binding, &move_cost,
                                      &closure_of.records, &closure_of.reads, &ax_der, &ax_views};
         for (Part& P : parts)
             for (DeviceBuffer* b : {&P.region, &P.rank, &P.rank_table, &P.sets, &P.fc_of})
                 v.push_back(b);
+        for (costs::Programs& p : programs)
+            v.push_back(&p.buf);
         return v;
     }
 
@@ -749,6 +760,15 @@ struct DeviceEnv::Impl
         f.final_return = out.final_return;
         f.episode_return = b.episode_return;
         f.episode_over = b.episode_over;
+        if (cfg.costs)
+        {
+            f.final_cost = out.final_cost;
+            f.cost = out.cost;
+            f.episode_cost = b.episode_cost;
+            f.programs = static_cast<const costs::Program*>(program_views.data());
+            f.domain_of = several() ? static_cast<const u32*>(dom_of.data()) : nullptr;
+            f.local_of = several() ? static_cast<const u32*>(loc_of.data()) : nullptr;
+        }
         f.at_goal = b.at_goal;
         f.schema = out.schema;
         f.binding = out.binding;
@@ -757,6 +777,110 @@ struct DeviceEnv::Impl
         f.revisited = out.revisited;
         f.restarts = restarts_for(b);
         return f;
+    }
+
+    /// Where a step writes the labels of its moves: the caller's arrays or, for the costs, scratch.
+    struct MoveLabels
+    {
+        i32* schema = nullptr;
+        i32* binding = nullptr;
+        u32 width = 0;
+    };
+    [[nodiscard]] MoveLabels move_labels(const rl::StepOutputs& out, u64 rows)
+    {
+        MoveLabels l{out.schema, out.binding, out.binding ? out.label_width : L};
+        if (cfg.costs && !l.schema)
+            l.schema = grow<i32>(move_schema, rows);
+        if (cfg.costs && !l.binding && L)
+            l.binding = grow<i32>(move_binding, rows * L);
+        return l;
+    }
+
+    /// The costs of the moves are those of the programs at the labels `l`.
+    static void price(envk::Finish& f, const MoveLabels& l)
+    {
+        f.move_schema = l.schema;
+        f.move_binding = l.binding;
+        f.move_width = l.width;
+    }
+
+    /// Costs that depend on the state: the host evaluates every move of a batch from the state it starts in. The states
+    /// are read before the move (`before`), the labels after it.
+    struct HostCosts
+    {
+        std::vector<u64> states;
+        std::vector<i32> ids, schema, binding;
+        std::vector<u8> status;
+        std::vector<f32> cost;
+    } priced;
+    const f32* host_costs(rl::EnvBatch& b, const u8* status, const MoveLabels& l, auto&& move)
+    {
+        const u64 n = b.rows, RW = W + NN;
+        HostCosts& h = priced;
+        h.states.resize(n * RW);
+        h.ids.resize(b.task_ids ? n : 0);
+        h.status.resize(n);
+        h.schema.resize(n);
+        h.binding.resize(n * l.width);
+        h.cost.resize(n);
+        {
+            const HostWait rows("the moves");
+            rows.copy(h.states.data(), b.states, h.states.size() * sizeof(u64), cudaMemcpyDeviceToHost, s);
+            if (b.task_ids)
+                rows.copy(h.ids.data(), b.task_ids, n * sizeof(i32), cudaMemcpyDeviceToHost, s);
+            rows.copy(h.status.data(), status, n, cudaMemcpyDeviceToHost, s);
+            move();
+            rows.copy(h.schema.data(), l.schema, n * sizeof(i32), cudaMemcpyDeviceToHost, s);
+            if (l.width)
+                rows.copy(h.binding.data(), l.binding, h.binding.size() * sizeof(i32), cudaMemcpyDeviceToHost, s);
+            rows.stream(s);
+        }
+        for (u64 i = 0; i < n; ++i)
+        {
+            const u32 k = b.task_ids ? static_cast<u32>(h.ids[i]) : 0;
+            h.cost[i] = h.status[i] == envk::k_ok && k < I
+                            ? step_costs->step(k, h.states.data() + i * RW, W, h.schema[i], h.binding.data() + i * l.width)
+                            : 0.0f;
+        }
+        auto* cost = grow<f32>(move_cost, n);
+        const HostWait up("the costs' upload");
+        up.copy(cost, h.cost.data(), n * sizeof(f32), cudaMemcpyHostToDevice, s);
+        up.stream(s);
+        return cost;
+    }
+
+    /// The costs' constants: every domain's programs, or none when the host computes the costs.
+    void setup_costs()
+    {
+        if (!step_costs || step_costs->needs_state())
+        {
+            if (step_costs && fast)
+                throw std::logic_error("mymyr: device env: costs that depend on the state on the fast path (internal error)");
+            return;
+        }
+        std::vector<std::vector<const Task*>> tasks(D);
+        std::vector<std::vector<const heuristics::ActionCosts*>> priced_by(D);
+        std::vector<u32> dom(I), loc(I);
+        for (u32 g = 0; g < I; ++g)
+        {
+            const rl::TaskSuite::Ref r = suite->ref(g);
+            dom[g] = r.domain;
+            loc[g] = r.local;
+            tasks[r.domain].resize(std::max<usize>(tasks[r.domain].size(), r.local + 1));
+            priced_by[r.domain].resize(tasks[r.domain].size());
+            tasks[r.domain][r.local] = suite->task(g).get();
+            priced_by[r.domain][r.local] = &step_costs->of(g);
+        }
+        std::vector<costs::Program> views;
+        for (u32 d = 0; d < D; ++d)
+            views.push_back(programs.emplace_back(costs::build(ctx, tasks[d], priced_by[d], s)).view);
+        program_views = upload(ctx, views, s);
+        if (several() && !dom_of.data())
+        {
+            dom_of = upload(ctx, dom, s);
+            loc_of = upload(ctx, loc, s);
+        }
+        wait(s, "the cost programs' upload");  // the pageable sources
     }
 
     /// The goal flags of the batch's rows into goal (device). Goals with derived literals read the rows' derived words:
@@ -1138,6 +1262,8 @@ DeviceEnv::DeviceEnv(ContextPtr ctx, rl::TaskSuitePtr suite, const rl::EnvConfig
         throw std::invalid_argument("mymyr: device env: the fast path cannot run this " + std::string(I.suite->noun()) +
                                     ": " + why);
     I.fast = path != Path::General && why.empty();
+    if (I.cfg.costs)
+        I.step_costs = std::make_unique<const rl::StepCosts>(I.suite);
     DeviceGuard g(I.ctx->device());
     const PassiveWaits constructing;
     if (detail::capturing(I.home))
@@ -1152,7 +1278,9 @@ DeviceEnv::DeviceEnv(ContextPtr ctx, rl::TaskSuitePtr suite, const rl::EnvConfig
     // the initial rows, their successor counts (the host engine's: both paths agree with it) and the goal masks, at the
     // suite's width (an instance's domain table may be narrower: zero words)
     {
-        const rl::HostEnv host(I.suite, I.cfg);
+        rl::EnvConfig initial = I.cfg;
+        initial.costs = false;  // (I.step_costs)
+        const rl::HostEnv host(I.suite, initial);
         std::vector<u64> rows(u64{I.I} * (I.W + I.NN), 0), gp(u64{I.I} * I.W, 0), gn(u64{I.I} * I.W, 0), ih(I.I);
         std::vector<u32> inn(I.I), slots(I.I);
         std::vector<u8> ig(I.I);
@@ -1192,6 +1320,7 @@ DeviceEnv::DeviceEnv(ContextPtr ctx, rl::TaskSuitePtr suite, const rl::EnvConfig
         I.setup_label();
     else
         I.setup_fast();
+    I.setup_costs();
     set_stream(stream);
 }
 
@@ -1313,6 +1442,8 @@ void DeviceEnv::reserve(u64 rows)
     I.begin_call();
     (void)I.grow<u8>(I.status, rows);
     (void)I.grow_restarts(rows);
+    if (I.cfg.costs && !I.label)
+        (void)I.move_labels({}, rows);
     if (I.label)
     {
         (void)I.grow<u64>(I.label_views, std::max<u64>(1, rows * I.masks->view_words()));
@@ -1380,6 +1511,7 @@ void DeviceEnv::reset(rl::EnvBatch& b, const u8* mask, i32* count, bool keep_goa
     r.states = b.states;
     r.steps = b.steps;
     r.episode_return = b.episode_return;
+    r.episode_cost = b.episode_cost;
     r.episode_over = b.episode_over;
     r.mask = mask;
     r.count = count;
@@ -1483,6 +1615,8 @@ void DeviceEnv::step(rl::EnvBatch& b, const rl::StepOutputs& out, rl::Actions ac
     sel.status = status;
     sel.goal = b.at_goal;  // the absorbing rows: kept by reset, refresh and the steps (no goal test of the states)
     envk::Finish f = I.finish_of(b, out, status, next_task_ids);
+    const Impl::MoveLabels labels = I.move_labels(out, N);
+    Impl::price(f, labels);
     if (I.fast)
     {
         // 1. choose: (schema, rank) from the cached counts (and, over several instances, check the launch order)
@@ -1511,10 +1645,10 @@ void DeviceEnv::step(rl::EnvBatch& b, const rl::StepOutputs& out, rl::Actions ac
         //    kept.)
         lifted::Picks pk{sel.pick_schema, sel.pick_rank, nullptr, ctl + k_err, {}};
         lifted::Labels lab;
-        lab.binding = reinterpret_cast<u32*>(out.binding);
-        lab.schema = reinterpret_cast<u32*>(out.schema);
+        lab.binding = reinterpret_cast<u32*>(labels.binding);
+        lab.schema = reinterpret_cast<u32*>(labels.schema);
         lab.capacity = N;
-        lab.label_width = out.binding ? out.label_width : I.L;
+        lab.label_width = labels.width;
         lifted::SuccessorRows rows;
         rows.words = b.states;
         rows.out_words = I.W;
@@ -1585,10 +1719,14 @@ void DeviceEnv::step(rl::EnvBatch& b, const rl::StepOutputs& out, rl::Actions ac
     mv.succ_binding = e.binding;
     mv.flat_width = I.L;
     mv.goal_flag = goal;
-    mv.schema = out.schema;
-    mv.binding = out.binding;
-    mv.label_width = out.label_width;
-    check(envk::launch_move(mv, s), "launch_move");
+    mv.schema = labels.schema;
+    mv.binding = labels.binding;
+    mv.label_width = labels.width;
+    auto move = [&] { check(envk::launch_move(mv, s), "launch_move"); };
+    if (I.step_costs && I.step_costs->needs_state())
+        f.move_cost = I.host_costs(b, status, labels, move);
+    else
+        move();
     // 3. the successor counts of the reached states
     auto* off2 = I.grow<i32>(I.f_offsets2, N + 1);
     (void)I.expand(b.states, b.task_ids, N, false, off2);
@@ -1643,6 +1781,9 @@ void DeviceEnv::step(rl::EnvBatch& b, const rl::StepOutputs& out, rl::Labels lab
     I.label_counts(b.states, N, b.task_ids, status, b.counts);
     // 3. finish: goal test of the goal words; autoresets copy their instance's initial count
     envk::Finish f = I.finish_of(b, out, status, next_task_ids);
+    f.move_schema = labels.schema;  // (a row that moved took the given label)
+    f.move_binding = labels.binding;
+    f.move_width = labels.binding ? labels.stride : 0;
     f.counts = b.counts;
     f.num_schemas = 1;
     f.count_stride = I.C;

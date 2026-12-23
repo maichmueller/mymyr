@@ -669,11 +669,12 @@ i32* task_ids_of(const Entry& e, const View& v, u64 N, const char* name = "task_
 struct StateBufs
 {
     View states, task_ids, steps, draws, count, counts, views, goal_pos, goal_neg, at_goal;
-    View visited, visited_count, visited_status, reset_counts, episode_return, episode_over;
+    View visited, visited_count, visited_status, reset_counts, episode_return, episode_cost, episode_over;
 };
 
 /// Which in-place arrays a call has, in this order: states, [task_ids], [steps], [draws], count, counts, views,
-/// goal_pos, goal_neg, at_goal, visited, visited_count, visited_status, [reset_counts, episode_return, episode_over].
+/// goal_pos, goal_neg, at_goal, visited, visited_count, visited_status, [reset_counts, episode_return, episode_cost,
+/// episode_over].
 struct Fields
 {
     bool task_ids = false, steps = true, draws = false, step = false;
@@ -698,9 +699,10 @@ rl::EnvBatch make_batch(const Entry& e, const StateBufs& s, u64 N, i32* task_ids
     b.visited = s.visited.as<u64>();
     b.visited_count = s.visited_count.as<i32>();
     b.visited_status = s.visited_status.as<i32>();
-    b.reset_counts = s.reset_counts.data ? s.reset_counts.as<u32>() : nullptr;
-    b.episode_return = s.episode_return.data ? s.episode_return.as<f32>() : nullptr;
-    b.episode_over = s.episode_over.data ? s.episode_over.as<u8>() : nullptr;
+    b.reset_counts = s.reset_counts.as<u32>();
+    b.episode_return = s.episode_return.as<f32>();
+    b.episode_cost = s.episode_cost.as<f32>();
+    b.episode_over = s.episode_over.as<u8>();
     return b;
 }
 
@@ -744,6 +746,7 @@ StateBufs state_results(const Entry& e, ffi::Result<ffi::AnyBuffer>* res, const 
     {
         s.reset_counts = next("reset_counts", ffi::DataType::U32, true, -1);
         s.episode_return = next("episode_return", ffi::DataType::F32, true, -1);
+        s.episode_cost = next("episode_cost", ffi::DataType::F32, true, -1);
         s.episode_over = next("episode_over", ffi::DataType::PRED, true, -1);
     }
     const u64 N = s.states.rows;
@@ -751,6 +754,7 @@ StateBufs state_results(const Entry& e, ffi::Result<ffi::AnyBuffer>* res, const 
     {
         expect_rows(s.reset_counts, N, "reset_counts");
         expect_rows(s.episode_return, N, "episode_return");
+        expect_rows(s.episode_cost, e.cfg.costs ? N : 0, "episode_cost");
         expect_rows(s.episode_over, N, "episode_over");
     }
     expect_rows(s.visited, N, "visited");
@@ -897,7 +901,7 @@ ffi::Error env_refresh_cpu(i64 handle, ffi::AnyBuffer states, ffi::AnyBuffer tas
 
 /// The operands and results of a step by position: the environment state's arrays, each result updated in place from
 /// its operand (state_results); the operands of step_inputs and the results of step_results; those of step_providers.
-constexpr usize k_step_state = 16, k_step_inputs = 5, k_step_outputs = 13;
+constexpr usize k_step_state = 17, k_step_inputs = 5, k_step_outputs = 15;
 
 /// The first `n` buffers of a call's operands or results.
 template<class Buffer, class Remaining>
@@ -921,14 +925,14 @@ std::vector<Buffer> leading_buffers(const Remaining& from, usize n, const char* 
 struct StepBufs
 {
     View reward, terminated, truncated, goal, invalid, schema, binding, final_states, revisited;
-    View outcome, final_task_ids, final_steps, final_return;
+    View outcome, final_task_ids, final_steps, final_return, cost, final_cost;
 };
 
 StepBufs step_results(const Entry& e, u64 N, const ffi::Result<ffi::AnyBuffer>* res)
 {
-    auto rows = [&](const char* name, ffi::DataType t) {
+    auto rows = [&](const char* name, ffi::DataType t, bool wanted = true) {
         const View v = view(**res++, name, t, true);
-        expect_rows(v, N, name);
+        expect_rows(v, wanted ? N : 0, name);
         return v;
     };
     auto columns = [&](const char* name, ffi::DataType t, i64 cols = -1) {
@@ -951,6 +955,8 @@ StepBufs step_results(const Entry& e, u64 N, const ffi::Result<ffi::AnyBuffer>* 
     o.final_task_ids = rows("final_task_ids", ffi::DataType::S32);
     o.final_steps = rows("final_steps", ffi::DataType::S32);
     o.final_return = rows("final_return", ffi::DataType::F32);
+    o.cost = rows("cost", ffi::DataType::F32, e.cfg.costs);
+    o.final_cost = rows("final_cost", ffi::DataType::F32, e.cfg.costs);
     if (o.binding.count && o.binding.cols < e.L)
         fail("'binding' needs at least " + std::to_string(e.L) + " columns (the largest schema arity)");
     return o;
@@ -974,6 +980,8 @@ rl::StepOutputs make_outputs(const StepBufs& o)
     out.final_task_ids = o.final_task_ids.as<i32>();
     out.final_steps = o.final_steps.as<i32>();
     out.final_return = o.final_return.as<f32>();
+    out.cost = o.cost.as<f32>();
+    out.final_cost = o.final_cost.as<f32>();
     return out;
 }
 
@@ -2314,7 +2322,7 @@ void bind_rl_jax(nb::module_& parent)
             [](PyJaxEnv* self, SuiteArg table, Arg<int> device, ContextArg ctx, Arg<ann::StepLimits> max_steps,
                f32 step_reward, f32 goal_reward, Arg<ann::DeadEnd> dead_end, f32 dead_end_reward,
                bool dead_end_terminal, bool autoreset, bool canonical, bool witness, Arg<ann::EnvPath> path, Arg<std::variant<bool, int>> track_visited,
-               Arg<ann::InstanceSampler> sampler) {
+               Arg<ann::InstanceSampler> sampler, bool costs) {
                 rl::EnvConfig c;
                 c.instance_thresholds = thresholds_of(sampler);
                 c.max_steps = step_limits_arg(max_steps, suite_of(table).suite->size(), "Env");
@@ -2326,13 +2334,14 @@ void bind_rl_jax(nb::module_& parent)
                 c.autoreset = autoreset;
                 c.canonical_order = canonical;
                 c.witness_pruning = witness;
+                c.costs = costs;
                 new (self) PyJaxEnv(std::move(table), std::move(device), std::move(ctx), c, nb::cast<std::string>(path),
                                     visited_capacity_arg(track_visited, c.largest_limit()));
             },
             "table"_a, nb::kw_only(), "device"_a = nb::none(), "ctx"_a = nb::none(), "max_steps"_a = nb::none(),
             "step_reward"_a = 0.0f, "goal_reward"_a = 1.0f, "dead_end"_a = "no_successors", "dead_end_reward"_a = 0.0f,
             "dead_end_terminal"_a = true, "autoreset"_a = true, "canonical_order"_a = true, "witness_pruning"_a = false,
-            "path"_a = "auto", "track_visited"_a = false, "sampler"_a = nb::none())
+            "path"_a = "auto", "track_visited"_a = false, "sampler"_a = nb::none(), "costs"_a = false)
         .def_prop_ro("visited_capacity", [](const PyJaxEnv& e) { return e.entry().H; })
         .def_prop_ro("handle", &PyJaxEnv::handle, "The FFI attribute `handle` of this environment's calls.")
         .def_prop_ro("table", [](const PyJaxEnv& e) { return SuiteArg(e.ref().obj); })
@@ -2364,6 +2373,7 @@ void bind_rl_jax(nb::module_& parent)
         .def_prop_ro("autoreset", [](const PyJaxEnv& e) { return e.entry().cfg.autoreset; })
         .def_prop_ro("canonical_order", [](const PyJaxEnv& e) { return e.entry().cfg.canonical_order; })
         .def_prop_ro("witness_pruning", [](const PyJaxEnv& e) { return e.entry().cfg.witness_pruning; })
+        .def_prop_ro("costs", [](const PyJaxEnv& e) { return e.entry().cfg.costs; }, "Whether the steps have costs.")
         .def("initial_states", &PyJaxEnv::initial_states,
              "The instances' initial states as uint32 halves, row-major [I * 2 row_words] (low word first).")
         .def("set_launch", &PyJaxEnv::set_launch, "launch"_a,
