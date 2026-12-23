@@ -45,15 +45,10 @@ how many parts of that goal do not hold (int32 `[N]`, 0 exactly at the goal): th
 `"goal_count"` and the searches' `layer_order="goal_count"` use. With `goals=(goal_pos, goal_neg)`, masks over the
 fluent atom slots with one row per state or one row for all, both test each row against its masks instead of the
 instance's goal; `rl.goal_masks` gives the masks of the instances' goals. A row with task id -1 is **padding**: it gives
-False and -1. Another row that does not fit its instance raises `ValueError`; `rl.row_status(table, states, task_ids)`
-never does and says what is wrong with each row (uint8 `[N]`, 0 for a valid one):
-
-| Bit | Meaning |
-| --- | --- |
-| 1 | the task id is outside the table (-1: a padding row) |
-| 2 | the row sets an atom slot that its instance does not have |
-| 4 | the rows have fewer atom words than the instance |
-| 32 | a goal mask sets a bit outside the fluent slots of the instance |
+False and -1. In host memory another row that does not fit its instance raises `ValueError`; on a device and in a traced
+JAX function, where nothing waits for the rows, it gives False and -1, too. `rl.row_status(table, states, task_ids)`
+never raises for a row and says what is wrong with each one (uint8 `[N]`, 0 for a valid row): the bits are those of
+[Rows of states](conventions.md#rows-of-states), the rules of all functions of rows.
 
 ```python
 import numpy as np
@@ -67,7 +62,21 @@ padded = rl.num_unsatisfied_goals(task, states, np.where(goals, -1, 0).astype(np
 assert ((padded == -1) == goals).all()
 ```
 
-These three functions read arrays in host memory.
+The three functions take NumPy arrays, torch tensors on the CPU and CUDA and JAX arrays on the CPU and a GPU, and trace
+under `torch.compile`, `jax.jit`, `torch.func.vmap` and `jax.vmap`, with the same results everywhere:
+
+```python needs-torch
+import torch
+
+rows = torch.from_numpy(task.encode(states).view(np.int64))  # .to("cuda"): the same calls give the same results
+potential = -rl.num_unsatisfied_goals(task, rows).to(torch.float32)  # on the device of the rows
+assert ((potential == 0) == rl.is_goal(task, rows)).all() and (potential == 0).numpy().tolist() == goals.tolist()
+```
+
+A device evaluates the axioms of a goal with derived literals for each row. It cannot run axioms with a rule of more than
+16 parameters or with numeric constraints, nor those of an instance with more than 2048 objects: the rows of a table with
+such a goal go to the host and back, which waits, and a CUDA graph capture refuses the call. Tests of `goals=` masks and
+`rl.row_status` never do.
 
 `rl.initial_states(table, task_ids)` gathers the initial states of the rows' instances (`table.initial_states()` has
 those of all instances, `[I, W + NN]`), `rl.goal_masks(table, task_ids)` their goals as masks, `rl.object_offsets` the
@@ -94,14 +103,14 @@ A function that reads the arrays of a table on a CUDA device uploads them with i
 [CUDA](cuda.md): that call waits, the device keeps the arrays while the table lives, and it comes before a CUDA graph
 capture.
 
-`rl.expand`, the action masks below, `rl.is_goal`, `rl.num_unsatisfied_goals`, `rl.row_status`, `rl.decode`,
-`rl.match_first`, `rl.novelty_update`, `rl.prefix_masks`, `rl.schema_masks` and the hindsight helpers read the
-elements of their arrays in native code. A tensor without memory, such as the fake tensors `torch.compile`
-traces with, raises `TypeError` there, and a tensor that `torch.func.vmap` maps over is an error; compiled code calls
-the custom ops in `torch.ops.mymyr` instead. The helpers that are made of torch operations trace as they are:
-`rl.popcount`, the `rl.segment_*` functions and `rl.gae`. So do `rl.visited_mask`, `rl.initial_states`,
-`rl.goal_masks`, `rl.object_offsets`, `rl.task_domains` and `rl.numeric_values`, which call their ops, and
-`torch.func.vmap` maps the last five.
+`rl.expand`, the action masks below, `rl.decode`, `rl.match_first`, `rl.novelty_update`, `rl.prefix_masks`,
+`rl.schema_masks` and the hindsight helpers read the elements of their arrays in native code. A tensor without memory,
+such as the fake tensors `torch.compile` traces with, raises `TypeError` there, and a tensor that `torch.func.vmap` maps
+over is an error; compiled code calls the custom ops in `torch.ops.mymyr` instead. The helpers that are made of torch
+operations trace as they are: `rl.popcount`, the `rl.segment_*` functions and `rl.gae`. So do `rl.visited_mask` and the
+functions of rows, `rl.is_goal`, `rl.num_unsatisfied_goals`, `rl.row_status`, `rl.initial_states`, `rl.goal_masks`,
+`rl.object_offsets`, `rl.task_domains` and `rl.numeric_values`, which call their ops, and `torch.func.vmap` maps the
+functions of rows.
 
 ## Action masks without an expansion
 

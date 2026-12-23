@@ -92,9 +92,8 @@ the input's framework. ``stream=`` names the CUDA stream (None: the context's), 
 (None: the table's default context on the input's device); inputs are imported and outputs exported with the DLPack
 stream semantics of ``mymyr.cuda``. Host inputs take the CPU path unchanged (``stream`` and ``ctx`` are then ignored).
 The action masks take CUDA arrays as described above, and the RL and policy helpers below take their inputs' device,
-as do :func:`numeric_values` and the arrays of the rows' instances, :func:`initial_states`, :func:`goal_masks`,
-:func:`object_offsets` and :func:`task_domains`; ``is_goal``, ``num_unsatisfied_goals`` and ``row_status`` read host
-arrays (a device array raises TypeError).
+as do the goals and :func:`numeric_values` of rows and the arrays of the rows' instances, :func:`initial_states`,
+:func:`goal_masks`, :func:`object_offsets` and :func:`task_domains`.
 ``expand_into(..., status=s, stream=)`` (s an int32 device array [1]) does
 not wait for the device, so it needs ``stream=``, the stream that reads its outputs: the total stays in
 ``offsets[N]``, ``s[0]`` gets bit 0 for more successors than the capacity and bit 1 for an invalid row (nothing is
@@ -135,7 +134,8 @@ On a device none of them waits; they trace under ``torch.compile`` and ``jax.jit
 
 Goals of rows: :func:`is_goal` (whether each row satisfies the goal of its instance, or goal masks of its own),
 :func:`num_unsatisfied_goals` (its goal count, how many parts of that goal do not hold) and :func:`row_status` (why a
-row has no value).
+row has no value), for NumPy arrays, torch tensors on any device and JAX arrays, and in their traces. On a device none of
+them waits, except for goals over axioms that only the host can evaluate.
 
 For custom encoders and environments (see also :mod:`mymyr.encoding`): ``table.atom_metadata()`` (the instances'
 atoms with ``atom_offsets``, table predicate ids), :func:`object_offsets` (PyG ``ptr``), :func:`goal_masks`,

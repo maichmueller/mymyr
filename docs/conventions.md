@@ -70,6 +70,43 @@ exactly in the goal states. The heuristic `"goal_count"`, `layer_order="goal_cou
 of SIW use this number. The C++ API uses the same names: `threads`, `seed`, `max_width` and `width` in its options,
 `stats` (a `search::SearchStatistics`) in its results, and `search::SearchStatus` as its one status enum.
 
+## Rows of states
+
+A row is one state as words, its instance's atom words followed by its numeric words, and `task_ids` gives the instance
+of each row. The functions of `mymyr.rl` that make a value of each row follow the same rules in every framework:
+
+- They compute in the framework of their arrays and where the arrays are, and give the result there.
+- Their arrays' shapes and types are checked before any work, and raise.
+- Task id -1 is **padding**: a row of no instance, which gives the marker value of the function. One program can thus run
+  on successor arrays of a fixed capacity.
+- In host memory (NumPy, `State`s, torch tensors on the CPU, JAX arrays on the CPU outside a trace) every other row that
+  does not fit its instance raises `ValueError`.
+- On a GPU, and in a traced JAX function wherever it runs, such a row gives the marker value: nothing waits for the
+  rows. `rl.row_status` tells what is wrong with them. (`rl.numeric_values` does not look at the atom words there.)
+- The first use of a table on a device uploads what the function reads, and waits for it. It comes before a CUDA graph
+  capture, and the table must live until the last replay.
+- Nothing is kept between calls: a call reads the rows as they are when it runs, and so does each replay of a graph.
+- A batch without rows is valid.
+
+| Function | Marker |
+| --- | --- |
+| `rl.is_goal` | `False` |
+| `rl.num_unsatisfied_goals` | -1 |
+| `rl.numeric_values` | NaN |
+| `rl.initial_states` | zeros |
+| `rl.goal_masks` | zeros, the empty goal, which every state satisfies |
+| `rl.object_offsets` | no objects |
+| `rl.task_domains` | -1 |
+
+`rl.row_status` gives 0 for a row that has a value, else the sum of the bits that say why it has none:
+
+| Bit | Meaning |
+| --- | --- |
+| 1 | the task id is outside the table (-1: a padding row) |
+| 2 | the row sets an atom slot that its instance does not have |
+| 4 | the rows have fewer atom words than the instance |
+| 32 | a goal mask sets a bit outside the fluent slots of the instance |
+
 ## Results
 
 Every search result, on the CPU and on the device, has the same fields:

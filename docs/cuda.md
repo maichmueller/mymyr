@@ -448,8 +448,9 @@ A few cases are counted without being warned of or refused:
   encoder, the first runs of a jitted function that uses it (the first, and the one in which XLA records its command
   buffers, usually the second or the third; an eager JAX call is such a function for its shapes and options), the first
   `rl.initial_states`, `rl.goal_masks(table, task_ids)`, `rl.object_offsets`, `rl.task_domains` or weighted
-  `InstanceSampler.sample` with CUDA ids, the first `rl.numeric_values` of CUDA rows. The later ones do not wait. Make
-  the first one before a CUDA graph capture, which it cannot be part of;
+  `InstanceSampler.sample` with CUDA ids, the first `rl.numeric_values`, `rl.is_goal`, `rl.num_unsatisfied_goals` or
+  `rl.row_status` of CUDA rows (one upload for the last three). The later ones do not wait. Make the first one before a
+  CUDA graph capture, which it cannot be part of;
 - destruction, and the release of page-locked and managed host memory, which CUDA does not free while the device works;
 - the cleanup of a call that failed.
 
