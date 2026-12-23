@@ -22,13 +22,11 @@ namespace
 {
 using host::invalid;
 using host::MemberScratch;
-using host::Outputs;
-using host::RowSink;
-using host::StableSink;
 using host::with_view;
 
 constexpr std::string_view k_goals_group = "goals";
 constexpr std::string_view k_numeric_values = "numeric_values";
+constexpr std::string_view k_simple_values = "node_value";  // those of the Simple graph's nodes
 constexpr std::array<Lane, 13> k_lanes = {
     Lane::Fluent,  Lane::Static, Lane::Derived, Lane::Goal,    Lane::GoalDerivation, Lane::GoalSatisfaction,
     Lane::History, Lane::Action, Lane::Parent,  Lane::Sibling, Lane::Cousin,         Lane::Numeric,
@@ -363,7 +361,7 @@ std::pair<BatchView<I>, std::vector<FieldView<I>>> view_of(const EncodingSchema&
     }
     if (schema.has_numeric())
     {
-        const std::string_view name = simple ? std::string_view("node_value") : k_numeric_values;
+        const std::string_view name = simple ? k_simple_values : k_numeric_values;
         v.numeric = values_of(array(name), name);
     }
     if (schema.shared_statics())
@@ -386,16 +384,48 @@ std::pair<BatchView<I>, std::vector<FieldView<I>>> view_of(const EncodingSchema&
 template std::pair<BatchView<i32>, std::vector<FieldView<i32>>> view_of(const EncodingSchema&, u64, const FindArray&);
 template std::pair<BatchView<i64>, std::vector<FieldView<i64>>> view_of(const EncodingSchema&, u64, const FindArray&);
 
+std::vector<std::pair<std::string, rl::DType>> array_names(const EncodingSchema& schema)
+{
+    const FlatOptions& options = schema.options();
+    const rl::DType index = options.index == IndexType::I64 ? rl::DType::I64 : rl::DType::I32,
+                    numeric = options.numeric_dtype == NumericDtype::F64 ? rl::DType::F64 : rl::DType::F32;
+    std::vector<std::string> fields;
+    for (const ValueArray& a : value_arrays(schema))
+        fields.push_back(a.name);
+    std::vector<std::pair<std::string, rl::DType>> out;
+    const auto note = [&](std::string_view name) -> std::optional<ArrayRef>
+    {
+        const bool ids = name == "node_label" || name == "task_ids" || name == "static_task_ids";
+        const rl::DType dtype = name == "entity_role"                                       ? rl::DType::U8
+                                : ids || std::ranges::find(fields, name) != fields.end()    ? rl::DType::I32
+                                : name == k_numeric_values || name == k_simple_values       ? numeric
+                                                                                            : index;
+        if (std::ranges::find(out, name, [](const auto& array) { return std::string_view(array.first); }) == out.end())
+            out.emplace_back(name, dtype);
+        return ArrayRef{nullptr, dtype, 0};
+    };
+    if (index == rl::DType::I64)
+        (void)view_of<i64>(schema, 0, note);
+    else
+        (void)view_of<i32>(schema, 0, note);
+    return out;
+}
+
 BatchArrays BatchArrays::of(const rl::ArrayBundle& arrays, const EncodingSchema& schema)
 {
+    return over(schema, static_cast<u64>(arrays.scalar("num_graphs")),
+                [&](std::string_view name) -> std::optional<ArrayRef>
+                {
+                    const rl::ArrayInfo* a = arrays.find(name);
+                    return a ? std::optional(ArrayRef{arrays.data(*a), a->dtype, a->elements()}) : std::nullopt;
+                });
+}
+
+BatchArrays BatchArrays::over(const EncodingSchema& schema, u64 graphs, const FindArray& find)
+{
     BatchArrays out;
-    const auto find = [&](std::string_view name) -> std::optional<ArrayRef>
-    {
-        const rl::ArrayInfo* a = arrays.find(name);
-        return a ? std::optional(ArrayRef{arrays.data(*a), a->dtype, a->elements()}) : std::nullopt;
-    };
     out.index = schema.options().index;
-    out.graphs = static_cast<u64>(arrays.scalar("num_graphs"));
+    out.graphs = graphs;
     const auto fill = [&]<class I>(BatchView<I>& v)
     {
         const auto owned = std::make_shared<Owned<I>>();
@@ -424,8 +454,8 @@ BatchArrays BatchArrays::of(const rl::ArrayBundle& arrays, const EncodingSchema&
 
 namespace
 {
-/// Zeroes what the refinement of the graphs leaves unwritten in `rows` rows: unused capacity and the tuples of the
-/// ignored relations, or everything (`all`) when graphs may be left out.
+/// Zeroes what the refinement of the graphs leaves unwritten in `rows` rows: unused capacity and, where a relation is
+/// ignored, the tuples, or everything (`all`) when graphs may be left out.
 void clear(const Rule& rule, const BatchArrays& batch, u64 rows, bool all, const Outputs& out)
 {
     const RuleView& r = rule.view();
@@ -437,9 +467,9 @@ void clear(const Rule& rule, const BatchArrays& batch, u64 rows, bool all, const
     rest(out.graph, batch.graphs, out.graphs);
     rest(out.entity, with_view(batch, [](const auto& v) { return static_cast<u64>(v.entity_offsets[v.graphs]); }),
          out.entities);
-    if (out.tuple && (all || std::ranges::any_of(std::span(r.flags, r.relations),
-                                                 [](u8 flags) { return (flags & k_relation_used) == 0; })))
-        std::fill(out.tuple, out.tuple + rows * out.tuples, u64{0});
+    const bool ignored = std::ranges::any_of(std::span(r.flags, r.relations),
+                                             [](u8 flags) { return (flags & k_relation_used) == 0; });
+    rest(out.tuple, ignored ? 0 : with_view(batch, [](const auto& v) { return v.tuples(); }), out.tuples);
     if (out.round)
         std::fill(out.round + (all ? 0 : batch.graphs), out.round + out.graphs, -1);
     if (out.settled)
@@ -477,7 +507,7 @@ void check_limits(u32 k, const Limits& limits)
 }  // namespace
 
 u32 refine(const Rule& rule, const BatchArrays& batch, ThreadPool& pool, u32 k, Variant variant, u32 rounds,
-           const Limits& limits, u64* graph, u64* entity, u64* tuple)
+           const Limits& limits, u64* graph, u64* entity, u64* tuple, u64* too_large)
 {
     rule.check_level(k);
     check_limits(k, limits);
@@ -488,10 +518,9 @@ u32 refine(const Rule& rule, const BatchArrays& batch, ThreadPool& pool, u32 k, 
     const Outputs out{graph, entity, tuple, nullptr, nullptr, batch.graph_extent, batch.entities, batch.tuples};
     clear(rule, batch, u64{rounds} + 1, k > 1, out);
     if (k > 1)
-    {
-        host::refine_level(rule, batch, pool, k, variant, rounds, limits.max_entities, out);
-        return 0;
-    }
+        return host::refine_level(rule, batch, pool, k, variant, rounds, limits.max_entities, out, too_large);
+    if (too_large)
+        *too_large = k_no_graph;
     each_graph(rule, batch, pool,
                [&]<class I>(const BatchView<I>& view, MemberScratch<I>& scratch, u64 g)
                {
@@ -503,7 +532,7 @@ u32 refine(const Rule& rule, const BatchArrays& batch, ThreadPool& pool, u32 k, 
 }
 
 u32 stable(const Rule& rule, const BatchArrays& batch, ThreadPool& pool, u32 k, Variant variant, const Limits& limits,
-           std::span<const u8> graphs, u64* graph, u64* entity, u64* tuple, i32* round, u8* settled)
+           std::span<const u8> graphs, u64* graph, u64* entity, u64* tuple, i32* round, u8* settled, u64* too_large)
 {
     rule.check_level(k);
     check_limits(k, limits);
@@ -514,7 +543,9 @@ u32 stable(const Rule& rule, const BatchArrays& batch, ThreadPool& pool, u32 k, 
     clear(rule, batch, 1, k > 1 || limits.max_rounds || !graphs.empty(), out);
     const u32 rounds = limits.max_rounds.value_or(~u32{0});
     if (k > 1)
-        return host::stable_level(rule, batch, pool, k, variant, rounds, limits.max_entities, graphs, out);
+        return host::stable_level(rule, batch, pool, k, variant, rounds, limits.max_entities, graphs, out, too_large);
+    if (too_large)
+        *too_large = k_no_graph;
     std::atomic<u32> status = 0;
     each_graph(rule, batch, pool,
                [&]<class I>(const BatchView<I>& view, MemberScratch<I>& scratch, u64 g)

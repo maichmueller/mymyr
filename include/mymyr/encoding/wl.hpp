@@ -1027,6 +1027,9 @@ template<class I>
 [[nodiscard]] std::pair<BatchView<I>, std::vector<FieldView<I>>> view_of(const EncodingSchema& schema, u64 graphs,
                                                                          const FindArray& find);
 
+/// The arrays of a batch of `schema` that view_of asks for, with their dtypes.
+[[nodiscard]] std::vector<std::pair<std::string, rl::DType>> array_names(const EncodingSchema& schema);
+
 /// The arrays of a host batch with either index type.
 struct BatchArrays
 {
@@ -1042,6 +1045,9 @@ struct BatchArrays
     /// The arrays of `arrays`, a batch of `schema` in host memory that did not overflow. The bundle must outlive them.
     /// The tuples of a batch that holds the Simple graph alone are read from its nodes and edges, in their order.
     [[nodiscard]] static BatchArrays of(const rl::ArrayBundle& arrays, const EncodingSchema& schema);
+    /// The same over the arrays of host memory that `find` gives, of which `graphs` graphs are live. The results may
+    /// have more entities and tuples than the batch: set the extents of the result to them.
+    [[nodiscard]] static BatchArrays over(const EncodingSchema& schema, u64 graphs, const FindArray& find);
 };
 
 struct Limits
@@ -1065,20 +1071,22 @@ struct Limits
 /// The colours after 0, 1, .., rounds rounds of level k from the labels, of the G = batch.graph_extent graphs, E =
 /// batch.entities entities and T = batch.tuples tuples; 0 for unused capacity. A null pointer is not written. Level 1
 /// has the same colours in both variants. Returns the status, 0. Throws std::invalid_argument for a level other than 1,
-/// 2 and 3, and above level 1 for a relation of more than 256 places and a graph of more entities than the limit.
+/// 2 and 3, and above level 1 for a relation of more than 256 places and a graph of more entities than the limit. With
+/// `too_large` such a graph is no error, as in a call on a device: it has the colours 0, the status the bit
+/// k_too_large, and `too_large` gets the graph_word of the first one, k_no_graph if there is none (wl_launch.hpp).
 u32 refine(const Rule& rule, const BatchArrays& batch, ThreadPool& pool, u32 k, Variant variant, u32 rounds,
            const Limits& limits, u64* graph /* [rounds + 1, G] */, u64* entity /* [rounds + 1, E] */,
-           u64* tuple /* [rounds + 1, T] */);
+           u64* tuple /* [rounds + 1, T] */, u64* too_large = nullptr);
 
 /// The stable colours of the variant of level k, and for each graph the rounds of this step that gave it more colours:
 /// 0 for one that is settled below. `graphs` says of each of the batch.graphs graphs whether it is asked for (empty:
 /// all are); the others and unused capacity have the colours 0 and the round -1. Only graphs that are not settled below
 /// level k count for the limit of the entities. `settled` says of each graph that has colours whether it is settled at
 /// the step asked for: two of them with one colour there have one at every later step. Returns the status: k_cut_rounds
-/// if Limits::max_rounds cut a graph.
+/// if Limits::max_rounds cut a graph. `too_large` as in refine; such a graph has the round -1.
 u32 stable(const Rule& rule, const BatchArrays& batch, ThreadPool& pool, u32 k, Variant variant, const Limits& limits,
            std::span<const u8> graphs, u64* graph /* [G] */, u64* entity /* [E] */, u64* tuple /* [T] */,
-           i32* round /* [G] */, u8* settled = nullptr /* [G] */);
+           i32* round /* [G] */, u8* settled = nullptr /* [G] */, u64* too_large = nullptr);
 
 /// A graph of a batch, or one of its entities or tuples in it.
 struct Item

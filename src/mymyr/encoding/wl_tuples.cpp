@@ -18,7 +18,6 @@ namespace
 using encoding::detail::SoloGroup;
 using host::invalid;
 using host::MemberScratch;
-using host::Outputs;
 using host::with_view;
 
 constexpr u64 k_nowhere = ~u64{0};
@@ -159,7 +158,11 @@ private:
 class Graphs
 {
 public:
-    Graphs(u64 graphs, u32 members) : m_graphs(graphs), m_chunk(std::clamp<u64>(graphs / (u64{members} * 16), 1, 64)) {}
+    /// `named`: the call names the graph and goes on without it.
+    Graphs(u64 graphs, u32 members, bool named)
+        : m_graphs(graphs), m_chunk(std::clamp<u64>(graphs / (u64{members} * 16), 1, 64)), m_named(named)
+    {
+    }
 
     /// `f(g)` for the graphs that this member takes.
     template<class F>
@@ -172,7 +175,7 @@ public:
                 return;
             for (u64 g = lo; g < std::min(m_graphs, lo + m_chunk); ++g)
             {
-                if (g > m_failed.load(std::memory_order_relaxed))
+                if (!m_named && g > m_failed.load(std::memory_order_relaxed))
                     return;
                 f(g);
             }
@@ -195,29 +198,34 @@ public:
         return false;
     }
 
-    /// Throws if a graph was too large.
-    void check() const
+    /// The status, and the word of the graph that is too large in `too_large`; throws for such a graph without it.
+    u32 check(u64* too_large) const
     {
-        if (m_failed.load() != k_nowhere)
+        const bool failed = m_failed.load() != k_nowhere;
+        if (too_large)
+            *too_large = failed ? graph_word(m_failed.load(), m_entities) : k_no_graph;
+        else if (failed)
             invalid("graph " + std::to_string(m_failed.load()) + " has " + std::to_string(m_entities) +
                     " entities, k=" + std::to_string(m_level) + " takes graphs of up to " + std::to_string(m_limit) +
                     ": take a smaller k, leave relations out with ignore=, or raise max_entities=");
+        return failed ? k_too_large : 0;
     }
 
 private:
     u64 m_graphs, m_chunk;
+    bool m_named;
     std::atomic<u64> m_next = 0, m_failed = k_nowhere;
     std::mutex m_mutex;
     u32 m_level = 0;
     u64 m_entities = 0, m_limit = 0;
 };
 
-/// `f(view, scratch, graphs)` on each member of the pool that the batch keeps busy.
+/// `f(view, scratch, graphs)` on each member of the pool that the batch keeps busy. Returns Graphs::check.
 template<class F>
-void each_member(const Rule& rule, const BatchArrays& batch, ThreadPool& pool, u32 k, const F& f)
+u32 each_member(const Rule& rule, const BatchArrays& batch, ThreadPool& pool, u32 k, u64* too_large, const F& f)
 {
     const u32 members = threads_for(k, batch.graphs, pool.size());
-    Graphs graphs(batch.graphs, members);
+    Graphs graphs(batch.graphs, members, too_large != nullptr);
     with_view(batch,
               [&]<class I>(const BatchView<I>& view)
               {
@@ -228,87 +236,89 @@ void each_member(const Rule& rule, const BatchArrays& batch, ThreadPool& pool, u
                                             f(view, scratch, graphs);
                                         });
               });
-    graphs.check();
+    return graphs.check(too_large);
 }
 
 }  // namespace
 
 namespace host
 {
-void refine_level(const Rule& rule, const BatchArrays& batch, ThreadPool& pool, u32 k, Variant variant, u32 rounds,
-                  u64 max_entities, const Outputs& out)
+u32 refine_level(const Rule& rule, const BatchArrays& batch, ThreadPool& pool, u32 k, Variant variant, u32 rounds,
+                 u64 max_entities, const Outputs& out, u64* too_large)
 {
     const u64 limit = entity_limit(k, k, max_entities);
-    each_member(rule, batch, pool, k,
-                [&]<class I>(const BatchView<I>& view, MemberScratch<I>& scratch, Graphs& graphs)
+    return each_member(
+        rule, batch, pool, k, too_large,
+        [&]<class I>(const BatchView<I>& view, MemberScratch<I>& scratch, Graphs& graphs)
+        {
+            const RuleView& r = rule.view();
+            TupleMember member;
+            graphs.each(
+                [&](u64 g)
                 {
-                    const RuleView& r = rule.view();
-                    TupleMember member;
-                    graphs.each(
-                        [&](u64 g)
-                        {
-                            Scratch<I>& below = scratch.of(r, view, g);
-                            const GraphColors<I, SoloGroup, SoloMemory> labels(r, view, g, k_solo, k_memory, below);
-                            const TupleGraph<I> graph =
-                                member.take(view, g, below, labels.cells(), [](u64 color) { return color; });
-                            if (!graphs.takes(g, k, graph.entities, limit))
-                                return;
-                            TupleScratch& own = member.scratch(r, graph, k, variant);
-                            RowSink sink{out, g};
-                            if (k == 2)
-                                refine_tuples<2>(r, view, graph, variant, rounds, out.tuple != nullptr, k_solo,
-                                                 k_memory, member.fold(), own, sink);
-                            else
-                                refine_tuples<3>(r, view, graph, variant, rounds, out.tuple != nullptr, k_solo,
-                                                 k_memory, member.fold(), own, sink);
-                        });
+                    Scratch<I>& below = scratch.of(r, view, g);
+                    const GraphColors<I, SoloGroup, SoloMemory> labels(r, view, g, k_solo, k_memory, below);
+                    const TupleGraph<I> graph =
+                        member.take(view, g, below, labels.cells(), [](u64 color) { return color; });
+                    if (!graphs.takes(g, k, graph.entities, limit))
+                        return;
+                    TupleScratch& own = member.scratch(r, graph, k, variant);
+                    RowSink sink{out, g};
+                    if (k == 2)
+                        refine_tuples<2>(r, view, graph, variant, rounds, out.tuple != nullptr, k_solo,
+                                         k_memory, member.fold(), own, sink);
+                    else
+                        refine_tuples<3>(r, view, graph, variant, rounds, out.tuple != nullptr, k_solo,
+                                         k_memory, member.fold(), own, sink);
                 });
+        });
 }
 
 u32 stable_level(const Rule& rule, const BatchArrays& batch, ThreadPool& pool, u32 k, Variant variant, u32 max_rounds,
-                 u64 max_entities, std::span<const u8> asked, const Outputs& out)
+                 u64 max_entities, std::span<const u8> asked, const Outputs& out, u64* too_large)
 {
     const u32 step = step_of(k, variant);
     const bool tuples = out.tuple != nullptr;
     std::atomic<u32> status = 0;
-    each_member(rule, batch, pool, k,
-                [&]<class I>(const BatchView<I>& view, MemberScratch<I>& scratch, Graphs& graphs)
+    const u32 large = each_member(
+        rule, batch, pool, k, too_large,
+        [&]<class I>(const BatchView<I>& view, MemberScratch<I>& scratch, Graphs& graphs)
+        {
+            const RuleView& r = rule.view();
+            TupleMember member;
+            graphs.each(
+                [&](u64 g)
                 {
-                    const RuleView& r = rule.view();
-                    TupleMember member;
-                    graphs.each(
-                        [&](u64 g)
-                        {
-                            if (!asked.empty() && asked[g] == 0)
-                                return;
-                            StableSink sink{out, g};
-                            Scratch<I>& below = scratch.of(r, view, g);
-                            const StableResult first =
-                                stable_graph(r, view, g, step, max_rounds, tuples, k_solo, k_memory, below, sink);
-                            Outcome outcome = first.outcome;
-                            if (outcome == Outcome::Open)
-                            {
-                                const TupleGraph<I> graph = member.take(
-                                    view, g, below, first.cells, [&](u64 color) { return first.label(color); });
-                                const u64 n = graph.entities;
-                                if (!graphs.takes(g, 2, n, entity_limit(2, k, max_entities)))
-                                    return;
-                                // a graph too large for level 3 may still be settled at level 2
-                                const bool triples = k == 3 && n <= entity_limit(3, k, max_entities);
-                                TupleScratch& own =
-                                    member.scratch(r, graph, triples ? 3 : 2, k == 3 ? Variant::Folklore : variant);
-                                outcome = triples ? stable_tuples<3>(r, view, graph, step, max_rounds, tuples, k_solo,
-                                                                     k_memory, member.fold(), own, sink)
-                                                  : stable_tuples<2>(r, view, graph, step, max_rounds, tuples, k_solo,
-                                                                     k_memory, member.fold(), own, sink);
-                                if (outcome == Outcome::Open)
-                                    (void)graphs.takes(g, 3, n, entity_limit(3, k, max_entities));
-                            }
-                            if (outcome == Outcome::Cut)
-                                status.fetch_or(k_cut_rounds, std::memory_order_relaxed);
-                        });
+                    if (!asked.empty() && asked[g] == 0)
+                        return;
+                    StableSink sink{out, g};
+                    Scratch<I>& below = scratch.of(r, view, g);
+                    const StableResult first =
+                        stable_graph(r, view, g, step, max_rounds, tuples, k_solo, k_memory, below, sink);
+                    Outcome outcome = first.outcome;
+                    if (outcome == Outcome::Open)
+                    {
+                        const TupleGraph<I> graph = member.take(
+                            view, g, below, first.cells, [&](u64 color) { return first.label(color); });
+                        const u64 n = graph.entities;
+                        if (!graphs.takes(g, 2, n, entity_limit(2, k, max_entities)))
+                            return;
+                        // a graph too large for level 3 may still be settled at level 2
+                        const bool triples = k == 3 && n <= entity_limit(3, k, max_entities);
+                        TupleScratch& own =
+                            member.scratch(r, graph, triples ? 3 : 2, k == 3 ? Variant::Folklore : variant);
+                        outcome = triples ? stable_tuples<3>(r, view, graph, step, max_rounds, tuples, k_solo,
+                                                             k_memory, member.fold(), own, sink)
+                                          : stable_tuples<2>(r, view, graph, step, max_rounds, tuples, k_solo,
+                                                             k_memory, member.fold(), own, sink);
+                        if (outcome == Outcome::Open)
+                            (void)graphs.takes(g, 3, n, entity_limit(3, k, max_entities));
+                    }
+                    if (outcome == Outcome::Cut)
+                        status.fetch_or(k_cut_rounds, std::memory_order_relaxed);
                 });
-    return status.load();
+        });
+    return status.load() | large;
 }
 }  // namespace host
 
