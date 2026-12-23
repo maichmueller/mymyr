@@ -279,7 +279,6 @@ public:
     {
         std::vector<u64> succ;
         std::vector<i32> schema, binding;
-        std::vector<f64> cost;  // costs that depend on the state
         std::vector<ObjectId> label;
         StateBuilder next;
     };

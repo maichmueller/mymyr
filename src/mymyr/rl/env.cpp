@@ -401,11 +401,6 @@ void HostEnv::step_row_impl(EnvBatch& b, u64 i, const StepOutputs& out, u64 o, i
     S.succ.clear();
     S.schema.clear();
     S.binding.clear();
-    S.cost.clear();
-    // a cost that depends on the state is computed with its successor, whose delta lives only there
-    const heuristics::ActionCosts* costs = m_costs ? &m_costs->of(inst) : nullptr;
-    const bool state_costs = costs && costs->step_needs_state();
-    const f64 metric = state_costs ? costs->value(StateView{row, nw, nn ? row + W : nullptr, nn}) : 0;
     u32 c = 0;
     if (labels)
     {
@@ -427,8 +422,6 @@ void HostEnv::step_row_impl(EnvBatch& b, u64 i, const StepOutputs& out, u64 o, i
                 S.schema.push_back(schema);
                 for (u32 k = 0; k < L; ++k)
                     S.binding.push_back(k < arity ? static_cast<i32>(S.label[k].v) : -1);
-                if (state_costs)
-                    S.cost.push_back(costs->step_cost(d, metric));
             }
         }
     }
@@ -444,8 +437,6 @@ void HostEnv::step_row_impl(EnvBatch& b, u64 i, const StepOutputs& out, u64 o, i
                 const u32 arity = succ.arity(schema);
                 for (u32 k = 0; k < L; ++k)
                     S.binding.push_back(k < arity ? static_cast<i32>(binding[k].v) : -1);
-                if (state_costs)
-                    S.cost.push_back(costs->step_cost(d, metric));
                 ++c;
                 return true;
             },
@@ -486,18 +477,9 @@ void HostEnv::step_row_impl(EnvBatch& b, u64 i, const StepOutputs& out, u64 o, i
     }
     if (out.invalid)
         out.invalid[o] = st == k_invalid ? 1 : 0;
-    f32 cost = 0.0f;
-    if (costs && st == k_ok)
-    {
-        const u32 schema = static_cast<u32>(S.schema[a]);
-        if (!state_costs)
-        {
-            S.label.resize(succ.arity(schema));
-            for (u32 k = 0; k < S.label.size(); ++k)
-                S.label[k] = ObjectId{static_cast<u32>(S.binding[a * L + k])};
-        }
-        cost = static_cast<f32>(state_costs ? S.cost[a] : costs->step_cost(schema, S.label.data()));
-    }
+    const f32 cost = m_costs && st == k_ok
+                         ? m_costs->step(inst, row, W, S.schema[a], S.binding.data() + a * L, succ, S.label, S.next)
+                         : 0.0f;
 
     // 3. goal and successor count of the reached state (s' = s without a move): its w atom words at s2, its numeric
     // words at s2n

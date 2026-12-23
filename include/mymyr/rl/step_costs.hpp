@@ -32,6 +32,9 @@ public:
     /// The cost of the step of (global) instance `instance` from state `row` ([words | numeric words], `words` atom words)
     /// by action (schema, binding [the schema's arity]), which is applicable there; schema < 0: 0 (no move).
     [[nodiscard]] f32 step(u32 instance, const u64* row, u32 words, i32 schema, const i32* binding) const;
+    /// The same with a successor generator of the instance's task, whose prepared state it may change, and scratch.
+    [[nodiscard]] f32 step(u32 instance, const u64* row, u32 words, i32 schema, const i32* binding, Successors& succ,
+                           std::vector<ObjectId>& label, StateBuilder& next) const;
 
 private:
     TaskSuitePtr m_suite;
