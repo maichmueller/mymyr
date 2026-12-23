@@ -1183,6 +1183,13 @@ TEST(EncoderGoals, ExplainListsTheNodesOfThePartsAndTheRelationsThatHoldThem)
     ASSERT_EQ(whole.size(), 1u);
     EXPECT_EQ(whole.at("goal").targets, std::vector<std::string>{"goal"});
     EXPECT_EQ(whole.at("goal").max_nodes, std::optional<u64>(literals));
+    // undivided nodes over the relations of the parts have the option's name, `goal` would name the divided ones
+    options = {};
+    options.nodes = {NodeKind::Object, {NodeKind::Goal, GoalDerivation::Plain}};
+    const auto plain = plans(options);
+    ASSERT_EQ(plain.size(), 1u);
+    EXPECT_EQ(plain.at("goal_plain").role, "goal");
+    EXPECT_EQ(plain.at("goal_plain").max_nodes, std::optional<u64>(literals));
 }
 
 TEST(EncoderGoals, CorruptedNodesOfDividedGoalsAreRejected)

@@ -145,7 +145,7 @@ std::vector<NodePlan> node_plans(const EncodingContext& context, const EncodingS
     out.push_back({"object", "the objects of the instance", entity(static_cast<u8>(EntityRole::Object)), {}, "objects",
                    objects, relations_with(SlotRole::Argument, any)});
 
-    // the literals of the goal and of the subgoal levels, one entry per role
+    // the literals of the goal and of the subgoal levels, one entry per name of the options
     for (const NodeKind kind : {NodeKind::Goal, NodeKind::Subgoal})
     {
         const GoalNodes nodes = goal_nodes(options, kind);
@@ -155,16 +155,14 @@ std::vector<NodePlan> node_plans(const EncodingContext& context, const EncodingS
         const std::string name(to_string(kind)), literals = goal ? "goal literals" : "subgoal literals";
         const auto part = [&](GoalClasses c)
         { return name + (c == k_satisfied_goals ? "_satisfied" : "_unsatisfied"); };
-        for (const GoalClasses classes :
-             nodes.node_parts ? std::vector<GoalClasses>{k_satisfied_goals, k_unsatisfied_goals}
-                              : std::vector<GoalClasses>{k_all_goals})
+        for (const NodeName& listed : *options.nodes)
         {
-            const GoalClasses held = classes & nodes.nodes;
-            if (!held)
+            if (listed.kind != kind)
                 continue;
+            const GoalClasses held = goal_classes(listed.part.value_or(GoalDerivation::Plain));
             NodePlan plan;
-            plan.name = nodes.node_parts ? part(held) : name;
-            plan.role = plan.name;
+            plan.name = listed.str();
+            plan.role = held == k_all_goals ? name : part(held);
             plan.source = "the " + literals +
                           (held == k_all_goals ? "" : held == k_satisfied_goals ? " that hold" : " that do not hold");
             if (nodes.targets & held)
@@ -182,10 +180,9 @@ std::vector<NodePlan> node_plans(const EncodingContext& context, const EncodingS
                 [&](u32 id)
                 {
                     const Relation& r = schema.relation(id);
-                    const GoalClasses listed = goal_classes(r.derivation.value_or(GoalDerivation::Plain));
                     if (schema.custom_relation(id))
                         return entity(own_role(id)) == plan.role;
-                    if (!(listed & held))
+                    if (!(goal_classes(r.derivation.value_or(GoalDerivation::Plain)) & held))
                         return false;
                     signs.emplace(r.predicate, r.sign);
                     return true;

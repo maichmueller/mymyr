@@ -73,6 +73,11 @@ def widest(names: Names) -> Names:
     return tuple(x for x in names if level_of(x) is None or x in held)
 
 
+def whole_goals(names: Names) -> Names:
+    """`names` with the undivided name of every goal and subgoal name, once each."""
+    return tuple(dict.fromkeys(level_of(name) or name for name in names))
+
+
 def part_of(name: str) -> str:
     """The derivation a goal or subgoal name stands for: `goal` is every goal."""
     return name.partition("_")[2] or PLAIN
@@ -206,12 +211,16 @@ def resolve(
         PLAIN not in relations or used[level][0] != (PLAIN,) or used[level][1] not in ((), (PLAIN,))
         for level in levels
     ):
+        call = dict(goal_derivations=relations, nodes=nodes, targets=targets)
+        fix = dict(
+            goal_derivations=ordered({PLAIN, *relations}),
+            nodes=nodes and whole_goals(nodes),
+            targets=whole_goals(targets),
+        )
         raise Refused(
             "goal_node_in='plain' puts the node of a goal into the tuples of its plain relation alone, which needs "
             "undivided goals",
-            goal_derivations=ordered({PLAIN, *relations}),
-            nodes=None,
-            targets=(*levels, *target_others),
+            **{option: value for option, value in fix.items() if value != call[option]},
         )
 
     def names(level: str, parts: Names, undivided: bool) -> Names:

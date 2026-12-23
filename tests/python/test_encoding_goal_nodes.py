@@ -265,11 +265,11 @@ def test_explain_lists_the_nodes_and_the_relations_that_hold_them(rows_of, name,
     explained = encoder.explain()
     plans = {plan.role: plan for plan in explained.nodes}
     assert len(plans) == len(explained.nodes) and explained.nodes[0].name == "object"
-    named = {node.removesuffix("_plain") for node in encoder.options["nodes"]}
-    if any(node in ("goal", "subgoal") for node in encoder.options["nodes"]):
-        named = {role for role in plans if role.startswith(("goal", "subgoal"))} | {
-            node for node in named if node not in ("goal", "subgoal")}
-    assert {plan.name for plan in explained.nodes} - {"auxiliary", "predicate"} <= named
+    named = {plan.name for plan in explained.nodes} - {"auxiliary", "predicate"}
+    assert named <= set(encoder.options["nodes"])
+    for node in encoder.options["nodes"]:
+        if node.startswith(("goal", "subgoal")):  # a relation holds them in every task
+            assert explained.node(node).role == node.removesuffix("_plain")
     targets = [group for plan in explained.nodes for group in plan.targets]
     assert sorted(set(targets)) == sorted(set(encoder.options["targets"])) and explained.node("object").targets == ()
     actions = ("actions",) if encoder.options["include_actions"] else ()

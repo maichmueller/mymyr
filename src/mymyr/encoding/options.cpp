@@ -124,6 +124,17 @@ Names without_overlaps(const Names& names)
     return out;
 }
 
+// The names with each goal and subgoal name as the bare one, listed once.
+Names with_whole_goals(const Names& names)
+{
+    Names out;
+    for (const NodeName& name : names)
+        if (const NodeName whole = is_goal_kind(name.kind) ? NodeName{name.kind} : name;
+            std::ranges::find(out, whole) == out.end())
+            out.push_back(whole);
+    return out;
+}
+
 // What a list of names says of each kind.
 struct Listed
 {
@@ -317,17 +328,20 @@ void resolve_nodes(FlatOptions& options)
         });
         if (!fits)
         {
+            std::string advice;
+            const auto write = [&](std::string_view option, const auto& now, const auto& then) {
+                if (now != then)
+                    advice.append(advice.empty() ? "" : ", ").append(option).append("=").append(shown(then));
+            };
             GoalDerivations derivations = relations;
             derivations.insert(GoalDerivation::Plain);
-            Names names;
-            for (usize l = 0; l < k_levels.size(); ++l)
-                if (!used[l].nodes.empty())
-                    names.push_back(NodeName{k_levels[l]});
-            std::ranges::copy_if(options.targets, std::back_inserter(names),
-                                 [](const NodeName& name) { return !is_goal_kind(name.kind); });
+            write("goal_derivations", relations, derivations);
+            if (given)
+                write("nodes", *options.nodes, with_whole_goals(*options.nodes));
+            write("targets", options.targets, with_whole_goals(options.targets));
             invalid("goal_node_in='plain' puts the node of a goal into the tuples of its plain relation alone, which "
-                    "needs undivided goals: write goal_derivations=" +
-                    shown(derivations) + ", nodes=None, targets=" + shown(names));
+                    "needs undivided goals: write " +
+                    advice);
         }
     }
     if (!goals)

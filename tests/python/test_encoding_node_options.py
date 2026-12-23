@@ -78,6 +78,10 @@ def test_unknown_names_are_refused_with_the_kinds_there_are(option, name):
     assert "the kinds are object, goal, subgoal, action, history, and goal_ or subgoal_ followed by" in str(error.value)
 
 
+PLAIN_NODES = ("goal_node_in='plain' puts the node of a goal into the tuples of its plain relation alone, which needs "
+               "undivided goals")
+
+
 def test_names_that_overlap_repeat_or_do_not_exist_say_what_to_write():
     task = text_task("gripper__prob05")
     for call, text in (
@@ -89,6 +93,14 @@ def test_names_that_overlap_repeat_or_do_not_exist_say_what_to_write():
         (dict(nodes=("goal",)), 'nodes: every graph has object nodes: write nodes=("object", "goal")'),
         (dict(nodes=("object",), targets=("action",)),
          "targets: 'action' has no nodes: write nodes=(\"object\", \"action\")"),
+        # the advice keeps the call: no targets that it does not name, no action nodes, the history nodes
+        (dict(nodes=("object", "goal"), goal_node_in="plain"),
+         f'{PLAIN_NODES}: write goal_derivations=("plain", "satisfied", "unsatisfied")'),
+        (dict(nodes=("object", "goal_satisfied", "goal_unsatisfied", "history"), history=True, goal_node_in="plain"),
+         f'{PLAIN_NODES}: write goal_derivations=("plain", "satisfied", "unsatisfied"), '
+         'nodes=("object", "goal", "history")'),
+        (dict(targets=("action", "goal_unsatisfied"), goal_derivations=("plain",), goal_node_in="plain"),
+         f'{PLAIN_NODES}: write targets=("action", "goal")'),
     ):
         with pytest.raises(ValueError) as error:
             encoding.EncodingSchema(task, **call)
