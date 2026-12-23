@@ -19,7 +19,7 @@ from conftest import ROOT, cuda_graph, text_task
 from mymyr import encoding, rl
 from mymyr.encoding import wl
 from mymyr.encoding._device import layout_of
-from test_wl import BLOCKS, every_way, rows, suite  # noqa: F401  (fixture)
+from test_wl import BLOCKS, Arena, every_way, ring, rows, suite  # noqa: F401  (fixture)
 from wl_support import (
     BATCHES,
     CALLS,
@@ -398,9 +398,12 @@ def test_calls_that_torch_compiles(name, device, few):
     no = CALLS[name].get(COMPILE)
     torch._dynamo.reset()
     try:
-        if no is None:
-            out = torch.compile(partial(colored, call=call), fullgraph=True, backend="aot_eager")(batch)
-            assert_all_colors(out, encoder, host, batch, call, device)
+        if isinstance(no, Except):
+            compiled = torch.compile(partial(colored, call=call), fullgraph=True, backend="aot_eager")
+            assert_all_colors(compiled(batch), encoder, host, batch, call, device)
+            with pytest.raises(Exception) as error:
+                compiled(host)
+            assert no.error in str(error.value)
             return
         message = no.error.format(call=call).removeprefix("^") + "a function that torch.compile traces"
         with pytest.raises(Exception) as error:
@@ -578,6 +581,103 @@ def test_the_graphs_of_the_pairs_are_read_without_a_batch_in_host_memory(kinds, 
     got = wl.hierarchy(batch, labels)
     assert len(got.same_graph) and set(got.same_graph.tolist()) <= {0, 1}
     assert_same_hierarchy(want, got)
+
+
+# ------------------------------------------------------------------------------------------------ limits and options
+
+
+def test_a_graph_alone_in_its_class_does_not_count(place):
+    """The largest graph is told from the others at level 1, so max_entities leaves it alone: a batch is refined for the
+    graphs that share a class, on every kind of arrays."""
+    arena, arities = Arena(9), {"e": 2}
+    encoder = arena.encoder(arities)
+    host = arena.encode([(9, False, ring(*range(9))), (6, False, ring(*range(6))),
+                         (6, False, ring(0, 1, 2) + ring(3, 4, 5))], arities)
+    want = wl.hierarchy(host, max_entities=6)
+    assert [step.classes for step in want.steps] == [2, 2, 3]
+    for room in ({}, {"spare": 2}, {"spare": 0, "live": False}):
+        assert wl.hierarchy(place.of(encoder, host, **room), max_entities=6).steps == want.steps
+    with pytest.raises(ValueError, match="^mymyr: wl: graph 0 has 9 entities, k=2 takes graphs of up to 6"):
+        wl.stable(place.of(encoder, host), 2, max_entities=6)  # which refines the classes of one graph too
+
+
+def test_the_level_that_refuses_a_graph(place):
+    """Level 3 goes through level 2: the error names the level whose limit the graph is above, and that limit."""
+    arena, arities = Arena(600), {"e": 2}
+    encoder = arena.encoder(arities)
+    host = arena.encode([(100, False, ring(*range(100))), (600, False, ring(*range(600)))], arities)
+    batch = place.of(encoder, host)
+    for k, limit, message in ((3, None, "graph 0 has 100 entities, k=3 takes graphs of up to 64"),
+                              (3, 100, "graph 1 has 600 entities, k=2 takes graphs of up to 512"),
+                              (2, 599, "graph 1 has 600 entities, k=2 takes graphs of up to 599")):
+        errors = []
+        for given in (host, batch):
+            with pytest.raises(ValueError, match=f"^mymyr: wl: {message}") as error:
+                wl.stable(given, k, variant="oblivious", max_entities=limit)
+            errors.append(str(error.value))
+        assert errors[0] == errors[1]
+
+
+@pytest.mark.parametrize("options, message", [
+    ({"tuples": 0}, "tuples must be a bool, not int"),
+    ({"tuples": "no"}, "tuples must be a bool, not str"),
+    ({"tuples": None}, "tuples must be a bool, not NoneType"),
+    *(({name: None}, f"{name} must not be None") for name in ("k", "variant", "ignore", "neighbors", "threads")),
+    ({"k": "1"}, "k must be an int, not str"),
+    ({"variant": 2}, "variant must be 'folklore' or 'oblivious', got 2"),
+    ({"neighbors": ["set"]}, "neighbors must be 'multiset' or 'set', got ['set']"),
+    ({"ignore": (1,)}, "ignore must be a collection of strings, not of int"),
+], ids=lambda value: next(iter(value)) if isinstance(value, dict) else "")
+def test_options_of_a_wrong_type(options, message, few, place):
+    encoder, host = few
+    batch = place.of(encoder, host)
+    for call in (partial(wl.stable, **options), partial(wl.refine, rounds=1, **options)):
+        for given in (host, batch):
+            with pytest.raises((TypeError, ValueError)) as error:
+                call(given)
+            assert str(error.value) == f"mymyr: wl: {message}"
+    for given in (host, batch):
+        with pytest.raises(TypeError, match="^mymyr: wl: rounds must not be None$"):
+            wl.refine(given, None)
+        assert wl.stable(given, tuples=np.bool_(False)).tuple is None
+
+
+def test_labels_and_batches_that_a_hierarchy_does_not_take(few, place):
+    encoder, host = few
+    batch = place.of(encoder, host)
+    colors, labels = wl.stable(batch).graph, np.zeros(host.num_graphs, np.int64)
+    for given in (({0: colors}, labels), (colors, {0: labels})):
+        with pytest.raises(TypeError, match="mymyr: wl: conflicts takes the (colours|labels) of one domain"):
+            wl.conflicts(*given)
+    if place.framework == "NumPy":
+        return
+    if place.framework == "torch":
+        import torch
+        from mymyr.rl.torch import SuiteObservation
+
+        domain, index = torch.zeros(host.num_graphs, dtype=torch.int32), None
+    else:
+        import jax
+        from mymyr.rl.jax import SuiteObservation
+
+        domain, index = np.zeros(host.num_graphs, np.int32), None
+        two = [place.of(encoder, host, spare=1)] * 2
+        several = jax.tree_util.tree_map(lambda *arrays: jax.numpy.stack(arrays), *two)
+        with pytest.raises(ValueError, match="stacked: give hierarchy a list of its batches"):
+            wl.hierarchy(several)
+        each = [jax.tree_util.tree_map(lambda array: array[i], several) for i in range(2)]  # noqa: B023
+        assert_same_hierarchy(wl.hierarchy([host] * 2, np.arange(2 * host.num_graphs) % 2),
+                              wl.hierarchy(each, np.arange(2 * host.num_graphs) % 2))
+    observation = SuiteObservation((batch,), domain, index)
+    flat = np.arange(host.num_graphs) % 2
+    with pytest.raises(TypeError, match=re.escape("{d: labels[batch.domain == d] for d in range(len(batch.batches))}")):
+        wl.hierarchy(observation, flat)
+    got = wl.hierarchy(observation, {d: flat[np.asarray(observation.domain) == d]
+                                     for d in range(len(observation.batches))})
+    assert_same_hierarchy(wl.hierarchy(host, flat), got[0])
+
+
+# ------------------------------------------------------------------------------------------------ waits and threads
 
 
 def test_the_waits_of_a_hierarchy(kinds, place):

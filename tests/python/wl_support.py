@@ -59,12 +59,17 @@ NOT_IN_JAX = {
 SIMPLE_ON_DEVICES = Except("The encoder does not make the Simple graph with numeric functions or of a horizon on a "
                            "device.", "the device does not encode Simple")
 
+DEVICE_BATCH = Except("Of a `DeviceFlatBatch`: what an encoder gives for CUDA tensors, and on the CPU what "
+                      "`DeviceFlatBatch.from_arrays` and `from_call` make of the results of the ops `mymyr::encode_flat` "
+                      "and `mymyr::encode_flat_v2`. The `FlatBatch` of an encoder call on the CPU is no tensor code.",
+                      "mymyr: wl: the batch is a FlatBatch, which torch.compile cannot trace")
+
 # where a call runs: the eager calls, then those that are part of something compiled
 PLACES = ("NumPy", "torch, CPU", "torch, CUDA", "JAX, CPU", "JAX, CUDA")
 COMPILED = ("CUDA graph capture", "`torch.compile`", "`jax.jit`, `lax.scan`, `jax.vmap`")
 CALLS = {
-    "`refine`, `k` 1, 2 and 3 in both variants, over multisets and sets": {},
-    "`stable`, the same": {},
+    "`refine`, `k` 1, 2 and 3 in both variants, over multisets and sets": {"`torch.compile`": DEVICE_BATCH},
+    "`stable`, the same": {"`torch.compile`": DEVICE_BATCH},
     "`hierarchy`, the same": dict.fromkeys(COMPILED, ON_THE_HOST),
     "`conflicts`": dict.fromkeys(COMPILED, ON_THE_HOST),
 }

@@ -38,6 +38,11 @@ def calls_of(batch: Any, pool: Any) -> Any:
     """The module with the calls on the arrays of a framework (_wl_torch, _wl_jax) for a batch of them, else None."""
     framework = _framework(batch)
     if framework is None:
+        torch = sys.modules.get("torch")
+        if torch is not None and torch.compiler.is_compiling() and isinstance(batch, _encoding.FlatBatch):
+            raise _bad("the batch is a FlatBatch, which torch.compile cannot trace: in a compiled function on the CPU "
+                       "encode with the op mymyr::encode_flat or mymyr::encode_flat_v2, whose results "
+                       "DeviceFlatBatch.from_arrays or from_call makes a batch")
         return None
     if pool is not None:
         raise _bad("pool= computes the colours of batches in host memory, and the batch is one of "

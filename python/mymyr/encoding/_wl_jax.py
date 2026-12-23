@@ -26,11 +26,16 @@ __all__ = ["colors", "read", "refine", "require_one", "stable"]
 _handle = _wl_call.Handles(lambda rule: _core.register_rule(rule.native))
 
 
+def _stacked(batch: Any) -> bool:
+    """Whether ``lax.scan`` or ``jax.vmap`` stacked batches into it."""
+    return batch._arrays["num_objects"].ndim != 1
+
+
 def require_one(batch: Any) -> None:
-    """Refuses the batches that ``lax.scan`` or ``jax.vmap`` stacked into one."""
-    if batch._arrays["num_objects"].ndim != 1:
-        raise ValueError("mymyr: wl: the batch is one that lax.scan or jax.vmap stacked: call refine or stable for "
-                         "each batch of it, with jax.vmap(lambda batch: ...)")
+    """Refuses stacked batches for a hierarchy."""
+    if _stacked(batch):
+        raise ValueError("mymyr: wl: the batch is one that lax.scan or jax.vmap stacked: give hierarchy a list of its "
+                         "batches, [jax.tree_util.tree_map(lambda array: array[i], batch) for i in range(...)]")
 
 
 def _results(call: Call, extents: tuple) -> tuple:
@@ -46,7 +51,9 @@ def _run(rule: Rule, call: Call, batch: Any, entities: bool, tuples: bool, threa
     """The results of the call, with the colours of the ``entities`` and of the ``tuples`` if they are asked for.
     ``graphs``: uint8 [G], the graphs whose stable colours are."""
     _ffi.register()
-    require_one(batch)
+    if _stacked(batch):
+        raise ValueError("mymyr: wl: the batch is one that lax.scan or jax.vmap stacked: call refine or stable for "
+                         "each batch of it, with jax.vmap(lambda batch: ...)")
     layout = rule.layout
     if layout.index == "int64" and not jax.config.read("jax_enable_x64"):
         raise ValueError("mymyr: wl: the batch has index_dtype='int64', which needs 64-bit JAX arrays: enable "
@@ -95,20 +102,20 @@ def _call(batch: Any, is_stable: bool, k: Any, variant: Any, ignore: Iterable[st
                             threads)
 
 
-def refine(batch: Any, rounds: Any, k: Any, variant: Any, ignore: Iterable[str], neighbors: Any, tuples: Any,
+def refine(batch: Any, rounds: Any, k: Any, variant: Any, ignore: Iterable[str], neighbors: Any, tuples: bool,
            max_entities: Any, threads: Any) -> tuple:
     """``mymyr.encoding.wl.refine`` of a ``JaxFlatBatch``: graph, entity, tuple or None, and status."""
     rule, call = _call(batch, False, k, variant, ignore, neighbors, rounds, None, max_entities, threads)
-    graph, entity, tuple_, status = _run(rule, call, batch, True, bool(tuples), threads)
+    graph, entity, tuple_, status = _run(rule, call, batch, True, tuples, threads)
     _refuse_large(batch, status, call)
     return graph, entity, tuple_ if tuples else None, status[0, 0]
 
 
-def stable(batch: Any, k: Any, variant: Any, ignore: Iterable[str], neighbors: Any, tuples: Any, max_rounds: Any,
+def stable(batch: Any, k: Any, variant: Any, ignore: Iterable[str], neighbors: Any, tuples: bool, max_rounds: Any,
            max_entities: Any, threads: Any) -> tuple:
     """``mymyr.encoding.wl.stable`` of a ``JaxFlatBatch``: graph, entity, tuple or None, round and status."""
     rule, call = _call(batch, True, k, variant, ignore, neighbors, 0, max_rounds, max_entities, threads)
-    graph, entity, tuple_, round_, _, status = _run(rule, call, batch, True, bool(tuples), threads)
+    graph, entity, tuple_, round_, _, status = _run(rule, call, batch, True, tuples, threads)
     _refuse_large(batch, status, call)
     return graph, entity, tuple_ if tuples else None, round_, status[0, 0]
 

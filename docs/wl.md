@@ -309,12 +309,15 @@ Where the calls run, with every option and the same results:
 
 | Call | NumPy | torch, CPU | torch, CUDA | JAX, CPU | JAX, CUDA | CUDA graph capture | `torch.compile` | `jax.jit`, `lax.scan`, `jax.vmap` |
 |---|---|---|---|---|---|---|---|---|
-| `refine`, `k` 1, 2 and 3 in both variants, over multisets and sets | yes | yes | yes | yes | yes | yes | yes | yes |
-| `stable`, the same | yes | yes | yes | yes | yes | yes | yes | yes |
-| `hierarchy`, the same | yes | yes | yes | yes | yes | no (a) | no (a) | no (a) |
-| `conflicts` | yes | yes | yes | yes | yes | no (a) | no (a) | no (a) |
+| `refine`, `k` 1, 2 and 3 in both variants, over multisets and sets | yes | yes | yes | yes | yes | yes | yes (a) | yes |
+| `stable`, the same | yes | yes | yes | yes | yes | yes | yes (a) | yes |
+| `hierarchy`, the same | yes | yes | yes | yes | yes | no (b) | no (b) | no (b) |
+| `conflicts` | yes | yes | yes | yes | yes | no (b) | no (b) | no (b) |
 
-- (a) How many steps, classes or pairs there are depends on the colours, and the result is on the host. Take `refine` or
+- (a) Of a `DeviceFlatBatch`: what an encoder gives for CUDA tensors, and on the CPU what `DeviceFlatBatch.from_arrays`
+  and `from_call` make of the results of the ops `mymyr::encode_flat` and `mymyr::encode_flat_v2`. The `FlatBatch` of an
+  encoder call on the CPU is no tensor code.
+- (b) How many steps, classes or pairs there are depends on the colours, and the result is on the host. Take `refine` or
   `stable` there, and make this call on their colours or on the batch outside.
 
 And the batches that they take. Whatever an encoder makes has colours, so a "no" here is one of the encoder in JAX.
@@ -372,8 +375,10 @@ The colours of the entities take their extent from the entity arrays. A batch wi
 its `entity_offsets`.
 
 **Capture and compile.** `refine` and `stable` can be part of a CUDA graph capture and of a function under
-`torch.compile(fullgraph=True)`; the options are constants of the compiled function. Make the first call of a schema
-and its options before a capture. A replay colours what the captured batch holds then:
+`torch.compile(fullgraph=True)`. The options are constants of the compiled function: torch compiles it anew for another
+value of an option that is an argument of it. In a compiled function they take a `DeviceFlatBatch`, and raise an error
+that says so for a `FlatBatch`. Make the first call of a schema and its options before a capture. A replay colours what
+the captured batch holds then:
 
 ```python skip-if-no-cuda needs-torch
 rows = tensors[:64].cuda()

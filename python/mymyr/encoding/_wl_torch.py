@@ -6,6 +6,7 @@ A call enqueues a fixed sequence of kernels on torch's current stream. It reads 
 device and sizes its results and its scratch by the shapes, so that it waits for nothing and can be captured in a CUDA
 graph and traced by torch.compile. The first call of a rule on a device uploads the rule, a few KB."""
 
+import operator
 from collections.abc import Iterable
 from typing import Any, Optional
 
@@ -39,6 +40,12 @@ def _checked(layout: Any, stable: bool, k: Any, variant: Any, ignore: Any, neigh
 # What torch.compiler.assume_constant_result sets, which would import the compiler: a trace calls the function with the
 # schema and the options that it was given, and keeps the result.
 _checked._dynamo_marked_constant = True  # type: ignore[attr-defined]
+
+
+def _int(value: Any) -> Any:
+    """An int option as the constant that `_checked` takes. A trace of torch.compile has an int argument of the compiled
+    function unread, and reads it here: another value of it is then compiled anew."""
+    return operator.index(value) if type(value) is int else value
 
 
 # ------------------------------------------------------------------------------------------------ ops
@@ -176,26 +183,26 @@ def _refuse_large(batch: DeviceFlatBatch, status: Tensor, call: Call, entities: 
 
 
 def refine(batch: DeviceFlatBatch, rounds: Any, k: Any, variant: Any, ignore: Iterable[str], neighbors: Any,
-           tuples: Any, max_entities: Any, threads: Any) -> tuple:
+           tuples: bool, max_entities: Any, threads: Any) -> tuple:
     """``mymyr.encoding.wl.refine`` of a batch of tensors: graph, entity, tuple or None, and status."""
-    rule, names, call = _checked(batch._layout, False, k, variant, ignore, neighbors, rounds, None, max_entities,
-                                 threads)
+    rule, names, call = _checked(batch._layout, False, _int(k), variant, ignore, neighbors, _int(rounds), None,
+                                 _int(max_entities), _int(threads))
     entities = entities_of(batch, batch._layout)
     graph, entity, tuple_, status = wl_refine(rule, _arrays(batch, names), call.rounds, call.k, call.oblivious,
-                                              call.max_entities, entities, True, bool(tuples), threads)
+                                              call.max_entities, entities, True, tuples, threads)
     _refuse_large(batch, status, call, entities)
     return graph, entity, tuple_ if tuples else None, status[0]
 
 
-def stable(batch: DeviceFlatBatch, k: Any, variant: Any, ignore: Iterable[str], neighbors: Any, tuples: Any,
+def stable(batch: DeviceFlatBatch, k: Any, variant: Any, ignore: Iterable[str], neighbors: Any, tuples: bool,
            max_rounds: Any, max_entities: Any, threads: Any) -> tuple:
     """``mymyr.encoding.wl.stable`` of a batch of tensors: graph, entity, tuple or None, round and status."""
-    rule, names, call = _checked(batch._layout, True, k, variant, ignore, neighbors, 0, max_rounds, max_entities,
-                                 threads)
+    rule, names, call = _checked(batch._layout, True, _int(k), variant, ignore, neighbors, 0, _int(max_rounds),
+                                 _int(max_entities), _int(threads))
     entities = entities_of(batch, batch._layout)
     graph, entity, tuple_, round_, _, status = wl_stable(rule, _arrays(batch, names), call.k, call.oblivious,
-                                                         call.rounds, call.max_entities, entities, True,
-                                                         bool(tuples), threads)
+                                                         call.rounds, call.max_entities, entities, True, tuples,
+                                                         threads)
     _refuse_large(batch, status, call, entities)
     return graph, entity, tuple_ if tuples else None, round_, status[0]
 

@@ -198,6 +198,29 @@ def test_an_entity_capacity_below_the_entities_gives_no_colors(spare, kinds, dev
     assert_host_colors(encoder, batch, tensors, lambda b: wl.stable(b, 2))
 
 
+def test_threads_reach_the_calls_in_host_memory(arena, monkeypatch):
+    encoder, batch = arena.encoder(ARITIES), arena.encode([SETTLED], ARITIES)
+    tensors = tensors_of(encoder, batch, torch.device("cpu"))
+    given, lookup = [], _wl_torch.lookup
+
+    class Recorded:
+        """A rule whose native run notes its threads."""
+
+        def __init__(self, rule):
+            self.arrays, self.at, self.extents = rule.arrays, rule.at, rule.extents
+            self.native, self.real = self, rule.native
+
+        def run(self, *arguments):
+            given.append(arguments[-1])
+            return self.real.run(*arguments)
+
+    monkeypatch.setattr(_wl_torch, "lookup", lambda handle: Recorded(lookup(handle)))
+    wl.refine(tensors, 1, threads=3)
+    wl.stable(tensors, 2, threads=5)
+    wl.hierarchy(tensors, threads=2)
+    assert given[:2] == [3, 5] and len(given) > 2 and set(given[2:]) == {2}
+
+
 def test_the_encoder_on_a_device_and_its_capacities(cuda):
     """What encode() gives for rows in device memory, exact and with capacities it fits and does not."""
     task = text_task(BLOCKS)
@@ -615,6 +638,28 @@ def test_compiled_calls(arena, device, compiler, stable):
     whole = with_room(encoder, arena.encode([(3, False, [("h", (0, 1)), ("f", (1, 2))])], other), device, 200)
     assert all(torch.equal(a, b) for a, b in zip(compiled(whole), colors(whole), strict=True))
     assert counter.frame_count > 1
+
+
+@pytest.mark.needs_gil
+@pytest.mark.torch_compile
+def test_int_options_that_are_arguments_of_a_compiled_function(arena, compiler):
+    """Another value of one is compiled anew, and one that was there is not."""
+    from torch._dynamo.testing import CompileCounterWithBackend
+
+    encoder, rng = arena.encoder(ARITIES), random.Random(12)
+    batch = tensors_of(encoder, arena.encode([random_graph(rng, 6) for _ in range(9)], ARITIES), torch.device("cpu"),
+                       spare=2)
+    for call, values in ((lambda b, x: wl.refine(b, x, 2), (1, 2, 0, 1, 2)),
+                         (lambda b, x: wl.refine(b, 1, x), (1, 2, 3, 1)),
+                         (lambda b, x: wl.stable(b, x, threads=x), (1, 2, 3, 2)),
+                         (lambda b, x: wl.stable(b, 2, max_rounds=x), (1, 2, None, 2, 1)),
+                         (lambda b, x: wl.stable(b, 2, max_entities=x), (4, 6, None, 4))):
+        counter = CompileCounterWithBackend("eager")
+        compiled = torch.compile(call, fullgraph=True, backend=counter)
+        for value in values:
+            got, want = compiled(batch, value), call(batch, value)
+            assert all(torch.equal(a, b) for a, b in zip(got, want, strict=True))
+        assert counter.frame_count == len(set(values))
 
 
 @pytest.mark.needs_gil

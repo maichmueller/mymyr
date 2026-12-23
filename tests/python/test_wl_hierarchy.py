@@ -454,7 +454,8 @@ def test_a_suite_has_a_hierarchy_by_domain(suite):  # noqa: F811
             alone = wl.hierarchy(batch[d], labels[d])
             assert got[d].steps == alone.steps
             np.testing.assert_array_equal(got[d].classes(), alone.classes())
-    with pytest.raises(TypeError, match="^mymyr: wl: the labels of a suite's batches are a dict.* not nd.*batch.rows"):
+    with pytest.raises(TypeError, match="^mymyr: wl: the labels of a suite's batches are a dict.* not nd.*"
+                                         r"\{d: labels\[batch.domain == d\] for d in batch\}$"):
         wl.hierarchy(batch, np.arange(len(ids)))
     with pytest.raises(ValueError, match=r"^mymyr: wl: the labels are of the domains \[0\], the batches of \[0, 1\]"):
         wl.hierarchy(batch, {0: labels[0]})

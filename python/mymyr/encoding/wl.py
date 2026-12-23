@@ -143,6 +143,19 @@ def _names(ignore: Any) -> Any:
     return tuple(ignore) if isinstance(ignore, Iterable) and not isinstance(ignore, (str, bytes)) else ignore
 
 
+def _present(**options: Any) -> None:
+    """Refuses None for the options of a call that do not take it. What else they are is checked where the batch is."""
+    for name, value in options.items():
+        if value is None:
+            raise _bad_type(f"{name} must not be None")
+
+
+def _flag(value: Any, name: str) -> bool:
+    if not isinstance(value, (bool, np.bool_)):
+        raise _bad_type(f"{name} must be a bool, not {type(value).__name__}")
+    return bool(value)
+
+
 # ------------------------------------------------------------------------------------------------ colours
 
 
@@ -185,7 +198,8 @@ def refine(batch: Any, rounds: int, k: int = 1, *, variant: Variant = "folklore"
     a batch without capacities that may hold a graph above ``max_entities``, to raise for it (not in a capture or a
     compiled function, where ``status`` says it).
     """
-    parts, ignore = _domains(batch), _names(ignore)
+    _present(rounds=rounds, k=k, variant=variant, ignore=ignore, neighbors=neighbors, threads=threads)
+    parts, ignore, tuples = _domains(batch), _names(ignore), _flag(tuples, "tuples")
     if parts is not None:
         return {domain: refine(part, rounds, k, variant=variant, ignore=ignore, neighbors=neighbors, tuples=tuples,
                                max_entities=max_entities, threads=threads, pool=pool) for domain, part in parts.items()}
@@ -212,7 +226,8 @@ def stable(batch: Any, k: int = 1, *, variant: Variant = "folklore", ignore: Ite
     + 1`` of them; a graph that needs more in one of them has the colours 0 and the round -1, and the ``status`` its bit
     8. The other arguments are those of ``refine``, and so is where the call runs and when it waits for a device.
     """
-    parts, ignore = _domains(batch), _names(ignore)
+    _present(k=k, variant=variant, ignore=ignore, neighbors=neighbors, threads=threads)
+    parts, ignore, tuples = _domains(batch), _names(ignore), _flag(tuples, "tuples")
     if parts is not None:
         return {domain: stable(part, k, variant=variant, ignore=ignore, neighbors=neighbors, tuples=tuples,
                                max_rounds=max_rounds, max_entities=max_entities, threads=threads, pool=pool)
@@ -296,6 +311,9 @@ def conflicts(colors: Any, labels: Any) -> np.ndarray:
     are copied to the host, so that the call cannot be part of a CUDA graph capture or a compiled function
     (``ValueError``)."""
     refuse_traced("conflicts", colors, labels)
+    for given, name in ((colors, "colours"), (labels, "labels")):
+        if isinstance(given, Mapping):
+            raise _bad_type(f"conflicts takes the {name} of one domain, not a dict by domain: call it for each of them")
     ids, values = _colors(colors), _labels(labels)
     if len(ids) != len(values):
         raise _bad(f"{len(ids)} colours and {len(values)} labels")
@@ -700,6 +718,7 @@ def hierarchy(batches: Any, labels: Any = None, *, k: int | None = None, variant
     ``ValueError``.
     """
     refuse_traced("hierarchy")
+    _present(variant=variant, ignore=ignore, neighbors=neighbors, threads=threads)
     k = _level(k)
     options = {"k": k, "variant": _variant(variant), "ignore": _names(ignore), "neighbors": neighbors,
                "max_entities": _max_entities(max_entities, k), "threads": threads, "pool": pool}
@@ -713,8 +732,9 @@ def hierarchy(batches: Any, labels: Any = None, *, k: int | None = None, variant
         begun = None if first is None else itertools.chain([first], begun)
         return _hierarchy(_Batches(batches, of, pool, begun), labels, **options)
     if labels is not None and not isinstance(labels, Mapping):
+        each = "batch" if isinstance(batches if first is None else first, SuiteBatch) else "range(len(batch.batches))"
         raise _bad_type(f"the labels of a suite's batches are a dict by domain, not {type(labels).__name__}: with a "
-                        "label per row of the batch, {d: labels[batch.rows[d]] for d in batch}")
+                        f"label per row of the batch, {{d: labels[batch.domain == d] for d in {each}}}")
     if labels is not None and set(labels) != set(domains):
         raise _bad(f"the labels are of the domains {sorted(labels)}, the batches of {sorted(domains)}")
     return {domain: _hierarchy(_Batches(part, of, pool), None if labels is None else labels[domain], **options)
