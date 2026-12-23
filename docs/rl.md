@@ -403,15 +403,12 @@ walls = Path("tests/data/pddl/linking")
 problems = rl.TaskTable.from_pddl(walls / "domain.pddl", [walls / f"p0{i}.pddl" for i in (1, 2, 3)])
 pool = rl.CpuEnvPool(problems, num_envs=32, seed=0, max_steps=[6, 8, 10], step_reward=-1)
 pool.reset()
-episodes = np.zeros((len(problems), len(rl.Outcome)), np.int64)
 longest = np.zeros(len(problems), np.int32)
 for _ in range(100):
     step = pool.step()
     ended = step.outcome != rl.Outcome.ONGOING
-    np.add.at(episodes, (step.final_task_ids[ended], step.outcome[ended]), 1)
     np.maximum.at(longest, step.final_task_ids[ended], step.final_steps[ended])
-print(episodes[:, rl.Outcome.GOAL] / episodes.sum(1))  # the success rate per instance
-assert (longest <= pool.max_steps).all() and episodes[:, rl.Outcome.ONGOING].sum() == 0
+assert (longest <= pool.max_steps).all()
 ```
 
 The Gymnasium environments have `episode_return` beside `steps` in their infos, and `final_info` holds the `task_id`,
@@ -463,6 +460,41 @@ On a CUDA device `costs=True` keeps an environment on the path that it takes wit
 and of label steps are functions of the instance and the action, which the step evaluates on the device, so it waits
 for nothing and can be captured. Costs that depend on the state come from conditional effects and numeric fluents, whose
 tasks take the general path; the host evaluates them there.
+
+### Statistics per instance
+
+`EpisodeStats(num_instances)` sums up the finished episodes of every instance by their outcome: how many they were, and
+their steps, returns and costs. `mymyr.rl.EpisodeStats` keeps NumPy arrays, `mymyr.rl.torch.EpisodeStats` tensors on
+the `device` of the environments, and `mymyr.rl.jax.EpisodeStats` is a pytree whose `update` returns the new statistics,
+for the carry of a `lax.scan`.
+
+```python
+stats = rl.EpisodeStats(pool.num_instances)
+for _ in range(200):
+    stats.update(pool.step())
+episodes, steps, returns, costs = stats.totals()  # each [num_instances, 3]: goal, dead end, step limit
+solved = episodes[:, rl.Outcome.GOAL - 1]
+print(solved / episodes.sum(1))                   # the success rate per instance
+print(returns.sum(1) / episodes.sum(1))           # the mean return per instance
+assert (steps[:, rl.Outcome.STEP_LIMIT - 1] == episodes[:, rl.Outcome.STEP_LIMIT - 1] * pool.max_steps).all()
+```
+
+`update` takes the result of a step (`PoolBatch`, `StepResult`, JAX's `info`), all steps of a rollout at once
+(`Rollout`, eager or replayed, or the stacked `info` of a `scan`), or a mapping of the columns `outcome`,
+`final_task_ids`, `final_steps`, `final_return` and `final_cost` (which may be missing). In the TensorDicts of
+`PlanningEnv` and of TorchRL's collectors these are `outcome`, `task_id`, `steps`, `episode_return` and `episode_cost`
+of `td["next"]`: `stats.update({"outcome": td["next", "outcome"], "final_task_ids": td["next", "task_id"], ...})`.
+
+- `table` holds the sums in int64, `[num_instances, 3, 4]`: instance, outcome (`Outcome - 1`), and the episodes, steps,
+  return and cost. Returns and costs count in units of 2^-20, each rounded to the nearest, at most 2^31 in magnitude and
+  NaN as 0. Integer sums do not depend on the order, so every backend and every way to update give the same table.
+  (JAX has it as pairs of uint32, low word first, because it has no int64 by default; `totals()` then gives int32,
+  at most 2^31 - 1, and float32.)
+- Tables of several processes add up, `torch.distributed.all_reduce(stats.table)` included. The statistics of the last
+  iterations are the difference to a copy that was made before them: `stats.table - before`.
+- On a CUDA device nothing waits, and an update may be part of a captured graph or of a compiled function. An episode of
+  an instance outside the table (an `EpisodeStats` with the wrong number of instances) raises ValueError in NumPy and
+  in eager calls of torch on the CPU. Elsewhere it is not counted and sets bit 0 of `status`, until `reset()`.
 
 ## Revisit avoidance
 
@@ -896,26 +928,24 @@ finite, not negative and not all zero: other weights raise ValueError on the hos
   `jit`, `vmap` and `scan`, too, and `reset`, `reset_where` and `step` take it as `instance_thresholds=` in the place
   of the constructor's `sampler`. `InstanceSampler(num_instances, weights).thresholds` is the same table.
 
-A curriculum that prefers the instances with the most failures, from counts on the environments' device:
+A curriculum that prefers the instances with the most failures, from [statistics](#statistics-per-instance) on the
+environments' device:
 
 ```python needs-torch
 import torch
 
 from mymyr import rl
-from mymyr.rl.torch import BatchedEnv
+from mymyr.rl.torch import BatchedEnv, EpisodeStats
 
 data = "tests/data/pddl/linking"
 problems = rl.TaskTable.from_pddl(f"{data}/domain.pddl", [f"{data}/p0{i}.pddl" for i in (1, 2, 3)])
 env = BatchedEnv(problems, 64, seed=0, max_steps=8)  # device="cuda" runs the same code without waiting
-episodes, solved = torch.zeros(2, len(problems), device=env.device)
-for step in range(40):
-    result = env.step()
-    ran = result.final_task_ids.long()  # the episode's instance (``env.task_ids``: after the step's autoresets)
-    episodes.index_add_(0, ran, (result.outcome != rl.Outcome.ONGOING).float())
-    solved.index_add_(0, ran, (result.outcome == rl.Outcome.GOAL).float())
-    if step % 8 == 7:
-        failed = (episodes - solved + 1) / (episodes + 2)
-        env.set_instance_weights(0.1 + failed)  # every instance keeps a share
+stats = EpisodeStats(env.num_instances, device=env.device)
+for _ in range(5):
+    stats.update(env.rollout(8))
+    episodes = stats.totals().episodes.float()  # by instance and outcome: goal, dead end, step limit
+    failed = (episodes[:, 1:].sum(1) + 1) / (episodes.sum(1) + 2)
+    env.set_instance_weights(0.1 + failed)  # every instance keeps a share
 shares = env.sampler.thresholds.to(torch.int64) & 0xFFFFFFFF
 assert shares[-1] == 2**32 - 1 and bool((shares[1:] > shares[:-1]).all())
 ```
@@ -1308,13 +1338,13 @@ assert torch.equal(rollout.reward.cpu(), torch.stack([s.reward for s in cpu_step
 assert torch.equal(env.states.cpu(), cpu.states) and torch.equal(env.visited.cpu(), cpu.visited)
 ```
 
-On the fast path `step`, `rollout`, `reset`, `refresh`, `clear_visited`, `random_actions`, `is_goal` and the
-observations with `obs_capacities` enqueue their work and return without waiting for the device. `check_errors`,
-observations without capacities, and `step`, `rollout`, `refresh` and `is_goal` of the general path wait. So does a call
-that is given host values (`task_ids`, masks, actions or goals as lists, NumPy arrays or CPU tensors), because torch
-waits when it copies them, and `capture`, because a CUDA graph capture begins with an idle device; its replays do not
-wait. `mymyr.cuda.sync_debug_mode("error")` raises in place of a wait and names the call; a refused step or rollout has
-not moved the environments ([Host waits](cuda.md#host-waits)).
+On the fast path `step`, `rollout`, `reset`, `refresh`, `clear_visited`, `random_actions`, `is_goal`, the updates of
+`EpisodeStats` and the observations with `obs_capacities` enqueue their work and return without waiting for the device.
+`check_errors`, observations without capacities, and `step`, `rollout`, `refresh` and `is_goal` of the general path
+wait. So does a call that is given host values (`task_ids`, masks, actions or goals as lists, NumPy arrays or CPU
+tensors), because torch waits when it copies them, and `capture`, because a CUDA graph capture begins with an idle
+device; its replays do not wait. `mymyr.cuda.sync_debug_mode("error")` raises in place of a wait and names the call; a
+refused step or rollout has not moved the environments ([Host waits](cuda.md#host-waits)).
 
 ### Action masks and label steps on the device
 

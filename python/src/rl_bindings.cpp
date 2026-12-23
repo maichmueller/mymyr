@@ -2675,6 +2675,8 @@ void bind_rl(nb::module_& parent)
             "(PoolBatch.cost, final_cost and episode_cost), as those of a torch BatchedEnv with costs=True.")
         .def_prop_ro("table", [](const PyCpuPool& p) { return SuiteArg(p.ref().obj); },
                      "The TaskTable or TaskSuite the environments run on.")
+        .def_prop_ro("num_instances", [](const PyCpuPool& p) { return p.ref().suite->size(); },
+                     "The number of instances an episode can start in (task ids 0 .. num_instances - 1).")
         .def_prop_ro("visited_capacity", [](const PyCpuPool& p) { return p.pool().visited_capacity(); },
                      "Slots per visited table, or zero with tracking disabled.")
         .def_prop_ro("visited_status", [opt](const PyCpuPool& p) {

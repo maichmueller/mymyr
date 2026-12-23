@@ -18,6 +18,8 @@
 
       state, rewards = jax.lax.scan(body, state, None, length=200)
 
+- :class:`EpisodeStats`: the sums of the finished episodes per instance, a pytree that ``info`` updates in the carry
+  of a ``scan``.
 - mctx (:func:`mctx_recurrent_fn`, :func:`mctx_root`): batched MCTS over successor slots (action = successor index
   in canonical order, invalid slots masked) with a user value function.
 - flashbax (:func:`transition_item`, :func:`transition_spec`): the pytree of one transition (state words, labels,
@@ -35,6 +37,7 @@ Numeric tasks use the general device environment path.
 
 from .._actions import ActionRows
 from ._env import Env, EnvState, Observation, SuiteObservation, as_words, key_seed
+from ._episodes import EpisodeStats
 from ._expand import FlatExpansion, PaddedExpansion, expand, expand_flat, expand_unsupported
 from ._ffi import register, registered
 from ._inputs import InputState, RingState
@@ -47,6 +50,7 @@ __all__ = [
     "ActionRows",
     "Env",
     "EnvState",
+    "EpisodeStats",
     "FlatExpansion",
     "HerBatch",
     "InputState",

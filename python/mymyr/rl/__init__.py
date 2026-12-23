@@ -123,6 +123,8 @@ RL helpers: :func:`prefix_masks` / :func:`schema_masks` (factored action masks f
 relabels with atom-set goals, counter-based RNG), in the inputs' framework: NumPy and torch (CPU and CUDA) run the
 native helpers, JAX arrays the jnp versions of :mod:`mymyr.rl.jax`. :func:`lifted_goal_templates` makes the goals of
 lifted hindsight relabelling: per instance a few lifted conjunctions of its goal literals (:class:`GoalTemplates`).
+:class:`EpisodeStats` sums up the finished episodes of every instance from the episode records of the environments'
+steps, in NumPy here, on a device in :mod:`mymyr.rl.torch` and as a pytree in :mod:`mymyr.rl.jax`.
 
 Policy helpers over the ragged action sets of a batch (one flat array of scores with CSR offsets, as expansions and
 encodings give them), for NumPy arrays, torch tensors on any device and JAX arrays: :func:`segment_max`,
@@ -182,7 +184,7 @@ from mymyr.rl._inputs import (
     bytes_per_env,
 )
 from mymyr.rl._actions import ActionRows
-from mymyr.rl._episodes import Outcome
+from mymyr.rl._episodes import EpisodeStats, EpisodeTotals, Outcome
 from mymyr.rl._ops import HerBatch, her_relabel, novelty_update, prefix_masks, schema_masks, visited_mask
 from mymyr.rl._ops import host_array as _host_array
 from mymyr.rl._ops import require_memory as _require_memory
@@ -214,6 +216,8 @@ __all__ = [
     "Trace",
     "TransitionRecorder",
     "bytes_per_env",
+    "EpisodeStats",
+    "EpisodeTotals",
     "Expansion",
     "GoalTemplates",
     "DeviceGoalTemplates",
