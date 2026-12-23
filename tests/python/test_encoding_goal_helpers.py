@@ -348,6 +348,44 @@ def test_a_goal_that_one_policy_chooses_is_the_goal_of_another(rows_of):  # noqa
         assert [group for _, group in graph.targets] == ["goal_unsatisfied"]
 
 
+@pytest.mark.parametrize("framework", ["torch", "jax"])
+def test_a_chosen_goal_is_the_goal_of_an_environment(rows_of, framework):  # noqa: F811
+    """The masks of chosen goals reset environments with goals of their own, which their graphs then hold: three open
+    goals, and a literal that already holds, whose environment is at its goal."""
+    module = pytest.importorskip(f"mymyr.rl.{framework}")
+    table = rows_of("gripper__prob05").table
+    encoder = encoding.FlatRelationEncoder(table, targets=("goal",))
+    held = int(encoding.literal_keys(encoder, *arrays_of(table.tasks[0], ["(at o2 o0)"]))[0])
+    sizes = encoder.capacity_bounds(table, 4)
+
+    def goals_for(batch, put):
+        keys = encoding.goal_of_target(batch, put([0, 2, 5, -1]))  # -1: no target
+        return encoding.goal_masks_of(table, keys + put([0, 0, 0, held + 1]))
+
+    if framework == "torch":
+        from torch import tensor as put
+
+        env = module.BatchedEnv(table, 4, device="cpu", goals=True, observation=encoder, obs_capacities=sizes)
+        goals = goals_for(env.observation().encoding, put)
+        env.reset(goal_pos=goals.pos, goal_neg=goals.neg)
+        graph, at_goal = env.observation().encoding, env.at_goal
+    else:
+        import jax
+        from jax.numpy import asarray as put
+
+        env = module.Env(table, device=jax.devices("cpu")[0], goals=True, observation=encoder, obs_capacities=sizes)
+        ids = np.zeros(4, np.int32)
+        _, seen = env.reset(0, ids)
+        goals = goals_for(seen.encoding, put)
+        _, seen = env.reset(0, ids, goal_pos=goals.pos, goal_neg=goals.neg)
+        graph, at_goal = seen.encoding, seen.at_goal
+    assert np.diff(np.asarray(graph.target_offsets)).tolist() == [1, 1, 1, 1]
+    texts = encoding.literal_text(encoder, encoding.goal_of_target(graph, put([0, 0, 0, 0])))
+    assert len(set(texts)) == 4 and all(text.startswith("(at o") for text in texts)
+    assert np.asarray(at_goal).astype(bool).tolist() == [False, False, False, True]
+    assert np.asarray(encoding.target_mask(graph, "goal_satisfied"))[:4].tolist() == [False, False, False, True]
+
+
 def test_keys_without_a_goal_and_levels_give_the_same_masks(rows_of):  # noqa: F811
     rows = rows_of("philosophers__p03-phil4")  # with derived goals
     source, task = rows.table, rows.table.tasks[0]

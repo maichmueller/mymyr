@@ -624,7 +624,7 @@ functions go from a choice to its literal and back:
 |---|---|---|
 | `target_mask(batch, *names)` | bool `[targets]` | the target slots of the kinds `names`: any name of `targets`, `"goal"` standing for every goal in whichever groups the batch has them; also `"state"` for a horizon and the target groups of a [relation definition](#relation-definitions) |
 | `goal_of_target(batch, slots)` | int64 `[G]` or `[G, K]` | the key of the goal or subgoal at slot `slots[g]`, counted within graph `g` as for [`action_of_target`](#targets-actions-and-rows); -1 for a slot of -1, past the graph's targets or of another kind |
-| `goal_masks_of(source, keys, task_ids=None)` | `GoalMasks` of `[N]` rows | the literal of each key as the whole goal of its row, for `encode(goals=)`; an empty goal for a key of -1 |
+| `goal_masks_of(source, keys, task_ids=None)` | `GoalMasks` of `[N]` rows | the literal of each key as the whole goal of its row, for `encode(goals=)`, or for the `reset(goal_pos=goals.pos, goal_neg=goals.neg)` of environments with `goals=True`; an empty goal for a key of -1 |
 | `literal_keys(source, predicates, objects, positive=True, level=0, task_ids=None)` | int32 `[N]` | the keys of literals given as arrays, as `literal_slots` takes them; -1 for a literal without a slot |
 | `literal_text(source, keys, task=0)` | list of `str` | the literals as `Task.literal` reads them, for keys of instance `task` |
 
