@@ -186,7 +186,8 @@ def test_the_encoder_on_a_device_and_its_capacities(cuda):
                                                                         "include_actions": False}):
         encoder = encoding.FlatRelationEncoder(task, **options)
         host = encoder.encode(states)
-        room = {"entities": int(host.entity_offsets[-1]) + 11, "args": len(host.relation_args) + 13}
+        room = {"graphs": len(states), "entities": int(host.entity_offsets[-1]) + 11,
+                "args": len(host.relation_args) + 13}
         for batch in (encoder.encode(given), encoder.encode(given, capacities=room)):
             for how in every_way((1, 2)):
                 for call in calls_of(how):
@@ -326,9 +327,10 @@ def test_which_calls_wait_for_the_device(arena, cuda):
             before = sync_count()
             call(exact)
             assert sync_count() == before + 1
-    first = arena.encoder({**ARITIES, "q": 2})
+    arities = {**ARITIES, "q": 2}
+    first = tensors_of(arena.encoder(arities), arena.encode([SETTLED], arities), cuda, spare=1)
     with no_host_waits(first=True):
-        wl.stable(tensors_of(first, arena.encode([SETTLED], {**ARITIES, "q": 2}), cuda, spare=1), 2)
+        wl.stable(first, 2)
 
 
 @pytest.mark.parametrize("how", every_way(), ids=way_id)
@@ -382,9 +384,10 @@ def test_the_first_call_of_a_rule_is_not_captured(arena, cuda):
     arities = {**ARITIES, "only_here": 2}
     encoder = arena.encoder(arities)
     tensors = tensors_of(encoder, arena.encode([SETTLED], arities), cuda, spare=1)
-    with pytest.raises(ValueError, match="mymyr: encoding.wl: the first call on a device uploads the names of "
-                                         "the relations: make one before the CUDA graph capture"):
-        with cuda_graph(torch.cuda.CUDAGraph()):
+    with cuda_graph(torch.cuda.CUDAGraph()):
+        tensors.entity_offsets + 1  # torch warns of a graph without kernels
+        with pytest.raises(ValueError, match="mymyr: encoding.wl: the first call on a device uploads the names of "
+                                             "the relations: make one before the CUDA graph capture"):
             wl.stable(tensors)
     wl.stable(tensors)
     with cuda_graph(torch.cuda.CUDAGraph()):
