@@ -48,6 +48,31 @@ def test_numpy_sampler_distribution_and_streams():
     assert not np.array_equal(draws, high_seed)
 
 
+# instances -> the uniform draws of seed 2**40 + 7 for the env ids 5 .. 12 and the reset counters 0 .. 7
+UNIFORM_DRAWS = {
+    2: [0, 1, 0, 1, 1, 0, 0, 0],
+    3: [0, 2, 0, 2, 2, 0, 1, 1],
+    7: [1, 6, 1, 5, 5, 0, 2, 3],
+    1000: [170, 861, 207, 724, 740, 62, 407, 484],
+    4096: [699, 3527, 849, 2968, 3033, 254, 1669, 1985],
+    2**31 - 1: [366679413, 1849578971, 445258519, 1556226384, 1590489794, 133339174, 875076289, 1041060284],
+}
+
+
+def test_uniform_draws_are_fixed():
+    """The default sampler's draws are part of what a seed means: runs with the same seed repeat across versions."""
+    env_ids, counters = np.arange(5, 13, dtype=np.uint32), np.arange(8, dtype=np.uint32)
+    for instances, expected in UNIFORM_DRAWS.items():
+        sampler = rl.InstanceSampler(instances)
+        assert sampler.sample(2**40 + 7, env_ids, counters).tolist() == expected
+        torch = pytest.importorskip("torch")
+        for device in _devices():
+            ids, counts = (torch.from_numpy(x.astype(np.int64)).to(device) for x in (env_ids, counters))
+            assert sampler.sample(2**40 + 7, ids, counts).tolist() == expected
+        jnp = pytest.importorskip("jax.numpy")
+        assert np.asarray(sampler.sample(2**40 + 7, jnp.asarray(env_ids), jnp.asarray(counters))).tolist() == expected
+
+
 @pytest.mark.needs_gil
 @pytest.mark.torch_compile
 def test_torch_numpy_sampling_and_compile():
