@@ -61,15 +61,15 @@ def test_jitted_step_obs_are_the_host_encoding(gripper, dev, layout):
     env = rj.Env(gripper, device=dev, max_steps=3, observation=encoder, obs_capacities=CAPS)
     key = jax.random.key(1)
     state, obs = env.reset(key, 16)
-    assert_same(obs.encoding, host(encoder, obs.state, obs.task_id))
+    assert_same(obs.encoding, host(encoder, obs.states, obs.task_ids))
     step = jax.jit(env.step)
     resets = 0
     for t in range(8):
         before, key = state, jax.random.key(t)
         with no_host_waits(dev == "cuda" and t > 0):  # the first call compiles the step
             state, obs, reward, terminated, truncated, info = step(key, state)
-        assert_same(obs.encoding, host(encoder, obs.state, obs.task_id))
-        assert_same(info["final_obs"], host(encoder, info["final_state"], before.task_id))
+        assert_same(obs.encoding, host(encoder, obs.states, obs.task_ids))
+        assert_same(info["final_obs"], host(encoder, info["final_states"], before.task_ids))
         resets += int(np.asarray(terminated | truncated).sum())
     assert resets > 0
 
@@ -81,7 +81,7 @@ def test_exact_obs_of_eager_calls(gripper, dev):
     state, obs = env.reset(jax.random.key(2), 8)
     state, obs, *_ = env.step(jax.random.key(3), state)
     assert obs.encoding.sizes is None
-    assert_same(obs.encoding, host(encoder, obs.state, obs.task_id))
+    assert_same(obs.encoding, host(encoder, obs.states, obs.task_ids))
     with pytest.raises(ValueError, match="capacities are required"):
         jax.jit(env.step)(jax.random.key(3), state)
 
@@ -95,7 +95,7 @@ def test_scanned_rollout_obs(gripper, dev):
 
     def body(s, key):
         s2, obs, _, _, _, info = env.step(key, s)
-        return s2, (obs.state, obs.task_id, obs.encoding, info["final_state"], s.task_id, info["final_obs"])
+        return s2, (obs.states, obs.task_ids, obs.encoding, info["final_states"], s.task_ids, info["final_obs"])
 
     keys = jax.random.split(jax.random.key(5), K)
     rollout = jax.jit(lambda s: jax.lax.scan(body, s, keys))
@@ -139,13 +139,13 @@ def test_per_env_goals_are_the_goal_relations(gripper, dev):
     gpos = ps.states[:, : 2 * env.words]
     gneg = jnp.zeros_like(gpos)
     state, obs = env.reset(jax.random.key(0), ids, goal_pos=gpos, goal_neg=gneg)
-    assert_same(obs.encoding, host(encoder, obs.state, obs.task_id, goals=(obs.goal_pos, obs.goal_neg)))
+    assert_same(obs.encoding, host(encoder, obs.states, obs.task_ids, goals=(obs.goal_pos, obs.goal_neg)))
     step = jax.jit(env.step)
     for t in range(4):
         before = state
         state, obs, _, _, _, info = step(jax.random.key(t), state)
-        assert_same(obs.encoding, host(encoder, obs.state, obs.task_id, goals=(obs.goal_pos, obs.goal_neg)))
-        assert_same(info["final_obs"], host(encoder, info["final_state"], before.task_id,
+        assert_same(obs.encoding, host(encoder, obs.states, obs.task_ids, goals=(obs.goal_pos, obs.goal_neg)))
+        assert_same(info["final_obs"], host(encoder, info["final_states"], before.task_ids,
                                             goals=(before.goal_pos, before.goal_neg)))
 
 
@@ -197,7 +197,7 @@ def test_an_encoder_whose_batches_jax_does_not_hold_is_refused_at_construction(g
         encoder = encoding.FlatRelationEncoder(gripper, index_dtype="int64")
         env = rj.Env(gripper, device="cpu", observation=encoder, obs_capacities=CAPS)
         _, obs = env.reset(jax.random.key(0), 2)
-        assert_same(obs.encoding, host(encoder, obs.state, obs.task_id))
+        assert_same(obs.encoding, host(encoder, obs.states, obs.task_ids))
     finally:
         jax.config.update("jax_enable_x64", old)
 
@@ -220,7 +220,7 @@ def test_an_encoder_whose_axioms_the_device_cannot_evaluate_is_refused_at_constr
     small = rl.TaskTable([gated_task(3), gated_task(5)])
     encoder = encoding.FlatRelationEncoder(small)
     _, obs = rj.Env(small, device="cpu", observation=encoder, obs_capacities=CAPS).reset(jax.random.key(0), 4)
-    assert_same(obs.encoding, host(encoder, obs.state, obs.task_id))
+    assert_same(obs.encoding, host(encoder, obs.states, obs.task_ids))
 
 
 def test_without_an_encoder_there_is_no_encoding():
@@ -253,11 +253,11 @@ def test_live_rows_are_the_first_rows(gripper, dev, layout):
     encode = jax.jit(lambda rows, ids, live: ej.encode(encoder, rows, ids, capacities={"graphs": 12, **CAPS}, live=live))
     r = encoder.num_relations
     for live in (-3, 0, 1, 7, 12, 30, np.uint32(1 << 31), np.uint32((1 << 32) - 1)):
-        batch = encode(obs.state, obs.task_id, jnp.asarray(live))
+        batch = encode(obs.states, obs.task_ids, jnp.asarray(live))
         k = max(0, min(int(live), 12))
         assert int(batch.device_graphs) == k and batch.num_graphs == k
         if k:
-            assert_same(batch, host(encoder, obs.state[:k], obs.task_id[:k]))
+            assert_same(batch, host(encoder, obs.states[:k], obs.task_ids[:k]))
         else:
             assert batch.sizes["entities"] == 0
         full = {name: np.asarray(a) for name, a in batch._arrays.items()}
@@ -277,7 +277,7 @@ def test_live_rows_on_cpu_and_cuda_are_equal(gripper):
     state, obs, *_ = env.step(jax.random.key(1), state)
     out = []
     for dev in ("cpu", "cuda"):
-        rows, ids = jax.device_put((obs.state, obs.task_id), jax.devices(dev)[0])
+        rows, ids = jax.device_put((obs.states, obs.task_ids), jax.devices(dev)[0])
         call = jax.jit(lambda r, i: ej.encode(encoder, r, i, capacities={"graphs": 12, **CAPS}, live=jnp.int32(5)))
         out.append([np.asarray(x) for x in jax.tree_util.tree_leaves(call(rows, ids))])
     for a, b in zip(*out, strict=True):
@@ -318,15 +318,15 @@ def test_suite_obs_are_one_batch_per_domain(suite, dev, goals):
     def masks(o):
         return (o.goal_pos, o.goal_neg) if goals else None
 
-    suite_check(suite, encoders, obs.encoding, obs.state, obs.task_id, masks(obs))
+    suite_check(suite, encoders, obs.encoding, obs.states, obs.task_ids, masks(obs))
     step = jax.jit(env.step)
     for t in range(5):
         before, key = state, jax.random.key(t)
         with no_host_waits(dev == "cuda" and t > 0):
             state, obs, _, _, _, info = step(key, state)
         assert isinstance(obs.encoding, rj.SuiteObservation)
-        suite_check(suite, encoders, obs.encoding, obs.state, obs.task_id, masks(obs))
-        suite_check(suite, encoders, info["final_obs"], info["final_state"], before.task_id,
+        suite_check(suite, encoders, obs.encoding, obs.states, obs.task_ids, masks(obs))
+        suite_check(suite, encoders, info["final_obs"], info["final_states"], before.task_ids,
                     (before.goal_pos, before.goal_neg) if goals else None)
 
 
@@ -335,7 +335,7 @@ def test_exact_suite_obs(suite):
     env = rj.Env(suite, device="cpu", max_steps=3, observation=encoders)
     state, obs = env.reset(jax.random.key(8), 10)
     state, obs, *_ = env.step(jax.random.key(1), state)
-    suite_check(suite, encoders, obs.encoding, obs.state, obs.task_id)
+    suite_check(suite, encoders, obs.encoding, obs.states, obs.task_ids)
     assert all(b.sizes is None for b in obs.encoding.batches)
 
 
@@ -347,7 +347,7 @@ def test_scanned_suite_obs(suite):
 
     def body(s, key):
         s2, obs, *_ = env.step(key, s)
-        return s2, (obs.state, obs.task_id, obs.encoding)
+        return s2, (obs.states, obs.task_ids, obs.encoding)
 
     _, (states, ids, obs) = jax.jit(lambda s: jax.lax.scan(body, s, jax.random.split(jax.random.key(2), K)))(state)
     for k in range(K):

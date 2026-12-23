@@ -497,7 +497,7 @@ def test_jax_device_absorbing_scan_equals_cpu(absorbing_tables, dead_end, termin
                 if not autoreset:
                     st, _ = env.reset_where(st, (term | trunc) & (k % 3 == 2))
                 # the device cache (counts, views) has no CPU counterpart
-                return st, (reward, term, trunc, info["goal"], info["invalid"], info["schema"], info["final_state"],
+                return st, (reward, term, trunc, info["goal"], info["invalid"], info["schema"], info["final_states"],
                             st._replace(counts=None, views=None))
 
             final, ys = jax.jit(lambda st, body=body: jax.lax.scan(body, st, jnp.arange(K)))(state)

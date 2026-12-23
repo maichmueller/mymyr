@@ -321,7 +321,7 @@ for device in (jax.devices("cpu")[0], jax.devices("gpu")[0]):
             act = jnp.where(k % 2 == 0, env.random_actions(5, st), policy.astype(jnp.int32))
             st, obs, r, term, trunc, info = env.step(5, st, act, next_task_ids=nx if I > 1 else None)
             return st, (act, r, term, trunc, info["goal"], info["invalid"], info["schema"], info["binding"],
-                        info["final_state"], st.states, st.task_id, st.steps, st.draws, st.count)
+                        info["final_states"], st.states, st.task_ids, st.steps, st.draws, st.count)
         return jax.lax.scan(body, state, (jnp.arange(K), nxt))
 
     final, ys = roll(state)

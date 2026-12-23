@@ -461,13 +461,13 @@ def test_jax_env_equals_host_env(sets, name):
         env = rj.Env(t, device=device, goals=goals, **rollout_config(name))
         state, obs = env.reset(None, jnp.asarray(ids))
         assert np.array_equal(rj.as_words(state.states), ref[0]["states"])
-        assert np.array_equal(np.asarray(obs.task_id), ids)
+        assert np.array_equal(np.asarray(obs.task_ids), ids)
 
         @jax.jit
         def roll(state):
             def body(st, nx):
                 st, obs, reward, term, trunc, info = env.step(5, st, next_task_ids=nx)
-                return st, (st.states, st.task_id, reward, term, trunc, info["final_state"], info["schema"], info["binding"])
+                return st, (st.states, st.task_ids, reward, term, trunc, info["final_states"], info["schema"], info["binding"])
 
             return jax.lax.scan(body, state, nxt)
 

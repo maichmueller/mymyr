@@ -225,7 +225,7 @@ def her_relabel(
 ) -> HerBatch:
     """Hindsight relabels with atom-set goals (Andrychowicz et al. 2017), equal to ``mymyr.rl.her_relabel``.
 
-    ``states`` uint32 [T, N, W2] are the states the steps reached (``info["final_state"]``), ``done`` bool [T, N] ends
+    ``states`` uint32 [T, N, W2] are the states the steps reached (``info["final_states"]``), ``done`` bool [T, N] ends
     an episode after step t (terminated or truncated). For every transition (t, i) and j < k a source step t' of the
     same episode is drawn: ``"future"`` uniform in [t, end], ``"episode"`` uniform in [start, end], ``"final"`` the
     episode's last step in the window. The goal is the atoms of states[t', i] (restricted to ``goal_atoms`` [W2], or

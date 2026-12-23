@@ -112,7 +112,7 @@ def test_direct_instance_write(suite, backend, tracked, mode, request):
         env = Env(suite, device=device, path=path, **cfg)
         state, _ = env.reset(0, 1 - ids)
         state = state._replace(states=jax.device_put(halves(states), env.device),
-                               task_id=jax.device_put(ids, env.device),
+                               task_ids=jax.device_put(ids, env.device),
                                goal_pos=jax.device_put(halves(pos), env.device),
                                goal_neg=jax.device_put(halves(neg), env.device))
         if invalid:
@@ -139,7 +139,7 @@ def test_direct_instance_write(suite, backend, tracked, mode, request):
             return dict(reward=reward, terminated=terminated, truncated=truncated, **info)
 
         convert = np.asarray
-        state_fields = lambda: dict(states=words(state.states), task_ids=np.asarray(state.task_id),
+        state_fields = lambda: dict(states=words(state.states), task_ids=np.asarray(state.task_ids),
                                     steps=np.asarray(state.steps), count=np.asarray(state.count),
                                     at_goal=np.asarray(state.at_goal), goal_pos=words(state.goal_pos),
                                     goal_neg=words(state.goal_neg))

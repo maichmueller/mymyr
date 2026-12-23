@@ -11,7 +11,7 @@ transitions survive re-expansion)::
     reward      float32
     terminated  bool
     truncated   bool
-    next_state  uint32 [2 RW]   the state the step reached (info["final_state"]: before the autoreset)
+    next_state  uint32 [2 RW]   the state the step reached (info["final_states"]: before the autoreset)
     goal        bool            the reached state is a goal state
     goal_pos / goal_neg  uint32 [2W]  (goals=True) per-transition goal masks, for goal-conditioned buffers and HER
 
@@ -74,26 +74,27 @@ def transition_item(
 ) -> dict[str, Any]:
     """The transitions [N] of one step: ``obs`` is the observation the action was taken in, ``action`` the int32 [N]
     successor slots (None: -1; the random policy's slots are ``env.random_actions(key, state)`` before the step),
-    ``step`` the tuple ``env.step`` returned. The next state is ``info["final_state"]`` (the reached state, before the
+    ``step`` the tuple ``env.step`` returned. The next state is ``info["final_states"]`` (the reached state, before the
     autoreset) when the environment reports it, else the new observation's state (equal without autoreset).
     Autoreset environments must report final states: otherwise replay cannot recover the reached state.
     ``goal_pos`` / ``goal_neg`` ([W2] or [N, W2]) override the source observation's goal masks; otherwise its
     nonempty masks are included automatically (the spec with goals=True)."""
     _, obs2, reward, terminated, truncated, info = step
-    if "final_state" not in info:
+    if "final_states" not in info:
         if "no_autoreset" not in info:
-            raise ValueError("mymyr: replay needs final_state=True with autoreset; the reached state is unavailable")
+            raise ValueError("mymyr: replay needs env.step(..., final=True) with autoreset; the reached state is "
+                             "unavailable")
     n = obs.count.shape[0]
     act = jnp.full((n,), -1, jnp.int32) if action is None else jnp.asarray(action, jnp.int32)
     item: dict[str, Any] = {
-        "state": obs.state,
-        "task_id": obs.task_id,
+        "state": obs.states,
+        "task_id": obs.task_ids,
         "action": act,
         "schema": info["schema"],
         "reward": reward,
         "terminated": terminated,
         "truncated": truncated,
-        "next_state": info.get("final_state", obs2.state),
+        "next_state": info.get("final_states", obs2.states),
         "goal": info["goal"],
     }
     if labels:

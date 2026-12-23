@@ -88,7 +88,7 @@ def mctx_recurrent_fn(
 
     def recurrent_fn(params: Any, rng_key: Any, action: Any, embedding: EnvState) -> tuple[Any, EnvState]:
         del rng_key  # the dynamics are deterministic: the action is given
-        state, obs, reward, terminated, truncated, info = env.step(0, embedding, action)
+        state, obs, reward, terminated, truncated, info = env.step(0, embedding, action, final=False)
         invalid = info["invalid"]
         absorbed = embedding.at_goal | (embedding.count == 0)  # the step did not move
 
@@ -125,8 +125,8 @@ def goal_count_value(table: Any) -> Callable[[Any, Observation], Any]:
         if obs.goal_pos.shape[-1]:
             p, n = obs.goal_pos, obs.goal_neg
         else:
-            p, n = pos[obs.task_id], neg[obs.task_id]
-        s = obs.state[..., : p.shape[-1]]
+            p, n = pos[obs.task_ids], neg[obs.task_ids]
+        s = obs.states[..., : p.shape[-1]]
         missing = jax.lax.population_count(p & ~s).sum(-1) + jax.lax.population_count(n & s).sum(-1)
         return -missing.astype(jnp.float32)
 

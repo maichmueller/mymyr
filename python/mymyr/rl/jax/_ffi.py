@@ -169,7 +169,7 @@ def env_refresh(handle: int, states, task_ids, counts, views, goal_pos, goal_neg
 
 def env_step(
     handle: int, states, task_ids, steps, draws, count, counts, views, goal_pos, goal_neg, at_goal, visited, visited_count, visited_status,
-    reset_counts, env_id, seed, sampling_seed, action, next_task_ids, label_width: Optional[int], final: bool,
+    reset_counts, env_ids, seed, sampling_seeds, action, next_task_ids, label_width: Optional[int], final: bool,
     provided: Sequence[Any] = (), capacities: Optional[np.ndarray] = None, provided_results: Sequence[Any] = (),
 ):  # fmt: skip
     """The state arrays (reset_counts included) and transition outputs of mymyr_env_step; ``label_width`` None: no
@@ -203,7 +203,7 @@ def env_step(
     )
     return call(
         states, task_ids, steps, draws, count, counts, views, goal_pos, goal_neg, at_goal, visited, visited_count, visited_status, reset_counts,
-        env_id, seed, sampling_seed, action, next_task_ids, *provided, handle=np.int64(handle),
+        env_ids, seed, sampling_seeds, action, next_task_ids, *provided, handle=np.int64(handle),
         capacities=np.zeros(0, np.int64) if capacities is None else capacities,
     )  # fmt: skip
 

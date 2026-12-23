@@ -143,11 +143,11 @@ def test_native_draws_are_the_samplers_in_every_environment(table, weights):
         rj = pytest.importorskip("mymyr.rl.jax")
         jenv = rj.Env(table, max_steps=1, sampler=sampler)
         state, _ = jenv.reset(seed, n, first_env=first)
-        assert np.asarray(state.task_id).tolist() == expected[0]
+        assert np.asarray(state.task_ids).tolist() == expected[0]
         step = jax.jit(lambda s: jenv.step(11, s)[0])
         for k in range(1, 4):
             state = step(state)
-            assert np.asarray(state.task_id).tolist() == expected[k]
+            assert np.asarray(state.task_ids).tolist() == expected[k]
         assert np.asarray(state.reset_counts).tolist() == [4] * n
     pool = rl.CpuEnvPool(table, num_envs=n, threads=2, seed=seed, max_steps=1, sampler=sampler, first_env=first)
     for k in range(4):  # the constructor's start drew counter 0: the reset draws counter 1
@@ -307,31 +307,31 @@ def test_jax_env_sampler_partial_reset_autoreset_and_reseed(table):
     whole, _ = jax.jit(lambda key: env.reset(key, 32))(jax.random.key(9))
     first, _ = env.reset(9, 11)
     second, _ = env.reset(9, 21, first_env=11)
-    assert np.array_equal(np.asarray(whole.task_id), np.concatenate([first.task_id, second.task_id]))
+    assert np.array_equal(np.asarray(whole.task_ids), np.concatenate([first.task_ids, second.task_ids]))
     mask = jnp.arange(32) % 3 == 0
     whole, _ = jax.jit(env.reset_where)(whole, mask)
     first, _ = env.reset_where(first, mask[:11])
     second, _ = env.reset_where(second, mask[11:])
-    assert np.array_equal(np.asarray(whole.task_id), np.concatenate([first.task_id, second.task_id]))
+    assert np.array_equal(np.asarray(whole.task_ids), np.concatenate([first.task_ids, second.task_ids]))
 
     def advance(state, _):
         next_state, *_ = env.step(123, state)
-        return next_state, next_state.task_id
+        return next_state, next_state.task_ids
 
     result, values = jax.jit(lambda state: jax.lax.scan(advance, state, None, length=4))(whole)
     assert np.array_equal(np.asarray(result.reset_counts), np.asarray(whole.reset_counts) + 4)
     assert set(np.asarray(values).flat) == {0, 1}
     restarted, _ = jax.jit(lambda state: env.reset_where(state, jnp.ones(32, jnp.bool_), key=9))(result)
     fresh, _ = env.reset(9, 32)
-    assert np.array_equal(restarted.task_id, fresh.task_id)
+    assert np.array_equal(restarted.task_ids, fresh.task_ids)
     override, _ = jax.jit(lambda state: env.step(7, state, next_task_ids=jnp.ones(32, jnp.int32))[0:2])(result)
-    assert np.asarray(override.task_id).tolist() == [1] * 32
+    assert np.asarray(override.task_ids).tolist() == [1] * 32
     halves = jax.tree.map(lambda array: array.reshape(2, 16, *array.shape[1:]), whole)
     mapped, *_ = jax.jit(jax.vmap(lambda state: env.step(123, state)))(halves)
     expected, *_ = env.step(123, whole)
-    assert np.array_equal(np.asarray(mapped.task_id).reshape(-1), expected.task_id)
+    assert np.array_equal(np.asarray(mapped.task_ids).reshape(-1), expected.task_ids)
     alternate_key, *_ = env.step(999, whole)
-    assert np.array_equal(alternate_key.task_id, expected.task_id)
+    assert np.array_equal(alternate_key.task_ids, expected.task_ids)
 
 
 def test_environment_rejects_mismatched_sampler(table):
@@ -348,8 +348,8 @@ def test_jax_weighted_and_disabled_sampling(table):
     weighted = rj.Env(table, sampler=rl.InstanceSampler(2, [0, 1]), max_steps=1)
     state, _ = weighted.reset(3, 16)
     state, *_ = weighted.step(7, state)
-    assert np.asarray(state.task_id).tolist() == [1] * 16
+    assert np.asarray(state.task_ids).tolist() == [1] * 16
     fixed = rj.Env(table, sampler=None, max_steps=1)
     state, _ = fixed.reset(3, np.ones(16, np.int32))
     state, *_ = fixed.step(7, state)
-    assert np.asarray(state.task_id).tolist() == [1] * 16
+    assert np.asarray(state.task_ids).tolist() == [1] * 16

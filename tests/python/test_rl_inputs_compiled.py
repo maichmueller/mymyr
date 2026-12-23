@@ -468,7 +468,7 @@ def test_jitted_jax_observations_equal_the_cpu_executor(table, dev):
     env = rj.Env(table, device=dev, sampler=None, max_steps=6, observation=encoder, obs_inputs=providers,
                  obs_capacities=CAPS)
     state, obs = env.reset(jax.random.key(1), jnp.arange(n, dtype=jnp.int32) % len(table))
-    assert_padded(obs.encoding, executor(encoder, obs.state, obs.task_id, obs.inputs, env.words, n), "reset")
+    assert_padded(obs.encoding, executor(encoder, obs.states, obs.task_ids, obs.inputs, env.words, n), "reset")
     step = jax.jit(env.step)
     reset = jax.jit(env.reset_where)
     rng = np.random.default_rng(1)
@@ -478,15 +478,15 @@ def test_jitted_jax_observations_equal_the_cpu_executor(table, dev):
         if t and t % 5 == 0:  # partial resets into other instances, and a row of another instance written
             ids = jnp.asarray(rng.integers(0, len(table), n).astype(np.int32))
             state, obs = reset(state, jnp.asarray(rng.random(n) < 0.4), ids)
-            assert_padded(obs.encoding, executor(encoder, obs.state, obs.task_id, obs.inputs, env.words, n),
+            assert_padded(obs.encoding, executor(encoder, obs.states, obs.task_ids, obs.inputs, env.words, n),
                           ("reset", t))
             row, other = int(rng.integers(0, n)), int(rng.integers(0, len(table)))
             state = env.refresh(state._replace(states=state.states.at[row].set(jnp.asarray(initial[other])),
-                                               task_id=state.task_id.at[row].set(other)))
+                                               task_ids=state.task_ids.at[row].set(other)))
         before = state
         state, obs, _, _, _, info = step(jax.random.key(t), state)
-        assert_padded(obs.encoding, executor(encoder, obs.state, obs.task_id, obs.inputs, env.words, n), ("obs", t))
-        assert_padded(info["final_obs"], executor(encoder, info["final_state"], before.task_id,
+        assert_padded(obs.encoding, executor(encoder, obs.states, obs.task_ids, obs.inputs, env.words, n), ("obs", t))
+        assert_padded(info["final_obs"], executor(encoder, info["final_states"], before.task_ids,
                                                   info["final_inputs"], env.words, n), ("final", t))
         items += int(obs.encoding.sizes["collections"]["step"])
     assert items
@@ -508,13 +508,13 @@ def test_scanned_and_vmapped_jax_observations(table, dev):
 
     def body(s, key):
         s2, obs, _, _, _, info = env.step(key, s)
-        return s2, (obs, info["final_obs"], info["final_state"], info["final_inputs"], s.task_id)
+        return s2, (obs, info["final_obs"], info["final_states"], info["final_inputs"], s.task_ids)
 
     _, (obs, final, final_states, final_inputs, before) = jax.jit(
         lambda s: jax.lax.scan(body, s, jax.random.split(jax.random.key(3), K)))(state)
     for k in range(K):
         o = step_at(obs, k)
-        assert_padded(o.encoding, executor(encoder, o.state, o.task_id, o.inputs, env.words, n), ("scan", k))
+        assert_padded(o.encoding, executor(encoder, o.states, o.task_ids, o.inputs, env.words, n), ("scan", k))
         assert_padded(step_at(final, k), executor(encoder, final_states[k], before[k], step_at(final_inputs, k),
                                                   env.words, n), ("scan final", k))
     starts = [env.reset(jax.random.key(10 + b), jnp.asarray((np.arange(n) + b) % len(table), jnp.int32))[0]
@@ -525,7 +525,7 @@ def test_scanned_and_vmapped_jax_observations(table, dev):
         batched, obs = vstep(batched)
         for b in range(B):
             o = step_at(obs, b)
-            assert_padded(o.encoding, executor(encoder, o.state, o.task_id, o.inputs, env.words, n), ("vmap", k, b))
+            assert_padded(o.encoding, executor(encoder, o.states, o.task_ids, o.inputs, env.words, n), ("vmap", k, b))
 
 
 @pytest.mark.parametrize("capacities", [False, True], ids=["exact", "capacities"])
@@ -538,11 +538,11 @@ def test_jax_suite_observations_encode_each_domains_inputs(suite, dev, capacitie
     env = rj.Env(suite, device=dev, max_steps=4, observation=encoders, obs_inputs=providers,
                  obs_capacities=[CAPS, CAPS] if capacities else None)
     state, obs = env.reset(jax.random.key(5), ids)
-    assert_suite(suite, encoders, obs.encoding, obs.state, obs.task_id, obs.inputs, env.words)
+    assert_suite(suite, encoders, obs.encoding, obs.states, obs.task_ids, obs.inputs, env.words)
     step = jax.jit(env.step) if capacities else env.step
     for t in range(6):
         state, obs, *_ = step(jax.random.key(t), state)
-        assert_suite(suite, encoders, obs.encoding, obs.state, obs.task_id, obs.inputs, env.words)
+        assert_suite(suite, encoders, obs.encoding, obs.states, obs.task_ids, obs.inputs, env.words)
 
 
 @pytest.mark.parametrize("capacities", [False, True], ids=["exact", "capacities"])
@@ -555,11 +555,11 @@ def test_jax_suite_observations_of_definitions_with_inputs_of_their_own(suite, d
     env = rj.Env(suite, device=dev, max_steps=4, observation=encoders, obs_inputs=providers,
                  obs_capacities=SPLIT_CAPS if capacities else None)
     state, obs = env.reset(jax.random.key(15), ids)
-    assert_suite(suite, encoders, obs.encoding, obs.state, obs.task_id, obs.inputs, env.words)
+    assert_suite(suite, encoders, obs.encoding, obs.states, obs.task_ids, obs.inputs, env.words)
     step = jax.jit(env.step) if capacities else env.step
     for t in range(5):
         state, obs, *_ = step(jax.random.key(t), state)
-        assert_suite(suite, encoders, obs.encoding, obs.state, obs.task_id, obs.inputs, env.words)
+        assert_suite(suite, encoders, obs.encoding, obs.states, obs.task_ids, obs.inputs, env.words)
 
 
 @pytest.mark.parametrize("dev", jax_devices())
@@ -699,7 +699,7 @@ def test_the_worked_example_in_a_jitted_jax_scan(blocks_table, dev):
                            inputs={spec.input["candidates"]: tuple(jnp.asarray(a) for a in first)})
     oracle = Oracle(n, KEEP, True)
     oracle.reset(range(n), words64(state.states, env.words))
-    assert_padded(obs.encoding, executor(encoder, obs.state, obs.task_id,
+    assert_padded(obs.encoding, executor(encoder, obs.states, obs.task_ids,
                                          explicit(oracle.snapshot(range(n)), first, env.words), env.words, n), "reset")
     values = [candidates_of(rng, n) for _ in range(K)]
     xs = (jax.random.split(jax.random.key(7), K), tuple(jnp.asarray(np.stack(a)) for a in zip(*values)))
@@ -707,19 +707,19 @@ def test_the_worked_example_in_a_jitted_jax_scan(blocks_table, dev):
     def body(s, x):
         key, given = x
         s2, o, _, terminated, truncated, info = env.step(key, s, inputs={spec.input["candidates"]: given})
-        return s2, (o, info["final_obs"], info["final_state"], info["schema"], terminated | truncated, s.task_id)
+        return s2, (o, info["final_obs"], info["final_states"], info["schema"], terminated | truncated, s.task_ids)
 
     _, (obs, final, final_states, schema, done, before) = jax.jit(lambda s, x: jax.lax.scan(body, s, x))(state, xs)
     pre = words64(state.states, env.words)
     items = 0
     for k in range(K):
         o = step_at(obs, k)
-        post = words64(o.state, env.words)
+        post = words64(o.states, env.words)
         snapshot = oracle.step(list(range(n)), pre, np.zeros(n), np.asarray(schema[k]), np.zeros((n, 1), np.int32),
                                np.asarray(done[k]), post)
         assert_padded(step_at(final, k), executor(encoder, final_states[k], before[k],
                                                   explicit(snapshot, values[k], env.words), env.words, n), k)
-        assert_padded(o.encoding, executor(encoder, o.state, o.task_id,
+        assert_padded(o.encoding, executor(encoder, o.states, o.task_ids,
                                            explicit(oracle.snapshot(range(n)), values[k], env.words), env.words, n), k)
         items += int(o.encoding.sizes["collections"]["step"])
         pre = post

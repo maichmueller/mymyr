@@ -353,9 +353,9 @@ or copy them before the next mutation. `BatchedEnv.rollout` returns new tensors;
 the graph's own and the next replay overwrites them (see [Rollouts with a policy](#rollouts-with-a-policy)).
 
 JAX `transition_item` records the source observation's instance and goals and uses the reached state, not the
-autoreset observation, as its next state. Autoreset replay requires `Env(final_state=True)` (the default); the helper
-raises rather than recording an unrelated reset row when final states are disabled. An environment without autoreset
-may disable final states because its next observation is the reached state. Goal-conditioned observations propagate
+autoreset observation, as its next state. Autoreset replay requires the step's final states (`final=True`, the default); the
+helper raises rather than recording an unrelated reset row when a step was made with `final=False`. An environment
+without autoreset may leave them out because its next observation is the reached state. Goal-conditioned observations propagate
 their source masks automatically; initialize replay with `transition_example(env, goals=True)` for those items.
 
 HER helpers recompute `achieved` and `reward` from the transitions' reached states. Under a relabelled goal the episode
@@ -1243,7 +1243,7 @@ derived atoms whose axioms the device encoder cannot evaluate (an environment do
 - **What is encoded.** The next observation's states, instances and, with `goals=True`, the per-environment goal
   masks as the goal relations (`goals=(goal_pos, goal_neg)` of `encode`). The reached states before the autoreset are
   encoded too, with the instances and goal masks they were reached in: torch `StepResult.final_obs` (with
-  `final=True`) and JAX `info["final_obs"]` (with `final_state=True`), for bootstrapping truncated episodes. Without
+  `final=True`) and JAX `info["final_obs"]` (with `final=True`), for bootstrapping truncated episodes. Without
   autoreset the final observation is the observation itself.
 - **Capacities.** `obs_capacities=dict(entities=, args=)` (plus `targets=` for target sources; `graphs=` defaults to
   the number of environments) gives every array a fixed size, so nothing waits for the device and the encoding is
@@ -1431,7 +1431,7 @@ def scores_of(params, obs):
 def actor(params, key, carry, _):
     state, obs = carry
     logits, offsets = scores_of(params, obs), obs.encoding.target_offsets
-    slot = rl.segment_sample(logits, offsets, seed=key, env_ids=state.env_id, draws=state.draws)
+    slot = rl.segment_sample(logits, offsets, seed=key, env_ids=state.env_ids, draws=state.draws)
     log_prob = rl.segment_take(rl.segment_log_softmax(logits, offsets), offsets, slot)
     state, obs, reward, terminated, truncated, info = actor_env.step(key, state,
                                                                      encoding.action_of_target(obs.encoding, slot))
@@ -1700,7 +1700,7 @@ pure functions for `jit`, `vmap` and `scan`.
 `segment_sample` draws with the counter-based generator of the environments (Philox-4x32-10): the random bits of row
 `g` are a function of `seed`, `env_ids[g]` and `draws[g]` alone. So a rollout does not depend on how environments are
 batched or on which device they run, and it can be replayed from any step. Pass the environments' own values:
-`BatchedEnv.seed`, `first_env + i` as the ids and `BatchedEnv.draws` as the counters (JAX: the key, `EnvState.env_id`
+`BatchedEnv.seed`, `first_env + i` as the ids and `BatchedEnv.draws` as the counters (JAX: the key, `EnvState.env_ids`
 and `EnvState.draws`). Every step advances the counters, so the next draw is a new one. The draws are for a purpose of
 their own: they share no bits with the random policy, relabels or resets of environments with the same seed. Two draws
 at equal counters are equal; a policy that samples twice per step needs a second seed.

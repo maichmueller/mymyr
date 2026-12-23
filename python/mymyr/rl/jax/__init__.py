@@ -3,7 +3,7 @@
 - :class:`Env`: N environments over a :class:`~mymyr.rl.TaskTable`, a :class:`~mymyr.rl.TaskSuite` (several domains,
   global task ids) or a Task (its table of one) as pure functions over a pytree state (:class:`EnvState`): ``reset(key, task_ids)`` (or ``reset(key, N)``: N sampled instances),
   ``step(key, state, action, next_task_ids=None)`` with SAME_STEP autoreset (into ``next_task_ids`` where given) and
-  ``info["final_state"]``, ``reset_where``, ``refresh``,
+  ``info["final_states"]``, ``reset_where``, ``refresh``,
   ``expand`` (padded) and ``expand_flat``. They are XLA FFI calls (CPU: ``rl::HostEnv``, CUDA: ``cuda::DeviceEnv`` on
   XLA's stream), so they run inside ``jax.jit``, ``jax.vmap`` and ``lax.scan``; JAX keys seed the counter-based RNG
   (:func:`key_seed`), and a jitted rollout equals the native environments for the same seeds::
@@ -27,7 +27,7 @@
   ``mymyr.rl`` versions.
 - The policy helpers of :mod:`mymyr.rl` (``segment_log_softmax``, ``segment_sample``, ``segment_take``,
   ``segment_pad``, ``gae``, ...) take JAX arrays, under ``jit``, ``vmap`` and ``scan`` too; ``segment_sample`` takes an
-  environment's key, ``state.env_id`` and ``state.draws``.
+  environment's key, ``state.env_ids`` and ``state.draws``.
 
 Numeric tasks use the general device environment path.
 """

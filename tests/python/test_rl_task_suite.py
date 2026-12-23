@@ -418,7 +418,7 @@ def test_jax_suite_env_equals_host(sets, key):
         def roll(state):
             def body(st, nx):
                 st, obs, reward, term, trunc, info = env.step(5, st, next_task_ids=nx)
-                return st, (st.states, st.task_id, reward, term, trunc, info["final_state"], info["schema"], info["binding"])
+                return st, (st.states, st.task_ids, reward, term, trunc, info["final_states"], info["schema"], info["binding"])
 
             return jax.lax.scan(body, state, nxt)
 
@@ -437,8 +437,8 @@ def test_jax_suite_env_equals_host(sets, key):
             assert np.array_equal(rj.as_words(final.goal_pos), ref[-1]["goal_pos"])
         # the expansion of the final states
         rows = rj.as_words(final.states)
-        host = rl.expand(s, rows, np.asarray(final.task_id), goal=True, k=8)
-        p = env.expand(final.states, 8, final.task_id)
+        host = rl.expand(s, rows, np.asarray(final.task_ids), goal=True, k=8)
+        p = env.expand(final.states, 8, final.task_ids)
         assert int(p.generated) == host.generated
         assert np.array_equal(np.asarray(p.count), np.asarray(host.padded.count)), device
         assert np.array_equal(np.asarray(p.schema), np.asarray(host.padded.schema)), device

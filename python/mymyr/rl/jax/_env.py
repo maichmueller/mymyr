@@ -24,15 +24,15 @@ class EnvState(NamedTuple):
     Fields:
         states: the state words as uint32 halves (a u64 row of ``row_words`` words is ``2 * row_words`` uint32, low
             word first).
-        task_id: each environment's instance (int32; 0 over a table of one).
+        task_ids: each environment's instance (int32; 0 over a table of one).
         steps: the steps of the current episode.
         draws: the counter-based RNG's draw counters (uint32 [N, 2]: low, high).
-        env_id: each environment's RNG stream.
+        env_ids: each environment's RNG stream.
         count: the successors of the current state.
         counts, views: the device fast path's cache of the current state (uint32 [N, C] and [N, 2V]; [N, 0] on the
             CPU and on the general path): opaque, kept current by reset, step and refresh.
         goal_pos, goal_neg: the per-env goal masks (uint32 [N, 2 words] with goals=True, else [N, 0]).
-        reset_counts, sampling_seed: the instance sampler's per-environment counters ([N] uint32) and keys
+        reset_counts, sampling_seeds: the instance sampler's per-environment counters ([N] uint32) and keys
             ([N, 2] uint32).
         at_goal: whether the current state is a goal ([N] bool; by the goal masks with goals=True, else the
             instance's goal). Reset, step and refresh keep it, and a step leaves those environments where they are
@@ -50,17 +50,17 @@ class EnvState(NamedTuple):
     Writing ``states`` or the goal masks needs :meth:`Env.refresh`."""
 
     states: Any
-    task_id: Any
+    task_ids: Any
     steps: Any
     draws: Any
-    env_id: Any
+    env_ids: Any
     count: Any
     counts: Any
     views: Any
     goal_pos: Any
     goal_neg: Any
     reset_counts: Any
-    sampling_seed: Any
+    sampling_seeds: Any
     at_goal: Any
     visited: Any
     visited_count: Any
@@ -80,9 +80,9 @@ class Observation(NamedTuple):
     a tuple by domain over a suite of several domains. ``inputs`` holds the arrays of the input providers
     (``obs_inputs``) the rows are encoded with, ``{input name: arrays}`` (None without providers)."""
 
-    state: Any
+    states: Any
     count: Any
-    task_id: Any
+    task_ids: Any
     goal_pos: Any
     goal_neg: Any
     at_goal: Any
@@ -206,10 +206,10 @@ class Env:
     at a goal, + dead_end_reward at a dead end), terminated = goal or dead end (``dead_end_terminal``), truncated = not
     terminated and the episode reached max_steps. With ``autoreset`` (SAME_STEP) a finished environment restarts within
     the step from the initial state of ``next_task_ids[i]`` where given, else of its next sampled instance, else (with
-    ``sampler=None``) of its own instance, and ``info["final_state"]`` holds the state it reached (for bootstrapping
+    ``sampler=None``) of its own instance, and ``info["final_states"]`` holds the state it reached (for bootstrapping
     truncated episodes); ``autoreset=False`` leaves resets to :meth:`reset_where`. ``sampler`` (``"auto"`` and
     ``"uniform"``: uniform, an ``rl.InstanceSampler``: weighted, None: no sampling) draws the instances of resets
-    without task ids and of autoresets: the draw of the state's ``sampling_seed``, ``env_id`` and ``reset_counts``
+    without task ids and of autoresets: the draw of the state's ``sampling_seeds``, ``env_ids`` and ``reset_counts``
     (``InstanceSampler.sample``, the draws of a torch BatchedEnv and a CpuEnvPool with that seed), inside the native
     step; every reset and autoreset advances the environment's counter.
     With ``goals=True`` each environment carries goal masks (the goal test is then the mask test; reset sets its
@@ -217,13 +217,13 @@ class Env:
 
     Randomness: ``action=None`` is the random policy, a uniform successor from Philox-4x32-10 of (seed, env id, draw
     counter) with seed = :func:`key_seed` (key): an environment's trajectory depends on the key, its
-    ``env_id`` and its draw counter only, not on the batch, the device or ``vmap``. Passing the same key to every step
-    reproduces ``rl::HostEnv`` / ``cuda::DeviceEnv`` with that seed; per-step keys are fine too.
+    ``env_ids`` entry and its draw counter only, not on the batch, the device or ``vmap``. Passing the same key to every
+    step reproduces ``rl::HostEnv`` / ``cuda::DeviceEnv`` with that seed; per-step keys are fine too.
 
     ``device``: None (JAX's default device; the CPU for numeric tables), a ``jax.Device``, ``"cpu"``, ``"cuda[:i]"`` or
     a CUDA index; the arrays of a jitted rollout must live there. Numeric tables use the general expansion path on a CUDA device. ``path`` chooses the device path ('auto': the fast path where the table allows it; 'general': the
-    device expansion, which synchronizes on the successor count every step). ``labels=False`` skips the binding labels
-    and ``final_state=False`` the final states (both are written every step otherwise).
+    device expansion, which synchronizes on the successor count every step). ``labels=False`` skips the binding labels,
+    and ``final=False`` of a step its final states.
 
     ``track_visited=H`` enables per-episode visited hashes (H a power of two in [2, 2^20]); True chooses
     the next power of two at least 2 * (max_steps + 1), requiring bounded max_steps. The state carries ``visited``,
@@ -239,7 +239,7 @@ class Env:
     :class:`SuiteObservation`, one batch per domain and each row's index in its batch). Every
     observation (of reset, reset_where and step) then carries the encoding of its rows (``Observation.encoding``,
     through ``mymyr.encoding.jax.encode``: the device encoder on CUDA, the host encoder on the CPU, with equal arrays),
-    and a step with ``final_state=True`` the encoding of the reached states before the autoreset, with the instances
+    and a step with ``final=True`` the encoding of the reached states before the autoreset, with the instances
     and goal masks they were reached in (``info["final_obs"]``; the observation's encoding without autoreset). The goal
     relations hold the per-env goal masks with ``goals=True``. ``obs_capacities`` (``dict(entities=, args=)``, plus
     ``targets=`` for target sources and ``graphs=``, by default the number of environments) gives the arrays static
@@ -287,7 +287,6 @@ class Env:
         witness_pruning: bool = False,
         path: str = "auto",
         labels: bool = True,
-        final_state: bool = True,
         ctx: Any = None,
         observation: Any = None,
         obs_capacities: Optional[dict] = None,
@@ -335,7 +334,6 @@ class Env:
         self.initial_counts: list[int] = list(self.native.initial_counts)
         self.goals = bool(goals)
         self.labels = labels
-        self.final_state = final_state
         rw2 = 2 * self.row_words
         self._initial_states = np.asarray(self.native.initial_states(), dtype=np.uint32).reshape(self.num_instances, rw2)
         self.obs_actions = bool(obs_actions)
@@ -351,8 +349,7 @@ class Env:
         from ._inputs import JaxInputs, external_keys
 
         attachments = attach(obs_inputs, self.observation_encoders, device=str(self.device), words_dtype="uint32")
-        self._inputs = (JaxInputs(attachments, self.words, self.label_width, self.native.autoreset and final_state)
-                        if attachments else None)
+        self._inputs = JaxInputs(attachments, self.words, self.label_width) if attachments else None
         # the attached inputs that each domain's definition declares (its rows are encoded with these)
         self._domain_inputs = (domain_inputs(attachments, self.observation_encoders)
                                if self.observation_encoders is not None else ())
@@ -431,12 +428,12 @@ class Env:
         """The observation of ``state`` (with its encoding, given an observation encoder, and its providers' arrays).
         ``inputs``: the arrays of external inputs ({input handle or name: arrays})."""
         arrays = self._input_arrays(state.inputs, inputs)
-        encoding, actions = self._encode(state.states, state.task_id, state.goal_pos, state.goal_neg, arrays)
+        encoding, actions = self._encode(state.states, state.task_ids, state.goal_pos, state.goal_neg, arrays)
         visited = None
         if actions is not None and self.visited_capacity and all(
                 e.options["target_sources"] for e in self.observation_encoders):
             visited = self._action_visited(encoding, actions, state)
-        return Observation(state.states, state.count, state.task_id, state.goal_pos, state.goal_neg, state.at_goal,
+        return Observation(state.states, state.count, state.task_ids, state.goal_pos, state.goal_neg, state.at_goal,
                            encoding, actions, visited, arrays)
 
     def _input_arrays(self, provided: Any, inputs: Optional[Any], final: Any = None) -> Optional[dict]:
@@ -591,10 +588,10 @@ class Env:
         if isinstance(task_ids, (int, np.integer)):
             n, first_env = _env_range(task_ids, first_env)
             with self._dev():
-                env_id = jnp.arange(first_env, first_env + n, dtype=jnp.uint32)
+                env_ids = jnp.arange(first_env, first_env + n, dtype=jnp.uint32)
                 seed = jnp.broadcast_to(key_seed(0 if key is None else key), (n, 2))
                 ids = jnp.zeros((n,), jnp.int32) if self.sampler is None else self.sampler.sample(
-                    seed, env_id, jnp.zeros(n, jnp.uint32)
+                    seed, env_ids, jnp.zeros(n, jnp.uint32)
                 )
         else:
             with self._dev():
@@ -607,8 +604,8 @@ class Env:
                 self.visited_capacity,
             )
             draws = jnp.zeros((n, 2), jnp.uint32)
-            env_id = jnp.arange(first_env, first_env + n, dtype=jnp.uint32)
-            sampling_seed = jnp.broadcast_to(key_seed(0 if key is None else key), (n, 2))
+            env_ids = jnp.arange(first_env, first_env + n, dtype=jnp.uint32)
+            sampling_seeds = jnp.broadcast_to(key_seed(0 if key is None else key), (n, 2))
             reset_counts = jnp.ones(n, jnp.uint32)
         if goal_pos is not None or goal_neg is not None:
             if not self.goals or goal_pos is None or goal_neg is None:
@@ -617,7 +614,7 @@ class Env:
                 gpos = jnp.asarray(goal_pos, jnp.uint32).reshape(gpos.shape)
                 gneg = jnp.asarray(goal_neg, jnp.uint32).reshape(gneg.shape)
         state = EnvState(
-            states, ids, steps, draws, env_id, count, counts, views, gpos, gneg, reset_counts, sampling_seed, at_goal,
+            states, ids, steps, draws, env_ids, count, counts, views, gpos, gneg, reset_counts, sampling_seeds, at_goal,
             visited, visited_count, visited_status,
         )
         if not isinstance(states, jax.core.Tracer):
@@ -626,7 +623,7 @@ class Env:
         if goal_pos is not None:
             with self._dev():
                 states, steps, count, counts, views, gpos, gneg, at_goal, visited, visited_count, visited_status = _ffi.env_reset(
-                    self.handle, state.states, state.task_id, state.steps, state.count, state.counts, state.views,
+                    self.handle, state.states, state.task_ids, state.steps, state.count, state.counts, state.views,
                     state.goal_pos, state.goal_neg, state.at_goal, state.visited, state.visited_count,
                     state.visited_status, jnp.ones(n, jnp.bool_), True,
                 )
@@ -636,7 +633,7 @@ class Env:
             )
         if self._inputs is not None:
             with self._dev():
-                state = state._replace(inputs=self._inputs.init(state.states, state.steps, state.task_id))
+                state = state._replace(inputs=self._inputs.init(state.states, state.steps, state.task_ids))
         return state, self.observation(state, inputs=inputs)
 
     def reset_where(
@@ -658,13 +655,13 @@ class Env:
         self._reads("Env.reset_where", state, mask, task_ids, key, goal_pos, goal_neg)
         with self._dev():
             m = jnp.asarray(mask, jnp.bool_)
-            sampling_seed = (state.sampling_seed if key is None
-                             else jnp.broadcast_to(key_seed(key), state.sampling_seed.shape))
+            sampling_seeds = (state.sampling_seeds if key is None
+                              else jnp.broadcast_to(key_seed(key), state.sampling_seeds.shape))
             reset_counts = state.reset_counts if key is None else jnp.where(m, jnp.uint32(0), state.reset_counts)
             if task_ids is None and self.sampler is not None:
-                task_ids = self.sampler.sample(sampling_seed, state.env_id, reset_counts)
-            ids = (state.task_id if task_ids is None
-                   else jnp.where(m, self._checked(task_ids, "task_ids", mask), state.task_id))
+                task_ids = self.sampler.sample(sampling_seeds, state.env_ids, reset_counts)
+            ids = (state.task_ids if task_ids is None
+                   else jnp.where(m, self._checked(task_ids, "task_ids", mask), state.task_ids))
             keep = goal_pos is not None or goal_neg is not None
             gpos, gneg = state.goal_pos, state.goal_neg
             if keep:
@@ -677,10 +674,10 @@ class Env:
                 state.at_goal, state.visited, state.visited_count, state.visited_status, m, keep,
             )  # fmt: skip
             s = state._replace(
-                states=states, task_id=ids, steps=steps, count=count, counts=counts, views=views, goal_pos=gpos,
+                states=states, task_ids=ids, steps=steps, count=count, counts=counts, views=views, goal_pos=gpos,
                 goal_neg=gneg, at_goal=at_goal, visited=visited, visited_count=visited_count,
                 visited_status=visited_status, reset_counts=reset_counts + m.astype(jnp.uint32),
-                sampling_seed=jnp.where(m[:, None], sampling_seed, state.sampling_seed),
+                sampling_seeds=jnp.where(m[:, None], sampling_seeds, state.sampling_seeds),
             )
         if self._inputs is not None:
             with self._dev():
@@ -697,9 +694,9 @@ class Env:
             return state
         self._reads("Env.clear_visited", state, mask)
         with self._dev():
-            m = jnp.ones(state.task_id.shape, jnp.bool_) if mask is None else jnp.asarray(mask, jnp.bool_)
+            m = jnp.ones(state.task_ids.shape, jnp.bool_) if mask is None else jnp.asarray(mask, jnp.bool_)
             *_, visited, visited_count, visited_status = _ffi.env_reset(
-                self.handle, state.states, state.task_id, state.steps, state.count, state.counts, state.views,
+                self.handle, state.states, state.task_ids, state.steps, state.count, state.counts, state.views,
                 state.goal_pos, state.goal_neg, state.at_goal, state.visited, state.visited_count, state.visited_status,
                 m, True, clear_visited=True,
             )
@@ -713,36 +710,40 @@ class Env:
         self._reads("Env.refresh", state)
         with self._dev():
             count, counts, views, at_goal = _ffi.env_refresh(
-                self.handle, state.states, state.task_id, state.counts, state.views, state.goal_pos, state.goal_neg
+                self.handle, state.states, state.task_ids, state.counts, state.views, state.goal_pos, state.goal_neg
             )
         s = state._replace(count=count, counts=counts, views=views, at_goal=at_goal)
         if self._inputs is not None:
             with self._dev():
-                s = s._replace(inputs=self._inputs.refresh(state.inputs, state.states, state.steps, state.task_id))
+                s = s._replace(inputs=self._inputs.refresh(state.inputs, state.states, state.steps, state.task_ids))
         return s
 
     def step(
         self, key: Any, state: EnvState, action: Optional[Any] = None, *, next_task_ids: Optional[Any] = None,
-        inputs: Optional[Any] = None,
+        inputs: Optional[Any] = None, final: bool = True,
     ) -> tuple[EnvState, Observation, Any, Any, Any, dict[str, Any]]:
         """One step of every environment: ``(state, obs, reward, terminated, truncated, info)``.
 
         ``action``: int32 [N] indices into the canonical successor order (None: the random policy of ``key``).
         ``next_task_ids``: int32 [N], overrides sampled autoreset instances (None: sample, or keep with sampler=None).
-        ``info``: ``final_state`` (the reached state before the autoreset; with final_state=True), ``goal`` (the
+        ``final``: whether ``info`` holds the reached states before the autoreset (a Python bool, static under jit).
+        ``info``: ``final_states`` (the reached states before the autoreset; with final=True), ``goal`` (the
         reached state is a goal), ``invalid`` (the action was outside [0, count)), ``schema`` [N] and ``binding``
         [N, L] (the action's label, objects of the env's instance before the autoreset; -1 for no move; binding with
         labels=True). ``revisited`` bool [N] says whether the reached state was in the episode history before
-        this step (before autoreset; false for absorbing rows or disabled tracking).
+        this step (before autoreset; false for absorbing rows or disabled tracking). With an observation encoder and
+        final=True, ``final_obs`` (the encoding of the final states).
 
         Input providers (``obs_inputs``): the step's executed transitions (``schema`` >= 0) are appended to the rings
-        and the pre-step states become the previous observations; ``info["final_inputs"]`` (final_state=True) holds
+        and the pre-step states become the previous observations; ``info["final_inputs"]`` (final=True) holds
         the arrays of the final observation, which include the transition; then the autoreset rows start over, so the
         observation after an autoreset has empty rings and previous = its state. The step's own FFI call updates them
         (its pre-step columns are the states staged by the step, reset or refresh before). ``inputs`` gives the arrays
         of external inputs for both observations."""
         self._reads("Env.step", key, state, action, next_task_ids)
         n = state.states.shape[:-1]
+        final = bool(final)
+        final_views = final and self.native.autoreset  # the providers' arrays of the final observations
         with self._dev():
             seed = jnp.broadcast_to(key_seed(key), (*n, 2))
             act = jnp.zeros((0,), jnp.int32) if action is None else _actions(action)
@@ -752,7 +753,7 @@ class Env:
             outs = _ffi.env_step(
                 self.handle,
                 state.states,
-                state.task_id,
+                state.task_ids,
                 state.steps,
                 state.draws,
                 state.count,
@@ -765,48 +766,49 @@ class Env:
                 state.visited_count,
                 state.visited_status,
                 state.reset_counts,
-                state.env_id,
+                state.env_ids,
                 seed,
-                state.sampling_seed,
+                state.sampling_seeds,
                 act,
                 nxt,
                 self.label_width if self._labels else None,
-                self.final_state,
+                final,
                 *(() if self._inputs is None else (
-                    self._inputs.operands(state.inputs), self._inputs.capacities, self._inputs.results(n))),
+                    self._inputs.operands(state.inputs), self._inputs.capacities,
+                    self._inputs.results(n, final_views))),
             )
-        (states, task_id, steps, draws, count, counts, views, gpos, gneg, at_goal, visited, visited_count, visited_status,
-         reset_counts, reward, terminated, truncated, goal, invalid, schema, binding, final, revisited) = outs[:23]  # fmt: skip
+        (states, task_ids, steps, draws, count, counts, views, gpos, gneg, at_goal, visited, visited_count, visited_status,
+         reset_counts, reward, terminated, truncated, goal, invalid, schema, binding, final_states, revisited) = outs[:23]  # fmt: skip
         s = state._replace(
-            states=states, task_id=task_id, steps=steps, draws=draws, count=count, counts=counts, views=views,
+            states=states, task_ids=task_ids, steps=steps, draws=draws, count=count, counts=counts, views=views,
             goal_pos=gpos, goal_neg=gneg, reset_counts=reset_counts, at_goal=at_goal,
             visited=visited, visited_count=visited_count, visited_status=visited_status,
         )
         info: dict[str, Any] = {"goal": goal, "invalid": invalid, "schema": schema, "revisited": revisited}
         if self.labels:
             info["binding"] = binding
-        if self.final_state:
-            info["final_state"] = final
+        if final:
+            info["final_states"] = final_states
         if not self.native.autoreset:
             info["no_autoreset"] = ()
         final_inputs = None
         if self._inputs is not None:
-            provided, final_views = self._inputs.unpack(state.inputs, outs[23:])
-            if final_views is not None:
-                final_inputs = self._input_arrays(provided, inputs, final_views)
+            provided, seen = self._inputs.unpack(state.inputs, outs[23:], final_views)
+            if seen is not None:
+                final_inputs = self._input_arrays(provided, inputs, seen)
             s = s._replace(inputs=provided)
         obs = self.observation(s, inputs=inputs)
-        if self.final_state and self._inputs is not None:
+        if final and self._inputs is not None:
             info["final_inputs"] = final_inputs if self.native.autoreset else obs.inputs
-        if self.final_state and self.observation_encoders is not None:
+        if final and self.observation_encoders is not None:
             # the reached states in the instances and goals before the step (the observation without autoreset)
-            info["final_obs"] = (self.encode(final, state.task_id, state.goal_pos, state.goal_neg, final_inputs)
+            info["final_obs"] = (self.encode(final_states, state.task_ids, state.goal_pos, state.goal_neg, final_inputs)
                                  if self.native.autoreset else obs.encoding)
         return s, obs, reward, terminated, truncated, info
 
     def random_actions(self, key: Any, state: EnvState, max_actions: Optional[int] = None) -> Any:
         """The random policy's next choices without stepping (int32 [N]): the successor slots ``step(key, state)``
-        would take (Philox of (key_seed(key), env_id, draws), in jnp), limited to the first
+        would take (Philox of (key_seed(key), env_ids, draws), in jnp), limited to the first
         ``max_actions`` successors (None: no limit); 0 where there is no successor. ``step(key, state,
         random_actions(key, state))`` equals ``step(key, state)`` when no count exceeds max_actions."""
         from . import rng
@@ -820,7 +822,7 @@ class Env:
                 if int(max_actions) < 1:
                     raise ValueError("mymyr: max_actions must be None or positive")
                 count = jnp.minimum(count, jnp.int32(max_actions))
-            lo, hi = rng.bits64(seed, state.env_id, state.draws, rng.PURPOSE_SUCCESSOR)
+            lo, hi = rng.bits64(seed, state.env_ids, state.draws, rng.PURPOSE_SUCCESSOR)
             pick = rng.below(lo, hi, jnp.maximum(count, 1).astype(jnp.uint32)).astype(jnp.int32)
             return jnp.where(count > 0, pick, 0)
 
