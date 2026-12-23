@@ -90,14 +90,22 @@ struct Snapshot
     std::vector<i32> steps, count, schema, binding;
     std::vector<f32> reward;
     std::vector<u8> terminated, truncated, invalid, goal, at_goal;
+    // the episodes' records: the running ones and the step's
+    std::vector<f32> episode_return, final_return;
+    std::vector<u8> episode_over, outcome;
+    std::vector<i32> final_task_ids, final_steps;
+    static bool same_bits(const std::vector<f32>& a, const std::vector<f32>& b)
+    {
+        return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(f32)) == 0;
+    }
     bool operator==(const Snapshot& o) const
     {
-        // rewards bitwise
         return states == o.states && final_states == o.final_states && draws == o.draws && steps == o.steps &&
                count == o.count && schema == o.schema && binding == o.binding && terminated == o.terminated &&
                truncated == o.truncated && invalid == o.invalid && goal == o.goal && at_goal == o.at_goal &&
-               reward.size() == o.reward.size() &&
-               std::memcmp(reward.data(), o.reward.data(), reward.size() * sizeof(f32)) == 0;
+               same_bits(reward, o.reward) && same_bits(episode_return, o.episode_return) &&
+               same_bits(final_return, o.final_return) && episode_over == o.episode_over && outcome == o.outcome &&
+               final_task_ids == o.final_task_ids && final_steps == o.final_steps;
     }
 };
 
@@ -124,6 +132,12 @@ struct HostBatch
         v.invalid.assign(rows, 0);
         v.goal.assign(rows, 0);
         v.at_goal.assign(rows, 0);
+        v.episode_return.assign(rows, 0);
+        v.final_return.assign(rows, 0);
+        v.episode_over.assign(rows, 0);
+        v.outcome.assign(rows, 0);
+        v.final_task_ids.assign(rows, 0);
+        v.final_steps.assign(rows, 0);
         b = rl::EnvBatch{};
         b.states = v.states.data();
         b.rows = rows;
@@ -132,8 +146,14 @@ struct HostBatch
         b.draws = v.draws.data();
         b.first_env = first_env;
         b.at_goal = v.at_goal.data();
+        b.episode_return = v.episode_return.data();
+        b.episode_over = v.episode_over.data();
         out = rl::StepOutputs{v.reward.data(), v.terminated.data(), v.truncated.data(), v.count.data(),
                               v.final_states.data(), v.schema.data(), v.binding.data(), L, v.invalid.data(), v.goal.data()};
+        out.outcome = v.outcome.data();
+        out.final_task_ids = v.final_task_ids.data();
+        out.final_steps = v.final_steps.data();
+        out.final_return = v.final_return.data();
     }
 };
 
@@ -145,7 +165,8 @@ struct DeviceBatch
     u64 V;
     cudaStream_t s;
     cuda::DeviceBuffer states, final_states, draws, steps, count, schema, binding, reward, terminated, truncated, invalid,
-        goal, counts, views, action, mask, at_goal;
+        goal, counts, views, action, mask, at_goal, episode_return, episode_over, outcome, final_task_ids, final_steps,
+        final_return;
     rl::EnvBatch b;
     rl::StepOutputs out;
 
@@ -155,7 +176,9 @@ struct DeviceBatch
           count(ctx, rows * 4, s), schema(ctx, rows * 4, s), binding(ctx, rows * L * 4, s), reward(ctx, rows * 4, s),
           terminated(ctx, rows, s), truncated(ctx, rows, s), invalid(ctx, rows, s), goal(ctx, rows, s),
           counts(ctx, std::max<u64>(rows * S, 1) * 4, s), views(ctx, std::max<u64>(rows * V, 1) * 8, s),
-          action(ctx, rows * 8, s), mask(ctx, rows, s), at_goal(ctx, std::max<u64>(rows, 1), s)
+          action(ctx, rows * 8, s), mask(ctx, rows, s), at_goal(ctx, std::max<u64>(rows, 1), s),
+          episode_return(ctx, rows * 4, s), episode_over(ctx, rows, s), outcome(ctx, rows, s),
+          final_task_ids(ctx, rows * 4, s), final_steps(ctx, rows * 4, s), final_return(ctx, rows * 4, s)
     {
         cuda::check(cudaMemsetAsync(draws.data(), 0, rows * 8, s), "memset");
         b = rl::EnvBatch{};
@@ -168,11 +191,17 @@ struct DeviceBatch
         b.counts = S ? static_cast<u32*>(counts.data()) : nullptr;
         b.views = V ? static_cast<u64*>(views.data()) : nullptr;
         b.at_goal = static_cast<u8*>(at_goal.data());
+        b.episode_return = static_cast<f32*>(episode_return.data());
+        b.episode_over = static_cast<u8*>(episode_over.data());
         out = rl::StepOutputs{static_cast<f32*>(reward.data()),   static_cast<u8*>(terminated.data()),
                               static_cast<u8*>(truncated.data()), static_cast<i32*>(count.data()),
                               static_cast<u64*>(final_states.data()), static_cast<i32*>(schema.data()),
                               static_cast<i32*>(binding.data()),  L,
                               static_cast<u8*>(invalid.data()),   static_cast<u8*>(goal.data())};
+        out.outcome = static_cast<u8*>(outcome.data());
+        out.final_task_ids = static_cast<i32*>(final_task_ids.data());
+        out.final_steps = static_cast<i32*>(final_steps.data());
+        out.final_return = static_cast<f32*>(final_return.data());
     }
 
     [[nodiscard]] Snapshot snapshot() const
@@ -191,6 +220,12 @@ struct DeviceBatch
         v.invalid = to_host<u8>(invalid, N, s);
         v.goal = to_host<u8>(goal, N, s);
         v.at_goal = to_host<u8>(at_goal, N, s);
+        v.episode_return = to_host<f32>(episode_return, N, s);
+        v.episode_over = to_host<u8>(episode_over, N, s);
+        v.outcome = to_host<u8>(outcome, N, s);
+        v.final_task_ids = to_host<i32>(final_task_ids, N, s);
+        v.final_steps = to_host<i32>(final_steps, N, s);
+        v.final_return = to_host<f32>(final_return, N, s);
         return v;
     }
 };
@@ -217,14 +252,18 @@ void expect_equal(const Snapshot& d, const Snapshot& h, const char* what, int t)
     ASSERT_EQ(d.truncated, h.truncated) << what << " step " << t;
     ASSERT_EQ(d.goal, h.goal) << what << " step " << t;
     ASSERT_EQ(d.invalid, h.invalid) << what << " step " << t;
-    ASSERT_TRUE(d == h) << what << " step " << t << ": rewards differ";
+    ASSERT_EQ(d.outcome, h.outcome) << what << " step " << t;
+    ASSERT_EQ(d.final_task_ids, h.final_task_ids) << what << " step " << t;
+    ASSERT_EQ(d.final_steps, h.final_steps) << what << " step " << t;
+    ASSERT_EQ(d.episode_over, h.episode_over) << what << " step " << t;
+    ASSERT_TRUE(d == h) << what << " step " << t << ": rewards or returns differ";
 }
 
 rl::EnvConfig config(u64 seed, bool autoreset)
 {
     rl::EnvConfig c;
     c.seed = seed;
-    c.max_steps = 40;
+    c.max_steps = {40};
     c.step_reward = -1.0f;
     c.goal_reward = 3.5f;
     c.dead_end_reward = -0.25f;
@@ -295,7 +334,7 @@ TEST_P(DeviceEnvStepSuite, DeviceStepEqualsHostStep)
     auto ctx = context();
     rl::EnvConfig cfg = config(0x5eed0000 + N, true);
     if (sanitizer_size())
-        cfg.max_steps = 5;
+        cfg.max_steps = {5};
     // the device envs: the fast path where the task allows it, and the general path
     std::vector<std::unique_ptr<cuda::DeviceEnv>> envs;
     const std::string why = cuda::DeviceEnv::fast_unsupported(*rl::TaskTable::single(task), cfg);
@@ -438,7 +477,7 @@ TEST(DeviceEnvStep, ChunksPathsAndBatchesDoNotChangeTrajectories)
             ASSERT_EQ(states, sr.states) << "split batch, step " << t;
             std::vector<f32> reward(sl.reward);
             reward.insert(reward.end(), su.reward.begin(), su.reward.end());
-            ASSERT_EQ(0, std::memcmp(reward.data(), sr.reward.data(), N * sizeof(f32))) << "split batch, step " << t;
+            ASSERT_TRUE(Snapshot::same_bits(reward, sr.reward)) << "split batch, step " << t;
         }
         // another stream: the same trajectory from the same start
         cuda::Stream other;
@@ -478,6 +517,7 @@ TEST(DeviceEnvStep, RefreshAfterWritingStates)
     to_device(d.states, h.v.states, d.s);
     to_device(d.steps, h.v.steps, d.s);
     to_device(d.draws, h.v.draws, d.s);
+    to_device(d.episode_return, h.v.episode_return, d.s);
     env.refresh(d.b, d.out.count);
     host.count(h.b, h.v.count.data());
     ASSERT_EQ(to_host<i32>(d.count, N, d.s), h.v.count);
@@ -591,7 +631,7 @@ TEST(DeviceEnvVisited, FinishInsertsEqualHost)
                     const auto task = visited_task(name);
                     auto ctx = context();
                     rl::EnvConfig cfg = config(23, autoreset);
-                    cfg.max_steps = 12;
+                    cfg.max_steps = {12};
                     cuda::DeviceEnv env(ctx, rl::TaskTable::single(task), cfg, path);
                     rl::HostEnv host(rl::TaskTable::single(task), cfg);
                     const u64 N = 96;
@@ -683,7 +723,7 @@ void expect_captured_tables_equal_eager(u32 H)
     auto ctx = context();
     cuda::Stream capture;  // outlives the envs and batches that run on it
     rl::EnvConfig cfg = config(5, true);
-    cfg.max_steps = 9;
+    cfg.max_steps = {9};
     cuda::DeviceEnv eager(ctx, rl::TaskTable::single(task), cfg), graph(ctx, rl::TaskTable::single(task), cfg);
     ASSERT_TRUE(graph.fast());
     const u64 N = 128;
@@ -750,7 +790,7 @@ TEST(DeviceEnvGoals, DirectInstanceWritesValidateMasks)
             auto ctx = context();
             rl::EnvConfig cfg;
             cfg.autoreset = false;
-            cfg.max_steps = 3;
+            cfg.max_steps = {3};
             cuda::DeviceEnv env(ctx, suite, cfg, path);
             rl::HostEnv host(suite, cfg);
             HostBatch h(W, env.label_width(), 2, 0);

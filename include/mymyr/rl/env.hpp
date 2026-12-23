@@ -20,15 +20,20 @@
 //      so is a state without successors that cannot move (stuck: s' = s); under DeadEnd::None nothing is;
 //   5. rewards and termination: reward = step_reward, plus goal_reward at a goal, plus dead_end_reward
 //      at a dead end; terminated = goal, or dead end when dead_end_terminal; truncated = not terminated and
-//      max_steps > 0 and the episode's step count reaches max_steps;
-//   6. count: the successors of s' in Index mode; in Label mode 0/1 (whether an applicable action exists);
-//   7. autoreset (SAME_STEP): a terminated or truncated environment restarts in the same
+//      the episode's step count reaches the limit of instance t (EnvConfig::max_steps);
+//   6. the episode's record: episode_return adds the reward (in float32, in step order), and the outputs outcome,
+//      final_task_ids, final_steps and final_return describe the episode up to and including this step, before an
+//      autoreset. outcome is nonzero in the one step that ends the episode. Without autoreset the episode is then over
+//      (episode_over) until the row is reset: later steps report outcome 0 and leave episode_return as it is, while
+//      states, steps, reward, terminated and truncated go on as the rules above say;
+//   7. count: the successors of s' in Index mode; in Label mode 0/1 (whether an applicable action exists);
+//   8. autoreset (SAME_STEP): a terminated or truncated environment restarts in the same
 //      step from the initial state of next_task_ids[i] when the step is given next_task_ids (the caller's curriculum;
 //      over a suite the next instance may be of another domain), else of its next sampled instance when the config
 //      or the batch has a distribution of the instances (instance_thresholds) and the batch reset counters, else of
 //      its own instance; the row's task id and goal masks follow the new instance. With reset counters every autoreset
-//      advances its row's counter, sampled or not. final_states keeps s' (the
-//      bootstrap state), count is the initial state's. Without autoreset the caller resets finished environments with
+//      advances its row's counter, sampled or not. final_states keeps s' (the bootstrap state), count is the initial
+//      state's, steps and episode_return start at 0. Without autoreset the caller resets finished environments with
 //      reset(mask) (TorchRL's convention).
 // Special cases: goals and terminal dead ends are absorbing until reset: no move, reward zero and no step-counter
 // advance; draw counters still advance. Whether the current state is a goal (the start of an absorbing step) is the
@@ -50,10 +55,12 @@
 #include "mymyr/core/thread_pool.hpp"
 #include "mymyr/core/types.hpp"
 #include "mymyr/rl/expand.hpp"
+#include "mymyr/rl/outcome.hpp"
 #include "mymyr/rl/sampling.hpp"
 #include "mymyr/rl/task_suite.hpp"
 #include "mymyr/rl/task_table.hpp"
 
+#include <algorithm>
 #include <memory>
 #include <vector>
 
@@ -77,7 +84,9 @@ struct EnvConfig
 {
     ActionSpace actions = ActionSpace::Index;
     u64 seed = 0;              // key of the successor draws (rl/rng.hpp)
-    u32 max_steps = 0;         // truncation after this many steps of an episode (0: never)
+    /// Truncation after this many steps of an episode: one limit for every instance, or one per instance of the suite
+    /// (empty, or a limit of 0: never).
+    std::vector<u32> max_steps = {};
     f32 step_reward = 0.0f;
     f32 goal_reward = 1.0f;
     f32 dead_end_reward = 0.0f;  // added when the step reaches (or is stuck in) a dead end
@@ -90,6 +99,17 @@ struct EnvConfig
     /// (EnvBatch::reset_counts): a table of rl/sampling.hpp over the suite's instances (instance_thresholds(weights),
     /// uniform_thresholds(instances)). Empty: no sampling.
     std::vector<u32> instance_thresholds = {};
+
+    /// The step limit of an instance's episodes (0: none).
+    [[nodiscard]] u32 limit(u32 instance) const noexcept
+    {
+        return max_steps.empty() ? 0 : max_steps[max_steps.size() == 1 ? 0 : instance];
+    }
+    /// The largest step limit (0: none has one).
+    [[nodiscard]] u32 largest_limit() const noexcept
+    {
+        return max_steps.empty() ? 0 : *std::max_element(max_steps.begin(), max_steps.end());
+    }
 };
 
 /// The per-environment state: caller-owned arrays of `rows` environments. A null array is not read or written, except
@@ -130,6 +150,12 @@ struct EnvBatch
     u32 visited_capacity = 0;      // 0: disabled; otherwise a power of two in [2, 2^20]
     i32* visited_status = nullptr;  // [rows]; sticky bit 0: the row's table overflowed
 
+    /// The running episode's record, zeroed by reset and autoreset and updated by step. refresh and clear_visited leave
+    /// it alone: who starts an episode by writing states zeroes steps and these too.
+    f32* episode_return = nullptr;  // [rows] the sum of the episode's rewards (required for StepOutputs::final_return)
+    u8* episode_over = nullptr;     // [rows] the episode has ended and the row was not reset (required without
+                                    // autoreset; with autoreset a step does not read it)
+
     [[nodiscard]] u32 row_words() const noexcept { return words + numeric_words; }
     [[nodiscard]] bool goals() const noexcept { return goal_pos != nullptr; }
     [[nodiscard]] u32 instance(u64 row) const noexcept { return task_ids ? static_cast<u32>(task_ids[row]) : 0; }
@@ -150,6 +176,11 @@ struct StepOutputs
     u8* goal = nullptr;         // [rows]: the reached state is a goal state
     u32 words = 0;  // atom words of a final_states row (0: the batch's; at least each stepped row's instance width)
     u8* revisited = nullptr;    // [rows]: reached hash was present before the step; false when tracking is off
+    // the episode up to and including this step, before the autoreset (valid in every row)
+    u8* outcome = nullptr;          // [rows]: how this step ended the episode (rl::Outcome; 0: it did not)
+    i32* final_task_ids = nullptr;  // [rows]: the instance the step was taken in
+    i32* final_steps = nullptr;     // [rows]: the episode's steps
+    f32* final_return = nullptr;    // [rows]: the sum of the episode's rewards
 };
 
 /// The given actions of a step: [rows] indices into the canonical successor order, as int64 or int32 (at most one of
@@ -177,6 +208,9 @@ struct Labels
 /// Throws std::invalid_argument when the configuration or the arrays' shapes do not fit the suite. Reads no array (the
 /// arrays may be device memory): HostEnv checks the task ids itself (TaskSuite::check_task_ids).
 void check_env(const TaskSuite& suite, const EnvBatch& b, const StepOutputs* out);
+/// Throws std::invalid_argument when a step of the batch lacks an array that the configuration or an output needs: the
+/// step counters, the episode's record. Reads no array.
+void check_records(const EnvConfig& config, const EnvBatch& b, const StepOutputs& out);
 
 /// The host environment step (single-threaded, or split over a ThreadPool: the same results bit for bit).
 class HostEnv
@@ -200,9 +234,10 @@ public:
     [[nodiscard]] bool initial_goal(u32 instance) const { return m_init_goal.at(instance) != 0; }
 
     /// Resets the rows with mask[i] != 0 (every row if mask is null) to the initial states of their instances
-    /// (task_ids, which the caller sets first): steps 0, goal masks (if the batch has them and keep_goals is false)
-    /// the instances' goals, count (if set) the initial states' successor counts (Label: 0/1), at_goal (if set) their goal tests (kept
-    /// goal masks included). Draw counters are kept (set_seed and the caller decide when streams restart).
+    /// (task_ids, which the caller sets first): steps and the episode's record 0, goal masks (if the batch has them and
+    /// keep_goals is false) the instances' goals, count (if set) the initial states' successor counts (Label: 0/1),
+    /// at_goal (if set) their goal tests (kept goal masks included). Draw counters are kept (set_seed and the caller
+    /// decide when streams restart).
     /// Reset clears each selected visited table and inserts its initial state. `sample`: the selected rows' task ids
     /// are first drawn from the config's sampler (it needs one and the batch's reset counters). With reset counters
     /// every selected row's counter advances.
@@ -243,9 +278,10 @@ public:
     /// for distinct rows (each thread with its own scratch).
     void step_row(EnvBatch& b, u64 row, const StepOutputs& out, u64 out_row, i64 action, bool random,
                   i32 next_instance, Scratch& scratch) const;
-    /// Resets row `row` into instance `instance` (steps 0, goal masks unless keep_goals, the task id); returns the
-    /// initial state's successor count (Label: 0/1). `dirty`: how many of the row's atom words (and goal mask words) may be nonzero,
-    /// the words of the instance it held (the rest is zero padding); the reset writes max(dirty, the instance's words).
+    /// Resets row `row` into instance `instance` (steps and the episode's record 0, goal masks unless keep_goals, the
+    /// task id); returns the initial state's successor count (Label: 0/1). `dirty`: how many of the row's atom words
+    /// (and goal mask words) may be nonzero, the words of the instance it held (the rest is zero padding); the reset
+    /// writes max(dirty, the instance's words).
     u32 reset_row(EnvBatch& b, u64 row, u32 instance, bool keep_goals, u32 dirty) const;
     /// Successors of one row (Label: 0/1).
     [[nodiscard]] u32 count_row(const EnvBatch& b, u64 row) const;

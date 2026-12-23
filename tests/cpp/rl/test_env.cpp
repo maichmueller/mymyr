@@ -4,10 +4,12 @@
 //     (rl::expand's rows and labels), with goal flags, rewards and counts as documented;
 //   - truncation, autoreset (final states), goal termination along a BrFS plan given as actions, dead ends and stuck
 //     environments (pegsol), invalid actions;
+//   - the episodes' records (outcome, instance, steps, return) against a loop of their own, with a limit per instance;
 //   - a ThreadPool gives the same results, and an environment's trajectory does not depend on its batch.
 
 #include "../support/suite.hpp"
 #include "mymyr/core/thread_pool.hpp"
+#include "mymyr/formalism/text_format.hpp"
 #include "mymyr/rl/env.hpp"
 #include "mymyr/rl/expand.hpp"
 #include "mymyr/rl/rng.hpp"
@@ -19,6 +21,8 @@
 
 #include <algorithm>
 #include <array>
+#include <sstream>
+#include <string>
 #include <vector>
 
 using namespace mymyr;
@@ -42,6 +46,9 @@ struct Batch
     std::vector<u64> draws;
     std::vector<f32> reward;
     std::vector<u8> terminated, truncated, invalid, goal;
+    std::vector<f32> episode_return, final_return;
+    std::vector<u8> episode_over, outcome;
+    std::vector<i32> final_task_ids, final_steps;
     rl::EnvBatch b;
     rl::StepOutputs out;
 
@@ -61,6 +68,12 @@ struct Batch
         truncated.assign(rows, 0);
         invalid.assign(rows, 0);
         goal.assign(rows, 0);
+        episode_return.assign(rows, 0);
+        final_return.assign(rows, 0);
+        episode_over.assign(rows, 0);
+        outcome.assign(rows, 0);
+        final_task_ids.assign(rows, 0);
+        final_steps.assign(rows, 0);
         b.states = states.data();
         b.rows = rows;
         b.words = env.words();
@@ -68,6 +81,8 @@ struct Batch
         b.steps = steps.data();
         b.draws = draws.data();
         b.first_env = first_env;
+        b.episode_return = episode_return.data();
+        b.episode_over = episode_over.data();
         out.reward = reward.data();
         out.terminated = terminated.data();
         out.truncated = truncated.data();
@@ -78,6 +93,10 @@ struct Batch
         out.label_width = L;
         out.invalid = invalid.data();
         out.goal = goal.data();
+        out.outcome = outcome.data();
+        out.final_task_ids = final_task_ids.data();
+        out.final_steps = final_steps.data();
+        out.final_return = final_return.data();
     }
     [[nodiscard]] const u64* row(u64 i) const { return states.data() + i * RW; }
 };
@@ -152,7 +171,7 @@ void check_random_step(const rl::HostEnv& env, const Batch& x, const std::vector
         const bool dead = !f.goal[j] && c2 == 0;
         EXPECT_EQ(x.terminated[i], f.goal[j] || dead ? 1 : 0);
         EXPECT_EQ(x.reward[i], cfg.step_reward + (f.goal[j] ? cfg.goal_reward : 0.0f) + (dead ? cfg.dead_end_reward : 0.0f));
-        const bool trunc = !x.terminated[i] && cfg.max_steps && x.truncated[i];
+        const bool trunc = !x.terminated[i] && cfg.limit(0) && x.truncated[i];
         if (!x.terminated[i] && !trunc)
         {
             EXPECT_EQ(x.count[i], c2);
@@ -244,7 +263,7 @@ TEST(HostEnv, TruncationAndAutoreset)
 {
     const auto task = load("blocks__probBLOCKS-8-0");
     rl::EnvConfig cfg;
-    cfg.max_steps = 5;
+    cfg.max_steps = {5};
     rl::HostEnv env(rl::TaskTable::single(task), cfg);
     Batch x(env, 16);
     env.reset(x.b);
@@ -280,6 +299,179 @@ TEST(HostEnv, TruncationAndAutoreset)
     EXPECT_EQ(y.steps[0], 0);
     EXPECT_EQ(y.steps[1], 5);
     EXPECT_TRUE(std::equal(y.row(0), y.row(0) + y.RW, manual.suite()->instance(0).init.begin()));
+}
+
+namespace
+{
+/// Two atoms p and q, an action from p to q and the goal p: starting with p (atom 0) in the goal, with q (atom 1) in a
+/// dead end.
+TaskPtr tiny_task(u32 initial_atom)
+{
+    std::istringstream text("O 1\nP 2\nF 0 p\nF 0 q\nSI 0\nFI 1\n" + std::to_string(initial_atom) +
+                            "\nG 1\n0 1\nA 1\na 0\nL 1\n0 1\nE 1\n0\nL 0\nF 1\n1 1\n");
+    return Task::create(formalism::read_task_text(text));
+}
+
+/// The records of a batch's steps against a loop of its own: per row the instance, the steps and the sum of the rewards
+/// since the last start.
+struct Records
+{
+    std::vector<i32> task_ids, steps;
+    std::vector<f32> total;
+    std::vector<u8> over;
+    std::array<u64, rl::k_outcomes + 1> outcomes{};
+
+    explicit Records(const std::vector<i32>& ids)
+        : task_ids(ids), steps(ids.size(), 0), total(ids.size(), 0.0f), over(ids.size(), 0)
+    {
+    }
+
+    /// One step's outputs in x; `ids`: the instances after it; `absorbed`: the rows that did not count the step.
+    void check(const Batch& x, const std::vector<i32>& ids, const rl::EnvConfig& cfg, const std::vector<u8>& absorbed)
+    {
+        for (u64 i = 0; i < ids.size(); ++i)
+        {
+            SCOPED_TRACE("row " + std::to_string(i));
+            steps[i] += absorbed[i] ? 0 : 1;
+            if (!over[i])
+                total[i] += x.reward[i];
+            const bool ended = x.terminated[i] || x.truncated[i];
+            const u8 outcome = over[i] || !ended ? 0 : x.truncated[i] ? 3 : x.goal[i] ? 1 : 2;
+            ++outcomes[outcome];
+            EXPECT_EQ(x.outcome[i], outcome);
+            EXPECT_EQ(x.final_task_ids[i], task_ids[i]);
+            EXPECT_EQ(x.final_steps[i], steps[i]);
+            EXPECT_EQ(x.final_return[i], total[i]);
+            const u32 limit = cfg.limit(static_cast<u32>(task_ids[i]));
+            EXPECT_EQ(x.truncated[i], !x.terminated[i] && limit && steps[i] >= static_cast<i32>(limit) ? 1 : 0);
+            if (cfg.autoreset && ended)
+            {
+                task_ids[i] = ids[i];
+                steps[i] = 0;
+                total[i] = 0.0f;
+            }
+            else if (ended)
+                over[i] = 1;
+            EXPECT_EQ(ids[i], task_ids[i]);
+            EXPECT_EQ(x.steps[i], steps[i]);
+            EXPECT_EQ(x.episode_return[i], total[i]);
+            EXPECT_EQ(x.episode_over[i], over[i]);
+        }
+    }
+};
+}  // namespace
+
+// Three instances with a limit each, among them one that starts in its goal, and random restarts in other instances:
+// the records are those of the instance that the step was taken in.
+TEST(HostEnv, EpisodeRecords)
+{
+    const auto suite =
+        rl::TaskSuite::group({load("pegsol-08-strips__p22"), load("gripper__prob05"), tiny_task(0), tiny_task(1)});
+    for (bool autoreset : {true, false})
+        for (bool terminal : {true, false})
+        {
+            SCOPED_TRACE(std::string(autoreset ? "autoreset" : "no autoreset") + (terminal ? "" : ", soft dead ends"));
+            rl::EnvConfig cfg;
+            cfg.seed = 3;
+            cfg.autoreset = autoreset;
+            cfg.dead_end_terminal = terminal;
+            cfg.step_reward = -0.1f;
+            cfg.goal_reward = 7.3f;
+            cfg.dead_end_reward = -0.7f;
+            cfg.max_steps = {9, 4, 2, 3};
+            rl::HostEnv env(suite, cfg);
+            const u64 N = 40;
+            Batch x(env, N);
+            std::vector<i32> ids(N), next(N);
+            for (u64 i = 0; i < N; ++i)
+                ids[i] = static_cast<i32>(i % 4);
+            x.b.task_ids = ids.data();
+            std::vector<u8> at_goal(N);
+            x.b.at_goal = at_goal.data();
+            env.reset(x.b, nullptr, x.count.data());
+            Records records(ids);
+            for (int t = 0; t < 60; ++t)
+            {
+                SCOPED_TRACE("step " + std::to_string(t));
+                // absorbing rows do not count steps: goals, and terminal dead ends that cannot move
+                std::vector<u8> absorbed(N);
+                for (u64 i = 0; i < N; ++i)
+                {
+                    absorbed[i] = at_goal[i] || (terminal && x.count[i] == 0) ? 1 : 0;
+                    next[i] = static_cast<i32>((i + static_cast<u64>(t)) % 4);
+                }
+                env.step(x.b, x.out, {}, next.data());
+                records.check(x, ids, cfg, absorbed);
+                if (::testing::Test::HasFailure())
+                    return;
+            }
+            EXPECT_GT(records.outcomes[1], 0u);
+            EXPECT_EQ(records.outcomes[2] > 0, terminal);
+            EXPECT_GT(records.outcomes[3], 0u);
+            if (!autoreset)
+            {
+                EXPECT_EQ(records.outcomes[1] + records.outcomes[2] + records.outcomes[3], N);  // each episode once
+                const std::vector<u8> mask{1, 0, 1};
+                std::vector<u8> all(N, 0);
+                std::copy(mask.begin(), mask.end(), all.begin());
+                env.reset(x.b, all.data());
+                EXPECT_EQ(x.episode_over[0], 0);
+                EXPECT_EQ(x.episode_return[0], 0.0f);
+                EXPECT_EQ(x.episode_over[1], 1);
+                EXPECT_EQ(x.episode_return[1], records.total[1]);
+            }
+        }
+}
+
+TEST(HostEnv, RecordsNeedTheirArrays)
+{
+    const auto table = rl::TaskTable::single(load("gripper__prob05"));
+    rl::EnvConfig cfg;
+    cfg.max_steps = {5};
+    rl::HostEnv env(table, cfg);
+    auto raises = [](rl::HostEnv& e, rl::EnvBatch b, const rl::StepOutputs& out, const std::string& what) {
+        try
+        {
+            e.step(b, out);
+            ADD_FAILURE() << "no error about " << what;
+        }
+        catch (const std::invalid_argument& x)
+        {
+            EXPECT_NE(std::string(x.what()).find(what), std::string::npos) << x.what();
+        }
+    };
+    Batch x(env, 2);
+    env.reset(x.b);
+    rl::EnvBatch b = x.b;
+    b.steps = nullptr;
+    raises(env, b, x.out, "max_steps");
+    b = x.b;
+    b.episode_return = nullptr;
+    raises(env, b, x.out, "episode_return");
+    b = x.b;
+    b.episode_over = nullptr;
+    EXPECT_NO_THROW(env.step(b, x.out));  // with autoreset no episode stays over
+    rl::StepOutputs out = x.out;
+    out.final_return = nullptr;
+    b = x.b;
+    b.episode_return = nullptr;
+    EXPECT_NO_THROW(env.step(b, out));
+    cfg.autoreset = false;
+    cfg.max_steps = {};
+    rl::HostEnv manual(table, cfg);
+    b = x.b;
+    b.episode_over = nullptr;
+    raises(manual, b, x.out, "episode_over");
+    b = x.b;
+    b.steps = nullptr;
+    raises(manual, b, x.out, "final_steps");
+    // one limit, or one per instance
+    cfg.max_steps = {3, 4};
+    EXPECT_THROW(rl::HostEnv(table, cfg), std::invalid_argument);
+    cfg.max_steps = {0x80000000u};
+    EXPECT_THROW(rl::HostEnv(table, cfg), std::invalid_argument);
+    cfg.max_steps = {0x7FFFFFFFu};
+    EXPECT_NO_THROW(rl::HostEnv(table, cfg));
 }
 
 TEST(HostEnv, PlanActionsReachTheGoal)
@@ -433,7 +625,7 @@ TEST(HostEnv, PoolAndBatchCompositionDoNotChangeTrajectories)
         const auto task = load("logistics00__probLOGISTICS-6-1", atoms);
         rl::EnvConfig cfg;
         cfg.seed = 99;
-        cfg.max_steps = 17;
+        cfg.max_steps = {17};
         const auto table = rl::TaskTable::single(task);
         rl::HostEnv a(table, cfg), b(table, cfg), c(table, cfg);
         Batch x(a, 48), y(b, 20, 0), z(c, 28, 20);
@@ -483,7 +675,7 @@ TEST(HostEnv, LabelsFollowIndexedTransitions)
         const auto table = rl::TaskTable::single(load(name));
         rl::EnvConfig cfg;
         cfg.seed = 17;
-        cfg.max_steps = 9;
+        cfg.max_steps = {9};
         cfg.step_reward = -1.0f;
         rl::HostEnv index(table, cfg);
         cfg.actions = rl::ActionSpace::Label;
@@ -509,6 +701,10 @@ TEST(HostEnv, LabelsFollowIndexedTransitions)
             EXPECT_EQ(x.binding, y.binding);
             EXPECT_EQ(x.steps, y.steps);
             EXPECT_EQ(x.draws, y.draws);
+            EXPECT_EQ(x.outcome, y.outcome);
+            EXPECT_EQ(x.final_steps, y.final_steps);
+            EXPECT_EQ(x.final_return, y.final_return);
+            EXPECT_EQ(x.episode_return, y.episode_return);
             for (usize i = 0; i < x.count.size(); ++i)
                 EXPECT_EQ(y.count[i], x.count[i] ? 1 : 0);
         }

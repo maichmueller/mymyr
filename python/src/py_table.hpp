@@ -6,6 +6,7 @@
 // takes one path. One-domain entry points (the device searches and state spaces) take a table (TableRef).
 
 #include "py_task.hpp"
+#include "rl_typing.hpp"
 #include "typing.hpp"
 
 #include "mymyr/rl/env.hpp"
@@ -133,6 +134,14 @@ using TaskIdsArg = Arg<std::variant<ann::ArrayLike, nb::typed<nb::sequence, int>
 
 /// The table of a mymyr.rl.InstanceSampler (None: empty, no sampling), for EnvConfig::instance_thresholds.
 [[nodiscard]] std::vector<u32> thresholds_of(nb::handle sampler);
+
+/// The `max_steps` of an environment, for EnvConfig::max_steps: None (empty: no limit), an int, or one int per
+/// instance, a sequence or an array (of any framework; `call` names the environment that waits for one in device
+/// memory). Raises ValueError for another length and for a limit outside [1, 2^31 - 1].
+[[nodiscard]] std::vector<u32> step_limits_arg(nb::handle max_steps, u32 instances, const char* call);
+/// An environment's step limits as Python reads them: None, an int, or a read-only NumPy int32 array [instances].
+using StepLimitsOut = Arg<std::optional<std::variant<int, ann::Any>>>;
+[[nodiscard]] StepLimitsOut step_limits_value(const std::vector<u32>& limits);
 
 /// The dead-end mode of an environment configuration: "no_successors" or "none".
 [[nodiscard]] rl::DeadEnd parse_dead_end(const std::string& s);

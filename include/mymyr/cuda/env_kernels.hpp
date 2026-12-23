@@ -157,6 +157,7 @@ struct Instances
     // (the instance's own; null: none)
     const u64* init_hash = nullptr;      // [I]
     const u32* numeric_words = nullptr;  // [I]
+    const u32* max_steps = nullptr;      // [I] the step limits of the instances' episodes (0: none; null: none has one)
 };
 
 /// The distribution of the instances of autoresets and sampling resets (rl/sampling.hpp, rl::rng::instance_draw) and
@@ -175,10 +176,10 @@ struct Sampling
 };
 
 /// The end of a step: goal test (or given flags, or per-env goal masks), dead ends, rewards, termination, truncation,
-/// step counters, final states, the labels of non-moves, counts, the visited tables (the reached state's membership
-/// and insert, unless the row's episode is over without autoreset), and the autoreset (the initial row of the row's
-/// instance, or of next_task_ids[i], and, on the fast path, its cache; its visited table then holds the initial state
-/// only).
+/// step counters, the episodes' records, final states, the labels of non-moves, counts, the visited tables (the
+/// reached state's membership and insert, unless the row's episode is over without autoreset), and the autoreset (the
+/// initial row of the row's instance, or of next_task_ids[i], and, on the fast path, its cache; its visited table then
+/// holds the initial state only).
 struct Finish
 {
     u64 rows = 0;
@@ -201,7 +202,6 @@ struct Finish
     u64* goal_pos = nullptr;  // [rows, words]
     u64* goal_neg = nullptr;
     f32 step_reward = 0, goal_reward = 0, dead_end_reward = 0;
-    u32 max_steps = 0;
     u32 autoreset = 0;
     u32 dead_end = 1;           // 1: a non-goal state without successors (and a stuck one) is a dead end; 0: none
     u32 dead_end_terminal = 1;  // a dead end terminates
@@ -220,6 +220,13 @@ struct Finish
     u8* invalid = nullptr;
     i32* count = nullptr;
     u64* final_states = nullptr;
+    u8* outcome = nullptr;          // rl::Outcome; this and the next three: the episode before the autoreset
+    i32* final_task_ids = nullptr;
+    i32* final_steps = nullptr;
+    f32* final_return = nullptr;
+    // the running episode's record [rows] (rl::EnvBatch: required as there)
+    f32* episode_return = nullptr;
+    u8* episode_over = nullptr;
     u8* at_goal = nullptr;   // [rows]: whether the state after the step (and the autoreset) is a goal
     i32* schema = nullptr;   // written for non-moves only (-1)
     i32* binding = nullptr;  // idem
@@ -243,8 +250,9 @@ cudaError_t launch_finish(const rl::dev::TaskView& t, const Finish& p, cudaStrea
 cudaError_t launch_goal(const rl::dev::TaskView& t, const Finish& p, u8* goal, cudaStream_t s);
 
 /// Resets rows with mask[i] != 0 (all without a mask) to the initial state of their instance: the initial row, step 0,
-/// the initial count and cache, (unless keep_goals) the instance's goal masks, whether the row is at a goal (its
-/// goal masks' test with per-env goals, else the instance's init_goal) and a visited table holding the initial state.
+/// an empty episode record, the initial count and cache, (unless keep_goals) the instance's goal masks, whether the
+/// row is at a goal (its goal masks' test with per-env goals, else the instance's init_goal) and a visited table
+/// holding the initial state.
 /// With `sample` a row's instance is first its next sampled one (in.inst written); with reset counters every reset
 /// row's counter advances.
 struct Reset
@@ -254,6 +262,8 @@ struct Reset
     u32 row_words = 0;
     u64* states = nullptr;
     i32* steps = nullptr;
+    f32* episode_return = nullptr;  // [rows] (null: not written)
+    u8* episode_over = nullptr;     // [rows] (null: not written)
     const u8* mask = nullptr;
     i32* count = nullptr;
     Instances in;

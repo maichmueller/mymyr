@@ -134,6 +134,20 @@ void check_env(const TaskSuite& table, const EnvBatch& b, const StepOutputs* out
                                     " is below the largest schema arity " + std::to_string(table.label_width()));
 }
 
+void check_records(const EnvConfig& config, const EnvBatch& b, const StepOutputs& out)
+{
+    if (!b.rows)
+        return;
+    if (config.largest_limit() && !b.steps)
+        throw std::invalid_argument("mymyr: env: truncation (max_steps) needs the step counters");
+    if (out.final_steps && !b.steps)
+        throw std::invalid_argument("mymyr: env: final_steps needs the step counters");
+    if (out.final_return && !b.episode_return)
+        throw std::invalid_argument("mymyr: env: final_return needs the episodes' running returns (episode_return)");
+    if (!config.autoreset && !b.episode_over)
+        throw std::invalid_argument("mymyr: env: steps without autoreset need the episodes' ends (episode_over)");
+}
+
 HostEnv::HostEnv(TaskSuitePtr suite, const EnvConfig& config) : m_suite(std::move(suite)), m_config(config)
 {
     if (!m_suite)
@@ -141,6 +155,11 @@ HostEnv::HostEnv(TaskSuitePtr suite, const EnvConfig& config) : m_suite(std::mov
     if (const usize given = m_config.instance_thresholds.size(); given && given != m_suite->size())
         throw std::invalid_argument("mymyr: env: instance thresholds for " + std::to_string(given) + " instances; " +
                                     "the " + m_suite->noun() + " has " + std::to_string(m_suite->size()));
+    if (const usize given = m_config.max_steps.size(); given > 1 && given != m_suite->size())
+        throw std::invalid_argument("mymyr: env: step limits (max_steps) for " + std::to_string(given) +
+                                    " instances; the " + m_suite->noun() + " has " + std::to_string(m_suite->size()));
+    if (m_config.largest_limit() > static_cast<u32>(std::numeric_limits<i32>::max()))
+        throw std::invalid_argument("mymyr: env: a step limit (max_steps) above 2^31 - 1");
     m_init_count.resize(m_suite->size());
     m_init_goal.resize(m_suite->size());
     m_init_hash.resize(m_suite->size());
@@ -168,6 +187,10 @@ u32 HostEnv::reset_row(EnvBatch& b, u64 i, u32 instance, bool keep_goals, u32 di
         b.task_ids[i] = static_cast<i32>(instance);
     if (b.steps)
         b.steps[i] = 0;
+    if (b.episode_return)
+        b.episode_return[i] = 0.0f;
+    if (b.episode_over)
+        b.episode_over[i] = 0;
     if (b.goals() && !keep_goals)
     {
         const TaskTable& t = m_suite->table_of(instance);
@@ -327,8 +350,7 @@ void HostEnv::check_step(const EnvBatch& b, const StepOutputs& out, Actions acti
         throw std::invalid_argument("mymyr: env: actions given as int64 and as int32");
     if (m_config.actions == ActionSpace::Index && !action.given() && b.rows && !b.draws)
         throw std::invalid_argument("mymyr: env: the random policy needs the draw counters");
-    if (m_config.max_steps && b.rows && !b.steps)
-        throw std::invalid_argument("mymyr: env: truncation (max_steps) needs the step counters");
+    check_records(m_config, b, out);
     m_suite->check_task_ids(next_task_ids, b.rows);
     if (out.final_states && out.words && out.words < m_suite->words())
         for (u64 i = 0; i < b.rows; ++i)
@@ -460,20 +482,35 @@ void HostEnv::step_row_impl(EnvBatch& b, u64 i, const StepOutputs& out, u64 o, i
         c2 = count_prepared(succ, m_config);
     }
 
-    // 4. rewards, termination, truncation
+    // 4. rewards, termination, truncation, the episode's record
     const bool dead = m_config.dead_end == DeadEnd::NoSuccessors && !g && ((st == k_ok && c2 == 0) || st == k_stuck);
     const bool term = g || (dead && m_config.dead_end_terminal);
     const bool absorbed = already_goal || (st == k_stuck && dead && m_config.dead_end_terminal);
     const i32 t2 = b.steps ? b.steps[i] + (absorbed ? 0 : 1) : 0;
-    const bool trunc = !term && m_config.max_steps && t2 >= static_cast<i32>(m_config.max_steps);
+    const u32 limit = m_config.limit(inst);
+    const bool trunc = !term && limit && t2 >= static_cast<i32>(limit);
+    const f32 reward = absorbed ? 0.0f
+                                : m_config.step_reward + (g ? m_config.goal_reward : 0.0f) +
+                                      (dead ? m_config.dead_end_reward : 0.0f);
+    const bool over = !m_config.autoreset && b.episode_over[i];  // an earlier step ended the episode
+    const Outcome outcome = outcome_of(over, term, g, trunc);
+    const f32 total = !b.episode_return ? 0.0f : over ? b.episode_return[i] : b.episode_return[i] + reward;
     if (out.reward)
-        out.reward[o] = absorbed ? 0.0f : m_config.step_reward + (g ? m_config.goal_reward : 0.0f) + (dead ? m_config.dead_end_reward : 0.0f);
+        out.reward[o] = reward;
     if (out.terminated)
         out.terminated[o] = term ? 1 : 0;
     if (out.truncated)
         out.truncated[o] = trunc ? 1 : 0;
     if (out.goal)
         out.goal[o] = g ? 1 : 0;
+    if (out.outcome)
+        out.outcome[o] = static_cast<u8>(outcome);
+    if (out.final_task_ids)
+        out.final_task_ids[o] = static_cast<i32>(inst);
+    if (out.final_steps)
+        out.final_steps[o] = t2;
+    if (out.final_return)
+        out.final_return[o] = total;
     if (out.final_states)
     {
         u64* f = out.final_states + o * (FW + NN);
@@ -483,9 +520,8 @@ void HostEnv::step_row_impl(EnvBatch& b, u64 i, const StepOutputs& out, u64 o, i
     }
 
     bool revisited = false;
-    const bool episode_over = !m_config.autoreset &&
-        (absorbed || (m_config.max_steps && b.steps && b.steps[i] >= static_cast<i32>(m_config.max_steps)));
-    if (b.visited_capacity && !episode_over)
+    const bool idle = !m_config.autoreset && (over || absorbed);  // the episode is over: its table stays
+    if (b.visited_capacity && !idle)
     {
         const u32 H = b.visited_capacity;
         revisited = visited_insert(b.visited + i * H, H, b.visited_count[i],
@@ -520,6 +556,10 @@ void HostEnv::step_row_impl(EnvBatch& b, u64 i, const StepOutputs& out, u64 o, i
     }
     if (b.steps)
         b.steps[i] = t2;
+    if (b.episode_return)
+        b.episode_return[i] = total;
+    if (!m_config.autoreset)
+        b.episode_over[i] = over || outcome != Outcome::Ongoing ? 1 : 0;
     if (out.count)
         out.count[o] = static_cast<i32>(c2);
 }

@@ -3,15 +3,16 @@
 //
 //   mymyr_device_env_rollout_bench task.txt [--envs 16384,65536] [--steps 200] [--warmup 10] [--reps 3] [--path auto|fast|general]
 //                     [--atoms auto|reachable|dense|lazy] [--max-steps M] [--no-canonical] [--witness] [--labels] [--final]
-//                     [--chunk R] [--max-bytes B] [--graph K]
+//                     [--records] [--chunk R] [--max-bytes B] [--graph K]
 //
 // A step is the full environment step: choose (the counter-based RNG), generate the successor (canonical order by
 // default), goal test, dead end, rewards, termination, truncation, autoreset, and the successor count of the reached
 // state; the outputs reward, terminated, truncated and count are written every step (--labels and --final add the
-// action labels and final states). Every rep builds a
-// fresh batch at the initial state, warms up, then times `steps` steps between two stream synchronizations; the median
-// rep is reported. --graph K captures K steps into a CUDA graph (stream capture of the env's stream) and times
-// steps / K replays of it instead (steps rounded down to a multiple of K).
+// action labels and final states, --records the episode records: the running return, the outcome and the ended
+// episode's instance, steps and return). Every rep builds a fresh batch at the initial state, warms up, then times
+// `steps` steps between two stream synchronizations; the median rep is reported. --graph K captures K steps into a
+// CUDA graph (stream capture of the env's stream) and times steps / K replays of it instead (steps rounded down to a
+// multiple of K).
 
 #include "mymyr/cuda/env.hpp"
 #include "mymyr/cuda/runtime.hpp"
@@ -51,7 +52,7 @@ u64 fnv(u64 h, const void* d, u64 bytes)
     std::fprintf(stderr,
                  "error: %s\nusage: mymyr_device_env_rollout_bench task.txt [--envs N,N,...] [--steps S] [--warmup W] [--reps R]\n"
                  "       [--path auto|fast|general] [--atoms auto|reachable|dense|lazy] [--max-steps M] [--no-canonical] [--witness]\n"
-                 "       [--labels] [--final] [--chunk R] [--max-bytes B] [--graph K]\n",
+                 "       [--labels] [--final] [--records] [--chunk R] [--max-bytes B] [--graph K]\n",
                  msg);
     std::exit(2);
 }
@@ -72,7 +73,7 @@ int main(int argc, char** argv)
     cuda::DeviceEnv::Path path = cuda::DeviceEnv::Path::Auto;
     std::vector<u64> envs{16384, 65536};
     int steps = 200, warmup = 10, reps = 3, graph = 0;
-    bool labels = false, finals = false;
+    bool labels = false, finals = false, records = false;
     u64 chunk = 0, max_bytes = u64{6} << 30;
     for (int i = 2; i < argc; ++i)
     {
@@ -108,7 +109,7 @@ int main(int argc, char** argv)
             to.atoms = v == "lazy" ? TaskOptions::Atoms::Lazy : v == "dense" ? TaskOptions::Atoms::Dense : v == "reachable" ? TaskOptions::Atoms::Reachable : TaskOptions::Atoms::Auto;
         }
         else if (a == "--max-steps")
-            cfg.max_steps = static_cast<u32>(std::stoul(value()));
+            cfg.max_steps = {static_cast<u32>(std::stoul(value()))};
         else if (a == "--no-canonical")
             cfg.canonical_order = false;
         else if (a == "--witness")
@@ -117,6 +118,8 @@ int main(int argc, char** argv)
             labels = true;
         else if (a == "--final")
             finals = true;
+        else if (a == "--records")
+            records = true;
         else if (a == "--chunk")
             chunk = std::stoull(value());
         else if (a == "--max-bytes")
@@ -148,7 +151,10 @@ int main(int argc, char** argv)
                     counts(ctx, std::max<u64>(N * S, 1) * 4, s), views(ctx, std::max<u64>(N * V, 1) * 8, s),
                     reward(ctx, N * 4, s), term(ctx, N, s), trunc(ctx, N, s), count(ctx, N * 4, s),
                     schema(ctx, labels ? N * 4 : 4, s), binding(ctx, labels ? N * L * 4 : 4, s),
-                    final_states(ctx, finals ? N * W * 8 : 8, s), at_goal(ctx, N, s);
+                    final_states(ctx, finals ? N * W * 8 : 8, s), at_goal(ctx, N, s),
+                    episode_return(ctx, records ? N * 4 : 4, s), outcome(ctx, records ? N : 1, s),
+                    final_task_ids(ctx, records ? N * 4 : 4, s), final_steps(ctx, records ? N * 4 : 4, s),
+                    final_return(ctx, records ? N * 4 : 4, s);
                 cuda::check(cudaMemsetAsync(draws.data(), 0, N * 8, s), "cudaMemsetAsync");
                 rl::EnvBatch b;
                 b.states = static_cast<u64*>(states.data());
@@ -172,6 +178,14 @@ int main(int argc, char** argv)
                 }
                 if (finals)
                     out.final_states = static_cast<u64*>(final_states.data());
+                if (records)
+                {
+                    b.episode_return = static_cast<f32*>(episode_return.data());
+                    out.outcome = static_cast<u8*>(outcome.data());
+                    out.final_task_ids = static_cast<i32*>(final_task_ids.data());
+                    out.final_steps = static_cast<i32*>(final_steps.data());
+                    out.final_return = static_cast<f32*>(final_return.data());
+                }
                 env.reset(b);
                 for (int t = 0; t < warmup; ++t)
                     env.step(b, out);
@@ -225,6 +239,12 @@ int main(int argc, char** argv)
                     fp = fnv(fnv(fp, schema.data(), N * 4), binding.data(), N * L * 4);
                 if (finals)
                     fp = fnv(fp, final_states.data(), N * W * 8);
+                if (records)
+                {
+                    fp = fnv(fp, outcome.data(), N);
+                    for (const cuda::DeviceBuffer* x : {&episode_return, &final_task_ids, &final_steps, &final_return})
+                        fp = fnv(fp, x->data(), N * 4);
+                }
             }
             const int timed = graph > 0 ? steps / graph * graph : steps;
             std::vector<double> sorted = secs;
@@ -235,13 +255,13 @@ int main(int argc, char** argv)
                 all += (all.empty() ? "" : ",") + std::to_string(x);
             std::printf("{\"tool\":\"device_env_rollout_bench\",\"task\":\"%s\",\"N\":%llu,\"path\":\"%s\",\"canonical\":%s,\"W\":%u,\"S\":%u,"
                         "\"V\":%llu,\"steps\":%d,\"secs\":%.5f,\"secs_all\":[%s],\"env_steps_per_s\":%.4g,\"us_per_step\":%.1f,"
-                        "\"branching_last\":%.2f,\"ended_last\":%llu,\"max_steps\":%u,\"labels\":%s,\"final\":%s,\"graph\":%d,"
-                        "\"fp\":\"%016llx\"}\n",
+                        "\"branching_last\":%.2f,\"ended_last\":%llu,\"max_steps\":%u,\"labels\":%s,\"final\":%s,"
+                        "\"records\":%s,\"graph\":%d,\"fp\":\"%016llx\"}\n",
                         argv[1], static_cast<unsigned long long>(N), env.fast() ? "fast" : "general",
                         cfg.canonical_order ? "true" : "false", W, S, static_cast<unsigned long long>(V), timed, med,
                         all.c_str(), static_cast<double>(N) * timed / med, 1e6 * med / timed, branching,
-                        static_cast<unsigned long long>(ended), cfg.max_steps, labels ? "true" : "false",
-                        finals ? "true" : "false", graph, static_cast<unsigned long long>(fp));
+                        static_cast<unsigned long long>(ended), cfg.limit(0), labels ? "true" : "false",
+                        finals ? "true" : "false", records ? "true" : "false", graph, static_cast<unsigned long long>(fp));
             std::fflush(stdout);
         }
     }

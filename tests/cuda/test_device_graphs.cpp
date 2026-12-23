@@ -265,6 +265,7 @@ TEST(DeviceGraphEnv, CapturedGoalsDeadEndsChunksAndLaunches)
             return;
         cfg.dead_end = rl::DeadEnd::None;
         cfg.autoreset = false;
+        cfg.max_steps = instance_limits(set.table->size());
         o.goals = false;
         o.K = 1;
         run_graph(ctx, set.table, cfg, o);

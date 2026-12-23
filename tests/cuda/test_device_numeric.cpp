@@ -192,7 +192,7 @@ void compare_env_and_rollouts(const cuda::ContextPtr& ctx, const TaskPtr& task)
         for (bool custom : {false, true})
         {
             if (custom && task->compiled().goal.uses_derived) continue;
-            rl::EnvConfig cfg; cfg.autoreset = autoreset; cfg.max_steps = 7; cfg.seed = 17;
+            rl::EnvConfig cfg; cfg.autoreset = autoreset; cfg.max_steps = {7}; cfg.seed = 17;
             cuda::DeviceEnv device(ctx, table, cfg);
             if (task->numeric_slots())
             {
@@ -728,7 +728,7 @@ void mixed_expand(const cuda::ContextPtr& ctx, const rl::TaskSuitePtr& suite, co
             EXPECT_EQ(test::to_host<u64>(pd.data(), padded.size(), stream), padded);
         }
     }
-    rl::EnvConfig config; config.max_steps = 5; config.seed = 271;
+    rl::EnvConfig config; config.max_steps = {5}; config.seed = 271;
     cuda::DeviceEnv device(ctx, suite, config);
     rl::HostEnv host(suite, config);
     test::HostEnvs h(*suite, ids, false);

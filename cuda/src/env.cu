@@ -6,6 +6,7 @@
 #include "mymyr/cuda/env_kernels.hpp"
 #include "mymyr/core/hash.hpp"
 #include "mymyr/rl/goal_masks.hpp"
+#include "mymyr/rl/outcome.hpp"
 #include "mymyr/rl/rng.hpp"
 #include "mymyr/rl/visited.hpp"
 
@@ -351,9 +352,17 @@ __device__ __forceinline__ u32 finish_row(rl::dev::TaskView t, const Finish& p, 
     const bool term = g || (dead && p.dead_end_terminal);
     const bool absorbed = st == k_goal || (st == k_stuck && dead && p.dead_end_terminal);
     const i32 t2 = p.steps ? p.steps[i] + (absorbed ? 0 : 1) : 0;
-    const bool trunc = !term && p.max_steps && t2 >= static_cast<i32>(p.max_steps);
+    const u32 limit = p.in.max_steps ? p.in.max_steps[k] : 0;
+    const bool trunc = !term && limit && t2 >= static_cast<i32>(limit);
+    const f32 reward =
+        absorbed ? 0.0f : p.step_reward + (g ? p.goal_reward : 0.0f) + (dead ? p.dead_end_reward : 0.0f);
+    const bool over = !p.autoreset && p.episode_over[i];  // an earlier step ended the episode
+    const rl::Outcome outcome = rl::outcome_of(over, term, g, trunc);
+    f32 total = p.episode_return ? p.episode_return[i] : 0.0f;
+    if (!over)
+        total += reward;
     if (p.reward)
-        p.reward[i] = absorbed ? 0.0f : p.step_reward + (g ? p.goal_reward : 0.0f) + (dead ? p.dead_end_reward : 0.0f);
+        p.reward[i] = reward;
     if (p.terminated)
         p.terminated[i] = term ? 1 : 0;
     if (p.truncated)
@@ -362,6 +371,14 @@ __device__ __forceinline__ u32 finish_row(rl::dev::TaskView t, const Finish& p, 
         p.goal[i] = g ? 1 : 0;
     if (p.invalid)
         p.invalid[i] = st == k_invalid ? 1 : 0;
+    if (p.outcome)
+        p.outcome[i] = static_cast<u8>(outcome);
+    if (p.final_task_ids)
+        p.final_task_ids[i] = static_cast<i32>(k);
+    if (p.final_steps)
+        p.final_steps[i] = t2;
+    if (p.final_return)
+        p.final_return[i] = total;
     if (st != k_ok)
     {
         if (p.schema)
@@ -371,10 +388,8 @@ __device__ __forceinline__ u32 finish_row(rl::dev::TaskView t, const Finish& p, 
                 p.binding[i * p.label_width + j] = -1;
     }
     bool revisited = false;
-    // an episode over without autoreset (absorbed, or truncated before) keeps its table
-    const bool over =
-        !p.autoreset && (absorbed || (p.max_steps && p.steps && p.steps[i] >= static_cast<i32>(p.max_steps)));
-    if (p.visited.capacity && !over)
+    const bool idle = !p.autoreset && (over || absorbed);  // the episode is over: its table stays
+    if (p.visited.capacity && !idle)
         revisited = visited_step(p.visited, i, row_key(p.states + i * p.row_words, p.words, p.in.numeric_words, k));
     if (p.revisited)
         p.revisited[i] = revisited ? 1 : 0;
@@ -395,6 +410,10 @@ __device__ __forceinline__ u32 finish_row(rl::dev::TaskView t, const Finish& p, 
                                  stride_of(p.count_stride, p.num_schemas), p.views, p.goal_pos, p.goal_neg, false);
         if (p.steps)
             p.steps[i] = 0;
+        if (p.episode_return)
+            p.episode_return[i] = 0.0f;
+        if (p.episode_over)
+            p.episode_over[i] = 0;
         if (p.count)
             p.count[i] = static_cast<i32>(n0);
         if (p.at_goal)
@@ -407,6 +426,10 @@ __device__ __forceinline__ u32 finish_row(rl::dev::TaskView t, const Finish& p, 
     }
     if (p.steps)
         p.steps[i] = t2;
+    if (p.episode_return)
+        p.episode_return[i] = total;
+    if (!p.autoreset)
+        p.episode_over[i] = over || outcome != rl::Outcome::Ongoing ? 1 : 0;
     if (p.count)
         p.count[i] = c2;
     if (p.at_goal)
@@ -488,6 +511,10 @@ __global__ void k_reset(Reset p)
         }
         if (p.steps)
             p.steps[i] = 0;
+        if (p.episode_return)
+            p.episode_return[i] = 0.0f;
+        if (p.episode_over)
+            p.episode_over[i] = 0;
         if (p.count)
             p.count[i] = static_cast<i32>(n0);
         const bool valid = !p.goal_pos || !p.keep_goals ||
@@ -683,7 +710,8 @@ cudaError_t launch_finish(const rl::dev::TaskView& t, const Finish& p, cudaStrea
         (p.goal_pos && (!p.goal_neg || !p.in.goal_pos || !p.in.fluent_slots)) ||
         (p.cache_counts && !p.in.init_cache) ||
         (p.views && !p.in.init_view) || (p.at_goal && !p.in.init_goal) || !visited_ok(p.visited) ||
-        (p.visited.capacity && p.autoreset && !p.in.init_hash) || (p.derived_words && !p.derived))
+        (p.visited.capacity && p.autoreset && !p.in.init_hash) || (p.derived_words && !p.derived) ||
+        (!p.autoreset && !p.episode_over) || (p.final_return && !p.episode_return) || (p.final_steps && !p.steps))
         return cudaErrorInvalidValue;
     const bool wide = p.restarts && p.visited.capacity && p.autoreset;
     Finish f = p;

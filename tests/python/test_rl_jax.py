@@ -100,6 +100,8 @@ class HostRef:
         self.steps = np.zeros(n, np.int32)
         self.draws = np.zeros(n, np.uint64)
         self.count = np.full(n, self.env.initial_counts[0], np.int32)
+        self.episode_return = np.zeros(n, np.float32)
+        self.episode_over = np.zeros(n, np.bool_)
         self.n, self.rw, self.L = n, rw, self.env.label_width
 
     def step(self, action=None):
@@ -114,9 +116,14 @@ class HostRef:
             binding=np.zeros((n, self.L), np.int32),
             invalid=np.zeros(n, np.bool_),
             goal=np.zeros(n, np.bool_),
+            outcome=np.zeros(n, np.uint8),
+            final_task_ids=np.zeros(n, np.int32),
+            final_steps=np.zeros(n, np.int32),
+            final_return=np.zeros(n, np.float32),
         )
         act = None if action is None else np.asarray(action, np.int64)
-        self.env.step(self.states, steps=self.steps, draws=self.draws, action=act, first_env=self.first_env, **out)
+        self.env.step(self.states, steps=self.steps, draws=self.draws, action=act, first_env=self.first_env,
+                      episode_return=self.episode_return, episode_over=self.episode_over, **out)
         self.count = out["count"]
         return out
 
@@ -143,6 +150,10 @@ def check_equal(ref, out, state, obs, t):
     assert np.array_equal(np.asarray(info["schema"]), r["schema"]), t
     assert np.array_equal(np.asarray(info["binding"]), r["binding"]), t
     assert np.array_equal(u64(info["final_states"]), r["final_states"]), t
+    for key in ("outcome", "final_task_ids", "final_steps", "final_return"):
+        assert np.array_equal(np.asarray(info[key]), r[key]), (t, key)
+    assert np.array_equal(np.asarray(s2.episode_return), ref.episode_return), t
+    assert np.array_equal(np.asarray(s2.episode_over), ref.episode_over), t
 
 
 CFG = dict(max_steps=12, step_reward=-1.0, goal_reward=2.5, dead_end_reward=-0.5)
@@ -235,10 +246,13 @@ def test_autoreset_off_and_reset_where():
             state = out[0]
             done = np.asarray(out[3]) | np.asarray(out[4])
             if done.any():
-                ref.env.reset(ref.states, steps=ref.steps, count=ref.count, mask=done)
+                ref.env.reset(ref.states, steps=ref.steps, count=ref.count, mask=done,
+                              episode_return=ref.episode_return, episode_over=ref.episode_over)
                 state, obs = jax.jit(env.reset_where)(state, jnp.asarray(done))
                 assert np.array_equal(u64(state.states), ref.states)
                 assert np.array_equal(np.asarray(obs.count), ref.count)
+                assert np.array_equal(np.asarray(state.episode_return), ref.episode_return)
+                assert np.array_equal(np.asarray(state.episode_over), ref.episode_over)
         env.check_errors()
 
 

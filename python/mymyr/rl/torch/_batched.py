@@ -4,6 +4,7 @@ from typing import Any, Callable, Literal, NamedTuple, Optional, Union
 
 import numpy as np
 import torch
+from numpy.typing import ArrayLike
 from torch import Tensor
 
 from mymyr import rl
@@ -18,7 +19,10 @@ from ._observation import ActionRows, Observer, SuiteObservation
 
 __all__ = ["ActionRows", "BatchedEnv", "Observation", "StepResult", "SuiteObservation"]
 
-_REVISITED = 21  # the position of ``revisited`` in BatchedEnv._step_args
+_REVISITED = 23  # the position of ``revisited`` in BatchedEnv._step_args
+_FINAL_STATES, _FINAL_TASK_IDS = 7, 9  # the positions of these fields in StepResult
+_WRITTEN = 12  # the first fields of StepResult, reward to final_return: the outputs of mymyr::step
+_STACKED = 18  # these and count to at_goal, copies of the next observation: the tensors of every step
 
 
 class Observation(NamedTuple):
@@ -44,6 +48,12 @@ class StepResult(NamedTuple):
     ``final_states`` precedes autoreset; ``states`` / ``task_ids`` / goal masks describe the next policy observation.
     Empty goal masks have shape [N, 0]. The native environment's public tensors remain borrowed live buffers.
 
+    ``outcome``, ``final_task_ids``, ``final_steps`` and ``final_return`` describe the episode of the step, up to and
+    including it, before the autoreset; they are valid in every row, whatever ``final`` is. ``outcome`` is nonzero in
+    the one step that ends an episode (:class:`mymyr.rl.Outcome`), so ``final_return[outcome != 0]`` are the returns of
+    the episodes that ended. Without autoreset the steps after the end report 0 and keep the episode's return, while
+    ``terminated`` and ``truncated`` repeat.
+
     With an ``observation`` encoder, ``obs`` is the encoding of the next observation (the rows after the step and the
     autoreset) and ``final_obs`` the encoding of the reached states before the autoreset, with the instances and goal
     masks they were reached in (``final=True``; the same batch as ``obs`` without autoreset; None with
@@ -58,6 +68,10 @@ class StepResult(NamedTuple):
     schema: Tensor  # int32: the label of the step's action (-1: no move)
     binding: Tensor  # [N, label_width] int32 objects of the row's instance (-1 padding)
     final_states: Tensor  # [N, row_words] int64 with final=True (the reached states before the autoreset), else [0, *]
+    outcome: Tensor  # uint8: how the step ended the episode (rl.Outcome: goal 1, dead end 2, step limit 3), 0: not
+    final_task_ids: Tensor  # int32: the instance the step was taken in
+    final_steps: Tensor  # int32: the episode's steps, this one included
+    final_return: Tensor  # float32: the sum of the episode's rewards, this one's included
     count: Tensor  # int32: successors of the state after the step (Label: 0/1; a copy)
     states: Tensor
     task_ids: Tensor
@@ -124,7 +138,9 @@ class BatchedEnv:
 
     The environments' state is held in tensors on ``device``: ``states`` [N, row_words] int64 (rows over a
     table are the table's words wide, over a suite the widest domain's), ``task_ids`` [N] int32 (each env's instance;
-    global ids over a suite), ``steps`` [N] int32 (the episode's steps), ``draws`` [N] int64 (the RNG draw counters),
+    global ids over a suite), ``steps`` [N] int32 (the episode's steps), ``episode_return`` [N] float32 (the sum of its
+    rewards), ``episode_over`` [N] bool (it has ended and the row was not reset; written without autoreset only),
+    ``draws`` [N] int64 (the RNG draw counters),
     ``reset_counts`` [N] int32 (with a sampler: each env's instance draw counter, uint32 bits),
     ``seed`` [] int64 (the 64 bits of the RNG key, which :meth:`set_seed` changes: a policy that samples with this
     tensor is reseeded with the environments, in a captured rollout too),
@@ -135,6 +151,9 @@ class BatchedEnv:
     ``mymyr::reset`` / ``mymyr::step`` / ``mymyr::refresh`` on these tensors in place (on torch's current stream), so
     they trace under ``torch.compile``. Writing ``states``, ``task_ids`` or the goal masks directly needs
     :meth:`refresh`; the seed is written by :meth:`set_seed` only.
+
+    ``max_steps`` truncates an episode after that many steps: one limit, or one per instance (a sequence or an array
+    [num_instances] of ints; None: never).
 
     ``sampler="auto"`` samples instances uniformly unless constructor ``task_ids`` pin the assignment. ``sampler=None``
     keeps instances, ``"uniform"`` always samples, and ``rl.InstanceSampler(I, weights)`` specifies a weighted
@@ -217,7 +236,7 @@ class BatchedEnv:
         device: Union[str, torch.device] = "cpu",
         goals: bool = False,
         seed: int = 0,
-        max_steps: int | None = None,
+        max_steps: int | ArrayLike | None = None,
         step_reward: float = 0.0,
         goal_reward: float = 1.0,
         dead_end: str = "no_successors",
@@ -242,7 +261,6 @@ class BatchedEnv:
         self.num_envs, self.first_env = _env_range(num_envs, first_env)
         if actions not in ("index", "label"):
             raise ValueError("mymyr: actions must be 'index' or 'label'")
-        self.visited_capacity = _rl._visited_capacity(track_visited, max_steps)
         self.actions = actions
         index = _device_index(self.device)
         self.device = torch.device("cpu") if index is None else torch.device("cuda", index)  # as tensors report it
@@ -254,6 +272,8 @@ class BatchedEnv:
             witness_pruning=witness_pruning, path=path,
             threads=threads, actions=actions, sampler=given,
         )  # fmt: skip
+        limits = self.core.max_steps
+        self.visited_capacity = _rl._visited_capacity(track_visited, None if limits is None else int(np.max(limits)))
         self.handle = _ops.register(self.core)
         self.multi = self.core.num_instances > 1
         self._autoreset = bool(autoreset)
@@ -275,6 +295,8 @@ class BatchedEnv:
         self.visited_count = torch.zeros(n, dtype=torch.int32, device=d) if H else None
         self.visited_status = torch.zeros(n, dtype=torch.int32, device=d) if H else None
         self.steps = torch.zeros(n, dtype=torch.int32, device=d)
+        self.episode_return = torch.zeros(n, dtype=torch.float32, device=d)
+        self.episode_over = torch.zeros(n, dtype=torch.bool, device=d)
         self.draws = torch.zeros(n, dtype=torch.int64, device=d)
         self.seed = torch.full((), rng._signed(self.core.seed), dtype=torch.int64, device=d)
         self.counts = torch.zeros((n, self.core.cache_schemas), dtype=torch.int32, device=d)
@@ -420,19 +442,18 @@ class BatchedEnv:
         return self._observer.encode(self.states, self.task_ids, self._goal_masks(), inputs)
 
     def _before_step(self, final: bool) -> Optional[tuple]:
-        """What the final observation needs of the rows before an autoresetting step: their task ids and goals; the
-        providers' pre-step columns are staged already."""
+        """The goal masks before an autoresetting step, which its final observation needs (() for none, None without a
+        final observation); the step returns the task ids, and the providers' pre-step columns are staged already."""
         if self._observer is None or not final or not self._autoreset:
             return None
-        goals = self._goal_masks()
-        return self.task_ids.clone(), None if goals is None else (goals[0].clone(), goals[1].clone())
+        return () if self.goal_pos is None else (self.goal_pos.clone(), self.goal_neg.clone())
 
-    def _after_step(self, before: Optional[tuple], final_states: Tensor, final: bool, owned: bool = True,
+    def _after_step(self, before: Optional[tuple], written: tuple, final: bool, owned: bool = True,
                     returned: bool = True) -> tuple[Any, Any]:
         """After the step (which appended the providers' executed transitions and started the autoreset rows over):
-        with autoreset the final observation is encoded from the reached states, their old tasks and the providers'
-        final views. Returns the final observation's encoding and inputs (None, None without autoreset: the next
-        observation is the final one); ``owned=False`` lends the providers' final views (until the next step).
+        with autoreset the final observation is encoded from the reached states, their instances (both ``written`` by
+        the step), their goals and the providers' final views. Returns the final observation's encoding and inputs
+        (None, None without autoreset: the next observation is the final one); ``owned=False`` lends the providers' final views (until the next step).
         ``returned=False``: the inputs serve the final encoding only."""
         inputs = self._inputs
         final_obs, final_inputs = None, None
@@ -440,7 +461,8 @@ class BatchedEnv:
             if inputs is not None and (returned or before is not None):
                 final_inputs = inputs.arrays(owned, final=True)
             if before is not None:
-                final_obs = self._observer.encode(final_states, before[0], before[1], final_inputs)[0]
+                final_obs = self._observer.encode(written[_FINAL_STATES], written[_FINAL_TASK_IDS], before or None,
+                                                  final_inputs)[0]
         return final_obs, final_inputs
 
     def encode_transitions(self, encoder: Any, *, actions: Any = None, capacities: Any = None) -> Any:
@@ -479,8 +501,8 @@ class BatchedEnv:
         return out
 
     def _tensors(self) -> list[Tensor]:
-        t = [self.states, self.task_ids, self.steps, self.draws, self.counts, self.views, self.count, self.at_goal,
-             self.reset_counts]
+        t = [self.states, self.task_ids, self.steps, self.episode_return, self.episode_over, self.draws, self.counts,
+             self.views, self.count, self.at_goal, self.reset_counts]
         if self._thresholds is not None:
             t.append(self._thresholds)
         return t + ([self.goal_pos, self.goal_neg] if self.goals else []) + (
@@ -529,9 +551,9 @@ class BatchedEnv:
             neg = _where(mask, new_neg.expand_as(neg), neg).contiguous()
         # Host reset validates every selected mask against the proposed ids before mutating any output.
         args = (
-            self.handle, self.states, ids if self.multi else None, self.steps, self.counts, self.views, pos, neg,
-            self.count, self.at_goal, mask, keep, self.visited, self.visited_count, self.visited_status,
-            self._counters(), sample, self.first_env, self._distribution(),
+            self.handle, self.states, ids if self.multi else None, self.steps, self.episode_return, self.episode_over,
+            self.counts, self.views, pos, neg, self.count, self.at_goal, mask, keep, self.visited, self.visited_count,
+            self.visited_status, self._counters(), sample, self.first_env, self._distribution(),
         )  # fmt: skip
         _ops.reset(*args)
         if ids is not self.task_ids:
@@ -559,7 +581,9 @@ class BatchedEnv:
     def refresh(self) -> Tensor:
         """Recomputes the cache, ``count`` and ``at_goal`` after the caller wrote ``states``, ``task_ids`` or the goal
         masks. Goals stay in the written instance's slot layout; bits outside its fluent slots raise ValueError on
-        the host or set a device error reported by :meth:`check_errors`."""
+        the host or set a device error reported by :meth:`check_errors`. The episode goes on: who starts one by writing
+        states also zeroes the rows of ``steps``, ``episode_return`` and ``episode_over`` (and clears the visited
+        tables, :meth:`clear_visited`)."""
         args = (
             self.handle, self.states, self._ids(), self.counts, self.views, self.goal_pos, self.goal_neg, self.count,
             self.at_goal,
@@ -591,7 +615,7 @@ class BatchedEnv:
         args = self._step_args(action, next_task_ids, final)
         before = self._before_step(final)
         r = (_ops.step if self.capturable else _ops.step_sync)(*args)
-        final_obs, final_inputs = self._after_step(before, r[7], final, owned=copy)
+        final_obs, final_inputs = self._after_step(before, r, final, owned=copy)
         observation = self.observation(copy=copy)
         if final and not self._autoreset:  # without autoreset the reached states are the next observation
             final_obs, final_inputs = observation.encoding, observation.inputs
@@ -627,9 +651,9 @@ class BatchedEnv:
             if not self.multi:
                 next_task_ids = None  # a table of one: every instance is 0
         return (
-            self.handle, self.states, self._ids(), self.steps, self.draws, self.counts, self.views, self.count,
-            self.at_goal, self.goal_pos, self.goal_neg, action, next_task_ids, self.first_env, final,
-            [] if self._inputs is None else self._inputs.tensors(), schema, binding,
+            self.handle, self.states, self._ids(), self.steps, self.episode_return, self.episode_over, self.draws,
+            self.counts, self.views, self.count, self.at_goal, self.goal_pos, self.goal_neg, action, next_task_ids,
+            self.first_env, final, [] if self._inputs is None else self._inputs.tensors(), schema, binding,
             self.visited, self.visited_count, self.visited_status, revisited, self._counters(), self._distribution(),
         )  # fmt: skip
 
@@ -644,7 +668,7 @@ class BatchedEnv:
         encode_final = encode_final and final
         before = self._before_step(encode_final)
         mutated = _ops.step._mutated(args)
-        written = tuple(out)[:8]
+        written = tuple(out)[:_WRITTEN]
         # As mymyr::step does for its mutated arguments: invalidate saved tensors before the step writes them in place
         # (the copies below bump their destinations themselves).
         torch.autograd.graph.increment_version(mutated + list(written))
@@ -657,7 +681,7 @@ class BatchedEnv:
         if self.goals:
             out.goal_pos.copy_(self.goal_pos)
             out.goal_neg.copy_(self.goal_neg)
-        final_obs, _ = self._after_step(before, out.final_states, final, owned=False, returned=False)
+        final_obs, _ = self._after_step(before, written, final, owned=False, returned=False)
         obs, actions = None, None
         if encode:
             obs, actions = self._observe(None if self._inputs is None else self._inputs.arrays(False))

@@ -39,6 +39,10 @@ struct Sampler
 struct InstanceSampler
 {
 };
+/// The step limits of an environment (an argument whose default None the stubs add): one, or one per instance.
+struct StepLimits
+{
+};
 /// A packed host query table.
 struct GoalTemplates
 {
@@ -90,6 +94,11 @@ template<>
 struct type_caster<mymyr::python::ann::InstanceSampler>
 {
     static constexpr auto Name = const_name("mymyr._typing.InstanceSampler");
+};
+template<>
+struct type_caster<mymyr::python::ann::StepLimits>
+{
+    static constexpr auto Name = const_name("int | collections.abc.Sequence[int] | mymyr._typing.SupportsDLPack");
 };
 template<>
 struct type_caster<mymyr::python::ann::HerStrategy>

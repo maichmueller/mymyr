@@ -5,6 +5,7 @@ from typing import Any, NamedTuple, Optional, Union
 import jax
 import jax.numpy as jnp
 import numpy as np
+from numpy.typing import ArrayLike
 
 from mymyr._core import _rl, _rl_jax
 from mymyr._waits import host_wait
@@ -18,6 +19,10 @@ from ._expand import FlatExpansion, PaddedExpansion, expand, expand_flat
 
 __all__ = ["Env", "EnvState", "Observation", "SuiteObservation", "key_seed"]
 
+# the fields of EnvState that a step updates in place, in the order of its FFI call
+_STEPPED = ("states", "task_ids", "steps", "draws", "count", "counts", "views", "goal_pos", "goal_neg", "at_goal",
+            "visited", "visited_count", "visited_status", "reset_counts", "episode_return", "episode_over")
+
 
 class EnvState(NamedTuple):
     """The state of N environments (a pytree of arrays; row arrays lead with the environment dimension).
@@ -27,6 +32,8 @@ class EnvState(NamedTuple):
             word first).
         task_ids: each environment's instance (int32; 0 over a table of one).
         steps: the steps of the current episode.
+        episode_return: the sum of its rewards (float32).
+        episode_over: whether it has ended and the row was not reset (bool; steps with autoreset leave it False).
         draws: the counter-based RNG's draw counters (uint32 [N, 2]: low, high).
         env_ids: each environment's RNG stream.
         count: the successors of the current state.
@@ -48,11 +55,14 @@ class EnvState(NamedTuple):
     Every array leads with the environment rows, so a state can be split and joined by rows (``x[idx]``,
     ``jnp.concatenate``).
 
-    Writing ``states`` or the goal masks needs :meth:`Env.refresh`."""
+    Writing ``states`` or the goal masks needs :meth:`Env.refresh`. Who starts an episode by writing states also zeroes
+    the rows of ``steps``, ``episode_return`` and ``episode_over``."""
 
     states: Any
     task_ids: Any
     steps: Any
+    episode_return: Any
+    episode_over: Any
     draws: Any
     env_ids: Any
     count: Any
@@ -207,10 +217,10 @@ class Env:
     A step follows the host environments' (CpuEnvPool's) semantics: the action indexes the current state's successors in
     canonical order (outside [0, count): no move, ``info["invalid"]``), the reward is step_reward (+ goal_reward
     at a goal, + dead_end_reward at a dead end), terminated = goal or dead end (``dead_end_terminal``), truncated = not
-    terminated and the episode reached max_steps. With ``autoreset`` (SAME_STEP) a finished environment restarts within
-    the step from the initial state of ``next_task_ids[i]`` where given, else of its next sampled instance, else (with
-    ``sampler=None``) of its own instance, and ``info["final_states"]`` holds the state it reached (for bootstrapping
-    truncated episodes); ``autoreset=False`` leaves resets to :meth:`reset_where`. ``sampler`` (``"auto"`` and
+    terminated and the episode reached max_steps (one limit, or one per instance: a sequence or an array of ints; None:
+    never). With ``autoreset`` (SAME_STEP) a finished environment restarts within the step from the initial state of
+    ``next_task_ids[i]`` where given, else of its next sampled instance, else (with ``sampler=None``) of its own
+    instance, and ``info["final_states"]`` holds the state it reached (for bootstrapping truncated episodes); ``autoreset=False`` leaves resets to :meth:`reset_where`. ``sampler`` (``"auto"`` and
     ``"uniform"``: uniform, an ``rl.InstanceSampler``: weighted, None: no sampling) draws the instances of resets
     without task ids and of autoresets: the draw of the state's ``sampling_seeds``, ``env_ids`` and ``reset_counts``
     (``InstanceSampler.sample``, the draws of a torch BatchedEnv and a CpuEnvPool with that seed), inside the native
@@ -281,7 +291,7 @@ class Env:
         device: Any = None,
         goals: bool = False,
         sampler: Any = "auto",
-        max_steps: int | None = None,
+        max_steps: int | ArrayLike | None = None,
         step_reward: float = 0.0,
         goal_reward: float = 1.0,
         dead_end: str = "no_successors",
@@ -667,6 +677,7 @@ class Env:
                 self.handle, ids, 2 * self.row_words, self.cache_schemas, 2 * self.cache_view_words, self._goal_cols(),
                 self.visited_capacity,
             )
+            episode_return, over = jnp.zeros(n, jnp.float32), jnp.zeros(n, jnp.bool_)
             draws = jnp.zeros((n, 2), jnp.uint32)
             env_ids = jnp.arange(first_env, first_env + n, dtype=jnp.uint32)
             sampling_seeds = jnp.broadcast_to(key_seed(0 if key is None else key), (n, 2))
@@ -678,8 +689,8 @@ class Env:
                 gpos = jnp.asarray(goal_pos, jnp.uint32).reshape(gpos.shape)
                 gneg = jnp.asarray(goal_neg, jnp.uint32).reshape(gneg.shape)
         state = EnvState(
-            states, ids, steps, draws, env_ids, count, counts, views, gpos, gneg, reset_counts, sampling_seeds, at_goal,
-            visited, visited_count, visited_status,
+            states, ids, steps, episode_return, over, draws, env_ids, count, counts, views, gpos, gneg, reset_counts,
+            sampling_seeds, at_goal, visited, visited_count, visited_status,
         )
         if not isinstance(states, jax.core.Tracer):
             # committed to the environment's device: jitted steps of this state run there, whatever the default device
@@ -746,6 +757,8 @@ class Env:
                 goal_neg=gneg, at_goal=at_goal, visited=visited, visited_count=visited_count,
                 visited_status=visited_status, reset_counts=reset_counts + m.astype(jnp.uint32),
                 sampling_seeds=jnp.where(m[:, None], sampling_seeds, state.sampling_seeds),
+                episode_return=jnp.where(m, jnp.float32(0), state.episode_return),
+                episode_over=state.episode_over & ~m,
             )
         if self._inputs is not None:
             with self._dev():
@@ -801,8 +814,12 @@ class Env:
         reached state is a goal), ``invalid`` (the action was outside [0, count)), ``schema`` [N] and ``binding``
         [N, L] (the action's label, objects of the env's instance before the autoreset; -1 for no move; binding with
         labels=True). ``revisited`` bool [N] says whether the reached state was in the episode history before
-        this step (before autoreset; false for absorbing rows or disabled tracking). With an observation encoder and
-        final=True, ``final_obs`` (the encoding of the final states).
+        this step (before autoreset; false for absorbing rows or disabled tracking). The episode up to and including
+        this step, before the autoreset, whatever ``final`` is: ``outcome`` uint8 [N] (how the step ended it,
+        :class:`mymyr.rl.Outcome`: nonzero in the one step that does), ``final_task_ids`` int32 [N] (its instance),
+        ``final_steps`` int32 [N] and ``final_return`` float32 [N] (the sum of its rewards). Without autoreset the steps
+        after the end report outcome 0 and keep the return. With an observation encoder and final=True, ``final_obs``
+        (the encoding of the final states).
 
         Input providers (``obs_inputs``): the step's executed transitions (``schema`` >= 0) are appended to the rings
         and the pre-step states become the previous observations; ``info["final_inputs"]`` (final=True) holds
@@ -825,40 +842,19 @@ class Env:
             else:
                 nxt = jnp.zeros((0,), jnp.int32)
             outs = _ffi.env_step(
-                self.handle,
-                state.states,
-                state.task_ids,
-                state.steps,
-                state.draws,
-                state.count,
-                state.counts,
-                state.views,
-                state.goal_pos,
-                state.goal_neg,
-                state.at_goal,
-                state.visited,
-                state.visited_count,
-                state.visited_status,
-                state.reset_counts,
-                state.env_ids,
-                seed,
-                state.sampling_seeds,
-                act,
-                nxt,
-                self.label_width if self._labels else None,
-                final,
+                self.handle, tuple(getattr(state, name) for name in _STEPPED), state.env_ids, seed,
+                state.sampling_seeds, act, nxt, self.label_width if self._labels else None, final,
                 *(() if self._inputs is None else (
                     self._inputs.operands(state.inputs), self._inputs.capacities,
                     self._inputs.results(n, final_views))),
-            )
-        (states, task_ids, steps, draws, count, counts, views, gpos, gneg, at_goal, visited, visited_count, visited_status,
-         reset_counts, reward, terminated, truncated, goal, invalid, schema, binding, final_states, revisited) = outs[:23]  # fmt: skip
-        s = state._replace(
-            states=states, task_ids=task_ids, steps=steps, draws=draws, count=count, counts=counts, views=views,
-            goal_pos=gpos, goal_neg=gneg, reset_counts=reset_counts, at_goal=at_goal,
-            visited=visited, visited_count=visited_count, visited_status=visited_status,
-        )
-        info: dict[str, Any] = {"goal": goal, "invalid": invalid, "schema": schema, "revisited": revisited}
+            )  # fmt: skip
+        own = len(_STEPPED) + _ffi.STEP_OUTPUTS
+        (reward, terminated, truncated, goal, invalid, schema, binding, final_states, revisited, outcome, final_task_ids,
+         final_steps, final_return) = outs[len(_STEPPED):own]
+        s = state._replace(**dict(zip(_STEPPED, outs)))
+        info: dict[str, Any] = {"goal": goal, "invalid": invalid, "schema": schema, "revisited": revisited,
+                                "outcome": outcome, "final_task_ids": final_task_ids, "final_steps": final_steps,
+                                "final_return": final_return}
         if self.labels:
             info["binding"] = binding
         if final:
@@ -867,7 +863,7 @@ class Env:
             info["no_autoreset"] = ()
         final_inputs = None
         if self._inputs is not None:
-            provided, seen = self._inputs.unpack(state.inputs, outs[23:], final_views)
+            provided, seen = self._inputs.unpack(state.inputs, outs[own:], final_views)
             if seen is not None:
                 final_inputs = self._input_arrays(provided, inputs, seen)
             s = s._replace(inputs=provided)

@@ -203,6 +203,48 @@ std::vector<u32> thresholds_of(nb::handle sampler)
     return {table.data(), table.data() + table.shape(0)};
 }
 
+std::vector<u32> step_limits_arg(nb::handle max_steps, u32 instances, const char* call)
+{
+    constexpr u32 most = 0x7FFFFFFF;
+    if (max_steps.is_none())
+        return {};
+    std::vector<u32> limits;
+    auto rank = [](nb::handle a) { return nb::len(nb::object(a.attr("shape"))); };
+    const bool array = nb::hasattr(max_steps, "shape") && rank(max_steps) != 0;
+    if (array)  // an array has an __index__, too, if it holds one element
+    {
+        const nb::object a = nb::module_::import_("mymyr.rl._ops")
+                                 .attr("host_array")(max_steps, "max_steps", nb::none(), "call"_a = call);
+        const std::string kind = nb::cast<std::string>(a.attr("dtype").attr("kind"));
+        if (kind != "i" && kind != "u")
+            throw nb::type_error("mymyr: max_steps must hold ints");
+        if (rank(a) != 1)
+            throw nb::value_error("mymyr: max_steps must be one limit or one per instance");
+        limits = int_list_arg<u32>(a.attr("tolist")(), "max_steps", 1, most);
+    }
+    else if (PyIndex_Check(max_steps.ptr()) || !PySequence_Check(max_steps.ptr()))
+        return {*opt_int_arg<u32>(max_steps, "max_steps", 1, most)};
+    else
+        limits = int_list_arg<u32>(max_steps, "max_steps", 1, most);
+    if (limits.size() != instances)
+        throw nb::value_error(("mymyr: max_steps has " + std::to_string(limits.size()) + " limits for " +
+                               std::to_string(instances) + (instances == 1 ? " instance" : " instances"))
+                                  .c_str());
+    return limits;
+}
+
+StepLimitsOut step_limits_value(const std::vector<u32>& limits)
+{
+    if (limits.empty())
+        return nb::none();
+    if (limits.size() == 1)
+        return nb::int_(limits[0]);
+    auto block = Block::make(limits.size() * sizeof(i32));
+    std::copy(limits.begin(), limits.end(), reinterpret_cast<i32*>(block->data()));
+    ArraySpec s{block, block->data(), rl::DType::I32, {static_cast<i64>(limits.size())}, {}, true, false};
+    return export_array(std::move(s), Framework::Numpy, default_words(Framework::Numpy));
+}
+
 rl::DeadEnd parse_dead_end(const std::string& s)
 {
     if (s == "no_successors")
@@ -2434,7 +2476,8 @@ void bind_rl(nb::module_& parent)
 
     m.def("_visited_capacity", [](Arg<std::variant<bool, int>> value, SizeArg max_steps) {
         return visited_capacity_arg(value, opt_int_arg<u32>(max_steps, "max_steps", 1).value_or(0));
-    }, "value"_a, "max_steps"_a = nb::none(), "Resolve and validate an episode visited-table capacity.");
+    }, "value"_a, "max_steps"_a = nb::none(),
+       "Resolve and validate an episode visited-table capacity; max_steps is the largest step limit.");
 
     m.def("_instance_thresholds", [](IntArg instances_in, ArrayArg weights) {
         const u32 instances = int_arg<u32>(instances_in, "num_instances", 1, 0x7FFFFFFF);
@@ -2491,6 +2534,9 @@ void bind_rl(nb::module_& parent)
         .def_prop_ro("steps", [](const PyPoolBatch& p) {
             return ArrayOut(p.array(p.b->steps, rl::DType::I32, {p.rows()}));
         }, "[B] int32 the episodes' step counts")
+        .def_prop_ro("episode_return", [](const PyPoolBatch& p) {
+            return ArrayOut(p.array(p.b->episode_return, rl::DType::F32, {p.rows()}));
+        }, "[B] float32 the sums of the episodes' rewards (0 where an episode starts)")
         .def_prop_ro("goal_pos", [opt](const PyPoolBatch& p) {
             return opt(p.b->goals, [&] {
                 return p.array(p.b->goal_pos, rl::DType::U64, {p.rows(), static_cast<i64>(p.b->words)}, true);
@@ -2528,6 +2574,19 @@ void bind_rl(nb::module_& parent)
                 return p.array(p.b->final_states, rl::DType::U64, {p.rows(), static_cast<i64>(p.b->row_words())}, true);
             });
         }, "[B, row_words] the states the steps reached, before the autoreset (None after a reset)")
+        .def_prop_ro("outcome", [opt](const PyPoolBatch& p) {
+            return opt(p.stepped(), [&] { return p.array(p.b->outcome, rl::DType::U8, {p.rows()}); });
+        }, "[B] uint8: how the steps ended their episodes (rl.Outcome; 0: not; None after a reset)")
+        .def_prop_ro("final_task_ids", [opt](const PyPoolBatch& p) {
+            return opt(p.stepped(), [&] { return p.array(p.b->final_task_ids, rl::DType::I32, {p.rows()}); });
+        }, "[B] int32 the instances the steps were taken in, before the autoreset (None after a reset)")
+        .def_prop_ro("final_steps", [opt](const PyPoolBatch& p) {
+            return opt(p.stepped(), [&] { return p.array(p.b->final_steps, rl::DType::I32, {p.rows()}); });
+        }, "[B] int32 the episodes' steps, these included, before the autoreset (None after a reset)")
+        .def_prop_ro("final_return", [opt](const PyPoolBatch& p) {
+            return opt(p.stepped(), [&] { return p.array(p.b->final_return, rl::DType::F32, {p.rows()}); });
+        }, "[B] float32 the sums of the episodes' rewards, these steps' included, before the autoreset (None after a "
+           "reset)")
         .def_prop_ro("schema", [opt](const PyPoolBatch& p) {
             return opt(p.stepped(), [&] { return p.array(p.b->schema, rl::DType::I32, {p.rows()}); });
         }, "[B] int32 the actions' schemas (-1: no move; None after a reset)")
@@ -2551,9 +2610,9 @@ void bind_rl(nb::module_& parent)
         "the thread state while they wait).")
         .def(
             "__init__",
-            [](PyCpuPool* self, SuiteArg table, IntArg num_envs_in, IntArg threads_in, bool goals, IntArg seed_in, IntArg max_steps_in,
-               f32 step_reward, f32 goal_reward, Arg<ann::DeadEnd> dead_end, f32 dead_end_reward, bool dead_end_terminal,
-               bool autoreset, bool canonical, bool witness, FrameworkArg framework, SizeArg words_in,
+            [](PyCpuPool* self, SuiteArg table, IntArg num_envs_in, IntArg threads_in, bool goals, IntArg seed_in,
+               Arg<ann::StepLimits> max_steps, f32 step_reward, f32 goal_reward, Arg<ann::DeadEnd> dead_end,
+               f32 dead_end_reward, bool dead_end_terminal, bool autoreset, bool canonical, bool witness, FrameworkArg framework, SizeArg words_in,
                Arg<ann::SamplerArg> sampler, Arg<std::variant<bool, int>> track_visited, IntArg first_env_in) {
                 const u32 num_envs = int_arg<u32>(num_envs_in, "num_envs", 1, 0x7FFFFFFF);
                 // the env ids are 32-bit RNG streams
@@ -2561,10 +2620,10 @@ void bind_rl(nb::module_& parent)
                 const std::optional<u32> words = opt_int_arg<u32>(words_in, "words", 1);
                 const u32 threads = threads_arg(threads_in);
                 const u64 seed = int_arg<u64>(seed_in, "seed");
-                const u32 max_steps = opt_int_arg<u32>(max_steps_in, "max_steps", 1).value_or(0);  // 0: no limit
+                SuiteRef ref = suite_of(table);
                 rl::EnvConfig c;
                 c.seed = seed;
-                c.max_steps = max_steps;
+                c.max_steps = step_limits_arg(max_steps, ref.suite->size(), "CpuEnvPool");
                 c.step_reward = step_reward;
                 c.goal_reward = goal_reward;
                 c.dead_end = parse_dead_end(nb::cast<std::string>(dead_end));
@@ -2574,13 +2633,12 @@ void bind_rl(nb::module_& parent)
                 c.canonical_order = canonical;
                 c.witness_pruning = witness;
                 rl::PoolOptions o;
-                o.visited_capacity = visited_capacity_arg(track_visited, max_steps);
+                o.visited_capacity = visited_capacity_arg(track_visited, c.largest_limit());
                 o.threads = threads;
                 o.goals = goals;
                 o.words = words.value_or(0);
                 o.first_env = first_env;
                 const Framework fw = framework.is_none() ? Framework::Numpy : parse_framework(framework, nb::none());
-                SuiteRef ref = suite_of(table);
                 auto [thresholds, sampler_obj] = pool_sampling(sampler, ref.suite->size());
                 c.instance_thresholds = std::move(thresholds);
                 new (self) PyCpuPool(std::move(ref), c, num_envs, o, fw, std::move(sampler_obj));
@@ -2590,7 +2648,8 @@ void bind_rl(nb::module_& parent)
             "dead_end_terminal"_a = true, "autoreset"_a = true, "canonical_order"_a = true, "witness_pruning"_a = false,
             "framework"_a = nb::none(), "words"_a = nb::none(), "sampler"_a.none() = "auto", "track_visited"_a = false,
             "first_env"_a = 0,
-            "threads 0: the hardware's; goals: per-env goal masks (the step's goal test is then the mask test); the "
+            "threads 0: the hardware's; max_steps: the steps after which an episode is truncated, one limit or one per "
+            "instance; goals: per-env goal masks (the step's goal test is then the mask test); the "
             "results come as `framework` arrays (None: NumPy). sampler (\"auto\" and \"uniform\": uniform, or an "
             "rl.InstanceSampler) places every env in a sampled instance and restarts it in its next one on each reset "
             "without task_ids and each autoreset without next_task_ids: the draw of the seed, the env id and the "
@@ -2644,8 +2703,9 @@ void bind_rl(nb::module_& parent)
              "counters stay. ValueError for a pool with sampler=None; over one instance the weight is only checked.")
         .def_prop_ro("seed", [](const PyCpuPool& p) { return p.pool().config().seed; },
                      "The seed of the environments' random streams (instance draws).")
-        .def_prop_ro("max_steps", [](const PyCpuPool& p) { return steps_limit(p.pool().config().max_steps); },
-                     "The steps after which an episode is truncated (None: never).")
+        .def_prop_ro("max_steps", [](const PyCpuPool& p) { return step_limits_value(p.pool().config().max_steps); },
+                     "The steps after which an episode is truncated: an int, int32 [num_instances] for limits per "
+                     "instance, or None (never).")
         .def_prop_ro("dead_end", [](const PyCpuPool& p) { return std::string(dead_end_name(p.pool().config().dead_end)); },
                      "Which states are dead ends: 'no_successors' or 'none'.")
         .def_prop_ro("pending", [](const PyCpuPool& p) { return p.pool().pending(); }, "Sends not yet received.")

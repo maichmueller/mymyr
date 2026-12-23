@@ -101,6 +101,7 @@ struct PoolBatch
     PoolArray<i32> task_ids;      // [B]: their instances
     PoolArray<i32> count;         // [B]: their successor counts
     PoolArray<i32> steps;         // [B]: the episodes' step counts
+    PoolArray<f32> episode_return;  // [B]: the sums of the episodes' rewards
     PoolArray<u64> goal_pos, goal_neg;  // [B, words] with per-env goals, else empty
     PoolArray<f32> reward;         // [B]
     PoolArray<u8> terminated, truncated, invalid, goal, revisited;  // [B]; terminated and goal also report reset states
@@ -108,6 +109,10 @@ struct PoolBatch
     PoolArray<u64> final_states;   // [B, words + numeric_words]: the reached states (before the autoreset)
     PoolArray<i32> schema;         // [B]: the actions' labels (-1: no move)
     PoolArray<i32> binding;        // [B, label_width]
+    // the episodes up to and including the step, before the autoreset (StepOutputs' fields of these names)
+    PoolArray<u8> outcome;                     // [B]
+    PoolArray<i32> final_task_ids, final_steps;  // [B]
+    PoolArray<f32> final_return;               // [B]
 
     [[nodiscard]] u32 row_words() const noexcept { return words + numeric_words; }
 };

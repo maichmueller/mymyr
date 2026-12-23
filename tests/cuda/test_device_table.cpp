@@ -281,6 +281,8 @@ void run_env(const cuda::ContextPtr& ctx, const rl::TaskTablePtr& table, const r
             permute_host(h.v.draws, perm, 1);
             permute_host(h.v.count, perm, 1);
             permute_host(h.v.at_goal, perm, 1);
+            permute_host(h.v.episode_return, perm, 1);
+            permute_host(h.v.episode_over, perm, 1);
             if (r.goals)
             {
                 permute_host(h.v.gpos, perm, W);
@@ -292,6 +294,8 @@ void run_env(const cuda::ContextPtr& ctx, const rl::TaskTablePtr& table, const r
             permute_device<u64>(d.draws, N, 1, perm, d.s);
             permute_device<i32>(d.count, N, 1, perm, d.s);
             permute_device<u8>(d.at_goal, N, 1, perm, d.s);
+            permute_device<f32>(d.episode_return, N, 1, perm, d.s);
+            permute_device<u8>(d.episode_over, N, 1, perm, d.s);
             permute_host(resets, perm, 1);
             permute_device<u32>(d_resets, N, 1, perm, d.s);
             permute_device<u32>(d.counts, N, d.C, perm, d.s, r.keep_order && I > 1 ? d.C - 2 : d.C);
@@ -941,7 +945,7 @@ TEST(DeviceTableEnv, InstanceWeightsInACapturedGraph)
     for (const Set& set : sets(TaskOptions::Atoms::Dense))
     {
         rl::EnvConfig cfg = config(0x3e16);
-        cfg.max_steps = 1;  // every step ends every episode
+        cfg.max_steps = {1};  // every step ends every episode
         const u32 I = set.table->size();
         cfg.instance_thresholds = rl::uniform_thresholds(I);
         if (!cuda::DeviceEnv::fast_unsupported(*set.table, cfg).empty())
@@ -1052,6 +1056,7 @@ TEST(DeviceTableEnv, GoalsDeadEndsChunksAndStreams)
                 return;
             cfg.dead_end = rl::DeadEnd::None;
             cfg.autoreset = false;
+            cfg.max_steps = instance_limits(set.table->size());
             r.goals = false;
             r.switch_stream = false;
             r.chunk_rows = 5;
@@ -1097,7 +1102,7 @@ TEST(DeviceTableEnv, RankBitmapsOfLongSegmentsEqualHost)
         }
         // states written without refresh(): the bitmaps belong to other states, which the picks detect
         rl::EnvConfig cfg = config(9);
-        cfg.max_steps = 0;
+        cfg.max_steps = {0};
         cuda::DeviceEnv env(ctx, widest, cfg);
         const std::vector<i32> ids(64, 0);
         DeviceEnvs d(ctx, env, ids, false);

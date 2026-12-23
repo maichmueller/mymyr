@@ -3,8 +3,9 @@ rollout (build/.../mymyr_device_env_rollout_bench: cuda::DeviceEnv in a C++ loop
 
   - scan: ``jax.jit`` of a ``lax.scan`` over T steps of ``Env.step(key, state)`` (the random policy of the
     counter-based RNG; the device fast path runs in XLA FFI calls on XLA's stream). The scan carries the state and a
-    reward sum; the step writes reward, terminated, truncated, goal, invalid and schema every step, and with --labels /
-    --final also the bindings and final states (as mymyr_device_env_rollout_bench --labels --final);
+    reward sum; the step writes reward, terminated, truncated, goal, invalid, schema and the episode records every
+    step, and with --labels / --final also the bindings and final states (as mymyr_device_env_rollout_bench --records
+    --labels --final);
   - loop: the jitted single step called from Python T times (the dispatch cost per step).
 
     env CUDA_VISIBLE_DEVICES=0 JAX_PLATFORMS=cuda,cpu XLA_PYTHON_CLIENT_PREALLOCATE=false \\

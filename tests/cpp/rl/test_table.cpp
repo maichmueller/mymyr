@@ -471,7 +471,7 @@ rl::EnvConfig config()
 {
     rl::EnvConfig cfg;
     cfg.seed = 0xC0FFEE;
-    cfg.max_steps = 9;
+    cfg.max_steps = {9};
     cfg.goal_reward = 5.0f;
     cfg.dead_end_reward = -3.0f;
     return cfg;
@@ -572,7 +572,7 @@ TEST(TableEnv, NextTaskIdsAndPerEnvGoals)
         for (u32 k = 0; k < 4 * I; ++k)
             ids.push_back(static_cast<i32>(k % I));
         rl::EnvConfig cfg = config();
-        cfg.max_steps = 3;
+        cfg.max_steps = {3};
         rl::HostEnv env(s.table, cfg);
         // next_task_ids: truncated rows restart in the next instance
         Envs e(T, ids);
@@ -1049,7 +1049,7 @@ TEST(TablePool, NewInstanceWeightsHoldForTheSendsAfter)
     const Set s = sets(TaskOptions::Atoms::Dense).front();
     const u32 I = s.table->size(), N = 40 * I;
     rl::EnvConfig cfg = config();
-    cfg.max_steps = 1;
+    cfg.max_steps = {1};
     cfg.instance_thresholds = rl::uniform_thresholds(I);
     std::vector<double> rising(I);
     for (u32 i = 0; i < I; ++i)

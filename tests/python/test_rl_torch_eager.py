@@ -57,8 +57,8 @@ def _exercise_ops(task_path, traced=None):
             schema = torch.zeros(2, dtype=torch.int32, device=device)
             binding = torch.zeros((2, table.label_width), dtype=torch.int32, device=device)
             refresh = (env.handle, states, None, env.counts, env.views, None, None, env.count, env.at_goal)
-            step = (env.handle, states, None, env.steps, env.draws, env.counts, env.views, env.count,
-                    env.at_goal, None, None, None, None, 0, True, [])
+            step = (env.handle, states, None, env.steps, env.episode_return, env.episode_over,
+                    env.draws, env.counts, env.views, env.count, env.at_goal, None, None, None, None, 0, True, [])
             hashes = torch.ones(2, dtype=torch.int64, device=device)
             parents = torch.arange(2, dtype=torch.int32, device=device)
             predicates = torch.zeros(2, dtype=torch.int32, device=device)
@@ -68,8 +68,9 @@ def _exercise_ops(task_path, traced=None):
             operands = [None] * (len(call.names) + 1)
             operands[call.index["states"]] = states
             args = {
-                "reset": (env.handle, states, None, env.steps, env.counts, env.views, None, None,
-                          env.count, env.at_goal, None, False, env.visited, env.visited_count, env.visited_status),
+                "reset": (env.handle, states, None, env.steps, env.episode_return, env.episode_over,
+                          env.counts, env.views, None, None, env.count, env.at_goal, None, False, env.visited,
+                          env.visited_count, env.visited_status),
                 "set_instance_weights": (env.handle, torch.ones(1, device=device),
                                          torch.zeros(1, dtype=torch.int32, device=device)),
                 "refresh": refresh,

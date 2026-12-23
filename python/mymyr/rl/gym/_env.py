@@ -5,6 +5,7 @@ from typing import Any, Optional
 import gymnasium
 import numpy as np
 from gymnasium import spaces
+from numpy.typing import ArrayLike
 
 from mymyr._core import Action, State, Task
 from mymyr._core._rl import CpuEnvPool
@@ -70,9 +71,9 @@ class Env(gymnasium.Env):
     terminations and truncations are those of ``mymyr.rl.CpuEnvPool`` (the RL contract, with the same keywords):
     ``reward = step_reward``, plus ``goal_reward`` on reaching a goal, plus ``dead_end_reward`` on reaching (or being
     stuck in) a dead end; ``terminated`` at a goal or a terminal dead end; ``truncated`` after ``max_steps`` steps of
-    an episode (None: never). Goals and terminal dead ends are absorbing: a step there does not move, pays nothing and
-    stays terminated. A reset into a goal state (a solved instance) reports ``info["is_goal"]``, and its first step is
-    such an absorbing step.
+    an episode (one limit, or one per instance; None: never). Goals and terminal dead ends are absorbing: a step there
+    does not move, pays nothing and stays terminated. A reset into a goal state (a solved instance) reports
+    ``info["is_goal"]``, and its first step is such an absorbing step.
 
     Seeding: ``reset(seed=s)`` seeds ``np_random`` and the instance draws: episode k after it starts in the sampler's
     draw for (s, ``env_id``, k), as env ``env_id`` of a ``CpuEnvPool(seed=s)`` or a torch ``BatchedEnv(seed=s)``,
@@ -80,9 +81,9 @@ class Env(gymnasium.Env):
     trajectory of a sequence of actions in every process.
 
     ``info``: ``task_id`` (the instance), ``num_actions`` (applicable actions of the observed state), ``is_goal``
-    (the observed state is a goal), ``steps`` (the episode's steps), ``action_mask`` (index actions), ``invalid``
-    (steps), ``terminated`` (resets: the initial state is terminal, a goal or a terminal dead end, so the first step
-    is absorbing). ``render_mode="ansi"``: :meth:`render` returns the state's atoms and the goal as text.
+    (the observed state is a goal), ``steps`` (the episode's steps), ``episode_return`` (the sum of its rewards),
+    ``action_mask`` (index actions), ``invalid`` (steps), ``terminated`` (resets: the initial state is terminal, a
+    goal or a terminal dead end, so the first step is absorbing). ``render_mode="ansi"``: :meth:`render` returns the state's atoms and the goal as text.
     """
 
     metadata = {"render_modes": ["ansi"], "render_fps": 4}
@@ -105,7 +106,7 @@ class Env(gymnasium.Env):
         max_actions: Optional[int] = None,
         sampler: Any = "auto",
         env_id: int = 0,
-        max_steps: int | None = None,
+        max_steps: int | ArrayLike | None = None,
         step_reward: float = 0.0,
         goal_reward: float = 1.0,
         dead_end: str = "no_successors",
@@ -158,6 +159,7 @@ class Env(gymnasium.Env):
         self._task_id = 0
         self._count = 0
         self._steps = 0
+        self._return = 0.0
         self._at_goal = False
         self._state: Optional[State] = None
         self._actions: Optional[list[Action]] = None
@@ -302,6 +304,7 @@ class Env(gymnasium.Env):
         self._task_id = int(batch.task_ids[0])
         self._count = int(batch.count[0])
         self._steps = int(batch.steps[0])
+        self._return = float(batch.episode_return[0])
         self._at_goal = bool(batch.at_goal[0])
         self._state = None
         self._actions = None
@@ -337,7 +340,8 @@ class Env(gymnasium.Env):
         return out[0]
 
     def _info(self) -> dict:
-        info = {"task_id": self._task_id, "num_actions": self._count, "is_goal": self._at_goal, "steps": self._steps}
+        info = {"task_id": self._task_id, "num_actions": self._count, "is_goal": self._at_goal, "steps": self._steps,
+                "episode_return": self._return}
         if self.max_actions is not None:
             info["action_mask"] = (np.arange(self.max_actions) < self._count).astype(np.int8)
         return info

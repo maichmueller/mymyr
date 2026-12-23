@@ -168,22 +168,28 @@ def env_refresh(handle: int, states, task_ids, counts, views, goal_pos, goal_neg
     return call(states, task_ids, counts, views, goal_pos, goal_neg, handle=np.int64(handle))
 
 
+STEP_OUTPUTS = 13  # the results of mymyr_env_step after the state arrays, before the input providers'
+
+
 def env_step(
-    handle: int, states, task_ids, steps, draws, count, counts, views, goal_pos, goal_neg, at_goal, visited, visited_count, visited_status,
-    reset_counts, env_ids, seed, sampling_seeds, action, next_task_ids, label_width: Optional[int], final: bool,
-    provided: Sequence[Any] = (), capacities: Optional[np.ndarray] = None, provided_results: Sequence[Any] = (),
+    handle: int, state: tuple, env_ids, seed, sampling_seeds, action, next_task_ids, label_width: Optional[int],
+    final: bool, provided: Sequence[Any] = (), capacities: Optional[np.ndarray] = None,
+    provided_results: Sequence[Any] = (),
 ):  # fmt: skip
-    """The state arrays (reset_counts included) and transition outputs of mymyr_env_step; ``label_width`` None: no
-    binding labels (an empty [0, 1] output), else their columns (0 when every schema is nullary). ``provided``: the
-    input providers' operands (updated in place: aliased results follow the step's own), ``capacities`` their
-    recorders' capacities and ``provided_results`` the shapes of their further results."""
+    """The results of mymyr_env_step. ``state``: the environments' arrays that it updates in place (states, task_ids,
+    steps, draws, count, counts, views, goal_pos, goal_neg, at_goal, visited, visited_count, visited_status,
+    reset_counts, episode_return, episode_over), its first results; then follow reward, terminated, truncated, goal,
+    invalid, schema, binding, final_states, revisited, outcome, final_task_ids, final_steps and final_return.
+    ``label_width`` None: no binding labels (an empty [0, 1] output), else their columns (0 when every schema is
+    nullary). ``provided``: the input providers' operands (updated in place: aliased results follow the step's own),
+    ``capacities`` their recorders' capacities and ``provided_results`` the shapes of their further results."""
+    states, counts = state[0], state[5]
     n = states.shape[:-1]
-    same = tuple(
-        jax.ShapeDtypeStruct(x.shape, x.dtype)
-        for x in (states, task_ids, steps, draws, count, counts, views, goal_pos, goal_neg, at_goal, visited, visited_count, visited_status,
-                  reset_counts)
-    )
-    outs = same + (
+
+    def same(arrays: Sequence[Any]) -> tuple:
+        return tuple(jax.ShapeDtypeStruct(x.shape, x.dtype) for x in arrays)
+
+    outputs = (
         _f32(n),
         _bool(n),
         _bool(n),
@@ -193,20 +199,23 @@ def env_step(
         _i32((0, 1) if label_width is None else (*n, label_width)),
         _u32((*n, states.shape[-1]) if final else (0, states.shape[-1])),
         _bool(n),
+        jax.ShapeDtypeStruct(n, jnp.uint8),
+        _i32(n),
+        _i32(n),
+        _f32(n),
     )
-    outs += tuple(jax.ShapeDtypeStruct(x.shape, x.dtype) for x in provided) + tuple(provided_results)
-    aliases = {i: i for i in range(14)} | {19 + k: len(same) + 9 + k for k in range(len(provided))}
+    inputs = (env_ids, seed, sampling_seeds, action, next_task_ids)
+    first_operand, first_result = len(state) + len(inputs), len(state) + STEP_OUTPUTS
+    aliases = {i: i for i in range(len(state))}
+    aliases |= {first_operand + k: first_result + k for k in range(len(provided))}
     call = jax.ffi.ffi_call(
         "mymyr_env_step" if _fast(counts) else "mymyr_env_step_sync",
-        outs,
+        (*same(state), *outputs, *same(provided), *provided_results),
         input_output_aliases=aliases,
         vmap_method="broadcast_all",
     )
-    return call(
-        states, task_ids, steps, draws, count, counts, views, goal_pos, goal_neg, at_goal, visited, visited_count, visited_status, reset_counts,
-        env_ids, seed, sampling_seeds, action, next_task_ids, *provided, handle=np.int64(handle),
-        capacities=np.zeros(0, np.int64) if capacities is None else capacities,
-    )  # fmt: skip
+    return call(*state, *inputs, *provided, handle=np.int64(handle),
+                capacities=np.zeros(0, np.int64) if capacities is None else capacities)
 
 
 def instance_thresholds(handle: int, weights, previous):

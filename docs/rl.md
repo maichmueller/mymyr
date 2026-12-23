@@ -1,7 +1,7 @@
 # Reinforcement learning
 
 Options follow the [API conventions](conventions.md): `threads=` (default 1, `0`: one per hardware thread), `seed=`,
-`max_steps=` (`None`: no truncation).
+`max_steps=` (`None`: no truncation; one limit, or [one per instance](#episode-records)).
 
 `mymyr.rl.expand(table, states)` batches action expansion. It returns successor rows and CSR offsets, along with
 parent ids and action labels (`schema` and `binding`). NumPy, CPU torch and CPU JAX arrays use the CPU path; the output
@@ -343,8 +343,8 @@ bonuses/failure penalties consistently with the episode horizon and discount. Th
 optimize a PDDL action-cost metric.
 
 Torch `BatchedEnv.observation()` snapshots states, task ids, counts and per-environment goals. `step()` returns those
-next-observation tensors in `StepResult`, along with `final_states`, the reached states before autoreset. With an
-observation encoder (see [Encoded observations](#encoded-observations)), `Observation.encoding` and
+next-observation tensors in `StepResult`, along with `final_states`, the reached states before autoreset, and the
+[record of the episode](#episode-records). With an observation encoder (see [Encoded observations](#encoded-observations)), `Observation.encoding` and
 `StepResult.obs` / `final_obs` hold their encodings, in new arrays of every call; without one these fields are None,
 so iterate the fields by name rather than treating either tuple as all tensors. These snapshots survive subsequent
 steps and resets. The public environment tensors are live buffers for native calls and
@@ -369,13 +369,63 @@ The Python 3.14t CI lane installs `ci/rl-requirements.txt` before building, veri
 XLA FFI support are present, and runs the ordinary suite with those adapters enabled. The pinned file records the
 CPU framework bundle used for validation; those packages remain optional runtime dependencies for users.
 
+## Episode records
+
+Every step of `CpuEnvPool`, the torch `BatchedEnv` and the JAX `Env` (in `info`) reports the episode that it was taken
+in, up to and including the step and before an autoreset, as the name `final_` says:
+
+| field | dtype, shape | meaning |
+|---|---|---|
+| `outcome` | uint8 `[N]` | how the step ended the episode (`rl.Outcome`): 0 `ONGOING`, 1 `GOAL`, 2 `DEAD_END`, 3 `STEP_LIMIT` |
+| `final_task_ids` | int32 `[N]` | the episode's instance (`task_ids` holds the next episode's after an autoreset) |
+| `final_steps` | int32 `[N]` | its steps |
+| `final_return` | float32 `[N]` | the sum of its rewards |
+
+The fields are written in every row, whatever the argument `final=` of a step is (it decides about `final_states`);
+where the episode goes on they hold its running values. `outcome` is nonzero in exactly one step of an episode, the one
+that ends it. With autoreset, `outcome != 0` is `terminated | truncated`. Without it, `terminated` and `truncated`
+repeat in the steps after the end, `outcome` does not, and the return keeps the value that it had at the end. A dead end
+that does not terminate (`dead_end_terminal=False`) runs into the step limit and counts as `STEP_LIMIT`. An episode that
+starts in a goal, or in a terminal dead end, ends with its first step: no steps, return 0.
+
+The running values are columns beside `steps`: `episode_return` float32 `[N]`, and `episode_over` bool `[N]`, which says
+that an earlier step ended the episode and the environment was not reset since (with autoreset it stays false). They are
+tensors of `BatchedEnv`, leaves of JAX's `EnvState`, and `episode_return` is in the pool's batches. A program that
+starts an episode by writing `states` itself sets `steps`, `episode_return` and `episode_over` to 0 in those rows, too,
+before `refresh()`.
+
+`max_steps` is one limit for all instances or one per instance (a sequence or an array of `num_instances` ints), in every
+environment: an episode is truncated after the limit of its own instance. The property `max_steps` returns the int, an
+int32 array or None, and `track_visited=True` sizes its tables by the largest limit.
+
+```python
+walls = Path("tests/data/pddl/linking")
+problems = rl.TaskTable.from_pddl(walls / "domain.pddl", [walls / f"p0{i}.pddl" for i in (1, 2, 3)])
+pool = rl.CpuEnvPool(problems, num_envs=32, seed=0, max_steps=[6, 8, 10], step_reward=-1)
+pool.reset()
+episodes = np.zeros((len(problems), len(rl.Outcome)), np.int64)
+longest = np.zeros(len(problems), np.int32)
+for _ in range(100):
+    step = pool.step()
+    ended = step.outcome != rl.Outcome.ONGOING
+    np.add.at(episodes, (step.final_task_ids[ended], step.outcome[ended]), 1)
+    np.maximum.at(longest, step.final_task_ids[ended], step.final_steps[ended])
+print(episodes[:, rl.Outcome.GOAL] / episodes.sum(1))  # the success rate per instance
+assert (longest <= pool.max_steps).all() and episodes[:, rl.Outcome.ONGOING].sum() == 0
+```
+
+The Gymnasium environments have `episode_return` beside `steps` in their infos, and `final_info` holds the `task_id`,
+`is_goal`, `steps` and `episode_return` of the ended episode. In the TensorDicts of `PlanningEnv` the keys `outcome`,
+`steps`, `episode_return` and `task_id` of `td["next"]` describe the step's episode, because TorchRL resets in a step of
+its own; the rows that a reset starts have outcome, steps and return 0.
+
 ## Revisit avoidance
 
 `CpuEnvPool(..., track_visited=H)` and torch `BatchedEnv(..., track_visited=H)`, on the CPU or a CUDA device, keep one
 fixed-capacity hash table per environment. `H` is a power of two from 2 to 2²⁰. With `track_visited=True`, set
-`max_steps`: the capacity is the next power of two at least `2 * (max_steps + 1)`, up to 2²⁰. Tracking is disabled by
-default. Disabled tracking reports all-false `revisited` flags, including the `[K, N]` tensor in captured torch
-rollouts.
+`max_steps`: the capacity is the next power of two at least `2 * (max_steps + 1)` (of the largest limit, where every
+instance has its own), up to 2²⁰. Tracking is disabled by default. Disabled tracking reports all-false `revisited`
+flags, including the `[K, N]` tensor in captured torch rollouts.
 
 Reset inserts the initial state. Each step reports `revisited`, whether the reached state was present before that
 step, then inserts it. This includes invalid actions that stay in place. Absorbing rows without autoreset report
@@ -814,11 +864,10 @@ problems = rl.TaskTable.from_pddl(f"{data}/domain.pddl", [f"{data}/p0{i}.pddl" f
 env = BatchedEnv(problems, 64, seed=0, max_steps=8)  # device="cuda" runs the same code without waiting
 episodes, solved = torch.zeros(2, len(problems), device=env.device)
 for step in range(40):
-    ran = env.task_ids.long().clone()  # the step's autoresets write the next instances
     result = env.step()
-    ended = (result.terminated | result.truncated).float()
-    episodes.index_add_(0, ran, ended)
-    solved.index_add_(0, ran, ended * result.goal)
+    ran = result.final_task_ids.long()  # the episode's instance (``env.task_ids``: after the step's autoresets)
+    episodes.index_add_(0, ran, (result.outcome != rl.Outcome.ONGOING).float())
+    solved.index_add_(0, ran, (result.outcome == rl.Outcome.GOAL).float())
     if step % 8 == 7:
         failed = (episodes - solved + 1) / (episodes + 2)
         env.set_instance_weights(0.1 + failed)  # every instance keeps a share
@@ -1085,7 +1134,8 @@ Transitions are `CpuEnvPool` steps with the same keywords (`max_steps`, `step_re
 goals and terminal dead ends, and `truncated` holds after `max_steps` steps of an episode (`max_steps=None`, the
 default, never truncates). Goals and terminal dead ends are absorbing: a further step does not move, pays nothing and
 stays terminated. A reset into a goal (a solved instance) reports `info["is_goal"]` and `info["terminated"]`, and its
-first step is absorbing. `info` also carries `task_id`, `num_actions`, `steps` and `action_mask`.
+first step is absorbing. `info` also carries `task_id`, `num_actions`, `steps`, `episode_return` (the sum of the
+episode's rewards) and `action_mask`. `max_steps` may hold one limit per instance.
 
 The problems are a task, a table or a suite, or `domain=` and `problems=` (a file, a directory, a glob or a list), which
 build `TaskTable.from_pddl(domain, problems)`. Each reset draws the instance with `sampler=`: uniform (`"auto"`,

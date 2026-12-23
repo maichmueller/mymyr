@@ -203,7 +203,7 @@ def test_step_into_invalidates_saved_tensors(final):
 
         out = rt.StepResult(
             torch.zeros(n), b, b.clone(), b.clone(), b.clone(), i32(n), i32(n, env.label_width),
-            i64(n if final else 0, W), i32(n), i64(n, W), i32(n), i64(n, env.words), i64(n, env.words), b.clone(),
+            i64(n if final else 0, W), torch.zeros(n, dtype=torch.uint8), i32(n), i32(n), torch.zeros(n), i32(n), i64(n, W), i32(n), i64(n, env.words), i64(n, env.words), b.clone(),
             revisited=b.clone(),
         )
         schema = torch.ops.mymyr.step.default._schema
@@ -216,8 +216,8 @@ def test_step_into_invalidates_saved_tensors(final):
         assert all(x is not None for x in written.values())
 
         def saved(x):  # a differentiable op that saves x (or a view of its bytes) for backward
-            if x.dtype == torch.bool:
-                return torch.ones(x.shape, requires_grad=True).masked_fill(x, 0).sum()
+            if x.element_size() == 1:
+                return torch.ones(x.shape, requires_grad=True).masked_fill(x.view(torch.bool), 0).sum()
             as_float = x.view({4: torch.float32, 8: torch.float64}[x.element_size()])
             return (torch.ones(x.shape, dtype=as_float.dtype, requires_grad=True) * as_float).sum()
 

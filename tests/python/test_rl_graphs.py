@@ -37,7 +37,8 @@ def stacked(results, field):
 
 
 def expect_equal_envs(a, b, where):
-    for f in ("states", "task_ids", "steps", "draws", "counts", "views", "count", "goal_pos", "goal_neg"):
+    for f in ("states", "task_ids", "steps", "episode_return", "episode_over", "draws", "counts", "views", "count",
+              "goal_pos", "goal_neg"):
         x, y = getattr(a, f), getattr(b, f)
         assert (x is None and y is None) or torch.equal(x, y), (where, f)
 
@@ -321,7 +322,8 @@ for device in (jax.devices("cpu")[0], jax.devices("gpu")[0]):
             act = jnp.where(k % 2 == 0, env.random_actions(5, st), policy.astype(jnp.int32))
             st, obs, r, term, trunc, info = env.step(5, st, act, next_task_ids=nx if I > 1 else None)
             return st, (act, r, term, trunc, info["goal"], info["invalid"], info["schema"], info["binding"],
-                        info["final_states"], st.states, st.task_ids, st.steps, st.draws, st.count)
+                        info["final_states"], info["outcome"], info["final_task_ids"], info["final_steps"],
+                        info["final_return"], st.states, st.task_ids, st.steps, st.draws, st.count)
         return jax.lax.scan(body, state, (jnp.arange(K), nxt))
 
     final, ys = roll(state)
@@ -409,11 +411,11 @@ def test_jax_scan_with_command_buffers_equals_without(name, path, tmp_path):
     for mode, a in runs.items():
         assert bool(a["gpu_fast"]) == (path == "auto"), mode
     keys = sorted(k[4:] for k in runs["off"] if k.startswith("cpu_") and k != "cpu_fast")
-    # the final state's leaves (one per field; no input providers, so ``inputs`` has none), then two scans of 14
-    assert len(keys) == len(rj.EnvState._fields) - 1 + 2 * 14
+    # the final state's leaves (one per field; no input providers, so ``inputs`` has none), then two scans of 18
+    assert len(keys) == len(rj.EnvState._fields) - 1 + 2 * 18
     for mode, a in runs.items():
         for k in keys:
-            if k not in ("06", "07"):  # counts, views: the device cache ([N, 0] on the CPU)
+            if k not in ("08", "09"):  # counts, views: the device cache ([N, 0] on the CPU)
                 assert np.array_equal(a[f"gpu_{k}"], a[f"cpu_{k}"]), (mode, k)
             assert np.array_equal(a[f"gpu_{k}"], runs["off"][f"gpu_{k}"]), (mode, k)
 

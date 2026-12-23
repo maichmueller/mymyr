@@ -201,6 +201,7 @@ struct DeviceEnv::Impl
     cudaStream_t home = nullptr;  // the context's stream: the env's buffers are allocated there and used on s
     // constants on the device: per instance the initial row, count, cache and view, and the goal masks
     DeviceBuffer init_row, init_counts, init_goal, init_cache, init_view, goal_pos, goal_neg, inst_fluent_slots;
+    DeviceBuffer max_steps;  // [I] the instances' step limits (empty: none has one)
     // the visited tables' constants: per instance the initial state's key and the numeric words of its hashes
     DeviceBuffer init_hash, inst_numeric;
     // the fast path's per-instance view words and goal words (envk::Instances)
@@ -249,6 +250,7 @@ struct DeviceEnv::Impl
                                      &pick_row,    &status,      &goal_flag,   &order_temp, &part_ids,  &f_succ,
                                      &f_schema,    &f_binding,   &f_goal,      &f_offsets,  &f_offsets2,
                                      &label_views, &init_hash,   &inst_numeric, &restarts, &thresholds, &weight_scratch,
+                                     &max_steps,
                                      &closure_of.records, &closure_of.reads, &ax_der, &ax_views};
         for (Part& P : parts)
             for (DeviceBuffer* b : {&P.region, &P.rank, &P.rank_table, &P.sets, &P.fc_of})
@@ -675,6 +677,7 @@ struct DeviceEnv::Impl
         in.fluent_slots = static_cast<const u32*>(inst_fluent_slots.data());
         in.init_hash = static_cast<const u64*>(init_hash.data());
         in.numeric_words = NN ? static_cast<const u32*>(inst_numeric.data()) : nullptr;
+        in.max_steps = static_cast<const u32*>(max_steps.data());
         return in;
     }
 
@@ -725,7 +728,6 @@ struct DeviceEnv::Impl
         f.step_reward = cfg.step_reward;
         f.goal_reward = cfg.goal_reward;
         f.dead_end_reward = cfg.dead_end_reward;
-        f.max_steps = cfg.max_steps;
         f.autoreset = cfg.autoreset ? 1 : 0;
         f.dead_end = cfg.dead_end == rl::DeadEnd::NoSuccessors ? 1 : 0;
         f.dead_end_terminal = cfg.dead_end_terminal ? 1 : 0;
@@ -740,6 +742,12 @@ struct DeviceEnv::Impl
         f.invalid = out.invalid;
         f.count = out.count;
         f.final_states = out.final_states;
+        f.outcome = out.outcome;
+        f.final_task_ids = out.final_task_ids;
+        f.final_steps = out.final_steps;
+        f.final_return = out.final_return;
+        f.episode_return = b.episode_return;
+        f.episode_over = b.episode_over;
         f.at_goal = b.at_goal;
         f.schema = out.schema;
         f.binding = out.binding;
@@ -1169,6 +1177,12 @@ DeviceEnv::DeviceEnv(ContextPtr ctx, rl::TaskSuitePtr suite, const rl::EnvConfig
         I.inst_fluent_slots = upload(I.ctx, slots, I.s);
         I.init_hash = upload(I.ctx, ih, I.s);
         I.inst_numeric = upload(I.ctx, inn, I.s);
+        std::vector<u32> limits;
+        if (I.cfg.largest_limit())
+            for (u32 i = 0; i < I.I; ++i)
+                limits.push_back(I.cfg.limit(i));
+        if (!limits.empty())
+            I.max_steps = upload(I.ctx, limits, I.s);
         wait(I.s, "the environment's upload");  // the pageable sources
     }
     if (!I.fast)
@@ -1364,6 +1378,8 @@ void DeviceEnv::reset(rl::EnvBatch& b, const u8* mask, i32* count, bool keep_goa
     r.row_words = I.W + I.NN;
     r.states = b.states;
     r.steps = b.steps;
+    r.episode_return = b.episode_return;
+    r.episode_over = b.episode_over;
     r.mask = mask;
     r.count = count;
     r.in = I.instances(b.task_ids);
@@ -1438,8 +1454,7 @@ void DeviceEnv::step(rl::EnvBatch& b, const rl::StepOutputs& out, rl::Actions ac
         throw std::invalid_argument("mymyr: env: actions given as int64 and as int32");
     if (!action.given() && b.rows && !b.draws)
         throw std::invalid_argument("mymyr: env: the random policy needs the draw counters");
-    if (I.cfg.max_steps && b.rows && !b.steps)
-        throw std::invalid_argument("mymyr: env: truncation (max_steps) needs the step counters");
+    rl::check_records(I.cfg, b, out);
     const u64 N = b.rows;
     if (N == 0)
         return;
@@ -1592,8 +1607,7 @@ void DeviceEnv::step(rl::EnvBatch& b, const rl::StepOutputs& out, rl::Labels lab
         throw std::invalid_argument("mymyr: env: label mode needs schema and binding arrays");
     if (labels.stride < I.suite->label_width())
         throw std::invalid_argument("mymyr: env: label binding stride is below the suite's largest schema arity");
-    if (I.cfg.max_steps && b.rows && !b.steps)
-        throw std::invalid_argument("mymyr: env: truncation (max_steps) needs the step counters");
+    rl::check_records(I.cfg, b, out);
     const u64 N = b.rows;
     if (N == 0)
         return;

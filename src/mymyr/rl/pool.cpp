@@ -69,6 +69,7 @@ void size_batch(PoolBatch& b, u64 n, u32 W, u32 NN, u32 L, bool goals, bool step
     b.task_ids.resize(n);
     b.count.resize(n);
     b.steps.resize(n);
+    b.episode_return.resize(n);
     b.goal_pos.resize(goals ? n * W : 0);
     b.goal_neg.resize(goals ? n * W : 0);
     b.reward.resize(step ? n : 0);
@@ -81,6 +82,10 @@ void size_batch(PoolBatch& b, u64 n, u32 W, u32 NN, u32 L, bool goals, bool step
     b.final_states.resize(step ? n * (W + NN) : 0);
     b.schema.resize(step ? n : 0);
     b.binding.resize(step ? n * L : 0);
+    b.outcome.resize(step ? n : 0);
+    b.final_task_ids.resize(step ? n : 0);
+    b.final_steps.resize(step ? n : 0);
+    b.final_return.resize(step ? n : 0);
 }
 
 template<class V>
@@ -128,6 +133,8 @@ struct CpuEnvPool::Impl
     std::vector<u64> states, draws, gpos, gneg;
     std::vector<i32> task_ids, steps;
     std::vector<u8> at_goal;  // per env: its state is a goal (EnvBatch::at_goal)
+    std::vector<f32> episode_return;  // per env: the running episode's record (EnvBatch's arrays of these names)
+    std::vector<u8> episode_over;
     std::vector<u64> visited;
     std::vector<i32> visited_count;
     std::vector<i32> visited_status;
@@ -233,6 +240,7 @@ struct CpuEnvPool::Impl
         std::copy_n(s + W, NN, d + OW);
         out.task_ids[pos] = task_ids[e];
         out.steps[pos] = steps[e];
+        out.episode_return[pos] = episode_return[e];
         out.at_goal[pos] = at_goal[e];
         out.env_ids[pos] = e;
         if (goals)
@@ -352,6 +360,7 @@ struct CpuEnvPool::Impl
             append(out.task_ids, o.task_ids);
             append(out.count, o.count);
             append(out.steps, o.steps);
+            append(out.episode_return, o.episode_return);
             append(out.goal_pos, o.goal_pos);
             append(out.goal_neg, o.goal_neg);
             append(out.reward, o.reward);
@@ -364,6 +373,10 @@ struct CpuEnvPool::Impl
             append(out.final_states, o.final_states);
             append(out.schema, o.schema);
             append(out.binding, o.binding);
+            append(out.outcome, o.outcome);
+            append(out.final_task_ids, o.final_task_ids);
+            append(out.final_steps, o.final_steps);
+            append(out.final_return, o.final_return);
             put_spare(std::move(o));
         }
         return out;
@@ -450,6 +463,8 @@ CpuEnvPool::CpuEnvPool(TaskSuitePtr suite, const EnvConfig& config, u32 num_envs
     I.task_ids.assign(I.N, 0);
     I.steps.assign(I.N, 0);
     I.at_goal.assign(I.N, 0);
+    I.episode_return.assign(I.N, 0.0f);
+    I.episode_over.assign(I.N, 0);
     if (I.goals)
     {
         I.gpos.assign(u64{I.N} * I.W, 0);
@@ -487,6 +502,8 @@ CpuEnvPool::CpuEnvPool(TaskSuitePtr suite, const EnvConfig& config, u32 num_envs
     b.steps = I.steps.data();
     b.draws = I.draws.data();
     b.at_goal = I.at_goal.data();
+    b.episode_return = I.episode_return.data();
+    b.episode_over = I.episode_over.data();
     b.first_env = options.first_env;
     check_env(tt, b, nullptr);
     I.env.reset(b);  // every env at its instance's initial state (instance 0 without sampling)
@@ -678,9 +695,22 @@ u64 CpuEnvPool::send(const u32* env_ids, u64 n, Actions actions, const i32* next
             I.batch_words(job->all ? nullptr : job->env_ids.data(), B, job->next.empty() ? nullptr : job->next.data(), true);
         size_batch(job->out, B, W, I.NN, I.L, I.goals, true);
         PoolBatch& o = job->out;
-        job->so = StepOutputs{o.reward.data(), o.terminated.data(), o.truncated.data(), o.count.data(),
-                              o.final_states.data(), o.schema.data(), o.binding.data(), I.L, o.invalid.data(),
-                              o.goal.data(), W, o.revisited.data()};
+        job->so = StepOutputs{.reward = o.reward.data(),
+                              .terminated = o.terminated.data(),
+                              .truncated = o.truncated.data(),
+                              .count = o.count.data(),
+                              .final_states = o.final_states.data(),
+                              .schema = o.schema.data(),
+                              .binding = o.binding.data(),
+                              .label_width = I.L,
+                              .invalid = o.invalid.data(),
+                              .goal = o.goal.data(),
+                              .words = W,
+                              .revisited = o.revisited.data(),
+                              .outcome = o.outcome.data(),
+                              .final_task_ids = o.final_task_ids.data(),
+                              .final_steps = o.final_steps.data(),
+                              .final_return = o.final_return.data()};
         job->ticket = I.next_ticket++;
         if (job->all)
             std::fill(I.busy.begin(), I.busy.end(), u8{1});

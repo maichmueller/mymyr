@@ -41,9 +41,12 @@ successors in canonical order; the environment moves there (an index outside [0,
 flagged ``invalid``; a state without successors is stuck: no move, terminated). reward = step_reward (+ goal_reward if
 the reached state is a goal, + dead_end_reward if it is a non-goal state without successors); terminated = goal or
 dead end (``dead_end="no_successors"``, terminal unless ``dead_end_terminal=False``; ``"none"``: no dead ends);
-truncated = not terminated and max_steps is set and the episode reached max_steps steps. With autoreset (BatchedEnv's
-default) a finished environment restarts from a sampled instance (or of ``next_task_ids[i]``) within
-the step (``final=True`` returns the reached states); PlanningEnv leaves resets to TorchRL. With ``goals=True`` each
+truncated = not terminated and max_steps is set and the episode reached max_steps steps (of its instance: one limit,
+or one per instance). Every step also reports the record of the episode it was taken in, before the autoreset:
+``outcome`` (:class:`mymyr.rl.Outcome`, nonzero in the one step that ends the episode), ``final_task_ids``,
+``final_steps`` and ``final_return``. With autoreset (BatchedEnv's default) a finished environment restarts from the
+initial state of a sampled instance (or of ``next_task_ids[i]``) within the step (``final=True`` returns the reached
+states); PlanningEnv leaves resets to TorchRL. With ``goals=True`` each
 env carries goal masks (``goal_pos`` / ``goal_neg``) and the goal test is the mask test (relabelled or multi-goal
 envs).
 

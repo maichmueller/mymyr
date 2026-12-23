@@ -182,6 +182,7 @@ from mymyr.rl._inputs import (
     bytes_per_env,
 )
 from mymyr.rl._actions import ActionRows
+from mymyr.rl._episodes import Outcome
 from mymyr.rl._ops import HerBatch, her_relabel, novelty_update, prefix_masks, schema_masks, visited_mask
 from mymyr.rl._ops import host_array as _host_array
 from mymyr.rl._ops import require_memory as _require_memory
@@ -221,6 +222,7 @@ __all__ = [
     "HerBatch",
     "InstanceSampler",
     "PaddedExpansion",
+    "Outcome",
     "PaddedSegments",
     "PoolBatch",
     "TaskSuite",

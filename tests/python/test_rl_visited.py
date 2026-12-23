@@ -741,11 +741,12 @@ def test_compiled_device_steps_keep_tables():
         (ops.visited_mask.default, (eager.visited, eager.visited_count, hashes, parents % 4, rows)),
         (ops.clear_visited.default, (eager.handle, eager.states, None, eager.visited, eager.visited_count,
                                      eager.visited_status, parents % 3 == 0)),
-        (ops.step.default, (eager.handle, eager.states, None, eager.steps, eager.draws, eager.counts, eager.views,
-                            eager.count, eager.at_goal, None, None, None, None, 0, True, [], None, None, eager.visited,
-                            eager.visited_count, eager.visited_status, torch.zeros(8, dtype=torch.bool, device=device))),
-        (ops.reset.default, (eager.handle, eager.states, None, eager.steps, eager.counts, eager.views, None, None,
-                             eager.count, eager.at_goal, parents % 2 == 0, False, eager.visited, eager.visited_count,
+        (ops.step.default, (eager.handle, eager.states, None, eager.steps, eager.episode_return, eager.episode_over,
+                            eager.draws, eager.counts, eager.views, eager.count, eager.at_goal, None, None, None, None, 0,
+                            True, [], None, None, eager.visited, eager.visited_count, eager.visited_status,
+                            torch.zeros(8, dtype=torch.bool, device=device))),
+        (ops.reset.default, (eager.handle, eager.states, None, eager.steps, eager.episode_return, eager.episode_over,
+                             eager.counts, eager.views, None, None, eager.count, eager.at_goal, parents % 2 == 0, False, eager.visited, eager.visited_count,
                              eager.visited_status)),
     ]
     for op, args in cases:

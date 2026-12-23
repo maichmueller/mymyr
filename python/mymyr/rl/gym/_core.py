@@ -7,6 +7,7 @@ from typing import Any, NamedTuple, Optional, Union
 import gymnasium
 import numpy as np
 from gymnasium import spaces
+from numpy.typing import ArrayLike
 
 from mymyr._core import Action, State, Task, TaskHandle
 from mymyr._core._formalism import GroundAtom, GroundCondition
@@ -575,8 +576,16 @@ def check_action_mode(mode: str) -> str:
     return mode
 
 
-def env_config(max_steps: int | None, step_reward: float, goal_reward: float, dead_end: str, dead_end_reward: float,
-               dead_end_terminal: bool) -> dict:
+def shortest_limit(max_steps: Any, max_episode_steps: Optional[int]) -> Any:
+    """``max_steps`` (one limit, one per instance or None), nowhere above Gymnasium's time limit."""
+    if max_episode_steps is None:
+        return max_steps
+    limit = int(max_episode_steps)
+    return limit if max_steps is None else np.minimum(host_array(max_steps, "max_steps", call="VectorEnv"), limit)
+
+
+def env_config(max_steps: int | ArrayLike | None, step_reward: float, goal_reward: float, dead_end: str,
+               dead_end_reward: float, dead_end_terminal: bool) -> dict:
     """The CpuEnvPool keywords of the RL contract."""
     return dict(max_steps=max_steps, step_reward=step_reward, goal_reward=goal_reward, dead_end=dead_end,
                 dead_end_reward=dead_end_reward, dead_end_terminal=dead_end_terminal)

@@ -359,6 +359,8 @@ void run_env(const cuda::ContextPtr& ctx, const rl::TaskSuitePtr& suite, const r
             permute_host(h.v.draws, perm, 1);
             permute_host(h.v.count, perm, 1);
             permute_host(h.v.at_goal, perm, 1);
+            permute_host(h.v.episode_return, perm, 1);
+            permute_host(h.v.episode_over, perm, 1);
             if (r.goals)
             {
                 permute_host(h.v.gpos, perm, W);
@@ -370,6 +372,8 @@ void run_env(const cuda::ContextPtr& ctx, const rl::TaskSuitePtr& suite, const r
             permute_device<u64>(d.draws, N, 1, perm, d.s);
             permute_device<i32>(d.count, N, 1, perm, d.s);
             permute_device<u8>(d.at_goal, N, 1, perm, d.s);
+            permute_device<f32>(d.episode_return, N, 1, perm, d.s);
+            permute_device<u8>(d.episode_over, N, 1, perm, d.s);
             permute_device<u32>(d.counts, N, d.C, perm, d.s);
             permute_device<u64>(d.views, N, d.V, perm, d.s);
             if (r.goals)
@@ -821,6 +825,7 @@ TEST(DeviceTaskSuiteEnv, GoalsDeadEndsChunksAndStreams)
                 return;
             cfg.dead_end = rl::DeadEnd::None;
             cfg.autoreset = false;
+            cfg.max_steps = instance_limits(ns.suite->size());
             r.goals = false;
             r.switch_stream = false;
             r.chunk_rows = 5;

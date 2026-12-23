@@ -118,8 +118,9 @@ def by_steps(env, steps, policy=None, *, next_task_ids=None, final=False, bootst
         return None if values[0] is None else tuple(values)
 
     tensors = {f: torch.stack([getattr(r, f) for r in results]) for f in
-               ("reward", "terminated", "truncated", "goal", "invalid", "schema", "binding", "final_states", "count",
-                "states", "task_ids", "goal_pos", "goal_neg", "at_goal", "revisited")}
+               ("reward", "terminated", "truncated", "goal", "invalid", "schema", "binding", "final_states", "outcome",
+                "final_task_ids", "final_steps", "final_return", "count", "states", "task_ids", "goal_pos", "goal_neg",
+                "at_goal", "revisited")}
     label = env.actions == "label"
     return rt.Rollout(
         action=None if policy is None or label else torch.stack(actions), **tensors, obs=kept("obs"),

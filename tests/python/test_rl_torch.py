@@ -200,14 +200,14 @@ def test_numeric_tasks_on_the_cpu():
 def test_argument_errors(blocks):
     env = rt.BatchedEnv(blocks, 4)
     with pytest.raises(ValueError, match="int64"):
-        rt._ops.step_impl(env.handle, env.states.to(torch.int32), None, env.steps, env.draws, env.counts, env.views,
-                          env.count, env.at_goal, None, None, None, None, 0, False, [])  # fmt: skip
+        rt._ops.step_impl(env.handle, env.states.to(torch.int32), None, env.steps, env.episode_return,
+                          env.episode_over, env.draws, env.counts, env.views, env.count, env.at_goal, None, None, None, None, 0, False, [])  # fmt: skip
     with pytest.raises(ValueError, match="shape"):
-        rt._ops.step_impl(env.handle, env.states, None, env.steps, env.draws, env.counts, env.views, env.count,
-                          env.at_goal, None, None, torch.zeros(5, dtype=torch.int64), None, 0, False, [])  # fmt: skip
+        rt._ops.step_impl(env.handle, env.states, None, env.steps, env.episode_return, env.episode_over,
+                          env.draws, env.counts, env.views, env.count, env.at_goal, None, None, torch.zeros(5, dtype=torch.int64), None, 0, False, [])  # fmt: skip
     with pytest.raises(ValueError, match="0 buffers of its environment's input providers, not 1"):
-        rt._ops.step_impl(env.handle, env.states, None, env.steps, env.draws, env.counts, env.views, env.count,
-                          env.at_goal, None, None, None, None, 0, False, [env.steps])  # fmt: skip
+        rt._ops.step_impl(env.handle, env.states, None, env.steps, env.episode_return, env.episode_over,
+                          env.draws, env.counts, env.views, env.count, env.at_goal, None, None, None, None, 0, False, [env.steps])  # fmt: skip
     with pytest.raises(ValueError):
         rt.Env(blocks, path="fast")
     with pytest.raises(TypeError, match="C-contiguous"):
@@ -227,8 +227,8 @@ def op_cases(env, task, dev):
     m = torch.arange(env.num_envs, device=dev) % 2 == 0
     ids = env.task_ids if env.multi else None
     base = (
-        env.handle, env.states, ids, env.steps, env.draws, env.counts, env.views, env.count, env.at_goal, env.goal_pos,
-        env.goal_neg,
+        env.handle, env.states, ids, env.steps, env.episode_return, env.episode_over, env.draws, env.counts, env.views,
+        env.count, env.at_goal, env.goal_pos, env.goal_neg,
     )  # fmt: skip
     nxt = torch.zeros(env.num_envs, dtype=torch.int32, device=dev) if env.multi else None
     weights = torch.arange(1, env.num_instances + 1, dtype=torch.float32, device=dev)
@@ -237,8 +237,9 @@ def op_cases(env, task, dev):
     return [
         (torch.ops.mymyr.step.default, base + (None, nxt, 0, True, [])),
         (torch.ops.mymyr.step.default, base + (a, None, 0, False, [])),
-        (torch.ops.mymyr.reset.default, (env.handle, env.states, ids, env.steps, env.counts, env.views, env.goal_pos,
-                                         env.goal_neg, env.count, env.at_goal, m, False)),
+        (torch.ops.mymyr.reset.default, (env.handle, env.states, ids, env.steps, env.episode_return,
+                                         env.episode_over, env.counts, env.views, env.goal_pos, env.goal_neg, env.count,
+                                         env.at_goal, m, False)),
         (torch.ops.mymyr.refresh.default, refresh),
         (torch.ops.mymyr.step_sync.default, base + (a, None, 0, True, [])),
         (torch.ops.mymyr.refresh_sync.default, refresh),
@@ -301,13 +302,18 @@ def test_expand_ops_equal_rl_expand(blocks):
     assert csucc.shape[0] == 16 and torch.equal(coff, foff) and torch.equal(csucc, succ[:16])
 
 
+def step_state(env):
+    return (env.states, env.steps, env.episode_return, env.episode_over, env.draws, env.counts, env.views, env.count,
+            env.at_goal)
+
+
 def rollout_fn(handle):
-    def run(states, steps, draws, counts, views, count, at_goal):
+    def run(states, steps, episode_return, episode_over, draws, counts, views, count, at_goal):
         total = torch.zeros((), device=states.device)
         for _ in range(5):
-            r = torch.ops.mymyr.step(handle, states, None, steps, draws, counts, views, count, at_goal, None, None,
-                                     None, None, 0, False, [])
-            total = total + r[0].sum() + r[1].sum()
+            r = torch.ops.mymyr.step(handle, states, None, steps, episode_return, episode_over, draws, counts, views,
+                                     count, at_goal, None, None, None, None, 0, False, [])
+            total = total + r[0].sum() + r[1].sum() + r[11].sum()
         return total
 
     return run
@@ -317,15 +323,15 @@ def check_compile(task, dev):
     a = rt.BatchedEnv(task, 32, device=dev, max_steps=4, seed=5)
     b = rt.BatchedEnv(task, 32, device=dev, max_steps=4, seed=5)
     fn = rollout_fn(a.handle)
-    ex = torch._dynamo.explain(fn)(a.states, a.steps, a.draws, a.counts, a.views, a.count, a.at_goal)
+    ex = torch._dynamo.explain(fn)(*step_state(a))
     assert ex.graph_break_count == 0 and ex.graph_count == 1
     a = rt.BatchedEnv(task, 32, device=dev, max_steps=4, seed=5)
     compiled = torch.compile(rollout_fn(a.handle), fullgraph=True, backend="aot_eager")
     for _ in range(3):
-        x = compiled(a.states, a.steps, a.draws, a.counts, a.views, a.count, a.at_goal)
-        y = rollout_fn(b.handle)(b.states, b.steps, b.draws, b.counts, b.views, b.count, b.at_goal)
+        x = compiled(*step_state(a))
+        y = rollout_fn(b.handle)(*step_state(b))
         assert torch.equal(x, y) and torch.equal(a.states, b.states) and torch.equal(a.draws, b.draws)
-        assert torch.equal(a.at_goal, b.at_goal)
+        assert torch.equal(a.at_goal, b.at_goal) and torch.equal(a.episode_return, b.episode_return)
 
     def env_loop(env):
         total = torch.zeros((), device=dev)
@@ -432,6 +438,8 @@ def trajectories_equal(task, dev, n=256, steps=40, **cfg):
             assert torch.equal(getattr(a, field), getattr(b, field).cpu()), (t, field)
         assert torch.equal(cpu.states, gpu_env.states.cpu()) and torch.equal(cpu.draws, gpu_env.draws.cpu())
         assert torch.equal(cpu.steps, gpu_env.steps.cpu())
+        assert torch.equal(cpu.episode_return, gpu_env.episode_return.cpu())
+        assert torch.equal(cpu.episode_over, gpu_env.episode_over.cpu())
     gpu_env.check_errors()
     return gpu_env
 
@@ -528,8 +536,8 @@ def test_device_refusals():
         rt.BatchedEnv(lazy, 4, device=dev)
     env = rt.BatchedEnv(text_task("blocks__probBLOCKS-8-0", atoms="dense"), 4, device=dev)
     with pytest.raises(ValueError, match="cuda"):  # a CPU action for a device env (BatchedEnv.step moves it)
-        rt._ops.step_impl(env.handle, env.states, None, env.steps, env.draws, env.counts, env.views, env.count,
-                          env.at_goal, None, None, torch.zeros(4, dtype=torch.int64), None, 0, False, [])  # fmt: skip
+        rt._ops.step_impl(env.handle, env.states, None, env.steps, env.episode_return, env.episode_over,
+                          env.draws, env.counts, env.views, env.count, env.at_goal, None, None, torch.zeros(4, dtype=torch.int64), None, 0, False, [])  # fmt: skip
     with pytest.raises(TypeError, match="cuda"):
         env.core.step(env.states.cpu())
 

@@ -31,7 +31,7 @@ NEG = -1e9
 
 
 def _check(env: Env) -> None:
-    if env.native.autoreset or env.native.max_steps:
+    if env.native.autoreset or env.native.max_steps is not None:
         raise ValueError(
             "mymyr: the mctx adapter needs an environment without autoreset and truncation (Env(..., autoreset=False, "
             "max_steps=None)): a search must not leave the tree's states"

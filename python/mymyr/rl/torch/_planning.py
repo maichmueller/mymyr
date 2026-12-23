@@ -4,6 +4,7 @@ from contextlib import nullcontext
 from typing import Any, Optional, Union
 
 import torch
+from numpy.typing import ArrayLike
 from tensordict import TensorDict, TensorDictBase
 from torchrl.data import Categorical, Composite, Unbounded
 from torchrl.envs import EnvBase
@@ -19,9 +20,13 @@ class PlanningEnv(EnvBase):
     """N planning environments over a TaskSuite or a TaskTable (or a Task) as a TorchRL environment (batch_size [N]).
 
     Observation: ``state`` [N, row_words] int64 (the state words), ``task_id`` [N] int64 (the env's instance) and
-    ``count`` [N] int64 (its successors); with ``max_actions=K`` also ``action_mask`` [N, K] bool (successor k exists);
-    with ``goals=True`` also ``goal_pos`` / ``goal_neg`` [N, words] int64 (the env's goal as word masks: its instance's
-    goal after a reset, or the one given; the step's goal test is then the mask test).
+    ``count`` [N] int64 (its successors); ``steps`` [N] int64 and ``episode_return`` [N] float32 (the episode's steps
+    and the sum of its rewards) and ``outcome`` [N] uint8 (how the last step ended the episode,
+    :class:`mymyr.rl.Outcome`; 0: it did not), all 0 in the rows that a reset starts; with ``max_actions=K`` also
+    ``action_mask`` [N, K] bool (successor k exists); with ``goals=True`` also ``goal_pos`` / ``goal_neg`` [N, words]
+    int64 (the env's goal as word masks: its instance's goal after a reset, or the one given; the step's goal test is
+    then the mask test). TorchRL resets in a call of its own, so in ``td["next"]`` the instance, the steps and the
+    return are those of the episode that the step belongs to.
 
     Action: ``action`` [N] int64, an index into the state's successors in canonical order (schema, then binding),
     Categorical(K) with ``max_actions=K`` (successors past K are out of reach), otherwise unbounded (an index outside
@@ -29,7 +34,7 @@ class PlanningEnv(EnvBase):
 
     Reward [N, 1] float32: step_reward, plus goal_reward on reaching a goal, plus dead_end_reward on reaching (or being
     stuck in) a dead end. ``terminated`` = goal or dead end (``dead_end_terminal``), ``truncated`` = max_steps reached
-    (None: never), ``done`` = either.
+    (one limit, or one per instance; None: never), ``done`` = either.
 
     Finished environments are reset by TorchRL (``_reset`` masks); the reset tensordict may carry ``next_task_id`` [N]
     (curriculum: the instances the reset rows restart in) and, with goals, ``next_goal_pos`` / ``next_goal_neg``.
@@ -68,7 +73,7 @@ class PlanningEnv(EnvBase):
         max_actions: Optional[int] = None,
         goals: bool = False,
         seed: int = 0,
-        max_steps: int | None = None,
+        max_steps: int | ArrayLike | None = None,
         step_reward: float = 0.0,
         goal_reward: float = 1.0,
         dead_end: str = "no_successors",
@@ -95,12 +100,16 @@ class PlanningEnv(EnvBase):
         self._graph: Any = None  # the step's torch.cuda.CUDAGraph, captured at the first step
         self._static: Optional[dict] = None
         n, d = int(num_envs), env.device
+        self._outcome = torch.zeros(n, dtype=torch.uint8, device=d)  # of the last step, 0 after a reset
         if self._K is not None and self._K <= 0:
             raise ValueError("mymyr: max_actions must be positive")
         obs = {
             "state": Unbounded(shape=(n, env.row_words), dtype=torch.int64, device=d),
             "task_id": Unbounded(shape=(n,), dtype=torch.int64, device=d),
             "count": Unbounded(shape=(n,), dtype=torch.int64, device=d),
+            "steps": Unbounded(shape=(n,), dtype=torch.int64, device=d),
+            "episode_return": Unbounded(shape=(n,), dtype=torch.float32, device=d),
+            "outcome": Unbounded(shape=(n,), dtype=torch.uint8, device=d),
         }
         if self._K is not None:
             obs["action_mask"] = Categorical(n=2, shape=(n, self._K), dtype=torch.bool, device=d)
@@ -129,7 +138,9 @@ class PlanningEnv(EnvBase):
     def _observation(self, copy: bool = True) -> dict:
         e = self._env
         keep = (lambda x: x.clone()) if copy else (lambda x: x)
-        obs = {"state": keep(e.states), "task_id": e.task_ids.to(torch.int64), "count": e.count.to(torch.int64)}
+        obs = {"state": keep(e.states), "task_id": e.task_ids.to(torch.int64), "count": e.count.to(torch.int64),
+               "steps": e.steps.to(torch.int64), "episode_return": keep(e.episode_return),
+               "outcome": keep(self._outcome)}
         if self._K is not None:
             obs["action_mask"] = torch.arange(self._K, device=e.device).unsqueeze(0) < e.count.unsqueeze(1)
         if e.goals:
@@ -139,6 +150,7 @@ class PlanningEnv(EnvBase):
     def _outputs(self, action: Any, copy: bool = True) -> dict:
         """The step's outputs: the observation after stepping with ``action``, reward and flags."""
         r = self._env.step(action, final=False, copy=False)
+        self._outcome.copy_(r.outcome)
         out = self._observation(copy)
         out.update(
             reward=r.reward.unsqueeze(-1),
@@ -177,6 +189,10 @@ class PlanningEnv(EnvBase):
         with wait_scope("PlanningEnv.reset", "the errors of the reset") if on_device else nullcontext():
             env.reset(mask, task_ids=task_ids, goal_pos=goal_pos, goal_neg=goal_neg)
             env.check_errors()  # device errors (task ids outside the table, ...) surface here
+        if mask is None:
+            self._outcome.zero_()
+        else:
+            self._outcome.masked_fill_(env._mask("PlanningEnv.reset", mask), 0)
         terminated = env.at_goal.clone()
         if env.core.dead_end == "no_successors" and env.core.dead_end_terminal:
             terminated = terminated | (env.count == 0)

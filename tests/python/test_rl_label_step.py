@@ -121,14 +121,17 @@ def test_label_array_validation_and_native_step():
     result = expected.step((schema, binding))
     out_schema = torch.empty_like(schema)
     out_binding = torch.empty_like(binding)
+    records = dict(episode_return=env.episode_return, episode_over=env.episode_over)
     env.core.step(env.states, steps=env.steps, action=(schema, binding), count=env.count,
-                  schema=out_schema, binding=out_binding, at_goal=env.at_goal)
+                  schema=out_schema, binding=out_binding, at_goal=env.at_goal, **records)
     assert torch.equal(env.states, expected.states)
     assert torch.equal(out_schema, result.schema) and torch.equal(out_binding, result.binding)
     with pytest.raises(ValueError, match="label"):
-        env.core.step(env.states)
+        env.core.step(env.states, **records)
     with pytest.raises(ValueError, match="label"):
-        env.core.step(env.states, action=(None, binding))
+        env.core.step(env.states, action=(None, binding), **records)
+    with pytest.raises(ValueError, match="episode_over"):
+        env.core.step(env.states, action=(schema, binding))
 
 
 def test_inapplicable_label_with_valid_objects_does_not_move():
