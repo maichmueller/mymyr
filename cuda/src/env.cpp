@@ -678,7 +678,6 @@ struct DeviceEnv::Impl
         return in;
     }
 
-    /// The batch's visited tables as the env kernels read them (capacity 0: none).
     /// The finish's scratch for the autoresets of wide visited tables (envk::Finish::restarts), or null.
     u64* restarts_for(const rl::EnvBatch& b)
     {
@@ -697,6 +696,7 @@ struct DeviceEnv::Impl
         return p;
     }
 
+    /// The batch's visited tables as the env kernels read them (capacity 0: none).
     [[nodiscard]] static envk::VisitedRows visited_of(const rl::EnvBatch& b) noexcept
     {
         envk::VisitedRows v;
@@ -707,6 +707,47 @@ struct DeviceEnv::Impl
         v.capacity = b.visited_capacity;
         v.status = b.visited_status;
         return v;
+    }
+
+    /// The end of a step that is the same on every path: what the rows' environments are configured for, their arrays
+    /// and the outputs. The caller adds where the reached states' successor counts, goal flags and cache are.
+    envk::Finish finish_of(const rl::EnvBatch& b, const rl::StepOutputs& out, const u8* status, const i32* next_task_ids)
+    {
+        envk::Finish f;
+        f.rows = b.rows;
+        f.words = W;
+        f.row_words = W + NN;
+        f.states = b.states;
+        f.steps = b.steps;
+        f.status = status;
+        f.goal_pos = b.goal_pos;
+        f.goal_neg = b.goal_neg;
+        f.step_reward = cfg.step_reward;
+        f.goal_reward = cfg.goal_reward;
+        f.dead_end_reward = cfg.dead_end_reward;
+        f.max_steps = cfg.max_steps;
+        f.autoreset = cfg.autoreset ? 1 : 0;
+        f.dead_end = cfg.dead_end == rl::DeadEnd::NoSuccessors ? 1 : 0;
+        f.dead_end_terminal = cfg.dead_end_terminal ? 1 : 0;
+        f.in = instances(b.task_ids);
+        f.next_task_ids = next_task_ids;
+        f.sampling = sampling_of(b);
+        f.error = dctl() + k_err;
+        f.reward = out.reward;
+        f.terminated = out.terminated;
+        f.truncated = out.truncated;
+        f.goal = out.goal;
+        f.invalid = out.invalid;
+        f.count = out.count;
+        f.final_states = out.final_states;
+        f.at_goal = b.at_goal;
+        f.schema = out.schema;
+        f.binding = out.binding;
+        f.label_width = out.label_width;
+        f.visited = visited_of(b);
+        f.revisited = out.revisited;
+        f.restarts = restarts_for(b);
+        return f;
     }
 
     /// The goal flags of the batch's rows into goal (device). Goals with derived literals read the rows' derived words:
@@ -1425,40 +1466,7 @@ void DeviceEnv::step(rl::EnvBatch& b, const rl::StepOutputs& out, rl::Actions ac
     sel.env_ids = b.env_ids;
     sel.status = status;
     sel.goal = b.at_goal;  // the absorbing rows: kept by reset, refresh and the steps (no goal test of the states)
-    envk::Finish f;
-    f.rows = N;
-    f.words = I.W;
-    f.row_words = I.W + I.NN;
-    f.states = b.states;
-    f.steps = b.steps;
-    f.status = status;
-    f.goal_pos = b.goal_pos;
-    f.goal_neg = b.goal_neg;
-    f.step_reward = I.cfg.step_reward;
-    f.goal_reward = I.cfg.goal_reward;
-    f.dead_end_reward = I.cfg.dead_end_reward;
-    f.max_steps = I.cfg.max_steps;
-    f.autoreset = I.cfg.autoreset ? 1 : 0;
-    f.dead_end = I.cfg.dead_end == rl::DeadEnd::NoSuccessors ? 1 : 0;
-    f.dead_end_terminal = I.cfg.dead_end_terminal ? 1 : 0;
-    f.in = I.instances(b.task_ids);
-    f.next_task_ids = next_task_ids;
-    f.sampling = I.sampling_of(b);
-    f.error = ctl + k_err;
-    f.reward = out.reward;
-    f.terminated = out.terminated;
-    f.truncated = out.truncated;
-    f.goal = out.goal;
-    f.invalid = out.invalid;
-    f.count = out.count;
-    f.final_states = out.final_states;
-    f.at_goal = b.at_goal;
-    f.schema = out.schema;
-    f.binding = out.binding;
-    f.label_width = out.label_width;
-    f.visited = Impl::visited_of(b);
-    f.revisited = out.revisited;
-    f.restarts = I.restarts_for(b);
+    envk::Finish f = I.finish_of(b, out, status, next_task_ids);
     if (I.fast)
     {
         // 1. choose: (schema, rank) from the cached counts (and, over several instances, check the launch order)
@@ -1619,43 +1627,10 @@ void DeviceEnv::step(rl::EnvBatch& b, const rl::StepOutputs& out, rl::Labels lab
     // 2. the reached states' 0/1 counts (the rows that moved)
     I.label_counts(b.states, N, b.task_ids, status, b.counts);
     // 3. finish: goal test of the goal words; autoresets copy their instance's initial count
-    envk::Finish f;
-    f.rows = N;
-    f.words = I.W;
-    f.row_words = I.W;
-    f.states = b.states;
-    f.steps = b.steps;
-    f.status = status;
+    envk::Finish f = I.finish_of(b, out, status, next_task_ids);
     f.counts = b.counts;
     f.num_schemas = 1;
     f.count_stride = I.C;
-    f.goal_pos = b.goal_pos;
-    f.goal_neg = b.goal_neg;
-    f.step_reward = I.cfg.step_reward;
-    f.goal_reward = I.cfg.goal_reward;
-    f.dead_end_reward = I.cfg.dead_end_reward;
-    f.max_steps = I.cfg.max_steps;
-    f.autoreset = I.cfg.autoreset ? 1 : 0;
-    f.dead_end = I.cfg.dead_end == rl::DeadEnd::NoSuccessors ? 1 : 0;
-    f.dead_end_terminal = I.cfg.dead_end_terminal ? 1 : 0;
-    f.in = I.instances(b.task_ids);
-    f.next_task_ids = next_task_ids;
-    f.sampling = I.sampling_of(b);
-    f.error = ctl + k_err;
-    f.reward = out.reward;
-    f.terminated = out.terminated;
-    f.truncated = out.truncated;
-    f.goal = out.goal;
-    f.invalid = out.invalid;
-    f.count = out.count;
-    f.final_states = out.final_states;
-    f.at_goal = b.at_goal;
-    f.schema = out.schema;
-    f.binding = out.binding;
-    f.label_width = out.label_width;
-    f.visited = Impl::visited_of(b);
-    f.revisited = out.revisited;
-    f.restarts = I.restarts_for(b);
     f.cache_counts = b.counts;
     check(envk::launch_finish(rl::dev::TaskView{}, f, s), "launch_finish");
 }
