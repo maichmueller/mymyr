@@ -475,7 +475,7 @@ void bind_encoding_wl(nb::module_& parent)
           "others have the colours 0 and the round -1. The last array, in NumPy uint8 [G], says which graphs have "
           "entities that all differ: two of them with one colour have one at every later step.");
     nb::class_<PyWlRule>(m, "Rule", nb::is_weak_referenceable(),
-                         "How the graphs of the batches of a schema are read (mymyr.encoding._wl_torch). Immutable.")
+                         "How the graphs of the batches of a schema are read (mymyr.encoding._wl_call). Immutable.")
         .def(
             "__init__",
             [](PyWlRule* self, nb::typed<nb::handle, ann::WlSchema> schema, NamesArg ignore, NeighborsArg neighbors)
@@ -490,7 +490,7 @@ void bind_encoding_wl(nb::module_& parent)
              "Refines a batch in host memory. arrays: the address and the entries of each of the arrays. extents: the "
              "graphs, entities and tuples of the results. counts: the addresses of the live graphs (int64), the size "
              "words of a batch encoded with capacities, and the uint8 mask of the graphs asked for; 0 for none. "
-             "results: the addresses of graph, entity, tuple (0 without tuples), round and settled (0 for refine) and "
+             "results: the addresses of graph, entity, tuple (0: not asked for), round and settled (0 for refine) and "
              "status, int64 [2]: the bits, and for a graph above max_entities, which the call leaves without colours, "
              "its number and its entities as (graph << 32 | entities), those of the first one, or -1.");
     nb::class_<PyPairs>(m, "Pairs", "Pairs of graphs, or of entities or tuples in them, to compare up to names.")
