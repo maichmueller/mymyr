@@ -1,5 +1,6 @@
 #pragma once
-// The handle registry of the XLA FFI targets (rl_jax_bindings.cpp: environments, encoding_jax_bindings.cpp: encoders).
+// The handle registry of the XLA FFI targets (rl_jax_bindings.cpp: environments, encoding_jax_bindings.cpp: encoders,
+// encoding_wl_jax_bindings.cpp: the rules of the Weisfeiler-Leman refinement).
 // FFI attributes are scalars, so the native object a call works on enters it as an int64 handle into one process-wide
 // table. Handles are never reused; a call whose handle is gone fails with an error.
 

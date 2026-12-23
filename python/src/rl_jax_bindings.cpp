@@ -80,7 +80,7 @@
 #endif
 
 #if defined(MYMYR_HAS_XLA_FFI)
-#include "xla/ffi/api/ffi.h"
+#include "ffi_handlers.hpp"
 #endif
 
 #include <nanobind/nanobind.h>
@@ -530,12 +530,7 @@ private:
 namespace ffi = xla::ffi;
 
 /// A handler's failure (an ffi::Error with the message).
-struct Failure : std::runtime_error
-{
-    using std::runtime_error::runtime_error;
-};
-
-[[noreturn]] void fail(const std::string& msg) { throw Failure("mymyr: " + msg); }
+[[noreturn]] void fail(const std::string& msg) { throw FfiFailure("mymyr: " + msg); }
 
 const char* dtype_name(ffi::DataType t)
 {
@@ -610,29 +605,6 @@ EntryPtr entry(i64 handle)
         fail("no environment is registered under handle " + std::to_string(handle) +
              " (its mymyr.rl.jax.Env was collected; keep the Env alive while its functions run)");
     return e;
-}
-
-/// Runs `f` and turns exceptions into an ffi::Error.
-template<class F>
-ffi::Error guarded(F&& f)
-{
-    try
-    {
-        f();
-        return ffi::Error::Success();
-    }
-    catch (const Failure& x)
-    {
-        return ffi::Error::InvalidArgument(x.what());
-    }
-    catch (const std::invalid_argument& x)
-    {
-        return ffi::Error::InvalidArgument(x.what());
-    }
-    catch (const std::exception& x)
-    {
-        return ffi::Error::Internal(std::string(x.what()));
-    }
 }
 
 /// The platform of a call: how in-place operands reach their results, and where the environment runs.

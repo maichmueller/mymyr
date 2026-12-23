@@ -20,7 +20,7 @@ import pytest
 
 import mymyr
 from mymyr import rl
-from conftest import ROOT, SMALL_TASKS, TASKS, no_host_waits, text_task
+from conftest import ROOT, SMALL_TASKS, TASKS, no_host_waits, text_task, walk
 from python_children import run_code
 
 jax = pytest.importorskip("jax")
@@ -362,6 +362,34 @@ def test_numeric_tasks_on_the_cpu():
             out = jax.jit(device.step)(key, state)
             check_equal(ref, out, state, None, t)
             state = out[0]
+
+
+@pytest.mark.parametrize("name", ["cs-drone", "cs-tpp", "m-refuel-adl"])
+def test_denormal_numbers(name):
+    """XLA runs its CPU targets in threads that take denormal numbers for zero: the conditions and effects of a task are
+    those of the host all the same."""
+    task = mymyr.Task.from_text(str(NUMERIC / f"{name}.txt"), numeric_storage="f64")
+    table = rl.TaskTable([task])
+    tiny = np.finfo(np.float64).smallest_subnormal
+    values = np.array([tiny, -tiny, 3 * tiny, 1e-310, -1e-310, 0.0, 2.0])
+    rows = np.array(task.encode(walk(task, steps=6, walks=1)))
+    drawn = np.random.default_rng(1).integers(0, len(values), (len(rows), table.numeric_words))
+    rows[:, table.words:] = values[drawn].view(np.uint64)
+    want = rl.expand(table, rows, goal=True)
+    offsets, ids = np.asarray(want.offsets), np.zeros(len(rows), np.int32)
+    first = np.flatnonzero(np.diff(offsets) * ~np.asarray(rl.is_goal(table, rows)))
+    assert len(first)
+    for device in devices():
+        env = rj.Env(table, device=device, autoreset=False)
+        x = jax.device_put(rows.view(np.uint32), env.device)
+        flat = rj.expand_flat(table, x, ids, capacity=want.total)
+        np.testing.assert_array_equal(flat.offsets, offsets)
+        np.testing.assert_array_equal(u64(flat.succ), want.succ)
+        np.testing.assert_array_equal(flat.goal, want.goal)
+        state = env.refresh(env.reset(None, len(rows))[0]._replace(states=x))
+        np.testing.assert_array_equal(state.count, np.diff(offsets))
+        info = env.step(0, state, ids)[-1]
+        np.testing.assert_array_equal(u64(info["final_state"])[first], np.asarray(want.succ)[offsets[first]])
 
 
 # ------------------------------------------------------------------------------------------------ mctx, flashbax

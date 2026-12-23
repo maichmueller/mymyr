@@ -80,7 +80,7 @@
 #endif
 
 #if defined(MYMYR_HAS_XLA_FFI)
-#include "xla/ffi/api/ffi.h"
+#include "ffi_handlers.hpp"
 #endif
 
 #include <nanobind/nanobind.h>
@@ -281,33 +281,7 @@ constexpr ffi::TypeInfo k_encode_call_info = ffi::MakeTypeInfo<EncodeCall<Platfo
 using CpuCall = EncodeCall<0>;
 using CudaCall = EncodeCall<1>;
 
-struct Failure : std::runtime_error
-{
-    using std::runtime_error::runtime_error;
-};
-[[noreturn]] void fail(const std::string& msg) { throw Failure("mymyr: encoding: " + msg); }
-
-template<class F>
-ffi::Error guarded(F&& f)
-{
-    try
-    {
-        f();
-        return ffi::Error::Success();
-    }
-    catch (const Failure& x)
-    {
-        return ffi::Error::InvalidArgument(x.what());
-    }
-    catch (const std::invalid_argument& x)
-    {
-        return ffi::Error::InvalidArgument(x.what());
-    }
-    catch (const std::exception& x)
-    {
-        return ffi::Error::Internal(std::string(x.what()));
-    }
-}
+[[noreturn]] void fail(const std::string& msg) { throw FfiFailure("mymyr: encoding: " + msg); }
 
 /// The number of results before the sizes and the scratch.
 constexpr usize k_arrays = 16;

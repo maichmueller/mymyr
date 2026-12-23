@@ -28,7 +28,7 @@
 #endif
 
 #if defined(MYMYR_HAS_XLA_FFI)
-#include "xla/ffi/api/ffi.h"
+#include "ffi_handlers.hpp"
 #endif
 
 #include <nanobind/nanobind.h>
@@ -82,24 +82,6 @@ template<int Platform>
 constexpr ffi::TypeInfo k_wl_state_info = ffi::MakeTypeInfo<WlState<Platform>>();
 
 [[noreturn]] void fail(const std::string& why) { throw std::invalid_argument("mymyr: wl: " + why); }
-
-template<class F>
-ffi::Error guarded(F&& f)
-{
-    try
-    {
-        f();
-        return ffi::Error::Success();
-    }
-    catch (const std::invalid_argument& x)
-    {
-        return ffi::Error::InvalidArgument(x.what());
-    }
-    catch (const std::exception& x)
-    {
-        return ffi::Error::Internal(x.what());
-    }
-}
 
 /// The attributes of a call.
 struct Attributes
