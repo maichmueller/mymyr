@@ -245,6 +245,56 @@ def test_the_names_of_goal_nodes_are_their_literals(rows_of):
         assert {name for name, role in zip(names, roles) if role.startswith(("goal", "subgoal"))} == text
 
 
+def nodes_held(encoder, batch):
+    """The entities of each role that a batch has: the most in one graph, and the relations whose tuples hold one."""
+    held = {}
+    for graph in graphs_of(batch):
+        roles = [role for role, _ in graph.entities]
+        for role in set(roles):
+            most, relations = held.get(role, (0, set()))
+            held[role] = max(most, roles.count(role)), relations | {
+                name for name, rows in graph.relations.items() for row in rows for e in row if roles[e] == role}
+    return held
+
+
+@pytest.mark.parametrize("name", TASKS)
+@pytest.mark.parametrize("form", FORMS)
+def test_explain_lists_the_nodes_and_the_relations_that_hold_them(rows_of, name, form):
+    rows = rows_of(name)
+    encoder = encoding.FlatRelationEncoder(rows.table, max_goal_level=2, **FORMS[form])
+    explained = encoder.explain()
+    plans = {plan.role: plan for plan in explained.nodes}
+    assert len(plans) == len(explained.nodes) and explained.nodes[0].name == "object"
+    named = {node.removesuffix("_plain") for node in encoder.options["nodes"]}
+    if any(node in ("goal", "subgoal") for node in encoder.options["nodes"]):
+        named = {role for role in plans if role.startswith(("goal", "subgoal"))} | {
+            node for node in named if node not in ("goal", "subgoal")}
+    assert {plan.name for plan in explained.nodes} - {"auxiliary", "predicate"} <= named
+    targets = [group for plan in explained.nodes for group in plan.targets]
+    assert sorted(set(targets)) == sorted(set(encoder.options["targets"])) and explained.node("object").targets == ()
+    actions = ("actions",) if encoder.options["include_actions"] else ()
+    for inputs in ((), ("goals", "subgoals", *actions)):
+        batch = encoder.encode(rows.states, rows.task_ids, **rows.inputs(encoder, *inputs))
+        held = nodes_held(encoder, batch)
+        for role, (most, relations) in held.items():
+            plan = plans[role]
+            assert relations <= set(plan.relations), role
+            assert plan.max_nodes is None or most <= plan.max_nodes or inputs and role.startswith("goal"), role
+        groups = {encoder.schema.target_group_names[c] for c in np.unique(batch.target_group)} if targets else set()
+        for graph in graphs_of(batch):
+            assert all(group in plans[graph.entities[e][0]].targets for e, group in graph.targets)
+        assert groups <= set(targets)
+    parts = [plan for plan in explained.nodes if plan.role.startswith("goal")]
+    assert all(f"nodes {plan.name} [{plan.role}" in str(explained) and plan.source in str(explained) for plan in parts)
+    if {plan.role for plan in parts} >= {"goal_satisfied", "goal_unsatisfied"} or [p.role for p in parts] == ["goal"]:
+        # the graphs that keep the goal of the instance have one node per literal that a relation lists
+        batch = encoder.encode(rows.states, rows.task_ids)
+        counts = {sum(role.startswith("goal") for role, _ in graph.entities) for graph in graphs_of(batch)}
+        assert counts == {plan.max_nodes for plan in parts} or form in ("open-goals", "all-relations-parts")
+    with pytest.raises(KeyError):
+        explained.node("missing")
+
+
 # ------------------------------------------------------------------------------------------------ actions
 
 

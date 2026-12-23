@@ -4,6 +4,7 @@
 #include "support.hpp"
 
 #include "mymyr/encoding/encoder.hpp"
+#include "mymyr/encoding/explain.hpp"
 #include "mymyr/encoding/literals.hpp"
 #include "mymyr/encoding/validate.hpp"
 #include "mymyr/task/workspace.hpp"
@@ -1111,6 +1112,42 @@ TEST(EncoderGoals, ALiteralKeyHoldsItsParts)
                 for (const bool negative : {false, true})
                     EXPECT_EQ(parse_literal_key(literal_key(slot, level, derived, negative)),
                               (LiteralKey{slot, level, derived, negative}));
+}
+
+TEST(EncoderGoals, ExplainListsTheNodesOfThePartsAndTheRelationsThatHoldThem)
+{
+    const auto table = rl::TaskTable::single(test::pddl_task("blocks", "smedium"));
+    const auto plans = [&](const FlatOptions& options)
+    {
+        std::map<std::string, NodePlan> out;
+        for (NodePlan& plan : explain(FlatEncoder::create(table, options)->context()).nodes)
+            if (plan.name.starts_with("goal"))
+                out.emplace(plan.name, plan);
+        return out;
+    };
+    const auto literals = encoding_goal(*table->task(0)).size();
+    FlatOptions options;
+    EXPECT_TRUE(plans(options).empty());
+    options.targets = {{NodeKind::Goal, GoalDerivation::Unsatisfied}};
+    const auto divided = plans(options);
+    ASSERT_EQ(divided.size(), 2u);
+    for (const auto& [name, plan] : divided)
+    {
+        const bool open = name == "goal_unsatisfied";
+        EXPECT_TRUE(open || name == "goal_satisfied") << name;
+        EXPECT_EQ(plan.role, name);
+        EXPECT_EQ(plan.targets, open ? std::vector<std::string>{name} : std::vector<std::string>{});
+        EXPECT_EQ(plan.max_nodes, std::optional<u64>(literals));
+        EXPECT_FALSE(plan.relations.empty());
+        for (const std::string& relation : plan.relations)
+            EXPECT_TRUE(relation.ends_with(open ? "[unsat]" : "[sat]")) << relation;
+    }
+    options.goal_derivations = {GoalDerivation::Plain, GoalDerivation::Satisfied};
+    options.targets = {NodeKind::Goal};
+    const auto whole = plans(options);
+    ASSERT_EQ(whole.size(), 1u);
+    EXPECT_EQ(whole.at("goal").targets, std::vector<std::string>{"goal"});
+    EXPECT_EQ(whole.at("goal").max_nodes, std::optional<u64>(literals));
 }
 
 TEST(EncoderGoals, CorruptedNodesOfDividedGoalsAreRejected)

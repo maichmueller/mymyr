@@ -1,7 +1,8 @@
 #pragma once
 
 // What an encoder does with its schema over its table, relation by relation: the source of each relation, its slots,
-// the native operator that extracts its tuples and the bound on the tuples of one graph, and what a call must supply.
+// the native operator that extracts its tuples and the bound on the tuples of one graph; the nodes a graph can have and
+// the relations that carry them; and what a call must supply.
 
 #include "mymyr/encoding/context.hpp"
 #include "mymyr/encoding/signature.hpp"
@@ -28,6 +29,22 @@ struct RelationPlan
     std::optional<u64> max_tuples;   // its value over the table when the table alone decides it
 };
 
+/// The nodes of one kind that a graph can have.
+struct NodePlan
+{
+    /// The name FlatOptions::nodes gives them (`object`, `goal_unsatisfied`), or for nodes that no option names
+    /// `auxiliary`, `predicate`, `history_step`, `state`, a collection or a target group of the definition.
+    std::string name;
+    std::string source;                  // what they stand for (`the goal literals that do not hold`)
+    std::string role;                    // their role (EncodingSchema::entity_role_names)
+    std::vector<std::string> targets;    // the groups they are targets of (EncodingSchema::target_group_names)
+    std::string bound;                   // the bound on the nodes of one graph, as a formula
+    /// Its value over the table when the table alone decides it; of the goal nodes the value for the graphs that keep
+    /// their instance's goal.
+    std::optional<u64> max_nodes;
+    std::vector<std::string> relations;  // the relations whose tuples hold one, in id order
+};
+
 struct InputRequirement
 {
     std::string name;
@@ -39,6 +56,7 @@ struct InputRequirement
 struct Explanation
 {
     std::vector<RelationPlan> relations;  // in id order
+    std::vector<NodePlan> nodes;          // the objects first
     std::vector<InputRequirement> inputs;  // by name
     /// The instances whose graphs read the derived words of a row (the evaluator runs for them unless the call passes
     /// the words), of `instances`.

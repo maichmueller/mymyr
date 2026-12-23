@@ -368,6 +368,21 @@ TEST(EncodingSpecContext, ExplainShowsTheSourceSlotsOperatorAndBoundOfEachRelati
     EXPECT_EQ(x.inputs[2].arrays.back().name, "trace.dt");
     EXPECT_EQ(x.derived_instances, 0u);
     EXPECT_EQ(x.instances, 1u);
+    // the nodes: the objects first, and the relations whose tuples hold a node of each kind
+    const auto node = [&](std::string_view name) -> const NodePlan*
+    {
+        const auto it = std::ranges::find(x.nodes, name, &NodePlan::name);
+        return it == x.nodes.end() ? nullptr : &*it;
+    };
+    ASSERT_FALSE(x.nodes.empty());
+    EXPECT_EQ(x.nodes.front().name, "object");
+    EXPECT_EQ(x.nodes.front().max_nodes, std::optional<u64>(table->max_objects()));
+    ASSERT_NE(node("step"), nullptr);
+    EXPECT_EQ(node("step")->bound, "min(count[trace], 4)");
+    EXPECT_EQ(node("step")->max_nodes, std::optional<u64>(4));
+    EXPECT_EQ(node("step")->relations, (std::vector<std::string>{"next_step", "two_steps_back"}));
+    EXPECT_EQ(node("history_step"), nullptr);
+
     const std::string text = x.text();
     EXPECT_NE(text.find("added_on [custom] mask_difference/objects2 <- (state.facts(on/2) - previous.facts(on/2)); "
                         "slots (object 0, "
