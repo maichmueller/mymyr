@@ -579,7 +579,11 @@ as above: pass a list if the batches fit into memory.
   the graph for the oblivious variant and cubic for the folklore one, at level 3 cubic and quartic, and for a tuple of
   `r` places another `r²` and `r³`. A round over sets takes up to twice as long as one over multisets at level 1 and for
   2 oblivious, and two to four times as long at level 3. For 2 folklore, where every term of a fold is compared, it
-  takes some five times as long for 32 entities and ten times for 256.
+  takes some five times as long for 32 entities and ten times for 256. These are the ratios of the host. On a GPU sets
+  cost up to three times as much as multisets at level 1, and up to eight times at level 3.
+- A GPU works on many graphs at a time, each by a group of 32 lanes or, if the graph is larger, of up to 256. So it pays
+  for batches of many graphs, and at level 1 also for a single one of some thousand entities. One small graph is faster
+  in host memory.
 - Levels 2 and 3 refuse graphs of more than 512 and 64 entities. `max_entities=` sets another limit for the level `k` of
   the call, up to 65,535 and 1,625. For `refine` every graph counts. `stable` and `hierarchy` do not count graphs that
   are settled before the first step of the level, and `hierarchy` none that is alone in its class. With `k=3` they go
@@ -655,5 +659,5 @@ as they are done.
 is a rule with its arrays on the device, `cuda::wl_scratch_bytes(rule, call)` says how much scratch a `cuda::WlCall`
 takes, and `cuda::wl_enqueue(device_rule, call, scratch, bytes, stream)` enqueues it without a wait or an allocation:
 the sequence of launches follows from the extents of the arrays alone. `mymyr/encoding/wl_launch.hpp` has that sequence,
-`wl::plan_of`, and what a worker of each launch does, `wl::begin_launch`, `wl::level_one_worker` and `wl::tuple_worker`,
-for kernels of your own.
+`wl::plan_of`, and what a worker of each launch does, `wl::begin_launch`, `wl::level_one_worker` (first for the small
+graphs and then, with more lanes, for the large ones) and `wl::tuple_worker`, for kernels of your own.

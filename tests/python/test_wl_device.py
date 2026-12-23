@@ -198,6 +198,32 @@ def test_an_entity_capacity_below_the_entities_gives_no_colors(spare, kinds, dev
     assert_host_colors(encoder, batch, tensors, lambda b: wl.stable(b, 2))
 
 
+@pytest.mark.parametrize("how", every_way((1, 2)), ids=way_id)
+@pytest.mark.parametrize("options", [{}, {"layout": "relation", "index_dtype": "int64"}], ids=["graph", "relation"])
+def test_large_graphs_beside_small_ones(options, how, device):
+    """Level 1 has workers of many lanes for the large graphs of a batch and of few for the others."""
+    rng = random.Random(4)
+    sizes = [3, 191, 192, 193, 700, 0, 1500, 300, 1, 194] if how["k"] == 1 else [3, 191, 192, 193, 0, 300, 1]
+    large = Arena(max(sizes))
+    graphs = []
+    for n in sizes:
+        cut = n // 3
+        edges = [("e", pair) for pair in zip(range(n), rng.sample(range(n), n))]
+        edges += [("g", (0, a, b)) for a, b in zip(range(n), rng.sample(range(n), n))]
+        graphs.append((n, n % 2 == 1, edges))
+        graphs.append((n, False, ring(*range(cut)) + ring(*range(cut, n)) if cut else []))
+        graphs.append((n, False, [("p", (e,)) for e in range(n)]))  # every entity alike, and settled for none
+    encoder, batch = large.encoder(ARITIES, **options), large.encode(graphs, ARITIES, **options)
+    variants = [{"max_rounds": 2}, {"ignore": ("e",)}, {"tuples": False}]
+    if how["k"] == 2 and (how["variant"], how["neighbors"]) == ("folklore", "set"):
+        variants = []  # these colours take the host long
+    for tensors in (tensors_of(encoder, batch, device), tensors_of(encoder, batch, device, spare=900)):
+        for more in ({}, *variants):
+            call = lambda b: wl.stable(b, threads=4, **more, **how)  # noqa: B023, E731
+            assert not isinstance(assert_host_colors(encoder, batch, tensors, call), str)
+        assert_host_colors(encoder, batch, tensors, lambda b: wl.refine(b, 1, threads=4, **how))
+
+
 def test_threads_reach_the_calls_in_host_memory(arena, monkeypatch):
     encoder, batch = arena.encoder(ARITIES), arena.encode([SETTLED], ARITIES)
     tensors = tensors_of(encoder, batch, torch.device("cpu"))

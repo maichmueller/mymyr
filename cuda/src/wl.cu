@@ -56,13 +56,21 @@ struct OtherTuples
     }
 };
 
-/// A warp for each worker of level 1.
+/// A warp for each worker of the first launch of level 1.
 template<class I, bool Stable>
 __global__ void level_one_kernel(const __grid_constant__ wl::Launch<I> p)
 {
     const u64 worker = (u64{blockIdx.x} * blockDim.x + threadIdx.x) / k_warp;
     if (worker < p.plan.workers)
-        wl::level_one_worker<Stable>(p, worker, LaneGroup<k_warp>{}, AtomicMemory{});
+        wl::level_one_worker<Stable>(p, false, worker, LaneGroup<k_warp>{}, AtomicMemory{});
+}
+
+/// A block for each worker of its second launch.
+template<class I, bool Stable>
+__global__ void wide_level_one_kernel(const __grid_constant__ wl::Launch<I> p)
+{
+    __shared__ BlockGroup::Words words;
+    wl::level_one_worker<Stable>(p, true, blockIdx.x, BlockGroup(words), AtomicMemory{});
 }
 
 /// A block for each worker of the size class.
@@ -89,6 +97,10 @@ cudaError_t launch_level_one(const wl::Launch<I>& p, cudaStream_t stream)
 {
     const u32 blocks = static_cast<u32>((p.plan.workers * k_warp + k_block - 1) / k_block);
     level_one_kernel<I, Stable><<<blocks, k_block, 0, stream>>>(p);
+    const cudaError_t error = cudaPeekAtLastError();
+    if (error != cudaSuccess || p.plan.wide_workers == 0)
+        return error;
+    wide_level_one_kernel<I, Stable><<<static_cast<u32>(p.plan.wide_workers), p.plan.wide_lanes, 0, stream>>>(p);
     return cudaPeekAtLastError();
 }
 

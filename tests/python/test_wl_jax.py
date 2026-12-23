@@ -238,6 +238,18 @@ def test_an_eager_call_is_compiled_once(arena, device, monkeypatch):
     assert given[0] == 3 and set(given[1:]) == {2}
 
 
+def test_large_graphs_beside_small_ones(device):
+    """Level 1 has workers of many lanes for the large graphs of a batch and of few for the others."""
+    large, sizes = Arena(700), (3, 191, 192, 193, 700, 0, 1, 194)
+    graphs = [(n, n % 2 == 1, [("e", (e, (e + 1) % n)) for e in range(n)] + [("g", (0, e, n - 1 - e)) for e in range(n)])
+              for n in sizes]
+    encoder, batch = large.encoder(ARITIES), large.encode(graphs, ARITIES)
+    for arrays in (jax_of(encoder, batch, device), jax_of(encoder, batch, device, spare=300)):
+        for how in every_way((1,)):
+            for call in calls_of(how):
+                assert_host_colors(encoder, batch, arrays, call, device)
+
+
 def test_batches_of_a_suite(device, arena):
     from mymyr.rl.jax import SuiteObservation
 

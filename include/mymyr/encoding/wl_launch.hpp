@@ -5,8 +5,10 @@
 // the request alone (Plan), so that it can be captured once and replayed over other contents.
 //
 //   begin_launch         clears the results and sets the state of the call: the live graphs and the bits of the batch
-//   level_one_worker     takes graphs one by one and runs level 1. Of a request for a higher level, a graph that level 1
-//                        does not settle has its entities numbered and labelled, and goes to the queue of its size class
+//   level_one_worker     takes graphs one by one and runs level 1: one launch by workers of a few lanes, which leaves the
+//                        large graphs to a second one by workers of many. Of a request for a higher level, a graph that
+//                        level 1 does not settle has its entities numbered and labelled, and goes to the queue of its
+//                        size class
 //   tuple_worker         one launch for each size class: takes the graphs of the queue and runs the levels 2 and 3
 //
 // A worker is a group of lanes with a share of the scratch of its own. Every lane of a worker calls the function of the
@@ -115,7 +117,10 @@ struct Tuning
         u32 lanes = 0;
     };
 
-    u32 lanes = 32;  // of a worker of level 1
+    // level 1: the lanes of a worker for the graphs of up to `narrow` entities, and those of one for larger graphs
+    u32 lanes = 32;
+    u32 wide_lanes = 256;
+    u64 narrow = 192;
     // the first size classes of level 2 and those of level 3, up to one without lanes. Those after them double the
     // bound and have the same lanes as the last one
     Class classes[2][4] = {{{32, 64}, {64, 256}}, {{16, 128}, {32, 256}, {48, 256}, {64, 256}}};
@@ -130,11 +135,14 @@ struct Plan
 {
     u32 classes = 0;  // the launches of tuple_worker
     SizeClass size_class[k_max_size_classes];
-    u64 workers = 0;  // of level 1
+    u64 workers = 0;       // of level 1
+    u64 wide_workers = 0;  // of its second launch, for the graphs of more than `narrow` entities; 0: there is none
+    u32 wide_lanes = 0;    // of a worker of the second launch
+    u64 narrow = 0;
     u64 pool = 0;          // the messages of a launch that are taken from the pool, for Neighbors::Set
     u64 fixed = 0;         // level 1: the messages of a worker for graphs with static blocks
     u64 head = 0, skip = 0, scan = 0, messages = 0, message_slots = 0, number = 0, label = 0, count = 0, queue = 0;
-    u64 cells = 0, color = 0, next = 0, slot = 0, fixed_messages = 0;  // of level 1
+    u64 cells = 0, color = 0, next = 0, slot = 0, fixed_messages = 0, wide_queue = 0;  // of level 1
     u64 tuple_scratch = 0;                                             // of the size classes, over those of level 1
     u64 bytes = 0;
 };
@@ -145,6 +153,8 @@ struct Head
     u64 graphs = 0;   // the live graphs
     u64 pool[2] = {};  // the messages taken from the pool, by the workers of level 1 and by those above
     u32 next = 0;     // the next graph
+    u32 wide = 0;     // the graphs that the second launch of level 1 takes, and those it has taken
+    u32 wide_taken = 0;
     u32 queued[k_max_size_classes] = {};
     u32 taken[k_max_size_classes] = {};
 };
@@ -262,14 +272,21 @@ struct TupleParts
         p.queue = reserve(end, 4 * queue);
     }
     const u64 shared = end;
+    p.narrow = tuning.narrow;
+    p.wide_lanes = tuning.wide_lanes;
+    const u64 wide = E > p.narrow ? least(G, E / (p.narrow + 1)) : 0;  // the most graphs of more entities than that
     if (G != 0)
         p.workers = workers_for(G, tuning.lanes, cells + 24 * p.fixed, tuning);
+    if (wide != 0)
+        p.wide_workers = workers_for(wide, tuning.wide_lanes, cells + 24 * p.fixed, tuning);
+    const u64 workers = most(p.workers, p.wide_workers);  // the two launches run one after the other
     const bool slots = messages || request.stable;
-    p.cells = reserve(end, p.workers * cells);
+    p.cells = reserve(end, workers * cells);
     p.color = reserve(end, 8 * E);
     p.next = reserve(end, 8 * E);
     p.slot = reserve(end, slots ? 16 * E : 0);
-    p.fixed_messages = reserve(end, 24 * p.fixed * p.workers);
+    p.fixed_messages = reserve(end, 24 * p.fixed * workers);
+    p.wide_queue = reserve(end, 4 * wide);
     p.bytes = end;
     u64 tuples = 0;
     for (u32 c = 0; c < p.classes; ++c)
@@ -450,9 +467,10 @@ MYMYR_HD void place_messages(const Launch<I>& p, const Group& grp, const Memory&
 }
 }  // namespace launch
 
-/// A worker of level 1. Stable: Request::stable.
+/// A worker of level 1. Stable: Request::stable. `wide`: of the second launch, which is there if Plan::wide_workers is
+/// not 0.
 template<bool Stable, class I, class Group, class Memory>
-MYMYR_HD void level_one_worker(const Launch<I>& p, u64 worker, const Group& grp, const Memory& memory)
+MYMYR_HD void level_one_worker(const Launch<I>& p, bool wide, u64 worker, const Group& grp, const Memory& memory)
 {
     const RuleView& rule = p.rule;
     const Request& request = p.request;
@@ -466,13 +484,21 @@ MYMYR_HD void level_one_worker(const Launch<I>& p, u64 worker, const Group& grp,
     u64* fixed = p.template at<u64>(plan.fixed_messages) + worker * 3 * plan.fixed;
     for (;;)
     {
-        const u64 g = launch::take(grp, memory, head.next, u32{1});
-        if (g >= batch.graphs)
+        u64 g = launch::take(grp, memory, wide ? head.wide_taken : head.next, u32{1});
+        if (g >= (wide ? u64{head.wide} : batch.graphs))
             return;
+        if (wide)
+            g = p.template at<u32>(plan.wide_queue)[g];
         if (p.asked && p.asked[g] == 0)
             continue;
         const u64 base = static_cast<u64>(batch.entity_offsets[g]);
         const u32 range = static_cast<u32>(static_cast<u64>(batch.entity_offsets[g + 1]) - base);
+        if (!wide && range > plan.narrow)
+        {
+            if (grp.lane() == 0)
+                p.template at<u32>(plan.wide_queue)[memory.take(head.wide, u32{1})] = static_cast<u32>(g);
+            continue;
+        }
         // the cells and messages of this graph go over those of the graph before, which other lanes have written
         grp.sync();
         scratch.color = p.template at<u64>(plan.color) + base;

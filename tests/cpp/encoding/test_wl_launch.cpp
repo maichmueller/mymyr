@@ -85,14 +85,15 @@ Result by_launches(const wl::Rule& rule, const Batch& batch, const wl::Request& 
     skip[0] = 0;
     for (u64 g = 0; g < p.head().graphs; ++g)
         skip[g + 1] = skip[g] + (view.simple || view.relation_major ? 0 : view.other_tuples(p.rule.first_numeric, g));
-    if (p.extents.graphs != 0)
-        run_launch(p.plan.workers, tuning.lanes, tuning.lanes, memory,
+    for (const bool wide : {false, true})
+        run_launch(wide ? p.plan.wide_workers : p.plan.workers, wide ? tuning.wide_lanes : tuning.lanes,
+                   wide ? tuning.wide_lanes : tuning.lanes, memory,
                    [&](u64 worker, const CrewGroup& group, const CrewGroup&, u32)
                    {
                        if (request.stable)
-                           wl::level_one_worker<true>(p, worker, group, memory);
+                           wl::level_one_worker<true>(p, wide, worker, group, memory);
                        else
-                           wl::level_one_worker<false>(p, worker, group, memory);
+                           wl::level_one_worker<false>(p, wide, worker, group, memory);
                    });
     for (u32 index = 0; index < p.plan.classes; ++index)
     {
@@ -126,12 +127,15 @@ Result by_launches(const wl::Rule& rule, const Batch& batch, const wl::Request& 
     return out;
 }
 
-/// Plans with few lanes, for graphs of a few entities: size classes of all kinds, workers one after another and several
-/// at once, the slots of the lines in the memory of the lanes and in the scratch.
+/// Plans with few lanes, for graphs of a few entities: size classes of all kinds, some of the graphs and all of them in
+/// the second launch of level 1, workers one after another and several at once, the slots of the lines in the memory of
+/// the lanes and in the scratch.
 std::vector<wl::Tuning> tunings()
 {
     wl::Tuning several;
     several.lanes = 3;
+    several.wide_lanes = 4;
+    several.narrow = 3;
     several.line_lanes = 2;
     several.local_bytes = 16 * 2 * 4;
     several.all_lanes = 8;
@@ -140,6 +144,8 @@ std::vector<wl::Tuning> tunings()
     wl::Tuning one = several;
     one.budget = 1;  // a worker for each launch
     one.lanes = 2;
+    one.wide_lanes = 3;
+    one.narrow = 0;
     one.line_lanes = 3;
     for (auto& level : one.classes)
         for (wl::Tuning::Class& c : level)
@@ -375,8 +381,13 @@ TEST(WlLaunch, APlanKeepsItsPartsApartAndItsBudget)
                         EXPECT_EQ(p.workers == 0, G == 0);
                         const std::vector<u64> begins = {p.head, p.skip, p.scan, p.messages, p.message_slots};
                         EXPECT_TRUE(std::ranges::is_sorted(begins));
-                        const std::vector<u64> level_one = {p.cells, p.color, p.next, p.slot, p.fixed_messages, p.bytes};
+                        const std::vector<u64> level_one = {p.cells,          p.color,      p.next, p.slot,
+                                                            p.fixed_messages, p.wide_queue, p.bytes};
                         EXPECT_TRUE(std::ranges::is_sorted(level_one));
+                        EXPECT_EQ(p.wide_workers != 0, G != 0 && E > tuning.narrow);
+                        EXPECT_LE(p.wide_workers * p.narrow, E);
+                        EXPECT_LE(p.cells + std::max(p.workers, p.wide_workers) * wl::launch::cell_bytes(extents),
+                                  p.color);
                         ASSERT_LE(p.classes, wl::k_max_size_classes);
                         if (k == 1)
                         {
