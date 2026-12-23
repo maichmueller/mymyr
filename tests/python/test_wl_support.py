@@ -271,6 +271,7 @@ def test_suites(suite, place):  # noqa: F811
 
 
 CALLS_OF = dict(zip(CALLS, ("refine", "stable", "hierarchy", "conflicts"), strict=True))
+each_call = pytest.mark.parametrize("name", CALLS, ids=CALLS_OF.values())
 
 
 @pytest.fixture(scope="module")
@@ -305,7 +306,7 @@ def assert_all_colors(got, encoder, host, batch, call, device):
         assert_colors(kind(**{**fields, name: mine}), [other if each == name else None for each in names], device)
 
 
-@pytest.mark.parametrize("name", CALLS)
+@each_call
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 @pytest.mark.parametrize("how", ["jit", "scan", "vmap"])
 def test_calls_that_jax_transforms(name, device, how, few):
@@ -331,7 +332,7 @@ def test_calls_that_jax_transforms(name, device, how, few):
         transformed(lambda b: on_the_host(b, call))
 
 
-@pytest.mark.parametrize("name", CALLS)
+@each_call
 def test_calls_in_a_cuda_graph_capture(name, few):
     torch = pytest.importorskip("torch")
     device, call = device_or_skip("cuda"), CALLS_OF[name]
@@ -354,7 +355,7 @@ def test_calls_in_a_cuda_graph_capture(name, few):
 
 @pytest.mark.needs_gil
 @pytest.mark.torch_compile
-@pytest.mark.parametrize("name", CALLS)
+@each_call
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 def test_calls_that_torch_compiles(name, device, few):
     torch = pytest.importorskip("torch")
