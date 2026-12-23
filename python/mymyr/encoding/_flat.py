@@ -159,8 +159,9 @@ the environment that takes the actions expands them), and encodes their actions;
 expansion. With `capacities` the expansion is bounded too, on the CPU as on a device: the kept rows by the rows that
 the most actions of the batch can stand for ('entities' action entities, or for actions without nodes as many as 'args'
 has arguments for), the successors before `drop_noops` drops the no-op ones by the optional key 'successors' (default:
-the same rows); a batch whose expansion exceeds them overflows (sizes['capacity_overflow'], all arrays zero). For rows on a CUDA device the batch keeps the labels of its expansion as `batch.action_rows`
-(mymyr.rl.torch.ActionRows), and a call with capacities waits for nothing: it runs in CUDA graph capture after one call
-on the capture stream. actions=False is None."""
+the same rows); a batch whose expansion exceeds them overflows (sizes['capacity_overflow'], all arrays zero). For rows
+on a CUDA device the batch keeps the labels of its expansion as `batch.action_rows` (mymyr.rl.torch.ActionRows), and a
+call with capacities waits for nothing: it runs in CUDA graph capture after one call on the capture stream.
+actions=False is None."""
 
 FlatRelationEncoder.encode = encode

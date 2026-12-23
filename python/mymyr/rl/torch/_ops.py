@@ -41,10 +41,10 @@ per-env counters, as uint32 bits).
   padding: succ 0, parent / schema / binding -1, goal False; offsets keep the true counts).
 - ``mymyr::bounded_actions(encoder, states, task_ids, actions, successors=None, drop_noops=False)``: the label-only
   expansion of a ``register``-ed encoder's task whose rows at most ``actions`` encoded actions stand for (the entity
-  capacity of the encoding, for actions with nodes), with successor digests and no-op flags: (labels, binding, offsets, succ_hash, noop,
-  status), the rows of ``labels`` parent, schema and, with ``drop_noops``, index. Static shapes, zero past the kept
-  rows; ``successors`` bounds the successors before ``drop_noops`` drops the no-op rows. It waits for nothing, so it
-  captures (no ``cudagraph_unsafe`` tag).
+  capacity of the encoding, for actions with nodes), with successor digests and no-op flags: (labels, binding, offsets,
+  succ_hash, noop, status), the rows of ``labels`` parent, schema and, with ``drop_noops``, index. Static shapes, zero
+  past the kept rows; ``successors`` bounds the successors before ``drop_noops`` drops the no-op rows. It waits for
+  nothing, so it captures (no ``cudagraph_unsafe`` tag).
 - ``mymyr::encode_flat(encoder, states, task_ids, derived, goal_pos, goal_neg, goal_derived_pos, goal_derived_neg,
   subgoal_pos, subgoal_neg, subgoal_derived_pos, subgoal_derived_neg, history_pos, history_neg, history_dt,
   history_count, history_derived_pos, history_derived_neg, graphs, entities, args, targets, history, numeric=0,
