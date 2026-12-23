@@ -74,13 +74,23 @@ def is_fake(x: Any) -> bool:
     return torch is not None and type(x) is not torch.Tensor and isinstance(x, torch.Tensor) and hasattr(x, "fake_mode")
 
 
+def unwrapped(x: Any) -> Any:
+    """The tensor in the wrappers of torch.func (vmap, functionalize, grad), whose memory the operations on ``x`` read;
+    ``x`` itself without one."""
+    torch = sys.modules.get("torch")
+    if torch is not None and isinstance(x, torch.Tensor):
+        while torch._C._functorch.is_functorch_wrapped_tensor(x):
+            x = torch._C._functorch.get_unwrapped(x)
+    return x
+
+
 def require_memory(x: Any, name: str) -> None:
     """Raises TypeError for a torch tensor on the CPU or a CUDA device that has elements but no memory (a fake or a
-    functional one), as the native imports do; ``x`` may be anything else."""
+    functional one, or a wrapper of torch.func), as the native imports do; ``x`` may be anything else."""
     torch = sys.modules.get("torch")
     if torch is None or not isinstance(x, torch.Tensor) or not (x.is_cpu or x.is_cuda) or not x.numel():
         return
-    if is_fake(x) or (x.layout == torch.strided and x.data_ptr() == 0):
+    if is_fake(x) or unwrapped(x) is not x or (x.layout == torch.strided and x.data_ptr() == 0):
         raise TypeError(f"mymyr: '{name}' must be an array in memory, got one with elements but no memory (a fake "
                         "tensor, as torch.compile and torch.export trace with: the operations that trace are in "
                         "torch.ops.mymyr)")

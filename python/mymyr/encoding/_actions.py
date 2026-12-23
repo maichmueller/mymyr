@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from mymyr._core._encoding import FlatBatch
-from mymyr._waits import host_wait
+from mymyr._waits import as_tensor, host_wait, on_device, to_numpy
 from mymyr.encoding._metadata import (
     _arange,
     _array,
@@ -20,12 +20,14 @@ from mymyr.encoding._metadata import (
     _of_suite,
     _options,
     _owner,
+    _placement,
     _search,
     _target_offsets,
+    _where_it_is,
     _wide,
 )
 from mymyr.encoding._suite import SuiteBatch
-from mymyr.rl._ops import host_array, is_fake, require_memory
+from mymyr.rl._ops import host_array, is_fake, require_memory, unwrapped
 
 if TYPE_CHECKING:
     from mymyr._typing import DeviceActionRows, SupportsDLPack
@@ -67,9 +69,8 @@ def _need_targets(batch: Any) -> None:
 def _full(reference: Any, shape: Any, value: int) -> Any:
     """int64 ``value`` everywhere (int32 in JAX without 64-bit types), on the device of ``reference``."""
     xp = _namespace(reference)
-    if xp.__name__ == "torch":
-        return xp.full(tuple(shape), value, dtype=xp.int64, device=reference.device)
-    return xp.full(tuple(shape), value, dtype=np.int64 if xp is np else xp.result_type(int))
+    dtype = xp.int64 if xp is np or xp.__name__ == "torch" else xp.result_type(int)
+    return xp.full(tuple(shape), value, dtype=dtype, **_placement(reference))
 
 
 def _host_integers(values: Any, name: str) -> np.ndarray:
@@ -91,22 +92,29 @@ def _given(reference: Any, values: Any, name: str) -> Any:
     if xp.__name__ == "torch":
         if not isinstance(values, xp.Tensor):
             if reference.device.type == "cpu":
-                return xp.from_numpy(np.array(_host_integers(values, name)))
+                return as_tensor(_host_integers(values, name))
             if not hasattr(values, "__dlpack_device__") or values.__dlpack_device__()[0] != 2:
                 raise _error(f"{name} must be a tensor on {reference.device}, like the batch, not host values "
                              f"({type(values).__name__})")
             values = xp.from_dlpack(values)
         elif not xp.compiler.is_compiling() and not is_fake(reference):  # (the calls trace)
-            require_memory(values, name)
+            require_memory(unwrapped(values), name)  # (and torch.func transforms them)
             if is_fake(values):  # without elements
                 values = xp.empty(tuple(values.shape), dtype=values.dtype, device=values.device)
         if values.device != reference.device:
             raise _error(f"{name} is on {values.device}, the batch on {reference.device}")
         integral = not (values.is_floating_point() or values.is_complex() or values.dtype == xp.bool)
     else:
+        import jax
+
         if not hasattr(values, "__array_namespace__") or isinstance(values, np.ndarray):
             # beyond the range that 32-bit JAX integers hold there is no entity, target or action
             values = xp.asarray(np.clip(_host_integers(values, name), -_LAST, _LAST).astype(np.int32))
+        elif on_device(values) and not values.committed and not (
+                isinstance(reference, jax.core.Tracer) or on_device(reference)):
+            # JAX takes an array of its default device to that of the batch
+            host_wait("a host operation", f"'{name}' in device memory", values)
+            values = jax.device_put(values, reference.device)
         integral = xp.issubdtype(values.dtype, xp.integer)
     if not integral and 0 not in values.shape:
         raise _error(f"{name} must be integers, not {values.dtype}")
@@ -229,14 +237,18 @@ def _of_one_batch(batch: Any, what: str) -> None:
 
 
 def _concrete(*arrays: Any) -> list[np.ndarray] | None:
-    """The arrays (in host memory) in NumPy, or None inside a JAX trace."""
+    """The arrays in NumPy, or None inside a trace or a transform (of JAX, torch.func or torch.compile), where they have
+    no values to check."""
     xp = _namespace(arrays[0])
-    if xp is not np and xp.__name__ != "torch":
+    if xp.__name__ == "torch":
+        if xp.compiler.is_compiling() or any(is_fake(a) or unwrapped(a) is not a for a in arrays):
+            return None
+    elif xp is not np:
         import jax
 
         if any(isinstance(array, jax.core.Tracer) for array in arrays):
             return None
-    return [np.asarray(array) for array in arrays]
+    return [to_numpy("a host operation", "the ids of a host batch, which it checks", array) for array in arrays]
 
 
 def _check_entities(batch: Any, entities: Any, indices: Any) -> None:
@@ -273,6 +285,7 @@ def _check_rows(entities: Any, graphs: Any, indices: Any, rows: Any, indexed: bo
 # ------------------------------------------------------------------------------------------------ targets and actions
 
 
+@_where_it_is
 def action_indices(batch: FlatBatch | DeviceFlatBatch | JaxFlatBatch | SuiteBatch | SuiteObservation,
                    entities: SupportsDLPack | None = None) -> Any:
     """The action of each target slot, int64 ``[targets]``: the position of the slot's action among the successors of
@@ -308,6 +321,7 @@ def action_indices(batch: FlatBatch | DeviceFlatBatch | JaxFlatBatch | SuiteBatc
     return out
 
 
+@_where_it_is
 def action_of_target(batch: FlatBatch | DeviceFlatBatch | JaxFlatBatch | SuiteBatch | SuiteObservation,
                      slots: SupportsDLPack) -> Any:
     """The action of a target of each graph, int64: ``slots`` ``[G]`` or ``[G, K]`` count the targets within their own
@@ -336,6 +350,7 @@ def action_of_target(batch: FlatBatch | DeviceFlatBatch | JaxFlatBatch | SuiteBa
     return _indices(batch, entities[at], known)
 
 
+@_where_it_is
 def target_of_action(batch: FlatBatch | DeviceFlatBatch | JaxFlatBatch | SuiteBatch | SuiteObservation,
                      actions: SupportsDLPack) -> Any:
     """The target of an action of each graph, int64: the inverse of ``action_of_target``. ``actions`` ``[G]`` or
@@ -374,6 +389,7 @@ def target_of_action(batch: FlatBatch | DeviceFlatBatch | JaxFlatBatch | SuiteBa
 # ------------------------------------------------------------------------------------------------ entities and rows
 
 
+@_where_it_is
 def action_entities(batch: FlatBatch | DeviceFlatBatch | JaxFlatBatch | SuiteBatch | SuiteObservation) -> Any:
     """The batch-global ids of the action entities of ``batch``, int64, in entity order (graph after graph), in its
     framework and on its device.
@@ -397,6 +413,7 @@ def action_entities(batch: FlatBatch | DeviceFlatBatch | JaxFlatBatch | SuiteBat
     return _wide(ids[(role == _ACTION_ROLE) & (ids < _end(batch, offsets))])
 
 
+@_where_it_is
 def action_entities_of(batch: FlatBatch | DeviceFlatBatch | JaxFlatBatch, indices: SupportsDLPack,
                        graphs: SupportsDLPack | None = None) -> Any:
     """The action entity of each canonical successor index: the inverse of ``action_indices(batch, entities)``.
@@ -451,6 +468,7 @@ def _rows_of_domain(batch: Any, actions: Any) -> Any:
     return _full(entities, entities.shape, _NONE)
 
 
+@_where_it_is
 def action_rows(batch: FlatBatch | DeviceFlatBatch | JaxFlatBatch | SuiteBatch | SuiteObservation,
                 actions: Expansion | DeviceActionRows | None = None, entities: SupportsDLPack | None = None) -> Any:
     """The row of ``actions`` of each target slot, int64 ``[targets]``: ``actions`` is the expansion the batch was

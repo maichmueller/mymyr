@@ -47,9 +47,10 @@ the literals of such masks that do **not** hold (0 at the goal), as the heuristi
 `rl.expand`, the action masks below, `rl.is_goal`, `rl.goal_test`, `rl.goal_count`, `rl.numeric_values`, `rl.decode`,
 `rl.match_first`, `rl.novelty_update`, `rl.prefix_masks`, `rl.schema_masks` and the hindsight helpers read the elements
 of their arrays in native code. A tensor without memory, such as the fake tensors `torch.compile` traces with, raises
-`TypeError` there; compiled code calls the custom ops in `torch.ops.mymyr` instead. The helpers that are made of torch
-operations trace as they are: `rl.object_offsets`, `rl.task_domains`, `rl.popcount`, the `rl.segment_*` functions and
-`rl.gae`, and so does `rl.visited_mask`, which calls its op.
+`TypeError` there, and a tensor that `torch.func.vmap` maps over is an error; compiled code calls the custom ops in
+`torch.ops.mymyr` instead. The helpers that are made of torch operations trace as they are: `rl.object_offsets`,
+`rl.task_domains`, `rl.popcount`, the `rl.segment_*` functions and `rl.gae`, and so does `rl.visited_mask`, which calls
+its op.
 
 ## Action masks without an expansion
 

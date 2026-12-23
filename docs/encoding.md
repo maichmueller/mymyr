@@ -673,8 +673,11 @@ relations, and for the first three without `"action"` in `target_sources`, raise
 Only `action_entities` of a device batch waits for the device, to size its result. The other maps have shapes given by
 the capacities and the arguments and read nothing on the host, so they run in CUDA graph capture, `torch.compile` and
 `jax.jit`. They also check less: a host `FlatBatch` raises `ValueError` for a given entity that is not an action entity
-and for an action the expansion lacks, where a device batch answers -1. `target_of_action` of one action per graph and
-`action_of_target` do not sort; `[G, K]` actions and `action_entities_of` sort the batch's targets or entities once.
+and for an action the expansion lacks, where a device batch answers -1. `torch.func.vmap` and `jax.vmap` map them over
+their actions, slots and entities, of host and of device batches (without these checks). The maps and metadata of a
+batch of JAX arrays run on the batch's device, whatever JAX's default device is. `target_of_action` of one action per
+graph and `action_of_target` do not sort; `[G, K]` actions and `action_entities_of` sort the batch's targets or entities
+once.
 
 Over a suite, `action_of_target` and `target_of_action` of a `SuiteBatch` or a `SuiteObservation` take and give one
 value per row of the call (per environment), whatever its domain. `action_indices` and `action_rows` give the results by

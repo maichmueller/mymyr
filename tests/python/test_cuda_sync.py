@@ -81,15 +81,18 @@ def test_blocking_cuda_functions_are_called_in_the_guard_only():
 # what reads a device array on the host, whatever it is called on
 READS = {"item", "cpu", "synchronize", "nonzero", "block_until_ready", "tolist"}
 ANNOUNCED = re.compile(r"\b(host_wait|wait_scope|to_numpy|_?host_array|to_device|first_upload)\(")
-# what reads a JAX array on the host, in the modules of JAX (the other modules convert host arrays with them); a
-# function that asks whether its argument is a JAX array converts the others only
+# what reads a JAX array on the host, in the modules that import JAX, also inside a function (the other modules convert
+# host arrays with them); a function that asks whether its argument is a JAX array converts the others only
 CONVERSIONS = {"np.asarray", "np.array", "np.ascontiguousarray"}
 ASKS = re.compile(r"\bisinstance\([^()]*\bjax\.Array\)")
 # Python functions that read NumPy arrays only, or whose .to() is one of mymyr's
 NO_WAITS = {
+    "_suite.py:_Split.__init__",
     "encoding/_suite.py:_states_of",
     "encoding/jax.py:_call_v2",
     "encoding/jax.py:_packed_words",
+    "rl/__init__.py:object_offsets",
+    "rl/__init__.py:task_domains.domains",
     "rl/jax/_env.py:Env.__init__",
     "rl/jax/_inputs.py:JaxInputs.__init__",
     "rl/_match.py:DeviceGoalTemplates.to",
@@ -101,10 +104,10 @@ NO_WAITS = {
 
 def python_waits(source):
     """(line, function, call) of the calls in a Python source that may wait for a device, in functions that announce
-    nothing: reads (READS), NumPy's conversions in a module of JAX (CONVERSIONS), the copies of torch to a named device,
-    and torch's CUDA graph captures."""
+    nothing: reads (READS), NumPy's conversions in a module that imports JAX (CONVERSIONS), the copies of torch to a
+    named device, and torch's CUDA graph captures."""
     found = []
-    of_jax = re.search(r"^import jax\b", source, re.M) is not None
+    of_jax = re.search(r"^\s*(import|from) jax\b", source, re.M) is not None
 
     def waits(call, function):
         name = call.func.attr
@@ -169,6 +172,12 @@ def announced(x):
 """
     assert [(line, where) for line, where, _ in python_waits("import jax" + converted)] == [(3, "words")] * 2
     assert not python_waits("import numpy" + converted)
+    inside = converted + """
+def tables(x):
+    if x is None:
+        import jax.numpy as jnp
+"""
+    assert [(line, where) for line, where, _ in python_waits(inside)] == [(3, "words")] * 2
 
 
 def test_the_waits_of_python_code_are_announced():
@@ -366,6 +375,14 @@ def jax_batch(c):
     return ej.encode(encoder(c), c.jax(c.host), c.jax(c.ids), capacities=dict(CAPS, graphs=4))
 
 
+def host_jax_batch(c):
+    """A batch in host memory as JAX arrays, encoded with its actions, and its action entities."""
+    c.jax(c.ids)
+    e = encoder(c, target_sources=("action",))
+    return e.encode(c.host, np.zeros(4, np.int32), actions=True, framework="jax"), encoding.action_entities(
+        e.encode(c.host, np.zeros(4, np.int32), actions=True))
+
+
 def constant_goals(c):
     """Row goals whose constant literals are a host array."""
     goals = encoding.goal_masks(c.table, [[]] * 4, np.zeros(4, np.int32), instance_constants=True)
@@ -425,6 +442,8 @@ WAITING = {
     "a host operation": (lambda c: with_cuda("to_memory")(c, c.host, "pinned", ctx=c.ctx),
                          lambda c, pinned: rl.is_goal(c.table, pinned)),
     "a host operation / JAX ids": (lambda c: c.jax(c.ids), lambda c, ids: rl.goal_masks(c.table, ids, "torch")),
+    "a host operation / JAX ids for a host batch": (
+        host_jax_batch, lambda c, b: encoding.action_of_target(b[0], default_jax(c.ids))),
     # the arrays of torch and JAX that mymyr reads for a call
     "rl.decode": (None, lambda c, _: rl.decode(c.table, c.rows, c.ids)),
     "rl.decode / ids": (None, lambda c, _: rl.decode(c.table, c.host, c.ids)),
@@ -805,6 +824,20 @@ def test_the_fast_path_does_not_wait(case):
                 env.is_goal()
                 env.encode_observation()
         env.check_errors()
+
+
+def test_the_maps_of_a_host_batch_of_jax_arrays_stay_in_host_memory(case):
+    """Ids of the host do not go through JAX's default device, the GPU, from which the maps would read them back."""
+    batch, entities = host_jax_batch(case)
+    expansion, zeros = rl.expand(case.table, case.host, np.zeros(4, np.int32)), np.zeros(4, np.int64)
+    empty = encoder(case, target_sources=("action",)).encode(case.host[:0], zeros[:0], framework="jax")
+    with no_host_waits(), sys.modules["jax"].transfer_guard_device_to_host("disallow_explicit"):
+        out = [encoding.action_indices(batch), encoding.action_indices(batch, entities),
+               encoding.action_rows(batch, expansion), encoding.action_rows(batch, expansion, entities),
+               encoding.action_of_target(batch, zeros), encoding.target_of_action(batch, zeros),
+               encoding.action_entities_of(batch, zeros, zeros), encoding.target_graph(batch),
+               encoding.action_indices(empty, np.full(3, -1)), encoding.action_of_target(empty, zeros[:0])]
+    assert {d.platform for x in out for d in x.devices()} == {"cpu"}
 
 
 def table_reads(table, ids):

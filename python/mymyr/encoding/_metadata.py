@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Callable
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, TypeVar, cast
 
 import numpy as np
 
@@ -12,6 +13,8 @@ from mymyr.encoding._suite import SuiteBatch
 
 __all__ = ["TupleColumns", "entity_counts", "tuple_counts", "entity_graph", "entity_roles", "object_mask",
            "object_entities", "target_graph", "tuple_columns"]
+
+_Function = TypeVar("_Function", bound=Callable[..., Any])
 
 
 class TupleColumns(NamedTuple):
@@ -41,11 +44,17 @@ def _array(batch: Any, name: str) -> Any:
     return array
 
 
-def _arange(reference: Any, size: int) -> Any:
-    xp = _namespace(reference)
+def _placement(reference: Any) -> dict[str, Any]:
+    """The arguments that put a new array on the device of ``reference``: none in JAX, which puts it on its default
+    device (see :func:`_where_it_is`) or, inside a trace, wherever the trace runs."""
+    if _namespace(reference).__name__ not in ("numpy", "torch"):
+        return {}
     device = getattr(reference, "device", None)
-    placement = {} if device is None else {"device": device}
-    return xp.arange(size, dtype=reference.dtype, **placement)
+    return {} if device is None else {"device": device}
+
+
+def _arange(reference: Any, size: int) -> Any:
+    return _namespace(reference).arange(size, dtype=reference.dtype, **_placement(reference))
 
 
 def _at_least(least: int, value: Any) -> Any:
@@ -74,6 +83,43 @@ def _search(boundaries: Any, values: Any, side: str = "left") -> Any:
 def _of_suite(batch: Any) -> bool:
     """Whether ``batch`` is the batches of a suite's domains: a SuiteBatch or an environment's SuiteObservation."""
     return isinstance(batch, SuiteBatch) or isinstance(batch, tuple) and hasattr(batch, "batches")
+
+
+def _jax_device(batch: Any) -> Any:
+    """The device of a batch of JAX arrays that is not JAX's default device; None for every other batch, inside a trace
+    and for arrays on several devices."""
+    while _of_suite(batch):
+        parts = tuple(batch.batches.values()) if isinstance(batch, SuiteBatch) else batch.batches
+        if not parts:
+            return None
+        batch = parts[0]
+    array = getattr(batch, "entity_offsets", None)
+    if _namespace(array).__name__ in ("numpy", "torch"):
+        return None
+    import jax
+
+    device = getattr(array, "device", None)
+    if not isinstance(device, jax.Device) or device == (jax.config.jax_default_device or jax.local_devices()[0]):
+        return None
+    return device
+
+
+def _where_it_is(function: _Function) -> _Function:
+    """``function(batch, ...)``, which runs on the device of a batch of JAX arrays. JAX makes the arrays that depend on
+    no other (ranges, constants, the arguments from NumPy) on its default device: for a batch in host memory that may be
+    a GPU, from which they would have to come back."""
+
+    @functools.wraps(function)
+    def call(batch: Any, *arguments: Any, **options: Any) -> Any:
+        device = _jax_device(batch)
+        if device is None:
+            return function(batch, *arguments, **options)
+        import jax
+
+        with jax.default_device(device):
+            return function(batch, *arguments, **options)
+
+    return cast(_Function, call)
 
 
 def _by_domain(function: Callable[..., Any], batch: Any, *columns: Any) -> Any:
@@ -122,6 +168,7 @@ def _entities(batch: Any, offsets: Any) -> Any:
     return _arange(offsets, extent)
 
 
+@_where_it_is
 def entity_counts(batch: Any) -> Any:
     """Entities per graph, index dtype ``[G]``; zero past the live graphs of a capacity batch.
 
@@ -137,6 +184,7 @@ def entity_counts(batch: Any) -> Any:
     return xp.where(_arange(offsets, counts.shape[0]) < _graphs(batch, offsets), counts, 0)
 
 
+@_where_it_is
 def tuple_counts(batch: Any) -> Any:
     """Tuples per graph, index dtype ``[G]``, in either layout, also with ``emit_counts=False``.
 
@@ -165,6 +213,7 @@ def tuple_counts(batch: Any) -> Any:
     return xp.where(graphs < live, counts, 0)
 
 
+@_where_it_is
 def entity_graph(batch: Any) -> Any:
     """The graph of each entity, index dtype ``[E]``, suitable for pooling.
 
@@ -178,6 +227,7 @@ def entity_graph(batch: Any) -> Any:
     return _cast(_owner(batch, offsets, _entities(batch, offsets)), offsets.dtype)
 
 
+@_where_it_is
 def entity_roles(batch: Any) -> Any:
     """Roles of the entities, uint8 ``[E]``, including implicit object (0) and auxiliary (8) roles.
 
@@ -201,6 +251,7 @@ def entity_roles(batch: Any) -> Any:
     return _cast(xp.where(ids < _end(batch, offsets), roles, 0), xp.uint8)
 
 
+@_where_it_is
 def object_mask(batch: Any) -> Any:
     """Whether each entity is an object, bool ``[E]``; False past the live entities.
 
@@ -213,6 +264,7 @@ def object_mask(batch: Any) -> Any:
     return (entity_roles(batch) == 0) & (_entities(batch, offsets) < _end(batch, offsets))
 
 
+@_where_it_is
 def object_entities(batch: Any) -> Any:
     """Batch-global object entity ids, index dtype ``[sum(num_objects)]``, graph after graph.
 
@@ -227,6 +279,7 @@ def object_entities(batch: Any) -> Any:
     return _entities(batch, offsets)[object_mask(batch)]
 
 
+@_where_it_is
 def target_graph(batch: Any) -> Any:
     """The graph of each target slot, int64 ``[targets]``: what a softmax or a sum over each graph's targets groups by.
 
@@ -249,6 +302,7 @@ def _target_offsets(batch: Any) -> Any:
     return _array(batch, "target_offsets")
 
 
+@_where_it_is
 def tuple_columns(batch: Any) -> TupleColumns:
     """The argument slots of the batch's tuples as columns, a :class:`TupleColumns` ``(tuple, position, relation,
     live)`` with one entry per entry of ``relation_args``: the edges between tuples and entities of a message-passing

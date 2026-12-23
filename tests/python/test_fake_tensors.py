@@ -163,6 +163,18 @@ def test_a_tensor_without_memory_is_refused(case, make, call):
         CALLS[call](case, make)
 
 
+@pytest.mark.parametrize("call", ["rl.decode", "goal_masks", "suite goals", "StateRows labels", "rng.philox",
+                                  "action_of_target of a NumPy batch"])
+def test_what_vmap_maps_over_is_refused_where_it_is_read(case, call):
+    """The tensor of a function under torch.func.vmap has no memory of its own. (The operations on tensors take it:
+    test_encoding_action_maps.test_torch_func_transforms_the_maps.)"""
+    def mapped(k):
+        return CALLS[call](case, lambda x: x + k.to(x.dtype))
+
+    with pytest.raises(TypeError, match=MESSAGE):
+        torch.func.vmap(mapped)(torch.zeros(2, dtype=torch.int64))
+
+
 # The same for the arrays that mymyr.encoding.jax.encode takes from host memory: (its module, c, f) -> the result.
 JAX_CALLS = {
     "states": lambda ej, c, f: ej.encode(c.encoder, f(c.rows)),

@@ -3,6 +3,7 @@ arguments of the tuples, against loops over the explicit host arrays: NumPy, tor
 capacities, over one table and over a suite. ``encode(actions=True)`` against the encoding of the exact expansion."""
 
 import functools
+import os
 import warnings
 
 import numpy as np
@@ -11,6 +12,7 @@ import pytest
 import mymyr
 from mymyr import datasets, encoding, rl
 from conftest import ROOT, cuda_graph, no_host_waits, text_task, walk
+from python_children import run_code
 from test_encoding_device_actions import split_task
 from test_encoding_layers import same
 
@@ -216,6 +218,92 @@ def test_host_maps_answer_in_the_framework_of_the_batch(framework):
     wide = jnp.result_type(int)
     check(batch, loops, put=jnp.asarray, kind=module.Array, wide=wide)
     check(batch, loops, kind=module.Array, wide=wide)
+
+
+# the maps that take values per graph or per entity: (batch, expansion, actions of the graphs) -> the result
+OF_VALUES = {
+    "action_of_target": lambda b, x, a: encoding.action_of_target(b, a),
+    "target_of_action": lambda b, x, a: encoding.target_of_action(b, a),
+    "action_entities_of": lambda b, x, a: encoding.action_entities_of(b, a),
+    "action_entities_of graphs": lambda b, x, a: encoding.action_entities_of(b, a, a % 3),
+    "action_indices": lambda b, x, a: encoding.action_indices(b, encoding.action_entities_of(b, a)),
+    "action_rows": lambda b, x, a: encoding.action_rows(b, x, encoding.action_entities_of(b, a)),
+}
+
+
+@pytest.mark.parametrize("dev", ["cpu", "cuda"])
+@pytest.mark.parametrize("name", OF_VALUES)
+def test_torch_func_transforms_the_maps(dev, name):
+    """They are operations on their arguments: under vmap and functionalize as without."""
+    torch = pytest.importorskip("torch")
+    device = torch.device("cpu") if dev == "cpu" else gpu()[1]
+    task = task_of("gripper")
+    rows = rows_of(task)
+    encoder = encoding.FlatRelationEncoder(task, target_sources=("action",))
+    if dev == "cpu":
+        batch = encoder.encode(rows, actions=True, framework="torch")
+        expansion = rl.expand(task, rows, framework="torch")
+    else:
+        batch = encoder.encode(to_device(torch, rows, device), actions=True)
+        expansion = batch.action_rows
+    actions = torch.arange(-1, 5, device=device)[:, None].expand(-1, len(rows))
+    function = functools.partial(OF_VALUES[name], batch, expansion)
+    wanted = torch.stack([function(a) for a in actions])
+    assert (wanted >= 0).any() and (wanted < 0).any()
+    assert torch.equal(torch.func.vmap(function)(actions), wanted)
+    assert torch.equal(torch.func.vmap(torch.func.vmap(function))(actions[None]), wanted[None])
+    assert torch.equal(torch.func.functionalize(function)(actions[2]), wanted[2])
+
+
+JAX_BATCH_OF_THE_HOST = """
+import jax, numpy as np
+from conftest import text_task
+from mymyr import encoding, rl
+
+first, second = jax.devices()
+task = text_task("gripper__prob05")
+rows = np.asarray(task.encode([task.initial_state] * 3))
+encoder = encoding.FlatRelationEncoder(task, target_sources=("action",))
+host = encoder.encode(rows, actions=True)
+expansion, zeros, entities = rl.expand(task, rows), np.zeros(3, np.int64), encoding.action_entities(host)
+calls = [lambda b: encoding.action_indices(b), lambda b: encoding.action_indices(b, entities),
+         lambda b: encoding.action_rows(b, expansion), lambda b: encoding.action_rows(b, expansion, entities),
+         lambda b: encoding.action_of_target(b, zeros), lambda b: encoding.target_of_action(b, zeros),
+         lambda b: encoding.action_entities_of(b, zeros, zeros), lambda b: encoding.target_graph(b),
+         lambda b: encoding.tuple_columns(b).tuple, encoding.entity_counts, encoding.tuple_counts,
+         encoding.entity_graph, encoding.entity_roles, encoding.object_mask]
+of_none = [lambda b: encoding.action_of_target(b, zeros[:0]), lambda b: encoding.action_indices(b, np.full(4, -1))]
+no_actions = encoder.encode(rows, framework="jax")
+with jax.default_device(second):
+    for batch, same, functions in ((encoder.encode(rows, actions=True, framework="jax"), host, calls),
+                                   (encoder.encode(rows[:0], framework="jax"), encoder.encode(rows[:0]), of_none),
+                                   (no_actions, encoder.encode(rows), calls[4:7])):
+        assert batch.entity_offsets.devices() == {first}
+        for k, function in enumerate(functions):
+            with jax.transfer_guard_device_to_device("disallow_explicit"):
+                out = function(batch)
+            assert out.devices() == {first}, k
+            np.testing.assert_array_equal(out, function(same))
+    rows_of_suite = encoding.SuiteEncoder(rl.TaskTable([task]), target_sources=("action",)).encode(
+        rows, np.zeros(3, np.int32), actions=True, framework="jax")
+    with jax.transfer_guard_device_to_device("disallow_explicit"):
+        out = encoding.action_of_target(rows_of_suite, zeros)
+    assert out.devices() == {first}
+    np.testing.assert_array_equal(out, encoding.action_of_target(host, zeros))
+    out = encoding.action_of_target(batch, jax.numpy.zeros(3, int))  # JAX moves an array of its default device
+    assert out.devices() == {first}
+    np.testing.assert_array_equal(out, encoding.action_of_target(same, zeros))
+print("ok")
+"""
+
+
+def test_the_maps_of_a_jax_batch_run_where_it_is():
+    """Not on JAX's default device, through which host ids would go to the batch and back."""
+    pytest.importorskip("jax")
+    run = run_code(JAX_BATCH_OF_THE_HOST, capture_output=True, check=False, timeout=600, env={
+        **os.environ, "CUDA_VISIBLE_DEVICES": "", "JAX_PLATFORMS": "cpu", "PYTHONPATH": str(ROOT / "tests/python"),
+        "XLA_FLAGS": "--xla_force_host_platform_device_count=2"})
+    assert run.returncode == 0 and run.stdout.strip() == "ok", run.stderr[-4000:]
 
 
 @pytest.mark.parametrize("name", ["gripper", "split"])
