@@ -19,6 +19,7 @@
 // A graph above the limit of the entities and one that was cut by the limit of the rounds have the colours 0 and the
 // round -1, and set their bits in the status.
 
+#include "mymyr/encoding/buffers.hpp"
 #include "mymyr/encoding/wl_tuples.hpp"
 
 namespace mymyr::encoding::wl
@@ -59,7 +60,31 @@ struct Extents
 /// The word of a call without such a graph.
 inline constexpr u64 k_no_graph = ~u64{0};
 /// The status bit of a call that found a graph above the limit of the entities: that of a batch above its capacities.
-inline constexpr u32 k_too_large = 1;
+inline constexpr u32 k_too_large = k_overflow_capacity;
+
+/// What a call takes of a batch.
+struct Admitted
+{
+    u64 graphs = 0;  // the live graphs, none of a batch that `bits` refuses
+    u64 bits = 0;    // the status bits of the batch
+};
+/// What a call takes of a batch with `graphs` graphs and `entities` entities in its extents. `live`: the live graphs,
+/// clamped to the extent, or null for all. `sizes`: the size words, whose sixth holds the overflow bits, or null. The
+/// arrays of a batch that overflowed hold nothing. One whose live graphs have more entities than the extent has not
+/// told its true one: the results and the scratch have no room for it, as if it had overflowed its capacities.
+template<class I>
+[[nodiscard]] MYMYR_HD Admitted admitted(const I* entity_offsets, const i64* live, const i64* sizes, u64 graphs,
+                                         u64 entities)
+{
+    Admitted out{graphs, sizes ? static_cast<u64>(sizes[5]) & 7 : 0};
+    if (live)
+        out.graphs = *live < 0 ? 0 : static_cast<u64>(*live) < graphs ? static_cast<u64>(*live) : graphs;
+    if (out.bits == 0 && out.graphs != 0 && static_cast<u64>(entity_offsets[out.graphs]) > entities)
+        out.bits = k_overflow_capacity;
+    if (out.bits != 0)
+        out.graphs = 0;
+    return out;
+}
 
 // ------------------------------------------------------------------------------------------------ plans
 
@@ -322,8 +347,8 @@ struct Launch
     RuleView rule;
     BatchView<I> batch;  // of the extent of the graphs, without the fields and numeric_skip
     FieldView<I> field[k_max_launch_fields];
-    const i64* live = nullptr;   // the live graphs, clamped to the extent; null: all
-    const i64* sizes = nullptr;  // the size words of a batch with capacities, whose overflow bits are the sixth
+    const i64* live = nullptr;   // the live graphs and the size words of a batch, as admitted() takes them
+    const i64* sizes = nullptr;
     const u8* asked = nullptr;   // [graphs] the graphs asked for; null: all
     Outputs out;
     u64* status = nullptr;  // [2]: the bits, and the graph_word of the first graph that is too large
@@ -371,13 +396,10 @@ MYMYR_HD void begin_launch(const Launch<I>& p, u64 lane, u64 lanes)
     fill(p.out.settled, p.out.graphs, u8{0});
     if (lane != 0)
         return;
-    const u64 bits = p.sizes ? static_cast<u64>(p.sizes[5]) & 7 : 0;
-    i64 live = p.live ? *p.live : static_cast<i64>(p.extents.graphs);
-    live = live < 0 ? 0 : live;
-    live = live > static_cast<i64>(p.extents.graphs) ? static_cast<i64>(p.extents.graphs) : live;
+    const Admitted batch = admitted(p.batch.entity_offsets, p.live, p.sizes, p.extents.graphs, p.extents.entities);
     p.head() = Head{};
-    p.head().graphs = bits != 0 ? 0 : static_cast<u64>(live);  // the arrays of a batch that overflowed hold nothing
-    p.status[0] = bits;
+    p.head().graphs = batch.graphs;
+    p.status[0] = batch.bits;
     p.status[1] = k_no_graph;
 }
 

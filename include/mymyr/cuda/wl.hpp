@@ -49,7 +49,8 @@ struct WlCall
     encoding::wl::Outputs out;
     /// [2] the status bits, and wl::graph_word of the first graph above the limit of the entities, or wl::k_no_graph.
     /// Unlike the host's refine and stable, a call refuses no graph: such a one has the colours 0 and the round -1, and
-    /// the bit wl::k_too_large. A batch that overflowed gives its own bits and no colours.
+    /// the bit wl::k_too_large. A batch that overflowed gives its own bits and no colours, one with more live entities
+    /// than extents.entities the bit wl::k_too_large and none.
     u64* status = nullptr;
 };
 

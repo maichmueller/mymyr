@@ -280,6 +280,41 @@ TEST(WlLaunch, WordsOfTheBatchSayWhatIsLive)
             }
 }
 
+TEST(WlLaunch, ABatchWithMoreEntitiesThanItsExtentHasNoColors)
+{
+    const Drawn drawn(drawn_graphs(12, 5, 23));
+    Batch batch(*drawn.bundle, *drawn.schema);
+    const i64 all = static_cast<i64>(batch.extents.graphs);
+    i64 fewer = all;  // the most live graphs with fewer entities than all of them
+    while (batch.arrays.narrow.entity_offsets[fewer] == batch.arrays.narrow.entity_offsets[all])
+        --fewer;
+    const u64 entities = batch.extents.entities;
+    for (const u64 told : {entities - 1, u64{1}, u64{0}})
+        for (const auto neighbors : {Neighbors::Multiset, Neighbors::Set})
+            for (const auto& [k, variant] : k_all_steps)
+                for (const wl::Request& request : requests_of(k, variant))
+                {
+                    SCOPED_TRACE(::testing::Message() << name_of(request) << " " << to_string(neighbors) << " " << told
+                                                      << " of " << entities);
+                    batch.extents.entities = told;
+                    Result nothing = room_for(request, batch.extents, 0);
+                    std::ranges::fill(nothing.round, -1);
+                    nothing.status[0] = k_overflow_capacity;
+                    for (const wl::Tuning& tuning : tunings())
+                        EXPECT_EQ(by_launches<i32>(*drawn.rule(neighbors), batch, request, tuning), nothing);
+                    if (told == entities - 1)  // the live graphs count, not those behind them
+                    {
+                        const Result live = by_launches<i32>(*drawn.rule(neighbors), batch, request, tunings()[0],
+                                                             {&fewer, nullptr});
+                        EXPECT_EQ(live.status[0] & k_overflow_capacity, 0u);
+                        if (!request.stable)
+                        {
+                            EXPECT_NE(live.graph[0], 0u);
+                        }
+                    }
+                }
+}
+
 TEST(WlLaunch, OnlyTheGraphsAskedForAreRefined)
 {
     const Drawn drawn(drawn_graphs(15, 5, 31));

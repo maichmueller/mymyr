@@ -173,6 +173,31 @@ def test_a_batch_that_overflowed_has_its_bits_and_no_colors(bits, arena, device)
             assert not hasattr(colors, "round") or bool((colors.round == -1).all())
 
 
+@pytest.mark.parametrize("spare", [None, 3])
+def test_an_entity_capacity_below_the_entities_gives_no_colors(spare, kinds, device):
+    """Of implicit entity arrays the batch alone knows the extent. One that is too small is a batch above its
+    capacities: nothing is written where the results have no room."""
+    encoder, batch = kinds("implicit entities")
+    entities = int(batch.entity_offsets[-1])
+    tensors = tensors_of(encoder, batch, device, spare=spare)
+    for capacity in (entities - 1, 1, 0):
+        tensors._entity_capacity = capacity
+        for how in every_way():
+            for call in calls_of(how):
+                colors = call(tensors)
+                assert int(colors.status) == 1 and colors.entity.shape[-1] == capacity
+                assert not any(bool(x.any()) for x in colors[:3])
+                assert not hasattr(colors, "round") or bool((colors.round == -1).all())
+        with pytest.raises(ValueError, match="mymyr: wl: the batch has more entities than the entity_capacity= that"):
+            wl.hierarchy(tensors)
+    tensors._entity_capacity = entities - 1
+    if spare is None:  # an exact batch whose graphs may be above a limit is waited for, and raises
+        with pytest.raises(ValueError, match="mymyr: wl: the batch has more entities than the entity_capacity= that"):
+            wl.stable(tensors, 2, max_entities=1)
+    tensors._entity_capacity = entities
+    assert_host_colors(encoder, batch, tensors, lambda b: wl.stable(b, 2))
+
+
 def test_the_encoder_on_a_device_and_its_capacities(cuda):
     """What encode() gives for rows in device memory, exact and with capacities it fits and does not."""
     task = text_task(BLOCKS)

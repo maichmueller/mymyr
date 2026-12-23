@@ -75,8 +75,9 @@ class Refinement(NamedTuple):
     uint64 in NumPy, int64 with the same bits in torch, and in JAX uint32 with a last axis of 2 for the halves of a
     colour, the low one first. ``status`` is an int64 (in JAX uint32) scalar, 0 for a batch in host memory, which has
     colours for every graph or raises. A call on tensors or JAX arrays that does not wait for the device puts there what
-    it cannot raise: the bits 1, 2 and 4 of a batch that overflowed or is invalid, which has no colours, 1 also for
-    graphs above ``max_entities``, which have none."""
+    it cannot raise: the bits 1, 2 and 4 of a batch that overflowed or is invalid, which has no colours, 1 also for one
+    with more entities than the ``entity_capacity`` it was made with, and for graphs above ``max_entities``, which have
+    none."""
 
     graph: Any
     entity: Any

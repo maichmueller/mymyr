@@ -10,7 +10,8 @@ from mymyr._core import _encoding_wl as _core
 __all__ = ["TOO_LARGE", "Call", "Handles", "Rule", "checked", "cut", "entities_of", "may_be_too_large", "rule_of",
            "too_large"]
 
-TOO_LARGE = 1  # the status bit of a graph above the limit of the entities
+TOO_LARGE = 1  # the status bit of a graph above the limit of the entities, and of a batch above its capacities
+_NO_GRAPH = 2**64 - 1  # the second word of a status that names no graph
 
 
 class Rule:
@@ -119,7 +120,11 @@ def may_be_too_large(call: Call, entities: Any) -> bool:
 
 
 def too_large(call: Call, word: int) -> ValueError:
-    """The error of the host for the graph and its entities that the second word of a status names."""
+    """The error of the host for the graph and its entities that the second word of a status names, or that for a batch
+    with more entities than its extent."""
+    word &= _NO_GRAPH
+    if word == _NO_GRAPH:
+        return ValueError("mymyr: wl: the batch has more entities than the entity_capacity= that it was made with")
     graph, count = word >> 32, word & 0xFFFFFFFF
     level, limit = call.k, _core.entity_limit(call.k, call.k, call.max_entities)
     if call.stable and call.k == 3:  # level 2 comes before it, and refuses the graphs above its own limit

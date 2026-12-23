@@ -190,6 +190,31 @@ def test_the_encoder_in_jax_and_its_capacities(options, device):
     assert int(wl.stable(small, 2).status) == 1 and not bool(wl.stable(small, 2).graph.any())
 
 
+@pytest.mark.parametrize("spare", [None, 3])
+def test_an_entity_capacity_below_the_entities_gives_no_colors(spare, kinds, device):
+    """Of implicit entity arrays the batch alone knows the extent. One that is too small is a batch above its
+    capacities: nothing is written where the results have no room."""
+    encoder, batch = kinds("implicit entities")
+    entities = int(batch.entity_offsets[-1])
+    arrays = jax_of(encoder, batch, device, spare=spare)
+    for capacity in (entities - 1, 1, 0):
+        arrays._entity_capacity = capacity
+        for how in every_way():
+            for call in calls_of(how):
+                for colors in (call(arrays), jax.jit(call)(arrays)):
+                    assert int(colors.status) == 1 and colors.entity.shape[-2] == capacity
+                    assert not any(bool(x.any()) for x in colors[:3])
+                    assert not hasattr(colors, "round") or bool((colors.round == -1).all())
+        with pytest.raises(ValueError, match="mymyr: wl: the batch has more entities than the entity_capacity= that"):
+            wl.hierarchy(arrays)
+    arrays._entity_capacity = entities - 1
+    if spare is None:  # an exact batch whose graphs may be above a limit is waited for, and raises
+        with pytest.raises(ValueError, match="mymyr: wl: the batch has more entities than the entity_capacity= that"):
+            wl.stable(arrays, 2, max_entities=1)
+    arrays._entity_capacity = entities
+    assert_host_colors(encoder, batch, arrays, lambda b: wl.stable(b, 2), device)
+
+
 def test_an_eager_call_is_compiled_once(arena, device, monkeypatch):
     """For the shapes of its batch, its rule and its options, of which the threads reach the call."""
     rng = random.Random(13)

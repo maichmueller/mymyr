@@ -360,12 +360,16 @@ calls do not wait, nor do those of any batch in a capture or a compiled function
 | Bit | Meaning | Colours |
 |---|---|---|
 | 1, 2, 4 | the batch itself overflowed or is invalid, with the [bits of its own status](encoding.md#capacities-status-and-synchronization) | none |
+| 1 | or the batch has more entities than the `entity_capacity=` that it was made with | none |
 | 1 | or a graph has more than `max_entities` entities | that graph has none |
 | 8 | `max_rounds` cut off a graph | that graph has none |
 
-`hierarchy` raises `ValueError` for a batch that overflowed or is invalid, and otherwise reads the live graphs alone. A
-batch of tensors made with `DeviceFlatBatch.from_arrays` from an encoding with `omit={"entities"}` has to know its
-`entity_capacity=`.
+`hierarchy` raises `ValueError` for a batch that overflowed or is invalid, and otherwise reads the live graphs alone.
+
+The colours of the entities take their extent from the entity arrays. A batch without them, one of an encoder with
+[`entity_arrays="auto"`](encoding.md#layouts-and-omitted-arrays), knows it where an encoder made it. Made with
+`DeviceFlatBatch.from_arrays`, `from_call` or `JaxFlatBatch` it needs the `entity_capacity=`, at least the last entry of
+its `entity_offsets`.
 
 **Capture and compile.** `refine` and `stable` can be part of a CUDA graph capture and of a function under
 `torch.compile(fullgraph=True)`; the options are constants of the compiled function. Make the first call of a schema

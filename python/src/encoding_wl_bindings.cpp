@@ -429,8 +429,13 @@ void wl_run(const PyWlRule& rule, const wl::Request& request, const WlArraysArg&
     const auto* asked = reinterpret_cast<const u8*>(std::get<2>(counts));
     auto* status = reinterpret_cast<u64*>(std::get<5>(results));
     const u64 rows = request.stable ? 1 : u64{request.rounds} + 1;
-    const i64 graphs = std::clamp<i64>(live ? *live : static_cast<i64>(out.graphs), 0, static_cast<i64>(out.graphs));
-    status[0] = sizes ? static_cast<u64>(sizes[5]) & 7 : 0;
+    const wl::FindArray find = wl_find(rule, arrays);
+    const void* offsets = find("entity_offsets")->data;
+    const wl::Admitted held =
+        rule.schema->options().index == encoding::IndexType::I64
+            ? wl::admitted(static_cast<const i64*>(offsets), live, sizes, out.graphs, out.entities)
+            : wl::admitted(static_cast<const i32*>(offsets), live, sizes, out.graphs, out.entities);
+    status[0] = held.bits;
     status[1] = wl::k_no_graph;
     // the colours of what a batch does not have
     std::fill_n(out.graph, rows * out.graphs, u64{0});
@@ -438,9 +443,9 @@ void wl_run(const PyWlRule& rule, const wl::Request& request, const WlArraysArg&
     std::fill_n(out.tuple, out.tuple ? rows * out.tuples : 0, u64{0});
     std::fill_n(out.round, out.round ? out.graphs : 0, -1);
     std::fill_n(out.settled, out.settled ? out.graphs : 0, u8{0});
-    if (status[0] != 0)
+    if (held.bits != 0)
         return;
-    wl::BatchArrays batch = wl::BatchArrays::over(*rule.schema, static_cast<u64>(graphs), wl_find(rule, arrays));
+    wl::BatchArrays batch = wl::BatchArrays::over(*rule.schema, held.graphs, find);
     batch.graph_extent = out.graphs;
     batch.entities = out.entities;
     batch.tuples = out.tuples;
