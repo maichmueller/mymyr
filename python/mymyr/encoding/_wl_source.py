@@ -103,9 +103,10 @@ class HostSource:
         held = self.batch.as_dict("numpy")
         return {name: np.asarray(held[name]) for name in names}
 
-    def host(self) -> Any:
-        """The batch in host memory."""
-        return self.batch
+    def structures(self, pairs: Any, slots: np.ndarray, graph: np.ndarray, node: np.ndarray, kind: str,
+                   ignore: Any) -> None:
+        """Puts the graphs `graph` with their entities or tuples `node` (`kind`) into the slots of the pairs."""
+        pairs.read(self.batch, slots, graph, node, kind, ignore)
 
     def checksum(self) -> int:
         """A checksum of the arrays."""
@@ -144,16 +145,24 @@ class ArraySource:
 
     def arrays(self, names: Iterable[str]) -> dict[str, np.ndarray]:
         """The entries of the live graphs in arrays of the batch."""
-        return self.calls.read({name: self.batch._arrays[name] for name in names}, self._extents)
+        return self._read("the arrays that name the items", names)
+
+    def _read(self, what: str, names: Iterable[str]) -> dict[str, np.ndarray]:
+        return self.calls.read(what, {name: self.batch._arrays[name] for name in names}, self._extents)
 
     def _copy(self) -> dict[str, Any]:
         """The scalars and arrays of the live graphs as those of a host batch."""
         held = self.batch.as_dict("numpy")
         return {name: _wl_call.cut(name, value, self._extents) for name, value in held.items()}
 
-    def host(self) -> Any:
-        """A copy of the batch in host memory."""
-        return _encoding.FlatBatch.from_arrays(self.schema, self._copy())
+    def structures(self, pairs: Any, slots: np.ndarray, graph: np.ndarray, node: np.ndarray, kind: str,
+                   ignore: Any) -> None:
+        """What it is for a host batch, over copies of the arrays that a rule of the schema reads."""
+        rule = _wl_call.rule_of(self.batch._layout, ignore, "multiset")
+        held = self._read("the graphs of the pairs", (name for name, _ in rule.arrays))
+        arrays = [np.ascontiguousarray(array) for array in held.values()]
+        pairs.read_arrays(rule.native, [(array.ctypes.data, array.size) for array in arrays], self.graphs, slots, graph,
+                          node, kind)
 
     def checksum(self) -> int:
         """A checksum of the arrays, which are copied for it."""

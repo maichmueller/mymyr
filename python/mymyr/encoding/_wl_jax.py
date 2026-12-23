@@ -116,9 +116,9 @@ def stable(batch: Any, k: Any, variant: Any, ignore: Iterable[str], neighbors: A
 # ------------------------------------------------------------------------------------------------ for hierarchies
 
 
-def read(arrays: dict[str, Any], extents: dict[str, int]) -> dict[str, np.ndarray]:
-    """The entries in use of arrays of a batch, on the host."""
-    host_wait("encoding.wl.hierarchy", "the arrays that name the items", *arrays.values())
+def read(what: str, arrays: dict[str, Any], extents: dict[str, int]) -> dict[str, np.ndarray]:
+    """The entries in use of arrays of a batch, on the host, for a hierarchy; ``what`` they are there."""
+    host_wait("encoding.wl.hierarchy", what, *arrays.values())
     return {name: _wl_call.cut(name, np.asarray(array), extents) for name, array in arrays.items()}
 
 

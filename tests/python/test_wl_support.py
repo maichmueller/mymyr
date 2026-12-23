@@ -547,8 +547,9 @@ def test_only_the_batches_of_compared_pairs_are_copied(kinds, place, monkeypatch
 
     encoder, host, _ = kinds("graphs")
     copies = []
-    native = _wl_source.ArraySource.host
-    monkeypatch.setattr(_wl_source.ArraySource, "host", lambda self: copies.append(self.batch) or native(self))
+    native = _wl_source.ArraySource.structures
+    monkeypatch.setattr(_wl_source.ArraySource, "structures",
+                        lambda self, *pairs: copies.append(self.batch) or native(self, *pairs))
     batches = [place.of(encoder, host, spare=k) for k in range(3)]
     count = host.num_graphs
     # the graphs of one batch have a label each, and those of the others the class
@@ -562,6 +563,21 @@ def test_only_the_batches_of_compared_pairs_are_copied(kinds, place, monkeypatch
     h = wl.hierarchy(batches, labels)
     assert h.pairs().tolist() == [[first, second]] and h.same_graph.tolist() == [1]
     assert copies == batches[:1]
+
+
+def test_the_graphs_of_the_pairs_are_read_without_a_batch_in_host_memory(kinds, place, monkeypatch):
+    """A batch of a framework is not checked array by array for the few graphs that are compared."""
+    if place.framework == "NumPy":
+        pytest.skip("a host batch is there")
+    from mymyr.encoding import _wl_source
+
+    encoder, host, _ = kinds("graphs")
+    labels = np.arange(host.num_graphs) % 4
+    want, batch = wl.hierarchy(host, labels), place.of(encoder, host, spare=2)
+    monkeypatch.setattr(_wl_source.ArraySource, "_copy", lambda self: pytest.fail("the whole batch is copied"))
+    got = wl.hierarchy(batch, labels)
+    assert len(got.same_graph) and set(got.same_graph.tolist()) <= {0, 1}
+    assert_same_hierarchy(want, got)
 
 
 def test_the_waits_of_a_hierarchy(kinds, place):

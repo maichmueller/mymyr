@@ -802,6 +802,6 @@ def _same_graph(batches: _Batches, pairs: np.ndarray, ignore: Iterable[str], thr
                 graph = items.graph[at].astype(np.int64)
                 node = np.zeros(len(at), np.int64) if items.node is None else items.node[at].astype(np.int64)
                 with batches.within(i):
-                    held.read(source.host(), slots.astype(np.int64), graph, node, batches.of.kind, ignore)
+                    source.structures(held, slots.astype(np.int64), graph, node, batches.of.kind, ignore)
         out[:len(asked) // 2] = held.same_graph(threads, pool)
     return out

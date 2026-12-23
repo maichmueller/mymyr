@@ -379,10 +379,23 @@ struct PyPairs
 {
     std::vector<wl::Structure> slots;
 
-    void read(BatchArg batch, ArrayIn slots_in, ArrayIn graphs_in, ArrayIn nodes_in, Arg<ann::WlKind> kind_in,
-              NamesArg ignore)
+    void read(BatchArg batch, ArrayIn slots_in, ArrayIn graphs, ArrayIn nodes, Arg<ann::WlKind> kind, NamesArg ignore)
     {
         const Input in = input_of(batch, ignore, nb::str("multiset"));
+        take(*in.rule, in.arrays, slots_in, graphs, nodes, kind);
+    }
+
+    void read_arrays(const PyWlRule& rule, const WlArraysArg& arrays, IntArg live, ArrayIn slots_in, ArrayIn graphs,
+                     ArrayIn nodes, Arg<ann::WlKind> kind)
+    {
+        const u64 held = int_arg<u64>(live, "live", 0, wl_extent(rule, arrays, "num_objects"));
+        take(*rule.rule, wl::BatchArrays::over(*rule.schema, held, wl_find(rule, arrays)), slots_in, graphs, nodes,
+             kind);
+    }
+
+    void take(const wl::Rule& rule, const wl::BatchArrays& batch, ArrayIn slots_in, ArrayIn graphs_in,
+              ArrayIn nodes_in, Arg<ann::WlKind> kind_in)
+    {
         const auto at = read_vector<i64>(slots_in, "slots"), graphs = read_vector<i64>(graphs_in, "graphs"),
                    nodes = read_vector<i64>(nodes_in, "nodes");
         const std::string text = nb::cast<std::string>(nb::handle(kind_in));
@@ -394,10 +407,13 @@ struct PyPairs
         for (const i64 slot : at)
             if (slot < 0 || static_cast<usize>(slot) >= slots.size())
                 refuse("slot " + std::to_string(slot) + " of " + std::to_string(slots.size()));
+        for (const i64 g : graphs)
+            if (g < 0 || static_cast<u64>(g) >= batch.graphs)
+                refuse("graph " + std::to_string(g) + " of " + std::to_string(batch.graphs));
         nb::gil_scoped_release release;
         for (usize i = 0; i < at.size(); ++i)
             slots[static_cast<usize>(at[i])] =
-                wl::structure_of(*in.rule, in.arrays, {static_cast<u64>(graphs[i]), kind, static_cast<u64>(nodes[i])});
+                wl::structure_of(rule, batch, {static_cast<u64>(graphs[i]), kind, static_cast<u64>(nodes[i])});
     }
 
     ArrayOut same_graph(IntArg threads, PoolArg pool) const
@@ -507,6 +523,10 @@ void bind_encoding_wl(nb::module_& parent)
         .def("read", &PyPairs::read, "batch"_a, "slots"_a, "graphs"_a, "nodes"_a, "kind"_a, "ignore"_a = nb::tuple(),
              "Puts the graphs of a batch, with the entity or tuple nodes[i] of graph graphs[i], into the slots "
              "(int64): 2 * p and 2 * p + 1 are the pair p.")
+        .def("read_arrays", &PyPairs::read_arrays, "rule"_a, "arrays"_a, "live"_a, "slots"_a, "graphs"_a, "nodes"_a,
+             "kind"_a,
+             "read for a batch of `live` graphs in host memory that is given as in Rule.run, by the address and the "
+             "entries of each of the arrays of a rule with neighbors='multiset'.")
         .def("same_graph", &PyPairs::same_graph, "threads"_a = 1, "pool"_a = nb::none(),
              "int8 per pair: 1 if the two are one up to the names of the entities, 0 if not, -1 if the search ended "
              "without telling.");
