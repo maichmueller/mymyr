@@ -22,6 +22,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace mymyr::python
@@ -540,6 +541,9 @@ WordsLayout words_layout(const void* data, u8 code, u8 bits, u16 lanes, usize nd
     i64 row_stride = ndim == 2 ? strides[0] : cols;
     if (row_stride < 0)
         throw nb::type_error("mymyr: negative row strides are not supported");
+    if (row_stride == 0 && rows > 1 && cols > 0)
+        throw nb::type_error("mymyr: the states are one row repeated without memory of its own for each (a row stride of "
+                             "0): pass a contiguous copy");
     u32 words = static_cast<u32>(cols);
     if (bits == 32)
     {
@@ -556,8 +560,6 @@ WordsLayout words_layout(const void* data, u8 code, u8 bits, u16 lanes, usize nd
     w.rows = static_cast<u64>(rows);
     w.words = words;
     w.stride = static_cast<u64>(rows > 1 ? row_stride : words);
-    if (w.stride == 0)
-        w.stride = words;
     w.single = ndim == 1;
     w.enc = {bits, code == dl::k_int};
     return w;
@@ -667,8 +669,25 @@ StateBatch import_states(nb::handle obj, u32 task_words)
             strides[i] = arr.stride(i);
         }
         const nb::dlpack::dtype dt = arr.dtype();
-        w = words_layout(arr.data(), dt.code, dt.bits, dt.lanes, arr.ndim(), shape.data(), strides.data());
-        b.keep_native = std::make_shared<nb::ndarray<nb::ro>>(std::move(arr));
+        const auto layout = [&]
+        { return words_layout(arr.data(), dt.code, dt.bits, dt.lanes, arr.ndim(), shape.data(), strides.data()); };
+        if (arr.ndim() == 2 && shape[0] > 1 && strides[0] == 0)  // one row repeated (a broadcast array): a copy for each
+        {
+            const u64 rows = std::exchange(shape[0], 1);
+            w = layout();
+            auto copies = std::make_shared<std::vector<u64>>();
+            copies->reserve(rows * w.words);
+            for (u64 i = 0; i < rows; ++i)
+                copies->insert(copies->end(), w.data, w.data + w.words);
+            w.data = copies->data();
+            w.rows = rows;
+            b.keep_native = std::move(copies);
+        }
+        else
+        {
+            w = layout();
+            b.keep_native = std::make_shared<nb::ndarray<nb::ro>>(std::move(arr));
+        }
     }
     else
     {

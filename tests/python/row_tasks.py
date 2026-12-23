@@ -113,6 +113,77 @@ def rows_of_every_goal(steps=40):
     return Rows(table, states, words, ids, open_)
 
 
+class MarkedRows(NamedTuple):
+    """The rows of :func:`rows_of_every_goal` with invalid rows between them: ids outside the table and slots that the
+    instances do not have."""
+    table: object
+    words: np.ndarray  # uint64 [N, W + NN]
+    ids: np.ndarray  # int64, some past int32
+    status: np.ndarray  # uint8
+    open: np.ndarray  # -1 for an invalid row
+
+
+@functools.cache
+def marked_rows():
+    c = rows_of_every_goal()
+    words, ids, status = c.words.copy(), c.ids.astype(np.int64), np.zeros(len(c.ids), np.uint8)
+    outside = [-1, len(c.table), -7, 2**32, -(2**32), 2**40 + 1]
+    for i in range(0, len(ids), 3):
+        ids[i], status[i] = outside[i // 3 % len(outside)], 1
+    for i in range(1, len(ids), 5):
+        slots = c.table.tasks[c.ids[i]].num_atoms
+        if slots % 64:
+            words[i, slots // 64] |= np.uint64(1) << np.uint64(slots % 64 + i % (64 - slots % 64))
+            status[i] |= 0 if status[i] else 2  # nothing is read of a row without an instance
+    assert set(status) == {0, 1, 2}
+    return MarkedRows(c.table, words, ids, status, np.where(status == 0, c.open, -1).astype(np.int32))
+
+
+def random_masks(rng, table, ids, rows, width):
+    """Goal masks [rows, width] over the fluent slots of the rows' instances, a few atoms each."""
+    slots = [table.tasks[g].num_atoms for g in ids]
+    limit = np.array(slots if rows > 1 else [min(slots)])
+    bits = rng.random((2, rows, 64 * width)) < (0.02 if rows > 1 else 0.5)  # one row: the few slots of all instances
+    bits &= np.arange(64 * width) < limit[:, None]
+    return np.packbits(bits, axis=-1, bitorder="little").reshape(2, rows, 8 * width).view(np.uint64)
+
+
+def open_literals(words, pos, neg):
+    """The literals of masks that rows of atom words leave open, by definition; every array [N, W] or [1, W]."""
+    width = max(words.shape[1], pos.shape[1])
+    words, pos, neg = (np.pad(x, ((0, 0), (0, width - x.shape[1]))) for x in (words, pos, neg))
+    return np.bitwise_count((pos & ~words) | (neg & words)).sum(axis=1).astype(np.int32)
+
+
+@functools.cache
+def rows_of_host_axioms():
+    """Rows of a table whose second goal is over an axiom with a numeric constraint, which the device's axiom kernels do
+    not evaluate: (table, words, ids, the number of open parts by definition)."""
+    import mymyr
+    from mymyr import rl
+
+    if not hasattr(mymyr, "Domain"):
+        pytest.skip("built without the PDDL front end")
+    text = DOMAIN.replace("(dead ?x - thing))", "(dead ?x - thing) (many ?x - thing))", 1).replace(
+        " (:action switch-on", " (:derived (many ?x - thing) (and (on ?x) (>= (level ?x) 2)))\n (:action switch-on", 1)
+    domain = mymyr.Domain.from_string(text)
+    goals = ("(on a)", "(and (many a) (on b))")
+    tasks = [mymyr.Task(domain.instantiate_string(
+        "(define (problem p) (:domain parts) (:objects a b c - thing) (:init (on c) (fixed a) (= (level a) 0)"
+        " (= (level b) 0) (= (level c) 0) (= (limit a) 0) (= (limit b) 0) (= (limit c) 0))"
+        f" (:goal {goal}))"), atoms="reachable") for goal in goals]
+    table, words, ids, open_ = rl.TaskTable(tasks), [], [], []
+    for g, task in enumerate(tasks):
+        for s in walk(task, steps=60, seed=g, walks=2):
+            atoms = {str(a) for a in s.atoms()}
+            level = dict(zip(task.numeric_names, map(float, s.numeric_values())))["(level a)"]
+            on = {x: f"(on {x})" in atoms for x in "ab"}
+            words.append(task.encode([s])[0])
+            ids.append(g)
+            open_.append((not on["a"]) if g == 0 else (not (on["a"] and level >= 2)) + (not on["b"]))
+    return table, np.stack(words).astype(np.uint64), np.array(ids, np.int32), np.array(open_, np.int32)
+
+
 def in_framework(array, framework):
     """A NumPy array of rows, masks or ids as an array of ``framework`` on the CPU, uint64 words in its encoding."""
     array = np.asarray(array)

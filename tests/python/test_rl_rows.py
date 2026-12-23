@@ -9,7 +9,8 @@ import pytest
 import mymyr
 from mymyr import rl, search
 from conftest import ROOT, text_task, walk
-from row_tasks import GOALS, in_framework, parts_task, rows_of_every_goal
+from row_tasks import (GOALS, in_framework, marked_rows, open_literals, parts_task, random_masks, rows_of_every_goal,
+                       rows_of_host_axioms)
 
 FRAMEWORKS = ["numpy", "torch", "jax"]
 UNDECIDED = [name for name, goal in GOALS.items() if goal.undecided]
@@ -22,22 +23,6 @@ def result(x, framework, dtype):
     x = np.asarray(x)
     assert x.dtype == dtype and x.ndim == 1
     return x
-
-
-def random_masks(rng, table, ids, rows, width):
-    """Goal masks [rows, width] over the fluent slots of the rows' instances, a few atoms each."""
-    slots = [table.tasks[g].num_atoms for g in ids]
-    limit = np.array(slots if rows > 1 else [min(slots)])
-    bits = rng.random((2, rows, 64 * width)) < (0.02 if rows > 1 else 0.5)  # one row: the few slots of all instances
-    bits &= np.arange(64 * width) < limit[:, None]
-    return np.packbits(bits, axis=-1, bitorder="little").reshape(2, rows, 8 * width).view(np.uint64)
-
-
-def open_literals(words, pos, neg):
-    """The literals of masks that rows of atom words leave open, by definition; every array [N, W] or [1, W]."""
-    width = max(words.shape[1], pos.shape[1])
-    words, pos, neg = (np.pad(x, ((0, 0), (0, width - x.shape[1]))) for x in (words, pos, neg))
-    return np.bitwise_count((pos & ~words) | (neg & words)).sum(axis=1).astype(np.int32)
 
 
 # ------------------------------------------------------------------------------------------------ goals of rows
@@ -174,6 +159,20 @@ def test_other_invalid_rows_raise_and_have_a_status():
         rl.is_goal(table, good, np.array([0, 2**40, 0]))
 
 
+def test_the_status_of_many_invalid_rows():
+    c = marked_rows()
+    assert np.array_equal(rl.row_status(c.table, c.words, c.ids), c.status)
+    good = c.status == 0
+    assert np.array_equal(rl.num_unsatisfied_goals(c.table, c.words[good], c.ids[good]), c.open[good])
+
+
+def test_goals_over_axioms_with_numeric_constraints():
+    table, words, ids, open_ = rows_of_host_axioms()
+    assert set(open_[ids == 1]) == {0, 1, 2}
+    assert np.array_equal(rl.num_unsatisfied_goals(table, words, ids), open_)
+    assert np.array_equal(rl.is_goal(table, words, ids), open_ == 0)
+
+
 def test_arrays_of_the_wrong_shape_raise():
     c = rows_of_every_goal()
     table, W, NN, N = c.table, c.table.words, c.table.numeric_words, len(c.ids)
@@ -208,6 +207,25 @@ def test_zero_rows(framework):
             count = rl.num_unsatisfied_goals(c.table, none, task_ids, goals=goals)
             assert result(count, framework, np.int32).shape == (0,)
             assert result(rl.row_status(c.table, none, task_ids, goals=goals), framework, np.uint8).shape == (0,)
+
+
+@pytest.mark.parametrize("framework", ["numpy", "torch"])
+def test_a_row_repeated_without_copies(framework):
+    """np.broadcast_to and torch.expand give rows that share their memory."""
+    c = rows_of_every_goal()
+    at, n, W = int(np.flatnonzero(c.open == 2)[0]), 4, c.table.words
+    ids = np.full(n, c.ids[at], np.int32)
+    pos, neg = random_masks(np.random.default_rng(4), c.table, c.ids[at : at + 1], 1, W)
+    row, pos, neg = (in_framework(x, framework) for x in (c.words[at : at + 1], pos, neg))
+    if framework == "torch":
+        repeated = lambda x: x.expand(n, -1)
+    else:
+        repeated = lambda x: np.broadcast_to(x, (n, x.shape[1]))
+    assert np.asarray(rl.num_unsatisfied_goals(c.table, repeated(row), ids)).tolist() == [2] * n
+    want = np.asarray(rl.num_unsatisfied_goals(c.table, repeated(row), ids, goals=(pos, neg)))
+    got = rl.num_unsatisfied_goals(c.table, repeated(row), ids, goals=(repeated(pos), repeated(neg)))
+    assert np.array_equal(np.asarray(got), want)
+    assert rl.expand(c.table, repeated(row), ids).total == n * rl.expand(c.table, row, ids[:1]).total
 
 
 def test_a_call_reads_what_was_written_in_place():
