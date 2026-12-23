@@ -155,7 +155,7 @@ class BatchedEnv:
     have at most 16 parameters (``fast_unsupported(table, actions="label")`` says why not).
 
     ``track_visited=H`` keeps hash tables ``visited`` int64 [N, H], ``visited_count`` int32 [N], and
-    ``visited_status`` int32 [1] (sticky bit 0: overflow) on ``device``. H is a power of two in [2, 2^20]; True selects
+    ``visited_status`` int32 [N] (sticky bit 0: overflow) on ``device``. H is a power of two in [2, 2^20]; True selects
     the next power of two at least 2 * (max_steps + 1), requiring bounded episodes. Reset inserts the initial state;
     step reports ``revisited`` before inserting the reached state and before any autoreset clears its table.
     Equal state hashes share one entry. Above 3/4 occupancy new keys are skipped, so membership can miss revisits.
@@ -263,7 +263,7 @@ class BatchedEnv:
         H = self.visited_capacity
         self.visited = torch.zeros((n, H), dtype=torch.int64, device=d) if H else None
         self.visited_count = torch.zeros(n, dtype=torch.int32, device=d) if H else None
-        self.visited_status = torch.zeros(1, dtype=torch.int32, device=d) if H else None
+        self.visited_status = torch.zeros(n, dtype=torch.int32, device=d) if H else None
         self.steps = torch.zeros(n, dtype=torch.int32, device=d)
         self.draws = torch.zeros(n, dtype=torch.int64, device=d)
         self.seed = torch.full((), rng._signed(self.core.seed), dtype=torch.int64, device=d)

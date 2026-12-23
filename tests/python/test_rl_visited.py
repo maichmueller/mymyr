@@ -84,7 +84,7 @@ def test_rollouts_match_state_sets(name, threads, autoreset):
             got = rl.visited_mask(env.visited.numpy(), env.visited_count.numpy(), hashes, parent)
             np.testing.assert_array_equal(got, [s in history[int(p)] for s, p in zip(successors, parent)])
         assert not env.visited_status.any()
-        assert pool.visited_status == 0
+        assert not np.asarray(pool.visited_status).any()
     assert env.visited_capacity == pool.visited_capacity == 32
     env.close()
 
@@ -106,12 +106,17 @@ def test_overflow_only_misses_revisits(threads):
             if b.revisited[i]:
                 assert state in seen[i]
             seen[i].add(state)
-    assert env.visited_status.item() == pool.visited_status == 1
-    assert (env.visited_count == 2).any()
+    status = np.asarray(pool.visited_status)
+    assert status.shape == (16,) and status.dtype == np.int32 and status.any()
+    np.testing.assert_array_equal(env.visited_status, status)
+    full = env.visited_count == 2
+    assert full.any()
+    assert env.visited_status[full].all()  # a full table overflowed
     env.clear_visited()
     pool.clear_visited()
     assert torch.all(env.visited_count == 1)
-    assert env.visited_status.item() == pool.visited_status == 1
+    np.testing.assert_array_equal(env.visited_status, status)  # sticky
+    np.testing.assert_array_equal(pool.visited_status, status)
     a, b = env.step(torch.full((16,), -1)), pool.step(actions=[-1] * 16)
     assert a.revisited.all() and np.asarray(b.revisited).all()
 
@@ -213,6 +218,7 @@ def test_absorbed_goal_and_disabled_tracking():
     assert torch.equal(env.visited, before)
     off = BatchedEnv(task, 2)
     assert off.visited is off.visited_count is off.visited_status is None
+    assert rl.CpuEnvPool(task, 2).visited_status is None
     assert not off.step().revisited.any()
     assert not np.asarray(rl.CpuEnvPool(task, 2).step().revisited).any()
 
@@ -426,7 +432,7 @@ def test_device_rollouts_equal_host(kind, autoreset, capacity):
                 got = rl.visited_mask(gpu.visited, gpu.visited_count, hashes, parents)
             assert torch_equal(want, got.cpu())
     assert revisits
-    assert int(cpu.visited_status) == (1 if capacity == 4 else 0)
+    assert cpu.visited_status.any() == (capacity == 4)
     gpu.check_errors()
     cpu.close()
     gpu.close()

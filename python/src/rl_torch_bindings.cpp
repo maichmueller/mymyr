@@ -688,7 +688,7 @@ private:
             throw nb::value_error("mymyr: visited capacity must be a power of two in [2, 2^20]");
         b.visited_capacity = static_cast<u32>(ext[1]);
         b.visited_count = in.get<i32>(count, "visited_count", {i32t}, {static_cast<i64>(b.rows)}, true);
-        b.visited_status = in.get<i32>(status, "visited_status", {i32t}, {1}, true);
+        b.visited_status = in.get<i32>(status, "visited_status", {i32t}, {static_cast<i64>(b.rows)}, true);
     }
 
     rl::EnvBatch raw_batch(u64 rows, std::uintptr_t states, std::uintptr_t task_ids, std::uintptr_t steps,

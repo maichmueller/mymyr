@@ -522,10 +522,11 @@ namespace
 struct HostVisited
 {
     std::vector<u64> table;
-    std::vector<i32> count, status{0};
+    std::vector<i32> count, status;
     std::vector<u8> revisited;
 
-    HostVisited(rl::EnvBatch& b, rl::StepOutputs& out, u64 rows, u32 H) : table(rows * H), count(rows), revisited(rows)
+    HostVisited(rl::EnvBatch& b, rl::StepOutputs& out, u64 rows, u32 H)
+        : table(rows * H), count(rows), status(rows), revisited(rows)
     {
         b.visited = table.data();
         b.visited_count = count.data();
@@ -543,13 +544,13 @@ struct DeviceVisited
     cuda::DeviceBuffer table, count, status, revisited;
 
     DeviceVisited(const cuda::ContextPtr& ctx, DeviceBatch& d, u32 capacity)
-        : N(d.N), H(capacity), table(ctx, d.N * capacity * 8, d.s), count(ctx, d.N * 4, d.s), status(ctx, 4, d.s),
+        : N(d.N), H(capacity), table(ctx, d.N * capacity * 8, d.s), count(ctx, d.N * 4, d.s), status(ctx, d.N * 4, d.s),
           revisited(ctx, d.N, d.s)
     {
         // not zero: reset() clears the tables
         cuda::check(cudaMemsetAsync(table.data(), 0xA5, N * H * 8, d.s), "memset");
         cuda::check(cudaMemsetAsync(count.data(), 0x5A, N * 4, d.s), "memset");
-        cuda::check(cudaMemsetAsync(status.data(), 0, 4, d.s), "memset");
+        cuda::check(cudaMemsetAsync(status.data(), 0, N * 4, d.s), "memset");
         d.b.visited = static_cast<u64*>(table.data());
         d.b.visited_count = static_cast<i32*>(count.data());
         d.b.visited_capacity = H;
@@ -561,7 +562,7 @@ struct DeviceVisited
     {
         ASSERT_EQ(to_host<u64>(table, N * H, s), h.table) << what << " step " << t;
         ASSERT_EQ(to_host<i32>(count, N, s), h.count) << what << " step " << t;
-        ASSERT_EQ(to_host<i32>(status, 1, s), h.status) << what << " step " << t;
+        ASSERT_EQ(to_host<i32>(status, N, s), h.status) << what << " step " << t;
         ASSERT_EQ(to_host<u8>(revisited, N, s), h.revisited) << what << " step " << t;
     }
 };
@@ -656,8 +657,8 @@ TEST(DeviceEnvVisited, FinishInsertsEqualHost)
                         if (t == 9 || t == 24)
                         {
                             // the caller acknowledges an overflow: saturated rows set the bit again on their next step
-                            hv.status[0] = 0;
-                            cuda::check(cudaMemsetAsync(dv.status.data(), 0, 4, d.s), "memset");
+                            std::fill(hv.status.begin(), hv.status.end(), 0);
+                            cuda::check(cudaMemsetAsync(dv.status.data(), 0, N * 4, d.s), "memset");
                         }
                         if (HasFatalFailure())
                             return;
@@ -665,7 +666,7 @@ TEST(DeviceEnvVisited, FinishInsertsEqualHost)
                     EXPECT_GT(revisits, 0u);
                     if (H == 8)
                     {
-                        EXPECT_EQ(hv.status[0], 1);
+                        EXPECT_GT(std::count(hv.status.begin(), hv.status.end(), 1), 0);
                     }
                     EXPECT_NO_THROW(env.check_errors());
                 }

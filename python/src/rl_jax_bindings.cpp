@@ -685,7 +685,6 @@ rl::EnvBatch make_batch(const Entry& e, const StateBufs& s, u64 N, i32* task_ids
     b.visited = s.visited.as<u64>();
     b.visited_count = s.visited_count.as<i32>();
     b.visited_status = s.visited_status.as<i32>();
-    b.visited_status_per_row = true;
     b.reset_counts = s.reset_counts.data ? s.reset_counts.as<u32>() : nullptr;
     return b;
 }

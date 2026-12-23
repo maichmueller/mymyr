@@ -346,7 +346,7 @@ def _visited_ptrs(info: tuple, states: Tensor, visited: Optional[Tensor], visite
     return [
         _ptr(visited, "visited", torch.int64, (n, H), info[0]),
         _ptr(visited_count, "visited_count", torch.int32, (n,), info[0]),
-        _ptr(visited_status, "visited_status", torch.int32, (1,), info[0]),
+        _ptr(visited_status, "visited_status", torch.int32, (n,), info[0]),
     ], H
 
 

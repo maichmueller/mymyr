@@ -135,8 +135,9 @@ public:
     [[nodiscard]] u32 numeric_words() const noexcept;
     [[nodiscard]] u32 label_width() const noexcept;
     [[nodiscard]] u32 visited_capacity() const noexcept;
-    /// Sticky overflow status (bit 0), safely readable while steps run.
-    [[nodiscard]] i32 visited_status() const noexcept;
+    /// A copy of the envs' sticky overflow status (bit 0) [num_envs], safely readable while steps run; empty with
+    /// tracking disabled.
+    [[nodiscard]] std::vector<i32> visited_status() const;
     /// Clears selected idle environments and inserts their current states.
     void clear_visited(const u32* env_ids = nullptr, u64 n = 0);
 

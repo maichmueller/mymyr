@@ -1370,6 +1370,18 @@ public:
         nb::gil_scoped_release release;
         m_pool->clear_visited(envs, a.n);
     }
+    /// A copy of the envs' overflow status [num_envs] in the pool's framework.
+    [[nodiscard]] nb::object visited_status() const
+    {
+        auto status = std::make_shared<const std::vector<i32>>(m_pool->visited_status());
+        ArraySpec s;
+        s.data = status->data();
+        s.shape = {static_cast<i64>(status->size())};
+        s.dtype = rl::DType::I32;
+        s.readonly = true;
+        s.owner = std::move(status);
+        return export_array(std::move(s), m_fw, default_words(m_fw));
+    }
     [[nodiscard]] const SuiteRef& ref() const noexcept { return m_ref; }
     [[nodiscard]] Framework framework() const noexcept { return m_fw; }
     [[nodiscard]] const nb::object& sampler() const noexcept { return m_sampler; }
@@ -2534,8 +2546,10 @@ void bind_rl(nb::module_& parent)
                      "The TaskTable or TaskSuite the environments run on.")
         .def_prop_ro("visited_capacity", [](const PyCpuPool& p) { return p.pool().visited_capacity(); },
                      "Slots per visited table, or zero with tracking disabled.")
-        .def_prop_ro("visited_status", [](const PyCpuPool& p) { return p.pool().visited_status(); },
-                     "Sticky overflow status: bit 0 means some episode exceeded its table's load limit.")
+        .def_prop_ro("visited_status", [opt](const PyCpuPool& p) {
+            return opt(p.pool().visited_capacity() != 0, [&] { return p.visited_status(); });
+        }, "[num_envs] int32 sticky overflow status, a copy that may be taken while steps run: bit 0 means that an "
+           "episode of the environment exceeded its table's load limit (None with tracking disabled).")
         .def("clear_visited", [](PyCpuPool& p, TaskIdsArg env_ids) { p.clear_visited(env_ids); },
              "env_ids"_a = nb::none(), "Clear selected idle environments' tables and insert their current states.")
         .def_prop_ro("num_envs", [](const PyCpuPool& p) { return p.pool().num_envs(); },

@@ -793,7 +793,7 @@ def test_visited_overflow_clear_reset_and_scan():
     np.testing.assert_array_equal(flags, expected)
     status = np.asarray(state.visited_status)
     assert status.shape == (6,) and set(status.tolist()) <= {0, 1} and status.any()
-    assert pool.visited_status == 1
+    np.testing.assert_array_equal(pool.visited_status, status)
     # a row whose table is full overflowed
     assert np.all(status[np.asarray(state.visited_count) == 2] == 1)
     mask = np.array([True, False, True, False, False, True])

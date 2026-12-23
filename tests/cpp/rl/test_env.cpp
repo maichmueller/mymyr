@@ -590,12 +590,12 @@ TEST(HostEnv, ClearVisitedOnlyReadsSelectedRows)
     std::array<u64, 16> visited{};
     std::array<i32, 2> count{};
     std::array<i32, 2> ids{};
-    i32 status = 0;
+    std::array<i32, 2> status{};
     x.b.task_ids = ids.data();
     x.b.visited = visited.data();
     x.b.visited_count = count.data();
     x.b.visited_capacity = 8;
-    x.b.visited_status = &status;
+    x.b.visited_status = status.data();
     env.reset(x.b);
     const auto before = visited;
     ids[0] = -1;

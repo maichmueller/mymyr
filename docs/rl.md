@@ -391,14 +391,14 @@ hash collisions. A full table also costs more per step: the probe sequence of ev
 at ¾ occupancy, so a capacity of at least twice the episode length (`track_visited=True`) is also the fast choice. On a
 CUDA device with autoreset, tables of 8192 words or more restart in a kernel of their own, which adds about 1 µs to
 every step, also to steps in which no episode ends. The torch tensors `env.visited` (int64 `[N, H]`), `env.visited_count` (int32 `[N]`) and
-`env.visited_status` (int32 `[1]`) expose the live storage on the environments' device; treat the table and counts as
+`env.visited_status` (int32 `[N]`) expose the live storage on the environments' device; treat the table and counts as
 read-only. A CUDA environment keeps them with one thread per environment, so they hold the same words as the CPU's
 after the same calls, on every device path (the fast path, the general path and label steps). Reset, step,
 autoreset and `clear_visited` update them on torch's current stream without a host synchronization; overflow sets the
 status on the device. On the fast path they are captured with the steps (`capture`, `torch.cuda.graph`,
-`torch.compile`). The pool exposes
-the same status as an integer `pool.visited_status`. Resets and clears leave status set; torch callers can acknowledge
-it with `env.visited_status.zero_()`.
+`torch.compile`). The pool's `pool.visited_status` is a copy of its environments' statuses (int32 `[N]`), which may be
+taken while steps run. Resets and clears leave status set; torch callers can acknowledge it with
+`env.visited_status.zero_()`.
 
 `refresh()` keeps visit history. After writing state rows directly, use `env.clear_visited(mask=None)` to clear all
 or selected rows and insert their current states. The pool's `clear_visited(env_ids=None)` accepts selected idle

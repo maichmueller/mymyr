@@ -92,14 +92,13 @@ struct LabelStep
 cudaError_t launch_label_step(const LabelStep& p, cudaStream_t s);
 
 /// The per-environment visited tables of rl::EnvBatch (rl/visited.hpp): table [rows, capacity] of keys, count [rows],
-/// and the sticky overflow status (bit 0), one word, or one per row with status_per_row. capacity 0: no tracking.
+/// and the sticky overflow status (bit 0) [rows]. capacity 0: no tracking.
 struct VisitedRows
 {
     u64* table = nullptr;
     i32* count = nullptr;
     u32 capacity = 0;
     i32* status = nullptr;
-    u32 status_per_row = 0;
 };
 
 /// The flat path's move: states[i] = succ[pick_row[i]] (in place), the goal flag and the label of the successor row.

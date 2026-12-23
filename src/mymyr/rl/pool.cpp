@@ -129,7 +129,7 @@ struct CpuEnvPool::Impl
     std::vector<u8> at_goal;  // per env: its state is a goal (EnvBatch::at_goal)
     std::vector<u64> visited;
     std::vector<i32> visited_count;
-    alignas(std::atomic_ref<i32>::required_alignment) i32 visited_status = 0;
+    std::vector<i32> visited_status;
     EnvBatch batch;
     std::vector<u32> resets;  // per env: the sampler's reset counter
     u64 first_env = 0;        // the RNG stream (env id) of env 0
@@ -462,11 +462,12 @@ CpuEnvPool::CpuEnvPool(TaskSuitePtr suite, const EnvConfig& config, u32 num_envs
         throw std::invalid_argument("mymyr: CpuEnvPool: visited capacity must be a power of two in [2, 2^20]");
     I.visited.resize(u64{I.N} * options.visited_capacity);
     I.visited_count.resize(options.visited_capacity ? I.N : 0);
+    I.visited_status.resize(options.visited_capacity ? I.N : 0);
     EnvBatch& b = I.batch;
     b.visited_capacity = options.visited_capacity;
     b.visited = I.visited.data();
     b.visited_count = I.visited_count.data();
-    b.visited_status = &I.visited_status;
+    b.visited_status = I.visited_status.data();
     b.states = I.states.data();
     b.rows = I.N;
     b.words = I.W;
@@ -509,9 +510,12 @@ u32 CpuEnvPool::numeric_words() const noexcept { return m_impl->NN; }
 u32 CpuEnvPool::label_width() const noexcept { return m_impl->L; }
 
 u32 CpuEnvPool::visited_capacity() const noexcept { return m_impl->batch.visited_capacity; }
-i32 CpuEnvPool::visited_status() const noexcept
+std::vector<i32> CpuEnvPool::visited_status() const
 {
-    return std::atomic_ref<i32>(m_impl->visited_status).load(std::memory_order_relaxed);
+    std::vector<i32> out(m_impl->visited_status.size());
+    for (usize e = 0; e < out.size(); ++e)
+        out[e] = std::atomic_ref<i32>(m_impl->visited_status[e]).load(std::memory_order_relaxed);
+    return out;
 }
 
 void CpuEnvPool::clear_visited(const u32* env_ids, u64 n)

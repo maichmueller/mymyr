@@ -699,7 +699,6 @@ struct DeviceEnv::Impl
         v.count = b.visited_count;
         v.capacity = b.visited_capacity;
         v.status = b.visited_status;
-        v.status_per_row = b.visited_status_per_row ? 1 : 0;
         return v;
     }
 

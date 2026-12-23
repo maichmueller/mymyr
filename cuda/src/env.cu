@@ -187,17 +187,12 @@ __device__ __forceinline__ u64 row_key(const u64* row, u32 words, const u32* num
 }
 
 /// Inserts `key` into row i's visited table; returns whether it was there. Every step of a saturated row (overflow)
-/// sets bit 0 of the row's status word, as on the host, so that the bit returns after a caller zeroes the status. The
-/// word is read first and written only while the bit is clear: the rows of an overflowed batch do not contend for it.
+/// sets bit 0 of the row's status word, as on the host, so that the bit returns after a caller zeroes the status.
 __device__ __forceinline__ bool visited_step(const VisitedRows& v, u64 i, u64 key)
 {
     const bool seen = rl::visited_insert(v.table + i * v.capacity, v.capacity, v.count[i], key);
     if (v.count[i] == static_cast<i32>(v.capacity))
-    {
-        i32* status = v.status + (v.status_per_row ? i : 0);
-        if (!(*status & 1))
-            atomicOr(status, 1);
-    }
+        v.status[i] |= 1;
     return seen;
 }
 
