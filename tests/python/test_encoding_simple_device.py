@@ -136,6 +136,7 @@ def test_simple_op_compiles_and_captured_graph_replays(form, index, node_in):
         def run(rows):
             return call_op(handle, rows, *args[1:], caps)
         eager = run(args[0])
+        torch._dynamo.reset()
         compiled = torch.compile(run, backend="eager", fullgraph=True)
         compiled_out = compiled(args[0])
         for a, b in zip(eager, compiled_out, strict=True):
