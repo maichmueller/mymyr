@@ -197,6 +197,27 @@ class _Layout:
             return self.history
         return True
 
+    def live(self, graphs: int, sizes: Mapping[str, Any]) -> dict[str, int]:
+        """The entries of the arrays of a batch with ``graphs`` graphs and those ``sizes`` (the dict of a batch encoded
+        with capacities) that it uses: the rows of ``relation_counts``, the columns of ``edge_index``."""
+        g, cells = graphs, graphs * self.relations
+        entities, args, targets, history = (sizes.get(name, 0) for name in ("entities", "args", "targets", "history"))
+        extents = {"task_ids": g, "num_objects": g, "entity_offsets": g + 1, "goal_complete": g, "relation_counts": g,
+                   "target_offsets": g + 1, "relation_offsets": cells + 1, "relation_arg_offsets": cells + 1,
+                   "entity_role": entities, "entity_ref": entities, "relation_args": args, "target_entity": targets,
+                   "target_group": targets, "history_offsets": g + 1, "history_entity": history, "history_dt": history,
+                   "numeric_values": sizes.get("numeric", 0), "node_offsets": g + 1,
+                   "node_label": entities + sizes["tuples"], "edge_offsets": g + 1, "edge_label": 2 * args,
+                   "edge_index": 2 * args}
+        if self.shared:
+            blocks = sizes["static_instances"] * self.static_relations + 1
+            extents.update(static_task_ids=sizes["static_instances"], static_offsets=blocks, static_arg_offsets=blocks,
+                           static_args=sizes["static_args"], static_relations=self.static_relations)
+        for c in self.collections:
+            extents[c.offsets] = g + 1
+            extents.update((array, sizes["collections"][c.name]) for array in c.arrays[1:])
+        return extents
+
     def specs(
         self, torch: Any, graphs: int, entities: int, args: int, targets: int, history: int = 0, *,
         tuples: Optional[int] = None, numeric: int = 0, static_instances: int = 0, static_args: int = 0,
@@ -1686,31 +1707,9 @@ class DeviceFlatBatch:
             scalars["simple_edge_labels"] = len(self._schema.simple_edge_label_names)
         arrays = self._arrays
         if self._device_graphs is not None:
-            g = scalars["num_graphs"]
-            sizes = self.sizes
-            arrays = dict(arrays)
-            extents = {"task_ids": g, "num_objects": g, "entity_offsets": g + 1, "goal_complete": g,
-                       "target_offsets": g + 1, "relation_offsets": g * self.num_relations + 1,
-                       "relation_arg_offsets": g * self.num_relations + 1, "entity_role": sizes["entities"],
-                       "entity_ref": sizes["entities"], "relation_args": sizes["args"],
-                       "target_entity": sizes["targets"], "target_group": sizes["targets"],
-                       "history_offsets": g + 1, "history_entity": sizes.get("history", 0),
-                       "history_dt": sizes.get("history", 0),
-                       "numeric_values": sizes.get("numeric", 0),
-                       "node_offsets": g + 1, "node_label": sizes["entities"] + sizes["tuples"],
-                       "edge_offsets": g + 1, "edge_label": 2 * sizes["args"]}
-            if self._layout.shared:
-                blocks = sizes["static_instances"] * self._layout.static_relations + 1
-                extents.update(static_task_ids=sizes["static_instances"], static_offsets=blocks,
-                               static_arg_offsets=blocks, static_args=sizes["static_args"],
-                               static_relations=self._layout.static_relations)
-            for c in self._layout.collections:
-                extents[c.offsets] = g + 1
-                for array in c.arrays[1:]:
-                    extents[array] = sizes["collections"][c.name]
-            arrays = {key: (value[:g] if key == "relation_counts" else
-                            value[:, :2 * sizes["args"]] if key == "edge_index" else value[:extents[key]])
-                      for key, value in arrays.items()}
+            extents = self._layout.live(scalars["num_graphs"], self.sizes)
+            arrays = {name: value[:, : extents[name]] if name == "edge_index" else value[: extents[name]]
+                      for name, value in arrays.items()}
         if self._layout.custom:
             torch = _torch()
             if self._sizes is not None:

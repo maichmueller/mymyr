@@ -223,23 +223,6 @@ def _signed(fingerprint: int) -> int:
     return fingerprint - (1 << 64) if fingerprint >= 1 << 63 else fingerprint
 
 
-class _SchemaRef:
-    """The schema of a batch, held by the batch's pytree structure (so a batch outlives the unregistration of its
-    encoder). Two references are equal when they name the same registration, as pytree structures compare."""
-
-    __slots__ = ("handle", "schema")
-
-    def __init__(self, schema: Any, handle: int):
-        self.schema = schema
-        self.handle = handle
-
-    def __eq__(self, other: object) -> bool:
-        return isinstance(other, _SchemaRef) and self.handle == other.handle
-
-    def __hash__(self) -> int:
-        return hash(self.handle)
-
-
 @jax.tree_util.register_pytree_node_class
 class JaxFlatBatch:
     """The graphs of a batch of states as JAX arrays: what a ``FlatBatch`` is, with the same array names, shapes and
@@ -250,8 +233,9 @@ class JaxFlatBatch:
 
     __slots__ = ("_arrays", "_graphs", "_sizes", "_static", "_entity_capacity")
 
-    # (names of the stored arrays, num_relations, layout, index_dtype, schema fingerprint, implicit entities, schema,
-    # table fingerprint)
+    # (names of the stored arrays, num_relations, layout, index_dtype, schema fingerprint, implicit entities, the layout
+    # of the schema, table fingerprint, for a definition its collections). Pytree structures compare it: the layout is
+    # one object for all encoders of equal schemas (_device.layout_of).
     def __init__(self, arrays: dict[str, Any], sizes: Optional[Any], static: tuple, graphs: Optional[Any] = None,
                  *, entity_capacity: Optional[int] = None):
         self._arrays = arrays
@@ -306,9 +290,14 @@ class JaxFlatBatch:
         return self._static[1]
 
     @property
+    def _layout(self) -> Any:
+        """The layout of the schema (``_device.layout_of``)."""
+        return self._static[6]
+
+    @property
     def schema(self) -> Any:
         """The EncodingSchema the batch was encoded for."""
-        return self._static[6].schema
+        return self._layout.schema
 
     @property
     def implicit_entities(self) -> bool:
@@ -800,14 +789,18 @@ def _on_platform(call: Callable[[tuple, Optional[int]], tuple], operands: tuple,
     """``call(operands, scratch)`` for the platform it runs on: only a CUDA call carries the device scratch (None: no
     call can be one). A compiled call has the platform of its lowering. An eager one runs where its committed operands
     are, else on the default device, which is known here (``platform_dependent`` would read its choice from the device
-    and wait for it)."""
+    and wait for it). Of a batched call (``jax.vmap``) the whole of it is what runs once per batch, so that the calls
+    share one scratch instead of stacking theirs."""
     if scratch is None:
         return call(operands, None)
     default = jnp.zeros((), jnp.int32)
-    if isinstance(default, jax.core.Tracer):
-        return jax.lax.platform_dependent(*operands, cpu=lambda *rows: call(rows, None),
-                                          cuda=lambda *rows: call(rows, scratch))
-    placed = next((x for x in operands if not isinstance(x, jax.core.Tracer) and x.committed), default)
+    if _traced(default, *operands):
+        @jax.custom_batching.sequential_vmap
+        def once(*rows: Any) -> tuple:
+            return jax.lax.platform_dependent(*rows, cpu=lambda *given: call(given, None),
+                                              cuda=lambda *given: call(given, scratch))
+        return once(*operands)
+    placed = next((x for x in operands if x.committed), default)
     return call(operands, scratch if any(d.platform == "gpu" for d in placed.devices()) else None)
 
 
@@ -973,7 +966,7 @@ def _encode_call(handle: int, reg: _Registration, states: Any, task_ids: Any, de
     collections = reg.template.collections
     static = (names, reg.layout.relations, 1 if reg.options["layout"] == "relation" else 0,
               1 if reg.options["index_dtype"] == "int64" else 0, _signed(reg.fingerprint),
-              bool(not reg.layout.entity_arrays), _SchemaRef(reg.schema, handle), _signed(reg.table_fingerprint),
+              bool(not reg.layout.entity_arrays), reg.layout, _signed(reg.table_fingerprint),
               collections)
     if capacities is not None:
         caps = _call.capacities_of(encoder, {k: c for k, c in capacities.items() if k != "graphs"})
@@ -1135,7 +1128,7 @@ def encode(
         1 if reg.options["index_dtype"] == "int64" else 0,
         _signed(reg.fingerprint),
         bool(not reg.layout.entity_arrays),
-        _SchemaRef(reg.schema, handle),
+        reg.layout,
         _signed(reg.table_fingerprint),
     )
     if capacities is not None:

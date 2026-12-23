@@ -17,17 +17,17 @@ batches of a schema are comparable. Level 1 is the refinement that bounds messag
 2 and 3 colour pairs and triples of entities, each in an oblivious and a finer folklore variant.
 
 A graph is what the batch holds: entities with their roles and fields, and the tuples of the relations with their
-values. ``refine`` and ``stable`` take the batches of every encoder, in host memory (``FlatBatch``) and as torch tensors
-(``DeviceFlatBatch``), whose colours they compute where the tensors are and give as tensors; ``hierarchy`` reads batches
-in host memory. The batch of a suite (``SuiteBatch``, or the observation of an environment over one) gives a dict of
-results by domain. docs/wl.md explains the levels and how to read the table.
+values. The calls take the batches of every encoder: in host memory (``FlatBatch``), as torch tensors
+(``DeviceFlatBatch``) and as JAX arrays (``JaxFlatBatch``), on the CPU or a CUDA device. The colours are computed where
+the batch is, the same ones everywhere; ``refine`` and ``stable`` give them as arrays of its framework, ``hierarchy``
+counts classes on the host. The batch of a suite (``SuiteBatch``, or the observation of an environment over one) gives a
+dict of results by domain. docs/wl.md explains the levels and how to read the table.
 """
 
 from __future__ import annotations
 
 import itertools
 import operator
-import zlib
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -35,11 +35,10 @@ from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeAlias
 
 import numpy as np
 
-from mymyr._core import _encoding
 from mymyr._core import _encoding_wl as _core
 from mymyr._core._encoding_wl import HASH_VERSION
-from mymyr.encoding._device import DeviceFlatBatch
 from mymyr.encoding._suite import SuiteBatch
+from mymyr.encoding._wl_source import ArraySource, HostSource, calls_of, host_batch, refuse_traced, source_of
 from mymyr.rl._ops import host_array
 
 if TYPE_CHECKING:
@@ -138,31 +137,6 @@ def _domains(batch: Any) -> dict[int, Any] | None:
     return None
 
 
-def _host(batch: Any) -> Any:
-    """The batch if the native functions read it."""
-    if isinstance(batch, _encoding.FlatBatch):
-        return batch
-    name = type(batch).__name__
-    if name in ("HGraphView", "DeviceHGraphView"):
-        raise _bad_type(f"the {name} is a view of a batch: pass the batch itself")
-    if hasattr(batch, "device_graphs"):
-        raise _bad_type(f"the batch is a {name}, and colours are computed from batches in host memory: copy it with "
-                        "FlatBatch.from_arrays(batch.schema, batch.as_dict('numpy'), sizes=batch.sizes)")
-    raise _bad_type(f"the batch must be a mymyr.encoding.FlatBatch (a batch in host memory), not {name}")
-
-
-def _device(batch: Any, pool: Any) -> Any:
-    """The functions of mymyr.encoding._wl_torch if the batch is one of tensors, else None."""
-    if not isinstance(batch, DeviceFlatBatch):
-        return None
-    if pool is not None:
-        raise _bad("pool= computes the colours of batches in host memory, and the batch is one of tensors: threads= "
-                   "holds for tensors on the CPU, and a CUDA device needs neither")
-    from mymyr.encoding import _wl_torch
-
-    return _wl_torch
-
-
 def _names(ignore: Any) -> Any:
     """The names to ignore, which are read for every batch and level, also those of an iterator."""
     return tuple(ignore) if isinstance(ignore, Iterable) and not isinstance(ignore, (str, bytes)) else ignore
@@ -213,10 +187,10 @@ def refine(batch: Any, rounds: int, k: int = 1, *, variant: Variant = "folklore"
     if parts is not None:
         return {domain: refine(part, rounds, k, variant=variant, ignore=ignore, neighbors=neighbors, tuples=tuples,
                                max_entities=max_entities, threads=threads, pool=pool) for domain, part in parts.items()}
-    device = _device(batch, pool)
-    if device is not None:
-        return Refinement(*device.refine(batch, rounds, k, variant, ignore, neighbors, tuples, max_entities, threads))
-    return Refinement(*_core.refine(_host(batch), rounds, k, variant=variant, ignore=ignore, neighbors=neighbors,
+    calls = calls_of(batch, pool)
+    if calls is not None:
+        return Refinement(*calls.refine(batch, rounds, k, variant, ignore, neighbors, tuples, max_entities, threads))
+    return Refinement(*_core.refine(host_batch(batch), rounds, k, variant=variant, ignore=ignore, neighbors=neighbors,
                                     tuples=tuples, max_entities=max_entities, threads=threads, pool=pool))
 
 
@@ -241,10 +215,10 @@ def stable(batch: Any, k: int = 1, *, variant: Variant = "folklore", ignore: Ite
         return {domain: stable(part, k, variant=variant, ignore=ignore, neighbors=neighbors, tuples=tuples,
                                max_rounds=max_rounds, max_entities=max_entities, threads=threads, pool=pool)
                 for domain, part in parts.items()}
-    device = _device(batch, pool)
-    if device is not None:
-        return Stable(*device.stable(batch, k, variant, ignore, neighbors, tuples, max_rounds, max_entities, threads))
-    out = _core.stable(_host(batch), k, variant=variant, ignore=ignore, neighbors=neighbors, tuples=tuples,
+    calls = calls_of(batch, pool)
+    if calls is not None:
+        return Stable(*calls.stable(batch, k, variant, ignore, neighbors, tuples, max_rounds, max_entities, threads))
+    out = _core.stable(host_batch(batch), k, variant=variant, ignore=ignore, neighbors=neighbors, tuples=tuples,
                        max_rounds=max_rounds, max_entities=max_entities, threads=threads, pool=pool)
     return Stable(*out[:5])
 
@@ -316,7 +290,9 @@ def conflicts(colors: Any, labels: Any) -> np.ndarray:
 
     ``colors``: a colour per item, as ``refine`` and ``stable`` give them in any framework, or class numbers
     (``Hierarchy.classes``) in any other integer dtype. ``labels``: numbers or strings, compared for equality; NaN
-    equals NaN. An item with the colour 0, which stands for no colour, raises ``ValueError``."""
+    equals NaN. An item with the colour 0, which stands for no colour, raises ``ValueError``. Arrays on a CUDA device
+    are copied to the host."""
+    refuse_traced("conflicts", colors, labels)
     ids, values = _colors(colors), _labels(labels)
     if len(ids) != len(values):
         raise _bad(f"{len(ids)} colours and {len(values)} labels")
@@ -505,17 +481,17 @@ class _Of(NamedTuple):
     relation: int
 
     @staticmethod
-    def parse(of: str, batch: Any) -> _Of:
+    def parse(of: str, source: HostSource | ArraySource) -> _Of:
         if not isinstance(of, str):
             raise _bad_type(f"of must be a string, not {type(of).__name__}")
         if of == "graph":
             return _Of("graph", -1)
         if of == "target":
-            if "target_entity" not in batch.as_dict("numpy"):
+            if not source.has("target_entity"):
                 raise _bad("of='target' needs the targets of the encoding, and the batch has none: encode with "
                            "target_sources=, or declare relations with a target per tuple")
             return _Of("entity", -1)
-        schema = batch.schema
+        schema = source.schema
         name = of.removeprefix("relation:")
         if name not in schema.relation_names:
             raise _bad(f"of names {of!r}, which is neither 'graph' nor 'target' nor a relation of the schema")
@@ -525,106 +501,98 @@ class _Of(NamedTuple):
                        "(statics='shared'): encode with statics='repeat'")
         return _Of("tuple", relation)
 
-    def items(self, batch: Any) -> _Items:
-        arrays = batch.as_dict("numpy")
-        graphs = int(arrays["num_graphs"])
+    def items(self, source: HostSource | ArraySource) -> _Items:
+        graphs, schema = source.graphs, source.schema
         if self.kind == "graph":
             return _Items(np.arange(graphs), None)
         if self.kind == "entity":
-            node = np.asarray(arrays["target_entity"][:arrays["target_offsets"][graphs]], np.int64)
-            offsets = np.asarray(arrays["entity_offsets"][:graphs + 1])
-            return _Items(np.searchsorted(offsets, node, side="right") - 1, node)
-        relations = int(arrays["num_relations"])
-        if "relation_offsets" in arrays:
-            counts = np.diff(np.asarray(arrays["relation_offsets"][:graphs * relations + 1], np.int64))
+            arrays = source.arrays(("entity_offsets", "target_offsets", "target_entity"))
+            node = np.asarray(arrays["target_entity"][: arrays["target_offsets"][graphs]], np.int64)
+            return _Items(np.searchsorted(arrays["entity_offsets"][: graphs + 1], node, side="right") - 1, node)
+        if "relations" in schema.options["outputs"]:
+            relations = len(schema.relation_names)
+            offsets = source.arrays(("relation_offsets",))["relation_offsets"]
+            counts = np.diff(np.asarray(offsets[: graphs * relations + 1], np.int64))
             cell = np.repeat(np.arange(graphs * relations), counts)
-            by_relation = batch.schema.options["layout"] == "relation"
+            by_relation = schema.options["layout"] == "relation"
             relation, graph = (cell // graphs, cell % graphs) if by_relation else (cell % relations, cell // relations)
         else:  # the Simple graph alone: the tuples of a graph are its nodes behind those of its entities
-            nodes = np.asarray(arrays["node_offsets"][:graphs + 1], np.int64)
+            arrays = source.arrays(("node_offsets", "entity_offsets", "node_label"))
+            nodes = np.asarray(arrays["node_offsets"][: graphs + 1], np.int64)
             graph = np.repeat(np.arange(graphs), np.diff(nodes))
             place = np.arange(len(graph)) - nodes[graph]
-            is_tuple = place >= np.diff(np.asarray(arrays["entity_offsets"][:graphs + 1], np.int64))[graph]
-            roles = len(batch.schema.entity_role_names)
-            relation, graph = np.asarray(arrays["node_label"][:len(graph)])[is_tuple] - roles, graph[is_tuple]
+            is_tuple = place >= np.diff(np.asarray(arrays["entity_offsets"][: graphs + 1], np.int64))[graph]
+            roles = len(schema.entity_role_names)
+            relation, graph = arrays["node_label"][: len(graph)][is_tuple] - roles, graph[is_tuple]
         node = np.flatnonzero(relation == self.relation)
         return _Items(graph[node], node)
 
 
-def _wanted(kind: str) -> dict[str, bool]:
-    """The colours to compute for the items: those of graphs are always there."""
-    return {"entities": kind == "entity", "tuples": kind == "tuple"}
-
-
 def _colors_of(items: _Items, graph: np.ndarray, own: np.ndarray | None, raw: bool) -> np.ndarray:
-    """The colours of the items, given those of the graphs and those of the entities or tuples (None for graphs): a
+    """The colours of the items, given those of the graphs and their own as entities or tuples (None for graphs): a
     stable one holds that of the graph, the one of a round (`raw`) is joined with it."""
     if own is None:
         return graph[items.graph]
-    return _mix(graph[items.graph] * _CARRY + own[items.node]) if raw else own[items.node]
-
-
-def _own(colors: tuple[Any, ...]) -> np.ndarray | None:
-    """The colours of the entities or of the tuples, whichever were wanted."""
-    return colors[1] if colors[2] is None else colors[2]
+    return _mix(graph[items.graph] * _CARRY + own) if raw else own
 
 
 def _is_one(batches: Any) -> bool:
     """Whether it stands for one batch (or none, which is refused where it is read), of a schema or a suite."""
-    return (_domains(batches) is not None or isinstance(batches, _encoding.FlatBatch) or
-            not isinstance(batches, Iterable))
+    return _domains(batches) is not None or not isinstance(batches, Iterable)
 
 
 class _Batches:
     """The batches of a call, for a pass over level 1 and one per step above it: what the first pass finds holds for the
     later ones."""
 
-    def __init__(self, batches: Any, of: str, begun: Iterator[Any] | None = None) -> None:
+    def __init__(self, batches: Any, of: str, pool: Any, begun: Iterator[Any] | None = None) -> None:
         """`begun`: a pass over the batches that has not given any, for the first one."""
         self.single = _is_one(batches)
-        self.batches = [_host(batches)] if self.single else batches
+        self.batches = [batches] if self.single else batches
+        # those of a list are there for good, any other iterable can give other ones
+        self.held: list[HostSource | ArraySource] | None = (
+            [] if self.single or isinstance(batches, (list, tuple)) else None)
         self.begun = begun
-        self.name = of
+        self.name, self.pool = of, pool
         self.of: _Of | None = None
         self.schema = 0
         self.items: list[_Items] = []
         self.contents: list[tuple[int, int]] = []
 
-    def __iter__(self) -> Iterator[tuple[int, Any, _Items]]:
+    def __iter__(self) -> Iterator[tuple[int, HostSource | ArraySource, _Items]]:
+        if self.of is not None and self.held is not None:
+            for i, source in enumerate(self.held):
+                yield i, source, self.items[i]
+            return
         first = self.of is None
         count = 0
         batches, self.begun = self.begun or self.batches, None
         for i, batch in enumerate(batches):
             with self.within(i):
-                self._take(i, batch, first)
+                source = source_of(batch, self.pool)
+                self._take(i, source, first)
             count = i + 1
-            yield i, batch, self.items[i]
+            yield i, source, self.items[i]
         if first and count == 0:
             raise _bad("there is no batch")
         if count != len(self.items):
             raise self._changed()
 
-    def _take(self, i: int, batch: Any, first: bool) -> None:
-        schema = _host(batch).schema
+    def _take(self, i: int, source: HostSource | ArraySource, first: bool) -> None:
+        schema = source.schema
         if self.of is None:
-            self.of, self.schema = _Of.parse(self.name, batch), schema.schema_fingerprint
+            self.of, self.schema = _Of.parse(self.name, source), schema.schema_fingerprint
         if schema.schema_fingerprint != self.schema:
             raise _bad("the schema is not that of the first batch: the colours of a hierarchy are of one encoding")
-        content = self._content(batch)
+        # of an iterable that a later pass can find changed, a checksum of the arrays
+        content = source.graphs, 0 if self.held is not None else source.checksum()
         if first:
-            self.items.append(self.of.items(batch))
+            self.items.append(self.of.items(source))
             self.contents.append(content)
+            if self.held is not None:
+                self.held.append(source)
         elif i >= len(self.items) or content != self.contents[i]:
             raise self._changed()
-
-    def _content(self, batch: Any) -> tuple[int, int]:
-        """The graphs of a batch, and a checksum of its arrays if a later pass can meet other ones."""
-        checksum = 0
-        if not self.single and not isinstance(self.batches, (list, tuple)):
-            for name, array in sorted(batch.as_dict("numpy").items()):
-                array = np.ascontiguousarray(array)
-                checksum = zlib.crc32(array.view(np.uint8), zlib.crc32(f"{name}{array.shape}".encode(), checksum))
-        return batch.num_graphs, checksum
 
     @staticmethod
     def _changed() -> ValueError:
@@ -725,6 +693,7 @@ def hierarchy(batches: Any, labels: Any = None, *, k: int | None = None, variant
 
     ``ignore``, ``neighbors``, ``threads`` and ``pool`` are those of ``refine``.
     """
+    refuse_traced("hierarchy")
     k = _level(k)
     options = {"k": k, "variant": _variant(variant), "ignore": _names(ignore), "neighbors": neighbors,
                "max_entities": _max_entities(max_entities, k), "threads": threads, "pool": pool}
@@ -736,19 +705,19 @@ def hierarchy(batches: Any, labels: Any = None, *, k: int | None = None, variant
     domains = _by_domain(batches, first, begun)
     if domains is None:
         begun = None if first is None else itertools.chain([first], begun)
-        return _hierarchy(_Batches(batches, of, begun), labels, **options)
+        return _hierarchy(_Batches(batches, of, pool, begun), labels, **options)
     if labels is not None and not isinstance(labels, Mapping):
         raise _bad_type(f"the labels of a suite's batches are a dict by domain, not {type(labels).__name__}: with a "
                         "label per row of the batch, {d: labels[batch.rows[d]] for d in batch}")
     if labels is not None and set(labels) != set(domains):
         raise _bad(f"the labels are of the domains {sorted(labels)}, the batches of {sorted(domains)}")
-    return {domain: _hierarchy(_Batches(part, of), None if labels is None else labels[domain], **options)
+    return {domain: _hierarchy(_Batches(part, of, pool), None if labels is None else labels[domain], **options)
             for domain, part in domains.items()}
 
 
 def _hierarchy(batches: _Batches, labels: Any, *, k: int, variant: str, ignore: Iterable[str], neighbors: str,
                max_entities: int | None, threads: int, pool: ThreadPool | None) -> Hierarchy:
-    call: dict[str, Any] = {"ignore": ignore, "neighbors": neighbors, "threads": threads, "pool": pool, "numpy": True}
+    call: dict[str, Any] = {"ignore": ignore, "neighbors": neighbors, "threads": threads, "pool": pool}
     values = None if labels is None else _labels(labels)
     rounds = _first_level(batches, call)
     kind = batches.of.kind
@@ -773,17 +742,16 @@ def _hierarchy(batches: _Batches, labels: Any, *, k: int, variant: str, ignore: 
         shared = (np.bincount(now, minlength=1)[now] > 1) & ~settled
         colors = np.zeros(count, np.uint64)
         start = 0
-        for i, batch, items in batches if shared.any() else ():
+        for i, source, items in batches if shared.any() else ():
             part = slice(start, start + len(items.graph))
             start = part.stop
-            asked = np.zeros(batch.num_graphs, np.uint8)
+            asked = np.zeros(source.graphs, np.uint8)
             asked[items.graph[shared[part]]] = 1
             if asked.any():
                 with batches.within(i):
-                    out = _core.stable(batch, level, variant=each, max_entities=limit, graphs=asked,
-                                       **_wanted(kind), **call)
-                colors[part] = np.where(shared[part], _colors_of(items, out[0], _own(out), False), 0)
-                settled[part] |= out[-1][items.graph] != 0
+                    out = source.stable(level, kind, items.node, variant=each, max_entities=limit, graphs=asked, **call)
+                colors[part] = np.where(shared[part], _colors_of(items, out.graph, out.own, False), 0)
+                settled[part] |= out.settled[items.graph] != 0
         finer = _dense(colors)
         ids.append(_dense(now * (int(finer.max(initial=-1)) + 1) + finer))
         steps.append(_step(level, each, None, ids[-1], values))
@@ -795,19 +763,19 @@ def _first_level(batches: _Batches, call: dict[str, Any]) -> list[np.ndarray]:
     """The colours of all items after 0, 1, ... rounds of level 1, up to the round after which each graph has its stable
     colours: those of a graph are the stable ones from the round on after its classes are final."""
     parts: list[list[np.ndarray]] = []
-    for i, batch, items in batches:
-        wanted = _wanted(batches.of.kind)
+    for i, source, items in batches:
+        kind = batches.of.kind
         with batches.within(i):
-            last = _core.stable(batch, 1, **wanted, **call)
-            rounds = int(last[3].max(initial=-1)) + 1
-            rows = _core.refine(batch, rounds, 1, **wanted, **call)
-        stable_colors, graph, own = _colors_of(items, last[0], _own(last), False), rows[0], _own(rows)
+            last = source.stable(1, kind, items.node, **call)
+            rounds = int(last.round.max(initial=-1)) + 1
+            rows = source.refine(rounds, kind, items.node, **call)
+        stable_colors = _colors_of(items, last.graph, last.own, False)
         if (stable_colors == 0).any():
             raise _bad(f"ignore leaves out {int((stable_colors == 0).sum())} of the {len(items.graph)} items that "
                        f"of={batches.name!r} asks for")
-        after = last[3][items.graph]
+        after = last.round[items.graph]
         parts.append([np.where(r > after, stable_colors,
-                               _colors_of(items, graph[r], None if own is None else own[r], True))
+                               _colors_of(items, rows.graph[r], None if rows.own is None else rows.own[r], True))
                       for r in range(rounds + 1)])
     return [np.concatenate([part[min(r, len(part) - 1)] for part in parts]) for r in range(max(map(len, parts)))]
 
@@ -820,13 +788,14 @@ def _same_graph(batches: _Batches, pairs: np.ndarray, ignore: Iterable[str], thr
     if len(asked):
         held = _core.Pairs(len(asked) // 2)
         start = 0
-        for _, batch, items in batches:
+        for i, source, items in batches:
             slots = np.flatnonzero((asked >= start) & (asked < start + len(items.graph)))
             at = asked[slots] - start
             start += len(items.graph)
             if len(slots):
                 graph = items.graph[at].astype(np.int64)
                 node = np.zeros(len(at), np.int64) if items.node is None else items.node[at].astype(np.int64)
-                held.read(batch, slots.astype(np.int64), graph, node, batches.of.kind, ignore)
+                with batches.within(i):
+                    held.read(source.host(), slots.astype(np.int64), graph, node, batches.of.kind, ignore)
         out[:len(asked) // 2] = held.same_graph(threads, pool)
     return out

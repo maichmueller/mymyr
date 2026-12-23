@@ -365,44 +365,12 @@ WlRequestArg request_of(const PyWlRule& rule, bool stable, IntArg k_in, VariantA
     return {stable, k, oblivious, rounds, entities, tuples};
 }
 
-void run_rule(const PyWlRule& rule, const WlRequestArg& request_in, const WlArraysArg& arrays,
-              const WlExtentsArg& extents, const WlCountsArg& counts, const WlResultsArg& results, IntArg threads)
+void run_rule(const PyWlRule& rule, const WlRequestArg& request, const WlArraysArg& arrays,
+              const WlExtentsArg& extents, const WlCountsArg& counts, const WlResultsArg& results, IntArg threads_in)
 {
-    const wl::Request request = wl_request(request_in);
-    const wl::Outputs out = wl_outputs(extents, results);
-    const auto* live = reinterpret_cast<const i64*>(std::get<0>(counts));
-    const auto* sizes = reinterpret_cast<const i64*>(std::get<1>(counts));
-    const auto* asked = reinterpret_cast<const u8*>(std::get<2>(counts));
-    auto* status = reinterpret_cast<u64*>(std::get<5>(results));
-    const u64 rows = request.stable ? 1 : u64{request.rounds} + 1;
-    const i64 graphs = std::clamp<i64>(live ? *live : static_cast<i64>(out.graphs), 0, static_cast<i64>(out.graphs));
-    status[0] = sizes ? static_cast<u64>(sizes[5]) & 7 : 0;
-    status[1] = wl::k_no_graph;
-    // the colours of what a batch does not have
-    std::fill_n(out.graph, rows * out.graphs, u64{0});
-    std::fill_n(out.entity, rows * out.entities, u64{0});
-    std::fill_n(out.tuple, out.tuple ? rows * out.tuples : 0, u64{0});
-    std::fill_n(out.round, out.round ? out.graphs : 0, -1);
-    std::fill_n(out.settled, out.settled ? out.graphs : 0, u8{0});
-    if (status[0] != 0)
-        return;
-    wl::BatchArrays batch = wl::BatchArrays::over(*rule.schema, static_cast<u64>(graphs), wl_find(rule, arrays));
-    batch.graph_extent = out.graphs;
-    batch.entities = out.entities;
-    batch.tuples = out.tuples;
-    run(request.k, batch.graphs, threads, nb::none(),
-        [&](ThreadPool& pool)
-        {
-            const wl::Limits limits{request.stable && request.rounds != ~u32{0} ? std::optional(request.rounds)
-                                                                                : std::nullopt,
-                                    request.max_entities};
-            const std::span<const u8> of(asked, asked ? batch.graphs : 0);
-            status[0] = request.stable
-                            ? wl::stable(*rule.rule, batch, pool, request.k, request.variant, limits, of, out.graph,
-                                         out.entity, out.tuple, out.round, out.settled, &status[1])
-                            : wl::refine(*rule.rule, batch, pool, request.k, request.variant, request.rounds, limits,
-                                         out.graph, out.entity, out.tuple, &status[1]);
-        });
+    const u32 threads = threads_arg(threads_in);
+    const nb::gil_scoped_release release;
+    wl_run(rule, wl_request(request), arrays, extents, counts, results, threads);
 }
 
 /// Pairs of graphs apart from their batches: the slots 2p and 2p + 1 hold the pair p. An object of one call of
@@ -451,6 +419,40 @@ struct PyPairs
     }
 };
 }  // namespace
+
+void wl_run(const PyWlRule& rule, const wl::Request& request, const WlArraysArg& arrays, const WlExtentsArg& extents,
+            const WlCountsArg& counts, const WlResultsArg& results, u32 threads)
+{
+    const wl::Outputs out = wl_outputs(extents, results);
+    const auto* live = reinterpret_cast<const i64*>(std::get<0>(counts));
+    const auto* sizes = reinterpret_cast<const i64*>(std::get<1>(counts));
+    const auto* asked = reinterpret_cast<const u8*>(std::get<2>(counts));
+    auto* status = reinterpret_cast<u64*>(std::get<5>(results));
+    const u64 rows = request.stable ? 1 : u64{request.rounds} + 1;
+    const i64 graphs = std::clamp<i64>(live ? *live : static_cast<i64>(out.graphs), 0, static_cast<i64>(out.graphs));
+    status[0] = sizes ? static_cast<u64>(sizes[5]) & 7 : 0;
+    status[1] = wl::k_no_graph;
+    // the colours of what a batch does not have
+    std::fill_n(out.graph, rows * out.graphs, u64{0});
+    std::fill_n(out.entity, out.entity ? rows * out.entities : 0, u64{0});
+    std::fill_n(out.tuple, out.tuple ? rows * out.tuples : 0, u64{0});
+    std::fill_n(out.round, out.round ? out.graphs : 0, -1);
+    std::fill_n(out.settled, out.settled ? out.graphs : 0, u8{0});
+    if (status[0] != 0)
+        return;
+    wl::BatchArrays batch = wl::BatchArrays::over(*rule.schema, static_cast<u64>(graphs), wl_find(rule, arrays));
+    batch.graph_extent = out.graphs;
+    batch.entities = out.entities;
+    batch.tuples = out.tuples;
+    ThreadPool pool(wl::threads_for(request.k, batch.graphs, resolve_threads(threads)));
+    const wl::Limits limits{request.stable && request.rounds != ~u32{0} ? std::optional(request.rounds) : std::nullopt,
+                            request.max_entities};
+    const std::span<const u8> of(asked, asked ? batch.graphs : 0);
+    status[0] = request.stable ? wl::stable(*rule.rule, batch, pool, request.k, request.variant, limits, of, out.graph,
+                                            out.entity, out.tuple, out.round, out.settled, &status[1])
+                               : wl::refine(*rule.rule, batch, pool, request.k, request.variant, request.rounds, limits,
+                                            out.graph, out.entity, out.tuple, &status[1]);
+}
 
 void bind_encoding_wl(nb::module_& parent)
 {

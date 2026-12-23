@@ -19,13 +19,14 @@ rt = pytest.importorskip("mymyr.rl.torch")
 
 from conftest import cuda_graph, no_host_waits, text_task  # noqa: E402
 from mymyr import encoding  # noqa: E402
-from mymyr.encoding import _wl_torch, wl  # noqa: E402
+from mymyr.encoding import _wl_call, _wl_torch, wl  # noqa: E402
 from mymyr.encoding._device import DeviceFlatBatch, layout_of  # noqa: E402
 from test_wl import ARITIES, BLOCKS, Arena, every_way, random_graph, ring, rows, way_id  # noqa: E402
 from wl_support import (  # noqa: E402
     KINDS,
     assert_colors,
     assert_host_colors,
+    cases,
     device_or_skip,
     extents_of,
     outcome,
@@ -49,13 +50,8 @@ def cuda():
 @pytest.fixture(scope="module")
 def kinds():
     """The encoder and the host batch of each kind, made at the first use."""
-    made = {}
-
-    def get(kind):
-        if kind not in made:
-            made[kind] = KINDS[kind]()
-        return made[kind]
-    return get
+    made = cases()
+    return lambda kind: made(kind)[:2]
 
 
 @pytest.fixture(scope="module")
@@ -69,7 +65,7 @@ def calls_of(how, **options):
 
 
 def stable_call(batch, how, max_entities=None):
-    """The options of ``stable`` for the ops."""
+    """The handle of the rule of ``stable``, its arrays and its options for the ops."""
     return _wl_torch._checked(batch._layout, True, how["k"], how["variant"], (), how["neighbors"], rounds=0,
                               max_rounds=None, max_entities=max_entities, threads=1)
 
@@ -403,11 +399,11 @@ def test_nothing_is_written_behind_the_scratch(how, kinds, cuda):
         for spare in (None, 9):
             tensors = tensors_of(encoder, batch, cuda, spare=spare)
             limit = 500 if how["k"] == 3 else None
-            call = stable_call(tensors, how, limit)
-            rule = rt.lookup(call.rule)
-            arrays = [(a.data_ptr(), a.numel()) for a in _wl_torch._arrays(tensors, call)[:-2]]
+            handle, names, call = stable_call(tensors, how, limit)
+            rule = rt.lookup(handle)
+            arrays = [(a.data_ptr(), a.numel()) for a in _wl_torch._arrays(tensors, names)[:-2]]
             extents = extents_of(tensors)
-            request = (True, call.k, call.oblivious, call.rounds, call.max_entities, True)
+            request = call.request(True)
             want = wl.stable(tensors, max_entities=limit, **how)
             size = core.scratch_bytes(rule.native, request, arrays, extents)
             scratch = torch.full((size + 8192,), 0xA5, dtype=torch.uint8, device=cuda)
@@ -433,7 +429,9 @@ def test_nothing_is_written_behind_the_scratch(how, kinds, cuda):
 
 def test_encoders_of_equal_schemas_share_a_rule(arena):
     def handle(encoder, ignore=(), neighbors="multiset"):
-        return _wl_torch._rule(layout_of(encoder), ignore, neighbors)
+        rule = _wl_call.rule_of(layout_of(encoder), ignore, neighbors)
+        assert _wl_torch._handle(rule) == _wl_torch._handle(rule)
+        return _wl_torch._handle(rule)
 
     task = text_task(BLOCKS)
     first = handle(encoding.FlatRelationEncoder(task))
@@ -492,18 +490,18 @@ def test_threads_share_batches_and_rules(device):
 def test_the_ops_check_their_arrays(change, message, arena, device):
     encoder, batch = arena.encoder(ARITIES), arena.encode([SETTLED], ARITIES)
     tensors = tensors_of(encoder, batch, device, spare=1)
-    call = _wl_torch._checked(tensors._layout, False, 2, "folklore", (), "multiset", 1, None, None, 1)
-    arrays = _wl_torch._arrays(tensors, call)
+    rule, names, _ = _wl_torch._checked(tensors._layout, False, 2, "folklore", (), "multiset", 1, None, None, 1)
+    arrays = _wl_torch._arrays(tensors, names)
     entities = extents_of(tensors)[1]
-    out = torch.ops.mymyr.wl_refine(call.rule, arrays, 1, 2, False, 0, entities)
+    out = torch.ops.mymyr.wl_refine(rule, arrays, 1, 2, False, 0, entities)
     assert all(torch.equal(a, b) for a, b in zip(out[:3], wl.refine(tensors, 1, 2)[:3], strict=True))
     assert out[3].tolist() == [0, -1]
     with pytest.raises(ValueError, match=f"mymyr: wl: .*{message}"):
-        torch.ops.mymyr.wl_refine(call.rule, change(arrays), 1, 2, False, 0, entities)
+        torch.ops.mymyr.wl_refine(rule, change(arrays), 1, 2, False, 0, entities)
     with pytest.raises(ValueError, match="entity_role has 4 entries for 5 entities"):
-        torch.ops.mymyr.wl_refine(call.rule, arrays, 1, 2, False, 0, entities + 1)
+        torch.ops.mymyr.wl_refine(rule, arrays, 1, 2, False, 0, entities + 1)
     with pytest.raises(ValueError, match="mymyr: wl: graphs is a uint8 or bool mask of 2 graphs"):
-        torch.ops.mymyr.wl_stable(call.rule, arrays, 2, False, 9, 0, entities, graphs=torch.ones(
+        torch.ops.mymyr.wl_stable(rule, arrays, 2, False, 9, 0, entities, graphs=torch.ones(
             3, dtype=torch.bool, device=device))
     with pytest.raises(ValueError, match="no object registered under handle"):
         torch.ops.mymyr.wl_refine(-5, arrays, 1, 2, False, 0, entities)
@@ -517,9 +515,9 @@ def test_the_op_for_some_of_the_graphs(arena, device):
     asked = torch.arange(24, device=device) % 3 == 1
     owner = encoding.entity_graph(tensors)
     for how in every_way():
-        call = stable_call(tensors, how)
+        rule, names, call = stable_call(tensors, how)
         graph, entity, tuples, rounds, settled, status = torch.ops.mymyr.wl_stable(
-            call.rule, _wl_torch._arrays(tensors, call), call.k, call.oblivious, call.rounds, 0, extents_of(tensors)[1],
+            rule, _wl_torch._arrays(tensors, names), call.k, call.oblivious, call.rounds, 0, extents_of(tensors)[1],
             graphs=asked)
         whole = wl.stable(tensors, **how)
         assert torch.equal(graph, torch.where(asked, whole.graph, 0)) and status.tolist() == [0, -1]
@@ -643,10 +641,10 @@ def test_opcheck(how, arena, device):
     graphs = [SETTLED, (2, True, []), (4, False, ring(0, 1, 2, 3))]
     encoder, batch = arena.encoder(ARITIES), arena.encode(graphs, ARITIES)
     tensors = tensors_of(encoder, batch, device, spare=2)
-    call = stable_call(tensors, how)
-    arrays, entities = _wl_torch._arrays(tensors, call), extents_of(tensors)[1]
+    rule, names, call = stable_call(tensors, how)
+    arrays, entities = _wl_torch._arrays(tensors, names), extents_of(tensors)[1]
     torch.library.opcheck(torch.ops.mymyr.wl_refine.default,
-                          (call.rule, arrays, 2, call.k, call.oblivious, 0, entities))
+                          (rule, arrays, 2, call.k, call.oblivious, 0, entities))
     torch.library.opcheck(torch.ops.mymyr.wl_stable.default,
-                          (call.rule, arrays, call.k, call.oblivious, call.rounds, 0, entities),
+                          (rule, arrays, call.k, call.oblivious, call.rounds, 0, entities),
                           {"graphs": torch.tensor([1, 0, 1, 0, 1], dtype=torch.bool, device=device)})

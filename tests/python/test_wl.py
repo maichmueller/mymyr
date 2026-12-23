@@ -79,8 +79,9 @@ class Arena:
             spec.relation(name, each=each, slots=each.objects)
         return encoding.FlatRelationEncoder(self.table, spec=spec, **options)
 
-    def encode(self, graphs, arities, **options):
-        """The batch of `graphs`, each (number of entities, whether it has the flag, [(relation, entities), ...])."""
+    def arguments(self, graphs, arities):
+        """The states, task ids and inputs of `graphs`, each (number of entities, whether it has the flag, [(relation,
+        entities), ...])."""
         ids = np.array([2 * n + bool(flag) for n, flag, _ in graphs], np.int32)
         states = np.zeros((len(graphs), self.table.words), np.uint64)
         for g, i in enumerate(ids.tolist()):
@@ -94,6 +95,11 @@ class Arena:
                 if args:
                     objects[g, : len(args)] = args
             inputs[name] = (np.array([len(args) for args in mine], np.int32), objects)
+        return states, ids, inputs
+
+    def encode(self, graphs, arities, **options):
+        """The batch of `graphs` (``arguments``)."""
+        states, ids, inputs = self.arguments(graphs, arities)
         return self.encoder(arities, **options).encode(states, ids, inputs=inputs)
 
 
@@ -1260,7 +1266,7 @@ def test_a_view_and_an_overflowed_batch_are_refused():
 
 
 @pytest.mark.parametrize("layout", ["graph", "relation"])
-def test_a_batch_of_jax_is_copied_first(layout):
+def test_a_host_batch_of_the_arrays_of_jax(layout):
     jax = pytest.importorskip("jax")
     import mymyr.encoding.jax as encoding_jax
     task = text_task(BLOCKS)
@@ -1270,9 +1276,6 @@ def test_a_batch_of_jax_is_copied_first(layout):
     wanted = wl.stable(encoder.encode(states))
     for capacities in (None, {"graphs": len(states), "entities": 100, "args": 600}):
         batch = encoding_jax.encode(encoder, halves, capacities=capacities)
-        for call in (lambda: wl.refine(batch, 1), lambda: wl.stable(batch), lambda: wl.hierarchy(batch)):
-            with pytest.raises(TypeError, match="^mymyr: wl: the batch is a JaxFlatBatch, .* with FlatBatch.from"):
-                call()
         copy = encoding.FlatBatch.from_arrays(batch.schema, batch.as_dict("numpy"), sizes=batch.sizes)
         stable, live = wl.stable(copy), len(wanted.entity)
         assert_equal((stable.graph, stable.entity[:live], stable.tuple), wanted[:3])

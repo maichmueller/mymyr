@@ -1,17 +1,16 @@
 #pragma once
 // A rule of the Weisfeiler-Leman refinement and a batch given by the addresses of its arrays, for the calls of the
-// tensor frameworks (encoding_wl_bindings.cpp, encoding_wl_device_bindings.cpp).
+// tensor frameworks (encoding_wl_bindings.cpp, encoding_wl_device_bindings.cpp, encoding_wl_jax_bindings.cpp).
 
 #include "mymyr/encoding/wl_launch.hpp"
 #include "mymyr/rl/task_arrays.hpp"
-
-#include <nanobind/nanobind.h>
 
 #include <cstdint>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -20,7 +19,7 @@
 
 namespace mymyr::python
 {
-/// The rule of a schema, with the arrays of a batch of the schema that it reads.
+/// The rule of a schema, with the arrays of a batch of the schema that it reads. A copy shares what it holds.
 struct PyWlRule
 {
     std::shared_ptr<const encoding::EncodingSchema> schema;
@@ -32,7 +31,7 @@ struct PyWlRule
         std::mutex mutex;
         std::map<int, std::shared_ptr<const void>> by_device;
     };
-    std::unique_ptr<Copies> copies = std::make_unique<Copies>();
+    std::shared_ptr<Copies> copies = std::make_shared<Copies>();
 };
 
 /// What Rule.request gives: stable, k, oblivious, the rounds, max_entities (0: the default) and tuples.
@@ -67,7 +66,7 @@ inline encoding::wl::Request wl_request(const WlRequestArg& arg)
 [[nodiscard]] inline encoding::wl::FindArray wl_find(const PyWlRule& rule, const WlArraysArg& arrays)
 {
     if (arrays.size() != rule.arrays.size())
-        throw nanobind::value_error("mymyr: wl: a call takes the arrays that its rule names");
+        throw std::invalid_argument("mymyr: wl: a call takes the arrays that its rule names");
     return [&rule, &arrays](std::string_view name) -> std::optional<encoding::wl::ArrayRef>
     {
         for (usize i = 0; i < rule.arrays.size(); ++i)
@@ -85,4 +84,9 @@ inline encoding::wl::Request wl_request(const WlRequestArg& arg)
             reinterpret_cast<i32*>(round),  reinterpret_cast<u8*>(settled),  std::get<0>(extents),
             std::get<1>(extents),           std::get<2>(extents)};
 }
+
+/// Refines a batch in host memory with `threads` threads (0: one per hardware thread), as Rule.run says. It works on
+/// no Python object, and a graph above the limit of the entities is no error.
+void wl_run(const PyWlRule& rule, const encoding::wl::Request& request, const WlArraysArg& arrays,
+            const WlExtentsArg& extents, const WlCountsArg& counts, const WlResultsArg& results, u32 threads);
 }  // namespace mymyr::python
