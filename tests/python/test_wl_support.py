@@ -35,6 +35,7 @@ from wl_support import (
     extents_of,
     jax_device_or_skip,
     jax_of,
+    moved,
     table,
     tensors_of,
     wanted,
@@ -427,6 +428,22 @@ def test_a_hierarchy_of_batches_from_several_frameworks(kinds):
         labels = np.arange(count) % 4
         assert_same_hierarchy(wl.hierarchy([host] * len(batches), labels, of=of, k=3),
                               wl.hierarchy(batches, labels, of=of, k=3))
+
+
+@pytest.mark.parametrize("kind", ["graphs", "virtual nodes", "history in the relation layout"])
+def test_hierarchies_with_batches_without_graphs(kind, kinds, place):
+    encoder, host, case = kinds(kind)
+
+    def none(value):
+        return moved(value, lambda array: array[:0])
+
+    empty = encoder.encode(*none(case.args), **none(case.options))
+    for of in items_of(host):
+        for room in ({}, {"spare": 3}, {"spare": 0}):
+            nothing, some = place.of(encoder, empty, **room), place.of(encoder, host, spare=2)
+            for want, got in ((empty, nothing), ([empty], [nothing]), ([empty, host, empty], [nothing, some, nothing])):
+                labels = np.arange(len(wl.hierarchy(want, of=of).classes())) % 3
+                assert_same_hierarchy(wl.hierarchy(want, labels, of=of), wl.hierarchy(got, labels, of=of))
 
 
 def test_the_batches_of_an_iterable_are_compared_where_they_are_live(kinds, place, monkeypatch):
