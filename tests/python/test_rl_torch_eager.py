@@ -58,7 +58,7 @@ def _exercise_ops(task_path, traced=None):
             binding = torch.zeros((2, table.label_width), dtype=torch.int32, device=device)
             refresh = (env.handle, states, None, env.counts, env.views, None, None, env.count, env.at_goal)
             step = (env.handle, states, None, env.steps, env.draws, env.counts, env.views, env.count,
-                    env.at_goal, None, None, None, None, 0, True)
+                    env.at_goal, None, None, None, None, 0, True, [])
             hashes = torch.ones(2, dtype=torch.int64, device=device)
             parents = torch.arange(2, dtype=torch.int32, device=device)
             predicates = torch.zeros(2, dtype=torch.int32, device=device)

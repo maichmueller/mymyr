@@ -184,7 +184,7 @@ def test_stubs_parse_and_are_typed():
     assert "dead_end: Literal['no_successors', 'none'] = 'no_successors'" in env
     assert "actions: Literal['index', 'label'] = 'index'" in env
     assert "action: mymyr._typing.SupportsDLPack | tuple[mymyr._typing.SupportsDLPack, mymyr._typing.SupportsDLPack] | None" in env
-    assert "def _step_ptrs(self, rows: int, ptrs: Sequence[int], label_width: int, first_env: int = 0," in env
+    assert "def _step_ptrs(self, rows: int, ptrs: Sequence[int], label_width: int, inputs: Sequence[int], first_env: int = 0," in env
     assert "def successor_indices(seed: int, envs: mymyr._typing.SupportsDLPack" in env
     assert ": object" not in env and "-> object" not in env
     # the XLA FFI environments, the RL helpers and the random policy's actions

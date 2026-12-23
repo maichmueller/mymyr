@@ -201,10 +201,13 @@ def test_argument_errors(blocks):
     env = rt.BatchedEnv(blocks, 4)
     with pytest.raises(ValueError, match="int64"):
         rt._ops.step_impl(env.handle, env.states.to(torch.int32), None, env.steps, env.draws, env.counts, env.views,
-                          env.count, env.at_goal, None, None, None, None, 0, False)  # fmt: skip
+                          env.count, env.at_goal, None, None, None, None, 0, False, [])  # fmt: skip
     with pytest.raises(ValueError, match="shape"):
         rt._ops.step_impl(env.handle, env.states, None, env.steps, env.draws, env.counts, env.views, env.count,
-                          env.at_goal, None, None, torch.zeros(5, dtype=torch.int64), None, 0, False)  # fmt: skip
+                          env.at_goal, None, None, torch.zeros(5, dtype=torch.int64), None, 0, False, [])  # fmt: skip
+    with pytest.raises(ValueError, match="0 buffers of its environment's input providers, not 1"):
+        rt._ops.step_impl(env.handle, env.states, None, env.steps, env.draws, env.counts, env.views, env.count,
+                          env.at_goal, None, None, None, None, 0, False, [env.steps])  # fmt: skip
     with pytest.raises(ValueError):
         rt.Env(blocks, path="fast")
     with pytest.raises(TypeError, match="C-contiguous"):
@@ -230,12 +233,12 @@ def op_cases(env, task, dev):
     nxt = torch.zeros(env.num_envs, dtype=torch.int32, device=dev) if env.multi else None
     refresh = (env.handle, env.states, ids, env.counts, env.views, env.goal_pos, env.goal_neg, env.count, env.at_goal)
     return [
-        (torch.ops.mymyr.step.default, base + (None, nxt, 0, True)),
-        (torch.ops.mymyr.step.default, base + (a, None, 0, False)),
+        (torch.ops.mymyr.step.default, base + (None, nxt, 0, True, [])),
+        (torch.ops.mymyr.step.default, base + (a, None, 0, False, [])),
         (torch.ops.mymyr.reset.default, (env.handle, env.states, ids, env.steps, env.counts, env.views, env.goal_pos,
                                          env.goal_neg, env.count, env.at_goal, m, False)),
         (torch.ops.mymyr.refresh.default, refresh),
-        (torch.ops.mymyr.step_sync.default, base + (a, None, 0, True)),
+        (torch.ops.mymyr.step_sync.default, base + (a, None, 0, True, [])),
         (torch.ops.mymyr.refresh_sync.default, refresh),
         (torch.ops.mymyr.random_actions.default, (env.handle, env.draws, env.count, 0, 3)),
         (torch.ops.mymyr.random_actions.default, (env.handle, env.draws, env.count, 0, None)),
@@ -300,7 +303,7 @@ def rollout_fn(handle):
         total = torch.zeros((), device=states.device)
         for _ in range(5):
             r = torch.ops.mymyr.step(handle, states, None, steps, draws, counts, views, count, at_goal, None, None,
-                                     None, None, 0, False)
+                                     None, None, 0, False, [])
             total = total + r[0].sum() + r[1].sum()
         return total
 
@@ -523,7 +526,7 @@ def test_device_refusals():
     env = rt.BatchedEnv(text_task("blocks__probBLOCKS-8-0", atoms="dense"), 4, device=dev)
     with pytest.raises(ValueError, match="cuda"):  # a CPU action for a device env (BatchedEnv.step moves it)
         rt._ops.step_impl(env.handle, env.states, None, env.steps, env.draws, env.counts, env.views, env.count,
-                          env.at_goal, None, None, torch.zeros(4, dtype=torch.int64), None, 0, False)  # fmt: skip
+                          env.at_goal, None, None, torch.zeros(4, dtype=torch.int64), None, 0, False, [])  # fmt: skip
     with pytest.raises(TypeError, match="cuda"):
         env.core.step(env.states.cpu())
 

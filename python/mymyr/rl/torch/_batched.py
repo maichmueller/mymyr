@@ -17,9 +17,7 @@ from ._observation import ActionRows, Observer, SuiteObservation
 
 __all__ = ["ActionRows", "BatchedEnv", "Observation", "StepResult", "SuiteObservation"]
 
-# The positions of mymyr::step's mutated arguments in its schema (and in BatchedEnv._step_args).
-_STEP_MUTATED = tuple(index for index, _, _ in _ops.step._eager_mutations)
-_REVISITED = 20  # the position of ``revisited`` in BatchedEnv._step_args
+_REVISITED = 21  # the position of ``revisited`` in BatchedEnv._step_args
 
 
 class Observation(NamedTuple):
@@ -295,8 +293,8 @@ class BatchedEnv:
         self._inputs = None
         if attachments:
             # updated by the step itself (registered with the environment)
-            self._inputs = TorchInputs(attachments, n, self.core.words, self.core.label_width, d, self.core,
-                                       self.core.row_words, self._autoreset, self.task_ids)
+            self._inputs = TorchInputs(attachments, n, self.core.words, self.core.label_width, d, self.handle,
+                                       self.core.row_words, self._autoreset)
             if index is not None:
                 for t in self._inputs.tensors():
                     _mark_static(t)
@@ -607,7 +605,8 @@ class BatchedEnv:
                 next_task_ids = None  # a table of one: every instance is 0
         return (
             self.handle, self.states, self._ids(), self.steps, self.draws, self.counts, self.views, self.count,
-            self.at_goal, self.goal_pos, self.goal_neg, action, next_task_ids, self.first_env, final, schema, binding,
+            self.at_goal, self.goal_pos, self.goal_neg, action, next_task_ids, self.first_env, final,
+            [] if self._inputs is None else self._inputs.tensors(), schema, binding,
             self.visited, self.visited_count, self.visited_status, revisited, self._counters(),
         )  # fmt: skip
 
@@ -621,7 +620,7 @@ class BatchedEnv:
         args = self._step_args(action, next_task_ids, final, out.revisited)
         encode_final = encode_final and final
         before = self._before_step(encode_final)
-        mutated = [args[i] for i in _STEP_MUTATED if args[i] is not None]
+        mutated = _ops.step._mutated(args)
         written = tuple(out)[:8]
         # As mymyr::step does for its mutated arguments: invalidate saved tensors before the step writes them in place
         # (the copies below bump their destinations themselves).

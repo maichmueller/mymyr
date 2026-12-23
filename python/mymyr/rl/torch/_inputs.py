@@ -1,7 +1,7 @@
 """The rollout input providers of a BatchedEnv: their state per environment in tensors on the environments' device at
-fixed addresses, registered with the environment, whose step updates them natively within its own call (a host loop
-on the CPU, one kernel after the step on CUDA, captured with it). Resets and refreshes update them with torch
-operations in place (no host synchronization)."""
+fixed addresses, which the environment's step takes and updates natively within its own call (a host loop on the CPU,
+one kernel after the step on CUDA, captured with it). Resets and refreshes update them with torch operations in place
+(no host synchronization)."""
 
 from collections.abc import Callable, Mapping
 from typing import Any, Optional
@@ -18,6 +18,8 @@ from mymyr.rl._inputs import (
     TransitionRecorder,
     check_external,
 )
+
+from . import _ops
 
 __all__ = ["TorchInputs", "map_arrays"]
 
@@ -78,9 +80,10 @@ class _Ring:
 
 
 class TorchInputs:
-    """The providers attached to a BatchedEnv, updated by the environment's step itself: after the step it appends
-    the executed transitions from the pre-step columns staged by the step before (or by a reset or refresh), writes
-    the final observation's views, starts the autoreset rows over and stages the reached rows for the next step.
+    """The providers attached to a BatchedEnv (``env``: its operation handle), updated by the environment's step
+    itself, which takes their buffers (:meth:`tensors`): after the step it appends the executed transitions from the
+    pre-step columns staged by the step before (or by a reset or refresh), writes the final observation's views, starts
+    the autoreset rows over and stages the reached rows for the next step.
 
     ``task`` [N] the task each row's provider state is numbered by, ``stage`` [N, words] and ``pre_steps`` [N] the
     staged pre-step columns, ``previous`` [N, words] the previous observations' state words, ``final_previous`` the
@@ -88,7 +91,7 @@ class TorchInputs:
     rows whose task id the caller changed."""
 
     def __init__(self, attachments: tuple[Attachment, ...], num_envs: int, words: int, label_width: int,
-                 device: torch.device, core: Any, row_words: int, autoreset: bool, task_ids: Tensor) -> None:
+                 device: torch.device, env: int, row_words: int, autoreset: bool) -> None:
         n = num_envs
         self.attachments = attachments
         self.words = words
@@ -109,11 +112,13 @@ class TorchInputs:
         for a in attachments:
             if isinstance(a.provider, ExternalInput):
                 check_external(a, n, lambda t: isinstance(t, Tensor) and t.device == device)
-        ptr = lambda t: 0 if t is None else t.data_ptr()  # noqa: E731
-        env = [ptr(t) for t in (self.task, self.stage, self.pre_steps, self.previous, self.final_previous, task_ids)]
-        rings = [[ring.recorder.capacity] + [ptr(t) for t in ring.columns()] for ring in self.rings.values()]
-        self.core = core
-        core._set_inputs(n, words, row_words, label_width, autoreset, env, rings)
+        columns = [self.task, self.stage, self.pre_steps, self.previous, self.final_previous]
+        for ring in self.rings.values():
+            columns += ring.columns()
+        self._tensors = [t for t in columns if t is not None]
+        self.env = env
+        _ops.set_inputs(env, n, words, row_words, label_width, autoreset,
+                        [ring.recorder.capacity for ring in self.rings.values()], columns)
         self._views = {final: self._arrays(final) for final in (False, True)}
 
     @property
@@ -124,15 +129,12 @@ class TorchInputs:
         return sum(t[0].numel() * t.element_size() for t in self.tensors())
 
     def tensors(self) -> list[Tensor]:
-        """The tensors the updates write in place."""
-        out = [self.task, self.stage, self.pre_steps, self.previous, self.final_previous]
-        for ring in self.rings.values():
-            out += ring.columns()
-        return [t for t in out if t is not None]
+        """The tensors the updates write in place (``inputs`` of ``mymyr::step``)."""
+        return list(self._tensors)
 
     def close(self) -> None:
-        """Unregisters the buffers from the environment."""
-        self.core._clear_inputs()
+        """Unregisters the providers from the environment."""
+        _ops.clear_inputs(self.env)
 
     def clear(self, mask: Optional[Tensor], states: Tensor, task_ids: Tensor, steps: Optional[Tensor] = None) -> None:
         """The rows with ``mask`` (None: every row) start over: ``previous`` = their states, empty rings, their states

@@ -9,7 +9,9 @@ spec equals its encoding with explicit arrays of the environment loop's model.
         .venv-rl/bin/python -m pytest tests/python/test_rl_inputs_compiled.py
 """
 
+import importlib.util
 import os
+import warnings
 
 import numpy as np
 import pytest
@@ -200,6 +202,63 @@ def test_torch_observations_equal_the_cpu_executor(table, dev, compiled):
     finally:
         if compiled:
             torch._dynamo.reset()
+
+
+def inductor_or_skip(torch, dev):
+    """Skips where torch's inductor cannot build its code for ``dev``."""
+    import shutil
+
+    if dev == "cuda":
+        pytest.importorskip("triton")
+    elif importlib.util.find_spec("setuptools") is None or shutil.which(os.environ.get("CXX", "g++")) is None:
+        pytest.skip("inductor's CPU code needs a C++ compiler and setuptools")
+
+
+@pytest.mark.needs_gil
+@pytest.mark.torch_compile
+@pytest.mark.parametrize("backend", ["aot_eager", "aot_eager_decomp_partition", "inductor"])
+@pytest.mark.parametrize("dev", ["cpu", "cuda"])
+def test_compiled_reads_of_provider_buffers_keep_their_place_between_steps(table, dev, backend):
+    """A compiled function that copies the providers' buffers before and after steps gets the values of the eager
+    calls at each place, and leaves the same buffers: the step names what it writes."""
+    torch, rt = torch_or_skip(dev)
+    if backend == "inductor":
+        inductor_or_skip(torch, dev)
+    n = 8
+    _, providers = definition(capacity=3)
+    envs = [rt.BatchedEnv(table, n, device=torch_device(torch, dev), seed=4, max_steps=6, obs_inputs=providers)
+            for _ in range(2)]
+    one = torch.ones(1, dtype=torch.int64, device=torch_device(torch, dev))
+
+    def reads(env):
+        def run(x):
+            out = []
+            for _ in range(3):
+                out += [t.clone() for t in env._inputs.tensors()] + [env.states.clone()]
+                env.step(copy=False)
+            # computed from the copies: a graph of outputs that are only copies has nothing to order
+            return [t + x if t.dtype != torch.bool else t for t in out + env._inputs.tensors()]
+
+        return run
+
+    torch._dynamo.reset()
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # the compiler's own
+            for env in envs:
+                env.step()
+            compiled = torch.compile(reads(envs[1]), fullgraph=True, backend=backend)
+            for call in range(3):
+                want, got = reads(envs[0])(one), compiled(one)
+                assert len(want) == len(got)
+                assert [i for i, (a, b) in enumerate(zip(want, got)) if not torch.equal(a, b)] == [], call
+                changed = len(envs[0]._inputs.tensors()) + 1
+                assert any(not torch.equal(a, b) for a, b in zip(want, want[changed:]))
+                for a, b in zip(envs[0]._tensors() + envs[0]._inputs.tensors(),
+                                envs[1]._tensors() + envs[1]._inputs.tensors(), strict=True):
+                    assert torch.equal(a, b), call
+    finally:
+        torch._dynamo.reset()
 
 
 def captured_twins(torch, rt, table, encoder, providers, n, seed, **options):

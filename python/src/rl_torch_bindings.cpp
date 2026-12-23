@@ -361,8 +361,10 @@ public:
 
     // states, task_ids, steps, draws, counts, views, goal_pos, goal_neg, action, next_task_ids, reward, terminated,
     // truncated, count, final_states, schema, binding, invalid, goal, at_goal, action_schema, action_binding,
-    // visited, visited_count, visited_status, revisited, reset_counts
-    void step_ptrs(u64 rows, const Ptrs& p, u32 label_width, u64 first_env, StreamArg stream, u32 binding_stride, u32 visited_capacity)
+    // visited, visited_count, visited_status, revisited, reset_counts; `inputs`: the arrays of the rollout inputs that
+    // set_inputs() registered, in its order
+    void step_ptrs(u64 rows, const Ptrs& p, u32 label_width, const Ptrs& inputs, u64 first_env, StreamArg stream,
+                   u32 binding_stride, u32 visited_capacity)
     {
         check_ptrs(p, 27);
         Call c(*this, "Env.step", stream);
@@ -391,21 +393,21 @@ public:
         if ((labels.schema || labels.binding) && config().actions != rl::ActionSpace::Label)
             throw nb::value_error("mymyr: explicit labels require actions='label'");
         c.run([&] {
+            const std::optional<rl::Inputs> updated = step_inputs(b, o, inputs);
             run_step(b, o, act, ptr<const i32>(p[9]), config().actions == rl::ActionSpace::Label ? &labels : nullptr);
-            run_inputs(b, o);
+            if (updated)
+                run_inputs(*updated);
         });
     }
 
-    /// Registers the rollout inputs of the environment (mymyr.rl.torch's providers): every later step updates them
-    /// after itself (rl::apply_inputs on the CPU; envk::launch_inputs on its stream on CUDA). `env` holds the data pointers of task, stage, stage_steps,
-    /// previous, final_previous and the environments' task ids; each of `rings` the capacity, then count, head,
-    /// executed, final_count, final_head, clock, age, timestamp, words, schema, binding, added and removed (0: None).
-    /// The tensors stay alive and in place while registered; clear_inputs() unregisters them.
-    void set_inputs(u64 rows, u32 words, u32 row_words, u32 label_width, bool autoreset, const Ptrs& env,
-                    const std::vector<Ptrs>& rings)
+    /// Registers the form of the environment's rollout inputs (mymyr.rl.torch's providers): every later step takes
+    /// their arrays (step_ptrs) and updates them after itself (rl::apply_inputs on the CPU; envk::launch_inputs on its
+    /// stream on CUDA). `capacities`: a ring's per recorder. `present`: which of the arrays of each_input() there are,
+    /// in that order. clear_inputs() unregisters them.
+    void set_inputs(u64 rows, u32 words, u32 row_words, u32 label_width, bool autoreset,
+                    const std::vector<u32>& capacities, const std::vector<bool>& present)
     {
-        check_ptrs(env, 6);
-        if (rings.size() > rl::k_input_rings)
+        if (capacities.size() > rl::k_input_rings)
             throw nb::value_error("mymyr: an environment records at most 4 sequence inputs");
         if (words != m_W || label_width != m_L)
             throw nb::value_error("mymyr: the rollout inputs' widths differ from the environment's");
@@ -415,36 +417,17 @@ public:
         in.row_words = row_words;
         in.label_width = label_width;
         in.autoreset = autoreset ? 1 : 0;
-        in.task = ptr<i32>(env[0]);
-        in.stage = ptr<u64>(env[1]);
-        in.stage_steps = ptr<i32>(env[2]);
-        in.previous = ptr<u64>(env[3]);
-        in.final_previous = ptr<u64>(env[4]);
-        in.task_ids = ptr<const i32>(env[5]);
-        in.num_rings = static_cast<u32>(rings.size());
-        for (usize r = 0; r < rings.size(); ++r)
-        {
-            const Ptrs& q = rings[r];
-            check_ptrs(q, 14);
-            rl::InputRing& R = in.rings[r];
-            R.capacity = static_cast<u32>(q[0]);
-            R.count = ptr<i32>(q[1]);
-            R.head = ptr<i32>(q[2]);
-            R.executed = ptr<i32>(q[3]);
-            R.final_count = ptr<i32>(q[4]);
-            R.final_head = ptr<i32>(q[5]);
-            R.clock = ptr<i32>(q[6]);
-            R.age = ptr<i32>(q[7]);
-            R.timestamp = ptr<i32>(q[8]);
-            R.words = ptr<u64>(q[9]);
-            R.schema = ptr<i32>(q[10]);
-            R.binding = ptr<i32>(q[11]);
-            R.added = ptr<u64>(q[12]);
-            R.removed = ptr<u64>(q[13]);
-        }
+        in.num_rings = static_cast<u32>(capacities.size());
+        for (usize r = 0; r < capacities.size(); ++r)
+            in.rings[r].capacity = capacities[r];
+        usize arrays = 0;
+        each_input(in, [&](auto*&) { ++arrays; });
+        if (present.size() != arrays)
+            throw nb::value_error("mymyr: the rollout inputs' columns do not match their rings");
         nb::gil_scoped_release release;
         std::lock_guard lock(m_mutex);
         m_inputs = in;
+        m_input_present = present;
     }
 
     void clear_inputs()
@@ -589,24 +572,52 @@ private:
             return m_host->step(b, o, *labels, next_task_ids, m_pool.get());
         m_host->step(b, o, rl::Actions{action, nullptr}, next_task_ids, m_pool.get());
     }
-    /// The registered rollout inputs after a step of all rows (set_inputs): on the CPU in place, on CUDA on the
-    /// step's stream.
-    void run_inputs(const rl::EnvBatch& b, const rl::StepOutputs& o)
+    /// f(array) for the arrays that the providers of `in` own: task, stage, stage_steps, previous and final_previous,
+    /// then per ring count, head, executed, final_count, final_head, clock, age, timestamp, words, schema, binding,
+    /// added and removed.
+    template<class F>
+    static void each_input(rl::Inputs& in, F&& f)
     {
+        f(in.task), f(in.stage), f(in.stage_steps), f(in.previous), f(in.final_previous);
+        for (u32 r = 0; r < in.num_rings; ++r)
+        {
+            rl::InputRing& R = in.rings[r];
+            f(R.count), f(R.head), f(R.executed), f(R.final_count), f(R.final_head), f(R.clock), f(R.age);
+            f(R.timestamp), f(R.words), f(R.schema), f(R.binding), f(R.added), f(R.removed);
+        }
+    }
+
+    /// The registered rollout inputs (set_inputs), whose arrays are at `arrays`, as a step of all rows updates them
+    /// (none: nothing to update).
+    std::optional<rl::Inputs> step_inputs(const rl::EnvBatch& b, const rl::StepOutputs& o, const Ptrs& arrays) const
+    {
+        if (!m_inputs && !arrays.empty())
+            throw nb::value_error("mymyr: a step got the arrays of rollout inputs that its environment does not have");
         if (!m_inputs || b.rows == 0)
-            return;
+            return std::nullopt;
+        check_ptrs(arrays, static_cast<usize>(std::count(m_input_present.begin(), m_input_present.end(), true)));
         if (b.rows != m_inputs->rows)
             throw nb::value_error("mymyr: a step with rollout inputs steps all of the registered environments");
         if (o.binding && o.label_width != m_inputs->label_width)
             throw nb::value_error("mymyr: the step's label width differs from the rollout inputs'");
         rl::Inputs in = *m_inputs;
+        usize column = 0, next = 0;
+        each_input(in, [&]<class T>(T*& array) { array = m_input_present[column++] ? ptr<T>(arrays[next++]) : nullptr; });
         in.states = b.states;
         in.steps = b.steps;
+        in.task_ids = b.task_ids;
         in.schema = o.schema;
         in.binding = o.binding;
         in.terminated = o.terminated;
         in.truncated = o.truncated;
         in.final_states = o.final_states;
+        if (!rl::inputs_valid(in))
+            throw nb::value_error("mymyr: the rollout inputs miss an array that their columns need");
+        return in;
+    }
+    /// Updates the rollout inputs after their step: on the CPU in place, on CUDA on the step's stream.
+    void run_inputs(const rl::Inputs& in)
+    {
 #if defined(MYMYR_HAS_CUDA)
         if (m_dev)
         {
@@ -614,8 +625,6 @@ private:
             return;
         }
 #endif
-        if (!rl::inputs_valid(in))
-            throw nb::value_error("mymyr: the rollout inputs miss an array that their columns need");
         rl::apply_inputs(in);
     }
     void run_clear_visited(rl::EnvBatch& b, const u8* mask)
@@ -818,7 +827,8 @@ private:
     std::vector<std::shared_ptr<void>> m_captured;  // the imports of captured calls
     std::unique_ptr<cuda::DeviceEnv> m_dev;
 #endif
-    std::optional<rl::Inputs> m_inputs;  // set_inputs (each step fills in its own pointers)
+    std::optional<rl::Inputs> m_inputs;  // set_inputs (each step fills in the pointers)
+    std::vector<bool> m_input_present;   // which arrays of each_input() the steps get
     std::unique_ptr<rl::HostEnv> m_host;
     std::unique_ptr<ThreadPool> m_pool;
     std::mutex m_mutex;  // one call at a time (the Env's scratch); held only while detached from Python
@@ -1017,18 +1027,19 @@ void bind_rl_torch(nb::module_& parent)
         .def("_refresh_ptrs", &PyEnv::refresh_ptrs, "rows"_a, "ptrs"_a, "stream"_a = nb::none(),
              "refresh() on data pointers (states, task_ids, counts, views, goal_pos, goal_neg, count, at_goal; 0: "
              "None) of checked tensors.")
-        .def("_step_ptrs", &PyEnv::step_ptrs, "rows"_a, "ptrs"_a, "label_width"_a, "first_env"_a = 0,
-             "stream"_a = nb::none(), "binding_stride"_a = 0, "visited_capacity"_a = 0,
+        .def("_step_ptrs", &PyEnv::step_ptrs, "rows"_a, "ptrs"_a, "label_width"_a, "inputs"_a,
+             "first_env"_a = 0, "stream"_a = nb::none(), "binding_stride"_a = 0, "visited_capacity"_a = 0,
              "step() on data pointers (states, task_ids, steps, draws, counts, views, goal_pos, goal_neg, action, "
              "next_task_ids, reward, terminated, truncated, count, final_states, schema, binding, invalid, goal, "
              "at_goal, action_schema, action_binding, visited, visited_count, visited_status, revisited, reset_counts; 0: "
-             "None) of checked tensors; binding_stride is the input binding width.")
+             "None) of checked tensors, and those of the rollout inputs' arrays (_set_inputs); binding_stride is the "
+             "input binding width.")
         .def("_set_inputs", &PyEnv::set_inputs, "rows"_a, "words"_a, "row_words"_a, "label_width"_a, "autoreset"_a,
-             "env"_a, "rings"_a,
-             "Registers the rollout inputs the environment's steps update natively: data pointers of task, stage, "
-             "stage_steps, previous, final_previous and the task ids, and per ring its capacity, then count, head, "
-             "executed, final_count, final_head, clock, age, timestamp, words, schema, binding, added and removed (0: "
-             "None).")
+             "capacities"_a, "present"_a,
+             "Registers the rollout inputs that the environment's steps update natively: the capacity of each ring, and "
+             "which arrays a step gets of task, stage, stage_steps, previous and final_previous, then per ring of count, "
+             "head, executed, final_count, final_head, clock, age, timestamp, words, schema, binding, added and "
+             "removed.")
         .def("_clear_inputs", &PyEnv::clear_inputs, "Unregisters the rollout inputs (_set_inputs).")
         .def("_random_actions_ptrs", &PyEnv::random_actions_ptrs, "rows"_a, "ptrs"_a, "first_env"_a = 0,
              "max_actions"_a = nb::none(), "stream"_a = nb::none(),

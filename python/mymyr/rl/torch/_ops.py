@@ -25,11 +25,12 @@ per-env counters, as uint32 bits).
 - ``mymyr::refresh(env, states, task_ids, counts, views, goal_pos, goal_neg, count, at_goal)``: recomputes the cache,
   counts and at_goal flags of states (task ids, goal masks) the caller wrote.
 - ``mymyr::step(env, states, task_ids, steps, draws, counts, views, count, at_goal, goal_pos, goal_neg, action,
-  next_task_ids, first_env, final, action_schema=None, action_binding=None, visited=None, visited_count=None,
+  next_task_ids, first_env, final, inputs, action_schema=None, action_binding=None, visited=None, visited_count=None,
   visited_status=None, revisited=None, reset_counts=None)``: one step of every environment in place (autoresetting
   rows restart in next_task_ids[i] where given, else, with ``reset_counts``, in their next sampled instances; every
   autoreset advances its row's counter); returns (reward, terminated, truncated, goal, invalid, schema, binding,
-  final_states).
+  final_states). ``inputs``: the buffers of the environment's input providers (``TorchInputs.tensors()``; empty
+  without), which the step updates in place too.
 - ``mymyr::refresh_sync`` / ``mymyr::step_sync``: ``refresh`` / ``step`` of environments whose calls synchronize (the
   device's general path), tagged ``cudagraph_unsafe``.
 - ``mymyr::random_actions(env, draws, count, first_env, max_actions)``: the random policy's next choices [N] int64
@@ -80,7 +81,7 @@ import functools
 import itertools
 import threading
 import weakref
-from typing import Any, Optional
+from typing import Any, List, Optional
 
 import torch
 from torch import Tensor
@@ -126,6 +127,20 @@ for _backend in ("CPU", "MTIA", "MAIA", "XPU", "IPU", "HPU", "XLA", "MPS", "CUDA
     _eager_excluded_keys |= _keyset(torch._C._parse_dispatch_key(f"Autocast{_backend}")).raw_repr()
 
 
+_not_eager_tensor_keys = ~_eager_tensor_keys
+_dispatch_keys = torch._C._dispatch_keys
+
+
+def _tensors_at(values: tuple, positions: tuple[tuple[int, ...], tuple[int, ...]]) -> list[Any]:
+    """The arguments of an op at ``positions``, (those of tensors, those of lists of tensors), without None."""
+    tensors, lists = positions
+    out = [value for index in tensors if (value := values[index]) is not None]
+    for index in lists:
+        if (value := values[index]) is not None:
+            out += [x for x in (value if type(value) is list else (value,)) if x is not None]
+    return out
+
+
 class _EagerOp(torch.library.CustomOpDef):
     """A custom op with direct execution for plain CPU/CUDA tensors in ordinary dispatch state."""
 
@@ -142,23 +157,27 @@ class _EagerOp(torch.library.CustomOpDef):
             or torch.jit.is_tracing()
         ):
             return super().__call__(*args, **kwargs)
-        for index, name, default in self._eager_tensors:
-            value = args[index] if index < len(args) else kwargs.get(name, default)
-            for tensor in value if type(value) is list else (value,):
-                if tensor is not None and (
-                    type(tensor) is not Tensor
-                    or torch._C._dispatch_keys(tensor).raw_repr() & ~_eager_tensor_keys
-                    or tensor.requires_grad
-                    or (tensor.is_inference() and not torch.is_inference_mode_enabled())
-                ):
-                    return super().__call__(*args, **kwargs)
-        if self._eager_mutations:
+        values = args
+        if len(args) < len(self._eager_arguments):
+            values += tuple([kwargs.get(name, default) for name, default in self._eager_arguments[len(args):]])
+        inference = torch.is_inference_mode_enabled()
+        for tensor in _tensors_at(values, self._eager_tensors):
+            if (
+                type(tensor) is not Tensor
+                or _dispatch_keys(tensor).raw_repr() & _not_eager_tensor_keys
+                or tensor.requires_grad
+                or (not inference and tensor.is_inference())
+            ):
+                return super().__call__(*args, **kwargs)
+        if mutated := self._mutated(values):
             # Invalidate saved tensors before the implementation can write and then raise.
-            torch.autograd.graph.increment_version([
-                tensor for index, name, default in self._eager_mutations
-                if (tensor := args[index] if index < len(args) else kwargs.get(name, default)) is not None
-            ])
+            torch.autograd.graph.increment_version(mutated)
         return self._init_fn(*args, **kwargs)
+
+    def _mutated(self, values: tuple) -> list[Tensor]:
+        """The tensors that a call writes in place, those of a list argument included. ``values``: all its arguments in
+        the order of the schema."""
+        return _tensors_at(values, self._eager_mutations)
 
     def register_kernel(self, device_types: Any, fn: Any = None, /) -> Any:
         self._eager_disabled = True
@@ -187,10 +206,13 @@ def _op(name: str, **kwargs: Any) -> Any:
     def wrap(fn: Any) -> Any:
         op = torch.library.custom_op(name, **kwargs)(fn)
         arguments = op._opoverload._schema.arguments
-        op._eager_tensors = tuple((i, arg.name, arg.default_value) for i, arg in enumerate(arguments)
-                                  if "Tensor" in str(arg.type))
-        op._eager_mutations = tuple((i, arg.name, arg.default_value) for i, arg in enumerate(arguments)
-                                    if arg.alias_info is not None and arg.alias_info.is_write)
+        op._eager_arguments = tuple((arg.name, arg.default_value) for arg in arguments)
+        tensors = [i for i, arg in enumerate(arguments) if "Tensor" in str(arg.type)]
+        written = [i for i in tensors if (alias := arguments[i].alias_info) is not None and alias.is_write]
+        op._eager_tensors, op._eager_mutations = (  # of the tensors and of the lists of tensors
+            tuple(tuple(i for i in found if ("List" in str(arguments[i].type)) is many) for many in (False, True))
+            for found in (tensors, written)
+        )
         op._eager_disabled = False
         # Keep the registered object and its registration methods, including CustomOpDef's opcheck support.
         op.__class__ = _EagerOp
@@ -223,6 +245,7 @@ def unregister(handle: int) -> None:
     with _lock:
         obj = _objects.pop(handle, None)
         _info.pop(handle, None)
+        _input_forms.pop(handle, None)
         if obj is not None and _by_id.get(id(obj)) == handle:
             del _by_id[id(obj)]
 
@@ -273,7 +296,7 @@ def _env_info(env: int) -> tuple[Any, tuple]:
 def _ptr(t: Optional[Tensor], name: str, dtype: torch.dtype, shape: tuple, device: torch.device) -> int:
     if t is None:
         return 0
-    if t.dtype != dtype or t.device != device or tuple(t.shape) != shape or not t.is_contiguous():
+    if t.dtype != dtype or t.device != device or t.shape != shape or not t.is_contiguous():
         raise ValueError(
             f"mymyr: '{name}' must be a contiguous {dtype} tensor of shape {list(shape)} on {device}, not a "
             f"{t.dtype} tensor of shape {list(t.shape)} on {t.device}"
@@ -384,6 +407,32 @@ def refresh_impl(
     e._refresh_ptrs(n, p, _stream(states))
 
 
+_input_forms: dict[int, list[tuple]] = {}  # environment handle -> the (dtype, shape) of its input providers' buffers
+
+
+def set_inputs(env: int, rows: int, words: int, row_words: int, label_width: int, autoreset: bool,
+               capacities: list[int], columns: list[Optional[Tensor]]) -> None:
+    """Registers the input providers of an environment, whose steps then take their buffers (``inputs`` of
+    :func:`step`) and update them. ``capacities``: a ring's per recorder; ``columns``: the buffers in the order of
+    ``Env._set_inputs`` (None: not kept)."""
+    lookup(env)._set_inputs(rows, words, row_words, label_width, autoreset, capacities, [t is not None for t in columns])
+    _input_forms[env] = [(t.dtype, tuple(t.shape)) for t in columns if t is not None]
+
+
+def clear_inputs(env: int) -> None:
+    """Unregisters what :func:`set_inputs` registered (nothing to do after :func:`unregister`)."""
+    if _input_forms.pop(env, None) is not None:
+        lookup(env)._clear_inputs()
+
+
+def _input_ptrs(env: int, inputs: list[Tensor], device: torch.device) -> list[int]:
+    forms = _input_forms.get(env, ())
+    if len(inputs) != len(forms):
+        raise ValueError(f"mymyr: a step takes the {len(forms)} buffers of its environment's input providers, not "
+                         f"{len(inputs)}")
+    return [_ptr(t, "inputs", dtype, shape, device) for t, (dtype, shape) in zip(inputs, forms)]
+
+
 def _step_outputs(label_width: int, states: Tensor, final: bool) -> tuple[Tensor, ...]:
     n = states.shape[0]
     b = torch.empty(n, dtype=torch.bool, device=states.device)
@@ -415,6 +464,7 @@ def step_impl(
     next_task_ids: Optional[Tensor],
     first_env: int,
     final: bool,
+    inputs: List[Tensor],
     action_schema: Optional[Tensor] = None,
     action_binding: Optional[Tensor] = None,
     visited: Optional[Tensor] = None,
@@ -465,7 +515,8 @@ def step_impl(
     vp, H = _visited_ptrs(info, states, visited, visited_count, visited_status)
     rp = _ptr(revisited, "revisited", torch.bool, (n,), dev)
     rc = _ptr(reset_counts, "reset_counts", torch.int32, (n,), dev)
-    e._step_ptrs(n, p + vp + [rp, rc], L, first_env, _stream(states), stride, H)
+    ip = _input_ptrs(env, inputs, dev) if inputs or env in _input_forms else []
+    e._step_ptrs(n, p + vp + [rp, rc], L, ip, first_env, _stream(states), stride, H)
     return out
 
 
@@ -652,7 +703,7 @@ def _(env, states, task_ids, counts, views, goal_pos, goal_neg, count, at_goal):
     "mymyr::step",
     mutates_args=(
         "states", "task_ids", "steps", "draws", "counts", "views", "count", "at_goal", "goal_pos", "goal_neg",
-        "visited", "visited_count", "visited_status", "revisited", "reset_counts"
+        "visited", "visited_count", "visited_status", "revisited", "reset_counts", "inputs"
     ),
 )
 def step(
@@ -671,6 +722,7 @@ def step(
     next_task_ids: Optional[Tensor],
     first_env: int,
     final: bool,
+    inputs: List[Tensor],
     action_schema: Optional[Tensor] = None,
     action_binding: Optional[Tensor] = None,
     visited: Optional[Tensor] = None,
@@ -682,19 +734,21 @@ def step(
     """``mymyr::step``: one step of every environment in place, ``action`` [N] int64 (None: the random policy);
     label mode instead takes ``action_schema`` int32 [N] and ``action_binding`` int32 [N, L] with action=None.
     Autoresetting rows restart in ``next_task_ids[i]`` where given, else, with ``reset_counts`` and the environment's
-    sampler, in their next sampled instances (every autoreset advances its row's counter). Returns (reward, terminated, truncated, goal,
-    invalid, schema, binding, final_states); ``final_states`` is [N, row_words], the reached states before the
-    autoreset, with ``final`` and [0, row_words] without."""
+    sampler, in their next sampled instances (every autoreset advances its row's counter). ``inputs``: the buffers of
+    the environment's input providers ([] without providers), updated after the step. Returns (reward, terminated,
+    truncated, goal, invalid, schema, binding, final_states); ``final_states`` is [N, row_words], the reached states
+    before the autoreset, with ``final`` and [0, row_words] without."""
     return step_impl(
         env, states, task_ids, steps, draws, counts, views, count, at_goal, goal_pos, goal_neg, action, next_task_ids,
-        first_env, final, action_schema, action_binding, visited, visited_count, visited_status, revisited, reset_counts,
+        first_env, final, inputs, action_schema, action_binding, visited, visited_count, visited_status, revisited,
+        reset_counts,
     )  # fmt: skip
 
 
 @step.register_fake
 def _(
     env, states, task_ids, steps, draws, counts, views, count, at_goal, goal_pos, goal_neg, action, next_task_ids,
-    first_env, final, action_schema=None, action_binding=None, visited=None, visited_count=None,
+    first_env, final, inputs, action_schema=None, action_binding=None, visited=None, visited_count=None,
     visited_status=None, revisited=None, reset_counts=None,
 ):  # fmt: skip
     return _step_outputs(lookup(env).label_width, states, final)
@@ -704,7 +758,7 @@ def _(
     "mymyr::step_sync",
     mutates_args=(
         "states", "task_ids", "steps", "draws", "counts", "views", "count", "at_goal", "goal_pos", "goal_neg",
-        "visited", "visited_count", "visited_status", "revisited", "reset_counts"
+        "visited", "visited_count", "visited_status", "revisited", "reset_counts", "inputs"
     ),
     tags=_unsafe,
 )
@@ -724,6 +778,7 @@ def step_sync(
     next_task_ids: Optional[Tensor],
     first_env: int,
     final: bool,
+    inputs: List[Tensor],
     action_schema: Optional[Tensor] = None,
     action_binding: Optional[Tensor] = None,
     visited: Optional[Tensor] = None,
@@ -736,14 +791,15 @@ def step_sync(
     tagged ``cudagraph_unsafe``."""
     return step_impl(
         env, states, task_ids, steps, draws, counts, views, count, at_goal, goal_pos, goal_neg, action, next_task_ids,
-        first_env, final, action_schema, action_binding, visited, visited_count, visited_status, revisited, reset_counts,
+        first_env, final, inputs, action_schema, action_binding, visited, visited_count, visited_status, revisited,
+        reset_counts,
     )  # fmt: skip
 
 
 @step_sync.register_fake
 def _(
     env, states, task_ids, steps, draws, counts, views, count, at_goal, goal_pos, goal_neg, action, next_task_ids,
-    first_env, final, action_schema=None, action_binding=None, visited=None, visited_count=None,
+    first_env, final, inputs, action_schema=None, action_binding=None, visited=None, visited_count=None,
     visited_status=None, revisited=None, reset_counts=None,
 ):  # fmt: skip
     return _step_outputs(lookup(env).label_width, states, final)

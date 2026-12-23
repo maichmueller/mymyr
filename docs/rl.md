@@ -1853,8 +1853,8 @@ the host and on a device). A torch `Rollout` stacks every step's arrays in `inpu
   the observation encoder's definition) or its name; a key of another definition, of an input without an external
   provider or of no input, and two keys of one input, are refused.
 
-On the in-place torch environment the providers' buffers are registered with the environment, and the step itself
-updates them: after the step's own work (on the CPU one loop over the rows; on a GPU one more kernel on its stream) it
+On the in-place torch environment the providers' buffers belong to the environment, and the step's operation takes
+and updates them: after the step's own work (on the CPU one loop over the rows; on a GPU one more kernel on its stream) it
 appends each executed transition from the pre-step columns (state words and step counter) staged by the step before
 (or by a reset or refresh), writes the views of the final observation (the appended rings, `previous` = the pre-step
 words), starts the reset rows over and stages the reached rows for the next step. `final_obs` is encoded from these
