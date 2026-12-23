@@ -522,7 +522,8 @@ def test_new_weights_hold_from_the_next_reset(tasks, actions):
         env, draws = _batched(tasks, path, actions=actions), _Draws(OLD, 32)
         action = None
         if actions == "label":
-            action = (torch.zeros(32, dtype=torch.int32), torch.zeros((32, env.label_width), dtype=torch.int32))
+            action = tuple(torch.zeros(shape, dtype=torch.int32, device=env.device)
+                           for shape in (32, (32, env.label_width)))
         assert env.task_ids.tolist() == draws.next()
         for weights in (None, NEW, OLD, np.float32([1, 1, 1, 1, 1]), [0, 0, 0, 7, 0]):
             if weights is not None:
