@@ -944,8 +944,9 @@ def test_what_a_jitted_call_refuses_the_encoders_take_as_jax_arrays(cases):
     with pytest.raises(ValueError, match="does not encode horizons or transitions: .*outside jax.jit, encoder.encode"):
         ej.register(horizons)
     n = len(case.rows)
-    assert horizons.encode(view).num_graphs == n
-    same_batch(encoder.encode(rows, actions=expansion), ej.encode(encoder, rows, actions=expansion))
+    assert encoder.encode(rows, actions=expansion).num_graphs == horizons.encode(view).num_graphs == n
+    want = encoder.encode(case.rows, actions=rl.expand(task, case.rows))
+    same_batch(want, ej.encode(encoder, rows, actions=expansion))
     assert encoding.SimpleEncoder(task).encode(rows).num_graphs == n
     assert encoding.FlatRelationEncoder(task, statics="shared").encode(rows).num_graphs == n
     numeric = mymyr.Task.from_text(str(ROOT / "tests/data/numeric_tasks/cs-counters.txt"))
