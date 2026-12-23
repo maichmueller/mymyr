@@ -399,9 +399,14 @@ del graph
 
 **In JAX** the two can be part of `jax.jit`, `lax.scan` and `jax.vmap`, on the CPU and on CUDA. The options are
 constants of the compiled function here too, and `index_dtype="int64"` needs `jax_enable_x64`. Under `jax.vmap` the
-batches are coloured one after another, with scratch for one. For a batch that `lax.scan` or `jax.vmap` stacked, map the
-call over it. On CUDA the calls take their memory from XLA and enqueue kernels alone, so XLA may trace them into its
-command buffers.
+batches are coloured one after another, with scratch for one. For a batch that `lax.scan` or `jax.vmap` stacked, map
+`refine` or `stable` over it, and give `hierarchy` the list of its batches, `[jax.tree_util.tree_map(lambda x: x[i],
+batch) for i in range(n)]`. On CUDA the calls take their memory from XLA and enqueue kernels alone, so XLA may trace
+them into its command buffers.
+
+A call outside of `jax.jit` is compiled at its first batch, once for the shapes of the arrays, the schema and the
+options, and so is every step of a `hierarchy`. Batches with one set of capacities share all of that, where exact ones
+of many sizes compile for each.
 
 ```python needs-jax
 import jax

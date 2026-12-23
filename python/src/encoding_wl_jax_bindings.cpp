@@ -3,7 +3,8 @@
 //
 //   attributes  handle (register_rule), k, oblivious, rounds (refine: the rounds; stable: the most rounds of a step),
 //               max_entities (0: the default of the level), entity_capacity (the extent of the entities), entities and
-//               tuples (whether their colours are asked for) and threads (of the CPU; 0: one per hardware thread)
+//               tuples (whether their colours are asked for) and threads (of the CPU; 0: one per hardware thread), all
+//               int64
 //   operands    the arrays that the rule names; live uint32 [2], the live graphs as the halves of an int64, the low one
 //               first, or [0]: all; sizes uint32 [S, 2], the size words of a batch encoded with capacities, or [0];
 //               stable also graphs uint8 [G], the graphs asked for, or [0]: all
@@ -103,16 +104,16 @@ ffi::Error guarded(F&& f)
 /// The attributes of a call.
 struct Attributes
 {
-    i64 entity_capacity = 0, k = 0, max_entities = 0, rounds = 0, threads = 0;
-    bool oblivious = false, stable = false, entities = false, tuples = false;
+    bool stable = false;
+    i64 entities = 0, entity_capacity = 0, k = 0, max_entities = 0, oblivious = 0, rounds = 0, threads = 0, tuples = 0;
 
     [[nodiscard]] wl::Request request() const
     {
         if (k < 1 || k > wl::k_max_level || entity_capacity < 0 || max_entities < 0 || rounds < 0 || rounds > ~u32{0} ||
             threads < 0 || threads > ~u32{0})
             fail("an attribute of the call is out of range");
-        return {stable, static_cast<u32>(k), oblivious ? wl::Variant::Oblivious : wl::Variant::Folklore,
-                static_cast<u32>(rounds), static_cast<u64>(max_entities), tuples};
+        return {stable, static_cast<u32>(k), oblivious != 0 ? wl::Variant::Oblivious : wl::Variant::Folklore,
+                static_cast<u32>(rounds), static_cast<u64>(max_entities), tuples != 0};
     }
 };
 
@@ -226,8 +227,8 @@ Buffers buffers_of(const PyWlRule& rule, const Attributes& attributes, ffi::Rema
         return checked(result(i), name, ffi::DataType::U32, extents);
     };
     const std::uintptr_t graph = colors(0, "the colours of the graphs", graphs),
-                         entity = colors(1, "the colours of the entities", attributes.entities ? entities : 0),
-                         tuple = colors(2, "the colours of the tuples", attributes.tuples ? tuples : 0);
+                         entity = colors(1, "the colours of the entities", attributes.entities != 0 ? entities : 0),
+                         tuple = colors(2, "the colours of the tuples", attributes.tuples != 0 ? tuples : 0);
     out.results = {graph, entity, tuple,
                    attributes.stable ? checked(result(3), "the rounds", ffi::DataType::S32, {graphs}) : 0,
                    attributes.stable ? checked(result(4), "settled", ffi::DataType::U8, {graphs}) : 0,
@@ -264,15 +265,15 @@ ffi::ErrorOr<std::unique_ptr<WlState<Platform>>> wl_instantiate(ffi::Dictionary 
 }
 
 template<bool Stable>
-ffi::Error wl_cpu(WlState<0>* state, bool entities, i64 entity_capacity, i64 /*handle*/, i64 k, i64 max_entities,
-                  bool oblivious, i64 rounds, i64 threads, bool tuples, ffi::RemainingArgs ops, ffi::RemainingRets rets)
+ffi::Error wl_cpu(WlState<0>* state, i64 entities, i64 entity_capacity, i64 /*handle*/, i64 k, i64 max_entities,
+                  i64 oblivious, i64 rounds, i64 threads, i64 tuples, ffi::RemainingArgs ops, ffi::RemainingRets rets)
 {
     return guarded(
         [&]
         {
             WlEntry& entry = entry_of(state);
-            const Attributes attributes{entity_capacity, k,      max_entities, rounds, threads,
-                                        oblivious,       Stable, entities,     tuples};
+            const Attributes attributes{Stable,    entities, entity_capacity, k,     max_entities,
+                                        oblivious, rounds,   threads,         tuples};
             const wl::Request request = attributes.request();
             const Buffers b = buffers_of(entry.rule, attributes, ops, rets, false);
             ++entry.cpu_calls;
@@ -281,15 +282,15 @@ ffi::Error wl_cpu(WlState<0>* state, bool entities, i64 entity_capacity, i64 /*h
 }
 
 #define MYMYR_WL_ATTRS                                                                                                 \
-    .Attr<bool>("entities")                                                                                            \
+    .Attr<i64>("entities")                                                                                             \
         .Attr<i64>("entity_capacity")                                                                                  \
         .Attr<i64>("handle")                                                                                           \
         .Attr<i64>("k")                                                                                                \
         .Attr<i64>("max_entities")                                                                                     \
-        .Attr<bool>("oblivious")                                                                                       \
+        .Attr<i64>("oblivious")                                                                                        \
         .Attr<i64>("rounds")                                                                                           \
         .Attr<i64>("threads")                                                                                          \
-        .Attr<bool>("tuples")                                                                                          \
+        .Attr<i64>("tuples")                                                                                           \
         .RemainingArgs()                                                                                               \
         .RemainingRets()
 
@@ -304,8 +305,8 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_wl_stable_cpu, wl_cpu<true>,
 constexpr u64 k_scratch_align = 256;
 
 template<bool Stable>
-ffi::Error wl_cuda(cudaStream_t stream, i32 ordinal, WlState<1>* state, bool entities, i64 entity_capacity,
-                   i64 /*handle*/, i64 k, i64 max_entities, bool oblivious, i64 rounds, i64 threads, bool tuples,
+ffi::Error wl_cuda(cudaStream_t stream, i32 ordinal, WlState<1>* state, i64 entities, i64 entity_capacity,
+                   i64 /*handle*/, i64 k, i64 max_entities, i64 oblivious, i64 rounds, i64 threads, i64 tuples,
                    ffi::RemainingArgs ops, ffi::RemainingRets rets)
 {
     return guarded(
@@ -313,8 +314,8 @@ ffi::Error wl_cuda(cudaStream_t stream, i32 ordinal, WlState<1>* state, bool ent
         {
             const cuda::CallScope scope(Stable ? "encoding.wl.stable" : "encoding.wl.refine");
             WlEntry& entry = entry_of(state);
-            const Attributes attributes{entity_capacity, k,      max_entities, rounds, threads,
-                                        oblivious,       Stable, entities,     tuples};
+            const Attributes attributes{Stable,    entities, entity_capacity, k,     max_entities,
+                                        oblivious, rounds,   threads,         tuples};
             const wl::Request request = attributes.request();
             const Buffers b = buffers_of(entry.rule, attributes, ops, rets, true);
             const u64 pad = (k_scratch_align - reinterpret_cast<std::uintptr_t>(b.scratch) % k_scratch_align) %

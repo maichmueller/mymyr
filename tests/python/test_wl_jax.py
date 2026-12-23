@@ -190,6 +190,29 @@ def test_the_encoder_in_jax_and_its_capacities(options, device):
     assert int(wl.stable(small, 2).status) == 1 and not bool(wl.stable(small, 2).graph.any())
 
 
+def test_an_eager_call_is_compiled_once(arena, device, monkeypatch):
+    """For the shapes of its batch, its rule and its options, of which the threads reach the call."""
+    rng = random.Random(13)
+    encoder = arena.encoder(ARITIES)
+    parts = [arena.encode([random_graph(rng, 6) for _ in range(9)], ARITIES) for _ in range(3)]
+    room = 9 * 6 + 8, max(len(part.relation_args) for part in parts) + 5
+    batches = [with_room(encoder, part, device, 12, *room) for part in parts]
+    calls = (lambda b: wl.stable(b, 2), lambda b: wl.refine(b, 1, 2), lambda b: wl.stable(b, 2, neighbors="set"))
+    for call in calls:
+        call(batches[0])
+    held = ej._target_call._cache_size()
+    for part, batch in zip(parts, batches, strict=True):
+        for call in calls:
+            assert_host_colors(encoder, part, batch, call, device)
+    assert ej._target_call._cache_size() == held
+    given = []
+    native = ej._target_call
+    monkeypatch.setattr(ej, "_target_call", lambda *call: given.append(dict(call[-1])["threads"]) or native(*call))
+    wl.stable(batches[0], threads=3)
+    wl.hierarchy(batches[0], threads=2)
+    assert given[0] == 3 and set(given[1:]) == {2}
+
+
 def test_batches_of_a_suite(device, arena):
     from mymyr.rl.jax import SuiteObservation
 

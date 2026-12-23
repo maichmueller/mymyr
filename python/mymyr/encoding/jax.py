@@ -44,9 +44,9 @@ those sizes), and every other array is zero, on the CPU and on CUDA alike, as th
 
 from __future__ import annotations
 
+import functools
 import threading
 import weakref
-from collections.abc import Callable
 from typing import Any, Optional
 
 import jax
@@ -785,24 +785,29 @@ def _scratch(reg: _Registration, handle: int, graphs: int, derived: bool) -> Opt
     return n
 
 
-def _on_platform(call: Callable[[tuple, Optional[int]], tuple], operands: tuple, scratch: Optional[int]) -> tuple:
-    """``call(operands, scratch)`` for the platform it runs on: only a CUDA call carries the device scratch (None: no
-    call can be one). A compiled call has the platform of its lowering. An eager one runs where its committed operands
-    are, else on the default device, which is known here (``platform_dependent`` would read its choice from the device
-    and wait for it). Of a batched call (``jax.vmap``) the whole of it is what runs once per batch, so that the calls
-    share one scratch: with a loop around the target alone, theirs would be stacked unless XLA finds that nothing reads
-    them."""
+@functools.partial(jax.jit, static_argnums=(0, 2, 3, 4), inline=True)
+def _target_call(target: str, rows: tuple, results: tuple, scratch: Optional[int], attributes: tuple) -> tuple:
+    """A call of an encoding target over the arrays ``rows``: its arrays, as ``results`` gives them ((shape, dtype)
+    each). On CUDA the target has one result more, its device scratch of ``scratch`` bytes (None: no CUDA backend).
+    An eager call is compiled as well (once for its shapes and attributes), since only a compiled call runs where its
+    arrays are: outside a trace, ``platform_dependent`` takes the platform of JAX's default device."""
+
+    def call(size: Optional[int], *arrays: Any) -> tuple:
+        shapes = [jax.ShapeDtypeStruct(shape, dtype) for shape, dtype in results]
+        if size is not None:
+            shapes.append(jax.ShapeDtypeStruct((size,), jnp.uint8))
+        # contiguous row-major buffers in and out (major-to-minor axis orders): the target reads every array at its
+        # extents
+        out = jax.ffi.ffi_call(
+            target, shapes, vmap_method="sequential", input_layouts=[tuple(range(a.ndim)) for a in arrays],
+            output_layouts=[tuple(range(len(s.shape))) for s in shapes],
+        )(*arrays, **{name: np.asarray(value, np.int64) if isinstance(value, tuple) else np.int64(value)
+                      for name, value in attributes})  # fmt: skip
+        return tuple(out[: len(results)])
+
     if scratch is None:
-        return call(operands, None)
-    default = jnp.zeros((), jnp.int32)
-    if _traced(default, *operands):
-        @jax.custom_batching.sequential_vmap
-        def once(*rows: Any) -> tuple:
-            return jax.lax.platform_dependent(*rows, cpu=lambda *given: call(given, None),
-                                              cuda=lambda *given: call(given, scratch))
-        return once(*operands)
-    placed = next((x for x in operands if x.committed), default)
-    return call(operands, scratch if any(d.platform == "gpu" for d in placed.devices()) else None)
+        return call(None, *rows)
+    return jax.lax.platform_dependent(*rows, cpu=functools.partial(call, None), cuda=functools.partial(call, scratch))
 
 
 def _call(handle: int, reg: _Registration, operands: tuple, graphs: int, entities: int, args: int, targets: int,
@@ -812,21 +817,13 @@ def _call(handle: int, reg: _Registration, operands: tuple, graphs: int, entitie
     # the sizes
     specs = reg.layout.specs(jnp, graphs, entities, args, targets, history)
     specs = {name: specs[name] for name in _ARRAYS}
-    results = [jax.ShapeDtypeStruct(shape, dtype) for shape, dtype in specs.values()]
-    results.append(jax.ShapeDtypeStruct((len(_SIZE_FIELDS), 2), jnp.uint32))
-
-    def call(rows: tuple, scratch: Optional[int]) -> tuple:
-        shapes = results if scratch is None else [*results, jax.ShapeDtypeStruct((scratch,), jnp.uint8)]
-        out = jax.ffi.ffi_call("mymyr_encode_flat", shapes, vmap_method="sequential")(
-            *rows, args=np.int64(args), entities=np.int64(entities), handle=np.int64(handle),
-            history=np.int64(history), targets=np.int64(targets), threads=np.int64(threads),
-        )  # fmt: skip
-        return tuple(out[: len(results)])
-
-    out = _on_platform(call, operands, _scratch(reg, handle, graphs, operands[2].shape[0] != 0))
+    results = (*((tuple(shape), dtype) for shape, dtype in specs.values()), ((len(_SIZE_FIELDS), 2), jnp.uint32))
+    attributes = (("args", args), ("entities", entities), ("handle", handle), ("history", history),
+                  ("targets", targets), ("threads", threads))
+    scratch = _scratch(reg, handle, graphs, operands[2].shape[0] != 0)
+    out = _target_call("mymyr_encode_flat", tuple(operands), results, scratch, attributes)
     arrays = {name: out[k] for k, name in enumerate(specs) if reg.layout.present(name)}
     return arrays, out[len(specs)]
-
 
 
 # ------------------------------------------------------------------------------------------------ the call signature
@@ -903,25 +900,12 @@ def _call_v2(handle: int, reg: _Registration, present: tuple, operands: list, gr
     """One mymyr_encode_flat_v2 call: the arrays by name and the size words."""
     v = reg.template.variant(present, "halves", "halves")
     values = reg.template.values(graphs, caps)
-    results = [jax.ShapeDtypeStruct(shape, _CALL_DTYPES[dtype])
-               for shape, (_, dtype, _) in zip(v.result_shapes(values), v.results, strict=True)]
-    attrs = dict(capacities=np.asarray(caps, np.int64), handle=np.int64(handle),
-                 present=np.asarray(present, np.int64), threads=np.int64(threads))
+    results = tuple((tuple(shape), _CALL_DTYPES[dtype])
+                    for shape, (_, dtype, _) in zip(v.result_shapes(values), v.results, strict=True))
+    attributes = (("capacities", tuple(caps)), ("handle", handle), ("present", tuple(present)), ("threads", threads))
     rows = tuple(operands)
-
-    def call(arrays: tuple, scratch: Optional[int]) -> tuple:
-        shapes = results if scratch is None else [*results, jax.ShapeDtypeStruct((scratch,), jnp.uint8)]
-        # contiguous row-major buffers in and out (major-to-minor axis orders): the target reads every array at its
-        # extents
-        out = jax.ffi.ffi_call(
-            "mymyr_encode_flat_v2", shapes, vmap_method="sequential",
-            input_layouts=[tuple(range(a.ndim)) for a in arrays],
-            output_layouts=[tuple(range(len(s.shape))) for s in shapes],
-        )(*arrays, **attrs)  # fmt: skip
-        return tuple(out[: len(results)])
-
-    out = _on_platform(call, rows,
-                       _call_scratch(reg, handle, present, tuple(tuple(int(d) for d in a.shape) for a in rows), caps))
+    scratch = _call_scratch(reg, handle, present, tuple(tuple(int(d) for d in a.shape) for a in rows), caps)
+    out = _target_call("mymyr_encode_flat_v2", rows, results, scratch, attributes)
     return dict(zip(v.names[:-1], out[:-1], strict=True)), out[-1]
 
 

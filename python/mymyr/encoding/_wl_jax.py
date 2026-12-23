@@ -6,6 +6,7 @@ The shapes of the results and of the scratch follow from those of the batch, and
 the arrays are, so that the calls can be part of ``jax.jit``, ``lax.scan`` and ``jax.vmap``, and of a command buffer on
 CUDA. A rule is an attribute of the call: a compiled function has the rules of its trace."""
 
+import operator
 from collections.abc import Iterable
 from typing import Any, Optional
 
@@ -32,13 +33,13 @@ def require_one(batch: Any) -> None:
                          "each batch of it, with jax.vmap(lambda batch: ...)")
 
 
-def _results(call: Call, extents: tuple) -> list:
-    """The results of a target in their order: the colours as uint32 halves, for ``stable`` round and settled, then the
-    two words of the status."""
+def _results(call: Call, extents: tuple) -> tuple:
+    """The shapes and dtypes of the results of a target in their order: the colours as uint32 halves, for ``stable``
+    round and settled, then the two words of the status."""
     rows = () if call.stable else (call.rounds + 1,)
-    colors = [jax.ShapeDtypeStruct((*rows, extent, 2), jnp.uint32) for extent in extents]
-    more = [jax.ShapeDtypeStruct(extents[:1], dtype) for dtype in (jnp.int32, jnp.uint8)] if call.stable else []
-    return [*colors, *more, jax.ShapeDtypeStruct((2, 2), jnp.uint32)]
+    colors = (((*rows, extent, 2), jnp.uint32) for extent in extents)
+    more = ((extents[:1], jnp.int32), (extents[:1], jnp.uint8)) if call.stable else ()
+    return (*colors, *more, ((2, 2), jnp.uint32))
 
 
 def _run(rule: Rule, call: Call, batch: Any, entities: bool, tuples: bool, threads: int, graphs: Any = None) -> tuple:
@@ -63,20 +64,11 @@ def _run(rule: Rule, call: Call, batch: Any, entities: bool, tuples: bool, threa
     if _jax._encoding_jax.has_cuda() and _jax._cuda_device() is not None:
         sizes = [(0, operands[i].size) for i in range(len(rule.arrays))]
         scratch = _core.scratch_bytes(rule.native, call.request(tuples), sizes, extents) + 255
-    attributes = dict(entities=entities, entity_capacity=np.int64(capacity), handle=np.int64(_handle(rule)),
-                      k=np.int64(call.k), max_entities=np.int64(call.max_entities), oblivious=call.oblivious,
-                      rounds=np.int64(call.rounds), threads=np.int64(threads), tuples=tuples)
-
-    def target(arrays: tuple, room: Optional[int]) -> tuple:
-        shapes = results if room is None else [*results, jax.ShapeDtypeStruct((room,), jnp.uint8)]
-        out = jax.ffi.ffi_call(
-            f"mymyr_wl_{'stable' if call.stable else 'refine'}", shapes, vmap_method="sequential",
-            input_layouts=[tuple(range(a.ndim)) for a in arrays],
-            output_layouts=[tuple(range(len(s.shape))) for s in shapes],
-        )(*arrays, **attributes)  # fmt: skip
-        return tuple(out[: len(results)])
-
-    return _jax._on_platform(target, tuple(operands), scratch)
+    attributes = (("entities", entities), ("entity_capacity", capacity), ("handle", _handle(rule)), ("k", call.k),
+                  ("max_entities", call.max_entities), ("oblivious", call.oblivious), ("rounds", call.rounds),
+                  ("threads", operator.index(threads)), ("tuples", tuples))
+    return _jax._target_call(f"mymyr_wl_{'stable' if call.stable else 'refine'}", tuple(operands), results, scratch,
+                             attributes)
 
 
 def _refuse_large(batch: Any, status: Any, call: Call) -> None:
