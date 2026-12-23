@@ -1114,6 +1114,41 @@ TEST(EncoderGoals, ALiteralKeyHoldsItsParts)
                               (LiteralKey{slot, level, derived, negative}));
 }
 
+TEST(EncoderGoals, AKeyIsWrittenAsTheLiteralItNames)
+{
+    u64 slotted = 0;
+    for (const Problem& p : k_problems)
+    {
+        SCOPED_TRACE(std::string(p.domain) + "/" + p.problem);
+        const auto table = rl::TaskTable::single(test::pddl_task(p.domain, p.problem));
+        const auto encoder = FlatEncoder::create(table, FlatOptions{});
+        const EncodingContext& context = encoder->context();
+        const auto& names = table->predicate_names();
+        for (const auto& [literal, node] : goal_nodes(*encoder, *table, 0, {}))
+        {
+            if (node.ref < 0)
+                continue;
+            ++slotted;
+            const std::string predicate = literal.first.substr(3, literal.first.size() - 6);  // [+]name[g]
+            const bool positive = literal.first[1] == '+';
+            const std::vector<i32> objects(literal.second.begin(), literal.second.end());
+            const auto id = std::ranges::find(names, predicate) - names.begin();
+            const std::string text = literal_text(context, 0, id, objects, positive);
+            const i32 key = static_cast<i32>(node.ref);
+            EXPECT_EQ(literal_text(context, 0, key), text);
+            EXPECT_EQ(literal_text(context, 0, key + 4), text);  // at the next level
+            EXPECT_EQ(literal_text(context, 0, key ^ 1), literal_text(context, 0, id, objects, !positive));
+        }
+        EXPECT_THROW((void)literal_text(context, 0, i32{-1}), std::invalid_argument);
+        EXPECT_THROW((void)literal_text(context, 0, literal_key(k_max_key_slots - 1, 0, false, false)),
+                     std::invalid_argument);
+        EXPECT_THROW((void)literal_text(context, 0, literal_key(k_max_key_slots - 1, 0, true, false)),
+                     std::invalid_argument);
+        EXPECT_THROW((void)literal_text(context, 1, i32{0}), std::invalid_argument);
+    }
+    EXPECT_GT(slotted, 0u);
+}
+
 TEST(EncoderGoals, ExplainListsTheNodesOfThePartsAndTheRelationsThatHoldThem)
 {
     const auto table = rl::TaskTable::single(test::pddl_task("blocks", "smedium"));

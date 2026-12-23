@@ -97,6 +97,7 @@ def _exercise_ops(task_path, traced=None):
                 "encode_flat": (encoder_handle, states, *([None] * 16), 2, 256, 1024, 256, 0),
                 "encode_flat_v2": (encoder_handle, operands, [256, 1024, 256, 0]),
                 "literal_slots": (encoder_handle, predicates, objects),
+                "goal_masks_of": (table_handle, torch.tensor([0, -1], device=device), parents.new_zeros(2)),
                 "literal_masks": (encoder_handle, predicates, objects, positive, parents, 2),
             }
             assert set(args) == registered, (registered - args.keys(), args.keys() - registered)

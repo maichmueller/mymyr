@@ -127,6 +127,9 @@ using encoding::BatchShape;
 /// for invalid literals. Hold the acquisition and all buffers through the last CUDA graph replay.
 void literal_slots(const EncodingAcquisition& context, const DeviceLiteralInput& input, u8* kinds, i32* slots,
                    u64* status);
+/// The same on `stream`, after the upload that the acquisition waits for has completed.
+void literal_slots(const EncodingAcquisition& context, cudaStream_t stream, const DeviceLiteralInput& input, u8* kinds,
+                   i32* slots, u64* status);
 /// Atomically ORs slot bits into zeroed masks on the acquisition's stream. Fixed literals that fail set
 /// unsatisfiable to 1. task_ids is per output row (null: instance 0); invalid entries set status and are skipped.
 /// All output widths equal the table's fluent and derived word counts. No allocation or synchronization.

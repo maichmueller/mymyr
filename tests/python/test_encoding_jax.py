@@ -508,6 +508,111 @@ def test_literal_mask_objects_are_pytrees_that_encode_under_jit(name, layered, p
     same_batch(expected, actual)
 
 
+def goals_table(tmp_path):
+    """Two instances of the goals domain with other objects and slots, and ten atoms of every kind of literal."""
+    from test_encoding_literals import GOALS, goals_task, ids
+
+    first = goals_task("static_true")
+    problem = (GOALS / "static_false.pddl").read_text().replace("a b - place", "a b c - place")
+    path = tmp_path / "problem.pddl"
+    path.write_text(problem.replace("(heavy t1)", "(heavy t2)"))
+    table = rl.TaskTable([first, mymyr.Task.from_pddl(GOALS / "domain.pddl", path)])
+    atoms = [ids(first, text) for text in ("(lit a)", "(lit b)", "(done)", "(heavy t1)", "(heavy t2)", "(lit t1)",
+                                           "(road a b)", "(road a a)", "(= a a)", "(= a b)")]
+    return table, np.array([p for p, _ in atoms], np.int32), np.array([o for _, o in atoms], np.int32)
+
+
+@pytest.mark.parametrize("platform", PLATFORMS)
+@pytest.mark.parametrize("jit", [False, True])
+@pytest.mark.parametrize("layered", [False, True])
+def test_literal_masks_of_jax_arrays_equal_the_host(tmp_path, layered, jit, platform):
+    """literal_slots and literal_masks of JAX arrays: every kind of literal in both signs, repeated literals, rows of
+    two instances, empty calls, and a status of 4 for what is invalid, whose literals set no bit."""
+    table, predicates, objects = goals_table(tmp_path)
+    encoder = encoding.FlatRelationEncoder(table, max_goal_level=2)
+    n = 6 * len(predicates)
+    literals = dict(predicates=np.tile(predicates, 6), objects=np.tile(objects, (6, 1)), positive=np.arange(n) % 4 < 2,
+                    rows=np.arange(n, dtype=np.int32) % 3, layers=np.arange(n, dtype=np.int32) % 2)
+    task_ids = np.array([1, 0, 0], np.int32)
+    if not layered:
+        del literals["layers"]
+    extra = {"num_layers": 2} if layered else {}
+
+    def masks_of(given, ids, num_rows=3, **options):
+        call = lambda given, ids: encoding.literal_masks(  # noqa: E731
+            encoder, num_rows=num_rows, task_ids=ids, **{**extra, **options}, **given)
+        return (jax.jit(call) if jit else call)({k: put(v, platform) for k, v in given.items()}, put(ids, platform))
+
+    def check(masks, expected, status=0):
+        assert type(masks) is type(expected) and len(masks) == len(expected)
+        assert masks.status.dtype == jnp.uint32 and int(masks.status) == status
+        for a, b in zip(expected, masks, strict=True):
+            assert b.dtype == jnp.uint32
+            np.testing.assert_array_equal(halves(a), b)
+        np.testing.assert_array_equal(masks.unsatisfiable, expected.unsatisfiable)
+
+    expected = encoding.literal_masks(encoder, num_rows=3, task_ids=task_ids, **extra, **literals)
+    masks = masks_of(literals, task_ids)
+    check(masks, expected)
+    assert expected.unsatisfiable.any() and expected.pos.any() and expected.derived_neg.any()
+    name = "subgoals" if layered else "goals"
+    rows = np.zeros((3, table.words), np.uint64)
+    for row, i in enumerate(task_ids):
+        own = np.asarray(table.tasks[i].encode([table.tasks[i].initial_state]))
+        rows[row, : own.shape[1]] = own
+    caps = exact_capacities(encoder.encode(rows, task_ids, **{name: expected}))
+    same_batch(encoder.encode(rows, task_ids, capacities=caps, **{name: expected}),
+               ej.encode(encoder, put(halves(rows), platform), put(task_ids, platform), capacities=caps,
+                         **{name: masks}))
+
+    kinds, slots = encoding.literal_slots(encoder, literals["predicates"], literals["objects"],
+                                          task_ids[literals["rows"]])
+    found = encoding.literal_slots(encoder, *(put(x, platform) for x in (literals["predicates"], literals["objects"],
+                                                                         task_ids[literals["rows"]])))
+    np.testing.assert_array_equal(found[0], kinds)
+    np.testing.assert_array_equal(found[1], slots)
+    assert int(found[2]) == 0 and len(set(kinds.tolist())) == 5
+
+    # a literal that is invalid, or whose row or layer is, is left out
+    for field, value in dict(predicates=-1, objects=10**6, rows=3, **({"layers": 2} if layered else {})).items():
+        wrong = {k: v.copy() for k, v in literals.items()}
+        wrong[field][7] = value
+        rest = {k: np.delete(v, 7, axis=0) for k, v in literals.items()}
+        check(masks_of(wrong, task_ids),
+              encoding.literal_masks(encoder, num_rows=3, task_ids=task_ids, **extra, **rest), status=4)
+    of_row = {k: v[literals["rows"] != 1] for k, v in literals.items()}
+    check(masks_of(of_row, np.array([1, 2, 0], np.int32)),  # an instance that no literal reads
+          encoding.literal_masks(encoder, num_rows=3, task_ids=task_ids, **extra, **of_row), status=4)
+    none = {k: v[:0] for k, v in literals.items()}
+    for num_rows in (3, 0):
+        check(masks_of(none, task_ids[:num_rows], num_rows),
+              encoding.literal_masks(encoder, num_rows=num_rows, task_ids=task_ids[:num_rows], **extra, **none))
+    if layered:
+        assert masks_of(none, task_ids, num_layers=0).pos.shape == (3, 0, 2 * table.words)
+
+
+def test_literal_masks_of_jax_arrays_refuse_what_they_do_not_make(tmp_path):
+    table, predicates, objects = goals_table(tmp_path)
+    encoder = encoding.FlatRelationEncoder(table)
+    given = jnp.asarray(predicates), jnp.asarray(objects), jnp.ones(10, bool), jnp.zeros(10, jnp.int32)
+    ids = jnp.zeros(1, jnp.int32)
+    for options in (dict(fixed="encode"), dict(fixed="raise"), dict(instance_constants=True)):
+        with pytest.raises(ValueError, match="require fixed='decide' and no instance constants"):
+            encoding.literal_masks(encoder, *given, 1, ids, **options)
+    for options in (dict(layers=jnp.zeros(10, jnp.int32)), dict(num_layers=1)):
+        with pytest.raises(ValueError, match="layers in JAX require explicit num_layers"):
+            encoding.literal_masks(encoder, *given, 1, ids, **options)
+    for name, arguments in (("positive", (*given[:2], given[2][:3], given[3])), ("rows", (*given[:3], given[3][:3]))):
+        with pytest.raises(ValueError, match=f"{name} has shape"):
+            encoding.literal_masks(encoder, *arguments, 1, ids)
+    with pytest.raises(ValueError, match="task_ids has shape"):
+        encoding.literal_masks(encoder, *given, 2, ids)
+    with pytest.raises(ValueError, match="task_ids are required"):
+        encoding.literal_masks(encoder, *given, 1)
+    with pytest.raises(TypeError, match="need an encoder"):
+        encoding.literal_masks(table, *given, 1, ids)
+
+
 def test_vmap_encodes_each_batch_on_its_own(cases):
     case = cases["gripper"].resized(30)
     encoder = encoding.FlatRelationEncoder(case.source)

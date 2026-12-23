@@ -19,7 +19,8 @@ of one):
   random_actions`` on an environment handle, and ``expand`` (padded [N, K]) / ``expand_flat`` (CSR;
   ``capacity=None``: the row count is an unbacked symbolic size under ``torch.compile``; ``derived=True``
   includes the derived words of the successors) on a table or suite handle
-  (:func:`register`); ``literal_slots`` / ``literal_masks`` resolve CUDA literals on an encoder handle and
+  (:func:`register`); ``literal_slots`` / ``literal_masks`` / ``literal_keys`` resolve CUDA literals on an encoder
+  handle, ``goal_masks_of`` makes the goals that literal keys name, and
   ``encode_flat_v2`` encodes rows through an encoder's call signature (CPU and CUDA tensors);
   ``applicable_schemas`` / ``applicable_objects`` / ``is_applicable`` (:mod:`mymyr.rl.torch._masks`) are the action
   masks of mymyr.rl on a table handle, with a status scalar in place of errors on a device.
@@ -77,7 +78,9 @@ from ._ops import (
     encode_flat_v2,
     expand,
     expand_flat,
+    goal_masks_of,
     lookup,
+    literal_keys,
     literal_masks,
     literal_slots,
     match_first,
@@ -96,6 +99,8 @@ __all__ = [
     "applicable_objects",
     "applicable_schemas",
     "is_applicable",
+    "goal_masks_of",
+    "literal_keys",
     "literal_masks",
     "literal_slots",
     "match_first",

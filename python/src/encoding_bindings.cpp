@@ -3927,6 +3927,36 @@ void bind_encoding(nb::module_& parent)
         "source"_a, "The columns of a constant literal of the source's encodings (3 + the context's max_arity).");
     module.def("_literal_slots", &literal_slots, "source"_a, "predicates"_a, "objects"_a, "task_ids"_a.none(),
                "(kind uint8 [N], slot int32 [N]) of N literals given as arrays (mymyr.encoding.literal_slots).");
+    module.def(
+        "_literal_slot_counts",
+        [](LiteralSourceArg source)
+        {
+            const LiteralSource s = literal_source(source);
+            const encoding::detail::ContextView view = s.context->view();
+            std::vector<i32> out;
+            out.reserve(usize{view.num_instances} * 2);
+            for (u32 i = 0; i < view.num_instances; ++i)
+            {
+                const encoding::detail::InstanceView v = encoding::detail::instance_view(view, i);
+                out.push_back(static_cast<i32>(v.fluent_slots));
+                out.push_back(static_cast<i32>(v.derived_slots));
+            }
+            return nb::typed<nb::object, ann::Any>(numpy_array(std::move(out), {usize{view.num_instances}, 2}));
+        },
+        "source"_a, "int32 [instances, 2]: the fluent and the derived slots of each instance of the source.");
+    module.def(
+        "_literal_texts",
+        [](LiteralSourceArg source, I32Vector keys, i64 task)
+        {
+            const LiteralSource s = literal_source(source);
+            std::vector<std::string> out;
+            out.reserve(keys.shape(0));
+            for (const i32 key : span_of(keys))
+                out.push_back(key == -1 ? std::string() : encoding::literal_text(*s.context, task, key));
+            return out;
+        },
+        "source"_a, "keys"_a, "task"_a,
+        "The literals that literal keys name in instance `task` (mymyr.encoding.literal_text).");
     module.def("_literal_masks", &literal_masks, "source"_a, "predicates"_a, "objects"_a, "positive"_a, "rows"_a,
                "num_rows"_a, "task_ids"_a.none(), "layers"_a.none(), "num_layers"_a, "fixed"_a,
                "instance_constants"_a = false,

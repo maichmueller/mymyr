@@ -20,11 +20,16 @@
 
 namespace mymyr::cuda
 {
+void literal_slots(const EncodingAcquisition& context, cudaStream_t stream, const DeviceLiteralInput& input, u8* kinds,
+                   i32* slots, u64* status)
+{
+    check(detail::launch_literal_slots(context.view, input, kinds, slots, status, stream), "literal slot lookup");
+}
+
 void literal_slots(const EncodingAcquisition& context, const DeviceLiteralInput& input, u8* kinds, i32* slots,
                    u64* status)
 {
-    check(detail::launch_literal_slots(context.view, input, kinds, slots, status, context.stream()),
-          "literal slot lookup");
+    literal_slots(context, context.stream(), input, kinds, slots, status);
 }
 
 void literal_masks(const EncodingAcquisition& context, const DeviceLiteralInput& input,

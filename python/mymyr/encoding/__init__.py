@@ -16,6 +16,12 @@ subgoals=..., history=...)``, also on the streams): arrays of masks over the ato
 object ids. ``literal_slots`` resolves literals to their slots, or to a ``LiteralKind`` of fixed truth (static, or an
 atom without a slot) that the masks leave out or report as unsatisfiable (``fixed=``).
 
+A goal or subgoal literal can be an entity of its graph and a target (``nodes=``, ``targets=``), whose ``entity_ref`` is
+its literal key, the number that names it in every state of its instance. ``target_mask`` gives the targets of a kind or
+part (``target_mask(batch, "goal_unsatisfied")``), ``goal_of_target`` the key of one chosen target of each graph and
+``goal_masks_of`` the goal of its own that a key names; ``literal_keys`` gives the keys of literals and
+``literal_text`` writes them. They take NumPy, torch and JAX arrays.
+
 FlatHorizonEncoder encodes horizons: a root state and the nodes below it, given as a HorizonView (node rows, offsets and
 edges; ``rl.expand`` rows have this form), into one graph each with the facts of the nodes, the goal's satisfaction at
 them, their deltas to the root and the action and parent edges. ``horizon(table, roots, depth)`` and
@@ -101,6 +107,7 @@ from mymyr.encoding._actions import (
 )
 from mymyr.encoding._capacity import CapacityBounds
 from mymyr.encoding._device import DeviceCollator, DeviceFlatBatch, DeviceFlatStream
+from mymyr.encoding._goals import goal_masks_of, goal_of_target, literal_keys, literal_text, target_mask
 from mymyr.encoding._hgraph import DeviceHGraphView, hgraph
 from mymyr.encoding._horizon import HorizonView, horizon, horizon_of_space
 from mymyr.encoding._literals import (
@@ -226,18 +233,23 @@ __all__ = [
     "entity_roles",
     "event_relations",
     "goal_masks",
+    "goal_masks_of",
+    "goal_of_target",
     "hgraph",
     "history_masks",
     "horizon",
     "horizon_of_space",
+    "literal_keys",
     "literal_masks",
     "literal_slots",
+    "literal_text",
     "object_entities",
     "object_mask",
     "schema_from_dict",
     "schema_to_dict",
     "subgoal_masks",
     "target_graph",
+    "target_mask",
     "target_of_action",
     "tuple_columns",
     "tuple_counts",

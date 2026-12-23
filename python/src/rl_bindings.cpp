@@ -1630,7 +1630,7 @@ void bind_rl(nb::module_& parent)
 
     // --- TaskTable
     nb::class_<PyTable>(
-        m, "TaskTable",
+        m, "TaskTable", nb::is_weak_referenceable(),
         "Many instances of one domain: the table the RL entry points take (rl.expand, "
         "rl.is_goal, the torch and JAX environments, CpuEnvPool; a TaskSuite mixes domains). A batch over a table says "
         "the instance of each row (task_ids, int32 [N]); a Task is accepted wherever a TaskTable is (its table of "
@@ -1809,7 +1809,7 @@ void bind_rl(nb::module_& parent)
 
     // --- TaskSuite
     nb::class_<PySuite>(
-        m, "TaskSuite",
+        m, "TaskSuite", nb::is_weak_referenceable(),
         "Instances of several domains: one TaskTable per domain, taken by every "
         "RL entry point a TaskTable is (rl.expand, rl.is_goal, the torch and JAX environments, CpuEnvPool, the dataset "
         "and IW entry points). Task ids are global: int32 indices into the suite, [0, len(suite)); instance i is "

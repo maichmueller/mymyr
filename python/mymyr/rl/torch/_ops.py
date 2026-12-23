@@ -71,6 +71,8 @@ per-env counters, as uint32 bits).
   thread per target, the observations' ``action_visited``).
 - ``mymyr::literal_slots`` / ``mymyr::literal_masks``: CUDA lookup of table predicate ids and instance-local objects
   on a registered encoder; kinds and slots, or goal/subgoal masks, with a device status scalar for invalid input.
+  ``literal_keys`` makes the keys of literals from the first.
+- ``mymyr::goal_masks_of``: the masks of the goals that literal keys name, on CPU and CUDA tensors.
 The expansion ops take ``derived``, ``rows``, ``hashes``, ``noops`` and ``drop_noops`` flags and return the same
 eleven fields: succ, parent, schema, binding, goal, offsets, derived, succ_hash, noop, index, status. Absent parts
 are empty tensors; a capacity keeps counts and status on the device.
@@ -93,6 +95,8 @@ __all__ = [
     "bounded_actions",
     "encode_flat",
     "encode_flat_v2",
+    "goal_masks_of",
+    "literal_keys",
     "literal_masks",
     "literal_slots",
     "match_first",
@@ -1278,6 +1282,45 @@ def _(encoder, predicates, objects, task_ids=None):
     return [predicates.new_empty(predicates.shape, dtype=torch.uint8),
             predicates.new_empty(predicates.shape, dtype=torch.int32),
             predicates.new_empty((), dtype=torch.int64)]
+
+
+def literal_keys(encoder: int, predicates: Tensor, objects: Tensor, positive: Any = True, level: Any = 0,
+                 task_ids: Optional[Tensor] = None) -> tuple[Tensor, Tensor]:
+    """``mymyr.encoding.literal_keys`` of CUDA tensors on a registered encoder, in the ops that torch.compile traces:
+    the keys int32 [N] (-1 for a literal without a slot) and the status of ``literal_slots``. ``positive`` is a bool or
+    bool [N], ``level`` an int or integers [N]."""
+    from mymyr.encoding._goals import key_of_slots
+
+    kinds, slots, status = literal_slots(encoder, predicates, objects, task_ids)
+    return key_of_slots(kinds, slots, positive, level, status)
+
+
+@_op("mymyr::goal_masks_of", mutates_args=())
+def goal_masks_of(source: int, keys: Tensor, task_ids: Optional[Tensor] = None) -> list[Tensor]:
+    """``mymyr.encoding.goal_masks_of`` of a registered encoder or task source: pos, neg, derived_pos, derived_neg
+    (int64 [N, W/D], width zero without derived slots) and status, an int64 scalar.
+
+    A key that names no literal raises ValueError on the CPU; on CUDA it sets the status to 4 and gives an empty goal.
+    The first CUDA call with ``task_ids`` uploads a table: warm it on the capture stream before CUDA graph capture, and
+    retain the registered source through the last replay. No host synchronization occurs.
+    """
+    from mymyr.encoding._goals import goal_masks_of as masks_of
+
+    goals = masks_of(lookup(source), keys, task_ids)
+    empty = keys.new_empty((keys.shape[0], 0), dtype=torch.int64)
+    derived = goals[2:] or (empty, empty.clone())
+    status = goals.status
+    return [*goals[:2], *derived, keys.new_zeros((), dtype=torch.int64) if status is None else status]
+
+
+@goal_masks_of.register_fake
+def _(source, keys, task_ids=None):
+    from mymyr.encoding._goals import _slots_of
+
+    info = _slots_of(lookup(int(source)))
+    return [*(keys.new_empty((keys.shape[0], words), dtype=torch.int64)
+              for words in (info.words, info.words, info.derived_words, info.derived_words)),
+            keys.new_empty((), dtype=torch.int64)]
 
 
 @_op("mymyr::literal_masks", mutates_args=())

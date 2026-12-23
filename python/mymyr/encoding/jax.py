@@ -37,6 +37,10 @@ ids and fields among them (``batch.<collection>_offsets``, ...), with ``capaciti
 (which optional operands a call passes) and shape is its own compiled call. Its batch is version 2 and its
 ``device_sizes`` add the entities of each collection.
 
+``mymyr.encoding.literal_slots``, ``literal_masks``, ``literal_keys``, ``goal_of_target``, ``goal_masks_of`` and
+``target_mask`` take JAX arrays and batches, also under ``jax.jit``: the lookup of literals is the target
+``mymyr_literal_slots``.
+
 An invalid row (a task id outside the table, a row narrower than its instance, an input outside its bounds) counts as
 an empty graph: the size words hold the sizes of the valid rows with the flag 4 (and the capacity and index flags of
 those sizes), and every other array is zero, on the CPU and on CUDA alike, as the device encoder reports them.
@@ -56,7 +60,7 @@ from mymyr._core import _encoding_jax
 from mymyr._core._encoding import definition_index
 from mymyr._waits import host_wait
 from mymyr.encoding import _device
-from mymyr.encoding._literals import GoalMasks, LayerMasks
+from mymyr.encoding._literals import GoalMasks, LayerMasks, LiteralKind
 from mymyr.rl.jax import _ffi
 
 __all__ = ["JaxFlatBatch", "encode", "register", "registered", "unregister"]
@@ -179,6 +183,112 @@ def _registration(encoder: Any) -> tuple[int, _Registration]:
     handle = register(encoder)
     with _lock:
         return handle, _registrations[handle]
+
+
+# ------------------------------------------------------------------------------------------------ the literals
+
+_lookups: "weakref.WeakKeyDictionary[Any, int]" = weakref.WeakKeyDictionary()
+
+
+def _lookup_handle(encoder: Any) -> int:
+    """The handle under which mymyr_literal_slots finds ``encoder``: its registration, or one for the lookup alone for
+    an encoder that the encode targets do not take."""
+    if isinstance(encoder, int) and not isinstance(encoder, bool):
+        return _registration(encoder)[0]
+    if not hasattr(encoder, "schema") or not hasattr(encoder, "table"):
+        raise TypeError("mymyr: encoding: literals in JAX arrays need an encoder")
+    handle = registered(encoder)
+    if handle is not None:
+        return handle
+    with _lock:
+        handle = _lookups.get(encoder)
+        if handle is None:
+            handle = _lookups[encoder] = _encoding_jax.register(encoder, True)
+            weakref.finalize(encoder, _encoding_jax.unregister, handle).atexit = False
+    return handle
+
+
+def _literal_slots(encoder: Any, predicates: Any, objects: Any, task_ids: Any = None) -> tuple[Any, Any, Any]:
+    """``mymyr.encoding.literal_slots`` of JAX arrays: (kinds uint8 [N], slots int32 [N], status uint32 scalar)."""
+    _ffi.register()
+    handle = _lookup_handle(encoder)
+    predicates = jnp.asarray(predicates)
+    if predicates.ndim != 1:
+        raise _error(f"predicates must be [N], not {list(predicates.shape)}")
+    n = predicates.shape[0]
+    objects = jnp.asarray(objects)
+    if objects.size == 0 and objects.ndim < 2:
+        objects = objects.reshape(n, 0)
+    operands = []
+    for value, name, ndim in ((predicates, "predicates", 1), (objects, "objects", 2), (task_ids, "task_ids", 1)):
+        if value is None:
+            value = jnp.zeros((0,), jnp.int32)
+        value = jnp.asarray(value)
+        if value.size and not jnp.issubdtype(value.dtype, jnp.integer):
+            raise TypeError(f"mymyr: encoding: {name} must hold integers, not {value.dtype}")
+        if value.ndim != ndim or value.shape[0] != n and not (name == "task_ids" and task_ids is None):
+            raise _error(f"{name} has shape {list(value.shape)}: it needs one row per literal ({n})")
+        narrow = value.astype(jnp.int32)
+        if _wider_than_int32(value.dtype):  # -2 is no predicate, object or task
+            narrow = jnp.where(_outside_int32_traced(value), jnp.int32(-2), narrow)
+        operands.append(narrow)
+    if task_ids is None and n and _encoding_jax.info(handle)["instances"] != 1:
+        raise _error("task_ids are required for a table of several instances")
+    shapes = [jax.ShapeDtypeStruct((n,), jnp.uint8), jax.ShapeDtypeStruct((n,), jnp.int32),
+              jax.ShapeDtypeStruct((2,), jnp.uint32)]
+    kinds, slots, status = jax.ffi.ffi_call(
+        "mymyr_literal_slots", shapes, vmap_method="sequential",
+        input_layouts=[tuple(range(a.ndim)) for a in operands], output_layouts=[(0,)] * 3,
+    )(*operands, handle=np.int64(handle))  # fmt: skip
+    return kinds, slots, status[0]
+
+
+def _literal_masks(encoder: Any, predicates: Any, objects: Any, positive: Any, rows: Any, num_rows: int,
+                   task_ids: Any, layers: Any, num_layers: int) -> tuple[Any, ...]:
+    """``mymyr.encoding.literal_masks`` of JAX arrays: pos, neg, derived_pos, derived_neg (uint32 halves
+    [num_rows, num_layers, words]), unsatisfiable bool [num_rows, num_layers] and the status."""
+    from mymyr.encoding._goals import _slots_of
+
+    if num_rows < 0 or num_layers < 0:
+        raise _error("num_rows and num_layers must not be negative")
+    predicates = jnp.asarray(predicates)
+    count, info = predicates.shape[0] if predicates.ndim == 1 else -1, _slots_of(encoder)
+    given = {"positive": positive, "rows": rows, "layers": jnp.zeros(count, jnp.int32) if layers is None else layers}
+    given = {name: jnp.asarray(value) for name, value in given.items()}
+    for name, value in given.items():
+        if value.shape != (count,):
+            raise _error(f"{name} has shape {list(value.shape)}, expected [{count}]")
+    rows, layers, positive = given["rows"], given["layers"], given["positive"] != 0
+    row_known = (rows >= 0) & (rows < num_rows)
+    known = row_known & (layers >= 0) & (layers < num_layers)
+    wrong, instances = ~known.all(), None
+    if task_ids is not None:
+        task_ids = jnp.asarray(task_ids)
+        if task_ids.shape != (num_rows,):
+            raise _error(f"task_ids has shape {list(task_ids.shape)}, expected [{num_rows}]")
+        wrong |= ((task_ids < 0) | (task_ids >= info.counts.shape[0])).any()
+        instances = jnp.full(count, -1, jnp.int32) if num_rows == 0 else \
+            jnp.where(row_known, task_ids[jnp.where(row_known, rows, 0)], -1)
+    kinds, slots, status = _literal_slots(encoder, predicates, objects, instances)
+    kinds = jnp.where(known, kinds, int(LiteralKind.INVALID))
+    row, layer = (jnp.where(known, at, 0) for at in (rows, layers))
+
+    def bits(where: Any, words: int) -> Any:
+        """The bits of the slots of the literals ``where``: a literal elsewhere has an index that the scatter drops."""
+        size = 64 * words
+        held = jnp.zeros((num_rows, num_layers, size), jnp.bool_)
+        held = held.at[row, layer, jnp.where(where, slots, size)].set(True, mode="drop")
+        halves = held.reshape(num_rows, num_layers, 2 * words, 32).astype(jnp.uint32)
+        return (halves << jnp.arange(32, dtype=jnp.uint32)).sum(-1, dtype=jnp.uint32)
+
+    fluent, derived = kinds == int(LiteralKind.FLUENT), kinds == int(LiteralKind.DERIVED)
+    holds = kinds == int(LiteralKind.STATIC_TRUE)
+    fixed = holds | (kinds == int(LiteralKind.STATIC_FALSE)) | (kinds == int(LiteralKind.UNREACHABLE))
+    failed = jnp.zeros((num_rows, num_layers), jnp.bool_)
+    failed = failed.at[jnp.where(fixed & (holds != positive), row, num_rows), layer].set(True, mode="drop")
+    masks = [bits(kind & (positive == sign), words)
+             for kind, words in ((fluent, info.words), (derived, info.derived_words)) for sign in (True, False)]
+    return *masks, failed, status | jnp.where(wrong, 4, 0).astype(status.dtype)
 
 
 # ------------------------------------------------------------------------------------------------ the batch

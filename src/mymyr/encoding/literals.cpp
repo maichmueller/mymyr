@@ -77,6 +77,37 @@ std::string literal_text(const EncodingContext& context, i64 instance, i64 predi
     return positive ? atom : "(not " + atom + ")";
 }
 
+std::string literal_text(const EncodingContext& context, i64 instance, i32 key)
+{
+    const detail::ContextView cv = context.view();
+    if (instance < 0 || instance >= cv.num_instances)
+        throw std::invalid_argument("mymyr: encoding: task id " + std::to_string(instance) + " is not in [0, " +
+                                    std::to_string(cv.num_instances) + ")");
+    if (key < 0)
+        throw std::invalid_argument("mymyr: encoding: " + std::to_string(key) + " is no literal key");
+    const LiteralKey k = parse_literal_key(key);
+    const detail::InstanceView v = detail::instance_view(cv, static_cast<u32>(instance));
+    for (u32 p = 0; p < v.num_predicates; ++p)
+    {
+        const u32* r = v.literal_ranges + u64{p} * detail::k_literal_columns;
+        if (r[detail::k_literal_predicate_kind] == detail::k_literal_absent_predicate)
+            continue;
+        const u32 begin = r[k.derived ? detail::k_literal_derived_begin : detail::k_literal_fluent_begin];
+        const u32 end = r[k.derived ? detail::k_literal_derived_end : detail::k_literal_fluent_end];
+        if (k.slot >= begin && k.slot < end)
+            return literal_text(context, instance, p,
+                                {(k.derived ? v.derived_args : v.slot_args) + u64{k.slot} * v.max_arity, v.max_arity},
+                                !k.negative);
+    }
+    const u32 slots = k.derived ? v.derived_slots : v.fluent_slots;
+    const std::string why = k.slot < slots ? " is of a derived predicate of the problem alone"
+                                           : " is not one of the " + std::to_string(slots) +
+                                                 (k.derived ? " derived slots" : " fluent slots");
+    throw std::invalid_argument("mymyr: encoding: the literal key " + std::to_string(key) +
+                                " names no literal of task " + std::to_string(instance) + ": its slot " +
+                                std::to_string(k.slot) + why);
+}
+
 std::string omitted_literal(const EncodingContext& context, u32 instance, const u64* pos, const u64* neg)
 {
     const detail::ContextView cv = context.view();
