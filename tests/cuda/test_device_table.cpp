@@ -198,7 +198,8 @@ struct RunOptions
     bool keep_order = false;    // and leave the counts' launch-order columns in place: still a permutation of the
                                 // rows, no longer sorted by key (several instances)
     bool switch_stream = false;  // move the device env to another stream in the middle
-    bool sampling = false;       // reset counters: the env's sampler draws the resets' and autoresets' instances
+    bool sampling = false;       // reset counters: the resets and autoresets draw their instances
+    const std::vector<u32>* thresholds = nullptr;  // from this table of the batch instead of the config's
     u64 chunk_rows = 0;
     int steps = 36;
 };
@@ -223,15 +224,22 @@ void run_env(const cuda::ContextPtr& ctx, const rl::TaskTablePtr& table, const r
     HostEnvs h(T, ids, r.goals);
     DeviceEnvs d(ctx, env, ids, r.goals);
     // with sampling: the reset counters (from a nonzero start, so the counters' wrap is crossed), a sampling reset of
-    // every row, and the autoresets of the steps without next ids draw from the env's sampler
+    // every row, and the autoresets of the steps without next ids draw from the env's distribution, or the batch's
     std::vector<u32> resets(N);
     for (u64 i = 0; i < N; ++i)
         resets[i] = 0xFFFFFFF0u + static_cast<u32>(i % 32);
     cuda::DeviceBuffer d_resets = to_device(ctx, resets, d.s);
+    cuda::DeviceBuffer d_thresholds;
     if (r.sampling)
     {
         h.b.reset_counts = resets.data();
         d.b.reset_counts = static_cast<u32*>(d_resets.data());
+        if (r.thresholds)
+        {
+            d_thresholds = to_device(ctx, *r.thresholds, d.s);
+            h.b.instance_thresholds = r.thresholds->data();
+            d.b.instance_thresholds = static_cast<const u32*>(d_thresholds.data());
+        }
     }
     host.reset(h.b, nullptr, h.out.count, false, r.sampling);
     env.reset(d.b, nullptr, d.out.count, false, r.sampling);
@@ -789,7 +797,7 @@ TEST(DeviceTableEnv, MixedBatchEqualsHost)
 
 TEST(DeviceTableEnv, SampledInstancesEqualHost)
 {
-    // the env's sampler draws the instances of sampling resets and of the autoresets without next ids on the device
+    // the env draws the instances of sampling resets and of the autoresets without next ids on the device
     // as on the host (rl::rng::instance_draw), uniform and weighted, on the fast and the general path, with goal masks
     // and rearranged rows
     SKIP_WITHOUT_GPU();
@@ -797,24 +805,23 @@ TEST(DeviceTableEnv, SampledInstancesEqualHost)
     for (const Set& set : sets(TaskOptions::Atoms::Dense))
     {
         const u32 I = set.table->size();
-        rl::InstanceSampling uniform;
-        uniform.instances = I;
-        rl::InstanceSampling weighted;  // instance 0 never, instance 1 three times as often as each other one
-        weighted.instances = I;
-        for (u32 g = 1; g < I; ++g)
-            weighted.indices.push_back(static_cast<i32>(g));
-        const u32 m = I - 1, total = m + 2;
-        for (u32 k = 1; k < m; ++k)
-            weighted.thresholds.push_back(static_cast<u32>((u64{k + 2} << 32) / total));
-        for (const rl::InstanceSampling* smp : {&uniform, &weighted})
+        const std::vector<u32> uniform = rl::uniform_thresholds(I);
+        std::vector<double> weights(I, 1.0);  // instance 0 never, instance 1 three times as often as each other one
+        weights[0] = 0.0;
+        weights[1] = 3.0;
+        const std::vector<u32> weighted = rl::instance_thresholds(weights);
+        for (const std::vector<u32>* table : {&uniform, &weighted})
             for (const auto path : {cuda::DeviceEnv::Path::Auto, cuda::DeviceEnv::Path::General})
             {
-                SCOPED_TRACE(set.name + (smp == &uniform ? " uniform" : " weighted") +
+                SCOPED_TRACE(set.name + (table == &uniform ? " uniform" : " weighted") +
                              (path == cuda::DeviceEnv::Path::Auto ? " auto" : " general"));
                 rl::EnvConfig cfg = config(0x5a3e + I);
-                cfg.sampling = *smp;
                 RunOptions r;
                 r.sampling = true;
+                if (path == cuda::DeviceEnv::Path::Auto)
+                    cfg.instance_thresholds = *table;
+                else
+                    r.thresholds = table;
                 r.rearrange = true;
                 r.goals = set.name != "miconic-simpleadl";  // goal axioms: no goal masks
                 run_env(ctx, set.table, cfg, path, r);

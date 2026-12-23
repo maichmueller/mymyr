@@ -2233,7 +2233,7 @@ void bind_rl_jax(nb::module_& parent)
                Arg<ann::InstanceSampler> sampler) {
                 const u32 max_steps = opt_int_arg<u32>(max_steps_in, "max_steps", 1).value_or(0);  // 0: no limit
                 rl::EnvConfig c;
-                c.sampling = sampling_of(sampler);
+                c.instance_thresholds = thresholds_of(sampler);
                 c.max_steps = max_steps;
                 c.step_reward = step_reward;
                 c.goal_reward = goal_reward;

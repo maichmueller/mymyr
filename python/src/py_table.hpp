@@ -131,8 +131,8 @@ using TaskIdsArg = Arg<std::variant<ann::ArrayLike, nb::typed<nb::sequence, int>
                                          std::shared_ptr<void>& keep, const char* name = "task_ids",
                                          const char* noun = "table");
 
-/// The native sampler of a mymyr.rl.InstanceSampler (None: disabled), for EnvConfig::sampling.
-[[nodiscard]] rl::InstanceSampling sampling_of(nb::handle sampler);
+/// The table of a mymyr.rl.InstanceSampler (None: empty, no sampling), for EnvConfig::instance_thresholds.
+[[nodiscard]] std::vector<u32> thresholds_of(nb::handle sampler);
 
 /// The dead-end mode of an environment configuration: "no_successors" or "none".
 [[nodiscard]] rl::DeadEnd parse_dead_end(const std::string& s);

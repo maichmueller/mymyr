@@ -134,28 +134,13 @@ void check_env(const TaskSuite& table, const EnvBatch& b, const StepOutputs* out
                                     " is below the largest schema arity " + std::to_string(table.label_width()));
 }
 
-void check_sampling(const InstanceSampling& s, u32 instances, const std::string& what)
-{
-    if (!s.enabled())
-        return;
-    if (s.instances != instances)
-        throw std::invalid_argument("mymyr: " + what + ": a sampler over " + std::to_string(s.instances) +
-                                    " instances for " + std::to_string(instances));
-    if (s.indices.empty() ? !s.thresholds.empty() : s.thresholds.size() + 1 != s.indices.size())
-        throw std::invalid_argument("mymyr: " + what + ": a weighted sampler needs one threshold fewer than indices");
-    if (!std::is_sorted(s.thresholds.begin(), s.thresholds.end()))
-        throw std::invalid_argument("mymyr: " + what + ": the sampler's thresholds are not ascending");
-    for (const i32 g : s.indices)
-        if (g < 0 || static_cast<u32>(g) >= instances)
-            throw std::invalid_argument("mymyr: " + what + ": the sampler's instance " + std::to_string(g) +
-                                        " is outside the " + std::to_string(instances) + " instances");
-}
-
 HostEnv::HostEnv(TaskSuitePtr suite, const EnvConfig& config) : m_suite(std::move(suite)), m_config(config)
 {
     if (!m_suite)
         throw std::invalid_argument("mymyr: HostEnv: null task suite");
-    check_sampling(m_config.sampling, m_suite->size(), "env");
+    if (const usize given = m_config.instance_thresholds.size(); given && given != m_suite->size())
+        throw std::invalid_argument("mymyr: env: instance thresholds for " + std::to_string(given) + " instances; " +
+                                    "the " + m_suite->noun() + " has " + std::to_string(m_suite->size()));
     m_init_count.resize(m_suite->size());
     m_init_goal.resize(m_suite->size());
     m_init_hash.resize(m_suite->size());
@@ -223,8 +208,8 @@ void HostEnv::clear_visited(EnvBatch& b, const u8* mask) const
 void HostEnv::reset(EnvBatch& b, const u8* mask, i32* count, bool keep_goals, bool sample) const
 {
     check_env(*m_suite, b, nullptr);
-    if (sample && !m_config.sampling.enabled())
-        throw std::invalid_argument("mymyr: env: a sampling reset needs an instance sampler");
+    if (sample && !thresholds_of(b))
+        throw std::invalid_argument("mymyr: env: a sampling reset needs a distribution of the instances");
     if (sample && b.rows && !b.reset_counts)
         throw std::invalid_argument("mymyr: env: a sampling reset needs the reset counters");
     // the rows' instances after the reset, checked (with given goals) before any row changes
@@ -502,8 +487,8 @@ void HostEnv::step_row_impl(EnvBatch& b, u64 i, const StepOutputs& out, u64 o, i
     if (m_config.autoreset && (term || trunc))
     {
         const u32 next = next_instance >= 0 ? static_cast<u32>(next_instance)
-                         : b.reset_counts && m_config.sampling.enabled() ? static_cast<u32>(sample_row(b, i))
-                                                                         : inst;
+                         : b.reset_counts && thresholds_of(b) ? static_cast<u32>(sample_row(b, i))
+                                                              : inst;
         if (b.reset_counts)
             ++b.reset_counts[i];
         const u32 n0 = reset_row(b, i, next, false, w);

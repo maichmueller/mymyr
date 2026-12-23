@@ -214,8 +214,7 @@ struct DeviceEnv::Impl
     DeviceBuffer starts;  // [I + 1] the launch order's key starts (a ranged() step's select writes them)
     // the RNG key and the control words (k_ctl_words u32, zeroed at construction; check_errors() clears them)
     DeviceBuffer seed, ctl;
-    // the instance sampler's thresholds and indices (a weighted sampler; rl::EnvConfig::sampling)
-    DeviceBuffer smp_thresholds, smp_indices;
+    DeviceBuffer thresholds;  // [I] rl::EnvConfig::instance_thresholds (empty without)
     // scratch (grow())
     DeviceBuffer pick_schema, pick_rank, pick_row, status, goal_flag, order_temp, part_ids, restarts;
     std::vector<u64> goal_rows;
@@ -248,8 +247,8 @@ struct DeviceEnv::Impl
                                      &iota,        &starts,      &seed,        &ctl,        &pick_schema, &pick_rank,
                                      &pick_row,    &status,      &goal_flag,   &order_temp, &part_ids,  &f_succ,
                                      &f_schema,    &f_binding,   &f_goal,      &f_offsets,  &f_offsets2,
-                                     &label_views, &init_hash,   &inst_numeric, &restarts, &smp_thresholds,
-                                     &smp_indices, &closure_of.records, &closure_of.reads, &ax_der, &ax_views};
+                                     &label_views, &init_hash,   &inst_numeric, &restarts, &thresholds,
+                                     &closure_of.records, &closure_of.reads, &ax_der, &ax_views};
         for (Part& P : parts)
             for (DeviceBuffer* b : {&P.region, &P.rank, &P.rank_table, &P.sets, &P.fc_of})
                 v.push_back(b);
@@ -324,15 +323,18 @@ struct DeviceEnv::Impl
 
     [[nodiscard]] const u64* dseed() const { return static_cast<const u64*>(seed.data()); }
 
-    /// The instance sampler of the batch's resets and autoresets (its counters, keys and env ids).
+    /// The distribution that the batch's resets and autoresets draw instances from (null: no sampling).
+    [[nodiscard]] const u32* thresholds_of(const rl::EnvBatch& b) const noexcept
+    {
+        return b.instance_thresholds ? b.instance_thresholds : static_cast<const u32*>(thresholds.data());
+    }
+    /// The sampling of the batch's resets and autoresets (the distribution, its counters, keys and env ids).
     [[nodiscard]] envk::Sampling sampling_of(const rl::EnvBatch& b) const
     {
         envk::Sampling p;
         p.reset_counts = b.reset_counts;
-        p.instances = cfg.sampling.instances;
-        p.thresholds = static_cast<const u32*>(smp_thresholds.data());
-        p.indices = static_cast<const i32*>(smp_indices.data());
-        p.m = cfg.sampling.weighted();
+        p.thresholds = thresholds_of(b);
+        p.instances = p.thresholds ? I : 0;
         p.seed = cfg.seed;
         p.seed_dev = dseed();
         p.seeds = b.sampling_seeds;
@@ -343,7 +345,7 @@ struct DeviceEnv::Impl
     /// Whether a step of the batch may autoreset rows into other instances than their own.
     [[nodiscard]] bool moves_instances(const rl::EnvBatch& b, const i32* next_task_ids) const
     {
-        return next_task_ids || (b.reset_counts && cfg.sampling.enabled());
+        return next_task_ids || (b.reset_counts && thresholds_of(b));
     }
     /// The order of the env's bindings: its actions are labels (under witness pruning, with the CPU's witnesses).
     [[nodiscard]] rl::dev::MatchOrder env_order() const noexcept
@@ -1087,15 +1089,8 @@ DeviceEnv::DeviceEnv(ContextPtr ctx, rl::TaskSuitePtr suite, const rl::EnvConfig
         throw std::logic_error("mymyr: DeviceEnv: constructed while the context's stream captures a graph");
     // the RNG key and the control words
     I.seed = upload(I.ctx, std::vector<u64>{I.cfg.seed}, I.home);
-    if (I.cfg.sampling.weighted())
-    {
-        rl::check_sampling(I.cfg.sampling, I.I, "device env");
-        // a sampler of one positive weight has no thresholds: one word keeps the buffer allocated
-        std::vector<u32> th = I.cfg.sampling.thresholds;
-        th.resize(std::max<usize>(th.size(), 1), 0);
-        I.smp_thresholds = upload(I.ctx, th, I.home);
-        I.smp_indices = upload(I.ctx, I.cfg.sampling.indices, I.home);
-    }
+    if (!I.cfg.instance_thresholds.empty())
+        I.thresholds = upload(I.ctx, I.cfg.instance_thresholds, I.home);
     I.ctl = DeviceBuffer(I.ctx, k_ctl_words * sizeof(u32), I.home);
     check(cudaMemsetAsync(I.ctl.data(), 0, k_ctl_words * sizeof(u32), I.home), "cudaMemsetAsync");
     // the initial rows, their successor counts (the host engine's: both paths agree with it) and the goal masks, at the
@@ -1294,8 +1289,8 @@ void DeviceEnv::reset(rl::EnvBatch& b, const u8* mask, i32* count, bool keep_goa
 {
     Impl& I = *m;
     I.check_batch(b, nullptr);
-    if (sample && !I.cfg.sampling.enabled())
-        throw std::invalid_argument("mymyr: env: a sampling reset needs an instance sampler");
+    if (sample && !I.thresholds_of(b))
+        throw std::invalid_argument("mymyr: env: a sampling reset needs a distribution of the instances");
     if (sample && b.rows && !b.reset_counts)
         throw std::invalid_argument("mymyr: env: a sampling reset needs the reset counters");
     DeviceGuard g(I.ctx->device());

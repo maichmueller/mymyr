@@ -16,11 +16,11 @@
 // the config's seed), so a result depends only on the env's actions, never on the thread count, the batch composition
 // or the order of sends.
 //
-// Instances: with a sampler (EnvConfig::sampling) every env starts in a sampled instance, and resets without task ids and
-// autoresets without next_task_ids restart it in its next sampled one (rl/sampling.hpp: the draw of the config's seed,
-// the env's index and its reset counter, which every reset and every autoresetting step advances): the draws of a torch
-// BatchedEnv with the same seed and sampler. Without it every env starts at instance 0 and keeps its instance unless
-// told otherwise.
+// Instances: with a distribution (EnvConfig::instance_thresholds) every env starts in a sampled instance, and resets
+// without task ids and autoresets without next_task_ids restart it in its next sampled one (rl/sampling.hpp: the draw
+// of the config's seed, the env's index and its reset counter, which every reset and every autoresetting step
+// advances): the draws of a torch BatchedEnv with the same seed and sampler. Without it every env starts at instance 0
+// and keeps its instance unless told otherwise.
 //
 // Thread safety: every member function may be called from any number of threads at once (free-threaded Python calls
 // them without holding a lock of its own). Sends from several threads are ordered by the pool's lock; each thread's
@@ -142,15 +142,15 @@ public:
     void clear_visited(const u32* env_ids = nullptr, u64 n = 0);
 
     /// Resets envs `env_ids` [n] (null: every env, n ignored) into instances `task_ids` [n] (null: sampled ones with
-    /// EnvConfig::sampling, else their current ones) with goal masks `goal_pos` / `goal_neg` [n, goal_words] (null:
-    /// their instances' goals; per-env goals only; bits past the instance's fluent slots must be zero); returns their
-    /// observations. Draw counters are kept.
+    /// EnvConfig::instance_thresholds, else their current ones) with goal masks `goal_pos` / `goal_neg` [n, goal_words]
+    /// (null: their instances' goals; per-env goals only; bits past the instance's fluent slots must be zero); returns
+    /// their observations. Draw counters are kept.
     /// Throws if one of them has a step in flight.
     PoolBatch reset(const u32* env_ids, u64 n, const i32* task_ids, const u64* goal_pos = nullptr,
                     const u64* goal_neg = nullptr, u32 goal_words = 0);
     /// Enqueues one step of envs `env_ids` [n] (null: every env): `actions` [n] (none: the random policy),
     /// `next_task_ids` [n] (optional: the instances autoresetting envs restart in; null: sampled ones with
-    /// EnvConfig::sampling, else their own). Returns the send's ticket.
+    /// EnvConfig::instance_thresholds, else their own). Returns the send's ticket.
     /// Throws for an unknown or repeated env id, or one with a step in flight.
     u64 send(const u32* env_ids, u64 n, Actions actions, const i32* next_task_ids);
     /// The results of the oldest pending sends, in send order: at least `min_rows` rows (0: exactly one send),

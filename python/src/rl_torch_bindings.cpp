@@ -879,7 +879,7 @@ void bind_rl_torch(nb::module_& parent)
                 c.autoreset = autoreset;
                 c.canonical_order = canonical;
                 c.witness_pruning = witness;
-                c.sampling = sampling_of(sampler);
+                c.instance_thresholds = thresholds_of(sampler);
                 new (self) PyEnv(std::move(table), std::move(device), std::move(ctx), c, std::move(path), threads);
             },
             "table"_a, nb::kw_only(), "device"_a = nb::none(), "ctx"_a = nb::none(), "seed"_a = 0, "max_steps"_a = nb::none(),

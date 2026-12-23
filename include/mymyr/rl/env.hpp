@@ -25,8 +25,8 @@
 //   7. autoreset (SAME_STEP): a terminated or truncated environment restarts in the same
 //      step from the initial state of next_task_ids[i] when the step is given next_task_ids (the caller's curriculum;
 //      over a suite the next instance may be of another domain), else of its next sampled instance when the config
-//      has a sampler and the batch reset counters (EnvConfig::sampling, EnvBatch::reset_counts), else of its own
-//      instance; the row's task id and goal masks follow the new instance. With reset counters every autoreset
+//      or the batch has a distribution of the instances (instance_thresholds) and the batch reset counters, else of
+//      its own instance; the row's task id and goal masks follow the new instance. With reset counters every autoreset
 //      advances its row's counter, sampled or not. final_states keeps s' (the
 //      bootstrap state), count is the initial state's. Without autoreset the caller resets finished environments with
 //      reset(mask) (TorchRL's convention).
@@ -86,9 +86,10 @@ struct EnvConfig
     bool autoreset = true;     // SAME_STEP autoreset; false: the caller resets finished environments
     bool canonical_order = true;   // the order successor indices refer to
     bool witness_pruning = false;  // off: every applicable ground action is a successor
-    /// The instances that autoresets and sampling resets draw (rl/sampling.hpp) for batches with reset counters
-    /// (EnvBatch::reset_counts); disabled: none.
-    InstanceSampling sampling = {};
+    /// The distribution of the instances that autoresets and sampling resets draw for batches with reset counters
+    /// (EnvBatch::reset_counts): a table of rl/sampling.hpp over the suite's instances (instance_thresholds(weights),
+    /// uniform_thresholds(instances)). Empty: no sampling.
+    std::vector<u32> instance_thresholds = {};
 };
 
 /// The per-environment state: caller-owned arrays of `rows` environments. A null array is not read or written, except
@@ -118,6 +119,7 @@ struct EnvBatch
     /// sampled or given. null: no counting and no sampling.
     u32* reset_counts = nullptr;
     const u64* sampling_seeds = nullptr;  // [rows] per-row sampling keys (null: EnvConfig::seed)
+    const u32* instance_thresholds = nullptr;  // [instances] the distribution (null: EnvConfig::instance_thresholds)
     /// [rows] whether each row's state is a goal (by its goal masks, else its instance's goal test): written by reset,
     /// step and refresh, read by step instead of testing the state (null: the host env tests it; the device env
     /// requires it). Writing states or goal masks directly needs refresh().
@@ -251,11 +253,19 @@ public:
     /// goal_row of a row that reset_row just put into `instance`: its goal masks' test (with masks), else the
     /// instance's initial_goal.
     [[nodiscard]] bool reset_goal(const EnvBatch& b, u64 row, u32 instance) const;
-    /// Row `row`'s next sampled instance (the batch needs reset counters, the config a sampler).
+    /// The distribution that the batch's resets and autoresets draw instances from (null: no sampling).
+    [[nodiscard]] const u32* thresholds_of(const EnvBatch& b) const noexcept
+    {
+        return b.instance_thresholds                   ? b.instance_thresholds
+               : m_config.instance_thresholds.empty() ? nullptr
+                                                       : m_config.instance_thresholds.data();
+    }
+    /// Row `row`'s next sampled instance (the batch needs reset counters and a distribution).
     [[nodiscard]] i32 sample_row(const EnvBatch& b, u64 row) const noexcept
     {
-        return m_config.sampling.sample(b.sampling_seeds ? b.sampling_seeds[row] : m_config.seed,
-                                        b.env_ids ? u64{b.env_ids[row]} : b.first_env + row, b.reset_counts[row]);
+        return rng::instance_draw(b.sampling_seeds ? b.sampling_seeds[row] : m_config.seed,
+                                  b.env_ids ? u64{b.env_ids[row]} : b.first_env + row, b.reset_counts[row],
+                                  m_suite->size(), thresholds_of(b));
     }
 
 private:

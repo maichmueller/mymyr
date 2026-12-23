@@ -194,18 +194,13 @@ const i32* import_task_ids(nb::handle obj, u64 rows, u32 instances, std::vector<
     return copy.data();
 }
 
-rl::InstanceSampling sampling_of(nb::handle sampler)
+std::vector<u32> thresholds_of(nb::handle sampler)
 {
-    rl::InstanceSampling out;
     if (sampler.is_none())
-        return out;
-    out.instances = nb::cast<u32>(sampler.attr("num_instances"));
-    if (!sampler.attr("weights").is_none())
-    {
-        out.thresholds = nb::cast<std::vector<u32>>(sampler.attr("_thresholds").attr("tolist")());
-        out.indices = nb::cast<std::vector<i32>>(sampler.attr("_indices").attr("tolist")());
-    }
-    return out;
+        return {};
+    const auto table = nb::cast<nb::ndarray<const u32, nb::ndim<1>, nb::c_contig, nb::device::cpu>>(
+        sampler.attr("thresholds"));
+    return {table.data(), table.data() + table.shape(0)};
 }
 
 rl::DeadEnd parse_dead_end(const std::string& s)
@@ -1333,10 +1328,10 @@ struct PoolRecycler
 
 /// The pool's instance sampling from a `sampler` argument ("auto" / "uniform": uniform, None: none, or an
 /// mymyr.rl.InstanceSampler), and the InstanceSampler object (None without sampling or over one instance).
-std::pair<rl::InstanceSampling, nb::object> pool_sampling(nb::handle sampler, u32 instances)
+std::pair<std::vector<u32>, nb::object> pool_sampling(nb::handle sampler, u32 instances)
 {
     nb::object s = nb::module_::import_("mymyr.rl._sampling").attr("_instance_sampler")(sampler, instances, true);
-    return {sampling_of(s), std::move(s)};
+    return {thresholds_of(s), std::move(s)};
 }
 
 class PyCpuPool
@@ -2398,6 +2393,33 @@ void bind_rl(nb::module_& parent)
         return visited_capacity_arg(value, opt_int_arg<u32>(max_steps, "max_steps", 1).value_or(0));
     }, "value"_a, "max_steps"_a = nb::none(), "Resolve and validate an episode visited-table capacity.");
 
+    m.def("_instance_thresholds", [](IntArg instances_in, ArrayArg weights) {
+        const u32 instances = int_arg<u32>(instances_in, "num_instances", 1, 0x7FFFFFFF);
+        auto table = std::make_shared<std::vector<u32>>();
+        if (weights.is_none())
+            *table = rl::uniform_thresholds(instances);
+        else
+        {
+            const auto w = nb::cast<nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu>>(weights);
+            const bool f64 = w.dtype() == nb::dtype<double>();
+            if (!f64 && w.dtype() != nb::dtype<float>())
+                throw nb::type_error("mymyr: instance weights must be float32 or float64");
+            if (w.ndim() != 1 || w.shape(0) != instances)
+                throw nb::value_error("mymyr: instance weights need one value per instance");
+            table->resize(instances);
+            rl::instance_thresholds(w.data(), f64, instances, table->data());
+        }
+        ArraySpec s;
+        s.data = table->data();
+        s.shape = {static_cast<i64>(instances)};
+        s.dtype = rl::DType::U32;
+        s.readonly = true;
+        s.owner = std::move(table);
+        return ArrayOut(export_array(std::move(s), Framework::Numpy, default_words(Framework::Numpy)));
+    }, "num_instances"_a, "weights"_a = nb::none(),
+       "The table of an instance distribution (rl/sampling.hpp), uint32 [num_instances]: of float32 or float64 "
+       "weights, or of equal ones (None).");
+
     // --- CpuEnvPool
     using OptArray = Arg<std::optional<ann::Any>>;
     auto opt = [](bool present, auto&& make) -> OptArray {
@@ -2522,8 +2544,8 @@ void bind_rl(nb::module_& parent)
                 o.first_env = first_env;
                 const Framework fw = framework.is_none() ? Framework::Numpy : parse_framework(framework, nb::none());
                 SuiteRef ref = suite_of(table);
-                auto [sampling, sampler_obj] = pool_sampling(sampler, ref.suite->size());
-                c.sampling = std::move(sampling);
+                auto [thresholds, sampler_obj] = pool_sampling(sampler, ref.suite->size());
+                c.instance_thresholds = std::move(thresholds);
                 new (self) PyCpuPool(std::move(ref), c, num_envs, o, fw, std::move(sampler_obj));
             },
             "table"_a, "num_envs"_a, nb::kw_only(), "threads"_a = 1, "goals"_a = false, "seed"_a = 0, "max_steps"_a = nb::none(),

@@ -1,10 +1,16 @@
 """Instance curricula are deterministic, independent of batch layout and safe in compiled framework loops."""
 
+import itertools
+import math
+from fractions import Fraction
+
 import numpy as np
 import pytest
 
 import mymyr
 from mymyr import rl
+from mymyr._core import _rl
+from mymyr.rl import _sampling
 
 
 @pytest.fixture(scope="module")
@@ -28,6 +34,81 @@ def table():
 def test_sampler_rejects_invalid_weights(weights):
     with pytest.raises(ValueError, match="weights"):
         rl.InstanceSampler(2, weights)
+
+
+def _weights():
+    """Weights of many sizes and ranges: random ones, over many orders of magnitude, equal, mostly zeros, subnormal."""
+    rng = np.random.default_rng(3)
+    for n in (1, 2, 3, 7, 64, 1000, 4096):
+        kinds = (rng.random(n), rng.lognormal(0, 8, n), np.full(n, 1 / 3), rng.random(n) * (rng.random(n) < 0.2),
+                 np.exp2(rng.integers(-1074, 1023, n).astype(np.float64)), rng.integers(0, 9, n) * 5e-324)
+        for weights in kinds:
+            if weights.max() == 0:
+                weights[rng.integers(n)] = 5e-324
+            yield weights
+
+
+def _exact_table(weights):
+    """The table of a distribution by its definition, in fractions."""
+    top = math.frexp(max(weights))[1]
+    units = [int(Fraction(float(w)) * Fraction(2) ** (32 - top)) for w in weights]  # the largest takes 32 bits
+    total = sum(units)
+    return [min((c * 2**32 + total - 1) // total, 2**32 - 1) for c in itertools.accumulate(units)]
+
+
+def test_thresholds_are_the_exact_cumulative_distribution():
+    for weights in _weights():
+        table = rl.InstanceSampler(len(weights), weights).thresholds
+        assert table.dtype == np.uint32 and not table.flags.writeable
+        assert table.tolist() == _exact_table(weights)
+        single = np.minimum(weights, 3e38).astype(np.float32)
+        if single.max() > 0:
+            assert _rl._instance_thresholds(len(single), single).tolist() == _exact_table(single)
+    for n in (1, 2, 3, 1000, 4096):
+        equal = rl.InstanceSampler(n).thresholds
+        assert equal.tolist() == [min(-(-(i << 32) // n), 2**32 - 1) for i in range(1, n + 1)]
+        assert np.array_equal(equal, rl.InstanceSampler(n, np.full(n, 0.1)).thresholds)
+
+
+def test_draws_are_the_first_instance_above_the_hash():
+    """Every framework draws the first instance whose threshold is above the hash, also at the thresholds; an instance
+    without weight is never drawn, and no table draws outside the instances."""
+    torch, jnp = pytest.importorskip("torch"), pytest.importorskip("jax.numpy")
+
+    def draws(table, bits):
+        got = _sampling._pick(table, bits.astype(np.uint64))
+        assert got.dtype == np.int32
+        yield got
+        table, wide = torch.from_numpy(table.astype(np.int64)), torch.from_numpy(bits.astype(np.int64))
+        for device in _devices():
+            got = _sampling._pick(table.to(device), wide.to(device))
+            assert got.dtype == torch.int32
+            yield got.cpu().numpy()
+        got = _sampling._pick(jnp.asarray(table.numpy().astype(np.uint32)), jnp.asarray(bits))
+        assert got.dtype == jnp.int32
+        yield np.asarray(got)
+
+    random = np.random.default_rng(4).integers(0, 2**32, 512, np.uint32)
+    for weights in _weights():
+        if len(weights) > 64:
+            continue
+        table = rl.InstanceSampler(len(weights), weights).thresholds
+        near = np.concatenate([table, table - np.uint32(1), table + np.uint32(1)])
+        bits = np.concatenate([random, near, np.array([0, 2**32 - 2, 2**32 - 1], np.uint32)])
+        expected = (table[None] <= np.minimum(bits, 2**32 - 2)[:, None]).sum(1)
+        assert (weights[expected] > 0).all()
+        for got in draws(table, bits):
+            assert np.array_equal(got, expected)
+    for table in ([0] * 5, [2**32 - 1] * 5, [9, 3, 7, 1, 0]):
+        for got in draws(np.array(table, np.uint32), random):
+            assert got.min() >= 0 and got.max() < 5
+
+
+def test_equal_weights_draw_what_uniform_sampling_draws():
+    env_ids = np.arange(4096, dtype=np.uint32)
+    for n in (1, 2, 3, 7, 1000, 4096):
+        uniform, weighted = rl.InstanceSampler(n), rl.InstanceSampler(n, np.full(n, 3.0))
+        assert np.array_equal(uniform.sample(5, env_ids, env_ids % 9), weighted.sample(5, env_ids, env_ids % 9))
 
 
 def test_numpy_sampler_distribution_and_streams():

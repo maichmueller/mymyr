@@ -188,9 +188,14 @@ struct CpuEnvPool::Impl
             spare.push_back(std::move(b));
     }
 
-    [[nodiscard]] const InstanceSampling& sampling() const noexcept { return env.config().sampling; }
+    /// Whether resets and autoresets draw instances.
+    [[nodiscard]] bool samples() const noexcept { return !env.config().instance_thresholds.empty(); }
     /// Env e's next sampled instance.
-    [[nodiscard]] i32 sample(u32 e) const { return sampling().sample(env.config().seed, first_env + e, resets[e]); }
+    [[nodiscard]] i32 sample(u32 e) const
+    {
+        const std::vector<u32>& t = env.config().instance_thresholds;
+        return rng::instance_draw(env.config().seed, first_env + e, resets[e], static_cast<u32>(t.size()), t.data());
+    }
 
     /// The atom words of instance g's rows.
     [[nodiscard]] u32 instance_words(i32 g) const { return inst_words[static_cast<u32>(g)]; }
@@ -450,7 +455,7 @@ CpuEnvPool::CpuEnvPool(TaskSuitePtr suite, const EnvConfig& config, u32 num_envs
     }
     I.busy.assign(I.N, 0);
     I.mark.assign(I.N, 0);
-    if (I.sampling().enabled())
+    if (I.samples())
     {
         I.resets.assign(I.N, 0);
         for (u32 e = 0; e < I.N; ++e)
@@ -543,7 +548,7 @@ PoolBatch CpuEnvPool::reset(const u32* env_ids, u64 n, const i32* task_ids, cons
     std::lock_guard lock(I.mu);
     I.check_envs(ids, env_ids == nullptr, "reset");
     std::vector<i32> sampled;
-    if (!task_ids && I.sampling().enabled())
+    if (!task_ids && I.samples())
     {
         sampled.resize(ids.size());
         for (u64 p = 0; p < ids.size(); ++p)
@@ -584,7 +589,7 @@ PoolBatch CpuEnvPool::reset(const u32* env_ids, u64 n, const i32* task_ids, cons
             std::copy_n(goal_neg + p * goal_words, w, gn);
             std::fill(gn + w, gn + z, u64{0});
         }
-        if (I.sampling().enabled())
+        if (I.samples())
             ++I.resets[e];
         I.at_goal[e] = I.env.reset_goal(I.batch, e, inst) ? 1 : 0;
         out.goal[p] = I.at_goal[e];
@@ -614,7 +619,7 @@ u64 CpuEnvPool::send(const u32* env_ids, u64 n, Actions actions, const i32* next
     }
     if (next_task_ids)
         job->next.assign(next_task_ids, next_task_ids + B);
-    job->count_resets = I.sampling().enabled() && I.env.config().autoreset;
+    job->count_resets = I.samples() && I.env.config().autoreset;
     job->sample = job->count_resets && !next_task_ids;
     job->out = I.take_spare();
     // home ranges of at least 128 rows, at most one per worker, claimed in pieces of about a quarter of a range

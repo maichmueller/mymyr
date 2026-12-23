@@ -159,16 +159,14 @@ struct Instances
     const u32* numeric_words = nullptr;  // [I]
 };
 
-/// The instance sampler of autoresets and sampling resets (rl/sampling.hpp, rl::rng::instance_draw) and the rows'
-/// reset counters (rl::EnvBatch::reset_counts): a row's next sampled instance is the draw of (its key, its env id, its
-/// counter).
+/// The distribution of the instances of autoresets and sampling resets (rl/sampling.hpp, rl::rng::instance_draw) and
+/// the rows' reset counters (rl::EnvBatch::reset_counts): a row's next sampled instance is the draw of (its key, its
+/// env id, its counter).
 struct Sampling
 {
     u32* reset_counts = nullptr;      // [rows], advanced by every reset and autoreset of the row (null: no counting)
-    u32 instances = 0;                // 0: no sampler
-    const u32* thresholds = nullptr;  // [m - 1] (device)
-    const i32* indices = nullptr;     // [m] (device; m = 0: uniform)
-    u32 m = 0;
+    u32 instances = 0;                // 0: no sampling
+    const u32* thresholds = nullptr;  // [instances] (device)
     u64 seed = 0;
     const u64* seed_dev = nullptr;  // the key in device memory instead of `seed` (captured steps follow set_seed)
     const u64* seeds = nullptr;     // [rows] per-row keys (null: the key)

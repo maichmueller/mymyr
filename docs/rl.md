@@ -759,6 +759,13 @@ instances; `reset(key, ids)` overrides the initial draw. In every environment, `
 `sampler=rl.InstanceSampler(num_instances, weights=[...])` selects a weighted distribution. Weights must be finite,
 nonnegative and not all zero; zero-weight instances are excluded.
 
+A distribution is one table, `InstanceSampler.thresholds`: uint32 `[num_instances]`, the cumulative distribution over
+2^32. Instance `i` has the share `(thresholds[i] - thresholds[i - 1]) / 2**32`, and a draw is the first instance whose
+threshold is above a 32-bit hash of the seed, the environment and its reset counter. The table is computed from the
+weights with integers only: scaled so that the largest weight takes 32 bits, summed exactly and divided by the sum,
+rounded up. So every backend, float32 and float64 weights give the same table and the same draws, and equal weights
+draw what uniform sampling draws. An instance with less than about 2^-32 of the largest weight is never drawn.
+
 Instance draws use the seed, environment id (`first_env + i`) and a per-environment uint32 reset counter, independent
 of action selection. Masked resets advance only reset rows, so splitting a batch or resetting another row cannot
 change a stream. Torch `set_seed(seed)` restarts both action and sampling counters and writes the new seed into

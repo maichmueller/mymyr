@@ -92,17 +92,20 @@ MYMYR_HD constexpr u32 fmix32(u32 x)
     return x ^ (x >> 16);
 }
 
-/// The instance of environment `env`'s draw number `reset_count` under `seed` (rl/sampling.hpp, the draws of
-/// mymyr.rl.InstanceSampler): uniform over `instances` when `m` is 0, else indices[k] with k the number of the m - 1
-/// ascending `thresholds` that are at most the draw's 32 bits. A hash of its inputs, not a Philox block.
-MYMYR_HD i32 instance_draw(u64 seed, u64 env, u32 reset_count, u32 instances, const u32* thresholds, const i32* indices,
-                           u32 m)
+/// The 32 random bits of environment `env`'s draw number `reset_count` of an instance under `seed`: a hash of its
+/// inputs, not a Philox block.
+MYMYR_HD constexpr u32 instance_bits(u64 seed, u64 env, u32 reset_count)
 {
     const u32 value = fmix32(static_cast<u32>(seed) ^ fmix32(static_cast<u32>(seed >> 32) ^ 0x53414D50u));
-    const u32 bits = fmix32(value ^ fmix32(static_cast<u32>(env)) ^ fmix32(reset_count ^ 0x9E3779B9u));
-    if (m == 0)
-        return static_cast<i32>((u64{bits} * instances) >> 32);
-    u32 lo = 0, hi = m - 1;  // the first threshold above bits, by bisection
+    return fmix32(value ^ fmix32(static_cast<u32>(env)) ^ fmix32(reset_count ^ 0x9E3779B9u));
+}
+
+/// The instance that `bits` draw from the distribution `thresholds` [instances] (rl/sampling.hpp): the first one whose
+/// threshold is above them. It is in [0, instances), whatever the table holds.
+MYMYR_HD i32 pick_instance(u32 bits, u32 instances, const u32* thresholds)
+{
+    bits = bits < 0xFFFFFFFEu ? bits : 0xFFFFFFFEu;
+    u32 lo = 0, hi = instances - 1;
     while (lo < hi)
     {
         const u32 mid = lo + (hi - lo) / 2;
@@ -111,6 +114,12 @@ MYMYR_HD i32 instance_draw(u64 seed, u64 env, u32 reset_count, u32 instances, co
         else
             hi = mid;
     }
-    return indices[lo];
+    return static_cast<i32>(lo);
+}
+
+/// The instance of environment `env`'s draw number `reset_count` under `seed` (the draws of mymyr.rl.InstanceSampler).
+MYMYR_HD i32 instance_draw(u64 seed, u64 env, u32 reset_count, u32 instances, const u32* thresholds)
+{
+    return pick_instance(instance_bits(seed, env, reset_count), instances, thresholds);
 }
 }  // namespace mymyr::rl::rng

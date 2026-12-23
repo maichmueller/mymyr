@@ -321,8 +321,7 @@ __device__ __forceinline__ u32 sample_row(const Sampling& p, u64 i)
 {
     const u64 key = p.seeds ? p.seeds[i] : p.seed_dev ? __ldg(p.seed_dev) : p.seed;
     const u64 env = p.env_ids ? u64{p.env_ids[i]} : p.first_env + i;
-    return static_cast<u32>(rl::rng::instance_draw(key, env, p.reset_counts[i], p.instances, p.thresholds, p.indices,
-                                                   p.m));
+    return static_cast<u32>(rl::rng::instance_draw(key, env, p.reset_counts[i], p.instances, p.thresholds));
 }
 
 /// Row i of k_finish; returns the instance that the row's visited table restarts with (an autoreset with visited
