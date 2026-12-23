@@ -9,9 +9,10 @@ A case encodes small tasks of tests/data with some options and inputs and record
 batch with its dtype and shape, ``sizes`` and the device status words, the entity names and described relations of
 every graph, the schema record, fingerprints and catalog, capacity bounds, and the encoder's pickle with what loading
 it gives. A call that raises records the exception's type and message instead. ``write`` stores the inputs of every
-case and its outputs (with ``--cases`` those of the named cases beside the stored others); ``check`` encodes the stored inputs again and compares the outputs. Inputs that a literal helper
-builds (``goal_masks``, ``subgoal_masks``, ``history_masks``) are rebuilt from their stored literals as well and
-compared with the stored masks; states come from seeded walks and are only stored.
+case and its outputs (with ``--cases`` those of the named cases beside the stored others); ``check`` encodes the stored
+inputs again and compares the outputs. Inputs that a literal helper builds (``goal_masks``, ``subgoal_masks``,
+``history_masks``) are rebuilt from their stored literals as well and compared with the stored masks; states come from
+seeded walks and are only stored.
 
 Groups, one file each under tests/data/encoding-fixtures (``<group>.fixtures.xz``):
 

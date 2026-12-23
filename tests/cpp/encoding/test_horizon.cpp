@@ -469,7 +469,7 @@ TEST(Horizon, MatchesTheReference)
                         for (const bool statics : {false, true})
                     {
                         FlatOptions options = horizon_options(mode, root);
-                        const UnsatisfiedAt open_goals = parent == statics ? UnsatisfiedAt::Root : UnsatisfiedAt::States;
+                        const auto open_goals = parent == statics ? UnsatisfiedAt::Root : UnsatisfiedAt::States;
                         options.horizon.unsatisfied_at = open_goals;
                         options.include_static = statics;
                         options.horizon.parent_relation = parent;
@@ -479,8 +479,9 @@ TEST(Horizon, MatchesTheReference)
                         options.index = parent ? IndexType::I64 : IndexType::I32;
                         SCOPED_TRACE(std::string(c.domain) + " " + std::string(to_string(mode)) + " " +
                                      std::string(to_string(root)) + (parent ? " parent" : "") +
-                                     (layout == Layout::Relation ? " relation-major" : "") + (statics ? " statics" : "") +
-                                     " unsatisfied at " + std::string(to_string(open_goals)));
+                                     (layout == Layout::Relation ? " relation-major" : "") +
+                                     (statics ? " statics" : "") + " unsatisfied at " +
+                                     std::string(to_string(open_goals)));
                         const auto encoder = FlatEncoder::create(table, options);
                         expect_reference(*encoder, h, *encoder->encode(h.input()));
                     }

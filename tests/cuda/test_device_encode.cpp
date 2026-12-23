@@ -392,7 +392,8 @@ TEST(DeviceEncode, EveryLaunchConfigurationGivesTheSameBytes)
         const DeviceRows rows(ctx, stream, batch);
         // rich configurations: goals with targets, virtual nodes, row goals; with subgoal levels and history; and with
         // goal nodes that every relation of their goals has
-        for (const Config& config : {configs().back(), layered_configs()[9], config_named("split_open_targets_row_goals"),
+        for (const Config& config : {configs().back(), layered_configs()[9],
+                                     config_named("split_open_targets_row_goals"),
                                      config_named("all_relations_targets_virtual"),
                                      config_named("split_levels_and_history_targets")})
         for (const auto layout : {encoding::Layout::Graph, encoding::Layout::Relation})
@@ -910,8 +911,9 @@ TEST(DeviceEncode, ACapturedEncodeReplaysWithinTheWidthClassLaunchBudget)
         SCOPED_TRACE(c.name);
         const Batch batch = layered_batch(c.table, n, c.walk, 41);
         const DeviceRows rows(ctx, stream, batch);
-        for (const Config& config : {configs()[1], configs()[4], configs().back(), layered_configs()[7], layered_configs()[9],
-                                     config_named("split_targets"), config_named("split_levels_targets_by_part_virtual"),
+        for (const Config& config : {configs()[1], configs()[4], configs().back(), layered_configs()[7],
+                                     layered_configs()[9], config_named("split_targets"),
+                                     config_named("split_levels_targets_by_part_virtual"),
                                      config_named("split_levels_and_history_targets")})
             for (const auto layout : {encoding::Layout::Graph, encoding::Layout::Relation})
             {
@@ -2405,8 +2407,8 @@ TEST(DeviceEncode, LayeredCapacitiesReportAsTheHostDoes)
         }
 }
 
-/// The worst case of every configuration holds the batches of its rows, also with constant literals, and without a history
-/// it is the host's bound of the same batches.
+/// The worst case of every configuration holds the batches of its rows, also with constant literals, and without a
+/// history it is the host's bound of the same batches.
 TEST(DeviceEncode, TheWorstCaseHoldsEveryBatchAndAgreesWithTheCapacityBounds)
 {
     SKIP_WITHOUT_GPU();
@@ -3618,8 +3620,9 @@ TEST(DeviceEncode, ThreadFillWithoutARelationTableEqualsTheHost)
         const auto encoder = encoding::FlatEncoder::create(table, with(config.options, encoding::Layout::Graph, index));
         const u32 nv = encoder->context().view().num_virtual, relations = encoder->schema().num_relations();
         ASSERT_EQ(nv, 0u);
-        const u64 shared = cuda::detail::fill_shared_required(nv, relations, 1, false, index == encoding::IndexType::I64,
-                                                              encoder->context().view().goal_nodes);
+        const u64 shared =
+            cuda::detail::fill_shared_required(nv, relations, 1, false, index == encoding::IndexType::I64,
+                                               encoder->context().view().goal_nodes);
         ASSERT_LE(shared, cuda::detail::k_shared_limit);
         const u64 relation_table = u64{cuda::detail::k_encode_block / 32} * sizeof(u32) * relations;
         ASSERT_GT(shared + relation_table, cuda::detail::k_shared_limit);
@@ -3669,15 +3672,17 @@ TEST(DeviceEncode, AutomaticSharedMemoryFloorsEqualTheHostForFlatAndLayeredRows)
                     const bool relation = layout == encoding::Layout::Relation, index64 = index == encoding::IndexType::I64;
                     const bool goal_nodes = encoder->context().view().goal_nodes;
                     const u32 count_lanes = predicates == 150 ? 4u : predicates == 400 ? 8u : 32u;
-                    ASSERT_LE(cuda::detail::count_shared_required(nv, count_lanes, goal_nodes), cuda::detail::k_shared_limit);
+                    ASSERT_LE(cuda::detail::count_shared_required(nv, count_lanes, goal_nodes),
+                              cuda::detail::k_shared_limit);
                     if (count_lanes != 4)
                     {
                         ASSERT_GT(cuda::detail::count_shared_required(nv, count_lanes == 8 ? 4u : 8u, goal_nodes),
                                   cuda::detail::k_shared_limit);
                     }
                     const u32 previous = floor == 8 ? 1u : 8u;
-                    ASSERT_GT(cuda::detail::fill_shared_required(nv, relations, previous, relation, index64, goal_nodes),
-                              cuda::detail::k_shared_limit);
+                    ASSERT_GT(
+                        cuda::detail::fill_shared_required(nv, relations, previous, relation, index64, goal_nodes),
+                        cuda::detail::k_shared_limit);
                     ASSERT_LE(cuda::detail::fill_shared_required(nv, relations, floor, relation, index64, goal_nodes),
                               cuda::detail::k_shared_limit);
                     const auto reference = host_reference(*encoder, host_input(batch, 33, config.inputs));

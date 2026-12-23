@@ -731,7 +731,8 @@ inline std::vector<Config> node_configs()
             o.nodes = {NodeKind::Object, k_goal_unsatisfied};
             o.targets = {k_goal_unsatisfied};
         });
-    add("satisfied_relation_alone", {satisfied}, [](auto& o) { o.targets = {k_goal_satisfied}; }, Inputs{true, true, true});
+    add("satisfied_relation_alone", {satisfied}, [](auto& o) { o.targets = {k_goal_satisfied}; },
+        Inputs{true, true, true});
     add("undivided_every", {plain, satisfied}, [](auto& o) { o.targets = {NodeKind::Goal}; });
     add("undivided_satisfied_targets", {plain, satisfied},
         [](auto& o)

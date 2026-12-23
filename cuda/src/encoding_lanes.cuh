@@ -153,10 +153,10 @@ struct LiveTotals
     __device__ u64 operator()(u64 i) const { return static_cast<u64>(data[i]); }
 };
 
-/// The instance and row of graph g, or false if the row is invalid for its instance (a task id outside the table, a state
-/// row, goal masks, subgoal layers or history steps narrower than the instance, a history count outside [0, steps]).
-/// Nothing of an invalid row is read. `layers` holds the row's subgoal layers and history (in.layers refers to it iff the
-/// row has any); the row view must not be copied once it is made.
+/// The instance and row of graph g, or false if the row is invalid for its instance (a task id outside the table, a
+/// state row, goal masks, subgoal layers or history steps narrower than the instance, a history count outside [0,
+/// steps]). Nothing of an invalid row is read. `layers` holds the row's subgoal layers and history (in.layers refers to
+/// it iff the row has any); the row view must not be copied once it is made.
 struct RowView
 {
     ed::InstanceView v;
@@ -312,7 +312,8 @@ __device__ __forceinline__ void count_graphs(const EncodeParams& p)
             const u64 cells = p.segments + 1 - shift;
             t = ed::count_graph_group_into<Layered, Nodes>(
                 grp, r.v, r.in,
-                [&](u32, const ed::Cell& c, u32 n) { totals.set(cells + ed::cell_segment(true, g, c.relation, p.graphs, r.v.num_relations), n); },
+                [&](u32, const ed::Cell& c, u32 n)
+                { totals.set(cells + ed::cell_segment(true, g, c.relation, p.graphs, r.v.num_relations), n); },
                 virtual_scratch);
         }
         else
@@ -398,7 +399,7 @@ struct ScanPositions
     Totals totals;
     u64 segments;      // the index of the first entry of the cell row
     u64 base;          // its first entry
-    const u64* first;  // [relations] (shared memory): the arguments before the relation, less arity times its tuples before it
+    const u64* first;  // [relations] (shared memory): the arguments before it less arity times the tuples before it
     const u32* arity;  // [relations]
 
     __device__ u64 tuples_before(u64 segment) const { return totals.get(segments + segment) - base; }
@@ -414,8 +415,9 @@ struct ScanPositions
 };
 
 /// The argument position table of a relation-major batch, into the shared memory `first` (one entry per relation), and
-/// the batch's argument total. The arguments of relation r start at the sum of arity * tuples over the relations before it;
-/// the tuples of relation r are the cells r * G .. (r + 1) * G of the cell row. Every thread of the block takes part.
+/// the batch's argument total. The arguments of relation r start at the sum of arity * tuples over the relations before
+/// it; the tuples of relation r are the cells r * G .. (r + 1) * G of the cell row. Every thread of the block takes
+/// part.
 __device__ u64 build_argument_table(const EncodeParams& p, const Totals& totals, u64* first)
 {
     using Scan = cub::BlockScan<u64, k_block>;
@@ -447,9 +449,10 @@ __device__ u64 build_argument_table(const EncodeParams& p, const Totals& totals,
 
 __host__ __device__ constexpr u64 align8(u64 n) { return (n + 7) & ~u64{7}; }
 
-/// The true sizes of the batch from the scanned totals and the flags, with the overflow flags of the capacities, the index
-/// type and the rows (and, live, of rows dropped before the encode). A relation-major batch builds its argument table into
-/// `first` (shared memory, every thread of the block takes part) and returns the base of its cell row in `base`.
+/// The true sizes of the batch from the scanned totals and the flags, with the overflow flags of the capacities, the
+/// index type and the rows (and, live, of rows dropped before the encode). A relation-major batch builds its argument
+/// table into `first` (shared memory, every thread of the block takes part) and returns the base of its cell row in
+/// `base`.
 template<bool RelationMajor, bool Live>
 __device__ enc::FlatSizes batch_sizes(const EncodeParams& p, const Totals& totals, u64* first, u64& base)
 {
@@ -497,7 +500,7 @@ __device__ enc::FlatSizes batch_sizes(const EncodeParams& p, const Totals& total
     if constexpr (Live)
         if (p.rows_overflow && *p.rows_overflow != 0)
             sizes.overflow |= enc::k_overflow_capacity;
-    // a horizon built from an expansion that overflowed its capacity has invalid node offsets: the capacity is the cause
+    // the node offsets of a horizon built from an expansion that overflowed are invalid: the capacity is the cause
     if (p.horizon_mode && p.horizon.expansion_status)
     {
         const u32 status = *p.horizon.expansion_status;
@@ -604,8 +607,11 @@ __device__ void zero_unused_live(const EncodeParams& p, const enc::FlatSizes& si
         zero_range(a.target_group, overflow ? 0 : sizes.targets, p.capacities.targets, stride);
         const Totals totals{p.totals, p.wide};
         const u64 numeric = p.numeric_at ? totals.get(p.numeric_at + p.graphs) - totals.get(p.numeric_at) : 0;
-        if (p.numeric_f64) zero_range(static_cast<f64*>(a.numeric_values), overflow ? 0 : numeric, p.capacities.numeric, stride);
-        else zero_range(static_cast<f32*>(a.numeric_values), overflow ? 0 : numeric, p.capacities.numeric, stride);
+        const u64 values = overflow ? 0 : numeric;
+        if (p.numeric_f64)
+            zero_range(static_cast<f64*>(a.numeric_values), values, p.capacities.numeric, stride);
+        else
+            zero_range(static_cast<f32*>(a.numeric_values), values, p.capacities.numeric, stride);
         zero_range(static_cast<I*>(a.history_entity), overflow ? 0 : sizes.history, p.capacities.history, stride);
         zero_range(a.history_dt, overflow ? 0 : sizes.history, p.capacities.history, stride);
         zero_range(a.node_label, overflow ? 0 : sizes.entities + sizes.tuples, p.node_capacity, stride);
@@ -682,8 +688,8 @@ __device__ void fill_simple(const Group& grp, const EncodeParams& p, const RowVi
     }
 }
 
-/// The counts and offsets of the R segments of graph g of a graph-major batch from the counts of its cells, by the lanes
-/// of a warp together; the values are those fill_graph writes, and the stores of a round fall into the graph's
+/// The counts and offsets of the R segments of graph g of a graph-major batch from the counts of its cells, by the
+/// lanes of a warp together; the values are those fill_graph writes, and the stores of a round fall into the graph's
 /// segments, which are contiguous. With `table` (R words of shared memory for the warp) the cells' counts are scattered
 /// to their relations and a lane takes a relation: a scan over the relations gives every segment's offsets, three
 /// coalesced stores per 32 relations. Without it a lane takes a cell, a scan over the cells places it, and the lane
@@ -829,8 +835,8 @@ __device__ void fill_thread_graphs(const EncodeParams& p, const Totals& totals, 
     }
 }
 
-/// The fill of the graphs. `blocks` is the grid the loops over the cells and the tails stride with: the whole grid, or a
-/// live launch's active blocks.
+/// The fill of the graphs. `blocks` is the grid the loops over the cells and the tails stride with: the whole grid, or
+/// a live launch's active blocks.
 template<class I, u32 Lanes, bool RelationMajor, bool Live, bool Layered, bool Nodes>
 __device__ __forceinline__ void fill_graphs(const EncodeParams& p, u64 blocks)
 {
@@ -895,7 +901,8 @@ __device__ __forceinline__ void fill_graphs(const EncodeParams& p, u64 blocks)
         {
             const u64 tuples = positions.tuples_before(s);
             out.relation_offsets[s] = static_cast<I>(tuples);
-            out.relation_arg_offsets[s] = static_cast<I>(s == cells ? sizes.args : positions.args(s, static_cast<u32>(s / G)));
+            out.relation_arg_offsets[s] =
+                static_cast<I>(s == cells ? sizes.args : positions.args(s, static_cast<u32>(s / G)));
         }
     }
 
@@ -941,11 +948,13 @@ __device__ __forceinline__ void fill_graphs(const EncodeParams& p, u64 blocks)
             if constexpr (Layered)
                 fill_levels(p, r, g);
             const ed::GraphTotals graph = ed::totals_from_counts<Layered, Nodes>(
-                r.v, r.in, [&](u32, const ed::Cell& c) { return positions.count(ed::cell_segment(true, g, c.relation, G, R)); });
+                r.v, r.in,
+                [&](u32, const ed::Cell& c) { return positions.count(ed::cell_segment(true, g, c.relation, G, R)); });
             if (grp.lane() == 0)
                 close_graph();
             ed::fill_graph_positioned_group<I, decltype(positions), Layered, Nodes>(
-                grp, r.v, r.in, g, entity_base, graph, out, positions, target_base, virtual_scratch, nullptr, history_base);
+                grp, r.v, r.in, g, entity_base, graph, out, positions, target_base, virtual_scratch, nullptr,
+                history_base);
             fill_simple<I, true, Layered>(grp, p, r, g, graph, out, positions, entity_base, 0, 0, nullptr);
         }
         else
@@ -953,7 +962,8 @@ __device__ __forceinline__ void fill_graphs(const EncodeParams& p, u64 blocks)
             if constexpr (Layered)
                 fill_levels(p, r, g);
             const ed::GraphTotals graph = ed::totals_from_counts<Layered, Nodes>(
-                r.v, r.in, [&](u32, const ed::Cell& c) { return positions.count(ed::cell_segment(true, g, c.relation, G, R)); });
+                r.v, r.in,
+                [&](u32, const ed::Cell& c) { return positions.count(ed::cell_segment(true, g, c.relation, G, R)); });
             close_graph();
             ed::fill_graph_positioned<I, decltype(positions), Layered, Nodes>(
                 r.v, r.in, g, entity_base, graph, out, positions, target_base, virtual_scratch, nullptr, history_base);
@@ -976,7 +986,8 @@ __device__ __forceinline__ void fill_graphs(const EncodeParams& p, u64 blocks)
                 close_graph();
             ed::fill_graph_group<I, Layered, Nodes>(grp, r.v, r.in, g, tuple_base, arg_base, entity_base, graph, out,
                                              target_base, virtual_scratch, counts, history_base, numeric_base);
-            fill_simple<I, false, Layered>(grp, p, r, g, graph, out, positions, entity_base, tuple_base, arg_base, counts);
+            fill_simple<I, false, Layered>(grp, p, r, g, graph, out, positions, entity_base, tuple_base, arg_base,
+                                           counts);
         }
         else
         {
@@ -989,7 +1000,8 @@ __device__ __forceinline__ void fill_graphs(const EncodeParams& p, u64 blocks)
                                                     target_base, virtual_scratch,
                                                     Nodes || virtual_nodes || Layered ? counts : nullptr, history_base,
                                                     numeric_base);
-            fill_simple<I, false, Layered>(ed::SoloGroup{}, p, r, g, graph, out, positions, entity_base, tuple_base, arg_base, counts);
+            fill_simple<I, false, Layered>(ed::SoloGroup{}, p, r, g, graph, out, positions, entity_base, tuple_base,
+                                           arg_base, counts);
         }
     }
 }

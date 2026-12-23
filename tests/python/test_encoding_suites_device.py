@@ -356,7 +356,8 @@ def test_one_domain_exact_calls_download_only_the_flat_encoders_output_sizes(set
 @pytest.mark.parametrize("layout", ["graph", "relation"])
 @pytest.mark.parametrize("index", ["int32", "int64"])
 @pytest.mark.parametrize("live", [0, 3, 6])
-def test_simple_layers_and_history_fill_raw_capacity_tensors(sets, layout, index, live, monkeypatch, division):  # noqa: F811
+def test_simple_layers_and_history_fill_raw_capacity_tensors(  # noqa: F811
+        sets, layout, index, live, monkeypatch, division):
     from mymyr.encoding import _device
 
     device = gpu()

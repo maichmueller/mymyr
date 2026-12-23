@@ -232,8 +232,9 @@ bool custom_launch_fits(u32 virtual_nodes, u32 relations, bool relation_major, b
 {
     // the fewest graphs per block: a warp per graph
     const u64 predicates = count_shared_bytes(virtual_nodes, k_warp);
-    const u64 count = views + predicates + 
-                      (goal_nodes ? EncodeKernels<true>::custom_count_static() : EncodeKernels<false>::custom_count_static());
+    const u64 count = views + predicates +
+                      (goal_nodes ? EncodeKernels<true>::custom_count_static()
+                                  : EncodeKernels<false>::custom_count_static());
     const u64 fill = views + (relation_major ? align8(u64{relations} * 8) : 0) + predicates +
                      (goal_nodes ? EncodeKernels<true>::custom_fill_static(index64)
                                  : EncodeKernels<false>::custom_fill_static(index64));

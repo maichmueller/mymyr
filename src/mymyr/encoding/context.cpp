@@ -156,11 +156,11 @@ Cell make_cell(u32 id, u32 op, u32 a, u32 b, const Relation& relation, u32 node 
 }
 
 /// Links the goal cells of a list to its node cells, which it returns. While a list is built, Cell::node of a node cell
-/// and of the goal cells whose literals it lists is a key they share; it becomes the index of the node cell and what the
-/// cell's count adds to the nodes (detail::NodeLink). `cells` are sorted by relation, so the cells of a key are the
+/// and of the goal cells whose literals it lists is a key they share; it becomes the index of the node cell and what
+/// the cell's count adds to the nodes (detail::NodeLink). `cells` are sorted by relation, so the cells of a key are the
 /// plain, the satisfied and the unsatisfied relation of one predicate, sign and level, side by side. The node cells of
-/// the goal precede those of the subgoal levels, each in the order of the relations; a node cell without a goal cell has
-/// no literal in this list and is left out.
+/// the goal precede those of the subgoal levels, each in the order of the relations; a node cell without a goal cell
+/// has no literal in this list and is left out.
 std::vector<Cell> link_nodes(std::vector<Cell>& cells, const std::vector<Cell>& nodes)
 {
     struct Run
@@ -1347,7 +1347,8 @@ std::shared_ptr<const EncodingContext> EncodingContext::build(rl::TaskTablePtr t
             const Relation& relation = own->relation(id);
             if (relation.lane == Lane::Action)
             {
-                const u32 op = detail::horizon_op(detail::HorizonKind::Action, detail::HorizonScope::All, true, false, 0);
+                const u32 op =
+                    detail::horizon_op(detail::HorizonKind::Action, detail::HorizonScope::All, true, false, 0);
                 horizon_relations.edge_cells.push_back(make_cell(id, op, 0, 0, relation));
             }
             else if (relation.lane == Lane::Parent || relation.lane == Lane::Sibling || relation.lane == Lane::Cousin)

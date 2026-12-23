@@ -8,10 +8,10 @@ imports ``mymyr`` reads from them.
 
 A stored encoder keeps its meaning: read by any later build it has the fingerprint, the relation names and the arrays
 it was stored with. A case holds the bytes of an encoder's pickle, the JSON text of its schema record, the canonical
-text and the pickle of its definition (encoders made from one), its fingerprints, the inputs of an encode call and a digest
-of every array of the batch. ``check`` loads each stored form, encodes the stored inputs with it and prints one line
-per difference (exit status 1 if there is any). ``write`` needs a build whose encoders take ``target_sources=`` and so
-write this form; the inputs come from seeded walks over tasks of tests/data.
+text and the pickle of its definition (encoders made from one), its fingerprints, the inputs of an encode call and a
+digest of every array of the batch. ``check`` loads each stored form, encodes the stored inputs with it and prints one
+line per difference (exit status 1 if there is any). ``write`` needs a build whose encoders take ``target_sources=`` and
+so write this form; the inputs come from seeded walks over tasks of tests/data.
 
 The file is tests/data/encoding-stored-forms/form-1.xz, in the format of encoding_fixtures.py."""
 

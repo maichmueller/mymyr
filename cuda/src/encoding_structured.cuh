@@ -406,7 +406,8 @@ __global__ void custom_count_kernel(const EncodeParams params, const __grid_cons
     extern __shared__ __align__(8) unsigned char shared_bytes[];
     const CustomCall<i32> custom = custom_call<i32>(c, shared_bytes);
     const EncodeParams p = live_params(params);
-    structured_count<Nodes, true>(p, &c.fixed, &custom.call, collection_rows(p, c.fixed), shared_bytes + c.fixed.shared_bytes);
+    structured_count<Nodes, true>(p, &c.fixed, &custom.call, collection_rows(p, c.fixed),
+                                  shared_bytes + c.fixed.shared_bytes);
 }
 
 /// The fill of the structured kernels: the sizes (with the rows a live launch's ring dropped before it), the tails, and
@@ -507,7 +508,8 @@ __device__ __forceinline__ void structured_fill(const EncodeParams& p, const Cus
         }
         fill_levels(p, r, g);
         const u32* custom_counts = counts + c->custom_counts;
-        ed::GraphTotals t = ed::totals_from_counts<true, Nodes>(r.v, r.in, [&](u32 i, const ed::Cell&) { return counts[i]; });
+        ed::GraphTotals t =
+            ed::totals_from_counts<true, Nodes>(r.v, r.in, [&](u32 i, const ed::Cell&) { return counts[i]; });
         const ed::CustomTotals own = ed::custom_totals_from_counts(t, custom->call, r.instance, r.source, custom_counts);
         // the graph's native entities, before its collections' and own targets (the entity row counts all of them)
         t.entities = totals.get(g + 1) - entity - own.entities;
@@ -515,28 +517,29 @@ __device__ __forceinline__ void structured_fill(const EncodeParams& p, const Cus
         // direct calls: a generic lambda around them keeps the frames of both layouts apart (twice the stack)
         using Group = std::conditional_t<(Lanes > 1), LaneGroup<Lanes>, ed::SoloGroup>;
         if (p.relation_major)
-            ed::fill_graph_custom<I, true, true, Nodes>(Group{}, r.v, r.in, custom->call, r.instance, g, r.source, 0, 0,
-                                                 entity, t, out, custom->collections, collection_positions,
-                                                 collection_base, target, rank, counts, custom_counts, history,
-                                                 positions);
+            ed::fill_graph_custom<I, true, true, Nodes>(
+                Group{}, r.v, r.in, custom->call, r.instance, g, r.source, 0, 0, entity, t, out, custom->collections,
+                collection_positions, collection_base, target, rank, counts, custom_counts, history, positions);
         else
-            ed::fill_graph_custom<I, true, false, Nodes>(Group{}, r.v, r.in, custom->call, r.instance, g, r.source, tuple,
-                                                  arg, entity, t, out, custom->collections, collection_positions,
-                                                  collection_base, target, rank, counts, custom_counts, history,
-                                                  ed::ArrayArgPositions<I>{out});
+            ed::fill_graph_custom<I, true, false, Nodes>(
+                Group{}, r.v, r.in, custom->call, r.instance, g, r.source, tuple, arg, entity, t, out,
+                custom->collections, collection_positions, collection_base, target, rank, counts, custom_counts,
+                history, ed::ArrayArgPositions<I>{out});
         return;
     }
     if (Nodes || !p.horizon_mode)
     {
         fill_levels(p, r, g);
-        const ed::GraphTotals t = ed::totals_from_counts<true, Nodes>(r.v, r.in, [&](u32 i, const ed::Cell&) { return counts[i]; });
+        const ed::GraphTotals t =
+            ed::totals_from_counts<true, Nodes>(r.v, r.in, [&](u32 i, const ed::Cell&) { return counts[i]; });
         const u64 history = p.history_at ? totals.get(p.history_at + g) - totals.get(p.history_at) : 0;
         const u64 numeric = p.numeric_at ? totals.get(p.numeric_at + g) - totals.get(p.numeric_at) : 0;
         if (p.relation_major)
-            ed::fill_graph_positioned<I, ScanPositions, true, Nodes>(r.v, r.in, g, entity, t, out, positions,
-                                                             target, rank, counts, history);
+            ed::fill_graph_positioned<I, ScanPositions, true, Nodes>(r.v, r.in, g, entity, t, out, positions, target,
+                                                                     rank, counts, history);
         else
-            ed::fill_graph<I, true, true, Nodes>(r.v, r.in, g, tuple, arg, entity, t, out, target, rank, counts, history, numeric);
+            ed::fill_graph<I, true, true, Nodes>(r.v, r.in, g, tuple, arg, entity, t, out, target, rank, counts,
+                                                 history, numeric);
         if (p.simple)
         {
             if (p.relation_major)

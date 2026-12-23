@@ -1,7 +1,8 @@
 // mymyr_encoding: the relational encoder on states of a seeded random walk, one JSON line:
 //
 //   mymyr_encoding domain.pddl problem.pddl [N = 1024] [seed = 1] [layout = graph|relation] [threads = 1]
-//   [goals = off|on|targets|split|parts] [actions = off|on|targets|virtual] [singles = 256] [subgoals = 0] [history = 0]
+//   [goals = off|on|targets|split|parts] [actions = off|on|targets|virtual] [singles = 256] [subgoals = 0]
+//   [history = 0]
 //   mymyr_encoding --targets domain.pddl problem.pddl [N = 1024] [seed = 1]
 //
 // --targets reports every CPU path on the same walk: core, actions, derived evaluation and supplied words, single

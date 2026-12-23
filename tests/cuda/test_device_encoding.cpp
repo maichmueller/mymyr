@@ -1469,7 +1469,8 @@ TEST(DeviceEncoder, SharedMemoryIncludesTheStaticScanStorage)
 {
     SKIP_WITHOUT_GPU();
     for (const bool goal_nodes : {false, true})
-        for (const auto& [index64, lanes] : {std::pair{false, 1u}, {false, 8u}, {false, 32u}, {true, 1u}, {true, 8u}, {true, 32u}})
+        for (const auto& [index64, lanes] :
+             {std::pair{false, 1u}, {false, 8u}, {false, 32u}, {true, 1u}, {true, 8u}, {true, 32u}})
         {
             const u64 dynamic = cuda::detail::fill_shared_bytes(0, 32, lanes, true);
             const u64 total = cuda::detail::fill_shared_required(0, 32, lanes, true, index64, goal_nodes);
@@ -1477,7 +1478,8 @@ TEST(DeviceEncoder, SharedMemoryIncludesTheStaticScanStorage)
             const u64 extra = total - dynamic;
             const u32 relations = static_cast<u32>((cuda::detail::k_shared_limit - extra) / 8 + 1);
             EXPECT_LE(cuda::detail::fill_shared_bytes(0, relations, lanes, true), cuda::detail::k_shared_limit);
-            EXPECT_GT(cuda::detail::fill_shared_required(0, relations, lanes, true, index64, goal_nodes), cuda::detail::k_shared_limit);
+            EXPECT_GT(cuda::detail::fill_shared_required(0, relations, lanes, true, index64, goal_nodes),
+                      cuda::detail::k_shared_limit);
         }
 }
 
