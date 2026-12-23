@@ -2205,7 +2205,7 @@ MYMYR_HD bool cell_present(const Cell& c, u32 n)
 /// no auxiliary slot, its action entity is its only entity, and the history order relation holds two step entities).
 /// The entity count, the used predicates and the bad-row flags are set by count_graph and finish_totals.
 template<bool Layered, bool Nodes = true>
-MYMYR_HD void accumulate_cell(GraphTotals& t, const InstanceView& v, const RowInput& in, const Cell& c, u32 n)
+MYMYR_HD void accumulate_cell(GraphTotals& t, const InstanceView& v, const Cell& c, u32 n)
 {
     t.tuples += n;
     t.args += static_cast<u64>(n) * c.arity;
@@ -2317,7 +2317,7 @@ MYMYR_HD u32 entity_count(const GraphTotals& t, const InstanceView& v)
 /// Completes the totals once every cell of the graph is accumulated: the entities and the bad-row flags. The lanes of a
 /// group share the words of the checks and all call this together with the same totals.
 template<bool Layered, class Group = SoloGroup>
-MYMYR_HD void finish_totals(GraphTotals& t, const InstanceView& v, const RowInput& in, const Group& grp = {})
+MYMYR_HD_HOT void finish_totals(GraphTotals& t, const InstanceView& v, const RowInput& in, const Group& grp = {})
 {
     t.entities = entity_count<Layered>(t, v);
     if (any_bit_from_group(grp, in.atoms, v.words, v.fluent_slots) ||
@@ -2370,7 +2370,7 @@ MYMYR_HD_HOT GraphTotals count_graph(const InstanceView& v, const RowInput& in, 
         const u32 n = cell_count<Layered>(v, c, in);
         if (cell_counts)
             cell_counts[i] = n;
-        accumulate_cell<Layered, Nodes>(t, v, in, c, n);
+        accumulate_cell<Layered, Nodes>(t, v, c, n);
         if (virtual_nodes && cell_present(c, n))
         {
             const u32 p = v.relation_virtual[c.relation];
@@ -2454,7 +2454,7 @@ MYMYR_HD GraphTotals count_graph_group_into(const Group& grp, const InstanceView
             continue;
         }
         sink(i, c, n);
-        accumulate_cell<Layered, Nodes>(t, v, in, c, n);
+        accumulate_cell<Layered, Nodes>(t, v, c, n);
         if (virtual_nodes && cell_present(c, n))
         {
             const u32 p = v.relation_virtual[c.relation];
@@ -2505,7 +2505,7 @@ MYMYR_HD GraphTotals totals_from_counts(const InstanceView& v, const RowInput& i
         t.history_steps = in.layers->history.masks.layers;
     const CellList list = cell_list<Layered>(v, in);
     for (u32 i = 0; i < list.count; ++i)
-        accumulate_cell<Layered, Nodes>(t, v, in, list.cells[i], count(i, list.cells[i]));
+        accumulate_cell<Layered, Nodes>(t, v, list.cells[i], count(i, list.cells[i]));
     if (Nodes && (t.flags & k_graph_part_targets))
         accumulate_parts<Layered>(t, v, in, list);
     return t;
@@ -2649,8 +2649,8 @@ MYMYR_HD void fill_auxiliary_entity(u32 num_objects, u64 entity_base, const Grap
 /// (totals.flags & k_graph_auxiliary). The goal and action entities that follow are written with their tuples
 /// (fill_cell_at), the virtual entities by fill_virtual_entities.
 template<class I>
-MYMYR_HD void fill_entities(const InstanceView& v, const RowInput& in, bool auxiliary, u64 g, u64 entity_base,
-                            u64 target_base, const GraphOut<I>& out)
+MYMYR_HD_HOT void fill_entities(const InstanceView& v, const RowInput& in, bool auxiliary, u64 g, u64 entity_base,
+                                u64 target_base, const GraphOut<I>& out)
 {
     fill_graph_header<I>(v, in, g, target_base, out);
     fill_objects<I>(0, v.num_objects, entity_base, out);
@@ -3657,7 +3657,7 @@ struct GoalRunWords
 /// fill_goal_run for a run with constant literals to merge. Kept out of line: they are rare.
 template<class I, bool Layered>
 MYMYR_HD_COLD u64 fill_goal_run_merged(const InstanceView& v, const RowInput& in, const GoalRun<I>& run,
-                                        u64 entity_base, u64 auxiliary, const GraphOut<I>& out)
+                                       u64 entity_base, u64 auxiliary, const GraphOut<I>& out)
 {
     const Cell& nodes = *run.nodes;
     GoalRunWriter<I, k_any_arity> write{out, run, nodes.relation, nodes.logical_arity, entity_base, auxiliary};
@@ -3687,7 +3687,7 @@ MYMYR_HD bool run_has_constants(const InstanceView& v, const RowInput& in, const
 
 template<class I, u32 K, bool Layered>
 MYMYR_HD_HOT u64 fill_goal_run_of(const InstanceView& v, const RowInput& in, const GoalRun<I>& run, u64 entity_base,
-                                   u64 auxiliary, const GraphOut<I>& out)
+                                  u64 auxiliary, const GraphOut<I>& out)
 {
     const Cell& nodes = *run.nodes;
     const GoalRunWords<Layered> words(v, nodes, in);
@@ -3704,7 +3704,7 @@ MYMYR_HD_HOT u64 fill_goal_run_of(const InstanceView& v, const RowInput& in, con
 /// entries, and the tuples of its cells. Returns where the targets after those of the run start.
 template<class I, bool Layered>
 MYMYR_HD_COLD u64 fill_goal_run(const InstanceView& v, const RowInput& in, const GoalRun<I>& run, u64 entity_base,
-                                 u64 auxiliary, const GraphOut<I>& out)
+                                u64 auxiliary, const GraphOut<I>& out)
 {
     if (run_has_constants<Layered>(v, in, *run.nodes))
         return fill_goal_run_merged<I, Layered>(v, in, run, entity_base, auxiliary, out);
@@ -3723,8 +3723,8 @@ MYMYR_HD_COLD u64 fill_goal_run(const InstanceView& v, const RowInput& in, const
 /// (and those that hold among them) places each lane's nodes and tuples. Returns what fill_goal_run returns.
 template<class I, bool Layered, class Group>
 MYMYR_HD u64 fill_goal_run_shared(const Group& grp, const InstanceView& v, const RowInput& in, const GoalRun<I>& run,
-                                   const GoalRunWords<Layered>& words, u64 entity_base, u64 auxiliary,
-                                   const GraphOut<I>& out)
+                                  const GoalRunWords<Layered>& words, u64 entity_base, u64 auxiliary,
+                                  const GraphOut<I>& out)
 {
     const Cell& nodes = *run.nodes;
     const u32 lane = grp.lane(), lanes = grp.size(), last = words.all.last_word;
@@ -3762,8 +3762,8 @@ MYMYR_HD u64 fill_goal_run_shared(const Group& grp, const InstanceView& v, const
 /// runs of the graph. Returns what fill_goal_run returns.
 template<class I, bool Layered, class Group>
 MYMYR_HD u64 fill_goal_run_dealt(const Group& grp, const InstanceView& v, const GoalRun<I>& run,
-                                  const GoalRunWords<Layered>& words, u64 entity_base, u64 auxiliary,
-                                  const GraphOut<I>& out, u32& skip)
+                                 const GoalRunWords<Layered>& words, u64 entity_base, u64 auxiliary,
+                                 const GraphOut<I>& out, u32& skip)
 {
     const Cell& nodes = *run.nodes;
     const GoalRunWriter<I, k_any_arity> write{out, run, nodes.relation, nodes.logical_arity, entity_base, auxiliary};
@@ -3961,9 +3961,9 @@ MYMYR_HD u32 fill_cell_at(const InstanceView& v, const Cell& c, const RowInput& 
 /// entities that are written with its tuples. `scratch` must hold v.num_virtual words with predicate virtual nodes and
 /// may be null otherwise.
 template<class I, bool Layered>
-MYMYR_HD FillCursor begin_graph(const InstanceView& v, const RowInput& in, u64 g, u64 entity_base,
-                                const GraphTotals& totals, const GraphOut<I>& out, u64 target_base,
-                                const u32* cell_counts, u32* scratch, u64 history_base = 0, u64 numeric_base = 0)
+MYMYR_HD_HOT FillCursor begin_graph(const InstanceView& v, const RowInput& in, u64 g, u64 entity_base,
+                                    const GraphTotals& totals, const GraphOut<I>& out, u64 target_base,
+                                    const u32* cell_counts, u32* scratch, u64 history_base = 0, u64 numeric_base = 0)
 {
     const bool auxiliary = (totals.flags & k_graph_auxiliary) != 0;
     fill_entities<I>(v, in, auxiliary, g, entity_base, target_base, out);
@@ -4053,7 +4053,7 @@ MYMYR_HD void fill_graph(const InstanceView& v, const RowInput& given, u64 g, u6
         u64 at = runs.args;
         const auto cell_at = [&](u32 i, u32& n, I*& dst)
         {
-            n = cell_counts ? cell_counts[i] : goal_cell_count<Layered>(v, cells[i], goal_words(v, in), in);
+            n = cell_counts ? cell_counts[i] : cell_count<Layered>(v, cells[i], in);
             dst = args_out + at;
             at += static_cast<u64>(n) * cells[i].arity;
             return cells + i;
@@ -4145,8 +4145,10 @@ MYMYR_HD void fill_graph_positioned(const InstanceView& v, const RowInput& in, u
     }
     if constexpr (Nodes)
     {
-        const auto cell_at = [&](u32 i, u32& n, I*& dst)
+        const auto cell_at = [&](u32 i, u32& n, I*& dst) -> const Cell*
         {
+            if (!carries_goal_node(cells[i]))
+                return nullptr;
             const u64 segment = cell_segment(true, g, cells[i].relation, out.graphs, R);
             n = goal_count(i, segment);
             dst = out.relation_args + positions.args(segment, cells[i].relation);
