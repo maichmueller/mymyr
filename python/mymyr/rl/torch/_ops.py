@@ -16,23 +16,28 @@ None over a table of one), ``steps``, ``draws``, the fast path's cache (``counts
 masks ``goal_pos`` / ``goal_neg`` [N, words] int64 (the step's goal test is then the mask test) and ``at_goal`` [N]
 bool, whether each row's state is a goal (reset, refresh and step keep it; a step absorbs those rows without testing
 the states again; required on a device), and, with an instance sampler, ``reset_counts`` [N] int32 (the sampler's
-per-env counters, as uint32 bits).
+per-env counters, as uint32 bits) and ``instance_thresholds`` [I] int32 (its distribution of the instances,
+``InstanceSampler.thresholds``, as uint32 bits).
 
 - ``mymyr::reset(env, states, task_ids, steps, counts, views, goal_pos, goal_neg, count, at_goal, mask,
-  keep_goals, visited=None, visited_count=None, visited_status=None, reset_counts=None, sample=False, first_env=0)``:
-  resets rows (all, or those with mask[i]) in place into their instances (task_ids, set by the caller first, or with
-  ``sample`` drawn by the op from the environment's sampler); every reset row's counter advances.
+  keep_goals, visited=None, visited_count=None, visited_status=None, reset_counts=None, sample=False, first_env=0,
+  instance_thresholds=None)``: resets rows (all, or those with mask[i]) in place into their instances (task_ids, set by
+  the caller first, or with ``sample`` drawn by the op from ``instance_thresholds``, None: the environment's sampler);
+  every reset row's counter advances.
 - ``mymyr::refresh(env, states, task_ids, counts, views, goal_pos, goal_neg, count, at_goal)``: recomputes the cache,
   counts and at_goal flags of states (task ids, goal masks) the caller wrote.
 - ``mymyr::step(env, states, task_ids, steps, draws, counts, views, count, at_goal, goal_pos, goal_neg, action,
   next_task_ids, first_env, final, inputs, action_schema=None, action_binding=None, visited=None, visited_count=None,
-  visited_status=None, revisited=None, reset_counts=None)``: one step of every environment in place (autoresetting
-  rows restart in next_task_ids[i] where given, else, with ``reset_counts``, in their next sampled instances; every
-  autoreset advances its row's counter); returns (reward, terminated, truncated, goal, invalid, schema, binding,
-  final_states). ``inputs``: the buffers of the environment's input providers (``TorchInputs.tensors()``; empty
-  without), which the step updates in place too.
+  visited_status=None, revisited=None, reset_counts=None, instance_thresholds=None)``: one step of every environment in
+  place (autoresetting rows restart in next_task_ids[i] where given, else, with ``reset_counts``, in their next sampled
+  instances; every autoreset advances its row's counter); returns (reward, terminated, truncated, goal, invalid,
+  schema, binding, final_states). ``inputs``: the buffers of the environment's input providers
+  (``TorchInputs.tensors()``; empty without), which the step updates in place too.
 - ``mymyr::refresh_sync`` / ``mymyr::step_sync``: ``refresh`` / ``step`` of environments whose calls synchronize (the
   device's general path), tagged ``cudagraph_unsafe``.
+- ``mymyr::set_instance_weights(env, weights, thresholds)``: the distribution of the weights [I] float32 or float64
+  into ``thresholds`` in place. Weights that are negative, not finite or all zero raise on the CPU; on a device they
+  leave the table as it is and set an error that ``Env.check_errors`` reports.
 - ``mymyr::random_actions(env, draws, count, first_env, max_actions)``: the random policy's next choices [N] int64
   (the counter-based RNG at the draw counters; no step).
 - ``mymyr::expand(table, states, task_ids, k, witness_pruning, canonical_order)``: the padded expansion [N, k] with the same fields as expand_flat.
@@ -106,6 +111,7 @@ __all__ = [
     "refresh_sync",
     "register",
     "reset",
+    "set_instance_weights",
     "step",
     "step_sync",
     "unregister",
@@ -280,7 +286,7 @@ def _stream(t: Tensor | torch.device) -> Optional[int]:
 # (Env._step_ptrs, ...), which runs on torch's current stream: a DLPack import costs about 10 us per torch tensor, a
 # check about 1 us. The *_impl functions also support calls into preallocated environment buffers.
 
-_info: dict[int, tuple] = {}  # handle -> (env, (device, row_words, words, S, V, L))
+_info: dict[int, tuple] = {}  # handle -> (env, (device, row_words, words, S, V, L, I))
 
 
 def _env_info(env: int) -> tuple[Any, tuple]:
@@ -288,7 +294,7 @@ def _env_info(env: int) -> tuple[Any, tuple]:
     info = _info.get(env)
     if info is None or info[0] is not e:
         dev = torch.device("cpu") if e.device is None else torch.device("cuda", e.device)
-        info = (e, (dev, e.row_words, e.words, e.cache_schemas, e.cache_view_words, e.label_width))
+        info = (e, (dev, e.row_words, e.words, e.cache_schemas, e.cache_view_words, e.label_width, e.num_instances))
         _info[env] = info
     return info
 
@@ -316,7 +322,7 @@ def _batch_ptrs(
     goal_neg: Optional[Tensor],
 ) -> list[int]:
     """Pointers of states, task_ids, steps, draws, counts, views, goal_pos, goal_neg."""
-    dev, rw, w, S, V, _ = info
+    dev, rw, w, S, V = info[:5]
     n = states.shape[0]
     return [
         _ptr(states, "states", torch.int64, (n, rw), dev),
@@ -369,6 +375,7 @@ def reset_impl(
     reset_counts: Optional[Tensor] = None,
     sample: bool = False,
     first_env: int = 0,
+    instance_thresholds: Optional[Tensor] = None,
 ) -> None:
     """The body of ``mymyr::reset``."""
     e, info = _env_info(env)
@@ -381,8 +388,11 @@ def reset_impl(
         _ptr(at_goal, "at_goal", torch.bool, (n,), info[0]),
     ]
     vp, H = _visited_ptrs(info, states, visited, visited_count, visited_status)
-    rc = _ptr(reset_counts, "reset_counts", torch.int32, (n,), info[0])
-    e._reset_ptrs(n, p + vp + [rc], keep_goals, _stream(states), H, sample, first_env)
+    p += vp + [
+        _ptr(reset_counts, "reset_counts", torch.int32, (n,), info[0]),
+        _ptr(instance_thresholds, "instance_thresholds", torch.int32, (info[6],), info[0]),
+    ]
+    e._reset_ptrs(n, p, keep_goals, _stream(states), H, sample, first_env)
 
 
 def refresh_impl(
@@ -472,6 +482,7 @@ def step_impl(
     visited_status: Optional[Tensor] = None,
     revisited: Optional[Tensor] = None,
     reset_counts: Optional[Tensor] = None,
+    instance_thresholds: Optional[Tensor] = None,
     out: Optional[tuple[Tensor, ...]] = None,
 ) -> tuple[Tensor, ...]:
     """The body of ``mymyr::step``; ``out``: the 8 outputs' destinations (contiguous, of _step_outputs' shapes and
@@ -513,10 +524,13 @@ def step_impl(
         _ptr(action_binding, "action_binding", torch.int32, (n, stride), dev),
     ]
     vp, H = _visited_ptrs(info, states, visited, visited_count, visited_status)
-    rp = _ptr(revisited, "revisited", torch.bool, (n,), dev)
-    rc = _ptr(reset_counts, "reset_counts", torch.int32, (n,), dev)
+    p += vp + [
+        _ptr(revisited, "revisited", torch.bool, (n,), dev),
+        _ptr(reset_counts, "reset_counts", torch.int32, (n,), dev),
+        _ptr(instance_thresholds, "instance_thresholds", torch.int32, (info[6],), dev),
+    ]
     ip = _input_ptrs(env, inputs, dev) if inputs or env in _input_forms else []
-    e._step_ptrs(n, p + vp + [rp, rc], L, ip, first_env, _stream(states), stride, H)
+    e._step_ptrs(n, p, L, ip, first_env, _stream(states), stride, H)
     return out
 
 
@@ -639,19 +653,41 @@ def reset(
     reset_counts: Optional[Tensor] = None,
     sample: bool = False,
     first_env: int = 0,
+    instance_thresholds: Optional[Tensor] = None,
 ) -> None:
     """``mymyr::reset``: resets the rows (all, or those with ``mask[i]``) in place into their instances ``task_ids``
-    (set by the caller first, or with ``sample`` their next sampled ones, written into ``task_ids``): steps 0, the
-    instance's goal masks unless ``keep_goals``, the cache, ``count`` and ``at_goal``; ``reset_counts[i]`` advances for
-    every reset row. ``env`` is a :func:`register` handle; the tensors are the environment state of the module
-    docstring."""
+    (set by the caller first, or with ``sample`` their next sampled ones of the distribution ``instance_thresholds``,
+    None: the environment's sampler's, written into ``task_ids``): steps 0, the instance's goal masks unless
+    ``keep_goals``, the cache, ``count`` and ``at_goal``; ``reset_counts[i]`` advances for every reset row. ``env`` is a
+    :func:`register` handle; the tensors are the environment state of the module docstring."""
     reset_impl(env, states, task_ids, steps, counts, views, goal_pos, goal_neg, count, at_goal, mask, keep_goals,
-               visited, visited_count, visited_status, reset_counts, sample, first_env)
+               visited, visited_count, visited_status, reset_counts, sample, first_env, instance_thresholds)
 
 
 @reset.register_fake
 def _(env, states, task_ids, steps, counts, views, goal_pos, goal_neg, count, at_goal, mask, keep_goals,
-      visited=None, visited_count=None, visited_status=None, reset_counts=None, sample=False, first_env=0):
+      visited=None, visited_count=None, visited_status=None, reset_counts=None, sample=False, first_env=0,
+      instance_thresholds=None):
+    return None
+
+
+@_op("mymyr::set_instance_weights", mutates_args=("thresholds",))
+def set_instance_weights(env: int, weights: Tensor, thresholds: Tensor) -> None:
+    """``mymyr::set_instance_weights``: the distribution of ``weights`` [I] float32 or float64 into ``thresholds`` [I]
+    int32 (``InstanceSampler.thresholds``, as uint32 bits), the ``instance_thresholds`` of later resets and steps.
+    ``env`` is a :func:`register` handle; both tensors are on its device, where the op waits for nothing and captures
+    into CUDA graphs. Weights that are negative, not finite or all zero leave ``thresholds`` as it is: ValueError on the
+    CPU, an error that ``check_errors`` reports on a device."""
+    e, info = _env_info(env)
+    if weights.dtype not in (torch.float32, torch.float64):
+        raise TypeError(f"mymyr: instance weights must be float32 or float64, not {weights.dtype}")
+    shape = (info[6],)
+    e._set_instance_weights_ptrs(_ptr(weights, "weights", weights.dtype, shape, info[0]), weights.dtype == torch.float64,
+                                 _ptr(thresholds, "thresholds", torch.int32, shape, info[0]), _stream(weights))
+
+
+@set_instance_weights.register_fake
+def _(env, weights, thresholds):
     return None
 
 
@@ -730,18 +766,20 @@ def step(
     visited_status: Optional[Tensor] = None,
     revisited: Optional[Tensor] = None,
     reset_counts: Optional[Tensor] = None,
+    instance_thresholds: Optional[Tensor] = None,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
     """``mymyr::step``: one step of every environment in place, ``action`` [N] int64 (None: the random policy);
     label mode instead takes ``action_schema`` int32 [N] and ``action_binding`` int32 [N, L] with action=None.
-    Autoresetting rows restart in ``next_task_ids[i]`` where given, else, with ``reset_counts`` and the environment's
-    sampler, in their next sampled instances (every autoreset advances its row's counter). ``inputs``: the buffers of
-    the environment's input providers ([] without providers), updated after the step. Returns (reward, terminated,
-    truncated, goal, invalid, schema, binding, final_states); ``final_states`` is [N, row_words], the reached states
-    before the autoreset, with ``final`` and [0, row_words] without."""
+    Autoresetting rows restart in ``next_task_ids[i]`` where given, else, with ``reset_counts``, in their next sampled
+    instances of the distribution ``instance_thresholds`` (None: the environment's sampler's; every autoreset advances
+    its row's counter). ``inputs``: the buffers of the environment's input providers ([] without providers), updated
+    after the step. Returns (reward, terminated, truncated, goal, invalid, schema, binding, final_states);
+    ``final_states`` is [N, row_words], the reached states before the autoreset, with ``final`` and [0, row_words]
+    without."""
     return step_impl(
         env, states, task_ids, steps, draws, counts, views, count, at_goal, goal_pos, goal_neg, action, next_task_ids,
         first_env, final, inputs, action_schema, action_binding, visited, visited_count, visited_status, revisited,
-        reset_counts,
+        reset_counts, instance_thresholds,
     )  # fmt: skip
 
 
@@ -749,7 +787,7 @@ def step(
 def _(
     env, states, task_ids, steps, draws, counts, views, count, at_goal, goal_pos, goal_neg, action, next_task_ids,
     first_env, final, inputs, action_schema=None, action_binding=None, visited=None, visited_count=None,
-    visited_status=None, revisited=None, reset_counts=None,
+    visited_status=None, revisited=None, reset_counts=None, instance_thresholds=None,
 ):  # fmt: skip
     return _step_outputs(lookup(env).label_width, states, final)
 
@@ -786,13 +824,14 @@ def step_sync(
     visited_status: Optional[Tensor] = None,
     revisited: Optional[Tensor] = None,
     reset_counts: Optional[Tensor] = None,
+    instance_thresholds: Optional[Tensor] = None,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
     """``mymyr::step_sync``: :func:`step` for environments whose calls synchronize (the device's general path);
     tagged ``cudagraph_unsafe``."""
     return step_impl(
         env, states, task_ids, steps, draws, counts, views, count, at_goal, goal_pos, goal_neg, action, next_task_ids,
         first_env, final, inputs, action_schema, action_binding, visited, visited_count, visited_status, revisited,
-        reset_counts,
+        reset_counts, instance_thresholds,
     )  # fmt: skip
 
 
@@ -800,7 +839,7 @@ def step_sync(
 def _(
     env, states, task_ids, steps, draws, counts, views, count, at_goal, goal_pos, goal_neg, action, next_task_ids,
     first_env, final, inputs, action_schema=None, action_binding=None, visited=None, visited_count=None,
-    visited_status=None, revisited=None, reset_counts=None,
+    visited_status=None, revisited=None, reset_counts=None, instance_thresholds=None,
 ):  # fmt: skip
     return _step_outputs(lookup(env).label_width, states, final)
 

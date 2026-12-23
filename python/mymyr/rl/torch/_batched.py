@@ -2,13 +2,14 @@
 
 from typing import Any, Callable, Literal, NamedTuple, Optional, Union
 
+import numpy as np
 import torch
 from torch import Tensor
 
 from mymyr import rl
 from mymyr._core import _rl, _rl_torch
-from mymyr._waits import as_tensor, passive_waits, to_device, to_numpy, wait_scope
-from mymyr.rl._sampling import _env_range, _instance_sampler, _num_instances
+from mymyr._waits import as_tensor, first_upload, passive_waits, to_device, to_numpy, wait_scope
+from mymyr.rl._sampling import InstanceSampler, _device_weights, _env_range, _instance_sampler, _num_instances
 
 from . import _ops, rng
 from ._graph import CapturedRollout, Rollout, rollout
@@ -137,9 +138,10 @@ class BatchedEnv:
 
     ``sampler="auto"`` samples instances uniformly unless constructor ``task_ids`` pin the assignment. ``sampler=None``
     keeps instances, ``"uniform"`` always samples, and ``rl.InstanceSampler(I, weights)`` specifies a weighted
-    curriculum. Sampling uses independent per-env reset counters, so partial resets and batch splits agree; the
-    native reset and step draw the instances (the draws of ``InstanceSampler.sample`` with the seed, env id
-    ``first_env + i`` and the env's counter), on the CPU and on a device alike, inside captured steps too.
+    curriculum, which :meth:`set_instance_weights` changes while the environments run. Sampling uses independent per-env
+    reset counters, so partial resets and batch splits agree; the native reset and step draw the instances (the draws of
+    ``InstanceSampler.sample`` with the seed, env id ``first_env + i`` and the env's counter), on the CPU and on a
+    device alike, inside captured steps too.
     ``autoreset=True`` restarts finished environments within the step in sampled instances or explicit
     ``next_task_ids[i]`` (``final=True`` returns the reached states); TorchRL's convention is ``autoreset=False`` plus
     ``reset(mask)``. ``step(action=None)`` is the random policy: a uniform successor from the counter-based RNG (seed,
@@ -244,13 +246,13 @@ class BatchedEnv:
         self.actions = actions
         index = _device_index(self.device)
         self.device = torch.device("cpu") if index is None else torch.device("cuda", index)  # as tensors report it
-        self.sampler = _instance_sampler(sampler, _num_instances(table), default_uniform=task_ids is None)
+        given = _instance_sampler(sampler, _num_instances(table), default_uniform=task_ids is None)
         self.core = _rl_torch.Env(
             table, device=index, ctx=ctx, seed=seed, max_steps=max_steps, step_reward=step_reward,
             goal_reward=goal_reward, dead_end=dead_end, dead_end_reward=dead_end_reward,
             dead_end_terminal=dead_end_terminal, autoreset=autoreset, canonical_order=canonical_order,
             witness_pruning=witness_pruning, path=path,
-            threads=threads, actions=actions, sampler=self.sampler,
+            threads=threads, actions=actions, sampler=given,
         )  # fmt: skip
         self.handle = _ops.register(self.core)
         self.multi = self.core.num_instances > 1
@@ -260,6 +262,14 @@ class BatchedEnv:
         self.task_ids = torch.zeros(n, dtype=torch.int32, device=d)
         # the sampler's per-env counters (uint32 bits): every reset and autoreset of an env advances its own
         self.reset_counts = torch.zeros(n, dtype=torch.int32, device=d)
+        # the distribution of the instances (uint32 bits), which set_instance_weights writes; over one instance the
+        # table only takes the check of its weight
+        self._sampler, self._thresholds = None, None
+        if given is not None:
+            self._thresholds = first_upload(given.thresholds.astype(np.int32), d)
+            self._sampler = InstanceSampler._of(self._thresholds)
+        elif not self.multi:
+            self._thresholds = torch.full((1,), -1, dtype=torch.int32, device=d)
         H = self.visited_capacity
         self.visited = torch.zeros((n, H), dtype=torch.int64, device=d) if H else None
         self.visited_count = torch.zeros(n, dtype=torch.int32, device=d) if H else None
@@ -307,6 +317,13 @@ class BatchedEnv:
     def table(self) -> Any:
         """The Task, TaskTable or TaskSuite of the instances."""
         return self.core.table
+
+    @property
+    def sampler(self) -> Optional[InstanceSampler]:
+        """The distribution of the instances that resets and autoresets draw (None: no sampling, or one instance).
+        Read-only: :meth:`set_instance_weights` changes it. Its ``thresholds`` is the live int32 tensor [num_instances]
+        on ``device`` (the bits of the uint32 values), which the steps read."""
+        return self._sampler
 
     @property
     def num_instances(self) -> int:
@@ -464,6 +481,8 @@ class BatchedEnv:
     def _tensors(self) -> list[Tensor]:
         t = [self.states, self.task_ids, self.steps, self.draws, self.counts, self.views, self.count, self.at_goal,
              self.reset_counts]
+        if self._thresholds is not None:
+            t.append(self._thresholds)
         return t + ([self.goal_pos, self.goal_neg] if self.goals else []) + (
             [self.visited, self.visited_count, self.visited_status] if self.visited_capacity else []
         )
@@ -474,7 +493,11 @@ class BatchedEnv:
 
     def _counters(self) -> Optional[Tensor]:
         """The reset counters the native reset and step advance (None without a sampler: nothing to count)."""
-        return None if self.sampler is None else self.reset_counts
+        return None if self._sampler is None else self.reset_counts
+
+    def _distribution(self) -> Optional[Tensor]:
+        """The table that the native reset and step draw instances from (None without a sampler)."""
+        return None if self._sampler is None else self._thresholds
 
     def reset(
         self,
@@ -491,7 +514,7 @@ class BatchedEnv:
         if mask is not None:
             mask = self._mask("BatchedEnv.reset", mask)
         ids = self.task_ids
-        sample = task_ids is None and self.sampler is not None  # the op draws the reset rows' instances into task_ids
+        sample = task_ids is None and self._sampler is not None  # the op draws the reset rows' instances into task_ids
         if task_ids is not None:
             new = _task_ids(self.core, "BatchedEnv.reset", task_ids, mask, self.num_envs, self.device, "reset")
             ids = _where(mask, new, ids)
@@ -508,7 +531,7 @@ class BatchedEnv:
         args = (
             self.handle, self.states, ids if self.multi else None, self.steps, self.counts, self.views, pos, neg,
             self.count, self.at_goal, mask, keep, self.visited, self.visited_count, self.visited_status,
-            self._counters(), sample, self.first_env,
+            self._counters(), sample, self.first_env, self._distribution(),
         )  # fmt: skip
         _ops.reset(*args)
         if ids is not self.task_ids:
@@ -607,7 +630,7 @@ class BatchedEnv:
             self.handle, self.states, self._ids(), self.steps, self.draws, self.counts, self.views, self.count,
             self.at_goal, self.goal_pos, self.goal_neg, action, next_task_ids, self.first_env, final,
             [] if self._inputs is None else self._inputs.tensors(), schema, binding,
-            self.visited, self.visited_count, self.visited_status, revisited, self._counters(),
+            self.visited, self.visited_count, self.visited_status, revisited, self._counters(), self._distribution(),
         )  # fmt: skip
 
     def _step_into(
@@ -664,6 +687,21 @@ class BatchedEnv:
         self.seed.fill_(rng._signed(int(seed)))
         self.draws.zero_()
         self.reset_counts.zero_()
+
+    def set_instance_weights(self, weights: Any) -> None:
+        """New weights [num_instances] for the instances that later resets and autoresets draw: finite, not negative,
+        not all zero (float32 or float64; other real dtypes are converted to float64). Equal weights sample uniformly.
+
+        On a device in stream order on torch's current stream: steps enqueued before draw with the old weights, steps
+        and graph replays after with the new ones. Nothing waits with weights on the device, also inside a captured
+        graph (a policy of :meth:`capture` may call it). The running episodes, the seed and the reset counters stay.
+        Invalid weights leave the distribution as it is: ValueError on the CPU, an error that :meth:`check_errors`
+        reports on a device. ValueError for environments with ``sampler=None``; over one instance the weight is only
+        checked."""
+        if self._thresholds is None:
+            raise ValueError("mymyr: set_instance_weights needs environments that sample their instances (a sampler)")
+        weights = _device_weights("BatchedEnv.set_instance_weights", weights, self._thresholds.shape[0], self.device)
+        _ops.set_instance_weights(self.handle, weights, self._thresholds)
 
     def rollout(
         self,
@@ -724,8 +762,8 @@ class BatchedEnv:
     def check_errors(self) -> None:
         """Waits for the device work and raises if a fast-path step met states written without :meth:`refresh`, or
         met task ids outside the table (device ``task_ids`` / ``next_task_ids``; host values are checked when given;
-        the general path's step and refresh raise such ids themselves), or goal masks outside the instance's fluent
-        slots. A no-op on the CPU."""
+        the general path's step and refresh raise such ids themselves), goal masks outside the instance's fluent slots,
+        or invalid weights (:meth:`set_instance_weights`). A no-op on the CPU."""
         self.core.check_errors()
 
     def close(self) -> None:

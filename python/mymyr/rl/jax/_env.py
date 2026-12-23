@@ -10,7 +10,8 @@ from mymyr._core import _rl, _rl_jax
 from mymyr._waits import host_wait
 from mymyr.rl._actions import ActionRows
 from mymyr.rl._ops import host_array
-from mymyr.rl._sampling import _env_range, _instance_sampler, _num_instances
+from mymyr.rl._sampling import (InstanceSampler, _env_range, _host_weights, _instance_sampler, _num_instances,
+                                _real_jax, _sample)
 
 from . import _ffi
 from ._expand import FlatExpansion, PaddedExpansion, expand, expand_flat
@@ -195,6 +196,8 @@ class Env:
         state, obs, reward, terminated, truncated, info = env.step(key, state)            # the random policy
         state, obs, reward, terminated, truncated, info = env.step(key, state, action)    # int32 [N] successor slots
         state, obs, *_ = env.step(key, state, action, next_task_ids=ids)                  # curriculum at autoreset
+        table = env.instance_thresholds(weights)                                          # or by instance weights
+        state, obs, *_ = env.step(key, state, action, instance_thresholds=table)
 
     ``reset`` / ``step`` / ``refresh`` / ``reset_where`` / ``expand`` are pure functions of their arguments (the
     environment's native side is configuration only), so they run under ``jax.jit``, ``jax.vmap`` and ``lax.scan``.
@@ -211,7 +214,9 @@ class Env:
     ``"uniform"``: uniform, an ``rl.InstanceSampler``: weighted, None: no sampling) draws the instances of resets
     without task ids and of autoresets: the draw of the state's ``sampling_seeds``, ``env_ids`` and ``reset_counts``
     (``InstanceSampler.sample``, the draws of a torch BatchedEnv and a CpuEnvPool with that seed), inside the native
-    step; every reset and autoreset advances the environment's counter.
+    step; every reset and autoreset advances the environment's counter. Weights that change while the environments run
+    are an argument, since the environment holds no state: :meth:`instance_thresholds` makes their table and reset,
+    reset_where and step draw from it (``instance_thresholds=``) instead of from ``sampler``.
     With ``goals=True`` each environment carries goal masks (the goal test is then the mask test; reset sets its
     instance's goal unless goals are given).
 
@@ -296,7 +301,7 @@ class Env:
         obs_inputs: Any = None,
     ) -> None:
         numeric = _numeric(table)
-        self.sampler = _instance_sampler(sampler, _num_instances(table))
+        self._sampler = _instance_sampler(sampler, _num_instances(table))
         self.device: jax.Device = _jax_device(device, numeric)
         on_gpu = self.device.platform in ("gpu", "cuda")
         index = getattr(self.device, "local_hardware_id", None)
@@ -317,7 +322,7 @@ class Env:
             witness_pruning=witness_pruning,
             path=path,
             track_visited=track_visited,
-            sampler=self.sampler,
+            sampler=self._sampler,
         )
         _ffi.register()
         self.table = table
@@ -357,6 +362,12 @@ class Env:
         self._external_keys = external_keys(obs_inputs, self.observation_encoders)
         # a recorder of actions needs the step's bindings
         self._labels = labels or needs_labels(attachments)
+
+    @property
+    def sampler(self) -> Optional[InstanceSampler]:
+        """The distribution of the instances that resets and autoresets draw where they are given no table
+        (``instance_thresholds=``); None: no sampling."""
+        return self._sampler
 
     @property
     def input_attachments(self) -> tuple:
@@ -566,6 +577,55 @@ class Env:
         return (SuiteObservation(tuple(batches), domain, index.astype(jnp.int32)),
                 tuple(actions) if self.obs_actions else None)
 
+    # ---------------------------------------------------------------------------------------------- instance sampling
+
+    def instance_thresholds(self, weights: Any, previous: Optional[Any] = None) -> Any:
+        """The table of ``weights`` [num_instances] for ``instance_thresholds=`` of :meth:`reset`, :meth:`reset_where`
+        and :meth:`step`: uint32 [num_instances], the ``thresholds`` of ``InstanceSampler(num_instances, weights)``.
+
+        Works under ``jax.jit``, ``vmap`` and ``lax.scan``; on a CUDA device it waits for nothing. ``weights``: float32
+        or float64; other real dtypes of JAX arrays are converted to the widest float that JAX has (float32 unless
+        ``jax_enable_x64`` is on), those of host arrays to float64. Weights that are negative, not finite or all zero
+        raise on the host (ValueError for host arrays, the error of the call for JAX arrays); on a CUDA device they give
+        ``previous`` (None: the table of ``sampler``, or equal weights without one) and set an error that
+        :meth:`check_errors` reports."""
+        self._reads("Env.instance_thresholds", weights, previous)
+        if previous is not None:
+            previous = self._table_of(previous, "previous")
+        with self._dev():
+            if not isinstance(weights, jax.Array):
+                values = _host_weights(None, weights, self.num_instances)
+                return self._placed(_rl._instance_thresholds(self.num_instances, values))
+            weights = self._placed(_real_jax(weights, self.num_instances))
+            if previous is None:
+                sampler = InstanceSampler(self.num_instances) if self._sampler is None else self._sampler
+                previous = sampler.thresholds
+            return _ffi.instance_thresholds(self.handle, weights, self._placed(previous))
+
+    def _placed(self, x: Any) -> Any:
+        """``x`` as an array on the environment's device (a traced array as it is)."""
+        return x if isinstance(x, jax.core.Tracer) else jax.device_put(x, self.device)
+
+    def _table_of(self, table: Any, name: str) -> Any:
+        """A table of instance thresholds, checked."""
+        if not isinstance(table, jax.Array):
+            table = host_array(table, name)
+        if table.dtype != jnp.uint32 or table.shape != (self.num_instances,):
+            raise ValueError(f"mymyr: {name} must be uint32 [{self.num_instances}] (Env.instance_thresholds, "
+                             f"InstanceSampler.thresholds), not {table.dtype} {list(table.shape)}")
+        return table
+
+    @staticmethod
+    def _one_of(thresholds: Optional[Any], given: Any, name: str) -> None:
+        if thresholds is not None and given is not None:
+            raise ValueError(f"mymyr: give either {name} or instance_thresholds, not both")
+
+    def _drawn(self, thresholds: Optional[Any], seeds: Any, env_ids: Any, reset_counts: Any) -> Optional[Any]:
+        """The instances of resets: drawn from ``thresholds``, else by the sampler (None without one)."""
+        if thresholds is not None:
+            return _sample(jnp.asarray(self._table_of(thresholds, "instance_thresholds")), seeds, env_ids, reset_counts)
+        return None if self._sampler is None else self._sampler.sample(seeds, env_ids, reset_counts)
+
     # ---------------------------------------------------------------------------------------------- env functions
 
     def reset(
@@ -577,22 +637,26 @@ class Env:
         goal_pos: Optional[Any] = None,
         goal_neg: Optional[Any] = None,
         inputs: Optional[Any] = None,
+        instance_thresholds: Optional[Any] = None,
     ) -> tuple[EnvState, Observation]:
         """Environments at initial states, with env ids ``first_env + i`` and zero action draw counters. ``task_ids``:
         int32 [N] explicit instances, or an int N (sample N instances with ``key``; None means seed 0). ``sampler=None``
-        disables sampling and an int N then starts instance 0. ``goal_pos`` / ``goal_neg`` [N, 2 words] (goals=True)
+        disables sampling and an int N then starts instance 0. ``instance_thresholds``: the table that an int N samples
+        from instead of ``sampler`` (:meth:`instance_thresholds`). ``goal_pos`` / ``goal_neg`` [N, 2 words] (goals=True)
         set the goals (default: the instances'). The key and counters are retained in the functional state. The
         input providers start every environment (``previous`` = its state, empty rings); ``inputs`` gives the arrays of
         external inputs for the observation."""
-        self._reads("Env.reset", key, task_ids, goal_pos, goal_neg)
-        if isinstance(task_ids, (int, np.integer)):
+        self._reads("Env.reset", key, task_ids, goal_pos, goal_neg, instance_thresholds)
+        sampled = isinstance(task_ids, (int, np.integer))
+        self._one_of(instance_thresholds, None if sampled else task_ids, "task_ids")
+        if sampled:
             n, first_env = _env_range(task_ids, first_env)
             with self._dev():
                 env_ids = jnp.arange(first_env, first_env + n, dtype=jnp.uint32)
                 seed = jnp.broadcast_to(key_seed(0 if key is None else key), (n, 2))
-                ids = jnp.zeros((n,), jnp.int32) if self.sampler is None else self.sampler.sample(
-                    seed, env_ids, jnp.zeros(n, jnp.uint32)
-                )
+                ids = self._drawn(instance_thresholds, seed, env_ids, jnp.zeros(n, jnp.uint32))
+                if ids is None:
+                    ids = jnp.zeros((n,), jnp.int32)
         else:
             with self._dev():
                 ids = self._ids(task_ids)
@@ -646,20 +710,24 @@ class Env:
         goal_pos: Optional[Any] = None,
         goal_neg: Optional[Any] = None,
         inputs: Optional[Any] = None,
+        instance_thresholds: Optional[Any] = None,
     ) -> tuple[EnvState, Observation]:
         """Resets the environments with ``mask[i]`` (bool [N]) to sampled instances (steps 0; action draw counters
-        and env ids kept). ``task_ids`` [N] overrides sampling; sampler=None keeps the instances. ``key`` reseeds only
-        reset rows, restarting their sampling counters. Otherwise the retained sampling keys are used, independent
-        of action keys. ``goal_pos`` / ``goal_neg`` [N, 2 words] set their goals (default: their instances'). The input
-        providers of the reset rows start over; ``inputs`` gives the arrays of external inputs."""
-        self._reads("Env.reset_where", state, mask, task_ids, key, goal_pos, goal_neg)
+        and env ids kept). ``task_ids`` [N] overrides sampling; sampler=None keeps the instances.
+        ``instance_thresholds``: the table to sample from instead of ``sampler`` (:meth:`instance_thresholds`). ``key``
+        reseeds only reset rows, restarting their sampling counters. Otherwise the retained sampling keys are used,
+        independent of action keys. ``goal_pos`` / ``goal_neg`` [N, 2 words] set their goals (default: their
+        instances'). The input providers of the reset rows start over; ``inputs`` gives the arrays of external
+        inputs."""
+        self._reads("Env.reset_where", state, mask, task_ids, key, goal_pos, goal_neg, instance_thresholds)
+        self._one_of(instance_thresholds, task_ids, "task_ids")
         with self._dev():
             m = jnp.asarray(mask, jnp.bool_)
             sampling_seeds = (state.sampling_seeds if key is None
                               else jnp.broadcast_to(key_seed(key), state.sampling_seeds.shape))
             reset_counts = state.reset_counts if key is None else jnp.where(m, jnp.uint32(0), state.reset_counts)
-            if task_ids is None and self.sampler is not None:
-                task_ids = self.sampler.sample(sampling_seeds, state.env_ids, reset_counts)
+            if task_ids is None:
+                task_ids = self._drawn(instance_thresholds, sampling_seeds, state.env_ids, reset_counts)
             ids = (state.task_ids if task_ids is None
                    else jnp.where(m, self._checked(task_ids, "task_ids", mask), state.task_ids))
             keep = goal_pos is not None or goal_neg is not None
@@ -720,12 +788,14 @@ class Env:
 
     def step(
         self, key: Any, state: EnvState, action: Optional[Any] = None, *, next_task_ids: Optional[Any] = None,
-        inputs: Optional[Any] = None, final: bool = True,
+        instance_thresholds: Optional[Any] = None, inputs: Optional[Any] = None, final: bool = True,
     ) -> tuple[EnvState, Observation, Any, Any, Any, dict[str, Any]]:
         """One step of every environment: ``(state, obs, reward, terminated, truncated, info)``.
 
         ``action``: int32 [N] indices into the canonical successor order (None: the random policy of ``key``).
         ``next_task_ids``: int32 [N], overrides sampled autoreset instances (None: sample, or keep with sampler=None).
+        ``instance_thresholds``: the table (:meth:`instance_thresholds`) that autoresets sample from instead of
+        ``sampler``; not together with ``next_task_ids``.
         ``final``: whether ``info`` holds the reached states before the autoreset (a Python bool, static under jit).
         ``info``: ``final_states`` (the reached states before the autoreset; with final=True), ``goal`` (the
         reached state is a goal), ``invalid`` (the action was outside [0, count)), ``schema`` [N] and ``binding``
@@ -740,16 +810,20 @@ class Env:
         observation after an autoreset has empty rings and previous = its state. The step's own FFI call updates them
         (its pre-step columns are the states staged by the step, reset or refresh before). ``inputs`` gives the arrays
         of external inputs for both observations."""
-        self._reads("Env.step", key, state, action, next_task_ids)
+        self._reads("Env.step", key, state, action, next_task_ids, instance_thresholds)
+        self._one_of(instance_thresholds, next_task_ids, "next_task_ids")
         n = state.states.shape[:-1]
         final = bool(final)
         final_views = final and self.native.autoreset  # the providers' arrays of the final observations
         with self._dev():
             seed = jnp.broadcast_to(key_seed(key), (*n, 2))
             act = jnp.zeros((0,), jnp.int32) if action is None else _actions(action)
-            nxt = (
-                jnp.zeros((0,), jnp.int32) if next_task_ids is None else self._checked(next_task_ids, "next_task_ids")
-            )
+            if next_task_ids is not None:
+                nxt = self._checked(next_task_ids, "next_task_ids")
+            elif instance_thresholds is not None:  # the draws that the native step makes from the sampler's table
+                nxt = self._drawn(instance_thresholds, state.sampling_seeds, state.env_ids, state.reset_counts)
+            else:
+                nxt = jnp.zeros((0,), jnp.int32)
             outs = _ffi.env_step(
                 self.handle,
                 state.states,
@@ -878,7 +952,8 @@ class Env:
 
     def check_errors(self) -> None:
         """Waits for this environment's device work and raises if a fast-path step met a stale cache (states written
-        without :meth:`refresh`), task ids outside the table or goal masks outside their instance's fluent slots."""
+        without :meth:`refresh`), task ids outside the table, goal masks outside their instance's fluent slots or
+        instance weights that are negative, not finite or all zero."""
         self.native.check_errors()
 
 

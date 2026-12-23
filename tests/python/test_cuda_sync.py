@@ -501,6 +501,12 @@ WAITING = {
     "Env.reset_where / a JAX mask for the CPU": (
         cpu_jax_env, lambda c, e: e[0].reset_where(e[1], default_jax(c.ids) == 0)),
     "Env.step / JAX actions for the CPU": (cpu_jax_env, lambda c, e: e[0].step(0, e[1], default_jax(c.ids))),
+    "BatchedEnv.set_instance_weights / CUDA weights for the CPU": (
+        cpu_env, lambda c, env: env.set_instance_weights(c.ids[:1] + 1)),
+    "CpuEnvPool.set_instance_weights": (lambda c: rl.CpuEnvPool(c.table, 2),
+                                        lambda c, pool: pool.set_instance_weights(c.ids[:1] + 1)),
+    "Env.instance_thresholds / JAX weights for the CPU": (
+        cpu_jax_env, lambda c, e: e[0].instance_thresholds(default_jax(c.ids[:1] + 1))),
     "Env.random_actions / a JAX key for the CPU": (
         cpu_jax_env, lambda c, e: e[0].random_actions(__import__("jax").random.key(0), e[1])),
     "Env.expand / JAX ids for the CPU": (cpu_jax_env, lambda c, e: e[0].expand(e[1].states, 8, default_jax(c.ids))),
@@ -515,6 +521,7 @@ WAITING = {
     "BatchedEnv.reset / goals": (env_with_goals, lambda c, e: e[0].reset(goal_pos=e[1], goal_neg=e[2])),
     "BatchedEnv.step / actions": (env_of, lambda c, env: env.step(np.zeros(4, np.int64))),
     "BatchedEnv.step / next_task_ids": (env_of, lambda c, env: env.step(next_task_ids=[0] * 4)),
+    "BatchedEnv.set_instance_weights": (env_of, lambda c, env: env.set_instance_weights([1.0])),
     "BatchedEnv.clear_visited": (lambda c: env_of(c, track_visited=True, max_steps=4),
                                  lambda c, env: env.clear_visited(c.rows.cpu()[:, 0] == 0)),
     "BatchedEnv.capture": (env_of, lambda c, env: env.capture(2)),
@@ -879,6 +886,7 @@ def test_the_fast_path_does_not_wait(case):
         env = BatchedEnv(table, 8, device=case.device, seed=3, max_steps=4, track_visited=True, observation=encoders,
                          obs_capacities=CAPS)
         mask = torch.arange(8, device=case.device) % 2 == 0
+        weights = torch.ones(env.num_instances, device=case.device)
         env.step()  # the first calls allocate the scratch of the stream
         with no_host_waits():
             for _ in range(6):
@@ -886,6 +894,7 @@ def test_the_fast_path_does_not_wait(case):
                 env.reset(mask)
                 env.refresh()
                 env.clear_visited(mask)
+                env.set_instance_weights(weights)
                 env.is_goal()
                 env.encode_observation()
         env.check_errors()

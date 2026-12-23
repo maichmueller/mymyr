@@ -215,6 +215,7 @@ struct DeviceEnv::Impl
     // the RNG key and the control words (k_ctl_words u32, zeroed at construction; check_errors() clears them)
     DeviceBuffer seed, ctl;
     DeviceBuffer thresholds;  // [I] rl::EnvConfig::instance_thresholds (empty without)
+    DeviceBuffer weight_scratch;  // envk::launch_instance_thresholds' (its size depends on I only)
     // scratch (grow())
     DeviceBuffer pick_schema, pick_rank, pick_row, status, goal_flag, order_temp, part_ids, restarts;
     std::vector<u64> goal_rows;
@@ -247,7 +248,7 @@ struct DeviceEnv::Impl
                                      &iota,        &starts,      &seed,        &ctl,        &pick_schema, &pick_rank,
                                      &pick_row,    &status,      &goal_flag,   &order_temp, &part_ids,  &f_succ,
                                      &f_schema,    &f_binding,   &f_goal,      &f_offsets,  &f_offsets2,
-                                     &label_views, &init_hash,   &inst_numeric, &restarts, &thresholds,
+                                     &label_views, &init_hash,   &inst_numeric, &restarts, &thresholds, &weight_scratch,
                                      &closure_of.records, &closure_of.reads, &ax_der, &ax_views};
         for (Part& P : parts)
             for (DeviceBuffer* b : {&P.region, &P.rank, &P.rank_table, &P.sets, &P.fc_of})
@@ -296,7 +297,8 @@ struct DeviceEnv::Impl
 
     [[nodiscard]] u32* dctl() const { return static_cast<u32*>(ctl.data()); }
 
-    /// Waits for the stream and raises pending argument errors (task ids or goal masks), clearing the flags.
+    /// Waits for the stream and raises pending argument errors (task ids, goal masks or instance weights), clearing the
+    /// flags.
     /// Unless `arguments_only`, also reports stale caches and over-wide successors (std::logic_error).
     void raise_errors(bool arguments_only)
     {
@@ -306,7 +308,7 @@ struct DeviceEnv::Impl
         wait.copy(h, d, k_ctl_words * sizeof(u32), cudaMemcpyDeviceToHost, s);
         wait.stream(s);
         const u32 err = h[k_err], wide = h[k_words_needed];
-        if (arguments_only ? !(err & (4u | 16u)) : !(err || wide))
+        if (arguments_only ? !(err & (4u | 16u | 32u)) : !(err || wide))
             return;
         check(cudaMemsetAsync(d + k_err, 0, 2 * sizeof(u32), s), "cudaMemsetAsync");
         if (err & 4u)
@@ -315,6 +317,9 @@ struct DeviceEnv::Impl
         if (err & 16u)
             throw std::invalid_argument("mymyr: device env: goal masks set fluent slots their instance does not have; "
                                         "supply goals for the written instance");
+        if (err & 32u)
+            throw std::invalid_argument("mymyr: device env: instance weights that are negative, not finite or all zero "
+                                        "(the distribution before stays)");
         if (err)
             throw std::logic_error("mymyr: device env: a step found a state whose cached counts do not belong to it "
                                    "(states written without refresh())");
@@ -1091,6 +1096,7 @@ DeviceEnv::DeviceEnv(ContextPtr ctx, rl::TaskSuitePtr suite, const rl::EnvConfig
     I.seed = upload(I.ctx, std::vector<u64>{I.cfg.seed}, I.home);
     if (!I.cfg.instance_thresholds.empty())
         I.thresholds = upload(I.ctx, I.cfg.instance_thresholds, I.home);
+    I.weight_scratch = DeviceBuffer(I.ctx, envk::instance_thresholds_scratch(I.I), I.home);
     I.ctl = DeviceBuffer(I.ctx, k_ctl_words * sizeof(u32), I.home);
     check(cudaMemsetAsync(I.ctl.data(), 0, k_ctl_words * sizeof(u32), I.home), "cudaMemsetAsync");
     // the initial rows, their successor counts (the host engine's: both paths agree with it) and the goal masks, at the
@@ -1217,6 +1223,22 @@ void DeviceEnv::set_seed(u64 seed)
     DeviceGuard g(I.ctx->device());
     I.cfg.seed = seed;
     check(envk::launch_store(static_cast<u64*>(I.seed.data()), seed, I.s), "launch_store (seed)");
+}
+
+void DeviceEnv::set_instance_weights(const void* weights, bool f64, u32* thresholds)
+{
+    Impl& I = *m;
+    if (!weights)
+        throw std::invalid_argument("mymyr: env: the instance weights are missing");
+    if (!thresholds)
+        thresholds = static_cast<u32*>(I.thresholds.data());
+    if (!thresholds)
+        throw std::invalid_argument("mymyr: env: instance weights need a distribution of the instances to replace");
+    DeviceGuard g(I.ctx->device());
+    I.begin_call();
+    check(envk::launch_instance_thresholds(weights, f64, I.I, thresholds, I.weight_scratch.data(),
+                                           I.weight_scratch.size(), I.dctl() + k_err, I.s),
+          "launch_instance_thresholds");
 }
 
 std::string DeviceEnv::capture_unsupported() const

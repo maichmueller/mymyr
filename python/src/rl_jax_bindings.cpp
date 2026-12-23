@@ -32,6 +32,10 @@
 //                      Input providers (mymyr.rl.jax's InputState; attr capacities: the recorders'): their arrays
 //                      follow next_task_ids and alias results after revisited, then final_previous and per recorder
 //                      final_count, final_head; rl::apply_inputs (CPU) or one kernel after the step (CUDA) updates them
+//   mymyr_instance_thresholds (weights float32 or float64 [I], previous uint32 [I]) -> thresholds [I]: the sampling
+//                      table (rl/sampling.hpp) of weights over the table's instances. previous is the operand of the
+//                      result's buffer: weights that are not valid leave it on CUDA (check_errors tells) and fail the
+//                      call on the CPU
 //   mymyr_expand       (states, task_ids) -> succ [N, K, 2 RW], schema, binding [N, K, L], goal, mask [N, K], count [N]
 //                      (+ derived [N, K, 2 D], D = the table's derived words, as an optional seventh result)
 //   mymyr_expand_flat  (states, task_ids, live) -> succ [M, 2 RW], parent, schema, binding [M, L], goal [M], offsets
@@ -545,6 +549,7 @@ const char* dtype_name(ffi::DataType t)
         case ffi::DataType::S32: return "int32";
         case ffi::DataType::U32: return "uint32";
         case ffi::DataType::F32: return "float32";
+        case ffi::DataType::F64: return "float64";
         case ffi::DataType::S64: return "int64";
         case ffi::DataType::U64: return "uint64";
         default: return "another dtype";
@@ -601,6 +606,13 @@ void expect_rows(const View& v, u64 rows, const char* name)
 {
     if (v.rows != rows)
         fail(std::string("'") + name + "' has " + std::to_string(v.rows) + " rows; the states have " + std::to_string(rows));
+}
+
+void expect_groups(const View& v, u64 groups, const char* name)
+{
+    if (v.rows != groups)
+        fail(std::string("'") + name + "' has " + std::to_string(v.rows) + " groups; the weights have " +
+             std::to_string(groups));
 }
 
 EntryPtr entry(i64 handle)
@@ -1310,6 +1322,44 @@ rl::PaddedExpansion make_padded(const Entry& e, const PaddedBufs& p)
     return out;
 }
 
+/// The arrays of mymyr_instance_thresholds: per group (the leading dimensions of a vmap) the weights [I] and the table
+/// [I], which previous [I] is the operand of (XLA gives both one buffer).
+struct ThresholdBufs
+{
+    View weights, thresholds;
+    bool f64 = false;
+    u32 instances = 0;
+    [[nodiscard]] const void* weights_of(u64 group) const noexcept
+    {
+        return static_cast<const char*>(weights.data) + group * instances * (f64 ? 8 : 4);
+    }
+    [[nodiscard]] u32* thresholds_of(u64 group) const noexcept { return thresholds.as<u32>() + group * instances; }
+};
+
+ThresholdBufs threshold_bufs(const Entry& e, ffi::AnyBuffer weights, ffi::AnyBuffer previous,
+                             ffi::Result<ffi::AnyBuffer> thresholds)
+{
+    ThresholdBufs t;
+    t.instances = e.suite->size();
+    t.f64 = weights.element_type() == ffi::DataType::F64;
+    t.weights = view(weights, "weights", t.f64 ? ffi::DataType::F64 : ffi::DataType::F32, false, t.instances);
+    t.thresholds = view(*thresholds, "thresholds", ffi::DataType::U32, false, t.instances);
+    expect_groups(view(previous, "previous", ffi::DataType::U32, false, t.instances), t.weights.rows, "previous");
+    expect_groups(t.thresholds, t.weights.rows, "thresholds");
+    return t;
+}
+
+ffi::Error instance_thresholds_cpu(i64 handle, ffi::AnyBuffer weights, ffi::AnyBuffer previous,
+                                   ffi::Result<ffi::AnyBuffer> thresholds)
+{
+    return guarded([&] {
+        const EntryPtr e = entry(handle);
+        const ThresholdBufs t = threshold_bufs(*e, weights, previous, thresholds);
+        for (u64 g = 0; g < t.weights.rows; ++g)
+            rl::instance_thresholds(t.weights_of(g), t.f64, t.instances, t.thresholds_of(g));
+    });
+}
+
 ffi::Error expand_cpu(i64 handle, bool hashes, bool noops, bool drop, ffi::AnyBuffer states, ffi::AnyBuffer task_ids, ffi::Result<ffi::AnyBuffer> succ,
                       ffi::Result<ffi::AnyBuffer> schema, ffi::Result<ffi::AnyBuffer> binding,
                       ffi::Result<ffi::AnyBuffer> goal, ffi::Result<ffi::AnyBuffer> mask,
@@ -1557,6 +1607,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
 
 #define MYMYR_VISIT_ARGS                                                                                                \
     .Arg<ffi::AnyBuffer>() .Arg<ffi::AnyBuffer>() .Arg<ffi::AnyBuffer>()
+#define MYMYR_THRESHOLDS_BINDING .Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Ret<ffi::AnyBuffer>()
 #define MYMYR_VISIT_RETS                                                                                                \
     .Ret<ffi::AnyBuffer>() .Ret<ffi::AnyBuffer>() .Ret<ffi::AnyBuffer>()
 #define MYMYR_RETS8                                                                                                     \
@@ -1650,6 +1701,9 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_env_refresh_cpu, env_refresh_cpu,
 XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_env_step_cpu, env_step_cpu, ffi::Ffi::Bind().Attr<i64>("handle") MYMYR_STEP_BINDING);
 XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_expand_cpu, expand_cpu, ffi::Ffi::Bind().Attr<i64>("handle") MYMYR_EXPAND_ATTRS MYMYR_EXPAND_BINDING);
 
+XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_instance_thresholds_cpu, instance_thresholds_cpu,
+                              ffi::Ffi::Bind().Attr<i64>("handle") MYMYR_THRESHOLDS_BINDING);
+
 // ---- CUDA
 
 #if defined(MYMYR_HAS_CUDA)
@@ -1684,6 +1738,24 @@ cuda::DeviceEnv& device_env(Entry& e, Entry::Device& d, const StateBufs& s)
              "] and views [N, " + std::to_string(2 * d.fast->cache_view_words()) + "] (uint32), or both [N, 0] for the "
              "general path");
     return *d.fast;
+}
+
+/// The device environment that a call without a state runs on: the one there is, else the one that the entry's path
+/// chooses.
+cuda::DeviceEnv& some_env(Entry& e, Entry::Device& d)
+{
+    if (d.fast)
+        return *d.fast;
+    if (!d.general)
+    {
+        auto env = std::make_unique<cuda::DeviceEnv>(d.ctx, e.suite, e.cfg,
+                                                     e.path == "general" ? cuda::DeviceEnv::Path::General
+                                                                         : cuda::DeviceEnv::Path::Auto);
+        if (env->fast())
+            return *(d.fast = std::move(env));
+        d.general = std::move(env);
+    }
+    return *d.general;
 }
 
 ffi::Error env_init_cuda(cudaStream_t st, i32 ordinal, i64 handle, ffi::AnyBuffer task_ids,
@@ -1776,6 +1848,24 @@ ffi::Error env_refresh_cuda(cudaStream_t st, i32 ordinal, i64 handle, ffi::AnyBu
         env.set_stream(st);
         rl::EnvBatch b = make_batch(*e, s, s.states.rows, ids);
         env.refresh(b, s.count.as<i32>());
+    });
+}
+
+ffi::Error instance_thresholds_cuda(cudaStream_t st, i32 ordinal, i64 handle, ffi::AnyBuffer weights,
+                                    ffi::AnyBuffer previous, ffi::Result<ffi::AnyBuffer> thresholds)
+{
+    return guarded([&] {
+        const cuda::CallScope scope("Env.instance_thresholds");
+        const EntryPtr e = entry(handle);
+        const ThresholdBufs t = threshold_bufs(*e, weights, previous, thresholds);
+        // invalid weights leave the table that is there
+        OnStream{st}(thresholds->untyped_data(), previous.untyped_data(), previous.size_bytes());
+        const auto d = e->device(ordinal);
+        std::lock_guard lock(d->mutex);
+        cuda::DeviceEnv& env = some_env(*e, *d);
+        env.set_stream(st);
+        for (u64 g = 0; g < t.weights.rows; ++g)
+            env.set_instance_weights(t.weights_of(g), t.f64, t.thresholds_of(g));
     });
 }
 
@@ -2080,13 +2170,27 @@ ffi::Error env_initialize_ids_cuda(i32 ordinal, ffi::Dictionary attrs, ffi::AnyB
 {
     return env_initialize_cuda(ordinal, attrs, task_ids, true);
 }
+/// Of mymyr_instance_thresholds: the environment, whose construction allocates the call's scratch.
+ffi::Error instance_thresholds_initialize_cuda(i32 ordinal, ffi::Dictionary attrs, ffi::AnyBuffer, ffi::RemainingArgs,
+                                               ffi::RemainingRets)
+{
+    return guarded([&] {
+        const auto handle = attrs.get<i64>("handle");
+        if (!handle.has_value())
+            fail("an environment call without its 'handle' attribute");
+        const EntryPtr e = entry(handle.value());
+        const auto d = e->device(ordinal);
+        std::lock_guard lock(d->mutex);
+        (void)some_env(*e, *d);
+    });
+}
 
 // The environment calls enqueue the same kernels for the same shapes and attributes, synchronize nothing and allocate
 // nothing on the fast path (the initialize stage sized the scratch), so XLA may trace them into command buffers (CUDA
-// graphs); init and reset do so on the general path too. The general path's refresh and step synchronize on the
-// successor count: the targets mymyr_env_refresh_sync and mymyr_env_step_sync run them outside command buffers (the
-// same handlers without the trait; mymyr.rl.jax picks them for states without the cache columns), and so does the
-// padded expansion.
+// graphs); init, reset and the instance thresholds do so on the general path too. The general path's refresh and step
+// synchronize on the successor count: the targets mymyr_env_refresh_sync and mymyr_env_step_sync run them outside
+// command buffers (the same handlers without the trait; mymyr.rl.jax picks them for states without the cache columns),
+// and so does the padded expansion.
 #define MYMYR_CUDA_CTX .Ctx<ffi::PlatformStream<cudaStream_t>>().Ctx<ffi::DeviceOrdinal>().Attr<i64>("handle")
 #define MYMYR_CMD_BUFFER {ffi::Traits::kCmdBufferCompatible}
 #define MYMYR_INITIALIZE                                                                                                \
@@ -2105,6 +2209,10 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_env_refresh_sync_cuda, env_refresh_cuda,
                               ffi::Ffi::Bind() MYMYR_CUDA_CTX MYMYR_REFRESH_BINDING);
 XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_env_step_sync_cuda, env_step_cuda,
                               ffi::Ffi::Bind() MYMYR_CUDA_CTX MYMYR_STEP_BINDING);
+XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_instance_thresholds_initialize_cuda, instance_thresholds_initialize_cuda,
+                              MYMYR_INITIALIZE);
+XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_instance_thresholds_cuda, instance_thresholds_cuda,
+                              ffi::Ffi::Bind() MYMYR_CUDA_CTX MYMYR_THRESHOLDS_BINDING, MYMYR_CMD_BUFFER);
 XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_expand_cuda, expand_cuda, ffi::Ffi::Bind() MYMYR_CUDA_CTX MYMYR_EXPAND_ATTRS MYMYR_EXPAND_BINDING);
 // The flat expansion: bounded and inside command buffers, or (sync) with the count read back.
 XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_expand_flat_instantiate_cuda, expand_instantiate<CudaExpandState>,
@@ -2138,6 +2246,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_expand_flat_sync_cuda, expand_flat_sync_
 #undef MYMYR_RESET_BINDING
 #undef MYMYR_REFRESH_BINDING
 #undef MYMYR_STEP_BINDING
+#undef MYMYR_THRESHOLDS_BINDING
 #undef MYMYR_EXPAND_BINDING
 #endif  // MYMYR_HAS_XLA_FFI
 
@@ -2163,6 +2272,7 @@ std::vector<Target> ffi_targets()
     add("mymyr_env_refresh_sync", "cpu", mymyr_ffi_env_refresh_cpu);
     add("mymyr_env_step", "cpu", mymyr_ffi_env_step_cpu);
     add("mymyr_env_step_sync", "cpu", mymyr_ffi_env_step_cpu);
+    add("mymyr_instance_thresholds", "cpu", mymyr_ffi_instance_thresholds_cpu);
     add("mymyr_expand", "cpu", mymyr_ffi_expand_cpu);
 #if defined(MYMYR_HAS_CUDA)
     add("mymyr_env_init", "CUDA", mymyr_ffi_env_init_cuda, mymyr_ffi_env_initialize_ids_cuda);
@@ -2171,6 +2281,8 @@ std::vector<Target> ffi_targets()
     add("mymyr_env_refresh_sync", "CUDA", mymyr_ffi_env_refresh_sync_cuda);
     add("mymyr_env_step", "CUDA", mymyr_ffi_env_step_cuda, mymyr_ffi_env_initialize_rows_cuda);
     add("mymyr_env_step_sync", "CUDA", mymyr_ffi_env_step_sync_cuda);
+    add("mymyr_instance_thresholds", "CUDA", mymyr_ffi_instance_thresholds_cuda,
+        mymyr_ffi_instance_thresholds_initialize_cuda);
     add("mymyr_expand", "CUDA", mymyr_ffi_expand_cuda);
 #endif
     auto add_flat = [&](const char* name, const char* platform, XLA_FFI_Handler* instantiate, XLA_FFI_Handler* execute,

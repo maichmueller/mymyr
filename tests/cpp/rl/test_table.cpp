@@ -1043,6 +1043,85 @@ TEST(TablePool, SampledInstancesAreTheEnvsCounterDraws)
         }
 }
 
+TEST(TablePool, NewInstanceWeightsHoldForTheSendsAfter)
+{
+    // every reset and every step (of one-step episodes) draws from the weights that held when it was sent
+    const Set s = sets(TaskOptions::Atoms::Dense).front();
+    const u32 I = s.table->size(), N = 40 * I;
+    rl::EnvConfig cfg = config();
+    cfg.max_steps = 1;
+    cfg.instance_thresholds = rl::uniform_thresholds(I);
+    std::vector<double> rising(I);
+    for (u32 i = 0; i < I; ++i)
+        rising[i] = i * 0.1;
+    std::vector<f32> last(I, 0.0f);
+    last.back() = 2.5f;
+    for (const u32 threads : {1u, 4u})
+    {
+        rl::CpuEnvPool pool(s.table, cfg, N, {.threads = threads});
+        u32 resets = 1;  // each env's: its start
+        const auto expect_draws = [&](const rl::PoolBatch& r, const std::vector<u32>& table)
+        {
+            ASSERT_EQ(r.rows, N);
+            for (u64 k = 0; k < r.rows; ++k)
+                ASSERT_EQ(r.task_ids[k], static_cast<i32>(rl::rng::instance_draw(cfg.seed, r.env_ids[k], resets, I,
+                                                                                 table.data())));
+            ++resets;
+        };
+        EXPECT_EQ(*pool.instance_thresholds(), cfg.instance_thresholds);
+        expect_draws(pool.reset(nullptr, 0, nullptr, nullptr, nullptr), cfg.instance_thresholds);
+        const std::vector<u32> first = rl::instance_thresholds(rising);
+        pool.set_instance_weights(rising.data(), true);
+        EXPECT_EQ(*pool.instance_thresholds(), first);
+        expect_draws(pool.step(nullptr, 0, {}, nullptr), first);
+        expect_draws(pool.reset(nullptr, 0, nullptr, nullptr, nullptr), first);
+        // a step in flight keeps its table; a table that a caller holds stays
+        const auto held = pool.instance_thresholds();
+        (void)pool.send(nullptr, 0, {}, nullptr);
+        pool.set_instance_weights(last.data(), false);
+        expect_draws(pool.recv(N), first);
+        EXPECT_EQ(*held, first);
+        const std::vector<u32> second = *pool.instance_thresholds();
+        expect_draws(pool.step(nullptr, 0, {}, nullptr), second);
+        // invalid weights leave the distribution
+        last.front() = -1.0f;
+        EXPECT_THROW(pool.set_instance_weights(last.data(), false), std::invalid_argument);
+        EXPECT_THROW(pool.set_instance_weights(nullptr, false), std::invalid_argument);
+        last.front() = 0.0f;
+        EXPECT_EQ(*pool.instance_thresholds(), second);
+        expect_draws(pool.step(nullptr, 0, {}, nullptr), second);
+        if (::testing::Test::HasFatalFailure())
+            return;
+    }
+    rl::CpuEnvPool fixed(s.table, config(), 4, {.threads = 1});
+    EXPECT_EQ(fixed.instance_thresholds(), nullptr);
+    EXPECT_THROW(fixed.set_instance_weights(rising.data(), true), std::invalid_argument);
+}
+
+TEST(TableEnv, InstanceWeightsReplaceTheConfigsTableOrTheGivenOne)
+{
+    const Set s = sets(TaskOptions::Atoms::Dense).front();
+    const u32 I = s.table->size();
+    std::vector<double> weights(I, 0.5);
+    weights.back() = 4.0;
+    rl::EnvConfig cfg = config();
+    rl::HostEnv fixed(s.table, cfg);
+    EXPECT_THROW(fixed.set_instance_weights(weights.data(), true), std::invalid_argument);
+    std::vector<u32> table(I, 7);
+    fixed.set_instance_weights(weights.data(), true, table.data());
+    const std::vector<u32> expected = rl::instance_thresholds(weights);
+    EXPECT_EQ(table, expected);
+    cfg.instance_thresholds = rl::uniform_thresholds(I);
+    rl::HostEnv env(s.table, cfg);
+    env.set_instance_weights(weights.data(), true);
+    EXPECT_EQ(env.config().instance_thresholds, expected);
+    weights.assign(I, 0.0);
+    EXPECT_THROW(env.set_instance_weights(weights.data(), true), std::invalid_argument);
+    EXPECT_THROW(env.set_instance_weights(weights.data(), true, table.data()), std::invalid_argument);
+    EXPECT_EQ(env.config().instance_thresholds, expected);
+    EXPECT_EQ(table, expected);
+}
+
 TEST(TablePool, InstanceThresholdsAreChecked)
 {
     const Set s = sets(TaskOptions::Atoms::Dense).front();

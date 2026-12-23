@@ -70,6 +70,8 @@ def _exercise_ops(task_path, traced=None):
             args = {
                 "reset": (env.handle, states, None, env.steps, env.counts, env.views, None, None,
                           env.count, env.at_goal, None, False, env.visited, env.visited_count, env.visited_status),
+                "set_instance_weights": (env.handle, torch.ones(1, device=device),
+                                         torch.zeros(1, dtype=torch.int32, device=device)),
                 "refresh": refresh,
                 "refresh_sync": refresh,
                 "step": step,

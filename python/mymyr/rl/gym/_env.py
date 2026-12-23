@@ -9,6 +9,7 @@ from gymnasium import spaces
 from mymyr._core import Action, State, Task
 from mymyr._core._rl import CpuEnvPool
 from mymyr.rl._inputs import HostInputs
+from mymyr.rl._sampling import InstanceSampler
 
 from ._core import (
     Draws,
@@ -172,6 +173,18 @@ class Env(gymnasium.Env):
     def num_instances(self) -> int:
         """The number of instances an episode can start in (task ids 0 .. num_instances - 1)."""
         return len(self._problems)
+
+    @property
+    def sampler(self) -> Optional[InstanceSampler]:
+        """The distribution of the instances that episodes start in (None: no sampling, or one instance). Read-only:
+        :meth:`set_instance_weights` changes it."""
+        return self._draws.sampler
+
+    def set_instance_weights(self, weights: Any) -> None:
+        """New weights [num_instances] for the instances that episodes start in from now on: finite, not negative, not
+        all zero, else ValueError and the distribution stays. The running episode, the seeds and the episode counters
+        stay. ValueError with ``sampler=None``; over one instance the weight is only checked."""
+        self._draws.set_weights("Env.set_instance_weights", weights)
 
     @property
     def task_id(self) -> int:

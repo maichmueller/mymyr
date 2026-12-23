@@ -189,6 +189,19 @@ u32 HostEnv::reset_row(EnvBatch& b, u64 i, u32 instance, bool keep_goals, u32 di
     return m_init_count[instance];
 }
 
+void HostEnv::set_instance_weights(const void* weights, bool f64, u32* thresholds)
+{
+    if (!weights)
+        throw std::invalid_argument("mymyr: env: the instance weights are missing");
+    if (!thresholds)
+    {
+        if (m_config.instance_thresholds.empty())
+            throw std::invalid_argument("mymyr: env: instance weights need a distribution of the instances to replace");
+        thresholds = m_config.instance_thresholds.data();
+    }
+    instance_thresholds(weights, f64, m_suite->size(), thresholds);
+}
+
 void HostEnv::clear_visited(EnvBatch& b, const u8* mask) const
 {
     check_env(*m_suite, b, nullptr);

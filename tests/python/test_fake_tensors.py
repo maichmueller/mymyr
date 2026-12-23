@@ -164,6 +164,7 @@ CALLS = {
         {c.previous: rl.PreviousObservation()}, num_envs=N, words=c.table.words, label_width=3, autoreset=True,
         encoders=[c.custom]).arrays(f(torch.arange(N))),
     "CpuEnvPool.step": lambda c, f: c.pool.step(f(torch.arange(N))),
+    "CpuEnvPool.set_instance_weights": lambda c, f: rl.CpuEnvPool(c.table, 2).set_instance_weights(f(torch.ones(1))),
     "Python heuristic": lambda c, f: search.astar(
         c.task, heuristic=SimpleNamespace(evaluate_batch=lambda batch: f(torch.zeros(len(batch))))),
 }

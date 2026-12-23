@@ -36,6 +36,7 @@ TARGETS = (
     "mymyr_env_refresh_sync",
     "mymyr_env_step",
     "mymyr_env_step_sync",
+    "mymyr_instance_thresholds",
     "mymyr_expand",
     "mymyr_expand_flat",
     "mymyr_expand_flat_sync",
@@ -206,6 +207,18 @@ def env_step(
         env_ids, seed, sampling_seeds, action, next_task_ids, *provided, handle=np.int64(handle),
         capacities=np.zeros(0, np.int64) if capacities is None else capacities,
     )  # fmt: skip
+
+
+def instance_thresholds(handle: int, weights, previous):
+    """The sampling table (uint32 [I]) of ``weights`` (float32 or float64 [I]); ``previous`` (uint32 [I]) is updated in
+    place, and stays where weights on a CUDA device are not valid."""
+    call = jax.ffi.ffi_call(
+        "mymyr_instance_thresholds",
+        jax.ShapeDtypeStruct(previous.shape, previous.dtype),
+        input_output_aliases={1: 0},
+        vmap_method="broadcast_all",
+    )
+    return call(weights, previous, handle=np.int64(handle))
 
 
 def expand(handle: int, states, task_ids, k: int, label_width: int, derived_words: Optional[int] = None, *, hashes=False, noops=False, drop_noops=False) -> tuple[Any, ...]:

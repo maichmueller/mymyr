@@ -253,6 +253,10 @@ public:
     /// goal_row of a row that reset_row just put into `instance`: its goal masks' test (with masks), else the
     /// instance's initial_goal.
     [[nodiscard]] bool reset_goal(const EnvBatch& b, u64 row, u32 instance) const;
+    /// The distribution of the weights [instances] (doubles, or floats without f64; rl::instance_thresholds) into
+    /// `thresholds` [instances] (null: the config's own, EnvConfig::instance_thresholds). Throws std::invalid_argument
+    /// for weights that are negative, not finite or all zero; the distribution is then unchanged.
+    void set_instance_weights(const void* weights, bool f64, u32* thresholds = nullptr);
     /// The distribution that the batch's resets and autoresets draw instances from (null: no sampling).
     [[nodiscard]] const u32* thresholds_of(const EnvBatch& b) const noexcept
     {

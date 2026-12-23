@@ -785,6 +785,47 @@ also take the same `canonical_order` and `witness_pruning` options (the successo
 environments of several workers draw distinct streams; env ids fit in 32 bits, so `first_env + num_envs` is at most
 2^32.
 
+**Weights that change while environments run.** `set_instance_weights(weights)` of `BatchedEnv`, `CpuEnvPool`,
+`gym.Env` and `gym.VectorEnv` gives the environments a new distribution, one weight per instance. Later resets and
+autoresets draw from it; the running episodes, the seed and the reset counters stay, so the draws are those of
+environments made with that sampler. `env.sampler` is the current distribution and cannot be assigned. The weights are
+finite, not negative and not all zero: other weights raise ValueError on the host and leave the distribution as it is.
+
+- `BatchedEnv` on a CUDA device: the update runs in stream order and waits for nothing when the weights are on the
+  device. Steps enqueued before it draw with the old weights, later ones and every later replay of a captured rollout
+  with the new ones, and the policy of a capture may call it itself. Invalid weights leave the distribution as it is
+  there, too, and set an error that `check_errors()` reports. `env.sampler.thresholds` is the live int32 tensor (the
+  bits of the uint32 values); the op behind it is `mymyr::set_instance_weights`.
+- `CpuEnvPool`: a step in flight draws from the distribution that it was sent with.
+- The JAX environment holds no state, so its table is an argument: `env.instance_thresholds(weights)` makes it, inside
+  `jit`, `vmap` and `scan`, too, and `reset`, `reset_where` and `step` take it as `instance_thresholds=` in the place
+  of the constructor's `sampler`. `InstanceSampler(num_instances, weights).thresholds` is the same table.
+
+A curriculum that prefers the instances with the most failures, from counts on the environments' device:
+
+```python needs-torch
+import torch
+
+from mymyr import rl
+from mymyr.rl.torch import BatchedEnv
+
+data = "tests/data/pddl/linking"
+problems = rl.TaskTable.from_pddl(f"{data}/domain.pddl", [f"{data}/p0{i}.pddl" for i in (1, 2, 3)])
+env = BatchedEnv(problems, 64, seed=0, max_steps=8)  # device="cuda" runs the same code without waiting
+episodes, solved = torch.zeros(2, len(problems), device=env.device)
+for step in range(40):
+    ran = env.task_ids.long().clone()  # the step's autoresets write the next instances
+    result = env.step()
+    ended = (result.terminated | result.truncated).float()
+    episodes.index_add_(0, ran, ended)
+    solved.index_add_(0, ran, ended * result.goal)
+    if step % 8 == 7:
+        failed = (episodes - solved + 1) / (episodes + 2)
+        env.set_instance_weights(0.1 + failed)  # every instance keeps a share
+shares = env.sampler.thresholds.to(torch.int64) & 0xFFFFFFFF
+assert shares[-1] == 2**32 - 1 and bool((shares[1:] > shares[:-1]).all())
+```
+
 ## Encoding the pool's states
 
 The [relational encoder](encoding.md) reads the arrays of a `CpuEnvPool` batch where they are. A pool created with
@@ -1048,7 +1089,8 @@ first step is absorbing. `info` also carries `task_id`, `num_actions`, `steps` a
 
 The problems are a task, a table or a suite, or `domain=` and `problems=` (a file, a directory, a glob or a list), which
 build `TaskTable.from_pddl(domain, problems)`. Each reset draws the instance with `sampler=`: uniform (`"auto"`,
-`"uniform"`), weighted (`rl.InstanceSampler(n, weights=[...])`), or `None`, which keeps the instance. Like pddlgym,
+`"uniform"`), weighted (`rl.InstanceSampler(n, weights=[...])`), or `None`, which keeps the instance;
+`set_instance_weights(weights)` changes the weights of the later draws. Like pddlgym,
 `fix_problem_index(i)` fixes the instance of every later episode (`None` releases it), and
 `reset(options={"task_id": i})` picks the instance of one episode.
 
@@ -1593,7 +1635,8 @@ operations with fixed shapes that never wait for the device. Read the arrays of 
   every replay.
 - Python values and branches of the policy, such as an exploration rate, a temperature or `module.training`, are
   recorded as they were at the capture: changing them later changes `rollout`, but no replay. Keep a schedule in a
-  tensor on the device and write it in place (`epsilon.fill_(0.1)`) between replays.
+  tensor on the device and write it in place (`epsilon.fill_(0.1)`) between replays. `set_seed` and
+  `set_instance_weights` do so for the environments' seed and instance weights: the next replay reads the new ones.
 - `replay()` returns the same tensors every time, and the next replay overwrites them: finish or copy what an update
   needs before it. `rollout` returns new tensors.
 - Random numbers that the policy draws on the device come from torch's CUDA generator, as they do in `rollout`.

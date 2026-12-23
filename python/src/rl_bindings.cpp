@@ -1326,6 +1326,18 @@ struct PoolRecycler
     rl::CpuEnvPool* pool = nullptr;
 };
 
+/// A distribution of the instances as a read-only NumPy uint32 array over the shared table.
+ArrayOut table_array(std::shared_ptr<const std::vector<u32>> table)
+{
+    ArraySpec s;
+    s.data = table->data();
+    s.shape = {static_cast<i64>(table->size())};
+    s.dtype = rl::DType::U32;
+    s.readonly = true;
+    s.owner = std::move(table);
+    return ArrayOut(export_array(std::move(s), Framework::Numpy, default_words(Framework::Numpy)));
+}
+
 /// The pool's instance sampling from a `sampler` argument ("auto" / "uniform": uniform, None: none, or an
 /// mymyr.rl.InstanceSampler), and the InstanceSampler object (None without sampling or over one instance).
 std::pair<std::vector<u32>, nb::object> pool_sampling(nb::handle sampler, u32 instances)
@@ -1343,6 +1355,7 @@ public:
     {
         nb::gil_scoped_release release;
         m_pool = std::make_unique<rl::CpuEnvPool>(m_ref.suite, cfg, num_envs, opt);
+        m_sampler_of = m_pool->instance_thresholds();
         m_recycler->pool = m_pool.get();
     }
     ~PyCpuPool()
@@ -1379,7 +1392,35 @@ public:
     }
     [[nodiscard]] const SuiteRef& ref() const noexcept { return m_ref; }
     [[nodiscard]] Framework framework() const noexcept { return m_fw; }
-    [[nodiscard]] const nb::object& sampler() const noexcept { return m_sampler; }
+    /// The InstanceSampler of the pool's distribution (None without sampling), made anew after a change of the weights.
+    [[nodiscard]] nb::object sampler()
+    {
+        const std::shared_ptr<const std::vector<u32>> table = m_pool->instance_thresholds();
+        {
+            nb::ft_lock_guard lock(m_sampler_mutex);
+            if (table == m_sampler_of)
+                return m_sampler;
+        }
+        nb::object made = nb::module_::import_("mymyr.rl._sampling").attr("InstanceSampler").attr("_of")(
+            table_array(table));
+        nb::ft_lock_guard lock(m_sampler_mutex);
+        if (table != m_sampler_of)
+        {
+            std::swap(m_sampler, made);  // the object before is released after the lock
+            m_sampler_of = table;
+        }
+        return m_sampler;
+    }
+
+    void set_instance_weights(nb::handle weights)
+    {
+        const auto w = nb::cast<nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu>>(
+            nb::module_::import_("mymyr.rl._sampling")
+                .attr("_host_weights")("CpuEnvPool.set_instance_weights", weights, m_ref.suite->size()));
+        const bool f64 = w.dtype() == nb::dtype<double>();
+        nb::gil_scoped_release release;
+        m_pool->set_instance_weights(w.data(), f64);
+    }
 
     PyPoolBatch reset(nb::handle env_ids, nb::handle task_ids, nb::handle goal_pos, nb::handle goal_neg)
     {
@@ -1471,7 +1512,9 @@ private:
 
     SuiteRef m_ref;
     Framework m_fw;
+    nb::ft_mutex m_sampler_mutex;  // the InstanceSampler and the table it was made of
     nb::object m_sampler;
+    std::shared_ptr<const std::vector<u32>> m_sampler_of;
     std::shared_ptr<PoolRecycler> m_recycler;
     std::unique_ptr<rl::CpuEnvPool> m_pool;
 };
@@ -2409,13 +2452,7 @@ void bind_rl(nb::module_& parent)
             table->resize(instances);
             rl::instance_thresholds(w.data(), f64, instances, table->data());
         }
-        ArraySpec s;
-        s.data = table->data();
-        s.shape = {static_cast<i64>(instances)};
-        s.dtype = rl::DType::U32;
-        s.readonly = true;
-        s.owner = std::move(table);
-        return ArrayOut(export_array(std::move(s), Framework::Numpy, default_words(Framework::Numpy)));
+        return table_array(std::move(table));
     }, "num_instances"_a, "weights"_a = nb::none(),
        "The table of an instance distribution (rl/sampling.hpp), uint32 [num_instances]: of float32 or float64 "
        "weights, or of equal ones (None).");
@@ -2596,8 +2633,15 @@ void bind_rl(nb::module_& parent)
                      "Binding objects per action label (the largest schema arity).")
         .def_prop_ro("framework", [](const PyCpuPool& p) { return framework_name(p.framework()); },
                      "The framework of the batches' arrays: 'numpy', 'torch' or 'jax'.")
-        .def_prop_ro("sampler", [](const PyCpuPool& p) { return Arg<ann::Sampler>(p.sampler()); },
-                     "The rl.InstanceSampler of resets and autoresets (None: instances are kept).")
+        .def_prop_ro("sampler", [](PyCpuPool& p) { return Arg<ann::Sampler>(p.sampler()); },
+                     "The rl.InstanceSampler of resets and later sends, their distribution as it is now (None: instances "
+                     "are kept). Read-only: set_instance_weights changes the distribution.")
+        .def("set_instance_weights", [](PyCpuPool& p, ArrayArg weights) { p.set_instance_weights(weights); },
+             "weights"_a,
+             "New weights [num_instances] for the instances that resets and autoresets draw: finite, not negative, not all "
+             "zero (else ValueError, and the distribution before stays). They apply to the resets and sends after the call; "
+             "a step in flight draws from the distribution it was sent with. The running episodes, the seed and the reset "
+             "counters stay. ValueError for a pool with sampler=None; over one instance the weight is only checked.")
         .def_prop_ro("seed", [](const PyCpuPool& p) { return p.pool().config().seed; },
                      "The seed of the environments' random streams (instance draws).")
         .def_prop_ro("max_steps", [](const PyCpuPool& p) { return steps_limit(p.pool().config().max_steps); },

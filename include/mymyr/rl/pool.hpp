@@ -19,8 +19,9 @@
 // Instances: with a distribution (EnvConfig::instance_thresholds) every env starts in a sampled instance, and resets
 // without task ids and autoresets without next_task_ids restart it in its next sampled one (rl/sampling.hpp: the draw
 // of the config's seed, the env's index and its reset counter, which every reset and every autoresetting step
-// advances): the draws of a torch BatchedEnv with the same seed and sampler. Without it every env starts at instance 0
-// and keeps its instance unless told otherwise.
+// advances): the draws of a torch BatchedEnv with the same seed and sampler. set_instance_weights replaces the
+// distribution while environments run. Without one every env starts at instance 0 and keeps its instance unless told
+// otherwise.
 //
 // Thread safety: every member function may be called from any number of threads at once (free-threaded Python calls
 // them without holding a lock of its own). Sends from several threads are ordered by the pool's lock; each thread's
@@ -138,11 +139,19 @@ public:
     /// A copy of the envs' sticky overflow status (bit 0) [num_envs], safely readable while steps run; empty with
     /// tracking disabled.
     [[nodiscard]] std::vector<i32> visited_status() const;
+    /// The distribution that resets and later sends draw instances from [instances] (rl/sampling.hpp), as
+    /// set_instance_weights left it; null without sampling. Never written: a new distribution is a new table.
+    [[nodiscard]] std::shared_ptr<const std::vector<u32>> instance_thresholds() const;
+    /// The distribution of the weights [instances] (doubles, or floats without f64; rl::instance_thresholds) for the
+    /// resets and sends after the call; a step in flight draws from the one it was sent with. Seed, reset counters and
+    /// running episodes stay. Throws std::invalid_argument for weights that are negative, not finite or all zero, and
+    /// for a pool without sampling (over one instance the weight is only checked).
+    void set_instance_weights(const void* weights, bool f64);
     /// Clears selected idle environments and inserts their current states.
     void clear_visited(const u32* env_ids = nullptr, u64 n = 0);
 
     /// Resets envs `env_ids` [n] (null: every env, n ignored) into instances `task_ids` [n] (null: sampled ones with
-    /// EnvConfig::instance_thresholds, else their current ones) with goal masks `goal_pos` / `goal_neg` [n, goal_words]
+    /// a distribution, else their current ones) with goal masks `goal_pos` / `goal_neg` [n, goal_words]
     /// (null: their instances' goals; per-env goals only; bits past the instance's fluent slots must be zero); returns
     /// their observations. Draw counters are kept.
     /// Throws if one of them has a step in flight.
@@ -150,7 +159,7 @@ public:
                     const u64* goal_neg = nullptr, u32 goal_words = 0);
     /// Enqueues one step of envs `env_ids` [n] (null: every env): `actions` [n] (none: the random policy),
     /// `next_task_ids` [n] (optional: the instances autoresetting envs restart in; null: sampled ones with
-    /// EnvConfig::instance_thresholds, else their own). Returns the send's ticket.
+    /// a distribution, else their own). Returns the send's ticket.
     /// Throws for an unknown or repeated env id, or one with a step in flight.
     u64 send(const u32* env_ids, u64 n, Actions actions, const i32* next_task_ids);
     /// The results of the oldest pending sends, in send order: at least `min_rows` rows (0: exactly one send),

@@ -14,7 +14,7 @@ from mymyr._core._rl import TaskSuite, TaskTable, successor_bounds
 from mymyr.encoding._device import _definition
 from mymyr.rl import decode
 from mymyr.rl._ops import host_array
-from mymyr.rl._sampling import InstanceSampler, _instance_sampler
+from mymyr.rl._sampling import InstanceSampler, _host_weights, _instance_sampler
 
 OBSERVATION_MODES = ("symbolic", "graph", "bits")
 ACTION_MODES = ("index", "ground")
@@ -118,6 +118,15 @@ class Draws:
         self.seeds[envs] = np.array([int(v) & 0xFFFFFFFFFFFFFFFF for v in values.ravel()], np.uint64).reshape(envs.shape)
         self.counters[envs] = 0
         self.seeded = True
+
+    def set_weights(self, call: str, weights: Any) -> None:
+        """The distribution of ``weights`` for the episodes that start from now on."""
+        instances = len(self.problems)
+        if self.sampler is None and instances > 1:
+            raise ValueError(f"mymyr: {call} needs an environment that samples its instances (a sampler)")
+        sampler = InstanceSampler(instances, _host_weights(call, weights, instances))
+        if self.sampler is not None:
+            self.sampler = sampler
 
     def peek(self, envs: np.ndarray) -> np.ndarray:
         """The instances the next episodes of envs start in (without counting them)."""

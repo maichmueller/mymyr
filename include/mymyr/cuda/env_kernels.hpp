@@ -299,6 +299,14 @@ cudaError_t launch_row_counts(const u32* counts, u32 num_schemas, u64 stride, co
 cudaError_t launch_copy_words(u64* dst, u64 dst_stride, const u64* src, u64 src_stride, u32 words, u64 rows,
                               cudaStream_t s);
 
+/// The distribution of the weights [n] (device; doubles when f64, else floats) into thresholds [n] (device): the table
+/// of rl::instance_thresholds (rl/sampling.hpp). A negative or non-finite weight, or weights that are all zero, leave
+/// `thresholds` as it is and set value 32 of `error`. `scratch`: device memory of instance_thresholds_scratch(n) bytes,
+/// aligned to 256.
+u64 instance_thresholds_scratch(u32 n);
+cudaError_t launch_instance_thresholds(const void* weights, bool f64, u32 n, u32* thresholds, void* scratch,
+                                       u64 scratch_bytes, u32* error, cudaStream_t s);
+
 /// *dst = value, stream-ordered (the value is the launch's parameter: a later host change does not reach it).
 cudaError_t launch_store(u64* dst, u64 value, cudaStream_t s);
 

@@ -346,6 +346,7 @@ def test_the_parallel_environments_take_the_same_options():
     samplers = [rt.BatchedEnv(table, 2).sampler, rl.CpuEnvPool(table, 2).sampler]
     if rj is not None:
         samplers.append(rj.Env(table, device="cpu").sampler)
-    uniform = rl.InstanceSampler(2).thresholds
-    assert all(isinstance(s, rl.InstanceSampler) and np.array_equal(s.thresholds, uniform) for s in samplers), samplers
+    uniform = rl.InstanceSampler(2).thresholds.tolist()
+    assert all(isinstance(s, rl.InstanceSampler) for s in samplers), samplers
+    assert all(np.asarray(s.thresholds).view(np.uint32).tolist() == uniform for s in samplers)
     assert rt.BatchedEnv(table, 2, task_ids=[0, 1]).sampler is None

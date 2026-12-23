@@ -123,6 +123,11 @@ public:
     /// The RNG key of the random policy (EnvConfig::seed), on the host and on the device (stream-ordered: steps
     /// enqueued before keep the old key; graphs replayed after take the new one).
     void set_seed(u64 seed);
+    /// rl::HostEnv::set_instance_weights on device arrays: the distribution of the weights [instances] (doubles, or
+    /// floats without f64) into `thresholds` [instances] (null: the env's own, EnvConfig::instance_thresholds), in stream
+    /// order: calls enqueued before draw from what it held. Weights that are negative, not finite or all zero leave the
+    /// distribution as it is and are reported by check_errors(). Capturable on every path.
+    void set_instance_weights(const void* weights, bool f64, u32* thresholds = nullptr);
     [[nodiscard]] bool fast() const noexcept;
     /// Empty if reset(), refresh() and step() can be captured into a CUDA graph (the fast path), else why not.
     [[nodiscard]] std::string capture_unsupported() const;
@@ -191,10 +196,10 @@ public:
     /// max_actions (~u32{0}: no limit), 0 where count[i] is 0.
     void random_actions(const u64* draws, const i32* count, u64 rows, u64 first_env, u32 max_actions, i64* out);
     /// Synchronizes the stream; throws std::logic_error if a fast-path step found a state whose cache did not match it
-    /// (states written without refresh()), std::invalid_argument for task ids outside the suite (reset, next_task_ids)
-    /// or per-env goal masks outside their instance's fluent slots.
+    /// (states written without refresh()), std::invalid_argument for task ids outside the suite (reset, next_task_ids),
+    /// per-env goal masks outside their instance's fluent slots or invalid instance weights.
     /// Not during a capture (the flags of replayed graphs accumulate until the next check). The general path's step()
-    /// and refresh() synchronize anyway: they raise the flagged task ids first.
+    /// and refresh() synchronize anyway: they raise the flagged arguments first.
     void check_errors();
 
     struct Impl;

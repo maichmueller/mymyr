@@ -231,6 +231,8 @@ def op_cases(env, task, dev):
         env.goal_neg,
     )  # fmt: skip
     nxt = torch.zeros(env.num_envs, dtype=torch.int32, device=dev) if env.multi else None
+    weights = torch.arange(1, env.num_instances + 1, dtype=torch.float32, device=dev)
+    table = torch.zeros(env.num_instances, dtype=torch.int32, device=dev)
     refresh = (env.handle, env.states, ids, env.counts, env.views, env.goal_pos, env.goal_neg, env.count, env.at_goal)
     return [
         (torch.ops.mymyr.step.default, base + (None, nxt, 0, True, [])),
@@ -240,6 +242,7 @@ def op_cases(env, task, dev):
         (torch.ops.mymyr.refresh.default, refresh),
         (torch.ops.mymyr.step_sync.default, base + (a, None, 0, True, [])),
         (torch.ops.mymyr.refresh_sync.default, refresh),
+        (torch.ops.mymyr.set_instance_weights.default, (env.handle, weights, table)),
         (torch.ops.mymyr.random_actions.default, (env.handle, env.draws, env.count, 0, 3)),
         (torch.ops.mymyr.random_actions.default, (env.handle, env.draws, env.count, 0, None)),
         (torch.ops.mymyr.expand.default, (h, s, ids, 8, False)),
