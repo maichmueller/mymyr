@@ -136,7 +136,7 @@ def test_lists_and_constructors_name_the_argument(task):
         rl.ThreadPool(-1)
     with pytest.raises(ValueError, match=r"^mymyr: num_envs must be an int in \[1, 2147483647\], got 0$"):
         rl.CpuEnvPool(task, 0)
-    with pytest.raises(ValueError, match=r"^mymyr: max_steps must be None or an int in \[1, 4294967295\], got -1$"):
+    with pytest.raises(ValueError, match=r"^mymyr: max_steps must be None or an int in \[1, 2147483647\], got -1$"):
         rl.CpuEnvPool(task, 2, max_steps=-1)
     with pytest.raises(ValueError, match=r"^mymyr: steps must be an int >= 0, got -1$"):
         rl.random_walks(task, -1)
