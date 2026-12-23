@@ -487,6 +487,29 @@ def test_a_suite_has_a_hierarchy_by_domain(suite):  # noqa: F811
     assert lazy.passes == 1 + 2
 
 
+def test_an_error_about_a_batch_of_a_suite_has_its_number_among_all(suite):  # noqa: F811
+    """Also where batches before it have no row of the domain."""
+    suite, states, ids = suite
+    first, second = ids == 0, ids == 1
+    encoder = encoding.SuiteEncoder(suite, include_actions=False)
+    blocks, gripper = (encoder.encode(states[rows], ids[rows]) for rows in (first, second))
+    assert (list(blocks), list(gripper)) == ([0], [1])
+    # one class of the first domain, whose graphs no level above the first refines
+    labels = {0: np.zeros(2 * first.sum()), 1: np.arange(second.sum())}
+    batches = [blocks, blocks, gripper]
+
+    class Lazy:
+        def __iter__(self):
+            return iter(batches)
+
+    too_large = "graph 0 has .* entities, k=2 takes graphs of up to 2"
+    for given in (batches, tuple(batches), iter(batches), Lazy()):
+        with pytest.raises(ValueError, match=f"^mymyr: wl: batch 2: {too_large}"):
+            wl.hierarchy(given, labels, max_entities=2)
+    with pytest.raises(ValueError, match=f"^mymyr: wl: {too_large}"):
+        wl.hierarchy(gripper, {1: labels[1]}, max_entities=2)
+
+
 # ------------------------------------------------------------------------------------------------ levels
 
 

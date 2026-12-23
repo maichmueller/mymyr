@@ -652,8 +652,9 @@ class _Batches:
                     "so the iterable must give the same batches each time")
 
     def within(self, i: int) -> AbstractContextManager[None]:
-        """The calls for a batch, whose errors name it."""
-        return _naming(None if self.single else i)
+        """The calls for a batch, whose errors name it by its number in the iterable that the caller gave."""
+        number = self.batches.numbers[i] if isinstance(self.batches, _DomainOf) else i
+        return _naming(None if self.single else number)
 
 
 class _DomainOf:
@@ -661,13 +662,16 @@ class _DomainOf:
 
     def __init__(self, suites: Iterable[Any], domain: int) -> None:
         self.suites, self.domain = suites, domain
+        self.numbers: list[int] = []  # those of the suites that have the domain, as far as the last pass came
 
     def __iter__(self) -> Iterator[Any]:
-        for suite in self.suites:
+        self.numbers.clear()
+        for i, suite in enumerate(self.suites):
             parts = _domains(suite)
             if parts is None:
                 raise _bad_type(f"the batches are of suites, but one is a {type(suite).__name__}")
             if self.domain in parts:
+                self.numbers.append(i)
                 yield parts[self.domain]
 
 
