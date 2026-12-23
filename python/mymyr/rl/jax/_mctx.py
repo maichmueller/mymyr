@@ -112,22 +112,20 @@ def mctx_recurrent_fn(
 
 
 def goal_count_value(table: Any) -> Callable[[Any, Observation], Any]:
-    """A parameter-free value function: minus the unsatisfied goal atoms of the observed states (goal-count shaping)
-    under each environment's goal (its per-env goal masks with goals=True, else its instance's goal of
-    ``table``, a TaskSuite, a TaskTable or a Task); for tests and baselines."""
+    """A parameter-free value function: minus the goal counts of the observed states
+    (:func:`mymyr.rl.num_unsatisfied_goals`: goal-count shaping) under each environment's goal (its per-env goal masks
+    with goals=True, else its instance's goal of ``table``, a TaskSuite, a TaskTable or a Task, of any kind); for tests and
+    baselines."""
     from mymyr import rl
-
-    gpos, gneg = rl.goal_masks(table, framework="jax")  # uint32 [I, 2W]
-    pos, neg = jnp.asarray(gpos), jnp.asarray(gneg)
 
     def value(params: Any, obs: Observation) -> Any:
         del params
-        if obs.goal_pos.shape[-1]:
-            p, n = obs.goal_pos, obs.goal_neg
-        else:
-            p, n = pos[obs.task_id], neg[obs.task_id]
-        s = obs.state[..., : p.shape[-1]]
-        missing = jax.lax.population_count(p & ~s).sum(-1) + jax.lax.population_count(n & s).sum(-1)
-        return -missing.astype(jnp.float32)
+
+        def rows(x: Any) -> Any:
+            return x.reshape(-1, x.shape[-1])
+
+        goals = (rows(obs.goal_pos), rows(obs.goal_neg)) if obs.goal_pos.shape[-1] else None
+        count = rl.num_unsatisfied_goals(table, rows(obs.state), obs.task_id.reshape(-1), goals=goals)
+        return -count.astype(jnp.float32).reshape(obs.task_id.shape)
 
     return value

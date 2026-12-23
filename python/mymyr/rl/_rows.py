@@ -44,6 +44,10 @@ def _goals(what: int, table: TableLike, states: Any, task_ids: Any, goals: Optio
                 return ops.goals_of(what, table, states, task_ids, pos, neg)[0]
             out = ops.GOAL_OPS[what](ops.handle(table), states, task_ids, pos, neg)
             return out if what == STATUS else out[0]
+    elif _in_jax(states, task_ids, *masks):
+        from mymyr.rl.jax import _rows
+
+        return _rows.goals(what, table, states, task_ids, *_goal_pair(goals))
     return _HOST_GOALS[what](table, states, task_ids, goals, *pool)
 
 
@@ -70,13 +74,13 @@ def is_goal(table: TableLike, states: Any, task_ids: Optional[Any] = None, *, go
     outside the table, an atom slot that its instance does not have, fewer atom words than its instance, or a goal bit
     outside the fluent slots of its instance. The members of ``pool`` share the rows there.
 
-    CUDA tensors are read on their device, where every invalid row gives False, as nothing waits for the rows;
-    :func:`row_status` says why. The first use of a table on a device uploads its goals, which waits; the device keeps
-    them while ``table`` lives, so make that call before a CUDA graph capture and keep ``table`` until the last replay.
-    The device evaluates the axioms of goals over derived atoms, unless a rule has more than 16 parameters or numeric
-    constraints, or an instance has more than 2048 objects. The rows of a table with such a goal go to the host, which
-    waits and which a CUDA graph capture refuses. The call traces under ``torch.compile`` and maps under
-    ``torch.func.vmap``."""
+    CUDA tensors and JAX arrays on a GPU or in a trace are read on their device, where every invalid row gives False, as
+    nothing waits for the rows; :func:`row_status` says why. The first use of a table on a device uploads its goals,
+    which waits; the device keeps them while ``table`` lives, so make that call before a CUDA graph capture and keep
+    ``table`` until the last replay. The device evaluates the axioms of goals over derived atoms, unless a rule has more
+    than 16 parameters or numeric constraints, or an instance has more than 2048 objects. The rows of a table with such
+    a goal go to the host, which waits and which a CUDA graph capture refuses. The call traces under ``torch.compile``
+    and ``jax.jit`` (the compiled function keeps the goals) and maps under ``vmap``."""
     return _goals(HOLDS, table, states, task_ids, goals, pool)
 
 

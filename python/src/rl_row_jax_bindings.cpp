@@ -1,0 +1,573 @@
+// mymyr._core._rl_rows_jax: the XLA FFI targets of the functions of state rows (mymyr.rl.jax).
+//   RowGoals(table)               a TaskSuite, a TaskTable or a Task registered for the targets below: `handle` is the
+//                                 FFI attribute of its calls
+//   ffi_targets(), ffi_types()    the XLA FFI handlers and the state types, for jax.ffi.register_ffi_target and
+//                                 jax.ffi.register_ffi_type (empty without the XLA FFI headers)
+//
+// The target mymyr_row_goals (typed XLA FFI; CPU: rl::row_goals, CUDA: cuda::RowGoals on XLA's stream). Every array is
+// XLA's: the handlers allocate no output.
+//   operands    states uint32 [N, 2 RW] (the u64 words of each row as uint32 halves, low word first); task_ids int32 [N]
+//               (or [0]: a table of one); goal_pos and goal_neg uint32 [M, 2 GW], M = N or M = 1 (one goal for every
+//               row), or [0, 0]: the goals of the rows' instances
+//   attributes  handle; what (int64): 0 whether the rows satisfy their goals, 1 their goal counts, 2 their status alone
+//   results     the value (bool [N], int32 [N], or bool [0] for the status alone); status uint8 [N]; and, where
+//               RowGoals.scratch_bytes(N) is not 0 and the call needs the goals of instances, on CUDA a uint8 scratch of
+//               at least that size (the CPU ignores it)
+// An invalid row gets its marker value and its status bits on both platforms (rl/row_status.hpp).
+//
+// The target mymyr_row_goals_sync takes the same arrays without a scratch. It evaluates the goals of a table whose axioms
+// the device cannot run (RowGoals.host_axioms) on the host, which waits for the device, so XLA runs it outside command
+// buffers.
+//
+// State and lifetime: the instantiate stage looks the handle up once and keeps the entry as the call's state, which XLA
+// destroys with the executable: a compiled function works on after its table is gone. The initialize stage uploads the
+// goals to the call's device once, and the execute stage enqueues kernels alone.
+
+#include "ffi_registry.hpp"
+#include "py_table.hpp"
+#include "typing.hpp"
+
+#include "mymyr/rl/row_goals.hpp"
+
+#if defined(MYMYR_HAS_CUDA)
+#include "capture_scope.hpp"
+#include "completed_release.hpp"
+#include "deferred_release.hpp"
+#include "mymyr/cuda/row_goals.hpp"
+#include "mymyr/cuda/runtime.hpp"
+#include "mymyr/cuda/waits.hpp"
+#endif
+
+#if defined(MYMYR_HAS_XLA_FFI)
+#include "xla/ffi/api/ffi.h"
+#endif
+
+#include <nanobind/nanobind.h>
+#include <nanobind/stl/map.h>
+#include <nanobind/stl/string.h>
+#include <nanobind/stl/tuple.h>
+#include <nanobind/stl/vector.h>
+
+#include <atomic>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+namespace mymyr::python
+{
+using namespace nb::literals;
+
+namespace
+{
+/// A registered suite, and its goals on each CUDA device that a call ran on.
+struct RowsEntry : FfiEntry
+{
+    rl::TaskSuitePtr suite;
+    std::atomic<u64> cpu_calls{0}, cuda_calls{0}, captured_calls{0};
+#if defined(MYMYR_HAS_CUDA)
+    std::string host_axioms;          // cuda::RowGoals::unsupported
+    cuda::RowGoals::Scratch scratch;  // of a call under the goals of instances
+
+    struct Device
+    {
+        cuda::ContextPtr ctx;
+        std::shared_ptr<const cuda::RowGoals> goals;
+        std::mutex mutex;
+        std::vector<std::unique_ptr<cuda::Event>> last_uses;  // the ends of the calls outside captures
+        std::atomic<bool> failed{false};
+
+        Device() = default;
+        Device(const Device&) = delete;
+        Device& operator=(const Device&) = delete;
+
+        /// The end of a call on `s`: XLA may destroy the stream before the tables go.
+        void record(cudaStream_t s) noexcept
+        {
+            try
+            {
+                std::lock_guard lock(mutex);
+                const cuda::detail::RelaxedCaptureScope capture_mode;
+                std::erase_if(last_uses, [](const auto& e) { return e->done(); });
+                auto end = std::make_unique<cuda::Event>();
+                end->record(s);
+                last_uses.push_back(std::move(end));
+            }
+            catch (...)
+            {
+                failed.store(true);
+            }
+        }
+
+        /// The tables on their way to the worker that frees them.
+        struct Retiring
+        {
+            cuda::ContextPtr ctx;
+            std::shared_ptr<const cuda::RowGoals> goals;
+
+            Retiring() = default;
+            Retiring(const Retiring&) = delete;
+            Retiring& operator=(const Retiring&) = delete;
+            void keep() noexcept { (void)new std::shared_ptr<const cuda::RowGoals>(std::move(goals)); }
+            ~Retiring()
+            {
+                try
+                {
+                    cuda::detail::release_completed(ctx, goals);
+                }
+                catch (...)
+                {
+                    keep();
+                }
+            }
+        };
+
+        /// Gives the tables up without waiting: a worker frees them after the recorded calls. (Command buffers that
+        /// captured them have ended: XLA keeps an executable until its runs are complete.) On a device that has failed,
+        /// or that is gone at the end of the process, their memory stays allocated.
+        ~Device()
+        {
+            if (!goals)
+                return;
+            const Detached detached;
+            const cuda::detail::RelaxedCaptureScope capture_mode;
+            const auto retiring = std::make_shared<Retiring>();
+            retiring->ctx = ctx;
+            retiring->goals = std::move(goals);
+            try
+            {
+                if (failed.load())
+                    throw std::runtime_error("mymyr: row goals: a call failed on the device");
+                const cuda::DeviceGuard guard(ctx->device());
+                for (const auto& end : last_uses)
+                    end->wait_on(ctx->stream());
+                cuda::detail::release_after(ctx, retiring);
+            }
+            catch (...)
+            {
+                retiring->keep();
+            }
+        }
+    };
+    std::mutex devices_mutex;
+    std::map<int, std::shared_ptr<Device>> devices;
+
+    /// The goals on device `ordinal`. With `create` they are uploaded if no call has done so, which allocates and waits:
+    /// outside a capture. Without it null for a device that does not have them.
+    std::shared_ptr<Device> device(int ordinal, bool create)
+    {
+        std::lock_guard lock(devices_mutex);
+        const auto it = devices.find(ordinal);
+        if (it != devices.end() || !create)
+            return it == devices.end() ? nullptr : it->second;
+        const cuda::PassiveWaits constructing;
+        const cuda::detail::RelaxedCaptureScope capture_mode;
+        auto made = std::make_shared<Device>();
+        made->ctx = cuda::DeviceContext::create(ordinal);
+        made->goals = std::make_shared<const cuda::RowGoals>(made->ctx, suite);
+        devices.emplace(ordinal, made);
+        return made;
+    }
+#endif
+
+    explicit RowsEntry(rl::TaskSuitePtr s) : suite(std::move(s))
+    {
+#if defined(MYMYR_HAS_CUDA)
+        host_axioms = cuda::RowGoals::unsupported(*suite);
+        scratch = cuda::RowGoals::scratch(*suite);
+#endif
+    }
+};
+using EntryPtr = std::shared_ptr<RowsEntry>;
+
+/// The registration of a table (Python): the registry holds its entry while this object lives.
+class PyRowGoals
+{
+public:
+    explicit PyRowGoals(SuiteArg table) : m_entry(std::make_shared<RowsEntry>(suite_of(table).suite))
+    {
+        m_handle = ffi_registry().add(m_entry);
+    }
+    ~PyRowGoals() { ffi_registry().remove(m_handle); }
+    PyRowGoals(const PyRowGoals&) = delete;
+    PyRowGoals& operator=(const PyRowGoals&) = delete;
+
+    [[nodiscard]] i64 handle() const noexcept { return m_handle; }
+    [[nodiscard]] RowsEntry& entry() const noexcept { return *m_entry; }
+
+private:
+    EntryPtr m_entry;
+    i64 m_handle = 0;
+};
+
+#if defined(MYMYR_HAS_XLA_FFI)
+namespace ffi = xla::ffi;
+
+/// What a call gives besides the status (its attribute `what`).
+enum class What : i64
+{
+    Holds,
+    Count,
+    Status,
+};
+
+/// The state of one call site of an executable. Each platform's XLA runtime assigns its own type ids: 0 the CPU, 1 CUDA.
+template<int Platform>
+struct RowGoalsCall
+{
+    static ffi::TypeId id;
+    EntryPtr entry;
+    What what = What::Holds;
+};
+template<int Platform>
+ffi::TypeId RowGoalsCall<Platform>::id = {};
+template<int Platform>
+constexpr ffi::TypeInfo k_call_info = ffi::MakeTypeInfo<RowGoalsCall<Platform>>();
+using CpuCall = RowGoalsCall<0>;
+using CudaCall = RowGoalsCall<1>;
+
+[[noreturn]] void fail(const std::string& msg) { throw std::invalid_argument("mymyr: row goals: " + msg); }
+
+template<class F>
+ffi::Error guarded(F&& f)
+{
+    try
+    {
+        f();
+        return ffi::Error::Success();
+    }
+    catch (const std::invalid_argument& x)
+    {
+        return ffi::Error::InvalidArgument(x.what());
+    }
+    catch (const std::exception& x)
+    {
+        return ffi::Error::Internal(std::string(x.what()));
+    }
+}
+
+template<class Call>
+ffi::ErrorOr<std::unique_ptr<Call>> instantiate(ffi::Dictionary attrs)
+{
+    const auto handle = attrs.get<i64>("handle"), what = attrs.get<i64>("what");
+    if (!handle.has_value() || !what.has_value() || what.value() < 0 || what.value() > static_cast<i64>(What::Status))
+        return ffi::Error::InvalidArgument("mymyr: row goals: a call needs its 'handle' and its 'what' (0, 1 or 2)");
+    auto call = std::make_unique<Call>();
+    call->entry = ffi_registry().find_as<RowsEntry>(handle.value());
+    if (!call->entry)
+        return ffi::Error::InvalidArgument("mymyr: row goals: no table is registered under handle " +
+                                           std::to_string(handle.value()) +
+                                           " (it was collected; keep the table alive until its functions are compiled)");
+    call->what = static_cast<What>(what.value());
+    return call;
+}
+
+/// Rows of u64 words: uint32 [rows, 2 words].
+struct Rows
+{
+    const u64* data = nullptr;
+    u64 rows = 0;
+    u32 words = 0;
+};
+
+/// The arrays of a call.
+struct Arrays
+{
+    Rows states, pos, neg;
+    const i32* ids = nullptr;
+    bool masks = false;
+    rl::RowGoalOutputs out;
+    void* scratch = nullptr;
+    u64 scratch_bytes = 0;
+};
+
+Arrays arrays_of(const RowsEntry& e, What what, const ffi::RemainingArgs& ops, const ffi::RemainingRets& rets)
+{
+    if (ops.size() != 4 || rets.size() < 2 || rets.size() > 3)
+        fail("a call has 4 operands and 2 results, or 3 with a scratch");
+    const auto rows = [&](usize i, const char* name)
+    {
+        const auto b = ops.get<ffi::AnyBuffer>(i);
+        if (!b.has_value() || b->element_type() != ffi::DataType::U32 || b->dimensions().size() != 2 ||
+            b->dimensions()[1] % 2 != 0)
+            fail(std::string("'") + name + "' must be uint32 [rows, 2 words]");
+        if (b->element_count() && reinterpret_cast<std::uintptr_t>(b->untyped_data()) % alignof(u64) != 0)
+            fail(std::string("'") + name + "' is not 8-byte aligned");
+        return Rows{static_cast<const u64*>(b->untyped_data()), static_cast<u64>(b->dimensions()[0]),
+                    static_cast<u32>(b->dimensions()[1] / 2)};
+    };
+    Arrays a;
+    a.states = rows(0, "states");
+    if (a.states.words < e.suite->numeric_words())
+        fail("'states' must have two uint32 columns per word of a state row");
+    const auto ids = ops.get<ffi::AnyBuffer>(1);
+    if (!ids.has_value() || ids->element_type() != ffi::DataType::S32 ||
+        (ids->element_count() && ids->element_count() != a.states.rows))
+        fail("'task_ids' must be int32 [rows] or empty");
+    a.ids = ids->element_count() ? static_cast<const i32*>(ids->untyped_data()) : nullptr;
+    a.pos = rows(2, "goal_pos");
+    a.neg = rows(3, "goal_neg");
+    if (a.pos.rows != a.neg.rows || a.pos.words != a.neg.words)
+        fail("the goal masks have different shapes");
+    a.masks = a.pos.rows != 0;
+    const auto result = [&](usize i, const char* name, ffi::DataType type, u64 count) -> void*
+    {
+        const auto b = rets.get<ffi::AnyBuffer>(i);
+        if (!b.has_value() || (**b).element_type() != type || (**b).element_count() != count)
+            fail(std::string("the result '") + name + "' has the wrong type or shape");
+        return (**b).untyped_data();
+    };
+    void* value = result(0, "value", what == What::Count ? ffi::DataType::S32 : ffi::DataType::PRED,
+                         what == What::Status ? 0 : a.states.rows);
+    if (what == What::Holds)
+        a.out.holds = static_cast<u8*>(value);
+    if (what == What::Count)
+        a.out.count = static_cast<i32*>(value);
+    a.out.status = static_cast<u8*>(result(1, "status", ffi::DataType::U8, a.states.rows));
+    if (rets.size() == 3)
+    {
+        const auto b = rets.get<ffi::AnyBuffer>(2);
+        if (!b.has_value() || (**b).element_type() != ffi::DataType::U8)
+            fail("the result 'scratch' must be uint8");
+        a.scratch = (**b).untyped_data();
+        a.scratch_bytes = (**b).element_count();
+    }
+    return a;
+}
+
+ffi::Error row_goals_cpu(CpuCall* call, ffi::Dictionary, ffi::RemainingArgs ops, ffi::RemainingRets rets)
+{
+    return guarded(
+        [&]
+        {
+            RowsEntry& e = *call->entry;
+            const Arrays a = arrays_of(e, call->what, ops, rets);
+            ++e.cpu_calls;
+            if (a.states.rows == 0)
+                return;
+            const u32 numbers = e.suite->numeric_words();
+            const rl::RowGoalMasks masks{{a.pos.data, a.pos.rows, a.pos.words}, {a.neg.data, a.neg.rows, a.neg.words}};
+            rl::row_goals(*e.suite, {a.states.data, a.states.rows, a.states.words - numbers, 0, numbers}, a.ids,
+                          a.masks ? &masks : nullptr, a.out, rl::Invalid::Mark, nullptr, "row goals");
+        });
+}
+
+#define MYMYR_ROW_GOALS_BINDING .Attrs().RemainingArgs().RemainingRets()
+XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_row_goals_instantiate_cpu, instantiate<CpuCall>,
+                              ffi::Ffi::BindInstantiate().Attrs());
+XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_row_goals_cpu, row_goals_cpu,
+                              ffi::Ffi::Bind().Ctx<ffi::State<CpuCall>>() MYMYR_ROW_GOALS_BINDING);
+
+#if defined(MYMYR_HAS_CUDA)
+/// Uploads the goals to the call's device before XLA runs a call, or traces it into a command buffer.
+ffi::Error row_goals_initialize_cuda(i32 ordinal, CudaCall* call, ffi::Dictionary, ffi::RemainingArgs,
+                                     ffi::RemainingRets)
+{
+    return guarded([&] { (void)call->entry->device(ordinal, true); });
+}
+
+/// Both CUDA targets; `on_host`: the values of the goals that the device does not evaluate, for which the host waits.
+ffi::Error row_goals_on_cuda(cudaStream_t s, i32 ordinal, CudaCall* call, const ffi::RemainingArgs& ops,
+                             const ffi::RemainingRets& rets, bool on_host)
+{
+    return guarded(
+        [&]
+        {
+            constexpr const char* k_calls[] = {"rl.is_goal", "rl.num_unsatisfied_goals", "rl.row_status"};
+            const char* name = k_calls[static_cast<i64>(call->what)];
+            const cuda::CallScope scope(name);
+            RowsEntry& e = *call->entry;
+            const Arrays a = arrays_of(e, call->what, ops, rets);
+            const cuda::DeviceGuard guard(ordinal);
+            cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+            cuda::check(cudaStreamIsCapturing(s, &status), "cudaStreamIsCapturing");
+            const bool capturing = status != cudaStreamCaptureStatusNone;
+            ++e.cuda_calls;
+            if (capturing)
+                ++e.captured_calls;
+            if (a.states.rows == 0)
+                return;
+            const auto d = e.device(ordinal, !capturing);
+            if (!d)
+                fail("the goals are not on cuda:" + std::to_string(ordinal) + " (the initialize stage uploads them)");
+            struct End
+            {
+                RowsEntry::Device* device;
+                cudaStream_t s;
+                ~End()
+                {
+                    if (device)
+                        device->record(s);
+                }
+            } const end{capturing ? nullptr : d.get(), s};
+            const cuda::RowGoals& goals = *d->goals;
+            const cuda::RowGoals::Batch batch{a.states.data, a.states.rows,
+                                              a.states.words - e.suite->numeric_words(), a.states.words, a.ids};
+            const bool values = !a.masks && call->what != What::Status;
+            if (values && on_host && !goals.unsupported().empty())
+            {
+                goals.run_on_host(batch, a.out, s, name);
+                return;
+            }
+            if (const u64 need = values ? goals.scratch_bytes(a.states.rows) : 0; a.scratch_bytes < need)
+                fail("the scratch result has " + std::to_string(a.scratch_bytes) + " bytes; the rows need " +
+                     std::to_string(need));
+            if (reinterpret_cast<std::uintptr_t>(a.scratch) % alignof(u64) != 0)
+                fail("the scratch result is not 8-byte aligned");
+            const cuda::RowGoals::Masks masks{a.pos.data, a.neg.data, a.pos.rows, a.pos.words};
+            goals.run(batch, a.masks ? &masks : nullptr, a.out, a.scratch, s);
+        });
+}
+
+ffi::Error row_goals_cuda(cudaStream_t s, i32 ordinal, CudaCall* call, ffi::Dictionary, ffi::RemainingArgs ops,
+                          ffi::RemainingRets rets)
+{
+    return row_goals_on_cuda(s, ordinal, call, ops, rets, false);
+}
+ffi::Error row_goals_sync_cuda(cudaStream_t s, i32 ordinal, CudaCall* call, ffi::Dictionary, ffi::RemainingArgs ops,
+                               ffi::RemainingRets rets)
+{
+    return row_goals_on_cuda(s, ordinal, call, ops, rets, true);
+}
+
+#define MYMYR_ROW_GOALS_CUDA                                                                                           \
+    ffi::Ffi::Bind()                                                                                                   \
+        .Ctx<ffi::PlatformStream<cudaStream_t>>()                                                                      \
+        .Ctx<ffi::DeviceOrdinal>()                                                                                     \
+        .Ctx<ffi::State<CudaCall>>() MYMYR_ROW_GOALS_BINDING
+XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_row_goals_instantiate_cuda, instantiate<CudaCall>,
+                              ffi::Ffi::BindInstantiate().Attrs());
+XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_row_goals_initialize_cuda, row_goals_initialize_cuda,
+                              ffi::Ffi::BindInitialize().Ctx<ffi::DeviceOrdinal>().Ctx<ffi::State<CudaCall>>()
+                                  MYMYR_ROW_GOALS_BINDING);
+// Kernels on XLA's stream, with XLA's scratch: compatible with command buffers.
+XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_row_goals_cuda, row_goals_cuda, MYMYR_ROW_GOALS_CUDA,
+                              {ffi::Traits::kCmdBufferCompatible});
+XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_row_goals_sync_cuda, row_goals_sync_cuda, MYMYR_ROW_GOALS_CUDA);
+#undef MYMYR_ROW_GOALS_CUDA
+#endif  // MYMYR_HAS_CUDA
+#undef MYMYR_ROW_GOALS_BINDING
+#endif  // MYMYR_HAS_XLA_FFI
+
+/// A target: its name, platform, handlers per execution stage and whether XLA may trace its calls into command buffers
+/// (as rl_jax_bindings.cpp's ffi_targets()).
+using Target = std::tuple<std::string, std::string, std::map<std::string, nb::capsule>, bool>;
+
+std::vector<Target> ffi_targets()
+{
+    std::vector<Target> out;
+#if defined(MYMYR_HAS_XLA_FFI)
+    const auto add = [&](const char* name, const char* platform, XLA_FFI_Handler* instantiate,
+                         XLA_FFI_Handler* initialize, XLA_FFI_Handler* execute, bool command_buffer)
+    {
+        std::map<std::string, nb::capsule> stages;
+        stages.emplace("instantiate", nb::capsule(reinterpret_cast<void*>(instantiate)));
+        if (initialize)
+            stages.emplace("initialize", nb::capsule(reinterpret_cast<void*>(initialize)));
+        stages.emplace("execute", nb::capsule(reinterpret_cast<void*>(execute)));
+        out.emplace_back(name, platform, std::move(stages), command_buffer);
+    };
+    for (const char* name : {"mymyr_row_goals", "mymyr_row_goals_sync"})
+        add(name, "cpu", mymyr_ffi_row_goals_instantiate_cpu, nullptr, mymyr_ffi_row_goals_cpu, false);
+#if defined(MYMYR_HAS_CUDA)
+    add("mymyr_row_goals", "CUDA", mymyr_ffi_row_goals_instantiate_cuda, mymyr_ffi_row_goals_initialize_cuda,
+        mymyr_ffi_row_goals_cuda, true);
+    add("mymyr_row_goals_sync", "CUDA", mymyr_ffi_row_goals_instantiate_cuda, mymyr_ffi_row_goals_initialize_cuda,
+        mymyr_ffi_row_goals_sync_cuda, false);
+#endif
+#endif
+    return out;
+}
+
+/// The FFI state types: (name, platform, {"type_id": capsule, "type_info": capsule}) for jax.ffi.register_ffi_type.
+using TypeRegistration = std::tuple<std::string, std::string, std::map<std::string, nb::capsule>>;
+
+std::vector<TypeRegistration> ffi_types()
+{
+    std::vector<TypeRegistration> out;
+#if defined(MYMYR_HAS_XLA_FFI)
+    const auto add = [&](const char* platform, ffi::TypeId* id, const ffi::TypeInfo* info)
+    {
+        std::map<std::string, nb::capsule> reg;
+        reg.emplace("type_id", nb::capsule(static_cast<void*>(id)));
+        reg.emplace("type_info", nb::capsule(const_cast<void*>(static_cast<const void*>(info))));
+        out.emplace_back("mymyr_row_goals_call", platform, std::move(reg));
+    };
+    add("cpu", &CpuCall::id, &k_call_info<0>);
+#if defined(MYMYR_HAS_CUDA)
+    add("CUDA", &CudaCall::id, &k_call_info<1>);
+#endif
+#endif
+    return out;
+}
+}  // namespace
+
+void bind_rl_rows_jax(nb::module_& parent)
+{
+    nb::module_ m = parent.def_submodule("_rl_rows_jax", "The XLA FFI targets of the functions of state rows "
+                                                         "(mymyr.rl.jax)");
+    nb::class_<PyRowGoals>(m, "RowGoals",
+                           "The goals of a TaskTable, a TaskSuite or a Task, registered for the XLA FFI targets "
+                           "mymyr_row_goals and mymyr_row_goals_sync: their calls carry `handle`.")
+        .def("__init__", [](PyRowGoals* self, SuiteArg table) { new (self) PyRowGoals(std::move(table)); }, "table"_a)
+        .def_prop_ro("handle", &PyRowGoals::handle, "The FFI attribute `handle` of this table's calls.")
+        .def_prop_ro(
+            "host_axioms",
+            [](const PyRowGoals& r)
+            {
+#if defined(MYMYR_HAS_CUDA)
+                return r.entry().host_axioms;
+#else
+                (void)r;
+                return std::string();
+#endif
+            },
+            "Why a CUDA device does not evaluate the goals of this table's instances (empty: it does): mymyr_row_goals_sync "
+            "runs them on the host.")
+        .def(
+            "scratch_bytes",
+            [](const PyRowGoals& r, u64 rows) -> u64
+            {
+#if defined(MYMYR_HAS_CUDA)
+                return r.entry().scratch.bytes(rows);
+#else
+                (void)r;
+                (void)rows;
+                return 0;
+#endif
+            },
+            "rows"_a, "The device scratch of a call over `rows` rows under the goals of their instances (0: none).")
+        .def_prop_ro("cpu_calls", [](const PyRowGoals& r) { return r.entry().cpu_calls.load(); },
+                     "The calls run on the CPU so far.")
+        .def_prop_ro("cuda_calls", [](const PyRowGoals& r) { return r.entry().cuda_calls.load(); },
+                     "The calls enqueued on CUDA devices so far (a replay of a command buffer enqueues none).")
+        .def_prop_ro("captured_calls", [](const PyRowGoals& r) { return r.entry().captured_calls.load(); },
+                     "Those of cuda_calls that XLA traced into command buffers.")
+        .def_prop_ro(
+            "devices",
+            [](const PyRowGoals& r)
+            {
+                std::vector<int> out;
+#if defined(MYMYR_HAS_CUDA)
+                std::lock_guard lock(r.entry().devices_mutex);
+                for (const auto& [ordinal, device] : r.entry().devices)
+                    out.push_back(ordinal);
+#else
+                (void)r;
+#endif
+                return out;
+            },
+            "The CUDA devices that hold the goals.");
+    m.def("ffi_targets", &ffi_targets,
+          "The XLA FFI handlers as (target name, platform, {stage: capsule}, command-buffer compatible) for "
+          "jax.ffi.register_ffi_target; empty without the XLA FFI headers.");
+    m.def("ffi_types", &ffi_types,
+          "The FFI state types as (name, platform, {'type_id': capsule, 'type_info': capsule}) for "
+          "jax.ffi.register_ffi_type.");
+}
+}  // namespace mymyr::python
