@@ -133,14 +133,20 @@ def _native() -> Any:
 
 
 class _Layout:
-    """Which arrays a batch of an encoder stores, and their dtypes."""
+    """Which arrays a batch of a schema stores, and their dtypes, with the schema itself: one object for all encoders of
+    equal schemas (:func:`layout_of`), so that what a trace of torch.compile reads of a batch is the same object for
+    every batch of the schema."""
 
-    __slots__ = ("counts", "entity_arrays", "goal_complete", "history", "index", "relations", "targets",
+    __slots__ = ("__weakref__", "schema", "fingerprint", "options", "target_roles",
+                 "counts", "entity_arrays", "goal_complete", "history", "index", "relations", "targets",
                  "numeric", "numeric_dtype", "numeric_relations", "emits_relations", "simple", "shared",
                  "static_relations", "argumentless_relations", "custom", "inputs", "collections")
 
     def __init__(self, encoder: Any):
-        options = encoder.options
+        self.schema = encoder.schema
+        self.fingerprint = encoder.schema_fingerprint
+        self.options = options = encoder.options
+        self.target_roles = target_roles(encoder)
         numeric_relations = encoder.relation_lanes.count("numeric")
         # the refusals of the device encoder (DeviceEncoder::check_schema), also where the build has no CUDA backend
         if numeric_relations and "simple" in options["outputs"]:
@@ -190,6 +196,27 @@ class _Layout:
         if name.startswith("history_"):
             return self.history
         return True
+
+    def live(self, graphs: int, sizes: Mapping[str, Any]) -> dict[str, int]:
+        """The entries of the arrays of a batch with ``graphs`` graphs and those ``sizes`` (the dict of a batch encoded
+        with capacities) that it uses: the rows of ``relation_counts``, the columns of ``edge_index``."""
+        g, cells = graphs, graphs * self.relations
+        entities, args, targets, history = (sizes.get(name, 0) for name in ("entities", "args", "targets", "history"))
+        extents = {"task_ids": g, "num_objects": g, "entity_offsets": g + 1, "goal_complete": g, "relation_counts": g,
+                   "target_offsets": g + 1, "relation_offsets": cells + 1, "relation_arg_offsets": cells + 1,
+                   "entity_role": entities, "entity_ref": entities, "relation_args": args, "target_entity": targets,
+                   "target_group": targets, "history_offsets": g + 1, "history_entity": history, "history_dt": history,
+                   "numeric_values": sizes.get("numeric", 0), "node_offsets": g + 1,
+                   "node_label": entities + sizes["tuples"], "edge_offsets": g + 1, "edge_label": 2 * args,
+                   "edge_index": 2 * args}
+        if self.shared:
+            blocks = sizes["static_instances"] * self.static_relations + 1
+            extents.update(static_task_ids=sizes["static_instances"], static_offsets=blocks, static_arg_offsets=blocks,
+                           static_args=sizes["static_args"], static_relations=self.static_relations)
+        for c in self.collections:
+            extents[c.offsets] = g + 1
+            extents.update((array, sizes["collections"][c.name]) for array in c.arrays[1:])
+        return extents
 
     def specs(
         self, torch: Any, graphs: int, entities: int, args: int, targets: int, history: int = 0, *,
@@ -295,12 +322,35 @@ _devices: "weakref.WeakKeyDictionary[Any, dict[int, Any]]" = weakref.WeakKeyDict
 _lock = threading.Lock()
 
 
+# the layouts by the value of their schemas, while an encoder or a batch has them
+_interned: "weakref.WeakValueDictionary[tuple, _Layout]" = weakref.WeakValueDictionary()
+
+
+def _schema_key(encoder: Any) -> tuple:
+    """What two encoders with equal schemas agree in: the fingerprint has the relations or the definition, but neither
+    the options that decide how a batch stores them nor what is known of the constants."""
+    constants = encoder.constants
+    return (encoder.schema_fingerprint, repr(sorted(encoder.options.items())),
+            None if constants is None else tuple(constants), encoder.constants_fault)
+
+
 def layout_of(encoder: Any) -> _Layout:
+    """The layout of the encoder's schema."""
     with _lock:
         layout = _layouts.get(encoder)
         if layout is None:
-            layout = _layouts[encoder] = _Layout(encoder)
+            key = _schema_key(encoder)
+            layout = _interned.get(key)
+            if layout is None:
+                layout = _interned[key] = _Layout(encoder)
+            _layouts[encoder] = layout
         return layout
+
+
+def target_roles(schema: Any) -> tuple[int, ...]:
+    """The entity roles of the targets of a schema (or encoder) that stand for tuples, ascending."""
+    return tuple(sorted({role for name, (role, _) in zip(schema.target_group_names, schema.target_group_roles,
+                                                         strict=True) if name != "state"}))
 
 
 def _device_encoder(encoder: Any, index: int) -> Any:
@@ -1512,13 +1562,13 @@ class DeviceFlatBatch:
     _action_rows: Any = None
 
     def __init__(self, encoder: Any, arrays: dict[str, Any], exact: bool):
+        layout = layout_of(encoder)
         self._encoder = encoder
         self._device_graphs = None
-        self._schema = encoder.schema
-        self._fingerprint = encoder.schema_fingerprint
+        self._schema = layout.schema
+        self._fingerprint = layout.fingerprint
         self._table_fingerprint = encoder.table_fingerprint
-        self._options = encoder.options
-        layout = layout_of(encoder)
+        self._options = layout.options
         self._layout = layout
         self._arrays = {name: arrays[name] for name in _ARRAYS if layout.present(name)}
         for name in layout.collection_arrays():
@@ -1657,31 +1707,9 @@ class DeviceFlatBatch:
             scalars["simple_edge_labels"] = len(self._schema.simple_edge_label_names)
         arrays = self._arrays
         if self._device_graphs is not None:
-            g = scalars["num_graphs"]
-            sizes = self.sizes
-            arrays = dict(arrays)
-            extents = {"task_ids": g, "num_objects": g, "entity_offsets": g + 1, "goal_complete": g,
-                       "target_offsets": g + 1, "relation_offsets": g * self.num_relations + 1,
-                       "relation_arg_offsets": g * self.num_relations + 1, "entity_role": sizes["entities"],
-                       "entity_ref": sizes["entities"], "relation_args": sizes["args"],
-                       "target_entity": sizes["targets"], "target_group": sizes["targets"],
-                       "history_offsets": g + 1, "history_entity": sizes.get("history", 0),
-                       "history_dt": sizes.get("history", 0),
-                       "numeric_values": sizes.get("numeric", 0),
-                       "node_offsets": g + 1, "node_label": sizes["entities"] + sizes["tuples"],
-                       "edge_offsets": g + 1, "edge_label": 2 * sizes["args"]}
-            if self._layout.shared:
-                blocks = sizes["static_instances"] * self._layout.static_relations + 1
-                extents.update(static_task_ids=sizes["static_instances"], static_offsets=blocks,
-                               static_arg_offsets=blocks, static_args=sizes["static_args"],
-                               static_relations=self._layout.static_relations)
-            for c in self._layout.collections:
-                extents[c.offsets] = g + 1
-                for array in c.arrays[1:]:
-                    extents[array] = sizes["collections"][c.name]
-            arrays = {key: (value[:g] if key == "relation_counts" else
-                            value[:, :2 * sizes["args"]] if key == "edge_index" else value[:extents[key]])
-                      for key, value in arrays.items()}
+            extents = self._layout.live(scalars["num_graphs"], self.sizes)
+            arrays = {name: value[:, : extents[name]] if name == "edge_index" else value[: extents[name]]
+                      for name, value in arrays.items()}
         if self._layout.custom:
             torch = _torch()
             if self._sizes is not None:
@@ -1752,8 +1780,7 @@ class DeviceFlatBatch:
         """What every capacity batch of ``encoder`` shares, for :meth:`_of`."""
         layout = layout_of(encoder)
         present = tuple((k, name) for k, name in enumerate(_ARRAYS) if layout.present(name))
-        return (encoder, encoder.schema, encoder.schema_fingerprint, encoder.table_fingerprint, encoder.options, layout,
-                present)
+        return (encoder, layout.schema, layout.fingerprint, encoder.table_fingerprint, layout.options, layout, present)
 
     @classmethod
     def _of(cls, template: tuple, outputs: Any, entity_capacity: Optional[int] = None) -> "DeviceFlatBatch":

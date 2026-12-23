@@ -5,6 +5,7 @@
 #include "encoding_kernels.hpp"
 #include "mymyr/encoding/detail/horizon.hpp"
 #include "mymyr/encoding/detail/relations.hpp"
+#include "lane_group.cuh"
 #include "live_scan.cuh"
 
 #include <algorithm>
@@ -39,50 +40,6 @@ i64 scan_size(u64 n)
         throw std::overflow_error("mymyr: encoding: scan length overflow");
     return static_cast<i64>(n);
 }
-
-/// A group of `Lanes` consecutive lanes of a warp, as encoding::detail's group functions use it.
-template<u32 Lanes>
-struct LaneGroup
-{
-    static_assert(Lanes == 4 || Lanes == 8 || Lanes == 32);
-    u32 mask;
-
-    __device__ LaneGroup()
-        : mask(Lanes == 32 ? 0xffffffffu : (((1u << Lanes) - 1u) << (threadIdx.x & 31u & ~(Lanes - 1u))))
-    {
-    }
-    __device__ u32 lane() const { return threadIdx.x & (Lanes - 1u); }
-    __device__ u32 size() const { return Lanes; }
-    __device__ void sync() const { __syncwarp(mask); }
-    template<class X>
-    __device__ X sum_of(X x) const
-    {
-        for (u32 offset = Lanes / 2; offset > 0; offset >>= 1)
-            x += __shfl_xor_sync(mask, x, offset, Lanes);
-        return x;
-    }
-    __device__ u32 sum(u32 x) const { return sum_of(x); }
-    __device__ u64 sum(u64 x) const { return sum_of(x); }
-    __device__ u32 bit_or(u32 x) const
-    {
-        for (u32 offset = Lanes / 2; offset > 0; offset >>= 1)
-            x |= __shfl_xor_sync(mask, x, offset, Lanes);
-        return x;
-    }
-    __device__ u32 exclusive_scan(u32 x, u32& total) const
-    {
-        const u32 mine = lane();
-        u32 inclusive = x;
-        for (u32 offset = 1; offset < Lanes; offset <<= 1)
-        {
-            const u32 below = __shfl_up_sync(mask, inclusive, offset, Lanes);
-            if (mine >= offset)
-                inclusive += below;
-        }
-        total = __shfl_sync(mask, inclusive, Lanes - 1, Lanes);
-        return inclusive - x;
-    }
-};
 
 /// The scanned array: u32 entries, u64 when wide.
 struct Totals

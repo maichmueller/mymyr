@@ -14,7 +14,9 @@ import pytest
 import mymyr
 from mymyr import datasets, encoding, rl, search
 from conftest import text_task
+from mymyr.encoding import wl
 from test_rl_table import gpu_device
+from wl_support import tensors_of
 
 torch = pytest.importorskip("torch")
 
@@ -85,6 +87,13 @@ def labels(c, f, name):
     return rows._replace(**{name: f(getattr(rows, name))})
 
 
+def colored(c, f, device="cpu"):
+    """The batch of the rows as a DeviceFlatBatch, with its tuples through ``f``."""
+    batch = tensors_of(c.encoder, c.encoder.encode(c.rows), torch.device(device))
+    batch._arrays["relation_args"] = f(batch._arrays["relation_args"])
+    return batch
+
+
 def rng():
     return pytest.importorskip("mymyr.rl.torch.rng")
 
@@ -140,6 +149,11 @@ CALLS = {
     "target_of_action": lambda c, f: encoding.target_of_action(c.targets, f(c.ids)),
     "action_of_target of a NumPy batch": lambda c, f: encoding.action_of_target(c.numpy_targets, f(c.ids)),
     "action_entities_of of a NumPy batch": lambda c, f: encoding.action_entities_of(c.numpy_targets, f(c.ids)),
+    "wl.hierarchy": lambda c, f: wl.hierarchy(colored(c, f)),
+    "wl.hierarchy of several batches": lambda c, f: wl.hierarchy([colored(c, lambda x: x), colored(c, f)]),
+    "wl.hierarchy labels": lambda c, f: wl.hierarchy(colored(c, lambda x: x), f(c.ids)),
+    "wl.conflicts": lambda c, f: wl.conflicts(f(torch.ones(N, dtype=torch.int64)), c.ids),
+    "wl.conflicts labels": lambda c, f: wl.conflicts(np.zeros(N, np.int32), f(c.ids)),
     "StateRows": lambda c, f: datasets.StateRows(f(c.rows)),
     "StateRows task_ids": lambda c, f: datasets.StateRows(c.rows, f(c.ids)),
     "StateRows labels": lambda c, f: datasets.StateRows(c.rows, c.ids, labels={"cost": f(c.ids)}),
@@ -323,6 +337,7 @@ def test_without_elements_it_is_an_empty_array(case, make):
     assert len(encoding.action_entities_of(c.numpy_targets, no_ids)) == 0
     assert c.encoder.encode(none, no_ids, actions=True).num_graphs == 0
     assert rl.goal_masks(c.table, no_ids, framework="numpy")[0].shape == (0, c.table.words)
+    assert wl.conflicts(no_ids, no_ids).shape == (0, 2)
     assert rng().successor_indices(1, no_ids, no_ids, no_ids).shape == (0,)
     assert sum(b.num_graphs for b in c.suite.encode(none, no_ids, goals=(none, none)).batches.values()) == 0
 
@@ -356,6 +371,8 @@ CUDA_CALLS = {
     "StateRows task_ids": lambda c, f, rows, ids: datasets.StateRows(rows, f(ids)),
     "encode inputs": lambda c, f, rows, ids: c.custom.encode(rows, inputs={"previous": f(rows)}),
     "horizon": lambda c, f, rows, ids: encoding.horizon(c.task, f(rows)),
+    "wl.hierarchy": lambda c, f, rows, ids: wl.hierarchy(colored(c, f, rows.device)),
+    "wl.conflicts labels": lambda c, f, rows, ids: wl.conflicts(np.zeros(N, np.int32), f(ids)),
     "literal_slots": lambda c, f, rows, ids: encoding.literal_slots(
         c.encoder, f(ids), torch.zeros((N, 2), dtype=torch.int32, device=ids.device)),
 }

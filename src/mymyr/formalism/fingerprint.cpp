@@ -29,7 +29,8 @@ u64 hash_bytes(std::string_view s, u64 seed)
 
 u64 fingerprint(const TaskData& t)
 {
-    u64 h = hash_bytes(write_task_text(t), 0x6d796d7972ULL);
+    // the constants count with the names of the objects below, not as a section of the text
+    u64 h = hash_bytes(write_task_text(t, {.constants = false}), 0x6d796d7972ULL);
     h = hash::combine(h, hash_bytes(t.domain_name, 1));
     h = hash::combine(h, hash_bytes(t.problem_name, 2));
     for (const Object& o : t.objects)
@@ -41,7 +42,7 @@ u64 fingerprint(const TaskData& t)
     // the encoding goal counts when it is not the one the planner's goal gives (a task with a conjunctive goal hashes
     // as its text alone)
     if (!has_default_encoding_goal(t))
-        h = hash::combine(h, hash_bytes(write_task_text(t, true), 6));
+        h = hash::combine(h, hash_bytes(write_task_text(t, {.constants = false, .encoding_goal = true}), 6));
     return h;
 }
 }  // namespace mymyr::formalism

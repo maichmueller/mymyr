@@ -243,13 +243,13 @@ TEST(EncodingGoal, TextWithTheGoalRoundTrips)
     {
         SCOPED_TRACE(c.problem);
         const auto t = load("goals", std::string(c.problem) + ".pddl");
-        std::istringstream in(write_task_text(*t, true));
+        std::istringstream in(write_task_text(*t, {.encoding_goal = true}));
         const TaskData back = read_task_text(in);
         EXPECT_EQ(goal_text(back, true), goal_text(*t, true));
         EXPECT_EQ(back.encoding_goal_complete, t->encoding_goal_complete);
         EXPECT_EQ(back.encoding_goal_unsatisfiable, t->encoding_goal_unsatisfiable);
         // a text round trip keeps the fingerprint (it renames objects, so compare two of them)
-        std::istringstream again(write_task_text(back, true));
+        std::istringstream again(write_task_text(back, {.encoding_goal = true}));
         EXPECT_EQ(fingerprint(read_task_text(again)), fingerprint(back));
     }
 }

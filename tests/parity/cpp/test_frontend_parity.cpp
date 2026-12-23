@@ -94,7 +94,7 @@ void compare(const test::GoldenTask& gt, const TaskData& ours, bool fast, Outcom
         ++out.compared;
         std::ifstream f(g);
         const std::string file((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-        if (test::tokens(file) == test::tokens(write_task_text(mine)))
+        if (test::tokens(file) == test::tokens(write_task_text(mine, {.constants = false})))
             ++out.raw_equal;
         const auto a = test::tokens(test::canonical_text(golden, type_preds));
         auto d = test::first_difference(a, test::tokens(test::canonical_text(mine, type_preds)));

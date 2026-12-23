@@ -228,6 +228,15 @@ assert len(lights_full.applicable_actions(lights_full.initial_state)) == 6
 assert lights_full.fingerprint != lit.fingerprint
 ```
 
+## The text format
+
+`task.to_text()` writes the normalized task as plain text and `Task.from_text(path)` reads it back. The text names the
+predicates, functions, action schemas and the constants of the domain; the other objects become `o<i>` (`i` their
+index) and the parameters `x<i>`. The constants are a section of their own, `K <k> <name>...`: the first `k` objects of
+the task. A text without that section does not say which objects are constants: `task.formalism.constants_recorded` is
+then `False`, `Object.is_constant` is `False` for every object, and what tells constants apart (`constant_labels=True`
+of the [encodings](encoding.md)) refuses the task. `NormalizedTask.to_text(constants=False)` leaves the section out.
+
 ## Errors
 
 PDDL that mymyr cannot read raises `mymyr.PddlError`, a `ValueError`. Its message is one line that names the file, the

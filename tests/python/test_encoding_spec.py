@@ -75,28 +75,19 @@ def test_the_worked_example_binds_to_a_table(blocks):
 
 
 @needs_pddl
-def test_constant_labels_are_part_of_the_fingerprint():
-    """Two encoders of one definition, with and without the constants' labels, do not take each other's batches; the
-    encoder without them has the fingerprint it has when the option is left out."""
+def test_a_definition_refuses_constant_labels():
+    """The labels are those of the nodes of the Simple graph, which a definition does not have."""
     domain = ROOT / "tests/data/pddl/gripper"
     task = mymyr.Task.from_pddl(domain / "domain.pddl", domain / "p01.pddl")
     spec = EncodingSpec()
     at = spec.state.facts("at", arity=2)
     spec.relation("place", each=at, slots=at.objects)
-    plain, labelled = FlatRelationEncoder(task, spec=spec), FlatRelationEncoder(task, spec=spec, constant_labels=True)
+    plain = FlatRelationEncoder(task, spec=spec)
     assert FlatRelationEncoder(task, spec=spec, constant_labels=False).schema_fingerprint == plain.schema_fingerprint
-    assert labelled.schema_fingerprint != plain.schema_fingerprint
-    assert pickle.loads(pickle.dumps(labelled)).schema_fingerprint == labelled.schema_fingerprint
-    assert encoding.schema_from_dict(encoding.schema_to_dict(labelled.schema), task).schema_fingerprint \
-        == labelled.schema_fingerprint
-    rows = task.encode([task.initial_state])
-    caps = dict(graphs=1, entities=64, args=64)
-    batch = plain.encode(rows, capacities=caps)
-    assert plain.encode(rows, capacities=caps, into=batch) is batch
-    with pytest.raises(ValueError, match="is a batch of another schema"):
-        labelled.encode(rows, capacities=caps, into=batch)
-    with pytest.raises(ValueError, match="schema"):
-        encoding.collate([plain.encode(rows), labelled.encode(rows)])
+    for definition in (spec, EncodingSpec(), EncodingSpec.preset()):
+        for make in (FlatRelationEncoder, EncodingSchema):
+            with pytest.raises(ValueError, match="constant_labels"):
+                make(task, spec=definition, constant_labels=True)
 
 
 def test_handles_are_typed_and_belong_to_one_definition():

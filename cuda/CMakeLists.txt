@@ -95,6 +95,8 @@ target_sources(mymyr_cuda PRIVATE src/state_space.cu src/state_space.cpp)
 target_sources(mymyr_cuda PRIVATE src/multi_iw_table.cpp)
 # the relational encoder on the device: its context, scratch and kernels (cuda/encoding.hpp)
 target_sources(mymyr_cuda PRIVATE src/encoding.cpp src/encoding_prepared.cpp src/encoding.cu src/encoding_literals.cu src/encoding_horizon.cu src/encoding_space_horizon.cu src/encoding_rows.cu src/encoding_stream.cpp src/encoding_collate.cpp src/encoding_collate.cu)
+# the Weisfeiler-Leman refinement of encoded batches (cuda/wl.hpp)
+target_sources(mymyr_cuda PRIVATE src/wl.cpp src/wl.cu)
 # task suites (several domains) on the device: the suite expand and the domain split of a batch
 target_sources(mymyr_cuda PRIVATE src/suite.cu src/suite_expand.cpp)
 # device action costs (cuda/cost_program.hpp: programs over static functions, the state spaces and A*)

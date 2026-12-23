@@ -27,6 +27,8 @@ nanobind_add_module(_core FREE_THREADED NB_STATIC
     src/encoding_jax_bindings.cpp
     src/encoding_spec_bindings.cpp
     src/encoding_call_bindings.cpp
+    src/encoding_wl_bindings.cpp
+    src/encoding_wl_jax_bindings.cpp
 )
 target_link_libraries(_core PRIVATE mymyr::core mymyr::encoding mymyr_warnings)
 # mymyr.Domain, when the loki front end is built (MYMYR_FRONTEND, the default).
@@ -38,7 +40,8 @@ endif()
 if(TARGET mymyr_cuda)
     target_include_directories(_core PRIVATE ${PROJECT_SOURCE_DIR}/cuda/src)
     target_sources(_core PRIVATE src/cuda_bindings.cpp src/cuda_search_bindings.cpp src/cuda_heuristics_bindings.cpp)
-    target_sources(_core PRIVATE src/cuda_datasets_bindings.cpp src/encoding_device_bindings.cpp)
+    target_sources(_core PRIVATE src/cuda_datasets_bindings.cpp src/encoding_device_bindings.cpp
+                                 src/encoding_wl_device_bindings.cpp)
     target_link_libraries(_core PRIVATE mymyr::cuda)
 endif()
 # The XLA FFI targets of mymyr.rl.jax and mymyr.encoding.jax need the XLA FFI headers, which ship with jaxlib: found

@@ -316,7 +316,7 @@ TEST(EncodingSpecContext, ACustomDefinitionNeedsItsInputs)
               FlatEncoder::create(table, relation_major)->schema().fingerprint());
 }
 
-TEST(EncodingSpecContext, TheFingerprintCoversConstantLabelsAndNoOtherPhysicalOption)
+TEST(EncodingSpecContext, TheFingerprintCoversNoPhysicalOption)
 {
     const auto table = rl::TaskTable::single(test::pddl_task("gripper", "p01"));
     auto definition = []
@@ -333,13 +333,13 @@ TEST(EncodingSpecContext, TheFingerprintCoversConstantLabelsAndNoOtherPhysicalOp
     other.layout = Layout::Relation;
     other.index = IndexType::I64;
     EXPECT_EQ(fingerprint(definition(), other), plain);
+    // a definition without relations
+    EXPECT_EQ(fingerprint(EncodingSpec(), other), fingerprint(EncodingSpec(), {}));
+    EXPECT_NE(fingerprint(EncodingSpec(), {}), plain);
     PhysicalOptions labelled;
     labelled.constant_labels = true;
-    const u64 with = fingerprint(definition(), labelled);
-    EXPECT_NE(with, plain);
-    EXPECT_EQ(fingerprint(definition(), labelled), with);
-    // a definition without relations
-    EXPECT_NE(fingerprint(EncodingSpec(), labelled), fingerprint(EncodingSpec(), {}));
+    for (const EncodingSpec& spec : {definition(), EncodingSpec()})
+        EXPECT_THROW((void)fingerprint(spec, labelled), std::invalid_argument);
 }
 
 TEST(EncodingSpecContext, ExplainShowsTheSourceSlotsOperatorAndBoundOfEachRelation)

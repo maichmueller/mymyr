@@ -30,6 +30,7 @@ import pytest
 import mymyr
 from mymyr import datasets, encoding, rl
 from conftest import ROOT, cuda_graph, jax_operands, no_host_waits, text_task
+from mymyr.encoding import wl
 
 GRIPPER = ROOT / "tests/data/pddl/gripper"
 CAPS = dict(entities=1 << 12, args=1 << 14)
@@ -439,6 +440,17 @@ def host_jax_batch(c):
         e.encode(c.host, np.zeros(4, np.int32), actions=True))
 
 
+def each_time(c):
+    """An iterable that gives the batch of the rows, on the device, at every pass over it."""
+    batch = encoder(c).encode(c.rows, c.ids)
+
+    class Batches:
+        def __iter__(self):
+            yield batch
+
+    return Batches()
+
+
 def constant_goals(c):
     """Row goals whose constant literals are a host array."""
     goals = encoding.goal_masks(c.table, [[]] * 4, np.zeros(4, np.int32), instance_constants=True)
@@ -534,6 +546,20 @@ WAITING = {
         lambda c, b: b.relation(encoder(c).relation_names[0]).counts()),
     "a relation's or a collection's counts() or decode() / JAX": (
         jax_batch, lambda c, b: b.relation(encoder(c).relation_names[0]).counts()),
+    # (the four graphs together have more entities than one may have)
+    "encoding.wl.stable": (lambda c: encoder(c).encode(c.rows, c.ids),
+                           lambda c, b: wl.stable(b, 2, max_entities=len(b.entity_role) // 4)),
+    "encoding.wl.refine / JAX": (lambda c: jax_encode(encoder(c), c.jax(c.host), c.jax(c.ids)),
+                                 lambda c, b: wl.refine(b, 1, 2, max_entities=len(b.entity_role) // 4)),
+    "encoding.wl.hierarchy": (lambda c: encoder(c).encode(c.rows, c.ids), lambda c, b: wl.hierarchy(b)),
+    "encoding.wl.hierarchy / with capacities": (
+        lambda c: encoder(c).encode(c.rows, c.ids, capacities=BATCH_CAPS), lambda c, b: wl.hierarchy([b])),
+    "encoding.wl.hierarchy / JAX": (jax_batch, lambda c, b: wl.hierarchy(b)),
+    "encoding.wl.hierarchy / batches made on the way": (each_time, lambda c, b: wl.hierarchy(b)),
+    "encoding.wl.hierarchy / labels": (
+        lambda c: encoder(c).encode(c.host), lambda c, b: wl.hierarchy(b, c.ids)),
+    "encoding.wl.conflicts": (None, lambda c, _: wl.conflicts(c.ids + 1, np.arange(4))),
+    "encoding.wl.conflicts / JAX labels": (lambda c: c.jax(c.ids), lambda c, ids: wl.conflicts(np.arange(4), ids)),
     # the device arrays that an environment on the CPU takes
     "BatchedEnv.reset / CUDA ids for the CPU": (cpu_env, lambda c, env: env.reset(task_ids=c.ids)),
     "BatchedEnv.step / CUDA actions for the CPU": (cpu_env, lambda c, env: env.step(c.ids)),
@@ -742,7 +768,14 @@ def test_a_call_that_reads_device_arrays_is_reported_once(case):
     from mymyr import cuda
 
     ids = default_jax(case.ids)
+    exact, bounded = e.encode(case.rows, case.ids), jax_batch(case)
+    suite = encoding.SuiteEncoder(case.suite).encode(case.suite_rows, case.suite_ids)
     calls = {
+        "encoding.wl.hierarchy": (lambda: wl.hierarchy(exact, case.ids), lambda: wl.hierarchy([exact, bounded], k=3),
+                                  lambda: wl.hierarchy(suite, {0: case.ids[:1], 1: case.ids[:1]}),
+                                  lambda: wl.hierarchy([suite, suite])),
+        "encoding.wl.conflicts": (lambda: wl.conflicts(wl.stable(exact).graph, case.ids),
+                                  lambda: wl.conflicts(wl.stable(bounded).graph, ids)),
         "a host operation": (lambda: jax_expand(case, rows, ids, capacity=99),
                              lambda: rj.expand(case.table, rows, 8, ids, capacity=99),
                              lambda: jax_encode(e, rows, ids, actions=True, capacities=BATCH_CAPS),
@@ -965,12 +998,19 @@ def test_the_maps_of_a_host_batch_of_jax_arrays_stay_in_host_memory(case):
     batch, entities = host_jax_batch(case)
     expansion, zeros = rl.expand(case.table, case.host, np.zeros(4, np.int32)), np.zeros(4, np.int64)
     empty = encoder(case, target_sources=("action",)).encode(case.host[:0], zeros[:0], framework="jax")
+    rows, e = cpu_jax_rows(case)
+    jitted = [jax_encode(e, rows, zeros, actions=True, capacities=BATCH_CAPS, live=3),
+              jax_encode(e, rows, zeros, actions=True)]
     with no_host_waits(), sys.modules["jax"].transfer_guard_device_to_host("disallow_explicit"):
         out = [encoding.action_indices(batch), encoding.action_indices(batch, entities),
                encoding.action_rows(batch, expansion), encoding.action_rows(batch, expansion, entities),
                encoding.action_of_target(batch, zeros), encoding.target_of_action(batch, zeros),
                encoding.action_entities_of(batch, zeros, zeros), encoding.target_graph(batch),
-               encoding.action_indices(empty, np.full(3, -1)), encoding.action_of_target(empty, zeros[:0])]
+               encoding.action_indices(empty, np.full(3, -1)), encoding.action_of_target(empty, zeros[:0]),
+               encoding.tuple_graph(batch), encoding.tuple_relation(batch), encoding.target_tuples(batch),
+               *(colors for b in (batch, *jitted) for colors in (*wl.refine(b, 1, 2), *wl.stable(b, 2)))]
+        for b in (batch, *jitted):
+            wl.hierarchy(b)
     assert {d.platform for x in out for d in x.devices()} == {"cpu"}
 
 

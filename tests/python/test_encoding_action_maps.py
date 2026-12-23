@@ -258,6 +258,8 @@ JAX_BATCH_OF_THE_HOST = """
 import jax, numpy as np
 from conftest import text_task
 from mymyr import encoding, rl
+from mymyr.encoding import wl
+from wl_support import assert_colors, wanted
 
 first, second = jax.devices()
 task = text_task("gripper__prob05")
@@ -270,7 +272,8 @@ calls = [lambda b: encoding.action_indices(b), lambda b: encoding.action_indices
          lambda b: encoding.action_of_target(b, zeros), lambda b: encoding.target_of_action(b, zeros),
          lambda b: encoding.action_entities_of(b, zeros, zeros), lambda b: encoding.target_graph(b),
          lambda b: encoding.tuple_columns(b).tuple, encoding.entity_counts, encoding.tuple_counts,
-         encoding.entity_graph, encoding.entity_roles, encoding.object_mask]
+         encoding.entity_graph, encoding.entity_roles, encoding.object_mask, encoding.tuple_graph,
+         encoding.tuple_relation, encoding.target_tuples]
 of_none = [lambda b: encoding.action_of_target(b, zeros[:0]), lambda b: encoding.action_indices(b, np.full(4, -1))]
 no_actions = encoder.encode(rows, framework="jax")
 with jax.default_device(second):
@@ -292,6 +295,17 @@ with jax.default_device(second):
     out = encoding.action_of_target(batch, jax.numpy.zeros(3, int))  # JAX moves an array of its default device
     assert out.devices() == {first}
     np.testing.assert_array_equal(out, encoding.action_of_target(same, zeros))
+    exact = encoder.encode(rows, actions=True, framework="jax")
+    from mymyr.encoding import jax as ej
+    given, ids = jax.device_put(rows.view(np.uint32), first), jax.device_put(zeros.astype(np.int32), first)
+    caps = dict(graphs=3, entities=len(host.entity_role), args=len(host.relation_args), targets=len(host.target_entity))
+    live = ej.encode(encoder, given, ids, actions=True, capacities=caps, live=3)
+    for batch in (exact, live, ej.encode(encoder, given, ids, actions=True)):
+        with jax.transfer_guard_device_to_device("disallow_explicit"):
+            colors = wl.refine(batch, 2), wl.stable(batch, 2)
+            assert wl.hierarchy(batch, of="target").steps == wl.hierarchy(host, of="target").steps
+        for got, want in zip(colors, (wl.refine(host, 2), wl.stable(host, 2)), strict=True):
+            assert_colors(got, wanted(want, [array.shape[-2] for array in got[:3]]), first)
 print("ok")
 """
 

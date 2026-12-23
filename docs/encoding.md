@@ -40,6 +40,8 @@ The encoder is used by the other modules as well:
   [encoders, schemas and batches](datasets.md#encoders-schemas-and-batches).
 - [State spaces and search frontiers](search.md#encoding-the-states-of-a-search) as encoder input, and horizons built
   from a state space's arrays.
+- [The Weisfeiler-Leman hierarchy](wl.md) of the graphs of any encoder: what a network can tell apart in them, for the
+  [batches of NumPy, torch and JAX](wl.md#tensors-and-devices).
 
 ## Encoders and options
 
@@ -101,9 +103,9 @@ raises `ValueError` naming the allowed ones, an option a class does not take `Ty
   `parent_relation`, `sibling_relation`, `cousin_relation` or a `root_policy` other than `include` without a horizon
   mode; a horizon mode over a domain with fluent numeric functions, whatever `include_numeric` says;
 - `statics='shared'` together with a horizon mode or with the `'simple'` output; no `outputs`; `constant_labels`
-  without the `'simple'` output, or for a task without recorded constants; the `'simple'` output with
-  `predicate_virtual_nodes` or `entity_arrays='auto'`; and, without the `'relations'` output, a `layout` other than
-  `'graph'` or `emit_counts=False`.
+  without the `'simple'` output, with a definition (`spec=`), or for a table whose instances have no common constants;
+  the `'simple'` output with `predicate_virtual_nodes` or `entity_arrays='auto'`; and, without the `'relations'` output,
+  a `layout` other than `'graph'` or `emit_counts=False`.
 
 An encoder has the properties of its schema (`schema`, `options`, `relation_names`, `relation_id(name)`,
 `relation_lanes`, ...), its `table` and the `table_fingerprint` of that table.
@@ -287,21 +289,24 @@ a tuple; entity and graph ids are local to each domain's batch. They compute arr
 | `object_entities(batch)` | `[sum(num_objects)]`, I | batch-global object entity ids, graph after graph |
 | `target_graph(batch)` | `[targets]`, int64 | the graph of each target slot, for a softmax or a sum over each graph's targets |
 | `tuple_columns(batch)` | four arrays `[args]` | `TupleColumns(tuple, position, relation, live)`: the tuple, the position in it and the relation of each entry of `relation_args` (int64), and whether the entry is used (bool) |
+| `tuple_graph(batch)` | `[T]`, I | the graph of each tuple, in either layout |
+| `tuple_relation(batch)` | `[T]`, I | the relation id of each tuple |
+| `target_tuples(batch)` | `[N]`, I | the tuple that each entry of `target_entity` stands for: a goal literal, subgoal, action or history tuple |
 
 ```python
-from mymyr.encoding import entity_counts, entity_graph, object_entities, object_mask
+from mymyr.encoding import entity_counts, entity_graph, object_entities, object_mask, tuple_graph, tuple_relation
 
 sizes = entity_counts(batch)
 pooling_index = entity_graph(batch)
 objects = object_entities(batch)  # graph g contributes num_objects[g] ids
 is_object = object_mask(batch)
+relation, graph = tuple_relation(batch), tuple_graph(batch)  # the cell of each tuple
 ```
 
 All but `object_entities` support `jax.jit`, `torch.compile` and CUDA graph capture without reading device values on the
-host. Their
-shapes include capacity: per-graph entries past the live graph count are zero; unused entity entries point to
-the last live graph (live count − 1, or -1 with no live graphs), with role 0 and object mask False. `E` is the stored entity
-extent, or the scalar entity capacity retained by a device/JAX batch with implicit arrays. Host batches with
+host. Their shapes include capacity: per-graph entries past the live graph count are zero; unused entity entries point to
+the last live graph (live count − 1, or -1 with no live graphs), with role 0 and object mask False. `E` is the stored
+entity extent, or the scalar entity capacity retained by a device/JAX batch with implicit arrays. Host batches with
 implicit arrays have no entity capacity storage, so their per-entity results cover only the live entities.
 When wrapping the raw torch op's outputs with `DeviceFlatBatch.from_arrays`, supply `entity_capacity=` if entity
 arrays are implicit and per-entity helpers will be used. Unused target slots map to the last live graph too, or to
@@ -309,6 +314,13 @@ graph 0 with none, so `target_graph` is always an index; unused argument slots h
 results are int32 in JAX without 64-bit types. `object_entities` has a data-dependent result length:
 it cannot run under `jax.jit` or CUDA graph capture, and selecting objects on CUDA waits to allocate the result.
 Use `object_mask` inside compiled or captured computations.
+
+The tuple indices of `tuple_columns`, `tuple_graph`, `tuple_relation` and `target_tuples` count the batch's tuples in
+its order, whatever the layout and with or without the counts. `T` is the number of tuples of a host batch. For a device or JAX batch it is
+a bound that the shapes give: the extent of `relation_args`, and that of `num_objects` for every relation without
+arguments. An index without a tuple has relation 0 and the last live graph, and a target past the live ones the tuple
+-1. The tuples of [shared static blocks](#shared-statics) have no index. `target_tuples` raises `ValueError` for a
+batch without targets and for a horizon batch, whose targets are states.
 
 Per-graph object sizes are already `batch.num_objects`; the source of each relation is `batch.schema.relation_lanes`
 ([Lanes](#lanes)).
@@ -1267,9 +1279,9 @@ followed by one node per tuple in graph-major tuple order (relation id, then tup
 node_offsets[g]` is the graph's entities plus its tuples. The label of an entity node is its role (`entity_role`: 0 to
 8; role 1 is unused without `predicate_virtual_nodes`, which Simple refuses); the label of a tuple's node is
 `9 + the relation id`. With `constant_labels=True` an object that is a constant of the domain has the label `9 + R + c`
-instead of 0, `c` the constant's index in the domain's constant list (`schema.simple_constants` of them), so that the
-label means the same object in every problem of the domain. `schema.simple_label_names` lists the role names, then the
-relation names, then the constant names; its length is the vocabulary size of `node_label`.
+instead of 0, `c` the constant's index in the domain's constant list (`schema.constants`, `schema.simple_constants` of
+them), so that the label means the same object in every problem of the domain. `schema.simple_label_names` lists the
+role names, then the relation names, then the constant names; its length is the vocabulary size of `node_label`.
 
 **Edges.** For every tuple `t` (its node `a`) and every position `k` of its relation (the encoded arity, so a nullary
 atom has one position, its auxiliary entity, and none with `nullary='arity0'`, where its node has no edges), the entity
@@ -1305,9 +1317,14 @@ rest is zero. `edge_index` is then `[2, 2 * args]`.
 graph keeps the entity arrays) and `statics='shared'` (the graph holds the static tuples among its own) raise
 `ValueError` with Simple, and so do `layout='relation'` and `emit_counts=False` without the `'relations'` output, since
 the batch has no relation arrays for them to shape. `constant_labels` needs the `'simple'` output and the constants of
-the domain: a task read from mymyr's text format does not record them, so a table with such a task raises `ValueError`
-with `constant_labels=True` (a PDDL domain without constants has none to label). `entity_names` and `describe` read the
-relation arrays and raise `ValueError` for a Simple-only batch, and `hgraph` views relation arrays.
+the domain, the same names in the same order in every instance of the table: `schema.constants` lists them, and is
+`None` when the instances have no common constants (`schema.constants_fault` says why). A task text without a section of
+the constants ([the text format](parsing-and-tasks.md#the-text-format)) does not record them, and domain files that
+agree in their predicates and actions can still declare different constants; a table with such tasks raises `ValueError`
+with `constant_labels=True`, naming the instance and the difference (a PDDL domain without constants has none to label).
+A [definition](#relation-definitions) has no Simple graph and refuses `constant_labels`: a relation of its own can say
+which objects are constants. `entity_names` and `describe` read the relation arrays and raise `ValueError` for a
+Simple-only batch, and `hgraph` views relation arrays.
 
 Rows in CUDA memory give the same Simple arrays ([Encoding on the device](#encoding-on-the-device)), for both index
 types, in exact and capacity calls, the torch op, device row streams and collation; the fill kernels write the Simple
@@ -1813,10 +1830,10 @@ Binding freezes a definition. Its canonical form names every logical choice and 
 `definition.fingerprint` is its 64-bit hash, `definition.to_dict()` a plain dict that `json` writes and reads back and
 `EncodingSpec.from_dict(record)` rebuilds, and a definition pickles as its canonical form. Equal definitions have equal
 fingerprints whatever the layout or index type of their encoders. The `schema_fingerprint` of an encoder of a definition
-covers the definition, the catalog it binds to and, with `constant_labels`, the names of the constants, and no other
-physical option. Frozen definitions compare and hash by their canonical form: a definition equals its copies restored by
-`pickle` or `from_dict`, and their handles of one kind and key are equal, so either keys the same `inputs=` entry or
-dict (hashing a definition freezes it; an open definition equals only itself).
+covers the definition and the catalog it binds to, and no physical option. Frozen definitions compare and hash by their
+canonical form: a definition equals its copies restored by `pickle` or `from_dict`, and their handles of one kind and
+key are equal, so either keys the same `inputs=` entry or dict (hashing a definition freezes it; an open definition
+equals only itself).
 
 `encoder.explain()` tells what the bound encoder does with its definition: per relation a `RelationPlan` (`id`,
 `name`, `lane`, `source`, `slots`, the operator `op`, the `kernel` that writes its tuples, and `bound` / `max_tuples`,
@@ -1835,7 +1852,7 @@ assert encoding.EncodingSpec.from_dict(record).fingerprint == definition.fingerp
 | | Supported | Refused when the encoder is built |
 |---|---|---|
 | Tables | a `Task` or `TaskTable` of one domain; `SuiteEncoder(suite, spec=definition)` binds it to every domain of a suite | |
-| Outputs | the relation arrays and the collections, both layouts, int32 and int64 indices, with or without counts and entity arrays | the Simple graph and the HGraph view (`outputs=('relations',)` only), shared statics (`statics='repeat'` only) |
+| Outputs | the relation arrays and the collections, both layouts, int32 and int64 indices, with or without counts and entity arrays | the Simple graph with its `constant_labels` and the HGraph view (`outputs=('relations',)` only), shared statics (`statics='repeat'` only) |
 | Options | the physical options of the encoder | the logical options beside `spec=`: a preset goes into the definition (`EncodingSpec.preset(...)`) |
 | Encoders | `FlatRelationEncoder`, `SuiteEncoder` | horizons, transitions and the Simple encoder (they take no definition) |
 | Backends | the CPU encoder; on CUDA exact, capacity and captured calls, streams and collation; the torch op `mymyr::encode_flat_v2`; the JAX target `mymyr_encode_flat_v2` | the actions of numeric tables on CUDA and in JAX; on CUDA a definition with more than 64 input and collection arrays |
@@ -2561,6 +2578,8 @@ reduces the relational payload; [shared statics](#shared-statics) avoid repeatin
 [HGraph](#the-hgraph-view) exposes typed relations, while the [Simple graph](#the-simple-graph) stores a homogeneous
 graph with explicit node/edge labels. [Action targets](#actions) add selectable actions;
 [horizons](#horizons-and-transitions) include successor context.
+[The Weisfeiler-Leman hierarchy](wl.md) of an encoding says whether the states or actions of a set with different labels
+differ in it at all, and how many layers, or which stronger kind of network, it takes to tell them apart.
 
 The following measurements use an **NVIDIA L4 (GPU 0)** and batches of **1,024 and 8,192 states**, with int32 indices.
 Rows use the **Childsnack domain, problem p16-easy**, except the numeric row, which uses
@@ -2733,6 +2752,8 @@ holds the batch alive and answers in constant time per type: `num_nodes(type)`, 
 out)`, `edge_type(i)` and `find_edge_type(relation, slot)`, `edge_index_1(i)` (an `IndexRow`: a pointer, a size and a
 stride into the batch's `relation_args`, with `wide()` for int64) and `edge_index_0(i, out)`, which writes the arange.
 The node types are the relations in relation order and then `symbol_type()`.
+
+`mymyr/encoding/wl.hpp` has the [Weisfeiler-Leman hierarchy](wl.md#c) of a batch.
 
 `mymyr/encoding/stream.hpp` has the streams: `FlatStream(encoder)` with `append(EncodeInput)`, `size()`, `clear()`
 and `flush(pool)` (or `flush(pool, capacities, sizes)`), and `FlatMutableStream(encoder)` with `append(indices,

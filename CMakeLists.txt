@@ -190,7 +190,7 @@ add_library(mymyr_encoding STATIC src/mymyr/encoding/options.cpp src/mymyr/encod
     src/mymyr/encoding/horizon_graphs.cpp src/mymyr/encoding/validate.cpp src/mymyr/encoding/stream.cpp
     src/mymyr/encoding/hgraph.cpp src/mymyr/encoding/collate.cpp src/mymyr/encoding/capacity.cpp
     src/mymyr/encoding/signature.cpp src/mymyr/encoding/call.cpp
-    src/mymyr/encoding/explain.cpp)
+    src/mymyr/encoding/explain.cpp src/mymyr/encoding/wl.cpp src/mymyr/encoding/wl_tuples.cpp)
 add_library(mymyr::encoding ALIAS mymyr_encoding)
 set_target_properties(mymyr_encoding PROPERTIES EXPORT_NAME encoding)
 target_link_libraries(mymyr_encoding PUBLIC mymyr::core PRIVATE $<BUILD_INTERFACE:mymyr_warnings>)
