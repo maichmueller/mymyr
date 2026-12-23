@@ -215,6 +215,39 @@ def test_capacities_and_live_rows(kinds, place):
         assert_same_hierarchy(wl.hierarchy(part, labels[:-1]), wl.hierarchy(live, labels[:-1]))
 
 
+@pytest.mark.parametrize("kind", ["numeric", "numeric in the relation layout"])
+def test_numbers_of_every_kind(kind, kinds, place):
+    """Among them denormal ones, which XLA and torch.set_flush_denormal read as zero where they compute on the CPU."""
+    encoder, host, _ = kinds(kind)
+    arrays = host.as_dict("numpy")
+    dtype, count = arrays["numeric_values"].dtype, len(arrays["numeric_values"])
+    tiny, bits = np.finfo(dtype).smallest_subnormal, np.dtype(f"u{dtype.itemsize}")
+    values = np.resize(np.array([0.0, -0.0, np.nan, -np.nan, np.inf, -np.inf, tiny, -tiny, 3 * tiny, 1000 * tiny, 1.0,
+                                 0.1, np.finfo(dtype).tiny, np.finfo(dtype).max], dtype), count)
+    values.view(bits)[::15] = 0x7F800123 if dtype == np.float32 else 0x7FF0000000000123  # another NaN
+    host = encoding.FlatBatch.from_arrays(host.schema, {**arrays, "numeric_values": values})
+    given = [place.of(encoder, host), *([] if place.framework == "NumPy" else [place.of(encoder, host, spare=3)])]
+    want = [(call, call(host)) for call in (partial(wl.refine, rounds=2), wl.stable, partial(wl.stable, neighbors="set"))]
+    flush = contextlib.nullcontext()
+    if place.name == "torch, CPU":
+        import torch
+
+        flush = contextlib.ExitStack()
+        if torch.set_flush_denormal(True):
+            flush.callback(torch.set_flush_denormal, False)
+    with flush:
+        got = [[call(batch) for call, _ in want] for batch in given]
+        again = [call(host) for call, _ in want]
+    for (call, first), second in zip(want, again, strict=True):
+        assert all(np.array_equal(x, y) for x, y in zip(first, second, strict=True))
+    for batch, results in zip(given, got, strict=True):
+        for (_, expected), colors in zip(want, results, strict=True):
+            if place.framework == "NumPy":
+                assert all(np.array_equal(x, y) for x, y in zip(expected, colors, strict=True))
+            else:
+                assert_colors(colors, wanted(expected, extents_of(batch)), place.device)
+
+
 @pytest.mark.parametrize("outputs", [("simple",), ("relations", "simple")])
 def test_the_simple_graphs_that_a_device_does_not_encode(outputs):
     import mymyr

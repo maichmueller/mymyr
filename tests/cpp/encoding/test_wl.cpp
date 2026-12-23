@@ -11,13 +11,19 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <numeric>
 #include <random>
 #include <set>
 #include <thread>
+
+#if defined(__SSE2__)
+#include <immintrin.h>
+#endif
 
 using namespace mymyr;
 using namespace mymyr::encoding;
@@ -676,6 +682,47 @@ TEST(Wl, TheFirstLevelHasTheClassesOfExactRefinement)
                 }
         });
     EXPECT_GT(compared, 400u);
+}
+
+TEST(Wl, AValueCountsAsItsNumber)
+{
+    // what the arithmetic of numbers says, where it keeps denormal numbers
+    const auto number = [](f64 x) {
+        return x != x ? std::bit_cast<u64>(std::numeric_limits<f64>::quiet_NaN()) : x == 0 ? 0 : std::bit_cast<u64>(x);
+    };
+    std::mt19937_64 rng(5);
+    std::vector<f32> singles;
+    std::vector<f64> doubles;
+    for (u64 exponent = 0; exponent < 256; ++exponent)
+        for (const u64 sign : {0, 1})
+            for (u64 i = 0; i < 40; ++i)
+            {
+                const u64 fraction = i == 0 ? 0 : i == 1 ? 1 : i == 2 ? ~u64{0} : i < 26 ? u64{1} << (i - 3) : rng();
+                singles.push_back(std::bit_cast<f32>(
+                    static_cast<u32>(sign << 31 | exponent << 23 | (fraction & 0x7FFFFF))));
+                doubles.push_back(std::bit_cast<f64>(sign << 63 | (exponent * 8 + (exponent == 255 ? 7 : 0)) << 52 |
+                                                     (fraction & 0xFFFFFFFFFFFFF)));
+            }
+    Words of_singles, of_doubles;
+    for (u64 i = 0; i < singles.size(); ++i)
+    {
+        of_singles.push_back(number(static_cast<f64>(singles[i])));
+        of_doubles.push_back(number(doubles[i]));
+    }
+    const auto check = [&] {
+        for (u64 i = 0; i < singles.size(); ++i)
+        {
+            ASSERT_EQ((wl::ValueView{singles.data(), wl::ValueType::F32}.bits(i)), of_singles[i]) << i;
+            ASSERT_EQ((wl::ValueView{doubles.data(), wl::ValueType::F64}.bits(i)), of_doubles[i]) << i;
+        }
+    };
+    check();
+#if defined(__SSE2__)
+    const unsigned state = _mm_getcsr();
+    _mm_setcsr(state | 0x8040);  // denormal numbers are flushed to zero, those that are read and those that are written
+    check();
+    _mm_setcsr(state);
+#endif
 }
 
 TEST(Wl, ValuesOfNumericTuplesAreSeen)

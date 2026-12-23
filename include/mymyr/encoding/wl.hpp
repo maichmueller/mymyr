@@ -201,18 +201,46 @@ enum class ValueType : u8
 };
 
 /// The bits that a value counts by: those of the integer as i64, and of the number as f64 with one zero and one NaN.
+/// Those of a number follow from its own bits without arithmetic on it, so that they are the same where denormal numbers
+/// are flushed to zero, as XLA does on the CPU.
 [[nodiscard]] MYMYR_HD u64 value_bits(i64 x) { return static_cast<u64>(x); }
 [[nodiscard]] MYMYR_HD u64 value_bits(f64 x)
 {
-    if (x != x)
-        return 0x7FF8000000000000ULL;
-    if (x == 0.0)
-        return 0;
+    constexpr u64 infinity = 0x7FF0000000000000ULL, sign = 0x8000000000000000ULL;
 #if defined(__CUDA_ARCH__)
-    return static_cast<u64>(__double_as_longlong(x));
+    const u64 bits = static_cast<u64>(__double_as_longlong(x));
 #else
-    return std::bit_cast<u64>(x);
+    const u64 bits = std::bit_cast<u64>(x);
 #endif
+    const u64 magnitude = bits & ~sign;
+    return magnitude > infinity ? 0x7FF8000000000000ULL : magnitude == 0 ? 0 : bits;
+}
+[[nodiscard]] MYMYR_HD u64 value_bits(f32 x)
+{
+#if defined(__CUDA_ARCH__)
+    const u32 bits = static_cast<u32>(__float_as_int(x));
+#else
+    const u32 bits = std::bit_cast<u32>(x);
+#endif
+    const u32 magnitude = bits & 0x7FFFFFFFU;
+    if (magnitude > 0x7F800000U)
+        return 0x7FF8000000000000ULL;
+    if (magnitude == 0)
+        return 0;
+    u64 exponent = magnitude >> 23, fraction = magnitude & 0x7FFFFFU;
+    if (exponent == 0xFF)
+        exponent = 0x7FF;
+    else
+    {
+        exponent += 1023 - 127;
+        if (magnitude < 0x800000U)  // a denormal number, a normal one as f64
+        {
+            for (++exponent; (fraction & 0x800000U) == 0; --exponent)
+                fraction <<= 1;
+            fraction &= 0x7FFFFFU;
+        }
+    }
+    return u64{bits >> 31} << 63 | exponent << 52 | fraction << 29;
 }
 
 /// An array of values.
@@ -227,7 +255,7 @@ struct ValueView
         {
             case ValueType::I32: return value_bits(static_cast<i64>(static_cast<const i32*>(data)[i]));
             case ValueType::I64: return value_bits(static_cast<const i64*>(data)[i]);
-            case ValueType::F32: return value_bits(static_cast<f64>(static_cast<const f32*>(data)[i]));
+            case ValueType::F32: return value_bits(static_cast<const f32*>(data)[i]);
             default: return value_bits(static_cast<const f64*>(data)[i]);
         }
     }
