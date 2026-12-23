@@ -165,7 +165,7 @@ class ArraySource:
         rule, call = _wl_call.checked(self.batch._layout, stable, k, variant, ignore, neighbors, rounds, None,
                                       max_entities, threads)
         graph, own, more, status = self.calls.colors(self.batch, rule, call, kind, node, graphs, threads)
-        bits, word = status.tolist()
+        bits, word = map(int, status)
         if bits & _wl_call.TOO_LARGE:
             raise _wl_call.too_large(call, word)
         return Colors(graph[..., : self.graphs], own, *(array[: self.graphs] for array in more))

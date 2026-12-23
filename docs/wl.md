@@ -433,7 +433,8 @@ with capacities.
 **Hierarchies.** `hierarchy` takes a list with batches of several frameworks and devices, as long as their schema is
 one. It copies the colours to the host, the arrays that say which entities or tuples the items are, and whole batches
 only where they have a pair for `same_graph`. For an iterable that is no list or tuple it copies every batch once per
-pass, to see that the iterable gives the same ones each time.
+pass, to see that the iterable gives the same ones each time. `conflicts` takes the colours of `refine` and `stable` in
+the form of any framework, and labels of any other.
 
 **Ops.** The calls on tensors run `mymyr::wl_refine` and `mymyr::wl_stable`, which have fakes for tracing, those on JAX
 arrays the XLA FFI targets `mymyr_wl_refine` and `mymyr_wl_stable`. `threads=` holds for arrays in CPU memory. A `pool=`
