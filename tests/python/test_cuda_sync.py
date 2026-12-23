@@ -362,6 +362,15 @@ def default_jax(ids):
     return jnp.asarray(ids.cpu().numpy())
 
 
+def saved_on_the_gpu(c):
+    """A JAX environment on the CPU and a state of it whose arrays are on the GPU."""
+    env, state = cpu_jax_env(c)
+    import jax.numpy as jnp
+
+    return env, {name: value if name == "layout" else jnp.asarray(np.asarray(value))
+                 for name, value in env.state_dict(state).items()}
+
+
 def on_the_suite(c, name, ids):
     from mymyr import cuda
 
@@ -513,6 +522,11 @@ WAITING = {
         cpu_env, lambda c, env: env.restore(env.snapshot(), index=c.ids)),
     "BatchedEnv.load_state_dict / a state on a device for the CPU": (
         lambda c: (cpu_env(c), env_of(c).state_dict()), lambda c, e: e[0].load_state_dict(e[1])),
+    "Env.restore / a JAX index for the CPU": (
+        cpu_jax_env, lambda c, e: e[0].restore(e[1], e[1], index=default_jax(c.ids))),
+    "Env.rollout / JAX ids for the CPU": (
+        cpu_jax_env, lambda c, e: e[0].rollout(0, e[1], 2, next_task_ids=default_jax(c.ids))),
+    "Env.load_state_dict / JAX arrays for the CPU": (saved_on_the_gpu, lambda c, e: e[0].load_state_dict(e[1])),
     "Env.expand / JAX ids for the CPU": (cpu_jax_env, lambda c, e: e[0].expand(e[1].states, 8, default_jax(c.ids))),
     "Env.expand_flat / JAX ids for the CPU": (
         cpu_jax_env, lambda c, e: e[0].expand_flat(e[1].states, 99, default_jax(c.ids))),

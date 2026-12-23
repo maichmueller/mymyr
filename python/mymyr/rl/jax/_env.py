@@ -1,5 +1,6 @@
 """The functional JAX planning environment."""
 
+from collections.abc import Callable, Mapping
 from typing import Any, NamedTuple, Optional, Union
 
 import jax
@@ -14,8 +15,9 @@ from mymyr.rl._ops import host_array
 from mymyr.rl._sampling import (InstanceSampler, _env_range, _host_weights, _instance_sampler, _num_instances,
                                 _real_jax, _sample)
 
-from . import _ffi
+from . import _ffi, _state
 from ._expand import FlatExpansion, PaddedExpansion, expand, expand_flat
+from ._rollout import Rollout, rollout
 
 __all__ = ["Env", "EnvState", "Observation", "SuiteObservation", "key_seed"]
 
@@ -212,10 +214,11 @@ class Env:
         table = env.instance_thresholds(weights)                                          # or by instance weights
         state, obs, *_ = env.step(key, state, action, instance_thresholds=table)
 
-    ``reset`` / ``step`` / ``refresh`` / ``reset_where`` / ``expand`` are pure functions of their arguments (the
-    environment's native side is configuration only), so they run under ``jax.jit``, ``jax.vmap`` and ``lax.scan``.
-    They are XLA FFI calls (mymyr._core._rl_jax): on a CUDA device the step runs ``cuda::DeviceEnv`` on XLA's stream
-    (the fast path: no host synchronization), on the CPU ``rl::HostEnv``; both give the same results bit for bit.
+    ``reset`` / ``step`` / ``rollout`` / ``restore`` / ``refresh`` / ``reset_where`` / ``expand`` are pure functions of
+    their arguments (the environment's native side is configuration only), so they run under ``jax.jit``, ``jax.vmap``
+    and ``lax.scan``. They are XLA FFI calls (mymyr._core._rl_jax): on a CUDA device the step runs ``cuda::DeviceEnv``
+    on XLA's stream (the fast path: no host synchronization), on the CPU ``rl::HostEnv``; both give the same results bit
+    for bit.
 
     A step follows the host environments' (CpuEnvPool's) semantics: the action indexes the current state's successors in
     canonical order (outside [0, count): no move, ``info["invalid"]``), the reward is step_reward (+ goal_reward
@@ -456,8 +459,13 @@ class Env:
     def observation(self, state: EnvState, *, inputs: Optional[Any] = None) -> Observation:
         """The observation of ``state`` (with its encoding, given an observation encoder, and its providers' arrays).
         ``inputs``: the arrays of external inputs ({input handle or name: arrays})."""
+        return self._observed(state, inputs)
+
+    def _observed(self, state: EnvState, inputs: Optional[Any], encode: bool = True) -> Observation:
+        """The observation of ``state``; without ``encode`` it has no encoding."""
         arrays = self._input_arrays(state.inputs, inputs)
-        encoding, actions = self._encode(state.states, state.task_ids, state.goal_pos, state.goal_neg, arrays)
+        encoding, actions = (self._encode(state.states, state.task_ids, state.goal_pos, state.goal_neg, arrays)
+                             if encode else (None, None))
         visited = None
         if actions is not None and self.visited_capacity and all(
                 e.options["target_sources"] for e in self.observation_encoders):
@@ -678,6 +686,11 @@ class Env:
         else:
             with self._dev():
                 ids = self._ids(task_ids)
+        state = self._initial(key, ids, first_env, goal_pos, goal_neg)
+        return state, self.observation(state, inputs=inputs)
+
+    def _initial(self, key: Any, ids: Any, first_env: int, goal_pos: Any = None, goal_neg: Any = None) -> EnvState:
+        """The state of :meth:`reset` into the instances ``ids``."""
         n, first_env = _env_range(ids.shape[0], first_env)
         with self._dev():
             ids = jnp.asarray(ids)
@@ -718,7 +731,7 @@ class Env:
         if self._inputs is not None:
             with self._dev():
                 state = state._replace(inputs=self._inputs.init(state.states, state.steps, state.task_ids))
-        return state, self.observation(state, inputs=inputs)
+        return state
 
     def reset_where(
         self,
@@ -838,6 +851,11 @@ class Env:
         observation after an autoreset has empty rings and previous = its state. The step's own FFI call updates them
         (its pre-step columns are the states staged by the step, reset or refresh before). ``inputs`` gives the arrays
         of external inputs for both observations."""
+        return self._step(key, state, action, next_task_ids, instance_thresholds, inputs, final)
+
+    def _step(self, key: Any, state: EnvState, action: Any, next_task_ids: Any, instance_thresholds: Any, inputs: Any,
+              final: bool, encode: bool = True, encode_final: bool = True) -> tuple:
+        """:meth:`step`, whose observations have encodings with ``encode`` and ``encode_final``."""
         self._reads("Env.step", key, state, action, next_task_ids, instance_thresholds)
         self._one_of(instance_thresholds, next_task_ids, "next_task_ids")
         n = state.states.shape[:-1]
@@ -880,14 +898,84 @@ class Env:
             if seen is not None:
                 final_inputs = self._input_arrays(provided, inputs, seen)
             s = s._replace(inputs=provided)
-        obs = self.observation(s, inputs=inputs)
+        obs = self._observed(s, inputs, encode)
         if final and self._inputs is not None:
             info["final_inputs"] = final_inputs if self.native.autoreset else obs.inputs
-        if final and self.observation_encoders is not None:
+        if final and encode_final and self.observation_encoders is not None:
             # the reached states in the instances and goals before the step (the observation without autoreset)
             info["final_obs"] = (self.encode(final_states, state.task_ids, state.goal_pos, state.goal_neg, final_inputs)
                                  if self.native.autoreset else obs.encoding)
         return s, obs, reward, terminated, truncated, info
+
+    def rollout(
+        self, key: Any, state: EnvState, steps: int, policy: Optional[Callable[[Observation, Any], Any]] = None, *,
+        next_task_ids: Optional[Any] = None, instance_thresholds: Optional[Any] = None, inputs: Optional[Any] = None,
+        final: bool = False, record_obs: bool = True, bootstrap: Optional[Callable[[Observation], Any]] = None,
+    ) -> tuple[EnvState, Rollout]:
+        """``steps`` steps with a policy as one ``lax.scan``: the state after them and their outputs, stacked in a
+        :class:`Rollout`. Step k is ``step(key, state, policy(obs, fold_in(key, k)), ...)`` with ``obs`` the
+        :class:`Observation` of the current rows, encoded once by the step before (or before step 0). Compile it with
+        what is static closed over (every call outside ``jax.jit`` traces and compiles the scan again)::
+
+            @jax.jit
+            def collect(params, key, state):
+                return env.rollout(key, state, 128, lambda obs, key: act(params, obs, key), bootstrap=...)
+
+        ``policy(obs, key)`` returns the actions, integers [N] (None instead of a policy: the random policy of ``key``),
+        or a pair of these and its **extras**, a dict of arrays [N, ...] such as log-probabilities and values, stacked
+        in ``Rollout.extras``. ``bootstrap(obs)`` gets the observation after the last step; what it returns (arrays,
+        e.g. that observation's values) is ``Rollout.bootstrap``.
+
+        The steps use ``key`` as it is, since the state counts the environments' draws: without a policy, the same
+        ``key`` in every rollout continues the random streams, those of a torch ``BatchedEnv`` with that seed. The
+        policy's key is ``jax.random.fold_in(key, k)`` in step k: give every rollout whose policy uses it a new ``key``,
+        or it repeats its noise.
+
+        ``next_task_ids`` [N] (the same in every step) or [K, N], ``instance_thresholds``, ``inputs`` (the same arrays
+        in every step) and ``final`` are those of :meth:`step`. ``record_obs=False`` keeps no encoding in the rollout:
+        ``Rollout.observed()`` gives the rows to encode again. Encodings need ``obs_capacities``. An observation that
+        exceeds them is an all-zero batch for the policy, and nothing raises: ``Rollout.obs_sizes`` has the sizes and
+        overflow flags of every observation, recorded or not."""
+        return rollout(self, key, state, steps, policy, next_task_ids, instance_thresholds, inputs, bool(final),
+                       bool(record_obs), bootstrap)
+
+    # ---------------------------------------------------------------------------------------------- saved states
+
+    def restore(self, state: EnvState, source: EnvState, *, index: Optional[Any] = None, mask: Optional[Any] = None,
+                rng: bool = True) -> EnvState:
+        """``state`` with environment i continuing from row ``index[i]`` of ``source`` (integers [N]; None: row i),
+        where ``mask[i]`` (bool [N]; None: everywhere). A state is a pytree of arrays: keeping an old one is a snapshot,
+        and this continues from it::
+
+            state = env.restore(state, kept, mask=lost)                            # these environments go back
+            wide, _ = env.reset(key, jnp.zeros(N * K, jnp.int32))                  # K continuations of each of N
+            wide = env.restore(wide, state, index=jnp.repeat(jnp.arange(N), K))
+
+        ``source`` has any number of rows; with another number than ``state``, ``index`` is needed (ValueError). It is
+        a state of an environment over the same tasks with the same options, on a device with the same path.
+
+        An environment keeps its ``env_ids`` and ``sampling_seeds``, so two rows that continue from one source draw
+        different random actions and instances. ``rng=False`` keeps its ``draws`` and ``reset_counts`` too: repeated
+        rollouts from one state then differ from each other.
+
+        Works under ``jit``, ``vmap`` and ``scan`` and waits for nothing on a CUDA device. An index outside ``source``
+        fails the call on the CPU; on a CUDA device that row stays as it is and :meth:`check_errors` reports it. Without
+        ``index`` and ``mask`` the result shares the arrays of ``source`` (donate only one of them)."""
+        self._reads("Env.restore", state, source, index, mask)
+        return _state.restore(self, state, source, index, mask, bool(rng))
+
+    def state_dict(self, state: EnvState) -> dict[str, Any]:
+        """``state`` to save: its arrays by column name (those of the input providers as ``inputs.<...>``), without the
+        parts that follow from the others (``count``, ``at_goal``, ``counts``, ``views``), and ``layout``, a dict of
+        plain values that says which environments it fits. Any checkpoint library takes it. The key of the steps and the
+        instance weights are arguments of the calls and not in it."""
+        return _state.state_dict(self, state)
+
+    def load_state_dict(self, saved: Mapping[str, Any]) -> EnvState:
+        """The state of a :meth:`state_dict` (JAX or NumPy arrays), on this environment's device: it may have been saved
+        on another one, of any number of environments. ``layout`` must fit (ValueError that names the difference), and
+        the parts left out are computed."""
+        return _state.load_state_dict(self, saved)
 
     def random_actions(self, key: Any, state: EnvState, max_actions: Optional[int] = None) -> Any:
         """The random policy's next choices without stepping (int32 [N]): the successor slots ``step(key, state)``
@@ -961,8 +1049,9 @@ class Env:
 
     def check_errors(self) -> None:
         """Waits for this environment's device work and raises if a fast-path step met a stale cache (states written
-        without :meth:`refresh`), task ids outside the table, goal masks outside their instance's fluent slots or
-        instance weights that are negative, not finite or all zero."""
+        without :meth:`refresh`), task ids outside the table, goal masks outside their instance's fluent slots,
+        instance weights that are negative, not finite or all zero, or an index outside the source of
+        :meth:`restore`."""
         self.native.check_errors()
 
 
@@ -995,7 +1084,7 @@ def _observation(table: Any, observation: Any, capacities: Any, actions: bool, d
         if capacities is not None or actions or drop_noops:
             raise ValueError("mymyr: obs_capacities, obs_actions and obs_drop_noops need an observation encoder")
         return None, None, None, None, None
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Sequence
 
     from mymyr import rl
     from mymyr._core._encoding import FlatRelationEncoder

@@ -25,8 +25,11 @@ from test_rl_inputs import definition
 pytestmark = pytest.mark.skipif(not hasattr(mymyr, "Domain"), reason="built without the loki front end")
 
 DATA = pathlib.Path(__file__).resolve().parents[1] / "data/pddl"
-BACKENDS = ["pool-1", "pool-3", "torch-cpu", "torch-cuda-auto", "torch-cuda-general", "label-cpu", "label-cuda"]
+BACKENDS = ["pool-1", "pool-3", "torch-cpu", "torch-cuda-auto", "torch-cuda-general", "label-cpu", "label-cuda",
+            "jax-cpu", "jax-cuda-auto", "jax-cuda-general"]
 TORCH = [b for b in BACKENDS if b.startswith(("torch", "label"))]
+JAX = [b for b in BACKENDS if b.startswith("jax")]
+KEPT = ("env_ids", "sampling_seeds")  # columns of a JAX state that a restore leaves as they are
 DEVICES = ["cpu", "cuda"]
 RESULTS = ("reward", "terminated", "truncated", "goal", "invalid", "schema", "binding", "final_states", "outcome",
            "final_task_ids", "final_steps", "final_return", "cost", "final_cost", "count", "states", "task_ids",
@@ -192,6 +195,61 @@ class Torch:
         assert self.env.core.seed == 5
 
 
+class Jax:
+    def __init__(self, case, n, *, device, path="auto", seed=5, **more):
+        jax = pytest.importorskip("jax")
+        from mymyr._core import _rl_jax
+
+        if not _rl_jax.has_ffi():
+            pytest.skip("mymyr was built without XLA FFI headers")
+        import mymyr.rl.jax as rj
+
+        table, options = CASES[case]
+        self.n, self.table = n, table()
+        inputs = dict(obs_inputs=definition()[1]) if case == "history" else {}
+        self.env = rj.Env(self.table, device=device, path=path, **{**options, **inputs, **more})
+        self.multi = self.env.num_instances > 1
+        self.key, (self.state, _) = 5, self.env.reset(seed, n if self.multi else np.zeros(n, np.int32))
+        self._step = jax.jit(functools.partial(self.env.step, final=True))
+
+    def step(self, t):
+        action = actions(t, self.n)
+        self.state, obs, reward, terminated, truncated, info = self._step(
+            self.key, self.state, None if action is None else action.astype(np.int32))
+        out = info | dict(reward=reward, terminated=terminated, truncated=truncated, count=obs.count, states=obs.states,
+                          task_ids=obs.task_ids, at_goal=obs.at_goal)
+        return {name: host(out[name]) for name in RESULTS if name in out}
+
+    def snapshot(self):
+        return self.state
+
+    def restore(self, saved, index=None, mask=None, rng=True):
+        import jax
+
+        self.state = jax.block_until_ready(self.env.restore(self.state, saved, index=index, mask=mask, rng=rng))
+
+    def columns(self, order=True):
+        out = {name: host(x) for name, x in self.env.state_dict(self.state).items() if name != "layout"}
+        out |= {name: host(getattr(self.state, name)) for name in ("count", "at_goal", "counts", "views")}
+        if not order and self.multi and out["counts"].size:
+            import jax.numpy as jnp
+
+            out["counts"] = out["counts"][:, :-2]
+            written = [host(self.env.refresh(self.state._replace(views=jnp.full_like(self.state.views, word))).views)
+                       for word in (0, 1)]
+            out["views"] = np.where(written[0] == written[1], out["views"], 0)
+        return out
+
+    def refresh(self):
+        self.state = self.env.refresh(self.state)
+
+    def state_dict(self):
+        return self.env.state_dict(self.state)
+
+    def load_state_dict(self, state):
+        self.state = self.env.load_state_dict(state)
+
+
 def visible(device):
     if device == "cuda":
         torch = pytest.importorskip("torch")
@@ -205,6 +263,10 @@ def open_env(backend, case, n=N, **more):
     if kind == "pool":
         return Pool(case, n, threads=int(rest[0]), **more)
     path = dict(path=rest[1]) if len(rest) > 1 else {}
+    if kind == "jax":
+        if visible(rest[0]) == "cuda" and pytest.importorskip("jax").default_backend() == "cpu":
+            pytest.skip("no visible CUDA device for JAX (set JAX_PLATFORMS)")
+        return Jax(case, n, device=rest[0], **path, **more)
     return Torch(case, n, device=visible(rest[0]), actions="label" if kind == "label" else "index", **path, **more)
 
 
@@ -244,7 +306,9 @@ def test_other_environments_continue_from_a_state_dict(case, backend):
         pytest.skip("the providers of a pool have no state dict of their own")
     assert not {"count", "at_goal", "counts", "views"} & state.keys()
     want, after = run(env, 40, 70), env.columns(order=False)
-    weights = {} if CASES[case][1].get("sampler") is None else dict(sampler=rl.InstanceSampler(3))
+    # (a JAX state has no distribution of the instances: it is an argument of the calls)
+    weights = ({} if CASES[case][1].get("sampler") is None or backend in JAX
+               else dict(sampler=rl.InstanceSampler(3)))
     other = open_env(backend, case, seed=99, **weights)
     run(other, 0, 7)
     other.load_state_dict(state)
@@ -286,7 +350,7 @@ def test_rows_continue_from_the_rows_of_an_index(case, backend):
         env.restore(saved, index=index, mask=mask)
         rows = np.arange(N) if index is None else index
         where = np.ones(N, np.bool_) if mask is None else mask
-        want = {name: np.where(where.reshape(-1, *[1] * (x.ndim - 1)), source[name][rows], x)
+        want = {name: x if name in KEPT else np.where(where.reshape(-1, *[1] * (x.ndim - 1)), source[name][rows], x)
                 for name, x in own.items()}
         equal(env.columns(order=False), want)
         if case == "history" and backend.startswith("pool"):
@@ -314,7 +378,7 @@ def test_branches_of_an_environment(backend):
     def branches(**options):
         wide.restore(saved, index=index, **options)
         for name, x in wide.columns(order=False).items():
-            if options.get("rng", True) or name not in ("draws", "reset_counts"):
+            if name not in KEPT and (options.get("rng", True) or name not in ("draws", "reset_counts")):
                 np.testing.assert_array_equal(x, source[name][index], err_msg=name)
         return {f"{t} {name}": x for t in range(20) for name, x in wide.step(3 * t + 1).items()}
 
@@ -330,7 +394,7 @@ def test_branches_of_an_environment(backend):
     assert np.array_equal(kept["0 task_ids"].shape, (n * k,))
 
 
-@pytest.mark.parametrize("backend", ["torch-cuda-auto"])
+@pytest.mark.parametrize("backend", ["torch-cuda-auto", "jax-cuda-auto"])
 @pytest.mark.parametrize("case", ["walks", "everything", "suite", "axioms"])
 def test_the_launch_order_is_made_anew(case, backend):
     """After rows of one source the device's order of the rows is one of this batch: a permutation sorted by the
@@ -344,7 +408,7 @@ def test_the_launch_order_is_made_anew(case, backend):
     np.testing.assert_array_equal(order, env.columns()["counts"][:, -2:])
 
 
-@pytest.mark.parametrize("backend", TORCH)
+@pytest.mark.parametrize("backend", TORCH + JAX)
 def test_snapshots_of_other_sizes(backend):
     env, small, none = (open_env(backend, "everything", n) for n in (N, 5, 0))
     saved = small.snapshot()
@@ -363,7 +427,7 @@ def test_snapshots_of_other_sizes(backend):
 
 
 @pytest.mark.parametrize("dtype", [np.int8, np.int32, np.uint8, np.int64])
-@pytest.mark.parametrize("backend", ["pool-1", "torch-cpu", "torch-cuda-auto"])
+@pytest.mark.parametrize("backend", ["pool-1", "torch-cpu", "torch-cuda-auto", "jax-cpu", "jax-cuda-auto"])
 def test_an_index_of_any_integer_type(backend, dtype):
     env, twin = (open_env(backend, "walks") for _ in range(2))
     saved = env.snapshot()
@@ -387,7 +451,7 @@ def test_an_index_outside_the_snapshot(backend, bad):
     before, index = env.columns(), np.arange(N)
     index[4] = bad
     if "cuda" not in backend:
-        with pytest.raises(ValueError, match="outside the 12 rows"):
+        with pytest.raises((ValueError, RuntimeError), match="outside the 12 rows"):  # JAX's error is a RuntimeError
             env.restore(saved, index=index)
         equal(env.columns(), before)
     else:
@@ -848,3 +912,117 @@ def test_saving_and_restoring_wait_for_nothing(backend):
             env.load_state_dict(state)
     with cuda.sync_debug_mode("error"), pytest.raises(RuntimeError, match="BatchedEnv.load_state_dict"):
         env.load_state_dict({k: v.cpu() if isinstance(v, torch.Tensor) else v for k, v in state.items()})
+
+
+# ------------------------------------------------------------------------------------------------ JAX
+
+
+@pytest.mark.parametrize("backend", JAX)
+@pytest.mark.parametrize("case", ["everything", "suite", "history"])
+def test_restores_under_jit_vmap_and_scan(case, backend):
+    """The rows that a transformed restore gives are those of the plain one, and so are the steps after it."""
+    env = open_env(backend, case)
+    import jax
+    import jax.numpy as jnp
+
+    run(env, 0, 9)
+    source = env.state
+    run(env, 9, 14)
+    state, rng = env.state, np.random.default_rng(4)
+    index, mask = rng.integers(0, N, N, np.int32), rng.random(N) < 0.6
+
+    def leaves(state):
+        named = env.env.state_dict(state) | {"count": state.count, "at_goal": state.at_goal, "views": state.views}
+        return {name: host(x) for name, x in named.items() if name != "layout"}
+
+    def plain(**given):
+        return env.env.step(5, env.env.restore(state, source, **given))[0]
+
+    for given in (dict(index=index), dict(mask=mask), dict(index=index, mask=mask), {}):
+        after = jax.jit(lambda state, source, given: env.env.step(5, env.env.restore(state, source, **given))[0])
+        equal(leaves(after(state, source, given)), leaves(plain(**given)), given.keys())
+
+    groups = np.stack([index, index[::-1]])
+    mapped = jax.jit(jax.vmap(lambda index: env.env.step(5, env.env.restore(state, source, index=index))[0]))(groups)
+    for g, index in enumerate(groups):
+        equal(leaves(jax.tree.map(lambda x, g=g: x[g], mapped)), leaves(plain(index=jnp.asarray(index))))
+
+    def body(carry, index):
+        carry = env.env.step(5, env.env.restore(carry, source, index=index))[0]
+        return carry, carry.steps
+
+    last, steps = jax.jit(lambda: jax.lax.scan(body, state, groups))()
+    carry = state
+    for g, index in enumerate(groups):
+        carry = body(carry, index)[0]
+        np.testing.assert_array_equal(host(steps[g]), host(carry.steps))
+    equal(leaves(last), leaves(carry))
+    env.env.check_errors()
+
+
+@pytest.mark.parametrize("backend", ["jax-cpu", "jax-cuda-auto"])
+def test_a_compiled_restore_reports_an_index_outside_its_source(backend):
+    """Also of environments without a cache, whose counts have no elements that a use of the check could be."""
+    env = open_env(backend, "walks")
+    import jax
+
+    restore = jax.jit(lambda state, index: env.env.restore(state, state, index=index))
+    index = np.arange(N, dtype=np.int32)
+    jax.block_until_ready(restore(env.state, index))
+    env.env.check_errors()
+    index[7] = -3
+    if backend == "jax-cpu":
+        with pytest.raises(RuntimeError, match="index -3 of row 7 is outside the 12 rows"):
+            jax.block_until_ready(restore(env.state, index))
+    else:
+        jax.block_until_ready(restore(env.state, index))
+        with pytest.raises(ValueError, match="restore index outside"):
+            env.env.check_errors()
+
+
+@pytest.mark.parametrize("backend", ["jax-cpu", "jax-cuda-auto"])
+def test_a_jax_state_of_other_environments_is_refused(backend):
+    env = open_env(backend, "walks")
+    for name, options in {"goals": dict(goals=True), "track_visited": dict(track_visited=32),
+                          "autoreset": dict(autoreset=False), "costs": dict(costs=True)}.items():
+        other = open_env(backend, "walks", **options)
+        with pytest.raises(ValueError, match=f"Env.load_state_dict: the state is one of other environments: '{name}'"):
+            env.load_state_dict(other.state_dict())
+        if name != "autoreset":
+            with pytest.raises(ValueError, match="the source is a state of other environments"):
+                env.restore(other.snapshot())
+    with pytest.raises(ValueError, match="'table'"):
+        env.load_state_dict(open_env(backend, "one instance").state_dict())
+    with pytest.raises(ValueError, match="other environments: it has"):
+        env.restore(open_env(backend, "history").snapshot())
+    state = env.state_dict()
+    for name in ("states", "layout", "env_ids", "task_ids"):
+        with pytest.raises(ValueError, match=f"'{name}'"):
+            env.load_state_dict({k: v for k, v in state.items() if k != name})
+    for name, value in (("steps", state["steps"][:-1]), ("steps", host(state["steps"]).astype(np.int64)),
+                        ("states", state["states"][:, :-1]), ("task_ids", np.zeros((N, 1), np.int32)),
+                        ("task_ids", np.full(N, 3, np.int32))):
+        with pytest.raises(ValueError, match=name):
+            env.load_state_dict({**state, name: value})
+    for given in (dict(index=np.arange(N - 1)), dict(mask=np.ones(N + 1, np.bool_))):
+        with pytest.raises(ValueError, match="must have shape"):
+            env.restore(env.snapshot(), **given)
+    few = open_env(backend, "walks", 5)
+    env.load_state_dict(few.state_dict())  # a state brings its number of environments
+    assert env.state.steps.shape == (5,)
+
+
+@pytest.mark.parametrize("source, target", [("jax-cpu", "jax-cpu"), ("jax-cpu", "jax-cuda-auto"),
+                                            ("jax-cuda-auto", "jax-cpu"), ("jax-cuda-auto", "jax-cuda-general")])
+@pytest.mark.parametrize("case", ["everything", "history", "suite"])
+def test_a_jax_state_moves_between_devices(tmp_path, case, source, target):
+    """Through a file of NumPy arrays; the caches of the other path are computed."""
+    env, other = open_env(source, case), open_env(target, case)
+    run(env, 0, 30)
+    state = env.state_dict()
+    np.savez(tmp_path / "state.npz", **{k: host(v) for k, v in state.items() if k != "layout"})
+    want = run(env, 30, 50) | {k: v for k, v in env.columns().items() if k not in ("counts", "views")}
+    with np.load(tmp_path / "state.npz") as arrays:
+        other.load_state_dict({**arrays, "layout": pickle.loads(pickle.dumps(state["layout"]))})
+    got = run(other, 30, 50) | {k: v for k, v in other.columns().items() if k not in ("counts", "views")}
+    equal(got, want)

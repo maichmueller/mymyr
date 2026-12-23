@@ -18,6 +18,9 @@
 
       state, rewards = jax.lax.scan(body, state, None, length=200)
 
+  ``rollout(key, state, steps, policy)`` is that scan with a policy, its outputs stacked in a :class:`Rollout`.
+  ``restore(state, source, index=...)`` continues environments from rows of another state (branches of one state,
+  environments that go back), ``state_dict`` and ``load_state_dict`` save a state and load it on another device.
 - :class:`EpisodeStats`: the sums of the finished episodes per instance, a pytree that ``info`` updates in the carry
   of a ``scan``.
 - mctx (:func:`mctx_recurrent_fn`, :func:`mctx_root`): batched MCTS over successor slots (action = successor index
@@ -44,6 +47,7 @@ from ._inputs import InputState, RingState
 from ._flashbax import transition_example, transition_item, transition_spec
 from ._mctx import goal_count_value, mctx_recurrent_fn, mctx_root
 from ._ops import HerBatch, her_relabel, novelty_update, prefix_masks, schema_masks, visited_mask
+from ._rollout import Rollout
 from . import rng
 
 __all__ = [
@@ -57,6 +61,7 @@ __all__ = [
     "Observation",
     "PaddedExpansion",
     "RingState",
+    "Rollout",
     "SuiteObservation",
     "as_words",
     "expand",

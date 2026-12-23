@@ -563,9 +563,29 @@ resumed.load_state_dict(torch.load(file, weights_only=True))
 assert torch.equal(resumed.rollout(20).reward, env.rollout(20).reward)
 ```
 
+The state of the JAX environment is a pytree of arrays that nothing changes, so keeping an old `EnvState` is a snapshot.
+`env.restore(state, source, index=..., mask=...)` gives `state` with environments that continue from the rows of
+`source`, under `jit`, `vmap` and `scan`. Indexing the arrays of a state alone does not do that: branches of one row
+would share its `env_ids` and with them all random actions, and an index outside the rows would be clamped in silence.
+
+```python needs-jax
+import jax
+import jax.numpy as jnp
+from mymyr.rl.jax import Env
+
+branching = Env(problems, device="cpu", max_steps=50)
+state, _ = branching.reset(0, 8)
+wide_state, _ = branching.reset(0, 8 * 4)
+wide_state = branching.restore(wide_state, state, index=jnp.repeat(jnp.arange(8), 4))
+wide_state, ahead = jax.jit(lambda s: branching.rollout(0, s, 10))(wide_state)
+saved = branching.state_dict(wide_state)  # arrays and a dict of plain values, for any checkpoint library
+assert jnp.array_equal(branching.load_state_dict(saved).states, wide_state.states)
+```
+
 - The seed and the instance weights are in a state dict (not in a snapshot); `first_env`, the options of the constructor
   and the arrays of external inputs are not. Build the environments with the ones you want, and as many of them.
-- A pool and a `BatchedEnv` load each other's state dicts.
+- A pool and a `BatchedEnv` load each other's state dicts. JAX's hold the words as pairs of uint32 and the environments'
+  ids and keys, not the seed and the weights, which are arguments of its calls.
 - `PlanningEnv` saves as the `torch.nn.Module` that it is, also as a part of another module. TorchRL's `TransformedEnv`
   saves its transforms only: save `env.base_env.state_dict()` beside them. `env.observe()` returns the TensorDict of the
   present states, with which a rollout goes on after loading or after a `restore` of `env.batched`:
@@ -1828,6 +1848,47 @@ rows = torch.randperm(K * N)[:32]
 seen = out.observed(rows)
 logits, value = net(encoder.encode(seen.states, seen.task_ids))
 assert out.obs is None and torch.allclose(value, out.extras["value"].flatten()[rows], atol=1e-5)
+```
+
+**In JAX** `Env.rollout(key, state, steps, policy)` is a `lax.scan`: `(state, Rollout)`, with the same field names.
+Three things follow from JAX. The policy is called as `policy(obs, key)` with a key of its own for each step,
+`jax.random.fold_in(key, k)`: give each rollout of a random policy a new key. The observations, which need
+`obs_capacities`, are one batch whose arrays lead with the steps, `rollout.obs.relation_counts[k]`, instead of a tuple
+of batches. And the function that calls it is the one to compile:
+
+```python needs-jax
+import jax
+import jax.numpy as jnp
+from mymyr import encoding, rl
+from mymyr.rl.jax import Env, EpisodeStats
+
+data = Path("tests/data/pddl/blocks")
+blocks = rl.TaskTable.from_pddl(data / "domain.pddl", [data / "smedium.pddl"])
+jax_encoder = encoding.FlatRelationEncoder(blocks)
+jax_env = Env(blocks, device="cpu", max_steps=6, observation=jax_encoder,
+              obs_capacities=dict(entities=1 << 12, args=1 << 14))
+weights = jnp.zeros((jax_encoder.schema.num_relations, 32))
+
+
+def act(weights, obs, key):
+    logits = jnp.log1p(obs.encoding.relation_counts) @ weights
+    logits = jnp.where(jnp.arange(32) < obs.count[:, None], logits, -jnp.inf)
+    action = jax.random.categorical(key, logits)
+    return action, {"log_prob": jnp.take_along_axis(jax.nn.log_softmax(logits), action[:, None], 1)[:, 0]}
+
+
+@jax.jit
+def collect(weights, key, state, stats):
+    state, out = jax_env.rollout(key, state, 16, lambda obs, key: act(weights, obs, key))
+    return state, out, stats.update(out)
+
+
+state, _ = jax_env.reset(0, 8)
+stats = EpisodeStats(jax_env.num_instances)
+for key in jax.random.split(jax.random.key(1), 3):
+    state, out, stats = collect(weights, key, state, stats)
+assert out.extras["log_prob"].shape == (16, 8) and not out.obs_sizes[:, 5].any()
+assert stats.totals().episodes.sum() >= 8 * 48 // 6
 ```
 
 **Captured rollouts.** `capture` needs an environment on the fast path (`env.capturable`; otherwise the `ValueError`

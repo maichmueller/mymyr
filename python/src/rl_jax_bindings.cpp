@@ -36,6 +36,12 @@
 //                      table (rl/sampling.hpp) of weights over the table's instances. previous is the operand of the
 //                      result's buffer: weights that are not valid leave it on CUDA (check_errors tells) and fail the
 //                      call on the CPU
+//   mymyr_env_restored (task_ids, counts, index uint32 [N, 2] or [0, 2], mask; attr source_rows) -> task_ids, counts:
+//                      the rows with mask[i] have taken row index[i] (an int64, low word first) of a state of
+//                      source_rows rows. Checks the index (an error of the call on the CPU, of check_errors on CUDA)
+//                      and makes the launch order in the cache of a table of several instances anew. task_ids come back
+//                      as they are: a state without a cache has no other result that would keep XLA from dropping the
+//                      check
 //   mymyr_expand       (states, task_ids) -> succ [N, K, 2 RW], schema, binding [N, K, L], goal, mask [N, K], count [N]
 //                      (+ derived [N, K, 2 D], D = the table's derived words, as an optional seventh result)
 //   mymyr_expand_flat  (states, task_ids, live) -> succ [M, 2 RW], parent, schema, binding [M, L], goal [M], offsets
@@ -1389,6 +1395,54 @@ ffi::Error instance_thresholds_cpu(i64 handle, ffi::AnyBuffer weights, ffi::AnyB
     });
 }
 
+/// The arrays of mymyr_env_restored: the rows' task ids and count cache (the results), the source row of each (null:
+/// each its own) and which rows took theirs.
+struct RestoredBufs
+{
+    u64 rows = 0;
+    View task_ids, counts;
+    const i64* index = nullptr;
+    const u8* mask = nullptr;
+};
+
+template<class Copy>
+RestoredBufs restored_bufs(ffi::AnyBuffer task_ids_in, ffi::AnyBuffer counts_in, ffi::AnyBuffer index,
+                           ffi::AnyBuffer mask, ffi::Result<ffi::AnyBuffer> task_ids,
+                           ffi::Result<ffi::AnyBuffer> counts, const Copy& copy)
+{
+    RestoredBufs r;
+    const View from = view(task_ids_in, "task_ids", ffi::DataType::S32, true);
+    r.rows = from.rows;
+    r.task_ids = view(*task_ids, "task_ids", ffi::DataType::S32, true);
+    r.counts = view(*counts, "counts", ffi::DataType::U32, false);
+    expect_rows(r.task_ids, r.rows, "task_ids");
+    expect_rows(r.counts, r.rows, "counts");
+    if (counts_in.size_bytes() != counts->size_bytes())
+        fail("'counts' and its result have different shapes");
+    const View rows = view(index, "index", ffi::DataType::U32, false, 2);
+    const View m = view(mask, "mask", ffi::DataType::PRED, true);
+    if (rows.count)
+        expect_rows(rows, r.rows, "index");
+    expect_rows(m, r.rows, "mask");
+    r.index = rows.as<i64>();
+    r.mask = m.as<u8>();
+    copy(task_ids->untyped_data(), task_ids_in.untyped_data(), task_ids_in.size_bytes());
+    copy(counts->untyped_data(), counts_in.untyped_data(), counts_in.size_bytes());
+    return r;
+}
+
+ffi::Error env_restored_cpu(i64 handle, i64 source_rows, ffi::AnyBuffer task_ids_in, ffi::AnyBuffer counts_in,
+                            ffi::AnyBuffer index, ffi::AnyBuffer mask, ffi::Result<ffi::AnyBuffer> task_ids,
+                            ffi::Result<ffi::AnyBuffer> counts)
+{
+    return guarded([&] {
+        const EntryPtr e = entry(handle);
+        const RestoredBufs r = restored_bufs(task_ids_in, counts_in, index, mask, task_ids, counts, Host::copy);
+        if (r.index)
+            rl::restore_rows({}, r.rows, static_cast<u64>(source_rows), r.index, r.mask);
+    });
+}
+
 ffi::Error expand_cpu(i64 handle, bool hashes, bool noops, bool drop, ffi::AnyBuffer states, ffi::AnyBuffer task_ids, ffi::Result<ffi::AnyBuffer> succ,
                       ffi::Result<ffi::AnyBuffer> schema, ffi::Result<ffi::AnyBuffer> binding,
                       ffi::Result<ffi::AnyBuffer> goal, ffi::Result<ffi::AnyBuffer> mask,
@@ -1637,6 +1691,14 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
 #define MYMYR_VISIT_ARGS                                                                                                \
     .Arg<ffi::AnyBuffer>() .Arg<ffi::AnyBuffer>() .Arg<ffi::AnyBuffer>()
 #define MYMYR_THRESHOLDS_BINDING .Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Ret<ffi::AnyBuffer>()
+#define MYMYR_RESTORED_BINDING                                                                                         \
+    .Attr<i64>("source_rows")                                                                                          \
+        .Arg<ffi::AnyBuffer>()                                                                                         \
+        .Arg<ffi::AnyBuffer>()                                                                                         \
+        .Arg<ffi::AnyBuffer>()                                                                                         \
+        .Arg<ffi::AnyBuffer>()                                                                                         \
+        .Ret<ffi::AnyBuffer>()                                                                                         \
+        .Ret<ffi::AnyBuffer>()
 #define MYMYR_VISIT_RETS                                                                                                \
     .Ret<ffi::AnyBuffer>() .Ret<ffi::AnyBuffer>() .Ret<ffi::AnyBuffer>()
 #define MYMYR_RETS8                                                                                                     \
@@ -1695,6 +1757,8 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_expand_cpu, expand_cpu, ffi::Ffi::Bind()
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_instance_thresholds_cpu, instance_thresholds_cpu,
                               ffi::Ffi::Bind().Attr<i64>("handle") MYMYR_THRESHOLDS_BINDING);
+XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_env_restored_cpu, env_restored_cpu,
+                              ffi::Ffi::Bind().Attr<i64>("handle") MYMYR_RESTORED_BINDING);
 
 // ---- CUDA
 
@@ -1710,21 +1774,26 @@ struct OnStream
     }
 };
 
+/// The device environment of a call on states with (`cached`) or without the fast path's cache columns.
+cuda::DeviceEnv& path_env(Entry& e, Entry::Device& d, bool cached)
+{
+    auto& env = cached ? d.fast : d.general;
+    if (!env)
+    {
+        if (cached && e.path == "general")
+            fail("the environment runs the general path (path='general'): 'counts' and 'views' must have 0 columns");
+        env = std::make_unique<cuda::DeviceEnv>(d.ctx, e.suite, e.cfg,
+                                                cached ? cuda::DeviceEnv::Path::Fast : cuda::DeviceEnv::Path::General);
+    }
+    return *env;
+}
+
 /// The device environment of a call: the fast path for the fast path's cache columns, the general path for none.
 cuda::DeviceEnv& device_env(Entry& e, Entry::Device& d, const StateBufs& s)
 {
     if (!s.counts.cols && !s.views.cols)
-    {
-        if (!d.general)
-            d.general = std::make_unique<cuda::DeviceEnv>(d.ctx, e.suite, e.cfg, cuda::DeviceEnv::Path::General);
-        return *d.general;
-    }
-    if (!d.fast)
-    {
-        if (e.path == "general")
-            fail("the environment runs the general path (path='general'): 'counts' and 'views' must have 0 columns");
-        d.fast = std::make_unique<cuda::DeviceEnv>(d.ctx, e.suite, e.cfg, cuda::DeviceEnv::Path::Fast);
-    }
+        return path_env(e, d, false);
+    (void)path_env(e, d, true);
     if (s.counts.cols != d.fast->cache_schemas() || s.views.cols != 2 * d.fast->cache_view_words())
         fail("the cache arrays of the fast path are counts [N, " + std::to_string(d.fast->cache_schemas()) +
              "] and views [N, " + std::to_string(2 * d.fast->cache_view_words()) + "] (uint32), or both [N, 0] for the "
@@ -1858,6 +1927,27 @@ ffi::Error instance_thresholds_cuda(cudaStream_t st, i32 ordinal, i64 handle, ff
         env.set_stream(st);
         for (u64 g = 0; g < t.weights.rows; ++g)
             env.set_instance_weights(t.weights_of(g), t.f64, t.thresholds_of(g));
+    });
+}
+
+ffi::Error env_restored_cuda(cudaStream_t st, i32 ordinal, i64 handle, i64 source_rows, ffi::AnyBuffer task_ids_in,
+                             ffi::AnyBuffer counts_in, ffi::AnyBuffer index, ffi::AnyBuffer mask,
+                             ffi::Result<ffi::AnyBuffer> task_ids, ffi::Result<ffi::AnyBuffer> counts)
+{
+    return guarded([&] {
+        const cuda::CallScope scope("Env.restore");
+        const EntryPtr e = entry(handle);
+        const RestoredBufs r = restored_bufs(task_ids_in, counts_in, index, mask, task_ids, counts, OnStream{st});
+        const auto d = e->device(ordinal);
+        std::lock_guard lock(d->mutex);
+        cuda::DeviceEnv& env = path_env(*e, *d, r.counts.cols != 0);
+        if (r.counts.cols && r.counts.cols != env.cache_schemas())
+            fail("'counts' must have the " + std::to_string(env.cache_schemas()) + " columns of the fast path, not " +
+                 std::to_string(r.counts.cols));
+        env.set_stream(st);
+        // the columns were gathered by XLA: without an index every row comes from its own
+        env.restore({}, r.rows, r.index ? static_cast<u64>(source_rows) : r.rows, r.index, r.mask, r.task_ids.as<i32>(),
+                    r.counts.cols ? r.counts.as<u32>() : nullptr);
     });
 }
 
@@ -2165,13 +2255,30 @@ ffi::Error instance_thresholds_initialize_cuda(i32 ordinal, ffi::Dictionary attr
         (void)some_env(*e, *d);
     });
 }
+/// Of mymyr_env_restored: the environment of the states' path, and the fast path's scratch for the call's rows.
+ffi::Error env_restored_initialize_cuda(i32 ordinal, ffi::Dictionary attrs, ffi::AnyBuffer task_ids,
+                                        ffi::AnyBuffer counts, ffi::RemainingArgs, ffi::RemainingRets)
+{
+    return guarded([&] {
+        const auto handle = attrs.get<i64>("handle");
+        if (!handle.has_value())
+            fail("an environment call without its 'handle' attribute");
+        const EntryPtr e = entry(handle.value());
+        const auto d = e->device(ordinal);
+        std::lock_guard lock(d->mutex);
+        const bool cached = view(counts, "counts", ffi::DataType::U32, false).cols != 0;
+        cuda::DeviceEnv& env = path_env(*e, *d, cached);
+        if (cached)
+            env.reserve(task_ids.element_count());
+    });
+}
 
 // The environment calls enqueue the same kernels for the same shapes and attributes, synchronize nothing and allocate
 // nothing on the fast path (the initialize stage sized the scratch), so XLA may trace them into command buffers (CUDA
-// graphs); init, reset and the instance thresholds do so on the general path too. The general path's refresh and step
-// synchronize on the successor count: the targets mymyr_env_refresh_sync and mymyr_env_step_sync run them outside
-// command buffers (the same handlers without the trait; mymyr.rl.jax picks them for states without the cache columns),
-// and so does the padded expansion.
+// graphs); init, reset, restored rows and the instance thresholds do so on the general path too. The general path's
+// refresh and step synchronize on the successor count: the targets mymyr_env_refresh_sync and mymyr_env_step_sync run
+// them outside command buffers (the same handlers without the trait; mymyr.rl.jax picks them for states without the
+// cache columns), and so does the padded expansion.
 #define MYMYR_CUDA_CTX .Ctx<ffi::PlatformStream<cudaStream_t>>().Ctx<ffi::DeviceOrdinal>().Attr<i64>("handle")
 #define MYMYR_CMD_BUFFER {ffi::Traits::kCmdBufferCompatible}
 #define MYMYR_INITIALIZE                                                                                                \
@@ -2194,6 +2301,16 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_instance_thresholds_initialize_cuda, ins
                               MYMYR_INITIALIZE);
 XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_instance_thresholds_cuda, instance_thresholds_cuda,
                               ffi::Ffi::Bind() MYMYR_CUDA_CTX MYMYR_THRESHOLDS_BINDING, MYMYR_CMD_BUFFER);
+XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_env_restored_initialize_cuda, env_restored_initialize_cuda,
+                              ffi::Ffi::BindInitialize()
+                                  .Ctx<ffi::DeviceOrdinal>()
+                                  .Attrs()
+                                  .Arg<ffi::AnyBuffer>()
+                                  .Arg<ffi::AnyBuffer>()
+                                  .RemainingArgs()
+                                  .RemainingRets());
+XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_env_restored_cuda, env_restored_cuda,
+                              ffi::Ffi::Bind() MYMYR_CUDA_CTX MYMYR_RESTORED_BINDING, MYMYR_CMD_BUFFER);
 XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_expand_cuda, expand_cuda, ffi::Ffi::Bind() MYMYR_CUDA_CTX MYMYR_EXPAND_ATTRS MYMYR_EXPAND_BINDING);
 // The flat expansion: bounded and inside command buffers, or (sync) with the count read back.
 XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_expand_flat_instantiate_cuda, expand_instantiate<CudaExpandState>,
@@ -2227,6 +2344,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_expand_flat_sync_cuda, expand_flat_sync_
 #undef MYMYR_REFRESH_BINDING
 #undef MYMYR_STEP_BINDING
 #undef MYMYR_THRESHOLDS_BINDING
+#undef MYMYR_RESTORED_BINDING
 #undef MYMYR_EXPAND_BINDING
 #endif  // MYMYR_HAS_XLA_FFI
 
@@ -2253,6 +2371,7 @@ std::vector<Target> ffi_targets()
     add("mymyr_env_step", "cpu", mymyr_ffi_env_step_cpu);
     add("mymyr_env_step_sync", "cpu", mymyr_ffi_env_step_cpu);
     add("mymyr_instance_thresholds", "cpu", mymyr_ffi_instance_thresholds_cpu);
+    add("mymyr_env_restored", "cpu", mymyr_ffi_env_restored_cpu);
     add("mymyr_expand", "cpu", mymyr_ffi_expand_cpu);
 #if defined(MYMYR_HAS_CUDA)
     add("mymyr_env_init", "CUDA", mymyr_ffi_env_init_cuda, mymyr_ffi_env_initialize_ids_cuda);
@@ -2263,6 +2382,7 @@ std::vector<Target> ffi_targets()
     add("mymyr_env_step_sync", "CUDA", mymyr_ffi_env_step_sync_cuda);
     add("mymyr_instance_thresholds", "CUDA", mymyr_ffi_instance_thresholds_cuda,
         mymyr_ffi_instance_thresholds_initialize_cuda);
+    add("mymyr_env_restored", "CUDA", mymyr_ffi_env_restored_cuda, mymyr_ffi_env_restored_initialize_cuda);
     add("mymyr_expand", "CUDA", mymyr_ffi_expand_cuda);
 #endif
     auto add_flat = [&](const char* name, const char* platform, XLA_FFI_Handler* instantiate, XLA_FFI_Handler* execute,
@@ -2346,6 +2466,8 @@ void bind_rl_jax(nb::module_& parent)
         .def_prop_ro("handle", &PyJaxEnv::handle, "The FFI attribute `handle` of this environment's calls.")
         .def_prop_ro("table", [](const PyJaxEnv& e) { return SuiteArg(e.ref().obj); })
         .def_prop_ro("num_instances", [](const PyJaxEnv& e) { return e.entry().suite->size(); })
+        .def_prop_ro("fingerprint", [](const PyJaxEnv& e) { return e.entry().suite->fingerprint(); },
+                     "The fingerprint of the instances (rl.TaskTable.fingerprint, rl.TaskSuite.fingerprint).")
         .def_prop_ro("device", &PyJaxEnv::device, "The CUDA device index, or None (the CPU).")
         .def_prop_ro("fast", &PyJaxEnv::fast, "Whether the device environment takes the fast path.")
         .def_prop_ro("words", [](const PyJaxEnv& e) { return e.entry().W; }, "Atom words per state row.")
@@ -2382,8 +2504,9 @@ void bind_rl_jax(nb::module_& parent)
              "results do not depend on it.")
         .def("check_errors", &PyJaxEnv::check_errors,
              "Waits for this environment's device work and raises RuntimeError if a fast-path step met a state whose "
-             "cache did not describe it (states written without refresh), ValueError for task ids outside the table. "
-             "A no-op on the CPU.")
+             "cache did not describe it (states written without refresh), ValueError for task ids outside the table, "
+             "goal masks outside their instance's fluent slots, invalid instance weights or restored rows outside "
+             "their source. A no-op on the CPU.")
         .def("__repr__", [](const PyJaxEnv& e) {
             return std::string("Env(") + (e.device() ? "cuda:" + std::to_string(*e.device()) : std::string("cpu")) +
                    (e.fast() ? ", fast" : "") + ", instances=" + std::to_string(e.entry().suite->size()) +

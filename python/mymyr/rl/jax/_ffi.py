@@ -37,6 +37,7 @@ TARGETS = (
     "mymyr_env_step",
     "mymyr_env_step_sync",
     "mymyr_instance_thresholds",
+    "mymyr_env_restored",
     "mymyr_expand",
     "mymyr_expand_flat",
     "mymyr_expand_flat_sync",
@@ -230,6 +231,19 @@ def instance_thresholds(handle: int, weights, previous):
         vmap_method="broadcast_all",
     )
     return call(weights, previous, handle=np.int64(handle))
+
+
+def env_restored(handle: int, task_ids, counts, index, mask, source_rows: int) -> tuple[Any, Any]:
+    """The ``task_ids`` and the count cache of environments whose rows with mask[i] took row ``index[i]`` (uint32
+    [N, 2], the halves of an int64; [0, 2]: each its own) of a state of ``source_rows`` rows: the index is checked, and
+    the launch order in the cache made anew."""
+    call = jax.ffi.ffi_call(
+        "mymyr_env_restored",
+        tuple(jax.ShapeDtypeStruct(x.shape, x.dtype) for x in (task_ids, counts)),
+        input_output_aliases={0: 0, 1: 1},
+        vmap_method="broadcast_all",
+    )
+    return tuple(call(task_ids, counts, index, mask, handle=np.int64(handle), source_rows=np.int64(source_rows)))
 
 
 def expand(handle: int, states, task_ids, k: int, label_width: int, derived_words: Optional[int] = None, *, hashes=False, noops=False, drop_noops=False) -> tuple[Any, ...]:

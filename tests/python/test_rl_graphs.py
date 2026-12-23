@@ -298,7 +298,8 @@ def test_reduce_overhead_rollout_equals_eager(path):
 # ------------------------------------------------------------------------------------------------ JAX: command buffers
 
 # A jitted lax.scan of env.step, run twice, on the CPU and the GPU: even steps take env.random_actions, odd steps a
-# policy of the state (invalid actions included); next_task_ids over a table; all outputs and the final states saved.
+# policy of the state (invalid actions included); next_task_ids over a table; some rows go back to states of the scan's
+# start; all outputs and the final states saved.
 SCAN = """
 import sys
 import jax, jax.numpy as jnp, numpy as np
@@ -331,6 +332,8 @@ for device in (jax.devices("cpu")[0], jax.devices("gpu")[0]):
             policy = (st.states.sum(-1) + st.steps.astype(jnp.uint32)) % (st.count.astype(jnp.uint32) + 1)
             act = jnp.where(k % 2 == 0, env.random_actions(5, st), policy.astype(jnp.int32))
             st, obs, r, term, trunc, info = env.step(5, st, act, next_task_ids=nx if I > 1 else None)
+            if path == "auto":  # (on the general path the steps are no commands, but restored rows are)
+                st = env.restore(st, state, index=(jnp.arange(n) * 7 + k) % n, mask=(jnp.arange(n) + k) % 5 == 0)
             return st, (act, r, term, trunc, info["goal"], info["invalid"], info["schema"], info["binding"],
                         info["final_states"], info["outcome"], info["final_task_ids"], info["final_steps"],
                         info["final_return"], st.states, st.task_ids, st.steps, st.draws, st.count)
@@ -411,9 +414,10 @@ def run_xla_modes(tmp_path, script, fn, *args):
     [("blocks__probBLOCKS-8-0", "auto"), ("gripper", "auto"), ("logistics", "auto"), ("gripper", "general")],
 )
 def test_jax_scan_with_command_buffers_equals_without(name, path, tmp_path):
-    """The jitted scan (random and given actions, next_task_ids, goals, labels, final states), twice: the same bytes on
-    the CPU and on the GPU without command buffers, by default, with the scan's body as a CUDA graph and with the whole
-    loop as one; the fast path's step is inside the command buffers, the general path's (it synchronizes) outside."""
+    """The jitted scan (random and given actions, next_task_ids, goals, labels, final states, restored rows), twice: the
+    same bytes on the CPU and on the GPU without command buffers, by default, with the scan's body as a CUDA graph and
+    with the whole loop as one; the fast path's step is inside the command buffers, the general path's (it synchronizes)
+    outside."""
     if name in SETS and not all(p.is_file() for p in SETS[name][1]):
         pytest.skip(f"the table instances of {name} are missing")
     runs = run_xla_modes(tmp_path, SCAN, "roll", name, path)
