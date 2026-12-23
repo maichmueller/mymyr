@@ -492,9 +492,11 @@ of `td["next"]`: `stats.update({"outcome": td["next", "outcome"], "final_task_id
   at most 2^31 - 1, and float32.)
 - Tables of several processes add up, `torch.distributed.all_reduce(stats.table)` included. The statistics of the last
   iterations are the difference to a copy that was made before them: `stats.table - before`.
-- On a CUDA device nothing waits, and an update may be part of a captured graph or of a compiled function. An episode of
-  an instance outside the table (an `EpisodeStats` with the wrong number of instances) raises ValueError in NumPy and
-  in eager calls of torch on the CPU. Elsewhere it is not counted and sets bit 0 of `status`, until `reset()`.
+- On a CUDA device nothing waits, and an update may be part of a captured graph or of a compiled function. An update is
+  a few dozen array operations, whatever the number of rows: one eager update for all steps of a rollout costs much less
+  than one for each of its steps.
+- An episode of an instance outside the table (an `EpisodeStats` with the wrong number of instances) raises ValueError in
+  NumPy and in eager calls of torch on the CPU. Elsewhere it is not counted and sets bit 0 of `status`, until `reset()`.
 
 ## Revisit avoidance
 
