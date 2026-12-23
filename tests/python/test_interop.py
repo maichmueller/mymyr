@@ -42,6 +42,55 @@ def same_expansion(exp, ref, to_numpy):
         assert np.array_equal(to_numpy(getattr(exp, name)), getattr(ref, name)), name
 
 
+class OnlyDLPack:
+    """An array in host memory that NumPy, torch and JAX can take through DLPack only."""
+
+    def __init__(self, array):
+        self.array = np.asarray(array)
+
+    def __dlpack__(self, **options):
+        return self.array.__dlpack__(**options)
+
+    def __dlpack_device__(self):
+        return self.array.__dlpack_device__()
+
+
+def of(framework, name):
+    """The function ``name`` of mymyr.rl.torch or mymyr.rl.jax, if the framework is installed."""
+    pytest.importorskip(framework)
+    module = pytest.importorskip(f"mymyr.rl.{framework}")
+    return getattr(module.rng if framework == "torch" else module, name)
+
+
+# (task, rows, ids, f) -> the result of a call that takes host arrays through `f`
+READERS = {
+    "rl.decode": lambda task, rows, ids, f: [str(s) for s in rl.decode(task, f(rows), f(ids))],
+    "rl.object_offsets": lambda task, rows, ids, f: rl.object_offsets(task, f(ids)),
+    "rl.task_domains": lambda task, rows, ids, f: rl.task_domains(task, f(ids)),
+    "rl.goal_masks": lambda task, rows, ids, f: rl.goal_masks(task, f(ids), "numpy"),
+    "rl.goal_masks for torch": lambda task, rows, ids, f: of("torch", "philox") and rl.goal_masks(task, f(ids),
+                                                                                                 "torch"),
+    "rl.goal_masks for JAX": lambda task, rows, ids, f: of("jax", "as_words")(rl.goal_masks(task, f(ids), "jax")[0]),
+    "rl.jax.as_words": lambda task, rows, ids, f: of("jax", "as_words")(f(rows.view(np.uint32))),
+    "rng.philox": lambda task, rows, ids, f: of("torch", "philox")(f(np.arange(8, dtype=np.uint32).reshape(2, 4)), 5),
+    "rng.successor_indices": lambda task, rows, ids, f: of("torch", "successor_indices")(1, f(ids), f(ids + 2),
+                                                                                         f(ids + 9)),
+}
+
+
+@pytest.mark.parametrize("name", READERS)
+def test_host_arrays_that_offer_only_dlpack_are_read(batch, name):
+    task, _, rows, _ = batch
+    call = READERS[name]
+    table = rl.TaskTable([task])
+    ids = np.zeros(len(rows), np.int32)
+    given, expected = call(table, rows, ids, OnlyDLPack), call(table, rows, ids, np.asarray)
+    if not isinstance(given, tuple):
+        given, expected = (given,), (expected,)
+    for a, b in zip(given, expected, strict=True):
+        np.testing.assert_array_equal(a, b)
+
+
 # ------------------------------------------------------------------------------------------------ torch
 
 

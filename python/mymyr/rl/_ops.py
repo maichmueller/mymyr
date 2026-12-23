@@ -12,7 +12,7 @@ from typing import Any, NamedTuple, Optional, Union
 import numpy as np
 
 from mymyr._core import _rl_ops
-from mymyr._waits import host_wait, to_numpy
+from mymyr._waits import as_numpy, host_wait, to_numpy
 
 __all__ = ["her_relabel_lifted", "match_first", "HerBatch", "her_relabel", "novelty_update", "prefix_masks", "schema_masks", "visited_mask"]
 
@@ -87,7 +87,7 @@ def require_memory(x: Any, name: str) -> None:
 
 
 def host_array(x: Any, name: str, dtype: Any = None, *, call: Optional[str] = None) -> np.ndarray:
-    """``np.asarray(x, dtype)`` of the argument ``name``, an array in host memory (of any framework) or a sequence;
+    """The argument ``name``, an array in host memory (of any framework) or a sequence, as a NumPy array of ``dtype``;
     TypeError for a tensor without memory, whose elements NumPy would read all the same (one without elements is an
     empty array). An array of a GPU is read, too, which waits for the device and is announced: a JAX array by every
     operation, a CUDA tensor of torch only by a ``call`` that takes arrays of any device (else it is NumPy's
@@ -99,9 +99,7 @@ def host_array(x: Any, name: str, dtype: Any = None, *, call: Optional[str] = No
         x = to_numpy(call, f"'{name}' in device memory", x)
     elif not hasattr(x, "is_cuda"):
         host_wait("a host operation", f"'{name}' in device memory", x)
-    if not hasattr(x, "__array__") and hasattr(x, "__dlpack__"):
-        x = np.from_dlpack(x)
-    return np.asarray(x, dtype)
+    return as_numpy(x, dtype)
 
 
 def tensor_view(x: Any) -> Any:

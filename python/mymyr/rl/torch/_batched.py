@@ -7,7 +7,7 @@ from torch import Tensor
 
 from mymyr import rl
 from mymyr._core import _rl, _rl_torch
-from mymyr._waits import passive_waits, to_device, to_numpy, wait_scope
+from mymyr._waits import as_tensor, passive_waits, to_device, to_numpy, wait_scope
 from mymyr.rl._sampling import _env_range, _instance_sampler, _num_instances
 
 from . import _ops, rng
@@ -94,7 +94,7 @@ def _task_ids(core: Any, call: str, ids: Any, mask: Optional[Tensor], n: int, de
     call uses (``mask``: the masked rows). Device ids are checked on the device: a device environment raises ids outside
     them at :meth:`BatchedEnv.check_errors` and at the general path's next step or refresh (which synchronize)."""
     instances = core.num_instances
-    t = torch.as_tensor(ids)
+    t = as_tensor(ids)
     if t.dim() == 0:
         t = t.expand(n)  # one id for every row
     if t.device.type == "cpu":
@@ -595,7 +595,7 @@ class BatchedEnv:
         elif isinstance(action, tuple):
             raise ValueError("mymyr: label actions require actions='label'")
         elif action is not None:
-            action = torch.as_tensor(action)
+            action = as_tensor(action)
             if action.dtype.is_floating_point or action.dtype.is_complex or action.dtype == torch.bool:
                 raise TypeError(f"mymyr: actions must be integer successor indices, not {action.dtype}")
             action = to_device("BatchedEnv.step", "actions", action.reshape(self.num_envs), self.device,

@@ -548,6 +548,45 @@ def test_host_task_ids_outside_the_table_raise_before_they_are_written():
         rt.BatchedEnv(gripper_table(), 2, task_ids=[0, 2])
 
 
+def read_only(array):
+    array = np.array(array)
+    array.flags.writeable = False
+    return array
+
+
+def backwards(array):
+    """The array as a view that goes through its memory backwards."""
+    return np.array(array)[::-1].copy()[::-1]
+
+
+def test_environments_take_arrays_that_torch_does_not():
+    """torch warns about read-only NumPy arrays (what NumPy makes of a JAX array, for one) and refuses negative
+    strides: such arguments give what other arrays give."""
+    table = gripper_table()
+    ids, actions, mask = np.array([1, 0, 1, 1], np.int32), np.array([0, 1, 0, 2]), np.array([True, False, True, True])
+    goals = [g.view(np.int64) for g in rl.goal_masks(table, ids)]
+
+    def run(f):
+        env = rt.BatchedEnv(table, 4, task_ids=f(ids), track_visited=True, max_steps=5, goals=True, seed=3)
+        out = [env.task_ids.clone(), env.step(f(actions)).states.clone(),
+               env.step(f(actions), next_task_ids=f(ids)).states.clone()]
+        env.clear_visited(f(mask))
+        out += [env.visited_count.clone(), env.reset(f(mask), task_ids=f(ids)).clone(),
+                env.reset(goal_pos=f(goals[0]), goal_neg=f(goals[1])).clone(), env.goal_pos.clone(),
+                env.rollout(2, next_task_ids=f(ids)).states]
+        counters = torch.from_numpy(ids)
+        return [*out, rl.InstanceSampler(3).sample(f(np.array([4, 5], np.uint32)), counters, f(ids))]
+
+    warned = torch.is_warn_always_enabled()
+    torch.set_warn_always(True)  # (else once in a process)
+    try:
+        expected, read, reverse = run(np.array), run(read_only), run(backwards)
+    finally:
+        torch.set_warn_always(warned)
+    for given in (read, reverse):
+        assert all(torch.equal(a, b) for a, b in zip(given, expected, strict=True))
+
+
 @pytest.mark.needs_gil
 def test_device_task_ids_outside_the_table_raise():
     dev = gpu()

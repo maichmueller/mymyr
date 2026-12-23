@@ -43,7 +43,7 @@ import numpy as np
 
 from mymyr._core._encoding import FlatBatch, definition_index
 from mymyr._tables import device_tables
-from mymyr._waits import first_upload, host_wait, to_device
+from mymyr._waits import as_tensor, first_upload, host_wait, to_device
 from mymyr.rl._ops import require_memory
 
 __all__ = ["DeviceFlatBatch"]
@@ -378,7 +378,7 @@ def _constant_tensor(torch: Any, constants: Any, name: str, device: Any) -> Any:
             hasattr(constants, "__dlpack_device__") and constants.__dlpack_device__()[0] == 2):
         c = torch.from_dlpack(constants)
     else:
-        c = torch.as_tensor(np.array(constants))  # (a copy: torch warns about read-only memory)
+        c = as_tensor(np.asarray(constants))
     if c.device == device:
         return c
     if c.device.type != "cpu":

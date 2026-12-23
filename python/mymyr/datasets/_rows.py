@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from mymyr._waits import to_device
+from mymyr._waits import as_tensor, to_device
 from mymyr.rl._ops import host_array, require_memory
 
 if TYPE_CHECKING:
@@ -81,12 +81,10 @@ def _device_array(value: Any, name: str, device: Any, dtype: Any = None, *, call
     import torch
 
     require_memory(value, name)
-    if isinstance(value, np.ndarray) and any(stride < 0 for stride in value.strides):
-        value = value.copy(order="C")
-    if hasattr(value, "__dlpack__") and not isinstance(value, torch.Tensor):
+    if hasattr(value, "__dlpack__") and not isinstance(value, (np.ndarray, torch.Tensor)):
         value = torch.from_dlpack(value)
     if device is None:
-        return torch.as_tensor(value, dtype=dtype)
+        return as_tensor(value, dtype)
     return to_device(call, name, value, device, dtype)
 
 

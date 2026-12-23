@@ -171,7 +171,7 @@ from mymyr._core._rl import (
     successor_bounds,
 )
 from mymyr._tables import device_tables
-from mymyr._waits import on_device, wait_scope
+from mymyr._waits import as_tensor, on_device, wait_scope
 from mymyr.rl._inputs import (
     Attachment,
     ExternalInput,
@@ -295,7 +295,7 @@ def _gather(call: str, source: TableLike, values: Callable[[], np.ndarray], ids:
         import jax.numpy as jnp
 
         return jnp.asarray(values())[ids]
-    return values()[np.asarray(ids, dtype=np.int64)]
+    return values()[_host_array(ids, "task_ids", np.int64)]
 
 
 def _framework(x: Any) -> str:
@@ -417,9 +417,7 @@ def goal_masks(table: TableLike, task_ids: Optional[Any] = None, framework: Opti
     if fw == "torch":
         import torch
 
-        # (a copy of other ids: torch warns about read-only memory, which JAX arrays have on the host)
-        ids = (task_ids if isinstance(task_ids, torch.Tensor) else
-               torch.as_tensor(np.array(_host_array(task_ids, "task_ids"))))
+        ids = task_ids if isinstance(task_ids, torch.Tensor) else as_tensor(_host_array(task_ids, "task_ids"))
         idx = ids.to(torch.int64)
         gpos, gneg = device_tables(table, "rl.goal_masks", lambda: masks("torch"), ids)
         return gpos[idx].contiguous(), gneg[idx].contiguous()

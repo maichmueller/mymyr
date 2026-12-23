@@ -12,7 +12,7 @@ from torch import Tensor
 from mymyr import rl
 from mymyr._core import _rl
 from mymyr._core._encoding import FlatRelationEncoder
-from mymyr._waits import first_upload, host_wait, to_device
+from mymyr._waits import as_tensor, first_upload, host_wait, to_device
 from mymyr.encoding import _device
 
 __all__ = ["ActionRows", "SuiteObservation"]
@@ -60,7 +60,7 @@ def _tensor(value: Any, device: torch.device) -> Tensor:
         array = np.asarray(value)
         if array.dtype == np.uint64:
             array = array.view(np.int64)
-        value = torch.from_numpy(np.ascontiguousarray(array))
+        value = as_tensor(np.ascontiguousarray(array))
     return to_device("an observation without capacities", "an expansion", value, device)
 
 

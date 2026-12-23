@@ -5,7 +5,8 @@ nothing is announced.
 - :func:`host_wait`: a wait that the caller makes next; :func:`wait_scope`: a call that waits, announced as a whole;
 - :func:`to_numpy`: a read of an array on the host (``mymyr.rl._ops.host_array`` reads the arguments of a call);
   :func:`to_device`: a torch copy between host and device memory. Every read and copy of mymyr's Python code goes
-  through them or follows a ``host_wait``;
+  through them or follows a ``host_wait``. :func:`as_numpy` and :func:`as_tensor` are their conversions, which copy
+  between no memories;
 - :func:`passive_waits` and :func:`first_upload`: the waits of a construction or of a first use, which are counted and
   neither reported nor refused.
 """
@@ -24,7 +25,8 @@ try:
 except ImportError:
     _cuda = None
 
-__all__ = ["first_upload", "host_wait", "on_device", "passive_waits", "to_device", "to_numpy", "wait_scope"]
+__all__ = ["as_numpy", "as_tensor", "first_upload", "host_wait", "on_device", "passive_waits", "to_device", "to_numpy",
+           "wait_scope"]
 
 
 def host_wait(call: str, why: str, *arrays: Any) -> None:
@@ -56,6 +58,24 @@ def on_device(array: Any) -> bool:
     return any(d.platform == "gpu" for d in array.devices())
 
 
+def as_numpy(array: Any, dtype: Any = None) -> np.ndarray:
+    """``np.asarray(array, dtype)``, also of an array that offers only DLPack (which NumPy takes for one object)."""
+    if not hasattr(array, "__array__") and hasattr(array, "__dlpack__"):
+        array = np.from_dlpack(array)
+    return np.asarray(array, dtype)
+
+
+def as_tensor(value: Any, dtype: Any = None) -> Any:
+    """``torch.as_tensor(value, dtype=dtype)``, of a copy if ``value`` is a NumPy array that torch does not take as it
+    is: it warns about read-only memory and refuses negative strides."""
+    import torch
+
+    if not torch.compiler.is_compiling() and isinstance(value, np.ndarray) and (
+            not value.flags.writeable or any(stride < 0 for stride in value.strides)):
+        value = value.copy()
+    return torch.as_tensor(value, dtype=dtype)
+
+
 def to_numpy(call: str, why: str, array: Any) -> np.ndarray:
     """``array`` (a torch tensor, a JAX array, or what NumPy converts) as a NumPy array. The read of a device array is
     announced as a wait of ``call`` for ``why``."""
@@ -63,7 +83,7 @@ def to_numpy(call: str, why: str, array: Any) -> np.ndarray:
     torch = sys.modules.get("torch")
     if torch is not None and isinstance(array, torch.Tensor):
         return array.detach().cpu().numpy()
-    return np.asarray(array)
+    return as_numpy(array)
 
 
 def to_device(call: str, what: str, value: Any, device: Any, dtype: Any = None) -> Any:
@@ -72,7 +92,7 @@ def to_device(call: str, what: str, value: Any, device: Any, dtype: Any = None) 
     ``call`` (not under torch.compile, whose trace copies nothing)."""
     import torch
 
-    tensor = value if isinstance(value, torch.Tensor) else torch.as_tensor(value)
+    tensor = value if isinstance(value, torch.Tensor) else as_tensor(value)
     if not torch.compiler.is_compiling() and tensor.numel():
         source, target = tensor.device.type, torch.device(device).type
         if source != target and "cuda" in (source, target):

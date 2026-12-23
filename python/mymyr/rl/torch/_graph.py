@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 import torch
 from torch import Tensor
 
-from mymyr._waits import host_wait, to_device, wait_scope
+from mymyr._waits import as_tensor, host_wait, to_device, wait_scope
 from mymyr.encoding._device import DeviceFlatBatch
 
 from ._inputs import map_arrays
@@ -342,7 +342,7 @@ def rollout(env: "BatchedEnv", steps: int, policy: Optional[Callable], next_task
     steps = int(steps)
     _check(env, steps, policy, "rollout")
     if next_task_ids is not None:
-        ids, n = torch.as_tensor(next_task_ids), env.num_envs
+        ids, n = as_tensor(next_task_ids), env.num_envs
         if tuple(ids.shape) not in ((n,), (steps, n)):
             raise ValueError(f"mymyr: rollout: next_task_ids must have shape [{n}] or [{steps}, {n}], not "
                              f"{list(ids.shape)}")
