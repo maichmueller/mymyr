@@ -118,6 +118,12 @@ def test_stubs_parse_and_are_typed():
     assert sum(history in signature for signature in constructors) >= 3
     assert ("constant_literals: int = 0, history: int = 0, history_literals: bool = True, history_derived: bool = False, "
             "input_shapes: dict[" in encoding)
+    # the actions of a batch: an expansion or its labels, of host rows and of device rows
+    labels = ", ".join(3 * ["mymyr._typing.SupportsDLPack"])
+    assert (f"actions: mymyr._core._rl.Expansion | mymyr._typing.ActionRows | tuple[{labels}] | bool | None = None"
+            in encoding)
+    assert ("actions: mymyr._core._rl.Expansion | mymyr._typing.DeviceActionRows | tuple[typing.Any, ...] | bool | None"
+            " = None" in encoding)
     # the fact sources of a definition take a predicate or a predicate family
     assert "def facts(self, predicate: str | PredicateFamily, *, arity: int | None = None) -> Facts" in encoding
     assert ("def facts(self, predicate: str | PredicateFamily, *, arity: int | None = None, kind: str | None = None) "

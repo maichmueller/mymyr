@@ -11,9 +11,9 @@ import pytest
 
 import mymyr
 from mymyr import encoding, rl
-from conftest import ROOT, no_host_waits, text_task
+from conftest import ROOT, assert_same, no_host_waits, text_task
 from test_rl_table import sets  # noqa: F401
-from test_rl_torch_obs import CAPS, assert_same
+from test_rl_torch_obs import CAPS
 
 jax = pytest.importorskip("jax")
 jnp = pytest.importorskip("jax.numpy")
@@ -159,8 +159,9 @@ def test_without_autoreset_the_final_obs_is_the_obs(gripper):
 
 def test_refusals(gripper, sets):  # noqa: F811
     encoder = encoding.FlatRelationEncoder(gripper)
-    with pytest.raises(ValueError, match="no action relations"):
-        rj.Env(gripper, device="cpu", observation=encoder, obs_actions=True)
+    with pytest.raises(ValueError, match="an encoder with action relations"):
+        rj.Env(gripper, device="cpu", observation=encoding.FlatRelationEncoder(gripper, include_actions=False),
+               obs_actions=True)
     with pytest.raises(ValueError, match="another table"):
         rj.Env(gripper, device="cpu", observation=encoding.FlatRelationEncoder(rl.TaskTable(sets["gripper"][:2])))
     with pytest.raises(ValueError, match="need an observation encoder"):

@@ -1,0 +1,360 @@
+"""The successors of a batch of states in arrays of a fixed capacity, inside ``jax.jit`` and ``lax.scan``."""
+
+import functools
+import threading
+import weakref
+from collections.abc import Callable, Iterator, Mapping
+from typing import Any, NamedTuple, Optional, TypeVar, cast
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from mymyr._core import _rl_jax
+from mymyr._waits import host_wait
+from mymyr.rl._actions import ActionRows
+from mymyr.rl._ops import host_array
+
+from . import _ffi
+
+__all__ = ["FlatExpansion", "PaddedExpansion", "expand", "expand_flat", "expand_unsupported"]
+
+
+class PaddedExpansion(NamedTuple):
+    """The padded [N, K] expansion in canonical order (rl.expand's padded view): succ [N, K, 2 row_words], schema
+    [N, K] (-1 padding), binding [N, K, L] (-1 padding), goal [N, K], mask [N, K], count [N] (true counts; count > K
+    is an overflow)."""
+
+    succ: Any
+    schema: Any
+    binding: Any
+    goal: Any
+    mask: Any
+    count: Any
+    derived: Any = None  # [N, K, 2 D] uint32 derived words of the successors (derived=True)
+    succ_hash: Any = None  # [N, K, 2] uint32 pairs
+    noop: Any = None  # [N, K] bool
+    canonical: Any = None  # [N, K] position in the parent's full successor order (drop_noops=True), -1 padding
+    generated: Any = None  # scalar: successors before drop_noops
+    status: Any = None  # int32 [1]: the bits of FlatExpansion.status; bit 0 also for a count above K
+
+
+class FlatExpansion(NamedTuple):
+    """The flat expansion with capacity M (rl.expand's CSR): succ [M, 2 row_words], parent, schema [M], binding
+    [M, L], goal [M], offsets [N + 1] (true counts: offsets[N] > M is an overflow). Rows past the total are padding
+    (succ 0, parent / schema / binding -1, goal False).
+
+    ``status`` (int32 [1]) is 0 for a complete expansion. Bit 0: there are more than M successors (before
+    ``drop_noops``); the first M of them are there, or none with ``drop_noops``, whose offsets then count the successors
+    before dropping. Bit 1: a state or a task id is invalid (alone: the batch has no rows and zero offsets). Above
+    2^31 - 1 successors the offsets are unusable."""
+
+    succ: Any
+    parent: Any
+    schema: Any
+    binding: Any
+    goal: Any
+    offsets: Any
+    derived: Any = None  # [M, 2 D] uint32 derived words of the successors (derived=True)
+    succ_hash: Any = None  # [M, 2] uint32 pairs
+    noop: Any = None  # [M] bool
+    index: Any = None  # [M] canonical successor positions (drop_noops=True), -1 padding
+    generated: Any = None  # scalar pre-drop count
+    status: Any = None  # int32 [1]
+
+
+_Function = TypeVar("_Function", bound=Callable[..., Any])
+_expanders: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_lock = threading.Lock()
+
+
+def _expander(table: Any) -> Any:
+    """The registered successors of a TaskTable, TaskSuite or Task, one per table while it lives."""
+    _ffi.register()
+    with _lock:
+        x = _expanders.get(table)
+        if x is None:
+            x = _expanders[table] = _rl_jax.Expander(table)
+    return x
+
+
+def _device_of(device: Any) -> jax.Device:
+    """``device`` as in :class:`Env`, None for JAX's default device."""
+    if device is not None:
+        from ._env import _jax_device
+
+        return _jax_device(device, False)
+    default = jax.config.jax_default_device
+    if default is None or isinstance(default, str):
+        return jax.local_devices(backend=default)[0]
+    return default
+
+
+def _place_of(arrays: tuple) -> Optional[jax.Device]:
+    """The device a call over ``arrays`` runs on; None inside a trace, which cannot know it: JAX places a compiled
+    function by the arguments of its calls."""
+    if any(isinstance(a, jax.core.Tracer) for a in arrays):
+        return None
+    for a in arrays:
+        if a.committed:
+            return next(iter(a.devices()))
+    return _device_of(None)
+
+
+def _arrays_in(values: Any) -> Iterator[jax.Array]:
+    """The JAX arrays of a call's arguments (pytrees, and mappings with keys of any kind)."""
+    for x in jax.tree_util.tree_leaves(values, is_leaf=lambda x: isinstance(x, Mapping)):
+        if isinstance(x, Mapping):
+            yield from _arrays_in(list(x.values()))
+        elif isinstance(x, jax.Array):
+            yield x
+
+
+def where_its_arrays_are(function: _Function) -> _Function:
+    """``function(source, ...)``, which runs on the device that its arrays are committed to. JAX makes the arrays that
+    depend on no other (ranges, constants, the arguments from NumPy) on its default device: for a call in host memory
+    that may be a GPU, from which they would have to come back. The wait for an argument that JAX itself put there is
+    announced. A call inside a trace, or without a committed array, runs as it is."""
+
+    @functools.wraps(function)
+    def call(source: Any, *arguments: Any, **options: Any) -> Any:
+        given = tuple(_arrays_in((arguments, options)))
+        place = None if any(isinstance(a, jax.core.Tracer) for a in given) else next(
+            (next(iter(a.devices())) for a in given if a.committed), None)
+        if place is None or place == _device_of(None):
+            return function(source, *arguments, **options)
+        if place.platform == "cpu":
+            host_wait("a host operation", "arguments in device memory", *given)
+        with jax.default_device(place):
+            return function(source, *arguments, **options)
+
+    return cast(_Function, call)
+
+
+def _cuda_index(device: jax.Device) -> Optional[int]:
+    if device.platform not in ("gpu", "cuda"):
+        return None
+    index = getattr(device, "local_hardware_id", None)
+    return device.id if index is None else index
+
+
+def _waits(x: Any, rows: int, arrays: tuple, device: Any, witness_pruning: bool) -> bool:
+    """Whether a call over ``arrays`` takes the target that reads the number of successors back. Without ``device`` a
+    trace, which may run on either platform, answers for a CUDA device where the targets have one: the CPU runs both
+    targets alike."""
+    place = _place_of(arrays) if device is None else _device_of(device)
+    if place is None:
+        if not _ffi.on_cuda():
+            return False
+        place = _device_of(None)
+        if _cuda_index(place) is None:
+            place = jax.local_devices(backend="gpu")[0]
+    index = _cuda_index(place)
+    return index is not None and x.async_unsupported(rows, index, witness_pruning=bool(witness_pruning)) != ""
+
+
+def expand_unsupported(table: Any, rows: int, *, device: Any = None, witness_pruning: bool = False) -> str:
+    """Why :func:`expand_flat` of ``rows`` states waits for the device: an empty string when it does not (always on the
+    CPU). The reasons are those of ``cuda::DeviceExpander``: numeric state rows, several instances with schemas that
+    need the CPU, a batch above one chunk of the device's scratch, a suite of several domains. ``device`` as in
+    :class:`Env` (None: JAX's default device). An expansion with a reason still runs, as a call that reads the number
+    of successors back: a jitted function that holds it waits in every call."""
+    index = _cuda_index(_device_of(device))
+    if index is None:
+        return ""
+    return _expander(table).async_unsupported(int(rows), index, witness_pruning=bool(witness_pruning))
+
+
+def _capacity(capacity: Any) -> int:
+    if isinstance(capacity, bool) or not hasattr(capacity, "__index__") or not 0 <= capacity.__index__() <= 0x7FFFFFFF:
+        raise ValueError(f"mymyr: an expansion needs its capacity as an int in [0, 2**31 - 1], not {capacity!r}")
+    return capacity.__index__()
+
+
+def _padded(x: Any, used: Any, fill: Any) -> Any:
+    return jnp.where(used.reshape(used.shape + (1,) * (x.ndim - used.ndim)), x, jnp.asarray(fill, x.dtype))
+
+
+@where_its_arrays_are
+def expand_flat(
+    table: Any, states: Any, task_ids: Optional[Any] = None, *, capacity: int, live: Optional[Any] = None,
+    rows: bool = True, derived: bool = False, hashes: bool = False, noops: bool = False, drop_noops: bool = False,
+    canonical_order: bool = True, witness_pruning: bool = False, device: Any = None,
+) -> FlatExpansion:
+    """The successors of the states (uint32 [N, 2 row_words]) of the instances ``task_ids`` (int32 [N]; None: a table
+    of one) of ``table`` (a TaskTable, a TaskSuite or a Task) in arrays of ``capacity`` rows: a
+    :class:`FlatExpansion` whose ``status`` reports an overflow or an invalid state, on the CPU and on CUDA bit for bit
+    the same.
+
+    It runs under ``jax.jit``, ``lax.scan`` and ``jax.vmap`` (one expansion per batch element, each with its capacity)
+    and waits for nothing on a CUDA device, except where :func:`expand_unsupported` gives a reason. ``live`` (an integer
+    scalar): only the first ``live`` states are present. ``rows=False`` leaves ``succ`` and ``goal`` out (None): labels
+    and digests alone. ``derived``, ``hashes``, ``noops``, ``drop_noops``, ``canonical_order`` and ``witness_pruning``
+    are :func:`mymyr.rl.expand`'s; an environment's own order and pruning list its successors by action index.
+    ``capacity`` bounds the successors before ``drop_noops`` drops any.
+
+    JAX places the call, by its arrays or by the arguments of the jitted function around it. A trace does not know
+    that place: it holds for the CPU and for CUDA, and where JAX has a CUDA device it uploads the table there to ask
+    whether the expansion waits. ``device`` (as in :class:`Env`) names the place. A trace with ``device='cpu'`` uploads
+    nothing and, if it runs on CUDA after all, raises an error where the expansion waits."""
+    m = _capacity(capacity)
+    if derived and not rows:
+        raise ValueError("mymyr: derived outputs require successor rows")
+    x = _expander(table)
+    states = states if isinstance(states, jax.Array) else host_array(states, "states")
+    if states.ndim != 2 or states.dtype != jnp.uint32:
+        raise ValueError(f"mymyr: expand_flat takes state rows as uint32 [N, 2 row_words], not {states.dtype} "
+                         f"{list(states.shape)}")
+    least = 2 * (min(x.words, max(getattr(table, "instance_words", None) or [x.words])) + x.numeric_words)
+    if states.shape[1] % 2 or states.shape[1] < least:
+        raise ValueError(f"mymyr: the state rows have {states.shape[1]} uint32 columns; the table's rows need {least}")
+    states, n = jnp.asarray(states), states.shape[0]
+    if task_ids is None:
+        if x.num_instances > 1:
+            raise ValueError(f"mymyr: a batch over a table of {x.num_instances} instances needs task ids")
+        ids = jnp.zeros((0,), jnp.int32)
+    else:
+        if not isinstance(task_ids, jax.Array):  # beyond int32 there is no instance
+            task_ids = np.clip(host_array(task_ids, "task_ids"), -1, 0x7FFFFFFF)
+        ids = jnp.asarray(task_ids).astype(jnp.int32)
+        if ids.shape != (n,):
+            raise ValueError(f"mymyr: task_ids must be [{n}], one per state, not {list(ids.shape)}")
+    count = None if live is None else jnp.clip(jnp.asarray(live).reshape(()), 0, n).astype(jnp.int32)
+    present = jnp.zeros((0,), jnp.uint32) if count is None else count.astype(jnp.uint32).reshape(1)
+    (succ, parent, schema, binding, goal, offsets, status, generated, der, digest, noop, at) = _ffi.expand_flat(
+        x.handle, states, ids, present, m, x.label_width, x.derived_words, rows=rows, derived=derived, hashes=hashes,
+        noops=noops, canonical_order=canonical_order, witness_pruning=witness_pruning, drop_noops=drop_noops,
+        waits=_waits(x, n, (states, ids, present), device, witness_pruning),
+    )
+    if count is not None:
+        offsets = offsets[jnp.minimum(jnp.arange(n + 1), count)]
+    invalid = (status & 2) != 0
+    status = jnp.where(invalid, 2, status)
+    offsets = jnp.where(invalid, 0, offsets)
+    generated = jnp.where(invalid, 0, generated)[0]
+    nothing = (status[0] != 0) if drop_noops else invalid[0]
+    used = jnp.arange(m) < jnp.where(nothing, 0, offsets[-1])
+    return FlatExpansion(
+        _padded(succ, used, 0) if rows else None, _padded(parent, used, -1), _padded(schema, used, -1),
+        _padded(binding, used, -1), _padded(goal, used, False) if rows else None, offsets,
+        _padded(der, used, 0) if derived else None, _padded(digest, used, 0) if hashes else None,
+        _padded(noop, used, False) if noops or drop_noops else None, _padded(at, used, -1) if drop_noops else None,
+        generated, status,
+    )
+
+
+def _pad(flat: FlatExpansion, k: int) -> PaddedExpansion:
+    """The padded [N, k] view of a flat expansion."""
+    m = flat.parent.shape[0]
+    count = flat.offsets[1:] - flat.offsets[:-1]
+    at = flat.offsets[:-1, None] + jnp.arange(k, dtype=jnp.int32)
+    mask = (jnp.arange(k) < count[:, None]) & (at < m)
+    at = jnp.where(mask, at, m)  # a row of padding past the capacity
+
+    def gather(x: Any, fill: Any) -> Any:
+        if x is None:
+            return None
+        return jnp.concatenate((x, jnp.full((1, *x.shape[1:]), fill, x.dtype)))[at]
+
+    # an expansion without rows (an overflow with drop_noops) has offsets that count successors which are not there
+    mask = mask & (gather(flat.parent, -1) >= 0)
+    return PaddedExpansion(
+        gather(flat.succ, 0), gather(flat.schema, -1), gather(flat.binding, -1), gather(flat.goal, False), mask, count,
+        gather(flat.derived, 0), gather(flat.succ_hash, 0), gather(flat.noop, False), gather(flat.index, -1),
+        flat.generated, flat.status | jnp.any(count > k).astype(jnp.int32),
+    )
+
+
+@where_its_arrays_are
+def expand(
+    table: Any, states: Any, k: int, task_ids: Optional[Any] = None, *, capacity: int, live: Optional[Any] = None,
+    rows: bool = True, derived: bool = False, hashes: bool = False, noops: bool = False, drop_noops: bool = False,
+    canonical_order: bool = True, witness_pruning: bool = False, device: Any = None,
+) -> PaddedExpansion:
+    """:func:`expand_flat` as a :class:`PaddedExpansion` of ``k`` successors per state: ``capacity`` bounds the
+    successors of the whole batch, and ``status`` bit 0 also reports a state with more than ``k``."""
+    k = _capacity(k)
+    if k < 1:
+        raise ValueError("mymyr: expand needs k > 0")
+    return _pad(expand_flat(table, states, task_ids, capacity=capacity, live=live, rows=rows, derived=derived,
+                            hashes=hashes, noops=noops, drop_noops=drop_noops, canonical_order=canonical_order,
+                            witness_pruning=witness_pruning, device=device), k)
+
+
+# ---------------------------------------------------------------------------------------------- the rows of an encoding
+
+
+def _own_words(table: Any, states: Any, ids: Any) -> Any:
+    """Padded rows as an expansion takes them: as wide as the table's, the words past each instance's width clear."""
+    words, widths = table.words, table.instance_words
+    missing = 2 * words - states.shape[1]
+    if missing > 0:
+        states = jnp.concatenate((states, jnp.zeros((states.shape[0], missing), states.dtype)), axis=1)
+    if not widths or states.shape[1] <= 2 * min(widths):
+        return states
+    if ids is None:
+        local = jnp.zeros((states.shape[0],), jnp.int32)
+    else:
+        local = jnp.where((ids >= 0) & (ids < len(widths)), ids, 0)
+    width = 2 * jnp.asarray(widths, jnp.int32)[local]
+    return jnp.where(jnp.arange(states.shape[1]) < width[:, None], states, 0)
+
+
+def _labels(flat: FlatExpansion, rows: int) -> ActionRows:
+    """The labels and digests of an expansion in arrays of ``rows`` rows, zero past its total and all zero unless it is
+    complete and fits."""
+    total = flat.offsets[-1]
+    status = flat.status | (total > rows).astype(jnp.int32)
+    used = jnp.arange(rows) < jnp.where(status[0] != 0, 0, total)
+
+    def take(x: Any) -> Any:
+        if x is None:
+            return None
+        if x.shape[0] < rows:
+            x = jnp.concatenate((x, jnp.zeros((rows - x.shape[0], *x.shape[1:]), x.dtype)))
+        return _padded(x[:rows], used, 0)
+
+    return ActionRows(take(flat.parent), take(flat.schema), take(flat.binding), flat.offsets, take(flat.succ_hash),
+                      take(flat.noop), take(flat.index), status)
+
+
+def bounded_rows(encoder: Any, table: Any, states: Any, ids: Any, entities: int, *, successors: Optional[int] = None,
+                 live: Any = None, hashes: bool = False, noops: bool = False, drop_noops: bool = False,
+                 witness_pruning: bool = False, device: Any = None) -> ActionRows:
+    """The rows of the expansion that an encoding with the entity capacity ``entities`` encodes, in arrays of
+    ``action_capacity(encoder, entities)`` rows. ``successors`` bounds the successors before ``drop_noops`` drops any
+    (default: the rows of the arrays). ``table`` holds the encoder's instances; the order is canonical, as an encoding
+    needs it."""
+    from mymyr.encoding._device_actions import action_capacity, expansion_rows
+
+    flat = expand_flat(table, _own_words(table, states, ids), ids,
+                       capacity=expansion_rows(encoder, entities, successors, drop_noops), live=live, rows=False,
+                       hashes=hashes, noops=noops, drop_noops=drop_noops, witness_pruning=witness_pruning,
+                       device=device)
+    return _labels(flat, action_capacity(encoder, entities))
+
+
+def exact_rows(table: Any, states: Any, ids: Any, held: int, **options: Any) -> tuple[ActionRows, int, int]:
+    """The rows of the expansion of concrete states in arrays with some room (so that batches of similar sizes share a
+    compiled call), how many there are, and the room that held them: ``held``, or more if they did not fit it. Waits for
+    the number of successors."""
+    states = _own_words(table, states, ids)
+    room = held
+    while True:
+        flat = expand_flat(table, states, ids, capacity=room, rows=False, **options)
+        host_wait("encode without capacities", "the number of successors", flat.status)
+        status, generated, total = int(flat.status[0]), int(flat.generated), int(flat.offsets[-1])
+        if status & 2:
+            raise ValueError("mymyr: encoding: a row is invalid: a task id outside the table, or a state row that is "
+                             "not one of its instance")
+        if not status:
+            return _labels(flat, room), total, room
+        grown = rounded(generated)
+        if grown <= room:
+            raise OverflowError("mymyr: encoding: the batch has more successors than an expansion indexes")
+        room = grown
+
+
+def rounded(n: int) -> int:
+    """The capacity that holds ``n`` entries: a power of two (at most 2**31 - 1), so that similar batches share it."""
+    return 0 if n == 0 else min(0x7FFFFFFF, max(64, 1 << (n - 1).bit_length()))

@@ -1,4 +1,4 @@
-"""The XLA FFI targets of mymyr.rl.jax (and mymyr.encoding.jax's ``mymyr_encode_flat``): registration and the typed
+"""The XLA FFI targets of mymyr.rl.jax (and mymyr.encoding.jax's encoders): registration and the typed
 ``jax.ffi.ffi_call`` wrappers.
 
 Every call carries the environment's registry handle as the int64 attribute ``handle`` (FFI attributes are scalars; the
@@ -12,7 +12,9 @@ Command buffers: on CUDA, the environment targets are compatible with XLA's comm
 their initialize stage sizes the device environment's scratch for the call's rows before XLA runs or traces them. The
 general path's refresh and step synchronize on the successor count: states without the cache columns call the targets
 ``mymyr_env_refresh_sync`` / ``mymyr_env_step_sync`` (the same handlers without the trait; on the CPU the same as the
-others), which XLA runs outside command buffers.
+others), which XLA runs outside command buffers. So does ``mymyr_expand_flat_sync``, the flat expansion of the tables
+and batches that the bounded ``mymyr_expand_flat`` cannot run without waiting
+(:func:`mymyr.rl.jax.expand_unsupported`).
 """
 
 import threading
@@ -36,16 +38,19 @@ TARGETS = (
     "mymyr_env_step_sync",
     "mymyr_expand",
     "mymyr_expand_flat",
+    "mymyr_expand_flat_sync",
     "mymyr_encode_flat",
+    "mymyr_encode_flat_v2",
 )
 
 _lock = threading.Lock()
 _done = False
+_cuda = False  # with the CUDA targets
 
 
 def register() -> None:
     """Registers the FFI targets with JAX (CPU, and CUDA in a CUDA build); idempotent and thread-safe."""
-    global _done
+    global _done, _cuda
     with _lock:
         if _done:
             return
@@ -55,21 +60,34 @@ def register() -> None:
                 "mymyr: this mymyr was built without the XLA FFI headers (jaxlib was not found when it was built); "
                 "rebuild it in an environment with jaxlib to use mymyr.rl.jax"
             )
-        platforms = {p.lower() for p in (d.platform for d in jax.devices())} | {"cpu"}
-        cuda = bool({"gpu", "cuda"} & platforms)
-        for name, platform, registration in _encoding_jax.ffi_types():  # the state types of stateful targets
+        cuda = _has_cuda()
+        for name, platform, registration in (*_rl_jax.ffi_types(), *_encoding_jax.ffi_types()):  # of stateful targets
             if platform.lower() != "cuda" or cuda:
                 jax.ffi.register_ffi_type(name, registration, platform=platform)
         for name, platform, stages, cmd_buffer in targets:
             if platform.lower() == "cuda" and not cuda:
                 continue  # JAX without a CUDA backend: the CPU targets only
             jax.ffi.register_ffi_target(name, stages, platform=platform, **_traits(cmd_buffer))
+            _cuda |= platform.lower() == "cuda"
         _done = True
 
 
 def registered() -> bool:
     """Whether :func:`register` has registered the FFI targets with JAX."""
     return _done
+
+
+def on_cuda() -> bool:
+    """Whether :func:`register` has registered CUDA targets: mymyr and JAX both have a CUDA backend."""
+    return _cuda
+
+
+def _has_cuda() -> bool:
+    """Whether JAX has a CUDA backend, its default one or not."""
+    try:
+        return bool(jax.devices("gpu"))
+    except RuntimeError:
+        return False
 
 
 def _traits(cmd_buffer: bool) -> dict:
@@ -218,29 +236,35 @@ def expand(handle: int, states, task_ids, k: int, label_width: int, derived_word
 
 
 def expand_flat(
-    handle: int, states, task_ids, capacity: int, label_width: int, derived_words: Optional[int] = None, *, hashes=False, noops=False, drop_noops=False
+    handle: int, states, task_ids, live, capacity: int, label_width: int, derived_words: int, *, rows: bool,
+    derived: bool, hashes: bool, noops: bool, canonical_order: bool, witness_pruning: bool, drop_noops: bool,
+    waits: bool,
 ) -> tuple[Any, ...]:
-    n = states.shape[0]
-    extra = () if derived_words is None else (_u32((capacity, 2 * derived_words)),)
-    if hashes or noops or drop_noops:
-        extra = (
-            _u32((capacity, 2 * (derived_words or 0))),
-            _u32((capacity, 2) if hashes else (0, 2)),
-            _bool((capacity,) if noops or drop_noops else (0,)),
-            _i32((capacity,) if drop_noops else (0,)),
-            _i32((1,)),
-        )
+    """The twelve results of mymyr_expand_flat for ``capacity`` rows (an array that is not wanted has none): succ,
+    parent, schema, binding, goal, offsets, status, generated, derived, succ_hash, noop, index. Rows past the total are
+    unspecified. ``task_ids`` [N] (or [0]: a table of one), ``live`` uint32 [1] (or [0]: every state); ``waits`` takes
+    the target that synchronizes on the number of successors."""
+
+    def of(wanted: bool) -> tuple:
+        return (capacity,) if wanted else (0,)
+
     call = jax.ffi.ffi_call(
-        "mymyr_expand_flat",
+        "mymyr_expand_flat_sync" if waits else "mymyr_expand_flat",
         (
-            _u32((capacity, states.shape[-1])),
+            _u32((*of(rows), states.shape[-1])),
             _i32((capacity,)),
             _i32((capacity,)),
             _i32((capacity, label_width)),
-            _bool((capacity,)),
-            _i32((n + 1,)),
-            *extra,
+            _bool(of(rows)),
+            _i32((states.shape[0] + 1,)),
+            _i32((1,)),
+            _i32((1,)),
+            _u32((*of(derived), 2 * derived_words)),
+            _u32((*of(hashes), 2)),
+            _bool(of(noops or drop_noops)),
+            _i32(of(drop_noops)),
         ),
         vmap_method="sequential",
     )
-    return call(states, task_ids, handle=np.int64(handle), hashes=bool(hashes), noops=bool(noops), drop_noops=bool(drop_noops))
+    return call(states, task_ids, live, handle=np.int64(handle), canonical_order=bool(canonical_order),
+                witness_pruning=bool(witness_pruning), drop_noops=bool(drop_noops))

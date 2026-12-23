@@ -68,7 +68,7 @@ def columns_of(torch: Any, actions: Any) -> SimpleNamespace:
     """The columns of a device expansion, its (schema, binding, offsets), the outputs of ``mymyr::expand_flat``
     (the six of succ, parent, schema, binding, goal and offsets, or all eleven: then its canonical ``index`` and
     ``status`` too, and ``succ`` only when the op stored successor rows), or an object that has them by name
-    (``mymyr.rl.torch.ActionRows``)."""
+    (``mymyr.rl.ActionRows``)."""
     if isinstance(actions, (tuple, list)) and not hasattr(actions, "offsets"):
         if len(actions) == 3:
             return SimpleNamespace(schema=actions[0], binding=actions[1], offsets=actions[2], parent=None, succ=None,

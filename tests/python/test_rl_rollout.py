@@ -15,10 +15,9 @@ import pytest
 
 import mymyr
 from mymyr import encoding, rl
-from conftest import ROOT, no_host_waits
+from conftest import ROOT, assert_same, no_host_waits
 from test_rl_inputs import definition, table  # noqa: F401
 from test_rl_table import gpu_device, sets  # noqa: F401
-from test_rl_torch_obs import assert_same
 
 torch = pytest.importorskip("torch")
 rt = pytest.importorskip("mymyr.rl.torch")

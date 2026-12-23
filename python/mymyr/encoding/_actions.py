@@ -33,7 +33,7 @@ if TYPE_CHECKING:
     from mymyr._typing import DeviceActionRows, SupportsDLPack
     from mymyr.encoding import DeviceFlatBatch
     from mymyr.encoding.jax import JaxFlatBatch
-    from mymyr.rl import Expansion
+    from mymyr.rl import ActionRows, Expansion
     from mymyr.rl.torch import SuiteObservation
 
 __all__ = ["action_entities", "action_entities_of", "action_indices", "action_of_target", "action_rows",
@@ -159,18 +159,23 @@ def _targets(batch: Any) -> tuple[Any, Any]:
 # ------------------------------------------------------------------------------------------------ the search
 
 
-def _bisect(xp: Any, owner: Any, value: Any, wanted_owner: Any, wanted: Any) -> Any:
-    """The first position whose pair (owner, value) is not below the wanted one, in ascending pairs: a search by two
-    keys, for a framework without 64-bit integers."""
-    size = owner.shape[0]
-    low = xp.zeros_like(wanted)
-    high = low + size
-    for _ in range(size.bit_length()):
+def _bisect(owner: Any, value: Any, wanted_owner: Any, wanted: Any) -> Any:
+    """The first position whose pair (owner, value) is not below the wanted one, in ascending pairs of JAX arrays: a
+    search by two keys, for want of 64-bit integers. The steps are a loop of a fixed count: written out they are one
+    expression that XLA fuses into its users, and the CPU's compile time grows exponentially with its depth."""
+    import jax
+
+    xp, size = jax.numpy, owner.shape[0]
+
+    def halve(_: Any, bounds: tuple[Any, Any]) -> tuple[Any, Any]:
+        low, high = bounds
         middle = (low + high) // 2
         at = xp.clip(middle, 0, size - 1)
         below = (low < high) & ((owner[at] < wanted_owner) | (owner[at] == wanted_owner) & (value[at] < wanted))
-        low, high = xp.where(below, middle + 1, low), xp.where(below, high, middle)
-    return low
+        return xp.where(below, middle + 1, low), xp.where(below, high, middle)
+
+    first = xp.zeros_like(wanted)
+    return jax.lax.fori_loop(0, size.bit_length(), halve, (first, first + size))[0]
 
 
 def _find(used: Any, owner: Any, value: Any, valid: Any, wanted_owner: Any, wanted: Any, *, ascending: bool) -> Any:
@@ -195,7 +200,7 @@ def _find(used: Any, owner: Any, value: Any, valid: Any, wanted_owner: Any, want
         if not ascending:
             order = xp.lexsort((value, owner))
             owner, value = owner[order], value[order]
-        at = xp.clip(_bisect(xp, owner, value, wanted_owner, wanted), 0, size - 1)
+        at = xp.clip(_bisect(owner, value, wanted_owner, wanted), 0, size - 1)
         hit = valid & (owner[at] == wanted_owner) & (value[at] == wanted)
     return _wide(xp.where(hit, at if order is None else order[at], _NONE))
 
@@ -470,9 +475,10 @@ def _rows_of_domain(batch: Any, actions: Any) -> Any:
 
 @_where_it_is
 def action_rows(batch: FlatBatch | DeviceFlatBatch | JaxFlatBatch | SuiteBatch | SuiteObservation,
-                actions: Expansion | DeviceActionRows | None = None, entities: SupportsDLPack | None = None) -> Any:
+                actions: Expansion | ActionRows | DeviceActionRows | None = None,
+                entities: SupportsDLPack | None = None) -> Any:
     """The row of ``actions`` of each target slot, int64 ``[targets]``: ``actions`` is the expansion the batch was
-    encoded with (None: the ``action_rows`` that ``encode(actions=True)`` left on a device batch), so
+    encoded with (None: ``batch.action_rows``, which ``encode(actions=True)`` leaves on the batch), so
     ``actions.schema[row]`` and ``actions.binding[row]`` are the label of the slot's action, ``actions.succ_hash[row]``
     its successor's hash and ``actions.succ[row]`` the successor, where the expansion has them. -1 for the targets that
     are not actions and past the live targets.
@@ -499,8 +505,8 @@ def action_rows(batch: FlatBatch | DeviceFlatBatch | JaxFlatBatch | SuiteBatch |
     if actions is None:
         actions = getattr(batch, "action_rows", None)
         if actions is None:
-            raise _error("the batch keeps no expansion rows (encode(actions=True) keeps them with a device batch): "
-                         "pass the expansion it was encoded with")
+            raise _error("the batch keeps no expansion rows (encode(actions=True) keeps them): pass the expansion it "
+                         "was encoded with")
     offsets = _array(batch, "entity_offsets")
     starts = _given(offsets, actions.offsets, "actions.offsets")
     if starts.shape[0] < offsets.shape[0]:

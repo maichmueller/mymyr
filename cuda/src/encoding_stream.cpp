@@ -10,6 +10,67 @@ namespace mymyr::cuda
 {
 namespace
 {
+[[noreturn]] void refuse(const std::string& what) { throw std::invalid_argument("mymyr: encoding: " + what); }
+
+/// The constant literals of appended rows against the column of a ring (none: ring.rows null); `what` they are of.
+void check_ring_constants(const encoding::ConstantInput& c, const encoding::ConstantInput& ring,
+                          const std::string& what)
+{
+    if (!c.rows)
+        return;
+    if (!ring.rows)
+        refuse("the device ring holds no constant " + what + " literals: construct it with room for them");
+    if (c.width != ring.width || c.capacity > ring.capacity || (c.stride != 0 && c.stride < u64{c.capacity} * c.width))
+        refuse("the constant " + what + " literals of the appended rows are " + std::to_string(c.capacity) +
+               " rows of " + std::to_string(c.width) + " columns, the device ring holds at most " +
+               std::to_string(ring.capacity) + " of " + std::to_string(ring.width));
+}
+
+/// The subgoal layers of appended rows against the columns of a ring (none: ring.subgoals.layers 0).
+void check_ring_subgoals(const DeviceEncodeInput& in, const DeviceEncodeInput& ring)
+{
+    const encoding::LayerInput &m = in.subgoals, &r = ring.subgoals;
+    if (!m.layers && !m.pos && !m.derived_pos && !in.subgoal_constants.rows)
+        return;
+    if (!r.layers)
+        refuse("the device ring holds no subgoal layers: construct it with room for them");
+    if (m.layers > r.layers)
+        refuse("the appended rows have " + std::to_string(m.layers) + " subgoal layers, the device ring holds " +
+               std::to_string(r.layers));
+    if (m.layers && (!m.pos || !m.neg || (m.derived_pos == nullptr) != (m.derived_neg == nullptr)))
+        refuse("the subgoal masks come in pairs, and derived masks need the masks over the fluent slots");
+    if (m.derived_pos && !r.derived_pos)
+        refuse("the device ring holds no derived masks for its subgoal layers: construct it with derived subgoal "
+               "masks");
+    if (m.layers && (m.words != r.words || (m.stride && m.stride < u64{m.layers} * m.words) ||
+                     (m.derived_pos && (m.derived_words != r.derived_words ||
+                                        (m.derived_stride && m.derived_stride < u64{m.layers} * m.derived_words)))))
+        refuse("the subgoal masks of the appended rows must be as wide as the device ring's (the table's words and "
+               "derived words)");
+    if (in.subgoal_constants.rows && !m.layers)
+        refuse("the constant literals of subgoal layers need the layers' masks");
+    check_ring_constants(in.subgoal_constants, ring.subgoal_constants, "subgoal");
+}
+
+/// The expansion rows of appended states against the columns of a ring (none: ring.actions.offsets null).
+void check_ring_actions(const DeviceActionInput& in, const DeviceActionInput& ring)
+{
+    if (!in.offsets && !ring.offsets)
+        return;
+    if (!ring.offsets)
+        refuse("the device ring holds no expansion rows: construct it with room for them");
+    if (!in.offsets)
+        refuse("the device ring holds the expansion rows of its states: every append gives them");
+    if (in.label_width != ring.label_width)
+        refuse("the bindings of the appended expansion rows have " + std::to_string(in.label_width) +
+               " columns, the device ring's " + std::to_string(ring.label_width) + " (the table's label width)");
+    if ((in.capacity && (!in.schema || (in.label_width && !in.binding))) ||
+        (ring.capacity && (!ring.schema || !ring.index || (ring.label_width && !ring.binding))))
+        refuse("expansion rows need schema and binding arrays, and those of a device ring an index");
+    if (ring.capacity > static_cast<u64>(std::numeric_limits<i32>::max()))
+        refuse("the expansion rows of a device ring are counted in int32: at most 2**31 - 1");
+}
+
 /// The history of appended rows against the history columns of a ring (none: ring.masks.layers 0).
 void check_ring_history(const encoding::HistoryInput& in, const encoding::HistoryInput& ring)
 {
@@ -17,7 +78,6 @@ void check_ring_history(const encoding::HistoryInput& in, const encoding::Histor
     const bool given = m.layers || in.count || in.dt || in.action_schema || m.pos || m.derived_pos;
     if (!given)
         return;
-    auto refuse = [](const std::string& what) { throw std::invalid_argument("mymyr: encoding: " + what); };
     if (!r.layers || !ring.count || !ring.dt)
         refuse("the device ring holds no history steps: construct it with room for them");
     if (m.layers > r.layers)
@@ -49,12 +109,12 @@ void check_ring_history(const encoding::HistoryInput& in, const encoding::Histor
 void append_rows(const DeviceEncodeInput& in, const DeviceEncodeInput& ring, u64* status, cudaStream_t stream)
 {
     if (!in.graphs) return;
-    if (in.actions.offsets || in.horizon.node_offsets || ring.actions.offsets || ring.horizon.node_offsets)
-        throw std::invalid_argument("mymyr: encoding: a device ring carries no expansion labels or horizon views");
-    if (in.subgoals.layers || ring.subgoals.layers)
-        throw std::invalid_argument("mymyr: encoding: a device ring carries no subgoal layers");
+    if (in.horizon.node_offsets || ring.horizon.node_offsets)
+        refuse("a device ring carries no horizon views");
     auto invalid = [] { throw std::invalid_argument("mymyr: encoding: appended rows must match the device ring's columns and widths"); };
     check_ring_history(in.history, ring.history);
+    check_ring_subgoals(in, ring);
+    check_ring_actions(in.actions, ring.actions);
     if (!status || !ring.graphs || !ring.states || !ring.task_ids || in.graphs_device || in.row_start || in.dropped ||
         !in.states || in.state_words != ring.state_words || in.numeric_words != ring.numeric_words ||
         in.state_stride < u64{in.state_words} + in.numeric_words ||
@@ -67,18 +127,8 @@ void append_rows(const DeviceEncodeInput& in, const DeviceEncodeInput& ring, u64
         (in.goal_derived_pos && (in.goal_derived_words != ring.goal_derived_words ||
                                (in.goal_derived_stride && in.goal_derived_stride < in.goal_derived_words))))
         invalid();
-    if (const encoding::ConstantInput& c = in.goal_constants; c.rows)
-    {
-        if (!ring.goal_constants.rows || !in.goal_pos)
-            throw std::invalid_argument("mymyr: encoding: the device ring holds no constant goal literals: construct it "
-                                        "with room for them");
-        if (c.width != ring.goal_constants.width || c.capacity > ring.goal_constants.capacity ||
-            (c.stride != 0 && c.stride < u64{c.capacity} * c.width))
-            throw std::invalid_argument(
-                "mymyr: encoding: the constant goal literals of the appended rows are " + std::to_string(c.capacity) +
-                " rows of " + std::to_string(c.width) + " columns, the device ring holds at most " +
-                std::to_string(ring.goal_constants.capacity) + " of " + std::to_string(ring.goal_constants.width));
-    }
+    // (a ring holds constant goal literals only with goals, which every append then gives)
+    check_ring_constants(in.goal_constants, ring.goal_constants, "goal");
     check(launch_append_rows(in, ring, status, stream), "append encoding rows");
 }
 
@@ -91,11 +141,8 @@ void finish_rows(u64* status, u64 capacity, cudaStream_t stream)
 
 void check_stream_schema(const encoding::EncodingSchema& schema)
 {
-    const auto& o = schema.options();
     if (schema.has_horizon())
-        throw std::invalid_argument("mymyr: encoding: a device stream carries no horizon nodes or edges");
-    if (o.max_goal_level != 0)
-        throw std::invalid_argument("mymyr: encoding: a device stream carries no subgoal layers");
+        refuse("a device stream carries no horizon nodes or edges");
 }
 
 void clear_rows(u64* status, u64 capacity, cudaStream_t stream)
@@ -113,6 +160,48 @@ struct DeviceRowStream::Impl
             throw std::invalid_argument("mymyr: encoding: a device stream needs an encoder");
         check_stream_schema(host->schema());
         return ctx;
+    }
+
+    /// The columns of the subgoal layers: every append writes all layers of its rows.
+    template<class Table, class Allocate>
+    void allocate_subgoals(u64 capacity, const RingSubgoals& subgoals, u32 constant_width, const Table& table,
+                           Allocate& allocate)
+    {
+        encoding::LayerInput& m = ring.subgoals;
+        m.layers = subgoals.layers;
+        m.words = table.words();
+        m.stride = u64{m.layers} * m.words;
+        m.pos = static_cast<u64*>(allocate(capacity, m.stride * sizeof(u64)));
+        m.neg = static_cast<u64*>(allocate(capacity, m.stride * sizeof(u64)));
+        if (subgoals.derived && table.derived_words())
+        {
+            m.derived_words = table.derived_words();
+            m.derived_stride = u64{m.layers} * m.derived_words;
+            m.derived_pos = static_cast<u64*>(allocate(capacity, m.derived_stride * sizeof(u64)));
+            m.derived_neg = static_cast<u64*>(allocate(capacity, m.derived_stride * sizeof(u64)));
+        }
+        if (subgoals.constant_literals)
+        {
+            const u64 stride = u64{subgoals.constant_literals} * constant_width;
+            ring.subgoal_constants = {static_cast<i32*>(allocate(capacity, stride * sizeof(i32))), stride,
+                                      subgoals.constant_literals, constant_width};
+        }
+    }
+
+    /// The columns of the expansion rows, `rows` of them over the live rows of the ring.
+    template<class Allocate>
+    void allocate_actions(u64 capacity, u64 rows, u32 label_width, Allocate& allocate)
+    {
+        auto* offsets = static_cast<i32*>(allocate(capacity + 1, sizeof(i32)));
+        check(cudaMemsetAsync(offsets, 0, sizeof(i32), stream), "initialize the ring's expansion offsets");
+        DeviceActionInput& a = ring.actions;
+        a.offsets = offsets;
+        a.schema = static_cast<i32*>(allocate(rows, sizeof(i32)));
+        a.index = static_cast<i32*>(allocate(rows, sizeof(i32)));
+        a.label_width = label_width;
+        a.capacity = rows;
+        if (label_width)
+            a.binding = static_cast<i32*>(allocate(rows, label_width * sizeof(i32)));
     }
 
     /// The history columns of the ring: masks and dt zero, counts zero, actions -1 (no row has a step).
@@ -368,7 +457,7 @@ struct DeviceRowStream::Impl
 
     Impl(ContextPtr ctx, std::shared_ptr<const encoding::FlatEncoder> host, u64 capacity, cudaStream_t s,
          bool goals, bool derived, bool derived_goals, u32 constant_literals, const RingHistory& history,
-         const std::vector<u64>& input_extents)
+         const std::vector<u64>& input_extents, const RingSubgoals& subgoals, u64 action_rows)
         : context(std::move(ctx)), encoder(checked(context, host), host), stream(s ? s : context->stream())
     {
         if (!capacity || (derived_goals && !goals))
@@ -382,6 +471,15 @@ struct DeviceRowStream::Impl
             throw std::invalid_argument("mymyr: encoding: history steps without literals need the schema's history_actions");
         if (history.derived && !history.literals)
             throw std::invalid_argument("mymyr: encoding: derived history masks need history steps with literals");
+        if (subgoals.layers > options.max_goal_level)
+            refuse("a device ring of " + std::to_string(subgoals.layers) + " subgoal layers needs a schema with as "
+                   "many levels, not " + std::to_string(options.max_goal_level));
+        if (!subgoals.layers && (subgoals.derived || subgoals.constant_literals))
+            refuse("derived masks and constant literals of subgoal layers need subgoal layers");
+        if (action_rows && !options.include_actions)
+            refuse("expansion rows need a schema with action relations");
+        if (action_rows > static_cast<u64>(std::numeric_limits<i32>::max()))
+            refuse("the expansion rows of a device ring are counted in int32: at most 2**31 - 1");
         DeviceGuard guard(context->device());
         ring.graphs = capacity;
         ring.row_capacity = capacity;
@@ -398,7 +496,7 @@ struct DeviceRowStream::Impl
             program = schema.spec().get();
         else if (!input_extents.empty())
             throw std::invalid_argument("mymyr: encoding: input_extents are for a definition with inputs");
-        columns.reserve(18 + (program ? 8 * program->inputs.size() : 0));
+        columns.reserve(28 + (program ? 8 * program->inputs.size() : 0));
         auto allocate = [&](u64 count, u64 width) -> void*
         {
             if (width && count > std::numeric_limits<u64>::max() / width)
@@ -425,13 +523,17 @@ struct DeviceRowStream::Impl
             ring.goal_derived_pos = static_cast<u64*>(allocate(capacity, ring.goal_derived_words * sizeof(u64)));
             ring.goal_derived_neg = static_cast<u64*>(allocate(capacity, ring.goal_derived_words * sizeof(u64)));
         }
+        const u32 width = encoding::detail::k_constant_objects + host->context().max_arity();
         if (constant_literals)
         {
-            const u32 width = encoding::detail::k_constant_objects + host->context().max_arity();
             const u64 stride = u64{constant_literals} * width;
             ring.goal_constants = {static_cast<i32*>(allocate(capacity, stride * sizeof(i32))), stride,
                                    constant_literals, width};
         }
+        if (subgoals.layers)
+            allocate_subgoals(capacity, subgoals, width, host->table(), allocate);
+        if (action_rows)
+            allocate_actions(capacity, action_rows, host->table().label_width(), allocate);
         if (history.steps)
             allocate_history(capacity, history, options.history_actions, host->table(), allocate);
         if (program)
@@ -444,9 +546,9 @@ struct DeviceRowStream::Impl
 DeviceRowStream::DeviceRowStream(ContextPtr ctx, std::shared_ptr<const encoding::FlatEncoder> encoder, u64 capacity,
                                  cudaStream_t stream, bool goals, bool derived, bool derived_goals,
                                  u32 constant_literals, const RingHistory& history,
-                                 const std::vector<u64>& input_extents)
+                                 const std::vector<u64>& input_extents, const RingSubgoals& subgoals, u64 action_rows)
     : m_impl(std::make_unique<Impl>(std::move(ctx), std::move(encoder), capacity, stream, goals, derived, derived_goals,
-                                    constant_literals, history, input_extents))
+                                    constant_literals, history, input_extents, subgoals, action_rows))
 {
 }
 DeviceRowStream::~DeviceRowStream() = default;

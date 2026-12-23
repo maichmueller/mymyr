@@ -8,12 +8,14 @@ import numpy as np
 
 from mymyr._core import _rl, _rl_jax
 from mymyr._waits import host_wait
+from mymyr.rl._actions import ActionRows
 from mymyr.rl._ops import host_array
 from mymyr.rl._sampling import _env_range, _instance_sampler, _num_instances
 
 from . import _ffi
+from ._expand import FlatExpansion, PaddedExpansion, expand, expand_flat
 
-__all__ = ["Env", "EnvState", "Observation", "PaddedExpansion", "FlatExpansion", "SuiteObservation", "key_seed"]
+__all__ = ["Env", "EnvState", "Observation", "SuiteObservation", "key_seed"]
 
 
 class EnvState(NamedTuple):
@@ -71,7 +73,11 @@ class Observation(NamedTuple):
     successor slots is ``arange(K) < count``), the instance [N], the per-env goal masks ([N, 2 words], or [N, 0]
     without goals=True) and whether the state is a goal already (bool [N]: a reset into a solved state, or a goal mask
     that holds; the next step absorbs it). With an ``observation`` encoder, ``encoding`` is the encoding of the rows (a
-    ``mymyr.encoding.jax.JaxFlatBatch``); None without one. ``inputs`` holds the arrays of the input providers
+    ``mymyr.encoding.jax.JaxFlatBatch``); None without one. With ``obs_actions``, ``actions`` holds the expansion rows
+    of the encoding's action entities (:class:`ActionRows`) and, with visited tables and an encoder that lists targets,
+    ``action_visited`` says for each target whether its successor was visited in the environment's episode (bool
+    [targets], aligned with ``encoding.target_entity``; False for a target that is not an action); None otherwise, and
+    a tuple by domain over a suite of several domains. ``inputs`` holds the arrays of the input providers
     (``obs_inputs``) the rows are encoded with, ``{input name: arrays}`` (None without providers)."""
 
     state: Any
@@ -81,6 +87,8 @@ class Observation(NamedTuple):
     goal_neg: Any
     at_goal: Any
     encoding: Any = None
+    actions: Any = None
+    action_visited: Any = None
     inputs: Any = None
 
 
@@ -114,42 +122,6 @@ class SuiteObservation(NamedTuple):
     def nbytes(self) -> int:
         """The sum of ``nbytes_by_array``; excludes allocator overhead, inputs, schema and scratch."""
         return sum(self.nbytes_by_array.values())
-
-
-class PaddedExpansion(NamedTuple):
-    """The padded [N, K] expansion in canonical order (rl.expand's padded view): succ [N, K, 2 row_words], schema
-    [N, K] (-1 padding), binding [N, K, L] (-1 padding), goal [N, K], mask [N, K], count [N] (true counts; count > K
-    is an overflow)."""
-
-    succ: Any
-    schema: Any
-    binding: Any
-    goal: Any
-    mask: Any
-    count: Any
-    derived: Any = None  # [N, K, 2 D] uint32 derived words of the successors (expand(..., derived=True))
-    succ_hash: Any = None  # [N, K, 2] uint32 pairs
-    noop: Any = None  # [N, K] bool
-    canonical: Any = None  # [N, K] position in the parent's full successor order (drop_noops=True), -1 padding
-    generated: Any = None  # scalar: successors before drop_noops
-
-
-class FlatExpansion(NamedTuple):
-    """The flat expansion with capacity M (rl.expand's CSR): succ [M, 2 row_words], parent, schema [M], binding
-    [M, L], goal [M], offsets [N + 1] (true counts: offsets[N] > M is an overflow). Rows past the total are padding
-    (succ 0, parent / schema / binding -1, goal False)."""
-
-    succ: Any
-    parent: Any
-    schema: Any
-    binding: Any
-    goal: Any
-    offsets: Any
-    derived: Any = None  # [M, 2 D] uint32 derived words of the successors (expand_flat(..., derived=True))
-    succ_hash: Any = None  # [M, 2] uint32 pairs
-    noop: Any = None  # [M] bool
-    index: Any = None  # [M] canonical successor positions, -1 padding
-    generated: Any = None  # scalar pre-drop count
 
 
 def key_seed(key: Any) -> Any:
@@ -273,12 +245,28 @@ class Env:
     ``targets=`` for target sources and ``graphs=``, by default the number of environments) gives the arrays static
     shapes, which ``jax.jit`` and ``lax.scan`` need; the true sizes are in ``encoding.device_sizes``, and a batch that
     does not fit is all zero with its overflow flag set; over a suite one dict serves every domain, or a sequence gives
-    one per domain. Without capacities the encodings are exact (eager calls only). The JAX encoding holds no action
-    tuples, and an encoder whose batches JAX does not hold raises ValueError when the environment is made: one with the
-    Simple graph (a ``SimpleEncoder`` or ``outputs`` with ``'simple'``), with ``statics='shared'``, of a table with
-    numeric functions, with ``index_dtype='int64'`` unless ``jax_enable_x64`` is on, or, where mymyr has the CUDA
-    backend and whatever the environments' device, one that reads derived atoms whose axioms the device cannot
-    evaluate: the environments pass no derived words.
+    one per domain. Without capacities the encodings are exact (eager calls only). An encoder whose batches JAX does
+    not hold raises ValueError when the environment is made: one with the Simple graph (a ``SimpleEncoder`` or
+    ``outputs`` with ``'simple'``), with ``statics='shared'``, of a table with numeric functions, with
+    ``index_dtype='int64'`` unless ``jax_enable_x64`` is on, or, where mymyr has the CUDA backend and whatever the
+    environments' device, one that reads derived atoms whose axioms the device cannot evaluate: the environments pass
+    no derived words.
+
+    ``obs_actions=True`` adds the action relations of the observed states, for an encoder with ``include_actions``, and
+    their expansion comes along as ``Observation.actions`` (:class:`ActionRows`: labels, successor hashes and no-op
+    flags, without a second expansion): exactly the actions ``step`` takes, also with ``witness_pruning``
+    (``canonical_order=False``, whose indices are in another order, is refused).
+    ``mymyr.encoding.action_of_target(obs.encoding, slots)`` gives the action of a target that a policy chose. With
+    ``track_visited`` and an encoder that lists targets, ``Observation.action_visited`` marks the targets whose
+    successor is in the environment's visited table, the table after the step and its autoreset.
+    ``obs_drop_noops=True`` leaves out the actions whose successor equals the state (unless every successor of the
+    state is one): their action entities are absent, the others keep their successor index as ``entity_ref``. With
+    capacities the entity capacity bounds the kept action rows (``entities`` times the largest number of schemas that
+    share an action relation), and ``obs_capacities['successors']`` the successors before the drop (default: the same
+    rows; with ``obs_drop_noops`` set it to the most successors the observed states have); more of either is an
+    overflow, reported by the batch's flags and ``Observation.actions.status``. On a CUDA device such an observation
+    waits for nothing, except over a table for which :func:`mymyr.rl.jax.expand_unsupported` gives a reason.
+    ``info["final_obs"]`` holds the actions of the reached states as well.
     """
 
     def __init__(
@@ -304,6 +292,7 @@ class Env:
         observation: Any = None,
         obs_capacities: Optional[dict] = None,
         obs_actions: bool = False,
+        obs_drop_noops: bool = False,
         track_visited: bool | int = False,
         obs_inputs: Any = None,
     ) -> None:
@@ -349,9 +338,11 @@ class Env:
         self.final_state = final_state
         rw2 = 2 * self.row_words
         self._initial_states = np.asarray(self.native.initial_states(), dtype=np.uint32).reshape(self.num_instances, rw2)
-        self.observation_encoders, self.obs_capacities, self._obs_goals = _observation(
-            table, observation, obs_capacities, obs_actions, self.goals
-        )
+        self.obs_actions = bool(obs_actions)
+        self.obs_drop_noops = bool(obs_drop_noops)
+        (self.observation_encoders, self._tables, self.obs_capacities, self._obs_successors,
+         self._obs_goals) = _observation(table, observation, obs_capacities, self.obs_actions, self.obs_drop_noops,
+                                         bool(canonical_order), self.goals)
         if self.observation_encoders is not None and len(self.observation_encoders) > 1:
             self._domain_of = np.asarray(table.domain_of, np.int32)
             self._local_ids = np.asarray(table.local_ids, np.int32)
@@ -419,7 +410,8 @@ class Env:
         arrays are checked by the native environment: on the CPU in the call, on a device by :meth:`check_errors` and
         the general path's next step or refresh (which synchronize)."""
         if not isinstance(ids, jax.Array):
-            flat = np.asarray(ids, np.int64).reshape(-1)
+            ids = host_array(ids, name, np.int64)
+            flat = ids.reshape(-1)
             bad = (flat < 0) | (flat >= self.num_instances)
             if isinstance(mask, jax.core.Tracer):
                 bad[:] = False  # a traced mask: the native environment checks the rows it uses
@@ -439,8 +431,13 @@ class Env:
         """The observation of ``state`` (with its encoding, given an observation encoder, and its providers' arrays).
         ``inputs``: the arrays of external inputs ({input handle or name: arrays})."""
         arrays = self._input_arrays(state.inputs, inputs)
+        encoding, actions = self._encode(state.states, state.task_id, state.goal_pos, state.goal_neg, arrays)
+        visited = None
+        if actions is not None and self.visited_capacity and all(
+                e.options["target_sources"] for e in self.observation_encoders):
+            visited = self._action_visited(encoding, actions, state)
         return Observation(state.states, state.count, state.task_id, state.goal_pos, state.goal_neg, state.at_goal,
-                           self.encode(state.states, state.task_id, state.goal_pos, state.goal_neg, arrays), arrays)
+                           encoding, actions, visited, arrays)
 
     def _input_arrays(self, provided: Any, inputs: Optional[Any], final: Any = None) -> Optional[dict]:
         if self._inputs is None:
@@ -456,12 +453,17 @@ class Env:
     def encode(self, states: Any, task_ids: Any, goal_pos: Any = None, goal_neg: Any = None,
                inputs: Optional[dict] = None) -> Any:
         """The encoding of rows (uint32 [N, 2 row_words]) of the instances ``task_ids`` with the observation encoders,
-        the goal relations from the goal masks with goals=True, the definition's inputs from ``inputs`` ({input
-        name: arrays}): a ``JaxFlatBatch`` over a table, a :class:`SuiteObservation` over a suite of several domains;
-        None without an encoder."""
+        the goal relations from the goal masks with goals=True, the action relations of the rows' successors with
+        ``obs_actions``, the definition's inputs from ``inputs`` ({input name: arrays}): a ``JaxFlatBatch`` over a
+        table, a :class:`SuiteObservation` over a suite of several domains; None without an encoder."""
+        return self._encode(states, task_ids, goal_pos, goal_neg, inputs)[0]
+
+    def _encode(self, states: Any, task_ids: Any, goal_pos: Any, goal_neg: Any,
+                inputs: Optional[dict]) -> tuple[Any, Any]:
+        """The encoding of rows and, with ``obs_actions``, the expansion rows of its action entities."""
         encoders = self.observation_encoders
         if encoders is None:
-            return None
+            return None, None
         self._reads("Env.encode", states, task_ids, goal_pos, goal_neg, inputs)
         from mymyr.encoding import jax as encoding_jax
 
@@ -472,9 +474,36 @@ class Env:
                     from mymyr.rl._inputs import encoder_inputs
 
                     extra["inputs"] = encoder_inputs(encoders[0], inputs)
-                return encoding_jax.encode(encoders[0], states, task_ids, goals=self._obs_goal_pair(0, goal_pos, goal_neg),
-                                           capacities=self._obs_caps(0, states.shape[0]), **extra)
+                caps = self._obs_caps(0, states.shape[0])
+                given, rows = self._obs_expansion(encoding_jax, 0, states, task_ids, caps)
+                return encoding_jax.encode(encoders[0], states, task_ids, actions=given, capacities=caps,
+                                           goals=self._obs_goal_pair(0, goal_pos, goal_neg), **extra), rows
             return self._encode_suite(encoding_jax, states, task_ids, goal_pos, goal_neg, inputs)
+
+    def _obs_expansion(self, encoding_jax: Any, d: int, states: Any, task_ids: Any, caps: Optional[dict],
+                       live: Any = None) -> tuple[Any, Any]:
+        """The expansion of domain d's rows for its encoding, and as the observation holds it; None without
+        ``obs_actions``."""
+        if not self.obs_actions:
+            return None, None
+        return encoding_jax.observed_actions(
+            self.observation_encoders[d], self._tables[d], states, task_ids, caps, self._obs_successors[d], live=live,
+            hashes=True, noops=True, drop_noops=self.obs_drop_noops, witness_pruning=self.native.witness_pruning,
+            device=self.device)
+
+    def _action_visited(self, encoding: Any, actions: Any, state: EnvState) -> Any:
+        """Whether the successor of each action target of ``encoding`` is in its environment's visited table; a tuple by
+        domain over a suite of several domains."""
+        with self._dev():
+            if len(self.observation_encoders) == 1:
+                return _targets_visited(encoding, actions, state, None)
+            n = state.visited.shape[0]
+            out = []
+            for d, (batch, rows) in enumerate(zip(encoding.batches, actions, strict=True)):
+                slot = jnp.where(encoding.domain == d, encoding.index, n)  # the rows of other domains share a slot
+                owner = jnp.full((n + 1,), -1, jnp.int32).at[slot].set(jnp.arange(n, dtype=jnp.int32))
+                out.append(_targets_visited(batch, rows, state, owner))
+            return tuple(out)
 
     def _obs_goal_pair(self, d: int, goal_pos: Any, goal_neg: Any) -> Optional[tuple]:
         return (goal_pos, goal_neg) if self.goals and self._obs_goals[d] else None
@@ -484,10 +513,10 @@ class Env:
         return None if caps is None else {"graphs": rows, **caps[d]}
 
     def _encode_suite(self, encoding_jax: Any, states: Any, task_ids: Any, goal_pos: Any, goal_neg: Any,
-                      inputs: Optional[dict] = None) -> Any:
+                      inputs: Optional[dict] = None) -> tuple[Any, Any]:
         """One batch per domain: the rows of each domain moved to the front of rows of their own (in row order),
         encoded as the live rows of a batch of N; the providers' arrays ``inputs`` move with their rows, to the domain
-        encoders with relation definitions."""
+        encoders with relation definitions. With ``obs_actions`` also the expansion rows of each batch."""
         from mymyr.rl._inputs import encoder_inputs
 
         def given(d: int, take: Any) -> dict:
@@ -504,7 +533,7 @@ class Env:
         local = jnp.asarray(self._local_ids)[ids]
         within = jnp.cumsum(jax.nn.one_hot(domain, D, dtype=jnp.int32), axis=0)
         index = jnp.take_along_axis(within, domain[:, None], axis=1)[:, 0] - 1
-        batches = []
+        batches, actions = [], []
         if self.obs_capacities is None:  # exact batches: the rows of each domain, grouped on the host
             host_wait("an observation without obs_capacities", "the rows of each domain", domain)
             host = np.asarray(domain)
@@ -512,9 +541,15 @@ class Env:
                 rows = jnp.asarray(np.flatnonzero(host == d))
                 goals = self._obs_goal_pair(d, None if goal_pos is None else goal_pos[rows],
                                             None if goal_neg is None else goal_neg[rows])
+                own, listed = self._obs_expansion(encoding_jax, d, states[rows], local[rows], None)
                 batches.append(encoding_jax.encode(self.observation_encoders[d], states[rows], local[rows], goals=goals,
-                                                   **given(d, lambda x, rows=rows: x[rows])))
-            return SuiteObservation(tuple(batches), domain, index.astype(jnp.int32))
+                                                   actions=own, **given(d, lambda x, rows=rows: x[rows])))
+                if listed is not None:  # N + 1 offsets, as with capacities: the total past the domain's graphs
+                    tail = jnp.broadcast_to(listed.offsets[-1:], (n - rows.shape[0],))
+                    listed = listed._replace(offsets=jnp.concatenate((listed.offsets, tail)))
+                actions.append(listed)
+            return (SuiteObservation(tuple(batches), domain, index.astype(jnp.int32)),
+                    tuple(actions) if self.obs_actions else None)
         counts = within[-1] if n else jnp.zeros((D,), jnp.int32)
 
         def front(x: Any, at: Any) -> Any:
@@ -525,10 +560,14 @@ class Env:
             goals = self._obs_goal_pair(d, goal_pos, goal_neg)
             if goals is not None:
                 goals = (front(goals[0], at), front(goals[1], at))
-            batches.append(encoding_jax.encode(self.observation_encoders[d], front(states, at), front(local, at),
-                                               goals=goals, capacities=self._obs_caps(d, n), live=counts[d],
+            own_states, own_ids, caps = front(states, at), front(local, at), self._obs_caps(d, n)
+            own, listed = self._obs_expansion(encoding_jax, d, own_states, own_ids, caps, counts[d])
+            actions.append(listed)
+            batches.append(encoding_jax.encode(self.observation_encoders[d], own_states, own_ids, goals=goals,
+                                               actions=own, capacities=caps, live=counts[d],
                                                **given(d, lambda x, at=at: front(x, at))))
-        return SuiteObservation(tuple(batches), domain, index.astype(jnp.int32))
+        return (SuiteObservation(tuple(batches), domain, index.astype(jnp.int32)),
+                tuple(actions) if self.obs_actions else None)
 
     # ---------------------------------------------------------------------------------------------- env functions
 
@@ -787,41 +826,49 @@ class Env:
 
     # ---------------------------------------------------------------------------------------------- expansions
 
-    def expand(self, states: Any, k: int, task_ids: Optional[Any] = None, derived: bool = False, *, hashes: bool = False, noops: bool = False, drop_noops: bool = False) -> PaddedExpansion:
+    def expand(self, states: Any, k: int, task_ids: Optional[Any] = None, derived: bool = False, *,
+               hashes: bool = False, noops: bool = False, drop_noops: bool = False,
+               capacity: Optional[int] = None) -> PaddedExpansion:
         """The padded expansion [N, K] of uint32 state rows [N, 2 row_words] of instances ``task_ids`` [N] (None: a
-        table of one) in canonical order (count > K overflows). On a CUDA device it synchronizes on the successor count
-        (it is not the environment step). ``derived=True`` adds the successors' derived words (``table.derived_words``
-        words, as uint32 pairs), the result's ``derived`` field. ``hashes``, ``noops`` and ``drop_noops`` add
-        ``succ_hash`` (uint32 pairs), ``noop`` and ``canonical`` (each kept successor's position in its parent's full
-        order) as :func:`mymyr.rl.expand` does; ``generated`` counts the successors before dropping."""
+        table of one) in the environments' successor order (count > K overflows, ``status`` bit 0).
+
+        ``capacity`` bounds the successors of the whole batch: with one the call is :func:`mymyr.rl.jax.expand`, which
+        waits for nothing on a CUDA device. Without one it reads the number of successors back. ``derived=True`` adds
+        the successors' derived words (``table.derived_words`` words, as uint32 pairs), the result's ``derived`` field.
+        ``hashes``, ``noops`` and ``drop_noops`` add ``succ_hash`` (uint32 pairs), ``noop`` and ``canonical`` (each kept
+        successor's position in its parent's full order) as :func:`mymyr.rl.expand` does; ``generated`` counts the
+        successors before dropping."""
         self._reads("Env.expand", states, task_ids)
         with self._dev():
             ids = self._ids(task_ids, states.shape[0])
+            if capacity is not None:
+                return expand(self.table, states, k, ids, capacity=capacity, derived=derived, hashes=hashes,
+                              noops=noops, drop_noops=drop_noops, device=self.device, **self._order())
             dw = self.derived_words if derived else None
             out = _ffi.expand(self.handle, states, ids, int(k), self.label_width, dw,
                               hashes=hashes, noops=noops, drop_noops=drop_noops)
+            status = jnp.any(out[5] > int(k)).astype(jnp.int32).reshape(1)
             if hashes or noops or drop_noops:
                 return PaddedExpansion(*out[:6], out[6] if derived else None, out[7] if hashes else None,
                                        out[8] if noops or drop_noops else None, out[9] if drop_noops else None,
-                                       jnp.sum(out[10]))
-            return PaddedExpansion(*out, generated=jnp.sum(out[5]))
+                                       jnp.sum(out[10]), status)
+            return PaddedExpansion(*out, generated=jnp.sum(out[5]), status=status)
 
     def expand_flat(
         self, states: Any, capacity: int, task_ids: Optional[Any] = None, derived: bool = False, *,
         hashes: bool = False, noops: bool = False, drop_noops: bool = False
     ) -> FlatExpansion:
-        """The flat expansion of states [N, 2 row_words] of instances ``task_ids`` into ``capacity`` rows (see
-        :class:`FlatExpansion`)."""
+        """:func:`mymyr.rl.jax.expand_flat` of states [N, 2 row_words] of instances ``task_ids`` into ``capacity``
+        rows, in the environments' successor order: the rows of a state are its actions. On a CUDA device it waits only
+        where :func:`mymyr.rl.jax.expand_unsupported` gives a reason."""
         self._reads("Env.expand_flat", states, task_ids)
         with self._dev():
-            ids = self._ids(task_ids, states.shape[0])
-            dw = self.derived_words if derived else None
-            out = _ffi.expand_flat(self.handle, states, ids, int(capacity), self.label_width, dw,
-                                   hashes=hashes, noops=noops, drop_noops=drop_noops)
-            if hashes or noops or drop_noops:
-                return FlatExpansion(*out[:6], out[6] if derived else None, out[7] if hashes else None,
-                                     out[8] if noops or drop_noops else None, out[9] if drop_noops else None, out[10][0])
-            return FlatExpansion(*out, generated=out[5][-1])
+            return expand_flat(self.table, states, self._ids(task_ids, states.shape[0]), capacity=capacity,
+                               derived=derived, hashes=hashes, noops=noops, drop_noops=drop_noops, device=self.device,
+                               **self._order())
+
+    def _order(self) -> dict[str, bool]:
+        return {"canonical_order": self.native.canonical_order, "witness_pruning": self.native.witness_pruning}
 
     def set_launch(self, launch: str) -> None:
         """'widest' or 'per_bucket': how the device calls launch over a table's row-width buckets."""
@@ -833,14 +880,35 @@ class Env:
         self.native.check_errors()
 
 
-def _observation(table: Any, observation: Any, capacities: Any, actions: bool, goals: bool) -> tuple[Any, Any, Any]:
-    """The checked observation encoders (one per domain), their capacities and whether their schemas have goal
-    relations. ``goals``: whether the environments carry goal masks. An encoder that no observation could be encoded
-    with raises ValueError here, not at the first reset."""
+def _targets_visited(batch: Any, rows: ActionRows, state: EnvState, owner: Any) -> Any:
+    """Whether the successor of each target of a batch (bool [targets]; False for a target that is not an action) is in
+    the visited table of its environment: graph g is environment ``owner[g]`` (None: g)."""
+    from mymyr.encoding import action_rows
+
+    from ._ops import visited_mask
+
+    if batch.implicit_entities:  # no action entities
+        return jnp.zeros((0,), jnp.bool_)
+    targets = batch.target_entity.shape[0]
+    if "action" not in batch.schema.options["target_sources"] or not rows.parent.shape[0]:
+        return jnp.zeros((targets,), jnp.bool_)
+    row = action_rows(batch, rows)
+    at = jnp.maximum(row, 0)
+    graph = rows.parent[at]
+    env = jnp.where(row >= 0, graph if owner is None else owner[graph], -1)
+    return visited_mask(state.visited, state.visited_count, rows.succ_hash[at], env)
+
+
+def _observation(table: Any, observation: Any, capacities: Any, actions: bool, drop_noops: bool, canonical: bool,
+                 goals: bool) -> tuple[Any, Any, Any, Any, Any]:
+    """The checked observation encoders (one per domain), the tables they encode, their capacities, the ``successors``
+    capacity of their expansions and whether their schemas have goal relations. ``goals``: whether the environments
+    carry goal masks. An encoder that no observation could be encoded with raises ValueError here, not at the first
+    reset."""
     if observation is None:
-        if capacities is not None or actions:
-            raise ValueError("mymyr: obs_capacities and obs_actions need an observation encoder")
-        return None, None, None
+        if capacities is not None or actions or drop_noops:
+            raise ValueError("mymyr: obs_capacities, obs_actions and obs_drop_noops need an observation encoder")
+        return None, None, None, None, None
     from collections.abc import Mapping, Sequence
 
     from mymyr import rl
@@ -864,18 +932,28 @@ def _observation(table: Any, observation: Any, capacities: Any, actions: bool, g
             where = f"domain {d} of the suite" if suite else "the environments' table"
             raise ValueError(f"mymyr: observation: encoder {d} encodes another table than {where} (encode the table "
                              "the environments run on)")
-    if actions:
-        raise ValueError("mymyr: obs_actions: the JAX encoding holds no action relations; leave obs_actions off")
-    caps = None
+    if actions and not canonical:
+        raise ValueError("mymyr: obs_actions lists the actions in canonical order, which is not the index order of "
+                         "environments with canonical_order=False: leave canonical_order=True")
+    if drop_noops and not actions:
+        raise ValueError("mymyr: obs_drop_noops needs obs_actions=True")
+    if actions and not all(e.options["include_actions"] for e in encoders):
+        raise ValueError("mymyr: obs_actions needs an encoder with action relations (include_actions=True)")
+    caps, successors = None, [None] * len(encoders)
     if capacities is not None:
         if isinstance(capacities, Mapping):
-            caps = [dict(capacities)] * len(encoders)
+            caps = [dict(capacities) for _ in encoders]
         elif isinstance(capacities, Sequence) and not isinstance(capacities, str) and len(capacities) == len(encoders) \
                 and all(isinstance(c, Mapping) for c in capacities):
             caps = [dict(c) for c in capacities]
         else:
             raise ValueError(f"mymyr: obs_capacities must be a dict or a sequence of {len(encoders)} dicts (one per "
                              "domain)")
+        from mymyr.encoding._device_actions import successors_capacity
+
+        successors = [successors_capacity(c.pop("successors", None)) for c in caps]
+        if not actions and any(s is not None for s in successors):
+            raise ValueError("mymyr: obs_capacities['successors'] bounds the expansion of obs_actions=True")
     goal_lanes = [any(lane in _device._GOAL_LANES for lane in e.relation_lanes) for e in encoders]
     for d, encoder in enumerate(encoders):
         try:
@@ -883,7 +961,7 @@ def _observation(table: Any, observation: Any, capacities: Any, actions: bool, g
         except ValueError as error:
             which = f"encoder {d}: " if suite else ""
             raise ValueError(f"mymyr: observation: {which}{str(error).removeprefix('mymyr: encoding: ')}") from None
-    return encoders, caps, goal_lanes
+    return encoders, tables, caps, successors, goal_lanes
 
 
 def as_words(x: Union[np.ndarray, Any]) -> np.ndarray:

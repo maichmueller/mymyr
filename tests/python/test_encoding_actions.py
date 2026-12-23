@@ -9,7 +9,7 @@ import pytest
 
 import mymyr
 from mymyr import encoding, rl
-from conftest import BLOCKS, ROOT, text_task, walk
+from conftest import BLOCKS, ROOT, assert_same, text_task, walk
 
 GOAL_ROLE = 2
 ACTION_ROLE = 4
@@ -436,8 +436,6 @@ def host_rows(states, task_ids):
 
 def check_observation(encoder, table, states, task_ids, batch, actions, drop):
     """An observation (batch and ActionRows) against the host encoding of its rows' host expansion."""
-    from test_rl_torch_obs import assert_same
-
     rows, ids = host_rows(states, task_ids)
     want = rl.expand(table, rows, ids, hashes=True, noops=True, drop_noops=drop)
     assert_same(batch, encoder.encode(rows, ids, actions=want))
@@ -615,7 +613,6 @@ def test_traced_observations_drop_noop_actions(drop, successors):
 def test_device_encodings_of_dropped_noops_equal_the_host(domain, layout):
     torch = torch_or_skip()
     device = cuda_or_skip()
-    from test_rl_torch_obs import assert_same
     from mymyr.encoding._device_actions import bounded_actions
 
     table, rows, full, kept = noop_rows(ipc_task(domain))
@@ -670,7 +667,6 @@ def test_device_collate_and_suites_drop_noop_actions():
     torch = torch_or_skip()
     device = cuda_or_skip()
     from mymyr import datasets
-    from test_rl_torch_obs import assert_same
 
     table, rows, full, kept = noop_rows(ipc_task("satellite"))
     encoder = encoding.FlatRelationEncoder(table, **OPTIONS)

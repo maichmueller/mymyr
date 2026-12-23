@@ -20,6 +20,9 @@ struct ExpansionBuffers
     std::shared_ptr<void> keep;       // keeps the arrays alive
 };
 
+/// Whether `obj` is a mymyr.rl.Expansion over host states.
+bool is_host_expansion(nb::handle obj);
+
 /// The buffers of `obj`, a host mymyr.rl.Expansion. Throws TypeError for any other object (a device expansion included)
 /// and ValueError for an expansion over several domains.
 ExpansionBuffers expansion_buffers(nb::handle obj);

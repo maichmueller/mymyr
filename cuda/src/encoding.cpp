@@ -1635,8 +1635,8 @@ void DeviceEncoder::run(Phase phase, const detail::EncodingExecution& execution,
     }
     if (in.actions.offsets)
     {
-        if (!opts.include_actions || in.row_start)
-            invalid("device expansion rows require action relations and a linear row view");
+        if (!opts.include_actions)
+            invalid("device expansion rows require action relations");
         if ((in.actions.capacity && !in.actions.schema) ||
             (in.actions.capacity && in.actions.label_width && !in.actions.binding))
             invalid("the device expansion needs schema and binding arrays");
@@ -1694,8 +1694,6 @@ void DeviceEncoder::run(Phase phase, const detail::EncodingExecution& execution,
         literals && !detail::constants_fit(facts.bounds, layout, graphs, literals))
         invalid("the constant literals of the rows could take the sizes past the 32-bit totals of the scratch: "
                 "give fewer literals per row or fewer rows");
-    if (in.row_start && in.subgoal_constants.rows)
-        invalid("a circular row view carries no subgoal layers");
     // the masks of an empty batch may be null (an empty tensor has no data pointer), but not only one of them
     const auto check_layers = [graphs](const encoding::LayerInput& l, const char* what, bool rows_share)
     {
@@ -1752,8 +1750,6 @@ void DeviceEncoder::run(Phase phase, const detail::EncodingExecution& execution,
         if (hist.action_width != 0 && graphs != 0 && hist.masks.layers != 0 && !hist.action_binding)
             invalid("the history actions need their bindings");
     }
-    if (in.row_start && sub.layers != 0)
-        invalid("a circular row view carries no subgoal layers");
     // the rows of a batch without task ids are instance 0's: a refusal of its axioms refuses the call; otherwise the
     // rows of a refused instance are invalid rows (the input flag)
     if (evaluate && !in.task_ids && !facts.axioms.empty() && ((facts.axioms[0].modes >> mode) & 1u) &&

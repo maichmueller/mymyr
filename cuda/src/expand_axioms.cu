@@ -1,4 +1,4 @@
-// The successors' axioms of a multi-instance expansion (expand_axioms.hpp).
+// The derived words of an expansion's successors (expand_axioms.hpp).
 // Compiled by nvcc as C++23; includes only the device-code subset.
 
 #include "expand_axioms.hpp"
@@ -28,6 +28,12 @@ __global__ void k_successor_ids(const u32* offsets, u32 num_schemas, u64 rows, u
         for (u64 k = 0; k < end - first && at + k < capacity; ++k)
             out[at + k] = id;
     }
+}
+
+__global__ void k_derived_rows(const u64* derived, u32 words, u64 n, u64* out, u32 out_words)
+{
+    for (u64 at = u64{blockIdx.x} * blockDim.x + threadIdx.x; at < n * words; at += u64{gridDim.x} * blockDim.x)
+        out[at / words * out_words + at % words] = derived[at];
 }
 
 __global__ void k_goal_rows_derived_multi(const rl::dev::TaskView* views, u32 instances, const i32* inst,
@@ -71,6 +77,16 @@ cudaError_t launch_goal_rows_derived_multi(const rl::dev::TaskView* views, u32 i
         return cudaErrorInvalidValue;
     k_goal_rows_derived_multi<<<blocks_for(n), k_threads, 0, s>>>(views, instances, inst, states, stride, words, n,
                                                                   derived, derived_words, out);
+    return cudaGetLastError();
+}
+
+cudaError_t launch_derived_rows(const u64* derived, u32 words, u64 n, u64* out, u32 out_words, cudaStream_t s)
+{
+    if (n == 0 || words == 0)
+        return cudaSuccess;
+    if (!derived || !out || words > out_words)
+        return cudaErrorInvalidValue;
+    k_derived_rows<<<blocks_for(n * words), k_threads, 0, s>>>(derived, words, n, out, out_words);
     return cudaGetLastError();
 }
 

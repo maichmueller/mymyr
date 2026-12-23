@@ -84,7 +84,9 @@ public:
     [[nodiscard]] const ContextPtr& context() const noexcept;
     [[nodiscard]] const rl::TaskTablePtr& table() const noexcept;
     [[nodiscard]] Mode mode() const noexcept;
-    /// The stream of the following calls (null: the context's stream).
+    /// The stream of the following calls (null: the context's stream), after the work of the old one. While `s`
+    /// captures a graph nothing waits and nothing is allocated for shapes and options that an earlier call has run:
+    /// that call's work must be done before the graph runs.
     void set_stream(cudaStream_t s);
     [[nodiscard]] cudaStream_t stream() const noexcept;
     /// Parents per chunk at most for the following count() (0: automatic, the views of a chunk within 256 MB). The

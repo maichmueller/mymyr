@@ -5,6 +5,8 @@
 
 #include "mymyr/core/types.hpp"
 
+#include <Python.h>
+
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -57,6 +59,21 @@ private:
     std::mutex m_mutex;
     std::unordered_map<i64, std::shared_ptr<FfiEntry>> m_entries;
     i64 m_next = 1;
+};
+
+/// Detaches the calling thread from the interpreter while it waits for a device (a thread of XLA has no thread state
+/// to detach).
+struct Detached
+{
+    PyThreadState* state = PyThreadState_GetUnchecked() ? PyEval_SaveThread() : nullptr;
+    Detached() = default;
+    Detached(const Detached&) = delete;
+    Detached& operator=(const Detached&) = delete;
+    ~Detached()
+    {
+        if (state)
+            PyEval_RestoreThread(state);
+    }
 };
 
 /// The process-wide registry. Never destroyed: XLA may call a handler during interpreter shutdown.

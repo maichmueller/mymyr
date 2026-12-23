@@ -34,10 +34,17 @@
 //                      final_count, final_head; rl::apply_inputs (CPU) or one kernel after the step (CUDA) updates them
 //   mymyr_expand       (states, task_ids) -> succ [N, K, 2 RW], schema, binding [N, K, L], goal, mask [N, K], count [N]
 //                      (+ derived [N, K, 2 D], D = the table's derived words, as an optional seventh result)
-//   mymyr_expand_flat  (states, task_ids) -> succ [M, 2 RW], parent, schema, binding [M, L], goal [M], offsets
-//                      (+ derived [M, 2 D] as an optional seventh result)
-//                      [N + 1]: the first M successors in canonical order; rows past the total are padding (succ 0,
-//                      parent, schema and binding -1, goal false); offsets keep the true counts
+//   mymyr_expand_flat  (states, task_ids, live) -> succ [M, 2 RW], parent, schema, binding [M, L], goal [M], offsets
+//                      [N + 1], status [1], generated [1], derived [M, 2 D], succ_hash [M, 2], noop, index [M]: the
+//                      first M successors of the first live[0] states (live [0]: of every state) in canonical order.
+//                      succ, goal, derived, succ_hash, noop and index may have no elements: not wanted. offsets keep
+//                      true counts, `generated` (int32) counts the successors before drop_noops. status (int32): bit 0
+//                      more than M of these, bit 1 an invalid state or task id. Rows past the total, and every row of
+//                      a call whose status says that it has none, are left unspecified (mymyr.rl.jax pads them). Its
+//                      handle is an Expander's (a table or suite), not an environment's; its attributes say the order
+//                      and what is dropped. On CUDA it waits for nothing and runs inside command buffers
+//                      (cuda::SuiteExpander::expand_async); mymyr_expand_flat_sync is the same call for the tables and
+//                      batches which that cannot run (Expander.async_unsupported): it synchronizes on the count.
 // The in-place results (the environment state) alias their operands (ffi_call's input_output_aliases); a handler that
 // gets distinct buffers copies the operand first. The cache columns decide the device path: [N, cache_schemas] and
 // [N, 2 cache_view_words] take the fast path, empty ones the general path (which synchronizes on the successor count);
@@ -59,6 +66,9 @@
 #include "mymyr/rl/inputs.hpp"
 
 #if defined(MYMYR_HAS_CUDA)
+#include "capture_scope.hpp"
+#include "completed_release.hpp"
+#include "deferred_release.hpp"
 #include "mymyr/cuda/env.hpp"
 #include "mymyr/cuda/env_kernels.hpp"
 #include "mymyr/cuda/expand.hpp"
@@ -81,6 +91,8 @@
 #include <nanobind/stl/vector.h>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -152,6 +164,210 @@ struct Entry : FfiEntry
     [[nodiscard]] bool multi() const noexcept { return suite->size() > 1; }
 };
 using EntryPtr = std::shared_ptr<Entry>;
+
+/// The successors of a table or suite, registered for the calls of mymyr_expand_flat: per CUDA device its context and
+/// the expanders that no call holds.
+struct Successors : FfiEntry
+{
+    rl::TaskSuitePtr suite;
+    std::atomic<u64> cpu_calls{0}, cuda_calls{0}, captured_calls{0};
+#if defined(MYMYR_HAS_CUDA)
+    /// An expander and the end of its last call outside a capture.
+    struct Expander
+    {
+        std::unique_ptr<cuda::SuiteExpander> x;
+        std::unique_ptr<cuda::Event> last;
+    };
+
+    /// Gives up an expander without waiting for it: a worker destroys it after its last call. (The graphs that captured
+    /// it have ended: XLA keeps an executable until its runs are complete.) Where the device has failed or is gone, at
+    /// the end of the process, its memory stays allocated.
+    static void retire(const cuda::ContextPtr& ctx, Expander expander) noexcept
+    {
+        struct Retiring
+        {
+            Expander expander;
+
+            void keep() noexcept
+            {
+                (void)expander.x.release();
+                (void)expander.last.release();
+            }
+            ~Retiring()
+            {
+                try
+                {
+                    if (expander.x)
+                        cuda::detail::release_completed(expander.x, *expander.last);
+                }
+                catch (...)
+                {
+                    keep();
+                }
+            }
+        };
+        if (!expander.x)
+            return;
+        const Detached detached;
+        const cuda::detail::RelaxedCaptureScope capture_mode;
+        const auto retiring = std::make_shared<Retiring>(std::move(expander));
+        try
+        {
+            cuda::detail::release_after(ctx, retiring);
+        }
+        catch (...)
+        {
+            retiring->keep();
+        }
+    }
+
+    struct Device
+    {
+        cuda::ContextPtr ctx;
+        rl::TaskSuitePtr suite;
+        std::mutex mutex;
+        std::vector<Expander> idle;
+        bool prepared = false;
+
+        Device() = default;
+        Device(const Device&) = delete;
+        Device& operator=(const Device&) = delete;
+        ~Device()
+        {
+            for (Expander& e : idle)
+                retire(ctx, std::move(e));
+        }
+
+        /// A new expander (uploads the table; it runs outside a capture of the caller's stream).
+        [[nodiscard]] Expander make() const
+        {
+            const cuda::PassiveWaits constructing;
+            const cuda::detail::RelaxedCaptureScope capture_mode;
+            const cuda::DeviceGuard guard(ctx->device());
+            Expander e{std::make_unique<cuda::SuiteExpander>(ctx, suite), std::make_unique<cuda::Event>()};
+            e.last->record(ctx->stream());
+            return e;
+        }
+
+        /// Uploads the table if no call has done so.
+        void prepare()
+        {
+            {
+                std::lock_guard lock(mutex);
+                if (std::exchange(prepared, true))
+                    return;
+            }
+            const Lease uploaded(*this);
+        }
+    };
+    std::mutex devices_mutex;
+    std::map<int, std::shared_ptr<Device>> devices;
+
+    std::shared_ptr<Device> device(int ordinal)
+    {
+        std::lock_guard lock(devices_mutex);
+        std::shared_ptr<Device>& d = devices[ordinal];
+        if (!d)
+        {
+            auto made = std::make_shared<Device>();
+            made->ctx = cuda::DeviceContext::create(ordinal);
+            made->suite = suite;
+            d = std::move(made);
+        }
+        return d;
+    }
+
+    /// An idle expander of the device for one call on the stream `s` (the one of the last call on it if there is one,
+    /// whose scratch stays where it is), or a new one; it goes back when the lease ends. Null: for a question, which
+    /// enqueues nothing.
+    class Lease
+    {
+    public:
+        explicit Lease(Device& d, cudaStream_t s = nullptr) : m_d(d), m_s(s)
+        {
+            {
+                std::lock_guard lock(d.mutex);
+                if (!d.idle.empty())
+                {
+                    auto at = std::ranges::find_if(d.idle, [&](const Expander& e) { return e.x->stream() == s; });
+                    at = at == d.idle.end() ? d.idle.end() - 1 : at;
+                    m_e = std::move(*at);
+                    d.idle.erase(at);
+                }
+            }
+            if (!m_e.x)
+                m_e = d.make();
+            if (s)
+                m_e.x->set_stream(s);
+        }
+        ~Lease()
+        {
+            try
+            {
+                if (m_s)
+                    m_e.last->record(m_s);
+                std::lock_guard lock(m_d.mutex);
+                m_d.idle.push_back(std::move(m_e));
+            }
+            catch (...)  // the device has failed: the expander stays as it is
+            {
+                (void)m_e.x.release();
+                (void)m_e.last.release();
+            }
+        }
+        Lease(const Lease&) = delete;
+        Lease& operator=(const Lease&) = delete;
+        cuda::SuiteExpander* operator->() const { return m_e.x.get(); }
+        cuda::SuiteExpander& operator*() const { return *m_e.x; }
+
+    private:
+        Device& m_d;
+        cudaStream_t m_s;
+        Expander m_e;
+    };
+#endif
+};
+using SuccessorsPtr = std::shared_ptr<Successors>;
+
+/// The registration of a table's (suite's) successors (mymyr.rl.jax keeps one per table).
+class PyExpander
+{
+public:
+    explicit PyExpander(SuiteArg table) : m_entry(std::make_shared<Successors>())
+    {
+        m_entry->suite = suite_of(table).suite;
+        m_handle = ffi_registry().add(m_entry);
+    }
+    ~PyExpander() { ffi_registry().remove(m_handle); }
+    PyExpander(const PyExpander&) = delete;
+    PyExpander& operator=(const PyExpander&) = delete;
+
+    [[nodiscard]] i64 handle() const noexcept { return m_handle; }
+    [[nodiscard]] const Successors& entry() const noexcept { return *m_entry; }
+
+    /// Why an expansion of `rows` states on CUDA device `ordinal` needs the host (empty: it does not).
+    [[nodiscard]] std::string async_unsupported(u64 rows, int ordinal, bool witness)
+    {
+        if (ordinal < 0)
+            throw nb::value_error("mymyr: device must be a CUDA device index (>= 0)");
+#if defined(MYMYR_HAS_CUDA)
+        nb::gil_scoped_release release;
+        rl::ExpandOptions options;
+        options.witness_pruning = witness;
+        const auto d = m_entry->device(ordinal);
+        const Successors::Lease x(*d);
+        return x->async_unsupported(rows, options);
+#else
+        (void)rows;
+        (void)witness;
+        throw nb::value_error("mymyr: this mymyr was built without the CUDA backend; use device=None (the CPU)");
+#endif
+    }
+
+private:
+    SuccessorsPtr m_entry;
+    i64 m_handle = 0;
+};
 
 // ------------------------------------------------------------------------------------------------ Env (Python)
 
@@ -979,9 +1195,9 @@ struct DigestBufs
     std::optional<View> hashes, noops, index, generated;
 };
 
-/// `generated` is int32 [generated_rows]: one total (flat) or the count of each state (padded, so that a vmapped
-/// call over a batch of state batches keeps one count per state).
-DigestBufs digest_results(const ffi::RemainingRets& rest, u64 rows, bool hashes, bool noops, bool drop, u64 generated_rows)
+/// `generated` is int32 [states]: the count of each state (so that a vmapped call over a batch of state batches keeps
+/// one count per state).
+DigestBufs digest_results(const ffi::RemainingRets& rest, u64 rows, bool hashes, bool noops, bool drop, u64 states)
 {
     DigestBufs d;
     if (rest.size() != 5)
@@ -1015,7 +1231,7 @@ DigestBufs digest_results(const ffi::RemainingRets& rest, u64 rows, bool hashes,
             fail("index must have one position per successor");
     }
     d.generated = get(4, "generated", ffi::DataType::S32, true);
-    expect_rows(*d.generated, generated_rows, "generated");
+    expect_rows(*d.generated, states, "generated");
     return d;
 }
 
@@ -1134,99 +1350,211 @@ ffi::Error expand_cpu(i64 handle, bool hashes, bool noops, bool drop, ffi::AnyBu
     });
 }
 
-/// The flat results with capacity M: succ [M, 2 RW], parent, schema, binding [M, L'], goal [M], offsets [N + 1].
+// ---- mymyr_expand_flat
+
+/// The state of one mymyr_expand_flat call site of an executable: its table and options, and per device the expander
+/// that the call site's captured graphs own (a graph replays fixed addresses, so its scratch belongs to it alone; calls
+/// outside a capture borrow an idle one).
+using FlatShape = std::array<u64, 12>;
+template<int Platform>
+struct ExpandState
+{
+    static ffi::TypeId id;
+    SuccessorsPtr entry;
+    rl::ExpandOptions options;
+#if defined(MYMYR_HAS_CUDA)
+    struct Captured
+    {
+        std::shared_ptr<Successors::Device> device;
+        Successors::Expander expander;
+        FlatShape shape{};
+        Captured() = default;
+        Captured(Captured&&) = default;
+        Captured(const Captured&) = delete;
+        Captured& operator=(const Captured&) = delete;
+        Captured& operator=(Captured&&) = delete;
+        ~Captured()
+        {
+            if (device)
+                Successors::retire(device->ctx, std::move(expander));
+        }
+    };
+    std::mutex mutex;
+    std::map<int, Captured> captured;
+#endif
+};
+template<int Platform>
+ffi::TypeId ExpandState<Platform>::id = {};
+template<int Platform>
+constexpr ffi::TypeInfo k_expand_state_info = ffi::MakeTypeInfo<ExpandState<Platform>>();
+using CpuExpandState = ExpandState<0>;
+using CudaExpandState = ExpandState<1>;
+
+template<class State>
+ffi::ErrorOr<std::unique_ptr<State>> expand_instantiate(ffi::Dictionary attrs)
+{
+    const auto handle = attrs.get<i64>("handle");
+    const auto canonical = attrs.get<bool>("canonical_order"), witness = attrs.get<bool>("witness_pruning"),
+               drop = attrs.get<bool>("drop_noops");
+    if (!handle.has_value() || !canonical.has_value() || !witness.has_value() || !drop.has_value())
+        return ffi::Error::InvalidArgument("mymyr: a call of mymyr_expand_flat needs its 'handle', 'canonical_order', "
+                                           "'witness_pruning' and 'drop_noops' attributes");
+    auto state = std::make_unique<State>();
+    state->entry = ffi_registry().find_as<Successors>(handle.value());
+    if (!state->entry)
+        return ffi::Error::InvalidArgument(
+            "mymyr: no table is registered under handle " + std::to_string(handle.value()) +
+            " (it was collected; keep the table alive until its functions are compiled)");
+    state->options.canonical_order = canonical.value();
+    state->options.witness_pruning = witness.value();
+    state->options.drop_noops = drop.value();
+    return state;
+}
+
+/// The arrays of a flat expansion: N states of W atom words, room for M successors.
 struct FlatBufs
 {
-    View succ, parent, schema, binding, goal, offsets;
-    std::optional<View> derived;  // the optional extra result: [M, 2 D] uint32
-    u64 M = 0;
-    DigestBufs digests;
+    u64 N = 0, M = 0;
+    u32 W = 0, NN = 0, L = 0, D = 0;
+    const u64* states = nullptr;
+    const i32* ids = nullptr;
+    const u32* live = nullptr;
+    i32 *status = nullptr, *generated = nullptr;
+    rl::Expansion out;
+
+    [[nodiscard]] rl::StateBatchView batch() const { return {states, N, W, 0, NN}; }
+    [[nodiscard]] FlatShape shape() const
+    {
+        return {N, M, W, NN, L, D, u64{ids != nullptr}, u64{live != nullptr}, u64{out.succ != nullptr},
+                u64{out.goal != nullptr}, u64{out.succ_hash != nullptr}, u64{out.noop != nullptr}};
+    }
 };
 
-FlatBufs flat_results(const Entry& e, u64 N, ffi::Result<ffi::AnyBuffer> succ, ffi::Result<ffi::AnyBuffer> parent,
-                      ffi::Result<ffi::AnyBuffer> schema, ffi::Result<ffi::AnyBuffer> binding,
-                      ffi::Result<ffi::AnyBuffer> goal, ffi::Result<ffi::AnyBuffer> offsets,
-                      const ffi::RemainingRets& rest, bool hashes = false, bool noops = false, bool drop = false)
+FlatBufs flat_bufs(const Successors& e, const rl::ExpandOptions& options, const ffi::RemainingArgs& ops,
+                   const ffi::RemainingRets& rets)
 {
+    if (ops.size() != 3 || rets.size() != 12)
+        fail("mymyr_expand_flat has 3 operands and 12 results");
+    auto operand = [&](usize i, const char* name, ffi::DataType type, bool vector) {
+        auto b = ops.get<ffi::AnyBuffer>(i);
+        if (!b.has_value())
+            fail(std::string("'") + name + "' must be a buffer");
+        return view(*b, name, type, vector);
+    };
+    auto result = [&](usize i, const char* name, ffi::DataType type, bool vector, i64 cols = -1) {
+        auto b = rets.get<ffi::AnyBuffer>(i);
+        if (!b.has_value())
+            fail(std::string("'") + name + "' must be a buffer");
+        return view(**b, name, type, vector, cols);
+    };
     FlatBufs f;
-    f.derived = derived_result(e, rest);
-    f.succ = view(*succ, "succ", ffi::DataType::U32, false, 2 * e.row_words());
-    f.parent = view(*parent, "parent", ffi::DataType::S32, true);
-    f.schema = view(*schema, "schema", ffi::DataType::S32, true);
-    f.binding = view(*binding, "binding", ffi::DataType::S32, false);
-    f.goal = view(*goal, "goal", ffi::DataType::PRED, true);
-    f.offsets = view(*offsets, "offsets", ffi::DataType::S32, true);
-    f.M = f.parent.rows;
-    f.digests = digest_results(rest, f.M, hashes, noops, drop, 1);
-    if (f.succ.rows != f.M || f.schema.rows != f.M || f.goal.rows != f.M || f.binding.rows != f.M)
-        fail("the flat results must have the same capacity M");
-    if (f.offsets.rows != N + 1)
+    const View states = operand(0, "states", ffi::DataType::U32, false);
+    f.NN = e.suite->numeric_words();
+    if (states.cols % 2 || states.cols / 2 <= f.NN)
+        fail("'states' must have two uint32 columns per word of a state row");
+    f.N = states.rows;
+    f.W = static_cast<u32>(states.cols / 2) - f.NN;
+    f.states = states.as<u64>();
+    const View ids = operand(1, "task_ids", ffi::DataType::S32, true);
+    if (ids.count || e.suite->size() > 1)
+        expect_rows(ids, f.N, "task_ids");
+    f.ids = ids.as<i32>();
+    const View live = operand(2, "live", ffi::DataType::U32, true);
+    if (live.count > 1)
+        fail("'live' is one count of live states, or empty");
+    f.live = live.as<u32>();
+
+    const View parent = result(1, "parent", ffi::DataType::S32, true);
+    f.M = parent.rows;
+    // an array that is not wanted has no rows
+    auto rows = [&](const View& v, const char* name, bool required) {
+        if (v.rows != f.M && (required || v.count))
+            fail(std::string("'") + name + "' has " + std::to_string(v.rows) + " rows; the capacity is " +
+                 std::to_string(f.M));
+        return v;
+    };
+    rl::Expansion& x = f.out;
+    x.capacity = f.M;
+    x.words = f.W;
+    x.numeric_words = f.NN;
+    x.succ = rows(result(0, "succ", ffi::DataType::U32, false, 2 * (i64{f.W} + f.NN)), "succ", false).as<u64>();
+    x.parent = parent.as<i32>();
+    x.schema = rows(result(2, "schema", ffi::DataType::S32, true), "schema", true).as<i32>();
+    const View binding = rows(result(3, "binding", ffi::DataType::S32, false), "binding", true);
+    if (binding.cols < e.suite->label_width())
+        fail("'binding' needs at least " + std::to_string(e.suite->label_width()) +
+             " columns (the largest schema arity)");
+    f.L = x.label_width = static_cast<u32>(binding.cols);
+    x.binding = binding.as<i32>();
+    x.goal = rows(result(4, "goal", ffi::DataType::PRED, true), "goal", false).as<u8>();
+    const View offsets = result(5, "offsets", ffi::DataType::S32, true);
+    if (offsets.rows != f.N + 1)
         fail("'offsets' must have N + 1 entries");
-    if (f.derived && f.derived->rows != f.M)
-        fail("'derived' must have the same capacity M as the other flat results");
-    if (f.binding.cols < e.L)
-        fail("'binding' needs at least " + std::to_string(e.L) + " columns (the largest schema arity)");
+    x.offsets = offsets.as<i32>();
+    const View status = result(6, "status", ffi::DataType::S32, true);
+    const View generated = result(7, "generated", ffi::DataType::S32, true);
+    if (status.count != 1 || generated.count != 1)
+        fail("'status' and 'generated' are one int32 word each");
+    f.status = status.as<i32>();
+    f.generated = generated.as<i32>();
+    const View derived = rows(result(8, "derived", ffi::DataType::U32, false), "derived", false);
+    if (derived.count)
+    {
+        if (derived.cols != 2 * u64{e.suite->derived_words()})
+            fail("derived words have the wrong row width");
+        if (!x.succ)
+            fail("derived words need the successor rows");
+        f.D = x.derived_words = e.suite->derived_words();
+        x.derived = derived.as<u64>();
+    }
+    x.succ_hash = rows(result(9, "succ_hash", ffi::DataType::U32, false, 2), "succ_hash", false).as<u64>();
+    x.noop = rows(result(10, "noop", ffi::DataType::PRED, true), "noop", false).as<u8>();
+    x.index = rows(result(11, "index", ffi::DataType::S32, true), "index", options.drop_noops).as<i32>();
     return f;
 }
 
-rl::Expansion make_flat(const Entry& e, const FlatBufs& f)
+/// The status word of an expansion that ran on the host's counts.
+i32 status_of(const rl::Expansion& x)
 {
-    rl::Expansion x;
-    x.capacity = f.M;
-    x.words = e.W;
-    x.numeric_words = e.NN;
-    x.label_width = static_cast<u32>(f.binding.cols);
-    x.succ = f.succ.as<u64>();
-    x.parent = f.parent.as<i32>();
-    x.schema = f.schema.as<i32>();
-    x.binding = f.binding.as<i32>();
-    x.goal = f.goal.as<u8>();
-    x.succ_hash = f.digests.hashes ? f.digests.hashes->as<u64>() : nullptr;
-    x.noop = f.digests.noops ? f.digests.noops->as<u8>() : nullptr;
-    x.index = f.digests.index ? f.digests.index->as<i32>() : nullptr;
-    if (f.derived)
-    {
-        x.derived_words = e.suite->derived_words();
-        x.derived = x.derived_words ? f.derived->as<u64>() : nullptr;
-    }
-    x.offsets = f.offsets.as<i32>();
-    return x;
+    return (x.generated > x.capacity || x.total > x.capacity ? 1 : 0) | (x.words_needed > x.words ? 2 : 0);
 }
 
-ffi::Error expand_flat_cpu(i64 handle, bool hashes, bool noops, bool drop, ffi::AnyBuffer states, ffi::AnyBuffer task_ids, ffi::Result<ffi::AnyBuffer> succ,
-                           ffi::Result<ffi::AnyBuffer> parent, ffi::Result<ffi::AnyBuffer> schema,
-                           ffi::Result<ffi::AnyBuffer> binding, ffi::Result<ffi::AnyBuffer> goal,
-                           ffi::Result<ffi::AnyBuffer> offsets, ffi::RemainingRets rest)
+ffi::Error expand_flat_cpu(CpuExpandState* state, ffi::Dictionary, ffi::RemainingArgs ops, ffi::RemainingRets rets)
 {
     return guarded([&] {
-        EntryPtr e = entry(handle);
-        const View st = view(states, "states", ffi::DataType::U32, false, 2 * e->row_words());
-        const i32* ids = task_ids_of(*e, view(task_ids, "task_ids", ffi::DataType::S32, true), st.rows);
-        const FlatBufs f = flat_results(*e, st.rows, succ, parent, schema, binding, goal, offsets, rest, hashes, noops, drop);
-        // padding first: rows past the total keep it
-        if (f.succ.count)
-            std::memset(f.succ.data, 0, f.succ.count * 4);
-        for (const View* v : {&f.parent, &f.schema, &f.binding})
-            if (v->count)
-                std::memset(v->data, 0xFF, v->count * 4);
-        if (f.goal.count)
-            std::memset(f.goal.data, 0, f.goal.count);
-        if (f.derived && f.derived->count)
-            std::memset(f.derived->data, 0, f.derived->count * 4);
-        for (const auto* v : {&f.digests.hashes, &f.digests.noops, &f.digests.index})
-            if (*v && (*v)->count)
-                std::memset((*v)->data, v == &f.digests.index ? 0xFF : 0,
-                            (*v)->count * (v == &f.digests.noops ? 1 : 4));
-        rl::Expansion x = make_flat(*e, f);
-        rl::ExpandOptions opt;
-        opt.canonical_order = e->cfg.canonical_order;
-        opt.witness_pruning = e->cfg.witness_pruning;
-        opt.drop_noops = drop;
-        rl::expand(*e->suite, rl::StateBatchView{st.as<u64>(), st.rows, e->W, 0, e->NN}, ids, x, opt);
-        if (f.digests.generated)
-            *f.digests.generated->as<i32>() = static_cast<i32>(x.generated);
+        const FlatBufs f = flat_bufs(*state->entry, state->options, ops, rets);
+        ++state->entry->cpu_calls;
+        rl::StateBatchView in = f.batch();
+        if (f.live)
+            in.rows = std::min<u64>(in.rows, *f.live);
+        std::memset(f.out.offsets, 0, (f.N + 1) * sizeof(i32));
+        rl::Expansion x = f.out;
+        try
+        {
+            rl::expand(*state->entry->suite, in, f.ids, x, state->options);
+            *f.status = status_of(x);
+            *f.generated = static_cast<i32>(x.generated);
+        }
+        catch (const std::length_error&)  // more successors than an int32 counts
+        {
+            std::memset(f.out.offsets, 0, (f.N + 1) * sizeof(i32));
+            *f.status = 1;
+            *f.generated = 0;
+        }
+        catch (const std::invalid_argument&)  // (the arrays are checked: a state or a task id)
+        {
+            std::memset(f.out.offsets, 0, (f.N + 1) * sizeof(i32));
+            *f.status = 2;
+            *f.generated = 0;
+        }
     });
 }
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_expand_flat_instantiate_cpu, expand_instantiate<CpuExpandState>,
+                              ffi::Ffi::BindInstantiate().Attrs());
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    mymyr_ffi_expand_flat_cpu, expand_flat_cpu,
+    ffi::Ffi::Bind().Ctx<ffi::State<CpuExpandState>>().Attrs().RemainingArgs().RemainingRets());
 
 #define MYMYR_VISIT_ARGS                                                                                                \
     .Arg<ffi::AnyBuffer>() .Arg<ffi::AnyBuffer>() .Arg<ffi::AnyBuffer>()
@@ -1322,8 +1650,6 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_env_refresh_cpu, env_refresh_cpu,
                               ffi::Ffi::Bind().Attr<i64>("handle") MYMYR_REFRESH_BINDING);
 XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_env_step_cpu, env_step_cpu, ffi::Ffi::Bind().Attr<i64>("handle") MYMYR_STEP_BINDING);
 XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_expand_cpu, expand_cpu, ffi::Ffi::Bind().Attr<i64>("handle") MYMYR_EXPAND_ATTRS MYMYR_EXPAND_BINDING);
-XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_expand_flat_cpu, expand_flat_cpu,
-                              ffi::Ffi::Bind().Attr<i64>("handle") MYMYR_EXPAND_ATTRS MYMYR_EXPAND_BINDING);
 
 // ---- CUDA
 
@@ -1557,48 +1883,167 @@ ffi::Error expand_cuda(cudaStream_t st, i32 ordinal, i64 handle, bool hashes, bo
     });
 }
 
-ffi::Error expand_flat_cuda(cudaStream_t st, i32 ordinal, i64 handle, bool hashes, bool noops, bool drop, ffi::AnyBuffer states, ffi::AnyBuffer task_ids,
-                            ffi::Result<ffi::AnyBuffer> succ, ffi::Result<ffi::AnyBuffer> parent,
-                            ffi::Result<ffi::AnyBuffer> schema, ffi::Result<ffi::AnyBuffer> binding,
-                            ffi::Result<ffi::AnyBuffer> goal, ffi::Result<ffi::AnyBuffer> offsets,
-                            ffi::RemainingRets rest)
+/// The bounded expansion of `f` on the expander's stream: nothing waits.
+void expand_flat_async(cuda::SuiteExpander& x, const FlatBufs& f, const rl::ExpandOptions& options)
+{
+    if (const std::string why = x.async_unsupported(f.N, options); !why.empty())
+        fail("expand_flat: the call was traced for the CPU and runs on CUDA, where it has to wait: " + why +
+             ". Trace it with device= the device it runs on, or without device");
+    rl::Expansion out = f.out;
+    x.expand_async(f.batch(), f.ids, out, reinterpret_cast<u32*>(f.status), options, f.live);
+    const i32* counts = options.drop_noops ? x.generated_offsets() : out.offsets;
+    cuda::check(cudaMemcpyAsync(f.generated, counts + f.N, sizeof(i32), cudaMemcpyDeviceToDevice, x.stream()),
+                "cudaMemcpyAsync (generated)");
+}
+
+/// An expander whose scratch holds an expansion of the shape and options of `like`: it has run one, over initial
+/// states and into arrays of its own, on its context's stream.
+Successors::Expander sized_expander(const Successors::Device& d, const FlatBufs& like, const rl::ExpandOptions& options)
+{
+    const cuda::PassiveWaits constructing;
+    const cuda::detail::RelaxedCaptureScope capture_mode;
+    const cuda::DeviceGuard guard(d.ctx->device());
+    Successors::Expander e = d.make();
+    const cudaStream_t s = d.ctx->stream();
+    const cuda::HostWait sized("the scratch of a captured expansion");
+    std::vector<cuda::DeviceBuffer> arrays;
+    auto own = [&]<class T>(T*& at, u64 n) {
+        if (!at)
+            return;
+        arrays.emplace_back(d.ctx, n * sizeof(T), s);
+        at = static_cast<T*>(arrays.back().data());
+    };
+    FlatBufs f = like;
+    const u64 RW = u64{f.W} + f.NN;
+    u64* states = const_cast<u64*>(f.states);
+    i32* ids = const_cast<i32*>(f.ids);
+    u32* live = const_cast<u32*>(f.live);
+    own(states, f.N * RW);
+    own(ids, f.N);
+    own(live, 1);
+    std::vector<u64> rows(states ? f.N * RW : 0);
+    for (u64 i = 0; states && i < f.N; ++i)
+        d.suite->initial_row(0, rows.data() + i * RW, f.W, f.NN);
+    const u32 all = static_cast<u32>(f.N);
+    sized.copy(states, rows.data(), rows.size() * sizeof(u64), cudaMemcpyHostToDevice, s);
+    if (ids)
+        cuda::check(cudaMemsetAsync(ids, 0, f.N * sizeof(i32), s), "cudaMemsetAsync");
+    if (live)
+        sized.copy(live, &all, sizeof(u32), cudaMemcpyHostToDevice, s);
+    f.states = states;
+    f.ids = ids;
+    f.live = live;
+    rl::Expansion& o = f.out;
+    own(o.succ, f.M * RW);
+    own(o.parent, f.M);
+    own(o.schema, f.M);
+    own(o.binding, f.M * f.L);
+    own(o.goal, f.M);
+    own(o.offsets, f.N + 1);
+    own(o.derived, f.M * f.D);
+    own(o.succ_hash, f.M);
+    own(o.noop, f.M);
+    own(o.index, f.M);
+    own(f.status, 1);
+    own(f.generated, 1);
+    expand_flat_async(*e.x, f, options);
+    sized.stream(s);
+    return e;
+}
+
+ffi::Error expand_flat_cuda(cudaStream_t st, i32 ordinal, CudaExpandState* state, ffi::Dictionary,
+                            ffi::RemainingArgs ops, ffi::RemainingRets rets)
 {
     return guarded([&] {
-        EntryPtr e = entry(handle);
-        const View sv = view(states, "states", ffi::DataType::U32, false, 2 * e->row_words());
-        const i32* ids = task_ids_of(*e, view(task_ids, "task_ids", ffi::DataType::S32, true), sv.rows);
-        const FlatBufs f = flat_results(*e, sv.rows, succ, parent, schema, binding, goal, offsets, rest, hashes, noops, drop);
+        const cuda::CallScope scope("expand_flat");
+        Successors& e = *state->entry;
+        const FlatBufs f = flat_bufs(e, state->options, ops, rets);
+        ++e.cuda_calls;
+        const auto d = e.device(ordinal);
+        const cuda::DeviceGuard guard(ordinal);
+        cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+        cuda::check(cudaStreamIsCapturing(st, &capture), "cudaStreamIsCapturing");
+        if (capture == cudaStreamCaptureStatusNone)
+        {
+            const Successors::Lease x(*d, st);
+            expand_flat_async(*x, f, state->options);
+            return;
+        }
+        ++e.captured_calls;
+        std::lock_guard lock(state->mutex);
+        CudaExpandState::Captured& own = state->captured[ordinal];
+        if (!own.expander.x || own.shape != f.shape())
+        {
+            if (own.device)
+                Successors::retire(own.device->ctx, std::move(own.expander));
+            own.device = d;
+            own.expander = sized_expander(*d, f, state->options);
+            own.shape = f.shape();
+        }
+        own.expander.x->set_stream(st);
+        expand_flat_async(*own.expander.x, f, state->options);
+    });
+}
+
+/// The initialize stage: uploads the table to the device once, so that the execute stage does not.
+ffi::Error expand_flat_initialize_cuda(i32 ordinal, CudaExpandState* state, ffi::Dictionary, ffi::RemainingArgs,
+                                       ffi::RemainingRets)
+{
+    return guarded([&] {
+        state->entry->device(ordinal)->prepare();
+    });
+}
+
+/// The same expansion for the tables and batches expand_async refuses: it reads the number of successors back.
+ffi::Error expand_flat_sync_cuda(cudaStream_t st, i32 ordinal, CudaExpandState* state, ffi::Dictionary,
+                                 ffi::RemainingArgs ops, ffi::RemainingRets rets)
+{
+    return guarded([&] {
+        Successors& e = *state->entry;
+        const FlatBufs f = flat_bufs(e, state->options, ops, rets);
+        ++e.cuda_calls;
         std::optional<cuda::WaitScope> scope;
-        if (sv.rows)
-            scope.emplace("Env.expand_flat", "the number of successors");
-        auto d = e->device(ordinal);
-        std::lock_guard lock(d->mutex);
-        cuda::DeviceGuard g(ordinal);
-        if (f.succ.count)
-            cuda::check(cudaMemsetAsync(f.succ.data, 0, f.succ.count * 4, st), "cudaMemsetAsync");
-        for (const View* v : {&f.parent, &f.schema, &f.binding})
-            if (v->count)
-                cuda::check(cudaMemsetAsync(v->data, 0xFF, v->count * 4, st), "cudaMemsetAsync");
-        if (f.goal.count)
-            cuda::check(cudaMemsetAsync(f.goal.data, 0, f.goal.count, st), "cudaMemsetAsync");
-        if (f.derived && f.derived->count)
-            cuda::check(cudaMemsetAsync(f.derived->data, 0, f.derived->count * 4, st), "cudaMemsetAsync");
-        if (f.digests.hashes && f.digests.hashes->count)
-            cuda::check(cudaMemsetAsync(f.digests.hashes->data, 0, f.digests.hashes->count * 4, st), "cudaMemsetAsync");
-        if (f.digests.noops && f.digests.noops->count)
-            cuda::check(cudaMemsetAsync(f.digests.noops->data, 0, f.digests.noops->count, st), "cudaMemsetAsync");
-        if (f.digests.index && f.digests.index->count)
-            cuda::check(cudaMemsetAsync(f.digests.index->data, 0xFF, f.digests.index->count * 4, st), "cudaMemsetAsync");
-        cuda::SuiteExpander& x0 = device_expander(*e, *d, st);
-        rl::ExpandOptions opt;
-        opt.canonical_order = e->cfg.canonical_order;
-        opt.witness_pruning = e->cfg.witness_pruning;
-        rl::Expansion x = make_flat(*e, f);
-        opt.drop_noops = drop;
-        x0.expand(rl::StateBatchView{sv.as<u64>(), sv.rows, e->W, 0, e->NN}, ids, x, opt);
-        if (f.digests.generated)
-            cuda::check(cuda::launch_expansion_generated(static_cast<u32>(x.generated), f.digests.generated->as<u32>(), st),
-                        "launch_expansion_generated");
+        if (f.N)
+            scope.emplace("expand_flat", "the number of successors");
+        const auto d = e.device(ordinal);
+        const cuda::DeviceGuard guard(ordinal);
+        const Successors::Lease x(*d, st);
+        rl::StateBatchView in = f.batch();
+        if (f.live && f.N)
+        {
+            u32 live = 0;
+            const cuda::HostWait rows("the number of live rows");
+            rows.copy(&live, f.live, sizeof(u32), cudaMemcpyDeviceToHost, st);
+            rows.stream(st);
+            in.rows = std::min<u64>(in.rows, live);
+        }
+        auto clear = [&] {
+            cuda::check(cudaMemsetAsync(f.out.offsets, 0, (f.N + 1) * sizeof(i32), st), "cudaMemsetAsync (offsets)");
+        };
+        clear();
+        rl::Expansion out = f.out;
+        i32 status = 0;
+        u32 generated = 0;
+        try
+        {
+            x->expand(in, f.ids, out, state->options);
+            status = status_of(out);
+            generated = static_cast<u32>(out.generated);
+        }
+        catch (const std::length_error&)  // more successors than an int32 counts
+        {
+            clear();
+            status = 1;
+        }
+        catch (const std::invalid_argument&)  // (the arrays are checked: a state or a task id)
+        {
+            clear();
+            status = 2;
+        }
+        cuda::check(cuda::launch_expansion_generated(static_cast<u32>(status), reinterpret_cast<u32*>(f.status), st),
+                    "launch_expansion_generated (status)");
+        cuda::check(cuda::launch_expansion_generated(generated, reinterpret_cast<u32*>(f.generated), st),
+                    "launch_expansion_generated");
     });
 }
 
@@ -1641,8 +2086,8 @@ ffi::Error env_initialize_ids_cuda(i32 ordinal, ffi::Dictionary attrs, ffi::AnyB
 // nothing on the fast path (the initialize stage sized the scratch), so XLA may trace them into command buffers (CUDA
 // graphs); init and reset do so on the general path too. The general path's refresh and step synchronize on the
 // successor count: the targets mymyr_env_refresh_sync and mymyr_env_step_sync run them outside command buffers (the
-// same handlers without the trait; mymyr.rl.jax picks them for states without the cache columns), and so do the
-// expansions.
+// same handlers without the trait; mymyr.rl.jax picks them for states without the cache columns), and so does the
+// padded expansion.
 #define MYMYR_CUDA_CTX .Ctx<ffi::PlatformStream<cudaStream_t>>().Ctx<ffi::DeviceOrdinal>().Attr<i64>("handle")
 #define MYMYR_CMD_BUFFER {ffi::Traits::kCmdBufferCompatible}
 #define MYMYR_INITIALIZE                                                                                                \
@@ -1662,8 +2107,27 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_env_refresh_sync_cuda, env_refresh_cuda,
 XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_env_step_sync_cuda, env_step_cuda,
                               ffi::Ffi::Bind() MYMYR_CUDA_CTX MYMYR_STEP_BINDING);
 XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_expand_cuda, expand_cuda, ffi::Ffi::Bind() MYMYR_CUDA_CTX MYMYR_EXPAND_ATTRS MYMYR_EXPAND_BINDING);
-XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_expand_flat_cuda, expand_flat_cuda,
-                              ffi::Ffi::Bind() MYMYR_CUDA_CTX MYMYR_EXPAND_ATTRS MYMYR_EXPAND_BINDING);
+// The flat expansion: bounded and inside command buffers, or (sync) with the count read back.
+XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_expand_flat_instantiate_cuda, expand_instantiate<CudaExpandState>,
+                              ffi::Ffi::BindInstantiate().Attrs());
+XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_expand_flat_initialize_cuda, expand_flat_initialize_cuda,
+                              ffi::Ffi::BindInitialize()
+                                  .Ctx<ffi::DeviceOrdinal>()
+                                  .Ctx<ffi::State<CudaExpandState>>()
+                                  .Attrs()
+                                  .RemainingArgs()
+                                  .RemainingRets());
+#define MYMYR_FLAT_BINDING                                                                                             \
+    ffi::Ffi::Bind()                                                                                                   \
+        .Ctx<ffi::PlatformStream<cudaStream_t>>()                                                                      \
+        .Ctx<ffi::DeviceOrdinal>()                                                                                     \
+        .Ctx<ffi::State<CudaExpandState>>()                                                                            \
+        .Attrs()                                                                                                       \
+        .RemainingArgs()                                                                                               \
+        .RemainingRets()
+XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_expand_flat_cuda, expand_flat_cuda, MYMYR_FLAT_BINDING, MYMYR_CMD_BUFFER);
+XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_expand_flat_sync_cuda, expand_flat_sync_cuda, MYMYR_FLAT_BINDING);
+#undef MYMYR_FLAT_BINDING
 #undef MYMYR_CUDA_CTX
 #undef MYMYR_CMD_BUFFER
 #undef MYMYR_INITIALIZE
@@ -1678,8 +2142,9 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_expand_flat_cuda, expand_flat_cuda,
 #undef MYMYR_EXPAND_BINDING
 #endif  // MYMYR_HAS_XLA_FFI
 
-/// A target: its name, platform, handlers per execution stage ("execute", "initialize"), and whether XLA may trace
-/// its calls into command buffers (the FFI trait kCmdBufferCompatible, which JAX's registration takes explicitly).
+/// A target: its name, platform, handlers per execution stage ("instantiate", "initialize", "execute"), and whether XLA
+/// may trace its calls into command buffers (the FFI trait kCmdBufferCompatible, which JAX's registration takes
+/// explicitly).
 using Target = std::tuple<std::string, std::string, std::map<std::string, nb::capsule>, bool>;
 
 std::vector<Target> ffi_targets()
@@ -1700,7 +2165,6 @@ std::vector<Target> ffi_targets()
     add("mymyr_env_step", "cpu", mymyr_ffi_env_step_cpu);
     add("mymyr_env_step_sync", "cpu", mymyr_ffi_env_step_cpu);
     add("mymyr_expand", "cpu", mymyr_ffi_expand_cpu);
-    add("mymyr_expand_flat", "cpu", mymyr_ffi_expand_flat_cpu);
 #if defined(MYMYR_HAS_CUDA)
     add("mymyr_env_init", "CUDA", mymyr_ffi_env_init_cuda, mymyr_ffi_env_initialize_ids_cuda);
     add("mymyr_env_reset", "CUDA", mymyr_ffi_env_reset_cuda, mymyr_ffi_env_initialize_rows_cuda);
@@ -1709,7 +2173,43 @@ std::vector<Target> ffi_targets()
     add("mymyr_env_step", "CUDA", mymyr_ffi_env_step_cuda, mymyr_ffi_env_initialize_rows_cuda);
     add("mymyr_env_step_sync", "CUDA", mymyr_ffi_env_step_sync_cuda);
     add("mymyr_expand", "CUDA", mymyr_ffi_expand_cuda);
-    add("mymyr_expand_flat", "CUDA", mymyr_ffi_expand_flat_cuda);
+#endif
+    auto add_flat = [&](const char* name, const char* platform, XLA_FFI_Handler* instantiate, XLA_FFI_Handler* execute,
+                        XLA_FFI_Handler* initialize, bool cmd_buffer) {
+        std::map<std::string, nb::capsule> stages;
+        stages.emplace("instantiate", nb::capsule(reinterpret_cast<void*>(instantiate)));
+        stages.emplace("execute", nb::capsule(reinterpret_cast<void*>(execute)));
+        if (initialize)
+            stages.emplace("initialize", nb::capsule(reinterpret_cast<void*>(initialize)));
+        out.emplace_back(name, platform, std::move(stages), cmd_buffer);
+    };
+    for (const char* name : {"mymyr_expand_flat", "mymyr_expand_flat_sync"})
+        add_flat(name, "cpu", mymyr_ffi_expand_flat_instantiate_cpu, mymyr_ffi_expand_flat_cpu, nullptr, false);
+#if defined(MYMYR_HAS_CUDA)
+    add_flat("mymyr_expand_flat", "CUDA", mymyr_ffi_expand_flat_instantiate_cuda, mymyr_ffi_expand_flat_cuda,
+             mymyr_ffi_expand_flat_initialize_cuda, true);
+    add_flat("mymyr_expand_flat_sync", "CUDA", mymyr_ffi_expand_flat_instantiate_cuda, mymyr_ffi_expand_flat_sync_cuda,
+             mymyr_ffi_expand_flat_initialize_cuda, false);
+#endif
+#endif
+    return out;
+}
+
+/// The FFI state types: (name, platform, {"type_id": capsule, "type_info": capsule}) for jax.ffi.register_ffi_type.
+using TypeRegistration = std::tuple<std::string, std::string, std::map<std::string, nb::capsule>>;
+std::vector<TypeRegistration> ffi_types()
+{
+    std::vector<TypeRegistration> out;
+#if defined(MYMYR_HAS_XLA_FFI)
+    auto add = [&](const char* platform, ffi::TypeId* id, const ffi::TypeInfo* info) {
+        std::map<std::string, nb::capsule> reg;
+        reg.emplace("type_id", nb::capsule(static_cast<void*>(id)));
+        reg.emplace("type_info", nb::capsule(const_cast<void*>(static_cast<const void*>(info))));
+        out.emplace_back("mymyr_expand_flat_call", platform, std::move(reg));
+    };
+    add("cpu", &CpuExpandState::id, &k_expand_state_info<0>);
+#if defined(MYMYR_HAS_CUDA)
+    add("CUDA", &CudaExpandState::id, &k_expand_state_info<1>);
 #endif
 #endif
     return out;
@@ -1797,10 +2297,36 @@ void bind_rl_jax(nb::module_& parent)
                    ", handle=" + std::to_string(e.handle()) + ")";
         });
 
+    nb::class_<PyExpander>(m, "Expander",
+                           "The successors of a TaskTable, a TaskSuite or a Task, registered for the XLA FFI target "
+                           "mymyr_expand_flat (mymyr.rl.jax.expand_flat keeps one per table): its calls carry "
+                           "`handle`.")
+        .def("__init__", [](PyExpander* self, SuiteArg table) { new (self) PyExpander(std::move(table)); }, "table"_a)
+        .def_prop_ro("handle", &PyExpander::handle, "The FFI attribute `handle` of this table's calls.")
+        .def_prop_ro("words", [](const PyExpander& x) { return x.entry().suite->words(); }, "Atom words per state row.")
+        .def_prop_ro("numeric_words", [](const PyExpander& x) { return x.entry().suite->numeric_words(); },
+                     "Numeric words per row.")
+        .def_prop_ro("label_width", [](const PyExpander& x) { return x.entry().suite->label_width(); },
+                     "Columns of the binding labels.")
+        .def_prop_ro("derived_words", [](const PyExpander& x) { return x.entry().suite->derived_words(); },
+                     "Derived words per successor row.")
+        .def_prop_ro("num_instances", [](const PyExpander& x) { return x.entry().suite->size(); })
+        .def_prop_ro("cpu_calls", [](const PyExpander& x) { return x.entry().cpu_calls.load(); },
+                     "The expansions run on the CPU so far.")
+        .def_prop_ro("cuda_calls", [](const PyExpander& x) { return x.entry().cuda_calls.load(); },
+                     "The expansions enqueued on CUDA devices so far (a replay of a command buffer enqueues none).")
+        .def_prop_ro("captured_calls", [](const PyExpander& x) { return x.entry().captured_calls.load(); },
+                     "Those of cuda_calls that XLA traced into command buffers.")
+        .def("async_unsupported", &PyExpander::async_unsupported, "rows"_a, "device"_a, nb::kw_only(),
+             "witness_pruning"_a = false,
+             "Why an expansion of `rows` states on CUDA device `device` waits for the device (empty: it does not).");
+
+    m.def("ffi_types", &ffi_types,
+          "The state types of the stateful targets as (name, platform, registration) for jax.ffi.register_ffi_type.");
     m.def("ffi_targets", &ffi_targets,
           "The XLA FFI handlers as (target name, platform, {stage: capsule}, command-buffer compatible) for "
-          "jax.ffi.register_ffi_target (stages 'execute' and 'initialize'); empty when this mymyr was built without the "
-          "XLA FFI headers (jaxlib's).");
+          "jax.ffi.register_ffi_target (stages 'instantiate', 'initialize' and 'execute'); empty when this mymyr was "
+          "built without the XLA FFI headers (jaxlib's).");
     m.def(
         "has_ffi",
         [] {

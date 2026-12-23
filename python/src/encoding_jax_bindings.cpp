@@ -24,7 +24,11 @@
 //               subgoal_constants int32 [M, K, C] (or [0]: none), the constant literals of the goals and of the
 //               subgoal layers (encoding::ConstantInput; M = 1: of every row); history_action_schema int32 [N, H] and
 //               history_action_binding int32 [N, H, B] (or [0]: none), the action of each history step (-1: none),
-//               with which the history masks may be [0] (steps of actions alone)
+//               with which the history masks may be [0] (steps of actions alone); action_offsets int32 [N + 1],
+//               action_schema int32 [M], action_binding int32 [M, B], action_parent and action_index int32 [M] and
+//               action_status int32 [1] (or [0]: none; offsets, schema and binding come together): the rows of an
+//               expansion of the states, for a schema with action relations. Rows whose status is not 0 are not encoded
+//               (encoding::refused_actions)
 //   attributes  args, entities, targets, history: the capacities of relation_args, of the entity arrays, of the
 //               target arrays and of the history step arrays; handle: the registry handle; threads: the CPU target's
 //               worker threads (0: one per hardware thread; the CUDA target ignores it)
@@ -140,21 +144,6 @@ struct EncoderEntry : FfiEntry
     }
 
 #if defined(MYMYR_HAS_CUDA)
-    /// Detaches the calling thread from the interpreter while it waits for a device (a thread of XLA has no thread
-    /// state to detach).
-    struct Detached
-    {
-        PyThreadState* state = PyThreadState_GetUnchecked() ? PyEval_SaveThread() : nullptr;
-        Detached() = default;
-        Detached(const Detached&) = delete;
-        Detached& operator=(const Detached&) = delete;
-        ~Detached()
-        {
-            if (state)
-                PyEval_RestoreThread(state);
-        }
-    };
-
     /// The encoder on one device: its own device context, the uploaded encoding context and an acquisition of it that
     /// every call of the device uses.
     struct Device
@@ -414,6 +403,12 @@ enum : usize
     subgoal_constants,
     history_action_schema,
     history_action_binding,
+    action_offsets,
+    action_schema,
+    action_binding,
+    action_parent,
+    action_index,
+    action_status,
     count
 };
 constexpr const char* names[count] = {
@@ -421,7 +416,8 @@ constexpr const char* names[count] = {
     "goal_derived_pos", "goal_derived_neg", "subgoal_pos",       "subgoal_neg",        "subgoal_derived_pos",
     "subgoal_derived_neg", "history_pos",   "history_neg",       "history_dt",         "history_count",
     "history_derived_pos", "history_derived_neg", "live", "goal_constants", "subgoal_constants",
-    "history_action_schema", "history_action_binding"};
+    "history_action_schema", "history_action_binding", "action_offsets", "action_schema", "action_binding",
+    "action_parent", "action_index", "action_status"};
 }  // namespace operand
 
 /// One call's inputs and destinations, checked against the encoder (shapes and dtypes; the rows' contents are the
@@ -435,6 +431,8 @@ struct Call
     encoding::LayerInput subgoals{};
     encoding::HistoryInput history{};
     encoding::ConstantInput goal_constants{}, subgoal_constants{};
+    rl::Expansion actions;  // offsets: null without expansion rows
+    const i32* action_status = nullptr;
     const i64* live = nullptr;  // the live rows, or null: every row
     encoding::BatchShape capacities;
     std::array<void*, k_arrays> arrays{};   // null: absent or without entries
@@ -469,6 +467,54 @@ void set_layers(const Call& c, const Layers& p, const Layers& n, encoding::Layer
         l.layers = p.layers;
         l.words = p.words;
     }
+}
+
+/// The expansion rows of a call: an operand [0] is absent (an expansion without rows keeps its offsets [N + 1] and a
+/// binding [0, B]).
+void set_actions(const EncoderEntry& e, const std::array<ffi::AnyBuffer, operand::count>& buffers, Call& c)
+{
+    static constexpr i32 none = 0;
+    auto ints = [&](usize k) -> i32* {
+        const ffi::AnyBuffer& b = buffers[k];
+        if (b.element_type() != ffi::DataType::S32)
+            fail(std::string("'") + operand::names[k] + "' must be int32");
+        return b.element_count() ? static_cast<i32*>(b.untyped_data()) : nullptr;
+    };
+    rl::Expansion& x = c.actions;
+    x.offsets = ints(operand::action_offsets);
+    x.schema = ints(operand::action_schema);
+    x.binding = ints(operand::action_binding);
+    x.parent = ints(operand::action_parent);
+    x.index = ints(operand::action_index);
+    c.action_status = ints(operand::action_status);
+    if (!x.offsets)
+    {
+        if (x.schema || x.binding || x.parent || x.index || c.action_status)
+            fail("expansion rows need their offsets");
+        return;
+    }
+    if (!e.encoder->schema().options().include_actions)
+        fail("actions are given, but the schema has no action relations");
+    if (buffers[operand::action_offsets].element_count() != c.graphs + 1)
+        fail("'action_offsets' must have one entry per state and one more");
+    if (c.action_status && buffers[operand::action_status].element_count() != 1)
+        fail("'action_status' is one word");
+    x.capacity = buffers[operand::action_schema].element_count();
+    const auto dims = buffers[operand::action_binding].dimensions();
+    if (dims.size() != 2 || static_cast<u64>(dims[0]) != x.capacity)
+        fail("'action_binding' must be int32 [rows, objects] with as many rows as 'action_schema'");
+    x.label_width = static_cast<u32>(dims[1]);
+    if (x.label_width < e.encoder->table().label_width())
+        fail("the expansion rows have bindings of " + std::to_string(x.label_width) +
+             " objects, fewer than the table's label width " + std::to_string(e.encoder->table().label_width()));
+    for (const usize k : {operand::action_parent, operand::action_index})
+        if (buffers[k].element_count() != 0 && buffers[k].element_count() != x.capacity)
+            fail(std::string("'") + operand::names[k] + "' must have one entry per expansion row");
+    // rows without entries (the encoders take a null array for a missing one)
+    if (!x.schema)
+        x.schema = const_cast<i32*>(&none);
+    if (!x.binding)
+        x.binding = const_cast<i32*>(&none);
 }
 
 Call call_of(const EncoderEntry& e, i64 args, i64 entities, i64 history, i64 targets, const ffi::RemainingArgs& ops,
@@ -663,6 +709,7 @@ Call call_of(const EncoderEntry& e, i64 args, i64 entities, i64 history, i64 tar
     };
     c.goal_constants = constants(operand::goal_constants, c.goal_pos.data != nullptr || c.goal_pos.rows != 0);
     c.subgoal_constants = constants(operand::subgoal_constants, sub.layers != 0);
+    set_actions(e, buffers, c);
     c.capacities = {c.graphs, static_cast<u64>(entities), static_cast<u64>(args), static_cast<u64>(targets),
                     static_cast<u64>(history)};
 
@@ -800,12 +847,16 @@ ffi::Error encode_cpu(CpuCall* call, i64 args, i64 entities, i64 /*handle*/, i64
         const Call c = call_of(e, args, entities, history, targets, ops, rets, false);
         ++e.cpu_calls;
         const u64 graphs = c.live ? encoding::live_graphs(*c.live, c.graphs) : c.graphs;
-        if (graphs == 0)  // the empty batch: zero offsets and sizes
+        const u32 refused =
+            c.actions.offsets && c.graphs ? encoding::refused_actions(c.actions.offsets, c.action_status) : 0;
+        if (graphs == 0 || refused)  // the empty batch: zero offsets and sizes
         {
             for (usize k = 0; k < k_arrays; ++k)
                 if (c.arrays[k])
                     std::memset(c.arrays[k], 0, c.bytes[k]);
-            *c.sizes = encoding::FlatSizes{};
+            encoding::FlatSizes sizes;
+            sizes.overflow = refused;
+            std::memcpy(c.sizes, &sizes, sizeof sizes);
             return;
         }
         encoding::EncodeInput in;
@@ -819,6 +870,7 @@ ffi::Error encode_cpu(CpuCall* call, i64 args, i64 entities, i64 /*handle*/, i64
         in.subgoals = c.subgoals;
         in.subgoal_constants = c.subgoal_constants;
         in.history = c.history;
+        in.actions = c.actions.offsets ? &c.actions : nullptr;
         const encoding::FlatBuffers out = buffers_of(c);
         encoding::FlatSizes sizes;
         {
@@ -832,8 +884,8 @@ ffi::Error encode_cpu(CpuCall* call, i64 args, i64 entities, i64 /*handle*/, i64
             {
                 // the rows' contents (a task id outside the table, a row, goal mask, subgoal layer or history step
                 // narrower than its instance, a bit its instance has no atom for, a history count outside the row's
-                // steps, a derived literal over a predicate the encoding leaves out): as on the device, the sizes of
-                // the valid rows with the input flag
+                // steps, a derived literal over a predicate the encoding leaves out, offsets that give it no slice of
+                // the expansion rows): as on the device, the sizes of the valid rows with the input flag
                 sizes = encoding::invalid_batch_sizes(*e.encoder, in, c.capacities, {}, pool, e.scratch);
             }
         }
@@ -960,6 +1012,17 @@ ffi::Error encode_cuda(cudaStream_t st, i32 ordinal, CudaCall* call, i64 args, i
         in.subgoal_constants = c.subgoal_constants;
         in.history = c.history;
         in.graphs_device = c.live;
+        if (const rl::Expansion& x = c.actions; x.offsets)
+        {
+            in.actions.offsets = x.offsets;
+            in.actions.schema = x.capacity ? x.schema : nullptr;
+            in.actions.binding = x.capacity && x.label_width ? x.binding : nullptr;
+            in.actions.parent = x.parent;
+            in.actions.index = x.index;
+            in.actions.capacity = x.capacity;
+            in.actions.label_width = x.label_width;
+            in.actions.status = reinterpret_cast<const u32*>(c.action_status);
+        }
         cuda::DeviceOutput out;
         out.arrays = buffers_of(c);
         out.capacities = shape;

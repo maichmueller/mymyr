@@ -204,7 +204,8 @@ assert loaded_suite.graphs.nbytes_by_array["domain"] == len(suite) * 4
 witness_pruning=False)` returns an `EncodedRows`: `graphs`
 (the `FlatBatch`, or the `SuiteBatch` of one batch per domain when `encoder` is a `SuiteEncoder`), the rows'
 `task_ids`, the stacked `labels` and, with `actions=True`, the `actions` that the action entities index: the
-`rl.Expansion` of host rows, the labels `mymyr.rl.torch.ActionRows` of CUDA rows (`graphs.expansions` for a suite;
+`rl.Expansion` of host rows, with their successors, or the labels `mymyr.rl.ActionRows` of CUDA rows (also
+`graphs.action_rows`, for host rows too; `graphs.expansions` for a suite;
 [Expanding and encoding in one call](encoding.md#expanding-and-encoding-in-one-call)). `capacities` bound the expansion
 as well. The rows are encoded by the encoder's own `encode`, also that of a subclass. The collate function pickles with
 its encoder, so it works with data loader worker processes. Batches loaded in chunks combine with

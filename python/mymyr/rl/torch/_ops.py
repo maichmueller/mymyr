@@ -914,7 +914,7 @@ def bounded_actions(
     encoder: int, states: Tensor, task_ids: Optional[Tensor], entities: int, successors: Optional[int] = None,
     drop_noops: bool = False, witness_pruning: bool = False,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
-    """The expansion rows that the action entities of an encoding of ``states`` [N, W] (device rows) by the
+    """The expansion rows that the action entities of an encoding of ``states`` [N, W] (CPU or CUDA rows) by the
     :func:`register`-ed ``FlatRelationEncoder`` ``encoder`` stand for, labels only: ``labels`` int32 [2, M] (parent
     and schema; [3, M] with index as the third row with ``drop_noops``), binding [M, label_width], offsets [N + 1],
     succ_hash (int64 [M]), noop (bool [M]) and the int32 status [1].

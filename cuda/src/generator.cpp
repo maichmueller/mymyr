@@ -3,6 +3,8 @@
 #include "mymyr/cuda/generator.hpp"
 #include "mymyr/cuda/waits.hpp"
 #include "axiom_reads.hpp"
+#include "expand_axioms.hpp"
+#include "table_launch.hpp"
 #include "mymyr/cuda/numeric_kernels.hpp"
 
 #include "mymyr/core/bitset.hpp"
@@ -25,8 +27,17 @@ namespace mymyr::cuda
 void* Scratch::ensure(const ContextPtr& ctx, u64 bytes, cudaStream_t s)
 {
     bytes = std::max<u64>(bytes, 64);
-    if (m_buf.size() >= bytes && m_buf.stream() == s)
-        return m_buf.data();
+    if (m_buf.size() >= bytes)
+    {
+        if (m_buf.stream() == s)
+            return m_buf.data();
+        // a capture replays fixed addresses: it keeps the buffer that a call on another stream has sized
+        if (detail::capturing(s))
+        {
+            m_buf.record_stream(s);
+            return m_buf.data();
+        }
+    }
     // a stream change keeps the size when it suffices (growing then would compound with every change)
     const u64 size = m_buf.size() >= bytes ? m_buf.size() : std::max(bytes, m_buf.size() + m_buf.size() / 2);
     DeviceBuffer nb(ctx, size, s);
@@ -409,11 +420,15 @@ void ChunkGenerator::set_stream(cudaStream_t s)
     if (s == m_s)
         return;
     DeviceGuard g(m_ctx->device());
-    // the scratch (reallocated on the new stream as it is next needed) and the missing bitmap
-    if (m_last->recorded())
-        m_last->wait_on(s);
-    else
-        stream_wait(s, m_s);
+    // the scratch (reallocated on the new stream as it is next needed) and the missing bitmap; a capturing stream
+    // cannot wait on work outside its graph
+    if (!detail::capturing(s))
+    {
+        if (m_last->recorded())
+            m_last->wait_on(s);
+        else
+            stream_wait(s, m_s);
+    }
     m_s = s;
     m_view = m_dt->acquire(m_s);
 }
@@ -1147,9 +1162,7 @@ void ChunkGenerator::derived_rows(const u64* rows, u64 stride, u32 words, u64 n,
         auto* views = static_cast<u64*>(m_goal_views.ensure(m_ctx, c * m_view_words * sizeof(u64), m_s));
         u64* der = nullptr;
         const u32 dw = views_and_axioms(p, views, m_goal_derived, &der);
-        check(cudaMemcpy2DAsync(out + b * out_words, out_words * sizeof(u64), der, dw * sizeof(u64), std::min<u64>(dw, out_words) * sizeof(u64), c,
-                                cudaMemcpyDeviceToDevice, m_s),
-              "cudaMemcpy2DAsync");
+        check(detail::launch_derived_rows(der, dw, c, out + b * out_words, out_words, m_s), "launch_derived_rows");
     }
 }
 

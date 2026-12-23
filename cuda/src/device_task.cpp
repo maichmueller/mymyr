@@ -2,6 +2,7 @@
 
 #include "mymyr/cuda/device_task.hpp"
 #include "mymyr/cuda/waits.hpp"
+#include "table_launch.hpp"
 
 #include <chrono>
 #include <stdexcept>
@@ -37,7 +38,7 @@ DeviceTask::DeviceTask(Private, ContextPtr ctx, std::shared_ptr<const rl::ArrayB
 
 const rl::dev::TaskView& DeviceTask::acquire(cudaStream_t s) const
 {
-    if (s != m_block.stream())
+    if (s != m_block.stream() && !detail::capturing(s))
         m_ready.wait_on(s);
     m_block.record_stream(s);
     return m_view;

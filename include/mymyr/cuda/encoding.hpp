@@ -211,18 +211,26 @@ struct OutputLayout
 /// [head, live rows, overflow]; a grid copies the rows, then one thread advances the tail. One stream orders all uses.
 /// The ring's columns have table-wide widths, fixed presence, and room for ring.graphs rows. Its status is zeroed
 /// before first use. The input's widths equal the columns' widths; row strides may differ or broadcast goals.
-/// Neither view carries expansion labels, horizon nodes or subgoal layers. A ring that holds history steps (with H steps
+/// Neither view carries horizon nodes. A ring that holds history steps (with H steps
 /// per row, its `history.count` the valid steps of each row) takes rows with at most H steps, as wide as its masks and
 /// action bindings, and rows without history (no steps); the steps of a row are copied first and the rest are padding
 /// (no action). A row whose count lies outside [0, its steps] is copied with count -1, which the encode reports as
-/// an invalid row as it would the row's own count.
+/// an invalid row as it would the row's own count. A ring that holds subgoal layers takes rows with at most as many
+/// layers, as wide as its masks (stride 0: shared by the rows), and at most as many constant literals; the layers past
+/// a row's own are empty.
+///
+/// A ring that holds expansion rows (`ring.actions`: offsets [ring.graphs + 1] with offsets[0] = 0, schema, binding and
+/// index of `capacity` rows for all live rows together) takes the expansion of every append: its rows go behind those
+/// of the live rows, the offsets follow the order of the live rows, and `index` is written where the expansion has none
+/// (the position among the state's rows). An append whose expansion rows do not fit, or whose expansion reports that it
+/// overflowed (status bit 0), sets status[2] without writing. The rows of an expansion that reports an invalid row, or
+/// whose offsets are not ranges of its rows, are copied with task id -1, which the encode reports as an invalid row.
 void append_rows(const DeviceEncodeInput& input, const DeviceEncodeInput& ring, u64* status, cudaStream_t stream);
 /// Advances the head by the live rows modulo capacity, empties the ring, and clears the overflow flag.
 void clear_rows(u64* status, u64 capacity, cudaStream_t stream);
 /// Empties the ring while preserving its sticky overflow flag.
 void finish_rows(u64* status, u64 capacity, cudaStream_t stream);
-/// Throws std::invalid_argument for a schema whose rows a device ring does not carry: subgoal layers and horizon
-/// graphs.
+/// Throws std::invalid_argument for a schema whose rows a device ring does not carry: horizon graphs.
 void check_stream_schema(const encoding::EncodingSchema& schema);
 
 /// Builds depth-one horizons from parent and successor rows on the stream. Output storage follows DeviceHorizonBuild;
@@ -528,15 +536,28 @@ struct RingHistory
     bool derived = false;
 };
 
+/// The subgoal layers that each row of a device ring holds (DeviceRowStream): `layers` of them (0: none; at most the
+/// schema's max_goal_level) over the fluent slots, over the derived slots too with `derived`, and up to
+/// `constant_literals` constant literals of the layers.
+struct RingSubgoals
+{
+    u32 layers = 0;
+    bool derived = false;
+    u32 constant_literals = 0;
+};
+
 /// A device ring bound to one stream. Append copies device rows and inputs; flush encodes every live row once,
 /// advances the head and empties the ring on that stream. The overflow flag is sticky until clear(), and every flush
 /// while it is set reports k_overflow_capacity (nothing of the batch is written): a batch never silently lacks the rows
-/// of an append that did not fit. The rows carry no subgoal layers (check_stream_schema).
+/// of an append that did not fit.
 /// With `constant_literals`, each row of the ring holds up to that many constant literals of its goal
 /// (DeviceEncodeInput::goal_constants), which the appended rows may give (as wide as the encoder's: at most that many).
 /// With `history.steps` (a schema with history), each row holds up to that many history steps (RingHistory), which the
 /// appended rows may give (DeviceEncodeInput::history, as append_rows takes them); a row appended without them has
-/// none.
+/// none. With `subgoals.layers`, each row holds that many subgoal layers (RingSubgoals), which appended rows may give
+/// (DeviceEncodeInput::subgoals, at most as many; the others are empty). With `action_rows`, the ring holds up to that
+/// many expansion rows of all its live rows together, and every append gives the expansion of its rows
+/// (DeviceEncodeInput::actions), with the overflow and invalid rows of append_rows.
 /// Construct outside capture and keep the ring, encoder and stream alive through the final replay. All operations
 /// on one ring are ordered on its stream; independent rings may run concurrently. The mutable stream is host-only.
 class DeviceRowStream
@@ -550,7 +571,7 @@ public:
     DeviceRowStream(ContextPtr context, std::shared_ptr<const encoding::FlatEncoder> encoder, u64 capacity,
                     cudaStream_t stream = nullptr, bool goals = false, bool derived = false, bool derived_goals = false,
                     u32 constant_literals = 0, const RingHistory& history = {},
-                    const std::vector<u64>& input_extents = {});
+                    const std::vector<u64>& input_extents = {}, const RingSubgoals& subgoals = {}, u64 action_rows = 0);
     ~DeviceRowStream();
     DeviceRowStream(const DeviceRowStream&) = delete;
     DeviceRowStream& operator=(const DeviceRowStream&) = delete;

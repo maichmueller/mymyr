@@ -89,8 +89,8 @@ ASKS = re.compile(r"\bisinstance\([^()]*\bjax\.Array\)")
 NO_WAITS = {
     "_suite.py:_Split.__init__",
     "encoding/_suite.py:_states_of",
-    "encoding/jax.py:_call_v2",
     "encoding/jax.py:_packed_words",
+    "encoding/jax.py:_target_call.call",
     "rl/__init__.py:object_offsets",
     "rl/__init__.py:task_domains.domains",
     "rl/jax/_env.py:Env.__init__",
@@ -347,11 +347,11 @@ def cpu_env(c):
     return BatchedEnv(c.table, 4, device="cpu")
 
 
-def cpu_jax_env(c):
+def cpu_jax_env(c, **options):
     c.jax(c.ids)
     import mymyr.rl.jax as rj
 
-    env = rj.Env(c.table, device="cpu")
+    env = rj.Env(c.table, device="cpu", **options)
     return env, env.reset(None, np.zeros(4, np.int32))[0]
 
 
@@ -373,6 +373,34 @@ def jax_batch(c):
     import mymyr.encoding.jax as ej
 
     return ej.encode(encoder(c), c.jax(c.host), c.jax(c.ids), capacities=dict(CAPS, graphs=4))
+
+
+def cpu_jax_rows(c):
+    """The rows as JAX halves committed to host memory, and an encoder of them."""
+    c.jax(c.ids)
+    import jax
+
+    return jax.device_put(c.host.view(np.uint32), jax.devices("cpu")[0]), encoder(c)
+
+
+def jax_encode(e, *args, **options):
+    import mymyr.encoding.jax as ej
+
+    return ej.encode(e, *args, **options)
+
+
+def recorded_jax_encoder(c):
+    """An encoder after the encodes of actions in which XLA records its command buffers, whose waits are counted."""
+    e = encoder(c)
+    for _ in range(4):
+        jax_encode(e, c.jax(c.host), c.jax(c.ids), actions=True)
+    return e
+
+
+def jax_expand(c, *args, **options):
+    import mymyr.rl.jax as rj
+
+    return rj.expand_flat(c.table, *args, **options)
 
 
 def host_jax_batch(c):
@@ -415,6 +443,9 @@ WAITING = {
     "Env.refresh": (general_env, lambda c, env: env.refresh()),
     "Env.check_errors": (general_env, lambda c, env: env.check_errors()),
     "encode without capacities": (encoder, lambda c, e: e.encode(c.rows, c.ids)),
+    "encode without capacities / JAX": (encoder, lambda c, e: jax_encode(e, c.jax(c.host), c.jax(c.ids))),
+    "encode without capacities / JAX actions": (
+        recorded_jax_encoder, lambda c, e: jax_encode(e, c.jax(c.host), c.jax(c.ids), actions=True)),
     "DeviceFlatBatch.sizes": (lambda c: encoder(c).encode(c.rows, c.ids, capacities=BATCH_CAPS), lambda c, b: b.sizes),
     "DeviceFlatBatch.as_dict": (lambda c: encoder(c).encode(c.rows, c.ids), lambda c, b: b.as_dict("numpy")),
     "DeviceHGraphView": (lambda c: encoder(c, layout="relation").encode(c.rows, c.ids, capacities=BATCH_CAPS),
@@ -444,6 +475,10 @@ WAITING = {
     "a host operation / JAX ids": (lambda c: c.jax(c.ids), lambda c, ids: rl.goal_masks(c.table, ids, "torch")),
     "a host operation / JAX ids for a host batch": (
         host_jax_batch, lambda c, b: encoding.action_of_target(b[0], default_jax(c.ids))),
+    "a host operation / JAX ids for an encoding in host memory": (
+        cpu_jax_rows, lambda c, r: jax_encode(r[1], r[0], default_jax(c.ids), capacities=BATCH_CAPS)),
+    "a host operation / JAX ids for an expansion in host memory": (
+        cpu_jax_rows, lambda c, r: jax_expand(c, r[0], default_jax(c.ids), capacity=99)),
     # the arrays of torch and JAX that mymyr reads for a call
     "rl.decode": (None, lambda c, _: rl.decode(c.table, c.rows, c.ids)),
     "rl.decode / ids": (None, lambda c, _: rl.decode(c.table, c.host, c.ids)),
@@ -468,6 +503,12 @@ WAITING = {
     "Env.step / JAX actions for the CPU": (cpu_jax_env, lambda c, e: e[0].step(0, e[1], default_jax(c.ids))),
     "Env.random_actions / a JAX key for the CPU": (
         cpu_jax_env, lambda c, e: e[0].random_actions(__import__("jax").random.key(0), e[1])),
+    "Env.expand / JAX ids for the CPU": (cpu_jax_env, lambda c, e: e[0].expand(e[1].states, 8, default_jax(c.ids))),
+    "Env.expand_flat / JAX ids for the CPU": (
+        cpu_jax_env, lambda c, e: e[0].expand_flat(e[1].states, 99, default_jax(c.ids))),
+    "Env.encode / JAX ids for the CPU": (
+        lambda c: cpu_jax_env(c, observation=encoder(c), obs_capacities=CAPS, obs_actions=True),
+        lambda c, e: e[0].encode(e[1].states, default_jax(c.ids))),
     # the host values that a call on a device takes
     "BatchedEnv.reset / task_ids": (env_of, lambda c, env: env.reset(task_ids=[0] * 4)),
     "BatchedEnv.reset / mask": (env_of, lambda c, env: env.reset(c.rows.cpu()[:, 0] == 0)),
@@ -508,6 +549,30 @@ def test_a_waiting_call_is_refused_by_name_and_can_be_repeated(case, name):
     call(case, objects)
     # (Context.usage waits only for releases that are under way, but is refused at every call)
     assert cuda.sync_count() > before or name == "Context.usage"
+
+
+@pytest.mark.parametrize("jit", [False, True])
+def test_a_jax_expansion_that_waits_is_refused(case, jit):
+    """The error is one of JAX, which runs the call, with the message of the refusal."""
+    rows, ids = case.jax(case.suite_rows), case.jax(case.suite_ids)
+    import jax
+    import mymyr.rl.jax as rj
+    from mymyr import cuda
+
+    def expand(rows, ids):
+        return rj.expand_flat(case.suite, rows, ids, capacity=200)
+
+    assert "several domains" in rj.expand_unsupported(case.suite, 2)
+    run = jax.jit(expand) if jit else expand
+    expected = jax.device_get(run(rows, ids))
+    before = cuda.sync_count()
+    with pytest.raises(Exception, match="mymyr: expand_flat waits for the device"), cuda.sync_debug_mode("error"):
+        jax.block_until_ready(run(rows, ids))
+    assert cuda.sync_count() == before
+    again = run(rows, ids)
+    assert cuda.sync_count() > before
+    for x, y in zip(jax.tree_util.tree_leaves(expected), jax.tree_util.tree_leaves(again), strict=True):
+        np.testing.assert_array_equal(x, y)
 
 
 def test_the_host_values_of_a_call_change_nothing_when_they_are_refused(case):
@@ -939,6 +1004,45 @@ def test_eager_jax_capacity_calls_do_not_wait(case, custom):
     cpu = jax.devices("cpu")[0]
     on_cpu = ej.encode(e, jax.device_put(words, cpu), jax.device_put(ids, cpu), capacities=capacities)
     for x, y, z in zip(*(jax.tree_util.tree_leaves(b) for b in (batch, jitted, on_cpu)), strict=True):
+        np.testing.assert_array_equal(np.asarray(x), np.asarray(y))
+        np.testing.assert_array_equal(np.asarray(x), np.asarray(z))
+
+
+def test_eager_jax_expansions_with_a_capacity_do_not_wait(case):
+    """Nor do the encodings of their actions. The first runs, in which the table is uploaded and XLA records its command
+    buffers, are counted and not refused. The arrays of a call in host memory do not go through JAX's default device,
+    the GPU."""
+    words, ids = case.jax(case.host), case.jax(case.ids)
+    import jax
+    import mymyr.encoding.jax as ej
+    import mymyr.rl.jax as rj
+    from mymyr import cuda
+
+    table = rl.TaskTable([case.task])
+    e = encoding.FlatRelationEncoder(table, target_sources=("action",))
+    capacities = dict(BATCH_CAPS, targets=1 << 10)
+
+    def run(w, i):
+        return (rj.expand_flat(table, w, i, capacity=99, derived=True, hashes=True),
+                rj.expand(table, w, 8, i, capacity=99, drop_noops=True),
+                ej.encode(e, w, i, actions=True, drop_noops=True, capacities=capacities),
+                ej.encode(e, w, i, actions=rj.expand_flat(table, w, i, capacity=99), capacities=capacities))
+
+    before = cuda.sync_count()
+    with cuda.sync_debug_mode("error"):
+        assert rj.expand_unsupported(table, 4) == ""
+        for _ in range(3):
+            run(words, ids)
+    assert cuda.sync_count() > before
+    with no_host_waits():
+        on_device = run(words, ids)
+    on_host = [jax.device_put(a, jax.devices("cpu")[0]) for a in (words, ids)]
+    zeros = np.zeros(4, np.int32)
+    with no_host_waits(), jax.transfer_guard_device_to_host("disallow_explicit"):
+        in_host_memory, of_numpy_ids = run(*on_host), run(on_host[0], zeros)
+    for x, y, z in zip(*map(jax.tree_util.tree_leaves, (on_device, in_host_memory, of_numpy_ids)), strict=True):
+        assert {d.platform for d in x.devices()} == {"gpu"}
+        assert {d.platform for a in (y, z) for d in a.devices()} == {"cpu"}
         np.testing.assert_array_equal(np.asarray(x), np.asarray(y))
         np.testing.assert_array_equal(np.asarray(x), np.asarray(z))
 

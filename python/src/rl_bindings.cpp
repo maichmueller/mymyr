@@ -1470,10 +1470,13 @@ private:
 };
 }  // namespace
 
+bool is_host_expansion(nb::handle obj) { return nb::isinstance<PyExpansion>(obj); }
+
 ExpansionBuffers expansion_buffers(nb::handle obj)
 {
-    if (!nb::isinstance<PyExpansion>(obj))
-        throw nb::type_error(("mymyr: expected a mymyr.rl.Expansion over host states, not " +
+    if (!is_host_expansion(obj))
+        throw nb::type_error(("mymyr: expected a mymyr.rl.Expansion over host states or its rows (a "
+                              "mymyr.rl.ActionRows or (schema, binding, offsets)), not " +
                               nb::cast<std::string>(nb::type_name(obj.type())))
                                  .c_str());
     const PyExpansion& e = nb::cast<const PyExpansion&>(obj);

@@ -1,6 +1,7 @@
 // The framework call of a flat schema (mymyr/encoding/call.hpp): the call signature of the worked definition in both
 // word forms, its refusals, and the host call against the capacity form of the CPU encoder, byte for byte: every
-// result in both word forms and ring layouts, a live prefix, an invalid row, and shapes that do not match.
+// result in both word forms and ring layouts, a live prefix, an invalid row, the rows of an expansion and its status
+// word, and shapes that do not match.
 
 #include "relations_support.hpp"
 #include "support.hpp"
@@ -17,6 +18,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 using namespace mymyr;
@@ -346,6 +348,232 @@ TEST(EncodingCall, AnInvalidRowWritesTheSizesOfTheValidRowsAndZeroArrays)
         for (const std::byte b : got[i])
             ASSERT_EQ(b, std::byte{0}) << call.signature().results[i].name;
     }
+}
+
+namespace
+{
+/// Rows with applicable actions: three states of a walk.
+WorkedRows walked_rows(const rl::TaskTable& table)
+{
+    WorkedRows w;
+    w.rows = test::random_walk(table, 0, 3, 5);
+    return w;
+}
+
+std::shared_ptr<const rl::TaskTable> blocks()
+{
+    return rl::TaskTable::single(test::pddl_task("blocks", "smedium"));
+}
+
+/// The expansion of three rows, padded past its rows with labels that no graph may read, and its status word.
+struct WorkedActions
+{
+    rl::Expansion x;
+    std::vector<i32> parent, schema, binding, offsets, index;
+    i32 status = 0;
+    u64 rows = 0;
+};
+
+void expand_rows(const rl::TaskTable& table, const WorkedRows& w, WorkedActions& a)
+{
+    a.rows = 64;
+    a.parent.assign(a.rows, -5);
+    a.schema.assign(a.rows, -5);
+    a.binding.assign(a.rows * table.label_width(), -5);
+    a.index.assign(a.rows, -5);
+    a.offsets.assign(w.rows.size() + 1, 0);
+    a.x.capacity = a.rows;
+    a.x.words = w.rows.words;
+    a.x.label_width = table.label_width();
+    a.x.parent = a.parent.data();
+    a.x.schema = a.schema.data();
+    a.x.binding = a.binding.data();
+    a.x.offsets = a.offsets.data();
+    a.x.index = a.index.data();
+    rl::ExpandOptions options;
+    options.drop_noops = true;
+    rl::expand(table, w.rows.view(), w.rows.task_ids.data(), a.x, options);
+    ASSERT_FALSE(a.x.overflow());
+    ASSERT_GT(a.x.total, 0u);
+}
+
+/// The operands of a call of the rows with their actions, in the order of `s`.
+Operands action_operands(const CallSignature& s, const WorkedRows& w, const WorkedActions& a, const i64* live)
+{
+    Operands o;
+    const u64 G = w.rows.size(), halves = s.form.words == WordForm::Halves ? 2 : 1;
+    for (const SignatureArray& array : s.operands)
+    {
+        const std::string& n = array.name;
+        const auto put = [&](const void* p, std::vector<u64> e)
+        {
+            o.data.push_back(p);
+            o.extents.push_back(std::move(e));
+        };
+        if (n == "states")
+            put(w.rows.data.data(), {G, halves * w.rows.words});
+        else if (n == "task_ids")
+            put(w.rows.task_ids.data(), {G});
+        else if (n == "action_offsets")
+            put(a.offsets.data(), {G + 1});
+        else if (n == "action_schema")
+            put(a.schema.data(), {a.rows});
+        else if (n == "action_binding")
+            put(a.binding.data(), {a.rows, a.x.label_width});
+        else if (n == "action_parent")
+            put(a.parent.data(), {a.rows});
+        else if (n == "action_index")
+            put(a.index.data(), {a.rows});
+        else if (n == "action_status")
+            put(&a.status, {1});
+        else if (n == "live")
+            put(live, {halves});
+        else
+            ADD_FAILURE() << "no operand " << n;
+    }
+    return o;
+}
+
+std::vector<u8> present_actions(const EncodingSchema& schema)
+{
+    std::vector<u8> present;
+    for (const SignatureArray& a : logical_signature(schema).operands)
+        present.push_back(a.name == "states" || a.name == "task_ids" || a.name.starts_with("action_"));
+    return present;
+}
+
+CallShape action_shape(const Operands& o)
+{
+    CallShape shape;
+    shape.extents = o.extents;
+    shape.capacities = BatchShape{0, 200, 800, 100, 0, 0};
+    return shape;
+}
+
+u64 size_word(const HostCall& call, const std::vector<std::vector<std::byte>>& got, usize k)
+{
+    return reinterpret_cast<const u64*>(result(call, got, "sizes").data())[k];
+}
+
+void expect_zero_arrays(const HostCall& call, const std::vector<std::vector<std::byte>>& got)
+{
+    for (usize i = 0; i < got.size(); ++i)
+    {
+        const std::string& name = call.signature().results[i].name;
+        if (name != "sizes")
+        {
+            EXPECT_TRUE(std::ranges::all_of(got[i], [](std::byte b) { return b == std::byte{0}; })) << name;
+        }
+    }
+}
+}  // namespace
+
+TEST(EncodingCall, TheRowsOfAnExpansionAreTheActionsOfTheCapacityForm)
+{
+    const auto table = blocks();
+    FlatOptions options = test::encoder_options();
+    options.targets = {TargetSource::Action};
+    const auto encoder = FlatEncoder::create(table, options);
+    const WorkedRows w = walked_rows(*table);
+    WorkedActions a;
+    ASSERT_NO_FATAL_FAILURE(expand_rows(*table, w, a));
+    for (const WordForm form : {WordForm::Words, WordForm::Halves})
+    {
+        const CallSignature s =
+            call_signature(encoder->schema(), present_actions(encoder->schema()), {form, form, true, false});
+        i64 live = 0;
+        const Operands o = action_operands(s, w, a, &live);
+        const HostCall call(encoder, s, action_shape(o));
+        for (const u64 n : {u64{3}, u64{2}, u64{0}})
+        {
+            SCOPED_TRACE(testing::Message() << "live " << n << " halves " << (form == WordForm::Halves));
+            live = static_cast<i64>(n);
+            const auto got = encode(call, o);
+            EncodeInput in;
+            in.states = w.rows.view();
+            in.states.rows = n;
+            in.task_ids = w.rows.task_ids.data();
+            in.actions = &a.x;
+            ThreadPool pool(2);
+            EncodeScratch scratch;
+            FlatSizes sizes;
+            const auto want = encoder->encode_capacity(in, BatchShape{n, 200, 800, 100, 0, 0}, pool, scratch, sizes);
+            EXPECT_EQ(size_word(call, got, 0), sizes.entities);
+            EXPECT_EQ(size_word(call, got, 3), sizes.targets);
+            EXPECT_EQ(size_word(call, got, 5), 0u);
+            EXPECT_EQ(sizes.targets, static_cast<u64>(a.offsets[n]));
+            for (usize i = 0; i < got.size(); ++i)
+            {
+                const std::string& name = call.signature().results[i].name;
+                if (name == "sizes")
+                    continue;
+                const rl::ArrayInfo* info = want->find(name);
+                ASSERT_NE(info, nullptr) << name;
+                const u64 bytes = info->elements() * rl::dtype_bytes(info->dtype);
+                ASSERT_LE(bytes, got[i].size()) << name;
+                if (bytes)
+                {
+                    EXPECT_EQ(std::memcmp(got[i].data(), want->data(*info), bytes), 0) << name;
+                }
+                for (u64 k = bytes; k < got[i].size(); ++k)
+                    ASSERT_EQ(got[i][k], std::byte{0}) << name << " at " << k;
+            }
+        }
+    }
+}
+
+TEST(EncodingCall, ExpansionRowsThatAreNotCompleteOrNotOfTheirStateAreFlagged)
+{
+    const auto table = blocks();
+    const auto encoder = FlatEncoder::create(table, test::encoder_options());
+    const WorkedRows w = walked_rows(*table);
+    WorkedActions a;
+    ASSERT_NO_FATAL_FAILURE(expand_rows(*table, w, a));
+    const CallSignature s = call_signature(encoder->schema(), present_actions(encoder->schema()), {});
+    const Operands o = action_operands(s, w, a, nullptr);
+    const HostCall call(encoder, s, action_shape(o));
+    const auto valid = encode(call, o);
+    EXPECT_EQ(size_word(call, valid, 5), 0u);
+    // the status word of the expansion: nothing is encoded, and the batch says why
+    for (const auto& [status, flags] : {std::pair<i32, u32>{1, k_overflow_capacity}, {2, k_overflow_input},
+                                        {3, k_overflow_capacity | k_overflow_input}, {4, k_overflow_input}})
+    {
+        SCOPED_TRACE(testing::Message() << "status " << status);
+        a.status = status;
+        EXPECT_EQ(refused_actions(a.offsets.data(), &a.status), flags);
+        const auto got = encode(call, o);
+        for (const usize k : {0, 1, 2, 3, 4})
+            EXPECT_EQ(size_word(call, got, k), 0u);
+        EXPECT_EQ(size_word(call, got, 5), flags);
+        expect_zero_arrays(call, got);
+    }
+    a.status = 0;
+    EXPECT_EQ(refused_actions(a.offsets.data(), nullptr), 0u);
+
+    // the rows of graph 1 name another state, or its slice is past the rows: an empty graph in the sizes
+    a.status = 0;
+    ASSERT_GT(a.offsets[2], a.offsets[1]);
+    i32& parent = a.parent[static_cast<usize>(a.offsets[1])];
+    parent = 0;
+    auto got = encode(call, o);
+    EXPECT_EQ(size_word(call, got, 5), k_overflow_input);
+    EXPECT_GT(size_word(call, got, 0), 0u);
+    EXPECT_LT(size_word(call, got, 0), size_word(call, valid, 0));
+    expect_zero_arrays(call, got);
+    parent = 1;
+    const i32 end = std::exchange(a.offsets[3], static_cast<i32>(a.rows) + 1);
+    got = encode(call, o);
+    EXPECT_EQ(size_word(call, got, 5), k_overflow_input);
+    expect_zero_arrays(call, got);
+    a.offsets[3] = end;
+    const auto again = encode(call, o);
+    EXPECT_EQ(again, valid);
+
+    CallShape narrow = action_shape(o);
+    for (usize i = 0; i < s.operands.size(); ++i)
+        if (s.operands[i].name == "action_binding")
+            narrow.extents[i][1] -= 1;
+    expect_refused([&] { HostCall refused(encoder, s, narrow); }, "fewer than the table's label width");
 }
 
 TEST(EncodingCall, AShapeThatDoesNotMatchTheVariantIsRefused)

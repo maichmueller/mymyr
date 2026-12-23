@@ -96,7 +96,8 @@ struct DeviceOutput
 /// every label array, including unused capacity tails. `status` (optional) is the expansion's device uint32 status word
 /// (DeviceExpander::expand_async): bit 0 reports expansion capacity overflow, bit 1 reports invalid input. `index`
 /// (optional) is each row's position in its parent's full canonical successor order (a no-op-dropping expansion's
-/// rows), the `entity_ref` of its action entity.
+/// rows), the `entity_ref` of its action entity. Of a circular row view the offsets are in the order of the live rows,
+/// from the ring's head on, and start at 0 like any.
 struct DeviceActionInput
 {
     const i32* offsets = nullptr;  // [graphs + 1]
@@ -208,8 +209,7 @@ struct DeviceEncodeInput
     /// none). A circular row view starts at *row_start modulo row_capacity.
     /// Counts and starts are read on the encoder's stream; derived inputs and goal masks use the same row order.
     /// An encode with any of them (or with DeviceOutput::graphs) is sized for `graphs` rows but costs what the live rows
-    /// cost; it takes no launch order. Circular views carry no subgoal layers; linear live views support them. Both
-    /// carry history steps.
+    /// cost; it takes no launch order. Both views carry subgoal layers, history steps and expansion rows.
     const i64* graphs_device = nullptr;
     const u64* row_start = nullptr;
     u64 row_capacity = 0;

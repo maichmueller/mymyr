@@ -16,7 +16,7 @@ from mymyr.encoding._literals import _Masks
 if TYPE_CHECKING:
     from mymyr._typing import SupportsDLPack
     from mymyr.encoding import FlatBatch
-    from mymyr.rl import Expansion, ThreadPool
+    from mymyr.rl import ActionRows, Expansion, ThreadPool
 
 __all__ = ["SuiteBatch", "SuiteEncoder"]
 
@@ -184,7 +184,7 @@ class SuiteEncoder:
         *,
         derived: SupportsDLPack | None = None,
         goals: Any = None,
-        actions: bool | Mapping[int, Expansion] = False,
+        actions: bool | Mapping[int, Expansion | ActionRows] = False,
         subgoals: Any = None,
         history: Any = None,
         inputs: Mapping[Any, Any] | None = None,
@@ -205,7 +205,8 @@ class SuiteEncoder:
         the rows (the state words, an object rows' count and objects, a sequence's count, ring head and fields), and
         each domain's encoder reads its rows' share. ``actions=True`` expands every domain's rows (``rl.expand`` over the domain's table) and encodes
         their actions; a mapping from a domain to an ``rl.Expansion`` of that domain's rows (in the order of the call,
-        over the domain's table with the domain's instance numbers) is used instead where it names a domain.
+        over the domain's table with the domain's instance numbers) or to its labels (``rl.ActionRows``) is used instead
+        where it names a domain.
         ``drop_noops=True`` (with ``actions=True``) expands with ``rl.expand(..., drop_noops=True)``: the actions whose
         successor equals the state are left out unless every successor of the state is one, and the action entities
         keep their canonical successor index as ``entity_ref``. ``witness_pruning=True`` (with ``actions=True``) expands
@@ -262,7 +263,7 @@ class SuiteEncoder:
         index = np.zeros(rows, np.int32)
         batches: dict[int, FlatBatch] = {}
         row_ids: dict[int, np.ndarray] = {}
-        expansions: dict[int, Expansion] = {}
+        expansions: dict[int, Expansion | ActionRows] = {}
         given = actions if isinstance(actions, Mapping) else {}
         if isinstance(actions, Mapping):
             unknown = sorted(set(actions) - set(range(suite.num_domains)))

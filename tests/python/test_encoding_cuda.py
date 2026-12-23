@@ -1596,11 +1596,11 @@ def test_device_row_stream_flush_zeroes_the_per_graph_tails_and_leaves_the_varia
                 assert bool((batch._arrays[name][start:] == 0x5a).all()), (count, name)
 
 
-def test_device_row_stream_refuses_subgoal_layers_and_takes_history(cases):
+def test_device_row_stream_takes_schemas_with_subgoal_levels_and_history(cases):
     gpu()
     encoder = encoding.FlatRelationEncoder(cases["gripper"].source, max_goal_level=1)
-    with pytest.raises(ValueError, match="^mymyr: encoding: a device stream carries no subgoal layers$"):
-        encoder.device_stream(8)
+    assert encoder.device_stream(8).subgoal_layers == 0
+    assert encoder.device_stream(8, subgoals=True).subgoal_layers == 1
     encoder = encoding.FlatRelationEncoder(cases["gripper"].source, history=True)
     assert encoder.device_stream(8).capacity == 8
     assert encoder.device_stream(8, history=3).capacity == 8
@@ -1904,7 +1904,7 @@ def test_constant_literals_narrower_than_the_widest_predicate_are_refused_before
             caps["graphs"], caps["entities"], caps["args"], caps["targets"], 0,
             goal_constants=to_device(narrow_goals.constants, dev))
     rt.unregister(handle)
-    # a ring holds rows without subgoal layers
+    # a ring whose constant literals are wider
     flat = encoding.FlatRelationEncoder(task, goal_derivations=ALL_GOALS, target_sources=("goal",))
     ring = flat.device_stream(len(rows), goals=True, constant_literals=goals.constants.shape[1])
     with pytest.raises(ValueError, match="constant goal literals of the appended rows"):

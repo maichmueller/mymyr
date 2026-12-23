@@ -933,20 +933,19 @@ def test_a_suite_encoder_is_refused_before_tracing_on_every_platform(cases):
 
 
 def test_what_a_jitted_call_refuses_the_encoders_take_as_jax_arrays(cases):
-    """The refusals of action rows, horizons, the Simple graph, shared statics and numeric tables name encoder.encode,
-    which takes JAX arrays outside jax.jit."""
+    """The refusals of horizons, the Simple graph, shared statics and numeric tables name encoder.encode, which takes
+    JAX arrays outside jax.jit; so do the encoders whose actions the call takes."""
     case = cases["gripper"]
     task, rows = case.source, jnp.asarray(halves(case.rows))
     encoder = encoding.FlatRelationEncoder(task)
     expansion = rl.expand(task, rows)
     view = encoding.horizon(task, rows)
     horizons = encoding.FlatHorizonEncoder(task, horizon_mode="full")
-    with pytest.raises(ValueError, match="does not encode action rows: .*outside jax.jit, encoder.encode takes them"):
-        ej.encode(encoder, rows, actions=expansion)
     with pytest.raises(ValueError, match="does not encode horizons or transitions: .*outside jax.jit, encoder.encode"):
         ej.register(horizons)
     n = len(case.rows)
-    assert encoder.encode(rows, actions=expansion).num_graphs == horizons.encode(view).num_graphs == n
+    assert horizons.encode(view).num_graphs == n
+    same_batch(encoder.encode(rows, actions=expansion), ej.encode(encoder, rows, actions=expansion))
     assert encoding.SimpleEncoder(task).encode(rows).num_graphs == n
     assert encoding.FlatRelationEncoder(task, statics="shared").encode(rows).num_graphs == n
     numeric = mymyr.Task.from_text(str(ROOT / "tests/data/numeric_tasks/cs-counters.txt"))
@@ -1399,9 +1398,9 @@ def test_an_eager_call_runs_where_its_rows_are_whatever_the_default_device(platf
             same_batch(exact, batch)
             caps = exact_capacities(exact, 2)
             same_batch(encoder.encode(words, capacities=caps), ej.encode(encoder, rows, capacities=caps))
-            if platform == "cpu":  # an eager vmap takes the branch of the default device: the CPU ignores its scratch
-                mapped = jax.vmap(lambda r: ej.encode(encoder, r, capacities=caps).relation_args)(rows[None])
-                assert np.array_equal(mapped[0], encoder.encode(words, capacities=caps).relation_args)
+            mapped = jax.vmap(lambda r: ej.encode(encoder, r, capacities=caps).relation_args)(rows[None])
+            assert mapped.devices() == {device(platform)}
+            assert np.array_equal(mapped[0], encoder.encode(words, capacities=caps).relation_args)
 
 
 @pytest.mark.parametrize("platform", PLATFORMS)

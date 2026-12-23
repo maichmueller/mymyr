@@ -79,6 +79,12 @@ def action_ids(c):
     return encoding.action_entities_of(c.batch, torch.zeros(N, dtype=torch.int64))
 
 
+def labels(c, f, name):
+    """The labels of the rows' actions, with the array ``name`` through ``f``."""
+    rows = c.encoder.encode(c.rows, actions=True).action_rows
+    return rows._replace(**{name: f(getattr(rows, name))})
+
+
 def rng():
     return pytest.importorskip("mymyr.rl.torch.rng")
 
@@ -112,8 +118,15 @@ CALLS = {
     "encode inputs": lambda c, f: c.custom.encode(c.rows, inputs={"previous": f(c.rows)}),
     "encode with actions": lambda c, f: c.encoder.encode(f(c.rows), actions=True),
     "encode with actions task_ids": lambda c, f: c.encoder.encode(c.states, f(c.ids), actions=True),
+    "encode actions.offsets": lambda c, f: c.encoder.encode(c.rows, actions=labels(c, f, "offsets")),
+    "encode actions.schema": lambda c, f: c.encoder.encode(c.rows, actions=labels(c, f, "schema")),
+    "encode actions.binding": lambda c, f: c.encoder.encode(c.rows, actions=labels(c, f, "binding")),
+    "encode actions.parent": lambda c, f: c.encoder.encode(c.rows, actions=labels(c, f, "parent")),
+    "encode actions.status": lambda c, f: c.encoder.encode(c.rows, actions=labels(c, f, "status")),
+    "encode label arrays": lambda c, f: c.encoder.encode(c.rows, actions=labels(c, f, "schema")[1:4]),
     "suite": lambda c, f: c.suite.encode(f(c.rows), c.ids),
     "suite task_ids": lambda c, f: c.suite.encode(c.rows, f(c.ids)),
+    "suite actions": lambda c, f: c.suite.encode(c.rows, c.ids, actions={0: labels(c, f, "schema")}),
     "suite goals": lambda c, f: c.suite.encode(c.rows, c.ids, goals=(c.rows, f(c.rows))),
     "suite goal constants": lambda c, f: c.suite.encode(c.rows, c.ids, goals=row_goals(c.rows, f(c.literals))),
     "suite unsatisfiable": lambda c, f: c.suite.encode(
@@ -182,6 +195,8 @@ JAX_CALLS = {
     "goals": lambda ej, c, f: ej.encode(c.encoder, c.rows, goals=(c.rows, f(c.rows))),
     "goal constants": lambda ej, c, f: ej.encode(c.encoder, c.rows, goals=row_goals(c.rows, f(c.literals))),
     "inputs": lambda ej, c, f: ej.encode(c.custom, c.rows, inputs={"previous": f(c.rows)}),
+    "actions.offsets": lambda ej, c, f: ej.encode(c.encoder, c.rows, actions=labels(c, f, "offsets")),
+    "actions.binding": lambda ej, c, f: ej.encode(c.encoder, c.rows, actions=labels(c, f, "binding")),
 }
 
 
@@ -209,6 +224,25 @@ def test_the_host_arrays_of_jax_calls_need_memory(case, make):
                  lambda: rl.goal_masks(case.table, make(case.ids), framework="jax")):
         with pytest.raises(TypeError, match=MESSAGE):
             call()
+
+
+@pytest.mark.parametrize("make", [whole, sliced, functional], ids=lambda f: f.__name__)
+def test_the_host_arrays_of_jax_expansions_need_memory(case, make):
+    pytest.importorskip("jax")
+    if not mymyr._core._rl_jax.has_ffi():
+        pytest.skip("mymyr was built without the XLA FFI headers")
+    from mymyr.rl import jax as rl_jax
+
+    env = rl_jax.Env(case.table, device="cpu")
+    calls = (lambda f: rl_jax.expand_flat(case.table, f(case.rows).view(torch.uint32), case.ids, capacity=400),
+             lambda f: rl_jax.expand_flat(case.table, case.rows.view(torch.uint32), f(case.ids), capacity=400),
+             lambda f: rl_jax.expand(case.table, case.rows.view(torch.uint32), 32, f(case.ids), capacity=400),
+             lambda f: env.expand(case.rows.view(torch.uint32).numpy(), 32, f(case.ids)),
+             lambda f: env.expand_flat(case.rows.view(torch.uint32).numpy(), 400, f(case.ids)))
+    for call in calls:
+        assert int(call(lambda x: x).status[0]) == 0
+        with pytest.raises(TypeError, match=MESSAGE):
+            call(make)
 
 
 @pytest.mark.parametrize("call", CALLS)
@@ -301,6 +335,8 @@ CUDA_CALLS = {
         rows, goals=row_goals(rows, f(c.literals.to(rows.device)))),
     "encode actions.status": lambda c, f, rows, ids: c.encoder.encode(
         rows, actions=expansion(c, rows, f(torch.zeros(1, dtype=torch.int64, device=rows.device)))),
+    "encode actions.schema": lambda c, f, rows, ids: c.encoder.encode(
+        rows, actions=rl.ActionRows(*(None if a is None else a.to(rows.device) for a in labels(c, f, "schema")))),
     "encode transitions": lambda c, f, rows, ids: encoding.FlatTransitionEncoder(c.task).encode(f(rows)),
     "suite": lambda c, f, rows, ids: c.suite.encode(f(rows), ids),
     "suite task_ids": lambda c, f, rows, ids: c.suite.encode(rows, f(ids)),

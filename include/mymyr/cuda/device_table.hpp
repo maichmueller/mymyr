@@ -58,7 +58,8 @@ public:
     [[nodiscard]] const rl::dev::TaskView* device_views() const noexcept;
     [[nodiscard]] const rl::ArrayBundle& bundle(u32 i) const { return *m_bundles.at(i); }
     [[nodiscard]] u64 bytes() const noexcept { return m_block.size(); }
-    /// Makes `s` wait for the latest upload and records it as a user of the block. Thread-safe.
+    /// Makes `s` wait for the latest upload (not while it captures a graph: the upload must be done before the graph
+    /// runs) and records it as a user of the block. Thread-safe.
     void acquire(cudaStream_t s) const;
     [[nodiscard]] u32 uploads() const noexcept { return m_uploads; }
 

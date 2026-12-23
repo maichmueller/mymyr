@@ -338,8 +338,8 @@ def test_the_device_stream_refuses_what_its_columns_cannot_hold(cases):
     actions_alone = encoder.device_stream(case.n, history=8, history_literals=False)
     with pytest.raises(ValueError, match="holds no literal masks for its history steps"):
         actions_alone.append(rows, history=history)
-    with pytest.raises(ValueError, match="a device stream carries no subgoal layers"):
-        encoding.FlatRelationEncoder(case.source, max_goal_level=1, history=True).device_stream(4)
+    levels = encoding.FlatRelationEncoder(case.source, max_goal_level=1, history=True)
+    assert levels.device_stream(4, history=2, subgoals=True).subgoal_layers == 1
 
 
 def push_actions(history, schema, binding, restart):

@@ -8,7 +8,7 @@ import pytest
 
 import mymyr
 from mymyr import encoding, rl
-from conftest import cuda_graph, no_host_waits, text_task, walk
+from conftest import cuda_graph, no_host_waits, split_task, text_task, walk
 from test_rl_table import sets  # noqa: F401
 
 torch = pytest.importorskip("torch")
@@ -74,17 +74,6 @@ def test_expansion_action_entities_targets_and_capacity_match_host(layout, index
     np.testing.assert_array_equal(actual.entity_ref[chosen].cpu().numpy(),
                                   encoding.action_indices(expected, encoding.action_entities(expected)))
     same(expected, encoder.encode(words, actions=actions, capacities=caps(expected)))
-
-
-def split_task():
-    if not hasattr(mymyr, "Domain"):
-        pytest.skip("built without the PDDL front end")
-    domain = mymyr.Domain.from_string("""(define (domain split) (:requirements :strips :typing :disjunctive-preconditions)
-      (:types item) (:predicates (p ?x - item) (q ?x - item) (done ?x - item) (flag))
-      (:action go :parameters (?x - item) :precondition (or (p ?x) (q ?x)) :effect (done ?x))
-      (:action toggle :parameters () :precondition (and) :effect (flag)))""")
-    return mymyr.Task(domain.instantiate_string("""(define (problem p) (:domain split) (:objects a b c - item)
-      (:init (p a) (q a) (p b) (q c)) (:goal (done a)))"""))
 
 
 @pytest.mark.parametrize("layout", ["graph", "relation"])
@@ -231,13 +220,11 @@ def test_environment_transition_encoding_equals_host():
     same(expected, env.encode_transitions(encoder))
 
 
-def test_jax_ffi_refuses_action_rows_and_horizons_with_the_operand_reason():
+def test_jax_ffi_refuses_horizons_with_the_operand_reason():
     pytest.importorskip("jax")
     from mymyr.encoding import jax as ej
     task = text_task("gripper__prob05")
     rows = np.asarray(task.encode([task.initial_state]))
-    with pytest.raises(ValueError, match="operands carry no expansion labels or offsets"):
-        ej.encode(encoding.FlatRelationEncoder(task), rows, actions=object())
     with pytest.raises(ValueError, match="operands carry no node offsets or edges"):
         ej.encode(encoding.FlatTransitionEncoder(task), rows)
 

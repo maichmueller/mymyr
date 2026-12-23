@@ -32,7 +32,9 @@
 Numeric tasks use the general device environment path.
 """
 
-from ._env import Env, EnvState, FlatExpansion, Observation, PaddedExpansion, SuiteObservation, as_words, key_seed
+from .._actions import ActionRows
+from ._env import Env, EnvState, Observation, SuiteObservation, as_words, key_seed
+from ._expand import FlatExpansion, PaddedExpansion, expand, expand_flat, expand_unsupported
 from ._ffi import register, registered
 from ._inputs import InputState, RingState
 from ._flashbax import transition_example, transition_item, transition_spec
@@ -41,6 +43,7 @@ from ._ops import HerBatch, her_relabel, novelty_update, prefix_masks, schema_ma
 from . import rng
 
 __all__ = [
+    "ActionRows",
     "Env",
     "EnvState",
     "FlatExpansion",
@@ -51,6 +54,9 @@ __all__ = [
     "RingState",
     "SuiteObservation",
     "as_words",
+    "expand",
+    "expand_flat",
+    "expand_unsupported",
     "goal_count_value",
     "her_relabel",
     "key_seed",

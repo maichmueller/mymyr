@@ -26,6 +26,7 @@
 #include <nanobind/stl/vector.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <charconv>
 #include <cstring>
@@ -86,6 +87,9 @@ struct EncodingHorizonModeRequired
 {
 };
 struct EncodingBatch
+{
+};
+struct EncodingActionRows
 {
 };
 struct EncodingArrays
@@ -243,6 +247,11 @@ template<>
 struct type_caster<mymyr::python::ann::EncodingBatch>
 {
     static constexpr auto Name = const_name("FlatBatch | mymyr._typing.DeviceFlatBatch");
+};
+template<>
+struct type_caster<mymyr::python::ann::EncodingActionRows>
+{
+    static constexpr auto Name = const_name("mymyr._typing.ActionRows");
 };
 template<>
 struct type_caster<mymyr::python::ann::EncodingArrays>
@@ -443,6 +452,7 @@ struct PyFlatBatch
     Framework framework = Framework::Numpy;
     std::optional<encoding::FlatSizes> sizes;  // set by an encoding with capacities
     encoding::ExtraSizes extra;                // with sizes: the numeric count and the static block sizes
+    nb::object action_rows{};                  // the mymyr.rl.ActionRows of encode(actions=True), or null
 };
 
 nb::typed<nb::dict, std::string, u64> batch_nbytes_by_array(const PyFlatBatch& batch)
@@ -1572,6 +1582,8 @@ struct ImportedRows
     std::shared_ptr<void> ids_keep;
     rlimp::Imports imports{-1, dl::k_stream_default, false};
     ExpansionBuffers actions;
+    std::array<std::vector<i32>, 6> action_copies;     // the arrays of given action rows converted to int32
+    bool actions_overflowed = false;                   // the given action rows did not fit their expansion: not encoded
     std::vector<encoding::InputArrays> spec_inputs;    // a custom schema: the inputs of its definition
     std::vector<std::vector<const i32*>> spec_fields;  // the field arrays of each sequence input
     std::deque<std::vector<i32>> spec_copies;          // inputs converted to int32
@@ -1635,6 +1647,107 @@ const i32* import_state_rows(ImportedRows& rows, const rl::TaskTable& table, Sta
     return ids;
 }
 
+/// The rows of an expansion given as arrays: an object with `offsets`, `schema` and `binding` (a mymyr.rl.ActionRows)
+/// or the tuple (schema, binding, offsets). Null handles: `actions` is neither.
+struct GivenActionRows
+{
+    nb::object offsets, schema, binding, parent, index, status;
+};
+
+GivenActionRows given_action_rows(nb::handle actions)
+{
+    GivenActionRows out;
+    if (nb::hasattr(actions, "offsets") && nb::hasattr(actions, "schema") && nb::hasattr(actions, "binding"))
+    {
+        out.offsets = actions.attr("offsets");
+        out.schema = actions.attr("schema");
+        out.binding = actions.attr("binding");
+        out.parent = nb::getattr(actions, "parent", nb::none());
+        out.index = nb::getattr(actions, "index", nb::none());
+        out.status = nb::getattr(actions, "status", nb::none());
+    }
+    else if ((nb::isinstance<nb::tuple>(actions) || nb::isinstance<nb::list>(actions)) && nb::len(actions) == 3)
+    {
+        out.schema = actions[0];
+        out.binding = actions[1];
+        out.offsets = actions[2];
+        out.parent = out.index = out.status = nb::none();
+    }
+    return out;
+}
+
+/// The rows `given` of an expansion of `states` rows; the encoder checks their labels against the instances of its
+/// table. Rows whose status word says that they did not fit their expansion set rows.actions_overflowed.
+void import_action_rows(ImportedRows& rows, const GivenActionRows& given, u64 states)
+{
+    const auto optional = [&](nb::handle array, const char* name, usize k, std::initializer_list<i64> shape,
+                              std::vector<i64>* extents = nullptr) -> i32*
+    {  // (read, never written)
+        return const_cast<i32*>(rows.imports.ints32(array, name, shape, rows.action_copies[k], extents));
+    };
+    const auto required = [&](nb::handle array, const char* name, usize k, std::initializer_list<i64> shape,
+                              std::vector<i64>* extents = nullptr) -> i32*
+    {
+        if (array.is_none())
+            throw nb::value_error(("mymyr: encoding: '" + std::string(name) + "' must be an array, not None").c_str());
+        return optional(array, name, k, shape, extents);
+    };
+    rl::Expansion& x = rows.actions.view;
+    std::vector<i64> extents;
+    x.offsets = required(given.offsets, "actions.offsets", 0, {static_cast<i64>(states) + 1});
+    x.schema = required(given.schema, "actions.schema", 1, {-1}, &extents);
+    const i64 count = extents[0];
+    x.capacity = static_cast<u64>(count);
+    x.binding = required(given.binding, "actions.binding", 2, {count, -1}, &extents);
+    if (extents[1] > std::numeric_limits<i32>::max())
+        throw nb::value_error("mymyr: encoding: 'actions.binding' has too many columns");
+    x.label_width = static_cast<u32>(extents[1]);
+    x.parent = optional(given.parent, "actions.parent", 3, {count});
+    x.index = optional(given.index, "actions.index", 4, {count});
+    const i32* status = optional(given.status, "actions.status", 5, {1});
+    if (status && (*status & ~1) != 0)
+        throw nb::value_error("mymyr: encoding: the actions are those of an expansion with an invalid row: a task id "
+                              "outside its table, or a state row that is not one of its instance (its status bit 1)");
+    rows.actions_overflowed = status && *status != 0;
+    if (!rows.actions_overflowed && x.offsets[0] != 0)
+        throw nb::value_error("mymyr: encoding: 'actions.offsets' must start at 0");
+}
+
+/// The rows of a mymyr.rl.Expansion, which was made over the encoder's `table` or over tasks equal to its instances.
+void import_expansion(ImportedRows& rows, nb::handle actions, const rl::TaskTable& table, u64 states, const i32* ids)
+{
+    rows.actions = expansion_buffers(actions);
+    const rl::TaskTable& made_over = *rows.actions.table;
+    if (rows.actions.states != states)
+        throw nb::value_error(("mymyr: encoding: actions expand " + std::to_string(rows.actions.states) +
+                               " states, the batch has " + std::to_string(states) + " rows")
+                                  .c_str());
+    if (made_over.schema_names() != table.schema_names() || made_over.schema_arities() != table.schema_arities())
+        throw nb::value_error("mymyr: encoding: actions were expanded over another domain than the encoder's");
+    for (u64 row = 0; row < states; ++row)
+    {
+        const u32 instance = ids ? static_cast<u32>(ids[row]) : 0;
+        if (rows.actions.task_ids[row] != static_cast<i32>(instance))
+            throw nb::value_error(("mymyr: encoding: the actions of state " + std::to_string(row) +
+                                   " were expanded for instance " + std::to_string(rows.actions.task_ids[row]) +
+                                   ", the batch has instance " + std::to_string(instance))
+                                      .c_str());
+        // the rows' bindings and schemas are those of the instance they were expanded for: it must be the encoder's
+        if (instance >= made_over.size())
+            throw nb::value_error(("mymyr: encoding: the actions were expanded over a table without instance " +
+                                   std::to_string(instance))
+                                      .c_str());
+        const Task& expected = *table.task(instance);
+        const Task& given = *made_over.task(instance);
+        if (given.uid() != expected.uid() && (given.fingerprint() != expected.fingerprint() ||
+                                              given.encoding_fingerprint() != expected.encoding_fingerprint()))
+            throw nb::value_error(("mymyr: encoding: the actions of state " + std::to_string(row) +
+                                   " were expanded over another task than instance " + std::to_string(instance) +
+                                   " of the encoder's table: it differs in fingerprint or atom encoding")
+                                      .c_str());
+    }
+}
+
 void import_rows(ImportedRows& rows, const encoding::FlatEncoder& encoder, StatesLike state_arg, TaskIdsArg task_ids,
                  DerivedArg derived_arg, GoalsArg goals_arg, ActionsArg actions_arg, SubgoalsArg subgoals_arg,
                  HistoryArg history_arg)
@@ -1661,38 +1774,25 @@ void import_rows(ImportedRows& rows, const encoding::FlatEncoder& encoder, State
 
     if (!actions_arg.is_none())
     {
-        rows.actions = expansion_buffers(actions_arg);
-        const rl::TaskTable& made_over = *rows.actions.table;
-        if (rows.actions.states != states.view.rows)
-            throw nb::value_error(("mymyr: encoding: actions expand " + std::to_string(rows.actions.states) +
-                                   " states, the batch has " + std::to_string(states.view.rows) + " rows")
-                                      .c_str());
-        if (made_over.schema_names() != table.schema_names() || made_over.schema_arities() != table.schema_arities())
-            throw nb::value_error("mymyr: encoding: actions were expanded over another domain than the encoder's");
-        for (u64 row = 0; row < states.view.rows; ++row)
-        {
-            const u32 instance = ids ? static_cast<u32>(ids[row]) : 0;
-            if (rows.actions.task_ids[row] != static_cast<i32>(instance))
-                throw nb::value_error(("mymyr: encoding: the actions of state " + std::to_string(row) +
-                                       " were expanded for instance " + std::to_string(rows.actions.task_ids[row]) +
-                                       ", the batch has instance " + std::to_string(instance))
-                                          .c_str());
-            // the rows' bindings and schemas are those of the instance they were expanded for: it must be the encoder's
-            if (instance >= made_over.size())
-                throw nb::value_error(("mymyr: encoding: the actions were expanded over a table without instance " +
-                                       std::to_string(instance))
-                                          .c_str());
-            const Task& expected = *table.task(instance);
-            const Task& given = *made_over.task(instance);
-            if (given.uid() != expected.uid() && (given.fingerprint() != expected.fingerprint() ||
-                                                  given.encoding_fingerprint() != expected.encoding_fingerprint()))
-                throw nb::value_error(("mymyr: encoding: the actions of state " + std::to_string(row) +
-                                       " were expanded over another task than instance " + std::to_string(instance) +
-                                       " of the encoder's table: it differs in fingerprint or atom encoding")
-                                          .c_str());
-        }
-        input.actions = &rows.actions.view;
+        const GivenActionRows given =
+            is_host_expansion(actions_arg) ? GivenActionRows{} : given_action_rows(actions_arg);
+        if (given.offsets.is_valid())
+            import_action_rows(rows, given, states.view.rows);
+        else
+            import_expansion(rows, actions_arg, table, states.view.rows, ids);
+        if (!rows.actions_overflowed)
+            input.actions = &rows.actions.view;
+        else if (!encoder.schema().options().include_actions)
+            throw nb::value_error("mymyr: encoding: actions are given, but the schema has no action relations");
     }
+}
+
+/// Refuses given action rows that did not fit their expansion, where no capacity flag can report them.
+void need_complete_actions(const ImportedRows& rows)
+{
+    if (rows.actions_overflowed)
+        throw nb::value_error("mymyr: encoding: the expansion rows are not complete: the expansion overflowed its "
+                              "capacity (its status bit 0)");
 }
 
 /// Runs `work(pool)` on the pool of a call (`pool=`, else one of the encoder's of `threads` members) with the GIL released.
@@ -1962,6 +2062,23 @@ void import_spec_inputs(ImportedRows& rows, const encoding::EncodingSchema& sche
     rows.input.num_inputs = n;
 }
 
+/// Makes `batch`, encoded with capacities, that of action rows which did not fit their expansion: every array and size
+/// zero, with the capacity flag.
+void clear_overflowed(PyFlatBatch& batch)
+{
+    encoding::FlatSizes sizes;
+    sizes.overflow = encoding::k_overflow_capacity;
+    encoding::ExtraSizes extra;
+    extra.collections.assign(batch.extra.collections.size(), 0);
+    const auto memory = [&](const rl::ArrayInfo& info) { return const_cast<void*>(batch.arrays->data(info)); };
+    for (const rl::ArrayInfo& info : batch.arrays->arrays())
+        std::memset(memory(info), 0, info.elements() * rl::dtype_bytes(info.dtype));
+    if (const rl::ArrayInfo* words = batch.arrays->find("sizes"))
+        encoding::write_size_words(static_cast<u64*>(memory(*words)), sizes, extra);
+    batch.sizes = sizes;
+    batch.extra = extra;
+}
+
 /// Encodes the imported rows on the pool of the call; `prepare(pool)` runs first (it may complete rows.input).
 template<class Prepare>
 PyFlatBatch run_encoding(PyFlatEncoder& self, ImportedRows& rows, Framework framework, u32 threads, PoolArg pool_in,
@@ -1988,6 +2105,8 @@ PyFlatBatch run_encoding(PyFlatEncoder& self, ImportedRows& rows, Framework fram
                     else
                         output.arrays = self.encoder->encode(rows.input, pool, scratch);
                 });
+    if (rows.actions_overflowed)
+        clear_overflowed(output);
     return output;
 }
 
@@ -2125,6 +2244,8 @@ void encode_into_batch(PyFlatEncoder& self, ImportedRows& rows, u32 threads, Poo
         encoding::write_size_words(kept.size_words, sizes, extra);
     batch.sizes = sizes;
     batch.extra = extra;
+    if (rows.actions_overflowed)
+        clear_overflowed(batch);
 }
 
 /// A NumPy array, which is never on the device: the check that keeps host encodes at their cost.
@@ -2232,13 +2353,21 @@ Arg<ann::EncodingBatch> encode(PyFlatEncoder& self, StatesLike state_arg, TaskId
     import_rows(rows, *self.encoder, state_arg, task_ids, derived_arg, goals_arg, actions_arg, subgoals_arg,
                 history_arg);
     import_spec_inputs(rows, self.encoder->schema(), inputs);
+    if (!capacities)
+        need_complete_actions(rows);
     if (!into.is_none())
     {
         if (!nb::isinstance<PyFlatBatch>(into))
             throw nb::type_error("mymyr: encoding: into must be a FlatBatch");
         if (!capacities)
             throw nb::value_error("mymyr: encoding: into needs capacities");
-        encode_into_batch(self, rows, threads, pool_in, *capacities, nb::cast<PyFlatBatch&>(into));
+        auto& batch = nb::cast<PyFlatBatch&>(into);
+        encode_into_batch(self, rows, threads, pool_in, *capacities, batch);
+        nb::object earlier;  // the rows of the batch's earlier encoding, released after the lock
+        {
+            nb::ft_object_guard guard(into);
+            earlier = std::move(batch.action_rows);
+        }
         return Arg<ann::EncodingBatch>(into);
     }
     return Arg<ann::EncodingBatch>(
@@ -2436,6 +2565,7 @@ Arg<ann::EncodingBatch> encode_transitions(Py& self, StatesLike state_arg, TaskI
                       : std::nullopt;
     ImportedRows rows;
     import_rows(rows, *self.encoder, state_arg, task_ids, derived_arg, goals_arg, actions_arg, subgoals_arg, nb::none());
+    need_complete_actions(rows);
     encoding::EncodeInput& input = rows.input;
     const rl::StateBatchView parents = input.states;
     const u64* parent_derived = input.derived;
@@ -2751,6 +2881,7 @@ void import_stream_rows(ImportedRows& rows, const encoding::FlatEncoder& encoder
         throw nb::value_error(
             "mymyr: encoding: inputs are given, but the encoder's schema binds no relation definition with inputs");
     import_rows(rows, encoder, states, task_ids, derived, goals, actions, subgoals, history);
+    need_complete_actions(rows);
     import_spec_inputs(rows, encoder.schema(), inputs);
 }
 
@@ -3988,6 +4119,22 @@ void bind_encoding(nb::module_& parent)
             "because of the capacities (`capacity_overflow`) or the index type (`index_overflow`), and for a schema "
             "bound to a relation definition the entities of each collection (`collections`, by name); None "
             "otherwise.")
+        .def_prop_ro(
+            "action_rows",
+            [](const PyFlatBatch& self)
+            {
+                return nb::typed<nb::object, std::optional<ann::EncodingActionRows>>(
+                    self.action_rows.is_valid() ? self.action_rows : nb::none());
+            },
+            "The expansion rows that the action entities of a batch of encode(actions=True) stand for "
+            "(mymyr.rl.ActionRows: their labels, offsets and status, without successor rows), in the batch's "
+            "framework, or None for any other batch. mymyr.encoding.action_rows(batch) gives the row of each target.",
+            nb::lock_self())
+        .def(
+            "_keep_action_rows",
+            [](PyFlatBatch& self, nb::typed<nb::object, ann::EncodingActionRows> rows)
+            { std::swap(self.action_rows, static_cast<nb::object&>(rows)); },
+            "rows"_a.none(), nb::lock_self())
         .def(
             "as_dict",
             [](const PyFlatBatch& self, Arg<ann::Framework> framework)
@@ -4208,6 +4355,10 @@ void bind_encoding(nb::module_& parent)
              "action relations are empty. The expansion must be over the encoder's own table or over tasks that "
              "have, per instance, the same fingerprint and atom encoding. The rows must be in canonical order "
              "(rl.expand's default); an expansion made with witness_pruning=True gives the pruned set of actions. "
+             "Rows given as arrays are taken too, the `action_rows` of another batch (mymyr.rl.ActionRows) or "
+             "(schema, binding, offsets), int32 arrays in host memory: their labels are checked against the "
+             "instances, a `status` with bit 0 (the expansion overflowed) makes the batch overflow with capacities "
+             "and raises ValueError without, and bit 1 (an invalid row) raises ValueError. "
              "subgoals: the subgoal layers of each row, (pos, neg) or (pos, neg, derived_pos, derived_neg): masks "
              "[N, L, W] ([N, L, D]), or [1, L, W] for layers shared by all rows, with L at most max_goal_level; layer "
              "l fills the relations of level l + 1, with repeated_literals deciding the placement of literals "
@@ -4291,19 +4442,24 @@ void bind_encoding(nb::module_& parent)
             "device_stream",
             [](nb::handle self, IntArg capacity, Arg<ann::Any> device, bool goals, bool derived, bool derived_goals,
                IntArg constant_literals, IntArg history, bool history_literals, bool history_derived,
-               const InputShapesArg& input_shapes)
+               const InputShapesArg& input_shapes, bool subgoals, bool derived_subgoals, IntArg actions)
             {
                 return Arg<ann::EncodingDeviceStream>(nb::module_::import_("mymyr.encoding._device").attr("DeviceFlatStream")(
                     self, capacity, "device"_a = device, "goals"_a = goals, "derived"_a = derived,
                     "derived_goals"_a = derived_goals, "constant_literals"_a = constant_literals, "history"_a = history,
                     "history_literals"_a = history_literals, "history_derived"_a = history_derived,
-                    "input_shapes"_a = input_shapes ? nb::object(*input_shapes) : nb::none()));
+                    "input_shapes"_a = input_shapes ? nb::object(*input_shapes) : nb::none(), "subgoals"_a = subgoals,
+                    "derived_subgoals"_a = derived_subgoals, "actions"_a = actions));
             },
             "capacity"_a, nb::kw_only(), "device"_a = nb::none(), "goals"_a = false, "derived"_a = false,
             "derived_goals"_a = false, "constant_literals"_a = 0, "history"_a = 0, "history_literals"_a = true,
-            "history_derived"_a = false, "input_shapes"_a = nb::none(),
+            "history_derived"_a = false, "input_shapes"_a = nb::none(), "subgoals"_a = false,
+            "derived_subgoals"_a = false, "actions"_a = 0,
             "A ring of CUDA rows bound to the current torch stream, with capturable append and capacity flush. "
-            "constant_literals: the constant literals of its goal each row can hold (needs goals). history: the history "
+            "constant_literals: the constant literals of its goal, and of its subgoal layers, each row can hold (needs "
+            "goals or subgoals). subgoals: each row holds max_goal_level subgoal layers (over the derived slots too "
+            "with derived_subgoals). actions: the expansion rows of all its rows together that the ring can hold; "
+            "every append then gives the expansion of its rows. history: the history "
             "steps each row can hold (needs a schema with history), with their literal masks (history_literals; False: "
             "steps of actions alone, for history_actions), their derived masks (history_derived) and, with "
             "history_actions, their actions. input_shapes: with a custom schema whose definition has inputs, K of each "
