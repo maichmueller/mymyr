@@ -118,6 +118,8 @@ add_library(mymyr_core STATIC
     src/mymyr/rl/task_suite.cpp
     # environments (the host step, the reference of the device step)
     src/mymyr/rl/env.cpp
+    src/mymyr/rl/sampling.cpp
+    src/mymyr/rl/step_costs.cpp
     # RL helpers: novelty rewards, prefix masks, hindsight relabels
     src/mymyr/rl/ops.cpp
     # lifted goal templates (lifted hindsight relabelling)

@@ -323,6 +323,6 @@ def test_cuda_jax_rollouts_of_a_history_preset_equal_the_cpu_executor(table):
     for t in range(6):
         before = state
         state, obs, _, _, _, info = step(jax.random.key(t), state)
-        assert_padded(obs.encoding, preset_executor(encoder, obs.state, obs.task_id, env.words, n), ("obs", t))
-        assert_padded(info["final_obs"], preset_executor(encoder, info["final_state"], before.task_id, env.words, n),
+        assert_padded(obs.encoding, preset_executor(encoder, obs.states, obs.task_ids, env.words, n), ("obs", t))
+        assert_padded(info["final_obs"], preset_executor(encoder, info["final_states"], before.task_ids, env.words, n),
                       ("final", t))

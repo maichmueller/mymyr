@@ -5,14 +5,17 @@
 #include "mymyr/core/bitset.hpp"
 #include "mymyr/rl/goal_masks.hpp"
 #include "mymyr/rl/rng.hpp"
+#include "mymyr/rl/step_costs.hpp"
 #include "mymyr/rl/visited.hpp"
 #include "mymyr/successor/successors.hpp"
 #include "mymyr/task/workspace.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <cstring>
 #include <limits>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -134,33 +137,88 @@ void check_env(const TaskSuite& table, const EnvBatch& b, const StepOutputs* out
                                     " is below the largest schema arity " + std::to_string(table.label_width()));
 }
 
-void check_sampling(const InstanceSampling& s, u32 instances, const std::string& what)
+void check_records(const EnvConfig& config, const EnvBatch& b, const StepOutputs& out)
 {
-    if (!s.enabled())
+    if (!b.rows)
         return;
-    if (s.instances != instances)
-        throw std::invalid_argument("mymyr: " + what + ": a sampler over " + std::to_string(s.instances) +
-                                    " instances for " + std::to_string(instances));
-    if (s.indices.empty() ? !s.thresholds.empty() : s.thresholds.size() + 1 != s.indices.size())
-        throw std::invalid_argument("mymyr: " + what + ": a weighted sampler needs one threshold fewer than indices");
-    if (!std::is_sorted(s.thresholds.begin(), s.thresholds.end()))
-        throw std::invalid_argument("mymyr: " + what + ": the sampler's thresholds are not ascending");
-    for (const i32 g : s.indices)
-        if (g < 0 || static_cast<u32>(g) >= instances)
-            throw std::invalid_argument("mymyr: " + what + ": the sampler's instance " + std::to_string(g) +
-                                        " is outside the " + std::to_string(instances) + " instances");
+    if (config.largest_limit() && !b.steps)
+        throw std::invalid_argument("mymyr: env: truncation (max_steps) needs the step counters");
+    if (out.final_steps && !b.steps)
+        throw std::invalid_argument("mymyr: env: final_steps needs the step counters");
+    if (out.final_return && !b.episode_return)
+        throw std::invalid_argument("mymyr: env: final_return needs the episodes' running returns (episode_return)");
+    if (!config.autoreset && !b.episode_over)
+        throw std::invalid_argument("mymyr: env: steps without autoreset need the episodes' ends (episode_over)");
+    if ((out.cost || out.final_cost) && !config.costs)
+        throw std::invalid_argument("mymyr: env: the steps have no costs (EnvConfig::costs)");
+    if (out.final_cost && !b.episode_cost)
+        throw std::invalid_argument("mymyr: env: final_cost needs the episodes' running costs (episode_cost)");
+}
+
+void check_restore(std::span<const RestoreColumn> columns, u64 rows, u64 source_rows, bool indexed)
+{
+    if (rows && !indexed && source_rows != rows)
+        throw std::invalid_argument("mymyr: env: restoring " + std::to_string(rows) + " environments from " +
+                                    std::to_string(source_rows) + " rows needs an index");
+    if (rows && !source_rows)
+        throw std::invalid_argument("mymyr: env: restoring " + std::to_string(rows) + " environments from no rows");
+    for (const RestoreColumn& c : columns)
+    {
+        if (!c.bytes || !rows)
+            continue;
+        if (!c.dst || !c.src)
+            throw std::invalid_argument("mymyr: env: a restored array is missing");
+        const auto dst = reinterpret_cast<std::uintptr_t>(c.dst), src = reinterpret_cast<std::uintptr_t>(c.src);
+        if (dst < src + source_rows * c.bytes && src < dst + rows * c.bytes)
+            throw std::invalid_argument("mymyr: env: the rows to restore from are the environments' own arrays");
+    }
+}
+
+void restore_rows(std::span<const RestoreColumn> columns, u64 rows, u64 source_rows, const i64* index, const u8* mask)
+{
+    check_restore(columns, rows, source_rows, index != nullptr);
+    if (index)
+        for (u64 i = 0; i < rows; ++i)
+            if ((!mask || mask[i]) && (index[i] < 0 || static_cast<u64>(index[i]) >= source_rows))
+                throw std::invalid_argument("mymyr: env: restore: index " + std::to_string(index[i]) + " of row " +
+                                            std::to_string(i) + " is outside the " + std::to_string(source_rows) +
+                                            " rows to restore from");
+    for (const RestoreColumn& c : columns)
+    {
+        if (!c.bytes || !rows)
+            continue;
+        auto* dst = static_cast<u8*>(c.dst);
+        const auto* src = static_cast<const u8*>(c.src);
+        if (!index && !mask)
+        {
+            std::memcpy(dst, src, rows * c.bytes);
+            continue;
+        }
+        for (u64 i = 0; i < rows; ++i)
+            if (!mask || mask[i])
+                std::memcpy(dst + i * c.bytes, src + (index ? static_cast<u64>(index[i]) : i) * c.bytes, c.bytes);
+    }
 }
 
 HostEnv::HostEnv(TaskSuitePtr suite, const EnvConfig& config) : m_suite(std::move(suite)), m_config(config)
 {
     if (!m_suite)
         throw std::invalid_argument("mymyr: HostEnv: null task suite");
-    check_sampling(m_config.sampling, m_suite->size(), "env");
+    if (const usize given = m_config.instance_thresholds.size(); given && given != m_suite->size())
+        throw std::invalid_argument("mymyr: env: instance thresholds for " + std::to_string(given) + " instances; " +
+                                    "the " + m_suite->noun() + " has " + std::to_string(m_suite->size()));
+    if (const usize given = m_config.max_steps.size(); given > 1 && given != m_suite->size())
+        throw std::invalid_argument("mymyr: env: step limits (max_steps) for " + std::to_string(given) +
+                                    " instances; the " + m_suite->noun() + " has " + std::to_string(m_suite->size()));
+    if (m_config.largest_limit() > static_cast<u32>(std::numeric_limits<i32>::max()))
+        throw std::invalid_argument("mymyr: env: a step limit (max_steps) above 2^31 - 1");
     m_init_count.resize(m_suite->size());
     m_init_goal.resize(m_suite->size());
     m_init_hash.resize(m_suite->size());
     m_tasks.resize(m_suite->size());
     m_label_width = m_suite->label_width();
+    if (m_config.costs)
+        m_costs = std::make_unique<const StepCosts>(m_suite);
     for (u32 i = 0; i < m_suite->size(); ++i)
     {
         const Task& task = *m_suite->task(i);
@@ -183,6 +241,12 @@ u32 HostEnv::reset_row(EnvBatch& b, u64 i, u32 instance, bool keep_goals, u32 di
         b.task_ids[i] = static_cast<i32>(instance);
     if (b.steps)
         b.steps[i] = 0;
+    if (b.episode_return)
+        b.episode_return[i] = 0.0f;
+    if (b.episode_cost)
+        b.episode_cost[i] = 0.0f;
+    if (b.episode_over)
+        b.episode_over[i] = 0;
     if (b.goals() && !keep_goals)
     {
         const TaskTable& t = m_suite->table_of(instance);
@@ -204,6 +268,19 @@ u32 HostEnv::reset_row(EnvBatch& b, u64 i, u32 instance, bool keep_goals, u32 di
     return m_init_count[instance];
 }
 
+void HostEnv::set_instance_weights(const void* weights, bool f64, u32* thresholds)
+{
+    if (!weights)
+        throw std::invalid_argument("mymyr: env: the instance weights are missing");
+    if (!thresholds)
+    {
+        if (m_config.instance_thresholds.empty())
+            throw std::invalid_argument("mymyr: env: instance weights need a distribution of the instances to replace");
+        thresholds = m_config.instance_thresholds.data();
+    }
+    instance_thresholds(weights, f64, m_suite->size(), thresholds);
+}
+
 void HostEnv::clear_visited(EnvBatch& b, const u8* mask) const
 {
     check_env(*m_suite, b, nullptr);
@@ -223,8 +300,8 @@ void HostEnv::clear_visited(EnvBatch& b, const u8* mask) const
 void HostEnv::reset(EnvBatch& b, const u8* mask, i32* count, bool keep_goals, bool sample) const
 {
     check_env(*m_suite, b, nullptr);
-    if (sample && !m_config.sampling.enabled())
-        throw std::invalid_argument("mymyr: env: a sampling reset needs an instance sampler");
+    if (sample && !thresholds_of(b))
+        throw std::invalid_argument("mymyr: env: a sampling reset needs a distribution of the instances");
     if (sample && b.rows && !b.reset_counts)
         throw std::invalid_argument("mymyr: env: a sampling reset needs the reset counters");
     // the rows' instances after the reset, checked (with given goals) before any row changes
@@ -329,8 +406,7 @@ void HostEnv::check_step(const EnvBatch& b, const StepOutputs& out, Actions acti
         throw std::invalid_argument("mymyr: env: actions given as int64 and as int32");
     if (m_config.actions == ActionSpace::Index && !action.given() && b.rows && !b.draws)
         throw std::invalid_argument("mymyr: env: the random policy needs the draw counters");
-    if (m_config.max_steps && b.rows && !b.steps)
-        throw std::invalid_argument("mymyr: env: truncation (max_steps) needs the step counters");
+    check_records(m_config, b, out);
     m_suite->check_task_ids(next_task_ids, b.rows);
     if (out.final_states && out.words && out.words < m_suite->words())
         for (u64 i = 0; i < b.rows; ++i)
@@ -448,6 +524,9 @@ void HostEnv::step_row_impl(EnvBatch& b, u64 i, const StepOutputs& out, u64 o, i
     }
     if (out.invalid)
         out.invalid[o] = st == k_invalid ? 1 : 0;
+    const f32 cost = m_costs && st == k_ok
+                         ? m_costs->step(inst, row, W, S.schema[a], S.binding.data() + a * L, succ, S.label, S.next)
+                         : 0.0f;
 
     // 3. goal and successor count of the reached state (s' = s without a move): its w atom words at s2, its numeric
     // words at s2n
@@ -462,20 +541,40 @@ void HostEnv::step_row_impl(EnvBatch& b, u64 i, const StepOutputs& out, u64 o, i
         c2 = count_prepared(succ, m_config);
     }
 
-    // 4. rewards, termination, truncation
+    // 4. rewards, termination, truncation, the episode's record
     const bool dead = m_config.dead_end == DeadEnd::NoSuccessors && !g && ((st == k_ok && c2 == 0) || st == k_stuck);
     const bool term = g || (dead && m_config.dead_end_terminal);
     const bool absorbed = already_goal || (st == k_stuck && dead && m_config.dead_end_terminal);
     const i32 t2 = b.steps ? b.steps[i] + (absorbed ? 0 : 1) : 0;
-    const bool trunc = !term && m_config.max_steps && t2 >= static_cast<i32>(m_config.max_steps);
+    const u32 limit = m_config.limit(inst);
+    const bool trunc = !term && limit && t2 >= static_cast<i32>(limit);
+    const f32 reward = absorbed ? 0.0f
+                                : m_config.step_reward + (g ? m_config.goal_reward : 0.0f) +
+                                      (dead ? m_config.dead_end_reward : 0.0f);
+    const bool over = !m_config.autoreset && b.episode_over[i];  // an earlier step ended the episode
+    const Outcome outcome = outcome_of(over, term, g, trunc);
+    auto sum = [&](const f32* running, f32 x) { return !running ? 0.0f : over ? running[i] : running[i] + x; };
+    const f32 total = sum(b.episode_return, reward), total_cost = sum(b.episode_cost, cost);
     if (out.reward)
-        out.reward[o] = absorbed ? 0.0f : m_config.step_reward + (g ? m_config.goal_reward : 0.0f) + (dead ? m_config.dead_end_reward : 0.0f);
+        out.reward[o] = reward;
     if (out.terminated)
         out.terminated[o] = term ? 1 : 0;
     if (out.truncated)
         out.truncated[o] = trunc ? 1 : 0;
     if (out.goal)
         out.goal[o] = g ? 1 : 0;
+    if (out.outcome)
+        out.outcome[o] = static_cast<u8>(outcome);
+    if (out.final_task_ids)
+        out.final_task_ids[o] = static_cast<i32>(inst);
+    if (out.final_steps)
+        out.final_steps[o] = t2;
+    if (out.final_return)
+        out.final_return[o] = total;
+    if (out.cost)
+        out.cost[o] = cost;
+    if (out.final_cost)
+        out.final_cost[o] = total_cost;
     if (out.final_states)
     {
         u64* f = out.final_states + o * (FW + NN);
@@ -485,16 +584,14 @@ void HostEnv::step_row_impl(EnvBatch& b, u64 i, const StepOutputs& out, u64 o, i
     }
 
     bool revisited = false;
-    const bool episode_over = !m_config.autoreset &&
-        (absorbed || (m_config.max_steps && b.steps && b.steps[i] >= static_cast<i32>(m_config.max_steps)));
-    if (b.visited_capacity && !episode_over)
+    const bool idle = !m_config.autoreset && (over || absorbed);  // the episode is over: its table stays
+    if (b.visited_capacity && !idle)
     {
         const u32 H = b.visited_capacity;
         revisited = visited_insert(b.visited + i * H, H, b.visited_count[i],
                                    StateView{s2, bits::trimmed_size(s2, w), nn ? s2n : nullptr, nn}.hash());
         if (b.visited_count[i] == static_cast<i32>(H))
-            std::atomic_ref<i32>(b.visited_status[b.visited_status_per_row ? i : 0])
-                .fetch_or(1, std::memory_order_relaxed);
+            std::atomic_ref<i32>(b.visited_status[i]).fetch_or(1, std::memory_order_relaxed);  // read while steps run
     }
     if (out.revisited)
         out.revisited[o] = revisited ? 1 : 0;
@@ -503,8 +600,8 @@ void HostEnv::step_row_impl(EnvBatch& b, u64 i, const StepOutputs& out, u64 o, i
     if (m_config.autoreset && (term || trunc))
     {
         const u32 next = next_instance >= 0 ? static_cast<u32>(next_instance)
-                         : b.reset_counts && m_config.sampling.enabled() ? static_cast<u32>(sample_row(b, i))
-                                                                         : inst;
+                         : b.reset_counts && thresholds_of(b) ? static_cast<u32>(sample_row(b, i))
+                                                              : inst;
         if (b.reset_counts)
             ++b.reset_counts[i];
         const u32 n0 = reset_row(b, i, next, false, w);
@@ -523,6 +620,12 @@ void HostEnv::step_row_impl(EnvBatch& b, u64 i, const StepOutputs& out, u64 o, i
     }
     if (b.steps)
         b.steps[i] = t2;
+    if (b.episode_return)
+        b.episode_return[i] = total;
+    if (b.episode_cost)
+        b.episode_cost[i] = total_cost;
+    if (!m_config.autoreset)
+        b.episode_over[i] = over || outcome != Outcome::Ongoing ? 1 : 0;
     if (out.count)
         out.count[o] = static_cast<i32>(c2);
 }

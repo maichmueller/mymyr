@@ -181,6 +181,10 @@ struct Schema
     std::vector<NumCheck> pre_nums;  // every numeric precondition (applicability of a full binding)
     std::vector<NumGroup> uncond_num;
     std::vector<NumRef> num_order;  // non-empty iff the schema has numeric or total-cost effects
+    // Whether a total-cost effect may make a binding that pre and pre_lits accept inapplicable (its value may be
+    // undefined there, or its family may conflict with another effect's): a conditional effect, or a value that depends
+    // on the state. Of unconditional effects over static functions pre and pre_lits already say it.
+    bool cost_decides = false;
     [[nodiscard]] bool numeric() const noexcept { return !num_order.empty(); }
 };
 
@@ -254,7 +258,9 @@ struct Compiled
     CanonicalLayout layout;
     ViewLayout view;
     std::vector<u64> static_words;         // static unary bitsets and row tables
-    std::vector<StaticRelation> statics;   // per predicate (empty for non-static)
+    std::vector<StaticRelation> statics;   // per predicate (empty for non-static), then those of the arguments where a
+                                           // static function has a value (literals of the pre of schemas whose
+                                           // total-cost effects read it)
     std::vector<PatternVar> pattern_vars;
     std::vector<Schema> schemas;
     std::vector<Stratum> strata;

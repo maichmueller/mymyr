@@ -50,7 +50,7 @@ struct Inputs
     // the step (its in-place state after the autoreset, and its outputs)
     const u64* states = nullptr;   // [rows, row_words]
     const i32* steps = nullptr;    // [rows]
-    const i32* task_ids = nullptr; // [rows]
+    const i32* task_ids = nullptr; // [rows] (null: instance 0, a table of one)
     const i32* schema = nullptr;   // [rows] -1: no move
     const i32* binding = nullptr;  // [rows, label_width]
     const u8* terminated = nullptr;
@@ -70,7 +70,7 @@ struct Inputs
 [[nodiscard]] inline bool inputs_valid(const Inputs& p) noexcept
 {
     bool words = false, timestamp = false;
-    bool ok = p.states && p.task && p.task_ids && p.schema && p.num_rings <= k_input_rings &&
+    bool ok = p.states && p.task && p.schema && p.num_rings <= k_input_rings &&
               (!p.autoreset || (p.terminated && p.truncated));
     for (u32 r = 0; ok && r < p.num_rings; ++r)
     {
@@ -171,7 +171,7 @@ MYMYR_HD void inputs_row(const Inputs& p, u64 i, u32 lane, u32 lanes, Sync sync)
     {
         if (p.stage_steps)
             p.stage_steps[i] = p.steps[i];
-        p.task[i] = p.task_ids[i];
+        p.task[i] = p.task_ids ? p.task_ids[i] : 0;
     }
 }
 

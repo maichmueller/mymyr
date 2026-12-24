@@ -25,9 +25,13 @@ std::string task_why(const Task& task)
     if (task.has_axioms())
         return "axioms (derived atoms are evaluated on the host)";
     for (const plan::Schema& ps : task.compiled().schemas)
+    {
         if (ps.arity > lifted::k_max_depth)
             return "a schema of " + std::to_string(ps.arity) + " parameters (the device masks take at most " +
                    std::to_string(lifted::k_max_depth) + ")";
+        if (ps.cost_decides)
+            return "a total-cost effect that decides in the state whether its action applies (it runs on the host)";
+    }
     if (!rl::exports_mask_matchers(task))
         return "a device layout without mask matchers";
     return {};

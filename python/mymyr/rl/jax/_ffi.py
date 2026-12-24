@@ -36,6 +36,8 @@ TARGETS = (
     "mymyr_env_refresh_sync",
     "mymyr_env_step",
     "mymyr_env_step_sync",
+    "mymyr_instance_thresholds",
+    "mymyr_env_restored",
     "mymyr_expand",
     "mymyr_expand_flat",
     "mymyr_expand_flat_sync",
@@ -171,22 +173,29 @@ def env_refresh(handle: int, states, task_ids, counts, views, goal_pos, goal_neg
     return call(states, task_ids, counts, views, goal_pos, goal_neg, handle=np.int64(handle))
 
 
+STEP_OUTPUTS = 15  # the results of mymyr_env_step after the state arrays, before the input providers'
+
+
 def env_step(
-    handle: int, states, task_ids, steps, draws, count, counts, views, goal_pos, goal_neg, at_goal, visited, visited_count, visited_status,
-    reset_counts, env_id, seed, sampling_seed, action, next_task_ids, label_width: Optional[int], final: bool,
-    provided: Sequence[Any] = (), capacities: Optional[np.ndarray] = None, provided_results: Sequence[Any] = (),
+    handle: int, state: tuple, env_ids, seed, sampling_seeds, action, next_task_ids, label_width: Optional[int],
+    final: bool, provided: Sequence[Any] = (), capacities: Optional[np.ndarray] = None,
+    provided_results: Sequence[Any] = (),
 ):  # fmt: skip
-    """The state arrays (reset_counts included) and transition outputs of mymyr_env_step; ``label_width`` None: no
-    binding labels (an empty [0, 1] output), else their columns (0 when every schema is nullary). ``provided``: the
-    input providers' operands (updated in place: aliased results follow the step's own), ``capacities`` their
-    recorders' capacities and ``provided_results`` the shapes of their further results."""
+    """The results of mymyr_env_step. ``state``: the environments' arrays that it updates in place (states, task_ids,
+    steps, draws, count, counts, views, goal_pos, goal_neg, at_goal, visited, visited_count, visited_status,
+    reset_counts, episode_return, episode_cost, episode_over), its first results; then follow reward, terminated,
+    truncated, goal, invalid, schema, binding, final_states, revisited, outcome, final_task_ids, final_steps,
+    final_return, cost and final_cost (these two empty where episode_cost is, in environments without costs).
+    ``label_width`` None: no binding labels (an empty [0, 1] output), else their columns (0 when every schema is
+    nullary). ``provided``: the input providers' operands (updated in place: aliased results follow the step's own),
+    ``capacities`` their recorders' capacities and ``provided_results`` the shapes of their further results."""
+    states, counts, episode_cost = state[0], state[5], state[15]
     n = states.shape[:-1]
-    same = tuple(
-        jax.ShapeDtypeStruct(x.shape, x.dtype)
-        for x in (states, task_ids, steps, draws, count, counts, views, goal_pos, goal_neg, at_goal, visited, visited_count, visited_status,
-                  reset_counts)
-    )
-    outs = same + (
+
+    def same(arrays: Sequence[Any]) -> tuple:
+        return tuple(jax.ShapeDtypeStruct(x.shape, x.dtype) for x in arrays)
+
+    outputs = (
         _f32(n),
         _bool(n),
         _bool(n),
@@ -196,20 +205,49 @@ def env_step(
         _i32((0, 1) if label_width is None else (*n, label_width)),
         _u32((*n, states.shape[-1]) if final else (0, states.shape[-1])),
         _bool(n),
+        jax.ShapeDtypeStruct(n, jnp.uint8),
+        _i32(n),
+        _i32(n),
+        _f32(n),
+        *(_f32(n if episode_cost.shape == n else (0,)) for _ in range(2)),
     )
-    outs += tuple(jax.ShapeDtypeStruct(x.shape, x.dtype) for x in provided) + tuple(provided_results)
-    aliases = {i: i for i in range(14)} | {19 + k: len(same) + 9 + k for k in range(len(provided))}
+    inputs = (env_ids, seed, sampling_seeds, action, next_task_ids)
+    first_operand, first_result = len(state) + len(inputs), len(state) + STEP_OUTPUTS
+    aliases = {i: i for i in range(len(state))}
+    aliases |= {first_operand + k: first_result + k for k in range(len(provided))}
     call = jax.ffi.ffi_call(
         "mymyr_env_step" if _fast(counts) else "mymyr_env_step_sync",
-        outs,
+        (*same(state), *outputs, *same(provided), *provided_results),
         input_output_aliases=aliases,
         vmap_method="broadcast_all",
     )
-    return call(
-        states, task_ids, steps, draws, count, counts, views, goal_pos, goal_neg, at_goal, visited, visited_count, visited_status, reset_counts,
-        env_id, seed, sampling_seed, action, next_task_ids, *provided, handle=np.int64(handle),
-        capacities=np.zeros(0, np.int64) if capacities is None else capacities,
-    )  # fmt: skip
+    return call(*state, *inputs, *provided, handle=np.int64(handle),
+                capacities=np.zeros(0, np.int64) if capacities is None else capacities)
+
+
+def instance_thresholds(handle: int, weights, previous):
+    """The sampling table (uint32 [I]) of ``weights`` (float32 or float64 [I]); ``previous`` (uint32 [I]) is updated in
+    place, and stays where weights on a CUDA device are not valid."""
+    call = jax.ffi.ffi_call(
+        "mymyr_instance_thresholds",
+        jax.ShapeDtypeStruct(previous.shape, previous.dtype),
+        input_output_aliases={1: 0},
+        vmap_method="broadcast_all",
+    )
+    return call(weights, previous, handle=np.int64(handle))
+
+
+def env_restored(handle: int, task_ids, counts, index, mask, source_rows: int) -> tuple[Any, Any]:
+    """The ``task_ids`` and the count cache of environments whose rows with mask[i] took row ``index[i]`` (uint32
+    [N, 2], the halves of an int64; [0, 2]: each its own) of a state of ``source_rows`` rows: the index is checked, and
+    the launch order in the cache made anew."""
+    call = jax.ffi.ffi_call(
+        "mymyr_env_restored",
+        tuple(jax.ShapeDtypeStruct(x.shape, x.dtype) for x in (task_ids, counts)),
+        input_output_aliases={0: 0, 1: 1},
+        vmap_method="broadcast_all",
+    )
+    return tuple(call(task_ids, counts, index, mask, handle=np.int64(handle), source_rows=np.int64(source_rows)))
 
 
 def expand(handle: int, states, task_ids, k: int, label_width: int, derived_words: Optional[int] = None, *, hashes=False, noops=False, drop_noops=False) -> tuple[Any, ...]:

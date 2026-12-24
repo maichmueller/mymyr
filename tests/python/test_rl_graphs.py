@@ -36,15 +36,26 @@ def stacked(results, field):
     return torch.stack([getattr(r, field) for r in results])
 
 
+def step_of(rollout, k):
+    """Step k of a rollout."""
+    values = {f: getattr(rollout, f) for f in FIELDS}
+    return rt.StepResult(**{f: None if x is None else x[k] for f, x in values.items()})
+
+
 def expect_equal_envs(a, b, where):
-    for f in ("states", "task_ids", "steps", "draws", "counts", "views", "count", "goal_pos", "goal_neg"):
+    for f in ("states", "task_ids", "steps", "episode_return", "episode_over", "draws", "counts", "views", "count",
+              "goal_pos", "goal_neg"):
         x, y = getattr(a, f), getattr(b, f)
         assert (x is None and y is None) or torch.equal(x, y), (where, f)
 
 
 def expect_equal_results(rollout, results, where):
     for f in FIELDS:
-        assert torch.equal(getattr(rollout, f), stacked(results, f)), (where, f)
+        got = getattr(rollout, f)
+        if got is None:
+            assert all(getattr(r, f) is None for r in results), (where, f)
+        else:
+            assert torch.equal(got, stacked(results, f)), (where, f)
 
 
 # ------------------------------------------------------------------------------------------------ torch: CUDAGraph
@@ -72,7 +83,7 @@ def test_captured_rollout_equals_host_on_tables(sets, name):
                 out = g.replay()
             for k in range(K):
                 want = ref[r * K + k + 1]
-                got = step_arrays(rt.StepResult(**{f: getattr(out, f)[k] for f in FIELDS}))
+                got = step_arrays(step_of(out, k))
                 for f, v in got.items():
                     assert np.array_equal(v, want[f]), (launch, r, k, f)
             a = env_arrays(env)
@@ -287,7 +298,8 @@ def test_reduce_overhead_rollout_equals_eager(path):
 # ------------------------------------------------------------------------------------------------ JAX: command buffers
 
 # A jitted lax.scan of env.step, run twice, on the CPU and the GPU: even steps take env.random_actions, odd steps a
-# policy of the state (invalid actions included); next_task_ids over a table; all outputs and the final states saved.
+# policy of the state (invalid actions included); next_task_ids over a table; some rows go back to states of the scan's
+# start; all outputs and the final states saved.
 SCAN = """
 import sys
 import jax, jax.numpy as jnp, numpy as np
@@ -320,8 +332,11 @@ for device in (jax.devices("cpu")[0], jax.devices("gpu")[0]):
             policy = (st.states.sum(-1) + st.steps.astype(jnp.uint32)) % (st.count.astype(jnp.uint32) + 1)
             act = jnp.where(k % 2 == 0, env.random_actions(5, st), policy.astype(jnp.int32))
             st, obs, r, term, trunc, info = env.step(5, st, act, next_task_ids=nx if I > 1 else None)
+            if path == "auto":  # (on the general path the steps are no commands, but restored rows are)
+                st = env.restore(st, state, index=(jnp.arange(n) * 7 + k) % n, mask=(jnp.arange(n) + k) % 5 == 0)
             return st, (act, r, term, trunc, info["goal"], info["invalid"], info["schema"], info["binding"],
-                        info["final_state"], st.states, st.task_id, st.steps, st.draws, st.count)
+                        info["final_states"], info["outcome"], info["final_task_ids"], info["final_steps"],
+                        info["final_return"], st.states, st.task_ids, st.steps, st.draws, st.count)
         return jax.lax.scan(body, state, (jnp.arange(K), nxt))
 
     final, ys = roll(state)
@@ -399,9 +414,10 @@ def run_xla_modes(tmp_path, script, fn, *args):
     [("blocks__probBLOCKS-8-0", "auto"), ("gripper", "auto"), ("logistics", "auto"), ("gripper", "general")],
 )
 def test_jax_scan_with_command_buffers_equals_without(name, path, tmp_path):
-    """The jitted scan (random and given actions, next_task_ids, goals, labels, final states), twice: the same bytes on
-    the CPU and on the GPU without command buffers, by default, with the scan's body as a CUDA graph and with the whole
-    loop as one; the fast path's step is inside the command buffers, the general path's (it synchronizes) outside."""
+    """The jitted scan (random and given actions, next_task_ids, goals, labels, final states, restored rows), twice: the
+    same bytes on the CPU and on the GPU without command buffers, by default, with the scan's body as a CUDA graph and
+    with the whole loop as one; the fast path's step is inside the command buffers, the general path's (it synchronizes)
+    outside."""
     if name in SETS and not all(p.is_file() for p in SETS[name][1]):
         pytest.skip(f"the table instances of {name} are missing")
     runs = run_xla_modes(tmp_path, SCAN, "roll", name, path)
@@ -409,11 +425,12 @@ def test_jax_scan_with_command_buffers_equals_without(name, path, tmp_path):
     for mode, a in runs.items():
         assert bool(a["gpu_fast"]) == (path == "auto"), mode
     keys = sorted(k[4:] for k in runs["off"] if k.startswith("cpu_") and k != "cpu_fast")
-    # the final state's leaves (one per field; no input providers, so ``inputs`` has none), then two scans of 14
-    assert len(keys) == len(rj.EnvState._fields) - 1 + 2 * 14
+    # the final state's leaves (one per field; no input providers, so ``inputs`` has none), then two scans of 18
+    assert len(keys) == len(rj.EnvState._fields) - 1 + 2 * 18
+    cache = [f"{rj.EnvState._fields.index(name):02d}" for name in ("counts", "views")]  # ([N, 0] on the CPU)
     for mode, a in runs.items():
         for k in keys:
-            if k not in ("06", "07"):  # counts, views: the device cache ([N, 0] on the CPU)
+            if k not in cache:
                 assert np.array_equal(a[f"gpu_{k}"], a[f"cpu_{k}"]), (mode, k)
             assert np.array_equal(a[f"gpu_{k}"], runs["off"][f"gpu_{k}"]), (mode, k)
 

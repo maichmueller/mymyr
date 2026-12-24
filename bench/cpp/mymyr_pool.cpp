@@ -91,7 +91,7 @@ int main(int argc, char** argv)
             ids[e] = static_cast<i32>(e % I);
         rl::EnvConfig cfg;
         cfg.seed = 1;
-        cfg.max_steps = 100;
+        cfg.max_steps = {100};
         for (const std::string driver : {"pool", "pool_async", "rows", "rows_sync"})
         {
             double base = 0;

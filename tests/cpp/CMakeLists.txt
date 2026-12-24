@@ -49,6 +49,7 @@ add_executable(mymyr_tests
     rl/test_numeric_device_arrays.cpp
     # host environments and the counter-based RNG
     rl/test_env.cpp
+    rl/test_sampling.cpp
     # novelty rewards, prefix masks, hindsight relabels
     rl/test_ops.cpp
     # lifted goal templates

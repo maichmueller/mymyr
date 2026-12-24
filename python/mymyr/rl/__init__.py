@@ -116,13 +116,17 @@ retained.
 Environments: :mod:`mymyr.rl.torch` (needs torch) has batched planning environments on the CPU or a CUDA device
 (``BatchedEnv``, the TorchRL ``PlanningEnv``), torch custom ops for the step and the expansion, and the counter-based
 RNG of the random policy; :mod:`mymyr.rl.jax` the functional JAX environment; :class:`CpuEnvPool` EnvPool-style
-asynchronous environments on the CPU (send / recv from any number of Python threads).
+asynchronous environments on the CPU (send / recv from any number of Python threads). They continue from saved states:
+``snapshot`` and ``restore`` branch and go back within a program (:class:`EnvSnapshot` for the pool), ``state_dict`` and
+``load_state_dict`` make checkpoints.
 
 RL helpers: :func:`prefix_masks` / :func:`schema_masks` (factored action masks from an expansion's labels),
 :func:`novelty_update` (width-1 novelty rewards over per-environment atom tables) and :func:`her_relabel` (hindsight
 relabels with atom-set goals, counter-based RNG), in the inputs' framework: NumPy and torch (CPU and CUDA) run the
 native helpers, JAX arrays the jnp versions of :mod:`mymyr.rl.jax`. :func:`lifted_goal_templates` makes the goals of
 lifted hindsight relabelling: per instance a few lifted conjunctions of its goal literals (:class:`GoalTemplates`).
+:class:`EpisodeStats` sums up the finished episodes of every instance from the episode records of the environments'
+steps, in NumPy here, on a device in :mod:`mymyr.rl.torch` and as a pytree in :mod:`mymyr.rl.jax`.
 
 Policy helpers over the ragged action sets of a batch (one flat array of scores with CSR offsets, as expansions and
 encodings give them), for NumPy arrays, torch tensors on any device and JAX arrays: :func:`segment_max`,
@@ -182,10 +186,12 @@ from mymyr.rl._inputs import (
     bytes_per_env,
 )
 from mymyr.rl._actions import ActionRows
+from mymyr.rl._episodes import EpisodeStats, EpisodeTotals, Outcome
 from mymyr.rl._ops import HerBatch, her_relabel, novelty_update, prefix_masks, schema_masks, visited_mask
 from mymyr.rl._ops import host_array as _host_array
 from mymyr.rl._ops import require_memory as _require_memory
 from mymyr.rl._sampling import InstanceSampler
+from mymyr.rl._state import EnvSnapshot
 from mymyr.rl._segments import (
     PaddedSegments,
     gae,
@@ -213,6 +219,9 @@ __all__ = [
     "Trace",
     "TransitionRecorder",
     "bytes_per_env",
+    "EnvSnapshot",
+    "EpisodeStats",
+    "EpisodeTotals",
     "Expansion",
     "GoalTemplates",
     "DeviceGoalTemplates",
@@ -221,6 +230,7 @@ __all__ = [
     "HerBatch",
     "InstanceSampler",
     "PaddedExpansion",
+    "Outcome",
     "PaddedSegments",
     "PoolBatch",
     "TaskSuite",

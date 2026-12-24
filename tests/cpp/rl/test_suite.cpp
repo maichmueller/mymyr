@@ -280,7 +280,7 @@ rl::EnvConfig config()
 {
     rl::EnvConfig cfg;
     cfg.seed = 0xD0D0;
-    cfg.max_steps = 9;
+    cfg.max_steps = {9};
     cfg.goal_reward = 5.0f;
     cfg.dead_end_reward = -3.0f;
     return cfg;
@@ -639,7 +639,7 @@ TEST(TaskSuiteEnv, NextTaskIdsAcrossDomainsAndPerEnvGoals)
         for (u32 k = 0; k < 3 * I; ++k)
             ids.push_back(static_cast<i32>(k % I));
         rl::EnvConfig cfg = config();
-        cfg.max_steps = 3;
+        cfg.max_steps = {3};
         rl::HostEnv env(S, cfg);
         // next_task_ids: finished rows restart in an instance of the next domain
         Envs e(W, L, ids);

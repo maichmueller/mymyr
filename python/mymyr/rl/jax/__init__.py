@@ -3,8 +3,9 @@
 - :class:`Env`: N environments over a :class:`~mymyr.rl.TaskTable`, a :class:`~mymyr.rl.TaskSuite` (several domains,
   global task ids) or a Task (its table of one) as pure functions over a pytree state (:class:`EnvState`): ``reset(key, task_ids)`` (or ``reset(key, N)``: N sampled instances),
   ``step(key, state, action, next_task_ids=None)`` with SAME_STEP autoreset (into ``next_task_ids`` where given) and
-  ``info["final_state"]``, ``reset_where``, ``refresh``,
-  ``expand`` (padded) and ``expand_flat``. They are XLA FFI calls (CPU: ``rl::HostEnv``, CUDA: ``cuda::DeviceEnv`` on
+  ``info["final_states"]`` and the ended episode's record (``info["outcome"]``, a :class:`mymyr.rl.Outcome`,
+  ``final_task_ids``, ``final_steps``, ``final_return``, with ``costs=True`` ``final_cost``), ``reset_where``, ``refresh``, ``expand`` (padded) and
+  ``expand_flat``. They are XLA FFI calls (CPU: ``rl::HostEnv``, CUDA: ``cuda::DeviceEnv`` on
   XLA's stream), so they run inside ``jax.jit``, ``jax.vmap`` and ``lax.scan``; JAX keys seed the counter-based RNG
   (:func:`key_seed`), and a jitted rollout equals the native environments for the same seeds::
 
@@ -17,6 +18,11 @@
 
       state, rewards = jax.lax.scan(body, state, None, length=200)
 
+  ``rollout(key, state, steps, policy)`` is that scan with a policy, its outputs stacked in a :class:`Rollout`.
+  ``restore(state, source, index=...)`` continues environments from rows of another state (branches of one state,
+  environments that go back), ``state_dict`` and ``load_state_dict`` save a state and load it on another device.
+- :class:`EpisodeStats`: the sums of the finished episodes per instance, a pytree that ``info`` updates in the carry
+  of a ``scan``.
 - mctx (:func:`mctx_recurrent_fn`, :func:`mctx_root`): batched MCTS over successor slots (action = successor index
   in canonical order, invalid slots masked) with a user value function.
 - flashbax (:func:`transition_item`, :func:`transition_spec`): the pytree of one transition (state words, labels,
@@ -27,31 +33,35 @@
   ``mymyr.rl`` versions.
 - The policy helpers of :mod:`mymyr.rl` (``segment_log_softmax``, ``segment_sample``, ``segment_take``,
   ``segment_pad``, ``gae``, ...) take JAX arrays, under ``jit``, ``vmap`` and ``scan`` too; ``segment_sample`` takes an
-  environment's key, ``state.env_id`` and ``state.draws``.
+  environment's key, ``state.env_ids`` and ``state.draws``.
 
 Numeric tasks use the general device environment path.
 """
 
 from .._actions import ActionRows
 from ._env import Env, EnvState, Observation, SuiteObservation, as_words, key_seed
+from ._episodes import EpisodeStats
 from ._expand import FlatExpansion, PaddedExpansion, expand, expand_flat, expand_unsupported
 from ._ffi import register, registered
 from ._inputs import InputState, RingState
 from ._flashbax import transition_example, transition_item, transition_spec
 from ._mctx import goal_count_value, mctx_recurrent_fn, mctx_root
 from ._ops import HerBatch, her_relabel, novelty_update, prefix_masks, schema_masks, visited_mask
+from ._rollout import Rollout
 from . import rng
 
 __all__ = [
     "ActionRows",
     "Env",
     "EnvState",
+    "EpisodeStats",
     "FlatExpansion",
     "HerBatch",
     "InputState",
     "Observation",
     "PaddedExpansion",
     "RingState",
+    "Rollout",
     "SuiteObservation",
     "as_words",
     "expand",

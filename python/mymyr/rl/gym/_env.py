@@ -1,14 +1,17 @@
 """Env: one planning environment as a gymnasium.Env."""
 
+from collections.abc import Mapping
 from typing import Any, Optional
 
 import gymnasium
 import numpy as np
 from gymnasium import spaces
+from numpy.typing import ArrayLike
 
 from mymyr._core import Action, State, Task
 from mymyr._core._rl import CpuEnvPool
 from mymyr.rl._inputs import HostInputs
+from mymyr.rl._sampling import InstanceSampler
 
 from ._core import (
     Draws,
@@ -20,8 +23,10 @@ from ._core import (
     check_seed,
     env_config,
     ground_index,
+    load_state,
     make_observer,
     render_text,
+    save_state,
 )
 
 __all__ = ["Env"]
@@ -72,9 +77,9 @@ class Env(gymnasium.Env):
     terminations and truncations are those of ``mymyr.rl.CpuEnvPool`` (the RL contract, with the same keywords):
     ``reward = step_reward``, plus ``goal_reward`` on reaching a goal, plus ``dead_end_reward`` on reaching (or being
     stuck in) a dead end; ``terminated`` at a goal or a terminal dead end; ``truncated`` after ``max_steps`` steps of
-    an episode (None: never). Goals and terminal dead ends are absorbing: a step there does not move, pays nothing and
-    stays terminated. A reset into a goal state (a solved instance) reports ``info["is_goal"]``, and its first step is
-    such an absorbing step.
+    an episode (one limit, or one per instance; None: never). Goals and terminal dead ends are absorbing: a step there
+    does not move, pays nothing and stays terminated. A reset into a goal state (a solved instance) reports
+    ``info["is_goal"]``, and its first step is such an absorbing step.
 
     Seeding: ``reset(seed=s)`` seeds ``np_random`` and the instance draws: episode k after it starts in the sampler's
     draw for (s, ``env_id``, k), as env ``env_id`` of a ``CpuEnvPool(seed=s)`` or a torch ``BatchedEnv(seed=s)``,
@@ -82,9 +87,11 @@ class Env(gymnasium.Env):
     trajectory of a sequence of actions in every process.
 
     ``info``: ``task_id`` (the instance), ``num_actions`` (applicable actions of the observed state), ``is_goal``
-    (the observed state is a goal), ``steps`` (the episode's steps), ``action_mask`` (index actions), ``invalid``
-    (steps), ``terminated`` (resets: the initial state is terminal, a goal or a terminal dead end, so the first step
-    is absorbing). ``render_mode="ansi"``: :meth:`render` returns the state's atoms and the goal as text.
+    (the observed state is a goal), ``steps`` (the episode's steps), ``episode_return`` (the sum of its rewards), with
+    ``costs=True`` ``cost`` (of the step's action under the task's objective, as ``CpuEnvPool`` with ``costs=True`` has
+    it; 0 for a reset and for no move) and ``episode_cost`` (the sum of the episode's),
+    ``action_mask`` (index actions), ``invalid`` (steps), ``terminated`` (resets: the initial state is terminal, a
+    goal or a terminal dead end, so the first step is absorbing). ``render_mode="ansi"``: :meth:`render` returns the state's atoms and the goal as text.
     """
 
     metadata = {"render_modes": ["ansi"], "render_fps": 4}
@@ -107,7 +114,7 @@ class Env(gymnasium.Env):
         max_actions: Optional[int] = None,
         sampler: Any = "auto",
         env_id: int = 0,
-        max_steps: int | None = None,
+        max_steps: int | ArrayLike | None = None,
         step_reward: float = 0.0,
         goal_reward: float = 1.0,
         dead_end: str = "no_successors",
@@ -115,6 +122,7 @@ class Env(gymnasium.Env):
         dead_end_terminal: bool = True,
         render_mode: Optional[str] = None,
         graph_inputs: Optional[dict] = None,
+        costs: bool = False,
     ) -> None:
         if render_mode is not None and render_mode not in self.metadata["render_modes"]:
             raise ValueError(f"mymyr: render_mode must be None or 'ansi', not {render_mode!r}")
@@ -140,7 +148,7 @@ class Env(gymnasium.Env):
         words = self._problems.words or None
         self._pool: Optional[CpuEnvPool] = CpuEnvPool(
             self._problems.table, 1, threads=1, autoreset=False, sampler=None, words=words,
-            **env_config(max_steps, step_reward, goal_reward, dead_end, dead_end_reward, dead_end_terminal),
+            **env_config(max_steps, step_reward, goal_reward, dead_end, dead_end_reward, dead_end_terminal, costs),
         )  # fmt: skip
         self._inputs: Optional[HostInputs] = None
         if getattr(self._observer, "attachments", ()):
@@ -160,6 +168,9 @@ class Env(gymnasium.Env):
         self._task_id = 0
         self._count = 0
         self._steps = 0
+        self._return = 0.0
+        self._costs = bool(costs)
+        self._cost = self._episode_cost = 0.0  # of the last step (0 after a reset), of the episode
         self._at_goal = False
         self._state: Optional[State] = None
         self._actions: Optional[list[Action]] = None
@@ -175,6 +186,18 @@ class Env(gymnasium.Env):
     def num_instances(self) -> int:
         """The number of instances an episode can start in (task ids 0 .. num_instances - 1)."""
         return len(self._problems)
+
+    @property
+    def sampler(self) -> Optional[InstanceSampler]:
+        """The distribution of the instances that episodes start in (None: no sampling, or one instance). Read-only:
+        :meth:`set_instance_weights` changes it."""
+        return self._draws.sampler
+
+    def set_instance_weights(self, weights: Any) -> None:
+        """New weights [num_instances] for the instances that episodes start in from now on: finite, not negative, not
+        all zero, else ValueError and the distribution stays. The running episode, the seeds and the episode counters
+        stay. ValueError with ``sampler=None``; over one instance the weight is only checked."""
+        self._draws.set_weights("Env.set_instance_weights", weights)
 
     @property
     def task_id(self) -> int:
@@ -259,6 +282,24 @@ class Env(gymnasium.Env):
         info["invalid"] = invalid
         return self._observe(), reward, terminated, truncated, info
 
+    def state_dict(self) -> dict[str, Any]:
+        """The state to save: a dict of NumPy arrays and plain values (nested), which pickles, with the environment's
+        state, the seed and counter of its instance draws, the instance weights and the ``graph_inputs`` providers. Not
+        in it: the arrays of external inputs, the random generators ``np_random`` and of the action space, and the
+        options of the constructor. Raises RuntimeError before the first reset."""
+        self._require_reset("state_dict()")
+        return save_state(self._open_pool(), self._draws, self._inputs, {}, cost=self._cost if self._costs else None)
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> tuple[Any, dict]:
+        """Continues from the :meth:`state_dict` of an environment over the same problems, also before the first reset,
+        and returns the current (observation, info), as reset does. ``env_id`` and the options of the constructor are
+        no state. ValueError, and nothing changes, for a state of another environment."""
+        cost, = load_state("Env.load_state_dict", state, self._open_pool(), self._draws, self._inputs, {}, ("cost",),
+                           self._capture)
+        if self._costs:
+            self._cost = float(cost)
+        return self._observe(), self._info()
+
     def render(self) -> Optional[str]:
         """The state's atoms and the goal as text under ``render_mode="ansi"``, else None."""
         if self.render_mode != "ansi":
@@ -278,9 +319,9 @@ class Env(gymnasium.Env):
             raise RuntimeError("mymyr: the environment is closed")
         return self._pool
 
-    def _require_reset(self) -> None:
+    def _require_reset(self, call: str = "step()") -> None:
         if self._rows is None:
-            raise RuntimeError("mymyr: call reset() before step()")
+            raise RuntimeError(f"mymyr: call reset() before {call}")
 
     def _capture(self, batch: Any) -> None:
         if self._inputs is not None:
@@ -292,6 +333,10 @@ class Env(gymnasium.Env):
         self._task_id = int(batch.task_ids[0])
         self._count = int(batch.count[0])
         self._steps = int(batch.steps[0])
+        self._return = float(batch.episode_return[0])
+        if self._costs:
+            self._cost = float(batch.cost[0]) if batch.stepped else 0.0
+            self._episode_cost = float(batch.episode_cost[0])
         self._at_goal = bool(batch.at_goal[0])
         self._state = None
         self._actions = None
@@ -327,7 +372,10 @@ class Env(gymnasium.Env):
         return out[0]
 
     def _info(self) -> dict:
-        info = {"task_id": self._task_id, "num_actions": self._count, "is_goal": self._at_goal, "steps": self._steps}
+        info = {"task_id": self._task_id, "num_actions": self._count, "is_goal": self._at_goal, "steps": self._steps,
+                "episode_return": self._return}
+        if self._costs:
+            info.update(cost=self._cost, episode_cost=self._episode_cost)
         if self.max_actions is not None:
             info["action_mask"] = (np.arange(self.max_actions) < self._count).astype(np.int8)
         return info

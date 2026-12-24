@@ -96,7 +96,7 @@ Window rollout(const TaskPtr& task, u64 N, u64 T, u64 seed)
 {
     rl::EnvConfig cfg;
     cfg.seed = seed;
-    cfg.max_steps = 6;
+    cfg.max_steps = {6};
     rl::HostEnv env(rl::TaskTable::single(task), cfg);
     Window w;
     w.W = env.words();
@@ -326,7 +326,7 @@ TEST(DeviceCountCache, SokobanRecordsKeysAndStaysEqualToTheHost)
     auto ctx = context();
     rl::EnvConfig cfg;
     cfg.seed = 21;
-    cfg.max_steps = 50;
+    cfg.max_steps = {50};
     cfg.goal_reward = 1.0f;
     cuda::DeviceEnv env(ctx, rl::TaskTable::single(task), cfg);
     ASSERT_TRUE(env.fast());
@@ -1026,7 +1026,7 @@ TEST(DeviceRlOps, LiftedHindsightDeviceEqualsHostAndCapturedReplay)
                 if (graph)
                     cuda::check(cudaGraphDestroy(graph), "destroy graph");
                 cuda::check(cudaMemsetAsync(task_ids.data(), 0, N*sizeof(i32), stream), "restore ids");
-                c.max_steps = 0;
+                c.max_steps = {0};
                 run();
                 compare(std::vector<u64>{8}, b.status);
                 compare(std::vector<i32>(N, 0), b.count);

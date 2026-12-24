@@ -368,19 +368,19 @@ def test_a_jitted_jax_scan_encodes_the_changed_declaration(blocks_table, variant
     def body(s, x):
         key, given = x
         s2, o, _, terminated, truncated, info = env.step(key, s, inputs={spec.input["candidates"]: given})
-        return s2, (o, info["final_obs"], info["final_state"], info["schema"], terminated | truncated, s.task_id)
+        return s2, (o, info["final_obs"], info["final_states"], info["schema"], terminated | truncated, s.task_ids)
 
     _, (obs, final, final_states, schema, done, before) = jax.jit(lambda s, x: jax.lax.scan(body, s, x))(state, xs)
     pre = words64(state.states, env.words)
     tuples = 0
     for k in range(K):
         o = step_at(obs, k)
-        post = words64(o.state, env.words)
+        post = words64(o.states, env.words)
         snapshot = oracle.step(list(range(n)), pre, np.zeros(n), np.asarray(schema[k]), np.zeros((n, 1), np.int32),
                                np.asarray(done[k]), post)
         assert_padded(step_at(final, k), executor(encoder, final_states[k], before[k],
                                                   explicit(snapshot, values[k], env.words), env.words, n), k)
-        assert_padded(o.encoding, executor(encoder, o.state, o.task_id,
+        assert_padded(o.encoding, executor(encoder, o.states, o.task_ids,
                                            explicit(oracle.snapshot(range(n)), values[k], env.words), env.words, n), k)
         tuples += int(np.asarray(o.encoding.relation(options["name"]).counts()).sum())
         pre = post

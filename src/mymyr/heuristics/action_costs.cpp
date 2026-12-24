@@ -63,16 +63,16 @@ std::string expr_text(const TaskData& T, u32 e)
     return "?";
 }
 
-/// Whether expression e reads the auxiliary function total-cost.
-bool reads_total_cost(const TaskData& T, u32 e)
+/// Whether expression e reads a function of the given kind (Auxiliary: total-cost).
+bool reads(const TaskData& T, u32 e, FuncKind kind)
 {
     const Expr& x = T.exprs[e];
     switch (x.op)
     {
         case ExprOp::Number: return false;
-        case ExprOp::Function: return T.functions[x.func.v].kind == FuncKind::Auxiliary;
-        case ExprOp::Neg: return reads_total_cost(T, x.a);
-        default: return reads_total_cost(T, x.a) || reads_total_cost(T, x.b);
+        case ExprOp::Function: return T.functions[x.func.v].kind == kind;
+        case ExprOp::Neg: return reads(T, x.a, kind);
+        default: return reads(T, x.a, kind) || reads(T, x.b, kind);
     }
 }
 }  // namespace
@@ -92,7 +92,7 @@ ActionCosts::ActionCosts(const Task& task) : m_task(&task), m_num(&task.numeric(
                                         " is not supported: maximization is not supported (every search minimizes)");
         const Expr& x = T.exprs[T.metric->expr];
         total_cost = x.op == ExprOp::Function && T.functions[x.func.v].kind == FuncKind::Auxiliary;
-        if (!total_cost && reads_total_cost(T, T.metric->expr))
+        if (!total_cost && reads(T, T.metric->expr, FuncKind::Auxiliary))
             throw std::invalid_argument("mymyr: the metric " + m_metric_text +
                                         " is not supported: total-cost can only be the whole metric, (:metric minimize "
                                         "(total-cost)); other metrics are expressions over the numeric fluents");
@@ -108,6 +108,13 @@ ActionCosts::ActionCosts(const Task& task) : m_task(&task), m_num(&task.numeric(
             m_max_constant = -1;
             for (SchemaCost& c : m_schemas)
                 c.kind = Cost::Dynamic;
+            m_fixed_metric = !N.slots || !reads(T, T.metric->expr, FuncKind::Fluent);
+            if (m_fixed_metric)
+            {
+                const f64 v = plan::eval(N, N.metric, nullptr, nullptr);
+                for (SchemaCost& c : m_schemas)
+                    c.value = v - v;
+            }
         }
         return;  // Unit: every action costs 1, g starts at 0
     }
@@ -153,29 +160,34 @@ ActionCosts::ActionCosts(const Task& task) : m_task(&task), m_num(&task.numeric(
         SchemaCost& c = m_schemas[s];
         c.kind = Cost::Const;
         c.value = 0;
-        bool found = false;
+        if (task.compiled().schemas[s].pre[1].never)
+        {
+            c.value = std::numeric_limits<f64>::quiet_NaN();
+            continue;
+        }
         auto dynamic = [&]
         {
             c.kind = Cost::Dynamic;
+            c.terms.clear();
             c.params.clear();
             m_independent = false;
             m_integral = false;
             m_max_constant = -1;
         };
+        bool depends = false, integral = true;
         for (const ConditionalEffect& ce : T.effects_of(sc))
         {
             if (!ce.auxiliary || c.kind == Cost::Dynamic)
                 continue;
             if (ce.extra_params.count != 0 || ce.condition.literals.count != 0 || ce.condition.constraints.count != 0 ||
-                ce.auxiliary->op != AssignOp::Increase || found)
+                ce.auxiliary->op != AssignOp::Increase)
             {
-                dynamic();  // conditional, not an increase, or several: the successor generator evaluates them
+                dynamic();  // conditional or not an increase: the successor generator evaluates them
                 continue;
             }
-            found = true;
-            c.expr = ce.auxiliary->expr;
-            // classify the expression: constant (numbers only), depending on static functions, or on fluents
-            bool depends = false, integral = true, fluent = false;
+            c.terms.push_back(ce.auxiliary->expr);
+            // classify the expression: numbers only, depending on static functions, or on fluents
+            bool fluent = false;
             std::function<void(u32)> scan = [&](u32 e)
             {
                 const Expr& x = T.exprs[e];
@@ -204,37 +216,34 @@ ActionCosts::ActionCosts(const Task& task) : m_task(&task), m_num(&task.numeric(
                         scan(x.b);
                 }
             };
-            scan(c.expr);
+            scan(ce.auxiliary->expr);
             if (fluent)
-            {
                 dynamic();
-                continue;
-            }
-            std::sort(c.params.begin(), c.params.end());
-            m_integral &= integral;
-            if (depends)
-            {
-                c.kind = Cost::Expr;
-                m_max_constant = -1;
-            }
-            else
-            {
-                c.value = evaluate(c.expr, nullptr);
-                if (!(c.value >= 0))
-                    throw std::invalid_argument(std::string(std::isnan(c.value) ? "mymyr: undefined action cost (a division by zero) in schema '"
-                                                                                : "mymyr: negative action cost in schema '") +
-                                                std::string(T.str(sc.name)) + "'");
-                if (m_max_constant >= 0)
-                    m_max_constant = std::max(m_max_constant, c.value);
-            }
         }
+        if (c.kind == Cost::Dynamic)
+            continue;
+        std::sort(c.params.begin(), c.params.end());
+        m_integral &= integral;
+        if (depends)
+        {
+            c.kind = Cost::Expr;
+            m_max_constant = -1;
+            continue;
+        }
+        c.value = evaluate(c, nullptr);
+        c.terms.clear();
+        if (c.value < 0)
+            throw std::invalid_argument("mymyr: negative action cost in schema '" + std::string(T.str(sc.name)) + "'");
+        if (m_max_constant >= 0 && !std::isnan(c.value))
+            m_max_constant = std::max(m_max_constant, c.value);
     }
     u32 places = 0;
     for (const SchemaCost& c : m_schemas)
-        if (c.kind == Cost::Const)
+        if (c.kind == Cost::Const && !std::isnan(c.value))
             places = std::max(places, places_of(c.value));
-        else if (c.kind == Cost::Expr)
-            places = std::max(places, decimal_places(c.expr));
+        else
+            for (const u32 e : c.terms)
+                places = std::max(places, decimal_places(e));
     m_exact = places < k_inexact;
     m_scale = std::pow(10.0, std::min(places, k_inexact - 1));
 }
@@ -263,13 +272,37 @@ u64 ActionCosts::relaxed_cost(u32 schema, const ObjectId* binding) const
     const SchemaCost& c = m_schemas[schema];
     if (c.kind == Cost::Dynamic)
         return 0;
-    const f64 v = c.kind == Cost::Const ? c.value : evaluate(c.expr, binding);
+    const f64 v = c.kind == Cost::Const ? c.value : evaluate(c, binding);
     if (std::isnan(v))
         return k_undefined;
     if (v < 0)
         throw std::domain_error("mymyr: negative action cost");
     const f64 n = m_exact ? std::nearbyint(v * m_scale) : std::floor(v * m_scale);
     return n >= 9223372036854775808.0 ? u64{1} << 63 : static_cast<u64>(n);
+}
+
+void ActionCosts::check_step_costs() const
+{
+    if (m_kind != Kind::TotalCost)
+        return;
+    const TaskData& T = m_task->data();
+    for (usize s = 0; s < T.schemas.size(); ++s)
+    {
+        if (m_schemas[s].kind != Cost::Dynamic)
+            continue;  // increases over numbers and static functions, or no action
+        for (const ConditionalEffect& ce : T.effects_of(T.schemas[s]))
+        {
+            if (!ce.auxiliary || (ce.auxiliary->op == AssignOp::Increase &&
+                                  !reads(T, ce.auxiliary->expr, FuncKind::Auxiliary)))
+                continue;
+            const std::string schema = "mymyr: action '" + std::string(T.str(T.schemas[s].name)) + "' ";
+            if (ce.auxiliary->op == AssignOp::Decrease)
+                throw std::invalid_argument(schema + "decreases total-cost: a step has no such cost (action costs are "
+                                                     "increases)");
+            throw std::invalid_argument(schema + "changes total-cost by more than an increase over other functions: the "
+                                                 "cost of a step would depend on the total cost before it");
+        }
+    }
 }
 
 void ActionCosts::undefined_metric(const char* where) const
@@ -376,9 +409,8 @@ f64 ActionCosts::evaluate(u32 e, const ObjectId* binding) const
     return std::numeric_limits<f64>::quiet_NaN();
 }
 
-f64 ActionCosts::evaluate_checked(u32 expr, const ObjectId* binding) const
+f64 ActionCosts::checked(f64 v)
 {
-    const f64 v = evaluate(expr, binding);
     if (!(v >= 0))  // NaN (undefined static function value) or negative
         throw std::domain_error(std::isnan(v) ? "mymyr: action cost undefined (a static function value is missing or a "
                                                 "division by zero)"

@@ -328,15 +328,19 @@ TEST(DeviceStateSpace, TransitionCostsEqualHost)
     ASSERT_TRUE(r.host);
     EXPECT_EQ(std::vector<f64>(r.host->costs().begin(), r.host->costs().begin() + 4), (std::vector<f64>{1, 7, 10, 10}));
     EXPECT_DOUBLE_EQ(r.host->cost_goal_distances()[0], 6.0);
-    // an undefined cost (a missing step-cost): the CPU drops the action, the device refuses
+    // an undefined cost (a missing step-cost): the action does not exist
     const TaskPtr undefined = pddl_task(kCountDomain, R"(
 (define (problem p) (:domain count)
- (:objects c0 c1 - cell)
- (:init (at c0) (next c0 c1) (= (total-cost) 0))
- (:goal (at c1))
+ (:objects c0 c1 c2 - cell)
+ (:init (at c0) (next c0 c1) (next c1 c2) (next c0 c2) (next c2 c0) (= (total-cost) 0)
+        (= (step-cost c0 c1) 1) (= (step-cost c1 c2) 2) (= (step-cost c2 c0) 3))
+ (:goal (at c2))
  (:metric minimize (total-cost)))
 )");
-    EXPECT_THROW((void)cuda::state_space(ctx, undefined, dev_options(cpu_options())), std::domain_error);
+    const StateSpaceResult three = generate_state_space(undefined, cpu_options());
+    ASSERT_EQ(three.status, search::SearchStatus::Exhausted);
+    ASSERT_EQ(three.space->costs().size(), 7u);  // a jump along every edge, a step along those with a cost
+    expect_device_equals(ctx, undefined, three, dev_options(cpu_options()), true, "undefined costs");
 }
 
 TEST(DeviceStateSpace, CostProgramsEqualHost)
@@ -376,6 +380,16 @@ TEST(DeviceStateSpace, CostProgramsEqualHost)
             expect_equal(*cpu[i].space, *all.results[i].host, true, "wide table " + std::to_string(i));
         }
         EXPECT_EQ(all.stats.host_cost_ms, 0.0);
+        // the same costs as two increases of total-cost
+        const TaskPtr split = Task::create(test::split_increases(tasks[0]->data()));
+        ASSERT_EQ(heuristics::ActionCosts(*split).cost_terms(0).size(), 2u);
+        const StateSpaceResult two = generate_state_space(split, cpu_options());
+        ASSERT_EQ(two.status, search::SearchStatus::Exhausted);
+        expect_equal(*cpu[0].space, *two.space, true, "two increases, CPU");
+        expect_device_equals(ctx, split, two, dev_options(cpu_options()), true, "two increases");
+        cuda::DeviceStateSpaceStats st;
+        (void)cuda::state_space(ctx, split, dev_options(cpu_options()), &st);
+        EXPECT_EQ(st.host_cost_ms, 0.0);
     }
     // a negative cost: the host's error (the post-processing), as with the CPU's costs
     const std::string negative = test::wide_domain(test::k_wide_negative);

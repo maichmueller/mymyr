@@ -85,7 +85,7 @@ def test_rollouts_match_state_sets(name, threads, autoreset):
             got = rl.visited_mask(env.visited.numpy(), env.visited_count.numpy(), hashes, parent)
             np.testing.assert_array_equal(got, [s in history[int(p)] for s, p in zip(successors, parent)])
         assert not env.visited_status.any()
-        assert pool.visited_status == 0
+        assert not np.asarray(pool.visited_status).any()
     assert env.visited_capacity == pool.visited_capacity == 32
     env.close()
 
@@ -107,12 +107,17 @@ def test_overflow_only_misses_revisits(threads):
             if b.revisited[i]:
                 assert state in seen[i]
             seen[i].add(state)
-    assert env.visited_status.item() == pool.visited_status == 1
-    assert (env.visited_count == 2).any()
+    status = np.asarray(pool.visited_status)
+    assert status.shape == (16,) and status.dtype == np.int32 and status.any()
+    np.testing.assert_array_equal(env.visited_status, status)
+    full = env.visited_count == 2
+    assert full.any()
+    assert env.visited_status[full].all()  # a full table overflowed
     env.clear_visited()
     pool.clear_visited()
     assert torch.all(env.visited_count == 1)
-    assert env.visited_status.item() == pool.visited_status == 1
+    np.testing.assert_array_equal(env.visited_status, status)  # sticky
+    np.testing.assert_array_equal(pool.visited_status, status)
     a, b = env.step(torch.full((16,), -1)), pool.step(actions=[-1] * 16)
     assert a.revisited.all() and np.asarray(b.revisited).all()
 
@@ -214,6 +219,7 @@ def test_absorbed_goal_and_disabled_tracking():
     assert torch.equal(env.visited, before)
     off = BatchedEnv(task, 2)
     assert off.visited is off.visited_count is off.visited_status is None
+    assert rl.CpuEnvPool(task, 2).visited_status is None
     assert not off.step().revisited.any()
     assert not np.asarray(rl.CpuEnvPool(task, 2).step().revisited).any()
 
@@ -427,7 +433,7 @@ def test_device_rollouts_equal_host(kind, autoreset, capacity):
                 got = rl.visited_mask(gpu.visited, gpu.visited_count, hashes, parents)
             assert torch_equal(want, got.cpu())
     assert revisits
-    assert int(cpu.visited_status) == (1 if capacity == 4 else 0)
+    assert cpu.visited_status.any() == (capacity == 4)
     gpu.check_errors()
     cpu.close()
     gpu.close()
@@ -654,13 +660,13 @@ def test_replay_invalidates_saved_tensors():
     device = gpu_device()
     table = rl.TaskTable([text_task("gripper__prob05"), text_task("gripper__prob05")])
     encoder = encoding.FlatRelationEncoder(table, targets=("action",))
-    env = BatchedEnv(table, 8, device=device, seed=3, max_steps=3, goals=True, track_visited=True,
+    env = BatchedEnv(table, 8, device=device, seed=3, max_steps=3, goals=True, track_visited=True, costs=True,
                      observation=encoder, obs_actions=True,
                      obs_capacities=dict(entities=1 << 10, args=1 << 12, targets=1 << 10))
     rollout = env.capture(2, final=True)
     schema = torch.ops.mymyr.step.default._schema
     mutated = [a.name for a in schema.arguments if a.alias_info is not None and a.alias_info.is_write]
-    written = {name: getattr(env, name) for name in mutated if name != "revisited"}
+    written = {name: getattr(env, name) for name in mutated if name not in ("revisited", "inputs")}
 
     def add(name, value):
         if isinstance(value, torch.Tensor):
@@ -707,7 +713,7 @@ def test_compiled_device_steps_keep_tables():
 
     device = gpu_device()
     task = task_of("gripper__prob05")
-    opts = dict(track_visited=32, max_steps=5, seed=3, device=device)
+    opts = dict(track_visited=32, max_steps=5, seed=3, device=device, costs=True)
     eager, compiled = BatchedEnv(task, 8, **opts), BatchedEnv(task, 8, **opts)
 
     def loop(env):
@@ -738,12 +744,13 @@ def test_compiled_device_steps_keep_tables():
         (ops.visited_mask.default, (eager.visited, eager.visited_count, hashes, parents % 4, rows)),
         (ops.clear_visited.default, (eager.handle, eager.states, None, eager.visited, eager.visited_count,
                                      eager.visited_status, parents % 3 == 0)),
-        (ops.step.default, (eager.handle, eager.states, None, eager.steps, eager.draws, eager.counts, eager.views,
-                            eager.count, eager.at_goal, None, None, None, None, 0, True, None, None, eager.visited,
-                            eager.visited_count, eager.visited_status, torch.zeros(8, dtype=torch.bool, device=device))),
-        (ops.reset.default, (eager.handle, eager.states, None, eager.steps, eager.counts, eager.views, None, None,
-                             eager.count, eager.at_goal, parents % 2 == 0, False, eager.visited, eager.visited_count,
-                             eager.visited_status)),
+        (ops.step.default, (eager.handle, eager.states, None, eager.steps, eager.episode_return, eager.episode_cost,
+                            eager.episode_over, eager.draws, eager.counts, eager.views, eager.count, eager.at_goal, None,
+                            None, None, None, 0, True, [], None, None, eager.visited, eager.visited_count,
+                            eager.visited_status, torch.zeros(8, dtype=torch.bool, device=device))),
+        (ops.reset.default, (eager.handle, eager.states, None, eager.steps, eager.episode_return, eager.episode_cost,
+                             eager.episode_over, eager.counts, eager.views, None, None, eager.count, eager.at_goal,
+                             parents % 2 == 0, False, eager.visited, eager.visited_count, eager.visited_status)),
     ]
     for op, args in cases:
         result = torch.library.opcheck(op, args)

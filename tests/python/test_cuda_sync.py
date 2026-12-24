@@ -363,6 +363,15 @@ def default_jax(array):
     return jnp.asarray(array.cpu().numpy() if hasattr(array, "cpu") else array)
 
 
+def saved_on_the_gpu(c):
+    """A JAX environment on the CPU and a state of it whose arrays are on the GPU."""
+    env, state = cpu_jax_env(c)
+    import jax.numpy as jnp
+
+    return env, {name: value if name == "layout" else jnp.asarray(np.asarray(value))
+                 for name, value in env.state_dict(state).items()}
+
+
 def on_the_suite(c, name, ids):
     from mymyr import cuda
 
@@ -577,8 +586,23 @@ WAITING = {
     "Env.reset_where / a JAX mask for the CPU": (
         cpu_jax_env, lambda c, e: e[0].reset_where(e[1], default_jax(c.ids) == 0)),
     "Env.step / JAX actions for the CPU": (cpu_jax_env, lambda c, e: e[0].step(0, e[1], default_jax(c.ids))),
+    "BatchedEnv.set_instance_weights / CUDA weights for the CPU": (
+        cpu_env, lambda c, env: env.set_instance_weights(c.ids[:1] + 1)),
+    "CpuEnvPool.set_instance_weights": (lambda c: rl.CpuEnvPool(c.table, 2),
+                                        lambda c, pool: pool.set_instance_weights(c.ids[:1] + 1)),
+    "Env.instance_thresholds / JAX weights for the CPU": (
+        cpu_jax_env, lambda c, e: e[0].instance_thresholds(default_jax(c.ids[:1] + 1))),
     "Env.random_actions / a JAX key for the CPU": (
         cpu_jax_env, lambda c, e: e[0].random_actions(__import__("jax").random.key(0), e[1])),
+    "BatchedEnv.restore / a CUDA index for the CPU": (
+        cpu_env, lambda c, env: env.restore(env.snapshot(), index=c.ids)),
+    "BatchedEnv.load_state_dict / a state on a device for the CPU": (
+        lambda c: (cpu_env(c), env_of(c).state_dict()), lambda c, e: e[0].load_state_dict(e[1])),
+    "Env.restore / a JAX index for the CPU": (
+        cpu_jax_env, lambda c, e: e[0].restore(e[1], e[1], index=default_jax(c.ids))),
+    "Env.rollout / JAX ids for the CPU": (
+        cpu_jax_env, lambda c, e: e[0].rollout(0, e[1], 2, next_task_ids=default_jax(c.ids))),
+    "Env.load_state_dict / JAX arrays for the CPU": (saved_on_the_gpu, lambda c, e: e[0].load_state_dict(e[1])),
     "Env.expand / JAX ids for the CPU": (cpu_jax_env, lambda c, e: e[0].expand(e[1].states, 8, default_jax(c.ids))),
     "Env.expand_flat / JAX ids for the CPU": (
         cpu_jax_env, lambda c, e: e[0].expand_flat(e[1].states, 99, default_jax(c.ids))),
@@ -593,8 +617,13 @@ WAITING = {
     "BatchedEnv.reset / goals": (env_with_goals, lambda c, e: e[0].reset(goal_pos=e[1], goal_neg=e[2])),
     "BatchedEnv.step / actions": (env_of, lambda c, env: env.step(np.zeros(4, np.int64))),
     "BatchedEnv.step / next_task_ids": (env_of, lambda c, env: env.step(next_task_ids=[0] * 4)),
+    "BatchedEnv.set_instance_weights": (env_of, lambda c, env: env.set_instance_weights([1.0])),
     "BatchedEnv.clear_visited": (lambda c: env_of(c, track_visited=True, max_steps=4),
                                  lambda c, env: env.clear_visited(c.rows.cpu()[:, 0] == 0)),
+    "BatchedEnv.restore": (env_of, lambda c, env: env.restore(env.snapshot(), index=[0, 0, 1, 3])),
+    "BatchedEnv.restore / mask": (env_of, lambda c, env: env.restore(env.snapshot(), mask=c.rows.cpu()[:, 0] == 0)),
+    "BatchedEnv.load_state_dict": (lambda c: (env_of(c), cpu_env(c).state_dict()),
+                                   lambda c, e: e[0].load_state_dict(e[1])),
     "BatchedEnv.capture": (env_of, lambda c, env: env.capture(2)),
     "BatchedEnv.rollout": (lambda c: env_of(c, observation=encoder(c)),
                            lambda c, env: env.rollout(2, record_obs=False, bootstrap=lambda env, obs: obs.count)),
@@ -789,10 +818,13 @@ def test_a_call_that_reads_device_arrays_is_reported_once(case):
         "a host operation": (lambda: jax_expand(case, rows, ids, capacity=99),
                              lambda: rj.expand(case.table, rows, 8, ids, capacity=99),
                              lambda: jax_encode(e, rows, ids, actions=True, capacities=BATCH_CAPS),
-                             lambda: jax_encode(e, rows, ids, actions=True)),
+                             lambda: jax_encode(e, rows, ids, actions=True),
+                             lambda: rj.EpisodeStats(1).update(env.step(0, state)[-1])),
         "Env.expand": (lambda: env.expand(state.states, 8, ids), lambda: env.expand(state.states, 8, ids, capacity=99)),
         "Env.expand_flat": (lambda: env.expand_flat(state.states, 99, ids),),
         "Env.encode": (lambda: env.encode(state.states, ids),),
+        "Env.step": (lambda: env.step(0, state._replace(task_ids=ids)),),
+        "Env.rollout": (lambda: env.rollout(0, state._replace(task_ids=ids), 2, final=True),),
     }
     for name, own in calls.items():
         for k, call in enumerate(own):
@@ -1008,7 +1040,8 @@ def test_what_is_built_from_device_arrays_is_refused(case):
 # ------------------------------------------------------------------------------------------------ paths without a wait
 
 
-def test_the_fast_path_does_not_wait(case):
+@pytest.mark.parametrize("costs", [False, True], ids=["", "costs"])
+def test_the_fast_path_does_not_wait(case, costs):
     import torch
     from mymyr.rl.torch import BatchedEnv
 
@@ -1016,15 +1049,21 @@ def test_the_fast_path_does_not_wait(case):
     per_domain = [encoding.FlatRelationEncoder(t) for t in suite.tables]
     for table, encoders in ((case.table, encoder(case)), (suite, per_domain)):
         env = BatchedEnv(table, 8, device=case.device, seed=3, max_steps=4, track_visited=True, observation=encoders,
-                         obs_capacities=CAPS)
+                         obs_capacities=CAPS, costs=costs)
         mask = torch.arange(8, device=case.device) % 2 == 0
+        weights = torch.ones(env.num_instances, device=case.device)
         env.step()  # the first calls allocate the scratch of the stream
+        kept, index = env.snapshot(), torch.arange(7, -1, -1, device=case.device)
         with no_host_waits():
             for _ in range(6):
                 env.step(env.random_actions())
                 env.reset(mask)
                 env.refresh()
                 env.clear_visited(mask)
+                env.set_instance_weights(weights)
+                env.snapshot(kept)
+                env.restore(kept, index=index, mask=mask, rng=False)
+                env.state_dict()
                 env.is_goal()
                 env.encode_observation()
         env.check_errors()
@@ -1033,13 +1072,20 @@ def test_the_fast_path_does_not_wait(case):
 def test_the_maps_of_a_host_batch_of_jax_arrays_stay_in_host_memory(case):
     """Ids of the host do not go through JAX's default device, the GPU, from which the maps would read them back."""
     batch, entities = host_jax_batch(case)
+    import jax
+
     expansion, zeros = rl.expand(case.table, case.host, np.zeros(4, np.int32)), np.zeros(4, np.int64)
     empty = encoder(case, targets=("action",)).encode(case.host[:0], zeros[:0], framework="jax")
     goals = encoder(case, targets=("goal",)).encode(case.host, zeros, framework="jax")
     rows, e = cpu_jax_rows(case)
     jitted = [jax_encode(e, rows, zeros, actions=True, capacities=BATCH_CAPS, live=3),
               jax_encode(e, rows, zeros, actions=True)]
-    with no_host_waits(), sys.modules["jax"].transfer_guard_device_to_host("disallow_explicit"):
+    import mymyr.rl.jax as rj
+
+    env, state = cpu_jax_env(case)
+    rollout, stats = env.rollout(0, state, 3)[1], jax.device_put(rj.EpisodeStats(1), jax.devices("cpu")[0])
+    ended = {name: getattr(rollout, name) for name in ("outcome", "final_task_ids", "final_steps", "final_return")}
+    with no_host_waits(), jax.transfer_guard_device_to_host("disallow_explicit"):
         out = [encoding.action_indices(batch), encoding.action_indices(batch, entities),
                encoding.action_rows(batch, expansion), encoding.action_rows(batch, expansion, entities),
                encoding.action_of_target(batch, zeros), encoding.target_of_action(batch, zeros),
@@ -1047,6 +1093,8 @@ def test_the_maps_of_a_host_batch_of_jax_arrays_stay_in_host_memory(case):
                encoding.action_indices(empty, np.full(3, -1)), encoding.action_of_target(empty, zeros[:0]),
                encoding.tuple_graph(batch), encoding.tuple_relation(batch), encoding.target_tuples(batch),
                encoding.target_mask(goals, "goal_unsatisfied"), encoding.goal_of_target(goals, zeros),
+               rollout.observed().states, rollout.observed(np.arange(-3, 3)).states, rollout.observed(slice(5)).states,
+               stats.update(ended).table, *stats.totals(),
                *(colors for b in (batch, *jitted) for colors in (*wl.refine(b, 1, 2), *wl.stable(b, 2)))]
         for b in (batch, *jitted):
             wl.hierarchy(b)

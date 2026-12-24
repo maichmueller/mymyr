@@ -380,13 +380,13 @@ def test_captured_suite_rollout_equals_host(sets):
         assert env.capturable
         nxt = torch.zeros(n, dtype=torch.int32, device=dev)
         g = env.capture(K, next_task_ids=nxt, final=True)
-        skipped = ("obs", "final_obs", "actions", "action_visited", "inputs", "final_inputs")
+        skipped = ("obs", "final_obs", "actions", "action_visited", "inputs", "final_inputs", "cost", "final_cost")
         fields = [f for f in rt.StepResult._fields if f not in skipped]
         for r in range(R):
             nxt.copy_(torch.from_numpy(ROT(n, I)(r)))
             out = g.replay()
             for k in range(K):
-                got = step_arrays(rt.StepResult(**{f: getattr(out, f)[k] for f in fields}))
+                got = step_arrays(rt.StepResult(cost=None, final_cost=None, **{f: getattr(out, f)[k] for f in fields}))
                 for f, v in got.items():
                     assert np.array_equal(v, ref[r * K + k + 1][f]), (key, r, k, f)
             for f, v in env_arrays(env).items():
@@ -418,7 +418,7 @@ def test_jax_suite_env_equals_host(sets, key):
         def roll(state):
             def body(st, nx):
                 st, obs, reward, term, trunc, info = env.step(5, st, next_task_ids=nx)
-                return st, (st.states, st.task_id, reward, term, trunc, info["final_state"], info["schema"], info["binding"])
+                return st, (st.states, st.task_ids, reward, term, trunc, info["final_states"], info["schema"], info["binding"])
 
             return jax.lax.scan(body, state, nxt)
 
@@ -437,8 +437,8 @@ def test_jax_suite_env_equals_host(sets, key):
             assert np.array_equal(rj.as_words(final.goal_pos), ref[-1]["goal_pos"])
         # the expansion of the final states
         rows = rj.as_words(final.states)
-        host = rl.expand(s, rows, np.asarray(final.task_id), goal=True, k=8)
-        p = env.expand(final.states, 8, final.task_id)
+        host = rl.expand(s, rows, np.asarray(final.task_ids), goal=True, k=8)
+        p = env.expand(final.states, 8, final.task_ids)
         assert int(p.generated) == host.generated
         assert np.array_equal(np.asarray(p.count), np.asarray(host.padded.count)), device
         assert np.array_equal(np.asarray(p.schema), np.asarray(host.padded.schema)), device

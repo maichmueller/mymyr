@@ -7,7 +7,9 @@
 //
 // Device-code subset: included by .cu files compiled by nvcc as C++23; POD, raw pointers and cudaStream_t.
 
+#include "mymyr/cuda/cost_program.hpp"
 #include "mymyr/rl/inputs.hpp"
+#include "mymyr/rl/restore.hpp"
 #include "mymyr/rl/task_arrays_view.hpp"
 
 #include <cuda_runtime_api.h>
@@ -92,14 +94,13 @@ struct LabelStep
 cudaError_t launch_label_step(const LabelStep& p, cudaStream_t s);
 
 /// The per-environment visited tables of rl::EnvBatch (rl/visited.hpp): table [rows, capacity] of keys, count [rows],
-/// and the sticky overflow status (bit 0), one word, or one per row with status_per_row. capacity 0: no tracking.
+/// and the sticky overflow status (bit 0) [rows]. capacity 0: no tracking.
 struct VisitedRows
 {
     u64* table = nullptr;
     i32* count = nullptr;
     u32 capacity = 0;
     i32* status = nullptr;
-    u32 status_per_row = 0;
 };
 
 /// The flat path's move: states[i] = succ[pick_row[i]] (in place), the goal flag and the label of the successor row.
@@ -158,18 +159,17 @@ struct Instances
     // (the instance's own; null: none)
     const u64* init_hash = nullptr;      // [I]
     const u32* numeric_words = nullptr;  // [I]
+    const u32* max_steps = nullptr;      // [I] the step limits of the instances' episodes (0: none; null: none has one)
 };
 
-/// The instance sampler of autoresets and sampling resets (rl/sampling.hpp, rl::rng::instance_draw) and the rows'
-/// reset counters (rl::EnvBatch::reset_counts): a row's next sampled instance is the draw of (its key, its env id, its
-/// counter).
+/// The distribution of the instances of autoresets and sampling resets (rl/sampling.hpp, rl::rng::instance_draw) and
+/// the rows' reset counters (rl::EnvBatch::reset_counts): a row's next sampled instance is the draw of (its key, its
+/// env id, its counter).
 struct Sampling
 {
     u32* reset_counts = nullptr;      // [rows], advanced by every reset and autoreset of the row (null: no counting)
-    u32 instances = 0;                // 0: no sampler
-    const u32* thresholds = nullptr;  // [m - 1] (device)
-    const i32* indices = nullptr;     // [m] (device; m = 0: uniform)
-    u32 m = 0;
+    u32 instances = 0;                // 0: no sampling
+    const u32* thresholds = nullptr;  // [instances] (device)
     u64 seed = 0;
     const u64* seed_dev = nullptr;  // the key in device memory instead of `seed` (captured steps follow set_seed)
     const u64* seeds = nullptr;     // [rows] per-row keys (null: the key)
@@ -178,10 +178,10 @@ struct Sampling
 };
 
 /// The end of a step: goal test (or given flags, or per-env goal masks), dead ends, rewards, termination, truncation,
-/// step counters, final states, the labels of non-moves, counts, the visited tables (the reached state's membership
-/// and insert, unless the row's episode is over without autoreset), and the autoreset (the initial row of the row's
-/// instance, or of next_task_ids[i], and, on the fast path, its cache; its visited table then holds the initial state
-/// only).
+/// step counters, the episodes' records, final states, the labels of non-moves, counts, the visited tables (the
+/// reached state's membership and insert, unless the row's episode is over without autoreset), and the autoreset (the
+/// initial row of the row's instance, or of next_task_ids[i], and, on the fast path, its cache; its visited table then
+/// holds the initial state only).
 struct Finish
 {
     u64 rows = 0;
@@ -204,7 +204,6 @@ struct Finish
     u64* goal_pos = nullptr;  // [rows, words]
     u64* goal_neg = nullptr;
     f32 step_reward = 0, goal_reward = 0, dead_end_reward = 0;
-    u32 max_steps = 0;
     u32 autoreset = 0;
     u32 dead_end = 1;           // 1: a non-goal state without successors (and a stuck one) is a dead end; 0: none
     u32 dead_end_terminal = 1;  // a dead end terminates
@@ -223,6 +222,25 @@ struct Finish
     u8* invalid = nullptr;
     i32* count = nullptr;
     u64* final_states = nullptr;
+    u8* outcome = nullptr;          // rl::Outcome; this and the next three: the episode before the autoreset
+    i32* final_task_ids = nullptr;
+    i32* final_steps = nullptr;
+    f32* final_return = nullptr;
+    f32* final_cost = nullptr;
+    f32* cost = nullptr;            // the cost of the row's move (0: none)
+    // the running episode's record [rows] (rl::EnvBatch: required as there)
+    f32* episode_return = nullptr;
+    f32* episode_cost = nullptr;
+    u8* episode_over = nullptr;
+    // where the costs come from (read with cost, final_cost or episode_cost only): given, or the cost program of the
+    // row's instance at the label of its move (each row that moved has one; other rows' labels are not read)
+    const f32* move_cost = nullptr;             // [rows]
+    const costs::Program* programs = nullptr;   // [domains] (device)
+    const u32* domain_of = nullptr;             // [instances] (null: one domain, whose ids are the instances')
+    const u32* local_of = nullptr;
+    const i32* move_schema = nullptr;           // [rows]
+    const i32* move_binding = nullptr;          // [rows, move_width]
+    u32 move_width = 0;
     u8* at_goal = nullptr;   // [rows]: whether the state after the step (and the autoreset) is a goal
     i32* schema = nullptr;   // written for non-moves only (-1)
     i32* binding = nullptr;  // idem
@@ -246,8 +264,9 @@ cudaError_t launch_finish(const rl::dev::TaskView& t, const Finish& p, cudaStrea
 cudaError_t launch_goal(const rl::dev::TaskView& t, const Finish& p, u8* goal, cudaStream_t s);
 
 /// Resets rows with mask[i] != 0 (all without a mask) to the initial state of their instance: the initial row, step 0,
-/// the initial count and cache, (unless keep_goals) the instance's goal masks, whether the row is at a goal (its
-/// goal masks' test with per-env goals, else the instance's init_goal) and a visited table holding the initial state.
+/// an empty episode record, the initial count and cache, (unless keep_goals) the instance's goal masks, whether the
+/// row is at a goal (its goal masks' test with per-env goals, else the instance's init_goal) and a visited table
+/// holding the initial state.
 /// With `sample` a row's instance is first its next sampled one (in.inst written); with reset counters every reset
 /// row's counter advances.
 struct Reset
@@ -257,6 +276,9 @@ struct Reset
     u32 row_words = 0;
     u64* states = nullptr;
     i32* steps = nullptr;
+    f32* episode_return = nullptr;  // [rows] (null: not written)
+    f32* episode_cost = nullptr;    // [rows] (null: not written)
+    u8* episode_over = nullptr;     // [rows] (null: not written)
     const u8* mask = nullptr;
     i32* count = nullptr;
     Instances in;
@@ -301,6 +323,31 @@ cudaError_t launch_row_counts(const u32* counts, u32 num_schemas, u64 stride, co
 /// node, whose pointers a captured graph's update may change (a 2D memcpy node's may not).
 cudaError_t launch_copy_words(u64* dst, u64 dst_stride, const u64* src, u64 src_stride, u32 words, u64 rows,
                               cudaStream_t s);
+
+/// The distribution of the weights [n] (device; doubles when f64, else floats) into thresholds [n] (device): the table
+/// of rl::instance_thresholds (rl/sampling.hpp). A negative or non-finite weight, or weights that are all zero, leave
+/// `thresholds` as it is and set value 32 of `error`. `scratch`: device memory of instance_thresholds_scratch(n) bytes,
+/// aligned to 256.
+u64 instance_thresholds_scratch(u32 n);
+cudaError_t launch_instance_thresholds(const void* weights, bool f64, u32 n, u32* thresholds, void* scratch,
+                                       u64 scratch_bytes, u32* error, cudaStream_t s);
+
+/// rl::restore_rows of `rows` rows on the device: row i of a column's `dst` takes row index[i] of its `src` (null: row
+/// i) where mask[i] != 0 (null: everywhere).
+struct Restore
+{
+    u64 rows = 0;
+    u64 source_rows = 0;
+    const i64* index = nullptr;  // [rows] an index outside [0, source_rows) in a selected row copies nothing
+    const u8* mask = nullptr;    // [rows]
+    u32* error = nullptr;        // value 64: such an index
+};
+/// The most columns of one launch_restore_narrow.
+inline constexpr u32 k_restore_columns = 64;
+/// The `n` columns of 1, 4 or 8 bytes a row in one launch, which sets `error`.
+cudaError_t launch_restore_narrow(const rl::RestoreColumn* columns, u32 n, const Restore& p, cudaStream_t s);
+/// A column of any width, which leaves `error` alone.
+cudaError_t launch_restore_wide(const rl::RestoreColumn& column, const Restore& p, cudaStream_t s);
 
 /// *dst = value, stream-ordered (the value is the launch's parameter: a later host change does not reach it).
 cudaError_t launch_store(u64* dst, u64 value, cudaStream_t s);

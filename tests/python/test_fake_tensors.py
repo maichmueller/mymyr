@@ -103,6 +103,11 @@ def colored(c, f, device="cpu"):
     return batch
 
 
+def host_inputs(c):
+    return rl.HostInputs({c.previous: rl.PreviousObservation()}, num_envs=N, words=c.table.words, label_width=3,
+                         autoreset=True, encoders=[c.custom])
+
+
 def rng():
     return pytest.importorskip("mymyr.rl.torch.rng")
 
@@ -193,10 +198,18 @@ CALLS = {
     "her_relabel": lambda c, f: rl.her_relabel(f(c.rows.view(2, 3, -1)), torch.zeros((2, 3), dtype=torch.bool), k=2,
                                                seed=0),
     "InstanceSampler weights": lambda c, f: rl.InstanceSampler(N, f(torch.ones(N, dtype=torch.float64))),
-    "HostInputs.arrays": lambda c, f: rl.HostInputs(
-        {c.previous: rl.PreviousObservation()}, num_envs=N, words=c.table.words, label_width=3, autoreset=True,
-        encoders=[c.custom]).arrays(f(torch.arange(N))),
+    "HostInputs.arrays": lambda c, f: host_inputs(c).arrays(f(torch.arange(N))),
+    "HostInputs.restore": lambda c, f: host_inputs(c).restore(host_inputs(c).snapshot(), index=f(torch.arange(N))),
+    "HostInputs.restore env_ids": lambda c, f: host_inputs(c).restore(host_inputs(c).snapshot(), f(torch.arange(N))),
     "CpuEnvPool.step": lambda c, f: c.pool.step(f(torch.arange(N))),
+    "CpuEnvPool.set_instance_weights": lambda c, f: rl.CpuEnvPool(c.table, 2).set_instance_weights(f(torch.ones(1))),
+    "CpuEnvPool.restore": lambda c, f: c.pool.restore(c.pool.snapshot(), index=f(torch.arange(N))),
+    "CpuEnvPool.restore env_ids": lambda c, f: c.pool.restore(c.pool.snapshot(), f(torch.arange(N))),
+    "CpuEnvPool.load_state_dict": lambda c, f: c.pool.load_state_dict(
+        c.pool.state_dict() | {"steps": f(torch.zeros(N, dtype=torch.int32))}),
+    "EpisodeStats.update": lambda c, f: rl.EpisodeStats(1).update({
+        "outcome": f(torch.ones(N, dtype=torch.uint8)), "final_task_ids": c.ids, "final_steps": c.ids,
+        "final_return": torch.zeros(N)}),
     "Python heuristic": lambda c, f: search.astar(
         c.task, heuristic=SimpleNamespace(evaluate_batch=lambda batch: f(torch.zeros(len(batch))))),
 }
@@ -284,6 +297,29 @@ def test_the_host_arrays_of_jax_expansions_need_memory(case, make):
              lambda f: env.expand_flat(case.rows.view(torch.uint32).numpy(), 400, f(case.ids)))
     for call in calls:
         assert int(call(lambda x: x).status[0]) == 0
+        with pytest.raises(TypeError, match=MESSAGE):
+            call(make)
+
+
+@pytest.mark.parametrize("make", [whole, sliced, functional], ids=lambda f: f.__name__)
+def test_the_host_arrays_of_jax_environments_need_memory(case, make):
+    pytest.importorskip("jax")
+    if not mymyr._core._rl_jax.has_ffi():
+        pytest.skip("mymyr was built without the XLA FFI headers")
+    from mymyr.rl import jax as rl_jax
+
+    env = rl_jax.Env(case.table, device="cpu", max_steps=2)
+    state, _ = env.reset(0, N)
+    saved, info, rollout = env.state_dict(state), env.step(0, state)[-1], env.rollout(0, state, 2)[1]
+    calls = (lambda f: env.instance_thresholds(f(torch.ones(1))),
+             lambda f: env.restore(state, state, index=f(torch.arange(N))),
+             lambda f: env.restore(state, state, mask=f(torch.ones(N, dtype=torch.bool))),
+             lambda f: env.load_state_dict(saved | {"steps": f(case.ids)}),
+             lambda f: env.rollout(0, state, 2, next_task_ids=f(case.ids)),
+             lambda f: rollout.observed(f(torch.arange(N))),
+             lambda f: rl_jax.EpisodeStats(1).update(info | {"final_steps": f(case.ids)}))
+    for call in calls:
+        call(lambda x: x)
         with pytest.raises(TypeError, match=MESSAGE):
             call(make)
 

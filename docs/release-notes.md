@@ -91,3 +91,28 @@ them at every node, as with `"unsatisfied"` in the old `goal_derivations`.
   JAX masks; both need an encoder as their source and an explicit `num_layers` with layers, and work under `jax.jit`.
 - The argument `entities` of the torch operator `mymyr::bounded_actions` is named `actions`: a bound on the encoded
   actions, which need no entities.
+
+### Names and fields of the environments
+
+| Before | Now |
+|---|---|
+| `EnvState.task_id`, `env_id`, `sampling_seed` (JAX) | `task_ids`, `env_ids`, `sampling_seeds` |
+| `Observation.state`, `task_id` (JAX) | `states`, `task_ids` |
+| `Env(final_state=False)`, `info["final_state"]` (JAX) | `env.step(..., final=False)`, `info["final_states"]` |
+| `InstanceSampler.weights` | `InstanceSampler.thresholds`, the cumulative distribution as uint32 |
+| one `visited_status` for all environments of a `BatchedEnv` or a `CpuEnvPool` | one per environment, int32 `[N]`; the pool's is a copy, `None` without `track_visited` |
+| `EnvBatch::visited_status_per_row` (C++) | gone: `visited_status` has a word per row |
+| `EnvConfig::sampling` (C++) | `EnvConfig::instance_thresholds` |
+
+`StepResult`, `Rollout` and JAX's `EnvState` have new fields among the old ones ([episode
+records](rl.md#episode-records) and [action costs](rl.md#action-costs)): read them by name, not by position. For the
+same reason the torch operators `mymyr::reset`, `mymyr::step` and `mymyr::step_sync` have new arguments.
+
+### Behaviour of the environments
+
+- `BatchedEnv` and `PlanningEnv` without `device=` are on torch's default device (`torch.set_default_device`), as
+  torch's own functions are.
+- An `InstanceSampler` with weights draws from one table of 32-bit integers on every backend. With the same seed about
+  `num_instances` in 2^32 of the weighted draws give another instance than before; uniform draws are the same.
+- An action whose `total-cost` effect has no value in a state is [not
+  applicable](parsing-and-tasks.md#semantics) there, in environments, expansions and searches alike.

@@ -24,7 +24,7 @@ struct DType
     u8 code, bits;
 };
 constexpr DType i32t{dl::k_int, 32}, u32t{dl::k_uint, 32}, i64t{dl::k_int, 64}, u64t{dl::k_uint, 64}, u8t{dl::k_uint, 8},
-    boolt{dl::k_bool, 8}, f32t{dl::k_float, 32};
+    boolt{dl::k_bool, 8}, f32t{dl::k_float, 32}, f64t{dl::k_float, 64};
 
 inline std::string quoted(const char* name) { return std::string("mymyr: '") + name + "'"; }
 

@@ -247,6 +247,8 @@ assert batch.expanded[0] == sum(p.expanded for p in reference.passes)
 
 Numeric searches and environments do not capture CUDA graphs, and numeric environments use the general path rather
 than the environment fast path, because these paths synchronize for counts, lazy atoms and overflow checks.
+Environments with `costs=True` stay on the path of their tables. Where the costs of a step depend on its state, which
+only tasks of the general path have, that path also copies the rows to the host, which evaluates the costs.
 Expansion and environments run states of any width on the device, and tasks of up to 2048 objects (object bitsets of
 up to 32 words). Classical BrFS, IW, LIW(1), rollouts, A*/GBFS and state spaces accept rows of any width that fits memory.
 Arenas keep power-of-two widths through 64 words and round wider rows to 64-word chunks; successors are built
@@ -313,6 +315,9 @@ has a numeric comparison or more parameters than the device kernels take; then t
 The device evaluates numeric conditions and effects only in tasks with numeric state values: a task whose numeric
 conditions or effects read only static functions and functions that never get a value (no initial value, no `assign`
 effect) is refused with `ValueError`; run it on the CPU.
+An action whose `total-cost` effect has no value is [not applicable](parsing-and-tasks.md#semantics). For effects
+over static functions this is part of the compiled preconditions, which every device kernel tests; an action whose
+conditional `total-cost` effects may lack a value in some state takes the CPU fallback.
 
 This BrFS example runs the repository's classical blocks fixture on device 0:
 
@@ -439,10 +444,11 @@ mymyr's worker that frees the memory of captured graphs waits on its own thread,
   committed and JAX's default device is the CPU), arrays on a GPU given to an environment on the CPU;
 - `encoding.wl.hierarchy` and `encoding.wl.conflicts` of what is on a device, and `encoding.wl.refine` and
   `encoding.wl.stable` at the levels 2 and 3 of an exact batch that may have a graph above `max_entities`;
-- host values given to a call on a torch device: `task_ids`, masks, actions and goals of a `BatchedEnv` or a
-  `PlanningEnv` as lists, NumPy arrays or CPU tensors, `Rollout.observed(rows)` and `StateRows.take(indices)` of a
-  list, a seed array for `InstanceSampler.sample`. torch waits for the device when it copies them; give device tensors
-  to a call that must not wait. A Python integer (a seed, a count) is no copy;
+- host values given to a call on a torch device: `task_ids`, masks, actions, goals, instance weights and the `index` of
+  a `restore` of a `BatchedEnv` or a `PlanningEnv` as lists, NumPy arrays or CPU tensors, the CPU tensors of a state
+  that `load_state_dict` loads (which waits on the general path in any case), `Rollout.observed(rows)` and
+  `StateRows.take(indices)` of a list, a seed array for `InstanceSampler.sample`. torch waits for the device when it
+  copies them; give device tensors to a call that must not wait. A Python integer (a seed, a count) is no copy;
 - `BatchedEnv.capture` and the first step of a `PlanningEnv`: a CUDA graph capture of torch begins with an idle device.
 
 A few cases are counted without being warned of or refused:
@@ -494,7 +500,8 @@ parameters after it. Schema masks take a thread per (row, schema) and stop at th
 warp per row whose lanes split the candidates of the asked parameter. Label checks take a thread per row. The results
 equal the host's bit for bit. The mask matchers are part of the device task layout, so the first call per table and
 context uploads the table and later calls allocate nothing beyond their outputs and scratch. Tasks with numeric
-fluents or axioms, or schemas of more than 16 parameters, are computed on the host from copies of the rows.
+fluents or axioms, schemas of more than 16 parameters, or conditional `total-cost` effects that may lack a value are
+computed on the host from copies of the rows.
 
 `BatchedEnv(..., actions="label", device="cuda")` (C++: `DeviceEnv` with `rl::EnvConfig::actions =
 rl::ActionSpace::Label` and `DeviceEnv::step(batch, outputs, rl::Labels{schema, binding, stride})`) applies each row's

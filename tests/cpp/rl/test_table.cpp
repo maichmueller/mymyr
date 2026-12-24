@@ -22,7 +22,6 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <cmath>
 #include <map>
 #include <string>
 #include <thread>
@@ -472,7 +471,7 @@ rl::EnvConfig config()
 {
     rl::EnvConfig cfg;
     cfg.seed = 0xC0FFEE;
-    cfg.max_steps = 9;
+    cfg.max_steps = {9};
     cfg.goal_reward = 5.0f;
     cfg.dead_end_reward = -3.0f;
     return cfg;
@@ -573,7 +572,7 @@ TEST(TableEnv, NextTaskIdsAndPerEnvGoals)
         for (u32 k = 0; k < 4 * I; ++k)
             ids.push_back(static_cast<i32>(k % I));
         rl::EnvConfig cfg = config();
-        cfg.max_steps = 3;
+        cfg.max_steps = {3};
         rl::HostEnv env(s.table, cfg);
         // next_task_ids: truncated rows restart in the next instance
         Envs e(T, ids);
@@ -911,10 +910,11 @@ TEST(TablePool, ConcurrentCallersHomeRangesAndRecycledBatches)
 
 TEST(TablePool, SampledInstancesAreTheEnvsCounterDraws)
 {
-    // with a sampler (EnvConfig::sampling) every env starts in, resets into and autoresets into the draw of (seed, env,
-    // its reset counter): the HostEnv stepped with those ids, for any thread count and split of the sends, uniform and
-    // weighted, over rows of each batch's own width (the send draws the autoresets' instances) and of uniform width;
-    // and so does a HostEnv that draws them itself (sampling resets, autoresets with the batch's reset counters)
+    // with a distribution (EnvConfig::instance_thresholds) every env starts in, resets into and autoresets into the
+    // draw of (seed, env, its reset counter): the HostEnv stepped with those ids, for any thread count and split of the
+    // sends, uniform and weighted, over rows of each batch's own width (the send draws the autoresets' instances) and
+    // of uniform width; and so does a HostEnv that draws them itself (sampling resets, autoresets with the batch's
+    // reset counters)
     for (const auto atoms : {TaskOptions::Atoms::Dense, TaskOptions::Atoms::Reachable})
         for (const Set& s : sets(atoms))
         {
@@ -922,44 +922,43 @@ TEST(TablePool, SampledInstancesAreTheEnvsCounterDraws)
             const rl::TaskTable& T = *s.table;
             const u32 I = T.size(), N = 5 * I + 3;
             ASSERT_GE(I, 2u);
-            rl::InstanceSampling uniform;
-            uniform.instances = I;
+            const std::vector<u32> uniform = rl::uniform_thresholds(I);
             // weights: instance 0 never, the last one three times as often as each of the others
-            rl::InstanceSampling weighted;
-            weighted.instances = I;
-            double sum = 0;
-            for (u32 g = 1; g < I; ++g)
-                sum += g + 1 == I ? 3.0 : 1.0;
-            double cum = 0;
-            for (u32 g = 1; g < I; ++g)
-            {
-                weighted.indices.push_back(static_cast<i32>(g));
-                cum += (g + 1 == I ? 3.0 : 1.0) / sum;
-                if (g + 1 < I)
-                    weighted.thresholds.push_back(static_cast<u32>(std::min(std::floor(cum * 4294967296.0), 4294967295.0)));
-            }
-            for (const rl::InstanceSampling* smp : {&uniform, &weighted})
+            std::vector<double> weights(I, 1.0);
+            weights.front() = 0.0;
+            weights.back() = 3.0;
+            const std::vector<u32> weighted = rl::instance_thresholds(weights);
+            for (const std::vector<u32>* table : {&uniform, &weighted})
                 for (const u32 threads : {1u, 4u})
                 {
-                    SCOPED_TRACE(std::string(smp == &uniform ? "uniform" : "weighted") + " threads " +
+                    SCOPED_TRACE(std::string(table == &uniform ? "uniform" : "weighted") + " threads " +
                                  std::to_string(threads));
                     const rl::EnvConfig cfg = config();
                     rl::HostEnv env(s.table, cfg);
                     std::vector<u32> resets(N, 0);
+                    const auto draw = [&](u32 e)
+                    { return rl::rng::instance_draw(cfg.seed, e, resets[e], I, table->data()); };
                     std::vector<i32> ids(N);
                     for (u32 e = 0; e < N; ++e)
-                        ids[e] = smp->sample(cfg.seed, e, resets[e]++);
+                    {
+                        ids[e] = draw(e);
+                        ++resets[e];
+                    }
                     Envs ref(T, ids);
                     env.reset(ref.b, nullptr, ref.count.data());
                     rl::EnvConfig sampled = cfg;
-                    sampled.sampling = *smp;
+                    sampled.instance_thresholds = *table;
                     rl::CpuEnvPool pool(s.table, sampled, N, {.threads = threads});
-                    // the HostEnv drawing the instances itself
-                    rl::HostEnv drawing(s.table, sampled);
+                    // the HostEnv drawing the instances itself, with threads from the batch's table, not the config's
+                    rl::EnvConfig other = sampled;
+                    if (threads > 1)
+                        other.instance_thresholds = table == &uniform ? weighted : uniform;
+                    rl::HostEnv drawing(s.table, other);
                     ThreadPool workers(threads);
                     Envs own(T, std::vector<i32>(N, 0));
                     std::vector<u32> own_resets(N, 0);
                     own.b.reset_counts = own_resets.data();
+                    own.b.instance_thresholds = threads > 1 ? table->data() : nullptr;
                     drawing.reset(own.b, nullptr, own.count.data(), false, true);
                     auto expect_own = [&]
                     {
@@ -986,7 +985,8 @@ TEST(TablePool, SampledInstancesAreTheEnvsCounterDraws)
                             {
                                 mask[e] = 1;
                                 envs.push_back(e);
-                                const i32 drawn = smp->sample(cfg.seed, e, resets[e]++);
+                                const i32 drawn = draw(e);
+                                ++resets[e];
                                 given.push_back(static_cast<i32>(1 + e % (I - 1)));
                                 ref.task_ids[e] = t == 8 ? drawn : given.back();
                             }
@@ -1003,7 +1003,7 @@ TEST(TablePool, SampledInstancesAreTheEnvsCounterDraws)
                         }
                         std::vector<i32> next(N);
                         for (u32 e = 0; e < N; ++e)
-                            next[e] = smp->sample(cfg.seed, e, resets[e]);
+                            next[e] = draw(e);
                         env.step(ref.b, ref.out, {}, next.data());
                         for (u32 e = 0; e < N; ++e)
                             if (ref.terminated[e] || ref.truncated[e])
@@ -1034,7 +1034,7 @@ TEST(TablePool, SampledInstancesAreTheEnvsCounterDraws)
                         for (u32 e = 0; e < N; ++e)
                             ++seen[static_cast<u32>(ref.task_ids[e])];
                     }
-                    if (smp == &weighted)
+                    if (table == &weighted)
                         EXPECT_EQ(seen[0], 0u);
                     else
                         for (u32 g = 0; g < I; ++g)
@@ -1043,31 +1043,238 @@ TEST(TablePool, SampledInstancesAreTheEnvsCounterDraws)
         }
 }
 
-TEST(TablePool, SamplersAreChecked)
+TEST(TablePool, NewInstanceWeightsHoldForTheSendsAfter)
+{
+    // every reset and every step (of one-step episodes) draws from the weights that held when it was sent
+    const Set s = sets(TaskOptions::Atoms::Dense).front();
+    const u32 I = s.table->size(), N = 40 * I;
+    rl::EnvConfig cfg = config();
+    cfg.max_steps = {1};
+    cfg.instance_thresholds = rl::uniform_thresholds(I);
+    std::vector<double> rising(I);
+    for (u32 i = 0; i < I; ++i)
+        rising[i] = i * 0.1;
+    std::vector<f32> last(I, 0.0f);
+    last.back() = 2.5f;
+    for (const u32 threads : {1u, 4u})
+    {
+        rl::CpuEnvPool pool(s.table, cfg, N, {.threads = threads});
+        u32 resets = 1;  // each env's: its start
+        const auto expect_draws = [&](const rl::PoolBatch& r, const std::vector<u32>& table)
+        {
+            ASSERT_EQ(r.rows, N);
+            for (u64 k = 0; k < r.rows; ++k)
+                ASSERT_EQ(r.task_ids[k], static_cast<i32>(rl::rng::instance_draw(cfg.seed, r.env_ids[k], resets, I,
+                                                                                 table.data())));
+            ++resets;
+        };
+        EXPECT_EQ(*pool.instance_thresholds(), cfg.instance_thresholds);
+        expect_draws(pool.reset(nullptr, 0, nullptr, nullptr, nullptr), cfg.instance_thresholds);
+        const std::vector<u32> first = rl::instance_thresholds(rising);
+        pool.set_instance_weights(rising.data(), true);
+        EXPECT_EQ(*pool.instance_thresholds(), first);
+        expect_draws(pool.step(nullptr, 0, {}, nullptr), first);
+        expect_draws(pool.reset(nullptr, 0, nullptr, nullptr, nullptr), first);
+        // a step in flight keeps its table; a table that a caller holds stays
+        const auto held = pool.instance_thresholds();
+        (void)pool.send(nullptr, 0, {}, nullptr);
+        pool.set_instance_weights(last.data(), false);
+        expect_draws(pool.recv(N), first);
+        EXPECT_EQ(*held, first);
+        const std::vector<u32> second = *pool.instance_thresholds();
+        expect_draws(pool.step(nullptr, 0, {}, nullptr), second);
+        // invalid weights leave the distribution
+        last.front() = -1.0f;
+        EXPECT_THROW(pool.set_instance_weights(last.data(), false), std::invalid_argument);
+        EXPECT_THROW(pool.set_instance_weights(nullptr, false), std::invalid_argument);
+        last.front() = 0.0f;
+        EXPECT_EQ(*pool.instance_thresholds(), second);
+        expect_draws(pool.step(nullptr, 0, {}, nullptr), second);
+        if (::testing::Test::HasFatalFailure())
+            return;
+    }
+    rl::CpuEnvPool fixed(s.table, config(), 4, {.threads = 1});
+    EXPECT_EQ(fixed.instance_thresholds(), nullptr);
+    EXPECT_THROW(fixed.set_instance_weights(rising.data(), true), std::invalid_argument);
+}
+
+TEST(TableEnv, InstanceWeightsReplaceTheConfigsTableOrTheGivenOne)
+{
+    const Set s = sets(TaskOptions::Atoms::Dense).front();
+    const u32 I = s.table->size();
+    std::vector<double> weights(I, 0.5);
+    weights.back() = 4.0;
+    rl::EnvConfig cfg = config();
+    rl::HostEnv fixed(s.table, cfg);
+    EXPECT_THROW(fixed.set_instance_weights(weights.data(), true), std::invalid_argument);
+    std::vector<u32> table(I, 7);
+    fixed.set_instance_weights(weights.data(), true, table.data());
+    const std::vector<u32> expected = rl::instance_thresholds(weights);
+    EXPECT_EQ(table, expected);
+    cfg.instance_thresholds = rl::uniform_thresholds(I);
+    rl::HostEnv env(s.table, cfg);
+    env.set_instance_weights(weights.data(), true);
+    EXPECT_EQ(env.config().instance_thresholds, expected);
+    weights.assign(I, 0.0);
+    EXPECT_THROW(env.set_instance_weights(weights.data(), true), std::invalid_argument);
+    EXPECT_THROW(env.set_instance_weights(weights.data(), true, table.data()), std::invalid_argument);
+    EXPECT_EQ(env.config().instance_thresholds, expected);
+    EXPECT_EQ(table, expected);
+}
+
+TEST(TablePool, InstanceThresholdsAreChecked)
 {
     const Set s = sets(TaskOptions::Atoms::Dense).front();
     const u32 I = s.table->size();
     rl::EnvConfig bad = config();
-    rl::InstanceSampling& smp = bad.sampling;
-    smp.instances = I + 1;
-    EXPECT_THROW(rl::CpuEnvPool(s.table, bad, 4, {.threads = 1}), std::invalid_argument);
-    EXPECT_THROW(rl::HostEnv(s.table, bad), std::invalid_argument);
-    smp.instances = I;
-    smp.indices = {0, 1};
-    EXPECT_THROW(rl::CpuEnvPool(s.table, bad, 4, {.threads = 1}), std::invalid_argument);
-    smp.thresholds = {7};
-    smp.indices = {0, static_cast<i32>(I)};
-    EXPECT_THROW(rl::CpuEnvPool(s.table, bad, 4, {.threads = 1}), std::invalid_argument);
-    smp.thresholds = {9, 7};
-    smp.indices = {0, 1, 0};
-    EXPECT_THROW(rl::CpuEnvPool(s.table, bad, 4, {.threads = 1}), std::invalid_argument);
-    smp.indices.clear();
-    smp.thresholds = {7};
-    EXPECT_THROW(rl::HostEnv(s.table, bad), std::invalid_argument);
-    // a sampling reset needs a sampler and the reset counters
+    for (const u32 n : {I - 1, I + 1})
+    {
+        bad.instance_thresholds = rl::uniform_thresholds(n);
+        EXPECT_THROW(rl::CpuEnvPool(s.table, bad, 4, {.threads = 1}), std::invalid_argument);
+        EXPECT_THROW(rl::HostEnv(s.table, bad), std::invalid_argument);
+    }
+    // a sampling reset needs a distribution and the reset counters
     Envs e(*s.table, std::vector<i32>(4, 0));
     EXPECT_THROW(rl::HostEnv(s.table, config()).reset(e.b, nullptr, nullptr, false, true), std::invalid_argument);
     rl::EnvConfig uniform = config();
-    uniform.sampling.instances = I;
+    uniform.instance_thresholds = rl::uniform_thresholds(I);
     EXPECT_THROW(rl::HostEnv(s.table, uniform).reset(e.b, nullptr, nullptr, false, true), std::invalid_argument);
+}
+
+namespace
+{
+/// The columns of a pool's saved state.
+struct SavedPool
+{
+    std::vector<u64> states, draws, goal_pos, goal_neg, visited;
+    std::vector<i32> task_ids, steps, visited_count, visited_status, count;
+    std::vector<u32> reset_counts;
+    std::vector<f32> episode_return, episode_cost;
+    std::vector<u8> episode_over, at_goal;
+    rl::PoolState view;
+
+    explicit SavedPool(const rl::CpuEnvPool& pool)
+    {
+        const u64 N = pool.num_envs(), W = pool.suite()->words(), H = pool.visited_capacity();
+        const auto column = [](auto& v, u64 n, auto*& p)
+        {
+            v.resize(n);
+            p = v.data();
+        };
+        view.rows = N;
+        column(states, N * (W + pool.numeric_words()), view.states);
+        column(draws, N, view.draws);
+        column(task_ids, N, view.task_ids);
+        column(steps, N, view.steps);
+        column(reset_counts, N, view.reset_counts);
+        column(goal_pos, pool.goals() ? N * W : 0, view.goal_pos);
+        column(goal_neg, pool.goals() ? N * W : 0, view.goal_neg);
+        column(visited, N * H, view.visited);
+        column(visited_count, H ? N : 0, view.visited_count);
+        column(visited_status, H ? N : 0, view.visited_status);
+        column(episode_return, N, view.episode_return);
+        column(episode_cost, pool.config().costs ? N : 0, view.episode_cost);
+        column(episode_over, N, view.episode_over);
+        column(count, N, view.count);
+        column(at_goal, N, view.at_goal);
+        pool.save(view);
+    }
+
+    bool operator==(const SavedPool& o) const
+    {
+        return states == o.states && draws == o.draws && task_ids == o.task_ids && steps == o.steps &&
+               reset_counts == o.reset_counts && goal_pos == o.goal_pos && goal_neg == o.goal_neg &&
+               visited == o.visited && visited_count == o.visited_count && visited_status == o.visited_status &&
+               episode_return == o.episode_return && episode_cost == o.episode_cost &&
+               episode_over == o.episode_over && count == o.count && at_goal == o.at_goal;
+    }
+};
+}  // namespace
+
+TEST(TablePool, SavedStatesContinue)
+{
+    const Set s = sets(TaskOptions::Atoms::Dense).front();
+    const u32 I = s.table->size(), N = 5 * I;
+    rl::EnvConfig cfg = config();
+    cfg.max_steps = {7};
+    cfg.costs = true;
+    cfg.instance_thresholds = rl::uniform_thresholds(I);
+    for (const u32 threads : {1u, 3u})
+    {
+        rl::PoolOptions options{.threads = threads};
+        options.goals = true;
+        options.visited_capacity = 32;
+        rl::CpuEnvPool pool(s.table, cfg, N, options);
+        const auto steps = [](rl::CpuEnvPool& p, int n)
+        {
+            std::vector<f32> rewards;
+            for (int t = 0; t < n; ++t)
+            {
+                const rl::PoolBatch b = p.step(nullptr, 0, {}, nullptr);
+                std::vector<f32> row(b.rows);
+                for (u64 k = 0; k < b.rows; ++k)
+                    row[b.env_ids[k]] = b.reward[k] + b.final_cost[k];
+                rewards.insert(rewards.end(), row.begin(), row.end());
+            }
+            return rewards;
+        };
+        steps(pool, 9);
+        const SavedPool saved(pool);
+        const auto want = steps(pool, 12);
+        const SavedPool after(pool);
+        const rl::PoolBatch seen = pool.restore(saved.view, nullptr, 0, nullptr);
+        ASSERT_EQ(seen.rows, N);
+        EXPECT_TRUE(std::equal(saved.count.begin(), saved.count.end(), seen.count.begin()));
+        EXPECT_TRUE(SavedPool(pool) == saved);
+        EXPECT_EQ(steps(pool, 12), want);
+        EXPECT_TRUE(SavedPool(pool) == after);
+        // a pool of another seed and other weights, without what follows from the state
+        rl::EnvConfig other = cfg;
+        other.seed = cfg.seed + 1;
+        other.instance_thresholds = rl::instance_thresholds(std::vector<double>(I, 1.0));
+        rl::CpuEnvPool loaded(s.table, other, N, options);
+        rl::PoolState bare = saved.view;
+        bare.count = nullptr;
+        bare.at_goal = nullptr;
+        loaded.load(bare, cfg.seed, *pool.instance_thresholds());
+        EXPECT_EQ(loaded.seed(), cfg.seed);
+        EXPECT_TRUE(SavedPool(loaded) == saved);
+        EXPECT_EQ(steps(loaded, 12), want);
+        // rows of others, with the env's own counters
+        const std::vector<u32> envs{3, 0};
+        const std::vector<i64> index{1, 4};
+        const SavedPool before(pool);
+        pool.restore(saved.view, envs.data(), 2, index.data(), false);
+        const SavedPool mixed(pool);
+        for (usize k = 0; k < envs.size(); ++k)
+        {
+            EXPECT_EQ(mixed.task_ids[envs[k]], saved.task_ids[static_cast<usize>(index[k])]);
+            EXPECT_EQ(mixed.steps[envs[k]], saved.steps[static_cast<usize>(index[k])]);
+            EXPECT_EQ(mixed.draws[envs[k]], before.draws[envs[k]]);
+            EXPECT_EQ(mixed.reset_counts[envs[k]], before.reset_counts[envs[k]]);
+        }
+        EXPECT_EQ(mixed.task_ids[1], before.task_ids[1]);
+        // what does not fit changes nothing
+        const std::vector<i64> outside{1, static_cast<i64>(N)};
+        EXPECT_THROW(pool.restore(saved.view, envs.data(), 2, outside.data()), std::invalid_argument);
+        rl::PoolState missing = saved.view;
+        missing.visited = nullptr;
+        EXPECT_THROW(pool.restore(missing, nullptr, 0, nullptr), std::invalid_argument);
+        std::vector<i32> ids = saved.task_ids;
+        ids.back() = static_cast<i32>(I);
+        rl::PoolState bad = saved.view;
+        bad.task_ids = ids.data();
+        EXPECT_THROW(pool.load(bad, 99, {}), std::invalid_argument);
+        EXPECT_EQ(pool.seed(), cfg.seed);
+        bad = saved.view;
+        bad.rows = N - 1;
+        EXPECT_THROW(pool.load(bad, 99, {}), std::invalid_argument);
+        EXPECT_THROW(pool.save(bad), std::invalid_argument);
+        EXPECT_THROW(pool.load(saved.view, 99, std::vector<u32>(I + 1, 1)), std::invalid_argument);
+        EXPECT_TRUE(SavedPool(pool) == mixed);
+        (void)pool.send(nullptr, 0, {}, nullptr);
+        EXPECT_THROW(pool.save(saved.view), std::invalid_argument);
+        EXPECT_THROW(pool.restore(saved.view, nullptr, 0, nullptr), std::invalid_argument);
+        (void)pool.recv(N);
+    }
 }

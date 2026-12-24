@@ -149,17 +149,48 @@ def test_declared_optional_and_keyword_mutations_increment_versions(optional):
             loss.backward()
 
 
+@pytest.mark.needs_gil
+@pytest.mark.parametrize("keywords", [False, True])
+def test_the_tensors_of_a_mutated_list_get_new_versions(keywords):
+    import ctypes
+
+    torch = pytest.importorskip("torch")
+    from typing import List
+
+    from torch import Tensor
+
+    from mymyr.rl.torch._ops import _op
+
+    @_op("mymyr_test::list_mutation", mutates_args=("x", "ys"))
+    def mutate(x: Tensor, ys: List[Tensor]) -> None:
+        for tensor in (x, *ys):
+            ctypes.c_bool.from_address(tensor.data_ptr()).value = False
+
+    for call in (mutate, mutate._opoverload):
+        for count in (0, 2):
+            x, *ys = (torch.ones(1, dtype=torch.bool, device="cpu") for _ in range(1 + count))
+            loss = torch.ones(1, requires_grad=True).masked_fill(ys[-1] if ys else x, 0).sum()
+            call(x=x, ys=ys) if keywords else call(x, ys)
+            assert [t._version for t in (x, *ys)] == [1] * (1 + count)
+            assert not any(t.item() for t in (x, *ys))
+            with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+                loss.backward()
+
+
 @pytest.mark.parametrize("final", [False, True])
 def test_step_into_invalidates_saved_tensors(final):
     """The captured rollout's step (BatchedEnv._step_into) writes through pointers, past the registered op: every
     tensor mymyr::step mutates and every output it writes into gets a new version, so a backward through one of them
     saved before the step raises instead of reading the new values."""
     torch = pytest.importorskip("torch")
-    from mymyr import rl
+    from mymyr import encoding, rl
     from mymyr.rl import torch as rt
 
+    spec = encoding.EncodingSpec()
+    inputs = {spec.input.state_words("previous"): rl.PreviousObservation(),
+              spec.input.sequence("trace", keep_last=2): rl.TransitionRecorder(3)}
     table = rl.TaskTable([text_task("gripper__prob05"), text_task("gripper__prob05")])
-    env = rt.BatchedEnv(table, 4, goals=True, track_visited=True, max_steps=3)
+    env = rt.BatchedEnv(table, 4, goals=True, track_visited=True, max_steps=3, obs_inputs=inputs, costs=True)
     try:
         n, W = env.num_envs, env.row_words
         b = torch.zeros(n, dtype=torch.bool)
@@ -172,18 +203,22 @@ def test_step_into_invalidates_saved_tensors(final):
 
         out = rt.StepResult(
             torch.zeros(n), b, b.clone(), b.clone(), b.clone(), i32(n), i32(n, env.label_width),
-            i64(n if final else 0, W), i32(n), i64(n, W), i32(n), i64(n, env.words), i64(n, env.words), b.clone(),
+            i64(n if final else 0, W), torch.zeros(n, dtype=torch.uint8), i32(n), i32(n), torch.zeros(n),
+            torch.zeros(n), torch.zeros(n), i32(n), i64(n, W), i32(n), i64(n, env.words), i64(n, env.words), b.clone(),
             revisited=b.clone(),
         )
         schema = torch.ops.mymyr.step.default._schema
         mutated = [a.name for a in schema.arguments if a.alias_info is not None and a.alias_info.is_write]
-        written = {name: out.revisited if name == "revisited" else getattr(env, name) for name in mutated}
+        assert "inputs" in mutated and len(env._inputs.tensors()) > 5
+        written = {name: out.revisited if name == "revisited" else getattr(env, name)
+                   for name in mutated if name != "inputs"}
+        written |= {f"inputs[{i}]": x for i, x in enumerate(env._inputs.tensors())}
         written |= {f"out.{name}": x for name, x in out._asdict().items() if isinstance(x, torch.Tensor)}
         assert all(x is not None for x in written.values())
 
         def saved(x):  # a differentiable op that saves x (or a view of its bytes) for backward
-            if x.dtype == torch.bool:
-                return torch.ones(x.shape, requires_grad=True).masked_fill(x, 0).sum()
+            if x.element_size() == 1:
+                return torch.ones(x.shape, requires_grad=True).masked_fill(x.view(torch.bool), 0).sum()
             as_float = x.view({4: torch.float32, 8: torch.float64}[x.element_size()])
             return (torch.ones(x.shape, dtype=as_float.dtype, requires_grad=True) * as_float).sum()
 

@@ -235,9 +235,9 @@ def test_an_environments_expansion_with_a_capacity_is_the_one_without(sets, dev,
     state, obs, *_ = env.step(jax.random.key(2), state)
     k = int(state.count.max()) + 2
     for extra in ({}, dict(hashes=True, noops=True), dict(drop_noops=True, derived=True)):
-        exact = env.expand(state.states, k, state.task_id, **extra)
+        exact = env.expand(state.states, k, state.task_ids, **extra)
         run = jax.jit(lambda s, t: env.expand(s, k, t, capacity=300, **extra))
-        bounded = settled(run, state.states, state.task_id, when=dev == "cuda")
+        bounded = settled(run, state.states, state.task_ids, when=dev == "cuda")
         assert exact._fields == bounded._fields
         for name, a, b in zip(exact._fields, exact, bounded):
             assert (a is None) == (b is None), name
@@ -248,7 +248,7 @@ def test_an_environments_expansion_with_a_capacity_is_the_one_without(sets, dev,
                 if a.shape[:2] == mask.shape:
                     a, b = a[mask], b[mask]
                 np.testing.assert_array_equal(a, b, err_msg=name)
-        flat = env.expand_flat(state.states, 300, state.task_id, **extra)
+        flat = env.expand_flat(state.states, 300, state.task_ids, **extra)
         np.testing.assert_array_equal(np.diff(np.asarray(flat.offsets)), exact.count)
         np.testing.assert_array_equal(np.asarray(flat.schema)[: int(flat.offsets[-1])],
                                       np.asarray(exact.schema)[np.asarray(exact.mask)])
@@ -912,7 +912,7 @@ def words(x):
 
 def observed(encoder, table, obs, batch, rows, drop, witness=False, env_rows=None, local=None):
     """An observation's batch and expansion rows against the host's of the same states."""
-    states, ids = words(obs.state), np.ascontiguousarray(np.asarray(obs.task_id))
+    states, ids = words(obs.states), np.ascontiguousarray(np.asarray(obs.task_ids))
     if env_rows is not None:
         states, ids = np.ascontiguousarray(states[env_rows][:, : table.words]), local
     want = rl.expand(table, states, ids, hashes=True, noops=True, drop_noops=drop, witness_pruning=witness)
@@ -976,9 +976,9 @@ def test_observed_actions_of_a_definition(gripper, dev, drop):
     state, obs = env.reset(jax.random.key(0), 6)
     step = jax.jit(env.step)
     for t in range(5):
-        ids = np.ascontiguousarray(np.asarray(obs.task_id))
-        want = rl.expand(gripper, words(obs.state), ids, hashes=True, noops=True, drop_noops=drop)
-        got = encoder.encode(words(obs.state), ids, actions=want, inputs={"previous": words(obs.inputs["previous"])},
+        ids = np.ascontiguousarray(np.asarray(obs.task_ids))
+        want = rl.expand(gripper, words(obs.states), ids, hashes=True, noops=True, drop_noops=drop)
+        got = encoder.encode(words(obs.states), ids, actions=want, inputs={"previous": words(obs.inputs["previous"])},
                              capacities={"graphs": 6, **OBS_CAPS})
         same_batch(obs.encoding, got)
         same_labels(obs.actions, want, encoder, OBS_CAPS["entities"])
@@ -1001,7 +1001,7 @@ def test_observed_actions_over_a_suite(sets, dev, exact, drop):  # noqa: F811
     state, obs = env.reset(jax.random.key(0), jnp.asarray([0, 3, 1, 2, 0, 3], jnp.int32))
     step = env.step if exact else jax.jit(env.step)
     for t in range(2 if exact else 4):
-        ids = np.asarray(obs.task_id)
+        ids = np.asarray(obs.task_ids)
         domain, local = np.asarray(suite.domain_of)[ids], np.asarray(suite.local_ids, np.int32)[ids]
         for d, table in enumerate(suite.tables):
             mine = np.flatnonzero(domain == d)
@@ -1028,7 +1028,7 @@ def test_visited_targets_are_those_of_the_tables(gripper, dev):
     state, obs = env.reset(jax.random.key(3), 6)
     step, seen = jax.jit(env.step), 0
     for t in range(10):
-        want = rl.expand(gripper, words(obs.state), np.ascontiguousarray(np.asarray(obs.task_id)), hashes=True)
+        want = rl.expand(gripper, words(obs.states), np.ascontiguousarray(np.asarray(obs.task_ids)), hashes=True)
         known = rl.visited_mask(words(state.visited), np.asarray(state.visited_count), want.succ_hash, want.parent)
         row = np.asarray(encoding.action_rows(obs.encoding, obs.actions))
         np.testing.assert_array_equal(obs.action_visited, np.where(row >= 0, np.asarray(known)[row], False))
@@ -1055,7 +1055,7 @@ def test_stepping_an_observed_action_reaches_its_successor(gripper, dev, options
         rows = encoding.action_rows(obs.encoding, obs.actions)
         wanted = rl.segment_take(rows, obs.encoding.target_offsets, slots, fill=-1)
         _, _, *_, info = env.step(jax.random.key(0), state, action)
-        return action, wanted, info["invalid"], info["final_state"], info["schema"]
+        return action, wanted, info["invalid"], info["final_states"], info["schema"]
 
     most = int(np.diff(np.asarray(obs.encoding.target_offsets)[:5]).max())
     assert most > 1
@@ -1084,7 +1084,7 @@ def test_a_scanned_rollout_with_a_masked_policy_over_the_targets(gripper, dev):
         batch = obs.encoding
         row = encoding.action_rows(batch, obs.actions)
         score = jnp.where(row >= 0, weight[obs.actions.schema[jnp.maximum(row, 0)]], 0) - 4.0 * obs.action_visited
-        slot = rl.segment_sample(score, batch.target_offsets, seed=key, env_ids=state.env_id, draws=state.draws)
+        slot = rl.segment_sample(score, batch.target_offsets, seed=key, env_ids=state.env_ids, draws=state.draws)
         log_p = rl.segment_take(rl.segment_log_softmax(score, batch.target_offsets), batch.target_offsets, slot)
         state, obs, reward, *_, info = env.step(key, state, encoding.action_of_target(batch, slot))
         return (state, obs), (reward, log_p, info["invalid"], batch.overflow, info["revisited"])
@@ -1115,7 +1115,7 @@ def test_a_loss_over_a_scanned_rollout_has_the_gradient_of_its_observations(grip
             state, obs = carry
             score, log_p = log_probs(weight, obs)
             offsets = obs.encoding.target_offsets
-            slot = rl.segment_sample(score, offsets, seed=key, env_ids=state.env_id, draws=state.draws)
+            slot = rl.segment_sample(score, offsets, seed=key, env_ids=state.env_ids, draws=state.draws)
             state, after, *_ = env.step(key, state, encoding.action_of_target(obs.encoding, slot))
             return (state, after), (rl.segment_take(log_p, offsets, slot), obs, slot)
 
@@ -1155,7 +1155,7 @@ def test_a_search_with_a_prior_over_the_observed_actions(gripper, dev):
         return jnp.where(target >= 0, score[first + jnp.maximum(target, 0)], -1e9)
 
     def expanded(params, obs):
-        rows = plain.expand(obs.state, slots, obs.task_id, capacity=200)
+        rows = plain.expand(obs.states, slots, obs.task_ids, capacity=200)
         return jnp.where(rows.mask, params[rows.schema], -1e9)
 
     def search(env, prior):
@@ -1286,7 +1286,7 @@ def results(device):
         def body(carry, _):
             state, obs = carry
             score = jnp.where(obs.action_visited, -5.0, 0.0)
-            slot = rl.segment_sample(score, obs.encoding.target_offsets, seed=9, env_ids=state.env_id,
+            slot = rl.segment_sample(score, obs.encoding.target_offsets, seed=9, env_ids=state.env_ids,
                                      draws=state.draws)
             state, obs, reward, *_ = env.step(9, state, encoding.action_of_target(obs.encoding, slot))
             return (state, obs), (obs, reward)

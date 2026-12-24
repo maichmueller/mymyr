@@ -87,12 +87,15 @@ def as_numpy(array: Any, dtype: Any = None) -> np.ndarray:
 
 def as_tensor(value: Any, dtype: Any = None) -> Any:
     """``torch.as_tensor(value, dtype=dtype)``, of a copy if ``value`` is a NumPy array that torch does not take as it
-    is: it warns about read-only memory and refuses negative strides."""
+    is: it warns about read-only memory and refuses negative strides. (The uint64 arrays of the native module have C's
+    unsigned long long, a type that torch does not know by its name.)"""
     import torch
 
     if not torch.compiler.is_compiling() and isinstance(value, np.ndarray) and (
             not value.flags.writeable or any(stride < 0 for stride in value.strides)):
         value = value.copy()
+    if isinstance(value, np.ndarray) and value.dtype.char == "Q":
+        value = value.view(np.uint64)
     return torch.as_tensor(value, dtype=dtype)
 
 

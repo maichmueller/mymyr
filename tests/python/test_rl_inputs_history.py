@@ -195,24 +195,24 @@ def test_jitted_scanned_and_vmapped_jax_observations_of_recorded_events(table, n
         final = oracle.step(range(n), numpy_words(before.states)[:, : env.words], on_host(before.steps),
                             on_host(info["schema"]), on_host(info["binding"]), done,
                             numpy_words(state.states)[:, : env.words],
-                            reached=numpy_words(info["final_state"])[:, : env.words])
+                            reached=numpy_words(info["final_states"])[:, : env.words])
         check_items(final, info["final_inputs"]["events"], env.words)
         check_items(oracle.snapshot(range(n)), obs.inputs["events"], env.words)
-        assert_padded(obs.encoding, executor(encoder, obs.state, obs.task_id, obs.inputs, env.words, n), ("obs", t))
-        assert_padded(info["final_obs"], executor(encoder, info["final_state"], before.task_id,
+        assert_padded(obs.encoding, executor(encoder, obs.states, obs.task_ids, obs.inputs, env.words, n), ("obs", t))
+        assert_padded(info["final_obs"], executor(encoder, info["final_states"], before.task_ids,
                                                   info["final_inputs"], env.words, n), ("final", t))
         items += int(obs.encoding.sizes["collections"]["step"])
     assert items
 
     def body(s, key):
         s2, o, _, _, _, info = env.step(key, s)
-        return s2, (o, info["final_obs"], info["final_state"], info["final_inputs"], s.task_id)
+        return s2, (o, info["final_obs"], info["final_states"], info["final_inputs"], s.task_ids)
 
     _, (obs, final, final_states, final_inputs, before) = jax.jit(
         lambda s: jax.lax.scan(body, s, jax.random.split(jax.random.key(3), K)))(state)
     for k in range(K):
         o = step_at(obs, k)
-        assert_padded(o.encoding, executor(encoder, o.state, o.task_id, o.inputs, env.words, n), ("scan", k))
+        assert_padded(o.encoding, executor(encoder, o.states, o.task_ids, o.inputs, env.words, n), ("scan", k))
         assert_padded(step_at(final, k), executor(encoder, final_states[k], before[k], step_at(final_inputs, k),
                                                   env.words, n), ("scan final", k))
     starts = [env.reset(jax.random.key(10 + b), jnp.asarray((np.arange(n) + b) % len(table), jnp.int32))[0]
@@ -223,7 +223,7 @@ def test_jitted_scanned_and_vmapped_jax_observations_of_recorded_events(table, n
         batched, obs = vstep(batched)
         for b in range(B):
             o = step_at(obs, b)
-            assert_padded(o.encoding, executor(encoder, o.state, o.task_id, o.inputs, env.words, n), ("vmap", k, b))
+            assert_padded(o.encoding, executor(encoder, o.states, o.task_ids, o.inputs, env.words, n), ("vmap", k, b))
 
 
 def test_host_inputs_of_recorded_events_follow_the_model(table):

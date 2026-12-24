@@ -4,12 +4,14 @@ from contextlib import nullcontext
 from typing import Any, Optional, Union
 
 import torch
+from numpy.typing import ArrayLike
 from tensordict import TensorDict, TensorDictBase
 from torchrl.data import Categorical, Composite, Unbounded
 from torchrl.envs import EnvBase
 
 from mymyr._waits import host_wait, to_device, wait_scope
 
+from . import _state
 from ._batched import BatchedEnv
 
 __all__ = ["PlanningEnv"]
@@ -19,17 +21,23 @@ class PlanningEnv(EnvBase):
     """N planning environments over a TaskSuite or a TaskTable (or a Task) as a TorchRL environment (batch_size [N]).
 
     Observation: ``state`` [N, row_words] int64 (the state words), ``task_id`` [N] int64 (the env's instance) and
-    ``count`` [N] int64 (its successors); with ``max_actions=K`` also ``action_mask`` [N, K] bool (successor k exists);
-    with ``goals=True`` also ``goal_pos`` / ``goal_neg`` [N, words] int64 (the env's goal as word masks: its instance's
-    goal after a reset, or the one given; the step's goal test is then the mask test).
+    ``count`` [N] int64 (its successors); ``steps`` [N] int64 and ``episode_return`` [N] float32 (the episode's steps
+    and the sum of its rewards) and ``outcome`` [N] uint8 (how the last step ended the episode,
+    :class:`mymyr.rl.Outcome`; 0: it did not), and with ``costs=True`` ``cost`` and ``episode_cost`` [N] float32 (the
+    cost of the last step's action and the sum of the episode's), all 0 in the rows that a reset starts; with
+    ``track_visited`` also ``revisited`` [N] bool (the last step reached a state that the episode had visited; the
+    tables are ``batched.visited``); with ``max_actions=K`` also ``action_mask`` [N, K] bool (successor k exists); with
+    ``goals=True`` also ``goal_pos`` / ``goal_neg`` [N, words] int64 (the env's goal as word masks: its instance's goal
+    after a reset, or the one given; the step's goal test is then the mask test). TorchRL resets in a call of its own,
+    so in ``td["next"]`` the instance, the steps and the return are those of the episode that the step belongs to.
 
-    Action: ``action`` [N] int64, an index into the state's successors in canonical order (schema, then binding),
-    Categorical(K) with ``max_actions=K`` (successors past K are out of reach), otherwise unbounded (an index outside
-    [0, count) does not move).
+    Action: ``action`` [N] int64, an index into the state's successors in canonical order (schema, then binding; in the
+    order of the generation with ``canonical_order=False``), Categorical(K) with ``max_actions=K`` (successors past K
+    are out of reach), otherwise unbounded (an index outside [0, count) does not move).
 
     Reward [N, 1] float32: step_reward, plus goal_reward on reaching a goal, plus dead_end_reward on reaching (or being
     stuck in) a dead end. ``terminated`` = goal or dead end (``dead_end_terminal``), ``truncated`` = max_steps reached
-    (None: never), ``done`` = either.
+    (one limit, or one per instance; None: never), ``done`` = either.
 
     Finished environments are reset by TorchRL (``_reset`` masks); the reset tensordict may carry ``next_task_id`` [N]
     (curriculum: the instances the reset rows restart in) and, with goals, ``next_goal_pos`` / ``next_goal_neg``.
@@ -37,8 +45,9 @@ class PlanningEnv(EnvBase):
     Every reset waits for the device work and raises the device environment's errors (``BatchedEnv.check_errors``: a
     ``task_id`` outside the table, states written into ``batched`` without ``refresh``).
 
-    ``device="cpu"`` runs the host environments (any table, numeric ones included; ``threads`` splits a batch),
-    ``"cuda[:i]"`` the device ones, including numeric tables, with identical trajectories for the same actions.
+    ``device``: ``"cpu"`` runs the host environments (any table, numeric ones included; ``threads`` splits a batch),
+    ``"cuda[:i]"`` the device ones, including numeric tables, with identical trajectories for the same actions; None:
+    torch's default device.
 
     Random actions (:meth:`rand_action`, used by ``rollout`` without a policy) are the environments' counter-based
     random policy (the seed of ``set_seed``, env id, draw counter) through the custom op ``mymyr::random_actions``:
@@ -48,6 +57,12 @@ class PlanningEnv(EnvBase):
 
     A TaskSuite, a TaskTable and a Task pickle, so ``ParallelEnv`` and collectors can build PlanningEnvs in
     subprocesses. Over a suite, ``task_id`` is global (``mymyr.rl.task_domains`` gives the rows' domains).
+
+    Saving: ``state_dict()`` and ``load_state_dict()`` of the module hold the environments' state
+    (``BatchedEnv.state_dict``), also as a part of another module. A ``TransformedEnv`` saves its transforms only: save
+    ``env.base_env.state_dict()`` beside it. ``batched.snapshot()`` and ``batched.restore()`` branch. After either,
+    :meth:`observe` gives the TensorDict that a rollout goes on from:
+    ``env.rollout(100, auto_reset=False, tensordict=env.observe())``.
 
     CUDA graphs: on a device environment whose steps can be captured (``batched.capturable``: the fast path), a step
     replays a CUDA graph of the environment step and the observation (captured at the first step, which waits for the
@@ -64,29 +79,32 @@ class PlanningEnv(EnvBase):
         *,
         task_ids: Optional[Any] = None,
         sampler: Any = "auto",
-        device: Union[str, torch.device] = "cpu",
+        device: Union[str, torch.device, None] = None,
         max_actions: Optional[int] = None,
         goals: bool = False,
         seed: int = 0,
-        max_steps: int | None = None,
+        max_steps: int | ArrayLike | None = None,
         step_reward: float = 0.0,
         goal_reward: float = 1.0,
         dead_end: str = "no_successors",
         dead_end_reward: float = 0.0,
         dead_end_terminal: bool = True,
+        canonical_order: bool = True,
         witness_pruning: bool = False,
         path: str = "auto",
         threads: int = 1,
         ctx: Any = None,
         first_env: int = 0,
         graph: bool = True,
+        track_visited: bool | int = False,
+        costs: bool = False,
     ) -> None:
         env = BatchedEnv(
             table, num_envs, task_ids=task_ids, sampler=sampler, device=device, goals=goals, seed=seed,
             max_steps=max_steps, step_reward=step_reward, goal_reward=goal_reward, dead_end=dead_end,
             dead_end_reward=dead_end_reward, dead_end_terminal=dead_end_terminal, autoreset=False,
-            witness_pruning=witness_pruning, path=path, threads=threads, ctx=ctx,
-            first_env=first_env,
+            canonical_order=canonical_order, witness_pruning=witness_pruning, path=path, threads=threads, ctx=ctx,
+            first_env=first_env, track_visited=track_visited, costs=costs,
         )  # fmt: skip
         super().__init__(device=env.device, batch_size=torch.Size([num_envs]), allow_done_after_reset=True)
         self._env = env
@@ -95,13 +113,25 @@ class PlanningEnv(EnvBase):
         self._graph: Any = None  # the step's torch.cuda.CUDAGraph, captured at the first step
         self._static: Optional[dict] = None
         n, d = int(num_envs), env.device
+        # of the last step, 0 after a reset
+        self._outcome = torch.zeros(n, dtype=torch.uint8, device=d)
+        self._cost = torch.zeros(n, dtype=torch.float32, device=d) if env.costs else None
+        self._revisited = torch.zeros(n, dtype=torch.bool, device=d) if env.visited_capacity else None
         if self._K is not None and self._K <= 0:
             raise ValueError("mymyr: max_actions must be positive")
         obs = {
             "state": Unbounded(shape=(n, env.row_words), dtype=torch.int64, device=d),
             "task_id": Unbounded(shape=(n,), dtype=torch.int64, device=d),
             "count": Unbounded(shape=(n,), dtype=torch.int64, device=d),
+            "steps": Unbounded(shape=(n,), dtype=torch.int64, device=d),
+            "episode_return": Unbounded(shape=(n,), dtype=torch.float32, device=d),
+            "outcome": Unbounded(shape=(n,), dtype=torch.uint8, device=d),
         }
+        if env.costs:
+            obs["cost"] = Unbounded(shape=(n,), dtype=torch.float32, device=d)
+            obs["episode_cost"] = Unbounded(shape=(n,), dtype=torch.float32, device=d)
+        if env.visited_capacity:
+            obs["revisited"] = Categorical(n=2, shape=(n,), dtype=torch.bool, device=d)
         if self._K is not None:
             obs["action_mask"] = Categorical(n=2, shape=(n, self._K), dtype=torch.bool, device=d)
         if env.goals:
@@ -129,7 +159,13 @@ class PlanningEnv(EnvBase):
     def _observation(self, copy: bool = True) -> dict:
         e = self._env
         keep = (lambda x: x.clone()) if copy else (lambda x: x)
-        obs = {"state": keep(e.states), "task_id": e.task_ids.to(torch.int64), "count": e.count.to(torch.int64)}
+        obs = {"state": keep(e.states), "task_id": e.task_ids.to(torch.int64), "count": e.count.to(torch.int64),
+               "steps": e.steps.to(torch.int64), "episode_return": keep(e.episode_return),
+               "outcome": keep(self._outcome)}
+        if e.costs:
+            obs["cost"], obs["episode_cost"] = keep(self._cost), keep(e.episode_cost)
+        if self._revisited is not None:
+            obs["revisited"] = keep(self._revisited)
         if self._K is not None:
             obs["action_mask"] = torch.arange(self._K, device=e.device).unsqueeze(0) < e.count.unsqueeze(1)
         if e.goals:
@@ -139,6 +175,11 @@ class PlanningEnv(EnvBase):
     def _outputs(self, action: Any, copy: bool = True) -> dict:
         """The step's outputs: the observation after stepping with ``action``, reward and flags."""
         r = self._env.step(action, final=False, copy=False)
+        self._outcome.copy_(r.outcome)
+        if self._cost is not None:
+            self._cost.copy_(r.cost)
+        if self._revisited is not None:
+            self._revisited.copy_(r.revisited)
         out = self._observation(copy)
         out.update(
             reward=r.reward.unsqueeze(-1),
@@ -177,12 +218,28 @@ class PlanningEnv(EnvBase):
         with wait_scope("PlanningEnv.reset", "the errors of the reset") if on_device else nullcontext():
             env.reset(mask, task_ids=task_ids, goal_pos=goal_pos, goal_neg=goal_neg)
             env.check_errors()  # device errors (task ids outside the table, ...) surface here
+        rows = None if mask is None else env._mask("PlanningEnv.reset", mask)
+        for last in self._last().values():
+            last.zero_() if rows is None else last.masked_fill_(rows, 0)
+        return self._present(torch.zeros_like(env.episode_over))  # the flags of the other rows are the caller's
+
+    def observe(self) -> TensorDictBase:
+        """The observation of the environments' present states and their ``done``, ``terminated`` and ``truncated``, as
+        a reset returns them, but without a reset: after ``load_state_dict()``, or a ``restore`` or a write of
+        ``batched``. ``truncated``: the episode is over in a state that is not terminal. What a step reports
+        (``outcome``, ``cost``, ``revisited``) is that of the last one."""
+        return self._present(self._env.episode_over)
+
+    def _present(self, over: torch.Tensor) -> TensorDictBase:
+        """:meth:`observe` with ``truncated`` where ``over`` in a state that is not terminal."""
+        env = self._env
         terminated = env.at_goal.clone()
         if env.core.dead_end == "no_successors" and env.core.dead_end_terminal:
             terminated = terminated | (env.count == 0)
+        truncated = over & ~terminated
         out = self._observation()
-        out.update(done=terminated.unsqueeze(-1), terminated=terminated.unsqueeze(-1).clone(),
-                   truncated=torch.zeros((env.num_envs, 1), dtype=torch.bool, device=env.device))
+        out.update(done=(terminated | truncated).unsqueeze(-1), terminated=terminated.unsqueeze(-1),
+                   truncated=truncated.unsqueeze(-1))
         return TensorDict(out, batch_size=self.batch_size, device=self.device)
 
     def _step(self, tensordict: TensorDictBase) -> TensorDictBase:
@@ -201,6 +258,20 @@ class PlanningEnv(EnvBase):
     def _set_seed(self, seed: Optional[int]) -> None:
         s = 0 if seed is None else int(seed)
         self._env.set_seed(s)
+
+    def _last(self) -> dict[str, torch.Tensor]:
+        """The environment's own tensors by name: what the observations hold of the last step."""
+        last = {"outcome": self._outcome, "cost": self._cost, "revisited": self._revisited}
+        return {name: t for name, t in last.items() if t is not None}
+
+    def get_extra_state(self) -> dict[str, Any]:
+        """The environments' part of ``state_dict()``: ``batched.state_dict()`` with what the observation holds of the
+        last step (``outcome``, ``cost``, ``revisited``)."""
+        return _state.state_dict(self._env, **self._last())
+
+    def set_extra_state(self, state: Any) -> None:
+        """Loads :meth:`get_extra_state` (``load_state_dict()`` calls it), as ``batched.load_state_dict``."""
+        _state.load_state_dict(self._env, state, "PlanningEnv.load_state_dict", **self._last())
 
     def rand_action(self, tensordict: Optional[TensorDictBase] = None) -> TensorDictBase:
         """A uniform successor index of each environment's current state (0 where there is none), from the counter-based

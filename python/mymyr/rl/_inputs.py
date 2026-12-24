@@ -24,6 +24,7 @@ from typing import Any, NamedTuple, Optional
 import numpy as np
 
 from mymyr.rl._ops import host_array
+from mymyr.rl._state import EnvSnapshot, check_layout, check_rows, row_index
 
 __all__ = [
     "Attachment",
@@ -360,6 +361,21 @@ def bytes_per_env(attachments: tuple[Attachment, ...], words: int, label_width: 
     return total
 
 
+def inputs_layout(attachments: tuple) -> dict[str, Any]:
+    """What the providers of ``attachments`` keep per environment, by input name. The arrays of an external input are
+    the caller's and no state of the environments."""
+    out: dict[str, Any] = {}
+    for a in attachments:
+        if isinstance(a.provider, PreviousObservation):
+            out[a.name] = {"provider": "PreviousObservation"}
+        elif isinstance(a.provider, TransitionRecorder):
+            r = a.provider
+            recorded = {column for _, column in r.fields}
+            recorded |= {name for name, kept in (("words", r.words), ("action", r.action)) if kept}
+            out[a.name] = {"provider": "TransitionRecorder", "capacity": r.capacity, "columns": sorted(recorded)}
+    return out
+
+
 def needs_labels(attachments: tuple[Attachment, ...]) -> bool:
     """Whether a recorder stores the actions' bindings (the step must emit them)."""
     return any(isinstance(a.provider, TransitionRecorder) and a.provider.action for a in attachments)
@@ -442,6 +458,10 @@ class _HostRing:
         self.count[rows] = np.where(full, count, count + 1)
         self.executed[rows] += 1
 
+    def columns(self) -> dict[str, Optional[np.ndarray]]:
+        """The ring's arrays by name (None: not recorded)."""
+        return {name: array for name, array in vars(self).items() if name != "recorder"}
+
     def clear(self, rows: np.ndarray) -> None:
         self.count[rows] = 0
         self.head[rows] = 0
@@ -505,11 +525,7 @@ class HostInputs:
     def nbytes_per_env(self) -> int:
         """The bytes these providers allocate per environment: the state :func:`bytes_per_env` counts and, beside
         the previous words, the current ones a step takes them from."""
-        arrays = [self.task, self.current, self.previous, self.steps]
-        for ring in self.rings.values():
-            arrays += [ring.count, ring.head, ring.executed, ring.clock, ring.timestamp, ring.words, ring.schema,
-                       ring.binding, ring.added, ring.removed]
-        return sum(a.nbytes for a in arrays if a is not None) // max(self.num_envs, 1)
+        return sum(array.nbytes for array in self._columns().values()) // max(self.num_envs, 1)
 
     def _rows(self, batch: Any) -> tuple[np.ndarray, np.ndarray]:
         ids = np.asarray(batch.env_ids, np.int64)
@@ -564,6 +580,42 @@ class HostInputs:
             done = np.asarray(batch.terminated) | np.asarray(batch.truncated)
             self._start(ids[done], words[done], task_ids[done], steps[done])
         return final
+
+    def _columns(self) -> dict[str, np.ndarray]:
+        """The providers' state by column name, each [num_envs, ...]."""
+        columns = {"task": self.task, "stage": self.current, "pre_steps": self.steps, "previous": self.previous}
+        for name, ring in self.rings.items():
+            columns.update({f"{name}.{column}": array for column, array in ring.columns().items()})
+        return {f"inputs.{name}": array for name, array in columns.items() if array is not None}
+
+    def _layout(self) -> dict[str, Any]:
+        return {"words": self.words, "label_width": self.label_width, "obs_inputs": inputs_layout(self.attachments)}
+
+    def snapshot(self) -> EnvSnapshot:
+        """A copy of the providers' state (:class:`mymyr.rl.EnvSnapshot`), to be taken with the pool's snapshot. The
+        arrays of external inputs are the caller's and not in it."""
+        return EnvSnapshot(self.num_envs, {name: array.copy() for name, array in self._columns().items()},
+                           self._layout())
+
+    def restore(self, snapshot: EnvSnapshot, env_ids: Any = None, *, index: Any = None) -> None:
+        """The environments ``env_ids`` (None: every one) continue from the rows ``index`` of ``snapshot`` (None:
+        environment ``e`` from row ``e``), as those of the pool's ``restore`` with the same arguments: after it, in
+        place of ``reset`` with its batch."""
+        call = "HostInputs.restore"
+        if not isinstance(snapshot, EnvSnapshot):
+            raise TypeError(f"mymyr: {call} takes a mymyr.rl.EnvSnapshot, not {type(snapshot).__name__}")
+        check_layout(call, snapshot.layout, self._layout())
+        envs = np.arange(self.num_envs) if env_ids is None else host_array(env_ids, "env_ids", np.int64)
+        rows = row_index(index)
+        check_rows(call, snapshot.rows, self.num_envs if rows is None else len(envs), rows is not None)
+        rows = envs if rows is None else rows
+        if rows.shape != envs.shape:
+            raise ValueError(f"mymyr: {call}: index has {len(rows)} rows for {len(envs)} environments")
+        for what, ids, end in (("env_ids", envs, self.num_envs), ("index", rows, snapshot.rows)):
+            if len(ids) and (ids.min() < 0 or ids.max() >= end):
+                raise ValueError(f"mymyr: {call}: {what} must be in [0, {end})")
+        for name, array in self._columns().items():
+            array[envs] = snapshot.arrays[name][rows]
 
     def arrays(self, env_ids: Any = None) -> dict[str, Any]:
         """The inputs of the current observations of ``env_ids`` (None: every environment, in env order)."""

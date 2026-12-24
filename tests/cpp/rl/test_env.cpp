@@ -4,21 +4,33 @@
 //     (rl::expand's rows and labels), with goal flags, rewards and counts as documented;
 //   - truncation, autoreset (final states), goal termination along a BrFS plan given as actions, dead ends and stuck
 //     environments (pegsol), invalid actions;
+//   - the episodes' records (outcome, instance, steps, return) against a loop of their own, with a limit per instance;
+//   - the costs of the steps against the searches' costs of the same transitions;
 //   - a ThreadPool gives the same results, and an environment's trajectory does not depend on its batch.
 
 #include "../support/suite.hpp"
+#include "mymyr/core/bitset.hpp"
 #include "mymyr/core/thread_pool.hpp"
+#include "mymyr/formalism/text_format.hpp"
+#include "mymyr/heuristics/action_costs.hpp"
 #include "mymyr/rl/env.hpp"
 #include "mymyr/rl/expand.hpp"
 #include "mymyr/rl/rng.hpp"
 #include "mymyr/rl/visited.hpp"
 #include "mymyr/search/brfs.hpp"
+#include "mymyr/successor/successors.hpp"
 #include "mymyr/task/task.hpp"
+#include "mymyr/task/workspace.hpp"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <array>
+#include <filesystem>
+#include <map>
+#include <sstream>
+#include <string>
+#include <utility>
 #include <vector>
 
 using namespace mymyr;
@@ -42,6 +54,10 @@ struct Batch
     std::vector<u64> draws;
     std::vector<f32> reward;
     std::vector<u8> terminated, truncated, invalid, goal;
+    std::vector<f32> episode_return, final_return;
+    std::vector<u8> episode_over, outcome;
+    std::vector<i32> final_task_ids, final_steps;
+    std::vector<f32> episode_cost, cost, final_cost;  // with rl::EnvConfig::costs
     rl::EnvBatch b;
     rl::StepOutputs out;
 
@@ -61,6 +77,12 @@ struct Batch
         truncated.assign(rows, 0);
         invalid.assign(rows, 0);
         goal.assign(rows, 0);
+        episode_return.assign(rows, 0);
+        final_return.assign(rows, 0);
+        episode_over.assign(rows, 0);
+        outcome.assign(rows, 0);
+        final_task_ids.assign(rows, 0);
+        final_steps.assign(rows, 0);
         b.states = states.data();
         b.rows = rows;
         b.words = env.words();
@@ -68,6 +90,8 @@ struct Batch
         b.steps = steps.data();
         b.draws = draws.data();
         b.first_env = first_env;
+        b.episode_return = episode_return.data();
+        b.episode_over = episode_over.data();
         out.reward = reward.data();
         out.terminated = terminated.data();
         out.truncated = truncated.data();
@@ -78,6 +102,19 @@ struct Batch
         out.label_width = L;
         out.invalid = invalid.data();
         out.goal = goal.data();
+        out.outcome = outcome.data();
+        out.final_task_ids = final_task_ids.data();
+        out.final_steps = final_steps.data();
+        out.final_return = final_return.data();
+        if (env.config().costs)
+        {
+            episode_cost.assign(rows, 0);
+            cost.assign(rows, 0);
+            final_cost.assign(rows, 0);
+            b.episode_cost = episode_cost.data();
+            out.cost = cost.data();
+            out.final_cost = final_cost.data();
+        }
     }
     [[nodiscard]] const u64* row(u64 i) const { return states.data() + i * RW; }
 };
@@ -152,7 +189,7 @@ void check_random_step(const rl::HostEnv& env, const Batch& x, const std::vector
         const bool dead = !f.goal[j] && c2 == 0;
         EXPECT_EQ(x.terminated[i], f.goal[j] || dead ? 1 : 0);
         EXPECT_EQ(x.reward[i], cfg.step_reward + (f.goal[j] ? cfg.goal_reward : 0.0f) + (dead ? cfg.dead_end_reward : 0.0f));
-        const bool trunc = !x.terminated[i] && cfg.max_steps && x.truncated[i];
+        const bool trunc = !x.terminated[i] && cfg.limit(0) && x.truncated[i];
         if (!x.terminated[i] && !trunc)
         {
             EXPECT_EQ(x.count[i], c2);
@@ -244,7 +281,7 @@ TEST(HostEnv, TruncationAndAutoreset)
 {
     const auto task = load("blocks__probBLOCKS-8-0");
     rl::EnvConfig cfg;
-    cfg.max_steps = 5;
+    cfg.max_steps = {5};
     rl::HostEnv env(rl::TaskTable::single(task), cfg);
     Batch x(env, 16);
     env.reset(x.b);
@@ -280,6 +317,190 @@ TEST(HostEnv, TruncationAndAutoreset)
     EXPECT_EQ(y.steps[0], 0);
     EXPECT_EQ(y.steps[1], 5);
     EXPECT_TRUE(std::equal(y.row(0), y.row(0) + y.RW, manual.suite()->instance(0).init.begin()));
+}
+
+namespace
+{
+/// Two atoms p and q, an action from p to q and the goal p: starting with p (atom 0) in the goal, with q (atom 1) in a
+/// dead end.
+TaskPtr tiny_task(u32 initial_atom)
+{
+    std::istringstream text("O 1\nP 2\nF 0 p\nF 0 q\nSI 0\nFI 1\n" + std::to_string(initial_atom) +
+                            "\nG 1\n0 1\nA 1\na 0\nL 1\n0 1\nE 1\n0\nL 0\nF 1\n1 1\n");
+    return Task::create(formalism::read_task_text(text));
+}
+
+/// The records of a batch's steps against a loop of its own: per row the instance, the steps and the sum of the rewards
+/// since the last start.
+struct Records
+{
+    std::vector<i32> task_ids, steps;
+    std::vector<f32> total;
+    std::vector<u8> over;
+    std::array<u64, rl::k_outcomes + 1> outcomes{};
+
+    explicit Records(const std::vector<i32>& ids)
+        : task_ids(ids), steps(ids.size(), 0), total(ids.size(), 0.0f), over(ids.size(), 0)
+    {
+    }
+
+    /// One step's outputs in x; `ids`: the instances after it; `absorbed`: the rows that did not count the step.
+    void check(const Batch& x, const std::vector<i32>& ids, const rl::EnvConfig& cfg, const std::vector<u8>& absorbed)
+    {
+        for (u64 i = 0; i < ids.size(); ++i)
+        {
+            SCOPED_TRACE("row " + std::to_string(i));
+            steps[i] += absorbed[i] ? 0 : 1;
+            if (!over[i])
+                total[i] += x.reward[i];
+            const bool ended = x.terminated[i] || x.truncated[i];
+            const u8 outcome = over[i] || !ended ? 0 : x.truncated[i] ? 3 : x.goal[i] ? 1 : 2;
+            ++outcomes[outcome];
+            EXPECT_EQ(x.outcome[i], outcome);
+            EXPECT_EQ(x.final_task_ids[i], task_ids[i]);
+            EXPECT_EQ(x.final_steps[i], steps[i]);
+            EXPECT_EQ(x.final_return[i], total[i]);
+            const u32 limit = cfg.limit(static_cast<u32>(task_ids[i]));
+            EXPECT_EQ(x.truncated[i], !x.terminated[i] && limit && steps[i] >= static_cast<i32>(limit) ? 1 : 0);
+            if (cfg.autoreset && ended)
+            {
+                task_ids[i] = ids[i];
+                steps[i] = 0;
+                total[i] = 0.0f;
+            }
+            else if (ended)
+                over[i] = 1;
+            EXPECT_EQ(ids[i], task_ids[i]);
+            EXPECT_EQ(x.steps[i], steps[i]);
+            EXPECT_EQ(x.episode_return[i], total[i]);
+            EXPECT_EQ(x.episode_over[i], over[i]);
+        }
+    }
+};
+}  // namespace
+
+// Three instances with a limit each, among them one that starts in its goal, and random restarts in other instances:
+// the records are those of the instance that the step was taken in.
+TEST(HostEnv, EpisodeRecords)
+{
+    const auto suite =
+        rl::TaskSuite::group({load("pegsol-08-strips__p22"), load("gripper__prob05"), tiny_task(0), tiny_task(1)});
+    for (bool autoreset : {true, false})
+        for (bool terminal : {true, false})
+        {
+            SCOPED_TRACE(std::string(autoreset ? "autoreset" : "no autoreset") + (terminal ? "" : ", soft dead ends"));
+            rl::EnvConfig cfg;
+            cfg.seed = 3;
+            cfg.autoreset = autoreset;
+            cfg.dead_end_terminal = terminal;
+            cfg.step_reward = -0.1f;
+            cfg.goal_reward = 7.3f;
+            cfg.dead_end_reward = -0.7f;
+            cfg.max_steps = {9, 4, 2, 3};
+            rl::HostEnv env(suite, cfg);
+            const u64 N = 40;
+            Batch x(env, N);
+            std::vector<i32> ids(N), next(N);
+            for (u64 i = 0; i < N; ++i)
+                ids[i] = static_cast<i32>(i % 4);
+            x.b.task_ids = ids.data();
+            std::vector<u8> at_goal(N);
+            x.b.at_goal = at_goal.data();
+            env.reset(x.b, nullptr, x.count.data());
+            Records records(ids);
+            for (int t = 0; t < 60; ++t)
+            {
+                SCOPED_TRACE("step " + std::to_string(t));
+                // absorbing rows do not count steps: goals, and terminal dead ends that cannot move
+                std::vector<u8> absorbed(N);
+                for (u64 i = 0; i < N; ++i)
+                {
+                    absorbed[i] = at_goal[i] || (terminal && x.count[i] == 0) ? 1 : 0;
+                    next[i] = static_cast<i32>((i + static_cast<u64>(t)) % 4);
+                }
+                env.step(x.b, x.out, {}, next.data());
+                records.check(x, ids, cfg, absorbed);
+                if (::testing::Test::HasFailure())
+                    return;
+            }
+            EXPECT_GT(records.outcomes[1], 0u);
+            EXPECT_EQ(records.outcomes[2] > 0, terminal);
+            EXPECT_GT(records.outcomes[3], 0u);
+            if (!autoreset)
+            {
+                EXPECT_EQ(records.outcomes[1] + records.outcomes[2] + records.outcomes[3], N);  // each episode once
+                const std::vector<u8> mask{1, 0, 1};
+                std::vector<u8> all(N, 0);
+                std::copy(mask.begin(), mask.end(), all.begin());
+                env.reset(x.b, all.data());
+                EXPECT_EQ(x.episode_over[0], 0);
+                EXPECT_EQ(x.episode_return[0], 0.0f);
+                EXPECT_EQ(x.episode_over[1], 1);
+                EXPECT_EQ(x.episode_return[1], records.total[1]);
+            }
+        }
+}
+
+TEST(HostEnv, RecordsNeedTheirArrays)
+{
+    const auto table = rl::TaskTable::single(load("gripper__prob05"));
+    rl::EnvConfig cfg;
+    cfg.max_steps = {5};
+    rl::HostEnv env(table, cfg);
+    auto raises = [](rl::HostEnv& e, rl::EnvBatch b, const rl::StepOutputs& out, const std::string& what) {
+        try
+        {
+            e.step(b, out);
+            ADD_FAILURE() << "no error about " << what;
+        }
+        catch (const std::invalid_argument& x)
+        {
+            EXPECT_NE(std::string(x.what()).find(what), std::string::npos) << x.what();
+        }
+    };
+    Batch x(env, 2);
+    env.reset(x.b);
+    rl::EnvBatch b = x.b;
+    b.steps = nullptr;
+    raises(env, b, x.out, "max_steps");
+    b = x.b;
+    b.episode_return = nullptr;
+    raises(env, b, x.out, "episode_return");
+    b = x.b;
+    b.episode_over = nullptr;
+    EXPECT_NO_THROW(env.step(b, x.out));  // with autoreset no episode stays over
+    rl::StepOutputs out = x.out;
+    out.final_return = nullptr;
+    b = x.b;
+    b.episode_return = nullptr;
+    EXPECT_NO_THROW(env.step(b, out));
+    cfg.autoreset = false;
+    cfg.max_steps = {};
+    rl::HostEnv manual(table, cfg);
+    b = x.b;
+    b.episode_over = nullptr;
+    raises(manual, b, x.out, "episode_over");
+    b = x.b;
+    b.steps = nullptr;
+    raises(manual, b, x.out, "final_steps");
+    // the costs: with EnvConfig::costs only
+    out = x.out;
+    out.cost = x.reward.data();
+    raises(env, x.b, out, "no costs");
+    cfg.autoreset = true;
+    cfg.costs = true;
+    rl::HostEnv priced(table, cfg);
+    EXPECT_NO_THROW(priced.step(x.b, x.out));
+    EXPECT_NO_THROW(priced.step(x.b, out));
+    out.final_cost = x.reward.data();
+    raises(priced, x.b, out, "episode_cost");
+    // one limit, or one per instance
+    cfg.max_steps = {3, 4};
+    EXPECT_THROW(rl::HostEnv(table, cfg), std::invalid_argument);
+    cfg.max_steps = {0x80000000u};
+    EXPECT_THROW(rl::HostEnv(table, cfg), std::invalid_argument);
+    cfg.max_steps = {0x7FFFFFFFu};
+    EXPECT_NO_THROW(rl::HostEnv(table, cfg));
 }
 
 TEST(HostEnv, PlanActionsReachTheGoal)
@@ -433,7 +654,7 @@ TEST(HostEnv, PoolAndBatchCompositionDoNotChangeTrajectories)
         const auto task = load("logistics00__probLOGISTICS-6-1", atoms);
         rl::EnvConfig cfg;
         cfg.seed = 99;
-        cfg.max_steps = 17;
+        cfg.max_steps = {17};
         const auto table = rl::TaskTable::single(task);
         rl::HostEnv a(table, cfg), b(table, cfg), c(table, cfg);
         Batch x(a, 48), y(b, 20, 0), z(c, 28, 20);
@@ -474,6 +695,85 @@ TEST(HostEnv, NumericTasks)
     }
 }
 
+// The costs of the steps are those that the searches count for the same transitions (heuristics::ActionCosts), for
+// indexed and for label actions, in every kind of objective; the episodes add them up. A task whose steps have no cost
+// of their own is refused.
+TEST(HostEnv, StepsCostWhatTheSearchesCount)
+{
+    std::vector<std::string> paths{task_path("gripper__prob05")};
+    for (const auto& e : std::filesystem::directory_iterator(std::string(MYMYR_TEST_DATA_DIR) + "/numeric_tasks"))
+        if (e.path().extension() == ".txt")
+            paths.push_back(e.path().string());
+    std::sort(paths.begin(), paths.end());
+    using Kind = heuristics::ActionCosts::Kind;
+    std::map<std::pair<Kind, bool>, u32> seen;  // (objective, a cost depends on the state) -> tasks
+    for (const std::string& path : paths)
+    {
+        SCOPED_TRACE(path);
+        const auto task = Task::from_text_file(path);
+        const auto table = rl::TaskTable::single(task);
+        const heuristics::ActionCosts costs(*task);
+        rl::EnvConfig cfg;
+        cfg.seed = 3;
+        cfg.max_steps = {7};
+        cfg.costs = true;
+        try
+        {
+            costs.check_step_costs();
+        }
+        catch (const std::invalid_argument&)
+        {
+            EXPECT_THROW(rl::HostEnv(table, cfg), std::invalid_argument);
+            continue;
+        }
+        ++seen[{costs.kind(), costs.step_needs_state()}];
+        rl::HostEnv index(table, cfg);
+        cfg.actions = rl::ActionSpace::Label;
+        rl::HostEnv label(table, cfg);
+        Batch x(index, 6), y(label, 6);
+        index.reset(x.b);
+        label.reset(y.b);
+        std::vector<f32> sum(6, 0);
+        const WorkspaceLease lease = task->workspace();
+        for (int t = 0; t < 16; ++t)
+        {
+            const std::vector<u64> before = x.states;
+            index.step(x.b, x.out);
+            label.step(y.b, y.out, rl::Labels{x.schema.data(), x.binding.data(), x.L});
+            for (usize i = 0; i < sum.size(); ++i)
+            {
+                f32 want = 0;
+                if (x.schema[i] >= 0)
+                {
+                    const u64* row = before.data() + i * x.RW;
+                    const u32 nn = task->numeric_words();
+                    const StateView from{row, bits::trimmed_size(row, index.words()), nn ? row + index.words() : nullptr, nn};
+                    std::vector<ObjectId> objects;
+                    for (u32 k = 0; k < lease->successors().arity(static_cast<u32>(x.schema[i])); ++k)
+                        objects.push_back(ObjectId{static_cast<u32>(x.binding[i * x.L + k])});
+                    StateBuilder next;
+                    const Delta d = lease->successors().apply_with_delta(
+                        from, ActionLabel{SchemaId{static_cast<u32>(x.schema[i])}, objects}, next);
+                    want = static_cast<f32>(costs.transition(costs.initial(from), d));
+                }
+                sum[i] += want;
+                EXPECT_EQ(x.cost[i], want);
+                EXPECT_EQ(x.final_cost[i], sum[i]);
+                if (x.outcome[i])
+                    sum[i] = 0;
+                EXPECT_EQ(x.episode_cost[i], sum[i]);
+            }
+            EXPECT_EQ(x.cost, y.cost);
+            EXPECT_EQ(x.final_cost, y.final_cost);
+            EXPECT_EQ(x.episode_cost, y.episode_cost);
+        }
+    }
+    EXPECT_GT((seen[{Kind::Unit, false}]), 0u);
+    EXPECT_GT((seen[{Kind::TotalCost, false}]), 0u);
+    EXPECT_GT((seen[{Kind::TotalCost, true}]), 0u);
+    EXPECT_GT((seen[{Kind::StateMetric, true}]), 0u);
+}
+
 TEST(HostEnv, LabelsFollowIndexedTransitions)
 {
     for (const char* name : {"gripper__prob05", "miconic-simpleadl__s10-2", "philosophers__p03-phil4",
@@ -483,7 +783,7 @@ TEST(HostEnv, LabelsFollowIndexedTransitions)
         const auto table = rl::TaskTable::single(load(name));
         rl::EnvConfig cfg;
         cfg.seed = 17;
-        cfg.max_steps = 9;
+        cfg.max_steps = {9};
         cfg.step_reward = -1.0f;
         rl::HostEnv index(table, cfg);
         cfg.actions = rl::ActionSpace::Label;
@@ -509,6 +809,10 @@ TEST(HostEnv, LabelsFollowIndexedTransitions)
             EXPECT_EQ(x.binding, y.binding);
             EXPECT_EQ(x.steps, y.steps);
             EXPECT_EQ(x.draws, y.draws);
+            EXPECT_EQ(x.outcome, y.outcome);
+            EXPECT_EQ(x.final_steps, y.final_steps);
+            EXPECT_EQ(x.final_return, y.final_return);
+            EXPECT_EQ(x.episode_return, y.episode_return);
             for (usize i = 0; i < x.count.size(); ++i)
                 EXPECT_EQ(y.count[i], x.count[i] ? 1 : 0);
         }
@@ -590,12 +894,12 @@ TEST(HostEnv, ClearVisitedOnlyReadsSelectedRows)
     std::array<u64, 16> visited{};
     std::array<i32, 2> count{};
     std::array<i32, 2> ids{};
-    i32 status = 0;
+    std::array<i32, 2> status{};
     x.b.task_ids = ids.data();
     x.b.visited = visited.data();
     x.b.visited_count = count.data();
     x.b.visited_capacity = 8;
-    x.b.visited_status = &status;
+    x.b.visited_status = status.data();
     env.reset(x.b);
     const auto before = visited;
     ids[0] = -1;
@@ -603,4 +907,37 @@ TEST(HostEnv, ClearVisitedOnlyReadsSelectedRows)
     EXPECT_NO_THROW(env.clear_visited(x.b, mask.data()));
     EXPECT_EQ(count[1], 1);
     EXPECT_EQ(visited, before);
+}
+
+TEST(HostEnv, RestoredRows)
+{
+    const std::vector<u8> small{1, 2, 3};
+    const std::vector<u32> wide{10, 11, 12, 20, 21, 22, 30, 31, 32};  // 3 rows of 12 bytes
+    const std::vector<i64> index{2, 0, 2, 7};
+    const std::vector<u8> mask{1, 1, 0, 0};
+    std::vector<u8> a(4, 9);
+    std::vector<u32> b(12, 99);
+    const std::vector<rl::RestoreColumn> columns{{a.data(), small.data(), 1}, {b.data(), wide.data(), 12},
+                                                 {nullptr, nullptr, 0}};
+    // an index outside the source raises before anything is copied, unless its row is not selected
+    EXPECT_THROW(rl::restore_rows(columns, 4, 3, index.data(), nullptr), std::invalid_argument);
+    const std::vector<i64> negative{0, -1, 0, 0};
+    EXPECT_THROW(rl::restore_rows(columns, 4, 3, negative.data(), nullptr), std::invalid_argument);
+    EXPECT_EQ(a, std::vector<u8>(4, 9));
+    rl::restore_rows(columns, 4, 3, index.data(), mask.data());
+    EXPECT_EQ(a, (std::vector<u8>{3, 1, 9, 9}));
+    EXPECT_EQ(b, (std::vector<u32>{30, 31, 32, 10, 11, 12, 99, 99, 99, 99, 99, 99}));
+    // without an index row by row
+    EXPECT_THROW(rl::restore_rows(columns, 4, 3, nullptr, mask.data()), std::invalid_argument);
+    rl::restore_rows(columns, 3, 3, nullptr, nullptr);
+    EXPECT_EQ(a, (std::vector<u8>{1, 2, 3, 9}));
+    EXPECT_TRUE(std::equal(wide.begin(), wide.end(), b.begin()));
+    // rows of nothing: into none only
+    rl::restore_rows(columns, 0, 0, index.data(), mask.data());
+    rl::restore_rows(columns, 0, 3, nullptr, nullptr);
+    EXPECT_THROW(rl::restore_rows(columns, 1, 0, index.data(), nullptr), std::invalid_argument);
+    // the source is not the arrays themselves, and none is missing
+    const std::vector<rl::RestoreColumn> own{{a.data(), a.data() + 1, 1}}, missing{{a.data(), nullptr, 1}};
+    EXPECT_THROW(rl::restore_rows(own, 3, 3, index.data(), mask.data()), std::invalid_argument);
+    EXPECT_THROW(rl::restore_rows(missing, 3, 3, nullptr, nullptr), std::invalid_argument);
 }

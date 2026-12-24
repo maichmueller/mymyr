@@ -13,8 +13,10 @@
 //   plan_rs             u64 [R]               rank*stride position tables (n entries each): the canonical layout's
 //                                             positions first, then every static relation's positions
 //   plan_static_words   u64 [SW]              static unary bitsets and row tables (TableRef static offsets)
-//   plan_static_rel     u64 [P, 6]            per predicate: arity, key space size, rs offset, bits offset | k_none64,
-//                                             hash table offset | k_none64, hash mask
+//   plan_static_rel     u64 [SR, 6]           per static relation: arity, key space size, rs offset, bits offset |
+//                                             k_none64, hash table offset | k_none64, hash mask. The predicates (0 in
+//                                             the rows of the others), then the relations of static functions that a
+//                                             schema's costs need a value of; SR = scalar plan_static_relations
 //   plan_static_bits / plan_static_table u64  dense membership bits / open-addressing tables (key + 1) of the relations
 //   plan_fluent_view_op / plan_derived_view_op u32 [F, 4]  per slot: row1, bit1, row2, bit2 (the view ops, in rows
 //                                             of the device's view; a row is k_none when the view does not keep it)
@@ -152,7 +154,7 @@ struct TaskView
     u32 num_objects = 0;
     u32 ow = 0;           // words per object bitset
     u32 state_words = 0;  // W of the export (init, goal masks)
-    u32 num_preds = 0;
+    u32 num_preds = 0;    // predicates and the plan's own static relations (plan_static_relations)
     u32 num_schemas = 0;
     u32 max_bind = 0;     // binding array size any schema, CE or axiom needs
     u32 view_rows = 0;

@@ -894,8 +894,9 @@ TEST(DeviceHeuristicsPddl, RealActionCosts)
     EXPECT_GT(run, 0u);
 }
 
-/// Costs on the device from cost programs (five cost parameters, a static function of more than 2^24 keys):
-/// the CPU's search at batch 1, its optimal cost at larger batches; non-integral costs are refused.
+/// Costs on the device from cost programs (five cost parameters, a static function of more than 2^24 keys; as one
+/// increase of total-cost and as two): the CPU's search at batch 1, its optimal cost at larger batches; non-integral
+/// costs are refused.
 TEST(DeviceHeuristicsPddl, CostProgramsEqualTheCpu)
 {
     SKIP_WITHOUT_GPU();
@@ -904,14 +905,19 @@ TEST(DeviceHeuristicsPddl, CostProgramsEqualTheCpu)
     {
         return Task::create(*frontend::Domain::from_string(test::wide_domain(hop), "d.pddl")->instantiate_string(test::wide_problem(n), "p.pddl"));
     };
-    for (const u32 n : {30u, 31u})
+    for (const auto& [n, split] : {std::pair{30u, false}, std::pair{31u, false}, std::pair{30u, true}})
     {
-        const TaskPtr task = make(test::k_wide_integral, n);
+        TaskPtr task = make(test::k_wide_integral, n);
+        if (split)
+        {
+            task = Task::create(test::split_increases(task->data()));
+            ASSERT_EQ(heuristics::ActionCosts(*task).cost_terms(0).size(), 2u);
+        }
         ASSERT_EQ(heuristics::ActionCosts(*task).cost_parameters(0).size(), 5u);
         ASSERT_TRUE(cuda::best_first_unsupported(*task, {}).empty()) << cuda::best_first_unsupported(*task, {});
         for (heuristics::Kind k : {heuristics::Kind::Blind, heuristics::Kind::Max})
         {
-            const std::string what = "wide " + std::to_string(n) + " " + kind_name(k);
+            const std::string what = "wide " + std::to_string(n) + (split ? " split " : " ") + kind_name(k);
             const search::BestFirstResult c = search::astar_eager(*task, cpu_search(k, ~u64{0}));
             ASSERT_EQ(c.status, search::SearchStatus::Solved) << what;
             expect_same_search(cuda::astar(ctx, task, device_search(k, 1)).result, c, true, "A* " + what);

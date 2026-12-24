@@ -453,7 +453,7 @@ def test_captured_sampled_rollout_equals_host(absorbing_tables):
         for r in range(R):
             out = graph.replay()
             skipped = ("obs", "final_obs", "actions", "action_visited", "inputs", "final_inputs")
-            for field in (f for f in rt.StepResult._fields if f not in skipped):
+            for field in (f for f in rt.StepResult._fields if f not in skipped and getattr(out, f) is not None):
                 got = getattr(out, field).cpu().numpy()
                 for k in range(K):
                     want = ref[r * K + k][field]
@@ -497,7 +497,7 @@ def test_jax_device_absorbing_scan_equals_cpu(absorbing_tables, dead_end, termin
                 if not autoreset:
                     st, _ = env.reset_where(st, (term | trunc) & (k % 3 == 2))
                 # the device cache (counts, views) has no CPU counterpart
-                return st, (reward, term, trunc, info["goal"], info["invalid"], info["schema"], info["final_state"],
+                return st, (reward, term, trunc, info["goal"], info["invalid"], info["schema"], info["final_states"],
                             st._replace(counts=None, views=None))
 
             final, ys = jax.jit(lambda st, body=body: jax.lax.scan(body, st, jnp.arange(K)))(state)

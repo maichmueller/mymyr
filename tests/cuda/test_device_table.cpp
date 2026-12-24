@@ -12,10 +12,13 @@
 //     stream switch, and the batch's rows rearranged in the middle (a stale launch order: not a permutation of the
 //     rows, or one no longer sorted by key, so the range launches take every position);
 //   - task ids outside the table are reported;
+//   - instance weights set between the steps (cuda::DeviceEnv::set_instance_weights) or inside a CUDA graph give the
+//     host's tables and draws, and invalid ones leave the table and are reported;
 //   - tables of wide tasks (rows past 64 words, object bitsets past 8 words, instances past the device kernels' 2048
 //     objects: expanded on the host, per instance) expand and step as on the host, on every path.
 
 #include "env_harness.hpp"
+#include "mymyr/cuda/env_kernels.hpp"
 #include "mymyr/cuda/expand.hpp"
 #include "mymyr/cuda/generator.hpp"
 #include "mymyr/cuda/lifted.hpp"
@@ -25,11 +28,14 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
@@ -198,7 +204,9 @@ struct RunOptions
     bool keep_order = false;    // and leave the counts' launch-order columns in place: still a permutation of the
                                 // rows, no longer sorted by key (several instances)
     bool switch_stream = false;  // move the device env to another stream in the middle
-    bool sampling = false;       // reset counters: the env's sampler draws the resets' and autoresets' instances
+    bool sampling = false;       // reset counters: the resets and autoresets draw their instances; every seventh step is
+                                 // followed by new instance weights
+    const std::vector<u32>* thresholds = nullptr;  // from this table of the batch instead of the config's
     u64 chunk_rows = 0;
     int steps = 36;
 };
@@ -223,15 +231,24 @@ void run_env(const cuda::ContextPtr& ctx, const rl::TaskTablePtr& table, const r
     HostEnvs h(T, ids, r.goals);
     DeviceEnvs d(ctx, env, ids, r.goals);
     // with sampling: the reset counters (from a nonzero start, so the counters' wrap is crossed), a sampling reset of
-    // every row, and the autoresets of the steps without next ids draw from the env's sampler
+    // every row, and the autoresets of the steps without next ids draw from the env's distribution, or the batch's
     std::vector<u32> resets(N);
     for (u64 i = 0; i < N; ++i)
         resets[i] = 0xFFFFFFF0u + static_cast<u32>(i % 32);
     cuda::DeviceBuffer d_resets = to_device(ctx, resets, d.s);
+    std::vector<u32> thresholds;
+    cuda::DeviceBuffer d_thresholds;
     if (r.sampling)
     {
         h.b.reset_counts = resets.data();
         d.b.reset_counts = static_cast<u32*>(d_resets.data());
+        if (r.thresholds)
+        {
+            thresholds = *r.thresholds;
+            d_thresholds = to_device(ctx, thresholds, d.s);
+            h.b.instance_thresholds = thresholds.data();
+            d.b.instance_thresholds = static_cast<const u32*>(d_thresholds.data());
+        }
     }
     host.reset(h.b, nullptr, h.out.count, false, r.sampling);
     env.reset(d.b, nullptr, d.out.count, false, r.sampling);
@@ -264,6 +281,8 @@ void run_env(const cuda::ContextPtr& ctx, const rl::TaskTablePtr& table, const r
             permute_host(h.v.draws, perm, 1);
             permute_host(h.v.count, perm, 1);
             permute_host(h.v.at_goal, perm, 1);
+            permute_host(h.v.episode_return, perm, 1);
+            permute_host(h.v.episode_over, perm, 1);
             if (r.goals)
             {
                 permute_host(h.v.gpos, perm, W);
@@ -275,6 +294,8 @@ void run_env(const cuda::ContextPtr& ctx, const rl::TaskTablePtr& table, const r
             permute_device<u64>(d.draws, N, 1, perm, d.s);
             permute_device<i32>(d.count, N, 1, perm, d.s);
             permute_device<u8>(d.at_goal, N, 1, perm, d.s);
+            permute_device<f32>(d.episode_return, N, 1, perm, d.s);
+            permute_device<u8>(d.episode_over, N, 1, perm, d.s);
             permute_host(resets, perm, 1);
             permute_device<u32>(d_resets, N, 1, perm, d.s);
             permute_device<u32>(d.counts, N, d.C, perm, d.s, r.keep_order && I > 1 ? d.C - 2 : d.C);
@@ -308,6 +329,17 @@ void run_env(const cuda::ContextPtr& ctx, const rl::TaskTablePtr& table, const r
             const cuda::DeviceBuffer d_mask = to_device(ctx, mask, d.s);
             host.reset(h.b, mask.data(), h.out.count, false, true);
             env.reset(d.b, static_cast<const u8*>(d_mask.data()), d.out.count, false, true);
+        }
+        if (r.sampling && t % 7 == 4)
+        {
+            std::vector<double> weights(I);
+            for (u32 i = 0; i < I; ++i)
+                weights[i] = static_cast<double>((i * 5 + static_cast<u32>(t)) % 4) * 0.3;
+            weights[static_cast<u32>(t) % I] = 1.7;
+            const cuda::DeviceBuffer d_weights = to_device(ctx, weights, d.s);
+            host.set_instance_weights(weights.data(), true, r.thresholds ? thresholds.data() : nullptr);
+            env.set_instance_weights(d_weights.data(), true,
+                                     r.thresholds ? static_cast<u32*>(d_thresholds.data()) : nullptr);
         }
         env.check_errors();
         expect_equal(d.snapshot(), h.v, t);
@@ -789,7 +821,7 @@ TEST(DeviceTableEnv, MixedBatchEqualsHost)
 
 TEST(DeviceTableEnv, SampledInstancesEqualHost)
 {
-    // the env's sampler draws the instances of sampling resets and of the autoresets without next ids on the device
+    // the env draws the instances of sampling resets and of the autoresets without next ids on the device
     // as on the host (rl::rng::instance_draw), uniform and weighted, on the fast and the general path, with goal masks
     // and rearranged rows
     SKIP_WITHOUT_GPU();
@@ -797,30 +829,189 @@ TEST(DeviceTableEnv, SampledInstancesEqualHost)
     for (const Set& set : sets(TaskOptions::Atoms::Dense))
     {
         const u32 I = set.table->size();
-        rl::InstanceSampling uniform;
-        uniform.instances = I;
-        rl::InstanceSampling weighted;  // instance 0 never, instance 1 three times as often as each other one
-        weighted.instances = I;
-        for (u32 g = 1; g < I; ++g)
-            weighted.indices.push_back(static_cast<i32>(g));
-        const u32 m = I - 1, total = m + 2;
-        for (u32 k = 1; k < m; ++k)
-            weighted.thresholds.push_back(static_cast<u32>((u64{k + 2} << 32) / total));
-        for (const rl::InstanceSampling* smp : {&uniform, &weighted})
+        const std::vector<u32> uniform = rl::uniform_thresholds(I);
+        std::vector<double> weights(I, 1.0);  // instance 0 never, instance 1 three times as often as each other one
+        weights[0] = 0.0;
+        weights[1] = 3.0;
+        const std::vector<u32> weighted = rl::instance_thresholds(weights);
+        for (const std::vector<u32>* table : {&uniform, &weighted})
             for (const auto path : {cuda::DeviceEnv::Path::Auto, cuda::DeviceEnv::Path::General})
             {
-                SCOPED_TRACE(set.name + (smp == &uniform ? " uniform" : " weighted") +
+                SCOPED_TRACE(set.name + (table == &uniform ? " uniform" : " weighted") +
                              (path == cuda::DeviceEnv::Path::Auto ? " auto" : " general"));
                 rl::EnvConfig cfg = config(0x5a3e + I);
-                cfg.sampling = *smp;
                 RunOptions r;
                 r.sampling = true;
+                if (path == cuda::DeviceEnv::Path::Auto)
+                    cfg.instance_thresholds = *table;
+                else
+                    r.thresholds = table;
                 r.rearrange = true;
                 r.goals = set.name != "miconic-simpleadl";  // goal axioms: no goal masks
                 run_env(ctx, set.table, cfg, path, r);
                 if (::testing::Test::HasFatalFailure())
                     return;
             }
+    }
+}
+
+TEST(DeviceInstanceWeights, GiveTheHostsTables)
+{
+    // doubles and floats: random, over many orders of magnitude, equal, mostly zeros, subnormal; then invalid ones,
+    // which leave the table and set value 32 of the error word
+    SKIP_WITHOUT_GPU();
+    auto ctx = context();
+    const cuda::Stream s;
+    const auto equal_tables = [&](const auto& weights)
+    {
+        using T = typename std::decay_t<decltype(weights)>::value_type;
+        const u32 n = static_cast<u32>(weights.size());
+        std::vector<u32> expected(n);
+        rl::instance_thresholds(weights.data(), sizeof(T) == 8, n, expected.data());
+        const cuda::DeviceBuffer w = to_device(ctx, weights, s);
+        const cuda::DeviceBuffer table = to_device(ctx, std::vector<u32>(n, 7), s);
+        const cuda::DeviceBuffer error = to_device(ctx, std::vector<u32>{0}, s);
+        const cuda::DeviceBuffer scratch(ctx, cuda::envk::instance_thresholds_scratch(n), s);
+        const auto launch = [&](const cuda::DeviceBuffer& from)
+        {
+            cuda::check(cuda::envk::launch_instance_thresholds(from.data(), sizeof(T) == 8, n,
+                                                               static_cast<u32*>(table.data()), scratch.data(),
+                                                               scratch.size(), static_cast<u32*>(error.data()), s),
+                        "launch_instance_thresholds");
+        };
+        launch(w);
+        ASSERT_EQ(to_host<u32>(table.data(), n, s), expected) << n << " weights";
+        ASSERT_EQ(to_host<u32>(error.data(), 1, s).front(), 0u);
+        auto bad = weights;
+        for (const T value : {T(-1), std::numeric_limits<T>::infinity(), std::numeric_limits<T>::quiet_NaN(), T(0)})
+        {
+            if (value == T(0))
+                std::fill(bad.begin(), bad.end(), T(0));
+            else
+                bad[n / 2] = value;
+            const cuda::DeviceBuffer b = to_device(ctx, bad, s);
+            upload(error.data(), std::vector<u32>{0}, s);
+            launch(b);
+            ASSERT_EQ(to_host<u32>(table.data(), n, s), expected);
+            ASSERT_EQ(to_host<u32>(error.data(), 1, s).front(), 32u);
+        }
+        upload(error.data(), std::vector<u32>{0}, s);
+        launch(w);  // the scratch holds nothing of the calls before
+        ASSERT_EQ(to_host<u32>(table.data(), n, s), expected);
+        ASSERT_EQ(to_host<u32>(error.data(), 1, s).front(), 0u);
+    };
+    std::mt19937_64 random(7);
+    std::uniform_real_distribution<double> unit(0.0, 1.0);
+    for (const u32 n : {1u, 2u, 3u, 64u, 1000u, 4096u, 100'003u})
+        for (int kind = 0; kind < 5; ++kind)
+        {
+            SCOPED_TRACE("kind " + std::to_string(kind));
+            std::vector<double> weights(n);
+            std::vector<f32> single(n);
+            for (u32 i = 0; i < n; ++i)
+            {
+                const double x = unit(random);
+                switch (kind)
+                {
+                    case 0: weights[i] = x; break;
+                    case 1: weights[i] = std::ldexp(x, static_cast<int>(random() % 240) - 120); break;
+                    case 2: weights[i] = 1.0 / 3.0; break;
+                    case 3: weights[i] = x < 0.2 ? x : 0.0; break;
+                    default: weights[i] = static_cast<double>(random() % 9) * 1e-44; break;
+                }
+                single[i] = static_cast<f32>(weights[i]);
+            }
+            weights[n / 3] = single[n / 3] = std::max(single[n / 3], 3e-44f);
+            equal_tables(weights);
+            equal_tables(single);
+            if (kind == 4)  // subnormal doubles
+            {
+                for (double& w : weights)
+                    w = std::ldexp(w, -900);
+                weights[n / 3] = 5e-324;
+                equal_tables(weights);
+            }
+            if (::testing::Test::HasFatalFailure())
+                return;
+        }
+}
+
+TEST(DeviceTableEnv, InstanceWeightsInACapturedGraph)
+{
+    // a graph of [new weights, step, step] reads the weights that its replay finds: the host's calls with the same
+    // weights; a replay with invalid ones draws from the distribution before
+    SKIP_WITHOUT_GPU();
+    auto ctx = context();
+    for (const Set& set : sets(TaskOptions::Atoms::Dense))
+    {
+        rl::EnvConfig cfg = config(0x3e16);
+        cfg.max_steps = {1};  // every step ends every episode
+        const u32 I = set.table->size();
+        cfg.instance_thresholds = rl::uniform_thresholds(I);
+        if (!cuda::DeviceEnv::fast_unsupported(*set.table, cfg).empty())
+            continue;
+        SCOPED_TRACE(set.name);
+        const std::vector<i32> ids(4 * I, 0);
+        const cuda::Stream capture;  // outlives the env and the batch that run on it
+        cuda::DeviceEnv env(ctx, set.table, cfg);
+        rl::HostEnv host(set.table, cfg);
+        HostEnvs h(*set.table, ids, false);
+        DeviceEnvs d(ctx, env, ids, false);
+        std::vector<u32> resets(ids.size(), 0);
+        const cuda::DeviceBuffer d_resets = to_device(ctx, resets, d.s);
+        h.b.reset_counts = resets.data();
+        d.b.reset_counts = static_cast<u32*>(d_resets.data());
+        host.reset(h.b, nullptr, h.out.count, false, true);
+        env.reset(d.b, nullptr, d.out.count, false, true);
+        const cuda::DeviceBuffer weights = to_device(ctx, std::vector<f32>(I, 1.0f), d.s);
+        env.reserve(ids.size());  // the steps' scratch, sized before the capture
+        cuda::check(cudaStreamSynchronize(d.s), "sync");
+        env.set_stream(capture);
+        d.s = capture;
+        cudaGraph_t graph = nullptr;
+        cuda::check(cudaStreamBeginCapture(capture, cudaStreamCaptureModeThreadLocal), "begin capture");
+        env.set_instance_weights(weights.data(), false);
+        env.step(d.b, d.out);
+        env.step(d.b, d.out);
+        cuda::check(cudaStreamEndCapture(capture, &graph), "end capture");
+        cudaGraphExec_t exec = nullptr;
+        cuda::check(cudaGraphInstantiate(&exec, graph, 0), "instantiate");
+        for (u32 replay = 0; replay < 6; ++replay)
+        {
+            std::vector<f32> w(I, 0.0f);
+            const bool invalid = replay == 3;
+            w[replay % I] = 1.0f;
+            w[(replay + 1) % I] += replay < 2 ? 0.0f : 0.5f;
+            if (invalid)
+                w[0] = -1.0f;
+            upload(weights.data(), w, d.s);
+            if (invalid)
+            {
+                EXPECT_THROW(host.set_instance_weights(w.data(), false), std::invalid_argument);
+            }
+            else
+                host.set_instance_weights(w.data(), false);
+            host.step(h.b, h.out);
+            host.step(h.b, h.out);
+            cuda::check(cudaGraphLaunch(exec, capture), "launch");
+            expect_equal(d.snapshot(), h.v, static_cast<int>(replay));
+            if (invalid)
+            {
+                EXPECT_THROW(env.check_errors(), std::invalid_argument);
+            }
+            EXPECT_NO_THROW(env.check_errors());
+            ASSERT_EQ(to_host<u32>(d_resets.data(), ids.size(), d.s), resets);
+            if (replay < 2)
+            {
+                EXPECT_EQ(h.v.task_ids, std::vector<i32>(ids.size(), static_cast<i32>(replay % I)));
+            }
+            if (::testing::Test::HasFatalFailure())
+                break;
+        }
+        cuda::check(cudaGraphExecDestroy(exec), "destroy");
+        cuda::check(cudaGraphDestroy(graph), "destroy");
+        if (::testing::Test::HasFatalFailure())
+            return;
     }
 }
 
@@ -865,6 +1056,7 @@ TEST(DeviceTableEnv, GoalsDeadEndsChunksAndStreams)
                 return;
             cfg.dead_end = rl::DeadEnd::None;
             cfg.autoreset = false;
+            cfg.max_steps = instance_limits(set.table->size());
             r.goals = false;
             r.switch_stream = false;
             r.chunk_rows = 5;
@@ -910,7 +1102,7 @@ TEST(DeviceTableEnv, RankBitmapsOfLongSegmentsEqualHost)
         }
         // states written without refresh(): the bitmaps belong to other states, which the picks detect
         rl::EnvConfig cfg = config(9);
-        cfg.max_steps = 0;
+        cfg.max_steps = {0};
         cuda::DeviceEnv env(ctx, widest, cfg);
         const std::vector<i32> ids(64, 0);
         DeviceEnvs d(ctx, env, ids, false);

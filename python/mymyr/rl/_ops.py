@@ -283,7 +283,7 @@ def her_relabel(
     goal_reward: float = 1.0,
 ) -> HerBatch:
     """Hindsight relabels with atom-set goals (Andrychowicz et al. 2017) of a trajectory window:
-    ``states`` [T, N, RW] the states the steps reached (``final_states`` / ``info["final_state"]``: before an autoreset),
+    ``states`` [T, N, RW] the states the steps reached (``final_states`` / ``info["final_states"]``: before an autoreset),
     ``done`` bool [T, N] (the step ended its episode: terminated or truncated).
 
     For every transition (t, i) and j < k a source step t' of the same episode is drawn (``"future"``: uniform in

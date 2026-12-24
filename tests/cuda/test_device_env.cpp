@@ -20,9 +20,11 @@
 
 #include <algorithm>
 #include <cstring>
+#include <initializer_list>
 #include <memory>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 using namespace mymyr;
@@ -90,14 +92,24 @@ struct Snapshot
     std::vector<i32> steps, count, schema, binding;
     std::vector<f32> reward;
     std::vector<u8> terminated, truncated, invalid, goal, at_goal;
+    // the episodes' records: the running ones and the step's
+    std::vector<f32> episode_return, final_return;
+    std::vector<u8> episode_over, outcome;
+    std::vector<i32> final_task_ids, final_steps;
+    std::vector<f32> episode_cost, cost, final_cost;  // with rl::EnvConfig::costs
+    static bool same_bits(const std::vector<f32>& a, const std::vector<f32>& b)
+    {
+        return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(f32)) == 0;
+    }
     bool operator==(const Snapshot& o) const
     {
-        // rewards bitwise
         return states == o.states && final_states == o.final_states && draws == o.draws && steps == o.steps &&
                count == o.count && schema == o.schema && binding == o.binding && terminated == o.terminated &&
                truncated == o.truncated && invalid == o.invalid && goal == o.goal && at_goal == o.at_goal &&
-               reward.size() == o.reward.size() &&
-               std::memcmp(reward.data(), o.reward.data(), reward.size() * sizeof(f32)) == 0;
+               same_bits(reward, o.reward) && same_bits(episode_return, o.episode_return) &&
+               same_bits(final_return, o.final_return) && episode_over == o.episode_over && outcome == o.outcome &&
+               final_task_ids == o.final_task_ids && final_steps == o.final_steps &&
+               same_bits(episode_cost, o.episode_cost) && same_bits(cost, o.cost) && same_bits(final_cost, o.final_cost);
     }
 };
 
@@ -109,7 +121,7 @@ struct HostBatch
     rl::EnvBatch b;
     rl::StepOutputs out;
 
-    HostBatch(u32 words, u32 label_width, u64 rows, u64 first_env) : W(words), L(label_width)
+    HostBatch(u32 words, u32 label_width, u64 rows, u64 first_env, bool costs = false) : W(words), L(label_width)
     {
         v.states.assign(rows * W, 0);
         v.final_states.assign(rows * W, 0);
@@ -124,6 +136,12 @@ struct HostBatch
         v.invalid.assign(rows, 0);
         v.goal.assign(rows, 0);
         v.at_goal.assign(rows, 0);
+        v.episode_return.assign(rows, 0);
+        v.final_return.assign(rows, 0);
+        v.episode_over.assign(rows, 0);
+        v.outcome.assign(rows, 0);
+        v.final_task_ids.assign(rows, 0);
+        v.final_steps.assign(rows, 0);
         b = rl::EnvBatch{};
         b.states = v.states.data();
         b.rows = rows;
@@ -132,8 +150,22 @@ struct HostBatch
         b.draws = v.draws.data();
         b.first_env = first_env;
         b.at_goal = v.at_goal.data();
+        b.episode_return = v.episode_return.data();
+        b.episode_over = v.episode_over.data();
         out = rl::StepOutputs{v.reward.data(), v.terminated.data(), v.truncated.data(), v.count.data(),
                               v.final_states.data(), v.schema.data(), v.binding.data(), L, v.invalid.data(), v.goal.data()};
+        out.outcome = v.outcome.data();
+        out.final_task_ids = v.final_task_ids.data();
+        out.final_steps = v.final_steps.data();
+        out.final_return = v.final_return.data();
+        if (costs)
+        {
+            for (std::vector<f32>* c : {&v.episode_cost, &v.cost, &v.final_cost})
+                c->assign(rows, 0);
+            b.episode_cost = v.episode_cost.data();
+            out.cost = v.cost.data();
+            out.final_cost = v.final_cost.data();
+        }
     }
 };
 
@@ -145,7 +177,8 @@ struct DeviceBatch
     u64 V;
     cudaStream_t s;
     cuda::DeviceBuffer states, final_states, draws, steps, count, schema, binding, reward, terminated, truncated, invalid,
-        goal, counts, views, action, mask, at_goal;
+        goal, counts, views, action, mask, at_goal, episode_return, episode_over, outcome, final_task_ids, final_steps,
+        final_return, episode_cost, cost, final_cost;
     rl::EnvBatch b;
     rl::StepOutputs out;
 
@@ -155,7 +188,10 @@ struct DeviceBatch
           count(ctx, rows * 4, s), schema(ctx, rows * 4, s), binding(ctx, rows * L * 4, s), reward(ctx, rows * 4, s),
           terminated(ctx, rows, s), truncated(ctx, rows, s), invalid(ctx, rows, s), goal(ctx, rows, s),
           counts(ctx, std::max<u64>(rows * S, 1) * 4, s), views(ctx, std::max<u64>(rows * V, 1) * 8, s),
-          action(ctx, rows * 8, s), mask(ctx, rows, s), at_goal(ctx, std::max<u64>(rows, 1), s)
+          action(ctx, rows * 8, s), mask(ctx, rows, s), at_goal(ctx, std::max<u64>(rows, 1), s),
+          episode_return(ctx, rows * 4, s), episode_over(ctx, rows, s), outcome(ctx, rows, s),
+          final_task_ids(ctx, rows * 4, s), final_steps(ctx, rows * 4, s), final_return(ctx, rows * 4, s),
+          episode_cost(ctx, rows * 4, s), cost(ctx, rows * 4, s), final_cost(ctx, rows * 4, s)
     {
         cuda::check(cudaMemsetAsync(draws.data(), 0, rows * 8, s), "memset");
         b = rl::EnvBatch{};
@@ -168,11 +204,23 @@ struct DeviceBatch
         b.counts = S ? static_cast<u32*>(counts.data()) : nullptr;
         b.views = V ? static_cast<u64*>(views.data()) : nullptr;
         b.at_goal = static_cast<u8*>(at_goal.data());
+        b.episode_return = static_cast<f32*>(episode_return.data());
+        b.episode_over = static_cast<u8*>(episode_over.data());
         out = rl::StepOutputs{static_cast<f32*>(reward.data()),   static_cast<u8*>(terminated.data()),
                               static_cast<u8*>(truncated.data()), static_cast<i32*>(count.data()),
                               static_cast<u64*>(final_states.data()), static_cast<i32*>(schema.data()),
                               static_cast<i32*>(binding.data()),  L,
                               static_cast<u8*>(invalid.data()),   static_cast<u8*>(goal.data())};
+        out.outcome = static_cast<u8*>(outcome.data());
+        out.final_task_ids = static_cast<i32*>(final_task_ids.data());
+        out.final_steps = static_cast<i32*>(final_steps.data());
+        out.final_return = static_cast<f32*>(final_return.data());
+        if (env.config().costs)
+        {
+            b.episode_cost = static_cast<f32*>(episode_cost.data());
+            out.cost = static_cast<f32*>(cost.data());
+            out.final_cost = static_cast<f32*>(final_cost.data());
+        }
     }
 
     [[nodiscard]] Snapshot snapshot() const
@@ -191,6 +239,18 @@ struct DeviceBatch
         v.invalid = to_host<u8>(invalid, N, s);
         v.goal = to_host<u8>(goal, N, s);
         v.at_goal = to_host<u8>(at_goal, N, s);
+        v.episode_return = to_host<f32>(episode_return, N, s);
+        v.episode_over = to_host<u8>(episode_over, N, s);
+        v.outcome = to_host<u8>(outcome, N, s);
+        v.final_task_ids = to_host<i32>(final_task_ids, N, s);
+        v.final_steps = to_host<i32>(final_steps, N, s);
+        v.final_return = to_host<f32>(final_return, N, s);
+        if (b.episode_cost)
+        {
+            v.episode_cost = to_host<f32>(episode_cost, N, s);
+            v.cost = to_host<f32>(cost, N, s);
+            v.final_cost = to_host<f32>(final_cost, N, s);
+        }
         return v;
     }
 };
@@ -217,14 +277,18 @@ void expect_equal(const Snapshot& d, const Snapshot& h, const char* what, int t)
     ASSERT_EQ(d.truncated, h.truncated) << what << " step " << t;
     ASSERT_EQ(d.goal, h.goal) << what << " step " << t;
     ASSERT_EQ(d.invalid, h.invalid) << what << " step " << t;
-    ASSERT_TRUE(d == h) << what << " step " << t << ": rewards differ";
+    ASSERT_EQ(d.outcome, h.outcome) << what << " step " << t;
+    ASSERT_EQ(d.final_task_ids, h.final_task_ids) << what << " step " << t;
+    ASSERT_EQ(d.final_steps, h.final_steps) << what << " step " << t;
+    ASSERT_EQ(d.episode_over, h.episode_over) << what << " step " << t;
+    ASSERT_TRUE(d == h) << what << " step " << t << ": rewards or returns differ";
 }
 
 rl::EnvConfig config(u64 seed, bool autoreset)
 {
     rl::EnvConfig c;
     c.seed = seed;
-    c.max_steps = 40;
+    c.max_steps = {40};
     c.step_reward = -1.0f;
     c.goal_reward = 3.5f;
     c.dead_end_reward = -0.25f;
@@ -295,10 +359,13 @@ TEST_P(DeviceEnvStepSuite, DeviceStepEqualsHostStep)
     auto ctx = context();
     rl::EnvConfig cfg = config(0x5eed0000 + N, true);
     if (sanitizer_size())
-        cfg.max_steps = 5;
+        cfg.max_steps = {5};
+    const std::string without = cuda::DeviceEnv::fast_unsupported(*rl::TaskTable::single(task), cfg);
+    cfg.costs = dense;
     // the device envs: the fast path where the task allows it, and the general path
     std::vector<std::unique_ptr<cuda::DeviceEnv>> envs;
     const std::string why = cuda::DeviceEnv::fast_unsupported(*rl::TaskTable::single(task), cfg);
+    EXPECT_EQ(why, without) << "costs decide the path";
     if (why.empty())
         envs.push_back(std::make_unique<cuda::DeviceEnv>(ctx, rl::TaskTable::single(task), cfg, cuda::DeviceEnv::Path::Fast));
     envs.push_back(std::make_unique<cuda::DeviceEnv>(ctx, rl::TaskTable::single(task), cfg, cuda::DeviceEnv::Path::General));
@@ -306,7 +373,7 @@ TEST_P(DeviceEnvStepSuite, DeviceStepEqualsHostStep)
     rl::HostEnv host(rl::TaskTable::single(task), cfg);
     ASSERT_EQ(host.words(), envs[0]->words());
     ASSERT_EQ(host.initial_count(0), envs[0]->initial_count(0));
-    HostBatch h(host.words(), envs[0]->label_width(), N, 0);
+    HostBatch h(host.words(), envs[0]->label_width(), N, 0, cfg.costs);
     std::vector<std::unique_ptr<DeviceBatch>> dev;
     for (auto& e : envs)
         dev.push_back(std::make_unique<DeviceBatch>(ctx, *e, N, 0));
@@ -438,7 +505,7 @@ TEST(DeviceEnvStep, ChunksPathsAndBatchesDoNotChangeTrajectories)
             ASSERT_EQ(states, sr.states) << "split batch, step " << t;
             std::vector<f32> reward(sl.reward);
             reward.insert(reward.end(), su.reward.begin(), su.reward.end());
-            ASSERT_EQ(0, std::memcmp(reward.data(), sr.reward.data(), N * sizeof(f32))) << "split batch, step " << t;
+            ASSERT_TRUE(Snapshot::same_bits(reward, sr.reward)) << "split batch, step " << t;
         }
         // another stream: the same trajectory from the same start
         cuda::Stream other;
@@ -478,6 +545,7 @@ TEST(DeviceEnvStep, RefreshAfterWritingStates)
     to_device(d.states, h.v.states, d.s);
     to_device(d.steps, h.v.steps, d.s);
     to_device(d.draws, h.v.draws, d.s);
+    to_device(d.episode_return, h.v.episode_return, d.s);
     env.refresh(d.b, d.out.count);
     host.count(h.b, h.v.count.data());
     ASSERT_EQ(to_host<i32>(d.count, N, d.s), h.v.count);
@@ -522,10 +590,11 @@ namespace
 struct HostVisited
 {
     std::vector<u64> table;
-    std::vector<i32> count, status{0};
+    std::vector<i32> count, status;
     std::vector<u8> revisited;
 
-    HostVisited(rl::EnvBatch& b, rl::StepOutputs& out, u64 rows, u32 H) : table(rows * H), count(rows), revisited(rows)
+    HostVisited(rl::EnvBatch& b, rl::StepOutputs& out, u64 rows, u32 H)
+        : table(rows * H), count(rows), status(rows), revisited(rows)
     {
         b.visited = table.data();
         b.visited_count = count.data();
@@ -543,13 +612,13 @@ struct DeviceVisited
     cuda::DeviceBuffer table, count, status, revisited;
 
     DeviceVisited(const cuda::ContextPtr& ctx, DeviceBatch& d, u32 capacity)
-        : N(d.N), H(capacity), table(ctx, d.N * capacity * 8, d.s), count(ctx, d.N * 4, d.s), status(ctx, 4, d.s),
+        : N(d.N), H(capacity), table(ctx, d.N * capacity * 8, d.s), count(ctx, d.N * 4, d.s), status(ctx, d.N * 4, d.s),
           revisited(ctx, d.N, d.s)
     {
         // not zero: reset() clears the tables
         cuda::check(cudaMemsetAsync(table.data(), 0xA5, N * H * 8, d.s), "memset");
         cuda::check(cudaMemsetAsync(count.data(), 0x5A, N * 4, d.s), "memset");
-        cuda::check(cudaMemsetAsync(status.data(), 0, 4, d.s), "memset");
+        cuda::check(cudaMemsetAsync(status.data(), 0, N * 4, d.s), "memset");
         d.b.visited = static_cast<u64*>(table.data());
         d.b.visited_count = static_cast<i32*>(count.data());
         d.b.visited_capacity = H;
@@ -561,7 +630,7 @@ struct DeviceVisited
     {
         ASSERT_EQ(to_host<u64>(table, N * H, s), h.table) << what << " step " << t;
         ASSERT_EQ(to_host<i32>(count, N, s), h.count) << what << " step " << t;
-        ASSERT_EQ(to_host<i32>(status, 1, s), h.status) << what << " step " << t;
+        ASSERT_EQ(to_host<i32>(status, N, s), h.status) << what << " step " << t;
         ASSERT_EQ(to_host<u8>(revisited, N, s), h.revisited) << what << " step " << t;
     }
 };
@@ -590,7 +659,7 @@ TEST(DeviceEnvVisited, FinishInsertsEqualHost)
                     const auto task = visited_task(name);
                     auto ctx = context();
                     rl::EnvConfig cfg = config(23, autoreset);
-                    cfg.max_steps = 12;
+                    cfg.max_steps = {12};
                     cuda::DeviceEnv env(ctx, rl::TaskTable::single(task), cfg, path);
                     rl::HostEnv host(rl::TaskTable::single(task), cfg);
                     const u64 N = 96;
@@ -656,8 +725,8 @@ TEST(DeviceEnvVisited, FinishInsertsEqualHost)
                         if (t == 9 || t == 24)
                         {
                             // the caller acknowledges an overflow: saturated rows set the bit again on their next step
-                            hv.status[0] = 0;
-                            cuda::check(cudaMemsetAsync(dv.status.data(), 0, 4, d.s), "memset");
+                            std::fill(hv.status.begin(), hv.status.end(), 0);
+                            cuda::check(cudaMemsetAsync(dv.status.data(), 0, N * 4, d.s), "memset");
                         }
                         if (HasFatalFailure())
                             return;
@@ -665,24 +734,55 @@ TEST(DeviceEnvVisited, FinishInsertsEqualHost)
                     EXPECT_GT(revisits, 0u);
                     if (H == 8)
                     {
-                        EXPECT_EQ(hv.status[0], 1);
+                        EXPECT_GT(std::count(hv.status.begin(), hv.status.end(), 1), 0);
                     }
                     EXPECT_NO_THROW(env.check_errors());
                 }
 }
 
-// Resets, steps and clear_visited captured into a CUDA graph: every replay equals the same calls made eagerly on a
-// second batch.
+// Resets, steps, clear_visited and restored rows captured into a CUDA graph: every replay equals the same calls made
+// eagerly on a second batch.
 namespace
 {
-/// A captured reset, steps (with autoresets) and clear_visited replay as the same eager calls, with tables of H words.
+/// Copies of a batch's state in device memory.
+struct DeviceSaved
+{
+    std::vector<rl::RestoreColumn> own;  // the batch's arrays
+    std::vector<cuda::DeviceBuffer> copies;
+
+    DeviceSaved(const cuda::ContextPtr& ctx, const DeviceBatch& d, const DeviceVisited& v)
+    {
+        for (const auto& [buffer, bytes] : std::initializer_list<std::pair<const cuda::DeviceBuffer*, u64>>{
+                 {&d.states, d.W * 8}, {&d.draws, 8}, {&d.steps, 4}, {&d.count, 4}, {&d.counts, d.S * 4},
+                 {&d.views, d.V * 8}, {&d.at_goal, 1}, {&d.episode_return, 4}, {&d.episode_over, 1},
+                 {&v.table, v.H * 8}, {&v.count, 4}, {&v.status, 4}})
+        {
+            own.push_back({buffer->data(), nullptr, bytes});
+            copies.emplace_back(ctx, std::max<u64>(d.N * bytes, 1), d.s);
+        }
+    }
+    /// The columns of a restore into the batch (`save`: of the batch into the copies).
+    [[nodiscard]] std::vector<rl::RestoreColumn> columns(bool save) const
+    {
+        std::vector<rl::RestoreColumn> out = own;
+        for (usize k = 0; k < out.size(); ++k)
+        {
+            out[k].dst = save ? copies[k].data() : own[k].dst;
+            out[k].src = save ? own[k].dst : copies[k].data();
+        }
+        return out;
+    }
+};
+
+/// A captured reset, steps (with autoresets), clear_visited, copies and restored rows replay as the same eager calls,
+/// with tables of H words.
 void expect_captured_tables_equal_eager(u32 H)
 {
     const auto task = load("blocks__probBLOCKS-8-0", true);
     auto ctx = context();
     cuda::Stream capture;  // outlives the envs and batches that run on it
     rl::EnvConfig cfg = config(5, true);
-    cfg.max_steps = 9;
+    cfg.max_steps = {9};
     cuda::DeviceEnv eager(ctx, rl::TaskTable::single(task), cfg), graph(ctx, rl::TaskTable::single(task), cfg);
     ASSERT_TRUE(graph.fast());
     const u64 N = 128;
@@ -693,6 +793,24 @@ void expect_captured_tables_equal_eager(u32 H)
         mask[i] = i % 5 == 1;
     to_device(a.mask, mask, a.s);
     to_device(g.mask, mask, g.s);
+    std::vector<i64> index(N);
+    for (u64 i = 0; i < N; ++i)
+        index[i] = static_cast<i64>(hash::mix64(i) % N);
+    to_device(a.action, index, a.s);  // no step below is given actions
+    to_device(g.action, index, g.s);
+    const DeviceSaved as(ctx, a, av), gs(ctx, g, gv);
+    const auto branch = [N](cuda::DeviceEnv& env, DeviceBatch& d, const DeviceSaved& saved)
+    {
+        const u8* chosen = static_cast<const u8*>(d.mask.data());
+        const i64* rows = static_cast<const i64*>(d.action.data());
+        env.restore(saved.columns(true), N, N, nullptr, nullptr, nullptr, d.b.counts);
+        env.step(d.b, d.out);
+        env.step(d.b, d.out);
+        env.restore(saved.columns(false), N, N, rows, nullptr, nullptr, d.b.counts);
+        env.step(d.b, d.out);
+        env.restore(saved.columns(false), N, N, rows, chosen, nullptr, d.b.counts);
+        env.step(d.b, d.out);
+    };
     eager.reset(a.b);
     graph.reset(g.b);
     graph.reserve(N);  // the steps' scratch, sized before the capture
@@ -706,6 +824,7 @@ void expect_captured_tables_equal_eager(u32 H)
         graph.step(g.b, g.out);
     graph.clear_visited(g.b, static_cast<const u8*>(g.mask.data()));
     graph.step(g.b, g.out);
+    branch(graph, g, gs);
     cuda::check(cudaStreamEndCapture(capture, &cg), "end capture");
     cudaGraphExec_t exec = nullptr;
     cuda::check(cudaGraphInstantiate(&exec, cg, 0), "instantiate");
@@ -716,6 +835,7 @@ void expect_captured_tables_equal_eager(u32 H)
             eager.step(a.b, a.out);
         eager.clear_visited(a.b, static_cast<const u8*>(a.mask.data()));
         eager.step(a.b, a.out);
+        branch(eager, a, as);
         cuda::check(cudaGraphLaunch(exec, capture), "launch");
         cuda::check(cudaStreamSynchronize(capture), "sync");
         ASSERT_TRUE(g.snapshot() == a.snapshot()) << "replay " << replay;
@@ -736,6 +856,88 @@ TEST(DeviceEnvVisited, CaptureReplaysEqualEagerCalls)
     expect_captured_tables_equal_eager(cuda::envk::k_wide_visited);  // the restarts' own kernel
 }
 
+// The rows of columns of every width, alignment and number, against rl::restore_rows; an index outside the source
+// leaves its row alone and is reported.
+TEST(DeviceEnvRestore, RowsEqualHost)
+{
+    SKIP_WITHOUT_GPU();
+    auto ctx = context();
+    cuda::DeviceEnv env(ctx, rl::TaskTable::single(load("gripper__prob05", true)), config(1, true));
+    const cudaStream_t s = env.stream();
+    const u64 widths[] = {1, 4, 8, 12, 16, 3, 40, 0};
+    for (const auto& [rows, sources] : {std::pair<u64, u64>{1000, 1000}, {1000, 7}, {5, 300}, {1, 1}, {0, 4}, {0, 0}})
+        for (const u32 repeats : {1u, 30u})  // 90 narrow columns: more than one launch takes
+            for (const bool indexed : {true, false})
+                for (const bool masked : {true, false})
+                {
+                    if (!indexed && rows != sources)
+                        continue;
+                    SCOPED_TRACE(std::to_string(rows) + " of " + std::to_string(sources) + " rows, " +
+                                 std::to_string(repeats) + (indexed ? " indexed" : "") + (masked ? " masked" : ""));
+                    std::vector<rl::RestoreColumn> host, device;
+                    std::vector<std::vector<u8>> dst, src;
+                    std::vector<cuda::DeviceBuffer> ddst, dsrc;
+                    dst.reserve(8 * repeats);
+                    src.reserve(8 * repeats);
+                    for (u32 k = 0; k < 8 * repeats; ++k)
+                    {
+                        const u64 bytes = widths[k % 8], pad = bytes % 8 == 4 ? 4 : bytes % 4 ? 1 : 0;
+                        const auto noise = [k](u64 n, u64 salt)
+                        {
+                            std::vector<u8> v(n);
+                            for (u64 i = 0; i < n; ++i)
+                                v[i] = static_cast<u8>(hash::mix64(i ^ (u64{k} << 32) ^ salt));
+                            return v;
+                        };
+                        dst.push_back(noise(rows * bytes + pad, 0));
+                        src.push_back(noise(sources * bytes + pad, u64{1} << 60));
+                        for (auto [host_side, out] : {std::pair{&dst, &ddst}, {&src, &dsrc}})
+                        {
+                            out->emplace_back(ctx, std::max<u64>(host_side->back().size(), 1), s);
+                            to_device(out->back(), host_side->back(), s);
+                        }
+                        host.push_back({dst.back().data() + pad, src.back().data() + pad, bytes});
+                        device.push_back({static_cast<u8*>(ddst.back().data()) + pad,
+                                          static_cast<const u8*>(dsrc.back().data()) + pad, bytes});
+                    }
+                    std::vector<i64> index(rows);
+                    std::vector<u8> mask(rows);
+                    for (u64 i = 0; i < rows; ++i)
+                    {
+                        index[i] = static_cast<i64>(hash::mix64(i) % std::max<u64>(sources, 1));
+                        mask[i] = hash::mix64(~i) % 3 != 0;
+                    }
+                    bool outside = false;
+                    std::vector<u8> chosen = masked ? mask : std::vector<u8>(rows, 1);
+                    if (indexed)
+                        for (const auto& [row, value] : {std::pair<u64, i64>{rows / 3, static_cast<i64>(sources)},
+                                                         {rows / 2, -1}, {rows / 7, i64{1} << 40}})
+                            if (row < rows)
+                            {
+                                index[row] = value;
+                                outside |= chosen[row] != 0;
+                                chosen[row] = 0;  // what the host refuses as a whole
+                            }
+                    cuda::DeviceBuffer di(ctx, std::max<u64>(rows, 1) * 8, s), dm(ctx, std::max<u64>(rows, 1), s);
+                    to_device(di, index, s);
+                    to_device(dm, mask, s);
+                    rl::restore_rows(host, rows, sources, indexed ? index.data() : nullptr, chosen.data());
+                    env.restore(device, rows, sources, indexed ? static_cast<const i64*>(di.data()) : nullptr,
+                                masked ? static_cast<const u8*>(dm.data()) : nullptr, nullptr, nullptr);
+                    for (usize k = 0; k < dst.size(); ++k)
+                        ASSERT_EQ(to_host<u8>(ddst[k], dst[k].size(), s), dst[k]) << "column " << k;
+                    if (outside)
+                    {
+                        EXPECT_THROW(env.check_errors(), std::invalid_argument);
+                    }
+                    EXPECT_NO_THROW(env.check_errors());
+                }
+    const u8 none = 0;
+    const std::vector<rl::RestoreColumn> column{{nullptr, &none, 1}};
+    EXPECT_THROW(env.restore(column, 2, 2, nullptr, nullptr, nullptr, nullptr), std::invalid_argument);
+    EXPECT_THROW(env.restore({}, 2, 3, nullptr, nullptr, nullptr, nullptr), std::invalid_argument);
+}
+
 TEST(DeviceEnvGoals, DirectInstanceWritesValidateMasks)
 {
     SKIP_WITHOUT_GPU();
@@ -749,7 +951,7 @@ TEST(DeviceEnvGoals, DirectInstanceWritesValidateMasks)
             auto ctx = context();
             rl::EnvConfig cfg;
             cfg.autoreset = false;
-            cfg.max_steps = 3;
+            cfg.max_steps = {3};
             cuda::DeviceEnv env(ctx, suite, cfg, path);
             rl::HostEnv host(suite, cfg);
             HostBatch h(W, env.label_width(), 2, 0);

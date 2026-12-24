@@ -1,7 +1,7 @@
 # Reinforcement learning
 
 Options follow the [API conventions](conventions.md): `threads=` (default 1, `0`: one per hardware thread), `seed=`,
-`max_steps=` (`None`: no truncation).
+`max_steps=` (`None`: no truncation; one limit, or [one per instance](#episode-records)).
 
 `mymyr.rl.expand(table, states)` batches action expansion. It returns successor rows and CSR offsets, along with
 parent ids and action labels (`schema` and `binding`). NumPy, CPU torch and CPU JAX arrays use the CPU path; the output
@@ -255,6 +255,12 @@ jax_seen = mymyr.rl.jax.visited_mask(jax_state.visited, jax_state.visited_count,
 assert jax_seen.shape == jax_flat.parent.shape
 ```
 
+A torch environment and a pool keep their seed; a JAX environment holds no random state, so its key is an argument:
+`reset(key, task_ids)` seeds the instance draws, whose counters travel in the state, and `step(key, state)` the random
+policy. The same key in every step continues one random stream, because the state counts the draws. `BatchedEnv` and
+`PlanningEnv` live on `device=`, by default torch's default device (`torch.set_default_device`, `with
+torch.device("cuda")`), a JAX `Env` on JAX's.
+
 Goal states and terminal dead ends are absorbing until reset. Stepping them preserves the state and episode step
 counter, returns zero reward and a terminal flag, and reports no action label (`schema=-1`). Reaching a goal or dead
 end from a nonterminal state still receives the configured transition reward once. Draw counters advance once per
@@ -344,8 +350,8 @@ bonuses/failure penalties consistently with the episode horizon and discount. Th
 optimize a PDDL action-cost metric.
 
 Torch `BatchedEnv.observation()` snapshots states, task ids, counts and per-environment goals. `step()` returns those
-next-observation tensors in `StepResult`, along with `final_states`, the reached states before autoreset. With an
-observation encoder (see [Encoded observations](#encoded-observations)), `Observation.encoding` and
+next-observation tensors in `StepResult`, along with `final_states`, the reached states before autoreset, and the
+[record of the episode](#episode-records). With an observation encoder (see [Encoded observations](#encoded-observations)), `Observation.encoding` and
 `StepResult.obs` / `final_obs` hold their encodings, in new arrays of every call; without one these fields are None,
 so iterate the fields by name rather than treating either tuple as all tensors. These snapshots survive subsequent
 steps and resets. The public environment tensors are live buffers for native calls and
@@ -354,9 +360,9 @@ or copy them before the next mutation. `BatchedEnv.rollout` returns new tensors;
 the graph's own and the next replay overwrites them (see [Rollouts with a policy](#rollouts-with-a-policy)).
 
 JAX `transition_item` records the source observation's instance and goals and uses the reached state, not the
-autoreset observation, as its next state. Autoreset replay requires `Env(final_state=True)` (the default); the helper
-raises rather than recording an unrelated reset row when final states are disabled. An environment without autoreset
-may disable final states because its next observation is the reached state. Goal-conditioned observations propagate
+autoreset observation, as its next state. Autoreset replay requires the step's final states (`final=True`, the default); the
+helper raises rather than recording an unrelated reset row when a step was made with `final=False`. An environment
+without autoreset may leave them out because its next observation is the reached state. Goal-conditioned observations propagate
 their source masks automatically; initialize replay with `transition_example(env, goals=True)` for those items.
 
 HER helpers recompute `achieved` and `reward` from the transitions' reached states. Under a relabelled goal the episode
@@ -370,13 +376,239 @@ The Python 3.14t CI lane installs `ci/rl-requirements.txt` before building, veri
 XLA FFI support are present, and runs the ordinary suite with those adapters enabled. The pinned file records the
 CPU framework bundle used for validation; those packages remain optional runtime dependencies for users.
 
+## Episode records
+
+Every step of `CpuEnvPool`, the torch `BatchedEnv` and the JAX `Env` (in `info`) reports the episode that it was taken
+in, up to and including the step and before an autoreset, as the name `final_` says:
+
+| field | dtype, shape | meaning |
+|---|---|---|
+| `outcome` | uint8 `[N]` | how the step ended the episode (`rl.Outcome`): 0 `ONGOING`, 1 `GOAL`, 2 `DEAD_END`, 3 `STEP_LIMIT` |
+| `final_task_ids` | int32 `[N]` | the episode's instance (`task_ids` holds the next episode's after an autoreset) |
+| `final_steps` | int32 `[N]` | its steps |
+| `final_return` | float32 `[N]` | the sum of its rewards |
+
+The fields are written in every row, whatever the argument `final=` of a step is (it decides about `final_states`);
+where the episode goes on they hold its running values. `outcome` is nonzero in exactly one step of an episode, the one
+that ends it. With autoreset, `outcome != 0` is `terminated | truncated`. Without it, `terminated` and `truncated`
+repeat in the steps after the end, `outcome` does not, and the return keeps the value that it had at the end. A dead end
+that does not terminate (`dead_end_terminal=False`) runs into the step limit and counts as `STEP_LIMIT`. An episode that
+starts in a goal, or in a terminal dead end, ends with its first step: no steps, return 0.
+
+The running values are columns beside `steps`: `episode_return` float32 `[N]`, and `episode_over` bool `[N]`, which says
+that an earlier step ended the episode and the environment was not reset since (with autoreset it stays false). They are
+tensors of `BatchedEnv`, leaves of JAX's `EnvState`, and `episode_return` is in the pool's batches. A program that
+starts an episode by writing `states` itself sets `steps`, `episode_return` and `episode_over` to 0 in those rows, too,
+before `refresh()`.
+
+`max_steps` is one limit for all instances or one per instance (a sequence or an array of `num_instances` ints), in every
+environment: an episode is truncated after the limit of its own instance. The property `max_steps` returns the int, an
+int32 array or None, and `track_visited=True` sizes its tables by the largest limit.
+
+```python
+walls = Path("tests/data/pddl/linking")
+problems = rl.TaskTable.from_pddl(walls / "domain.pddl", [walls / f"p0{i}.pddl" for i in (1, 2, 3)])
+pool = rl.CpuEnvPool(problems, num_envs=32, seed=0, max_steps=[6, 8, 10], step_reward=-1)
+pool.reset()
+longest = np.zeros(len(problems), np.int32)
+for _ in range(100):
+    step = pool.step()
+    ended = step.outcome != rl.Outcome.ONGOING
+    np.maximum.at(longest, step.final_task_ids[ended], step.final_steps[ended])
+assert (longest <= pool.max_steps).all()
+```
+
+The Gymnasium environments have `episode_return` beside `steps` in their infos, and `final_info` holds the `task_id`,
+`is_goal`, `steps` and `episode_return` of the ended episode. In the TensorDicts of `PlanningEnv` the keys `outcome`,
+`steps`, `episode_return` and `task_id` of `td["next"]` describe the step's episode, because TorchRL resets in a step of
+its own; the rows that a reset starts have outcome, steps and return 0.
+
+### Action costs
+
+With `costs=True` every environment also reports what the steps cost under the objective of their instance, the costs
+that the searches count:
+
+| field | dtype, shape | meaning |
+|---|---|---|
+| `cost` | float32 `[N]` | the cost of the step |
+| `final_cost` | float32 `[N]` | the sum of the episode's costs, up to and including the step and before an autoreset |
+
+The running sum is the column `episode_cost`, which starts, ends and keeps its value like `episode_return`. Without
+`costs` the fields of `CpuEnvPool` and `BatchedEnv` are None, and JAX's `info` does not have them. The infos of the
+Gymnasium environments have `cost` and `episode_cost` (`final_info` the `episode_cost` of the ended episode), the
+TensorDicts of `PlanningEnv` the same keys.
+
+- An action costs the sum of its `increase` effects on `total-cost`, those of its conditional effects that fire
+  included. In a task without action costs every action costs 1.
+- Under a metric over the state's numeric fluents a step costs the change of the metric's value, which may be negative.
+- A step that does not move costs 0: an action outside the applicable ones, or a goal or terminal dead end.
+- The costs are computed in float64 and reported as float32. A cost without a value (a metric that divides by a fluent
+  that is 0) is NaN, and so are the sums from there on.
+- The reward does not include the cost. A training loop computes `reward - w * cost` with any weight `w`.
+
+The constructor raises ValueError, which names the metric or the action, where a step has no cost of its own: a metric
+that is maximized or that combines `total-cost` with other terms, a negative constant cost, and an action that changes
+`total-cost` by something else than an increase.
+
+```python
+domain = Path("tests/data/pddl/counters")
+counters = rl.TaskTable.from_pddl(domain / "domain.pddl", [domain / "p01.pddl", domain / "p02.pddl"])
+pool = rl.CpuEnvPool(counters, num_envs=8, seed=0, max_steps=20, costs=True)
+running = pool.reset().episode_cost.copy()
+for _ in range(50):
+    step = pool.step()
+    running += step.cost
+    assert np.array_equal(step.final_cost, running)
+    running[step.outcome != rl.Outcome.ONGOING] = 0
+    assert np.array_equal(step.episode_cost, running)
+```
+
+On a CUDA device `costs=True` keeps an environment on the path that it takes without costs: the costs of the fast path
+and of label steps are functions of the instance and the action, which the step evaluates on the device, so it waits
+for nothing and can be captured. Costs that depend on the state come from conditional effects and numeric fluents, whose
+tasks take the general path; the host evaluates them there.
+
+### Statistics per instance
+
+`EpisodeStats(num_instances)` sums up the finished episodes of every instance by their outcome: how many they were, and
+their steps, returns and costs. `mymyr.rl.EpisodeStats` keeps NumPy arrays, `mymyr.rl.torch.EpisodeStats` tensors on
+the `device` of the environments, and `mymyr.rl.jax.EpisodeStats` is a pytree whose `update` returns the new statistics,
+for the carry of a `lax.scan`.
+
+```python
+stats = rl.EpisodeStats(pool.num_instances)
+for _ in range(200):
+    stats.update(pool.step())
+episodes, steps, returns, costs = stats.totals()  # each [num_instances, 3]: goal, dead end, step limit
+solved = episodes[:, rl.Outcome.GOAL - 1]
+print(solved / episodes.sum(1))                   # the success rate per instance
+print(returns.sum(1) / episodes.sum(1))           # the mean return per instance
+assert (steps[:, rl.Outcome.STEP_LIMIT - 1] == episodes[:, rl.Outcome.STEP_LIMIT - 1] * pool.max_steps).all()
+```
+
+`update` takes the result of a step (`PoolBatch`, `StepResult`, JAX's `info`), all steps of a rollout at once
+(`Rollout`, eager or replayed, or the stacked `info` of a `scan`), or a mapping of the columns `outcome`,
+`final_task_ids`, `final_steps`, `final_return` and `final_cost` (which may be missing). In the TensorDicts of
+`PlanningEnv` and of TorchRL's collectors these are `outcome`, `task_id`, `steps`, `episode_return` and `episode_cost`
+of `td["next"]`: `stats.update({"outcome": td["next", "outcome"], "final_task_ids": td["next", "task_id"], ...})`.
+
+- `table` holds the sums in int64, `[num_instances, 3, 4]`: instance, outcome (`Outcome - 1`), and the episodes, steps,
+  return and cost. Returns and costs count in units of 2^-20, each rounded to the nearest, at most 2^31 in magnitude and
+  NaN as 0. Integer sums do not depend on the order, so every backend and every way to update give the same table.
+  (JAX has it as pairs of uint32, low word first, because it has no int64 by default; `totals()` then gives int32,
+  at most 2^31 - 1, and float32.)
+- Tables of several processes add up, `torch.distributed.all_reduce(stats.table)` included. The statistics of the last
+  iterations are the difference to a copy that was made before them: `stats.table - before`.
+- On a CUDA device nothing waits, and an update may be part of a captured graph or of a compiled function. An update is
+  a few dozen array operations, whatever the number of rows: one eager update for all steps of a rollout costs much less
+  than one for each of its steps.
+- An episode of an instance outside the table (an `EpisodeStats` with the wrong number of instances) raises ValueError in
+  NumPy and in eager calls of torch on the CPU. Elsewhere it is not counted and sets bit 0 of `status`, until `reset()`.
+
+## Saving, restoring and branching
+
+`snapshot()` copies the state of environments and `restore(snapshot)` continues from it: the rows, instances, step and
+draw counters, goal masks, visited tables, episode sums and the input providers' arrays. The steps that follow are those
+that followed the snapshot, bit for bit. `mymyr.rl.torch.BatchedEnv` keeps an `EnvSnapshot` of tensors on its device and
+`CpuEnvPool` one of NumPy arrays; both have the columns by name.
+
+`index` says which row of the snapshot each environment continues from, so a snapshot of N environments starts K
+continuations of each of them in an environment with N * K rows, and `mask` which environments take part:
+
+```python needs-torch
+import mymyr
+import torch
+from mymyr import rl
+from mymyr.rl.torch import BatchedEnv
+
+N, K = 8, 4
+problems = rl.TaskTable.from_pddl("tests/data/pddl/gripper/domain.pddl", ["tests/data/pddl/gripper/p01.pddl"])
+env = BatchedEnv(problems, N, seed=0, max_steps=50)
+wide = BatchedEnv(problems, N * K, seed=0, max_steps=50)  # the same options, any number of environments
+for _ in range(5):
+    env.step()
+saved = env.snapshot()
+wide.restore(saved, index=torch.arange(N).repeat_interleave(K))
+ahead = wide.rollout(10)
+best = ahead.reward.sum(0).reshape(N, K).argmax(1)            # the best of the K continuations of each environment
+env.restore(wide.snapshot(), index=torch.arange(N) * K + best)  # goes on from its end
+env.restore(saved, mask=env.at_goal)                          # the solved ones go back
+```
+
+- **Random numbers.** An environment keeps its seed and its id, so rows that continue from one source draw different
+  random actions and instances. The draw counters are part of the state: a rollout from the same snapshot is the same
+  again. With `restore(snapshot, rng=False)` the environments keep their own counters, and repeated rollouts from one
+  snapshot differ.
+- **What a snapshot fits.** Environments over the same tasks with the same options that decide about the state: goals,
+  visited tables, autoreset, costs, input providers, and on a device the same path. The `ValueError` names the first
+  difference. Rewards, `max_steps` and the dead-end options may differ.
+- **Where an index is outside the snapshot**, the host raises `ValueError` and changes nothing. On a CUDA device that
+  environment stays as it is and `check_errors()` reports it.
+- **On a CUDA device** `snapshot` and `restore` wait for nothing with tensors on the device. Both may be part of a
+  captured graph, where `snapshot(out)` writes into the tensors of an earlier snapshot, and of a compiled function. A
+  policy of [`capture`](#rollouts-with-a-policy) that looks ahead in a second environment begins with its `restore`,
+  because only its own environment is put back after the capture.
+- **States written by hand** need `refresh()` before a snapshot, which copies the successor counts and the cache as they
+  are.
+- `CpuEnvPool.restore(snapshot, env_ids, index=...)` selects environments by their ids, as its other calls do, and
+  returns their observations. The environments must be idle. The providers of a pool are an object of their own,
+  `rl.HostInputs`, with the same two methods.
+
+To save a run, `state_dict()` gives a dict of tensors (of a pool: NumPy arrays) and plain values that `torch.save` and
+`torch.load(..., weights_only=True)` take. `load_state_dict(state)` continues it in environments over the same tasks, in
+another process, on another device or another path: the parts that follow from the others (successor counts, goal flags,
+the device's cache) are left out and computed again.
+
+```python needs-torch
+from io import BytesIO
+
+file = BytesIO()
+torch.save(env.state_dict(), file)
+file.seek(0)
+resumed = BatchedEnv(problems, N, seed=123, max_steps=50)
+resumed.load_state_dict(torch.load(file, weights_only=True))
+assert torch.equal(resumed.rollout(20).reward, env.rollout(20).reward)
+```
+
+The state of the JAX environment is a pytree of arrays that nothing changes, so keeping an old `EnvState` is a snapshot.
+`env.restore(state, source, index=..., mask=...)` gives `state` with environments that continue from the rows of
+`source`, under `jit`, `vmap` and `scan`. Indexing the arrays of a state alone does not do that: branches of one row
+would share its `env_ids` and with them all random actions, and an index outside the rows would be clamped in silence.
+
+```python needs-jax
+import jax
+import jax.numpy as jnp
+from mymyr.rl.jax import Env
+
+branching = Env(problems, device="cpu", max_steps=50)
+state, _ = branching.reset(0, 8)
+wide_state, _ = branching.reset(0, 8 * 4)
+wide_state = branching.restore(wide_state, state, index=jnp.repeat(jnp.arange(8), 4))
+wide_state, ahead = jax.jit(lambda s: branching.rollout(0, s, 10))(wide_state)
+saved = branching.state_dict(wide_state)  # arrays and a dict of plain values, for any checkpoint library
+assert jnp.array_equal(branching.load_state_dict(saved).states, wide_state.states)
+```
+
+- The seed and the instance weights are in a state dict (not in a snapshot); `first_env`, the options of the constructor
+  and the arrays of external inputs are not. Build the environments with the ones you want, and as many of them.
+- A pool and a `BatchedEnv` load each other's state dicts. JAX's hold the words as pairs of uint32 and the environments'
+  ids and keys, not the seed and the weights, which are arguments of its calls.
+- `PlanningEnv` saves as the `torch.nn.Module` that it is, also as a part of another module. TorchRL's `TransformedEnv`
+  saves its transforms only: save `env.base_env.state_dict()` beside them. `env.observe()` returns the TensorDict of the
+  present states, with which a rollout goes on after loading or after a `restore` of `env.batched`:
+  `env.rollout(steps, auto_reset=False, tensordict=env.observe())`.
+- The [Gymnasium environments](#gymnasium) have `state_dict()` and `load_state_dict(state)`, which returns the current
+  observations and infos. The state holds what the next calls depend on: the seeds, the fixed and the next instances and
+  the pending resets of the autoreset mode `"next_step"`.
+
 ## Revisit avoidance
 
 `CpuEnvPool(..., track_visited=H)` and torch `BatchedEnv(..., track_visited=H)`, on the CPU or a CUDA device, keep one
 fixed-capacity hash table per environment. `H` is a power of two from 2 to 2²⁰. With `track_visited=True`, set
-`max_steps`: the capacity is the next power of two at least `2 * (max_steps + 1)`, up to 2²⁰. Tracking is disabled by
-default. Disabled tracking reports all-false `revisited` flags, including the `[K, N]` tensor in captured torch
-rollouts.
+`max_steps`: the capacity is the next power of two at least `2 * (max_steps + 1)` (of the largest limit, where every
+instance has its own), up to 2²⁰. Tracking is disabled by default. Disabled tracking reports all-false `revisited`
+flags, including the `[K, N]` tensor in captured torch rollouts. `PlanningEnv(..., track_visited=H)` adds the key
+`revisited` to its TensorDicts, false in the rows that a reset starts; its tables are those of `env.batched`.
 
 Reset inserts the initial state. Each step reports `revisited`, whether the reached state was present before that
 step, then inserts it. This includes invalid actions that stay in place. Absorbing rows without autoreset report
@@ -392,14 +624,14 @@ hash collisions. A full table also costs more per step: the probe sequence of ev
 at ¾ occupancy, so a capacity of at least twice the episode length (`track_visited=True`) is also the fast choice. On a
 CUDA device with autoreset, tables of 8192 words or more restart in a kernel of their own, which adds about 1 µs to
 every step, also to steps in which no episode ends. The torch tensors `env.visited` (int64 `[N, H]`), `env.visited_count` (int32 `[N]`) and
-`env.visited_status` (int32 `[1]`) expose the live storage on the environments' device; treat the table and counts as
+`env.visited_status` (int32 `[N]`) expose the live storage on the environments' device; treat the table and counts as
 read-only. A CUDA environment keeps them with one thread per environment, so they hold the same words as the CPU's
 after the same calls, on every device path (the fast path, the general path and label steps). Reset, step,
 autoreset and `clear_visited` update them on torch's current stream without a host synchronization; overflow sets the
 status on the device. On the fast path they are captured with the steps (`capture`, `torch.cuda.graph`,
-`torch.compile`). The pool exposes
-the same status as an integer `pool.visited_status`. Resets and clears leave status set; torch callers can acknowledge
-it with `env.visited_status.zero_()`.
+`torch.compile`). The pool's `pool.visited_status` is a copy of its environments' statuses (int32 `[N]`), which may be
+taken while steps run. Resets and clears leave status set; torch callers can acknowledge it with
+`env.visited_status.zero_()`.
 
 `refresh()` keeps visit history. After writing state rows directly, use `env.clear_visited(mask=None)` to clear all
 or selected rows and insert their current states. The pool's `clear_visited(env_ids=None)` accepts selected idle
@@ -760,6 +992,13 @@ instances; `reset(key, ids)` overrides the initial draw. In every environment, `
 `sampler=rl.InstanceSampler(num_instances, weights=[...])` selects a weighted distribution. Weights must be finite,
 nonnegative and not all zero; zero-weight instances are excluded.
 
+A distribution is one table, `InstanceSampler.thresholds`: uint32 `[num_instances]`, the cumulative distribution over
+2^32. Instance `i` has the share `(thresholds[i] - thresholds[i - 1]) / 2**32`, and a draw is the first instance whose
+threshold is above a 32-bit hash of the seed, the environment and its reset counter. The table is computed from the
+weights with integers only: scaled so that the largest weight takes 32 bits, summed exactly and divided by the sum,
+rounded up. So every backend, float32 and float64 weights give the same table and the same draws, and equal weights
+draw what uniform sampling draws. An instance with less than about 2^-32 of the largest weight is never drawn.
+
 Instance draws use the seed, environment id (`first_env + i`) and a per-environment uint32 reset counter, independent
 of action selection. Masked resets advance only reset rows, so splitting a batch or resetting another row cannot
 change a stream. Torch `set_seed(seed)` restarts both action and sampling counters and writes the new seed into
@@ -778,6 +1017,44 @@ also take the same `canonical_order` and `witness_pruning` options (the successo
 `first_env`, the env id of the first environment (a constructor argument; of `reset` for JAX), so that the
 environments of several workers draw distinct streams; env ids fit in 32 bits, so `first_env + num_envs` is at most
 2^32.
+
+**Weights that change while environments run.** `set_instance_weights(weights)` of `BatchedEnv`, `CpuEnvPool`,
+`gym.Env` and `gym.VectorEnv` gives the environments a new distribution, one weight per instance. Later resets and
+autoresets draw from it; the running episodes, the seed and the reset counters stay, so the draws are those of
+environments made with that sampler. `env.sampler` is the current distribution and cannot be assigned. The weights are
+finite, not negative and not all zero: other weights raise ValueError on the host and leave the distribution as it is.
+
+- `BatchedEnv` on a CUDA device: the update runs in stream order and waits for nothing when the weights are on the
+  device. Steps enqueued before it draw with the old weights, later ones and every later replay of a captured rollout
+  with the new ones, and the policy of a capture may call it itself. Invalid weights leave the distribution as it is
+  there, too, and set an error that `check_errors()` reports. `env.sampler.thresholds` is the live int32 tensor (the
+  bits of the uint32 values); the op behind it is `mymyr::set_instance_weights`.
+- `CpuEnvPool`: a step in flight draws from the distribution that it was sent with.
+- The JAX environment holds no state, so its table is an argument: `env.instance_thresholds(weights)` makes it, inside
+  `jit`, `vmap` and `scan`, too, and `reset`, `reset_where` and `step` take it as `instance_thresholds=` in the place
+  of the constructor's `sampler`. `InstanceSampler(num_instances, weights).thresholds` is the same table.
+
+A curriculum that prefers the instances with the most failures, from [statistics](#statistics-per-instance) on the
+environments' device:
+
+```python needs-torch
+import torch
+
+from mymyr import rl
+from mymyr.rl.torch import BatchedEnv, EpisodeStats
+
+data = "tests/data/pddl/linking"
+problems = rl.TaskTable.from_pddl(f"{data}/domain.pddl", [f"{data}/p0{i}.pddl" for i in (1, 2, 3)])
+env = BatchedEnv(problems, 64, seed=0, max_steps=8)  # device="cuda" runs the same code without waiting
+stats = EpisodeStats(env.num_instances, device=env.device)
+for _ in range(5):
+    stats.update(env.rollout(8))
+    episodes = stats.totals().episodes.float()  # by instance and outcome: goal, dead end, step limit
+    failed = (episodes[:, 1:].sum(1) + 1) / (episodes.sum(1) + 2)
+    env.set_instance_weights(0.1 + failed)  # every instance keeps a share
+shares = env.sampler.thresholds.to(torch.int64) & 0xFFFFFFFF
+assert shares[-1] == 2**32 - 1 and bool((shares[1:] > shares[:-1]).all())
+```
 
 ## Encoding the pool's states
 
@@ -1046,11 +1323,14 @@ Transitions are `CpuEnvPool` steps with the same keywords (`max_steps`, `step_re
 goals and terminal dead ends, and `truncated` holds after `max_steps` steps of an episode (`max_steps=None`, the
 default, never truncates). Goals and terminal dead ends are absorbing: a further step does not move, pays nothing and
 stays terminated. A reset into a goal (a solved instance) reports `info["is_goal"]` and `info["terminated"]`, and its
-first step is absorbing. `info` also carries `task_id`, `num_actions`, `steps` and `action_mask`.
+first step is absorbing. `info` also carries `task_id`, `num_actions`, `steps`, `episode_return` (the sum of the
+episode's rewards) and `action_mask`, and with `costs=True` the step's `cost` and the episode's `episode_cost` ([Action
+costs](#action-costs)). `max_steps` may hold one limit per instance.
 
 The problems are a task, a table or a suite, or `domain=` and `problems=` (a file, a directory, a glob or a list), which
 build `TaskTable.from_pddl(domain, problems)`. Each reset draws the instance with `sampler=`: uniform (`"auto"`,
-`"uniform"`), weighted (`rl.InstanceSampler(n, weights=[...])`), or `None`, which keeps the instance. Like pddlgym,
+`"uniform"`), weighted (`rl.InstanceSampler(n, weights=[...])`), or `None`, which keeps the instance;
+`set_instance_weights(weights)` changes the weights of the later draws. Like pddlgym,
 `fix_problem_index(i)` fixes the instance of every later episode (`None` releases it), and
 `reset(options={"task_id": i})` picks the instance of one episode.
 
@@ -1076,6 +1356,10 @@ in `info["final_obs"]` and `info["final_info"]`. In `"disabled"`, finished envir
 `reset(options={"reset_mask": mask})`. For curricula, `set_next_task_ids(ids)` chooses the instance of each
 environment's next autoreset, in whichever step it comes (-1 keeps an environment's draw), and
 `reset(options={"task_ids": ids})` chooses the instances of a reset.
+
+`state_dict()` saves an environment or a vector of them in the middle of its episodes, and `load_state_dict(state)`
+continues it in another one, before or after its first reset
+([Saving, restoring and branching](#saving-restoring-and-branching)).
 
 ### Registration
 
@@ -1172,13 +1456,14 @@ assert torch.equal(rollout.reward.cpu(), torch.stack([s.reward for s in cpu_step
 assert torch.equal(env.states.cpu(), cpu.states) and torch.equal(env.visited.cpu(), cpu.visited)
 ```
 
-On the fast path `step`, `rollout`, `reset`, `refresh`, `clear_visited`, `random_actions`, `is_goal` and the
-observations with `obs_capacities` enqueue their work and return without waiting for the device. `check_errors`,
-observations without capacities, and `step`, `rollout`, `refresh` and `is_goal` of the general path wait. So does a call
-that is given host values (`task_ids`, masks, actions or goals as lists, NumPy arrays or CPU tensors), because torch
-waits when it copies them, and `capture`, because a CUDA graph capture begins with an idle device; its replays do not
-wait. `mymyr.cuda.sync_debug_mode("error")` raises in place of a wait and names the call; a refused step or rollout has
-not moved the environments ([Host waits](cuda.md#host-waits)).
+On the fast path `step`, `rollout`, `reset`, `refresh`, `clear_visited`, `snapshot`, `restore`, `state_dict`,
+`random_actions`, `is_goal`, the updates of `EpisodeStats` and the observations with `obs_capacities` enqueue their work
+and return without waiting for the device.
+`check_errors`, observations without capacities, and `step`, `rollout`, `refresh` and `is_goal` of the general path
+wait. So does a call that is given host values (`task_ids`, masks, actions or goals as lists, NumPy arrays or CPU
+tensors), because torch waits when it copies them, and `capture`, because a CUDA graph capture begins with an idle
+device; its replays do not wait. `mymyr.cuda.sync_debug_mode("error")` raises in place of a wait and names the call; a
+refused step or rollout has not moved the environments ([Host waits](cuda.md#host-waits)).
 
 ### Action masks and label steps on the device
 
@@ -1252,7 +1537,7 @@ derived atoms whose axioms the device encoder cannot evaluate (an environment do
 - **What is encoded.** The next observation's states, instances and, with `goals=True`, the per-environment goal
   masks as the goal relations (`goals=(goal_pos, goal_neg)` of `encode`). The reached states before the autoreset are
   encoded too, with the instances and goal masks they were reached in: torch `StepResult.final_obs` (with
-  `final=True`) and JAX `info["final_obs"]` (with `final_state=True`), for bootstrapping truncated episodes. Without
+  `final=True`) and JAX `info["final_obs"]` (with `final=True`), for bootstrapping truncated episodes. Without
   autoreset the final observation is the observation itself.
 - **Capacities.** `obs_capacities=dict(entities=, args=)` (plus `targets=` for a schema with targets; `graphs=` defaults
   to the number of environments) gives every array a fixed size, so nothing waits for the device and the encoding is
@@ -1441,7 +1726,7 @@ def scores_of(params, obs):
 def actor(params, key, carry, _):
     state, obs = carry
     logits, offsets = scores_of(params, obs), obs.encoding.target_offsets
-    slot = rl.segment_sample(logits, offsets, seed=key, env_ids=state.env_id, draws=state.draws)
+    slot = rl.segment_sample(logits, offsets, seed=key, env_ids=state.env_ids, draws=state.draws)
     log_prob = rl.segment_take(rl.segment_log_softmax(logits, offsets), offsets, slot)
     state, obs, reward, terminated, truncated, info = actor_env.step(key, state,
                                                                      encoding.action_of_target(obs.encoding, slot))
@@ -1582,6 +1867,47 @@ logits, value = net(encoder.encode(seen.states, seen.task_ids))
 assert out.obs is None and torch.allclose(value, out.extras["value"].flatten()[rows], atol=1e-5)
 ```
 
+**In JAX** `Env.rollout(key, state, steps, policy)` is a `lax.scan`: `(state, Rollout)`, with the same field names.
+Three things follow from JAX. The policy is called as `policy(obs, key)` with a key of its own for each step,
+`jax.random.fold_in(key, k)`: give each rollout of a random policy a new key. The observations, which need
+`obs_capacities`, are one batch whose arrays lead with the steps, `rollout.obs.relation_counts[k]`, instead of a tuple
+of batches. And the function that calls it is the one to compile:
+
+```python needs-jax
+import jax
+import jax.numpy as jnp
+from mymyr import encoding, rl
+from mymyr.rl.jax import Env, EpisodeStats
+
+data = Path("tests/data/pddl/blocks")
+blocks = rl.TaskTable.from_pddl(data / "domain.pddl", [data / "smedium.pddl"])
+jax_encoder = encoding.FlatRelationEncoder(blocks)
+jax_env = Env(blocks, device="cpu", max_steps=6, observation=jax_encoder,
+              obs_capacities=dict(entities=1 << 12, args=1 << 14))
+weights = jnp.zeros((jax_encoder.schema.num_relations, 32))
+
+
+def act(weights, obs, key):
+    logits = jnp.log1p(obs.encoding.relation_counts) @ weights
+    logits = jnp.where(jnp.arange(32) < obs.count[:, None], logits, -jnp.inf)
+    action = jax.random.categorical(key, logits)
+    return action, {"log_prob": jnp.take_along_axis(jax.nn.log_softmax(logits), action[:, None], 1)[:, 0]}
+
+
+@jax.jit
+def collect(weights, key, state, stats):
+    state, out = jax_env.rollout(key, state, 16, lambda obs, key: act(weights, obs, key))
+    return state, out, stats.update(out)
+
+
+state, _ = jax_env.reset(0, 8)
+stats = EpisodeStats(jax_env.num_instances)
+for key in jax.random.split(jax.random.key(1), 3):
+    state, out, stats = collect(weights, key, state, stats)
+assert out.extras["log_prob"].shape == (16, 8) and not out.obs_sizes[:, 5].any()
+assert stats.totals().episodes.sum() >= 8 * 48 // 6
+```
+
 **Captured rollouts.** `capture` needs an environment on the fast path (`env.capturable`; otherwise the `ValueError`
 names the reason, and `rollout` still runs), `obs_capacities` when it encodes observations, and a policy of torch
 operations with fixed shapes that never wait for the device. Read the arrays of a batch as attributes
@@ -1596,7 +1922,8 @@ operations with fixed shapes that never wait for the device. Read the arrays of 
   every replay.
 - Python values and branches of the policy, such as an exploration rate, a temperature or `module.training`, are
   recorded as they were at the capture: changing them later changes `rollout`, but no replay. Keep a schedule in a
-  tensor on the device and write it in place (`epsilon.fill_(0.1)`) between replays.
+  tensor on the device and write it in place (`epsilon.fill_(0.1)`) between replays. `set_seed` and
+  `set_instance_weights` do so for the environments' seed and instance weights: the next replay reads the new ones.
 - `replay()` returns the same tensors every time, and the next replay overwrites them: finish or copy what an update
   needs before it. `rollout` returns new tensors.
 - Random numbers that the policy draws on the device come from torch's CUDA generator, as they do in `rollout`.
@@ -1710,7 +2037,7 @@ pure functions for `jit`, `vmap` and `scan`.
 `segment_sample` draws with the counter-based generator of the environments (Philox-4x32-10): the random bits of row
 `g` are a function of `seed`, `env_ids[g]` and `draws[g]` alone. So a rollout does not depend on how environments are
 batched or on which device they run, and it can be replayed from any step. Pass the environments' own values:
-`BatchedEnv.seed`, `first_env + i` as the ids and `BatchedEnv.draws` as the counters (JAX: the key, `EnvState.env_id`
+`BatchedEnv.seed`, `first_env + i` as the ids and `BatchedEnv.draws` as the counters (JAX: the key, `EnvState.env_ids`
 and `EnvState.draws`). Every step advances the counters, so the next draw is a new one. The draws are for a purpose of
 their own: they share no bits with the random policy, relabels or resets of environments with the same seed. Two draws
 at equal counters are equal; a policy that samples twice per step needs a second seed.
@@ -1863,8 +2190,8 @@ the host and on a device). A torch `Rollout` stacks every step's arrays in `inpu
   the observation encoder's definition) or its name; a key of another definition, of an input without an external
   provider or of no input, and two keys of one input, are refused.
 
-On the in-place torch environment the providers' buffers are registered with the environment, and the step itself
-updates them: after the step's own work (on the CPU one loop over the rows; on a GPU one more kernel on its stream) it
+On the in-place torch environment the providers' buffers belong to the environment, and the step's operation takes
+and updates them: after the step's own work (on the CPU one loop over the rows; on a GPU one more kernel on its stream) it
 appends each executed transition from the pre-step columns (state words and step counter) staged by the step before
 (or by a reset or refresh), writes the views of the final observation (the appended rings, `previous` = the pre-step
 words), starts the reset rows over and stages the reached rows for the next step. `final_obs` is encoded from these

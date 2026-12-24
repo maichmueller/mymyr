@@ -1,5 +1,6 @@
 """VectorEnv: N planning environments as a gymnasium.vector.VectorEnv, stepped natively by one CpuEnvPool."""
 
+from collections.abc import Mapping
 from typing import Any, Optional, Union
 
 import gymnasium
@@ -7,11 +8,13 @@ import numpy as np
 from gymnasium import spaces
 from gymnasium.vector import AutoresetMode
 from gymnasium.vector.utils import batch_space
+from numpy.typing import ArrayLike
 
 from mymyr._core import Action, State
 from mymyr._core._rl import CpuEnvPool
 from mymyr.rl._inputs import HostInputs, take_rows
 from mymyr.rl._ops import host_array
+from mymyr.rl._sampling import InstanceSampler
 
 from ._core import (
     Draws,
@@ -24,8 +27,11 @@ from ._core import (
     check_seed,
     env_config,
     ground_index,
+    load_state,
     make_observer,
     render_text,
+    save_state,
+    shortest_limit,
 )
 
 __all__ = ["VectorEnv"]
@@ -63,17 +69,20 @@ class VectorEnv(gymnasium.vector.VectorEnv):
       env's next step ignores its action and returns the reset observation with reward 0 and no termination;
     - ``"same_step"``: the native autoreset (one pool call per step): an ending step returns the reset observation,
       and ``info["final_obs"]`` / ``info["final_info"]`` (with the masks ``_final_obs`` / ``_final_info``) the final
-      ones;
+      ones, of the episode that ended (``task_id``, ``is_goal``, ``steps`` and ``episode_return``, with ``costs=True``
+      also ``episode_cost``);
     - ``"disabled"``: finished envs stay in their terminal states (absorbing, per the contract) until
       ``reset(options={"reset_mask": mask})``.
 
     ``reset(options=...)``: ``"task_ids"`` (the instances of the reset envs) and ``"reset_mask"`` (bool [N]: reset only
     these envs; the others keep their episodes). :meth:`set_next_task_ids` names the instance of each env's next
     autoreset (a curriculum); :meth:`fix_problem_index` fixes the instance of every episode. ``info``: per-env arrays
-    ``task_id``, ``num_actions``, ``is_goal``, ``steps``, ``action_mask`` (index actions), ``invalid`` (steps) and
-    ``terminated`` (resets: the reset envs' initial states are terminal), each with its ``_key`` mask.
+    ``task_id``, ``num_actions``, ``is_goal``, ``steps``, ``episode_return`` (the sum of the episode's rewards,
+    float32), with ``costs=True`` ``cost`` and ``episode_cost`` (the cost of the step's action under the task's
+    objective, 0 for a reset and for no move, and the sum of the episode's, float32), ``action_mask`` (index actions), ``invalid`` (steps) and ``terminated`` (resets: the reset envs' initial
+    states are terminal), each with its ``_key`` mask.
     ``max_episode_steps`` (what ``gymnasium.make_vec`` passes for a registered time limit) truncates natively, like
-    ``max_steps`` (the smaller one when both are given).
+    ``max_steps`` (the smaller one when both are given, for each instance).
     """
 
     metadata = {"render_modes": ["ansi"], "render_fps": 4, "autoreset_mode": AutoresetMode.NEXT_STEP}
@@ -99,7 +108,7 @@ class VectorEnv(gymnasium.vector.VectorEnv):
         first_env: int = 0,
         autoreset_mode: Union[str, AutoresetMode] = "next_step",
         threads: int = 1,
-        max_steps: int | None = None,
+        max_steps: int | ArrayLike | None = None,
         step_reward: float = 0.0,
         goal_reward: float = 1.0,
         dead_end: str = "no_successors",
@@ -108,11 +117,11 @@ class VectorEnv(gymnasium.vector.VectorEnv):
         render_mode: Optional[str] = None,
         max_episode_steps: Optional[int] = None,
         graph_inputs: Optional[dict] = None,
+        costs: bool = False,
     ) -> None:
         if render_mode is not None and render_mode not in self.metadata["render_modes"]:
             raise ValueError(f"mymyr: render_mode must be None or 'ansi', not {render_mode!r}")
-        if max_episode_steps is not None:  # gymnasium.make_vec's time limit: the native truncation
-            max_steps = int(max_episode_steps) if max_steps is None else min(int(max_steps), int(max_episode_steps))
+        max_steps = shortest_limit(max_steps, max_episode_steps)  # gymnasium.make_vec's time limit: truncated natively
         if isinstance(num_envs, (bool, np.bool_)) or not isinstance(num_envs, (int, np.integer)) or num_envs < 1:
             raise ValueError("mymyr: num_envs must be a positive int")
         self.num_envs = int(num_envs)
@@ -148,7 +157,7 @@ class VectorEnv(gymnasium.vector.VectorEnv):
         self._pool: Optional[CpuEnvPool] = CpuEnvPool(
             self._problems.table, n, threads=threads, autoreset=mode == AutoresetMode.SAME_STEP, sampler=None,
             words=words,
-            **env_config(max_steps, step_reward, goal_reward, dead_end, dead_end_reward, dead_end_terminal),
+            **env_config(max_steps, step_reward, goal_reward, dead_end, dead_end_reward, dead_end_terminal, costs),
         )  # fmt: skip
 
         if isinstance(self._observer, SymbolicObserver):
@@ -179,6 +188,9 @@ class VectorEnv(gymnasium.vector.VectorEnv):
         self._task_ids = np.zeros(n, np.int32)
         self._count = np.zeros(n, np.int32)
         self._steps = np.zeros(n, np.int32)
+        self._returns = np.zeros(n, np.float32)
+        self._cost = np.zeros(n, np.float32) if costs else None  # of the last step, 0 after a reset
+        self._costs = np.zeros(n, np.float32) if costs else None
         self._at_goal = np.zeros(n, np.bool_)
         self._autoreset = np.zeros(n, np.bool_)
         self._next_task_ids = np.full(n, -1, np.int32)  # per env: the instance of its next autoreset, -1: drawn
@@ -197,6 +209,18 @@ class VectorEnv(gymnasium.vector.VectorEnv):
     def num_instances(self) -> int:
         """The number of instances an episode can start in (task ids 0 .. num_instances - 1)."""
         return len(self._problems)
+
+    @property
+    def sampler(self) -> Optional[InstanceSampler]:
+        """The distribution of the instances that episodes start in (None: no sampling, or one instance). Read-only:
+        :meth:`set_instance_weights` changes it."""
+        return self._draws.sampler
+
+    def set_instance_weights(self, weights: Any) -> None:
+        """New weights [num_instances] for the instances that episodes start in from now on: finite, not negative, not
+        all zero, else ValueError and the distribution stays. The running episodes, the seeds and the episode counters
+        stay. ValueError with ``sampler=None``; over one instance the weight is only checked."""
+        self._draws.set_weights("VectorEnv.set_instance_weights", weights)
 
     @property
     def task_ids(self) -> np.ndarray:
@@ -302,7 +326,6 @@ class VectorEnv(gymnasium.vector.VectorEnv):
         if self._mode == AutoresetMode.SAME_STEP:
             everyone = np.arange(n)
             nxt = self._autoreset_ids(everyone)
-            old_ids = self._task_ids.copy()
             batch = pool.step(actions=index, next_task_ids=nxt)
             rewards[:] = batch.reward
             terminated[:] = batch.terminated
@@ -312,7 +335,7 @@ class VectorEnv(gymnasium.vector.VectorEnv):
             if len(done):
                 self._draws.start(done, nxt[done])
                 self._next_task_ids[done] = -1
-                final = (done, np.array(batch.final_states)[done], old_ids[done], np.array(batch.goal)[done])
+                final = (done, batch)
             self._capture(everyone, batch)
         else:
             resetting = self._autoreset if self._mode == AutoresetMode.NEXT_STEP else np.zeros(n, np.bool_)
@@ -346,6 +369,34 @@ class VectorEnv(gymnasium.vector.VectorEnv):
             self._final_infos(infos, *final)
         return self._observe(), rewards, terminated, truncated, infos
 
+    def state_dict(self) -> dict[str, Any]:
+        """The state to save: a dict of NumPy arrays and plain values (nested), which pickles, with the envs' states,
+        the seeds and counters of their instance draws, the instance weights, the pending autoresets and next task ids
+        and the ``graph_inputs`` providers. Not in it: the arrays of external inputs, the random generators of the
+        action space, and the options of the constructor. Raises RuntimeError before the first reset."""
+        self._require_reset("state_dict()")
+        return save_state(self._open_pool(), self._draws, self._inputs, self._layout(),
+                          next_task_ids=self._next_task_ids.copy(), autoreset=self._autoreset.copy(),
+                          cost=None if self._cost is None else self._cost.copy())
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> tuple[Any, dict]:
+        """Continues from the :meth:`state_dict` of an environment over the same problems with as many envs and the same
+        ``autoreset_mode``, also before the first reset, and returns the current (observations, infos), as reset does.
+        ``first_env`` and the options of the constructor are no state. ValueError, and nothing changes, for a state of
+        other environments."""
+        next_task_ids, autoreset, cost = load_state(
+            "VectorEnv.load_state_dict", state, self._open_pool(), self._draws, self._inputs, self._layout(),
+            ("next_task_ids", "autoreset", "cost"), lambda batch: self._capture(slice(None), batch))
+        self._next_task_ids[:] = next_task_ids
+        self._autoreset = np.array(autoreset, np.bool_)
+        if self._cost is not None:
+            self._cost[:] = cost
+        self._started = True
+        return self._observe(), self._infos()
+
+    def _layout(self) -> dict[str, Any]:
+        return {"autoreset_mode": self._mode.value}
+
     def render(self) -> Optional[tuple[str, ...]]:
         """Per env, its state's atoms and the goal as text under ``render_mode="ansi"``, else None."""
         if self.render_mode != "ansi":
@@ -368,9 +419,9 @@ class VectorEnv(gymnasium.vector.VectorEnv):
             raise RuntimeError("mymyr: the environment is closed")
         return self._pool
 
-    def _require_reset(self) -> None:
+    def _require_reset(self, call: str = "step()") -> None:
         if not self._started:
-            raise RuntimeError("mymyr: call reset() before step()")
+            raise RuntimeError(f"mymyr: call reset() before {call}")
 
     def _capture(self, envs: Union[np.ndarray, slice], batch: Any) -> None:
         if self._inputs is not None:
@@ -382,6 +433,10 @@ class VectorEnv(gymnasium.vector.VectorEnv):
         self._task_ids[envs] = batch.task_ids
         self._count[envs] = batch.count
         self._steps[envs] = batch.steps
+        self._returns[envs] = batch.episode_return
+        if self._costs is not None:
+            self._cost[envs] = batch.cost if batch.stepped else 0
+            self._costs[envs] = batch.episode_cost
         self._at_goal[envs] = batch.at_goal
         if isinstance(envs, slice):
             self._states = [None] * self.num_envs
@@ -468,26 +523,34 @@ class VectorEnv(gymnasium.vector.VectorEnv):
             "num_actions": self._count.copy(), "_num_actions": everyone.copy(),
             "is_goal": self._at_goal.copy(), "_is_goal": everyone.copy(),
             "steps": self._steps.copy(), "_steps": everyone.copy(),
+            "episode_return": self._returns.copy(), "_episode_return": everyone.copy(),
         }  # fmt: skip
+        if self._costs is not None:
+            infos["cost"], infos["_cost"] = self._cost.copy(), everyone.copy()
+            infos["episode_cost"], infos["_episode_cost"] = self._costs.copy(), everyone.copy()
         if self.max_actions is not None:
             infos["action_mask"] = (np.arange(self.max_actions)[None, :] < self._count[:, None]).astype(np.int8)
             infos["_action_mask"] = everyone.copy()
         return infos
 
-    def _final_infos(self, infos: dict, done: np.ndarray, rows: np.ndarray, task_ids: np.ndarray,
-                     goal: np.ndarray) -> None:
+    def _final_infos(self, infos: dict, done: np.ndarray, batch: Any) -> None:
+        """The final observations and infos of the envs ``done``, whose episodes ended in the step of ``batch``."""
         n = self.num_envs
         mask = np.zeros(n, np.bool_)
         mask[done] = True
         final_obs = np.full(n, None, dtype=object)
         inputs = None if self._final_inputs is None else take_rows(self._final_inputs, done)
-        for i, obs in zip(done.tolist(), self._observe_rows(rows, task_ids, inputs)):
+        observed = self._observe_rows(np.array(batch.final_states)[done], np.array(batch.final_task_ids)[done], inputs)
+        for i, obs in zip(done.tolist(), observed):
             final_obs[i] = obs
-        final_task = np.zeros(n, np.int32)
-        final_task[done] = task_ids
-        final_goal = np.zeros(n, np.bool_)
-        final_goal[done] = goal
         infos["final_obs"], infos["_final_obs"] = final_obs, mask
-        infos["final_info"] = {"task_id": final_task, "_task_id": mask.copy(), "is_goal": final_goal,
-                               "_is_goal": mask.copy()}
+        infos["final_info"] = {}
+        record = {"task_id": batch.final_task_ids, "is_goal": batch.goal, "steps": batch.final_steps,
+                  "episode_return": batch.final_return}
+        if self._costs is not None:
+            record["episode_cost"] = batch.final_cost
+        for name, values in record.items():
+            values = np.asarray(values)
+            infos["final_info"][name] = np.where(mask, values, np.zeros((), values.dtype))
+            infos["final_info"]["_" + name] = mask.copy()
         infos["_final_info"] = mask.copy()

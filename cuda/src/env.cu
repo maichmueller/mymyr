@@ -6,6 +6,7 @@
 #include "mymyr/cuda/env_kernels.hpp"
 #include "mymyr/core/hash.hpp"
 #include "mymyr/rl/goal_masks.hpp"
+#include "mymyr/rl/outcome.hpp"
 #include "mymyr/rl/rng.hpp"
 #include "mymyr/rl/visited.hpp"
 
@@ -187,17 +188,12 @@ __device__ __forceinline__ u64 row_key(const u64* row, u32 words, const u32* num
 }
 
 /// Inserts `key` into row i's visited table; returns whether it was there. Every step of a saturated row (overflow)
-/// sets bit 0 of the row's status word, as on the host, so that the bit returns after a caller zeroes the status. The
-/// word is read first and written only while the bit is clear: the rows of an overflowed batch do not contend for it.
+/// sets bit 0 of the row's status word, as on the host, so that the bit returns after a caller zeroes the status.
 __device__ __forceinline__ bool visited_step(const VisitedRows& v, u64 i, u64 key)
 {
     const bool seen = rl::visited_insert(v.table + i * v.capacity, v.capacity, v.count[i], key);
     if (v.count[i] == static_cast<i32>(v.capacity))
-    {
-        i32* status = v.status + (v.status_per_row ? i : 0);
-        if (!(*status & 1))
-            atomicOr(status, 1);
-    }
+        v.status[i] |= 1;
     return seen;
 }
 
@@ -326,12 +322,25 @@ __device__ __forceinline__ u32 sample_row(const Sampling& p, u64 i)
 {
     const u64 key = p.seeds ? p.seeds[i] : p.seed_dev ? __ldg(p.seed_dev) : p.seed;
     const u64 env = p.env_ids ? u64{p.env_ids[i]} : p.first_env + i;
-    return static_cast<u32>(rl::rng::instance_draw(key, env, p.reset_counts[i], p.instances, p.thresholds, p.indices,
-                                                   p.m));
+    return static_cast<u32>(rl::rng::instance_draw(key, env, p.reset_counts[i], p.instances, p.thresholds));
+}
+
+/// The cost of the move of row i, which instance k's program gives at its label (rl::StepCosts).
+__device__ __forceinline__ f32 move_cost(const Finish& p, u64 i, u32 k)
+{
+    if (p.move_cost)
+        return p.move_cost[i];
+    const costs::Program& program = p.programs[p.domain_of ? p.domain_of[k] : 0u];
+    const u32 schema = static_cast<u32>(p.move_schema[i]);
+    if (schema >= program.num_schemas)
+        return 0.0f;  // a row whose pick failed (reported in `error`) has no label
+    return static_cast<f32>(costs::evaluate(program, p.local_of ? p.local_of[k] : k, schema,
+                                            reinterpret_cast<const u32*>(p.move_binding) + i * p.move_width));
 }
 
 /// Row i of k_finish; returns the instance that the row's visited table restarts with (an autoreset with visited
 /// tables), else k_keep.
+template<bool Costs>
 __device__ __forceinline__ u32 finish_row(rl::dev::TaskView t, const Finish& p, u64 i)
 {
     if (i == 0 && p.order_bad)
@@ -357,9 +366,30 @@ __device__ __forceinline__ u32 finish_row(rl::dev::TaskView t, const Finish& p, 
     const bool term = g || (dead && p.dead_end_terminal);
     const bool absorbed = st == k_goal || (st == k_stuck && dead && p.dead_end_terminal);
     const i32 t2 = p.steps ? p.steps[i] + (absorbed ? 0 : 1) : 0;
-    const bool trunc = !term && p.max_steps && t2 >= static_cast<i32>(p.max_steps);
+    const u32 limit = p.in.max_steps ? p.in.max_steps[k] : 0;
+    const bool trunc = !term && limit && t2 >= static_cast<i32>(limit);
+    const f32 reward =
+        absorbed ? 0.0f : p.step_reward + (g ? p.goal_reward : 0.0f) + (dead ? p.dead_end_reward : 0.0f);
+    const bool over = !p.autoreset && p.episode_over[i];  // an earlier step ended the episode
+    const rl::Outcome outcome = rl::outcome_of(over, term, g, trunc);
+    f32 total = p.episode_return ? p.episode_return[i] : 0.0f;
+    if (!over)
+        total += reward;
+    f32 cost = 0.0f, total_cost = 0.0f;
+    if constexpr (Costs)
+    {
+        if (st == k_ok)
+            cost = move_cost(p, i, k);
+        total_cost = p.episode_cost ? p.episode_cost[i] : 0.0f;
+        if (!over)
+            total_cost += cost;
+        if (p.cost)
+            p.cost[i] = cost;
+        if (p.final_cost)
+            p.final_cost[i] = total_cost;
+    }
     if (p.reward)
-        p.reward[i] = absorbed ? 0.0f : p.step_reward + (g ? p.goal_reward : 0.0f) + (dead ? p.dead_end_reward : 0.0f);
+        p.reward[i] = reward;
     if (p.terminated)
         p.terminated[i] = term ? 1 : 0;
     if (p.truncated)
@@ -368,6 +398,14 @@ __device__ __forceinline__ u32 finish_row(rl::dev::TaskView t, const Finish& p, 
         p.goal[i] = g ? 1 : 0;
     if (p.invalid)
         p.invalid[i] = st == k_invalid ? 1 : 0;
+    if (p.outcome)
+        p.outcome[i] = static_cast<u8>(outcome);
+    if (p.final_task_ids)
+        p.final_task_ids[i] = static_cast<i32>(k);
+    if (p.final_steps)
+        p.final_steps[i] = t2;
+    if (p.final_return)
+        p.final_return[i] = total;
     if (st != k_ok)
     {
         if (p.schema)
@@ -377,10 +415,8 @@ __device__ __forceinline__ u32 finish_row(rl::dev::TaskView t, const Finish& p, 
                 p.binding[i * p.label_width + j] = -1;
     }
     bool revisited = false;
-    // an episode over without autoreset (absorbed, or truncated before) keeps its table
-    const bool over =
-        !p.autoreset && (absorbed || (p.max_steps && p.steps && p.steps[i] >= static_cast<i32>(p.max_steps)));
-    if (p.visited.capacity && !over)
+    const bool idle = !p.autoreset && (over || absorbed);  // the episode is over: its table stays
+    if (p.visited.capacity && !idle)
         revisited = visited_step(p.visited, i, row_key(p.states + i * p.row_words, p.words, p.in.numeric_words, k));
     if (p.revisited)
         p.revisited[i] = revisited ? 1 : 0;
@@ -401,6 +437,12 @@ __device__ __forceinline__ u32 finish_row(rl::dev::TaskView t, const Finish& p, 
                                  stride_of(p.count_stride, p.num_schemas), p.views, p.goal_pos, p.goal_neg, false);
         if (p.steps)
             p.steps[i] = 0;
+        if (p.episode_return)
+            p.episode_return[i] = 0.0f;
+        if (Costs && p.episode_cost)
+            p.episode_cost[i] = 0.0f;
+        if (p.episode_over)
+            p.episode_over[i] = 0;
         if (p.count)
             p.count[i] = static_cast<i32>(n0);
         if (p.at_goal)
@@ -413,6 +455,12 @@ __device__ __forceinline__ u32 finish_row(rl::dev::TaskView t, const Finish& p, 
     }
     if (p.steps)
         p.steps[i] = t2;
+    if (p.episode_return)
+        p.episode_return[i] = total;
+    if (Costs && p.episode_cost)
+        p.episode_cost[i] = total_cost;
+    if (!p.autoreset)
+        p.episode_over[i] = over || outcome != rl::Outcome::Ongoing ? 1 : 0;
     if (p.count)
         p.count[i] = c2;
     if (p.at_goal)
@@ -422,7 +470,8 @@ __device__ __forceinline__ u32 finish_row(rl::dev::TaskView t, const Finish& p, 
 
 /// A block's rows per round (a thread each); with final_states, the round's rows are first copied there by the whole
 /// block, consecutive words to consecutive threads (coalesced, before any of them autoresets). Launched with k_block
-/// threads per block.
+/// threads per block. `Costs`: with the steps' costs (their programs' evaluation needs a stack).
+template<bool Costs>
 __global__ void k_finish(rl::dev::TaskView t, Finish p)
 {
     for (u64 b = u64{blockIdx.x} * blockDim.x; b < p.rows; b += u64{gridDim.x} * blockDim.x)
@@ -435,7 +484,7 @@ __global__ void k_finish(rl::dev::TaskView t, Finish p)
             __syncthreads();
         }
         const u64 i = b + threadIdx.x;
-        const u32 next = i < p.rows ? finish_row(t, p, i) : k_keep;
+        const u32 next = i < p.rows ? finish_row<Costs>(t, p, i) : k_keep;
         if (p.visited.capacity && p.autoreset)
             restart_tables(p.visited, b, p.rows, next, p.in.init_hash, p.restarts);
     }
@@ -494,6 +543,12 @@ __global__ void k_reset(Reset p)
         }
         if (p.steps)
             p.steps[i] = 0;
+        if (p.episode_return)
+            p.episode_return[i] = 0.0f;
+        if (p.episode_cost)
+            p.episode_cost[i] = 0.0f;
+        if (p.episode_over)
+            p.episode_over[i] = 0;
         if (p.count)
             p.count[i] = static_cast<i32>(n0);
         const bool valid = !p.goal_pos || !p.keep_goals ||
@@ -689,13 +744,21 @@ cudaError_t launch_finish(const rl::dev::TaskView& t, const Finish& p, cudaStrea
         (p.goal_pos && (!p.goal_neg || !p.in.goal_pos || !p.in.fluent_slots)) ||
         (p.cache_counts && !p.in.init_cache) ||
         (p.views && !p.in.init_view) || (p.at_goal && !p.in.init_goal) || !visited_ok(p.visited) ||
-        (p.visited.capacity && p.autoreset && !p.in.init_hash) || (p.derived_words && !p.derived))
+        (p.visited.capacity && p.autoreset && !p.in.init_hash) || (p.derived_words && !p.derived) ||
+        (!p.autoreset && !p.episode_over) || (p.final_return && !p.episode_return) || (p.final_steps && !p.steps))
+        return cudaErrorInvalidValue;
+    const bool costs = p.cost || p.final_cost || p.episode_cost;
+    if (costs && ((p.final_cost && !p.episode_cost) ||
+                  (!p.move_cost && (!p.programs || !p.move_schema || (p.move_width && !p.move_binding)))))
         return cudaErrorInvalidValue;
     const bool wide = p.restarts && p.visited.capacity && p.autoreset;
     Finish f = p;
     if (!wide)
         f.restarts = nullptr;
-    k_finish<<<grid_for(p.rows), k_block, 0, s>>>(t, f);
+    if (costs)
+        k_finish<true><<<grid_for(p.rows), k_block, 0, s>>>(t, f);
+    else
+        k_finish<false><<<grid_for(p.rows), k_block, 0, s>>>(t, f);
     if (wide)
     {
         // a fixed grid (the count is on the device): enough blocks to fill the memory bandwidth

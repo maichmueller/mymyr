@@ -85,13 +85,12 @@ def _own(x: Any, dtype: Any = None) -> Any:
 class JaxInputs:
     """The providers of an Env: :meth:`init` (a reset of every row), :meth:`clear` (a partial reset), :meth:`refresh`,
     the operands and results of the step's FFI call (:meth:`operands`, :meth:`results`, :meth:`unpack`) and
-    :meth:`arrays`. ``finals``: the step returns the final observations' views (autoreset and final states)."""
+    :meth:`arrays`."""
 
-    def __init__(self, attachments: tuple[Attachment, ...], words: int, label_width: int, finals: bool) -> None:
+    def __init__(self, attachments: tuple[Attachment, ...], words: int, label_width: int) -> None:
         self.attachments = attachments
         self.words = words
         self.label_width = label_width
-        self.finals = bool(finals)
         self.recorders = [a for a in attachments if isinstance(a.provider, TransitionRecorder)]
         if len(self.recorders) > _MAX_RINGS:
             raise ValueError(f"mymyr: a JAX environment records at most {_MAX_RINGS} sequence inputs")
@@ -173,16 +172,17 @@ class JaxInputs:
             out += [jnp.zeros((0,), d) if x is None else x for x, d in zip(group, dtypes, strict=True)]
         return out
 
-    def results(self, n: tuple) -> list:
+    def results(self, n: tuple, finals: bool) -> list:
         """The shapes of the step's further results after the aliased operands: the final observations' previous
-        words, then per ring their count and head (empty unless ``finals``)."""
+        words, then per ring their count and head (empty unless ``finals``: a step with autoreset that returns its
+        final states)."""
         i32 = lambda shape: jax.ShapeDtypeStruct(shape, jnp.int32)  # noqa: E731
-        out = [jax.ShapeDtypeStruct((*n, 2 * self.words) if self.finals and self.previous else (0,), jnp.uint32)]
+        out = [jax.ShapeDtypeStruct((*n, 2 * self.words) if finals and self.previous else (0,), jnp.uint32)]
         for _ in self.recorders:
-            out += [i32(n if self.finals else (0,)), i32(n if self.finals else (0,))]
+            out += [i32(n if finals else (0,)), i32(n if finals else (0,))]
         return out
 
-    def unpack(self, p: InputState, results: list) -> tuple[InputState, Optional[FinalViews]]:
+    def unpack(self, p: InputState, results: list, finals: bool) -> tuple[InputState, Optional[FinalViews]]:
         """The InputState after the step (from its aliased results) and the final observations' views (None unless
         ``finals``)."""
         it = iter(results)
@@ -196,7 +196,7 @@ class JaxInputs:
         state = InputState(task, stage, stage_steps, previous, rings)
         final_previous = next(it)
         final_rings = tuple((next(it), next(it)) for _ in p.rings)
-        if not self.finals:
+        if not finals:
             return state, None
         return state, FinalViews(final_previous if self.previous else None, final_rings)
 

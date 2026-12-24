@@ -276,7 +276,7 @@ AStarIwResult astar_iw(const Task& task, const AStarIwOptions& o)
     if (!costs.unit())
     {
         for (u32 s = 0; s < task.data().schemas.size(); ++s)
-            if (costs.constant(s) && costs.cost(s, nullptr) != 1)
+            if (const f64 c = costs.constant(s) ? costs.step_cost(s, nullptr) : 1; c != 1 && !std::isnan(c))
                 throw std::invalid_argument("mymyr: AStarIW requires every action to have unit cost");
     }
     AStarIwResult r;

@@ -10,8 +10,10 @@ from torch import Tensor
 
 from mymyr._waits import as_tensor, host_wait, to_device, wait_scope
 from mymyr.encoding._device import DeviceFlatBatch
+from mymyr.rl._inputs import ExternalInput
 
 from ._inputs import map_arrays
+from ._ops import check_step_outputs
 
 if TYPE_CHECKING:
     from ._batched import BatchedEnv, Observation
@@ -52,6 +54,12 @@ class Rollout(NamedTuple):
     schema: Tensor  # int32 [K, N]
     binding: Tensor  # int32 [K, N, label_width]
     final_states: Tensor  # int64 [K, N, row_words] with final=True, else [K, 0, row_words]
+    outcome: Tensor  # uint8 [K, N]: how each step ended its episode (rl.Outcome), 0: not
+    final_task_ids: Tensor  # int32 [K, N]: the instance each step was taken in
+    final_steps: Tensor  # int32 [K, N]: the episode's steps up to each step, before its autoreset
+    final_return: Tensor  # float32 [K, N]: the sum of the episode's rewards up to each step, before its autoreset
+    cost: Optional[Tensor]  # float32 [K, N]: the cost of each step's action (costs=True, else None)
+    final_cost: Optional[Tensor]  # float32 [K, N]: the sum of the episode's costs up to each step (likewise)
     count: Tensor  # int32 [K, N]: successors after each step
     states: Tensor
     task_ids: Tensor
@@ -254,7 +262,7 @@ def _run(env: "BatchedEnv", steps: int, policy: _Policy, next_task_ids: Optional
     """``steps`` times the policy and the step, on torch's current stream. The steps write into slices of the stacked
     outputs, and a state is encoded only for the policy, the bootstrap or the recording: once. Returns the rollout and
     the environments' tensors that the steps wrote in place."""
-    from ._batched import Observation, StepResult
+    from ._batched import _STACKED, _WRITTEN, Observation, StepResult
 
     K, n, dev = steps, env.num_envs, env.device
     acting, labels = policy.policy is not None, env.actions == "label"
@@ -267,6 +275,8 @@ def _run(env: "BatchedEnv", steps: int, policy: _Policy, next_task_ids: Optional
     out = StepResult(
         stacked(torch.float32, n), *(stacked(torch.bool, n) for _ in range(4)), stacked(torch.int32, n),
         stacked(torch.int32, n, env.label_width), stacked(words, n if final else 0, env.row_words),
+        stacked(torch.uint8, n), stacked(torch.int32, n), stacked(torch.int32, n), stacked(torch.float32, n),
+        *(stacked(torch.float32, n) if env.costs else None for _ in range(2)),
         stacked(torch.int32, n), stacked(words, n, env.row_words), stacked(torch.int32, n),
         stacked(words, n, goal_words), stacked(words, n, goal_words), stacked(torch.bool, n),
         revisited=torch.zeros((K, n), dtype=torch.bool, device=dev),
@@ -301,7 +311,10 @@ def _run(env: "BatchedEnv", steps: int, policy: _Policy, next_task_ids: Optional
                 extras[name][k].copy_(value)
             del extra
         obs = None  # an encoding that is not recorded is freed before the next one is made
-        step = StepResult(*(x[k] for x in out[:14]), revisited=out.revisited[k])
+        step = StepResult(*(None if x is None else x[k] for x in out[:_STACKED]), revisited=out.revisited[k])
+        if k == 0:  # the slices of the later steps are like these
+            check_step_outputs(env.handle, env.states, final, env.costs,
+                               tuple(x for x in step[:_WRITTEN] if x is not None))
         ids = next_task_ids if next_task_ids is None or next_task_ids.dim() == 1 else next_task_ids[k]
         needed = record_obs or (acting if k + 1 < K else bootstrap is not None)
         encoding, final_encoding, action_rows, action_visited, env_written = env._step_into(
@@ -319,7 +332,7 @@ def _run(env: "BatchedEnv", steps: int, policy: _Policy, next_task_ids: Optional
         del encoding, final_encoding, action_rows, action_visited
     recorded = observer is not None and record_obs
     return Rollout(
-        actions, *out[:14], tuple(encodings) if recorded else None, tuple(finals) if recorded and final else None,
+        actions, *out[:_STACKED], tuple(encodings) if recorded else None, tuple(finals) if recorded and final else None,
         out.revisited, schemas, bindings, tuple(rows) if recorded and observer.actions else None,
         tuple(visited) if recorded and visited[0] is not None else None, initial,
         None if inputs is None else inputs.arrays, None if final_inputs is None else final_inputs.arrays,
@@ -370,10 +383,13 @@ def _warm_up(env: "BatchedEnv", policy: _Policy, bootstrap: Optional[Callable]) 
     observation encoders, and two calls of the policy and the bootstrap with the current observation (lazy
     initializations such as cuBLAS handles). Leaves every tensor of the environments (the input providers' and an
     external input's included) and torch's random number generators as they are, whatever these calls did to them."""
-    held: dict[int, Tensor] = {id(t): t for t in env._tensors()}
+    saved = env.snapshot()
+    held: dict[int, Tensor] = {}  # what a snapshot leaves out: the instance weights and the arrays of external inputs
+    if env._thresholds is not None:
+        held[id(env._thresholds)] = env._thresholds
     if env._inputs is not None:
-        _collect_tensors(env._inputs.tensors(), held)
-        _collect_tensors(env._inputs.arrays(False), held)
+        external = [a.provider.value for a in env.input_attachments if isinstance(a.provider, ExternalInput)]
+        _collect_tensors(external, held)
     # an external input's array may repeat rows (Tensor.expand), which only their own elements can be copied into
     kept = [(t, t.clone()) for t in map(_distinct, held.values())]
     try:
@@ -389,6 +405,7 @@ def _warm_up(env: "BatchedEnv", policy: _Policy, bootstrap: Optional[Callable]) 
                 if bootstrap is not None:
                     _bootstrapped(env, bootstrap, obs, policy.what)
     finally:
+        env.restore(saved)
         for tensor, values in kept:
             tensor.copy_(values)
 

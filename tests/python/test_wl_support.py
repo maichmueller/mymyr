@@ -337,9 +337,9 @@ def test_suites(suite, place):  # noqa: F811
         import jax
 
         _, observation = env.reset(jax.random.key(3), 6)
-        states = np.asarray(observation.state)
+        states = np.asarray(observation.states)
         states = states.astype(np.uint32).view(np.uint64) if states.dtype == np.uint32 else states.view(np.uint64)
-        ids, batch = np.asarray(observation.task_id), observation.encoding
+        ids, batch = np.asarray(observation.task_ids), observation.encoding
         parts = dict(enumerate(batch.batches))
     else:
         batch = encoder.encode(place.put(states), place.put(ids))

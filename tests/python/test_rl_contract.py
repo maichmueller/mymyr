@@ -44,20 +44,20 @@ def test_expand_single_empty_state_matches_sequence():
 
 @needs_frontend
 @pytest.mark.parametrize("autoreset", [False, True])
-@pytest.mark.parametrize("final_state", [False, True])
-def test_replay_reached_state_or_clear_error(autoreset, final_state):
+@pytest.mark.parametrize("final", [False, True])
+def test_replay_reached_state_or_clear_error(autoreset, final):
     rj = jax_rl()
     import jax
     import jax.numpy as jnp
 
     task = toggle_task()
-    env = rj.Env(task, device="cpu", max_steps=1, autoreset=autoreset, final_state=final_state)
+    env = rj.Env(task, device="cpu", max_steps=1, autoreset=autoreset)
     state, obs = env.reset(None, 1)
     action = jnp.zeros(1, jnp.int32)
-    out = env.step(0, state, action)
+    out = env.step(0, state, action, final=final)
     assert np.asarray(out[4]).all()
     build = jax.jit(lambda observation, step: rj.transition_item(observation, action, step))
-    if autoreset and not final_state:
+    if autoreset and not final:
         with pytest.raises(ValueError, match="reached state"):
             build(obs, out)
     else:
@@ -346,5 +346,7 @@ def test_the_parallel_environments_take_the_same_options():
     samplers = [rt.BatchedEnv(table, 2).sampler, rl.CpuEnvPool(table, 2).sampler]
     if rj is not None:
         samplers.append(rj.Env(table, device="cpu").sampler)
-    assert all(isinstance(s, rl.InstanceSampler) and s.weights is None for s in samplers), samplers
+    uniform = rl.InstanceSampler(2).thresholds.tolist()
+    assert all(isinstance(s, rl.InstanceSampler) for s in samplers), samplers
+    assert all(np.asarray(s.thresholds).view(np.uint32).tolist() == uniform for s in samplers)
     assert rt.BatchedEnv(table, 2, task_ids=[0, 1]).sampler is None

@@ -9,7 +9,9 @@ spec equals its encoding with explicit arrays of the environment loop's model.
         .venv-rl/bin/python -m pytest tests/python/test_rl_inputs_compiled.py
 """
 
+import importlib.util
 import os
+import warnings
 
 import numpy as np
 import pytest
@@ -200,6 +202,63 @@ def test_torch_observations_equal_the_cpu_executor(table, dev, compiled):
     finally:
         if compiled:
             torch._dynamo.reset()
+
+
+def inductor_or_skip(torch, dev):
+    """Skips where torch's inductor cannot build its code for ``dev``."""
+    import shutil
+
+    if dev == "cuda":
+        pytest.importorskip("triton")
+    elif importlib.util.find_spec("setuptools") is None or shutil.which(os.environ.get("CXX", "g++")) is None:
+        pytest.skip("inductor's CPU code needs a C++ compiler and setuptools")
+
+
+@pytest.mark.needs_gil
+@pytest.mark.torch_compile
+@pytest.mark.parametrize("backend", ["aot_eager", "aot_eager_decomp_partition", "inductor"])
+@pytest.mark.parametrize("dev", ["cpu", "cuda"])
+def test_compiled_reads_of_provider_buffers_keep_their_place_between_steps(table, dev, backend):
+    """A compiled function that copies the providers' buffers before and after steps gets the values of the eager
+    calls at each place, and leaves the same buffers: the step names what it writes."""
+    torch, rt = torch_or_skip(dev)
+    if backend == "inductor":
+        inductor_or_skip(torch, dev)
+    n = 8
+    _, providers = definition(capacity=3)
+    envs = [rt.BatchedEnv(table, n, device=torch_device(torch, dev), seed=4, max_steps=6, obs_inputs=providers)
+            for _ in range(2)]
+    one = torch.ones(1, dtype=torch.int64, device=torch_device(torch, dev))
+
+    def reads(env):
+        def run(x):
+            out = []
+            for _ in range(3):
+                out += [t.clone() for t in env._inputs.tensors()] + [env.states.clone()]
+                env.step(copy=False)
+            # computed from the copies: a graph of outputs that are only copies has nothing to order
+            return [t + x if t.dtype != torch.bool else t for t in out + env._inputs.tensors()]
+
+        return run
+
+    torch._dynamo.reset()
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # the compiler's own
+            for env in envs:
+                env.step()
+            compiled = torch.compile(reads(envs[1]), fullgraph=True, backend=backend)
+            for call in range(3):
+                want, got = reads(envs[0])(one), compiled(one)
+                assert len(want) == len(got)
+                assert [i for i, (a, b) in enumerate(zip(want, got)) if not torch.equal(a, b)] == [], call
+                changed = len(envs[0]._inputs.tensors()) + 1
+                assert any(not torch.equal(a, b) for a, b in zip(want, want[changed:]))
+                for a, b in zip(envs[0]._tensors() + envs[0]._inputs.tensors(),
+                                envs[1]._tensors() + envs[1]._inputs.tensors(), strict=True):
+                    assert torch.equal(a, b), call
+    finally:
+        torch._dynamo.reset()
 
 
 def captured_twins(torch, rt, table, encoder, providers, n, seed, **options):
@@ -409,7 +468,7 @@ def test_jitted_jax_observations_equal_the_cpu_executor(table, dev):
     env = rj.Env(table, device=dev, sampler=None, max_steps=6, observation=encoder, obs_inputs=providers,
                  obs_capacities=CAPS)
     state, obs = env.reset(jax.random.key(1), jnp.arange(n, dtype=jnp.int32) % len(table))
-    assert_padded(obs.encoding, executor(encoder, obs.state, obs.task_id, obs.inputs, env.words, n), "reset")
+    assert_padded(obs.encoding, executor(encoder, obs.states, obs.task_ids, obs.inputs, env.words, n), "reset")
     step = jax.jit(env.step)
     reset = jax.jit(env.reset_where)
     rng = np.random.default_rng(1)
@@ -419,15 +478,15 @@ def test_jitted_jax_observations_equal_the_cpu_executor(table, dev):
         if t and t % 5 == 0:  # partial resets into other instances, and a row of another instance written
             ids = jnp.asarray(rng.integers(0, len(table), n).astype(np.int32))
             state, obs = reset(state, jnp.asarray(rng.random(n) < 0.4), ids)
-            assert_padded(obs.encoding, executor(encoder, obs.state, obs.task_id, obs.inputs, env.words, n),
+            assert_padded(obs.encoding, executor(encoder, obs.states, obs.task_ids, obs.inputs, env.words, n),
                           ("reset", t))
             row, other = int(rng.integers(0, n)), int(rng.integers(0, len(table)))
             state = env.refresh(state._replace(states=state.states.at[row].set(jnp.asarray(initial[other])),
-                                               task_id=state.task_id.at[row].set(other)))
+                                               task_ids=state.task_ids.at[row].set(other)))
         before = state
         state, obs, _, _, _, info = step(jax.random.key(t), state)
-        assert_padded(obs.encoding, executor(encoder, obs.state, obs.task_id, obs.inputs, env.words, n), ("obs", t))
-        assert_padded(info["final_obs"], executor(encoder, info["final_state"], before.task_id,
+        assert_padded(obs.encoding, executor(encoder, obs.states, obs.task_ids, obs.inputs, env.words, n), ("obs", t))
+        assert_padded(info["final_obs"], executor(encoder, info["final_states"], before.task_ids,
                                                   info["final_inputs"], env.words, n), ("final", t))
         items += int(obs.encoding.sizes["collections"]["step"])
     assert items
@@ -449,13 +508,13 @@ def test_scanned_and_vmapped_jax_observations(table, dev):
 
     def body(s, key):
         s2, obs, _, _, _, info = env.step(key, s)
-        return s2, (obs, info["final_obs"], info["final_state"], info["final_inputs"], s.task_id)
+        return s2, (obs, info["final_obs"], info["final_states"], info["final_inputs"], s.task_ids)
 
     _, (obs, final, final_states, final_inputs, before) = jax.jit(
         lambda s: jax.lax.scan(body, s, jax.random.split(jax.random.key(3), K)))(state)
     for k in range(K):
         o = step_at(obs, k)
-        assert_padded(o.encoding, executor(encoder, o.state, o.task_id, o.inputs, env.words, n), ("scan", k))
+        assert_padded(o.encoding, executor(encoder, o.states, o.task_ids, o.inputs, env.words, n), ("scan", k))
         assert_padded(step_at(final, k), executor(encoder, final_states[k], before[k], step_at(final_inputs, k),
                                                   env.words, n), ("scan final", k))
     starts = [env.reset(jax.random.key(10 + b), jnp.asarray((np.arange(n) + b) % len(table), jnp.int32))[0]
@@ -466,7 +525,7 @@ def test_scanned_and_vmapped_jax_observations(table, dev):
         batched, obs = vstep(batched)
         for b in range(B):
             o = step_at(obs, b)
-            assert_padded(o.encoding, executor(encoder, o.state, o.task_id, o.inputs, env.words, n), ("vmap", k, b))
+            assert_padded(o.encoding, executor(encoder, o.states, o.task_ids, o.inputs, env.words, n), ("vmap", k, b))
 
 
 @pytest.mark.parametrize("capacities", [False, True], ids=["exact", "capacities"])
@@ -479,11 +538,11 @@ def test_jax_suite_observations_encode_each_domains_inputs(suite, dev, capacitie
     env = rj.Env(suite, device=dev, max_steps=4, observation=encoders, obs_inputs=providers,
                  obs_capacities=[CAPS, CAPS] if capacities else None)
     state, obs = env.reset(jax.random.key(5), ids)
-    assert_suite(suite, encoders, obs.encoding, obs.state, obs.task_id, obs.inputs, env.words)
+    assert_suite(suite, encoders, obs.encoding, obs.states, obs.task_ids, obs.inputs, env.words)
     step = jax.jit(env.step) if capacities else env.step
     for t in range(6):
         state, obs, *_ = step(jax.random.key(t), state)
-        assert_suite(suite, encoders, obs.encoding, obs.state, obs.task_id, obs.inputs, env.words)
+        assert_suite(suite, encoders, obs.encoding, obs.states, obs.task_ids, obs.inputs, env.words)
 
 
 @pytest.mark.parametrize("capacities", [False, True], ids=["exact", "capacities"])
@@ -496,11 +555,11 @@ def test_jax_suite_observations_of_definitions_with_inputs_of_their_own(suite, d
     env = rj.Env(suite, device=dev, max_steps=4, observation=encoders, obs_inputs=providers,
                  obs_capacities=SPLIT_CAPS if capacities else None)
     state, obs = env.reset(jax.random.key(15), ids)
-    assert_suite(suite, encoders, obs.encoding, obs.state, obs.task_id, obs.inputs, env.words)
+    assert_suite(suite, encoders, obs.encoding, obs.states, obs.task_ids, obs.inputs, env.words)
     step = jax.jit(env.step) if capacities else env.step
     for t in range(5):
         state, obs, *_ = step(jax.random.key(t), state)
-        assert_suite(suite, encoders, obs.encoding, obs.state, obs.task_id, obs.inputs, env.words)
+        assert_suite(suite, encoders, obs.encoding, obs.states, obs.task_ids, obs.inputs, env.words)
 
 
 @pytest.mark.parametrize("dev", jax_devices())
@@ -640,7 +699,7 @@ def test_the_worked_example_in_a_jitted_jax_scan(blocks_table, dev):
                            inputs={spec.input["candidates"]: tuple(jnp.asarray(a) for a in first)})
     oracle = Oracle(n, KEEP, True)
     oracle.reset(range(n), words64(state.states, env.words))
-    assert_padded(obs.encoding, executor(encoder, obs.state, obs.task_id,
+    assert_padded(obs.encoding, executor(encoder, obs.states, obs.task_ids,
                                          explicit(oracle.snapshot(range(n)), first, env.words), env.words, n), "reset")
     values = [candidates_of(rng, n) for _ in range(K)]
     xs = (jax.random.split(jax.random.key(7), K), tuple(jnp.asarray(np.stack(a)) for a in zip(*values)))
@@ -648,19 +707,19 @@ def test_the_worked_example_in_a_jitted_jax_scan(blocks_table, dev):
     def body(s, x):
         key, given = x
         s2, o, _, terminated, truncated, info = env.step(key, s, inputs={spec.input["candidates"]: given})
-        return s2, (o, info["final_obs"], info["final_state"], info["schema"], terminated | truncated, s.task_id)
+        return s2, (o, info["final_obs"], info["final_states"], info["schema"], terminated | truncated, s.task_ids)
 
     _, (obs, final, final_states, schema, done, before) = jax.jit(lambda s, x: jax.lax.scan(body, s, x))(state, xs)
     pre = words64(state.states, env.words)
     items = 0
     for k in range(K):
         o = step_at(obs, k)
-        post = words64(o.state, env.words)
+        post = words64(o.states, env.words)
         snapshot = oracle.step(list(range(n)), pre, np.zeros(n), np.asarray(schema[k]), np.zeros((n, 1), np.int32),
                                np.asarray(done[k]), post)
         assert_padded(step_at(final, k), executor(encoder, final_states[k], before[k],
                                                   explicit(snapshot, values[k], env.words), env.words, n), k)
-        assert_padded(o.encoding, executor(encoder, o.state, o.task_id,
+        assert_padded(o.encoding, executor(encoder, o.states, o.task_ids,
                                            explicit(oracle.snapshot(range(n)), values[k], env.words), env.words, n), k)
         items += int(o.encoding.sizes["collections"]["step"])
         pre = post

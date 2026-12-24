@@ -381,7 +381,7 @@ __device__ u32 action_cost(const Relax& r, u64 c, u32* error)
         atomicOr(error, k_err_negative);
         return 0;
     }
-    if (!(v < 2147483648.0))  // undefined (NaN), or beyond the u32 g values
+    if (!(v < 2147483648.0))  // beyond the u32 g values
     {
         atomicOr(error, k_err_cost);
         return 0;

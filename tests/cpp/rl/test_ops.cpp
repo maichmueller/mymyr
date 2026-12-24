@@ -49,7 +49,7 @@ Window rollout(const TaskPtr& task, u64 N, u64 T, u64 seed)
 {
     rl::EnvConfig cfg;
     cfg.seed = seed;
-    cfg.max_steps = 6;
+    cfg.max_steps = {6};
     rl::HostEnv env(rl::TaskTable::single(task), cfg);
     Window w;
     w.W = env.words();
@@ -452,7 +452,7 @@ TEST(RlOps, LiftedHindsightMatchesGroundedGoalsAndPool)
     c.max_generated = 1;
     rl::her_relabel_lifted(templates.view(), out.batch, c);
     EXPECT_EQ(out.count, (std::vector<i32>{1, 0, 0}));
-    c.max_steps = 0;
+    c.max_steps = {0};
     rl::her_relabel_lifted(templates.view(), out.batch, c);
     EXPECT_EQ(out.status[0], 8);
     EXPECT_EQ(out.count, (std::vector<i32>{0, 0, 0}));

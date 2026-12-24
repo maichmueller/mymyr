@@ -12,26 +12,38 @@ through ``refresh_sync`` and ``step_sync`` (the same ops, tagged ``cudagraph_uns
 its CUDA graphs), and so do ``expand`` and ``expand_flat``.
 
 The environment state over a table: ``states`` [N, row_words] int64, ``task_ids`` [N] int32 (the rows' instances;
-None over a table of one), ``steps``, ``draws``, the fast path's cache (``counts``, ``views``), optional per-env goal
-masks ``goal_pos`` / ``goal_neg`` [N, words] int64 (the step's goal test is then the mask test) and ``at_goal`` [N]
-bool, whether each row's state is a goal (reset, refresh and step keep it; a step absorbs those rows without testing
-the states again; required on a device), and, with an instance sampler, ``reset_counts`` [N] int32 (the sampler's
-per-env counters, as uint32 bits).
+None over a table of one), ``steps`` [N] int32, the episodes' records ``episode_return`` [N] float32 (the sum of the
+rewards), ``episode_cost`` [N] float32 (the sum of the step costs; None in environments without costs) and
+``episode_over`` [N] bool (the episode ended and the row was not reset; steps with autoreset do not read it), ``draws``,
+the fast path's cache (``counts``, ``views``), optional per-env goal masks ``goal_pos`` / ``goal_neg`` [N, words] int64
+(the step's goal test is then the mask test) and ``at_goal`` [N] bool, whether each row's state is a goal (reset,
+refresh and step keep it; a step absorbs those rows without testing the states again; required on a device), and, with
+an instance sampler, ``reset_counts`` [N] int32 (the sampler's per-env counters, as uint32 bits) and
+``instance_thresholds`` [I] int32 (its distribution of the instances, ``InstanceSampler.thresholds``, as uint32 bits).
 
-- ``mymyr::reset(env, states, task_ids, steps, counts, views, goal_pos, goal_neg, count, at_goal, mask,
-  keep_goals, visited=None, visited_count=None, visited_status=None, reset_counts=None, sample=False, first_env=0)``:
-  resets rows (all, or those with mask[i]) in place into their instances (task_ids, set by the caller first, or with
-  ``sample`` drawn by the op from the environment's sampler); every reset row's counter advances.
+- ``mymyr::reset(env, states, task_ids, steps, episode_return, episode_cost, episode_over, counts, views, goal_pos,
+  goal_neg, count, at_goal, mask, keep_goals, visited=None, visited_count=None, visited_status=None,
+  reset_counts=None, sample=False, first_env=0, instance_thresholds=None)``: resets rows (all, or those with mask[i]) in place into their instances
+  (task_ids, set by the caller first, or with ``sample`` drawn by the op from ``instance_thresholds``, None: the
+  environment's sampler); every reset row's counter advances.
 - ``mymyr::refresh(env, states, task_ids, counts, views, goal_pos, goal_neg, count, at_goal)``: recomputes the cache,
   counts and at_goal flags of states (task ids, goal masks) the caller wrote.
-- ``mymyr::step(env, states, task_ids, steps, draws, counts, views, count, at_goal, goal_pos, goal_neg, action,
-  next_task_ids, first_env, final, action_schema=None, action_binding=None, visited=None, visited_count=None,
-  visited_status=None, revisited=None, reset_counts=None)``: one step of every environment in place (autoresetting
-  rows restart in next_task_ids[i] where given, else, with ``reset_counts``, in their next sampled instances; every
-  autoreset advances its row's counter); returns (reward, terminated, truncated, goal, invalid, schema, binding,
-  final_states).
+- ``mymyr::step(env, states, task_ids, steps, episode_return, episode_cost, episode_over, draws, counts, views, count,
+  at_goal, goal_pos, goal_neg, action, next_task_ids, first_env, final, inputs, action_schema=None, action_binding=None,
+  visited=None, visited_count=None, visited_status=None, revisited=None, reset_counts=None, instance_thresholds=None)``:
+  one step of every environment in place (autoresetting rows restart in next_task_ids[i] where given, else, with
+  ``reset_counts``, in their next sampled instances; every autoreset advances its row's counter); returns (reward,
+  terminated, truncated, goal, invalid, schema, binding, final_states, outcome, final_task_ids, final_steps,
+  final_return, cost, final_cost), the last two of shape [0] without ``episode_cost``. ``inputs``: the buffers of the
+  environment's input providers (``TorchInputs.tensors()``; empty without), which the step updates in place too.
 - ``mymyr::refresh_sync`` / ``mymyr::step_sync``: ``refresh`` / ``step`` of environments whose calls synchronize (the
   device's general path), tagged ``cudagraph_unsafe``.
+- ``mymyr::set_instance_weights(env, weights, thresholds)``: the distribution of the weights [I] float32 or float64
+  into ``thresholds`` in place. Weights that are negative, not finite or all zero raise on the CPU; on a device they
+  leave the table as it is and set an error that ``Env.check_errors`` reports.
+- ``mymyr::restore(env, dst, src, index, mask)``: the environments' tensors ``dst`` continue from the rows of the saved
+  tensors ``src`` in place: row i from row ``index[i]`` (int64 [N]; None: row i) where ``mask[i]`` (None: everywhere).
+  ``dst[0]`` is task_ids and ``dst[1]`` counts; the rest are the other tensors of the state in any order.
 - ``mymyr::random_actions(env, draws, count, first_env, max_actions)``: the random policy's next choices [N] int64
   (the counter-based RNG at the draw counters; no step).
 - ``mymyr::expand(table, states, task_ids, k, witness_pruning, canonical_order)``: the padded expansion [N, k] with the same fields as expand_flat.
@@ -80,9 +92,10 @@ are empty tensors; a capacity keeps counts and status on the device.
 
 import functools
 import itertools
+import math
 import threading
 import weakref
-from typing import Any, Optional
+from typing import Any, List, Optional
 
 import torch
 from torch import Tensor
@@ -109,6 +122,8 @@ __all__ = [
     "refresh_sync",
     "register",
     "reset",
+    "restore",
+    "set_instance_weights",
     "step",
     "step_sync",
     "unregister",
@@ -130,6 +145,21 @@ for _backend in ("CPU", "MTIA", "MAIA", "XPU", "IPU", "HPU", "XLA", "MPS", "CUDA
     _eager_excluded_keys |= _keyset(torch._C._parse_dispatch_key(f"Autocast{_backend}")).raw_repr()
 
 
+_not_eager_tensor_keys = ~_eager_tensor_keys
+_inplace_key = _keyset(_key.ADInplaceOrView).raw_repr()  # of every plain tensor but those of inference mode
+_dispatch_keys = torch._C._dispatch_keys
+
+
+def _tensors_at(values: tuple, positions: tuple[tuple[int, ...], tuple[int, ...]]) -> list[Any]:
+    """The arguments of an op at ``positions``, (those of tensors, those of lists of tensors), without None."""
+    tensors, lists = positions
+    out = [value for index in tensors if (value := values[index]) is not None]
+    for index in lists:
+        if (value := values[index]) is not None:
+            out += [x for x in (value if type(value) is list else (value,)) if x is not None]
+    return out
+
+
 class _EagerOp(torch.library.CustomOpDef):
     """A custom op with direct execution for plain CPU/CUDA tensors in ordinary dispatch state."""
 
@@ -146,23 +176,25 @@ class _EagerOp(torch.library.CustomOpDef):
             or torch.jit.is_tracing()
         ):
             return super().__call__(*args, **kwargs)
-        for index, name, default in self._eager_tensors:
-            value = args[index] if index < len(args) else kwargs.get(name, default)
-            for tensor in value if type(value) is list else (value,):
-                if tensor is not None and (
-                    type(tensor) is not Tensor
-                    or torch._C._dispatch_keys(tensor).raw_repr() & ~_eager_tensor_keys
-                    or tensor.requires_grad
-                    or (tensor.is_inference() and not torch.is_inference_mode_enabled())
-                ):
-                    return super().__call__(*args, **kwargs)
-        if self._eager_mutations:
+        values = args
+        if len(args) < len(self._eager_arguments):
+            values += tuple([kwargs.get(name, default) for name, default in self._eager_arguments[len(args):]])
+        inference = torch.is_inference_mode_enabled()
+        for tensor in _tensors_at(values, self._eager_tensors):
+            if type(tensor) is not Tensor or tensor.requires_grad:
+                return super().__call__(*args, **kwargs)
+            keys = _dispatch_keys(tensor).raw_repr()
+            if keys & _not_eager_tensor_keys or not (inference or keys & _inplace_key):
+                return super().__call__(*args, **kwargs)
+        if mutated := self._mutated(values):
             # Invalidate saved tensors before the implementation can write and then raise.
-            torch.autograd.graph.increment_version([
-                tensor for index, name, default in self._eager_mutations
-                if (tensor := args[index] if index < len(args) else kwargs.get(name, default)) is not None
-            ])
+            torch.autograd.graph.increment_version(mutated)
         return self._init_fn(*args, **kwargs)
+
+    def _mutated(self, values: tuple) -> list[Tensor]:
+        """The tensors that a call writes in place, those of a list argument included. ``values``: all its arguments in
+        the order of the schema."""
+        return _tensors_at(values, self._eager_mutations)
 
     def register_kernel(self, device_types: Any, fn: Any = None, /) -> Any:
         self._eager_disabled = True
@@ -191,10 +223,13 @@ def _op(name: str, **kwargs: Any) -> Any:
     def wrap(fn: Any) -> Any:
         op = torch.library.custom_op(name, **kwargs)(fn)
         arguments = op._opoverload._schema.arguments
-        op._eager_tensors = tuple((i, arg.name, arg.default_value) for i, arg in enumerate(arguments)
-                                  if "Tensor" in str(arg.type))
-        op._eager_mutations = tuple((i, arg.name, arg.default_value) for i, arg in enumerate(arguments)
-                                    if arg.alias_info is not None and arg.alias_info.is_write)
+        op._eager_arguments = tuple((arg.name, arg.default_value) for arg in arguments)
+        tensors = [i for i, arg in enumerate(arguments) if "Tensor" in str(arg.type)]
+        written = [i for i in tensors if (alias := arguments[i].alias_info) is not None and alias.is_write]
+        op._eager_tensors, op._eager_mutations = (  # of the tensors and of the lists of tensors
+            tuple(tuple(i for i in found if ("List" in str(arguments[i].type)) is many) for many in (False, True))
+            for found in (tensors, written)
+        )
         op._eager_disabled = False
         # Keep the registered object and its registration methods, including CustomOpDef's opcheck support.
         op.__class__ = _EagerOp
@@ -227,6 +262,7 @@ def unregister(handle: int) -> None:
     with _lock:
         obj = _objects.pop(handle, None)
         _info.pop(handle, None)
+        _input_forms.pop(handle, None)
         if obj is not None and _by_id.get(id(obj)) == handle:
             del _by_id[id(obj)]
 
@@ -252,8 +288,10 @@ def lookup(handle: int) -> Any:
 
 
 def _stream(t: Tensor | torch.device) -> Optional[int]:
-    device = t if isinstance(t, torch.device) else t.device
-    return torch.cuda.current_stream(device).cuda_stream if device.type == "cuda" else None
+    """The current stream of a tensor's or a CUDA device, None on the CPU."""
+    if isinstance(t, torch.device):
+        return torch.cuda.current_stream(t).cuda_stream if t.type == "cuda" else None
+    return torch._C._cuda_getCurrentRawStream(t.get_device()) if t.is_cuda else None  # without a Stream object
 
 
 # ------------------------------------------------------------------------------------------------ environments
@@ -261,7 +299,7 @@ def _stream(t: Tensor | torch.device) -> Optional[int]:
 # (Env._step_ptrs, ...), which runs on torch's current stream: a DLPack import costs about 10 us per torch tensor, a
 # check about 1 us. The *_impl functions also support calls into preallocated environment buffers.
 
-_info: dict[int, tuple] = {}  # handle -> (env, (device, row_words, words, S, V, L))
+_info: dict[int, tuple] = {}  # handle -> (env, (device, row_words, words, S, V, L, I))
 
 
 def _env_info(env: int) -> tuple[Any, tuple]:
@@ -269,7 +307,7 @@ def _env_info(env: int) -> tuple[Any, tuple]:
     info = _info.get(env)
     if info is None or info[0] is not e:
         dev = torch.device("cpu") if e.device is None else torch.device("cuda", e.device)
-        info = (e, (dev, e.row_words, e.words, e.cache_schemas, e.cache_view_words, e.label_width))
+        info = (e, (dev, e.row_words, e.words, e.cache_schemas, e.cache_view_words, e.label_width, e.num_instances))
         _info[env] = info
     return info
 
@@ -277,7 +315,7 @@ def _env_info(env: int) -> tuple[Any, tuple]:
 def _ptr(t: Optional[Tensor], name: str, dtype: torch.dtype, shape: tuple, device: torch.device) -> int:
     if t is None:
         return 0
-    if t.dtype != dtype or t.device != device or tuple(t.shape) != shape or not t.is_contiguous():
+    if t.dtype != dtype or t.device != device or t.shape != shape or not t.is_contiguous():
         raise ValueError(
             f"mymyr: '{name}' must be a contiguous {dtype} tensor of shape {list(shape)} on {device}, not a "
             f"{t.dtype} tensor of shape {list(t.shape)} on {t.device}"
@@ -297,7 +335,7 @@ def _batch_ptrs(
     goal_neg: Optional[Tensor],
 ) -> list[int]:
     """Pointers of states, task_ids, steps, draws, counts, views, goal_pos, goal_neg."""
-    dev, rw, w, S, V, _ = info
+    dev, rw, w, S, V = info[:5]
     n = states.shape[0]
     return [
         _ptr(states, "states", torch.int64, (n, rw), dev),
@@ -327,7 +365,7 @@ def _visited_ptrs(info: tuple, states: Tensor, visited: Optional[Tensor], visite
     return [
         _ptr(visited, "visited", torch.int64, (n, H), info[0]),
         _ptr(visited_count, "visited_count", torch.int32, (n,), info[0]),
-        _ptr(visited_status, "visited_status", torch.int32, (1,), info[0]),
+        _ptr(visited_status, "visited_status", torch.int32, (n,), info[0]),
     ], H
 
 
@@ -336,6 +374,9 @@ def reset_impl(
     states: Tensor,
     task_ids: Optional[Tensor],
     steps: Tensor,
+    episode_return: Tensor,
+    episode_cost: Optional[Tensor],
+    episode_over: Tensor,
     counts: Tensor,
     views: Tensor,
     goal_pos: Optional[Tensor],
@@ -350,6 +391,7 @@ def reset_impl(
     reset_counts: Optional[Tensor] = None,
     sample: bool = False,
     first_env: int = 0,
+    instance_thresholds: Optional[Tensor] = None,
 ) -> None:
     """The body of ``mymyr::reset``."""
     e, info = _env_info(env)
@@ -362,8 +404,14 @@ def reset_impl(
         _ptr(at_goal, "at_goal", torch.bool, (n,), info[0]),
     ]
     vp, H = _visited_ptrs(info, states, visited, visited_count, visited_status)
-    rc = _ptr(reset_counts, "reset_counts", torch.int32, (n,), info[0])
-    e._reset_ptrs(n, p + vp + [rc], keep_goals, _stream(states), H, sample, first_env)
+    p += vp + [
+        _ptr(reset_counts, "reset_counts", torch.int32, (n,), info[0]),
+        _ptr(instance_thresholds, "instance_thresholds", torch.int32, (info[6],), info[0]),
+        _ptr(episode_return, "episode_return", torch.float32, (n,), info[0]),
+        _ptr(episode_cost, "episode_cost", torch.float32, (n,), info[0]),
+        _ptr(episode_over, "episode_over", torch.bool, (n,), info[0]),
+    ]
+    e._reset_ptrs(n, p, keep_goals, _stream(states), H, sample, first_env)
 
 
 def refresh_impl(
@@ -388,19 +436,77 @@ def refresh_impl(
     e._refresh_ptrs(n, p, _stream(states))
 
 
+_input_forms: dict[int, list[tuple]] = {}  # environment handle -> the (dtype, shape) of its input providers' buffers
+
+
+def set_inputs(env: int, rows: int, words: int, row_words: int, label_width: int, autoreset: bool,
+               capacities: list[int], columns: list[Optional[Tensor]]) -> None:
+    """Registers the input providers of an environment, whose steps then take their buffers (``inputs`` of
+    :func:`step`) and update them. ``capacities``: a ring's per recorder; ``columns``: the buffers in the order of
+    ``Env._set_inputs`` (None: not kept)."""
+    lookup(env)._set_inputs(rows, words, row_words, label_width, autoreset, capacities, [t is not None for t in columns])
+    _input_forms[env] = [(t.dtype, tuple(t.shape)) for t in columns if t is not None]
+
+
+def clear_inputs(env: int) -> None:
+    """Unregisters what :func:`set_inputs` registered (nothing to do after :func:`unregister`)."""
+    if _input_forms.pop(env, None) is not None:
+        lookup(env)._clear_inputs()
+
+
+def _input_ptrs(env: int, inputs: list[Tensor], device: torch.device) -> list[int]:
+    forms = _input_forms.get(env, ())
+    if len(inputs) != len(forms):
+        raise ValueError(f"mymyr: a step takes the {len(forms)} buffers of its environment's input providers, not "
+                         f"{len(inputs)}")
+    return [_ptr(t, "inputs", dtype, shape, device) for t, (dtype, shape) in zip(inputs, forms)]
+
+
 def _step_outputs(label_width: int, states: Tensor, final: bool) -> tuple[Tensor, ...]:
+    """New tensors for the outputs of a step before ``cost`` and ``final_cost``."""
     n = states.shape[0]
-    b = torch.empty(n, dtype=torch.bool, device=states.device)
+    f = states.new_empty(n, dtype=torch.float32)
+    b = states.new_empty(n, dtype=torch.bool)
+    i = states.new_empty(n, dtype=torch.int32)
     return (
-        states.new_empty(n, dtype=torch.float32),  # reward
+        f,  # reward
         b,  # terminated
         torch.empty_like(b),  # truncated
         torch.empty_like(b),  # goal
         torch.empty_like(b),  # invalid
-        states.new_empty(n, dtype=torch.int32),  # schema
+        i,  # schema
         states.new_empty((n, label_width), dtype=torch.int32),  # binding
         states.new_empty((n if final else 0, states.shape[1])),  # final_states
+        torch.empty_like(b, dtype=torch.uint8),  # outcome
+        torch.empty_like(i),  # final_task_ids
+        torch.empty_like(i),  # final_steps
+        torch.empty_like(f),  # final_return
     )
+
+
+def _cost_outputs(states: Tensor, costs: bool) -> tuple[Tensor, Tensor]:
+    """New tensors for the outputs ``cost`` and ``final_cost`` of a step, of shape [0] without costs."""
+    cost = states.new_empty(states.shape[0] if costs else 0, dtype=torch.float32)
+    return cost, torch.empty_like(cost)
+
+
+@functools.lru_cache(maxsize=None)
+def _no_costs(device: torch.device) -> tuple[Tensor, Tensor]:
+    """The outputs ``cost`` and ``final_cost`` of all steps without costs on a device: nothing is ever in them."""
+    with torch.inference_mode(False):
+        return _cost_outputs(torch.empty(0, device=device), False)
+
+
+def check_step_outputs(env: int, states: Tensor, final: bool, costs: bool, out: tuple[Tensor, ...]) -> None:
+    """Raises ValueError unless ``out`` can take the outputs of :func:`step_impl`: contiguous tensors of
+    :func:`_step_outputs`' shapes and dtypes, and with costs of :func:`_cost_outputs`'."""
+    n, L = states.shape[0], _env_info(env)[1][5]
+    shapes = [(n,)] * 6 + [(n, L), (n if final else 0, states.shape[1])] + [(n,)] * (6 if costs else 4)
+    dtypes = [torch.float32] + [torch.bool] * 4 + [torch.int32] * 2 + [
+        states.dtype, torch.uint8, torch.int32, torch.int32] + [torch.float32] * (3 if costs else 1)
+    for x, shape, dtype in zip(out, shapes, dtypes, strict=True):
+        if tuple(x.shape) != shape or x.dtype != dtype or x.device != states.device or not x.is_contiguous():
+            raise ValueError("mymyr: a step's output destinations must match its outputs")
 
 
 def step_impl(
@@ -408,6 +514,9 @@ def step_impl(
     states: Tensor,
     task_ids: Optional[Tensor],
     steps: Tensor,
+    episode_return: Tensor,
+    episode_cost: Optional[Tensor],
+    episode_over: Tensor,
     draws: Tensor,
     counts: Tensor,
     views: Tensor,
@@ -419,6 +528,7 @@ def step_impl(
     next_task_ids: Optional[Tensor],
     first_env: int,
     final: bool,
+    inputs: List[Tensor],
     action_schema: Optional[Tensor] = None,
     action_binding: Optional[Tensor] = None,
     visited: Optional[Tensor] = None,
@@ -426,13 +536,15 @@ def step_impl(
     visited_status: Optional[Tensor] = None,
     revisited: Optional[Tensor] = None,
     reset_counts: Optional[Tensor] = None,
+    instance_thresholds: Optional[Tensor] = None,
     out: Optional[tuple[Tensor, ...]] = None,
 ) -> tuple[Tensor, ...]:
-    """The body of ``mymyr::step``; ``out``: the 8 outputs' destinations (contiguous, of _step_outputs' shapes and
-    dtypes; CapturedRollout's slices of its stacked outputs), else new tensors."""
+    """The body of ``mymyr::step``; ``out``: the outputs' destinations (a rollout's slices of its stacked outputs, which
+    :func:`check_step_outputs` accepts; without cost and final_cost where the environment has none), else new
+    tensors."""
     e, info = _env_info(env)
     dev, L = info[0], info[5]
-    n = states.shape[0]
+    n, costs = states.shape[0], episode_cost is not None
     if (action_schema is None) != (action_binding is None):
         raise ValueError("mymyr: label actions require both action_schema and action_binding")
     stride = 0
@@ -441,14 +553,8 @@ def step_impl(
             raise ValueError("mymyr: action_binding must have shape [N, L]")
         stride = action_binding.shape[1]
     if out is None:
-        out = _step_outputs(L, states, final)
-    else:
-        shapes = [(n,)] * 6 + [(n, L), (n if final else 0, states.shape[1])]
-        dtypes = [torch.float32] + [torch.bool] * 4 + [torch.int32] * 2 + [states.dtype]
-        for x, shape, dtype in zip(out, shapes, dtypes, strict=True):
-            if tuple(x.shape) != shape or x.dtype != dtype or x.device != states.device or not x.is_contiguous():
-                raise ValueError("mymyr: a step's output destinations must match its outputs")
-    reward, terminated, truncated, goal, invalid, schema, binding, final_states = out
+        out = _step_outputs(L, states, final) + (_cost_outputs(states, True) if costs else _no_costs(dev))
+    reward, terminated, truncated, goal, invalid, schema, binding, final_states = out[:8]
     p = _batch_ptrs(info, states, task_ids, steps, draws, counts, views, goal_pos, goal_neg)
     p += [
         _ptr(action, "action", torch.int64, (n,), dev),
@@ -467,9 +573,18 @@ def step_impl(
         _ptr(action_binding, "action_binding", torch.int32, (n, stride), dev),
     ]
     vp, H = _visited_ptrs(info, states, visited, visited_count, visited_status)
-    rp = _ptr(revisited, "revisited", torch.bool, (n,), dev)
-    rc = _ptr(reset_counts, "reset_counts", torch.int32, (n,), dev)
-    e._step_ptrs(n, p + vp + [rp, rc], L, first_env, _stream(states), stride, H)
+    p += vp + [
+        _ptr(revisited, "revisited", torch.bool, (n,), dev),
+        _ptr(reset_counts, "reset_counts", torch.int32, (n,), dev),
+        _ptr(instance_thresholds, "instance_thresholds", torch.int32, (info[6],), dev),
+        _ptr(episode_return, "episode_return", torch.float32, (n,), dev),
+        _ptr(episode_cost, "episode_cost", torch.float32, (n,), dev),
+        _ptr(episode_over, "episode_over", torch.bool, (n,), dev),
+        *(x.data_ptr() for x in out[8:12]),  # outcome, final_task_ids, final_steps, final_return
+        *((x.data_ptr() for x in out[12:]) if costs else (0, 0)),  # cost, final_cost
+    ]
+    ip = _input_ptrs(env, inputs, dev) if inputs or env in _input_forms else []
+    e._step_ptrs(n, p, L, ip, first_env, _stream(states), stride, H)
     return out
 
 
@@ -570,14 +685,20 @@ def random_actions_impl(env: int, draws: Tensor, count: Tensor, first_env: int, 
 
 
 @_op(
-    "mymyr::reset", mutates_args=("states", "task_ids", "steps", "counts", "views", "goal_pos", "goal_neg", "count",
-                  "at_goal", "visited", "visited_count", "visited_status", "reset_counts")
+    "mymyr::reset",
+    mutates_args=(
+        "states", "task_ids", "steps", "episode_return", "episode_cost", "episode_over", "counts", "views", "goal_pos",
+        "goal_neg", "count", "at_goal", "visited", "visited_count", "visited_status", "reset_counts"
+    ),
 )
 def reset(
     env: int,
     states: Tensor,
     task_ids: Optional[Tensor],
     steps: Tensor,
+    episode_return: Tensor,
+    episode_cost: Optional[Tensor],
+    episode_over: Tensor,
     counts: Tensor,
     views: Tensor,
     goal_pos: Optional[Tensor],
@@ -592,19 +713,68 @@ def reset(
     reset_counts: Optional[Tensor] = None,
     sample: bool = False,
     first_env: int = 0,
+    instance_thresholds: Optional[Tensor] = None,
 ) -> None:
     """``mymyr::reset``: resets the rows (all, or those with ``mask[i]``) in place into their instances ``task_ids``
-    (set by the caller first, or with ``sample`` their next sampled ones, written into ``task_ids``): steps 0, the
-    instance's goal masks unless ``keep_goals``, the cache, ``count`` and ``at_goal``; ``reset_counts[i]`` advances for
-    every reset row. ``env`` is a :func:`register` handle; the tensors are the environment state of the module
-    docstring."""
-    reset_impl(env, states, task_ids, steps, counts, views, goal_pos, goal_neg, count, at_goal, mask, keep_goals,
-               visited, visited_count, visited_status, reset_counts, sample, first_env)
+    (set by the caller first, or with ``sample`` their next sampled ones of the distribution ``instance_thresholds``,
+    None: the environment's sampler's, written into ``task_ids``): steps and the episode's record 0, the instance's goal
+    masks unless ``keep_goals``, the cache, ``count`` and ``at_goal``; ``reset_counts[i]`` advances for every reset row.
+    ``env`` is a :func:`register` handle; the tensors are the environment state of the module docstring."""
+    reset_impl(env, states, task_ids, steps, episode_return, episode_cost, episode_over, counts, views, goal_pos,
+               goal_neg, count, at_goal, mask, keep_goals, visited, visited_count, visited_status, reset_counts, sample,
+               first_env, instance_thresholds)
 
 
 @reset.register_fake
-def _(env, states, task_ids, steps, counts, views, goal_pos, goal_neg, count, at_goal, mask, keep_goals,
-      visited=None, visited_count=None, visited_status=None, reset_counts=None, sample=False, first_env=0):
+def _(env, states, task_ids, steps, episode_return, episode_cost, episode_over, counts, views, goal_pos, goal_neg,
+      count, at_goal, mask, keep_goals, visited=None, visited_count=None, visited_status=None, reset_counts=None,
+      sample=False, first_env=0, instance_thresholds=None):
+    return None
+
+
+@_op("mymyr::set_instance_weights", mutates_args=("thresholds",))
+def set_instance_weights(env: int, weights: Tensor, thresholds: Tensor) -> None:
+    """``mymyr::set_instance_weights``: the distribution of ``weights`` [I] float32 or float64 into ``thresholds`` [I]
+    int32 (``InstanceSampler.thresholds``, as uint32 bits), the ``instance_thresholds`` of later resets and steps.
+    ``env`` is a :func:`register` handle; both tensors are on its device, where the op waits for nothing and captures
+    into CUDA graphs. Weights that are negative, not finite or all zero leave ``thresholds`` as it is: ValueError on the
+    CPU, an error that ``check_errors`` reports on a device."""
+    e, info = _env_info(env)
+    if weights.dtype not in (torch.float32, torch.float64):
+        raise TypeError(f"mymyr: instance weights must be float32 or float64, not {weights.dtype}")
+    shape = (info[6],)
+    e._set_instance_weights_ptrs(_ptr(weights, "weights", weights.dtype, shape, info[0]), weights.dtype == torch.float64,
+                                 _ptr(thresholds, "thresholds", torch.int32, shape, info[0]), _stream(weights))
+
+
+@set_instance_weights.register_fake
+def _(env, weights, thresholds):
+    return None
+
+
+@_op("mymyr::restore", mutates_args=("dst",))
+def restore(env: int, dst: List[Tensor], src: List[Tensor], index: Optional[Tensor], mask: Optional[Tensor]) -> None:
+    """``mymyr::restore``: row i of each of the environments' tensors ``dst`` (``task_ids``, ``counts``, then the other
+    tensors of the state) takes row ``index[i]`` (int64 [N]; None: row i) of its saved tensor in ``src`` where
+    ``mask[i]`` (bool [N]; None: everywhere). ``env`` is a :func:`register` handle; all tensors are contiguous and on
+    its device, where the op waits for nothing and captures into CUDA graphs. An index outside ``src``: ValueError on
+    the CPU, and nothing changes; on a device its row stays as it is and ``check_errors`` reports it."""
+    e, info = _env_info(env)
+    dev, S = info[0], info[3]
+    if len(dst) < 2 or len(dst) != len(src):
+        raise ValueError("mymyr: restore takes task_ids, counts and the other tensors of the state, and a saved tensor "
+                         "for each")
+    n, m = dst[0].shape[0], src[0].shape[0]
+    to = [_ptr(dst[0], "task_ids", torch.int32, (n,), dev), _ptr(dst[1], "counts", torch.int32, (n, S), dev)]
+    to += [_ptr(t, "dst", t.dtype, (n, *t.shape[1:]), dev) for t in dst[2:]]
+    of = [_ptr(t, "src", like.dtype, (m, *like.shape[1:]), dev) for t, like in zip(src, dst)]
+    row_bytes = [math.prod(t.shape[1:]) * t.element_size() for t in dst]
+    e._restore_ptrs(n, m, to, of, row_bytes, _ptr(index, "index", torch.int64, (n,), dev),
+                    _ptr(mask, "mask", torch.bool, (n,), dev), to[0], to[1], _stream(dev))
+
+
+@restore.register_fake
+def _(env, dst, src, index, mask):
     return None
 
 
@@ -655,8 +825,9 @@ def _(env, states, task_ids, counts, views, goal_pos, goal_neg, count, at_goal):
 @_op(
     "mymyr::step",
     mutates_args=(
-        "states", "task_ids", "steps", "draws", "counts", "views", "count", "at_goal", "goal_pos", "goal_neg",
-        "visited", "visited_count", "visited_status", "revisited", "reset_counts"
+        "states", "task_ids", "steps", "episode_return", "episode_cost", "episode_over", "draws", "counts", "views",
+        "count", "at_goal", "goal_pos", "goal_neg", "visited", "visited_count", "visited_status", "revisited",
+        "reset_counts", "inputs"
     ),
 )
 def step(
@@ -664,6 +835,9 @@ def step(
     states: Tensor,
     task_ids: Optional[Tensor],
     steps: Tensor,
+    episode_return: Tensor,
+    episode_cost: Optional[Tensor],
+    episode_over: Tensor,
     draws: Tensor,
     counts: Tensor,
     views: Tensor,
@@ -675,6 +849,7 @@ def step(
     next_task_ids: Optional[Tensor],
     first_env: int,
     final: bool,
+    inputs: List[Tensor],
     action_schema: Optional[Tensor] = None,
     action_binding: Optional[Tensor] = None,
     visited: Optional[Tensor] = None,
@@ -682,33 +857,43 @@ def step(
     visited_status: Optional[Tensor] = None,
     revisited: Optional[Tensor] = None,
     reset_counts: Optional[Tensor] = None,
-) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+    instance_thresholds: Optional[Tensor] = None,
+) -> tuple[
+    Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor
+]:
     """``mymyr::step``: one step of every environment in place, ``action`` [N] int64 (None: the random policy);
     label mode instead takes ``action_schema`` int32 [N] and ``action_binding`` int32 [N, L] with action=None.
-    Autoresetting rows restart in ``next_task_ids[i]`` where given, else, with ``reset_counts`` and the environment's
-    sampler, in their next sampled instances (every autoreset advances its row's counter). Returns (reward, terminated, truncated, goal,
-    invalid, schema, binding, final_states); ``final_states`` is [N, row_words], the reached states before the
-    autoreset, with ``final`` and [0, row_words] without."""
+    Autoresetting rows restart in ``next_task_ids[i]`` where given, else, with ``reset_counts``, in their next sampled
+    instances of the distribution ``instance_thresholds`` (None: the environment's sampler's; every autoreset advances
+    its row's counter). ``inputs``: the buffers of the environment's input providers ([] without providers), updated
+    after the step. Returns (reward, terminated, truncated, goal, invalid, schema, binding, final_states, outcome,
+    final_task_ids, final_steps, final_return, cost, final_cost); ``final_states`` is [N, row_words], the reached states
+    before the autoreset, with ``final`` and [0, row_words] without. ``outcome`` to ``final_return`` describe the
+    episode up to this step, before the autoreset: how it ended (``rl.Outcome``, uint8), its instance, steps and sum of
+    rewards. An environment with costs takes ``episode_cost`` and gives ``cost`` [N] float32, the cost of this step's
+    action, and ``final_cost`` [N] float32, the sum of the episode's; without it both are of shape [0]."""
     return step_impl(
-        env, states, task_ids, steps, draws, counts, views, count, at_goal, goal_pos, goal_neg, action, next_task_ids,
-        first_env, final, action_schema, action_binding, visited, visited_count, visited_status, revisited, reset_counts,
+        env, states, task_ids, steps, episode_return, episode_cost, episode_over, draws, counts, views, count, at_goal,
+        goal_pos, goal_neg, action, next_task_ids, first_env, final, inputs, action_schema, action_binding, visited,
+        visited_count, visited_status, revisited, reset_counts, instance_thresholds,
     )  # fmt: skip
 
 
 @step.register_fake
 def _(
-    env, states, task_ids, steps, draws, counts, views, count, at_goal, goal_pos, goal_neg, action, next_task_ids,
-    first_env, final, action_schema=None, action_binding=None, visited=None, visited_count=None,
-    visited_status=None, revisited=None, reset_counts=None,
+    env, states, task_ids, steps, episode_return, episode_cost, episode_over, draws, counts, views, count, at_goal,
+    goal_pos, goal_neg, action, next_task_ids, first_env, final, inputs, action_schema=None, action_binding=None,
+    visited=None, visited_count=None, visited_status=None, revisited=None, reset_counts=None, instance_thresholds=None,
 ):  # fmt: skip
-    return _step_outputs(lookup(env).label_width, states, final)
+    return _step_outputs(lookup(env).label_width, states, final) + _cost_outputs(states, episode_cost is not None)
 
 
 @_op(
     "mymyr::step_sync",
     mutates_args=(
-        "states", "task_ids", "steps", "draws", "counts", "views", "count", "at_goal", "goal_pos", "goal_neg",
-        "visited", "visited_count", "visited_status", "revisited", "reset_counts"
+        "states", "task_ids", "steps", "episode_return", "episode_cost", "episode_over", "draws", "counts", "views",
+        "count", "at_goal", "goal_pos", "goal_neg", "visited", "visited_count", "visited_status", "revisited",
+        "reset_counts", "inputs"
     ),
     tags=_unsafe,
 )
@@ -717,6 +902,9 @@ def step_sync(
     states: Tensor,
     task_ids: Optional[Tensor],
     steps: Tensor,
+    episode_return: Tensor,
+    episode_cost: Optional[Tensor],
+    episode_over: Tensor,
     draws: Tensor,
     counts: Tensor,
     views: Tensor,
@@ -728,6 +916,7 @@ def step_sync(
     next_task_ids: Optional[Tensor],
     first_env: int,
     final: bool,
+    inputs: List[Tensor],
     action_schema: Optional[Tensor] = None,
     action_binding: Optional[Tensor] = None,
     visited: Optional[Tensor] = None,
@@ -735,22 +924,26 @@ def step_sync(
     visited_status: Optional[Tensor] = None,
     revisited: Optional[Tensor] = None,
     reset_counts: Optional[Tensor] = None,
-) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+    instance_thresholds: Optional[Tensor] = None,
+) -> tuple[
+    Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor
+]:
     """``mymyr::step_sync``: :func:`step` for environments whose calls synchronize (the device's general path);
     tagged ``cudagraph_unsafe``."""
     return step_impl(
-        env, states, task_ids, steps, draws, counts, views, count, at_goal, goal_pos, goal_neg, action, next_task_ids,
-        first_env, final, action_schema, action_binding, visited, visited_count, visited_status, revisited, reset_counts,
+        env, states, task_ids, steps, episode_return, episode_cost, episode_over, draws, counts, views, count, at_goal,
+        goal_pos, goal_neg, action, next_task_ids, first_env, final, inputs, action_schema, action_binding, visited,
+        visited_count, visited_status, revisited, reset_counts, instance_thresholds,
     )  # fmt: skip
 
 
 @step_sync.register_fake
 def _(
-    env, states, task_ids, steps, draws, counts, views, count, at_goal, goal_pos, goal_neg, action, next_task_ids,
-    first_env, final, action_schema=None, action_binding=None, visited=None, visited_count=None,
-    visited_status=None, revisited=None, reset_counts=None,
+    env, states, task_ids, steps, episode_return, episode_cost, episode_over, draws, counts, views, count, at_goal,
+    goal_pos, goal_neg, action, next_task_ids, first_env, final, inputs, action_schema=None, action_binding=None,
+    visited=None, visited_count=None, visited_status=None, revisited=None, reset_counts=None, instance_thresholds=None,
 ):  # fmt: skip
-    return _step_outputs(lookup(env).label_width, states, final)
+    return _step_outputs(lookup(env).label_width, states, final) + _cost_outputs(states, episode_cost is not None)
 
 
 @_op("mymyr::random_actions", mutates_args=())

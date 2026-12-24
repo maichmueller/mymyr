@@ -58,6 +58,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <thread>
 #include <variant>
@@ -194,18 +195,55 @@ const i32* import_task_ids(nb::handle obj, u64 rows, u32 instances, std::vector<
     return copy.data();
 }
 
-rl::InstanceSampling sampling_of(nb::handle sampler)
+std::vector<u32> thresholds_of(nb::handle sampler)
 {
-    rl::InstanceSampling out;
     if (sampler.is_none())
-        return out;
-    out.instances = nb::cast<u32>(sampler.attr("num_instances"));
-    if (!sampler.attr("weights").is_none())
+        return {};
+    const auto table = nb::cast<nb::ndarray<const u32, nb::ndim<1>, nb::c_contig, nb::device::cpu>>(
+        sampler.attr("thresholds"));
+    return {table.data(), table.data() + table.shape(0)};
+}
+
+std::vector<u32> step_limits_arg(nb::handle max_steps, u32 instances, const char* call)
+{
+    constexpr u32 most = 0x7FFFFFFF;
+    if (max_steps.is_none())
+        return {};
+    std::vector<u32> limits;
+    auto rank = [](nb::handle a) { return nb::len(nb::object(a.attr("shape"))); };
+    const bool array = nb::hasattr(max_steps, "shape") && rank(max_steps) != 0;
+    if (array)  // an array has an __index__, too, if it holds one element
     {
-        out.thresholds = nb::cast<std::vector<u32>>(sampler.attr("_thresholds").attr("tolist")());
-        out.indices = nb::cast<std::vector<i32>>(sampler.attr("_indices").attr("tolist")());
+        const nb::object a = nb::module_::import_("mymyr.rl._ops")
+                                 .attr("host_array")(max_steps, "max_steps", nb::none(), "call"_a = call);
+        const std::string kind = nb::cast<std::string>(a.attr("dtype").attr("kind"));
+        if (kind != "i" && kind != "u")
+            throw nb::type_error("mymyr: max_steps must hold ints");
+        if (rank(a) != 1)
+            throw nb::value_error("mymyr: max_steps must be one limit or one per instance");
+        limits = int_list_arg<u32>(a.attr("tolist")(), "max_steps", 1, most);
     }
-    return out;
+    else if (PyIndex_Check(max_steps.ptr()) || !PySequence_Check(max_steps.ptr()))
+        return {*opt_int_arg<u32>(max_steps, "max_steps", 1, most)};
+    else
+        limits = int_list_arg<u32>(max_steps, "max_steps", 1, most);
+    if (limits.size() != instances)
+        throw nb::value_error(("mymyr: max_steps has " + std::to_string(limits.size()) + " limits for " +
+                               std::to_string(instances) + (instances == 1 ? " instance" : " instances"))
+                                  .c_str());
+    return limits;
+}
+
+StepLimitsOut step_limits_value(const std::vector<u32>& limits)
+{
+    if (limits.empty())
+        return nb::none();
+    if (limits.size() == 1)
+        return nb::int_(limits[0]);
+    auto block = Block::make(limits.size() * sizeof(i32));
+    std::copy(limits.begin(), limits.end(), reinterpret_cast<i32*>(block->data()));
+    ArraySpec s{block, block->data(), rl::DType::I32, {static_cast<i64>(limits.size())}, {}, true, false};
+    return export_array(std::move(s), Framework::Numpy, default_words(Framework::Numpy));
 }
 
 rl::DeadEnd parse_dead_end(const std::string& s)
@@ -1331,13 +1369,28 @@ struct PoolRecycler
     rl::CpuEnvPool* pool = nullptr;
 };
 
+/// A distribution of the instances as a read-only NumPy uint32 array over the shared table.
+ArrayOut table_array(std::shared_ptr<const std::vector<u32>> table)
+{
+    ArraySpec s;
+    s.data = table->data();
+    s.shape = {static_cast<i64>(table->size())};
+    s.dtype = rl::DType::U32;
+    s.readonly = true;
+    s.owner = std::move(table);
+    return ArrayOut(export_array(std::move(s), Framework::Numpy, default_words(Framework::Numpy)));
+}
+
 /// The pool's instance sampling from a `sampler` argument ("auto" / "uniform": uniform, None: none, or an
 /// mymyr.rl.InstanceSampler), and the InstanceSampler object (None without sampling or over one instance).
-std::pair<rl::InstanceSampling, nb::object> pool_sampling(nb::handle sampler, u32 instances)
+std::pair<std::vector<u32>, nb::object> pool_sampling(nb::handle sampler, u32 instances)
 {
     nb::object s = nb::module_::import_("mymyr.rl._sampling").attr("_instance_sampler")(sampler, instances, true);
-    return {sampling_of(s), std::move(s)};
+    return {thresholds_of(s), std::move(s)};
 }
+
+/// A function of mymyr.rl._state: the snapshots and state dicts of the environments in Python.
+nb::object state_helper(const char* name) { return nb::module_::import_("mymyr.rl._state").attr(name); }
 
 class PyCpuPool
 {
@@ -1348,6 +1401,7 @@ public:
     {
         nb::gil_scoped_release release;
         m_pool = std::make_unique<rl::CpuEnvPool>(m_ref.suite, cfg, num_envs, opt);
+        m_sampler_of = m_pool->instance_thresholds();
         m_recycler->pool = m_pool.get();
     }
     ~PyCpuPool()
@@ -1370,9 +1424,49 @@ public:
         nb::gil_scoped_release release;
         m_pool->clear_visited(envs, a.n);
     }
+    /// A copy of the envs' overflow status [num_envs] in the pool's framework.
+    [[nodiscard]] nb::object visited_status() const
+    {
+        auto status = std::make_shared<const std::vector<i32>>(m_pool->visited_status());
+        ArraySpec s;
+        s.data = status->data();
+        s.shape = {static_cast<i64>(status->size())};
+        s.dtype = rl::DType::I32;
+        s.readonly = true;
+        s.owner = std::move(status);
+        return export_array(std::move(s), m_fw, default_words(m_fw));
+    }
     [[nodiscard]] const SuiteRef& ref() const noexcept { return m_ref; }
     [[nodiscard]] Framework framework() const noexcept { return m_fw; }
-    [[nodiscard]] const nb::object& sampler() const noexcept { return m_sampler; }
+    /// The InstanceSampler of the pool's distribution (None without sampling), made anew after a change of the weights.
+    [[nodiscard]] nb::object sampler()
+    {
+        const std::shared_ptr<const std::vector<u32>> table = m_pool->instance_thresholds();
+        {
+            nb::ft_lock_guard lock(m_sampler_mutex);
+            if (table == m_sampler_of)
+                return m_sampler;
+        }
+        nb::object made = nb::module_::import_("mymyr.rl._sampling").attr("InstanceSampler").attr("_of")(
+            table_array(table));
+        nb::ft_lock_guard lock(m_sampler_mutex);
+        if (table != m_sampler_of)
+        {
+            std::swap(m_sampler, made);  // the object before is released after the lock
+            m_sampler_of = table;
+        }
+        return m_sampler;
+    }
+
+    void set_instance_weights(nb::handle weights)
+    {
+        const auto w = nb::cast<nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu>>(
+            nb::module_::import_("mymyr.rl._sampling")
+                .attr("_host_weights")("CpuEnvPool.set_instance_weights", weights, m_ref.suite->size()));
+        const bool f64 = w.dtype() == nb::dtype<double>();
+        nb::gil_scoped_release release;
+        m_pool->set_instance_weights(w.data(), f64);
+    }
 
     PyPoolBatch reset(nb::handle env_ids, nb::handle task_ids, nb::handle goal_pos, nb::handle goal_neg)
     {
@@ -1393,6 +1487,141 @@ public:
             b = m_pool->reset(envs, a.n, ids, gp, gn, wp);
         }
         return wrap(std::move(b));
+    }
+
+    /// The state of every env as new NumPy arrays by column name (mymyr.rl.EnvSnapshot.arrays).
+    nb::dict save() const
+    {
+        const rl::CpuEnvPool& p = *m_pool;
+        const rl::TaskSuite& suite = *m_ref.suite;
+        const i64 N = p.num_envs(), W = suite.words(), RW = W + suite.numeric_words(), H = p.visited_capacity();
+        nb::dict out;
+        const auto column = [&]<class T>(const char* name, T*& data, rl::DType dtype, std::vector<i64> shape)
+        {
+            u64 entries = 1;
+            for (const i64 extent : shape)
+                entries *= static_cast<u64>(extent);
+            auto block = Block::make(std::max<u64>(entries, 1) * sizeof(T));
+            data = reinterpret_cast<T*>(block->data());
+            out[name] = export_array({block, data, dtype, std::move(shape), {}, false, false}, Framework::Numpy,
+                                     default_words(Framework::Numpy));
+        };
+        rl::PoolState s;
+        s.rows = static_cast<u64>(N);
+        column("states", s.states, rl::DType::U64, {N, RW});
+        column("task_ids", s.task_ids, rl::DType::I32, {N});
+        column("steps", s.steps, rl::DType::I32, {N});
+        column("draws", s.draws, rl::DType::U64, {N});
+        column("reset_counts", s.reset_counts, rl::DType::U32, {N});
+        if (p.goals())
+        {
+            column("goal_pos", s.goal_pos, rl::DType::U64, {N, W});
+            column("goal_neg", s.goal_neg, rl::DType::U64, {N, W});
+        }
+        if (H)
+        {
+            column("visited", s.visited, rl::DType::U64, {N, H});
+            column("visited_count", s.visited_count, rl::DType::I32, {N});
+            column("visited_status", s.visited_status, rl::DType::I32, {N});
+        }
+        column("episode_return", s.episode_return, rl::DType::F32, {N});
+        if (p.config().costs)
+            column("episode_cost", s.episode_cost, rl::DType::F32, {N});
+        column("episode_over", s.episode_over, rl::DType::Bool, {N});
+        column("count", s.count, rl::DType::I32, {N});
+        column("at_goal", s.at_goal, rl::DType::Bool, {N});
+        {
+            nb::gil_scoped_release release;
+            p.save(s);
+        }
+        return out;
+    }
+
+    /// The columns of save() (count and at_goal may be absent).
+    rl::PoolState state_of(rlimp::Imports& in, const nb::dict& columns) const
+    {
+        using namespace rlimp;
+        const rl::CpuEnvPool& p = *m_pool;
+        const rl::TaskSuite& suite = *m_ref.suite;
+        const i64 W = suite.words(), H = p.visited_capacity();
+        rl::PoolState s;
+        i64 rows = -1;
+        const auto column = [&]<class T>(const char* name, T*& data, std::initializer_list<DType> dtypes, i64 width,
+                                         bool optional = false)
+        {
+            if (!columns.contains(name))
+            {
+                if (optional)
+                    return;
+                throw std::invalid_argument(std::string("mymyr: the state has no array '") + name + "'");
+            }
+            const nb::object array = columns[name];
+            std::vector<i64> ext;
+            data = width < 0 ? in.get<T>(array, name, dtypes, {rows}, false, &ext)
+                             : in.get<T>(array, name, dtypes, {rows, width}, false, &ext);
+            rows = ext.empty() ? rows : ext[0];
+        };
+        column("states", s.states, {u64t, i64t}, W + suite.numeric_words());
+        column("task_ids", s.task_ids, {i32t}, -1);
+        column("steps", s.steps, {i32t}, -1);
+        column("draws", s.draws, {u64t, i64t}, -1);
+        column("reset_counts", s.reset_counts, {u32t, i32t}, -1);
+        if (p.goals())
+        {
+            column("goal_pos", s.goal_pos, {u64t, i64t}, W);
+            column("goal_neg", s.goal_neg, {u64t, i64t}, W);
+        }
+        if (H)
+        {
+            column("visited", s.visited, {u64t, i64t}, H);
+            column("visited_count", s.visited_count, {i32t}, -1);
+            column("visited_status", s.visited_status, {i32t}, -1);
+        }
+        column("episode_return", s.episode_return, {f32t}, -1);
+        if (p.config().costs)
+            column("episode_cost", s.episode_cost, {f32t}, -1);
+        column("episode_over", s.episode_over, {boolt}, -1);
+        column("count", s.count, {i32t}, -1, true);
+        column("at_goal", s.at_goal, {boolt}, -1, true);
+        s.rows = static_cast<u64>(std::max<i64>(rows, 0));
+        return s;
+    }
+
+    PyPoolBatch restore(const nb::dict& columns, nb::handle env_ids, nb::handle index, bool rng)
+    {
+        rlimp::Imports in(-1, dl::k_stream_default, false);
+        const rl::PoolState s = state_of(in, columns);
+        PoolArgs a;
+        const u32* envs = a.env_ids(env_ids, m_pool->num_envs());
+        const i64* rows = in.get<const i64>(index, "index", {rlimp::i64t}, {static_cast<i64>(a.n)}, false);
+        rl::PoolBatch b;
+        {
+            nb::gil_scoped_release release;
+            b = m_pool->restore(s, envs, a.n, rows, rng);
+        }
+        return wrap(std::move(b));
+    }
+
+    PyPoolBatch load(const nb::dict& columns, u64 seed, nb::handle thresholds)
+    {
+        rlimp::Imports in(-1, dl::k_stream_default, false);
+        const rl::PoolState s = state_of(in, columns);
+        const u32 instances = m_ref.suite->size();
+        const u32* table = in.get<const u32>(thresholds, "instance_thresholds", {rlimp::u32t, rlimp::i32t},
+                                             {i64{instances}}, false);
+        rl::PoolBatch b;
+        {
+            nb::gil_scoped_release release;
+            b = m_pool->load(s, seed, table ? std::span<const u32>(table, instances) : std::span<const u32>());
+        }
+        return wrap(std::move(b));
+    }
+
+    /// The distribution of the instances, null without sampling.
+    [[nodiscard]] nb::object thresholds() const
+    {
+        std::shared_ptr<const std::vector<u32>> table = m_pool->instance_thresholds();
+        return table ? nb::object(table_array(std::move(table))) : nb::none();
     }
 
     u64 send(nb::handle env_ids, nb::handle actions, nb::handle next_task_ids)
@@ -1464,7 +1693,9 @@ private:
 
     SuiteRef m_ref;
     Framework m_fw;
+    nb::ft_mutex m_sampler_mutex;  // the InstanceSampler and the table it was made of
     nb::object m_sampler;
+    std::shared_ptr<const std::vector<u32>> m_sampler_of;
     std::shared_ptr<PoolRecycler> m_recycler;
     std::unique_ptr<rl::CpuEnvPool> m_pool;
 };
@@ -2384,7 +2615,29 @@ void bind_rl(nb::module_& parent)
 
     m.def("_visited_capacity", [](Arg<std::variant<bool, int>> value, SizeArg max_steps) {
         return visited_capacity_arg(value, opt_int_arg<u32>(max_steps, "max_steps", 1).value_or(0));
-    }, "value"_a, "max_steps"_a = nb::none(), "Resolve and validate an episode visited-table capacity.");
+    }, "value"_a, "max_steps"_a = nb::none(),
+       "Resolve and validate an episode visited-table capacity; max_steps is the largest step limit.");
+
+    m.def("_instance_thresholds", [](IntArg instances_in, ArrayArg weights) {
+        const u32 instances = int_arg<u32>(instances_in, "num_instances", 1, 0x7FFFFFFF);
+        auto table = std::make_shared<std::vector<u32>>();
+        if (weights.is_none())
+            *table = rl::uniform_thresholds(instances);
+        else
+        {
+            const auto w = nb::cast<nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu>>(weights);
+            const bool f64 = w.dtype() == nb::dtype<double>();
+            if (!f64 && w.dtype() != nb::dtype<float>())
+                throw nb::type_error("mymyr: instance weights must be float32 or float64");
+            if (w.ndim() != 1 || w.shape(0) != instances)
+                throw nb::value_error("mymyr: instance weights need one value per instance");
+            table->resize(instances);
+            rl::instance_thresholds(w.data(), f64, instances, table->data());
+        }
+        return table_array(std::move(table));
+    }, "num_instances"_a, "weights"_a = nb::none(),
+       "The table of an instance distribution (rl/sampling.hpp), uint32 [num_instances]: of float32 or float64 "
+       "weights, or of equal ones (None).");
 
     // --- CpuEnvPool
     using OptArray = Arg<std::optional<ann::Any>>;
@@ -2420,6 +2673,12 @@ void bind_rl(nb::module_& parent)
         .def_prop_ro("steps", [](const PyPoolBatch& p) {
             return ArrayOut(p.array(p.b->steps, rl::DType::I32, {p.rows()}));
         }, "[B] int32 the episodes' step counts")
+        .def_prop_ro("episode_return", [](const PyPoolBatch& p) {
+            return ArrayOut(p.array(p.b->episode_return, rl::DType::F32, {p.rows()}));
+        }, "[B] float32 the sums of the episodes' rewards (0 where an episode starts)")
+        .def_prop_ro("episode_cost", [opt](const PyPoolBatch& p) {
+            return opt(p.b->costs, [&] { return p.array(p.b->episode_cost, rl::DType::F32, {p.rows()}); });
+        }, "[B] float32 the sums of the episodes' step costs (0 where an episode starts; pools with costs=True), else None")
         .def_prop_ro("goal_pos", [opt](const PyPoolBatch& p) {
             return opt(p.b->goals, [&] {
                 return p.array(p.b->goal_pos, rl::DType::U64, {p.rows(), static_cast<i64>(p.b->words)}, true);
@@ -2457,6 +2716,26 @@ void bind_rl(nb::module_& parent)
                 return p.array(p.b->final_states, rl::DType::U64, {p.rows(), static_cast<i64>(p.b->row_words())}, true);
             });
         }, "[B, row_words] the states the steps reached, before the autoreset (None after a reset)")
+        .def_prop_ro("outcome", [opt](const PyPoolBatch& p) {
+            return opt(p.stepped(), [&] { return p.array(p.b->outcome, rl::DType::U8, {p.rows()}); });
+        }, "[B] uint8: how the steps ended their episodes (rl.Outcome; 0: not; None after a reset)")
+        .def_prop_ro("final_task_ids", [opt](const PyPoolBatch& p) {
+            return opt(p.stepped(), [&] { return p.array(p.b->final_task_ids, rl::DType::I32, {p.rows()}); });
+        }, "[B] int32 the instances the steps were taken in, before the autoreset (None after a reset)")
+        .def_prop_ro("final_steps", [opt](const PyPoolBatch& p) {
+            return opt(p.stepped(), [&] { return p.array(p.b->final_steps, rl::DType::I32, {p.rows()}); });
+        }, "[B] int32 the episodes' steps, these included, before the autoreset (None after a reset)")
+        .def_prop_ro("final_return", [opt](const PyPoolBatch& p) {
+            return opt(p.stepped(), [&] { return p.array(p.b->final_return, rl::DType::F32, {p.rows()}); });
+        }, "[B] float32 the sums of the episodes' rewards, these steps' included, before the autoreset (None after a "
+           "reset)")
+        .def_prop_ro("cost", [opt](const PyPoolBatch& p) {
+            return opt(p.stepped() && p.b->costs, [&] { return p.array(p.b->cost, rl::DType::F32, {p.rows()}); });
+        }, "[B] float32 the costs of the actions, 0 for no move (pools with costs=True), else None (after a reset, too)")
+        .def_prop_ro("final_cost", [opt](const PyPoolBatch& p) {
+            return opt(p.stepped() && p.b->costs, [&] { return p.array(p.b->final_cost, rl::DType::F32, {p.rows()}); });
+        }, "[B] float32 the sums of the episodes' step costs, these steps' included, before the autoreset (pools with "
+           "costs=True), else None (after a reset, too)")
         .def_prop_ro("schema", [opt](const PyPoolBatch& p) {
             return opt(p.stepped(), [&] { return p.array(p.b->schema, rl::DType::I32, {p.rows()}); });
         }, "[B] int32 the actions' schemas (-1: no move; None after a reset)")
@@ -2480,20 +2759,21 @@ void bind_rl(nb::module_& parent)
         "the thread state while they wait).")
         .def(
             "__init__",
-            [](PyCpuPool* self, SuiteArg table, IntArg num_envs_in, IntArg threads_in, bool goals, IntArg seed_in, IntArg max_steps_in,
-               f32 step_reward, f32 goal_reward, Arg<ann::DeadEnd> dead_end, f32 dead_end_reward, bool dead_end_terminal,
-               bool autoreset, bool canonical, bool witness, FrameworkArg framework, SizeArg words_in,
-               Arg<ann::SamplerArg> sampler, Arg<std::variant<bool, int>> track_visited, IntArg first_env_in) {
+            [](PyCpuPool* self, SuiteArg table, IntArg num_envs_in, IntArg threads_in, bool goals, IntArg seed_in,
+               Arg<ann::StepLimits> max_steps, f32 step_reward, f32 goal_reward, Arg<ann::DeadEnd> dead_end,
+               f32 dead_end_reward, bool dead_end_terminal, bool autoreset, bool canonical, bool witness, FrameworkArg framework, SizeArg words_in,
+               Arg<ann::SamplerArg> sampler, Arg<std::variant<bool, int>> track_visited, IntArg first_env_in,
+               bool costs) {
                 const u32 num_envs = int_arg<u32>(num_envs_in, "num_envs", 1, 0x7FFFFFFF);
                 // the env ids are 32-bit RNG streams
                 const u64 first_env = int_arg<u64>(first_env_in, "first_env", 0, (u64{1} << 32) - num_envs);
                 const std::optional<u32> words = opt_int_arg<u32>(words_in, "words", 1);
                 const u32 threads = threads_arg(threads_in);
                 const u64 seed = int_arg<u64>(seed_in, "seed");
-                const u32 max_steps = opt_int_arg<u32>(max_steps_in, "max_steps", 1).value_or(0);  // 0: no limit
+                SuiteRef ref = suite_of(table);
                 rl::EnvConfig c;
                 c.seed = seed;
-                c.max_steps = max_steps;
+                c.max_steps = step_limits_arg(max_steps, ref.suite->size(), "CpuEnvPool");
                 c.step_reward = step_reward;
                 c.goal_reward = goal_reward;
                 c.dead_end = parse_dead_end(nb::cast<std::string>(dead_end));
@@ -2502,24 +2782,25 @@ void bind_rl(nb::module_& parent)
                 c.autoreset = autoreset;
                 c.canonical_order = canonical;
                 c.witness_pruning = witness;
+                c.costs = costs;
                 rl::PoolOptions o;
-                o.visited_capacity = visited_capacity_arg(track_visited, max_steps);
+                o.visited_capacity = visited_capacity_arg(track_visited, c.largest_limit());
                 o.threads = threads;
                 o.goals = goals;
                 o.words = words.value_or(0);
                 o.first_env = first_env;
                 const Framework fw = framework.is_none() ? Framework::Numpy : parse_framework(framework, nb::none());
-                SuiteRef ref = suite_of(table);
-                auto [sampling, sampler_obj] = pool_sampling(sampler, ref.suite->size());
-                c.sampling = std::move(sampling);
+                auto [thresholds, sampler_obj] = pool_sampling(sampler, ref.suite->size());
+                c.instance_thresholds = std::move(thresholds);
                 new (self) PyCpuPool(std::move(ref), c, num_envs, o, fw, std::move(sampler_obj));
             },
             "table"_a, "num_envs"_a, nb::kw_only(), "threads"_a = 1, "goals"_a = false, "seed"_a = 0, "max_steps"_a = nb::none(),
             "step_reward"_a = 0.0f, "goal_reward"_a = 1.0f, "dead_end"_a = "no_successors", "dead_end_reward"_a = 0.0f,
             "dead_end_terminal"_a = true, "autoreset"_a = true, "canonical_order"_a = true, "witness_pruning"_a = false,
             "framework"_a = nb::none(), "words"_a = nb::none(), "sampler"_a.none() = "auto", "track_visited"_a = false,
-            "first_env"_a = 0,
-            "threads 0: the hardware's; goals: per-env goal masks (the step's goal test is then the mask test); the "
+            "first_env"_a = 0, "costs"_a = false,
+            "threads 0: the hardware's; max_steps: the steps after which an episode is truncated, one limit or one per "
+            "instance; goals: per-env goal masks (the step's goal test is then the mask test); the "
             "results come as `framework` arrays (None: NumPy). sampler (\"auto\" and \"uniform\": uniform, or an "
             "rl.InstanceSampler) places every env in a sampled instance and restarts it in its next one on each reset "
             "without task_ids and each autoreset without next_task_ids: the draw of the seed, the env id and the "
@@ -2529,13 +2810,20 @@ void bind_rl(nb::module_& parent)
             "into), so a step costs each env's own instance width; "
             "words fixes the width of every batch instead (at least table.words). first_env: env e's RNG stream "
             "(successor and instance draws) is first_env + e, as row e of a BatchedEnv or JAX Env with that first_env "
-            "(the env ids of calls stay 0 .. num_envs - 1).")
+            "(the env ids of calls stay 0 .. num_envs - 1). costs: the steps have costs, the task's action costs "
+            "(PoolBatch.cost, final_cost and episode_cost), as those of a torch BatchedEnv with costs=True.")
         .def_prop_ro("table", [](const PyCpuPool& p) { return SuiteArg(p.ref().obj); },
                      "The TaskTable or TaskSuite the environments run on.")
+        .def_prop_ro("num_instances", [](const PyCpuPool& p) { return p.ref().suite->size(); },
+                     "The number of instances an episode can start in (task ids 0 .. num_instances - 1).")
+        .def_prop_ro("fingerprint", [](const PyCpuPool& p) { return p.ref().suite->fingerprint(); },
+                     "The fingerprint of the instances (rl.TaskTable.fingerprint, rl.TaskSuite.fingerprint).")
         .def_prop_ro("visited_capacity", [](const PyCpuPool& p) { return p.pool().visited_capacity(); },
                      "Slots per visited table, or zero with tracking disabled.")
-        .def_prop_ro("visited_status", [](const PyCpuPool& p) { return p.pool().visited_status(); },
-                     "Sticky overflow status: bit 0 means some episode exceeded its table's load limit.")
+        .def_prop_ro("visited_status", [opt](const PyCpuPool& p) {
+            return opt(p.pool().visited_capacity() != 0, [&] { return p.visited_status(); });
+        }, "[num_envs] int32 sticky overflow status, a copy that may be taken while steps run: bit 0 means that an "
+           "episode of the environment exceeded its table's load limit (None with tracking disabled).")
         .def("clear_visited", [](PyCpuPool& p, TaskIdsArg env_ids) { p.clear_visited(env_ids); },
              "env_ids"_a = nb::none(), "Clear selected idle environments' tables and insert their current states.")
         .def_prop_ro("num_envs", [](const PyCpuPool& p) { return p.pool().num_envs(); },
@@ -2556,18 +2844,38 @@ void bind_rl(nb::module_& parent)
             "The fixed atom words of every batch's rows (words=), or None: each batch has its own (PoolBatch.words).")
         .def_prop_ro("numeric_words", [](const PyCpuPool& p) { return p.pool().numeric_words(); },
                      "Numeric words per state row (0 for classical tables).")
+        .def_prop_ro("row_words",
+                     [](const PyCpuPool& p) { return p.ref().suite->words() + p.ref().suite->numeric_words(); },
+                     "Words per state row of a snapshot: the atom words of the widest instance, then the numeric words "
+                     "(the rows of a batch may be narrower).")
         .def_prop_ro("label_width", [](const PyCpuPool& p) { return p.pool().label_width(); },
                      "Binding objects per action label (the largest schema arity).")
         .def_prop_ro("framework", [](const PyCpuPool& p) { return framework_name(p.framework()); },
                      "The framework of the batches' arrays: 'numpy', 'torch' or 'jax'.")
-        .def_prop_ro("sampler", [](const PyCpuPool& p) { return Arg<ann::Sampler>(p.sampler()); },
-                     "The rl.InstanceSampler of resets and autoresets (None: instances are kept).")
-        .def_prop_ro("seed", [](const PyCpuPool& p) { return p.pool().config().seed; },
-                     "The seed of the environments' random streams (instance draws).")
-        .def_prop_ro("max_steps", [](const PyCpuPool& p) { return steps_limit(p.pool().config().max_steps); },
-                     "The steps after which an episode is truncated (None: never).")
+        .def_prop_ro("sampler", [](PyCpuPool& p) { return Arg<ann::Sampler>(p.sampler()); },
+                     "The rl.InstanceSampler of resets and later sends, their distribution as it is now (None: instances "
+                     "are kept). Read-only: set_instance_weights changes the distribution.")
+        .def("set_instance_weights", [](PyCpuPool& p, ArrayArg weights) { p.set_instance_weights(weights); },
+             "weights"_a,
+             "New weights [num_instances] for the instances that resets and autoresets draw: finite, not negative, not all "
+             "zero (else ValueError, and the distribution before stays). They apply to the resets and sends after the call; "
+             "a step in flight draws from the distribution it was sent with. The running episodes, the seed and the reset "
+             "counters stay. ValueError for a pool with sampler=None; over one instance the weight is only checked.")
+        .def_prop_ro("seed", [](const PyCpuPool& p) { return p.pool().seed(); },
+                     "The seed of the environments' random streams (the random policy's successors and the instance "
+                     "draws).")
+        .def_prop_ro("max_steps", [](const PyCpuPool& p) { return step_limits_value(p.pool().config().max_steps); },
+                     "The steps after which an episode is truncated: an int, int32 [num_instances] for limits per "
+                     "instance, or None (never).")
         .def_prop_ro("dead_end", [](const PyCpuPool& p) { return std::string(dead_end_name(p.pool().config().dead_end)); },
                      "Which states are dead ends: 'no_successors' or 'none'.")
+        .def_prop_ro("costs", [](const PyCpuPool& p) { return p.pool().config().costs; }, "Whether the steps have costs.")
+        .def_prop_ro("autoreset", [](const PyCpuPool& p) { return p.pool().config().autoreset; },
+                     "Whether an ending step resets its environment within the step.")
+        .def_prop_ro("canonical_order", [](const PyCpuPool& p) { return p.pool().config().canonical_order; },
+                     "Whether successors come in canonical order (schema, then binding).")
+        .def_prop_ro("witness_pruning", [](const PyCpuPool& p) { return p.pool().config().witness_pruning; },
+                     "Whether bindings are enumerated with witness pruning.")
         .def_prop_ro("pending", [](const PyCpuPool& p) { return p.pool().pending(); }, "Sends not yet received.")
         .def(
             "reset",
@@ -2581,6 +2889,53 @@ void bind_rl(nb::module_& parent)
             "goal masks goal_pos / goal_neg [n, W] (W at least each env's instance words; None: their instances' "
             "goals; goals=True pools only); returns their observations. Draw counters are kept. Raises if one of them "
             "has a step in flight.")
+        .def(
+            "snapshot",
+            [](const PyCpuPool& p) { return Arg<ann::EnvSnapshot>(state_helper("pool_snapshot")(nb::find(p))); },
+            "A copy of the state of every environment, a mymyr.rl.EnvSnapshot of NumPy arrays: rows, counters, goals, "
+            "visited tables and the episodes' records. Not in it: the seed and the instance weights. ValueError while "
+            "an environment has a step in flight.")
+        .def(
+            "restore",
+            [](PyCpuPool& p, Arg<ann::EnvSnapshot> snapshot, TaskIdsArg env_ids, TaskIdsArg index, bool rng) {
+                return nb::cast<PyPoolBatch>(state_helper("pool_restore")(nb::find(p), snapshot, env_ids, index, rng));
+            },
+            "snapshot"_a, "env_ids"_a = nb::none(), nb::kw_only(), "index"_a = nb::none(), "rng"_a = true,
+            "Environments env_ids [n] (None: every one) continue from rows index [n] of the snapshot (None: env e from "
+            "row e; the snapshot then has a row for each) and return their observations, as reset does. The snapshot "
+            "may be of another pool over the same tasks with the same options and any number of environments. An "
+            "environment keeps its seed and its id, so two that continue from one row draw different random actions "
+            "and instances; rng=False keeps the present draw counters too, so that repeated rollouts from one snapshot "
+            "differ from each other. ValueError, and nothing changes, for a snapshot of other options, a row outside "
+            "it, or an environment with a step in flight.")
+        .def(
+            "state_dict",
+            [](const PyCpuPool& p) {
+                return nb::cast<ResultDict>(state_helper("pool_state_dict")(nb::find(p)));
+            },
+            "The state to save: a dict of new NumPy arrays by column name, without what follows from them (count, "
+            "at_goal), with seed (int), instance_thresholds (uint32 [num_instances], None without sampling) and layout "
+            "(a dict that says what the state fits). ValueError while an environment has a step in flight.")
+        .def(
+            "load_state_dict",
+            [](PyCpuPool& p, Arg<ann::StateMapping> state) {
+                return nb::cast<PyPoolBatch>(state_helper("pool_load_state_dict")(nb::find(p), state));
+            },
+            "state"_a,
+            "Continues from the state_dict() of a pool with as many environments over the same tasks: every "
+            "environment's state, the seed and, where the pool samples, the instance weights. Returns the "
+            "observations, as reset does. Not in it: first_env and the options of the constructor. ValueError, and "
+            "nothing changes, for a state of other options or while an environment has a step in flight.")
+        .def("_save", [](const PyCpuPool& p) { return ResultDict(p.save()); }, "The columns of a snapshot().")
+        .def("_restore", [](PyCpuPool& p, const nb::dict& columns, TaskIdsArg env_ids, ArrayArg index, bool rng) {
+            return p.restore(columns, env_ids, index, rng);
+        }, "columns"_a, "env_ids"_a.none(), "index"_a.none(), "rng"_a,
+             "restore() of checked columns; index int64 [n] or None.")
+        .def("_load", [](PyCpuPool& p, const nb::dict& columns, IntArg seed, ArrayArg thresholds) {
+            return p.load(columns, int_arg<u64>(seed, "seed"), thresholds);
+        }, "columns"_a, "seed"_a, "thresholds"_a.none(), "load_state_dict() of checked columns.")
+        .def("_thresholds", [](const PyCpuPool& p) { return Arg<ann::Any>(p.thresholds()); },
+             "The distribution of the instances, uint32 [num_instances]; None without sampling.")
         .def(
             "send",
             [](PyCpuPool& p, TaskIdsArg env_ids, TaskIdsArg actions, TaskIdsArg next_task_ids) {

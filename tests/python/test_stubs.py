@@ -195,14 +195,14 @@ def test_stubs_parse_and_are_typed():
     assert "dead_end: Literal['no_successors', 'none'] = 'no_successors'" in env
     assert "actions: Literal['index', 'label'] = 'index'" in env
     assert "action: mymyr._typing.SupportsDLPack | tuple[mymyr._typing.SupportsDLPack, mymyr._typing.SupportsDLPack] | None" in env
-    assert "def _step_ptrs(self, rows: int, ptrs: Sequence[int], label_width: int, first_env: int = 0," in env
+    assert "def _step_ptrs(self, rows: int, ptrs: Sequence[int], label_width: int, inputs: Sequence[int], first_env: int = 0," in env
     assert "def successor_indices(seed: int, envs: mymyr._typing.SupportsDLPack" in env
     assert ": object" not in env and "-> object" not in env
     # the XLA FFI environments, the RL helpers and the random policy's actions
     assert "def random_actions(self, draws: mymyr._typing.SupportsDLPack, count: mymyr._typing.SupportsDLPack," in env
     jx = (d / "_rl_jax.pyi").read_text()
     assert ("witness_pruning: bool = False, path: Literal['auto', 'fast', 'general'] = 'auto', track_visited: bool | int = False, "
-            "sampler: mymyr._typing.InstanceSampler | None = None) -> None") in jx
+            "sampler: mymyr._typing.InstanceSampler | None = None, costs: bool = False) -> None") in jx
     assert "def visited_capacity(self) -> int" in jx
     assert "def ffi_targets() -> list[tuple[str, str, dict[str, types.CapsuleType], bool]]" in jx
     assert "def initial_states(self) -> list[int]" in jx and "def initial_counts(self) -> list[int]" in jx

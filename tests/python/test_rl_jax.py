@@ -100,6 +100,8 @@ class HostRef:
         self.steps = np.zeros(n, np.int32)
         self.draws = np.zeros(n, np.uint64)
         self.count = np.full(n, self.env.initial_counts[0], np.int32)
+        self.episode_return = np.zeros(n, np.float32)
+        self.episode_over = np.zeros(n, np.bool_)
         self.n, self.rw, self.L = n, rw, self.env.label_width
 
     def step(self, action=None):
@@ -114,9 +116,14 @@ class HostRef:
             binding=np.zeros((n, self.L), np.int32),
             invalid=np.zeros(n, np.bool_),
             goal=np.zeros(n, np.bool_),
+            outcome=np.zeros(n, np.uint8),
+            final_task_ids=np.zeros(n, np.int32),
+            final_steps=np.zeros(n, np.int32),
+            final_return=np.zeros(n, np.float32),
         )
         act = None if action is None else np.asarray(action, np.int64)
-        self.env.step(self.states, steps=self.steps, draws=self.draws, action=act, first_env=self.first_env, **out)
+        self.env.step(self.states, steps=self.steps, draws=self.draws, action=act, first_env=self.first_env,
+                      episode_return=self.episode_return, episode_over=self.episode_over, **out)
         self.count = out["count"]
         return out
 
@@ -142,7 +149,11 @@ def check_equal(ref, out, state, obs, t):
     assert np.array_equal(np.asarray(info["invalid"]), r["invalid"]), t
     assert np.array_equal(np.asarray(info["schema"]), r["schema"]), t
     assert np.array_equal(np.asarray(info["binding"]), r["binding"]), t
-    assert np.array_equal(u64(info["final_state"]), r["final_states"]), t
+    assert np.array_equal(u64(info["final_states"]), r["final_states"]), t
+    for key in ("outcome", "final_task_ids", "final_steps", "final_return"):
+        assert np.array_equal(np.asarray(info[key]), r[key]), (t, key)
+    assert np.array_equal(np.asarray(s2.episode_return), ref.episode_return), t
+    assert np.array_equal(np.asarray(s2.episode_over), ref.episode_over), t
 
 
 CFG = dict(max_steps=12, step_reward=-1.0, goal_reward=2.5, dead_end_reward=-0.5)
@@ -188,7 +199,7 @@ def scan_rollout(env, key, state, acts):
         given = env.step(key, s, jnp.maximum(a, -1))
         pick = a[0] == -2
         out = jax.tree.map(lambda x, y: jnp.where(pick, x, y), rand, given)
-        return out[0], (out[2], out[5]["final_state"])
+        return out[0], (out[2], out[5]["final_states"])
 
     return jax.jit(lambda s, a: jax.lax.scan(body, s, a))(state, jnp.asarray(acts))
 
@@ -235,10 +246,13 @@ def test_autoreset_off_and_reset_where():
             state = out[0]
             done = np.asarray(out[3]) | np.asarray(out[4])
             if done.any():
-                ref.env.reset(ref.states, steps=ref.steps, count=ref.count, mask=done)
+                ref.env.reset(ref.states, steps=ref.steps, count=ref.count, mask=done,
+                              episode_return=ref.episode_return, episode_over=ref.episode_over)
                 state, obs = jax.jit(env.reset_where)(state, jnp.asarray(done))
                 assert np.array_equal(u64(state.states), ref.states)
                 assert np.array_equal(np.asarray(obs.count), ref.count)
+                assert np.array_equal(np.asarray(state.episode_return), ref.episode_return)
+                assert np.array_equal(np.asarray(state.episode_over), ref.episode_over)
         env.check_errors()
 
 
@@ -389,7 +403,7 @@ def test_denormal_numbers(name):
         state = env.refresh(env.reset(None, len(rows))[0]._replace(states=x))
         np.testing.assert_array_equal(state.count, np.diff(offsets))
         info = env.step(0, state, ids)[-1]
-        np.testing.assert_array_equal(u64(info["final_state"])[first], np.asarray(want.succ)[offsets[first]])
+        np.testing.assert_array_equal(u64(info["final_states"])[first], np.asarray(want.succ)[offsets[first]])
 
 
 # ------------------------------------------------------------------------------------------------ mctx, flashbax
@@ -604,7 +618,7 @@ def test_indices_stay_in_range(name):
         env = rj.Env(task, device=device, max_steps=5)
         key = jax.random.key(3)
         state, obs = env.reset(key, n)
-        ids = np.asarray(state.env_id)
+        ids = np.asarray(state.env_ids)
         reached, done = [], []
         for t in range(12):
             if t % 3 == 2:
@@ -613,7 +627,7 @@ def test_indices_stay_in_range(name):
             else:
                 out = checked(lambda s: env.step(key, s), state)
             s2, o2, reward, terminated, truncated, info = out
-            assert np.all(np.asarray(s2.count) >= 0) and np.array_equal(np.asarray(s2.env_id), ids)
+            assert np.all(np.asarray(s2.count) >= 0) and np.array_equal(np.asarray(s2.env_ids), ids)
             sch, bnd = np.asarray(info["schema"]), np.asarray(info["binding"])
             assert np.all((sch >= -1) & (sch < S)) and np.all((bnd >= -1) & (bnd < O))
             assert np.all((sch >= 0) | np.asarray(info["invalid"]) | (np.asarray(state.count) == 0))
@@ -621,7 +635,7 @@ def test_indices_stay_in_range(name):
             c = np.asarray(s2.count)
             assert np.all((ra >= 0) & ((ra < np.minimum(c, 3)) | (c == 0)))
             checked(lambda o, s: rj.transition_item(o, None, env.step(key, s)), o2, s2)
-            reached.append(info["final_state"])
+            reached.append(info["final_states"])
             done.append(terminated | truncated)
             state = s2
         checked(lambda s, m: env.reset_where(s, m), state, jnp.asarray(np.arange(n) % 2 == 0))
@@ -705,19 +719,19 @@ def test_visited_rollouts_equal_cpu_pool(name, autoreset, threads):
         for left, right in ((u64(state.states), batch.states), (reward, batch.reward), (term, batch.terminated),
                             (trunc, batch.truncated), (info["revisited"], batch.revisited),
                             (info["schema"], batch.schema), (info["binding"], batch.binding),
-                            (u64(info["final_state"]), batch.final_states), (state.task_id, batch.task_ids)):
+                            (u64(info["final_states"]), batch.final_states), (state.task_ids, batch.task_ids)):
             np.testing.assert_array_equal(left, right)
-        reached = rl.decode(table, u64(info["final_state"]), ids)
+        reached = rl.decode(table, u64(info["final_states"]), ids)
         absorbed = np.asarray(before.at_goal) | (np.asarray(before.steps) >= 7) | (np.asarray(before.count) == 0)
         expected = [s in histories[i] and (autoreset or not absorbed[i]) for i, s in enumerate(reached)]
         np.testing.assert_array_equal(info["revisited"], expected)
         done = np.asarray(term) | np.asarray(trunc)
-        observed = rl.decode(table, u64(state.states), np.asarray(state.task_id))
+        observed = rl.decode(table, u64(state.states), np.asarray(state.task_ids))
         for i, s in enumerate(reached):
             histories[i].add(s)
             if autoreset and done[i]:
                 histories[i] = {observed[i]}
-        ids = np.asarray(state.task_id).copy()
+        ids = np.asarray(state.task_ids).copy()
         assert not np.asarray(state.visited_status).any()
         if t % 4 == 0:
             if not autoreset:
@@ -734,7 +748,7 @@ def test_visited_rollouts_equal_cpu_pool(name, autoreset, threads):
     np.testing.assert_array_equal(initial.visited_count, np.ones(n, np.int32))
 
 
-VISITED_FIELDS = ("states", "task_id", "steps", "count", "at_goal", "visited", "visited_count", "visited_status")
+VISITED_FIELDS = ("states", "task_ids", "steps", "count", "at_goal", "visited", "visited_count", "visited_status")
 
 
 @pytest.mark.parametrize("capacity", [2, True])
@@ -776,7 +790,7 @@ def test_cuda_visited_tables_equal_cpu(name, autoreset, capacity):
         for k, field in ((2, "reward"), (3, "terminated"), (4, "truncated")):
             np.testing.assert_array_equal(np.asarray(outs[0][k]), np.asarray(outs[1][k]), err_msg=f"{t} {field}")
         np.testing.assert_array_equal(np.asarray(outs[0][-1]["revisited"]), np.asarray(outs[1][-1]["revisited"]))
-        ids = np.asarray(states[0].task_id).copy()
+        ids = np.asarray(states[0].task_ids).copy()
         done = np.asarray(outs[0][3]) | np.asarray(outs[0][4])
         if t % 4 == 0 and not autoreset:
             states = [jax.jit(env.reset_where)(state, done, ids)[0] for env, state in zip(envs, states)]
@@ -821,7 +835,7 @@ def test_visited_overflow_clear_reset_and_scan():
     np.testing.assert_array_equal(flags, expected)
     status = np.asarray(state.visited_status)
     assert status.shape == (6,) and set(status.tolist()) <= {0, 1} and status.any()
-    assert pool.visited_status == 1
+    np.testing.assert_array_equal(pool.visited_status, status)
     # a row whose table is full overflowed
     assert np.all(status[np.asarray(state.visited_count) == 2] == 1)
     mask = np.array([True, False, True, False, False, True])
@@ -854,7 +868,7 @@ ids, mask, actions = np.array([1, 0, 1, 2], np.int32), np.array([True, False, Tr
 goals = dict(zip(("goal_pos", "goal_neg"), (g.view(np.uint32) for g in rl.goal_masks(suite, ids)), strict=True))
 for capacities in (None, dict(entities=1 << 10, args=1 << 12)):
     env = rj.Env(suite, device=device, goals=True, track_visited=True, max_steps=8, observation=encoders,
-                 obs_capacities=capacities, final_state=True)
+                 obs_capacities=capacities)
     with jax.transfer_guard_device_to_device("disallow_explicit"):
         env.reset(3, 4)
         state, obs = env.reset(3, ids, **goals)

@@ -64,10 +64,10 @@ def test_jitted_rollout_matches_the_oracle(table, dev):
             check(oracle.snapshot(range(n)), obs.inputs, capacity)
         if t and t % 9 == 0:  # the caller writes a row of another instance and refreshes
             row, other = int(rng.integers(0, n)), int(rng.integers(0, len(table)))
-            changed = int(state.task_id[row]) != other
+            changed = int(state.task_ids[row]) != other
             initial = jnp.asarray(env.initial_states[other])
             state = refresh(state._replace(states=state.states.at[row].set(initial),
-                                           task_id=state.task_id.at[row].set(other)))
+                                           task_ids=state.task_ids.at[row].set(other)))
             if changed:
                 oracle.reset([row], words_of(env, state.states)[row : row + 1])
         pre, pre_steps = words_of(env, state.states), np.asarray(state.steps).copy()
@@ -133,6 +133,40 @@ def assert_own_buffers(state):
 
 
 @pytest.mark.parametrize("dev", devices())
+def test_every_step_chooses_whether_it_returns_final_states(table, dev):
+    """Steps with ``final=False`` leave out the final states and the providers' final arrays, nothing else: the states,
+    the observations and the other results equal those of the steps that return them, alone and mixed in a scan."""
+    env = make(table, dev, 2, max_steps=4)
+    n, K = 8, 10
+    actions = jnp.asarray(np.random.default_rng(5).integers(-1, 6, (K, n)).astype(np.int32))
+    start, _ = env.reset(jax.random.key(1), ids_of(table, n, 5))
+    step = {final: jax.jit(lambda key, s, a, final=final: env.step(key, s, a, final=final)) for final in (True, False)}
+    states = {True: start, False: start}
+    for k in range(K):
+        out = {final: step[final](jax.random.key(k), states[final], actions[k]) for final in (True, False)}
+        with_final, without = out[True][5], dict(out[False][5])
+        assert set(with_final) - set(without) == {"final_states", "final_inputs"} and set(without) <= set(with_final)
+        same = {name: with_final[name] for name in without}
+        want, got = (*out[True][:5], same), (*out[False][:5], without)
+        for x, y in zip(jax.tree.leaves(want), jax.tree.leaves(got), strict=True):
+            np.testing.assert_array_equal(x, y)
+        states = {final: out[final][0] for final in out}
+
+    def body(state, xs):
+        k, action = xs
+        middle = env.step(jax.random.key(k), state, action[0], final=False)[0]
+        state, *_, info = env.step(jax.random.key(k + 1), middle, action[1])
+        return state, info["final_states"]
+
+    pairs = jnp.arange(0, K, 2), actions.reshape(K // 2, 2, n)
+    scanned, final_states = jax.jit(lambda s: jax.lax.scan(body, s, pairs))(start)
+    assert final_states.shape == (K // 2, n, 2 * env.row_words)
+    np.testing.assert_array_equal(final_states[-1], with_final["final_states"])
+    for x, y in zip(jax.tree.leaves(scanned), jax.tree.leaves(states[True]), strict=True):
+        np.testing.assert_array_equal(x, y)
+
+
+@pytest.mark.parametrize("dev", devices())
 def test_vmap_transforms_every_leaf(table, dev):
     env = make(table, dev, 2, max_steps=5)
     n, B, K = 6, 3, 8
@@ -157,7 +191,7 @@ def test_branches_from_one_state(table, dev):
     state, _ = env.reset(jax.random.key(0), np.zeros(2, np.int32))
     state = env.step(jax.random.key(1), state, jnp.zeros(2, jnp.int32))[0]  # one transition in each ring
     saved = jax.tree.map(np.asarray, state.inputs)
-    expansion = env.expand(state.states, 8, state.task_id, noops=True)
+    expansion = env.expand(state.states, 8, state.task_ids, noops=True)
     loop = int(np.flatnonzero(np.asarray(expansion.noop)[0])[0])
     looped = env.step(jax.random.key(2), state, jnp.full(2, loop, jnp.int32))
     invalid = env.step(jax.random.key(2), state, jnp.full(2, 99, jnp.int32))
@@ -183,7 +217,7 @@ def test_autoresets_into_another_domain(suite, dev):
     rng = np.random.default_rng(4)
     crossed = 0
     for t in range(30):
-        pre, pre_steps, before = words_of(env, state.states), np.asarray(state.steps).copy(), np.asarray(state.task_id)
+        pre, pre_steps, before = words_of(env, state.states), np.asarray(state.steps).copy(), np.asarray(state.task_ids)
         nxt = jnp.asarray(ids_of(suite, n, 100 + t))
         actions = jnp.asarray(rng.integers(-1, 6, n).astype(np.int32))
         state, obs, _, terminated, truncated, info = step(jax.random.key(t), state, actions, next_task_ids=nxt)
@@ -193,7 +227,7 @@ def test_autoresets_into_another_domain(suite, dev):
         check(expected, info["final_inputs"], capacity)
         check(oracle.snapshot(range(n)), obs.inputs, capacity)
         domain = np.asarray(suite.domain_of)
-        crossed += int((done & (domain[before] != domain[np.asarray(state.task_id)])).sum())
+        crossed += int((done & (domain[before] != domain[np.asarray(state.task_ids)])).sum())
     assert crossed
 
 

@@ -19,8 +19,14 @@
 // and hands them over in Delta::aux; next(g, delta) turns them into the successor's metric value.
 //
 // State-independent costs: when every total-cost effect of a schema is an unconditional `increase` by an expression
-// over numbers and static functions, cost(schema, binding) gives the action's cost without a state (the heuristics' real
-// costs, bucket queues). state_independent() says whether this holds for every schema.
+// over numbers and static functions, cost(schema, binding), their sum in the order of the effects, gives the action's
+// cost without a state (the heuristics' real costs, bucket queues). state_independent() says whether this holds for
+// every schema. A schema whose actions are never applicable (e.g. one whose cost is undefined under every binding) has
+// no costs and does not count.
+//
+// Costs of steps: step_cost() is the cost of one step as the environments report it (rl/env.hpp, EnvConfig::costs). It
+// never throws: a negative cost is itself, an undefined one is NaN. check_step_costs() refuses the tasks whose steps
+// have no cost of their own.
 //
 // Relaxation costs: the relaxation heuristics (h_max, h_add, h_FF, set-additive, h², on the CPU and the device) work
 // with integer costs. relaxed_cost(schema, binding) is the action's cost in units of 1 / relaxed_scale(), where
@@ -120,14 +126,54 @@ public:
     [[nodiscard]] f64 cost(u32 schema, const ObjectId* binding) const
     {
         const SchemaCost& c = m_schemas[schema];
-        if (c.kind == Cost::Const)
-            return c.value;
         if (c.kind == Cost::Dynamic)
             throw std::logic_error("mymyr: the cost of this action depends on the state (use ActionCosts::next)");
-        return evaluate_checked(c.expr, binding);
+        return checked(c.kind == Cost::Const ? c.value : evaluate(c, binding));
     }
     /// Parameters of schema s its cost depends on (empty for constant costs).
     [[nodiscard]] const std::vector<u32>& cost_parameters(u32 schema) const noexcept { return m_schemas[schema].params; }
+    /// The expressions whose sum is the state-independent cost of a schema with cost parameters, in the order of their
+    /// effects (indices into TaskData::exprs; empty for constant and for state-dependent costs).
+    [[nodiscard]] const std::vector<u32>& cost_terms(u32 schema) const noexcept { return m_schemas[schema].terms; }
+
+    /// Throws std::invalid_argument naming the schema when the cost of a step depends on the total cost before it: an
+    /// `assign`, `scale-up` or `scale-down` of total-cost, or an `increase` by an expression that reads it. Refuses
+    /// `decrease`, too (a negative cost under another name).
+    void check_step_costs() const;
+    /// Whether the cost of a step by an action of schema s depends on the state: step_cost(delta, before) gives it, else
+    /// step_cost(schema, binding).
+    [[nodiscard]] bool step_needs_state(u32 schema) const noexcept
+    {
+        return m_schemas[schema].kind == Cost::Dynamic && !m_fixed_metric;
+    }
+    /// The same for any schema of the task.
+    [[nodiscard]] bool step_needs_state() const noexcept { return !m_independent && !m_fixed_metric; }
+    /// The cost of a step by action (schema, binding), whose cost does not depend on the state: its cost(), the change
+    /// of a metric that has one value in every state, or 1 for unit costs. Never throws: negative costs as they are, NaN
+    /// where the cost is undefined. Never -0.
+    [[nodiscard]] f64 step_cost(u32 schema, const ObjectId* binding) const noexcept
+    {
+        const SchemaCost& c = m_schemas[schema];
+        return c.kind == Cost::Expr ? evaluate(c, binding) : c.value;
+    }
+    /// The cost of the step under delta d from a state with metric value `before` (value(); StateMetric only): the sum
+    /// of the increases of total-cost, the change of the metric, or 1. Never throws: NaN where the objective has no
+    /// value. Never -0.
+    [[nodiscard]] f64 step_cost(const Delta& d, f64 before) const noexcept
+    {
+        f64 c = m_kind == Kind::Unit ? 1 : 0;
+        if (m_kind == Kind::TotalCost)
+            for (const AuxWrite& a : d.aux)
+                c += a.value;
+        else if (m_kind == Kind::StateMetric)
+            c += plan::eval(*m_num, m_num->metric, d.num, nullptr) - before;
+        return c;
+    }
+    /// The metric's value in state s (StateMetric; 0 for the other kinds), NaN where it is undefined.
+    [[nodiscard]] f64 value(StateView s) const noexcept
+    {
+        return m_kind == Kind::StateMetric ? plan::eval(*m_num, m_num->metric, s.num, nullptr) : 0;
+    }
 
     /// relaxed_cost() of an action whose state-independent cost is undefined (a missing static function value or a
     /// division by zero): its total-cost effect is undefined, so it is never applicable.
@@ -150,19 +196,27 @@ private:
     {
         Const,
         Expr,
-        Dynamic,  // conditional, not an increase, over fluent functions, or several effects: next() only
+        Dynamic,  // conditional, not an increase, or over fluent functions: next() only
     };
     struct SchemaCost
     {
         Cost kind = Cost::Const;
-        f64 value = 1;
-        u32 expr = 0;
+        f64 value = 1;           // Const (NaN: no action is applicable), or every step's under a fixed metric
+        std::vector<u32> terms;  // Expr: cost_terms()
         std::vector<u32> params;
     };
 
     [[nodiscard]] u32 decimal_places(u32 expr) const;
     [[nodiscard]] f64 evaluate(u32 expr, const ObjectId* binding) const;
-    [[nodiscard]] f64 evaluate_checked(u32 expr, const ObjectId* binding) const;
+    /// The sum of the terms of c, added up from 0.
+    [[nodiscard]] f64 evaluate(const SchemaCost& c, const ObjectId* binding) const
+    {
+        f64 sum = 0;
+        for (const u32 e : c.terms)
+            sum += evaluate(e, binding);
+        return sum;
+    }
+    [[nodiscard]] static f64 checked(f64 cost);
     [[nodiscard]] bool function_key(u32 func, const ObjectId* args, u32 arity, u64& key) const noexcept;
 
     const Task* m_task;
@@ -174,6 +228,7 @@ private:
     f64 m_initial = 0;
     f64 m_scale = 1;
     bool m_exact = true;
+    bool m_fixed_metric = false;  // StateMetric: the metric reads no fluent of the state
     std::string m_metric_text;
     std::vector<u32> m_func_places;  // per static function: decimal places of its values
     std::vector<SchemaCost> m_schemas;

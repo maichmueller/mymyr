@@ -139,7 +139,7 @@ std::string best_first_unsupported(const Task& task, const DeviceBestFirstOption
     }
     catch (const std::invalid_argument&)
     {
-        return {};  // a negative or undefined constant cost: the search fails (status Failed), as on the CPU
+        return {};  // a negative constant cost: the search fails (status Failed), as on the CPU
     }
     if (!task.numeric_slots() && !costs->unit() && (!costs->state_independent() || !costs->integral()))
         return costs->state_independent() ? "action costs that are not integral" : "action costs that depend on the state";
@@ -246,7 +246,7 @@ struct Driver
                                       : "mymyr astar_eager (device): A* needs non-negative action costs, and an applicable "
                                         "action has a negative cost");
         if (hc->error & bfk::k_err_cost)
-            throw std::domain_error("mymyr: device best-first search: an applicable action's cost is undefined or 2^31 or more");
+            throw std::domain_error("mymyr: device best-first search: an applicable action's cost is 2^31 or more");
         if (hc->error & bfk::k_err_overflow)
             throw std::overflow_error("mymyr: device best-first search: a g or f value does not fit 32 bits");
         if (hc->eval_flags[1])

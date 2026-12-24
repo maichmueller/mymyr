@@ -3,8 +3,9 @@ rollout (build/.../mymyr_device_env_rollout_bench: cuda::DeviceEnv in a C++ loop
 
   - scan: ``jax.jit`` of a ``lax.scan`` over T steps of ``Env.step(key, state)`` (the random policy of the
     counter-based RNG; the device fast path runs in XLA FFI calls on XLA's stream). The scan carries the state and a
-    reward sum; the step writes reward, terminated, truncated, goal, invalid and schema every step, and with --labels /
-    --final also the bindings and final states (as mymyr_device_env_rollout_bench --labels --final);
+    reward sum; the step writes reward, terminated, truncated, goal, invalid, schema and the episode records every
+    step, and with --labels / --final also the bindings and final states (as mymyr_device_env_rollout_bench --records
+    --labels --final);
   - loop: the jitted single step called from Python T times (the dispatch cost per step).
 
     env CUDA_VISIBLE_DEVICES=0 JAX_PLATFORMS=cuda,cpu XLA_PYTHON_CLIENT_PREALLOCATE=false \\
@@ -17,6 +18,7 @@ small as this one: the step and the reward sum; ``--xla_gpu_enable_command_buffe
 """
 
 import argparse
+import functools
 import json
 import os
 import pathlib
@@ -57,7 +59,7 @@ def main():
     for name in a.tasks.split(","):
         task = mymyr.Task.from_text(str(ROOT / "tests/data/tasks" / f"{name}.txt"), atoms="dense")
         for n in map(int, a.envs.split(",")):
-            env = rj.Env(task, device="cuda", max_steps=a.max_steps, labels=a.labels, final_state=a.final)
+            env = rj.Env(task, device="cuda", max_steps=a.max_steps, labels=a.labels)
             common = {"task": name, "envs": n, "fast": env.fast, "labels": a.labels, "final": a.final,
                       "xla_flags": os.environ.get("XLA_FLAGS", "")}  # fmt: skip
             if "scan" in a.modes:
@@ -66,7 +68,7 @@ def main():
                 def rollout(state):
                     def body(carry, _):
                         s, acc = carry
-                        s, obs, reward, terminated, truncated, info = env.step(key, s)
+                        s, obs, reward, terminated, truncated, info = env.step(key, s, final=a.final)
                         return (s, acc + reward), None
 
                     zero = jnp.zeros(state.count.shape, jnp.float32)
@@ -85,7 +87,7 @@ def main():
                 print(json.dumps({**common, "mode": "scan", "steps_per_s": n * a.steps / t,
                                   "us_per_step": t / a.steps * 1e6}), flush=True)  # fmt: skip
             if "loop" in a.modes:
-                step = jax.jit(env.step)
+                step = jax.jit(functools.partial(env.step, final=a.final))
                 state, _ = env.reset(key, n)
                 for _ in range(5):
                     state = step(key, state)[0]

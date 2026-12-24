@@ -106,23 +106,21 @@ private:
             static_atoms[a.pred.v].push_back(&a);
         C.statics.resize(m);
         for (u32 p = 0; p < m; ++p)
-        {
-            if (C.kinds[p] != PredKind::Static)
-                continue;
-            if (C.arity[p] == 1)
-            {
-                s_unary[p].assign(OW, 0);
-                for (const GroundAtom* a : static_atoms[p])
-                    bits::set(s_unary[p].data(), T.objects_of(*a)[0].v);
-            }
-            build_relation(p);
-        }
+            if (C.kinds[p] == PredKind::Static)
+                build_relation(p, C.arity[p],
+                               [&] { return "static predicate '" + std::string(T.str(T.predicates[p].name)) + "'"; });
     }
 
-    void build_relation(u32 p)
+    /// The static relation p of arity `ar` from static_atoms[p] (`name` names it in errors).
+    void build_relation(u32 p, u32 ar, auto&& name)
     {
+        if (ar == 1)
+        {
+            s_unary[p].assign(OW, 0);
+            for (const GroundAtom* a : static_atoms[p])
+                bits::set(s_unary[p].data(), T.objects_of(*a)[0].v);
+        }
         plan::StaticRelation& R = C.statics[p];
-        const u32 ar = C.arity[p];
         R.arity = ar;
         std::vector<std::vector<u32>> rank(ar, std::vector<u32>(n, ~0u));
         std::vector<u32> dsize(ar, 0);
@@ -141,8 +139,7 @@ private:
         for (u32 i = 0; i < ar; ++i)
             size = sat_mul(size, dsize[i]);
         if (size >= plan::StaticRelation::k_outside)
-            throw std::invalid_argument("mymyr: static predicate '" + std::string(T.str(T.predicates[p].name)) +
-                                        "' has a key space of 2^56 or more");
+            throw std::invalid_argument("mymyr: " + name() + " has a key space of 2^56 or more");
         R.size = size;
         R.rs.assign(static_cast<usize>(ar) * n, plan::StaticRelation::k_outside);
         u64 stride = 1;
@@ -493,45 +490,6 @@ private:
                         }
                     }
                     const auto targs = TaskData::slice(T.terms, e.terms);
-                    std::vector<u32> vars;  // the target's distinct parameters
-                    for (Term t : targs)
-                        if (!is_object(t) && std::ranges::find(vars, term_parameter(t)) == vars.end())
-                            vars.push_back(term_parameter(t));
-                    auto var_of = [&](Term t) { return static_cast<u32>(std::ranges::find(vars, term_parameter(t)) - vars.begin()); };
-                    // the static literals over these variables and constants, each checked at its last variable
-                    std::vector<std::vector<const Literal*>> at(vars.size() + 1);
-                    auto take = [&](std::span<const Literal> ls)
-                    {
-                        for (const Literal& l : ls)
-                        {
-                            if (T.predicates[l.pred.v].kind != PredKind::Static)
-                                continue;
-                            u32 last = 0;
-                            bool inside = true;
-                            for (Term t : T.terms_of(l))
-                                if (!is_object(t))
-                                {
-                                    const u32 i = var_of(t);
-                                    inside = inside && i < vars.size();
-                                    last = std::max(last, i + 1);
-                                }
-                            if (inside)
-                                at[last].push_back(&l);
-                        }
-                    };
-                    take(T.literals_of(sc.precondition));
-                    take(T.literals_of(ce.condition));
-                    std::vector<u32> val(vars.size(), 0);
-                    auto holds = [&](const Literal* lp)
-                    {
-                        const Literal& l = *lp;
-                        const plan::StaticRelation& R = C.statics[l.pred.v];
-                        const auto ts = T.terms_of(l);
-                        u64 k = 0;
-                        for (u32 i = 0; i < R.arity; ++i)
-                            k += R.rs[static_cast<usize>(i) * n + (is_object(ts[i]) ? term_object(ts[i]).v : val[var_of(ts[i])])];
-                        return R.contains(k) == l.positive;
-                    };
                     auto fail = [&](const char* what)
                     {
                         throw std::invalid_argument(std::string("mymyr: an assign effect of action '") + std::string(T.str(sc.name)) +
@@ -540,37 +498,258 @@ private:
                                                     "' that have no initial value (each needs a numeric slot); give them "
                                                     "initial values or constrain the action's parameters with static predicates");
                     };
-                    if (!std::ranges::all_of(at[0], holds))
-                        continue;
-                    std::function<void(u32)> bind = [&](u32 d)
-                    {
-                        if (d == vars.size())
+                    const bool all = static_bindings(
+                        targs, {T.literals_of(sc.precondition), T.literals_of(ce.condition)}, visits, k_max_visits,
+                        [&](std::span<const ObjectId> args)
                         {
                             key.clear();
-                            for (Term t : targs)
-                                key.push_back(is_object(t) ? term_object(t).v : val[var_of(t)]);
+                            for (ObjectId o : args)
+                                key.push_back(o.v);
                             if (seen[f].insert(key).second)
                             {
                                 if (undefined_keys.size() >= k_max_undefined)
                                     fail("more than 65536 values");
-                                std::vector<ObjectId> args;
-                                for (u32 o : key)
-                                    args.push_back(ObjectId{o});
-                                undefined_keys.emplace_back(f, std::move(args));
+                                undefined_keys.emplace_back(f, std::vector<ObjectId>(args.begin(), args.end()));
                             }
-                            return;
-                        }
-                        for (u32 o = 0; o < n; ++o)
-                        {
-                            if (++visits > k_max_visits)
-                                fail("too many values to enumerate");
-                            val[d] = o;
-                            if (std::ranges::all_of(at[d + 1], holds))
-                                bind(d + 1);
-                        }
-                    };
-                    bind(0);
+                            return true;
+                        });
+                    if (!all)
+                        fail("too many values to enumerate");
                 }
+    }
+
+    /// Calls f(objects) with the ground instance of `terms` (objects and parameters) under every binding of their
+    /// parameters that satisfies the static literals of `conditions` over these parameters and constants, until f
+    /// returns false. `visits` counts the objects tried; false when it would exceed `most`.
+    template<class F>
+    bool static_bindings(std::span<const Term> terms, std::initializer_list<std::span<const Literal>> conditions,
+                         u64& visits, u64 most, F&& f) const
+    {
+        const std::vector<u32> vars = distinct_params(terms);
+        auto var_of = [&](Term t)
+        { return static_cast<u32>(std::ranges::find(vars, term_parameter(t)) - vars.begin()); };
+        // the static literals over these variables and constants, each checked at its last variable
+        std::vector<std::vector<const Literal*>> at(vars.size() + 1);
+        for (std::span<const Literal> ls : conditions)
+            for (const Literal& l : ls)
+            {
+                if (T.predicates[l.pred.v].kind != PredKind::Static)
+                    continue;
+                u32 last = 0;
+                bool inside = true;
+                for (Term t : T.terms_of(l))
+                    if (!is_object(t))
+                    {
+                        const u32 i = var_of(t);
+                        inside = inside && i < vars.size();
+                        last = std::max(last, i + 1);
+                    }
+                if (inside)
+                    at[last].push_back(&l);
+            }
+        std::vector<u32> val(vars.size(), 0);
+        auto object = [&](Term t) { return is_object(t) ? term_object(t) : ObjectId{val[var_of(t)]}; };
+        auto holds = [&](const Literal* l)
+        {
+            const plan::StaticRelation& R = C.statics[l->pred.v];
+            const auto ts = T.terms_of(*l);
+            u64 k = 0;
+            for (u32 i = 0; i < R.arity; ++i)
+                k += R.rs[static_cast<usize>(i) * n + object(ts[i]).v];
+            return R.contains(k) == l->positive;
+        };
+        if (!std::ranges::all_of(at[0], holds))
+            return true;
+        std::vector<ObjectId> args;
+        bool inside = true;
+        std::function<bool(u32)> bind = [&](u32 d)  // whether to go on
+        {
+            if (d == vars.size())
+            {
+                args.clear();
+                for (Term t : terms)
+                    args.push_back(object(t));
+                return static_cast<bool>(f(std::span<const ObjectId>(args)));
+            }
+            for (u32 o = 0; o < n; ++o)
+            {
+                if (++visits > most)
+                    return inside = false;
+                val[d] = o;
+                if (std::ranges::all_of(at[d + 1], holds) && !bind(d + 1))
+                    return false;
+            }
+            return true;
+        };
+        bind(0);
+        return inside;
+    }
+
+    // ------------------------------------------------------------------------------------------------ total-cost
+    // An action whose total-cost effect has an undefined value, or whose total-cost effects are incompatible, is not
+    // applicable. For the unconditional effects this is a static property of the binding: the preconditions get the
+    // literals that say so, over static relations of their own ("static function f has a value there"), so that every
+    // matcher, mask and applicability test drops these bindings, whether or not it evaluates numeric effects.
+
+    /// A static function that an expression reads at `terms`: it must have a value there (`nonzero`: other than 0).
+    struct Need
+    {
+        u32 func;
+        bool nonzero;
+        Range terms;
+    };
+    [[nodiscard]] bool has_value(const Need& x, std::span<const ObjectId> args) const
+    {
+        const plan::FunctionTable& F = N.tables[x.func];
+        const f64 v = F.value_of(function_key(F, args));
+        return !std::isnan(v) && !(x.nonzero && v == 0);
+    }
+    /// What is known statically of the value of an expression of a total-cost effect.
+    struct CostValue
+    {
+        f64 most = 0;        // bound of its magnitude where it is defined
+        bool never = false;  // it is undefined under every binding
+        bool open = false;   // it may be undefined where its needs are met
+    };
+    /// The value of expression e, with what it needs to be defined appended to `needs`. `nonzero`: a divisor, or the
+    /// factor of a scale-down, which must not be 0 either.
+    CostValue cost_value(u32 e, bool nonzero, std::vector<Need>& needs) const
+    {
+        const Expr& x = T.exprs[e];
+        auto constant = [&](f64 v) { return CostValue{std::abs(v), std::isnan(v) || (nonzero && v == 0), false}; };
+        CostValue r;
+        switch (x.op)
+        {
+            case ExprOp::Number: return constant(x.value);
+            case ExprOp::Function:
+            {
+                const u32 f = x.func.v;
+                if (T.functions[f].kind == FuncKind::Auxiliary)
+                    return constant(0);  // as in emit_expr
+                const plan::FunctionTable& F = N.tables[f];
+                if (F.fluent)
+                    return {0, N.slots == 0, true};
+                const auto terms = TaskData::slice(T.terms, x.terms);
+                if (std::ranges::all_of(terms, [](Term t) { return is_object(t); }))
+                {
+                    std::vector<ObjectId> objs;
+                    for (Term t : terms)
+                        objs.push_back(term_object(t));
+                    return constant(F.value_of(function_key(F, objs)));
+                }
+                for (const auto& v : T.static_values)
+                    if (v.func.v == f && !std::isnan(v.value))
+                        r.most = std::max(r.most, std::abs(v.value));
+                needs.push_back({f, nonzero, x.terms});
+                break;
+            }
+            case ExprOp::Neg: r = cost_value(x.a, nonzero, needs); break;
+            default:
+            {
+                const bool division = x.op == ExprOp::Div;
+                const CostValue a = cost_value(x.a, false, needs), b = cost_value(x.b, division, needs);
+                r.never = a.never || b.never;
+                r.open = a.open || b.open || nonzero;  // a compound factor may be 0
+                r.most = x.op == ExprOp::Mul ? a.most * b.most : division ? a.most / smallest(x.b) : a.most + b.most;
+                break;
+            }
+        }
+        r.open = r.open || !std::isfinite(r.most);  // the arithmetic may leave the finite values
+        return r;
+    }
+    /// The smallest magnitude other than 0 of divisor e (0: unknown).
+    f64 smallest(u32 e) const
+    {
+        const Expr& x = T.exprs[e];
+        if (x.op == ExprOp::Number)
+            return std::abs(x.value);
+        if (x.op == ExprOp::Neg)
+            return smallest(x.a);
+        if (x.op != ExprOp::Function || T.functions[x.func.v].kind != FuncKind::Static)
+            return 0;
+        f64 least = std::numeric_limits<f64>::infinity();
+        for (const auto& v : T.static_values)
+            if (v.func.v == x.func.v && !std::isnan(v.value) && v.value != 0)
+                least = std::min(least, std::abs(v.value));
+        return least;
+    }
+
+    /// The literal that says so, over a static relation of its own past the predicates'.
+    Literal need_literal(const Need& x)
+    {
+        const auto [it, fresh] = value_relations.try_emplace({x.func, x.nonzero}, static_cast<u32>(C.statics.size()));
+        const u32 p = it->second;
+        if (fresh)
+        {
+            C.statics.emplace_back();
+            s_unary.emplace_back();
+            static_atoms.emplace_back();
+            for (const auto& v : T.static_values)
+                if (v.func.v == x.func && has_value(x, TaskData::slice(T.object_ids, v.objects)))
+                    static_atoms[p].push_back(&value_atoms.emplace_back(PredicateId{p}, v.objects));
+            build_relation(p, T.functions[x.func].arity,
+                           [&] { return "function '" + std::string(T.str(T.functions[x.func].name)) + "'"; });
+        }
+        return {PredicateId{p}, true, x.terms};
+    }
+
+    /// The preconditions that the total-cost effects of a schema imply.
+    struct CostRules
+    {
+        std::vector<Literal> pre;  // static literals the schema's own do not imply
+        bool never = false;        // no binding is applicable
+        bool open = false;         // Schema::cost_decides
+    };
+    CostRules cost_rules(const Schema& s)
+    {
+        CostRules r;
+        const auto pre = T.literals_of(s.precondition);
+        // the needs that the static literals of `conditions` do not imply; the budget bounds the time per task, a need
+        // beyond it is kept
+        auto open_needs = [&](std::vector<Need> needs, std::initializer_list<std::span<const Literal>> conditions)
+        {
+            std::erase_if(needs, [&](const Need& x)
+            {
+                bool implied = true;
+                const bool all = static_bindings(TaskData::slice(T.terms, x.terms), conditions, cost_visits,
+                                                 u64{1} << 22, [&](std::span<const ObjectId> args)
+                                                 { return implied = has_value(x, args); });
+                return all && implied;
+            });
+            return needs;
+        };
+        auto conditional = [](const ConditionalEffect& ce)
+        {
+            return ce.extra_params.count != 0 || ce.condition.literals.count != 0 ||
+                   ce.condition.constraints.count != 0;
+        };
+        std::vector<Need> needs;
+        u8 fixed = 0;
+        for (const ConditionalEffect& ce : T.effects_of(s))
+            if (ce.auxiliary && !conditional(ce))
+            {
+                const u8 family = plan::effect_family(ce.auxiliary->op);
+                const CostValue v = cost_value(ce.auxiliary->expr, ce.auxiliary->op == AssignOp::ScaleDown, needs);
+                r.never = r.never || v.never || !plan::compatible_family(fixed, family);
+                r.open = r.open || v.open;
+                fixed = family;
+            }
+        for (const Need& x : open_needs(std::move(needs), {pre}))
+            r.pre.push_back(need_literal(x));
+        for (const ConditionalEffect& ce : T.effects_of(s))
+            if (ce.auxiliary && conditional(ce))
+            {
+                // an effect that does not fire decides nothing: these are never static preconditions
+                const u8 family = plan::effect_family(ce.auxiliary->op);
+                needs.clear();
+                const CostValue v = cost_value(ce.auxiliary->expr, ce.auxiliary->op == AssignOp::ScaleDown, needs);
+                // two firings of one effect with forall parameters are compatible as two effects are
+                const bool alone = fixed == 0 && (ce.extra_params.count == 0 || family != 1);
+                r.open = r.open || v.never || v.open || !(alone || (fixed && plan::compatible_family(fixed, family))) ||
+                         !open_needs(needs, {pre, T.literals_of(ce.condition)}).empty();
+                fixed = family;
+            }
+        return r;
     }
 
     void emit_const(f64 v)
@@ -766,8 +945,12 @@ private:
     }
 
     // ------------------------------------------------------------------------------------------------ matchers
+    /// Static relations of the plan's own follow the predicates' in C.statics (need_literal).
+    bool is_static(u32 p) const { return p >= C.kinds.size() || C.kinds[p] == PredKind::Static; }
     plan::LitKind kind_of(u32 p) const
     {
+        if (is_static(p))
+            return plan::LitKind::Static;
         switch (C.kinds[p])
         {
             case PredKind::Static: return plan::LitKind::Static;
@@ -824,7 +1007,7 @@ private:
         for (const Literal& l : lits)
         {
             const u32 p = l.pred.v;
-            const bool fluent = C.kinds[p] != PredKind::Static;  // fluent or derived: per-state
+            const bool fluent = !is_static(p);  // fluent or derived: per-state
             const auto terms = T.terms_of(l);
             const auto vars = distinct_params(terms);
             std::vector<u32> fvars;
@@ -842,7 +1025,7 @@ private:
                     m.pre_checks.push_back(check(l));
                 continue;
             }
-            const u32 ar = C.arity[p];
+            const u32 ar = l.terms.count;
             if (ar == 1)
             {
                 const u32 v = fvars[0];
@@ -1160,7 +1343,10 @@ private:
                     effect_params(*ce.auxiliary, ps);
                 mark(ps);
             }
-            const auto pre = T.literals_of(s.precondition);
+            const CostRules costs = cost_rules(s);
+            c.cost_decides = costs.open;
+            std::vector<Literal> pre(std::from_range, T.literals_of(s.precondition));
+            pre.insert(pre.end(), costs.pre.begin(), costs.pre.end());
             const auto pre_cons = T.constraints_of(s.precondition);
             c.pre[0] = matcher(pre, c.arity, 0, relevant, pre_cons);
             c.pre[1] = matcher(pre, c.arity, 0, std::vector<u8>(c.arity, 1), pre_cons);
@@ -1168,10 +1354,11 @@ private:
                 c.pre_lits.push_back(check(l));
             for (const NumericConstraint& nc : pre_cons)
                 c.pre_nums.push_back(compile_check(nc));
-            if (!formalism::has_representatives(T, s))
+            if (costs.never || !formalism::has_representatives(T, s))
             {
-                // A collapsed parameter without an object of its type: the schema has no action. Its matchers never
-                // match, and a check that never holds (a key outside every static relation) refuses a given binding.
+                // A total-cost effect without a value, or a collapsed parameter without an object of its type: the
+                // schema has no action. Its matchers never match, and a check that never holds (a key outside every
+                // static relation) refuses a given binding.
                 c.pre[0].never = c.pre[1].never = true;
                 plan::Check none;
                 none.pat.kind = plan::LitKind::Static;
@@ -1539,6 +1726,9 @@ private:
     std::vector<std::vector<u64>> s_unary;
     std::vector<std::vector<const GroundAtom*>> static_atoms;
     std::deque<std::pair<u32, std::vector<ObjectId>>> undefined_keys;  // (function, arguments) without an initial value
+    std::map<std::pair<u32, bool>, u32> value_relations;               // need_literal: (function, nonzero) -> relation
+    std::deque<GroundAtom> value_atoms;                                // their atoms
+    u64 cost_visits = 0;                                               // cost_rules: objects tried
     std::map<std::tuple<u32, u32, u32>, u64> row_tables;
     plan::Numeric& N = C.num;
     std::unordered_map<std::string, plan::NumProg> m_programs;  // compile_expr: code key -> program

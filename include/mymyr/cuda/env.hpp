@@ -57,6 +57,10 @@
 // initial state's key, a step's finish tests and inserts the reached state's (StepOutputs::revisited) unless the row's
 // episode is over without autoreset, and an autoreset restarts the table with the new initial state; overflow sets
 // the status on the device (no host read). The keys are State::hash of the rows (an instance's own numeric words).
+// Costs (rl::EnvConfig::costs): a step's finish evaluates the cost program (mymyr/cuda/cost_program.hpp) of the row's
+// instance at the label of its move. A cost that depends on the state (conditional total-cost effects, costs or metrics
+// over numeric fluents: tasks of the general path) is computed on the host from the states before the move, for every
+// row of the batch; the costs never decide the path.
 // The results do not depend on the path, the chunk sizes, the bucket launches or the launch configuration, and an
 // environment's trajectory does not depend on the batch it runs in (its RNG stream is its id, EnvBatch::first_env +
 // row, or env_ids[row]).
@@ -82,6 +86,7 @@
 #include "mymyr/rl/task_table.hpp"
 
 #include <memory>
+#include <span>
 #include <string>
 
 namespace mymyr::cuda
@@ -123,6 +128,11 @@ public:
     /// The RNG key of the random policy (EnvConfig::seed), on the host and on the device (stream-ordered: steps
     /// enqueued before keep the old key; graphs replayed after take the new one).
     void set_seed(u64 seed);
+    /// rl::HostEnv::set_instance_weights on device arrays: the distribution of the weights [instances] (doubles, or
+    /// floats without f64) into `thresholds` [instances] (null: the env's own, EnvConfig::instance_thresholds), in stream
+    /// order: calls enqueued before draw from what it held. Weights that are negative, not finite or all zero leave the
+    /// distribution as it is and are reported by check_errors(). Capturable on every path.
+    void set_instance_weights(const void* weights, bool f64, u32* thresholds = nullptr);
     [[nodiscard]] bool fast() const noexcept;
     /// Empty if reset(), refresh() and step() can be captured into a CUDA graph (the fast path), else why not.
     [[nodiscard]] std::string capture_unsupported() const;
@@ -176,6 +186,13 @@ public:
     /// device, null: all rows) hold their current states' keys only; the overflow status is kept. A task id outside the suite
     /// hashes as instance 0 and is reported by check_errors(). Capturable on every path.
     void clear_visited(rl::EnvBatch& b, const u8* mask = nullptr);
+    /// rl::restore_rows on device arrays (index, mask: device): the rows of a batch of this env continue from those of
+    /// saved arrays. `columns`: every array of the batch, its cache included. Over several instances the cached launch
+    /// order of the batch, whose task ids and counts (null on the general path) are `task_ids` and `counts`, is made
+    /// anew, unless every row takes its own. A row whose index is outside [0, source_rows) stays as it is and is
+    /// reported by check_errors(). Capturable on every path.
+    void restore(std::span<const rl::RestoreColumn> columns, u64 rows, u64 source_rows, const i64* index,
+                 const u8* mask, const i32* task_ids, u32* counts);
     void goal(const rl::EnvBatch& b, u8* goal);
     /// rl::HostEnv::step on device arrays; action [rows] (device, none: the random policy); next_task_ids [rows]
     /// (device, optional: the instance an autoresetting row restarts in, of any domain of the suite; an id outside it,
@@ -191,10 +208,10 @@ public:
     /// max_actions (~u32{0}: no limit), 0 where count[i] is 0.
     void random_actions(const u64* draws, const i32* count, u64 rows, u64 first_env, u32 max_actions, i64* out);
     /// Synchronizes the stream; throws std::logic_error if a fast-path step found a state whose cache did not match it
-    /// (states written without refresh()), std::invalid_argument for task ids outside the suite (reset, next_task_ids)
-    /// or per-env goal masks outside their instance's fluent slots.
-    /// Not during a capture (the flags of replayed graphs accumulate until the next check). The general path's step()
-    /// and refresh() synchronize anyway: they raise the flagged task ids first.
+    /// (states written without refresh()), std::invalid_argument for task ids outside the suite (reset, next_task_ids),
+    /// per-env goal masks outside their instance's fluent slots, invalid instance weights or restored rows outside
+    /// their source. Not during a capture (the flags of replayed graphs accumulate until the next check). The general
+    /// path's step() and refresh() synchronize anyway: they raise the flagged arguments first.
     void check_errors();
 
     struct Impl;

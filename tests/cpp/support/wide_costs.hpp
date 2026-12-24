@@ -1,12 +1,15 @@
 #pragma once
-// Test support: a PDDL domain whose action costs need the device's cost programs (cuda/cost_program.hpp):
+// Test support for action costs. A PDDL domain whose costs need the device's cost programs (cuda/cost_program.hpp):
 // five cost parameters, a static function of 30^5 > 2^24 keys, operands evaluated in both orders (the deeper first:
-// reversed - and /). The device state spaces and A* compare their costs with the CPU's on it.
+// reversed - and /); the device state spaces and A* compare their costs with the CPU's on it. And actions with several
+// increases of total-cost, which the front end merges into one.
 
 #include "mymyr/core/types.hpp"
+#include "mymyr/formalism/task_data.hpp"
 
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace mymyr::test
 {
@@ -54,5 +57,33 @@ inline std::string wide_problem(u32 n)
     }
     p += ")\n (:goal (at c" + std::to_string(n / 2) + "))\n (:metric minimize (total-cost)))\n";
     return p;
+}
+
+/// The task with every increase of total-cost by a sum written as two increases, one per operand: every action costs
+/// what it costs in `t`.
+inline formalism::TaskData split_increases(formalism::TaskData t)
+{
+    std::vector<formalism::ConditionalEffect> effects;
+    for (formalism::Schema& s : t.schemas)
+    {
+        const u32 first = static_cast<u32>(effects.size());
+        for (const formalism::ConditionalEffect& e : t.effects_of(s))
+        {
+            effects.push_back(e);
+            if (!e.auxiliary || e.auxiliary->op != formalism::AssignOp::Increase ||
+                t.exprs[e.auxiliary->expr].op != formalism::ExprOp::Add)
+                continue;
+            const formalism::Expr& sum = t.exprs[e.auxiliary->expr];
+            effects.back().auxiliary->expr = sum.a;
+            formalism::ConditionalEffect more = e;
+            more.effects = {};
+            more.numeric_effects = {};
+            more.auxiliary->expr = sum.b;
+            effects.push_back(more);
+        }
+        s.effects = {first, static_cast<u32>(effects.size()) - first};
+    }
+    t.conditional_effects = std::move(effects);
+    return t;
 }
 }  // namespace mymyr::test

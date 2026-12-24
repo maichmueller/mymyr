@@ -13,9 +13,11 @@ of one):
 
 - :class:`BatchedEnv`: the same environments without TorchRL: state tensors on the device plus ``reset(mask,
   task_ids=...)``, ``step(action, next_task_ids=...)`` (``action=None``: the random policy of the counter-based RNG)
-  and ``refresh()``. The device step makes no host round trip.
+  and ``refresh()``. The device step makes no host round trip. ``snapshot()`` copies the state of the environments and
+  ``restore(snapshot, index=..., mask=...)`` continues them from any of its rows (:class:`EnvSnapshot`);
+  ``state_dict()`` and ``load_state_dict()`` save them, for any device.
 
-- torch custom ops (``torch.library``; :mod:`mymyr.rl.torch._ops`): ``reset / refresh / step /
+- torch custom ops (``torch.library``; :mod:`mymyr.rl.torch._ops`): ``reset / refresh / step / restore /
   random_actions`` on an environment handle, and ``expand`` (padded [N, K]) / ``expand_flat`` (CSR;
   ``capacity=None``: the row count is an unbacked symbolic size under ``torch.compile``; ``derived=True``
   includes the derived words of the successors) on a table or suite handle
@@ -42,9 +44,14 @@ successors in canonical order; the environment moves there (an index outside [0,
 flagged ``invalid``; a state without successors is stuck: no move, terminated). reward = step_reward (+ goal_reward if
 the reached state is a goal, + dead_end_reward if it is a non-goal state without successors); terminated = goal or
 dead end (``dead_end="no_successors"``, terminal unless ``dead_end_terminal=False``; ``"none"``: no dead ends);
-truncated = not terminated and max_steps is set and the episode reached max_steps steps. With autoreset (BatchedEnv's
-default) a finished environment restarts from a sampled instance (or of ``next_task_ids[i]``) within
-the step (``final=True`` returns the reached states); PlanningEnv leaves resets to TorchRL. With ``goals=True`` each
+truncated = not terminated and max_steps is set and the episode reached max_steps steps (of its instance: one limit,
+or one per instance). Every step also reports the record of the episode it was taken in, before the autoreset:
+``outcome`` (:class:`mymyr.rl.Outcome`, nonzero in the one step that ends the episode), ``final_task_ids``,
+``final_steps`` and ``final_return``, and with ``costs=True`` ``cost``, the cost of its action under the task's
+objective, and ``final_cost``. :class:`EpisodeStats` sums these records up per instance, on the environments' device.
+With autoreset (BatchedEnv's default) a finished environment restarts from the
+initial state of a sampled instance (or of ``next_task_ids[i]``) within the step (``final=True`` returns the reached
+states); PlanningEnv leaves resets to TorchRL. With ``goals=True`` each
 env carries goal masks (``goal_pos`` / ``goal_neg``) and the goal test is the mask test (relabelled or multi-goal
 envs).
 
@@ -72,6 +79,7 @@ from mymyr._core._rl_torch import Env, fast_unsupported
 
 from . import rng
 from ._batched import ActionRows, BatchedEnv, Observation, StepResult, SuiteObservation
+from ._episodes import EpisodeStats
 from ._graph import CapturedRollout, Rollout
 from ._masks import applicable_objects, applicable_schemas, is_applicable
 from ._ops import (
@@ -90,10 +98,13 @@ from ._ops import (
     refresh_sync,
     register,
     reset,
+    restore,
+    set_instance_weights,
     step,
     step_sync,
     unregister,
 )
+from ._state import EnvSnapshot
 
 __all__ = [
     "applicable_objects",
@@ -109,6 +120,8 @@ __all__ = [
     "BatchedEnv",
     "CapturedRollout",
     "Env",
+    "EnvSnapshot",
+    "EpisodeStats",
     "Observation",
     "PlanningEnv",
     "Rollout",
@@ -124,7 +137,9 @@ __all__ = [
     "refresh_sync",
     "register",
     "reset",
+    "restore",
     "rng",
+    "set_instance_weights",
     "step",
     "step_sync",
     "unregister",
