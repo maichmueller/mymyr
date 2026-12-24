@@ -371,6 +371,34 @@ def test_a_device_ring_keeps_the_previous_state_of_each_row(form, derived):
             on_device["states"][:1], on_device["task_ids"][:1], previous=on_device["previous"][:1])
 
 
+@pytest.mark.parametrize("layout", ["graph", "relation"])
+@pytest.mark.parametrize("names", [("goals",), ("goals", "subgoals"), ("history",)], ids="-".join)
+@pytest.mark.parametrize("reads", [False, True], ids=["default", "four-parts"])
+def test_a_device_ring_keeps_goals_layers_and_steps(rows_of, layout, names, reads):  # noqa: F811
+    """The goals, subgoal layers (with their constant literals) and history steps of the rows of a ring that wraps, for
+    an encoder without actions, with and without previous states."""
+    rows = rows_of("gripper__prob05")
+    steps = "history" in names
+    encoder = encoding.FlatRelationEncoder(
+        rows.table, layout=layout, include_actions=False, history=steps, max_goal_level=0 if steps else 2,
+        targets=("goal",), **(dict(goal_derivations=FOUR) if reads else {}))
+    (words, ids, given), (device_words, device_ids, device_given) = tables_of(rows, encoder, *names)
+    if not reads:
+        del given["previous"], device_given["previous"]
+    want = encoder.encode(words, ids, **given)
+    n, options = len(ids), {}
+    if steps:
+        options["history"] = given["history"][0].shape[1]
+    else:
+        options.update({name: True for name in names},
+                       constant_literals=max(given[name].constants.shape[1] for name in names))
+    ring = encoder.device_stream(n + 2, **options)
+    capacities = {**{unit: size + 3 for unit, size in exact_capacities(want).items()}, "graphs": n + 2}
+    for _ in range(3):
+        ring.append(device_words, device_ids, **device_given)
+        same_batch(want, ring.flush(capacities=capacities))
+
+
 # ------------------------------------------------------------------------------------------------ JAX
 
 

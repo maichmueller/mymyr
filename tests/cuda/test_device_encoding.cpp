@@ -656,6 +656,17 @@ TEST(DeviceEncoder, ScratchHoldsOneScanOfTheTotals)
             EXPECT_EQ(rm.cell_entries, 0u);
             EXPECT_EQ(rm.scan_temp, rm.cell_counts);
             EXPECT_LE(rm.scan_temp, 64 + 63 + 8 * (graphs + 1) + 4 * (7 * graphs + 1) + 63);
+            // but those of the kernels that encode subgoal layers and history steps of a live row count
+            for (const bool history : {false, true})
+            {
+                cuda::GraphBounds layered = bounds;
+                layered.history = history;
+                layered.levels = history ? 0 : 2;
+                const auto live = cuda::detail::scratch_layout({graphs, 9 * graphs, 161 * graphs}, layered,
+                                                               encoding::Layout::Relation, 7);
+                EXPECT_EQ(live.cell_entries, graphs * cells);
+                EXPECT_GE(live.level_storage - live.cell_counts, 4 * graphs * cells);
+            }
         }
     const u64 quarter = std::numeric_limits<u32>::max() / 4;
     EXPECT_FALSE(cuda::detail::scratch_layout({1, 0, 0}, {quarter, quarter, quarter, 0, quarter}, encoding::Layout::Graph).wide);

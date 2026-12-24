@@ -886,9 +886,12 @@ ScratchLayout scratch_layout(const BatchShape& shape, const GraphBounds& bounds,
     out.flags = 0;
     out.totals = k_flag_bytes;
     out.cell_counts = round_up(add(k_flag_bytes, mul(out.wide ? 8 : 4, out.scan_length)));
-    // a graph's native cell counts, then (a custom schema) its custom cell counts
+    // a graph's native cell counts, then (a custom schema) its custom cell counts: relation-major, for the structured
+    // kernels alone, which also encode the subgoal layers and the history steps of a live row count
     out.cell_stride = add(bounds.cells, bounds.custom_cells);
-    out.cell_entries = out.relation_major && !bounds.variable_inputs && !bounds.custom ? 0 : mul(G, out.cell_stride);
+    const bool counts =
+        !out.relation_major || bounds.variable_inputs || bounds.custom || bounds.levels || bounds.history;
+    out.cell_entries = counts ? mul(G, out.cell_stride) : 0;
     // the levels of the subgoal layers of a graph: the plain mask of each level, sign and slot kind, over the instance's
     // words (and its derived words), and a last word for which of them have literals
     out.level_stride =
