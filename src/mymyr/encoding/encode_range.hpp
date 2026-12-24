@@ -1,8 +1,8 @@
 #pragma once
 
 // The two passes of a flat call over the graphs of a pool member, shared by the encoder of native schemas
-// (encoder.cpp) and the executor of a schema's relation definition (encode_custom.cpp). The executor lives in its own
-// translation unit, so that the passes of native schemas are compiled without its code. Not part of the interface.
+// (encoder.cpp) and the executor of a schema's relation definition (encode_custom.hpp). The executor has its own
+// translation units, so that the passes of native schemas are compiled without its code. Not part of the interface.
 
 #include "encode_pass.hpp"
 #include "lean.hpp"
@@ -288,7 +288,8 @@ void FlatPass::dispatch(Fn&& fn) const
 /// the tuples per relation. An invalid graph is recorded by kind and counts as empty. `Nodes`: the goal cells of the
 /// context share nodes (ContextView::goal_nodes). `Custom`: the schema binds a definition, whose inputs are checked
 /// before anything is read from them and whose custom cells and collections are counted beside the native cells.
-template<u32 Rows, bool Lanes, bool Nodes, bool Custom = false>
+/// `Sets`: the definition has node cells or general cells (FlatPass::sets).
+template<u32 Rows, bool Lanes, bool Nodes, bool Custom = false, bool Sets = false>
 void count_range(const FlatPass& p, u32 t)
 {
     const auto [lo, hi] = ThreadPool::slice(p.graphs, t, p.members);
@@ -392,7 +393,7 @@ void count_range(const FlatPass& p, u32 t)
         if (keep_counts)
         {
             const usize at = m.cell_counts.size();
-            m.cell_counts.resize(at + cells.count + custom.count + (Custom && !custom_empty ? p.set_counts : 0u));
+            m.cell_counts.resize(at + cells.count + custom.count + (Sets && !custom_empty ? p.set_counts : 0u));
             cell_counts = m.cell_counts.data() + at;
         }
         detail::GraphTotals& totals = m.totals[g - lo];
@@ -405,11 +406,8 @@ void count_range(const FlatPass& p, u32 t)
                 u32* counts = cell_counts + cells.count;
                 detail::BoundItems bound;
                 bound.input = detail::k_unbound;
-                m.custom_totals[g - lo] =
-                    p.sets ? detail::count_custom_graph<Rows, true>(totals, p.call, instance, v, input, g, counts,
-                                                                    m.virtual_scratch.data(), bound)
-                           : detail::count_custom_graph<Rows>(totals, p.call, instance, v, input, g, counts,
-                                                              m.virtual_scratch.data(), bound);
+                m.custom_totals[g - lo] = detail::count_custom_graph<Rows, Sets>(
+                    totals, p.call, instance, v, input, g, counts, m.virtual_scratch.data(), bound);
             }
         }
         if (totals.flags & (detail::k_graph_bad_row | detail::k_graph_bad_goal | detail::k_graph_bad_action_order |
@@ -460,14 +458,15 @@ void count_range(const FlatPass& p, u32 t)
             m.tuples = detail::add_saturated(m.tuples, sizes.tuples);
             m.args = detail::add_saturated(m.args, sizes.args);
             m.targets += sizes.targets;
-            if (p.sets)
+            if constexpr (Sets)
                 for (u32 k = 0; k < p.call.custom.num_node_cells; ++k)
                     if (const detail::NodeCell& cell = detail::node_tables(p.call.custom).cells[k];
                         cell.block == static_cast<u32>(detail::NodeBlock::Own))
                         m.collection_totals[cell.collection] += cell_counts[cells.count + custom.count + 2 * k];
             for (u32 k = 0; k < p.call.num_collections; ++k)
-                if (p.call.collections[k].input != detail::k_no_node_input)
-                    m.collection_totals[k] += detail::sequence_window(p.call.inputs[p.call.collections[k].input], g).used;
+                if (!Sets || p.call.collections[k].input != detail::k_no_node_input)
+                    m.collection_totals[k] +=
+                        detail::sequence_window(p.call.inputs[p.call.collections[k].input], g).used;
             if (p.relation_major)
                 for (u32 i = 0; i < custom.count; ++i)
                     m.tally[custom.cells[i].relation] += cell_counts[cells.count + i];
