@@ -71,6 +71,12 @@ encoders: read `schema.entity_role_names` and `schema.target_group_names` rather
 label of a tuple is `24 + relation id` instead of `9 + relation id`: use `len(schema.entity_role_names)`, or the names
 in `schema.simple_label_names`.
 
+The goals can be divided further by the state before each row: the parts `added_satisfied` and `added_unsatisfied`
+(newly satisfied, newly unsatisfied) are open to every encoder, not only to `delta` horizons, and `kept_satisfied` and
+`kept_unsatisfied` are the rest. They are names of `goal_derivations`, and with `goal_` or `subgoal_` of `nodes` and
+`targets`; `encode(previous=)` gives the states. See [Goals newly reached and
+undone](encoding.md#goals-newly-reached-and-undone).
+
 ### Sizes
 
 Goal literals that hold and that do not are in different relations now, and goal nodes add an argument to each tuple

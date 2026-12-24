@@ -58,7 +58,7 @@ Every encoder is built from a `Task`, a `TaskHandle` or a one-domain `rl.TaskTab
 
 | Option | Values | Default | What it changes |
 |---|---|---|---|
-| `goal_derivations` | a collection of `'plain'`, `'satisfied'`, `'unsatisfied'`, `'added_satisfied'`, `'added_unsatisfied'` | `('satisfied', 'unsatisfied')` | which [goal relations](#goals) a predicate has |
+| `goal_derivations` | a collection of `'plain'`, `'satisfied'`, `'unsatisfied'`, `'added_satisfied'`, `'added_unsatisfied'`, `'kept_satisfied'`, `'kept_unsatisfied'` | `('satisfied', 'unsatisfied')` | which [goal relations](#goals) a predicate has |
 | `nodes` | a collection of the [node names](#nodes-and-targets), or `None` | `None`: the objects, the actions of `include_actions` and what `targets` names | which items have an entity of their own |
 | `targets` | a collection of the node names but `'object'` | `()` | which of these entities the batch lists as targets |
 | `goal_node_in` | `'every'`, `'plain'` | `'every'` | whether a goal's node is in [every relation of the goal](#nodes-and-targets) or in the plain one alone |
@@ -102,11 +102,11 @@ raises `ValueError` naming the allowed ones, an option a class does not take `Ty
   `include_actions`, history items without `history`, goals whose [part](#nodes-and-targets) has no relation), targets
   without nodes, and two names for the same goals; `goal_node_in='plain'` with divided goals; `history_max_steps`,
   `history_actions` or `history_order` without `history`;
-- added derivations without the delta horizon mode; `nodes` or `targets` together with a horizon mode (the state nodes
-  of a horizon are its targets); `history` together with a horizon mode; the action horizon mode without
-  `include_actions`;
-  `parent_relation`, `sibling_relation`, `cousin_relation` or a `root_policy` other than `include` without a horizon
-  mode; a horizon mode over a domain with fluent numeric functions, whatever `include_numeric` says;
+- in a horizon mode, kept derivations, and added ones unless the mode is `delta`; `nodes` or `targets` together with a
+  horizon mode (the state nodes of a horizon are its targets); `history` together with a horizon mode; the action
+  horizon mode without `include_actions`; `parent_relation`, `sibling_relation`, `cousin_relation` or a `root_policy`
+  other than `include` without a horizon mode; a horizon mode over a domain with fluent numeric functions, whatever
+  `include_numeric` says;
 - `statics='shared'` together with a horizon mode or with the `'simple'` output; no `outputs`; `constant_labels`
   without the `'simple'` output, with a definition (`spec=`), or for a table whose instances have no common constants;
   the `'simple'` output with `predicate_virtual_nodes` or `entity_arrays='auto'`; and, without the `'relations'` output,
@@ -184,9 +184,10 @@ assert declared.options["include_derived"] == "domain"
 ## Encoding states
 
 `encoder.encode(states, task_ids=None, *, derived=None, goals=None, actions=None, subgoals=None, history=None,
-framework=None, threads=1, pool=None, capacities=None, into=None, drop_noops=False, witness_pruning=False)` returns a
-`FlatBatch`. It is reentrant: one encoder serves any number of concurrent calls. `actions` is an expansion of the rows,
-or `True` to expand them here, with `drop_noops` and `witness_pruning`.
+previous=None, previous_derived=None, framework=None, threads=1, pool=None, capacities=None, into=None,
+drop_noops=False, witness_pruning=False)` returns a `FlatBatch`. It is reentrant: one encoder serves any number of
+concurrent calls. `actions` is an expansion of the rows, or `True` to expand them here, with `drop_noops` and
+`witness_pruning`.
 
 - **`states`:**
   - an array of state words `[N, W]` of any DLPack framework: u64 words, or u32 halves `[N, 2W]` that are reinterpreted
@@ -212,6 +213,8 @@ or `True` to expand them here, with `drop_noops` and `witness_pruning`.
 - **`derived`**, **`goals`**, **`actions`**, **`subgoals`** and **`history`** are the inputs of the
   [derived atoms](#derived-atoms), [goals](#goals), [actions](#actions), [subgoals](#subgoals) and
   [history](#history) of the rows; each applies to every row of the call.
+- **`previous`**, with **`previous_derived`**, is the state before each row, for an encoder that [compares the goals
+  with it](#goals-newly-reached-and-undone), and for no other one.
 - **`framework`:** `"numpy"`, `"torch"`, `"jax"` or `"dlpack"`; by default the framework of `states` (NumPy for
   `State`s).
 - **`threads`:** the threads that encode the batch (default 1; 0 means one per hardware thread; at most 64 or four per
@@ -403,8 +406,8 @@ A graph's entities come in blocks, each present only when the options and the in
 |---|---|---|
 | the objects of the instance, in the task's object order | 0 `object` | the instance-local object id: `task.objects[entity_ref]` is its name |
 | the auxiliary entity, when the graph has a tuple over it (a nullary atom with `nullary='auxiliary'`, or a nullary numeric function with `'auxiliary'` or `'omit'`) | 8 `auxiliary` | -1 |
-| the goal nodes | 2 `goal`, or by part 9 `goal_satisfied`, 10 `goal_unsatisfied` | the [literal key](#nodes-and-targets) of the goal |
-| the subgoal nodes | 3 `subgoal`, or by part 15 `subgoal_satisfied`, 16 `subgoal_unsatisfied` | the literal key of the subgoal |
+| the goal nodes | 2 `goal`, or by [part](#nodes-and-targets) 9 `goal_satisfied` to 14 `goal_kept_unsatisfied` | the [literal key](#nodes-and-targets) of the goal |
+| the subgoal nodes | 3 `subgoal`, or by part 15 `subgoal_satisfied` to 20 `subgoal_kept_unsatisfied` | the literal key of the subgoal |
 | the action entities | 4 `action` | the action's canonical successor index: its row among its state's rows of `actions`, or the row's `index` |
 | the history step entities | 5 `history` | the step's index among the row's valid steps |
 | the history target entities | 6 `history_target` | the tuple's index among the graph's tuples in graph-major order |
@@ -499,6 +502,45 @@ of the goal. A statically false literal is still emitted: in `[unsat]` for a pos
 relation (equality without `equality=True`, nullary atoms with `nullary='omit'`, the types) are not encoded. A cell
 lists its tuples in the lexicographic order of their arguments, constant part and masked literals merged.
 
+#### Goals newly reached and undone
+
+The parts `added_satisfied`, `added_unsatisfied`, `kept_satisfied` and `kept_unsatisfied` divide the literals that hold
+and those that do not by the **previous state** of the row: whether the literal had the same truth there.
+
+| Part | Holds in the state | Held in the previous state | Relation |
+|---|---|---|---|
+| `added_satisfied`: newly satisfied | yes | no | `[+]on[g][sat+]` |
+| `kept_satisfied`: still satisfied | yes | yes | `[+]on[g][sat=]` |
+| `added_unsatisfied`: newly unsatisfied | no | yes | `[+]on[g][sat-]` |
+| `kept_unsatisfied`: still unsatisfied | no | no | `[+]on[g][unsat=]` |
+
+Each part is chosen on its own, for the relations (`goal_derivations`), the nodes (`nodes=("object",
+"goal_added_satisfied")`) and the targets (`targets=("goal_added_unsatisfied",)`), of the goal and of the subgoal
+levels. The satisfied and the unsatisfied literals stay the division without them.
+
+- **`previous=`** gives the state before each row, in the form of `states` (an array of as many words, or `State`s of
+  the row's instance). An encoder with one of these parts needs it (`encoder.reads_previous`), and any other encoder
+  refuses it. At the first state of an episode pass the state itself: every literal is then a kept one. The previous
+  state is not a step of the [history](#history), and nothing else of it is encoded.
+- The goal and the subgoal layers are the row's own, and their literals are compared in the two states. A constant
+  literal has the same truth in both.
+- Derived literals are compared by their truth in each state: the encoder evaluates the axioms of both, unless
+  `previous_derived=` gives the words of the previous state as `derived=` does those of the row.
+- In a [`delta` horizon](#horizons-and-transitions) the added parts compare a node with its root, which takes the place
+  of the previous state.
+
+```python
+gripper_goals = mymyr.Task.from_text("tests/data/tasks/gripper__prob05.txt")
+progress = encoding.FlatRelationEncoder(
+    gripper_goals, goal_derivations=("satisfied", "unsatisfied", "added_satisfied"),
+    targets=("goal_added_satisfied", "goal_kept_unsatisfied"))
+assert progress.reads_previous and "[+]at[g][sat+]" in progress.relation_names
+before = gripper_goals.initial_state
+after = gripper_goals.successor_states(before)[0]
+changed = progress.encode([before, after], previous=[before, before])
+assert encoding.target_mask(changed, "goal_kept_unsatisfied").all()      # one move reaches no goal
+```
+
 #### Nodes and targets
 
 `nodes` says which items of a graph have an entity of their own, and `targets` which of these entities the batch lists
@@ -508,11 +550,14 @@ whatever the relations that hold it.
 | Name | Items | Role code | Target group |
 |---|---|---|---|
 | `'object'` | the objects; every encoder has them | 0 `object` | no target |
-| `'goal'` | every literal of the goal, divided into the parts that `goal_derivations` names | the two of its parts, or 2 `goal` | the two of its parts, or 0 `goal` |
+| `'goal'` | every literal of the goal, divided into the parts that `goal_derivations` names | those of its parts, or 2 `goal` | those of its parts, or 0 `goal` |
 | `'goal_satisfied'`, `'goal_unsatisfied'` | the literals that hold, that do not | 9, 10 | 5, 6 |
+| `'goal_added_satisfied'`, `'goal_added_unsatisfied'` | those [newly satisfied, newly unsatisfied](#goals-newly-reached-and-undone) | 11, 12 | 7, 8 |
+| `'goal_kept_satisfied'`, `'goal_kept_unsatisfied'` | those still satisfied, still unsatisfied | 13, 14 | 9, 10 |
 | `'goal_plain'` | every literal of the goal, undivided | 2 `goal` | 0 `goal` |
-| `'subgoal'` | the literals of the [subgoal levels](#subgoals), divided like the goal's | the two of its parts, or 3 `subgoal` | the two of its parts, or 1 `subgoal` |
+| `'subgoal'` | the literals of the [subgoal levels](#subgoals), divided like the goal's | those of its parts, or 3 `subgoal` | those of its parts, or 1 `subgoal` |
 | `'subgoal_satisfied'`, `'subgoal_unsatisfied'`, `'subgoal_plain'` | their parts, or all of them undivided | 15, 16, 3 | 11, 12, 1 |
+| `'subgoal_added_satisfied'`, `'subgoal_added_unsatisfied'`, `'subgoal_kept_satisfied'`, `'subgoal_kept_unsatisfied'` | their parts against the previous state | 17 to 20 | 13 to 16 |
 | `'action'` | the ground actions of the [expansion](#actions) | 4 `action` | 2 `action` |
 | `'history'` | the literals and actions of the [history](#history) steps | 6 `history_target` | 3 `history` |
 
@@ -521,10 +566,15 @@ whatever the relations that hold it.
   relation of: `targets=("goal_unsatisfied",)` lists the open goals, and the satisfied ones are nodes that are no
   targets. Name the nodes yourself for another choice.
 - **`'goal'` is every goal.** With the split of the default it stands for both parts, each goal in the role and the
-  group of its part. With `"plain"` in `goal_derivations` the goals are one undivided group, with the role and the
-  group `goal`; the names of the parts divide them there too. A schema has the codes of the parts only if its nodes or
-  targets are divided; the codes of the names are the same in all schemas (`schema.entity_role_names`,
+  group of its part. With the four added and kept parts in `goal_derivations` it stands for the four; a part named
+  beside the one that it divides (`("satisfied", "unsatisfied", "added_satisfied")`) adds its relation and leaves the
+  division of `'goal'` as it is. With `"plain"` in `goal_derivations` the goals are one undivided group, with the role
+  and the group `goal`; the names of the parts divide them there too. A schema has the codes of the parts only if its
+  nodes or targets are divided; the codes of the names are the same in all schemas (`schema.entity_role_names`,
   `schema.target_group_names`).
+- **A goal has one node and is listed once**, so the names of one option divide the goals: `"goal_satisfied"` together
+  with `"goal_added_satisfied"` raises `ValueError`, `"goal_kept_satisfied"` is the rest. `nodes` and `targets` may
+  divide them differently.
 - **Which relations start with the node.** A relation starts with the node of its item exactly when all its items have
   one: with nodes for every goal `[+]on[g][sat]`, `[+]on[g][unsat]` and `[+]on[g]` do, with nodes for the open goals
   alone only `[+]on[g][unsat]` does. So the arity of a relation is a matter of the options and never of a state. A state
@@ -639,7 +689,7 @@ functions go from a choice to its literal and back:
 
 | Function | Result | Meaning |
 |---|---|---|
-| `target_mask(batch, *names)` | bool `[targets]` | the target slots of the kinds `names`: any name of `targets`, `"goal"` standing for every goal in whichever groups the batch has them; also `"state"` for a horizon and the target groups of a [relation definition](#relation-definitions) |
+| `target_mask(batch, *names)` | bool `[targets]` | the target slots of the kinds `names`: any name of `targets`, `"goal"` standing for every goal in whichever groups the batch has them, and `"goal_satisfied"` also for the newly and the still satisfied ones; also `"state"` for a horizon and the target groups of a [relation definition](#relation-definitions) |
 | `goal_of_target(batch, slots)` | int64 `[G]` or `[G, K]` | the key of the goal or subgoal at slot `slots[g]`, counted within graph `g` as for [`action_of_target`](#targets-actions-and-rows); -1 for a slot of -1, past the graph's targets or of another kind |
 | `goal_masks_of(source, keys, task_ids=None, fluent_only=False)` | `GoalMasks` of `[N]` rows | the literal of each key as the whole goal of its row, for `encode(goals=)`, or with `fluent_only=True` for the `reset(goal_pos=goals.pos, goal_neg=goals.neg)` of environments with `goals=True`; an empty goal for a key of -1 |
 | `literal_keys(source, predicates, objects, positive=True, level=0, task_ids=None)` | int32 `[N]` | the keys of literals given as arrays, as `literal_slots` takes them; -1 for a literal without a slot |
@@ -904,17 +954,17 @@ words](rl.md#derived-words)). The given words take precedence over the evaluatio
 ### Subgoals
 
 With `max_goal_level = L` the schema has, for every predicate and sign, goal relations of the levels 1 to `L` besides
-the goal's: `[+]on[sg]`, `[+]on[ssg]`, `[+]on[sssg]` and their `[sat]` and `[unsat]` variants, as `goal_derivations`
-says. **`subgoals=`** gives the layers of every row, `(pos, neg)` or `(pos, neg, derived_pos, derived_neg)`: masks over
-the fluent (derived) atom slots, `[N, L', W]` (`[N, L', D]` for the derived pair) with `L'` at most `max_goal_level`, or
-`[1, L', W]` for layers that every row shares; u64 words or u32 halves. It needs `max_goal_level >= 1` and goal
-relations. Layer `l` of a row (`l = 0, 1, ...`) fills the relations of level `l + 1`; a row may have fewer layers than
-the schema has levels (the missing ones are empty). Masks narrower than the instance, or with a bit the instance does
-not have, raise `ValueError`, as for `goals`. `mymyr.encoding.subgoal_masks(source, layers, task_ids=None,
-fixed="raise")` builds them from lists of literals (per row, per layer) as a `LayerMasks`: `pos`, `neg` `[N, L', W]`,
-the derived pair and `unsatisfiable` bool `[N, L']`, the sequence `subgoals=` takes. A subgoal of fixed truth (static,
-or an atom without a slot) raises `ValueError` by default; `fixed="decide"` leaves it out or marks its layer
-unsatisfiable, as `goal_masks` does for a row, and `fixed="encode"` keeps it as a constant literal of its layer
+the goal's: `[+]on[sg]`, `[+]on[ssg]`, `[+]on[sssg]` and the variants of their parts (`[sat]`, `[unsat]`, `[sat+]`,
+...), as `goal_derivations` says. **`subgoals=`** gives the layers of every row, `(pos, neg)` or `(pos, neg,
+derived_pos, derived_neg)`: masks over the fluent (derived) atom slots, `[N, L', W]` (`[N, L', D]` for the derived pair)
+with `L'` at most `max_goal_level`, or `[1, L', W]` for layers that every row shares; u64 words or u32 halves. It needs
+`max_goal_level >= 1` and goal relations. Layer `l` of a row (`l = 0, 1, ...`) fills the relations of level `l + 1`; a
+row may have fewer layers than the schema has levels (the missing ones are empty). Masks narrower than the instance, or
+with a bit the instance does not have, raise `ValueError`, as for `goals`. `mymyr.encoding.subgoal_masks(source, layers,
+task_ids=None, fixed="raise")` builds them from lists of literals (per row, per layer) as a `LayerMasks`: `pos`, `neg`
+`[N, L', W]`, the derived pair and `unsatisfiable` bool `[N, L']`, the sequence `subgoals=` takes. A subgoal of fixed
+truth (static, or an atom without a slot) raises `ValueError` by default; `fixed="decide"` leaves it out or marks its
+layer unsatisfiable, as `goal_masks` does for a row, and `fixed="encode"` keeps it as a constant literal of its layer
 (`LayerMasks.constants`, the form of `GoalMasks.constants` with the layer `l` of each literal; it fills level `l + 1`).
 `literal_masks(..., layers=, num_layers=)` builds the layers from arrays.
 
@@ -1997,6 +2047,10 @@ print(nodes.source, nodes.max_nodes)                        # the goal literals 
 | Encoders | `FlatRelationEncoder`, `SuiteEncoder` | horizons, transitions and the Simple encoder (they take no definition) |
 | Backends | the CPU encoder; on CUDA exact, capacity and captured calls, streams and collation; the torch op `mymyr::encode_flat_v2`; the JAX target `mymyr_encode_flat_v2` | the actions of numeric tables on CUDA and in JAX; on CUDA a definition with more than 64 input and collection arrays |
 
+A definition may extend a preset that [compares the goals with the previous
+state](#goals-newly-reached-and-undone): its calls take `previous=`, and it can have no input named `previous` or
+`previous_derived` of its own.
+
 The horizon, transition, numeric and shared-static presets keep their own paths. A definition encodes numeric tasks
 as well, but holds no numeric relations: one that extends a preset of a numeric domain is refused unless the preset
 has `include_numeric=False`.
@@ -2220,6 +2274,7 @@ assert not fixed.sizes["overflow"]                       # explicitly reads devi
 | Output or input | Torch device path | JAX FFI, CPU and CUDA |
 |---|---|---|
 | Relations, goals, derived atoms, subgoal layers, [nodes and targets](#nodes-and-targets) by part | Yes, also in device row streams and collation | Yes |
+| The [previous states](#goals-newly-reached-and-undone) (`previous=`) | Yes: exact, capacity and captured calls, the ops, suites and collation | Yes |
 | [Literals](#goals-a-policy-chooses) to slots, keys and masks, targets to goals (`literal_slots`, `literal_keys`, `literal_masks`, `target_mask`, `goal_of_target`, `goal_masks_of`) | Yes; masks with `fixed='decide'` | Yes; masks with `fixed='decide'` |
 | History steps: literals, actions (`history_actions`), order (`history_order`) | Yes, also in device rows streams and collation | Yes |
 | Graph/relation layouts, int32/int64 indices, omitted counts/entities | Yes | Yes; int64 needs `jax_enable_x64` |
@@ -2231,11 +2286,12 @@ assert not fixed.sizes["overflow"]                       # explicitly reads devi
 | HGraph view | Relation-major batches, created outside capture | View a host or torch batch |
 | Relation definitions (`spec=`), their inputs (`inputs=`) and relation / collection views | Yes: exact, capacity and captured calls, the op `mymyr::encode_flat_v2`, collation with their collections, and device row streams (`input_shapes=`) | Yes, through `mymyr_encode_flat_v2` |
 
-[Action inputs](#actions), [subgoals](#subgoals), [history](#history) and [horizons](#horizons-on-the-device) use
-their host forms with device arrays. Missing derived words are evaluated on the encoding stream when needed. Supply
-`derived=` for instances whose axioms exceed the device evaluator's limits; exact calls otherwise raise, and capacity
-calls flag the affected rows as invalid. JAX checks the whole table when tracing a call with rows and requires supplied
-words if any instance needs them. A schema exceeding a kernel's shared-memory budget is refused before launch.
+[Action inputs](#actions), [subgoals](#subgoals), [history](#history) and [horizons](#horizons-on-the-device) use their
+host forms with device arrays. Missing derived words are evaluated on the encoding stream when needed. Supply `derived=`
+(and `previous_derived=` with `previous=`) for instances whose axioms exceed the device evaluator's limits; exact calls
+otherwise raise, and capacity calls flag the affected rows as invalid. JAX checks the whole table when tracing a call
+with rows and requires supplied words if any instance needs them. A schema exceeding a kernel's shared-memory budget is
+refused before launch.
 
 ### Capacities, status and synchronization
 
@@ -2330,7 +2386,7 @@ torch.ops.mymyr.encode_flat(
     node_offsets=None, edge_offsets=None, edge_src=None, edge_dst=None,
     edge_schema=None, edge_binding=None, action_succ=None, expand_actions=False,
     action_index=None, action_status=None, goal_constants=None, subgoal_constants=None,
-    history_action_schema=None, history_action_binding=None)
+    history_action_schema=None, history_action_binding=None, previous=None, previous_derived=None)
 ```
 
 Absent input tensors are `None`. The capacities are `graphs, entities, args, targets, history`, with optional
@@ -2343,7 +2399,9 @@ arrays. `goal_constants` and `subgoal_constants` are the constant literals of th
 (`GoalMasks.constants`, `LayerMasks.constants`: int32 `[N or 1, K, C]` on the rows' device), each with its masks.
 `history_action_schema` int32 `[N, H]` and `history_action_binding` int32 `[N, H, B]` are the
 [actions of the history steps](#actions-of-history-steps), the last two arrays of `history_masks`; with them the
-history masks may be `None` (steps of actions alone). Its fake implementation derives shapes from metadata, so
+history masks may be `None` (steps of actions alone). `previous` int64 `[N, W]` is the [previous
+state](#goals-newly-reached-and-undone) of each row for an encoder that reads it, `previous_derived` its derived words.
+Its fake implementation derives shapes from metadata, so
 `torch.compile(fullgraph=True)` can trace it.
 
 The result list is ordered by `DeviceFlatBatch.array_names`: output arrays, `static_sizes`, then `sizes`.
@@ -2399,22 +2457,22 @@ directly and keeps torch's compiler modules unloaded (on a free-threaded interpr
 registered op enables the GIL), while compiled functions, fake and meta tensors go through the registered op.
 
 `operands` holds one tensor or `None` per operand of `encoder.signature["operands"]` (the states, task ids, derived
-words, goal, subgoal and history masks and expansion rows, then the definition's inputs by name: the state words of a
-`state_words` input, an object rows' `count` and `objects`, a sequence's `count`, ring `head` and fields: an int32
-field as one array, signed masks as `<field>.pos`, `<field>.neg` and the optional `<field>.derived_pos`,
-`<field>.derived_neg`, a tagged binding as `<field>.schema` and `<field>.binding`), then the
-live rows (int64 `[1]`, or `None` for all rows). A live count is clamped to `[0, N]`: the call encodes the first
-`min(max(live, 0), N)` rows, so a negative count encodes none and a count past the rows all of them. Every call that
-takes a live count reads it so, here and in JAX, on the CPU and on CUDA, from the host or the device, and a batch's
-`device_graphs` is the clamped count. Which operands are given selects the variant of the call, and a given
-operand may be empty. A required input is `None` only in a call without rows, which is then a call of the variant that
-has it, with empty operands. `encoding.call_signature(encoder, present)` lists a variant's operands and results with
-their dtypes and symbolic extents (the version 2 call signature that the JAX target shares). Word operands are the int64
-bit patterns of the u64 words, the others int32. `capacities` are entities, args, targets and history, then one per
-collection of the definition in its order. The results are the arrays the schema stores in the order of the batch,
-each collection's offsets, entity ids and fields, then `sizes` (int64: entities, tuples, args, targets, history, the
-status flags, then the entities of each collection); `DeviceFlatBatch.from_call(encoder, outputs, entity_capacity=None,
-live=None)` wraps them in a batch of their device.
+words, goal, subgoal and history masks and expansion rows, `previous` and `previous_derived` of an encoder that reads
+the previous states, then the definition's inputs by name: the state words of a `state_words` input, an object rows'
+`count` and `objects`, a sequence's `count`, ring `head` and fields: an int32 field as one array, signed masks as
+`<field>.pos`, `<field>.neg` and the optional `<field>.derived_pos`, `<field>.derived_neg`, a tagged binding as
+`<field>.schema` and `<field>.binding`), then the live rows (int64 `[1]`, or `None` for all rows). A live count is
+clamped to `[0, N]`: the call encodes the first `min(max(live, 0), N)` rows, so a negative count encodes none and a
+count past the rows all of them. Every call that takes a live count reads it so, here and in JAX, on the CPU and on
+CUDA, from the host or the device, and a batch's `device_graphs` is the clamped count. Which operands are given selects
+the variant of the call, and a given operand may be empty. A required input is `None` only in a call without rows, which
+is then a call of the variant that has it, with empty operands. `encoding.call_signature(encoder, present)` lists a
+variant's operands and results with their dtypes and symbolic extents (the version 2 call signature that the JAX target
+shares). Word operands are the int64 bit patterns of the u64 words, the others int32. `capacities` are entities, args,
+targets and history, then one per collection of the definition in its order. The results are the arrays the schema
+stores in the order of the batch, each collection's offsets, entity ids and fields, then `sizes` (int64: entities,
+tuples, args, targets, history, the status flags, then the entities of each collection);
+`DeviceFlatBatch.from_call(encoder, outputs, entity_capacity=None, live=None)` wraps them in a batch of their device.
 
 On CUDA the first call of a shape prepares it (outside any capture), and every call runs the prepared encode on torch's
 current stream with a scratch tensor of its own; on the CPU the op runs the host encoder (`threads` workers). Either
@@ -2566,7 +2624,8 @@ instance contents. See [Collation](#collation) for schema/table checks.
 `SuiteEncoder.encode(cuda_rows, global_task_ids)` groups rows stably on the device and returns a `SuiteBatch`: one
 batch per domain, plus device `domain`, `index`, `rows` and global `task_ids` mappings. Each domain batch uses its
 local instance ids. Exact multi-domain calls download the per-domain row counts once, omit empty domains and then
-wait for each domain's exact encoding sizes. A single-domain call knows its row count without a grouping transfer.
+wait for each domain's exact encoding sizes. `previous=` holds the previous state of every row of the call, and each
+domain's encoder takes those of its rows. A single-domain call knows its row count without a grouping transfer.
 
 For asynchronous encoding, pass a capacity dict per domain, with **each** `graphs >= N`, the whole input batch size.
 Every domain is returned, including empty ones. Each batch has `N` graph slots, a live `device_graphs` count and zero
@@ -2598,11 +2657,11 @@ one-domain observations.
 ## Encoding inside JAX
 
 `mymyr.encoding.jax.encode(encoder, states, task_ids=None, *, derived=None, goals=None, subgoals=None, history=None,
-actions=None, drop_noops=False, witness_pruning=False, capacities=None, threads=1, live=None, inputs=None)` is
-`encoder.encode` as the XLA FFI target `mymyr_encode_flat`, so a jitted function, a `lax.scan` body or a `jax.vmap`
-can encode states. On the CPU the target runs the host encoder, on CUDA the device kernels on XLA's stream; both return
-the arrays of the host encoder's capacity form bit for bit, so a function gives the same batch wherever it runs. It
-needs a mymyr built with jaxlib's XLA FFI headers (as `mymyr.rl.jax`).
+actions=None, drop_noops=False, witness_pruning=False, capacities=None, threads=1, live=None, inputs=None,
+previous=None, previous_derived=None)` is `encoder.encode` as the XLA FFI target `mymyr_encode_flat`, so a jitted
+function, a `lax.scan` body or a `jax.vmap` can encode states. On the CPU the target runs the host encoder, on CUDA the
+device kernels on XLA's stream; both return the arrays of the host encoder's capacity form bit for bit, so a function
+gives the same batch wherever it runs. It needs a mymyr built with jaxlib's XLA FFI headers (as `mymyr.rl.jax`).
 
 ```python needs-jax
 import jax
@@ -2881,7 +2940,10 @@ encoder, and `encode(EncodeInput{states, task_ids, derived, derived_stride, goal
 goal_words, ..., actions, subgoals, history})` returns the batch as an `rl::ArrayBundle` with the arrays and scalars
 above. `mymyr/encoding/validate.hpp` checks a batch against the contract. `encode(in, pool, scratch)` takes a
 `ThreadPool` (the batch is encoded by up to `ceil(graphs / k_graphs_per_member)` of its members, on the calling thread
-alone for a small batch, byte-identically for any pool) and a reusable `EncodeScratch`. `count(in, pool, scratch)`
+alone for a small batch, byte-identically for any pool) and a reusable `EncodeScratch`. `EncodeInput::previous` are the
+[previous states](#goals-newly-reached-and-undone) for a schema that `reads_previous()`, an `rl::StateBatchView` as
+wide as `states`, with `previous_derived` and `previous_derived_stride`; `cuda::DeviceEncodeInput` has the pointers and
+strides. `count(in, pool, scratch)`
 returns the `FlatSizes` of a batch (entities, tuples, args, targets, history); `fill(in, sizes, buffers, pool,
 scratch)` then writes it into caller-provided `FlatBuffers` (the count of the same encoder's `count` just before it on
 the scratch: the count of another encoder, and another call on the scratch in between, an `encode`, `encode_into` or
