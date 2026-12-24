@@ -42,7 +42,7 @@ def declare(name="added_on", source="added", gap=1):
     candidates = spec.input.object_rows("candidates", arity=2)
     spec.relation("proposed_support", each=candidates, slots=candidates.objects)
     trace = spec.input.sequence("trace", keep_last=KEEP)
-    step = spec.entities("step", each=trace, ref=trace.source_index, fields={"dt": trace.field("dt")})
+    step = spec.entities("step", trace, fields={"dt": trace.field("dt")})
     pair = trace.pairs(0, gap)
     spec.relation("next_step", each=pair, slots=(step[pair.left], step[pair.right]))
     spec.freeze()
@@ -167,8 +167,8 @@ def test_the_jax_target_encodes_the_changed_declaration(blocks_table, variant, d
     want = executor(encoder, states, ids, inputs, blocks_table.words, len(ids))
     assert_padded(got, want, dev)
     assert got.relation(options["name"]).counts().tolist() == want.relation(options["name"]).counts().tolist()
-    steps = [[int(x) for x in graph["dt"]] for graph in got.collection("step").decode()]
-    assert steps == [[int(x) for x in graph["dt"]] for graph in want.collection("step").decode()]
+    steps = [[int(x) for x in graph["dt"]] for graph in got.nodes("step").decode()]
+    assert steps == [[int(x) for x in graph["dt"]] for graph in want.nodes("step").decode()]
 
 
 # ------------------------------------------------------------------------------------------------ device calls

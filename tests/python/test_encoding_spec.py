@@ -10,7 +10,7 @@ import pytest
 
 import mymyr
 from mymyr import encoding, rl
-from mymyr.encoding import EncodingSchema, EncodingSpec, FlatRelationEncoder
+from mymyr.encoding import EncodingSchema, EncodingSpec, EventNames, FlatRelationEncoder, event_relations
 
 from conftest import ROOT, text_task
 from test_encoding_schema import FINGERPRINT_VARIANTS
@@ -34,7 +34,7 @@ def worked_example(spec=None):
 
     trace = spec.input.sequence("trace", keep_last=4)
     dt = trace.field("dt", dtype="int32")
-    step = spec.entities("step", each=trace, ref=trace.source_index, fields={"dt": dt})
+    step = spec.entities("step", trace, fields={"dt": dt})
     pair = trace.pairs(0, 1)
     spec.relation("next_step", each=pair, slots=(step[pair.left], step[pair.right]))
     back = trace.pairs(2, 0)
@@ -103,7 +103,7 @@ def test_handles_are_typed_and_belong_to_one_definition():
     assert spec.relation("added_on") == added and hash(spec.relation("added_on")) == hash(added)
     assert added.kind == "relation" and added.key == "added_on" and added.spec == spec
     assert {added: 1}[spec.relation("added_on")] == 1
-    assert spec.collection("step").kind == "collection"
+    assert spec.nodes["step"].kind == "collection"
     with pytest.raises(ValueError, match="has no relation 'missing'"):
         spec.relation("missing")
 
@@ -150,7 +150,7 @@ def test_the_fingerprint_is_the_logical_identity_of_a_definition():
     a, _ = worked_example()
     b = EncodingSpec()
     trace = b.input.sequence("trace", keep_last=4)
-    step = b.entities("step", each=trace, ref=trace.source_index, fields={"dt": trace.field("dt")})
+    step = b.entities("step", trace, fields={"dt": trace.field("dt")})
     back = trace.pairs(2, 0)
     b.relation("two_steps_back", each=back, slots=step[back.left] + step[back.right])
     pair = trace.pairs(0, 1)
@@ -162,12 +162,12 @@ def test_the_fingerprint_is_the_logical_identity_of_a_definition():
     assert a.canonical == b.canonical and a.fingerprint == b.fingerprint
     swapped = EncodingSpec()
     trace = swapped.input.sequence("trace", keep_last=4)
-    step = swapped.entities("step", each=trace, ref=trace.source_index)
+    step = swapped.entities("step", trace)
     pair = trace.pairs(0, 1)
     swapped.relation("next_step", each=pair, slots=(step[pair.right], step[pair.left]))
     straight = EncodingSpec()
     trace = straight.input.sequence("trace", keep_last=4)
-    step = straight.entities("step", each=trace, ref=trace.source_index)
+    step = straight.entities("step", trace)
     pair = trace.pairs(0, 1)
     straight.relation("next_step", each=pair, slots=(step[pair.left], step[pair.right]))
     assert swapped.fingerprint != straight.fingerprint
@@ -190,7 +190,7 @@ def test_equal_definitions_and_their_handles_compare_and_hash_by_value():
         for name in ("next_step", "added_on"):
             assert other.relation(name) == spec.relation(name)
             assert hash(other.relation(name)) == hash(spec.relation(name))
-        assert other.collection("step") == spec.collection("step") and other.input["trace"] == spec.input["trace"]
+        assert other.nodes["step"] == spec.nodes["step"] and other.input["trace"] == spec.input["trace"]
         assert other.relation("next_step") != spec.relation("added_on")
     assert len({spec, restored, loaded, twin}) == 1
     assert {spec.relation("next_step"): 1}[restored.relation("next_step")] == 1
@@ -399,7 +399,7 @@ def test_a_reordered_domain_binds_to_the_same_ids_and_fingerprint(tmp_path):
 def test_a_suite_binds_one_definition_to_each_domain():
     spec = EncodingSpec.preset(goal_derivations=())
     trace = spec.input.sequence("trace", keep_last=3)
-    step = spec.entities("step", each=trace, ref=trace.source_index)
+    step = spec.entities("step", trace)
     pair = trace.pairs(0, 1)
     link = spec.relation("next_step", each=pair, slots=(step[pair.left], step[pair.right]))
     blocks, gripper = text_task("blocks__probBLOCKS-8-0"), text_task("gripper__prob05")
@@ -422,13 +422,13 @@ def test_a_suite_binds_one_definition_to_each_domain():
 
 def test_families_expand_per_domain_member_and_their_names_must_not_collide(blocks):
     """A relation over a family is one relation per member, named by its template; a generated name that is also a
-    user's name, or a preset's, is refused when the definition binds, and a per-tuple target needs a relation over
-    the items of a sequence."""
+    user's name, or a preset's, is refused when the definition binds, and so is a node set with the role of the
+    targets of a recipe's tuples."""
     from mymyr.encoding import NameTemplate
 
     def events(spec):
         trace = spec.input.sequence("trace", keep_last=2)
-        step = spec.entities("step", each=trace, ref=trace.source_index)
+        step = spec.entities("step", trace)
         return trace.signed_atom_masks("seen"), trace.tagged_bindings("did"), step
 
     spec = EncodingSpec()
@@ -439,22 +439,19 @@ def test_families_expand_per_domain_member_and_their_names_must_not_collide(bloc
     name = "now+" + fluent.name
     assert isinstance(name, NameTemplate) and name.parameterized and name.text == "now+{name}"
     rows = seen.facts(fluent, +1)
-    spec.relation(name, each=rows, slots=(step[rows.item], spec.predicate_slots(rows)))
+    spec.relation(name, each=rows, slots=(step[rows.item], rows.objects))
     family = spec.each_normalized_action_family()
     actions = did.bindings(family)
-    acted = spec.relation(family.qualified_name + "!", each=actions,
-                          slots=(step[actions.item], spec.binding_slots(actions)))
-    acted.prepend_tuple_target("acted")
+    spec.relation(family.qualified_name + "!", each=actions, slots=(step[actions.item], actions.objects))
     schema = FlatRelationEncoder(blocks, spec=spec).schema
     assert {"now+on", "now+clear", "now+holding", "now+handempty", "now+ontable", "stack!", "pick-up!"} <= set(
         schema.relation_names)
-    assert "acted" in schema.target_group_names and "acted_target" in schema.entity_role_names
 
     clash = EncodingSpec()
     seen, _, step = events(clash)
     rows = seen.facts(clash.each_domain_predicate(), -1)
     clash.relation("gone_" + clash.each_domain_predicate().name, each=rows,
-                   slots=(step[rows.item], clash.predicate_slots(rows)))
+                   slots=(step[rows.item], rows.objects))
     on = clash.state.facts("on", arity=2)
     clash.relation("gone_on", each=on, slots=on.objects)
     with pytest.raises(ValueError, match="two relations are named 'gone_on'"):
@@ -464,22 +461,17 @@ def test_families_expand_per_domain_member_and_their_names_must_not_collide(bloc
     seen, _, step = events(preset)
     rows = seen.facts(preset.each_domain_predicate(), +1)
     preset.relation("[+]" + preset.each_domain_predicate().name + "[hist]", each=rows,
-                    slots=(step[rows.item], preset.predicate_slots(rows)))
+                    slots=(step[rows.item], rows.objects))
     with pytest.raises(ValueError, match=r"the relation name '\[\+\][a-z-]+\[hist\]' of the definition is also"):
         FlatRelationEncoder(blocks, spec=preset)
 
-    plain = EncodingSpec()
-    clear = plain.state.facts("clear", arity=1)
-    with pytest.raises(ValueError, match="per-tuple targets"):
-        plain.relation("c", each=clear, slots=clear.objects).prepend_tuple_target("mark")
-
     roles = EncodingSpec()
     trace = roles.input.sequence("trace", keep_last=2)
-    marked = roles.entities("mark_target", each=trace, ref=trace.source_index)
-    rows = trace.signed_atom_masks("seen").facts("clear", +1, arity=1)
-    seen_clear = roles.relation("seen_clear", each=rows, slots=(marked[rows.item], roles.predicate_slots(rows)))
-    seen_clear.prepend_tuple_target("mark")
-    with pytest.raises(ValueError, match="the collection 'mark_target' has the entity role of the targets"):
+    marked = roles.entities("mark_target", trace)
+    event_relations(roles, marked, trace.signed_atom_masks("seen"), None,
+                    names=EventNames(literal=lambda p, sign: f"seen{sign}" + p.name,
+                                     action=lambda a: a.qualified_name, group="mark"), targets=True)
+    with pytest.raises(ValueError, match="the entity role 'mark_target' of the targets"):
         FlatRelationEncoder(blocks, spec=roles)
 
     # two templates that give members of their families the same name: on + "table" and ontable
@@ -488,7 +480,7 @@ def test_families_expand_per_domain_member_and_their_names_must_not_collide(bloc
     family = twice.each_domain_predicate(static=False)
     for sign, name in ((+1, family.name + "table"), (-1, family.name)):
         rows = seen.facts(family, sign)
-        twice.relation(name, each=rows, slots=(step[rows.item], twice.predicate_slots(rows)))
+        twice.relation(name, each=rows, slots=(step[rows.item], rows.objects))
     with pytest.raises(ValueError, match="two relations are named 'ontable'"):
         FlatRelationEncoder(blocks, spec=twice)
 
@@ -501,28 +493,29 @@ def test_every_array_of_a_collection_has_a_name_no_other_array_has():
         s1, s2 = spec.input.sequence("s1", keep_last=3), spec.input.sequence("s2", keep_last=3)
 
         def a():
-            spec.entities("a", each=s1, ref=s1.source_index, fields={"b_offsets": s1.field("x")})
+            spec.entities("a", s1, fields={"b_offsets": s1.field("x")})
 
         def ab():
-            spec.entities("a_b", each=s2, ref=s2.source_index)
+            spec.entities("a_b", s2)
 
         (a if field_first else ab)()
-        owners = ("the offsets of collection 'a_b' and the field 'b_offsets' of collection 'a'" if field_first else
-                  "the field 'b_offsets' of collection 'a' and the offsets of collection 'a_b'")
+        owners = ("the offsets of node set 'a_b' and the field 'b_offsets' of node set 'a'" if field_first else
+                  "the field 'b_offsets' of node set 'a' and the offsets of node set 'a_b'")
         with pytest.raises(ValueError, match=f"two arrays are named 'a_b_offsets': {owners}; rename one of them"):
             (ab if field_first else a)()
     spec = EncodingSpec()
     s1, s2 = spec.input.sequence("s1", keep_last=3), spec.input.sequence("s2", keep_last=3)
-    spec.entities("a_b", each=s2, ref=s2.source_index, fields={"y": s2.field("y")})
-    with pytest.raises(ValueError, match="two arrays are named 'a_b_entity': the field 'b_entity' of collection 'a' "
-                                         "and the entity ids of collection 'a_b'"):
-        spec.entities("a", each=s1, ref=s1.source_index, fields={"b_entity": s1.field("x")})
+    spec.entities("a_b", s2, fields={"y": s2.field("y")})
+    with pytest.raises(ValueError, match="two arrays are named 'a_b_entity': the field 'b_entity' of node set 'a' "
+                                         "and the entity ids of node set 'a_b'"):
+        spec.entities("a", s1, fields={"b_entity": s1.field("x")})
     with pytest.raises(ValueError, match="two arrays are named 'a_b_y'"):
-        spec.entities("a", each=s1, ref=s1.source_index, fields={"b_y": s1.field("x")})
-    spec.entities("a", each=s1, ref=s1.source_index, fields={"b_x": s1.field("x")})
-    with pytest.raises(ValueError, match="the field 'objects' of collection 'num' gives the output num_objects, an "
+        spec.entities("a", s1, fields={"b_y": s1.field("x")})
+    spec.entities("a", s1, fields={"b_x": s1.field("x")})
+    s3 = spec.input.sequence("s3", keep_last=3)
+    with pytest.raises(ValueError, match="the field 'objects' of node set 'num' gives the output num_objects, an "
                                          "array of every batch"):
-        spec.entities("num", each=s1, ref=s1.source_index, fields={"objects": s1.field("x")})
+        spec.entities("num", s3, fields={"objects": s3.field("x")})
 
 
 def test_a_collection_array_cannot_take_the_name_of_an_attribute_of_a_batch():
@@ -530,12 +523,12 @@ def test_a_collection_array_cannot_take_the_name_of_an_attribute_of_a_batch():
     size words of a batch encoded with capacities): the attribute would shadow the array or the array the attribute."""
     spec = EncodingSpec()
     s = spec.input.sequence("s", keep_last=3)
-    with pytest.raises(ValueError, match="two arrays are named 'device_sizes': the field 'sizes' of collection "
-                                         "'device' and the batch's own device_sizes; rename the collection or its "
+    with pytest.raises(ValueError, match="two arrays are named 'device_sizes': the field 'sizes' of node set "
+                                         "'device' and the batch's own device_sizes; rename the node set or its "
                                          "field"):
-        spec.entities("device", each=s, ref=s.source_index, fields={"sizes": s.field("x")})
+        spec.entities("device", s, fields={"sizes": s.field("x")})
     with pytest.raises(ValueError, match="two arrays are named 'as_dict'"):
-        spec.entities("as", each=s, ref=s.source_index, fields={"dict": s.field("x")})
+        spec.entities("as", s, fields={"dict": s.field("x")})
     classes = [encoding.FlatBatch, encoding.DeviceFlatBatch]
     try:
         from mymyr.encoding.jax import JaxFlatBatch
@@ -547,5 +540,5 @@ def test_a_collection_array_cannot_take_the_name_of_an_attribute_of_a_batch():
     for name in sorted(names):
         collection, field = name.split("_", 1)
         with pytest.raises(ValueError):
-            spec.entities(collection, each=s, ref=s.source_index, fields={field: s.field("x")})
-    spec.entities("device", each=s, ref=s.source_index, fields={"size": s.field("x")})  # the name of no attribute
+            spec.entities(collection, s, fields={field: s.field("x")})
+    spec.entities("device", s, fields={"size": s.field("x")})  # the name of no attribute

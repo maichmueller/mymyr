@@ -77,7 +77,7 @@ Example worked_example(EncodingSpec spec = EncodingSpec())
     e.proposed_support = spec.relation("proposed_support", candidates, candidates.objects());
     const Sequence trace = spec.sequence("trace", 4);
     const Field dt = trace.field("dt");
-    const Collection step = spec.entities("step", trace, trace.source_index(), {{"dt", dt}});
+    const NodeSet step = spec.entities("step", {trace}, {{"dt", dt}});
     const Pairs pair = trace.pairs(0, 1);
     e.next_step = spec.relation("next_step", pair, step[pair.left()] + step[pair.right()]);
     const Pairs back = trace.pairs(2, 0);
@@ -122,7 +122,7 @@ TEST(EncodingSpec, DeclarationsAreCheckedWhenTheyAreMade)
     expect_refused([&] { (void)(spec.facts({"number", 1}, PredicateKind::Static) & spec.facts({"number", 1})); },
                    "are rows, not a mask over slots");
     const Facts added = on - previous.facts({"on", 2});
-    expect_refused([&] { (void)(added - on); }, "the facts of the state or of an input");
+    expect_refused([&] { (void)(added - on); }, "no atom can be in the difference");
 
     // slots must be about the relation's items
     const Facts clear = spec.facts({"clear", 1});
@@ -130,13 +130,13 @@ TEST(EncodingSpec, DeclarationsAreCheckedWhenTheyAreMade)
     expect_refused([&] { spec.relation("no_slots", on, Slots()); }, "has no slot");
     const Sequence trace = spec.sequence("trace", 3);
     const Sequence other_trace = spec.sequence("other_trace", 3);
-    const Collection step = spec.entities("step", trace, trace.source_index());
+    const NodeSet step = spec.entities("step", {trace});
     const Pairs pair = trace.pairs(0, 1);
     const Pairs other_pair = other_trace.pairs(0, 1);
-    expect_refused([&] { (void)step[other_pair.left()]; }, "has the entities of the items of 'trace'");
+    expect_refused([&] { (void)step[other_pair.left()]; }, "the node set 'step' has no nodes of the items of 'other_trace'");
     expect_refused([&] { spec.relation("wrong_pairs", other_pair, step[pair.left()]); }, "an invalid projection");
-    expect_refused([&] { (void)spec.entities("other_step", trace, other_trace.source_index()); },
-                   "must be of its own sequence");
+    expect_refused([&] { (void)spec.entities("again", {trace}); }, "'trace' already has nodes in step");
+    expect_refused([&] { (void)spec.entities("none", {}); }, "at least one source");
     EXPECT_NO_THROW((void)trace.pairs(1, 1));  // each retained position from the second with itself
     EXPECT_NO_THROW((void)trace.pairs(0, 3));  // past the retained window: a relation without pairs
     expect_refused([&] { (void)spec.sequence("empty", 0); }, "retains at least one item");
@@ -144,14 +144,16 @@ TEST(EncodingSpec, DeclarationsAreCheckedWhenTheyAreMade)
         expect_refused([&] { (void)trace.field(name); },
                        "other than 'offsets', 'entity', 'count', 'head' and 'objects'");
     (void)trace.field("dt");
-    expect_refused([&] { (void)spec.entities("x", trace, trace.source_index(), {{"dt", other_trace.field("dt")}}); },
+    expect_refused([&] { (void)spec.entities("x", {other_trace}, {{"dt", trace.field("dt")}}); },
                    "is not a field of");
 
-    // collection names may not take a built-in role or output name
-    for (const char* name : {"object", "history", "auxiliary"})
-        expect_refused([&] { (void)spec.entities(name, trace, trace.source_index()); }, "built-in entity role");
-    expect_refused([&] { (void)spec.entities("argument", trace, trace.source_index()); }, "built-in slot role");
-    expect_refused([&] { (void)spec.entities("relation", trace, trace.source_index()); }, "gives the output");
+    // the names of node sets may not take a built-in slot role or output name, nor a role of other entities
+    for (const char* name : {"history", "auxiliary", "argument"})
+        expect_refused([&] { (void)spec.entities(name, {other_trace}); }, "built-in slot role");
+    for (const char* name : {"object", "predicate_virtual"})
+        expect_refused([&] { (void)spec.entities(name, {other_trace}); }, "built-in entity role");
+    expect_refused([&] { (void)spec.entities("goal", {other_trace}); }, "is that of goal literals");
+    expect_refused([&] { (void)spec.entities("relation", {other_trace}); }, "gives the output");
 
     // a nullary predicate's facts need no slot
     const Facts handempty = spec.facts({"handempty", 0});
@@ -169,7 +171,7 @@ TEST(EncodingSpec, EqualDeclarationsInAnyOrderGiveEqualPrograms)
     // the same declarations, inputs and relations in reverse order
     EncodingSpec b;
     const Sequence trace = b.sequence("trace", 4);
-    const Collection step = b.entities("step", trace, trace.source_index(), {{"dt", trace.field("dt")}});
+    const NodeSet step = b.entities("step", {trace}, {{"dt", trace.field("dt")}});
     const Pairs back = trace.pairs(2, 0);
     b.relation("two_steps_back", back, step[back.left()] + step[back.right()]);
     const Pairs pair = trace.pairs(0, 1);
@@ -230,7 +232,7 @@ TEST(EncodingSpec, EqualDeclarationsInAnyOrderGiveEqualPrograms)
     {
         EncodingSpec s;
         const Sequence t = s.sequence("trace", keep);
-        const Collection c = s.entities("step", t, t.source_index());
+        const NodeSet c = s.entities("step", {t});
         const Pairs p = t.pairs(left, right);
         s.relation("link", p, swap ? c[p.right()] + c[p.left()] : c[p.left()] + c[p.right()]);
         return s.fingerprint();
@@ -292,7 +294,7 @@ TEST(EncodingSpec, TheCanonicalFormRoundTripsAndRestoresTheHandles)
     EXPECT_TRUE(restored == e.spec);
     EXPECT_TRUE(restored.relation("next_step") == e.next_step);
     EXPECT_FALSE(restored.relation("next_step") == e.added_on);
-    EXPECT_TRUE(restored.collection("step") == e.spec.collection("step"));
+    EXPECT_TRUE(restored.nodes("step") == e.spec.nodes("step"));
     Example open = worked_example(EncodingSpec::preset(no_goals()));
     EXPECT_TRUE(open.spec == open.spec);
     EXPECT_FALSE(open.spec == e.spec);
@@ -310,7 +312,7 @@ TEST(EncodingSpec, TheCanonicalFormRoundTripsAndRestoresTheHandles)
     const RelationHandle next = restored.relation("next_step");
     EXPECT_EQ(next.key(), "next_step");
     EXPECT_EQ(next.kind(), HandleKind::Relation);
-    EXPECT_EQ(restored.collection("step").kind(), HandleKind::Collection);
+    EXPECT_EQ(restored.nodes("step").kind(), HandleKind::Collection);
     EXPECT_EQ(restored.input("trace").kind(), HandleKind::Input);
     EXPECT_EQ(restored.handle(HandleKind::View, "(state.facts(on/2) - previous.facts(on/2))").kind(), HandleKind::View);
     EXPECT_EQ(restored.handle(HandleKind::Field, "trace.dt").kind(), HandleKind::Field);
@@ -549,7 +551,7 @@ TEST(EncodingSpec, TheFactsOfAPredicateFamilyAreCheckedWhenDeclared)
     expect_refused([&] { (void)previous.facts(every); }, "state words hold fluent slots");
     expect_refused([&] { (void)previous.facts(derived); }, "state words hold fluent slots");
     expect_refused([&] { (void)spec.facts(fluent, PredicateKind::Fluent); }, "the facts of a family take no kind");
-    expect_refused([&] { (void)(spec.facts(every) - spec.facts(every)); }, "static predicates are rows");
+    expect_refused([&] { (void)(spec.facts(every) - spec.facts(every)); }, "no atom can be in the difference");
     // aligned operands name the same member: a family combines with the same family only
     expect_refused([&] { (void)(now - previous.facts({"on", 2})); }, "over different predicates");
     expect_refused([&] { (void)(spec.facts({"on", 2}) & before); }, "over different predicates");
@@ -559,7 +561,7 @@ TEST(EncodingSpec, TheFactsOfAPredicateFamilyAreCheckedWhenDeclared)
     expect_refused([&] { spec.relation("added", added, added.objects()); }, "its name is a template");
     expect_refused([&] { spec.relation("added_" + every.name(), added, added.objects()); }, "its name is a template");
     expect_refused([&] { spec.relation("added_" + fluent.arity(), added, added.objects()); }, "without their names");
-    expect_refused([&] { spec.relation("added_" + fluent.name(), added, Slots()); }, "needs the objects of its facts");
+    expect_refused([&] { spec.relation("added_" + fluent.name(), added, Slots()); }, "has no slot");
     expect_refused([&] { spec.relation("added_" + fluent.name(), added, spec.facts(every).objects()); },
                    "an invalid projection");
     const Facts on = spec.facts({"on", 2});
@@ -677,9 +679,8 @@ TEST(EncodingSchema, RoleCodesOfCollectionsFitAByte)
     const auto with = [&](u32 collections)
     {
         EncodingSpec spec;
-        const Sequence trace = spec.sequence("trace", 2);
         for (u32 c = 0; c < collections; ++c)
-            (void)spec.entities("c" + std::to_string(1000 + c), trace, trace.source_index());
+            (void)spec.entities("c" + std::to_string(1000 + c), {spec.sequence("s" + std::to_string(1000 + c), 2)});
         return EncodingSchema::create(d, spec);
     };
     const u32 most = k_max_role_codes - static_cast<u32>(k_basic_entity_roles);
@@ -762,27 +763,27 @@ TEST(EncodingSpec, EveryArrayOfACollectionHasANameNoOtherArrayHas)
         const Sequence s1 = spec.sequence("s1", 3);
         const Sequence s2 = spec.sequence("s2", 3);
         const std::function<void()> a = [&]
-        { (void)spec.entities("a", s1, s1.source_index(), {{"b_offsets", s1.field("x")}}); };
-        const std::function<void()> ab = [&] { (void)spec.entities("a_b", s2, s2.source_index()); };
+        { (void)spec.entities("a", {s1}, {{"b_offsets", s1.field("x")}}); };
+        const std::function<void()> ab = [&] { (void)spec.entities("a_b", {s2}); };
         (field_first ? a : ab)();
         expect_refused(field_first ? ab : a,
-                       field_first ? "two arrays are named 'a_b_offsets': the offsets of collection 'a_b' and the "
-                                     "field 'b_offsets' of collection 'a'"
-                                   : "two arrays are named 'a_b_offsets': the field 'b_offsets' of collection 'a' and "
-                                     "the offsets of collection 'a_b'");
+                       field_first ? "two arrays are named 'a_b_offsets': the offsets of node set 'a_b' and the "
+                                     "field 'b_offsets' of node set 'a'"
+                                   : "two arrays are named 'a_b_offsets': the field 'b_offsets' of node set 'a' and "
+                                     "the offsets of node set 'a_b'");
     }
     // the entity ids and the fields alike
     EncodingSpec spec;
     const Sequence s1 = spec.sequence("s1", 3);
     const Sequence s2 = spec.sequence("s2", 3);
-    (void)spec.entities("a_b", s2, s2.source_index(), {{"y", s2.field("y")}});
-    expect_refused([&] { (void)spec.entities("a", s1, s1.source_index(), {{"b_entity", s1.field("x")}}); },
+    (void)spec.entities("a_b", {s2}, {{"y", s2.field("y")}});
+    expect_refused([&] { (void)spec.entities("a", {s1}, {{"b_entity", s1.field("x")}}); },
                    "two arrays are named 'a_b_entity'");
-    expect_refused([&] { (void)spec.entities("a", s1, s1.source_index(), {{"b_y", s1.field("x")}}); },
-                   "two arrays are named 'a_b_y': the field 'b_y' of collection 'a' and the field 'y' of collection "
+    expect_refused([&] { (void)spec.entities("a", {s1}, {{"b_y", s1.field("x")}}); },
+                   "two arrays are named 'a_b_y': the field 'b_y' of node set 'a' and the field 'y' of node set "
                    "'a_b'");
     // names that are prefixes of each other are no collision
-    const Collection a = spec.entities("a", s1, s1.source_index(), {{"b_x", s1.field("x")}});
+    const NodeSet a = spec.entities("a", {s1}, {{"b_x", s1.field("x")}});
     spec.relation("r1", s1, a[s1.item()]);
     spec.freeze();
     const SpecProgram& program = *spec.program();
@@ -793,10 +794,32 @@ TEST(EncodingSpec, EveryArrayOfACollectionHasANameNoOtherArrayHas)
     // a field may not take the name of an array of every batch either
     EncodingSpec batch;
     const Sequence h = batch.sequence("h", 3);
-    expect_refused([&] { (void)batch.entities("history", h, h.source_index()); }, "built-in entity role");
-    expect_refused([&] { (void)batch.entities("relation", h, h.source_index()); }, "gives the output");
-    expect_refused([&] { (void)batch.entities("num", h, h.source_index(), {{"objects", h.field("x")}}); },
-                   "the field 'objects' of collection 'num' gives the output num_objects, an array of every batch");
+    expect_refused([&] { (void)batch.entities("history", {h}); }, "built-in slot role");
+    expect_refused([&] { (void)batch.entities("relation", {h}); }, "gives the output");
+    expect_refused([&] { (void)batch.entities("num", {h}, {{"objects", h.field("x")}}); },
+                   "the field 'objects' of node set 'num' gives the output num_objects, an array of every batch");
+}
+
+TEST(EncodingSpec, AStoredDefinitionMayHaveTwoSetsOverOneSequence)
+{
+    // the first format let several sets number the items of one sequence: such a text keeps its meaning and fingerprint
+    EncodingSpec spec;
+    const Sequence trace = spec.sequence("trace", 3);
+    const NodeSet a = spec.entities("a", {trace}), z = spec.entities("z", {spec.sequence("other", 3)});
+    spec.relation("both", trace, a[trace.item()]);
+    std::string text = spec.program()->canonical;
+    const auto swap = [&](const std::string& from, const std::string& to)
+    {
+        const usize at = text.find(from);
+        ASSERT_NE(at, std::string::npos) << from << " in " << text;
+        text.replace(at, from.size(), to);
+    };
+    swap("\"input\":\"other\",\"name\":\"z\"", "\"input\":\"trace\",\"name\":\"z\"");
+    const EncodingSpec restored = EncodingSpec::from_canonical(text);
+    EXPECT_EQ(restored.program()->canonical, text);
+    const auto schema = EncodingSchema::create(blocks(), restored);
+    EXPECT_EQ(schema->custom_collections().size(), 2u);
+    EXPECT_TRUE(schema->nodes().empty());
 }
 
 TEST(LogicalSignature, ACollectionsResultsAreAtThePositionsItsSignatureGives)
@@ -805,8 +828,8 @@ TEST(LogicalSignature, ACollectionsResultsAreAtThePositionsItsSignatureGives)
     EncodingSpec spec = EncodingSpec::preset(no_goals());
     const Sequence s1 = spec.sequence("s1", 3);
     const Sequence s2 = spec.sequence("s2", 3);
-    const Collection a = spec.entities("a", s1, s1.source_index(), {{"b_x", s1.field("x")}});
-    const Collection ab = spec.entities("a_b", s2, s2.source_index(), {{"y", s2.field("y")}});
+    const NodeSet a = spec.entities("a", {s1}, {{"b_x", s1.field("x")}});
+    const NodeSet ab = spec.entities("a_b", {s2}, {{"y", s2.field("y")}});
     spec.relation("r1", s1, a[s1.item()]);
     spec.relation("r2", s2, ab[s2.item()]);
     const LogicalSignature s = logical_signature(*EncodingSchema::create(d, spec));

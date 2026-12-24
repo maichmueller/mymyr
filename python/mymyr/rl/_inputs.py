@@ -94,8 +94,8 @@ class TransitionRecorder:
 
     Its arrays are in the ring layout: ``count`` [N] items (at most ``capacity``), ``head`` [N] the physical slot of
     the oldest one, and per column ``[N, capacity, ...]`` physical slots; logical item ``j`` (0 the oldest) of row
-    ``i`` is at slot ``(head[i] + j) % capacity``. An encoder numbers the items by their logical positions (a
-    collection's ``source_index`` is the item's position in this window), never by physical slots.
+    ``i`` is at slot ``(head[i] + j) % capacity``. An encoder numbers the items by their logical positions (an item of
+    ``batch.nodes(name)`` is a position in this window), never by physical slots.
     """
 
     capacity: int

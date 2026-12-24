@@ -15,9 +15,10 @@ A batch stores no names. The naming rules, per entity role:
 - a state entity of a horizon graph is ``target:<k>``, with ``k`` its ``entity_ref``: the node's index in its graph (the
   root is ``target:0``; under the ``exclude`` root policy the graph has no entity for the root, and the root's relations
   are the plain ones);
-- an entity of a collection of a relation definition is ``<collection>#<i>``, with ``i`` its position among the graph's
-  entities of that collection, counted from 0;
-- a target of a target group of a relation definition is named like a history target: after the collection entities
+- a node of a set that a relation definition declares is ``<role>#<i>``, its role (the set's name unless its source has
+  a role of its own) with ``i`` its position among the graph's entities of that role, counted from 0; ``entity_ref``
+  tells what it is the node of;
+- a target that a definition's event relations give a tuple is named like a history target: after the nodes of the steps
   of the tuple it is the target of, then the tuple's literal or action, ``step#0:[-](on c b)``, ``step#0:(drive t a
   b)`` (a tuple of neither is ``<relation>(<objects>)``).
 
@@ -119,7 +120,12 @@ class _Graph:
         self.signs = schema.relation_signs
         self.levels = schema.relation_levels
         self.schemas = schema.relation_schemas
-        self.target_roles = schema.target_group_roles
+        self.custom = [lane == "custom" for lane in schema.relation_lanes]
+        # the targets that are nodes of declared sets have names of their own
+        sets = {f"{c['name']}_slot" for c in (schema.signature or {}).get("collections", ())}
+        slots = schema.slot_role_names
+        self.target_roles = [(entity, slot) if slot < len(slots) and slots[slot] not in sets else None
+                             for entity, slot in schema.target_group_roles]
         self.arities = schema.relation_arities
         self.slot_roles = schema.relation_slot_roles
         self.entity_role_names = schema.entity_role_names
@@ -219,8 +225,8 @@ def _names(encoder, batch, graph):
     g = _Graph(encoder, batch, graph)
     objects = _tasks_of(encoder)[g.task_id].objects
     names = [None] * len(g.role)
-    target_entities = {entity for entity, _ in g.target_roles}
-    collected = {}  # the entities of each collection of a definition named so far
+    target_entities = {roles[0] for roles in g.target_roles if roles}
+    collected = {}  # the nodes of each role of a definition's sets named so far
     for i, (role, ref) in enumerate(zip(g.role.tolist(), g.ref.tolist())):
         if role == _OBJECT:
             names[i] = objects[ref]
@@ -240,14 +246,16 @@ def _names(encoder, batch, graph):
     # goal, subgoal, history and a definition's targets are named after the tuple they are the target of, the entities
     # of ground actions after their action tuple
     target_slots = {}  # the first group of each slot role: the parts of the goals share the slot of the goals
-    for group, (_, slot) in enumerate(g.target_roles):
-        if group not in (_ACTION_GROUP, _STATE_GROUP):
-            target_slots.setdefault(slot, group)
+    for group, target_role in enumerate(g.target_roles):
+        if group not in (_ACTION_GROUP, _STATE_GROUP) and target_role:
+            target_slots.setdefault(target_role[1], group)
     collection_slots = {_HISTORY_SLOT} | {
         role for roles in g.slot_roles for role in roles if role > _AUXILIARY_SLOT and role not in target_slots
     }
     for relation, roles in enumerate(g.slot_roles):
         target = next((p for p, role in enumerate(roles) if role in target_slots), None)
+        if g.custom[relation] and (target is None or target_slots[roles[target]] in (_GOAL_GROUP, _SUBGOAL_GROUP)):
+            continue  # a definition's relation about nodes that other relations or their set name
         if target is not None:
             group, level = target_slots[roles[target]], g.levels[relation]
             suffix = f"[{'s' * level}g]" if group in (_GOAL_GROUP, _SUBGOAL_GROUP) and level >= 0 else ""
@@ -258,6 +266,11 @@ def _names(encoder, batch, graph):
             for local, row in enumerate(g.tuples(relation)):
                 label = " ".join([g.members[relation]] + _argument_names(g, relation, local, objects))
                 names[int(row[position])] = f"({label})"
+    if any(g.custom) or batch.schema.custom:  # the nodes of a declared set whose role is a built-in one
+        for i, role in enumerate(g.role.tolist()):
+            if names[i] is None:
+                names[i] = f"{g.entity_role_names[role]}#{collected.setdefault(role, 0)}"
+                collected[role] += 1
     unnamed = [i for i, name in enumerate(names) if name is None]
     if unnamed:
         raise ValueError(f"mymyr: encoding: no naming rule for the entities {unnamed} of graph {graph} (roles "

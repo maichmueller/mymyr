@@ -29,8 +29,10 @@
 // A custom schema (a relation definition) adds, per relation of its definition, the bound of its operator over the
 // declared extents of the inputs (CapacityBoundsOptions::input_extents): a facts relation the atom slots of its
 // predicate (static facts: the instance's static rows, exact), a difference or intersection the slots of its masks,
-// object rows the K rows of the input, items min(H, keep_last) and pairs that many items less the larger offset; per
-// collection min(H, keep_last) entities a graph. Every sum and product saturates at k_unbounded.
+// object rows the K rows of the input, items min(H, keep_last) and pairs that many items less the larger offset; a
+// conjunction of masks the atom slots of its predicate (per item: times min(H, keep_last)) and, of a goal, its literals
+// of fixed truth; the actions of the state the bound of an action relation. A node set has the sum of the bounds of its
+// sources, and every node of a listed source counts as a target. Every sum and product saturates at k_unbounded.
 
 #include "mymyr/core/types.hpp"
 #include "mymyr/encoding/context.hpp"

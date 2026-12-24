@@ -55,7 +55,7 @@ def capacities_of(batch, factor=2):
             "args": int(batch.relation_arg_offsets[-1]) * factor,
             "targets": int(batch.as_dict()["target_offsets"][-1]) * factor,
             "history": int(batch.as_dict()["history_offsets"][-1]) * factor,
-            "collections": {"moment": len(batch.collection("moment").entity) * factor}}
+            "collections": {"moment": len(batch.nodes("moment").entity) * factor}}
 
 
 @pytest.mark.parametrize("layout,index", PHYSICAL)

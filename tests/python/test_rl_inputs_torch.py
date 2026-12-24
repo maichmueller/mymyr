@@ -213,7 +213,7 @@ def test_cpu_observations_encode_the_providers_arrays(table):
         assert_same_batch(r.final_obs, explicit(expected, r.final_states, task_ids))
         assert_same_batch(r.obs, explicit(oracle.snapshot(range(n)), r.states, r.task_ids))
         wrapped += int((r.inputs["trace"].head > 0).sum())
-        items += sum(len(graph["entity"]) for graph in r.obs.collection("step").decode())
+        items += sum(len(graph["entity"]) for graph in r.obs.nodes("step").decode())
     assert wrapped and items
 
 

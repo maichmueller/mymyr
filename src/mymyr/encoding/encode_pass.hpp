@@ -159,6 +159,7 @@ struct alignas(k_cache_line) Member
     std::vector<u64> collection_start;        // [collections] where the slice starts in each collection
     std::vector<u64> collection_run;          // [collections] the running positions of the fill
     std::vector<u64> collection_base;         // [collections] the first entity of each in the graph being filled
+    std::vector<u64> node_first;              // [node cells] the first entity of each in the graph being filled
     u64 bad_input = k_none;                   // the first graph with an input that input_fault refuses
     // the lean passes (lean.hpp): the word sources of the graph being counted (k_words_*), the live rows of each
     // object-rows input and the retained items of each sequence in it, the objects of the rows of each object-rows

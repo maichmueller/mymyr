@@ -423,7 +423,7 @@ def sequence_encoder(c):
 
     spec = encoding.EncodingSpec()
     events = spec.input.sequence("events", keep_last=2)
-    spec.entities("moment", each=events, ref=events.source_index, fields={"dt": events.field("dt")})
+    spec.entities("moment", events, fields={"dt": events.field("dt")})
     count, head, dt = np.full(4, 2, np.int32), np.array([0, 1, 1, 0], np.int32), np.arange(8, dtype=np.int32)
     ring = encoding.SequenceRing(default_jax(count), default_jax(head), dt=default_jax(dt.reshape(4, 2)))
     e = encoding.FlatRelationEncoder(c.table, spec=spec)
@@ -560,10 +560,10 @@ WAITING = {
     "multi_iw / a suite, ids": (None, lambda c, _: on_the_suite(c, "multi_iw", c.suite_ids)),
     "multi_iw / a suite, JAX ids": (lambda c: c.jax(c.suite_ids), lambda c, ids: on_the_suite(c, "multi_iw", ids)),
     "batched_iw1 / a suite": (None, lambda c, _: on_the_suite(c, "batched_iw1", c.suite_ids)),
-    "a relation's or a collection's counts() or decode()": (
+    "a relation's or a node set's counts() or decode()": (
         lambda c: encoder(c).encode(c.rows, c.ids, capacities=BATCH_CAPS),
         lambda c, b: b.relation(encoder(c).relation_names[0]).counts()),
-    "a relation's or a collection's counts() or decode() / JAX": (
+    "a relation's or a node set's counts() or decode() / JAX": (
         jax_batch, lambda c, b: b.relation(encoder(c).relation_names[0]).counts()),
     # (the four graphs together have more entities than one may have)
     "encoding.wl.stable": (lambda c: encoder(c).encode(c.rows, c.ids),

@@ -23,7 +23,8 @@ struct RelationPlan
     std::string op;                  // the native operator: a detail::CustomOp or the native cell kind
     /// How the executor writes a definition's relation (detail::custom_kernel): `objects1` ... `objects4` (the item's
     /// objects in column order), `item`, `left_right` (the two sides of a pair), `projection` (the general loop over
-    /// the slots) or `empty` (no slot); empty for a relation of the built-in catalog.
+    /// the slots), `nodes` (a conjunction, the actions of the call, or slots that are nodes of literals, atoms or
+    /// actions) or `empty` (no slot); empty for a relation of the built-in catalog.
     std::string kernel;
     std::string bound;               // the bound on the tuples of one graph, as a formula
     std::optional<u64> max_tuples;   // its value over the table when the table alone decides it
@@ -33,7 +34,8 @@ struct RelationPlan
 struct NodePlan
 {
     /// The name FlatOptions::nodes gives them (`object`, `goal_unsatisfied`), or for nodes that no option names
-    /// `auxiliary`, `predicate`, `history_step`, `state`, a collection or a target group of the definition.
+    /// `auxiliary`, `predicate`, `history_step`, `state`, a node set of the definition (`goal:todo` for the nodes of
+    /// role `todo` of set `goal`) or a target group of its event relations.
     std::string name;
     std::string source;                  // what they stand for (`the goal literals that do not hold`)
     std::string role;                    // their role (EncodingSchema::entity_role_names)

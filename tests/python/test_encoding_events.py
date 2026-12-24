@@ -30,7 +30,7 @@ def declare(spec, keep_last):
     retained items and the event relations over it, each tuple with a target of the group `event`."""
     events = spec.input.sequence("events", keep_last=keep_last)
     seen, did = events.signed_atom_masks("seen"), events.tagged_bindings("did")
-    moment = spec.entities("moment", each=events, ref=events.source_index, fields={"at": events.field("at")})
+    moment = spec.entities("moment", events, fields={"at": events.field("at")})
     return event_relations(spec, moment, seen, did, names=names(), targets=True)
 
 
@@ -81,29 +81,23 @@ def test_a_recipe_written_out_takes_its_names_from_event_names():
     """EventNames.literal and EventNames.action give the name templates of event_relations: the recipe written out with
     the names of EventNames.history() or of a caller's EventNames declares the definition event_relations declares."""
     source = fixtures.task("blocks__probBLOCKS-8-0")
-    for event_names, targets in ((EventNames.history(), False), (names(), True)):
+    for event_names in (EventNames.history(), names()):
         recipe, by_hand = EncodingSpec(), EncodingSpec()
         handles = []
         for spec in (recipe, by_hand):
             events = spec.input.sequence("events", keep_last=3)
-            moment = spec.entities("moment", each=events, ref=events.source_index)
+            moment = spec.entities("moment", events)
             handles.append((events.signed_atom_masks("seen"), events.tagged_bindings("did"), moment))
         seen, did, moment = handles[0]
-        event_relations(recipe, moment, seen, did, names=event_names, targets=targets)
+        event_relations(recipe, moment, seen, did, names=event_names)
         seen, did, moment = handles[1]
         predicates = by_hand.each_domain_predicate()
-        declared = []
         for sign in (+1, -1):
             rows = seen.facts(predicates, sign)
-            declared.append(by_hand.relation(event_names.literal(predicates, sign), each=rows,
-                                             slots=by_hand.slots(moment[rows.item], by_hand.predicate_slots(rows))))
+            by_hand.relation(event_names.literal(predicates, sign), rows, moment[rows.item] + rows.objects)
         actions = by_hand.each_normalized_action_family()
         rows = did.bindings(actions)
-        declared.append(by_hand.relation(event_names.action(actions), each=rows,
-                                         slots=by_hand.slots(moment[rows.item], by_hand.binding_slots(rows))))
-        if targets:
-            for relation in declared:
-                relation.prepend_tuple_target(event_names.group)
+        by_hand.relation(event_names.action(actions), rows, moment[rows.item] + rows.objects)
         assert by_hand.canonical == recipe.canonical and by_hand == recipe
         schema = FlatRelationEncoder(source, spec=by_hand).schema
         assert schema.relation_names == FlatRelationEncoder(source, spec=recipe).schema.relation_names
@@ -127,7 +121,7 @@ def test_the_events_are_the_history_under_their_own_names():
         assert events == as_events(description)
         tuples += sum(len(t) for t in events.values())
     assert tuples > 10
-    moments = batch.collection("moment").decode()
+    moments = batch.nodes("moment").decode()
     assert [list(m["at"]) for m in moments] == [list(history[2][g, :history[3][g]]) for g in range(len(rows))]
     # a batch of the definition reads back from its arrays (checked against the schema's contract), and collating
     # the batches of slices of the rows gives the batch of all of them

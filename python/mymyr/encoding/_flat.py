@@ -80,7 +80,7 @@ def encode_expanded(encoder: Any, states: Any, task_ids: Any = None, *, drop_noo
                     threads: int = 1, pool: Any = None, **inputs: Any) -> Any:
     """The encoding of the rows with the actions of their expansion, whose labels the batch keeps as its
     ``action_rows``."""
-    if not encoder.options["include_actions"]:
+    if not encoder.reads_actions:
         raise ValueError("mymyr: encoding: actions are given, but the schema has no action relations")
     if into is not None:
         raise ValueError("mymyr: encoding: into takes the actions of an expansion, actions=rl.expand(...)")

@@ -31,14 +31,17 @@ struct LeanProgram;
 /// per constant literal of its row and `step_entities` per history step it uses (the step and its history nodes).
 /// One cell has at most `step_cell` tuples per history step (a history cell, built in or declared), `item_cell[k]` per
 /// retained item of input k of the context's program() (an item cell), and otherwise a bound of the context's own
-/// (the slots of a mask, an int32 count of rows or items).
+/// (the slots of a mask, an int32 count of rows or items). The node sets of a definition add `row_entities` per
+/// expansion row and `item_entities[k]` per item of input k that a graph uses.
 struct CounterBounds
 {
     u64 entities = 0;
     u64 constant_entities = 0;
     u64 step_entities = 0;
     u64 step_cell = 0;
+    u64 row_entities = 0;
     std::vector<u64> item_cell;
+    std::vector<u64> item_entities;
 };
 }
 
@@ -122,7 +125,8 @@ public:
     /// The bound definition of a custom schema, or of a preset's history run as declarations (program()), as a POD view
     /// on the copy of the block at `block` (empty for any other schema). Its fifth array, custom_schemas (u32), lists
     /// the action schemas of each ItemActions cell; its sixth, custom_cell_info (u32 [cells, 4]), holds the
-    /// detail::CustomCellInfo of each custom cell.
+    /// detail::CustomCellInfo of each custom cell; the last, custom_nodes (u32), the expressions and node cells
+    /// (detail::node_tables), for a definition that has them.
     [[nodiscard]] detail::CustomView custom_view(const std::byte* block = nullptr) const noexcept
     {
         return block ? make_custom_view(block) : m_custom_view;

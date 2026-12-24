@@ -325,7 +325,7 @@ words, ids = np.asarray(task.encode([task.initial_state] * 3)), np.zeros(3, np.i
 rows = words.view(np.uint32)
 spec = encoding.EncodingSpec.preset(targets=("action",))
 events = spec.input.sequence("events", keep_last=2)
-spec.entities("moment", each=events, ref=events.source_index, fields={"dt": events.field("dt")})
+spec.entities("moment", events, fields={"dt": events.field("dt")})
 custom = encoding.FlatRelationEncoder(table, spec=spec)
 encoder = encoding.FlatRelationEncoder(table, targets=("action",))
 arrays = np.array([1, 2, 0], np.int32), np.array([1, 0, 0], np.int32), np.arange(6, dtype=np.int32).reshape(3, 2)
@@ -1194,7 +1194,7 @@ def test_cpu_and_cuda_observed_actions_are_equal(gripper):
 def test_environments_refuse_actions_they_cannot_observe(gripper):
     encoder = encoding.FlatRelationEncoder(gripper)
     make = functools.partial(rj.Env, gripper, device="cpu")
-    with pytest.raises(ValueError, match="action relations"):
+    with pytest.raises(ValueError, match="reads the actions"):
         make(observation=encoding.FlatRelationEncoder(gripper, include_actions=False), obs_actions=True)
     with pytest.raises(ValueError, match="not the index order"):
         make(observation=encoder, obs_actions=True, canonical_order=False)

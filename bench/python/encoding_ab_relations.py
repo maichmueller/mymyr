@@ -63,13 +63,13 @@ def definition(name):
 
         log = inputs["log"] = spec.input.sequence("log", keep_last=KEEP)
         observed, taken = log.signed_atom_masks("observed"), log.tagged_bindings("taken")
-        step = spec.entities("step", each=log, ref=log.source_index, fields={"dt": log.field("dt")})
+        step = spec.entities("step", log, fields={"dt": log.field("dt")})
         names = EventNames(literal=lambda p, sign: ("+" if sign > 0 else "-") + p.name + "/" + p.arity,
                            action=lambda a: "do:" + a.name + "/" + a.arity, group="event")
         event_relations(spec, step, observed, taken, names=names, targets=name == "events-targets")
     if worked or name == "sequence":
         trace = inputs["trace"] = spec.input.sequence("trace", keep_last=KEEP)
-        step = spec.entities("step", each=trace, ref=trace.source_index,
+        step = spec.entities("step", trace,
                              fields={"dt": trace.field("dt"), "act": trace.field("act")})
         spec.relation("step_item", each=trace, slots=step[trace.item])
         pair = trace.pairs(0, 1)
@@ -151,7 +151,7 @@ def RelationCall(workload, context):  # noqa: N802 (a setup is called like a cla
                 exact = self.encoder.encode(arrays["rows"], arrays["task_ids"], inputs=inputs(lambda a: a))
                 caps = self._capacities(exact, len(arrays["rows"]))
                 if "trace" in handles or "log" in handles:
-                    caps["collections"] = {"step": max(len(exact.collection("step").entity), 1)}
+                    caps["collections"] = {"step": max(len(exact.nodes("step").entity), 1)}
                 self.capacities = caps
             self.graph = self.out = None
             if self.mode == "replay":

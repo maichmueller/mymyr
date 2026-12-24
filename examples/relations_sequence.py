@@ -13,7 +13,7 @@ task = mymyr.Task.from_pddl(DATA / "domain.pddl", DATA / "probBLOCKS-8-0.pddl")
 
 spec = encoding.EncodingSpec()
 trace = spec.input.sequence("trace", keep_last=3)  # the newest three items of each row's trace are kept
-step = spec.entities("step", each=trace, ref=trace.source_index,
+step = spec.entities("step", trace,
                      fields={"dt": trace.field("dt"), "act": trace.field("act")})
 spec.relation("step_item", each=trace, slots=step[trace.item])
 pair = trace.pairs(0, 1)  # each step and the next one; pairs(0, 2) would skip one
@@ -27,7 +27,7 @@ dt = np.array([[30, 40, 10, 20]], np.int32)  # logical order 10, 20, 30, 40
 act = np.array([[3, 4, 1, 2]], np.int32)
 batch = encoder.encode(words, inputs={trace: encoding.SequenceRing(count, head, dt=dt, act=act)})
 
-steps = batch.collection("step").decode()[0]  # the kept items, oldest first
+steps = batch.nodes("step").decode()[0]  # the kept items, oldest first
 print("steps", {k: v.tolist() for k, v in steps.items()})
 assert steps["dt"].tolist() == [20, 30, 40]
 assert batch.relation("next_step").counts().tolist() == [2]

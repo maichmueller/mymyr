@@ -462,14 +462,15 @@ public:
     explicit RowStore(const FlatEncoder& encoder)
         : m_encoder(encoder), m_words(encoder.table().words()), m_numeric_words(encoder.table().numeric_words()),
           m_row_words(m_words + m_numeric_words), m_derived_words(encoder.context().max_derived_words()),
-          m_label_width(encoder.table().label_width()), m_previous(encoder.schema().reads_previous()),
+          m_mask_derived_words(encoder.table().derived_words()), m_label_width(encoder.table().label_width()),
+          m_previous(encoder.schema().reads_previous()),
           m_subgoals(encoder.schema().has_subgoals()),
           m_history(encoder.schema().has_history()),
           m_history_actions(encoder.schema().has_history() && encoder.schema().options().history_actions),
           m_levels(encoder.schema().options().max_goal_level),
           m_constant_width(detail::k_constant_objects + encoder.context().view().max_arity),
           m_history_max_steps(encoder.schema().options().history_max_steps.value_or(0)),
-          m_custom(encoder, m_words, m_derived_words, m_label_width)
+          m_custom(encoder, m_words, m_mask_derived_words, m_label_width)
     {
     }
 
@@ -520,10 +521,10 @@ public:
         if (in.goal_derived_pos && !in.goal_pos)
             invalid("the derived goal masks need the goal masks over the fluent slots");
         given.goals = in.goal_pos != nullptr;
-        given.derived_goals = given.goals && in.goal_derived_pos != nullptr && m_derived_words != 0;
+        given.derived_goals = given.goals && in.goal_derived_pos != nullptr && m_mask_derived_words != 0;
         if (const rl::Expansion* x = in.actions)
         {
-            if (!schema.options().include_actions)
+            if (!schema.reads_actions())
                 invalid("actions are given, but the schema has no action relations");
             if (!x->offsets || !x->schema || !x->binding)
                 invalid("the action expansion needs its offsets, schema and binding arrays");
@@ -575,8 +576,8 @@ public:
                             std::to_string(in.goal_derived_words) + " words, its instance needs " +
                             std::to_string(instance.derived_words));
                 const u64 at = g * in.goal_derived_stride;
-                if (!zero_tail(in.goal_derived_pos + at, in.goal_derived_words, m_derived_words) ||
-                    !zero_tail(in.goal_derived_neg + at, in.goal_derived_words, m_derived_words))
+                if (!zero_tail(in.goal_derived_pos + at, in.goal_derived_words, m_mask_derived_words) ||
+                    !zero_tail(in.goal_derived_neg + at, in.goal_derived_words, m_mask_derived_words))
                     invalid("the derived goal of state " + std::to_string(g) + " sets an atom bit its instance does not have");
                 if (const std::string literal = omitted_literal(m_encoder.context(), instance_id,
                                                                 in.goal_derived_pos + at, in.goal_derived_neg + at);
@@ -700,8 +701,8 @@ public:
             if (l.derived_pos)
             {
                 const u64 derived_at = g * l.derived_stride + u64{k} * l.derived_words;
-                if (!zero_tail(l.derived_pos + derived_at, l.derived_words, m_derived_words) ||
-                    !zero_tail(l.derived_neg + derived_at, l.derived_words, m_derived_words))
+                if (!zero_tail(l.derived_pos + derived_at, l.derived_words, m_mask_derived_words) ||
+                    !zero_tail(l.derived_neg + derived_at, l.derived_words, m_mask_derived_words))
                     return false;
             }
         }
@@ -738,8 +739,8 @@ public:
         }
         if (m_inputs.derived_goals)
         {
-            grow(m_goal_derived_pos, slots * m_derived_words);
-            grow(m_goal_derived_neg, slots * m_derived_words);
+            grow(m_goal_derived_pos, slots * m_mask_derived_words);
+            grow(m_goal_derived_neg, slots * m_mask_derived_words);
         }
         if (m_inputs.actions)
         {
@@ -774,8 +775,8 @@ public:
                 m_has_layers.resize(m_slots, 0);
                 m_sub_pos.resize(m_slots * m_levels * m_words);
                 m_sub_neg.resize(m_slots * m_levels * m_words);
-                m_sub_derived_pos.resize(m_slots * m_levels * m_derived_words);
-                m_sub_derived_neg.resize(m_slots * m_levels * m_derived_words);
+                m_sub_derived_pos.resize(m_slots * m_levels * m_mask_derived_words);
+                m_sub_derived_neg.resize(m_slots * m_levels * m_mask_derived_words);
             }
             if (m_history)
                 m_history_spans.resize(m_slots);
@@ -793,8 +794,8 @@ public:
             }
             if (m_inputs.derived_goals)
             {
-                m_goal_derived_pos.resize(m_slots * m_derived_words);
-                m_goal_derived_neg.resize(m_slots * m_derived_words);
+                m_goal_derived_pos.resize(m_slots * m_mask_derived_words);
+                m_goal_derived_neg.resize(m_slots * m_mask_derived_words);
             }
         }
         ++m_live;
@@ -824,10 +825,10 @@ public:
         if (m_inputs.derived_goals)
         {
             const u64 at = g * in.goal_derived_stride;
-            copy_words(&m_goal_derived_pos[usize{slot} * m_derived_words], m_derived_words, in.goal_derived_pos + at,
-                       in.goal_derived_words);
-            copy_words(&m_goal_derived_neg[usize{slot} * m_derived_words], m_derived_words, in.goal_derived_neg + at,
-                       in.goal_derived_words);
+            copy_words(&m_goal_derived_pos[usize{slot} * m_mask_derived_words], m_mask_derived_words,
+                       in.goal_derived_pos + at, in.goal_derived_words);
+            copy_words(&m_goal_derived_neg[usize{slot} * m_mask_derived_words], m_mask_derived_words,
+                       in.goal_derived_neg + at, in.goal_derived_words);
         }
         if (m_subgoals)
             write_subgoals(slot, in, g);
@@ -963,9 +964,9 @@ public:
         }
         if (m_inputs.derived_goals)
         {
-            gather(m_gather_goal_derived_pos, m_goal_derived_pos, m_derived_words, in.goal_derived_pos);
-            gather(m_gather_goal_derived_neg, m_goal_derived_neg, m_derived_words, in.goal_derived_neg);
-            in.goal_derived_stride = in.goal_derived_words = m_derived_words;
+            gather(m_gather_goal_derived_pos, m_goal_derived_pos, m_mask_derived_words, in.goal_derived_pos);
+            gather(m_gather_goal_derived_neg, m_goal_derived_neg, m_mask_derived_words, in.goal_derived_neg);
+            in.goal_derived_stride = in.goal_derived_words = m_mask_derived_words;
         }
         if (m_inputs.goals)
             in.goal_constants = gather_constants(m_gather_goal_constants, m_goal_constants, order, n);
@@ -976,13 +977,13 @@ public:
             in.subgoals.stride = u64{m_levels} * m_words;
             in.subgoals.layers = m_levels;
             in.subgoals.words = m_words;
-            if (m_derived_words)
+            if (m_mask_derived_words)
             {
-                const u32 per_row = m_levels * m_derived_words;
+                const u32 per_row = m_levels * m_mask_derived_words;
                 gather(m_gather_sub_derived_pos, m_sub_derived_pos, per_row, in.subgoals.derived_pos);
                 gather(m_gather_sub_derived_neg, m_sub_derived_neg, per_row, in.subgoals.derived_neg);
-                in.subgoals.derived_stride = u64{m_levels} * m_derived_words;
-                in.subgoals.derived_words = m_derived_words;
+                in.subgoals.derived_stride = u64{m_levels} * m_mask_derived_words;
+                in.subgoals.derived_words = m_mask_derived_words;
             }
             in.subgoal_constants = gather_constants(m_gather_sub_constants, m_sub_constants, order, n);
         }
@@ -1100,10 +1101,10 @@ private:
         };
         store(m_sub_pos, l.pos, m_words, l.words, g * l.stride);
         store(m_sub_neg, l.neg, m_words, l.words, g * l.stride);
-        if (m_derived_words)
+        if (m_mask_derived_words)
         {
-            store(m_sub_derived_pos, l.derived_pos, m_derived_words, l.derived_words, g * l.derived_stride);
-            store(m_sub_derived_neg, l.derived_neg, m_derived_words, l.derived_words, g * l.derived_stride);
+            store(m_sub_derived_pos, l.derived_pos, m_mask_derived_words, l.derived_words, g * l.derived_stride);
+            store(m_sub_derived_neg, l.derived_neg, m_mask_derived_words, l.derived_words, g * l.derived_stride);
         }
     }
 
@@ -1131,10 +1132,10 @@ private:
         };
         append(m_history_pos, l.pos, m_words, l.words, g * l.stride);
         append(m_history_neg, l.neg, m_words, l.words, g * l.stride);
-        if (m_derived_words)
+        if (m_mask_derived_words)
         {
-            append(m_history_derived_pos, l.derived_pos, m_derived_words, l.derived_words, g * l.derived_stride);
-            append(m_history_derived_neg, l.derived_neg, m_derived_words, l.derived_words, g * l.derived_stride);
+            append(m_history_derived_pos, l.derived_pos, m_mask_derived_words, l.derived_words, g * l.derived_stride);
+            append(m_history_derived_neg, l.derived_neg, m_mask_derived_words, l.derived_words, g * l.derived_stride);
         }
         m_history_dt.insert(m_history_dt.end(), in.history.dt + g * l.layers, in.history.dt + g * l.layers + steps);
         if (m_history_actions)
@@ -1187,10 +1188,10 @@ private:
         };
         pad(m_gather_history_pos, m_history_pos, m_words);
         pad(m_gather_history_neg, m_history_neg, m_words);
-        if (m_derived_words)
+        if (m_mask_derived_words)
         {
-            pad(m_gather_history_derived_pos, m_history_derived_pos, m_derived_words);
-            pad(m_gather_history_derived_neg, m_history_derived_neg, m_derived_words);
+            pad(m_gather_history_derived_pos, m_history_derived_pos, m_mask_derived_words);
+            pad(m_gather_history_derived_neg, m_history_derived_neg, m_mask_derived_words);
         }
         for (u64 i = 0; i < n; ++i)
         {
@@ -1206,12 +1207,12 @@ private:
         l.stride = u64{longest} * m_words;
         l.layers = longest;
         l.words = m_words;
-        if (m_derived_words)
+        if (m_mask_derived_words)
         {
             l.derived_pos = m_gather_history_derived_pos.data();
             l.derived_neg = m_gather_history_derived_neg.data();
-            l.derived_stride = u64{longest} * m_derived_words;
-            l.derived_words = m_derived_words;
+            l.derived_stride = u64{longest} * m_mask_derived_words;
+            l.derived_words = m_mask_derived_words;
         }
         in.history.dt = m_gather_history_dt.data();
         in.history.count = m_gather_history_count.data();
@@ -1251,10 +1252,10 @@ private:
         };
         keep(m_history_pos, m_words);
         keep(m_history_neg, m_words);
-        if (m_derived_words)
+        if (m_mask_derived_words)
         {
-            keep(m_history_derived_pos, m_derived_words);
-            keep(m_history_derived_neg, m_derived_words);
+            keep(m_history_derived_pos, m_mask_derived_words);
+            keep(m_history_derived_neg, m_mask_derived_words);
         }
         const auto keep_i32 = [&](std::vector<i32>& arena, u32 width)
         {
@@ -1385,7 +1386,10 @@ private:
     static constexpr u64 k_compact_rows = 4096;
 
     const FlatEncoder& m_encoder;
-    u32 m_words, m_numeric_words, m_row_words, m_derived_words, m_label_width;
+    u32 m_words, m_numeric_words, m_row_words;
+    u32 m_derived_words;       // of a state, 0 if no relation reads its derived atoms
+    u32 m_mask_derived_words;  // of the literals of goals, layers and inputs: read also without those of the state
+    u32 m_label_width;
     bool m_previous;             // the schema compares with previous states: the store holds the row's
     bool m_subgoals, m_history;  // the schema has subgoal / history relations: the store holds the rows' layers / steps
     bool m_history_actions;      // the schema has history actions: the store holds the actions of the steps

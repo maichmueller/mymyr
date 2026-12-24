@@ -62,7 +62,7 @@ void check_presence(const EncodingSchema& schema, const LogicalSignature& signat
         if (a.pair != SignatureArray::k_none && (present[i] != 0) != (present[a.pair] != 0))
             invalid("the operands '" + a.name + "' and '" + operands[a.pair].name + "' are given together");
     }
-    if (schema.options().include_actions)
+    if (schema.reads_actions())
     {
         const bool rows = given(R::ActionOffsets);
         if (given(R::ActionSchema) != rows || given(R::ActionBinding) != rows)
@@ -169,7 +169,7 @@ LogicalSignature logical_signature(const EncodingSchema& schema)
             operand("history_action_binding", "int32", {"G", "H", "B"}, true, R::HistoryActionBinding);
         }
     }
-    if (o.include_actions)
+    if (schema.reads_actions())
     {
         operand("action_offsets", "int32", {"G+1"}, true, R::ActionOffsets);
         operand("action_schema", "int32", {"X"}, true, R::ActionSchema);
@@ -278,7 +278,6 @@ LogicalSignature logical_signature(const EncodingSchema& schema)
     if (schema.spec())
         for (const SpecProgram::Collection& c : schema.spec()->collections)
         {
-            const SpecProgram::Input& in = schema.spec()->inputs[c.input];
             SpecProgram::CollectionArrays arrays = c.arrays();
             s.collections.push_back({c.name, static_cast<u32>(s.results.size()), {}});
             result(arrays.offsets, index, {"G+1"});
@@ -286,7 +285,8 @@ LogicalSignature logical_signature(const EncodingSchema& schema)
             for (usize f = 0; f < c.fields.size(); ++f)
             {
                 s.collections.back().fields.push_back(c.fields[f].name);
-                result(std::move(arrays.fields[f]), std::string(to_string(in.fields[c.fields[f].field].type)),
+                result(std::move(arrays.fields[f]),
+                       std::string(to_string(schema.spec()->inputs[c.input].fields[c.fields[f].field].type)),
                        {"C[" + c.name + "]"});
             }
             s.size_words.push_back(c.name);

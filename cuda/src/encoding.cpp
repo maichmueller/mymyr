@@ -997,6 +997,9 @@ void DeviceEncoder::check_schema(const encoding::EncodingSchema& schema)
     if (schema.stores_node_value()) refuse("Simple with numeric relations");
     // the nodes and edges of a horizon are encoded into relations only
     if (schema.has_horizon() && schema.emits_simple()) refuse("Simple horizons");
+    if (!schema.nodes().empty() || (schema.custom() && schema.spec()->reads_actions()))
+        refuse("definitions with nodes of literals, atoms or actions, conjunctions of masks, the actions of a call or "
+               "targets of node sets: encode on the CPU");
     if (schema.custom())
     {
         if (const u32 n = detail::custom_addresses(*schema.spec()); n > detail::k_custom_addresses)

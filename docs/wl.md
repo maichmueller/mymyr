@@ -123,7 +123,7 @@ one are two graphs. Leave values out with `ignore` where your network does not r
 ```python
 trace_spec = encoding.EncodingSpec()
 trace = trace_spec.input.sequence("trace", keep_last=2)
-trace_spec.entities("step", each=trace, ref=trace.source_index, fields={"dt": trace.field("dt")})
+trace_spec.entities("step", trace, fields={"dt": trace.field("dt")})
 times = {"count": np.array([2, 2], np.int32), "dt": np.array([[-2, -1], [-7, -1]], np.int32)}
 timed = encoding.FlatRelationEncoder(task, spec=trace_spec).encode(states[[0, 0]], inputs={trace: times})
 

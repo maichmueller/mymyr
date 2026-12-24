@@ -517,10 +517,12 @@ enum InstanceColumn : u32
 
 /// The bits of the column k_needs_derived: the instance's state cells list derived atoms, the literals of the instance's
 /// own goal include derived ones that a satisfied or unsatisfied relation lists, and a goal of the row over derived
-/// slots (RowInput::goal_derived_pos) is listed by those relations.
+/// slots (RowInput::goal_derived_pos) is listed by those relations. The last bit: a relation, node set or target group
+/// of a definition reads the derived atoms of the previous state.
 inline constexpr u32 k_needs_state_derived = 1u;
 inline constexpr u32 k_needs_goal_derived = 2u;
 inline constexpr u32 k_needs_row_goal_derived = 4u;
+inline constexpr u32 k_needs_previous_derived = 8u;
 
 /// The arrays of an EncodingContext (the host block or a copy of it).
 struct ContextView
@@ -691,12 +693,13 @@ MYMYR_HD bool reads_derived(const InstanceView& v, bool row_goals, bool row_deri
 }
 
 /// Whether the graphs of an instance of a context with previous states read the derived atoms of those: they classify
-/// derived literals of the goals.
+/// derived literals of the goals, or a definition reads them.
 MYMYR_HD bool reads_previous_derived(const InstanceView& v, bool row_goals, bool row_derived_goals,
                                      bool layer_derived_goals)
 {
     const u32 flags = v.needs_derived;
-    return (row_goals ? (row_derived_goals && (flags & k_needs_row_goal_derived) != 0)
+    return (flags & k_needs_previous_derived) != 0 ||
+           (row_goals ? (row_derived_goals && (flags & k_needs_row_goal_derived) != 0)
                       : (flags & k_needs_goal_derived) != 0) ||
            (layer_derived_goals && (flags & k_needs_row_goal_derived) != 0);
 }

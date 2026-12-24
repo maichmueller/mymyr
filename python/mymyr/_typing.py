@@ -10,7 +10,7 @@ if TYPE_CHECKING:
     from mymyr.search import StateBatch
     from mymyr._core._rl_ops import TensorViewMarker
     # stubgen reads a name that starts with "typing.Collection" as typing.Collection
-    from mymyr.encoding import CollectionView as BatchCollectionView
+    from mymyr.encoding import NodeSetView as BatchNodeSetView
     from mymyr.encoding import DeviceFlatBatch as DeviceFlatBatch
     from mymyr.encoding import DeviceFlatStream as DeviceFlatStream
     from mymyr.encoding import Explanation as Explanation

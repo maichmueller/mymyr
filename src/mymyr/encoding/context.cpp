@@ -4,6 +4,7 @@
 
 #include "mymyr/core/bitset.hpp"
 #include "mymyr/encoding/detail/horizon.hpp"
+#include "mymyr/encoding/detail/node_bounds.hpp"
 #include "mymyr/encoding/detail/literals.hpp"
 
 #include <algorithm>
@@ -104,8 +105,9 @@ struct GoalNodeCells
     [[nodiscard]] const LevelNodes& at(u32 level) const { return levels[level == 0 ? 0 : 1]; }
 };
 
-/// The nodes that the options of `schema` give the literals of its goal levels.
-GoalNodeCells describe_goal_nodes(const EncodingSchema& schema)
+/// The nodes that the options of `schema` give the literals of its goal levels; `previous`: the rows of the context
+/// have a previous state.
+GoalNodeCells describe_goal_nodes(const EncodingSchema& schema, bool previous)
 {
     GoalNodeCells out;
     for (const bool subgoal : {false, true})
@@ -121,7 +123,7 @@ GoalNodeCells describe_goal_nodes(const EncodingSchema& schema)
         }
         level.listed = true;
         level.classes = goals.nodes;
-        if (schema.reads_previous())
+        if (previous)
         {
             const auto code = [](GoalClasses classes, const auto& parts, u32 cls)
             { return ((classes >> cls) & 1u) != 0 ? static_cast<u32>(parts[cls]) : detail::k_no_part; };
@@ -491,7 +493,8 @@ void build_numeric_cells(const Task& task, const EncodingSchema& schema, u32 max
 InstanceRows build_instance(const rl::TaskTable& table, u32 index, const std::vector<i32>& state_relation,
                             const GoalRelations& goal_relations, const LayerRelations& layer_relations,
                             const std::vector<Cell>& action_cells, const std::vector<Cell>& step_cells,
-                            const EncodingSchema& schema, const GoalNodeCells& goal_nodes, u32 max_arity,
+                            const EncodingSchema& schema, const GoalNodeCells& goal_nodes, bool previous,
+                            const std::vector<u8>& goal_reads, u32 max_arity,
                             const HorizonRelations* horizon)
 {
     const rl::TaskTable::Instance& instance = table.instance(index);
@@ -640,7 +643,7 @@ InstanceRows build_instance(const rl::TaskTable& table, u32 index, const std::ve
         const u32 tp = instance.pred_map[ip];
         const u32 sign = literal.positive ? 0 : 1;
         const bool has_goal_relation = horizon ? horizon->goal[u64{tp} * 2 + sign] != 0
-                                               : goal_relations.any(tp, sign, 0);
+                                               : goal_relations.any(tp, sign, 0) || goal_reads[u64{tp} * 2 + sign] != 0;
         if (!has_goal_relation)
         {
             if (kind[ip] != rl::k_pred_static)
@@ -1051,7 +1054,7 @@ InstanceRows build_instance(const rl::TaskTable& table, u32 index, const std::ve
                 append(fixed_goal_nodes);
             if (with_fixed && subgoals)
                 append(fixed_level_nodes);
-            out.nodes[k] = link_nodes(*lists[k], nodes, schema.reads_previous());
+            out.nodes[k] = link_nodes(*lists[k], nodes, previous);
         }
     }
     append_slot_rows(out.slot_args, atom_pred, atom_padded, fluent_width, arity, max_arity);
@@ -1066,7 +1069,28 @@ struct CustomRows
     std::vector<u32> traversal;            // the distinct traversals, one after the other
     std::array<std::pair<u32, u32>, detail::k_traversal_lists> lists{};  // (offset into traversal, count)
     bool needs_derived = false;
+    bool needs_previous_derived = false;
 };
+
+/// The derived words that expression `e` reads, if the instance has slots of its predicate.
+void add_needs(CustomRows& out, const detail::MaskExpression& e)
+{
+    if ((e.flags & detail::k_mask_derived) == 0)
+        return;
+    for (u32 k = 0; k < e.num_terms; ++k)
+    {
+        const auto source = static_cast<detail::MaskSource>(e.terms[k] & 7u);
+        out.needs_derived = out.needs_derived || source == detail::MaskSource::State;
+        out.needs_previous_derived = out.needs_previous_derived || source == detail::MaskSource::Previous;
+    }
+}
+
+PredicateKind custom_kind(const detail::MaskExpression& e)
+{
+    return (e.flags & detail::k_mask_static) != 0    ? PredicateKind::Static
+           : (e.flags & detail::k_mask_derived) != 0 ? PredicateKind::Derived
+                                                     : PredicateKind::Fluent;
+}
 
 /// The word source of a facts operator in instance-independent form (detail::k_words_*).
 u32 word_source(const SpecProgram::Operator& op, const ResolvedFacts& resolved)
@@ -1084,7 +1108,8 @@ struct Executed
     const EncodingSchema* resolver = nullptr;
     std::vector<const CustomRelation*> relations;
     std::vector<u32> projection_of;   // per relation: its first row of the slot table
-    std::vector<u32> schemas_of;      // per relation: its first entry of the schema table (ItemActions)
+    std::vector<u32> schemas_of;      // per relation: its first entry of the schema table (ItemActions, Actions)
+    std::vector<u32> schema_arities;  // per action schema of the table
 };
 
 /// The custom cells of instance `rows` (its literal section filled) under `executed` (bound to the table's own domain:
@@ -1121,6 +1146,17 @@ CustomRows build_custom(const Executed& executed, const InstanceRows& rows,
                 return {custom->predicate, custom->kind};
             return executed.resolver->resolved_operators()[index];
         };
+        if (custom->expression != ~u32{0})
+        {
+            // an instance without an atom of the predicate can have goal literals of it
+            std::tie(cell.a, cell.b) = predicate_range(static_cast<i32>(
+                                                           executed.resolver->nodes().expressions[custom->expression].predicate),
+                                                       custom_kind(executed.resolver->nodes().expressions[custom->expression]));
+            cell.op = static_cast<u32>(CustomOp::Expression);
+            cell.operand = custom->expression;
+            out.cells.push_back(cell);
+            continue;
+        }
         switch (op.op)
         {
         case SpecOp::ItemLiterals:
@@ -1134,6 +1170,13 @@ CustomRows build_custom(const Executed& executed, const InstanceRows& rows,
             cell.operand = op.input;
             cell.operand2 = (op.sign < 0 ? detail::k_item_mask_negative : 0u) |
                             (custom->kind == PredicateKind::Derived ? detail::k_item_mask_derived : 0u);
+            break;
+        case SpecOp::Expression: break;  // above
+        case SpecOp::Actions:
+            cell.op = static_cast<u32>(CustomOp::Actions);
+            cell.operand = executed.schema_arities[custom->schemas.front()];
+            cell.a = executed.schemas_of[id];
+            cell.b = cell.a + static_cast<u32>(custom->schemas.size());
             break;
         case SpecOp::ItemActions:
             cell.op = static_cast<u32>(CustomOp::ItemActions);
@@ -1188,6 +1231,13 @@ CustomRows build_custom(const Executed& executed, const InstanceRows& rows,
         }
         out.cells.push_back(cell);
     }
+    if (executed.resolver)
+        for (const detail::MaskExpression& e : executed.resolver->nodes().expressions)
+        {
+            const u32* columns = rows.literal_ranges.data() + u64{e.predicate} * detail::k_literal_columns;
+            if (columns[detail::k_literal_derived_begin] != columns[detail::k_literal_derived_end])
+                add_needs(out, e);
+        }
     // one traversal per native list: the list's cells and the custom cells, merged by relation id
     std::vector<std::vector<u32>> distinct;
     for (u32 k = 0; k < detail::k_traversal_lists; ++k)
@@ -1451,19 +1501,27 @@ std::shared_ptr<const EncodingContext> EncodingContext::build(rl::TaskTablePtr t
                 virtual_relation[static_cast<u32>(rank)] = static_cast<u32>(own->virtual_key(id));
         }
     }
-    const GoalNodeCells goal_nodes = describe_goal_nodes(*own);
+    // the goal literals that the expressions of a definition read, by predicate and sign
+    std::vector<u8> goal_reads(u64{table->num_domain_predicates()} * 2, 0);
+    if (bound)
+        for (const detail::MaskExpression& e : bound->nodes().expressions)
+            for (u32 k = 0; k < e.num_terms; ++k)
+                if (static_cast<detail::MaskSource>(e.terms[k] & 7u) == detail::MaskSource::Goal &&
+                    e.terms[k] >> detail::k_term_index_shift == 0)
+                    goal_reads[u64{e.predicate} * 2 + ((e.flags & detail::k_mask_negative) != 0 ? 1 : 0)] = 1;
+    const GoalNodeCells goal_nodes = describe_goal_nodes(*own, schema->reads_previous());
     std::vector<InstanceRows> instances;
     instances.reserve(table->size());
     for (u32 i = 0; i < table->size(); ++i)
     {
         instances.push_back(build_instance(*table, i, state_relation, goal_relations, layer_relations, action_cells,
-                                           step_cells, *own, goal_nodes, max_arity,
+                                           step_cells, *own, goal_nodes, schema->reads_previous(), goal_reads, max_arity,
                                            horizon ? &horizon_relations : nullptr));
         const u64 slots = std::max(instances.back().fluent_slots, instances.back().derived_slots);
-        if (own->has_goal_nodes() && slots >= k_max_key_slots)
+        if ((own->has_goal_nodes() || (bound && !bound->nodes().cells.empty())) && slots >= k_max_key_slots)
             throw std::invalid_argument("mymyr: encoding: instance " + std::to_string(i) + " has " +
-                                        std::to_string(slots) + " atom slots, and the references of its goal nodes "
-                                        "count " + std::to_string(k_max_key_slots) + ": encode it without goal nodes");
+                                        std::to_string(slots) + " atom slots, and the references of its goal and "
+                                        "atom nodes count " + std::to_string(k_max_key_slots) + ": encode it without them");
     }
     // A custom schema: the native cells get the custom schema's relation ids (a monotone map, both catalogs being
     // sorted by name), and every instance its custom cells and traversals. A schema whose history runs as
@@ -1472,6 +1530,7 @@ std::shared_ptr<const EncodingContext> EncodingContext::build(rl::TaskTablePtr t
     std::vector<detail::CustomSlot> custom_slots;
     std::vector<u32> custom_schemas;
     Executed executed;
+    executed.schema_arities.assign(table->schema_arities().begin(), table->schema_arities().end());
     std::vector<CustomCollection> collections;
     std::shared_ptr<const SpecProgram> history_program;
     std::vector<BoundRelation> history_relations;
@@ -1555,6 +1614,8 @@ std::shared_ptr<const EncodingContext> EncodingContext::build(rl::TaskTablePtr t
             custom.push_back(build_custom(executed, rows, lists_of(std::as_const(rows))));
             if (custom.back().needs_derived)
                 rows.needs |= k_needs_state;
+            if (custom.back().needs_previous_derived)
+                rows.needs |= detail::k_needs_previous_derived;
         }
     }
 
@@ -1703,7 +1764,7 @@ std::shared_ptr<const EncodingContext> EncodingContext::build(rl::TaskTablePtr t
                 custom_cells.insert(custom_cells.end(), {cell.relation, cell.op, cell.operand, cell.operand2, cell.a,
                                                          cell.b, cell.projection, cell.arity});
                 const detail::CustomCellInfo info =
-                    detail::custom_cell_info(custom_slots.data() + cell.projection, cell.arity);
+                    detail::custom_cell_info(custom_slots.data() + cell.projection, cell.arity, cell.op);
                 cell_info.insert(cell_info.end(), {info.target_group, info.flags, info.collection, info.objects});
             }
             traversal.insert(traversal.end(), rows.traversal.begin(), rows.traversal.end());
@@ -1763,7 +1824,8 @@ std::shared_ptr<const EncodingContext> EncodingContext::build(rl::TaskTablePtr t
                                                    collection.history ? 1u : 0u});
             at += collection.fields.size();
         }
-        context->m_input_driven = std::ranges::all_of(program.relations, [&program](const SpecProgram::Relation& r)
+        const BoundNodes* nodes = bound && !bound->nodes().empty() ? &bound->nodes() : nullptr;
+        context->m_input_driven = !nodes && std::ranges::all_of(program.relations, [&program](const SpecProgram::Relation& r)
         {
             const SpecOp op = program.operators[r.producer].op;
             return op == SpecOp::Rows || op == SpecOp::Items || op == SpecOp::Pairs || op == SpecOp::ItemLiterals ||
@@ -1771,6 +1833,28 @@ std::shared_ptr<const EncodingContext> EncodingContext::build(rl::TaskTablePtr t
         });
         builder.add("custom_schemas", rl::DType::U32, {static_cast<i64>(custom_schemas.size())}, custom_schemas);
         builder.add("custom_cell_info", rl::DType::U32, {static_cast<i64>(cell_info.size() / 4), 4}, cell_info);
+        if (nodes)
+        {
+            // the header with the place of each table, then the tables (detail::node_tables)
+            std::vector<u32> words(detail::k_node_header, 0);
+            const auto append = [&words]<class T>(const std::vector<T>& rows)
+            {
+                const u32 at = static_cast<u32>(words.size());
+                words.resize(at + rows.size() * (sizeof(T) / sizeof(u32)));
+                if (!rows.empty())
+                    std::memcpy(words.data() + at, rows.data(), rows.size() * sizeof(T));
+                return at;
+            };
+            append(nodes->expressions);
+            const u32 at[] = {append(nodes->cells), append(nodes->parts), append(nodes->targets), append(nodes->schemas)};
+            words[detail::k_node_num_expressions] = static_cast<u32>(nodes->expressions.size());
+            words[detail::k_node_num_cells] = static_cast<u32>(nodes->cells.size());
+            words[detail::k_node_cells_at] = at[0];
+            words[detail::k_node_parts_at] = at[1];
+            words[detail::k_node_targets_at] = at[2];
+            words[detail::k_node_schemas_at] = at[3];
+            builder.add("custom_nodes", rl::DType::U32, {static_cast<i64>(words.size())}, words);
+        }
     }
     context->m_num_virtual = static_cast<u32>(virtual_relation.size());
     context->m_arrays = builder.build();
@@ -1800,9 +1884,47 @@ detail::CounterBounds EncodingContext::counter_bounds_of(const EncodingContext& 
         return out;
     const bool levels = schema.has_subgoals(), history = schema.has_history();
     const bool actions = schema.options().include_actions;
+    const ed::CustomView custom = context.custom_view();
+    const std::span<const ed::NodeCell> node_cells = schema.nodes().cells;
+    out.item_entities.assign(custom.num_inputs, 0);
+    u64 own_constants = 0;
+    {
+        // a constant literal has at most one node in each set, and so has an expansion row
+        std::map<std::tuple<i32, u32, u32>, u64> literals;
+        std::map<std::string_view, u64> rows;
+        for (usize k = 0; k < node_cells.size(); ++k)
+        {
+            const ed::NodeCell& cell = node_cells[k];
+            if (cell.block != static_cast<u32>(ed::NodeBlock::Own))
+                continue;
+            if (cell.kind == static_cast<u32>(ed::NodeCellKind::Actions))
+                out.row_entities = std::max(out.row_entities, ++rows[schema.nodes().names[k]]);
+            if (cell.kind != static_cast<u32>(ed::NodeCellKind::Facts))
+                continue;
+            const ed::MaskExpression& e = schema.nodes().expressions[schema.nodes().parts[cell.first_part].expression];
+            if (const i32 level = ed::literal_level(e); level >= 0)
+                own_constants = std::max(own_constants, ++literals[{level, e.predicate, e.flags & ed::k_mask_negative}]);
+        }
+    }
     for (u32 i = 0; i < context.table().size(); ++i)
     {
         const ed::InstanceView inst = ed::instance_view(v, i);
+        // the nodes of the definition's sets: those of a graph, and those of an item of an input
+        u64 own_entities = 0;
+        std::vector<u64> per_item(custom.num_inputs, 0);
+        std::vector<ed::InputView> one(custom.num_inputs, ed::InputView{});
+        for (ed::InputView& input : one)
+            input.extent = input.keep_last = 1;
+        for (const ed::NodeCell& cell : node_cells)
+        {
+            if (cell.block != static_cast<u32>(ed::NodeBlock::Own))
+                continue;
+            const u64 n = ed::node_cell_bound(custom, inst, cell, one.data(), false, [](const u32*, u32) { return 0u; });
+            u64& total = cell.input == ed::k_no_node_input ? own_entities : per_item[cell.input];
+            total = saturated_add(total, n);
+        }
+        for (usize k = 0; k < per_item.size(); ++k)
+            out.item_entities[k] = std::max(out.item_entities[k], per_item[k]);
         // every list a graph of the instance may use: with the instance's goal or its row's, with or without constant
         // literals of the row
         for (const bool row_goals : {false, true})
@@ -1857,13 +1979,15 @@ detail::CounterBounds EncodingContext::counter_bounds_of(const EncodingContext& 
                 }
                 // the objects, the auxiliary entity (counted whether or not a graph has a nullary tuple), the goal
                 // nodes and the predicate virtual nodes
-                out.entities = std::max(out.entities, u64{inst.num_objects} + 1u + goal_entities + inst.num_virtual);
+                out.entities =
+                    std::max(out.entities, saturated_add(u64{inst.num_objects} + 1u + goal_entities + inst.num_virtual,
+                                                         own_entities));
                 if (history)
                     out.step_entities = std::max(out.step_entities, 1u + step_nodes + (action_nodes ? 1u : 0u));
             }
     }
-    // the item cells of a definition: the slots of an ItemLiterals cell, one action of an ItemActions cell, per item
-    const ed::CustomView custom = context.custom_view();
+    out.constant_entities += own_constants;
+    // the item cells of a definition: the slots of a cell of literals, one action of an ItemActions cell, per item
     out.item_cell.assign(custom.num_inputs, 0);
     for (u32 i = 0; context.program() && i < context.table().size(); ++i)
     {
@@ -1873,6 +1997,11 @@ detail::CounterBounds EncodingContext::counter_bounds_of(const EncodingContext& 
             const ed::CustomCell& cell = cells.cells[c];
             if (cell.op == static_cast<u32>(ed::CustomOp::ItemLiterals))
                 out.item_cell[cell.operand] = std::max<u64>(out.item_cell[cell.operand], cell.b - cell.a);
+            else if (cell.op == static_cast<u32>(ed::CustomOp::Expression))
+            {
+                if (const u32 input = schema.nodes().expressions[cell.operand].input; input != ed::k_no_node_input)
+                    out.item_cell[input] = std::max<u64>(out.item_cell[input], cell.b - cell.a);
+            }
             else if (cell.op == static_cast<u32>(ed::CustomOp::ItemActions))
                 out.item_cell[cell.operand] = std::max<u64>(out.item_cell[cell.operand], 1);
         }
@@ -1898,16 +2027,22 @@ void EncodingContext::check_counters(u64 steps, u64 literals, u64 actions, std::
                                         "keep_last");
     // the expansion rows of a graph: its offsets are int32
     const u64 rows = std::min<u64>(actions, std::numeric_limits<i32>::max());
-    const u64 entities = saturated_add(saturated_add(saturated_add(b.entities, rows),
-                                                     saturated_mul(literals, b.constant_entities)),
-                                       saturated_mul(steps, b.step_entities));
+    const u64 row_nodes = 1u + b.row_entities;
+    u64 item_nodes = 0;
+    for (usize k = 0; k < items.size() && k < b.item_entities.size(); ++k)
+        item_nodes = saturated_add(item_nodes, saturated_mul(items[k], b.item_entities[k]));
+    const u64 entities =
+        saturated_add(saturated_add(saturated_add(b.entities, saturated_mul(rows, row_nodes)),
+                                    saturated_mul(literals, b.constant_entities)),
+                      saturated_add(saturated_mul(steps, b.step_entities), item_nodes));
     if (entities > limit)
         throw std::invalid_argument(
             "mymyr: encoding: a graph could have more entities" + bits() + ": " + std::to_string(b.entities) +
-            " of its instance, " + std::to_string(rows) + " expansion rows, " + std::to_string(literals) +
+            " of its instance, " + std::to_string(rows) + " expansion rows of up to " + std::to_string(row_nodes) +
+            " nodes each, " + std::to_string(item_nodes) + " nodes of the inputs' items, " + std::to_string(literals) +
             " constant literals of up to " + std::to_string(b.constant_entities) + " nodes each and " +
             std::to_string(steps) + " history steps of up to " + std::to_string(b.step_entities) +
-            " entities each: give fewer steps, literals or rows");
+            " entities each: give fewer steps, literals, rows or items");
 }
 
 detail::CustomView EncodingContext::make_custom_view(const std::byte* block) const noexcept
@@ -1931,6 +2066,11 @@ detail::CustomView EncodingContext::make_custom_view(const std::byte* block) con
     v.num_collections = static_cast<u32>(arrays[20].elements() / detail::k_collection_columns);
     v.schemas = reinterpret_cast<const u32*>(at(22));
     v.info = reinterpret_cast<const detail::CustomCellInfo*>(at(23));
+    if (arrays.size() > 24)
+    {
+        v.nodes = reinterpret_cast<const u32*>(at(24));
+        v.num_node_cells = reinterpret_cast<const u32*>(m_arrays.block() + arrays[24].offset)[detail::k_node_num_cells];
+    }
     return v;
 }
 

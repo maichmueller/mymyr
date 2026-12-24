@@ -121,7 +121,7 @@ def _definition_without_preset(encoding):
     spec = encoding.EncodingSpec()
     _added_facts(spec)
     trace = spec.input.sequence("trace", keep_last=3)
-    step = spec.entities("step", each=trace, ref=trace.source_index, fields={"dt": trace.field("dt")})
+    step = spec.entities("step", trace, fields={"dt": trace.field("dt")})
     pair = trace.pairs(0, 1)
     spec.relation("next_step", each=pair, slots=(step[pair.left], step[pair.right]))
     return spec
@@ -138,7 +138,7 @@ def _events(encoding, **options):
     spec = encoding.EncodingSpec.preset(**options)
     events = spec.input.sequence("events", keep_last=3)
     seen, did = events.signed_atom_masks("seen"), events.tagged_bindings("did")
-    moment = spec.entities("moment", each=events, ref=events.source_index, fields={"at": events.field("at")})
+    moment = spec.entities("moment", events, fields={"at": events.field("at")})
     names = encoding.EventNames(literal=lambda p, sign: ("seen+" if sign > 0 else "seen-") + p.name,
                                 action=lambda a: "did:" + a.qualified_name, group="event")
     encoding.event_relations(spec, moment, seen, did, names=names, targets=True)

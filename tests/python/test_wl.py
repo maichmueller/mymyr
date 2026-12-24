@@ -672,7 +672,7 @@ def field_batch(task):
     """Two objects, and an entity of a collection with a field."""
     spec = encoding.EncodingSpec()
     trace = spec.input.sequence("trace", keep_last=2)
-    step = spec.entities("step", each=trace, ref=trace.source_index, fields={"dt": trace.field("dt")})
+    step = spec.entities("step", trace, fields={"dt": trace.field("dt")})
     spec.relation("item", each=trace, slots=step[trace.item])
     inputs = {"trace": {"count": np.array([1], np.int32), "dt": np.array([[-3]], np.int32)}}
     return encoding.FlatRelationEncoder(task, spec=spec).encode([task.initial_state], inputs=inputs)
@@ -1004,7 +1004,7 @@ def test_ignored_relations_of_a_definition():
     for order in (True, False):
         spec = encoding.EncodingSpec()
         trace = spec.input.sequence("trace", keep_last=3)
-        step = spec.entities("step", each=trace, ref=trace.source_index, fields={"dt": trace.field("dt")})
+        step = spec.entities("step", trace, fields={"dt": trace.field("dt")})
         on = spec.state.facts("on", arity=2)
         spec.relation("on", each=on, slots=on.objects)
         if order:
@@ -1327,7 +1327,7 @@ def test_a_name_with_two_meanings_says_which():
     task = text_task(BLOCKS)
     spec = encoding.EncodingSpec()
     on, trace = spec.state.facts("on", arity=2), spec.input.sequence("trace", keep_last=2)
-    step = spec.entities("step", each=trace, ref=trace.source_index, fields={"dt": trace.field("dt")})
+    step = spec.entities("step", trace, fields={"dt": trace.field("dt")})
     spec.relation("custom", each=on, slots=on.objects)
     spec.relation("step_dt", each=trace, slots=step[trace.item])
     encoder = encoding.FlatRelationEncoder(task, spec=spec)

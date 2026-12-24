@@ -481,7 +481,7 @@ void set_actions(const EncoderEntry& e, const std::array<ffi::AnyBuffer, operand
             fail("expansion rows need their offsets");
         return;
     }
-    if (!e.encoder->schema().options().include_actions)
+    if (!e.encoder->schema().reads_actions())
         fail("actions are given, but the schema has no action relations");
     if (buffers[operand::action_offsets].element_count() != c.graphs + 1)
         fail("'action_offsets' must have one entry per state and one more");

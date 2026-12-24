@@ -47,7 +47,7 @@ inline Worked worked_definition()
     const ObjectRows candidates = spec.object_rows("candidates", 2);
     w.proposed_support = spec.relation("proposed_support", candidates, candidates.objects());
     const Sequence trace = spec.sequence("trace", 4);
-    const Collection step = spec.entities("step", trace, trace.source_index(), {{"dt", trace.field("dt")}});
+    const NodeSet step = spec.entities("step", {trace}, {{"dt", trace.field("dt")}});
     const Pairs pair = trace.pairs(0, 1);
     w.next_step = spec.relation("next_step", pair, step[pair.left()] + step[pair.right()]);
     const Pairs back = trace.pairs(2, 0);

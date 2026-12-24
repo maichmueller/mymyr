@@ -172,8 +172,8 @@ class Observer:
         self._implicit = [bool(e.schema.implicit_entities) for e in encoders]
         if self.actions:
             for e in encoders:
-                if not e.options["include_actions"]:
-                    raise ValueError("mymyr: obs_actions needs an encoder with action relations (include_actions=True)")
+                if not e.reads_actions:
+                    raise ValueError("mymyr: obs_actions needs an encoder that reads the actions (include_actions=True)")
         # the most encoded actions of each batch, which bound its expansion rows
         from mymyr.encoding._device_actions import actions_bound
 

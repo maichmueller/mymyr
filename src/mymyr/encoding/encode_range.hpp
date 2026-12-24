@@ -48,6 +48,9 @@ struct FlatPass
     // a custom schema: its definition's cells, inputs and collections
     bool custom = context.schema().custom();
     const detail::SpecCall& call = s.call;
+    // the definition has node cells or general cells: the words of their counts of one graph, behind its cells' counts
+    bool sets = custom && call.custom.nodes != nullptr;
+    u32 set_counts = sets ? 2u * call.custom.num_node_cells : 0u;
     // a custom schema whose graphs have no native part beyond their objects (EncodingContext::lean_program) in a call
     // that gives them none (lean_custom): the passes count and fill each graph's objects, collections and custom cells
     // alone, by the cells of the lean program (count_lean_range, fill_lean_range)
@@ -389,7 +392,7 @@ void count_range(const FlatPass& p, u32 t)
         if (keep_counts)
         {
             const usize at = m.cell_counts.size();
-            m.cell_counts.resize(at + cells.count + custom.count);
+            m.cell_counts.resize(at + cells.count + custom.count + (Custom && !custom_empty ? p.set_counts : 0u));
             cell_counts = m.cell_counts.data() + at;
         }
         detail::GraphTotals& totals = m.totals[g - lo];
@@ -402,8 +405,11 @@ void count_range(const FlatPass& p, u32 t)
                 u32* counts = cell_counts + cells.count;
                 detail::BoundItems bound;
                 bound.input = detail::k_unbound;
-                m.custom_totals[g - lo] = detail::count_custom_graph<Rows>(totals, p.call, instance, v, input, g,
-                                                                           counts, m.virtual_scratch.data(), bound);
+                m.custom_totals[g - lo] =
+                    p.sets ? detail::count_custom_graph<Rows, true>(totals, p.call, instance, v, input, g, counts,
+                                                                    m.virtual_scratch.data(), bound)
+                           : detail::count_custom_graph<Rows>(totals, p.call, instance, v, input, g, counts,
+                                                              m.virtual_scratch.data(), bound);
             }
         }
         if (totals.flags & (detail::k_graph_bad_row | detail::k_graph_bad_goal | detail::k_graph_bad_action_order |
@@ -454,8 +460,14 @@ void count_range(const FlatPass& p, u32 t)
             m.tuples = detail::add_saturated(m.tuples, sizes.tuples);
             m.args = detail::add_saturated(m.args, sizes.args);
             m.targets += sizes.targets;
+            if (p.sets)
+                for (u32 k = 0; k < p.call.custom.num_node_cells; ++k)
+                    if (const detail::NodeCell& cell = detail::node_tables(p.call.custom).cells[k];
+                        cell.block == static_cast<u32>(detail::NodeBlock::Own))
+                        m.collection_totals[cell.collection] += cell_counts[cells.count + custom.count + 2 * k];
             for (u32 k = 0; k < p.call.num_collections; ++k)
-                m.collection_totals[k] += detail::sequence_window(p.call.inputs[p.call.collections[k].input], g).used;
+                if (p.call.collections[k].input != detail::k_no_node_input)
+                    m.collection_totals[k] += detail::sequence_window(p.call.inputs[p.call.collections[k].input], g).used;
             if (p.relation_major)
                 for (u32 i = 0; i < custom.count; ++i)
                     m.tally[custom.cells[i].relation] += cell_counts[cells.count + i];

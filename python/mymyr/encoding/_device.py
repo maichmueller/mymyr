@@ -31,7 +31,7 @@ A schema bound to a relation definition (``spec=``) takes its inputs (``inputs=`
 state words [N, W], object rows ``(count, objects)``, a sequence ``(count, *fields)``, a dict with an optional ring
 ``head`` or a ``SequenceRing`` of CUDA arrays. A capacity call names each collection's capacity
 (``capacities['collections']``); the size words then hold one count per collection after the overflow flags, before the
-numeric count. ``DeviceFlatBatch.relation`` and ``collection`` view the device arrays without a copy.
+numeric count. ``DeviceFlatBatch.relation`` and ``nodes`` view the device arrays without a copy.
 """
 
 from __future__ import annotations
@@ -357,8 +357,7 @@ def layout_of(encoder: Any) -> _Layout:
 
 def target_roles(schema: Any) -> tuple[int, ...]:
     """The entity roles of the targets of a schema (or encoder) that stand for tuples, ascending."""
-    return tuple(sorted({role for name, (role, _) in zip(schema.target_group_names, schema.target_group_roles,
-                                                         strict=True) if name != "state"}))
+    return tuple(schema._target_entity_roles)
 
 
 def _device_encoder(encoder: Any, index: int) -> Any:
@@ -1799,16 +1798,16 @@ class DeviceFlatBatch:
         return RelationView(self, relation_id, self._encoder.relation_names[relation_id],
                             int(self._encoder.relation_arities[relation_id]))
 
-    def collection(self, collection: Any) -> Any:
-        """The entities of one collection of the schema's definition (a handle or its name): a
-        ``mymyr.encoding.CollectionView`` of the batch's device arrays, without a copy."""
-        from mymyr.encoding._spec import CollectionView
+    def nodes(self, nodes: Any) -> Any:
+        """The nodes of one declared set of the schema's definition (a NodeSet or its name): a
+        ``mymyr.encoding.NodeSetView`` of the batch's device arrays, without a copy."""
+        from mymyr.encoding._spec import NodeSetView
 
         if not self._layout.collections:
             raise _error("the batch's schema has no collections")
-        k = definition_index(self._encoder, collection, True)
+        k = definition_index(self._encoder, nodes, True)
         c = self._layout.collections[k]
-        return CollectionView(self, k, c.name, c.fields, c.arrays)
+        return NodeSetView(self, k, c.name, c.fields, c.arrays)
 
     def __getattr__(self, name: str) -> Any:
         if name in _ARRAYS:
@@ -1996,7 +1995,7 @@ class DeviceFlatStream:
         options = encoder.options
         if subgoals and not options["max_goal_level"]:
             raise _error("subgoal layers need a schema with subgoal levels (max_goal_level)")
-        if actions and not options["include_actions"]:
+        if actions and not encoder.reads_actions:
             raise _error("actions are given, but the schema has no action relations")
         if history and not options["history"]:
             raise _error("history steps need a schema with history (history=True)")

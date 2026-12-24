@@ -39,7 +39,7 @@ def definition(capacity=3, keep_last=2, words=True, action=True, external=False)
     spec.relation("arrived", each=moved, slots=moved.objects)
     trace = spec.input.sequence("trace", keep_last=keep_last)
     fields = {name: trace.field(name) for name in ("age", "clock", "stamp")}
-    step = spec.entities("step", each=trace, ref=trace.source_index, fields=fields)
+    step = spec.entities("step", trace, fields=fields)
     pair = trace.pairs(0, 1)
     spec.relation("next_step", each=pair, slots=(step[pair.left], step[pair.right]))
     if external:
@@ -200,7 +200,7 @@ def gripper_trace(fields=("age",), optional=False, keep_last=2):
     """A definition over gripper's robot with a trace of the int32 fields ``fields`` (and nothing else)."""
     spec = encoding.EncodingSpec()
     trace = spec.input.sequence("trace", keep_last=keep_last, optional=optional)
-    step = spec.entities("step", each=trace, ref=trace.source_index,
+    step = spec.entities("step", trace,
                          fields={name: trace.field(name) for name in fields})
     pair = trace.pairs(0, 1)
     spec.relation("next_step", each=pair, slots=(step[pair.left], step[pair.right]))
@@ -424,7 +424,7 @@ def test_host_providers_encode_like_explicit_arrays(table):
         want = encoder.encode(rows, task_ids, inputs=explicit_inputs(spec, snapshot, 3, table.words))
         assert_same_batch(got, want)
         seen["wrapped"] += int((np.asarray(arrays["trace"].head) > 0).sum())
-        seen["items"] += sum(len(graph["entity"]) for graph in got.collection("step").decode())
+        seen["items"] += sum(len(graph["entity"]) for graph in got.nodes("step").decode())
 
     encode_rollout(table, providers, 30, 3, 5, observe)
     assert seen["wrapped"] and seen["items"], seen
@@ -482,7 +482,7 @@ def test_saved_host_inputs_encode_offline_as_they_are(table):
         assert isinstance(arrays["trace"], rl.Trace)
         got = encoder.encode(rows, task_ids, inputs=arrays)
         assert_same_batch(got, encoder.encode(rows, task_ids, inputs=explicit_inputs(spec, snapshot, 3, table.words)))
-        seen["items"] += sum(len(graph["entity"]) for graph in got.collection("step").decode())
+        seen["items"] += sum(len(graph["entity"]) for graph in got.nodes("step").decode())
 
     encode_rollout(table, providers, 12, 3, 6, observe)
     assert seen["items"]

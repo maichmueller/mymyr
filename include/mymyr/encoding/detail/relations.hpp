@@ -379,7 +379,9 @@ MYMYR_HD u32 custom_cell_count(const CustomCell& c, const RowInput& row, const I
     case CustomOp::Items: return sequence_window(inputs[c.operand], g).used;
     case CustomOp::Pairs: return pair_count(sequence_window(inputs[c.operand], g).used, c.a, c.b);
     case CustomOp::ItemLiterals:
-    case CustomOp::ItemActions: return 0u;  // item_cell_count, which reads the view's schemas
+    case CustomOp::ItemActions:  // item_cell_count, which reads the view's schemas
+    case CustomOp::Expression:
+    case CustomOp::Actions: return 0u;  // count_general_cell
     }
     return 0u;
 }
@@ -1185,6 +1187,12 @@ MYMYR_HD u32 fill_collection(const Group& grp, const SpecCall& call, u32 k, u64 
     return w.used;
 }
 
+}  // namespace mymyr::encoding::detail
+
+#include "mymyr/encoding/detail/node_sets.hpp"
+
+namespace mymyr::encoding::detail
+{
 // ------------------------------------------------------------------------------------------------ graphs
 
 /// The sizes of the custom part of a graph: its custom cells' tuples and arguments and its collections' entities. They
@@ -1193,8 +1201,9 @@ struct CustomTotals
 {
     u64 tuples;
     u64 args;
-    u64 entities;  // the collections' entities (but a preset's history steps) and the targets of `targets`
-    u64 targets;   // the per-tuple targets of the definition's own target groups: they follow the native targets
+    u64 entities;  // the node sets' entities (but a preset's history steps) and the per-tuple targets
+    u64 targets;   // the targets of the definition's own target groups, which follow the native targets: those of the
+                   // node sets, then the per-tuple ones
     u32 present;   // 1 unless custom_graph_empty: the graph has custom counts and a custom part to write
 };
 
@@ -1204,8 +1213,9 @@ struct CustomTotals
 /// entries of the target arrays), the auxiliary entity when a cell with a tuple refers to it, and the predicates with a
 /// tuple (with predicate virtual nodes: `virtual_scratch` holds count_graph's flags), then the entity count. The item
 /// cells bind their sequences in `bound` (bound_items), which the caller may read on. `g` is the graph's row of the
-/// call's inputs (the source row of a circular row view).
-template<u32 Rows>
+/// call's inputs (the source row of a circular row view). `Sets`: the definition may have node cells and general cells
+/// (CustomView::nodes); the nodes and targets of each node cell follow the custom cells' counts, two words per cell.
+template<u32 Rows, bool Sets = false>
 MYMYR_HD CustomTotals count_custom_graph(GraphTotals& t, const SpecCall& call, u32 instance, const InstanceView& v,
                                          const RowInput& in, u64 g, u32* counts, u32* virtual_scratch,
                                          BoundItems& bound)
@@ -1219,10 +1229,15 @@ MYMYR_HD CustomTotals count_custom_graph(GraphTotals& t, const SpecCall& call, u
     for (u32 i = 0; i < cells.count; ++i)
     {
         const CustomCell& c = cells.cells[i];
-        const u32 n = is_item_op(c.op)
-                          ? item_cell_count(c, call.custom,
-                                            bound_items(bound, call.inputs[c.operand], c.operand, g))
-                          : custom_cell_count(c, in, call.inputs, g);
+        const bool general = Sets && (infos[i].flags & k_cell_general) != 0u;
+        u32 n = 0;
+        if constexpr (Sets)
+            if (general)
+                n = count_general_cell<Rows>(node_call(call, v, in, g, bound), c);
+        if (!general)
+            n = is_item_op(c.op) ? item_cell_count(c, call.custom,
+                                                   bound_items(bound, call.inputs[c.operand], c.operand, g))
+                                 : custom_cell_count(c, in, call.inputs, g);
         counts[i] = n;
         tuples += n;
         args += static_cast<u64>(n) * c.arity;
@@ -1249,8 +1264,24 @@ MYMYR_HD CustomTotals count_custom_graph(GraphTotals& t, const SpecCall& call, u
     t.virtuals += virtuals;
     CustomTotals own{tuples, args, 0u, own_targets, 1u};
     own.entities = own.targets;
+    if constexpr (Sets)
+        if (call.custom.num_node_cells != 0)
+        {
+            const NodeCall n = node_call(call, v, in, g, bound);
+            for (u32 k = 0; k < call.custom.num_node_cells; ++k)
+            {
+                const NodeCell& c = n.tables.cells[k];
+                const NodeCounts sizes = count_node_cell<Rows>(n, c);
+                counts[cells.count + 2u * k] = sizes.nodes;
+                counts[cells.count + 2u * k + 1u] = sizes.targets;
+                own.entities += c.block == static_cast<u32>(NodeBlock::Own) ? sizes.nodes : 0u;
+                own.targets += sizes.targets;
+            }
+        }
     for (u32 k = 0; k < call.num_collections; ++k)
     {
+        if (Sets && call.collections[k].input == k_no_node_input)
+            continue;
         const u32 used = sequence_window(call.inputs[call.collections[k].input], g).used;
         if (call.collections[k].history)
             t.history_steps += used;
@@ -1390,6 +1421,58 @@ MYMYR_HD void fill_tuple_targets(const Group& grp, u32 n, u64 first, u64 at, u32
     }
 }
 
+/// The first entity of each node cell of graph g (`node_first`) from the counts of the graph's node cells `counts` (the
+/// two words per cell of count_custom_graph), the native blocks and the entity `custom_base` after them, and the
+/// entities and outputs of its node sets like fill_collections, whose arguments these are: the block of a set over
+/// other sources than one sequence is that of its node cells. Writes the targets of the node cells from `target_at` on.
+/// Returns the entity after the blocks.
+template<class I, u32 Rows>
+MYMYR_HD u64 fill_node_sets(const NodeCall& n, u64 g, const EntityBlocks& blocks, u64 custom_base, const u32* counts,
+                            const CollectionOut<I>* collections, u64* positions, u64* collection_base, u64* node_first,
+                            u64 target_at, const GraphOut<I>& out)
+{
+    const u32 cells = n.tables.num_cells;
+    const auto fill = [&](u32 k, u64 first, I* entity, u64 position)
+    {
+        node_first[k] = first;
+        const NodeCell& c = n.tables.cells[k];
+        if (counts[2u * k] != 0u && (c.block == static_cast<u32>(NodeBlock::Own) || counts[2u * k + 1u] != 0u))
+            fill_node_cell<I, Rows>(n, c, first, entity, position, target_at, out);
+        target_at += counts[2u * k + 1u];
+    };
+    u32 k = 0;
+    u64 native[3] = {blocks.goal, blocks.subgoal, blocks.action};
+    for (; k < cells && n.tables.cells[k].collection == k_no_node_input; ++k)
+    {
+        u64& at = native[n.tables.cells[k].block - static_cast<u32>(NodeBlock::Goal)];
+        fill(k, at, nullptr, 0);
+        at += counts[2u * k];
+    }
+    u64 base = custom_base;
+    for (u32 s = 0; s < n.call.num_collections; ++s)
+    {
+        const CollectionOut<I>& c = collections[s];
+        const bool history = n.call.collections[s].history != 0u;
+        const u64 first = history ? blocks.history_step : base;
+        collection_base[s] = first;
+        c.offsets[g] = static_cast<I>(positions[s]);
+        u32 size = 0;
+        if (n.call.collections[s].input != k_no_node_input)
+            size = fill_collection<I>(SoloGroup{}, n.call, s, n.g, first, positions[s], out.entity_role, out.entity_ref,
+                                      c.entity, c.fields);
+        for (; k < cells && n.tables.cells[k].collection == s; ++k)
+        {
+            const bool own = n.tables.cells[k].block == static_cast<u32>(NodeBlock::Own);
+            fill(k, first + (own ? size : 0u), c.entity, positions[s] + size);
+            size += own ? counts[2u * k] : 0u;
+        }
+        positions[s] += size;
+        if (!history)
+            base += size;
+    }
+    return base;
+}
+
 /// Writes graph g of a custom schema: its native entities (begin_graph), its collections (fill_collections, from
 /// entity entity_base + totals.entities on), and the tuples of its cells in the one traversal of its native cell list
 /// and its custom cells, in relation order, so that a native cell's graph-major tuple ordinal (the entity_ref of its
@@ -1407,13 +1490,15 @@ MYMYR_HD void fill_tuple_targets(const Group& grp, u32 n, u64 first, u64 at, u32
 /// other custom cells, the per-tuple targets, and the goal cells with nodes (fill_goal_runs); lane 0 writes the other
 /// goal cells and the action cells. `virtual_scratch` is shared by the lanes. A graph with expansion rows is written by
 /// one lane.
-template<class I, u32 Rows, bool RelationMajor, bool Nodes = true, class Positions, class Group>
+///
+/// `Sets` as in count_custom_graph: one lane writes the graph, and `node_first` is scratch of one word per node cell.
+template<class I, u32 Rows, bool RelationMajor, bool Nodes = true, bool Sets = false, class Positions, class Group>
 MYMYR_HD void fill_graph_custom(const Group& grp, const InstanceView& v, const RowInput& in, const SpecCall& call,
                                 u32 instance, u64 g, u64 source, u64 tuple_base, u64 arg_base, u64 entity_base,
                                 const GraphTotals& totals, const GraphOut<I>& out, const CollectionOut<I>* collections,
                                 u64* positions, u64* collection_base, u64 target_base, u32* virtual_scratch,
                                 const u32* native_counts, const u32* custom_counts, u64 history_base,
-                                const Positions& cell_positions)
+                                const Positions& cell_positions, [[maybe_unused]] u64* node_first = nullptr)
 {
     constexpr bool solo = std::is_same_v<Group, SoloGroup>;
     const u32 lane = grp.lane(), lanes = grp.size();
@@ -1440,15 +1525,33 @@ MYMYR_HD void fill_graph_custom(const Group& grp, const InstanceView& v, const R
             for (u32 q = lane; q < v.num_virtual; q += lanes)
                 fill_virtual_entity<I>(v, cursor.blocks, virtual_scratch, q, out);
     }
-    // the targets of the definition's own groups follow its collections' entities and the native targets
-    const u64 own_targets = fill_collections<I>(grp, call, g, source, entity_base + totals.entities,
-                                                cursor.blocks.history_step, collections, positions, collection_base,
-                                                out);
+    const CustomCells cells = custom_cells(call.custom, instance);
+    // the per-tuple targets of the definition's own groups follow its node sets' entities and targets
+    u64 own_at = target_base + totals.targets;
+    u64 own_targets;
+    if constexpr (Sets)
+    {
+        BoundItems items;
+        items.input = k_unbound;
+        const u32* node_counts = custom_counts + cells.count;
+        if (call.custom.num_node_cells != 0)
+            own_targets = fill_node_sets<I, Rows>(node_call(call, v, in, source, items), g, cursor.blocks,
+                                                  entity_base + totals.entities, node_counts, collections, positions,
+                                                  collection_base, node_first, own_at, out);
+        else
+            own_targets = fill_collections<I>(grp, call, g, source, entity_base + totals.entities,
+                                              cursor.blocks.history_step, collections, positions, collection_base, out);
+        for (u32 k = 0; k < call.custom.num_node_cells; ++k)
+            own_at += node_counts[2u * k + 1u];
+    }
+    else
+        own_targets = fill_collections<I>(grp, call, g, source, entity_base + totals.entities,
+                                          cursor.blocks.history_step, collections, positions, collection_base, out);
     u64 own_written = 0;
-    const u64 auxiliary = auxiliary_entity(v, entity_base);
+    // the preset's nullary tuples follow its policy, the slots of a definition name the entity itself
+    const u64 auxiliary = auxiliary_entity(v, entity_base), own_auxiliary = entity_base + v.num_objects;
     const u32 R = v.num_relations;
     const CellList list = cell_list<Rows>(v, in);
-    const CustomCells cells = custom_cells(call.custom, instance);
     const Traversal traversal = custom_traversal(call.custom, instance, cell_list_index<Rows>(in));
     const CustomCellInfo* infos = call.custom.info + (cells.cells - call.custom.cells);
     I* counts = out.relation_counts ? out.relation_counts + g * R : nullptr;
@@ -1545,7 +1648,16 @@ MYMYR_HD void fill_graph_custom(const Group& grp, const InstanceView& v, const R
         const CustomCell& c = cells.cells[i];
         I* dst = open(c.relation);
         const CustomSlot* slots = call.custom.slots + c.projection;
-        if (!is_item_op(c.op))
+        if (Sets && (infos[i].flags & k_cell_general) != 0u)
+        {
+            if constexpr (Sets)
+                fill_general_cell<I, Rows>(node_call(call, v, in, source, bound), c, slots,
+                                           ItemEntities{entity_base, own_auxiliary,
+                                                        predicate_entity(v, cursor, c.relation), k_no_entity,
+                                                        collection_base},
+                                           node_first, dst);
+        }
+        else if (!is_item_op(c.op))
             fill_custom_cell_group<I>(grp, c, slots, v, in, call.inputs, source, entity_base, collection_base, dst);
         else
         {
@@ -1553,14 +1665,14 @@ MYMYR_HD void fill_graph_custom(const Group& grp, const InstanceView& v, const R
             const u32 group = info.target_group;
             const bool history = group == k_target_group_history;
             const u64 first = history ? cursor.blocks.history_target + cursor.history_written : own_targets + own_written;
-            const ItemEntities ie{entity_base, auxiliary, predicate_entity(v, cursor, c.relation), first,
+            const ItemEntities ie{entity_base, own_auxiliary, predicate_entity(v, cursor, c.relation), first,
                                   collection_base};
             fill_item_cell_group<I>(grp, c, info, slots, v, call.custom,
                                     bound_items(bound, call.inputs[c.operand], c.operand, source), ie, dst);
             if (group != k_no_target_group)
             {
                 const u64 at = history ? cursor.history_target_at + cursor.history_written
-                                       : target_base + totals.targets + own_written;
+                                       : own_at + own_written;
                 fill_tuple_targets<I>(grp, n, first, at, group, slots[0].collection, graph_tuple, out);
                 (history ? cursor.history_written : own_written) += n;
             }

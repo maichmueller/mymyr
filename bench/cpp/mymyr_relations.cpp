@@ -209,7 +209,7 @@ EncodingSpec definition_of(const Parts& p, u32 extra, const rl::TaskTable& table
         const Sequence log = spec.sequence("log", k_keep);
         const SignedMasks observed = log.signed_atom_masks("observed");
         const TaggedBindings taken = log.tagged_bindings("taken");
-        const Collection step = spec.entities("step", log, log.source_index(), {{"dt", log.field("dt")}});
+        const NodeSet step = spec.entities("step", {log}, {{"dt", log.field("dt")}});
         (void)event_relations(spec, step, observed, taken, event_names(), p.targets);
         return spec;
     }
@@ -244,8 +244,8 @@ EncodingSpec definition_of(const Parts& p, u32 extra, const rl::TaskTable& table
     if (p.sequence)
     {
         const Sequence trace = spec.sequence("trace", k_keep);
-        const Collection step =
-            spec.entities("step", trace, trace.source_index(), {{"dt", trace.field("dt")}, {"act", trace.field("act")}});
+        const NodeSet step =
+            spec.entities("step", {trace}, {{"dt", trace.field("dt")}, {"act", trace.field("act")}});
         spec.relation("step_item", trace, step[trace.item()]);
         const Pairs pair = trace.pairs(0, 1);
         spec.relation("next_step", pair, step[pair.left()] + step[pair.right()]);

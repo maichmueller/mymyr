@@ -1111,8 +1111,8 @@ def _observation(table: Any, observation: Any, capacities: Any, actions: bool, d
                          "environments with canonical_order=False: leave canonical_order=True")
     if drop_noops and not actions:
         raise ValueError("mymyr: obs_drop_noops needs obs_actions=True")
-    if actions and not all(e.options["include_actions"] for e in encoders):
-        raise ValueError("mymyr: obs_actions needs an encoder with action relations (include_actions=True)")
+    if actions and not all(e.reads_actions for e in encoders):
+        raise ValueError("mymyr: obs_actions needs an encoder that reads the actions (include_actions=True)")
     caps, successors = None, [None] * len(encoders)
     if capacities is not None:
         if isinstance(capacities, Mapping):

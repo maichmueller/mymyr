@@ -88,7 +88,7 @@ def test_state_words_named_like_core_operands_are_inputs(table, name):
 def test_sequences_and_object_rows_named_like_core_operands_are_inputs(table, name):
     spec = EncodingSpec()
     log = spec.input.sequence(name, keep_last=2)
-    entry = spec.entities("entry", each=log, ref=log.source_index)
+    entry = spec.entities("entry", log)
     spec.relation("entry_item", each=log, slots=entry[log.item])
     rows_input = spec.input.object_rows(name.replace("_log", "_candidates"), arity=2)
     spec.relation("candidate", each=rows_input, slots=rows_input.objects)
@@ -115,7 +115,7 @@ def test_the_control_names_of_a_sequence_are_not_field_names(field):
     # nor in a record
     spec = EncodingSpec()
     trace = spec.input.sequence("trace", keep_last=2)
-    step = spec.entities("step", each=trace, ref=trace.source_index, fields={"value": trace.field("value")})
+    step = spec.entities("step", trace, fields={"value": trace.field("value")})
     spec.relation("step_item", each=trace, slots=step[trace.item])
     record = json.loads(json.dumps(spec.to_dict()).replace('"value"', f'"{field}"'))
     with pytest.raises(ValueError, match="field"):
@@ -142,7 +142,7 @@ def test_inputs_whose_names_end_like_masks_are_independent(table):
 def test_a_field_named_like_derived_masks_is_given_with_its_sequence(table):
     spec = EncodingSpec()
     trace = spec.input.sequence("trace", keep_last=2, optional=True)
-    step = spec.entities("step", each=trace, ref=trace.source_index,
+    step = spec.entities("step", trace,
                          fields={"a": trace.field("derived_pos"), "b": trace.field("pos")})
     spec.relation("step_item", each=trace, slots=step[trace.item])
     encoder = FlatRelationEncoder(table, spec=spec)
@@ -159,7 +159,7 @@ def test_an_absent_optional_sequence_with_fields_is_an_empty_collection(table):
     clear = spec.state.facts("clear", arity=1)
     spec.relation("clear_now", each=clear, slots=clear.objects)
     trace = spec.input.sequence("trace", keep_last=2, optional=True)
-    step = spec.entities("step", each=trace, ref=trace.source_index, fields={"dt": trace.field("dt")})
+    step = spec.entities("step", trace, fields={"dt": trace.field("dt")})
     spec.relation("step_item", each=trace, slots=step[trace.item])
     encoder = FlatRelationEncoder(table, spec=spec)
     rows, states, ids = rows_of(table, 6)

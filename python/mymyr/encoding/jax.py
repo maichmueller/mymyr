@@ -530,17 +530,17 @@ class JaxFlatBatch:
         return RelationView(self, relation_id, schema.relation_names[relation_id],
                             int(schema.relation_arities[relation_id]))
 
-    def collection(self, collection: Any) -> Any:
-        """The entities of one collection of the schema's definition (a handle or its name): a
-        ``mymyr.encoding.CollectionView`` of the batch's JAX arrays, without a copy; its ``decode()`` reads them on the
+    def nodes(self, nodes: Any) -> Any:
+        """The nodes of one declared set of the schema's definition (a NodeSet or its name): a
+        ``mymyr.encoding.NodeSetView`` of the batch's JAX arrays, without a copy; its ``decode()`` reads them on the
         host. A view takes a batch that ``lax.scan`` or ``jax.vmap`` did not stack."""
-        from mymyr.encoding._spec import CollectionView
+        from mymyr.encoding._spec import NodeSetView
 
         if not self._collections:
             raise _error("the batch's schema has no collections")
-        k = definition_index(self.schema, collection, True)
+        k = definition_index(self.schema, nodes, True)
         c = self._collections[k]
-        return CollectionView(self, k, c.name, c.fields, c.arrays)
+        return NodeSetView(self, k, c.name, c.fields, c.arrays)
 
     def __getattr__(self, name: str) -> Any:
         if not name.startswith("_") and name in self._arrays:
@@ -1209,7 +1209,7 @@ def _action_operands(encoder: Any, reg: _Registration, actions: Any, rows: Any, 
     options of the expansion."""
     from mymyr.encoding._device_actions import table_of
 
-    if not reg.options["include_actions"]:
+    if not encoder.reads_actions:
         raise _error("actions are given, but the schema has no action relations")
     table = table_of(encoder)
     if table.numeric:

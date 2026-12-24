@@ -104,7 +104,7 @@ def suite_definition():
     candidates = spec.input.object_rows("candidates", arity=1)
     spec.relation("candidate", each=candidates, slots=candidates.objects)
     trace = spec.input.sequence("trace", keep_last=3)
-    step = spec.entities("step", each=trace, ref=trace.source_index, fields={"dt": trace.field("dt")})
+    step = spec.entities("step", trace, fields={"dt": trace.field("dt")})
     pair = trace.pairs(0, 1)
     spec.relation("next_step", each=pair, slots=(step[pair.left], step[pair.right]))
     return spec

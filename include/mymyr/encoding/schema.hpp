@@ -288,7 +288,9 @@ struct CustomRelation
     i32 predicate = -1;                          // ItemLiterals and the facts of a predicate family's member: the
                                                  // domain predicate (DomainSignature::predicates id)
     PredicateKind kind = PredicateKind::Fluent;  // with a predicate: its kind
-    std::vector<u32> schemas;  // ItemActions: the domain's action schemas of the family member, ascending
+    std::vector<u32> schemas;  // Actions, ItemActions: the domain's action schemas of the family member, ascending
+    u32 expression = ~u32{0};  // a relation over facts with a node slot, and one over a conjunction: its facts, a
+                               // BoundNodes::expressions index
     std::vector<detail::CustomSlot> slots;  // its encoded slots in order: the rows of the context's slot table
 };
 
@@ -301,11 +303,27 @@ struct ResolvedFacts
     PredicateKind kind = PredicateKind::Fluent;
 };
 
-/// The codes of a definition's collection in a custom schema.
+/// The expressions and node cells of a definition bound to a domain (detail/custom_cells.hpp): the masks of its facts
+/// per predicate, and the nodes and targets of its sets, in the order of a graph's entities. Empty for a definition
+/// whose relations and sets need none.
+struct BoundNodes
+{
+    std::vector<detail::MaskExpression> expressions;
+    std::vector<detail::NodeCell> cells;
+    std::vector<detail::NodePart> parts, targets;
+    std::vector<u32> schemas;
+    std::vector<std::string> names;  // per cell: the plain relation name of its items (`at`, `[+]at[g]`, the action's
+                                     // relation name), empty for rows
+
+    [[nodiscard]] bool empty() const noexcept { return expressions.empty() && cells.empty(); }
+};
+
+/// The codes of a definition's node set in a custom schema.
 struct CustomCollection
 {
     u32 collection = 0;  // SpecProgram::collections index
-    u8 entity_role = 0;  // the role of its entities (EncodingSchema::entity_role_names)
+    u8 entity_role = 0;  // the role of its entities (EncodingSchema::entity_role_names); of a set over several sources
+                         // the role of its first one
     u8 slot_role = 0;    // the role of a slot that refers to one of them (EncodingSchema::slot_role_names)
 };
 
@@ -314,10 +332,10 @@ struct CustomCollection
 /// has.
 [[nodiscard]] std::string goal_relation_name(std::string_view predicate, bool negative, u32 level);
 
-/// The slots a relation over the literals of `predicate_arity`-ary predicates (ProjectionKind::PredicateSlots) or over
-/// the actions of a `predicate_arity`-ary action family (BindingSlots) gets under `options`: the predicate slot (with
-/// predicate virtual nodes; literals only), then the arguments, or for arity 0 the auxiliary slot (Nullary::Auxiliary)
-/// or none (Arity0); none at all under Nullary::Omit for arity 0, which has no relation (`omitted` then true).
+/// The slots that the objects of `arity`-ary literals (ProjectionKind::PredicateSlots), atoms (Arguments) or actions
+/// (BindingSlots) get under `options` and the nullary policy `nullary`: the predicate slot (with predicate virtual
+/// nodes; literals only), then the arguments, or for arity 0 the auxiliary slot (Nullary::Auxiliary) or none (Arity0);
+/// none at all under Nullary::Omit for arity 0, which has no relation (`omitted` then true).
 struct SlotGroup
 {
     bool predicate = false;
@@ -325,7 +343,12 @@ struct SlotGroup
     bool auxiliary = false;
     bool omitted = false;
 };
-[[nodiscard]] SlotGroup slot_group(const FlatOptions& options, ProjectionKind kind, u32 arity);
+[[nodiscard]] SlotGroup slot_group(const FlatOptions& options, ProjectionKind kind, u32 arity, Nullary nullary);
+
+namespace detail
+{
+class NodeBinder;
+}
 
 /// One relation of the catalog.
 struct Relation
@@ -363,10 +386,11 @@ struct BoundRelation
 /// families expanded in their members' order, names from the templates, the codes of the collections (`collections`,
 /// one per program collection) and of the target groups from `schema`'s role names. Throws std::invalid_argument for
 /// a definition that does not bind: a predicate or action the domain lacks or has with another arity, and two of its
-/// relations of one name.
+/// relations of one name. `nodes` takes the expressions of the relations and gives their slots the node cells.
 [[nodiscard]] std::vector<BoundRelation> bind_relations(const DomainSignature& domain, const SpecProgram& program,
                                                         const FlatOptions& options, const EncodingSchema& schema,
-                                                        std::span<const CustomCollection> collections);
+                                                        std::span<const CustomCollection> collections,
+                                                        detail::NodeBinder* nodes = nullptr);
 
 class EncodingSchema
 {
@@ -417,7 +441,12 @@ public:
     [[nodiscard]] const CustomRelation* custom_relation(u32 id) const;
     /// The resolution of each operator of the definition (SpecProgram::operators), empty for a schema without one.
     [[nodiscard]] std::span<const ResolvedFacts> resolved_operators() const noexcept { return m_resolved; }
-    /// The codes of each collection of the definition, in SpecProgram::collections order.
+    /// The expressions and node cells of the definition of a custom schema.
+    [[nodiscard]] const BoundNodes& nodes() const noexcept { return m_nodes; }
+    /// The entity roles of node set `collection` (a SpecProgram::collections index), ascending: one for each role of
+    /// its sources.
+    [[nodiscard]] std::vector<u8> collection_roles(u32 collection) const;
+    /// The codes of each node set of the definition, in SpecProgram::collections order.
     [[nodiscard]] std::span<const CustomCollection> custom_collections() const noexcept { return m_collections; }
     /// The relation id of a handle of a definition with this schema's definition fingerprint. Throws
     /// std::invalid_argument for a handle of another definition (even one whose node index matches) or of another
@@ -480,6 +509,9 @@ public:
     /// options can divide the nodes and not the targets of a level, or the targets alone: a goal target then has the
     /// role of its node, Goal or that of its part.
     [[nodiscard]] std::pair<u8, u8> target_roles(u8 group) const;
+    /// The entity roles of the targets that stand for tuples, ascending: those of every group but the states of a
+    /// horizon, for a group that lists nodes of sets every role that they can have.
+    [[nodiscard]] std::vector<u8> target_entity_roles() const;
     /// The domain name of a relation's predicate, action schema or numeric function, the name a description of its
     /// tuples uses (an action relation `name#arity` has the schema name); empty for a relation of none of them (the
     /// order of the history steps, a definition's relations over its inputs).
@@ -498,8 +530,7 @@ public:
     /// Whether a batch stores `goal_complete`: the schema has goal relations (of any level or derivation).
     [[nodiscard]] bool has_goal_complete() const noexcept { return m_goal_complete; }
     /// Whether a batch stores the target arrays `target_offsets`, `target_entity` and `target_group`: the options name
-    /// at least one target, a horizon mode (its candidate state nodes are the targets), or relations of a
-    /// definition give their tuples targets.
+    /// at least one target, a horizon mode (its candidate state nodes are the targets), or a definition lists targets.
     [[nodiscard]] bool has_targets() const noexcept
     {
         return !m_options.targets.empty() || m_options.horizon.mode != HorizonMode::None || m_own_targets;
@@ -507,9 +538,21 @@ public:
     /// Whether goal or subgoal literals have nodes that the goal relations carry with GoalNodeIn::Every: the nodes are
     /// then made from the goal itself, not from the tuples of its plain relations.
     [[nodiscard]] bool has_goal_nodes() const noexcept { return m_goal_nodes; }
-    /// Whether relations, nodes or targets are of an added or a kept part of the goals, outside of a horizon: every row
-    /// brings its previous state (reads_previous).
-    [[nodiscard]] bool reads_previous() const noexcept { return encoding::reads_previous(m_options); }
+    /// Whether relations, nodes or targets are of an added or a kept part of the goals, outside of a horizon, or a
+    /// definition reads the previous state (EncodingSpec::previous): every row brings its previous state.
+    [[nodiscard]] bool reads_previous() const noexcept
+    {
+        return encoding::reads_previous(m_options) || (m_spec && m_spec->reads_previous());
+    }
+    /// Whether a batch encodes the applicable actions of a state, when a call gives them: the options have action
+    /// relations (FlatOptions::include_actions), or a definition reads the actions (EncodingSpec::actions).
+    [[nodiscard]] bool reads_actions() const noexcept
+    {
+        return m_options.include_actions || (m_spec && m_spec->reads_actions());
+    }
+    /// The largest subgoal level that a batch encodes, 0 for none: FlatOptions::max_goal_level, or of a definition
+    /// without a preset the largest level it reads.
+    [[nodiscard]] u32 subgoal_levels() const noexcept { return m_options.max_goal_level; }
     /// Whether the schema is that of a horizon: batches then hold state entities (see FlatHorizonEncoder).
     [[nodiscard]] bool has_horizon() const noexcept { return m_options.horizon.mode != HorizonMode::None; }
 
@@ -595,6 +638,7 @@ private:
     std::vector<u32> m_custom_index;        // per relation: its m_custom entry, or ~0
     std::vector<ResolvedFacts> m_resolved;
     std::vector<CustomCollection> m_collections;
+    BoundNodes m_nodes;
     std::vector<std::string> m_role_storage;  // the custom role names
     std::vector<std::string_view> m_entity_role_names, m_slot_role_names, m_target_group_names;
     std::vector<Relation> m_relations;
@@ -616,7 +660,7 @@ private:
     bool m_implicit_entities = false;
     bool m_goal_nodes = false;
     bool m_parts = false;        // parts of the goals are nodes or targets: every built-in code is listed
-    bool m_own_targets = false;  // relations of the definition have per-tuple targets
+    bool m_own_targets = false;  // the definition lists targets, or its relations have per-tuple ones
     bool m_goal_complete = false;
     bool m_subgoals = false;
     u64 m_fingerprint = 0;

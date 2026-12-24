@@ -1,5 +1,6 @@
 #include "mymyr/encoding/explain.hpp"
 
+#include "mymyr/encoding/detail/node_bounds.hpp"
 #include "mymyr/encoding/detail/relations.hpp"
 
 #include <algorithm>
@@ -26,6 +27,8 @@ std::string_view custom_op_name(SpecOp op, PredicateKind kind)
     case SpecOp::Pairs: return "sequence_pairs";
     case SpecOp::ItemLiterals: return "item_literals";
     case SpecOp::ItemActions: return "item_actions";
+    case SpecOp::Expression: return "mask_conjunction";
+    case SpecOp::Actions: return "ground_actions";
     }
     return "";
 }
@@ -116,6 +119,45 @@ std::string holding(GoalDerivation part)
     return "";
 }
 
+/// The nodes of role `role` in declared set `c`, a set over other sources than one sequence.
+NodePlan set_plan(const EncodingContext& context, const EncodingSchema& schema, const CustomCollection& c, u8 role,
+                  std::vector<std::string> targets, std::vector<std::string> relations)
+{
+    const SpecProgram& program = *schema.spec();
+    const SpecProgram::Collection& set = program.collections[c.collection];
+    const std::string role_name(schema.entity_role_names()[role]);
+    NodePlan plan;
+    plan.name = role_name == set.name ? set.name : set.name + ":" + role_name;
+    plan.role = role_name;
+    plan.targets = std::move(targets);
+    plan.relations = std::move(relations);
+    for (const SpecProgram::NodeSource& source : set.sources)
+        if ((source.role.empty() ? set.name : source.role) == role_name)
+            plan.source += (plan.source.empty() ? "" : ", ") + program.operators[source.op].key;
+    plan.bound = "the items of its sources";
+    // the table alone decides the nodes of facts of a graph
+    const BoundNodes& nodes = schema.nodes();
+    const detail::ContextView view = context.view();
+    u64 most = 0;
+    for (u32 i = 0; i < view.num_instances; ++i)
+    {
+        const detail::InstanceView v = detail::instance_view(view, i);
+        u64 total = 0;
+        for (const detail::NodeCell& cell : nodes.cells)
+        {
+            const std::span<const detail::NodePart> parts = std::span(nodes.parts).subspan(cell.first_part, cell.parts);
+            if (cell.collection != c.collection || std::ranges::find(parts, role, &detail::NodePart::code) == parts.end())
+                continue;
+            if (cell.kind != static_cast<u32>(detail::NodeCellKind::Facts) || cell.input != detail::k_no_node_input)
+                return plan;
+            total += detail::expression_bound(v, nodes.expressions[parts.front().expression], false);
+        }
+        most = std::max(most, total);
+    }
+    plan.max_nodes = most;
+    return plan;
+}
+
 /// The nodes a graph of `context` can have. `schema` is its schema over the table's own domain.
 std::vector<NodePlan> node_plans(const EncodingContext& context, const EncodingSchema& schema)
 {
@@ -132,14 +174,37 @@ std::vector<NodePlan> node_plans(const EncodingContext& context, const EncodingS
         return names;
     };
     const auto any = [](u32) { return true; };
-    const SpecProgram* program = schema.spec().get();
-    // the role of the nodes that a definition's relation gives its tuples
-    const auto own_role = [&](u32 id)
+    // whether a slot of relation `id` is a node of a node cell that `take` admits
+    const auto holds_node = [&](u32 id, const auto& take)
     {
-        const auto names = schema.target_group_names();
-        const std::string& group = program->relations[schema.custom_relation(id)->relation].target;
-        return schema.target_roles(static_cast<u8>(std::ranges::find(names, group) - names.begin())).first;
+        const CustomRelation* custom = schema.custom_relation(id);
+        return custom && std::ranges::any_of(custom->slots,
+                                             [&](const detail::CustomSlot& s)
+                                             {
+                                                 return (s.kind == detail::k_slot_node || s.kind == detail::k_slot_row_node) &&
+                                                        take(schema.nodes().cells[s.column]);
+                                             });
     };
+    const auto has_role = [&](const detail::NodeCell& cell, u8 role)
+    {
+        return std::ranges::any_of(std::span(schema.nodes().parts).subspan(cell.first_part, cell.parts),
+                                   [&](const detail::NodePart& part) { return part.code == role; });
+    };
+    // the groups of the definition that list nodes of a cell that `take` admits
+    const auto listed_groups = [&](const auto& take)
+    {
+        std::vector<std::string> groups;
+        for (const detail::NodeCell& cell : schema.nodes().cells)
+            for (u32 t = 0; t < cell.targets && take(cell); ++t)
+            {
+                const std::string group(schema.target_group_names()[schema.nodes().targets[cell.first_target + t].code]);
+                if (std::ranges::find(groups, group) == groups.end())
+                    groups.push_back(group);
+            }
+        std::ranges::sort(groups);
+        return groups;
+    };
+    const SpecProgram* program = schema.spec().get();
     const auto entity = [&](u8 role) { return std::string(schema.entity_role_names()[role]); };
     // adds the nodes of `slot` if a relation holds one
     const auto add = [&](std::string name, std::string source, u8 role, SlotRole slot, std::vector<std::string> targets,
@@ -193,6 +258,11 @@ std::vector<NodePlan> node_plans(const EncodingContext& context, const EncodingS
                                 break;
                             }
             }
+            const detail::NodeBlock block = goal ? detail::NodeBlock::Goal : detail::NodeBlock::Subgoal;
+            const u8 code = static_cast<u8>(goal_role(!goal, listed.part.value_or(GoalDerivation::Plain)));
+            const auto of_plan = [&](const detail::NodeCell& cell)
+            { return cell.block == static_cast<u32>(block) && has_role(cell, code); };
+            plan.targets.append_range(listed_groups(of_plan));
             std::set<std::pair<i32, i8>> signs;  // the predicates and signs of the relations that carry the nodes
             plan.relations = relations_with(
                 goal ? SlotRole::GoalTarget : SlotRole::SubgoalTarget,
@@ -200,7 +270,7 @@ std::vector<NodePlan> node_plans(const EncodingContext& context, const EncodingS
                 {
                     const Relation& r = schema.relation(id);
                     if (schema.custom_relation(id))
-                        return entity(own_role(id)) == plan.role;
+                        return holds_node(id, of_plan);
                     if (!(goal_classes(r.derivation.value_or(GoalDerivation::Plain)) & held))
                         return false;
                     signs.emplace(r.predicate, r.sign);
@@ -241,9 +311,23 @@ std::vector<NodePlan> node_plans(const EncodingContext& context, const EncodingS
         for (const CustomCollection& c : schema.custom_collections())
         {
             const SpecProgram::Collection& collection = program->collections[c.collection];
+            const auto of_set = [&](const detail::NodeCell& cell) { return cell.collection == c.collection; };
+            if (collection.input == SpecProgram::k_none)
+            {
+                for (const u8 role : schema.collection_roles(c.collection))
+                    out.push_back(set_plan(context, schema, c, role, listed_groups(of_set),
+                                           relations_with(static_cast<SlotRole>(c.slot_role),
+                                                          [&](u32 id)
+                                                          {
+                                                              return holds_node(id, [&](const detail::NodeCell& cell) {
+                                                                  return of_set(cell) && has_role(cell, role);
+                                                              });
+                                                          })));
+                continue;
+            }
             const SpecProgram::Input& input = program->inputs[collection.input];
             const bool all = input.keep_last == k_keep_all;
-            out.push_back({collection.name, "the items of " + input.name, entity(c.entity_role), {},
+            out.push_back({collection.name, "the items of " + input.name, entity(c.entity_role), listed_groups(of_set),
                            "min(count[" + input.name + "], " + (all ? "H" : std::to_string(input.keep_last)) + ")",
                            all ? std::nullopt : std::optional<u64>(input.keep_last),
                            relations_with(static_cast<SlotRole>(c.slot_role), any)});
@@ -327,7 +411,9 @@ Explanation explain(const EncodingContext& context)
             {
                 const detail::CustomCell& cell = cells.cells[c];
                 kernels[cell.relation] =
-                    kernel_name(detail::custom_kernel(cell.op, custom.slots + cell.projection, cell.arity));
+                    (detail::cell_info(custom, cell).flags & detail::k_cell_general) != 0
+                        ? "nodes"
+                        : kernel_name(detail::custom_kernel(cell.op, custom.slots + cell.projection, cell.arity));
             }
         }
     }
@@ -358,13 +444,46 @@ Explanation explain(const EncodingContext& context)
                     plan.slots.push_back(program->collections[slot.collection].name + "[" +
                                          std::string(to_string(static_cast<Position>(slot.position))) + "]");
                     break;
+                case detail::k_slot_node:
+                case detail::k_slot_row_node:
+                {
+                    const detail::NodeCell& cell = local->nodes().cells[slot.column];
+                    const std::string set = cell.collection != detail::k_no_node_input
+                                                ? program->collections[cell.collection].name
+                                            : cell.block == static_cast<u32>(detail::NodeBlock::Goal)    ? "goal"
+                                            : cell.block == static_cast<u32>(detail::NodeBlock::Subgoal) ? "subgoal"
+                                                                                                         : "action";
+                    plan.slots.push_back(set + "[" + std::string(to_string(static_cast<Position>(slot.position))) + "]");
+                    break;
+                }
                 case detail::k_slot_predicate: plan.slots.emplace_back("predicate"); break;
                 case detail::k_slot_auxiliary: plan.slots.emplace_back("auxiliary"); break;
                 default: plan.slots.push_back("target " + relation.target); break;
                 }
             const std::string input = op.input == SpecProgram::k_none ? "" : program->inputs[op.input].name;
-            switch (op.op)
+            if (custom->expression != SpecProgram::k_none)
             {
+                const detail::MaskExpression& e = local->nodes().expressions[custom->expression];
+                const std::string name(predicate_name(static_cast<i32>(e.predicate)));
+                plan.bound = ((e.flags & detail::k_mask_static) != 0 ? "static_rows(" : "slots(") + name + ")";
+                if (detail::literal_level(e) >= 0)
+                    plan.bound += " + the goal's literals of fixed truth";
+                u64 bound = 0;
+                for (u32 i = 0; i < view.num_instances; ++i)
+                    bound = std::max(bound, detail::expression_bound(detail::instance_view(view, i), e, false));
+                plan.max_tuples = bound;
+                if (e.input != detail::k_no_node_input)
+                {
+                    const u32 keep = program->inputs[e.input].keep_last;
+                    plan.bound = "min(count[" + input + "], " + (keep == k_keep_all ? "H" : std::to_string(keep)) +
+                                 ") * " + plan.bound;
+                    plan.max_tuples = keep == k_keep_all ? 0 : bound * keep;
+                }
+            }
+            else switch (op.op)
+            {
+            case SpecOp::Expression: break;
+            case SpecOp::Actions: plan.bound = "the ground actions of its schemas"; break;
             case SpecOp::StateFacts:
             case SpecOp::InputFacts:
             case SpecOp::Difference:

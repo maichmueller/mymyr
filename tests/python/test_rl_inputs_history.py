@@ -40,7 +40,7 @@ def definition(names):
     spec = encoding.EncodingSpec()
     events = spec.input.sequence("events", keep_last=KEEP)
     seen, did = events.signed_atom_masks("seen"), events.tagged_bindings("did")
-    step = spec.entities("step", each=events, ref=events.source_index, fields={"dt": events.field("dt")})
+    step = spec.entities("step", events, fields={"dt": events.field("dt")})
     if names == "history":
         given = EventNames.history()
     else:

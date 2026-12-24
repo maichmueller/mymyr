@@ -45,6 +45,7 @@ void fill_custom_range(const FlatPass& p, const FlatBuffers& b, const Collection
         history = m.history_start;
     m.collection_run = m.collection_start;
     m.collection_base.resize(p.call.num_collections);
+    m.node_first.resize(p.call.custom.num_node_cells);
     u32* virtual_scratch = m.virtual_scratch.empty() ? nullptr : m.virtual_scratch.data();
     InstanceViews views(p.view);
     // fills graph g from its native and custom cell counts; `custom`: the graph has a custom part (CustomTotals::present;
@@ -75,18 +76,17 @@ void fill_custom_range(const FlatPass& p, const FlatBuffers& b, const Collection
             for (u32 k = 0; k < p.call.num_collections; ++k)
                 collections[k].offsets[g] = static_cast<I>(m.collection_run[k]);
         }
-        else if (p.relation_major)
-            detail::fill_graph_custom<I, Rows, true, Nodes>(detail::SoloGroup{}, v, row, p.call, instance, g, g,
-                                                               tuple, arg, entity, totals, out, collections,
-                                                               m.collection_run.data(), m.collection_base.data(),
-                                                               target, virtual_scratch, native_counts, custom_counts,
-                                                               history, detail::ArrayArgPositions<I>{out});
         else
-            detail::fill_graph_custom<I, Rows, false, Nodes>(detail::SoloGroup{}, v, row, p.call, instance, g, g,
-                                                                tuple, arg, entity, totals, out, collections,
-                                                                m.collection_run.data(), m.collection_base.data(),
-                                                                target, virtual_scratch, native_counts, custom_counts,
-                                                                history, detail::ArrayArgPositions<I>{out});
+        {
+            const auto fill_graph_of = [&](auto relation_major, auto sets)
+            {
+                detail::fill_graph_custom<I, Rows, relation_major, Nodes, sets>(
+                    detail::SoloGroup{}, v, row, p.call, instance, g, g, tuple, arg, entity, totals, out, collections,
+                    m.collection_run.data(), m.collection_base.data(), target, virtual_scratch, native_counts,
+                    custom_counts, history, detail::ArrayArgPositions<I>{out}, m.node_first.data());
+            };
+            with_flags(fill_graph_of, p.relation_major, p.sets);
+        }
         entity += totals.entities + sizes.entities;
         tuple += totals.tuples + sizes.tuples;
         arg += totals.args + sizes.args;
@@ -103,13 +103,15 @@ void fill_custom_range(const FlatPass& p, const FlatBuffers& b, const Collection
         return m.custom_totals[g - lo].present ? detail::custom_cells(p.call.custom, p.instance_of(g))
                                                : detail::CustomCells{nullptr, 0u, 0u};
     };
+    // the counts of the node cells follow those of the custom cells
+    const auto set_counts = [&](u64 g) { return m.custom_totals[g - lo].present ? p.set_counts : 0u; };
     // fills graph g and moves past its counts
     const u32* counts = m.cell_counts.data();
     const auto fill_next = [&](u64 g)
     {
         const u32 native = native_cells(g).count;
         fill_one(g, counts, counts + native, m.custom_totals[g - lo].present != 0u);
-        counts += native + custom_cells(g).count;
+        counts += native + custom_cells(g).count + set_counts(g);
     };
     if (!p.relation_major)
     {
@@ -140,7 +142,7 @@ void fill_custom_range(const FlatPass& p, const FlatBuffers& b, const Collection
             const detail::CustomCells custom = custom_cells(first + j);
             for (u32 i = 0; i < custom.count; ++i)
                 m.tile_counts[custom.cells[i].relation * detail::k_scan_tile + j] = next[i];
-            next += custom.count;
+            next += custom.count + set_counts(first + j);
         }
         // the exclusive scan in segment order r * G + g, written in runs of `width` per relation
         for (u32 r = 0; r < R; ++r)

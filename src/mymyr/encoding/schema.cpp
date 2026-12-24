@@ -1,5 +1,6 @@
 #include "mymyr/encoding/schema.hpp"
 
+#include "bind_nodes.hpp"
 #include "fnv.hpp"
 #include "mymyr/rl/task_arrays.hpp"
 #include "mymyr/task/task.hpp"
@@ -40,9 +41,6 @@ bool only_objects(const FlatOptions& options)
 {
     return options.nodes == std::vector{NodeName{NodeKind::Object}} && !options.predicate_virtual_nodes;
 }
-
-/// The predicates every domain has for its types; they have no goal relations.
-bool is_top_type(std::string_view name) { return name == "object" || name == "number"; }
 
 constexpr std::array<std::string_view, 4> k_level_suffix = {"[g]", "[sg]", "[ssg]", "[sssg]"};
 
@@ -356,7 +354,7 @@ void Catalog::build()
             continue;
         const bool state_relation = !(source.kind == PredicateKind::Static && !o.include_static) &&
                                     !(source.kind == PredicateKind::Derived && o.include_derived == DerivedRelations::None);
-        const bool top = is_top_type(source.name);
+        const bool top = detail::is_top_type(source.name);
         if (horizon)
             build_horizon(predicate, state_relation, top);
         else
@@ -783,53 +781,64 @@ void SchemaBuilder::set_role_names(EncodingSchema& schema)
     schema.m_target_group_names = listed(k_target_group_names, k_basic_target_groups);
     if (!schema.m_spec)
         return;
-    // the custom names are stored first: the views point into the storage, which does not change afterwards. A
-    // collection has the entity role of its name and the slot role `<name>_slot`; the targets of a target group of the
-    // definition the entity role `<group>_target` and the slot role `<group>_target_slot`. The collection of a preset's
-    // history steps and the history targets have the built-in codes.
+    // A node set has an entity role per source, the name of the set unless the source has one of its own, and the slot
+    // role `<set>_slot`. A role or a target group that is one of the listed names has its code: the builder has checked
+    // that it says what the nodes are. The per-tuple targets of an event log's group have the entity role
+    // `<group>_target` and the slot role `<group>_target_slot`. The node set of a preset's history steps and the
+    // history targets have the built-in codes. The names of the definition are stored first: the views point into the
+    // storage, which does not change afterwards.
     const SpecProgram& program = *schema.m_spec;
-    std::vector<std::string> entity_names, slot_names, group_names;
+    std::set<std::string, std::less<>> entity_names, slot_names, group_names;
+    const auto add = [](auto& names, const std::vector<std::string_view>& builtin, const std::string& name)
+    {
+        if (std::ranges::find(builtin, name) == builtin.end())
+            names.insert(name);
+    };
+    const auto role_of = [](const SpecProgram::Collection& c, const std::string& role)
+    { return role.empty() ? c.name : role; };
     for (const SpecProgram::Collection& c : program.collections)
         if (!c.history)
         {
-            entity_names.push_back(c.name);
-            slot_names.push_back(c.name + "_slot");
+            if (c.input != SpecProgram::k_none)
+                add(entity_names, schema.m_entity_role_names, role_of(c, c.role));
+            for (const SpecProgram::NodeSource& source : c.sources)
+                add(entity_names, schema.m_entity_role_names, role_of(c, source.role));
+            slot_names.insert(c.name + "_slot");
         }
+    std::set<std::string, std::less<>> per_tuple;
     for (const SpecProgram::Relation& r : program.relations)
-        if (!r.target.empty() && r.target != "history" && std::ranges::find(group_names, r.target) == group_names.end())
-            group_names.push_back(r.target);
-    for (const std::string& group : group_names)
+        if (!r.target.empty() && r.target != "history")
+            per_tuple.insert(r.target);
+    for (const std::string& group : per_tuple)
     {
-        for (const std::string& name : entity_names)
-            if (name == group + "_target")
-                invalid("the collection '" + name + "' has the entity role of the targets of the target group '" +
-                        group + "': rename one of them");
-        entity_names.push_back(group + "_target");
-        slot_names.push_back(group + "_target_slot");
+        if (entity_names.contains(group + "_target"))
+            invalid("the nodes of a set have the entity role '" + group + "_target' of the targets of the target group '" +
+                    group + "': rename one of them");
+        entity_names.insert(group + "_target");
+        slot_names.insert(group + "_target_slot");
+        group_names.insert(group);
     }
+    for (const SpecProgram::Target& t : program.targets)
+        add(group_names, schema.m_target_group_names, t.group);
     schema.m_role_storage.clear();
     schema.m_role_storage.reserve(entity_names.size() + slot_names.size() + group_names.size());
-    for (const auto* names : {&entity_names, &slot_names, &group_names})
-        schema.m_role_storage.insert(schema.m_role_storage.end(), names->begin(), names->end());
-    const usize ne = entity_names.size(), ns = slot_names.size();
-    std::vector<std::string_view> entities(schema.m_role_storage.begin(), schema.m_role_storage.begin() + ne);
-    std::vector<std::string_view> slots(schema.m_role_storage.begin() + ne, schema.m_role_storage.begin() + ne + ns);
-    std::vector<std::string_view> groups(schema.m_role_storage.begin() + ne + ns, schema.m_role_storage.end());
-    std::ranges::sort(entities);
-    std::ranges::sort(slots);
-    std::ranges::sort(groups);
     const auto limit = [](std::string_view what, usize codes)
     {
         if (codes > k_max_role_codes)
             invalid("the schema has " + std::to_string(codes) + " " + std::string(what) + ", more than the " +
                     std::to_string(k_max_role_codes) + " that a u8 code holds");
     };
-    limit("entity roles", schema.m_entity_role_names.size() + entities.size());
-    limit("slot roles", schema.m_slot_role_names.size() + slots.size());
-    limit("target groups", schema.m_target_group_names.size() + groups.size());
-    schema.m_entity_role_names.insert(schema.m_entity_role_names.end(), entities.begin(), entities.end());
-    schema.m_slot_role_names.insert(schema.m_slot_role_names.end(), slots.begin(), slots.end());
-    schema.m_target_group_names.insert(schema.m_target_group_names.end(), groups.begin(), groups.end());
+    limit("entity roles", schema.m_entity_role_names.size() + entity_names.size());
+    limit("slot roles", schema.m_slot_role_names.size() + slot_names.size());
+    limit("target groups", schema.m_target_group_names.size() + group_names.size());
+    const auto append = [&](std::vector<std::string_view>& names, const std::set<std::string, std::less<>>& own)
+    {
+        for (const std::string& name : own)
+            names.push_back(schema.m_role_storage.emplace_back(name));
+    };
+    append(schema.m_entity_role_names, entity_names);
+    append(schema.m_slot_role_names, slot_names);
+    append(schema.m_target_group_names, group_names);
     schema.m_collections.clear();
     const auto code = [](std::span<const std::string_view> names, std::string_view name)
     { return static_cast<u8>(std::ranges::find(names, name) - names.begin()); };
@@ -840,8 +849,12 @@ void SchemaBuilder::set_role_names(EncodingSchema& schema)
             schema.m_collections.push_back(
                 {c, static_cast<u8>(EntityRole::History), static_cast<u8>(SlotRole::History)});
         else
-            schema.m_collections.push_back({c, code(schema.m_entity_role_names, collection.name),
-                                            code(schema.m_slot_role_names, collection.name + "_slot")});
+            schema.m_collections.push_back(
+                {c,
+                 code(schema.m_entity_role_names,
+                      role_of(collection, collection.input != SpecProgram::k_none ? collection.role
+                                                                                  : collection.sources.front().role)),
+                 code(schema.m_slot_role_names, collection.name + "_slot")});
     }
 }
 
@@ -883,12 +896,50 @@ std::pair<u8, u8> EncodingSchema::target_roles(u8 group) const
         return {code(k_entity_role_names, part), code(k_slot_role_names, std::string(part) + "_slot")};
     }
     const std::string name(m_target_group_names.at(group));
+    // the group of a node set's targets: the roles of the first node cell that lists it
+    for (const detail::NodeCell& cell : m_nodes.cells)
+        for (u32 t = 0; t < cell.targets; ++t)
+            if (m_nodes.targets[cell.first_target + t].code == group)
+            {
+                const u8 slot = cell.collection != detail::k_no_node_input ? m_collections[cell.collection].slot_role
+                                : cell.block == static_cast<u32>(detail::NodeBlock::Goal)
+                                    ? static_cast<u8>(SlotRole::GoalTarget)
+                                : cell.block == static_cast<u32>(detail::NodeBlock::Subgoal)
+                                    ? static_cast<u8>(SlotRole::SubgoalTarget)
+                                    : static_cast<u8>(SlotRole::Action);
+                return {static_cast<u8>(m_nodes.parts[cell.first_part].code), slot};
+            }
     const auto code = [](std::span<const std::string_view> names, const std::string& role)
     { return static_cast<u8>(std::ranges::find(names, role) - names.begin()); };
     return {code(m_entity_role_names, name + "_target"), code(m_slot_role_names, name + "_target_slot")};
 }
 
-SlotGroup slot_group(const FlatOptions& options, ProjectionKind kind, u32 arity)
+std::vector<u8> EncodingSchema::collection_roles(u32 collection) const
+{
+    std::set<u8> roles;
+    for (const CustomCollection& c : m_collections)
+        if (c.collection == collection)
+            roles.insert(c.entity_role);
+    for (const detail::NodeCell& cell : m_nodes.cells)
+        if (cell.collection == collection)
+            for (u32 k = 0; k < cell.parts; ++k)
+                roles.insert(m_nodes.parts[cell.first_part + k].code);
+    return {roles.begin(), roles.end()};
+}
+
+std::vector<u8> EncodingSchema::target_entity_roles() const
+{
+    std::set<u8> roles;
+    for (u8 group = 0; group < static_cast<u8>(m_target_group_names.size()); ++group)
+        if (group != static_cast<u8>(TargetGroup::State))
+            roles.insert(target_roles(group).first);
+    for (const detail::NodeCell& cell : m_nodes.cells)
+        for (u32 k = 0; k < cell.parts && cell.targets != 0; ++k)
+            roles.insert(m_nodes.parts[cell.first_part + k].code);
+    return {roles.begin(), roles.end()};
+}
+
+SlotGroup slot_group(const FlatOptions& options, ProjectionKind kind, u32 arity, Nullary nullary)
 {
     SlotGroup group;
     group.predicate = kind == ProjectionKind::PredicateSlots && options.predicate_virtual_nodes;
@@ -896,8 +947,8 @@ SlotGroup slot_group(const FlatOptions& options, ProjectionKind kind, u32 arity)
         group.arguments = arity;
     else
     {
-        group.omitted = options.nullary == Nullary::Omit;
-        group.auxiliary = options.nullary == Nullary::Auxiliary;
+        group.omitted = nullary == Nullary::Omit;
+        group.auxiliary = nullary == Nullary::Auxiliary;
     }
     return group;
 }
@@ -918,47 +969,7 @@ TargetCodes target_codes(const EncodingSchema& schema, const std::string& group)
     return {code, entity_role, static_cast<SlotRole>(slot_role)};
 }
 
-/// Whether domain predicate `p` is a member of a predicate family with filter `f`.
-bool passes(const DomainSignature::Predicate& p, const PredicateFilter& f)
-{
-    const bool kind = p.kind == PredicateKind::Static    ? f.static_predicates
-                      : p.kind == PredicateKind::Derived ? f.derived
-                                                         : f.fluent;
-    return kind && (p.name != "=" || f.equality) && (!p.compiled || f.compiled) && (!is_top_type(p.name) || f.types);
-}
-
-/// One member of a family, or the one target of an operator without a family: a predicate, or the action schemas of
-/// one name and arity.
-struct Member
-{
-    std::string name, qualified;
-    u32 arity = 0;
-    i32 predicate = -1;
-    std::vector<u32> schemas;
-};
-
-/// The normalized action families of `domain`: the schemas of one name and arity, in the order of their first schema,
-/// qualified `name#arity` when the name has several arities.
-std::vector<Member> action_families(const DomainSignature& domain)
-{
-    std::unordered_map<std::string_view, std::set<u32>> arities;
-    for (const DomainSignature::ActionSchema& source : domain.schemas)
-        arities[source.name].insert(source.arity);
-    std::vector<Member> out;
-    std::unordered_map<std::string, usize> index;
-    for (u32 s = 0; s < domain.schemas.size(); ++s)
-    {
-        const DomainSignature::ActionSchema& source = domain.schemas[s];
-        const std::string qualified = action_relation_name(source, arities[source.name].size() > 1);
-        const auto [at, fresh] = index.try_emplace(qualified, out.size());
-        if (fresh)
-            out.push_back({source.name, qualified, source.arity, -1, {}});
-        out[at->second].schemas.push_back(s);
-    }
-    return out;
-}
-
-std::string member_name(const std::vector<NameToken>& tokens, const Member& m)
+std::string member_name(const std::vector<NameToken>& tokens, const detail::FamilyMember& m)
 {
     std::string name;
     for (const NameToken& t : tokens)
@@ -975,63 +986,47 @@ std::string member_name(const std::vector<NameToken>& tokens, const Member& m)
 
 std::vector<BoundRelation> bind_relations(const DomainSignature& domain, const SpecProgram& program,
                                           const FlatOptions& options, const EncodingSchema& schema,
-                                          std::span<const CustomCollection> collections)
+                                          std::span<const CustomCollection> collections, detail::NodeBinder* nodes)
 {
-    std::unordered_map<std::string_view, u32> by_name;
-    for (u32 p = 0; p < domain.predicates.size(); ++p)
-        by_name.emplace(domain.predicates[p].name, p);
-    const std::vector<Member> families = action_families(domain);
+    using detail::FamilyMember;
+    const detail::Resolver resolver(domain, program);
     std::vector<BoundRelation> out;
     std::unordered_map<std::string, std::string> origin;  // the relation names so far, and what declared them
     for (u32 r = 0; r < program.relations.size(); ++r)
     {
         const SpecProgram::Relation& relation = program.relations[r];
         const SpecProgram::Operator& op = program.operators[relation.producer];
-        const bool literals = op.op == SpecOp::ItemLiterals, actions = op.op == SpecOp::ItemActions;
-        const bool masks = op.op == SpecOp::StateFacts || op.op == SpecOp::InputFacts || op.op == SpecOp::Difference ||
-                           op.op == SpecOp::Intersection;
+        const std::string what = "relation " + relation.name;
+        const bool actions = op.op == SpecOp::ItemActions || op.op == SpecOp::Actions;
+        const bool facts = detail::reads_facts(op.op), literals = op.op == SpecOp::ItemLiterals;
+        const std::span<const SpecProgram::Projection> slots =
+            std::span(program.projections).subspan(relation.first_projection, relation.slots);
+        // the facts of one mask, or of two states, are read by operators of their own unless a slot is more than an
+        // object of the item: such a slot follows the rules of the node cells
+        const bool expression =
+            facts && (op.op == SpecOp::Expression ||
+                      std::ranges::any_of(slots,
+                                          [&](const SpecProgram::Projection& p)
+                                          {
+                                              return p.kind == ProjectionKind::Node ||
+                                                     (p.kind == ProjectionKind::Entity && !literals) ||
+                                                     (p.kind == ProjectionKind::Entity &&
+                                                      program.collections[p.collection].input == SpecProgram::k_none) ||
+                                                     (p.kind == ProjectionKind::PredicateSlots && !literals) ||
+                                                     (p.kind == ProjectionKind::Arguments && p.nullary);
+                                          }));
         // the members: one per family member, or the one relation of a concrete operator
-        std::vector<Member> members;
-        if ((literals || masks) && op.family != SpecProgram::k_none)
-        {
-            const PredicateFilter& filter = program.families[op.family].filter;
-            for (u32 p = 0; p < domain.predicates.size(); ++p)
-                if (passes(domain.predicates[p], filter))
-                    members.push_back({domain.predicates[p].name, domain.predicates[p].name, domain.predicates[p].arity,
-                                       static_cast<i32>(p), {}});
-        }
-        else if (literals)
-        {
-            const auto found = by_name.find(op.predicate);
-            if (found == by_name.end())
-                invalid("the definition reads " + op.key + ", but the domain has no predicate '" + op.predicate + "'");
-            const DomainSignature::Predicate& p = domain.predicates[found->second];
-            if (p.arity != op.arity)
-                invalid("the definition reads " + op.key + ", but the domain's predicate '" + op.predicate +
-                        "' has arity " + std::to_string(p.arity));
-            members.push_back({p.name, p.name, p.arity, static_cast<i32>(found->second), {}});
-        }
-        else if (actions && op.family != SpecProgram::k_none)
-            members = families;
-        else if (actions)
-        {
-            for (const Member& m : families)
-                if (m.name == op.predicate && m.arity == op.arity)
-                    members.push_back(m);
-            if (members.empty())
-                invalid("the definition reads " + op.key + ", but the domain has no action schema '" + op.predicate +
-                        "' of arity " + std::to_string(op.arity));
-        }
-        else
+        std::vector<FamilyMember> members = resolver.members(relation.producer);
+        if (!facts && !actions)
             members.push_back({});
-        for (const Member& m : members)
+        for (const FamilyMember& m : members)
         {
             BoundRelation b;
             b.relation.name = relation.name_template.empty() ? relation.name : member_name(relation.name_template, m);
             b.relation.lane = Lane::Custom;
             b.custom.relation = r;
             b.custom.producer = relation.producer;
-            if (literals)
+            if (literals || op.op == SpecOp::Expression)
             {
                 const DomainSignature::Predicate& p = domain.predicates[static_cast<u32>(m.predicate)];
                 b.relation.sign = static_cast<i8>(op.sign);
@@ -1040,12 +1035,14 @@ std::vector<BoundRelation> bind_relations(const DomainSignature& domain, const S
                 b.custom.predicate = m.predicate;
                 b.custom.kind = p.kind;
             }
-            if (masks && op.family != SpecProgram::k_none)
+            if (facts && op.family != SpecProgram::k_none)
             {
                 // the member's facts: the executor reads its slots like those of the member's own view
                 b.custom.predicate = m.predicate;
                 b.custom.kind = domain.predicates[static_cast<u32>(m.predicate)].kind;
             }
+            if (expression)
+                b.custom.expression = nodes->expression(resolver.facts(relation.producer, m), m.predicate);
             if (actions)
             {
                 b.relation.schema = static_cast<i32>(m.schemas.front());
@@ -1058,34 +1055,49 @@ std::vector<BoundRelation> bind_relations(const DomainSignature& domain, const S
                 b.roles.push_back(t.slot_role);
                 b.custom.slots.push_back({detail::k_slot_target, t.group, t.entity_role, 0});
             }
-            for (u32 k = 0; k < relation.slots; ++k)
+            u32 arguments = 0;
+            for (const SpecProgram::Projection& p : slots)
             {
-                const SpecProgram::Projection& p = program.projections[relation.first_projection + k];
                 switch (p.kind)
                 {
                 case ProjectionKind::Object:
                     b.roles.push_back(SlotRole::Argument);
                     b.custom.slots.push_back({detail::k_slot_object, p.column, 0, 0});
-                    ++b.relation.logical_arity;
-                    break;
-                case ProjectionKind::Arguments:
-                    // the member's arguments: the object slots its own view's objects give
-                    for (u32 a = 0; a < m.arity; ++a)
-                    {
-                        b.roles.push_back(SlotRole::Argument);
-                        b.custom.slots.push_back({detail::k_slot_object, a, 0, 0});
-                        ++b.relation.logical_arity;
-                    }
+                    ++arguments;
                     break;
                 case ProjectionKind::Entity:
                     b.roles.push_back(static_cast<SlotRole>(collections[p.collection].slot_role));
-                    b.custom.slots.push_back({detail::k_slot_entity, 0, p.collection, static_cast<u32>(p.position)});
+                    if (program.collections[p.collection].input != SpecProgram::k_none)
+                        b.custom.slots.push_back({detail::k_slot_entity, 0, p.collection, static_cast<u32>(p.position)});
+                    else
+                        b.custom.slots.push_back({detail::k_slot_row_node, nodes->row_cell(p.collection, op.input), 0,
+                                                  static_cast<u32>(p.position)});
                     break;
+                case ProjectionKind::Node:
+                {
+                    const std::optional<u32> cell = nodes->cell(p, relation.producer, m, what);
+                    if (!cell)
+                    {
+                        omitted = true;
+                        break;
+                    }
+                    b.roles.push_back(!p.preset                       ? static_cast<SlotRole>(collections[p.collection].slot_role)
+                                      : *p.preset == NodeKind::Goal    ? SlotRole::GoalTarget
+                                      : *p.preset == NodeKind::Subgoal ? SlotRole::SubgoalTarget
+                                                                       : SlotRole::Action);
+                    b.custom.slots.push_back({detail::k_slot_node, *cell, 0, 0});
+                    break;
+                }
+                case ProjectionKind::Arguments:
                 case ProjectionKind::PredicateSlots:
                 case ProjectionKind::BindingSlots:
                 {
-                    const SlotGroup group = slot_group(options, p.kind, m.arity);
-                    omitted = group.omitted;
+                    // the arguments of a nullary atom are none unless the slots say what they are
+                    const Nullary nullary = p.nullary ? *p.nullary
+                                            : p.kind == ProjectionKind::Arguments ? Nullary::Arity0
+                                                                                  : options.nullary;
+                    const SlotGroup group = slot_group(options, p.kind, m.arity, nullary);
+                    omitted = omitted || group.omitted;
                     if (group.predicate)
                     {
                         b.roles.push_back(SlotRole::Predicate);
@@ -1101,13 +1113,21 @@ std::vector<BoundRelation> bind_relations(const DomainSignature& domain, const S
                         b.roles.push_back(SlotRole::Auxiliary);
                         b.custom.slots.push_back({detail::k_slot_auxiliary, 0, 0, 0});
                     }
-                    b.relation.logical_arity = m.arity;
+                    arguments += p.kind == ProjectionKind::Arguments ? m.arity : 0u;
                     break;
                 }
                 }
             }
             if (omitted)
                 continue;
+            // the arguments of literals and actions are their own, however many slots repeat them
+            const bool grouped = std::ranges::any_of(slots,
+                                                     [](const SpecProgram::Projection& p)
+                                                     {
+                                                         return p.kind == ProjectionKind::PredicateSlots ||
+                                                                p.kind == ProjectionKind::BindingSlots;
+                                                     });
+            b.relation.logical_arity = grouped ? m.arity : arguments;
             b.relation.arity = static_cast<u32>(b.roles.size());
             const std::string declared =
                 relation.name_template.empty()
@@ -1124,10 +1144,18 @@ std::vector<BoundRelation> bind_relations(const DomainSignature& domain, const S
 
 namespace
 {
-/// The options of a custom schema without a preset: no relation family of the built-in catalog.
-FlatOptions no_preset_options()
+/// The options of a custom schema without a preset: no relation family of the built-in catalog, the nullary policy of
+/// the definition and the subgoal levels it reads. A literal that several levels have is then at each of them.
+FlatOptions no_preset_options(const SpecProgram* program = nullptr)
 {
     FlatOptions o;
+    if (program)
+    {
+        o.nullary = program->nullary;
+        o.max_goal_level = program->subgoal_levels();
+        if (o.max_goal_level != 0)
+            o.repeated_literals = RepeatedLiterals::Every;
+    }
     o.goal_derivations = {};
     o.nodes = std::vector{NodeName{NodeKind::Object}};
     o.include_static = false;
@@ -1151,15 +1179,19 @@ std::shared_ptr<const EncodingSchema> SchemaBuilder::bind(const DomainSignature&
     if (physical.constant_labels)
         invalid("a custom schema has no constant_labels, which are node labels of the Simple graph: declare a relation "
                 "that holds the constant");
-    schema->m_options = with_physical(program->preset ? normalized(*program->preset) : no_preset_options(), physical);
+    schema->m_options = with_physical(
+        program->preset ? normalized(*program->preset) : no_preset_options(program.get()), physical);
     const FlatOptions& o = schema->m_options;
     if (o.horizon.mode != HorizonMode::None)
         invalid("a custom schema encodes single states: extend a preset without a horizon");
-    if (encoding::reads_previous(o))
+    if (schema->reads_previous())
         for (const SpecProgram::Input& in : program->inputs)
             if (in.name == "previous" || in.name == "previous_derived")
-                invalid("the input '" + in.name + "' is named like the previous state that the goals of the extended "
-                        "preset compare with: rename it");
+                invalid("the input '" + in.name + "' is named like the operand of the previous state, which the "
+                        "definition reads: rename it");
+    if (program->subgoal_levels() > o.max_goal_level)
+        invalid("the definition reads subgoal level " + std::to_string(program->subgoal_levels()) +
+                ", and its preset has max_goal_level=" + std::to_string(o.max_goal_level));
     for (const SpecProgram::Collection& c : program->collections)
     {
         const SpecProgram::CollectionArrays arrays = c.arrays();
@@ -1167,9 +1199,9 @@ std::shared_ptr<const EncodingSchema> SchemaBuilder::bind(const DomainSignature&
         for (const std::string& f : arrays.fields)
             longest = std::max(longest, f.size());
         if (longest > rl::ArrayName::k_capacity)
-            invalid("the arrays of the collection '" + c.name + "' are named '" + c.name +
+            invalid("the arrays of the node set '" + c.name + "' are named '" + c.name +
                     "_<output>', and a batch's array names have at most " +
-                    std::to_string(rl::ArrayName::k_capacity) + " characters: a shorter collection or field name");
+                    std::to_string(rl::ArrayName::k_capacity) + " characters: a shorter set or field name");
     }
     check_domain(domain, o);
 
@@ -1232,13 +1264,16 @@ std::shared_ptr<const EncodingSchema> SchemaBuilder::bind(const DomainSignature&
 
     // the collections' codes, then the custom relations (families expanded over the domain)
     set_role_names(*schema);
-    std::vector<BoundRelation> bound = bind_relations(domain, *program, o, *schema, schema->m_collections);
+    const detail::Resolver resolver(domain, *program);
+    detail::NodeBinder nodes(resolver, o, *schema);
+    std::vector<BoundRelation> bound = bind_relations(domain, *program, o, *schema, schema->m_collections, &nodes);
+    schema->m_nodes = nodes.take();
     std::unordered_map<std::string_view, u32> preset_names;
     for (u32 k = 0; k < pending.size(); ++k)
         preset_names.emplace(pending[k].relation.name, k);
     std::unordered_map<std::string, u32> custom_of;  // relation name -> its `bound` entry
     std::vector<u8> custom(preset_relations, 0);
-    bool targets = false;
+    bool targets = !program->targets.empty();
     for (u32 k = 0; k < bound.size(); ++k)
     {
         BoundRelation& b = bound[k];
@@ -1259,9 +1294,11 @@ std::shared_ptr<const EncodingSchema> SchemaBuilder::bind(const DomainSignature&
         schema->m_custom_index[id] = static_cast<u32>(schema->m_custom.size());
         schema->m_custom.push_back(std::move(bound[custom_of.at(schema->m_relations[id].name)].custom));
     }
-    // every entity of a graph is an object or the auxiliary entity only without collections and per-tuple targets and
+    // every entity of a graph is an object or the auxiliary entity only without node sets and per-tuple targets and
     // under the preset's rule
     schema->m_own_targets = targets;
+    schema->m_goal_complete = schema->m_goal_complete || program->reads_goal() || program->subgoal_levels() != 0;
+    schema->m_subgoals = schema->m_subgoals || program->subgoal_levels() != 0;
     schema->m_implicit_entities = o.entity_arrays == EntityArrays::Auto && program->collections.empty() && !targets &&
                                   only_objects(o) && !o.history;
 
@@ -1289,6 +1326,14 @@ std::shared_ptr<const EncodingSchema> SchemaBuilder::bind(const DomainSignature&
         // the slot universe of a member's literals
         if (const CustomRelation* c = schema->custom_relation(id); c && c->predicate >= 0)
             hasher.integer(static_cast<u64>(c->kind));
+    }
+    // the node cells: a predicate can have nodes and no relation
+    if (!schema->m_nodes.cells.empty())
+    {
+        hasher.text("nodes");
+        hasher.integer(schema->m_nodes.cells.size());
+        for (const std::string& name : schema->m_nodes.names)
+            hasher.text(name);
     }
     schema->m_fingerprint = hasher.value();
     return schema;

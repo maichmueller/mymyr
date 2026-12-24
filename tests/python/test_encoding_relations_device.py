@@ -64,7 +64,7 @@ def exact_capacities(batch, factor=1):
     """The capacities of a batch of the definition, times `factor`."""
     return {"graphs": batch.num_graphs * factor, "entities": int(batch.entity_offsets[-1]) * factor,
             "args": int(batch.relation_arg_offsets[-1]) * factor,
-            "collections": {"step": len(batch.collection("step").entity) * factor}}
+            "collections": {"step": len(batch.nodes("step").entity) * factor}}
 
 
 class Call:
@@ -115,11 +115,11 @@ def test_the_views_of_a_device_batch_are_its_device_arrays(table):
     for name in CUSTOM:
         view = batch.relation(h[name])
         assert view.relation_args is arrays["relation_args"] and view.relation_args.is_cuda, name
-    step = batch.collection(h["step"])
+    step = batch.nodes(h["step"])
     assert step.entity is arrays["step_entity"] and step.fields["dt"].is_cuda and step.offsets.is_cuda
     assert decoded(batch) == oracle(rows)
-    with pytest.raises(ValueError, match="no collection 'trace'"):
-        batch.collection("trace")
+    with pytest.raises(ValueError, match="no node set 'trace'"):
+        batch.nodes("trace")
 
 
 @pytest.mark.parametrize("layout", ["graph", "relation"])
@@ -195,7 +195,7 @@ def test_device_collation_of_slices_equals_one_encode_exact_with_capacities_and_
     exact = exact_capacities(host)
     short = plan.encode(capacities={**exact, "collections": {h["step"]: exact["collections"]["step"] - 1}})
     assert short.sizes["capacity_overflow"] and not short.sizes["invalid_input"]
-    assert not torch.count_nonzero(short.collection("step").offsets).item()
+    assert not torch.count_nonzero(short.nodes("step").offsets).item()
     stream = torch.cuda.Stream(dev)
     stream.wait_stream(torch.cuda.current_stream(dev))
     with torch.cuda.stream(stream):
@@ -341,11 +341,11 @@ def masks_definition(keep_last=2):
     spec = EncodingSpec()
     events = spec.input.sequence("events", keep_last=2 if keep_last is None else keep_last)
     seen = events.signed_atom_masks("seen")
-    moment = spec.entities("moment", each=events, ref=events.source_index)
+    moment = spec.entities("moment", events)
     predicates = spec.each_domain_predicate()
     facts = seen.facts(predicates, +1)
     spec.relation(EventNames.history().literal(predicates, +1), each=facts,
-                  slots=spec.slots(moment[facts.item], spec.predicate_slots(facts)))
+                  slots=moment[facts.item] + facts.objects)
     if keep_last is None:
         record = spec.to_dict()
         record["inputs"][0]["keep_last"] = None
@@ -561,7 +561,7 @@ def other_definition(table):
     """Another definition with a collection `a` and a relation `r1`: (its collection, its relation)."""
     spec = EncodingSpec()
     s1 = spec.input.sequence("s1", keep_last=3)
-    a = spec.entities("a", each=s1, ref=s1.source_index)
+    a = spec.entities("a", s1)
     r1 = spec.relation("r1", each=s1, slots=a[s1.item])
     FlatRelationEncoder(table, spec=spec)
     return a, r1
@@ -589,8 +589,8 @@ def test_collections_whose_names_prefix_each_other_read_their_own_device_arrays(
     exact = device()
     same_batch(host(), exact)
     check_prefixed(exact, expected)
-    caps = {"graphs": 6, "entities": 400, "args": 400, "collections": {"a": 9, spec.collection("a_b"): 8}}
-    with pytest.raises(TypeError, match="a key of capacities\\['collections'\\] is a collection of the definition, "
+    caps = {"graphs": 6, "entities": 400, "args": 400, "collections": {"a": 9, spec.nodes["a_b"]: 8}}
+    with pytest.raises(TypeError, match="a key of capacities\\['collections'\\] is a node set of the definition, "
                                         "not 's2'"):
         device(capacities={**caps, "collections": {"a": 9, s2: 8}})
     bounded = device(capacities=caps)
@@ -633,10 +633,10 @@ def test_a_device_batch_refuses_the_handles_of_another_definition(table):
     collection, relation = other_definition(table)
     for batch in (host, device):
         with pytest.raises(ValueError, match="belongs to another definition"):
-            batch.collection(collection)
+            batch.nodes(collection)
         with pytest.raises(ValueError, match="belongs to another definition"):
             batch.relation(relation)
-        assert batch.collection("a").name == "a" and batch.relation("r1").name == "r1"
+        assert batch.nodes("a").name == "a" and batch.relation("r1").name == "r1"
     with pytest.raises(ValueError, match="belongs to another definition"):
         encoder.encode(to_device(words, dev), task_ids=to_device(ids, dev), inputs=device_in,
                        capacities={"graphs": 6, "entities": 400, "args": 400, "collections": {collection: 9, "a_b": 8}})
@@ -647,7 +647,7 @@ def test_a_collection_may_take_the_name_of_a_size_word(table):
     dev = gpu()
     spec = EncodingSpec()
     s = spec.input.sequence("s", keep_last=3)
-    c = spec.entities("entities", each=s, ref=s.source_index, fields={"x": s.field("x")})
+    c = spec.entities("entities", s, fields={"x": s.field("x")})
     spec.relation("r", each=s, slots=c[s.item])
     encoder = FlatRelationEncoder(table, spec=spec)
     rows = random_rows(table, random.Random(5), 3, 0, 0, picks=False)
@@ -660,4 +660,4 @@ def test_a_collection_may_take_the_name_of_a_size_word(table):
     same_batch(host, device)
     assert device.sizes["collections"] == {"entities": 5}
     assert device.sizes["entities"] == host.sizes["entities"] > 5
-    assert [g["x"].tolist() for g in device.collection(c).decode()[:3]] == [[1, 2], [], [4, 5, 6]]
+    assert [g["x"].tolist() for g in device.nodes(c).decode()[:3]] == [[1, 2], [], [4, 5, 6]]

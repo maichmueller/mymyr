@@ -263,7 +263,7 @@ def test_an_external_sequence_may_be_a_ring(suite, dev):  # noqa: F811
     observation is that of the window oldest first."""
     spec = encoding.EncodingSpec()
     events = spec.input.sequence("events", keep_last=2)
-    spec.entities("moment", each=events, ref=events.source_index, fields={"dt": events.field("dt")})
+    spec.entities("moment", events, fields={"dt": events.field("dt")})
     encoders = [encoding.FlatRelationEncoder(t, spec=spec) for t in suite.tables]
     env = rj.Env(suite, device=dev, sampler=None, obs_inputs={events: rl.ExternalInput()}, observation=encoders,
                  obs_capacities=dict(entities=200, args=40, collections={"moment": 16}))

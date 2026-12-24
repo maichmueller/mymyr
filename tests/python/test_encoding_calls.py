@@ -325,7 +325,7 @@ def without_rows(table, form):
     events = spec.input.sequence("events", keep_last=2)
     events.signed_atom_masks("seen")
     events.tagged_bindings("did")
-    spec.entities("moment", each=events, ref=events.source_index)
+    spec.entities("moment", events)
     encoder = FlatRelationEncoder(table, spec=spec)
     masks, bindings = np.zeros((0, 3, table.words), np.uint64), np.zeros((0, 3, 2), np.int32)
     given = {"count": ids, "seen": {"pos": masks, "neg": masks},
@@ -500,7 +500,7 @@ def address_definition(fields, extra_input):
     spec = EncodingSpec()
     seq = spec.input.sequence("seq", keep_last=2)
     named = {f"f{k:02d}": seq.field(f"f{k:02d}") for k in range(fields)}
-    item = spec.entities("item", each=seq, ref=seq.source_index, fields=named)
+    item = spec.entities("item", seq, fields=named)
     spec.relation("item_of", each=seq, slots=item[seq.item])
     if extra_input:
         previous = spec.input.state_words("previous")
@@ -763,7 +763,7 @@ def test_jax_live_rows_of_a_definition_without_relations(table, platform):
 
     spec = EncodingSpec()
     trace = spec.input.sequence("trace", keep_last=KEEP)
-    spec.entities("step", each=trace, ref=trace.source_index, fields={"dt": trace.field("dt")})
+    spec.entities("step", trace, fields={"dt": trace.field("dt")})
     encoder = FlatRelationEncoder(table, spec=spec)
     rows = random_rows(table, random.Random("live-alone"), 7, 5, 1, picks=False)
     ids = np.array([r["instance"] for r in rows], np.int32)
@@ -782,7 +782,7 @@ def test_jax_live_rows_of_a_definition_without_relations(table, platform):
     expected = want.as_dict("numpy")
     for name in ("task_ids", "num_objects", "entity_offsets", "step_offsets"):
         assert np.array_equal(arrays[name], expected[name]), name
-    got, wanted = batch.collection("step").decode(), want.collection("step").decode()
+    got, wanted = batch.nodes("step").decode(), want.nodes("step").decode()
     assert len(got) == live and any(len(g["entity"]) for g in wanted)
     for g in range(live):
         for field in ("entity", "dt"):
@@ -867,7 +867,7 @@ def test_jax_collections_whose_names_prefix_each_other_and_handles_of_another_de
     device = jax.devices(platform if platform == "cpu" else "gpu")[0]
     other = EncodingSpec()
     s1 = other.input.sequence("s1", keep_last=3)
-    collection = other.entities("a", each=s1, ref=s1.source_index)
+    collection = other.entities("a", s1)
     relation = other.relation("r1", each=s1, slots=collection[s1.item])
     with jax.default_device(device):
         eager = ej.encode(encoder, states.view(np.uint32), ids, inputs=inputs)
@@ -878,7 +878,7 @@ def test_jax_collections_whose_names_prefix_each_other_and_handles_of_another_de
     for batch in (eager, jitted):
         check_prefixed(batch, expected)
         with pytest.raises(ValueError, match="belongs to another definition"):
-            batch.collection(collection)
+            batch.nodes(collection)
         with pytest.raises(ValueError, match="belongs to another definition"):
             batch.relation(relation)
 

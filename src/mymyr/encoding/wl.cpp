@@ -219,7 +219,8 @@ std::shared_ptr<const Rule> Rule::create(const EncodingSchema& schema, const Opt
     rule->m_role_flags[static_cast<u8>(EntityRole::Object)] = 0;
     rule->m_role_flags[static_cast<u8>(EntityRole::State)] = 0;
     for (const CustomCollection& c : schema.custom_collections())
-        rule->m_role_flags[c.entity_role] = 0;
+        for (const u8 role : schema.collection_roles(c.collection))
+            rule->m_role_flags[role] = 0;
     rule->m_role_flags[static_cast<u8>(EntityRole::History)] = history ? 0 : k_role_of_tuples;
     for (const ValueArray& v : values)
     {

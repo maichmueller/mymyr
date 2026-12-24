@@ -2250,7 +2250,7 @@ row mapping `"env"`, the task mapping `"row"`, the dtypes, the device and the ti
   emits the bindings even with `labels=False`. The arrays are in the ring layout: `count` [N], `head` [N] (the
   physical slot of the oldest item) and per column `[N, H, ...]`, logical item `j` at slot `(head + j) % H`; a full
   ring overwrites its oldest item without moving the others, and the encoder numbers items by their logical position
-  in the window (a collection's `source_index`), never by physical slot.
+  in the window (the `entity_ref` of its node), never by physical slot.
 - **`rl.ExternalInput(value)`** (any input): arrays the caller produces, in the form the encoder takes, a row per
   environment. The torch and host environments read `value` at every observation: the producer writes into it in
   place before each step (on a device on the environments' stream, so the encoding depends on it in stream order and
@@ -2317,7 +2317,7 @@ walk = rl.TaskTable.from_pddl(f"{data}/domain.pddl", [f"{data}/p01.pddl", f"{dat
 spec = encoding.EncodingSpec()
 previous = spec.input.state_words("previous")
 trace = spec.input.sequence("trace", keep_last=4)
-step = spec.entities("step", each=trace, ref=trace.source_index, fields={"age": trace.field("age")})
+step = spec.entities("step", trace, fields={"age": trace.field("age")})
 spec.freeze()
 providers = {previous: rl.PreviousObservation(),
              trace: rl.TransitionRecorder(8, fields={"age": "age"}, action=True)}
@@ -2341,9 +2341,9 @@ words = inputs.arrays()["previous"]
 from_ring = encoder.encode(rows, task_ids, inputs=inputs.arrays())
 plain = encoder.encode(rows, task_ids, inputs={
     previous: words, trace: {"count": ring.count, "age": ring.logical(ring.fields["age"])}})
-windows = from_ring.collection(step).decode()
+windows = from_ring.nodes(step).decode()
 assert [g["age"].tolist() for g in windows] == [[3, 2, 1], [3, 2, 1], [], [3, 2, 1]]
-assert all((a["entity"] == b["entity"]).all() for a, b in zip(windows, plain.collection(step).decode()))
+assert all((a["entity"] == b["entity"]).all() for a, b in zip(windows, plain.nodes(step).decode()))
 ```
 
 With a predicate family the previous observation gives the facts of every fluent predicate a step made true, one

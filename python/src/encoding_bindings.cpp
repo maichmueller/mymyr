@@ -153,7 +153,7 @@ struct EncodingCapacity
 struct EncodingRelationView
 {
 };
-struct EncodingCollectionView
+struct EncodingNodeSetView
 {
 };
 }
@@ -332,9 +332,9 @@ struct type_caster<mymyr::python::ann::EncodingRelationView>
     static constexpr auto Name = const_name("mymyr._typing.RelationView");
 };
 template<>
-struct type_caster<mymyr::python::ann::EncodingCollectionView>
+struct type_caster<mymyr::python::ann::EncodingNodeSetView>
 {
-    static constexpr auto Name = const_name("mymyr._typing.BatchCollectionView");
+    static constexpr auto Name = const_name("mymyr._typing.BatchNodeSetView");
 };
 template<>
 struct type_caster<mymyr::python::ann::EncodingRootPolicy>
@@ -1008,6 +1008,10 @@ void define_schema_properties(nb::class_<Py>& cls, SchemaOf schema_of)
             "Whether the entity arrays are implicit under these options: entity_role and entity_ref are then omitted "
             "from batches (entity_arrays='auto' and every entity is an object or the auxiliary entity).")
         .def_prop_ro(
+            "reads_actions", [schema_of](const Py& self) { return schema_of(self).reads_actions(); },
+            "Whether a batch encodes the applicable actions that a call gives (`actions`): the options have action "
+            "relations (`include_actions`), or the definition reads EncodingSpec.actions.")
+        .def_prop_ro(
             "reads_previous", [schema_of](const Py& self) { return schema_of(self).reads_previous(); },
             "Whether a call gives the state before each row (`previous`): goal_derivations, nodes or targets name an "
             "added or a kept part of the goals (never with a horizon).")
@@ -1186,6 +1190,27 @@ void define_schema_properties(nb::class_<Py>& cls, SchemaOf schema_of)
             "The target groups: the group code of a target is its index. The groups of the parts of the goals exist "
             "when `nodes` or `targets` name parts.")
         .def_prop_ro(
+            "_target_entity_roles",
+            [schema_of](const Py& self)
+            {
+                const std::vector<u8> roles = schema_of(self).target_entity_roles();
+                return std::vector<int>(roles.begin(), roles.end());
+            })
+        .def_prop_ro(
+            "_definition_targets",
+            [schema_of](const Py& self)
+            {
+                // the target groups that the definition lists or gives its tuples, with their codes
+                const encoding::EncodingSchema& schema = schema_of(self);
+                std::vector<std::pair<std::string, int>> out;
+                const auto names = schema.target_group_names();
+                for (usize code = 0; schema.custom() && code < names.size(); ++code)
+                    if (std::ranges::contains(schema.spec()->targets, names[code], &encoding::SpecProgram::Target::group) ||
+                        std::ranges::contains(schema.spec()->relations, names[code], &encoding::SpecProgram::Relation::target))
+                        out.emplace_back(std::string(names[code]), static_cast<int>(code));
+                return out;
+            })
+        .def_prop_ro(
             "target_group_roles",
             [schema_of](const Py& self)
             {
@@ -1199,7 +1224,8 @@ void define_schema_properties(nb::class_<Py>& cls, SchemaOf schema_of)
                 return out;
             },
             "The entity role and the slot role of the targets of each target group, as (index into "
-            "entity_role_names, index into slot_role_names), indexed by group code.")
+            "entity_role_names, index into slot_role_names), indexed by group code. Of a group that lists nodes of "
+            "sets with several roles it is the first.")
         .def_prop_ro(
             "relation_members",
             [schema_of](const Py& self)
@@ -1294,19 +1320,28 @@ u32 definition_index(const encoding::EncodingSchema& schema, nb::handle key, boo
     const u32 n = static_cast<u32>(collection ? program.collections.size() : program.inputs.size());
     const auto name_of = [&](u32 k) -> const std::string&
     { return collection ? program.collections[k].name : program.inputs[k].name; };
-    const char* kind = collection ? "collection" : "input";
+    const char* kind = collection ? "node set" : "input";
+    const auto of_preset = [&](const std::string& name)
+    {
+        throw nb::value_error(("mymyr: encoding: '" + name + "' of " + what + " is a node set of the preset: a batch "
+                               "tells its nodes by entity_role")
+                                  .c_str());
+    };
     if (nb::isinstance<encoding::SpecHandle>(key))
     {
         const auto& handle = nb::cast<const encoding::SpecHandle&>(key);
         if (handle.kind() != (collection ? encoding::HandleKind::Collection : encoding::HandleKind::Input))
-            throw nb::type_error(("mymyr: encoding: a key of " + what + (collection ? " is a " : " is an ") + kind + " of the definition, not '" +
-                                  handle.key() + "'")
+            throw nb::type_error(("mymyr: encoding: a key of " + what + (collection ? " is a " : " is an ") + kind +
+                                  " of the definition, not '" + handle.key() + "'")
                                      .c_str());
         if (encoding::definition_fingerprint(handle) != program.fingerprint)
             throw nb::value_error(("mymyr: encoding: the " + std::string(kind) + " '" + handle.key() + "' of " + what +
                                    " belongs to another definition than the schema's")
                                       .c_str());
-        return encoding::program_index(handle);
+        const u32 index = encoding::program_index(handle);
+        if (index >= n)
+            of_preset(handle.key());
+        return index;
     }
     if (nb::isinstance<nb::str>(key))
     {
@@ -1318,6 +1353,8 @@ u32 definition_index(const encoding::EncodingSchema& schema, nb::handle key, boo
                 return k;
             names += (k ? ", '" : "'") + name_of(k) + "'";
         }
+        if (collection && program.preset && (name == "goal" || name == "subgoal" || name == "action"))
+            of_preset(name);
         throw nb::value_error(("mymyr: encoding: the definition has no " + std::string(kind) + " '" + name + "' (" +
                                what + "); its " + kind + "s are " + (n ? names : std::string("none")))
                                   .c_str());
@@ -1936,7 +1973,7 @@ void import_rows(ImportedRows& rows, const encoding::FlatEncoder& encoder, State
             import_expansion(rows, actions_arg, table, states.view.rows, ids);
         if (!rows.actions_overflowed)
             input.actions = &rows.actions.view;
-        else if (!encoder.schema().options().include_actions)
+        else if (!encoder.schema().reads_actions())
             throw nb::value_error("mymyr: encoding: actions are given, but the schema has no action relations");
     }
 }
@@ -4399,13 +4436,13 @@ void bind_encoding(nb::module_& parent)
         "(graph-major, a relation spans one segment per graph, apart from each other); its decode() copies the "
         "tuples to the host for inspection.");
     batch.def(
-        "collection",
-        [](nb::handle self, Arg<ann::EncodingCollectionKey> collection) -> Arg<ann::EncodingCollectionView>
+        "nodes",
+        [](nb::handle self, Arg<ann::EncodingCollectionKey> nodes) -> Arg<ann::EncodingNodeSetView>
         {
             const PyFlatBatch& b = nb::cast<const PyFlatBatch&>(self);
             if (!b.schema->custom() || b.schema->spec()->collections.empty())
-                throw nb::value_error("mymyr: encoding: the batch's schema has no collections");
-            const u32 k = definition_index(*b.schema, collection, true, "collection");
+                throw nb::value_error("mymyr: encoding: the batch's schema declares no node set");
+            const u32 k = definition_index(*b.schema, nodes, true, "nodes");
             const encoding::SpecProgram::Collection& c = b.schema->spec()->collections[k];
             std::vector<std::string> fields;
             for (const encoding::SpecProgram::CollectionField& f : c.fields)
@@ -4414,13 +4451,13 @@ void bind_encoding(nb::module_& parent)
             std::vector<std::string> arrays{std::move(own.offsets), std::move(own.entity)};
             arrays.insert(arrays.end(), std::make_move_iterator(own.fields.begin()),
                           std::make_move_iterator(own.fields.end()));
-            return Arg<ann::EncodingCollectionView>(
+            return Arg<ann::EncodingNodeSetView>(
                 nb::module_::import_("mymyr.encoding._spec")
-                    .attr("CollectionView")(self, k, c.name, nb::tuple(nb::cast(fields)), nb::tuple(nb::cast(arrays))));
+                    .attr("NodeSetView")(self, k, c.name, nb::tuple(nb::cast(fields)), nb::tuple(nb::cast(arrays))));
         },
-        "collection"_a,
-        "The entities of one collection of the schema's definition (a handle or its name): a "
-        "mymyr.encoding.CollectionView with the batch's resident offsets, entity and field arrays; its decode() "
+        "nodes"_a,
+        "The nodes of one declared set of the schema's definition (a NodeSet or its name): a "
+        "mymyr.encoding.NodeSetView with the batch's resident offsets, entity and field arrays; its decode() "
         "copies them to the host per graph.");
     batch.def_static(
         "from_arrays",
@@ -4504,7 +4541,7 @@ void bind_encoding(nb::module_& parent)
                 out["static_instances"] = value(b.static_instances);
                 out["static_args"] = value(b.static_args);
             }
-            if (actions && schema.options().include_actions)
+            if (actions && schema.reads_actions())
                 out["successors"] = value(b.successors);
             nb::list tuples;
             for (u64 v : b.relation_tuples)
@@ -4630,7 +4667,7 @@ void bind_encoding(nb::module_& parent)
              "or None) is empty. Counts outside [0, K] / [0, H], objects of live rows outside the row's instance and "
              "ring heads outside [0, H) raise ValueError naming the row and the input; rows and items past a count are "
              "never read. The batch then has each collection's <name>_offsets, <name>_entity and <name>_<field> "
-             "arrays and the size words `sizes` (FlatBatch.relation and FlatBatch.collection view them); with "
+             "arrays and the size words `sizes` (FlatBatch.relation and FlatBatch.nodes view them); with "
              "capacities, capacities['collections'] gives the entities of each collection by name or handle.")
         .def(
             "reserve_device",

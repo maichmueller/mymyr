@@ -145,7 +145,7 @@ def test_the_target_groups_of_a_definition(group):
     source, rows, history = walked(seed=2, steps=[0, 2, 3, 1])
     spec = EncodingSpec.preset(targets=("goal",))
     events = spec.input.sequence("events", keep_last=3)
-    moment = spec.entities("moment", each=events, ref=events.source_index)
+    moment = spec.entities("moment", events)
     event_relations(spec, moment, events.signed_atom_masks("seen"), events.tagged_bindings("did"),
                     names=EventNames(literal=lambda p, sign: f"seen{sign:+d}" + p.name,
                                      action=lambda a: "did:" + a.qualified_name, group=group), targets=True)
@@ -222,7 +222,7 @@ def test_the_codes_of_the_groups_are_those_of_the_schema():
     names = encoding.EncodingSchema(task, targets=("goal", "action")).target_group_names
     assert {name: names.index(name) for name in goals_module._CODES} == goals_module._CODES
     basic = encoding.EncodingSchema(task).target_group_names
-    assert len(basic) == goals_module._BASIC_CODES and names[: len(basic)] == basic
+    assert names[: len(basic)] == basic
 
 
 # ------------------------------------------------------------------------------------------------ keys, literals, masks

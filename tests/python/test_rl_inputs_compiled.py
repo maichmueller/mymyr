@@ -100,7 +100,7 @@ def gripper_definition():
     spec.relation("arrived", each=moved, slots=moved.objects)
     trace = spec.input.sequence("trace", keep_last=2)
     fields = {name: trace.field(name) for name in ("age", "clock", "stamp")}
-    step = spec.entities("step", each=trace, ref=trace.source_index, fields=fields)
+    step = spec.entities("step", trace, fields=fields)
     pair = trace.pairs(0, 1)
     spec.relation("next_step", each=pair, slots=(step[pair.left], step[pair.right]))
     spec.freeze()
@@ -358,7 +358,7 @@ def test_rollout_inputs_encode_offline_as_they_are(table, dev):
         assert_exact(host, want, t)
         if dev == "cuda":
             assert_exact(encoder.encode(r.states[:, : env.words], r.task_ids, inputs=r.inputs), want, t)
-        items += sum(len(graph["entity"]) for graph in want.collection("step").decode())
+        items += sum(len(graph["entity"]) for graph in want.nodes("step").decode())
     assert items
 
 
@@ -584,7 +584,7 @@ def test_jax_external_inputs_are_resolved_against_the_attached_ones(table, dev):
     other, _ = definition(capacity=3, keep_last=3, external=True)
     kinds = encoding.EncodingSpec()
     rows = kinds.input.sequence("rows", keep_last=2)
-    collection = kinds.entities("candidates", each=rows, ref=rows.source_index)
+    collection = kinds.entities("candidates", rows)
     refused = (({other.input["candidates"]: given}, "belongs to another definition"),
                ({collection: given}, "keys are input handles"),
                ({"previous": given}, "the input 'previous' has no external provider"),

@@ -58,7 +58,7 @@ def definition(spec=None):
     picks = h["picks"] = spec.input.object_rows("picks", arity=1, optional=True)
     h["picked"] = spec.relation("picked", each=picks, slots=picks.objects)
     trace = h["trace"] = spec.input.sequence("trace", keep_last=KEEP)
-    step = h["step"] = spec.entities("step", each=trace, ref=trace.source_index,
+    step = h["step"] = spec.entities("step", trace,
                                      fields={"dt": trace.field("dt"), "act": trace.field("act")})
     h["step_item"] = spec.relation("step_item", each=trace, slots=step[trace.item])
     pair = trace.pairs(0, 1)
@@ -122,7 +122,7 @@ def decoded(batch):
     views = {name: batch.relation(name).decode() for name in CUSTOM}
     for name in CUSTOM:
         assert batch.relation(name).counts().tolist() == [len(t) for t in views[name]]
-    step = batch.collection("step").decode()
+    step = batch.nodes("step").decode()
     out = []
     for g in range(len(offsets) - 1):
         base, end = offsets[g], offsets[g + 1]
@@ -420,7 +420,7 @@ def test_a_definition_of_a_collection_alone_writes_its_entities_and_fields(table
     objects and the collection's entities after them, with their fields, eagerly and within capacities."""
     spec = EncodingSpec()
     trace = spec.input.sequence("trace", keep_last=KEEP)
-    spec.entities("step", each=trace, ref=trace.source_index, fields={"dt": trace.field("dt"), "act": trace.field("act")})
+    spec.entities("step", trace, fields={"dt": trace.field("dt"), "act": trace.field("act")})
     custom = FlatRelationEncoder(table, spec=spec, **physical)
     rows = random_rows(table, random.Random(f"alone-{ring}"), 7, 5, 1, picks=False)
     words = np.zeros((len(rows), table.words), np.uint64)
@@ -438,7 +438,7 @@ def test_a_definition_of_a_collection_alone_writes_its_entities_and_fields(table
         arrays = batch.as_dict("numpy")
         offsets = np.asarray(arrays["entity_offsets"]).astype(np.int64)
         refs = np.asarray(arrays["entity_ref"]).astype(np.int64)
-        step = batch.collection("step").decode()
+        step = batch.nodes("step").decode()
         got = [{"entities": int(offsets[g + 1] - offsets[g]), "refs": refs[step[g]["entity"]].tolist(),
                 "step": (step[g]["entity"] - offsets[g]).tolist(), "dt": step[g]["dt"].tolist(),
                 "act": step[g]["act"].tolist()} for g in range(len(rows))]
@@ -496,8 +496,8 @@ def prefixed(table, seed=11):
     collection holds per graph)."""
     spec = EncodingSpec()
     s1, s2 = spec.input.sequence("s1", keep_last=3), spec.input.sequence("s2", keep_last=3)
-    a = spec.entities("a", each=s1, ref=s1.source_index, fields={"b_x": s1.field("x")})
-    ab = spec.entities("a_b", each=s2, ref=s2.source_index, fields={"y": s2.field("y")})
+    a = spec.entities("a", s1, fields={"b_x": s1.field("x")})
+    ab = spec.entities("a_b", s2, fields={"y": s2.field("y")})
     spec.relation("r1", each=s1, slots=a[s1.item])
     spec.relation("r2", each=s2, slots=ab[s2.item])
     rows = random_rows(table, random.Random(seed), 4, 0, 0, picks=False)
@@ -518,7 +518,7 @@ def check_prefixed(batch, expected):
     offsets = np.asarray(arrays["entity_offsets"].cpu() if hasattr(arrays["entity_offsets"], "cpu")
                          else arrays["entity_offsets"]).astype(np.int64)
     for name, fields in expected.items():
-        view = batch.collection(name)
+        view = batch.nodes(name)
         assert view.name == name and list(view.fields) == list(fields)
         graphs = view.decode()
         assert len(graphs) == len(offsets) - 1
@@ -542,11 +542,11 @@ def test_collections_whose_names_prefix_each_other_read_their_own_arrays(table):
     bounded = encoder.encode(states, task_ids=ids, inputs=inputs, capacities=caps)
     assert bounded.sizes["collections"] == {"a": 6, "a_b": 6} and not bounded.sizes["overflow"]
     for name in ("a", "a_b"):
-        assert [g["entity"].tolist() for g in bounded.collection(name).decode()[:4]] == \
-            [g["entity"].tolist() for g in eager.collection(name).decode()]
+        assert [g["entity"].tolist() for g in bounded.nodes(name).decode()[:4]] == \
+            [g["entity"].tolist() for g in eager.nodes(name).decode()]
     for relation, collection in (("r1", "a"), ("r2", "a_b")):
         tuples = [t.reshape(-1).tolist() for t in eager.relation(relation).decode()]
-        assert tuples == [g["entity"].tolist() for g in eager.collection(collection).decode()], relation
+        assert tuples == [g["entity"].tolist() for g in eager.nodes(collection).decode()], relation
 
     def part(a, b):
         return encoder.encode(states[a:b], task_ids=ids[a:b],
@@ -587,7 +587,7 @@ def test_a_horizon_encodes_alike_after_a_definition_with_a_collection_on_the_sam
     before = horizon.encode(view)
     spec = EncodingSpec()
     s = spec.input.sequence("s", keep_last=3)
-    c = spec.entities("c", each=s, ref=s.source_index, fields={"x": s.field("x")})
+    c = spec.entities("c", s, fields={"x": s.field("x")})
     spec.relation("item", each=s, slots=c[s.item])
     custom = FlatRelationEncoder(task, spec=spec)
     for graphs in (1, 2, 1):
@@ -606,7 +606,7 @@ def test_a_sequence_without_field_arrays_gives_its_collection_no_entities(given,
     task = mymyr.Task.from_pddl(BLOCKS / "domain.pddl", BLOCKS / "smedium.pddl").frozen()
     spec = EncodingSpec()
     s = spec.input.sequence("s", keep_last=4, optional=True)
-    c = spec.entities("c", each=s, ref=s.source_index, fields={"x": s.field("dt")})
+    c = spec.entities("c", s, fields={"x": s.field("dt")})
     spec.relation("item", each=s, slots=c[s.item])
     clear = spec.state.facts("clear", arity=1)
     spec.relation("clear", each=clear, slots=clear.objects)

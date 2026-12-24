@@ -129,7 +129,7 @@ def test_stubs_parse_and_are_typed():
     assert "def facts(self, predicate: str | PredicateFamily, *, arity: int | None = None) -> Facts" in encoding
     assert ("def facts(self, predicate: str | PredicateFamily, *, arity: int | None = None, kind: str | None = None) "
             "-> Facts" in encoding)
-    assert "def facts(self, predicate: str | PredicateFamily, sign: int, *, arity: int | None = None) -> ItemFacts" in encoding
+    assert "def facts(self, predicate: str | PredicateFamily, sign: int, *, arity: int | None = None) -> Facts" in encoding
     assert "def family(self) -> PredicateFamily | None" in encoding
     # the Weisfeiler-Leman hierarchy (encoding_wl_bindings.cpp)
     wl = (d / "_encoding_wl.pyi").read_text()

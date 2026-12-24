@@ -11,6 +11,7 @@
 #include <nanobind/stl/string_view.h>
 #include <nanobind/stl/vector.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <functional>
 #include <string>
@@ -31,8 +32,8 @@ struct SpecInputs
 {
     EncodingSpec spec;
 };
-/// The encoded state: spec.state.
-struct SpecState
+/// The node sets of a definition: spec.nodes.
+struct SpecNodes
 {
     EncodingSpec spec;
 };
@@ -105,11 +106,12 @@ nb::typed<nb::object, encoding::SpecHandle> typed_handle(const encoding::SpecHan
         switch (*handle.op())
         {
         case encoding::SpecOp::Pairs: return as(spec.typed<encoding::Pairs>(handle));
-        case encoding::SpecOp::ItemLiterals: return as(spec.typed<encoding::ItemFacts>(handle));
-        case encoding::SpecOp::ItemActions: return as(spec.typed<encoding::ItemBindings>(handle));
+        case encoding::SpecOp::Actions: return as(spec.typed<encoding::BindingItems>(handle));
+        case encoding::SpecOp::ItemLiterals: return as(spec.typed<encoding::Facts>(handle));
+        case encoding::SpecOp::ItemActions: return as(spec.typed<encoding::BindingItems>(handle));
         default: return as(spec.typed<encoding::Facts>(handle));
         }
-    case encoding::HandleKind::Collection: return as(spec.typed<encoding::Collection>(handle));
+    case encoding::HandleKind::Collection: return as(spec.typed<encoding::NodeSet>(handle));
     case encoding::HandleKind::Relation: return as(spec.typed<encoding::RelationHandle>(handle));
     case encoding::HandleKind::Family:
         return *handle.family_kind() == encoding::FamilyKind::Predicates
@@ -158,6 +160,62 @@ encoding::PredicateRef predicate_ref(const PredicateArg& predicate, std::optiona
     if (!nb::isinstance<nb::str>(predicate) || !arity)
         throw nb::type_error("mymyr: encoding: the facts are of a PredicateFamily, or of a predicate name with its arity");
     return {nb::cast<std::string>(predicate), *arity};
+}
+
+/// A state whose atoms facts are taken from, or that literals are compared with.
+using StateArg = Arg<std::variant<encoding::StateSource, encoding::StateWords>>;
+
+encoding::StateSource state_source(const StateArg& state)
+{
+    if (nb::isinstance<encoding::StateSource>(state))
+        return nb::cast<encoding::StateSource>(state);
+    if (nb::isinstance<encoding::StateWords>(state))
+        return nb::cast<const encoding::StateWords&>(state);
+    throw nb::type_error("mymyr: encoding: a state is spec.state, spec.previous or an input of state words");
+}
+
+/// An action family without an arity, or an action name with its arity.
+using ActionArg = Arg<std::variant<std::string, encoding::ActionFamily>>;
+
+template<class Of>
+encoding::BindingItems actions_of(const Of& of, const ActionArg& action, std::optional<u32> arity)
+{
+    if (nb::isinstance<encoding::ActionFamily>(action))
+    {
+        if (arity)
+            throw nb::type_error("mymyr: encoding: the arity of an action family is its members'");
+        return of(nb::cast<const encoding::ActionFamily&>(action));
+    }
+    if (!nb::isinstance<nb::str>(action) || !arity)
+        throw nb::type_error("mymyr: encoding: the actions are of an ActionFamily, or of an action name with its arity");
+    return of(nb::cast<std::string>(action), *arity);
+}
+
+encoding::Nullary nullary_policy(const std::string& policy)
+{
+    for (const encoding::Nullary n : {encoding::Nullary::Auxiliary, encoding::Nullary::Arity0, encoding::Nullary::Omit})
+        if (encoding::to_string(n) == policy)
+            return n;
+    throw nb::value_error(
+        ("mymyr: encoding: nullary is 'auxiliary', 'arity0' or 'omit', not '" + policy + "'").c_str());
+}
+
+/// Adds the sources of a node set that `source` stands for under `role`: a view, an input of rows, literals, or a list
+/// of them.
+void add_sources(std::vector<encoding::NodeSource>& out, const std::string& role, nb::handle source)
+{
+    if (nb::isinstance<encoding::LiteralSource>(source))
+        out.emplace_back(role, nb::cast<const encoding::LiteralSource&>(source));
+    else if (nb::isinstance<encoding::SignedMasks>(source))
+        out.emplace_back(role, encoding::LiteralSource(nb::cast<const encoding::SignedMasks&>(source)));
+    else if (nb::isinstance<encoding::SpecHandle>(source))
+        out.emplace_back(role, nb::cast<const encoding::SpecHandle&>(source));
+    else if (nb::isinstance<nb::list>(source) || nb::isinstance<nb::tuple>(source))
+        for (nb::handle item : source)
+            add_sources(out, role, item);
+    else
+        throw nb::type_error("mymyr: encoding: a source of a node set is Facts, a LiteralSource, SignedMasks, BindingItems, a "
+                             "SequenceInput or ObjectRows, a list of them, or a dict of an entity role to one of these");
 }
 
 /// The sign of a literal: +1 or -1.
@@ -296,14 +354,14 @@ void bind_encoding_spec(nb::module_& module)
     nb::class_<SpecHandle>(
         module, "SpecHandle",
         "A declaration of an EncodingSpec: an input, a field, a view (facts, a mask difference or intersection, pairs "
-        "of a sequence), a collection or a relation. Handles are immutable and belong to one definition; using one "
+        "of a sequence), a node set or a relation. Handles are immutable and belong to one definition; using one "
         "with another definition raises ValueError. Equal handles are the same declaration: the declarations of one "
         "kind and key of equal definitions (EncodingSpec.__eq__), so a definition restored by pickle or from_dict "
         "gives handles equal to the original's.")
         .def_prop_ro("kind", [](const SpecHandle& h) { return std::string(encoding::to_string(h.kind())); },
                      "'input', 'field', 'view', 'collection', 'relation' or 'family'.")
         .def_prop_ro("key", &SpecHandle::key,
-                     "The symbolic key: the name of an input, collection or relation, `<input>.<field>` of a field, an "
+                     "The symbolic key: the name of an input, node set or relation, `<input>.<field>` of a field, an "
                      "expression such as `(state.facts(on/2) - previous.facts(on/2))` of a view.")
         .def_prop_ro("spec", &SpecHandle::spec, "The definition the handle belongs to.")
         .def(
@@ -317,11 +375,13 @@ void bind_encoding_spec(nb::module_& module)
 
     nb::class_<encoding::Facts, SpecHandle>(
         module, "Facts",
-        "The facts of a predicate, or of each member of a predicate family: in the encoded state (spec.state.facts), in "
-        "state words (StateWords.facts), or the difference `a - b` (the facts of a that b does not have) or "
-        "intersection `a & b` of two such masks over the same predicate (the same family, member by member). A "
-        "relation over the facts of a family is declared once with a NameTemplate and bound as one relation per "
-        "member, the relation the member's own facts would give.")
+        "The atoms of a predicate, or of each member of a predicate family, in a state (spec.state.facts, "
+        "spec.previous.facts, StateWords.facts), or the literals of one sign of the goal, of a subgoal level or of the "
+        "signed masks of a sequence's items (spec.goal.facts, spec.subgoal(l).facts, SignedMasks.facts). `a & b` are "
+        "the facts of both, `a - b` those of a that b does not have, `true_in(state)` and `false_in(state)` the "
+        "literals that hold in a state or do not: conjunctions of at most four masks over the same predicate (the same "
+        "family, member by member). A relation over the facts of a family is declared once with a NameTemplate and "
+        "bound as one relation per member, the relation the member's own facts would give.")
         .def_prop_ro(
             "predicate",
             [](const encoding::Facts& self)
@@ -332,10 +392,64 @@ void bind_encoding_spec(nb::module_& module)
             [](const encoding::Facts& self) { return self.family() ? std::nullopt : std::optional<u32>(self.arity()); },
             "The predicate's arity (None for the facts of a family).")
         .def_prop_ro("family", &encoding::Facts::family, "The PredicateFamily whose members' facts these are, or None.")
+        .def_prop_ro("sign", [](const encoding::Facts& self)
+                     { return self.sign() == 0 ? std::nullopt : std::optional<i32>(self.sign()); },
+                     "+1 or -1 for literals, None for atoms.")
+        .def_prop_ro("item", &encoding::Facts::item,
+                     "The item at which a literal of a sequence's signed masks is observed, for a node set over the "
+                     "sequence (`step[facts.item]`, the same as `step[facts]`).")
         .def_prop_ro("objects", &encoding::Facts::objects,
-                     "The predicate's arguments of each fact, one slot each (of a family: each member's arguments).")
-        .def("__sub__", [](const encoding::Facts& a, const encoding::Facts& b) { return a - b; }, "other"_a)
-        .def("__and__", [](const encoding::Facts& a, const encoding::Facts& b) { return a & b; }, "other"_a);
+                     "The predicate's arguments of each fact, one slot each (of a family: each member's arguments). A "
+                     "nullary literal has the slot that the definition's nullary policy gives, a nullary atom none.")
+        .def(
+            "objects_as", [](const encoding::Facts& self, const std::string& nullary)
+            { return self.objects_as(nullary_policy(nullary)); }, "nullary"_a,
+            "The objects with a nullary policy of these slots alone: 'auxiliary', 'arity0' or 'omit'.")
+        .def("true_in", [](const encoding::Facts& self, const StateArg& state) { return self.true_in(state_source(state)); },
+             "state"_a, "The facts whose literal holds in `state` (an atom counts as its positive literal).")
+        .def("false_in",
+             [](const encoding::Facts& self, const StateArg& state) { return self.false_in(state_source(state)); },
+             "state"_a, "The facts whose literal does not hold in `state`.")
+        .def("__sub__", [](const encoding::Facts& a, const encoding::Facts& b) { return a - b; }, "other"_a,
+             "The facts that `other` does not have; `other` adds one mask at most.")
+        .def("__and__", [](const encoding::Facts& a, const encoding::Facts& b) { return a & b; }, "other"_a,
+             "The facts that both have.");
+
+    nb::class_<encoding::StateSource>(
+        module, "StateSource",
+        "A state whose atoms facts are taken from: the encoded one (EncodingSpec.state) or the one before it "
+        "(EncodingSpec.previous). An input of state words serves in its place.")
+        .def(
+            "facts",
+            [](const encoding::StateSource& self, const PredicateArg& predicate, std::optional<u32> arity,
+               const std::optional<std::string>& kind)
+            { return self.facts(predicate_ref(predicate, arity), predicate_kind(kind)); },
+            "predicate"_a, nb::kw_only(), "arity"_a.none() = nb::none(), "kind"_a.none() = nb::none(),
+            "The facts of the predicate named `predicate` of arity `arity` in the state (static facts: the instance's "
+            "rows), or of each member of a PredicateFamily. `kind` ('fluent', 'derived', 'static'), if given, must be "
+            "the predicate's kind in the domain; a family's members have the kinds its filter selects and take no kind.");
+
+    nb::class_<encoding::LiteralSource>(
+        module, "LiteralSource",
+        "Literals of both signs of every predicate that has goal relations: those of the goal (EncodingSpec.goal) or "
+        "of a subgoal level (EncodingSpec.subgoal), all of them or those that hold or do not hold in some states. A "
+        "node set or a target group takes them as one source.")
+        .def(
+            "facts",
+            [](const encoding::LiteralSource& self, const PredicateArg& predicate, i32 sign, std::optional<u32> arity)
+            { return self.facts(predicate_ref(predicate, arity), literal_sign(sign)); },
+            "predicate"_a, "sign"_a, nb::kw_only(), "arity"_a.none() = nb::none(),
+            "The literals of sign `sign` (+1 or -1) of each member of a PredicateFamily, or of the predicate named "
+            "`predicate` of arity `arity`.")
+        .def("true_in",
+             [](const encoding::LiteralSource& self, const StateArg& state) { return self.true_in(state_source(state)); },
+             "state"_a, "The literals that hold in `state`.")
+        .def("false_in",
+             [](const encoding::LiteralSource& self, const StateArg& state) { return self.false_in(state_source(state)); },
+             "state"_a, "The literals that do not hold in `state`.")
+        .def("split",
+             [](const encoding::LiteralSource& self, const StateArg& state) { return self.split(state_source(state)); },
+             "state"_a, "The literals that hold in `state`, and those that do not.");
 
     nb::class_<encoding::StateWords, SpecHandle>(
         module, "StateWords",
@@ -344,21 +458,22 @@ void bind_encoding_spec(nb::module_& module)
             "facts", [](const encoding::StateWords& self, const PredicateArg& predicate, std::optional<u32> arity)
             { return self.facts(predicate_ref(predicate, arity)); },
             "predicate"_a, nb::kw_only(), "arity"_a.none() = nb::none(),
-            "The facts of the fluent predicate named `predicate` of arity `arity` in these words, or of each member of a "
-            "PredicateFamily of fluent predicates (each_domain_predicate(static=False, derived=False)).");
+            "The facts of the fluent predicate named `predicate` of arity `arity` in these words, or of each member of "
+            "a PredicateFamily of fluent predicates (each_domain_predicate(static=False, derived=False)).");
 
     nb::class_<encoding::ObjectRows, SpecHandle>(
         module, "ObjectRows",
         "An input of bounded object rows: count int32 [G] and objects int32 [G, K, arity] (instance-local object ids); "
         "a relation over it has a tuple for each of the first count[g] rows, in input order.")
         .def_prop_ro("arity", &encoding::ObjectRows::arity)
-        .def_prop_ro("objects", &encoding::ObjectRows::objects, "The objects of each row, one slot per column.");
+        .def_prop_ro("objects", &encoding::ObjectRows::objects, "The objects of each row, one slot per column.")
+        .def_prop_ro("item", &encoding::ObjectRows::item, "The row, for a relation over the rows.");
 
     nb::class_<encoding::Field, SpecHandle>(module, "SequenceField", "An int32 field of a sequence's items: [G, H].");
 
     nb::class_<encoding::PositionRef, SpecHandle>(
         module, "PositionRef",
-        "Which item of a source a collection entity refers to: a sequence's item, or a side of a pair.")
+        "Which row of a source a node of a set over rows refers to: a sequence's item, or a side of a pair.")
         .def_prop_ro("position", [](const encoding::PositionRef& p) { return std::string(encoding::to_string(p.position())); });
 
     nb::class_<encoding::Pairs, SpecHandle>(
@@ -367,10 +482,6 @@ void bind_encoding_spec(nb::module_& module)
         "right), 0) of them for `used` retained items.")
         .def_prop_ro("left", &encoding::Pairs::left)
         .def_prop_ro("right", &encoding::Pairs::right);
-
-    nb::class_<encoding::EntityRefOf, SpecHandle>(
-        module, "EntityRef", "How a collection's entities reference their items (SequenceInput.source_index).")
-        .def_prop_ro("ref", [](const encoding::EntityRefOf&) { return std::string("source_index"); });
 
     nb::class_<encoding::NameTemplate>(
         module, "NameTemplate",
@@ -439,20 +550,31 @@ void bind_encoding_spec(nb::module_& module)
                      "with several arities.")
         .def_prop_ro("arity", &encoding::ActionFamily::arity, "The family's arity, as a name token.");
 
-    nb::class_<encoding::ItemFacts, SpecHandle>(
-        module, "ItemFacts",
-        "The literals of one sign of a predicate (or of each member of a predicate family) in the signed masks of a "
-        "sequence's retained items: a relation over them has a tuple per literal, oldest item first.")
-        .def_prop_ro("item", &encoding::ItemFacts::item,
-                     "The item at which a literal is observed, for a collection over the sequence.")
-        .def_prop_ro("sign", &encoding::ItemFacts::sign, "+1 or -1.");
+    nb::class_<encoding::BindingItems, SpecHandle>(
+        module, "BindingItems",
+        "The actions of one normalized action family (or of each family): the applicable ground actions of a call, "
+        "each once (EncodingSpec.actions.of), or those in the tagged bindings of a sequence's items "
+        "(TaggedBindings.bindings), a tuple per item whose action is of the family.")
+        .def_prop_ro("item", &encoding::BindingItems::item,
+                     "The item of an action of a sequence, for a node set over the sequence.")
+        .def_prop_ro("objects", &encoding::BindingItems::objects,
+                     "The normalized parameters of each action, one slot each. An action without parameters has the "
+                     "slot that the definition's nullary policy gives.")
+        .def(
+            "objects_as", [](const encoding::BindingItems& self, const std::string& nullary)
+            { return self.objects_as(nullary_policy(nullary)); }, "nullary"_a,
+            "The objects with a nullary policy of these slots alone: 'auxiliary', 'arity0' or 'omit'.");
 
-    nb::class_<encoding::ItemBindings, SpecHandle>(
-        module, "ItemBindings",
-        "The actions of one normalized action family (or of each family) in the tagged bindings of a sequence's "
-        "items: a relation over them has a tuple per item whose action is of the family.")
-        .def_prop_ro("item", &encoding::ItemBindings::item,
-                     "The item of the action, for a collection over the sequence.");
+    nb::class_<encoding::ActionRows>(
+        module, "SpecActions",
+        "The ground actions that apply in the encoded state, which a call passes with `actions` (EncodingSpec.actions).")
+        .def(
+            "of",
+            [](const encoding::ActionRows& self, const ActionArg& action, std::optional<u32> arity)
+            { return actions_of([&](const auto&... a) { return self.of(a...); }, action, arity); },
+            "action"_a, nb::kw_only(), "arity"_a.none() = nb::none(),
+            "The actions of each member of an ActionFamily, or of the schemas named `action` with `arity` normalized "
+            "parameters.");
 
     nb::class_<encoding::SignedMasks, SpecHandle>(
         module, "SignedMasks",
@@ -465,7 +587,16 @@ void bind_encoding_spec(nb::module_& module)
             { return self.facts(predicate_ref(predicate, arity), literal_sign(sign)); },
             "predicate"_a, "sign"_a, nb::kw_only(), "arity"_a.none() = nb::none(),
             "The literals of sign `sign` (+1 or -1) of each member of a PredicateFamily, or of the predicate named "
-            "`predicate` of arity `arity`.");
+            "`predicate` of arity `arity`.")
+        .def("true_in", [](const encoding::SignedMasks& self, const StateArg& state)
+             { return encoding::LiteralSource(self).true_in(state_source(state)); },
+             "state"_a, "The literals that hold in `state`, a LiteralSource.")
+        .def("false_in", [](const encoding::SignedMasks& self, const StateArg& state)
+             { return encoding::LiteralSource(self).false_in(state_source(state)); },
+             "state"_a, "The literals that do not hold in `state`, a LiteralSource.")
+        .def("split", [](const encoding::SignedMasks& self, const StateArg& state)
+             { return encoding::LiteralSource(self).split(state_source(state)); },
+             "state"_a, "The literals that hold in `state`, and those that do not.");
 
     nb::class_<encoding::TaggedBindings, SpecHandle>(
         module, "TaggedBindings",
@@ -473,20 +604,8 @@ void bind_encoding_spec(nb::module_& module)
         "for none, and `<field>.binding` int32 [G, H, B], its normalized parameters (objects of the row's task).")
         .def(
             "bindings",
-            [](const encoding::TaggedBindings& self,
-               const Arg<std::variant<std::string, encoding::ActionFamily>>& action, std::optional<u32> arity)
-            {
-                if (nb::isinstance<encoding::ActionFamily>(action))
-                {
-                    if (arity)
-                        throw nb::type_error("mymyr: encoding: the arity of an action family is its members'");
-                    return self.bindings(nb::cast<const encoding::ActionFamily&>(action));
-                }
-                if (!nb::isinstance<nb::str>(action) || !arity)
-                    throw nb::type_error(
-                        "mymyr: encoding: the actions are of an ActionFamily, or of an action name with its arity");
-                return self.bindings(nb::cast<std::string>(action), *arity);
-            },
+            [](const encoding::TaggedBindings& self, const ActionArg& action, std::optional<u32> arity)
+            { return actions_of([&](const auto&... a) { return self.bindings(a...); }, action, arity); },
             "action"_a, nb::kw_only(), "arity"_a.none() = nb::none(),
             "The actions of each member of an ActionFamily, or of the schemas named `action` with `arity` normalized "
             "parameters.");
@@ -511,27 +630,42 @@ void bind_encoding_spec(nb::module_& module)
              "Declares the signed atom masks `name` of the items (or returns them when they are declared).")
         .def("tagged_bindings", &encoding::Sequence::tagged_bindings, "name"_a,
              "Declares the tagged action bindings `name` of the items (or returns them when they are declared).")
-        .def_prop_ro("item", &encoding::Sequence::item, "The retained item, for a relation over the items.")
-        .def_prop_ro("source_index", &encoding::Sequence::source_index,
-                     "The item's index in the input: the entity_ref of a collection's entity.");
+        .def_prop_ro("item", &encoding::Sequence::item, "The retained item, for a relation over the items.");
 
-    nb::class_<encoding::Collection, SpecHandle>(
-        module, "Collection",
-        "Entities, one per retained item of a sequence, with exported fields. `collection[position]` is the slot of "
-        "the entity that `position` (SequenceInput.item, Pairs.left, Pairs.right) refers to.")
-        .def("__getitem__", &encoding::Collection::operator[], "position"_a);
+    nb::class_<encoding::NodeRef, encoding::Slots>(
+        module, "NodeRef",
+        "The nodes that items have in a set, `set[items]`: one slot of a relation over those items, and the nodes that "
+        "EncodingSpec.targets lists.");
+
+    nb::class_<encoding::NodeSet, SpecHandle>(
+        module, "NodeSet",
+        "A set of nodes, one entity per item of its sources: a declared one (EncodingSpec.entities) or one of the "
+        "preset (EncodingSpec.nodes). `set[items]` is the node of an item of a relation's source: facts or actions "
+        "that lie in the set (`fact[here]`, `goal[want]`, `move[actions]`), or rows (`step[trace.item]`, "
+        "`step[pairs.left]`, and `step[facts]` for facts and actions of the rows that the set is over). With a "
+        "LiteralSource it is the nodes of those literals, for a target group.")
+        .def(
+            "__getitem__",
+            [](const encoding::NodeSet& self,
+               const Arg<std::variant<SpecHandle, encoding::LiteralSource>>& items) -> encoding::NodeRef
+            {
+                if (nb::isinstance<encoding::LiteralSource>(items))
+                    return self[nb::cast<const encoding::LiteralSource&>(items)];
+                if (nb::isinstance<encoding::SignedMasks>(items))
+                    return self[encoding::LiteralSource(nb::cast<const encoding::SignedMasks&>(items))];
+                if (nb::isinstance<encoding::PositionRef>(items))
+                    return self[nb::cast<const encoding::PositionRef&>(items)];
+                if (!nb::isinstance<SpecHandle>(items))
+                    throw nb::type_error("mymyr: encoding: the nodes of a set are those of Facts, a LiteralSource, "
+                                         "BindingItems, or an item of its rows");
+                return self[nb::cast<const SpecHandle&>(items)];
+            },
+            "items"_a);
 
     nb::class_<encoding::RelationHandle, SpecHandle>(
         module, "RelationHandle",
         "A relation of a definition. A schema of the definition maps it to its relation id (schema.relation_id); a "
-        "relation over a family is one relation per member, found by the member's name.")
-        .def("prepend_tuple_target", &encoding::RelationHandle::prepend_tuple_target, "group"_a,
-             "ref"_a = "graph_major_tuple",
-             "Gives every tuple an entity of its own in front: a target of the group `group`, whose entity_ref is the "
-             "tuple's graph-major ordinal in its graph. The group 'history' is the built-in group of the history "
-             "targets; any other identifier, apart from the built-in group names, is a group of the definition, whose "
-             "targets follow the collections' entities with the role `<group>_target`. Once per relation, before "
-             "freezing.");
+        "relation over a family is one relation per member, found by the member's name.");
 
     nb::class_<encoding::EventNames>(
         module, "EventNames",
@@ -612,33 +746,44 @@ void bind_encoding_spec(nb::module_& module)
             },
             "name"_a, "The input named `name`. Raises ValueError for an unknown name.");
 
-    nb::class_<SpecState>(module, "SpecState", "The encoded state of a definition (EncodingSpec.state).")
-        .def(
-            "facts",
-            [](SpecState& self, const PredicateArg& predicate, std::optional<u32> arity,
-               const std::optional<std::string>& kind)
-            { return self.spec.facts(predicate_ref(predicate, arity), predicate_kind(kind)); },
-            "predicate"_a, nb::kw_only(), "arity"_a.none() = nb::none(), "kind"_a.none() = nb::none(),
-            "The facts of the predicate named `predicate` of arity `arity` in the row's state (static facts: the "
-            "instance's rows), or of each member of a PredicateFamily. `kind` ('fluent', 'derived', 'static'), if "
-            "given, must be the predicate's kind in the domain; a family's members have the kinds its filter selects "
-            "and take no kind.");
+    nb::class_<SpecNodes>(module, "SpecNodes",
+                          "The node sets of a definition by name (EncodingSpec.nodes): the sets of its preset ('goal', "
+                          "'subgoal' and 'action', as far as the preset's options name such nodes) and the declared ones.")
+        .def("__getitem__", [](const SpecNodes& self, std::string_view name) { return self.spec.nodes(name); }, "name"_a,
+             "The node set `name`. Raises ValueError for a name the definition does not have.")
+        .def("__contains__",
+             [](const SpecNodes& self, std::string_view name)
+             {
+                 const std::vector<std::string> names = self.spec.node_names();
+                 return std::ranges::find(names, name) != names.end();
+             },
+             "name"_a)
+        .def("__len__", [](const SpecNodes& self) { return self.spec.node_names().size(); })
+        .def("__iter__", [](const SpecNodes& self) { return nb::iter(nb::tuple(nb::cast(self.spec.node_names()))); })
+        .def("keys", [](const SpecNodes& self) { return self.spec.node_names(); }, "The names, the preset's sets first.");
 
     nb::class_<EncodingSpec>(
         module, "EncodingSpec",
         "A relation definition of the flat encoder: what an encoding's relations are made of, declared once and bound "
         "to a table when an encoder is built (FlatRelationEncoder(table, spec=spec)). Its sources are the facts of the "
-        "encoded state (spec.state), inputs passed beside the states (spec.input: state words, bounded object rows, "
-        "sequences of steps) and views over them (mask differences and intersections, the pairs of a sequence). "
-        "spec.relation(name, each=, slots=) declares a relation with a tuple per item of `each`; spec.entities "
-        "declares a collection of entities, one per retained item of a sequence.\n\n"
+        "encoded state and of the one before it (spec.state, spec.previous), the literals of the goal and of the "
+        "subgoal levels (spec.goal, spec.subgoal), the applicable actions (spec.actions), inputs passed beside the "
+        "states (spec.input: state words, bounded object rows, sequences of steps) and views over them (conjunctions "
+        "of masks, the pairs of a sequence). spec.entities(name, each) declares a node set, one entity per item of its "
+        "sources; spec.relation(name, each, slots) a relation with a tuple per item of `each`, whose slots are objects "
+        "of the item and its nodes in any sets, in any order; spec.targets lists the nodes of a set, or some of them, "
+        "as targets.\n\n"
         "EncodingSpec() starts from an empty catalog; EncodingSpec.preset(**options) is the catalog of the "
         "keyword options (an unchanged preset gives that schema, with its ids and fingerprint), and declarations "
         "extend it. Every declaration is checked when it is made; the checks against a domain run when the definition "
         "is bound. Binding freezes it: the definition is then immutable, and its fingerprint covers every logical "
         "choice and no physical one. A definition pickles as its canonical form; to_dict and from_dict give a plain "
         "dict that json writes and reads back unchanged.")
-        .def(nb::init<>())
+        .def(
+            "__init__", [](EncodingSpec* self, const std::string& nullary)
+            { new (self) EncodingSpec(nullary_policy(nullary)); }, nb::kw_only(), "nullary"_a = "auxiliary",
+            "An empty definition. `nullary` is what the objects of a literal or action without arguments are: the "
+            "auxiliary entity ('auxiliary'), nothing ('arity0'), or no relation ('omit').")
         .def_static(
             "preset",
             [](nb::kwargs options)
@@ -657,23 +802,61 @@ void bind_encoding_spec(nb::module_& module)
             "for a malformed record, another format and a definition the builder refuses.")
         .def_prop_ro("input", [](const EncodingSpec& self) { return SpecInputs{self}; },
                      "The input declarations: state_words, object_rows, sequence, and inputs by name (`input[name]`).")
-        .def_prop_ro("state", [](const EncodingSpec& self) { return SpecState{self}; },
-                     "The encoded state: facts(predicate, arity=...), facts(family).")
+        .def_prop_ro("state", &EncodingSpec::state, "The encoded state: facts(predicate, arity=...), facts(family).")
+        .def_prop_ro("previous", &EncodingSpec::previous,
+                     "The state before the encoded one: every call of the encoder then passes `previous`, at the first "
+                     "state of an episode the states themselves.")
+        .def_prop_ro("goal", &EncodingSpec::goal, "The literals of the goal.")
+        .def("subgoal", &EncodingSpec::subgoal, "level"_a,
+             "The literals of subgoal level `level` (1 to 3), at most the preset's max_goal_level.")
+        .def_prop_ro("actions", &EncodingSpec::actions, "The applicable actions: actions.of(family).")
+        .def_prop_ro("nodes", [](const EncodingSpec& self) { return SpecNodes{self}; },
+                     "The node sets by name: those of the preset (`nodes[\"goal\"]`) and the declared ones.")
         .def(
             "entities",
-            [](EncodingSpec& self, std::string_view name, const encoding::Sequence& each,
-               const encoding::EntityRefOf& ref, const std::optional<nb::dict>& fields)
+            [](EncodingSpec& self, std::string_view name,
+               const Arg<std::variant<SpecHandle, encoding::LiteralSource, nb::list, nb::dict>>& each,
+               const std::optional<nb::dict>& fields)
             {
+                std::vector<encoding::NodeSource> sources;
+                if (nb::isinstance<nb::dict>(each))
+                    for (auto [role, source] : nb::cast<nb::dict>(each))
+                    {
+                        if (!nb::isinstance<nb::str>(role))
+                            throw nb::type_error("mymyr: encoding: the roles of a node set are str");
+                        add_sources(sources, nb::cast<std::string>(role), source);
+                    }
+                else
+                    add_sources(sources, "", each);
                 std::vector<std::pair<std::string, encoding::Field>> exported;
                 if (fields)
                     for (auto [key, value] : *fields)
                         exported.emplace_back(nb::cast<std::string>(key), nb::cast<encoding::Field>(value));
-                return self.entities(name, each, ref, exported);
+                return self.entities(name, sources, exported);
             },
-            "name"_a, nb::kw_only(), "each"_a, "ref"_a, "fields"_a.none() = nb::none(),
-            "Declares the collection `name`: one entity per retained item of the sequence `each`, oldest first, with "
-            "entity_ref `ref` (each.source_index) and the exported fields `fields` ({exported name: field of each}). "
-            "A batch gets `<name>_offsets`, `<name>_entity` and `<name>_<field>`.")
+            "name"_a, "each"_a, nb::kw_only(), "fields"_a.none() = nb::none(),
+            "Declares the node set `name` with one entity per item of `each`: Facts, a LiteralSource, SignedMasks, "
+            "BindingItems, a SequenceInput or ObjectRows, a list of them, or a dict of an entity role to one of these "
+            "(without it the role is the set's name). An item has one node: the sources of all sets are disjoint. The "
+            "nodes are ordered by the names of what they are about, then by row and objects. `entity_ref` is the row, "
+            "or the literal key (goal_mask_atoms) of a literal or atom, or the canonical successor index of an action. "
+            "A set over one sequence exports the fields `fields` ({exported name: field}). A batch gets "
+            "`<name>_offsets`, `<name>_entity` and `<name>_<field>`.")
+        .def(
+            "targets",
+            [](EncodingSpec& self, std::string_view group,
+               const Arg<std::variant<encoding::NodeSet, encoding::NodeRef>>& nodes)
+            {
+                if (nb::isinstance<encoding::NodeSet>(nodes))
+                    self.targets(group, nb::cast<const encoding::NodeSet&>(nodes));
+                else if (nb::isinstance<encoding::NodeRef>(nodes))
+                    self.targets(group, nb::cast<const encoding::NodeRef&>(nodes));
+                else
+                    throw nb::type_error("mymyr: encoding: the targets of a group are a NodeSet or the nodes set[items]");
+            },
+            "group"_a, "nodes"_a,
+            "Lists every node of a set, or those of some items (`goal[todo]`), as targets of the group `group`. A node "
+            "is listed once. The targets of a graph are in the order of its entities, after those of a preset.")
         .def(
             "relation",
             [](EncodingSpec& self,
@@ -681,12 +864,12 @@ void bind_encoding_spec(nb::module_& module)
                const SpecHandle& each,
                const nb::typed<nb::object, std::variant<encoding::Slots, std::vector<encoding::Slots>>>& slots)
             { return self.relation(name_template(name), each, slots_of(slots)); },
-            "name"_a, nb::kw_only(), "each"_a, "slots"_a,
-            "Declares the relation `name` with one tuple per item of `each` (Facts, ObjectRows, SequenceInput, Pairs, "
-            "ItemFacts or ItemBindings) and the slots `slots` (Slots or a sequence of Slots: the objects of each's "
-            "items, the entities its positions refer to, and the slot groups predicate_slots and binding_slots). Over "
-            "a family's view `name` is a NameTemplate with a token of the family: one relation per member, named by "
-            "the template.")
+            "name"_a, "each"_a, "slots"_a,
+            "Declares the relation `name` with one tuple per item of `each` (Facts, BindingItems, ObjectRows, "
+            "SequenceInput or Pairs) and the slots `slots` (Slots or a sequence of Slots: the objects of each's items "
+            "and the nodes that the items have in any number of node sets, in any order: "
+            "`fact[both] + goal[both] + both.objects`). Over a family's view `name` is a NameTemplate with a token of "
+            "the family: one relation per member, named by the template.")
         .def(
             "relation", [](const EncodingSpec& self, std::string_view name) { return self.relation(name); }, "name"_a,
             "The relation `name` of the definition. Raises ValueError for an unknown name.")
@@ -705,18 +888,6 @@ void bind_encoding_spec(nb::module_& module)
             "with `types` the predicates of the top types object and number.")
         .def("each_normalized_action_family", &EncodingSpec::each_normalized_action_family,
              "Every normalized action family of the domain: the action schemas of one name and arity.")
-        .def("predicate_slots", &EncodingSpec::predicate_slots, "rows"_a,
-             "The slots of the literals of `rows`: one object per argument.")
-        .def("binding_slots", &EncodingSpec::binding_slots, "rows"_a,
-             "The slots of the actions of `rows`: one object per normalized parameter.")
-        .def_static(
-            "slots",
-            [](const nb::typed<nb::object, std::variant<encoding::Slots, std::vector<encoding::Slots>>>& fixed,
-               const encoding::Slots& group) { return EncodingSpec::slots(slots_of(fixed), group); },
-            "fixed"_a, "group"_a, "`fixed` followed by the slot group `group`.")
-        .def(
-            "collection", [](const EncodingSpec& self, std::string_view name) { return self.collection(name); },
-            "name"_a, "The collection `name` of the definition. Raises ValueError for an unknown name.")
         .def(
             "handle",
             [](const EncodingSpec& self, const std::string& kind, std::string_view key)
@@ -772,7 +943,7 @@ void bind_encoding_spec(nb::module_& module)
         "canonical"_a);
     module.def(
         "event_relations",
-        [](EncodingSpec& spec, const encoding::Collection& step, const encoding::SignedMasks& observed,
+        [](EncodingSpec& spec, const encoding::NodeSet& step, const encoding::SignedMasks& observed,
            const std::optional<encoding::TaggedBindings>& taken, const encoding::EventNames& names, bool targets,
            const std::optional<nb::dict>& predicates)
         {
@@ -800,8 +971,8 @@ void bind_encoding_spec(nb::module_& module)
         "predicates"_a.none() = nb::none(),
         "Declares the relations of an event log in `spec`: for every predicate that passes `predicates` (a dict with "
         "the keywords of EncodingSpec.each_domain_predicate) and each sign the literals `observed` holds at a retained "
-        "item, `(step, predicate slots...)`; with `taken` for every normalized action family the action of an item, "
-        "`(step, binding slots...)`. `step` is the collection over the items' sequence. With `targets` each tuple "
+        "item, `(step, objects of the literal...)`; with `taken` for every normalized action family the action of an "
+        "item, `(step, objects of the action...)`. `step` is the node set over the items. With `targets` each tuple "
         "starts with a target of `names.group`. Returns the EventRelations.");
 }
 }

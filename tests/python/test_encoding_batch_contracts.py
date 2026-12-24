@@ -55,7 +55,7 @@ def test_an_independent_event_log_with_the_history_target_names_reconstructs_and
     spec = EncodingSpec()
     events = spec.input.sequence("events", keep_last=3)
     seen, did = events.signed_atom_masks("seen"), events.tagged_bindings("did")
-    moment = spec.entities("moment", each=events, ref=events.source_index, fields={"at": events.field("at")})
+    moment = spec.entities("moment", events, fields={"at": events.field("at")})
     event_relations(spec, moment, seen, did, names=EventNames.history(), targets=True)
     encoder = FlatRelationEncoder(source, spec=spec)
     assert not encoder.schema.options["history"]
@@ -179,7 +179,7 @@ def test_reconstruction_of_an_overflowed_batch_checks_its_two_accounts_of_the_si
 def test_the_pairs_of_a_sequence_may_relate_a_position_to_itself(table, offsets, pairs):
     spec = EncodingSpec()
     trace = spec.input.sequence("trace", keep_last=3)
-    step = spec.entities("step", each=trace, ref=trace.source_index)
+    step = spec.entities("step", trace)
     pair = trace.pairs(*offsets)
     spec.relation("pair", each=pair, slots=(step[pair.left], step[pair.right]))
     again = EncodingSpec.from_dict(spec.to_dict())

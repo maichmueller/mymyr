@@ -31,6 +31,11 @@ enum class CustomOp : u32
                        // (mask `operand2`, k_item_mask_*) in slots [a, b), ascending
     ItemActions = 10,  // the retained items of sequence input `operand` whose action schema is one of the entries
                        // [a, b) of CustomView::schemas, oldest first
+    Expression = 11,   // the atoms or literals of expression `operand` (MaskExpression), in the order of their objects,
+                       // those over the signed masks of a sequence item by item; [a, b): the slots (static rows) of the
+                       // predicate in the instance
+    Actions = 12,      // the distinct ground actions among the graph's expansion rows of the schemas [a, b) of
+                       // CustomView::schemas, by their bindings
 };
 
 /// The mask of an item that an ItemLiterals cell reads: bit 0 the negative literals, bit 1 the derived slots.
@@ -59,7 +64,7 @@ static_assert(sizeof(CustomCell) == 32);
 /// One slot of a custom relation's tuples (a row of the slot table).
 struct CustomSlot
 {
-    u32 kind;        // 0: an object of the item (column `column`), 1: an entity of collection `collection`
+    u32 kind;        // k_slot_*
     u32 column;
     u32 collection;  // SpecProgram::collections index
     u32 position;    // the item the entity refers to: 0 the item, 1 the left and 2 the right side of a pair
@@ -75,6 +80,10 @@ inline constexpr u32 k_slot_entity = 1;
 inline constexpr u32 k_slot_predicate = 2;
 inline constexpr u32 k_slot_auxiliary = 3;
 inline constexpr u32 k_slot_target = 4;
+/// The slots of a cell with node cells (k_cell_general): the node that the item itself has in node cell `column`
+/// (NodeCell), and the node of the row that `position` refers to in node cell `column`, a cell over rows.
+inline constexpr u32 k_slot_node = 5;
+inline constexpr u32 k_slot_row_node = 6;
 
 /// What the executor reads of a custom cell's slots, resolved when the context is built (one per CustomCell, at the
 /// same index): the target group of its per-tuple targets and the layout of its tuples. An item cell (ItemLiterals,
@@ -95,14 +104,20 @@ inline constexpr u32 k_cell_plain = 2;      // the tuples have the plain layout 
 inline constexpr u32 k_cell_target = 4;     // the plain layout: the per-tuple target first
 inline constexpr u32 k_cell_predicate = 8;  // the plain layout: the predicate after the item
 inline constexpr u32 k_cell_trailing_auxiliary = 16;  // the plain layout: the auxiliary entity last
+inline constexpr u32 k_cell_general = 32;  // an expression, actions, or a slot that is a node of a node cell: the cell
+                                           // is counted and written by the rules of detail/node_sets.hpp
 
-/// The CustomCellInfo of a cell with the `arity` slots `slots`.
-MYMYR_HD CustomCellInfo custom_cell_info(const CustomSlot* slots, u32 arity)
+/// The CustomCellInfo of a cell of operator `op` (CustomOp) with the `arity` slots `slots`.
+MYMYR_HD CustomCellInfo custom_cell_info(const CustomSlot* slots, u32 arity, u32 op)
 {
     CustomCellInfo info{k_no_target_group, 0u, 0u, 0u};
+    if (op == static_cast<u32>(CustomOp::Expression) || op == static_cast<u32>(CustomOp::Actions))
+        info.flags |= k_cell_general;
     for (u32 k = 0; k < arity; ++k)
         if (slots[k].kind == k_slot_auxiliary)
             info.flags |= k_cell_auxiliary;
+        else if (slots[k].kind == k_slot_node || slots[k].kind == k_slot_row_node)
+            info.flags |= k_cell_general;
     u32 s = 0;
     u32 layout = 0;
     if (s < arity && slots[s].kind == k_slot_target)
@@ -133,6 +148,116 @@ MYMYR_HD CustomCellInfo custom_cell_info(const CustomSlot* slots, u32 arity)
         info.flags |= k_cell_plain | layout;
     return info;
 }
+
+// ------------------------------------------------------------------------------------------------ node sets
+
+/// The source of a mask in a term of a MaskExpression, bits 0 to 2 of the term's code (encoding::TermSource).
+enum class MaskSource : u32
+{
+    State,
+    Previous,
+    Words,
+    Goal,
+    Items,
+};
+/// Bit 3 of a term's code: the items are in the mask (else they are not). The bits from k_term_index_shift on hold the
+/// input (Words) or the goal level (Goal).
+inline constexpr u32 k_term_holds = 8;
+inline constexpr u32 k_term_index_shift = 4;
+inline constexpr u32 k_max_terms_of_expression = 4;
+
+/// A conjunction of masks over the atoms or literals of one predicate. A table of the definition, the same for every
+/// instance: the slots of the predicate are those of the instance's literal section.
+struct MaskExpression
+{
+    u32 predicate;  // domain predicate
+    u32 flags;      // k_mask_*
+    u32 input;      // the sequence whose items the facts are of, k_no_node_input for facts of a graph
+    u32 num_terms;
+    u32 terms[k_max_terms_of_expression];  // sorted by source and index
+};
+static_assert(sizeof(MaskExpression) == 32);
+
+inline constexpr u32 k_mask_derived = 1;   // the predicate is derived
+inline constexpr u32 k_mask_static = 2;    // the predicate is static: its atoms are rows, not slots
+inline constexpr u32 k_mask_negative = 4;  // the literals are negative
+
+/// What the nodes of a node cell are of.
+enum class NodeCellKind : u32
+{
+    Facts,        // the atoms or literals of its parts, which are disjoint expressions with one home
+    Actions,      // the distinct ground actions of the schemas [a, b) of NodeTables::schemas
+    Rows,         // the rows of an object-rows input, or the retained items of a sequence
+    ItemActions,  // the retained items of a sequence with an action of the schemas [a, b)
+};
+
+/// Where the nodes of a node cell are: in the block of its own set, or in one that other cells write, where the node
+/// cell only tells which node an item has and which nodes are targets.
+enum class NodeBlock : u32
+{
+    Own,
+    Goal,
+    Subgoal,
+    Action,
+    Collection,  // the nodes of a collection over a sequence
+};
+
+/// The nodes of one set for one predicate, sign and level, action family or input: consecutive entities of a graph. The
+/// cells of a set follow each other in the order of its nodes, and the cells of the preset's sets come before those of
+/// the declared ones.
+struct NodeCell
+{
+    u32 kind;        // NodeCellKind
+    u32 block;       // NodeBlock
+    u32 collection;  // the set, k_no_node_input for a preset's
+    u32 input;       // the input whose rows the nodes are of, k_no_node_input for nodes of a graph
+    u32 a, b;        // the schemas
+    u32 arity;       // the parameters of the schemas
+    u32 first_part, parts;      // the entries of NodeTables::parts: the expression and the entity role of its nodes. A
+                                // cell of another kind than Facts has one part, without an expression.
+    u32 first_target, targets;  // the entries of NodeTables::targets: the expression (k_no_node_input: every node of
+                                // the cell) and the target group
+    u32 reserved;
+};
+static_assert(sizeof(NodeCell) == 48);
+
+struct NodePart
+{
+    u32 expression;
+    u32 code;
+};
+static_assert(sizeof(NodePart) == 8);
+
+inline constexpr u32 k_no_node_input = ~u32{0};
+/// The most parts, and the most targets, of one node cell.
+inline constexpr u32 k_max_node_parts = 8;
+
+/// The tables of a definition's expressions and node cells in one array of words: a header of k_node_header entries,
+/// then each table at its offset.
+enum NodeHeader : u32
+{
+    k_node_num_expressions,
+    k_node_num_cells,
+    k_node_cells_at,
+    k_node_parts_at,
+    k_node_targets_at,
+    k_node_schemas_at,
+    k_node_header = 8,  // the expressions follow
+};
+
+/// The typed tables of a CustomView::nodes array.
+struct NodeTables
+{
+    const MaskExpression* expressions;
+    const NodeCell* cells;
+    const NodePart* parts;
+    const NodePart* targets;
+    const u32* schemas;
+    u32 num_expressions;
+    u32 num_cells;
+};
+
+// ------------------------------------------------------------------------------------------------ views
 
 /// A traversal entry with this bit set is a custom cell (the rest: its index among the instance's custom cells);
 /// without it, the index of a native cell in the list the traversal belongs to.
@@ -179,11 +304,11 @@ enum CustomCollectionColumn : u32
     k_collection_columns,
 };
 
-/// One collection of a definition: the sequence it is over, the entity role of its entities, and the input field of
+/// One node set of a definition: the sequence it is over, the entity role of its entities, and the input field of
 /// each exported field (`fields`: num_fields entries, in the collection's field order).
 struct CollectionView
 {
-    u32 input;
+    u32 input;  // k_no_node_input for a set over other sources than one sequence: its nodes are those of its node cells
     u32 role;
     u32 num_fields;
     const u32* fields;
@@ -205,5 +330,19 @@ struct CustomView
     u32 num_collections = 0;
     const u32* schemas = nullptr;          // the action schemas of the ItemActions cells, ascending per cell
     const CustomCellInfo* info = nullptr;  // per entry of `cells`, its CustomCellInfo
+    const u32* nodes = nullptr;  // the expressions and node cells (node_tables), null for a definition without them
+    u32 num_node_cells = 0;
 };
+
+MYMYR_HD NodeTables node_tables(const CustomView& view)
+{
+    const u32* n = view.nodes;
+    return {reinterpret_cast<const MaskExpression*>(n + k_node_header),
+            reinterpret_cast<const NodeCell*>(n + n[k_node_cells_at]),
+            reinterpret_cast<const NodePart*>(n + n[k_node_parts_at]),
+            reinterpret_cast<const NodePart*>(n + n[k_node_targets_at]),
+            n + n[k_node_schemas_at],
+            n[k_node_num_expressions],
+            n[k_node_num_cells]};
+}
 }

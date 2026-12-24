@@ -4,6 +4,7 @@
 #include "mymyr/encoding/capacity.hpp"
 #include "mymyr/encoding/context.hpp"
 #include "mymyr/encoding/stream.hpp"
+#include "mymyr/encoding/validate.hpp"
 
 #include <gtest/gtest.h>
 
@@ -216,7 +217,7 @@ TEST(EncodingRelations, EveryLayoutHoldsTheSameGraphsWithFewOrManyRelations)
         const Facts new_on = on - previous.facts({"on", 2});
         const ObjectRows candidates = spec.object_rows("candidates", 2);
         const Sequence trace = spec.sequence("trace", 4);
-        const Collection step = spec.entities("step", trace, trace.source_index(), {{"dt", trace.field("dt")}});
+        const NodeSet step = spec.entities("step", {trace}, {{"dt", trace.field("dt")}});
         const Pairs pair = trace.pairs(0, 1);
         const ObjectRows absent = spec.object_rows("zz_absent", 1, true);
         for (u32 k = 0; k < copies; ++k)
@@ -268,7 +269,7 @@ TEST(EncodingRelations, CustomCellsInterleaveWithTheNativeOnesAndShiftTheTargetO
         const Facts new_on = on - previous.facts({"on", 2});
         spec.relation("on_new", new_on, new_on.objects());
         const Sequence trace = spec.sequence("trace", 3);
-        const Collection step = spec.entities("step", trace, trace.source_index(), {});
+        const NodeSet step = spec.entities("step", {trace});
         spec.relation("zzz_steps", trace, step[trace.item()]);
         const auto custom = FlatEncoder::create(table, spec, physical);
         FlatOptions native_options = options;
@@ -664,8 +665,8 @@ TEST(EncodingRelations, SizesPastThirtyTwoBitsAreCountedExactlyWithoutTheirArray
     const u32 big = 0x7fffffffu;
     const Sequence left = spec.sequence("left", big);
     const Sequence right = spec.sequence("right", big);
-    const Collection l = spec.entities("l", left, left.source_index(), {});
-    spec.entities("r", right, right.source_index(), {});
+    const NodeSet l = spec.entities("l", {left});
+    spec.entities("r", {right});
     const Pairs pair = left.pairs(0, 1);
     spec.relation("quad", pair, l[pair.left()] + l[pair.right()] + l[pair.left()] + l[pair.right()]);
     PhysicalOptions physical;
@@ -722,9 +723,9 @@ TEST(EncodingRelations, AGraphThatCouldCountPastThirtyTwoBitsInOneCounterIsRefus
     // the literals of `on` observed at each retained item: one tuple per slot and item, in one relation
     EncodingSpec spec;
     const Sequence seen = spec.sequence("seen", 0x7fffffffu);
-    const ItemFacts on = seen.signed_atom_masks("observed").facts({"on", 2}, +1);
-    const Collection step = spec.entities("step", seen, seen.source_index());
-    spec.relation("seen_on", on, step[on.item()] + spec.predicate_slots(on));
+    const Facts on = seen.signed_atom_masks("observed").facts({"on", 2}, +1);
+    const NodeSet step = spec.entities("step", {seen});
+    spec.relation("seen_on", on, step[on.item()] + on.objects());
     const auto encoder = FlatEncoder::create(table, spec);
     const EncodingContext& context = encoder->context();
     ASSERT_EQ(context.counter_bounds().item_cell.size(), 1u);
@@ -953,7 +954,7 @@ TEST(EncodingRelations, OneScratchServesTheCallsOfEverySchemaKindInAnyOrder)
     const auto lean = FlatEncoder::create(table, def.spec);
     EncodingSpec general_spec = EncodingSpec::preset(test::encoder_options());
     const Sequence trace = general_spec.sequence("trace", 4);
-    const Collection step = general_spec.entities("step", trace, trace.source_index(), {{"dt", trace.field("dt")}});
+    const NodeSet step = general_spec.entities("step", {trace}, {{"dt", trace.field("dt")}});
     general_spec.relation("zz_step", trace, step[trace.item()]);
     const auto general = FlatEncoder::create(table, general_spec);
     ASSERT_NE(lean->context().lean_program(), nullptr);
@@ -1104,7 +1105,7 @@ EncodingSpec reversed_worked_definition()
     const ObjectRows candidates = spec.object_rows("candidates", 2);
     spec.relation("proposed_support", candidates, candidates.objects());
     const Sequence trace = spec.sequence("trace", 4);
-    const Collection step = spec.entities("step", trace, trace.source_index(), {{"dt", trace.field("dt")}});
+    const NodeSet step = spec.entities("step", {trace}, {{"dt", trace.field("dt")}});
     const Pairs pair = trace.pairs(1, 0);
     spec.relation("next_step", pair, step[pair.left()] + step[pair.right()]);
     const Pairs back = trace.pairs(0, 2);
@@ -1151,7 +1152,7 @@ TEST(EncodingRelations, AFillTakesOnlyTheCountOfItsOwnEncoder)
 void add_optional_sequence(EncodingSpec& spec)
 {
     const Sequence opt = spec.sequence("zz_opt", 3, true);
-    const Collection c = spec.entities("zz_c", opt, opt.source_index(), {{"v", opt.field("v")}});
+    const NodeSet c = spec.entities("zz_c", {opt}, {{"v", opt.field("v")}});
     spec.relation("zz_item", opt, c[opt.item()]);
 }
 
@@ -1265,7 +1266,7 @@ EncodingSpec shapes_definition(bool events)
             spec.relation("rows2_twice", rows, rows.objects() + rows.objects());
     }
     const Sequence trace = spec.sequence("c_trace", 4);
-    const Collection step = spec.entities("step", trace, trace.source_index(), {{"dt", trace.field("dt")}});
+    const NodeSet step = spec.entities("step", {trace}, {{"dt", trace.field("dt")}});
     spec.relation("step", trace, step[trace.item()]);
     const Pairs pair = trace.pairs(0, 1);
     spec.relation("next", pair, step[pair.left()] + step[pair.right()]);
@@ -1274,7 +1275,7 @@ EncodingSpec shapes_definition(bool events)
         {
             const std::string tag = targets ? "d" : "e";
             const Sequence log = spec.sequence(tag + "_log", targets ? 4 : 3);
-            const Collection moment = spec.entities(tag + "_moment", log, log.source_index());
+            const NodeSet moment = spec.entities(tag + "_moment", {log});
             EventNames names;
             names.literal = [targets](const PredicateFamily& p, i32 sign)
             { return (targets ? (sign > 0 ? "d+" : "d-") : (sign > 0 ? "e+" : "e-")) + p.name(); };
@@ -1285,14 +1286,11 @@ EncodingSpec shapes_definition(bool events)
             event_relations(spec, moment, seen, did, names, targets);
             if (!targets)
                 continue;
-            const ItemFacts on_seen = seen.facts({"on", 2}, 1), empty_seen = seen.facts({"handempty", 0}, -1);
-            spec.relation("d0on", on_seen, EncodingSpec::slots(moment[on_seen.item()], spec.predicate_slots(on_seen)))
-                .prepend_tuple_target("event");
-            spec.relation("d0handempty", empty_seen,
-                          EncodingSpec::slots(moment[empty_seen.item()], spec.predicate_slots(empty_seen)));
-            const ItemBindings stack = did.bindings("stack", 2);
-            spec.relation("d0stack", stack, EncodingSpec::slots(moment[stack.item()], spec.binding_slots(stack)))
-                .prepend_tuple_target("event");
+            const Facts on_seen = seen.facts({"on", 2}, 1), empty_seen = seen.facts({"handempty", 0}, -1);
+            spec.relation("d0on", on_seen, moment[on_seen.item()] + on_seen.objects());
+            spec.relation("d0handempty", empty_seen, moment[empty_seen.item()] + empty_seen.objects());
+            const BindingItems stack = did.bindings("stack", 2);
+            spec.relation("d0stack", stack, moment[stack.item()] + stack.objects());
             spec.relation("d1clear", clear, clear.objects());
         }
     return spec;
@@ -1703,5 +1701,109 @@ TEST(EncodingRelations, APredicateFamilyRecordBindsToEveryDomainWithoutItsDeclar
         for (u32 id = 0; id < bound->num_relations(); ++id)
             EXPECT_EQ(bound->relation(id).name, each->relation(id).name);
     }
+}
+
+/// Two balls at two places: one goal literal holds in the initial state and two do not; go applies twice, press once.
+TaskPtr two_balls()
+{
+    const auto domain = frontend::Domain::from_string(
+        "(define (domain balls) (:requirements :strips :negative-preconditions)"
+        " (:predicates (at ?b ?p) (free ?p ?b) (lit))"
+        " (:action go :parameters (?b ?from ?to) :precondition (and (at ?b ?from) (free ?to ?b))"
+        "  :effect (and (at ?b ?to) (free ?from ?b) (not (at ?b ?from)) (not (free ?to ?b))))"
+        " (:action press :parameters () :precondition (not (lit)) :effect (lit)))");
+    return Task::create(*domain->instantiate_string(
+        "(define (problem two) (:domain balls) (:objects a b p q)"
+        " (:init (at a p) (at b q) (free q a) (free p b)) (:goal (and (at a p) (at b p) (lit))))"));
+}
+
+TEST(EncodingNodeSets, OneRelationTakesNodesOfSeveralSetsAndObjects)
+{
+    const auto table = rl::TaskTable::single(two_balls());
+    const Task& task = *table->task(0);
+    const i64 a = object_id(task, "a"), b = object_id(task, "b"), p = object_id(task, "p"), q = object_id(task, "q");
+    test::Rows rows;
+    rows.words = table->words();
+    rows.data.assign(rows.words, 0);
+    rows.task_ids = {0};
+    for (const auto& [name, objects] : std::vector<std::pair<const char*, std::vector<i64>>>{
+             {"at", {a, p}}, {"at", {b, q}}, {"free", {q, a}}, {"free", {p, b}}})
+        test::set_bit(rows.data, test::atom_slot(task, AtomKind::Fluent, name, objects));
+    std::vector<u64> succ(8 * rows.words);
+    std::vector<i32> parent(8), schema(8), binding(8 * table->label_width()), offsets(2);
+    rl::Expansion x;
+    x.capacity = 8;
+    x.words = rows.words;
+    x.label_width = table->label_width();
+    x.succ = succ.data();
+    x.parent = parent.data();
+    x.schema = schema.data();
+    x.binding = binding.data();
+    x.offsets = offsets.data();
+    rl::expand(*table, rows.view(), rows.task_ids.data(), x, rl::ExpandOptions{});
+    ASSERT_EQ(x.total, 3u);
+    EncodeInput in;
+    in.states = rows.view();
+    in.task_ids = rows.task_ids.data();
+    in.actions = &x;
+
+    EncodingSpec spec(Nullary::Arity0);
+    const Facts held = spec.state().facts({"at", 2}), want = spec.goal().facts({"at", 2}, 1);
+    const BindingItems go = spec.actions().of("go", 3), press = spec.actions().of("press", 0);
+    const auto [done, todo] = spec.goal().split(spec.state());
+    const NodeSet fact = spec.entities("fact", {held});
+    const NodeSet goal = spec.entities("goal", {{"done", done}, {"todo", todo}});
+    const NodeSet move = spec.entities("move", {go, press});
+    const Facts both = want & held, open = want - held;
+    spec.relation("meets", both, both.objects() + fact[both] + goal[both] + both.objects());
+    spec.relation("open", open, goal[open] + open.objects());
+    // the actions of a relation without objects are apart although their tuples have only the node
+    spec.relation("go", go, move[go]);
+    // the auxiliary entity exists where one relation asks for it
+    spec.relation("press", press, move[press] + press.objects_as(Nullary::Auxiliary));
+    spec.targets("open", goal[todo]);
+
+    // the objects a, b, p, q, the auxiliary entity, two facts, the literals by name, the actions by name
+    const std::map<std::string, std::vector<std::vector<i64>>> expected{
+        {"meets", {{a, p, 5, 7, a, p}}}, {"open", {{8, b, p}}}, {"go", {{10}, {11}}}, {"press", {{12, 4}}}};
+    ThreadPool pool(2);
+    for (const Layout layout : {Layout::Graph, Layout::Relation})
+        for (const IndexType index : {IndexType::I32, IndexType::I64})
+        {
+            const auto encoder = FlatEncoder::create(table, spec, PhysicalOptions{.layout = layout, .index = index});
+            const auto batch = encoder->encode(in);
+            EXPECT_NO_THROW(validate(*batch, encoder->schema()));
+            const std::vector<Graph> graphs = decode(*batch, encoder->schema());
+            ASSERT_EQ(graphs.size(), 1u);
+            EXPECT_EQ(graphs[0].roles.size(), 13u);
+            EXPECT_EQ(graphs[0].tuples, expected);
+            EXPECT_EQ(graphs[0].targets, (std::vector<i64>{graphs[0].refs[8], graphs[0].refs[9]}));
+            EXPECT_EQ(graphs[0].collections.at("goal"), (std::vector<i64>{7, 8, 9}));
+            // an atom of the state and the goal literal over it have one key
+            EXPECT_EQ(graphs[0].refs[5], graphs[0].refs[7]);
+            FlatStream stream(encoder);
+            stream.append(in);
+            expect_same_batches(*stream.flush(pool), *batch);
+        }
+    // the definition restored from its canonical form encodes alike
+    const EncodingSpec restored = EncodingSpec::from_canonical(spec.program()->canonical);
+    EXPECT_EQ(restored.fingerprint(), spec.fingerprint());
+    expect_same_batches(*FlatEncoder::create(table, restored, PhysicalOptions{})->encode(in),
+                        *FlatEncoder::create(table, spec, PhysicalOptions{})->encode(in));
+}
+
+TEST(EncodingNodeSets, ADeclarationWithoutOneNodePerItemIsRefusedWithItsConflict)
+{
+    EncodingSpec spec;
+    const Facts held = spec.state().facts({"at", 2}), want = spec.goal().facts({"at", 2}, 1);
+    const NodeSet goal = spec.entities("goal", {want.true_in(spec.state())});
+    // a goal literal that does not hold has no node, and a fact that is no goal has none
+    expect_refused([&] { spec.relation("a", want, goal[want]); }, "goal");
+    expect_refused([&] { spec.relation("b", held, goal[held]); }, "goal");
+    EXPECT_NO_THROW(spec.relation("c", want & held, goal[want & held]));
+    // a literal that holds has a node in `goal` already
+    expect_refused([&] { spec.entities("again", {{"x", held}, {"y", held}}); }, "two of the sources");
+    // an atom cannot be true and false in one state
+    expect_refused([&] { (void)(want.true_in(spec.state()) & want.false_in(spec.state())); }, "at");
 }
 }  // namespace

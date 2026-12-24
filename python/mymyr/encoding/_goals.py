@@ -57,8 +57,6 @@ _CODES = {
     **{f"goal_{part}": 5 + k for k, part in enumerate(_PARTS)},
     **{f"subgoal_{part}": 11 + k for k, part in enumerate(_PARTS)},
 }  # fmt: skip
-_BASIC_CODES = 5
-_BUILTIN_CODES = 20  # with the kinds of atoms
 
 
 def _error(message: str) -> ValueError:
@@ -82,17 +80,8 @@ def _codes(name: str) -> frozenset[int]:
 
 
 def _own_groups(batch: Any) -> dict[str, frozenset[int]]:
-    """The groups of the targets that the relations of the batch's definition have, by name (none for a preset)."""
-    schema = batch.schema
-    if not schema.custom:
-        return {}
-    groups = schema.target_group_names
-    first = _BASIC_CODES if len(groups) <= _BASIC_CODES or groups[_BASIC_CODES] != "goal_satisfied" else _BUILTIN_CODES
-    out = {groups[code]: frozenset((code,)) for code in range(first, len(groups))}
-    slot = schema.target_group_roles[_CODES["history"]][1]
-    if any(slot in roles for roles in schema.relation_slot_roles):
-        out["history"] = frozenset((_CODES["history"],))
-    return out
+    """The target groups of the batch's definition, by name (none for a preset)."""
+    return {name: frozenset((code,)) for name, code in batch.schema._definition_targets}
 
 
 @_where_it_is
@@ -130,6 +119,9 @@ def target_mask(batch: FlatBatch | DeviceFlatBatch | JaxFlatBatch | SuiteBatch |
                 raise _error(f"target_mask: {name!r} is a part of the {kind}s, and the {kind}s of this batch are one "
                              f"undivided group: name {kind!r}, or encode with targets that divide them")
             own = _own_groups(batch)
+            if name not in own:  # the goals that the definition lists in the groups of their parts
+                parts = [codes for group, codes in own.items() if _CODES.get(group, -1) in _codes(name)]
+                own = {name: frozenset().union(*parts), **own} if parts else own
             if name not in own:
                 raise _error(f"target_mask: the batch has no targets {name!r}: its targets are "
                              f"{', '.join(map(repr, {**listed, **own}))}")

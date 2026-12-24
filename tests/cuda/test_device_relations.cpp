@@ -661,7 +661,7 @@ EncodingSpec interleaved_definition(bool actions = false)
     const Facts new_on = on - previous.facts({"on", 2});
     spec.relation("on_new", new_on, new_on.objects());
     const Sequence trace = spec.sequence("trace", 3);
-    const Collection step = spec.entities("step", trace, trace.source_index(), {{"dt", trace.field("dt")}});
+    const NodeSet step = spec.entities("step", {trace}, {{"dt", trace.field("dt")}});
     spec.relation("zzz_steps", trace, step[trace.item()]);
     const Pairs pair = trace.pairs(0, 1);
     spec.relation("zzz_next", pair, step[pair.left()] + step[pair.right()]);
@@ -1022,8 +1022,8 @@ EncodingSpec two_collections()
     EncodingSpec spec;
     const Sequence alpha = spec.sequence("alpha", 3);
     const Sequence beta = spec.sequence("beta", 2);
-    const Collection a = spec.entities("a", alpha, alpha.source_index(), {{"value", alpha.field("value")}});
-    const Collection b = spec.entities("b", beta, beta.source_index(), {});
+    const NodeSet a = spec.entities("a", {alpha}, {{"value", alpha.field("value")}});
+    const NodeSet b = spec.entities("b", {beta});
     spec.relation("alpha_items", alpha, a[alpha.item()]);
     const Pairs pair = beta.pairs(0, 1);
     spec.relation("beta_next", pair, b[pair.left()] + b[pair.right()]);
@@ -1249,8 +1249,8 @@ TEST(DeviceRelations, SizesPastThirtyTwoBitsAreCountedExactlyWithoutTheirArrays)
     const u32 big = 0x7fffffffu;
     const Sequence left = spec.sequence("left", big);
     const Sequence right = spec.sequence("right", big);
-    const Collection l = spec.entities("l", left, left.source_index(), {});
-    spec.entities("r", right, right.source_index(), {});
+    const NodeSet l = spec.entities("l", {left});
+    spec.entities("r", {right});
     const Pairs pair = left.pairs(0, 1);
     spec.relation("quad", pair, l[pair.left()] + l[pair.right()] + l[pair.left()] + l[pair.right()]);
     for (const IndexType index : {IndexType::I32, IndexType::I64})
@@ -1357,9 +1357,9 @@ TEST(DeviceRelations, ACallWhoseItemsCouldCountPastThirtyTwoBitsInOneRelationIsR
     const auto table = eight_blocks();
     EncodingSpec spec;
     const Sequence seen = spec.sequence("seen", 0x7fffffffu);
-    const ItemFacts on = seen.signed_atom_masks("observed").facts({"on", 2}, +1);
-    const Collection step = spec.entities("step", seen, seen.source_index());
-    spec.relation("seen_on", on, step[on.item()] + spec.predicate_slots(on));
+    const Facts on = seen.signed_atom_masks("observed").facts({"on", 2}, +1);
+    const NodeSet step = spec.entities("step", {seen});
+    spec.relation("seen_on", on, step[on.item()] + on.objects());
     const auto encoder = FlatEncoder::create(table, spec);
     cuda::DeviceEncoder device(ctx, encoder);
     const EncodingSchema& schema = encoder->schema();
@@ -1459,7 +1459,7 @@ EncodingSpec addresses_definition(u32 addresses)
         const std::string name = "f" + std::string(f < 10 ? "0" : "") + std::to_string(f);
         fields.emplace_back(name, s.field(name));
     }
-    const Collection c = spec.entities("c", s, s.source_index(), fields);
+    const NodeSet c = spec.entities("c", {s}, fields);
     spec.relation("items", s, c[s.item()]);
     if (addresses % 2)
     {
@@ -2132,11 +2132,11 @@ TEST(DeviceRelations, InputsNamedLikeCoreOperandsAreBoundByTheirRolesAndAnAbsent
     const Facts new_on = spec.facts({"on", 2}) - previous.facts({"on", 2});
     (void)spec.relation("added_on", new_on, new_on.objects());
     const Sequence trace = spec.sequence("live", 4);
-    const Collection step = spec.entities("step", trace, trace.source_index(), {{"dt", trace.field("dt")}});
+    const NodeSet step = spec.entities("step", {trace}, {{"dt", trace.field("dt")}});
     const Pairs pair = trace.pairs(0, 1);
     (void)spec.relation("next_step", pair, step[pair.left()] + step[pair.right()]);
     const Sequence extra = spec.sequence("subgoal_log", 2, true);
-    const Collection late = spec.entities("late", extra, extra.source_index(),
+    const NodeSet late = spec.entities("late", {extra},
                                           {{"at", extra.field("at")}, {"derived_pos", extra.field("derived_pos")}});
     (void)spec.relation("late_item", extra, late[extra.item()]);
     for (const auto& [layout, index] : physical_modes())

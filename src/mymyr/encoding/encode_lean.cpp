@@ -962,7 +962,7 @@ void fill_events(const LeanSweep& s, const EventCursors& cursors)
             const LeanEventInstance& e = ev.instances[instance];
             const InputView& in = s.call->inputs[ev.input];
             const EventGraph x{base, s.collection_base[j * s.num_collections + ev.collection],
-                               ev.auxiliary && v.nullary_auxiliary ? base + v.num_objects : k_no_entity};
+                               ev.auxiliary ? base + v.num_objects : k_no_entity};
             u64* next = cursors.next + ev.first;
             if (ev.targets)
                 write_events<I, true>(ev, e, in, v, g, x, args, next, cursors.target + ev.first);
@@ -1638,7 +1638,7 @@ std::shared_ptr<const LeanProgram> build_lean_program(const EncodingContext& con
     const EncodingSchema& schema = context.schema();
     // the targets of the definition's own relations are the only ones
     if (schema.has_goal_complete() || !schema.options().targets.empty() || schema.has_horizon() ||
-        schema.has_history())
+        schema.has_history() || schema.reads_actions() || !schema.nodes().empty())
         return nullptr;
     for (const SpecProgram::Collection& collection : context.program()->collections)
         if (collection.history)

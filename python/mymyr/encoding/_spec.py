@@ -3,7 +3,7 @@
 An EncodingSpec declares what an encoding's relations are made of; FlatRelationEncoder(table, spec=spec) binds it to a
 table. The definition classes are native (mymyr._core._encoding); this module adds the plain records of
 ``encoder.explain()``, the ring layout of a sequence input (SequenceRing) and the views of a batch's relations and
-collections (``batch.relation(handle)``, ``batch.collection(handle)``).
+node sets (``batch.relation(handle)``, ``batch.nodes(handle)``).
 """
 
 from __future__ import annotations
@@ -15,15 +15,15 @@ import numpy as np
 
 from mymyr._core._encoding import (
     ActionFamily,
-    Collection,
+    BindingItems,
     EncodingSpec,
-    EntityRef,
     EventNames,
     EventRelations,
     Facts,
-    ItemBindings,
-    ItemFacts,
+    LiteralSource,
     NameTemplate,
+    NodeRef,
+    NodeSet,
     ObjectRows,
     Pairs,
     PositionRef,
@@ -33,7 +33,10 @@ from mymyr._core._encoding import (
     SequenceInput,
     SignedMasks,
     Slots,
+    SpecActions,
     SpecHandle,
+    SpecNodes,
+    StateSource,
     StateWords,
     TaggedBindings,
     event_relations,
@@ -42,19 +45,19 @@ from mymyr._waits import to_numpy
 
 __all__ = [
     "ActionFamily",
-    "Collection",
-    "CollectionView",
+    "BindingItems",
     "EncodingSpec",
-    "EntityRef",
     "EventNames",
     "EventRelations",
     "Explanation",
     "Facts",
     "InputRequirement",
-    "ItemBindings",
-    "ItemFacts",
+    "LiteralSource",
     "NameTemplate",
     "NodePlan",
+    "NodeRef",
+    "NodeSet",
+    "NodeSetView",
     "ObjectRows",
     "Pairs",
     "PositionRef",
@@ -67,7 +70,10 @@ __all__ = [
     "SequenceRing",
     "SignedMasks",
     "Slots",
+    "SpecActions",
     "SpecHandle",
+    "SpecNodes",
+    "StateSource",
     "StateWords",
     "TaggedBindings",
     "event_relations",
@@ -83,7 +89,8 @@ class RelationPlan:
     (``object k`` of the item, ``step[left]``, or a built-in slot role); ``op`` is the native operator that extracts
     the tuples and ``kernel`` how the executor writes them for a relation of the definition (``objects1`` ...
     ``objects4``: the item's objects in column order, ``item``, ``left_right``: the two sides of a pair,
-    ``projection``: the general loop over the slots, ``empty``; empty for a built-in relation); ``bound`` the bound on
+    ``projection``: the general loop over the slots, ``nodes``: a conjunction, the actions of the call, or slots that are
+    nodes of literals, atoms or actions, ``empty``; empty for a built-in relation); ``bound`` the bound on
     the tuples of one graph as a formula, and ``max_tuples`` its value over the table when the table alone decides it
     (None when it depends on a call's inputs).
     """
@@ -104,7 +111,8 @@ class NodePlan:
     """The nodes of one kind that a graph can have, and the relations that carry them.
 
     ``name`` is the name ``nodes`` gives them (``object``, ``goal_unsatisfied``), or for nodes that no option names
-    ``auxiliary``, ``predicate``, ``history_step``, ``state``, a collection or a target group of the definition;
+    ``auxiliary``, ``predicate``, ``history_step``, ``state``, a node set of the definition (``goal:todo`` for the nodes
+    of role ``todo`` of the set ``goal``) or a target group of its event relations;
     ``source`` what they stand for; ``role`` their entry of ``schema.entity_role_names``; ``targets`` the groups of
     ``schema.target_group_names`` that list them; ``relations`` the relations whose tuples hold one, in id order;
     ``bound`` the bound on the nodes of one graph as a formula, and ``max_nodes`` its value over the table when the
@@ -185,9 +193,9 @@ class SequenceRing:
     oldest live item (0 <= head < H when H > 0), and each field an int32 array of physical shape [N, H]: the item at
     logical position j of row g (0 the oldest live item) is at slot ``(head[g] + j) % H``. Nothing is shifted when an
     item is appended: a recorder writes the new item at ``(head + count) % H`` and advances ``head`` once the window is
-    full. The retained items are the newest ``min(count, keep_last)`` of the logical window, and a collection's
-    entity_ref (``source_index``) is the logical position, never the physical slot. The plain form (oldest first) is
-    the ring with ``head`` 0. The arrays are checked as in the plain form: a count outside [0, H] or a head outside
+    full. The retained items are the newest ``min(count, keep_last)`` of the logical window, and the
+    entity_ref of a node set over the sequence is the logical position, never the physical slot. The plain form
+    (oldest first) is the ring with ``head`` 0. The arrays are checked as in the plain form: a count outside [0, H] or a head outside
     [0, H) raises ValueError naming the row and the input. Importing ``mymyr.rl.jax`` or ``mymyr.encoding.jax``
     registers it as a JAX pytree.
     """
@@ -213,7 +221,7 @@ class SequenceRing:
 
 def _host(array: Any) -> np.ndarray:
     """``array`` on the host: a device array is copied (which waits for the device)."""
-    return to_numpy("a relation's or a collection's counts() or decode()", "the arrays", array)
+    return to_numpy("a relation's or a node set's counts() or decode()", "the arrays", array)
 
 
 class RelationView:
@@ -267,18 +275,18 @@ class RelationView:
         return f"RelationView(id={self.id}, name={self.name!r}, arity={self.arity}, layout={self.layout!r})"
 
 
-class CollectionView:
-    """The entities of one collection of a definition in a FlatBatch (``batch.collection(handle_or_name)``), without a
-    copy: ``offsets`` [G + 1] (graph g's entries are [offsets[g], offsets[g + 1])), ``entity`` [C] (their batch-global
-    entity ids, in the order of their items, oldest first) and ``fields`` (a dict of each exported field's int32 [C]
-    values), the batch's resident arrays in its framework. ``decode()`` copies them to the host per graph.
+class NodeSetView:
+    """The nodes of one declared set of a definition in a FlatBatch (``batch.nodes(handle_or_name)``), without a copy:
+    ``offsets`` [G + 1] (graph g's entries are [offsets[g], offsets[g + 1])), ``entity`` [C] (their batch-global
+    entity ids, in order: of a set over a sequence its items, oldest first) and ``fields`` (a dict of each exported
+    field's int32 [C] values), the batch's resident arrays in its framework. ``decode()`` copies them to the host per graph.
 
-    ``arrays`` names the collection's arrays in the batch: its offsets, its entity ids, then one per field (in the
+    ``arrays`` names the set's arrays in the batch: its offsets, its entity ids, then one per field (in the
     order of ``fields``), as the schema's signature lists them."""
 
     def __init__(self, batch: Any, index: int, name: str, fields: tuple[str, ...], arrays: tuple[str, ...]) -> None:
         if len(arrays) != 2 + len(fields):
-            raise ValueError(f"mymyr: encoding: the collection '{name}' has {2 + len(fields)} arrays, not "
+            raise ValueError(f"mymyr: encoding: the node set '{name}' has {2 + len(fields)} arrays, not "
                              f"{len(arrays)}")
         self.batch = batch
         self.index = index
@@ -300,4 +308,4 @@ class CollectionView:
         return out
 
     def __repr__(self) -> str:
-        return f"CollectionView(name={self.name!r}, fields={tuple(self.fields)})"
+        return f"NodeSetView(name={self.name!r}, fields={tuple(self.fields)})"

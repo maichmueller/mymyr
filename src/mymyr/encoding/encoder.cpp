@@ -3,6 +3,7 @@
 #include "encode_range.hpp"
 
 #include "mymyr/core/bitset.hpp"
+#include "mymyr/encoding/detail/node_bounds.hpp"
 #include "mymyr/task/workspace.hpp"
 
 #include <algorithm>
@@ -473,7 +474,7 @@ FlatSizes FlatEncoder::count(const EncodeInput& in, ThreadPool& pool, EncodeScra
     check_layer_inputs(in);
     if (const rl::Expansion* x = in.actions)
     {
-        if (!m_schema->options().include_actions)
+        if (!m_schema->reads_actions())
             invalid("actions are given, but the schema has no action relations");
         if (!x->offsets || !x->schema || !x->binding)
             invalid("the action expansion needs its offsets, schema and binding arrays");
@@ -498,7 +499,7 @@ FlatSizes FlatEncoder::count(const EncodeInput& in, ThreadPool& pool, EncodeScra
         std::vector<u64> items;
         if (m_schema->custom())
             for (const detail::InputView& v : s.inputs)
-                items.push_back(std::min<u64>(v.extent, v.keep_last));
+                items.push_back(detail::used_items(v));
         context.check_counters(steps, literals, in.actions ? in.actions->capacity : 0, items);
     }
     const bool evaluate = !in.derived && context.max_derived_words() > 0;

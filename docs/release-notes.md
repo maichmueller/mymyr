@@ -81,6 +81,22 @@ goals with the previous state](rl.md#observations-that-compare-the-goals-with-th
 device rings keep them with their rows (`append(previous=)`). `rl.encode_inputs(encoder, inputs)` makes the keywords of
 an encode call from the inputs of an observation.
 
+### Relation definitions
+
+A definition declares [node sets](encoding.md#node-sets) over facts, goal and subgoal literals, actions and the rows of
+its inputs, and a relation takes any number of nodes of any of them. Definitions stored by an earlier release load with
+the same fingerprint, relations and batches.
+
+| Before | Now |
+|---|---|
+| `spec.relation(name, each=, slots=spec.slots(a, b))` | `spec.relation(name, each, a + b)`, or a tuple of slots |
+| `step = spec.entities(...)`, `step[...]` of the item of a sequence | the same; `step` is a `NodeSet`, and `step[facts]` names the node of a literal's item, too |
+| `spec.collection(name)`, `batch.collection(name)` | `spec.nodes[name]`, `batch.nodes(name)`, with the sets of a preset |
+| `sequence.source_index` as a field | the `entity_ref` of the nodes |
+| `spec.predicate_slots(...)`, `spec.binding_slots(...)` | `facts.objects`, `actions.objects`; `objects_as("arity0")` for another nullary policy |
+| `relation.prepend_tuple_target(group)` | `event_relations(..., targets=True)` for an event log; else `spec.targets(group, nodes)` |
+| `ItemFacts`, `ItemBindings`, `Collection`, `EntityRef` | `Facts`, `BindingItems`, `NodeSet`, `NodeRef` |
+
 ### Sizes
 
 Goal literals that hold and that do not are in different relations now, and goal nodes add an argument to each tuple

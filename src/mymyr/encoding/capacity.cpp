@@ -2,6 +2,7 @@
 
 #include "mymyr/encoding/detail/goal_bounds.hpp"
 #include "mymyr/encoding/detail/lanes.hpp"
+#include "mymyr/encoding/detail/node_bounds.hpp"
 #include "mymyr/encoding/detail/relations.hpp"
 #include "mymyr/heuristics/relaxed_task.hpp"
 #include "mymyr/task/task.hpp"
@@ -82,7 +83,7 @@ CapacityBounds capacity_bounds(const EncodingContext& context, const CapacityBou
     }
     const ed::CustomView custom = program ? context.custom_view() : ed::CustomView{};
     const u64 steps = history_steps(schema, options.history_steps);
-    const bool actions = options.actions && schema.options().include_actions;
+    const bool actions = options.actions && schema.reads_actions();
     const bool levels = schema.has_subgoals(), history = schema.has_history();
     const ed::ContextView view = context.view();
     const rl::TaskTable& table = context.table();
@@ -92,6 +93,7 @@ CapacityBounds capacity_bounds(const EncodingContext& context, const CapacityBou
     std::vector<u64> tuples(relations, 0);
     std::vector<u8> inexact(relations, 0);
     u64 entities = 0, args = 0, targets = 0, numeric = 0, successors = 0;
+    std::vector<u64> collections(program ? program->collections.size() : 0, 0);
     std::vector<u64> blocks;  // the static block arguments of each instance (shared statics)
     CapacityBounds out;
     for (u32 i = 0; i < table.size(); ++i)
@@ -205,11 +207,28 @@ CapacityBounds capacity_bounds(const EncodingContext& context, const CapacityBou
             if (program)
             {
                 const ed::CustomCells cells = ed::custom_cells(custom, i);
+                const auto of_schemas = [&](const u32* schemas, u32 count)
+                {
+                    u64 n = 0;
+                    for (u32 k = 0; k < count && actions; ++k)
+                        n = sat_add(n, ground ? (*ground)[schemas[k]] : k_unbounded);
+                    return n;
+                };
+                const auto cell_bound = [&](const ed::CustomCell& cell)
+                {
+                    if (cell.op == static_cast<u32>(ed::CustomOp::Actions))
+                        return of_schemas(custom.schemas + cell.a, cell.b - cell.a);
+                    if (cell.op != static_cast<u32>(ed::CustomOp::Expression))
+                        return ed::custom_cell_bound(cell, inputs.data());
+                    const ed::MaskExpression& e = schema.nodes().expressions[cell.operand];
+                    return sat_mul(ed::expression_bound(inst, e, row_goals),
+                                   e.input == ed::k_no_node_input ? 1 : ed::used_items(inputs[e.input]));
+                };
                 bool auxiliary = nullary && inst.nullary_auxiliary;
                 for (u32 c = 0; c < cells.count; ++c)
                 {
                     const ed::CustomCell& cell = cells.cells[c];
-                    const u64 n = ed::custom_cell_bound(cell, inputs.data());
+                    const u64 n = cell_bound(cell);
                     tuples[cell.relation] = std::max(tuples[cell.relation], n);
                     inexact[cell.relation] = inexact[cell.relation] || cell.op != static_cast<u32>(ed::CustomOp::StaticFacts);
                     graph_args = sat_add(graph_args, sat_mul(n, cell.arity));
@@ -226,9 +245,24 @@ CapacityBounds capacity_bounds(const EncodingContext& context, const CapacityBou
                         graph_entities = sat_add(graph_entities, 1);
                     }
                 }
-                for (const SpecProgram::Collection& collection : program->collections)
-                    graph_entities = sat_add(graph_entities, std::min<u64>(inputs[collection.input].extent,
-                                                                           inputs[collection.input].keep_last));
+                // the nodes of the definition's sets, and its targets
+                std::vector<u64> nodes(collections.size(), 0);
+                for (usize k = 0; k < nodes.size(); ++k)
+                    if (program->collections[k].input != SpecProgram::k_none)
+                        nodes[k] = ed::used_items(inputs[program->collections[k].input]);
+                for (const ed::NodeCell& cell : schema.nodes().cells)
+                {
+                    const u64 n = ed::node_cell_bound(custom, inst, cell, inputs.data(), row_goals, of_schemas);
+                    if (cell.block == static_cast<u32>(ed::NodeBlock::Own))
+                        nodes[cell.collection] = sat_add(nodes[cell.collection], n);
+                    if (cell.targets != 0)
+                        graph_targets = sat_add(graph_targets, n);
+                }
+                for (usize k = 0; k < nodes.size(); ++k)
+                {
+                    graph_entities = sat_add(graph_entities, nodes[k]);
+                    collections[k] = std::max(collections[k], nodes[k]);
+                }
             }
             entities = std::max(entities, graph_entities);
             args = std::max(args, graph_args);
@@ -259,10 +293,8 @@ CapacityBounds capacity_bounds(const EncodingContext& context, const CapacityBou
         out.relation_tuples[r] = sat_mul(graphs, tuples[r]);
         out.relation_exact[r] = inexact[r] ? 0 : 1;
     }
-    if (program)
-        for (const SpecProgram::Collection& collection : program->collections)
-            out.collections.push_back(
-                sat_mul(graphs, std::min<u64>(inputs[collection.input].extent, inputs[collection.input].keep_last)));
+    for (const u64 nodes : collections)
+        out.collections.push_back(sat_mul(graphs, nodes));
     return out;
 }
 }  // namespace mymyr::encoding
