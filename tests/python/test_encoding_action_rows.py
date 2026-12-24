@@ -295,6 +295,7 @@ def tensors_of(torch, slots):
     return [None if s is None else s if isinstance(s, torch.Tensor) else tensor(s) for s in slots]
 
 
+@pytest.mark.needs_gil
 @pytest.mark.parametrize("layout", ["graph", "relation"])
 @pytest.mark.parametrize("drop", [False, True])
 @pytest.mark.parametrize("name", ["gripper", "split", "floortile"])
