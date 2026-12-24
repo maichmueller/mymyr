@@ -75,6 +75,7 @@ FRAMEWORKS = ("NumPy", "torch", "JAX")
 BATCHES = {
     "relations in both layouts and index types, with goals, targets, virtual nodes and derived atoms": {},
     "subgoal layers and history steps": {},
+    "goals split by the previous state of the rows (`previous=`)": {},
     "exact, with capacities, and with a count of live rows": {},
     "a definition (`spec=`) with collections and their fields": {},
     "action rows (`actions=`)": {},
@@ -180,6 +181,14 @@ def _layers(layout, **goals):
     return Case(encoder, states, goals=(np.flip(states, 0).copy(), none), subgoals=(layers, np.zeros_like(layers)))
 
 
+def _previous(name, layout, **goals):
+    """Rows whose previous states are other rows, and their goals split by them."""
+    task = text_task(name)
+    states = rows(task, steps=6, walks=2)
+    encoder = encoding.FlatRelationEncoder(task, layout=layout, include_actions=False, **goals)
+    return Case(encoder, states, previous=np.roll(states, 2, 0))
+
+
 def _horizon(mode):
     task = text_task(BLOCKS)
     encoder = encoding.FlatHorizonEncoder(task, horizon_mode=mode)
@@ -233,7 +242,8 @@ def _graphs(count=60, most=6, seed=4, **options):
     return Case(arena.encoder(test_wl.ARITIES, **options), states, ids, inputs=inputs)
 
 
-_RELATIONS, _LAYERS, _ROOM, _DEFINITION, _ACTIONS, _HORIZONS, _NUMERIC, _SIMPLE, _STATICS, _SUITES = BATCHES
+(_RELATIONS, _LAYERS, _PREVIOUS, _ROOM, _DEFINITION, _ACTIONS, _HORIZONS, _NUMERIC, _SIMPLE, _STATICS,
+ _SUITES) = BATCHES
 # for each kind of batch the row of BATCHES that it is an example of, and what makes its Case; the row _ROOM is every
 # kind with capacities, and _SUITES several batches in one
 KINDS = {
@@ -254,6 +264,12 @@ KINDS = {
     "divided goals and subgoals of the rows": (_LAYERS, lambda: _layers(
         "graph", nodes=("object", "goal", "subgoal", "action"), targets=("goal_unsatisfied", "subgoal_satisfied"))),
     "divided subgoals in the relation layout": (_LAYERS, lambda: _layers("relation", targets=("goal", "subgoal"))),
+    "goals newly and still satisfied": (_PREVIOUS, lambda: _previous(
+        BLOCKS, "graph", goal_derivations=("added_satisfied", "added_unsatisfied", "kept_satisfied",
+                                           "kept_unsatisfied"), targets=("goal",))),
+    "newly satisfied goals in the relation layout": (_PREVIOUS, lambda: _previous(
+        "philosophers__p03-phil4", "relation", goal_derivations=("plain", "added_satisfied"),
+        targets=("goal_added_satisfied",))),
     "history": (_LAYERS, lambda: _history("graph")),
     "history in the relation layout": (_LAYERS, lambda: _history("relation")),
     "actions": (_ACTIONS, lambda: _preset(include_actions=True, targets=("goal", "action"))),

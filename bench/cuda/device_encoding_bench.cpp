@@ -6,7 +6,7 @@
 //                               [--lanes 4|8|32] [--fill auto|thread|group|warp] [--streams] [--collate-slices K]
 //                               [--ring-rows L] [--instances K]
 //                               [--levels L] [--history H] [--max-steps M] [--literals K] [--targets]
-//                               [--cpu-threads T] [--outputs relations|simple|both] [--server]
+//                               [--previous] [--cpu-threads T] [--outputs relations|simple|both] [--server]
 //
 // FILE holds the state rows, little-endian u64 [rows, W]; they are tiled to --n graphs. For each of the graph-major and
 // the relation-major layout the encode of the batch is captured into a CUDA graph on a stream and replayed --replays
@@ -17,8 +17,10 @@
 //
 // --levels L gives every row L subgoal layers and --history H a history of H valid steps (M: the newest steps encoded),
 // each layer and step K random literals of the row's task (the plain and satisfied goal relations are on with levels;
-// --targets makes the goal, subgoal and history entities targets). The host encoder's time on the same rows with T
-// threads is reported as cpu_graph_major_us (one entry per round, the whole batch).
+// --targets makes the goal, subgoal and history entities targets). --previous gives every row the row before it in FILE
+// as its previous state and encodes the goals split by it, the newly and the still satisfied and unsatisfied literals,
+// with goal entities as targets (without --levels, --streams and --secondary-problem). The host encoder's time on the
+// same rows with T threads is reported as cpu_graph_major_us (one entry per round, the whole batch).
 
 // With --streams, also times captured append, flush, append plus flush and four-slice collation (--collate-slices K:
 // K slices of equal size). Append and flush arrays hold one replay per sample; combined and collation arrays hold
@@ -67,7 +69,8 @@ namespace
     std::fprintf(stderr,
                  "error: %s\nusage: mymyr_device_encoding_bench --domain D.pddl --problem P.pddl --rows FILE --words W "
                  "[--n N] [--rounds R] [--replays K] [--device I] [--lanes L] [--fill auto|thread|group|warp] [--streams] "
-                 "[--levels L] [--history H] [--max-steps M] [--literals K] [--targets] [--cpu-threads T] [--server]\n",
+                 "[--levels L] [--history H] [--max-steps M] [--literals K] [--targets] [--previous] "
+                 "[--cpu-threads T] [--server]\n",
                  message);
     std::exit(2);
 }
@@ -81,7 +84,7 @@ struct Args
     int device = 0;
     cuda::LaunchConfig launch;
     u32 levels = 0, history = 0, max_steps = 0, literals = 6, cpu_threads = 1;
-    bool targets = false;
+    bool targets = false, previous = false;
     bool streams = false;
     bool server = false;
     u64 collate_slices = 0, ring_rows = 0;
@@ -142,6 +145,8 @@ Args parse(int argc, char** argv)
             a.cpu_threads = static_cast<u32>(std::stoul(value()));
         else if (flag == "--targets")
             a.targets = true;
+        else if (flag == "--previous")
+            a.previous = true;
         else if (flag == "--server")
             a.server = true;
         else if (flag == "--fill")
@@ -167,6 +172,8 @@ Args parse(int argc, char** argv)
     if (a.ring_rows > a.n || a.collate_slices > a.n || a.instances == 0 ||
         (a.instances > 1 && !a.secondary_problem.empty()))
         usage("--ring-rows and --collate-slices are at most --n; --instances is positive and excludes --secondary-problem");
+    if (a.previous && (a.levels || a.streams || !a.secondary_problem.empty()))
+        usage("--previous excludes --levels, --streams and --secondary-problem");
     return a;
 }
 
@@ -304,9 +311,10 @@ struct Session
     encoding::Layout layout;
     std::shared_ptr<const encoding::FlatEncoder> host;
     std::unique_ptr<cuda::DeviceEncoder> device;
-    cuda::DeviceBuffer states, derived, block, task_ids;
+    cuda::DeviceBuffer states, derived, previous, block, task_ids;
     std::vector<i32> ids;
     std::vector<u64> derived_rows;  // supplied derived words on the host, which host_input reads
+    std::vector<u64> previous_rows;  // the previous states on the host, likewise
     cuda::DeviceEncodeInput input;
     cuda::DeviceOutput output;
     cuda::OutputLayout layout_of;
@@ -349,6 +357,13 @@ struct Session
             if (args.targets)
                 options.targets = {encoding::NodeKind::Goal, encoding::NodeKind::Subgoal};
         }
+        if (args.previous)
+        {
+            options.goal_derivations = {
+                encoding::GoalDerivation::AddedSatisfied, encoding::GoalDerivation::AddedUnsatisfied,
+                encoding::GoalDerivation::KeptSatisfied, encoding::GoalDerivation::KeptUnsatisfied};
+            options.targets = {encoding::NodeKind::Goal};
+        }
         if (args.history)
         {
             options.history = true;
@@ -368,6 +383,12 @@ struct Session
             for (u64 g = 0; g < n; ++g)
                 ids.push_back(static_cast<i32>(g % host->table().size()));
             in.task_ids = ids.data();
+        }
+        if (args.previous)
+        {
+            previous_rows.assign(rows.begin(), rows.begin() + words);
+            previous_rows.insert(previous_rows.end(), rows.begin(), rows.end() - words);
+            in.previous = {previous_rows.data(), n, words, 0, 0};
         }
         const u32 dw = host->table().derived_words();
         if (supplied_derived && dw)
@@ -404,6 +425,15 @@ struct Session
         input.states = static_cast<const u64*>(states.data());
         input.state_stride = words;
         input.state_words = words;
+        if (!previous_rows.empty())
+        {
+            previous = cuda::DeviceBuffer(ctx, previous_rows.size() * sizeof(u64), stream);
+            cuda::check(cudaMemcpyAsync(previous.data(), previous_rows.data(), previous.size(), cudaMemcpyHostToDevice,
+                                        stream),
+                        "upload previous rows");
+            input.previous = static_cast<const u64*>(previous.data());
+            input.previous_stride = words;
+        }
         auto upload = [&](cuda::DeviceBuffer& buffer, const auto& v)
         {
             buffer = cuda::DeviceBuffer(ctx, std::max<u64>(v.size() * sizeof(v[0]), 8), stream);

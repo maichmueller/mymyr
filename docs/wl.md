@@ -134,11 +134,11 @@ assert a == b
 ```
 
 `ignore` takes names of relations, of [lanes](encoding.md#lanes), `"goals"` for the relations of the goal itself, those
-of its satisfied and its unsatisfied literals included, and of value arrays. The colours are those of the encoding that
-never had them: with a relation go the entities that stand for its tuples alone (goal, subgoal and action nodes, history
-targets, the auxiliary entity, virtual nodes), and with the lane `history` its steps. Objects, the states of a horizon
-and the entities of a collection stay. `"relation:"`, `"lane:"` or `"value:"` in front of a name says which one is meant
-when it has several meanings.
+of its satisfied, unsatisfied and [newly satisfied or unsatisfied](encoding.md#goals-newly-reached-and-undone) literals
+included, and of value arrays. The colours are those of the encoding that never had them: with a relation go the
+entities that stand for its tuples alone (goal, subgoal and action nodes, history targets, the auxiliary entity, virtual
+nodes), and with the lane `history` its steps. Objects, the states of a horizon and the entities of a collection stay.
+`"relation:"`, `"lane:"` or `"value:"` in front of a name says which one is meant when it has several meanings.
 
 The relations that a definition declares are in the lane `custom` alone, whatever facts they hold. `"goals"` and the
 other lanes reach only the relations of the preset that it extends, and raise `ValueError` where there are none: name
@@ -330,6 +330,7 @@ on a CUDA device a batch of torch tensors.
 |---|---|---|---|
 | relations in both layouts and index types, with goals, targets, virtual nodes and derived atoms | yes | yes | yes |
 | subgoal layers and history steps | yes | yes | yes |
+| goals split by the previous state of the rows (`previous=`) | yes | yes | yes |
 | exact, with capacities, and with a count of live rows | yes | yes | yes |
 | a definition (`spec=`) with collections and their fields | yes | yes | yes |
 | action rows (`actions=`) | yes | yes | yes |

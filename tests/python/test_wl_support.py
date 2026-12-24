@@ -21,6 +21,7 @@ from mymyr.encoding import wl
 from mymyr.encoding._device import layout_of
 from test_wl import BLOCKS, Arena, every_way, ring, rows, suite  # noqa: F401  (fixture)
 from wl_support import (
+    _ROOM,
     BATCHES,
     CALLS,
     COMPILED,
@@ -147,7 +148,7 @@ def test_the_tables_of_the_docs():
     text = (ROOT / "docs/wl.md").read_text()
     assert table("Call", (*PLACES, *COMPILED), CALLS) in text
     assert table("Batch", FRAMEWORKS, BATCHES) in text
-    assert {row for row, _ in KINDS.values()} >= set(BATCHES) - {list(BATCHES)[2], "suites"}
+    assert {row for row, _ in KINDS.values()} >= set(BATCHES) - {_ROOM, "suites"}
 
 
 @pytest.mark.parametrize("kind", KINDS)

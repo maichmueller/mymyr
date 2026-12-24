@@ -1,7 +1,7 @@
 // mymyr_encoding: the relational encoder on states of a seeded random walk, one JSON line:
 //
 //   mymyr_encoding domain.pddl problem.pddl [N = 1024] [seed = 1] [layout = graph|relation] [threads = 1]
-//   [goals = off|on|targets|split|parts] [actions = off|on|targets|virtual] [singles = 256] [subgoals = 0]
+//   [goals = off|on|targets|split|parts|previous] [actions = off|on|targets|virtual] [singles = 256] [subgoals = 0]
 //   [history = 0]
 //   mymyr_encoding --targets domain.pddl problem.pddl [N = 1024] [seed = 1]
 //
@@ -18,7 +18,9 @@
 // tuple arguments of the batch. faults_per_call is the minor page faults of one timed encode, averaged over the timed
 // encodes. goals selects the goal relations: off (none, the default), on (the plain and satisfied relations of the
 // instance goal), targets (plain, satisfied and unsatisfied, with the goal entities of the plain relation as targets),
-// split (satisfied and unsatisfied) or parts (the same with goal entities in both, as targets).
+// split (satisfied and unsatisfied), parts (the same with goal entities in both, as targets) or previous (the newly and
+// the still satisfied and unsatisfied literals, with goal entities in all four, as targets: the previous state of a row
+// is the row before it in the walk).
 // single_us_per_call is one encode per state of the first min(N, singles) states (one row per call; null for
 // singles = 0). actions selects the action lane: off (no expansion is given, so the action relations are empty, the
 // default), on (the expansion of the states is given), targets (and every action tuple's entity is a target) or
@@ -497,9 +499,16 @@ int main(int argc, char** argv)
             options.goal_derivations = {encoding::GoalDerivation::Plain, encoding::GoalDerivation::Satisfied};
         else if (goals == "parts")
             options.targets = {encoding::NodeKind::Goal};
+        else if (goals == "previous")
+        {
+            options.goal_derivations = {
+                encoding::GoalDerivation::AddedSatisfied, encoding::GoalDerivation::AddedUnsatisfied,
+                encoding::GoalDerivation::KeptSatisfied, encoding::GoalDerivation::KeptUnsatisfied};
+            options.targets = {encoding::NodeKind::Goal};
+        }
         else if (goals != "split")
-            throw std::invalid_argument("goals must be off, on, targets, split or parts");
-        const bool targets_goals = goals == "targets" || goals == "parts";
+            throw std::invalid_argument("goals must be off, on, targets, split, parts or previous");
+        const bool targets_goals = goals == "targets" || goals == "parts" || goals == "previous";
         const std::string actions = argc > 8 ? argv[8] : "off";
         if (actions == "targets" || actions == "virtual")
             options.targets.push_back(encoding::NodeKind::Action);
@@ -538,6 +547,8 @@ int main(int argc, char** argv)
             const auto mode = encoding::parse_horizon_mode(horizon);
             if (!mode || *mode == encoding::HorizonMode::None)
                 throw std::invalid_argument("horizon must be off, full, delta or action");
+            if (goals == "previous")
+                throw std::invalid_argument("the nodes of a horizon have no previous states");
             options.horizon.mode = *mode;
             if (*mode == encoding::HorizonMode::Delta && goals != "off")
                 options.goal_derivations = {encoding::GoalDerivation::Plain, encoding::GoalDerivation::Satisfied,
@@ -655,6 +666,14 @@ int main(int argc, char** argv)
         const auto encoder = encoding::FlatEncoder::create(table, options);
         encoding::EncodeInput in;
         in.states = {rows.data(), n, words, 0, 0};
+        // the row before each row in the walk, the first row before itself
+        std::vector<u64> previous;
+        if (goals == "previous")
+        {
+            previous.assign(rows.begin(), rows.begin() + words);
+            previous.insert(previous.end(), rows.begin(), rows.begin() + static_cast<std::ptrdiff_t>((n - 1) * words));
+            in.previous = {previous.data(), n, words, 0, 0};
+        }
         std::shared_ptr<Expanded> batch_actions;
         if (actions != "off")
         {
@@ -747,6 +766,8 @@ int main(int argc, char** argv)
                     one.subgoals = subgoal_rows(i);
                 if (steps)
                     one.history = history_rows(i);
+                if (!previous.empty())
+                    one.previous = {previous.data() + i * words, 1, words, 0, 0};
                 one_bundle = encoder->encode(one, pool, scratch);
             }
             best_single = std::min(best_single, now_s() - t0);

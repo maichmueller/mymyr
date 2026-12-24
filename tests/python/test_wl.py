@@ -191,6 +191,25 @@ def test_level_three_of_a_preset():
     check_colors(batch, (3,), rounds=1)
 
 
+def test_goals_split_by_the_previous_state():
+    """A goal that is newly satisfied has another colour than one that still is, and without the relations of the goals
+    the colours are those of an encoding without them."""
+    task = text_task(BLOCKS)
+    states = rows(task)
+    previous = np.roll(states, 1, 0)
+    parts = ("added_satisfied", "added_unsatisfied", "kept_satisfied", "kept_unsatisfied")
+    options = dict(goal_derivations=parts, targets=("goal",), include_actions=False)
+    encoder, batch = batch_of(task, options, states, previous=previous)
+    check_colors(batch, (1,))
+    still = encoder.encode(states, previous=states)
+    added = np.array([name.endswith(("[sat+]", "[sat-]")) for name in encoder.relation_names])
+    changed = np.asarray(batch.relation_counts)[:, added].any(1)
+    assert changed.any() and not np.asarray(still.relation_counts)[:, added].any()
+    np.testing.assert_array_equal(wl.stable(batch).graph != wl.stable(still).graph, changed)
+    _, bare = batch_of(task, {**options, "goal_derivations": (), "targets": ()}, states)
+    np.testing.assert_array_equal(wl.stable(batch, ignore=("goals",)).graph, wl.stable(bare).graph)
+
+
 @pytest.mark.parametrize("mode", ["full", "delta", "action"])
 def test_horizons(mode):
     task = text_task(BLOCKS)
