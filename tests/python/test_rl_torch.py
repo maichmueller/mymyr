@@ -450,6 +450,7 @@ def test_planning_env_options(blocks):
     check_planning_env_options(blocks, "cpu")
 
 
+@pytest.mark.needs_gil
 def test_environments_live_on_the_default_device_of_torch(blocks):
     assert rt.BatchedEnv(blocks, 2).device == torch.device("cpu")
     with torch.device("cpu"):

@@ -1462,6 +1462,7 @@ def test_a_suite_has_colors_by_domain(suite):
         wl.stable(batch, ignore=("on-table",))
 
 
+@pytest.mark.needs_gil
 @pytest.mark.parametrize("statics", ["repeat", "shared"])
 def test_observations_of_an_environment_pool(suite, statics):
     torch = pytest.importorskip("torch")
