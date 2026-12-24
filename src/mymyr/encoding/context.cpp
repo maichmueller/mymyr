@@ -707,8 +707,8 @@ InstanceRows build_instance(const rl::TaskTable& table, u32 index, const std::ve
         }
     }
     // Gives the goal cell `cell` of level 0 of the instance's lists the rows [c, d) of the constant literals of
-    // (ip, sign) of the instance's goal that are in its `classes` (their truth never changes), appended to the instance's
-    // goal_constants; returns whether it lists one.
+    // (ip, sign) of the instance's goal that are in its `classes` (their truth never changes), appended to the
+    // instance's goal_constants; returns whether it lists one.
     const u32 constant_width = detail::k_constant_objects + max_arity;
     auto list_constants = [&](Cell& cell, u32 ip, u32 sign, GoalClasses classes)
     {
@@ -927,7 +927,8 @@ InstanceRows build_instance(const rl::TaskTable& table, u32 index, const std::ve
                 }
                 else
                     fixed_goal.push_back(cell);
-                if (!list_constants(cell, ip, sign, goal_classes(static_cast<GoalDerivation>(part))) && cell.a == cell.b)
+                if (!list_constants(cell, ip, sign, goal_classes(static_cast<GoalDerivation>(part))) &&
+                    cell.a == cell.b)
                     continue;  // the instance's goal has no tuple here
                 out.cells.push_back(cell);
             }

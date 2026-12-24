@@ -17,8 +17,8 @@
 // action_offsets delimit the rows of each graph, action_schema and action_binding are their labels, action_parent and
 // action_index the optional parent and canonical index of each row, and action_status the expansion's status word (bit
 // 0: more successors than rows, bit 1: an invalid row), which the size words' status reports. Without them a graph
-// has no action entities. A schema with added or kept parts of the goals has the core operands `previous` (required) and
-// `previous_derived` after these (EncodeInput::previous).
+// has no action entities. A schema with added or kept parts of the goals has the core operands `previous` (required)
+// and `previous_derived` after these (EncodeInput::previous).
 // Results: the schema's base arrays in the order of the flat batch (task_ids, num_objects, the entity arrays, the
 // relation arrays, goal_complete, the target and history arrays, the Simple, numeric and static block arrays), then per
 // collection of the definition by name its offsets, entities and fields by name, then with shared statics the three

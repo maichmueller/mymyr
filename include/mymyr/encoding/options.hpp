@@ -50,10 +50,10 @@ private:
     u32 m_bits = 0;
 };
 
-/// The parts of the goal literals that have relations, nodes or targets of their own. Plain is every literal; Satisfied /
-/// Unsatisfied are the literals that hold / do not hold in the encoded state. The added and kept parts divide these two
-/// by the previous state of the row: AddedSatisfied and AddedUnsatisfied are the literals whose truth has changed since
-/// then (newly satisfied, newly unsatisfied), KeptSatisfied and KeptUnsatisfied those whose truth has not (still
+/// The parts of the goal literals that have relations, nodes or targets of their own. Plain is every literal; Satisfied
+/// / Unsatisfied are the literals that hold / do not hold in the encoded state. The added and kept parts divide these
+/// two by the previous state of the row: AddedSatisfied and AddedUnsatisfied are the literals whose truth has changed
+/// since then (newly satisfied, newly unsatisfied), KeptSatisfied and KeptUnsatisfied those whose truth has not (still
 /// satisfied, still unsatisfied). In a delta horizon the added parts compare a node with its root instead.
 enum class GoalDerivation : u8
 {
@@ -392,8 +392,8 @@ struct GoalNodes
 [[nodiscard]] GoalNodes goal_nodes(const FlatOptions& options, NodeKind kind) noexcept;
 /// Whether some nodes or targets of the normalized options are parts of the goals or subgoals.
 [[nodiscard]] bool has_goal_parts(const FlatOptions& options) noexcept;
-/// Whether the normalized options have relations, nodes or targets of an added or a kept part of the goals, outside of a
-/// horizon: the rows of such an encoding bring a previous state each (EncodeInput::previous).
+/// Whether the normalized options have relations, nodes or targets of an added or a kept part of the goals, outside of
+/// a horizon: the rows of such an encoding bring a previous state each (EncodeInput::previous).
 [[nodiscard]] bool reads_previous(const FlatOptions& options) noexcept;
 /// Whether the normalized options name nodes, or targets, of the kind.
 [[nodiscard]] bool names_node(const FlatOptions& options, NodeKind kind) noexcept;

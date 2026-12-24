@@ -169,9 +169,10 @@ public:
     }
 
     /// Word arrays of any width: `ndim` dimensions, the last one 64-bit words (or twice as many 32-bit halves). The
-    /// leading extents go to `lead` (-1 in `want`: any extent), the words per row to *words.
+    /// leading extents go to `lead` (-1 in `want`: any extent), the words per row to *words. With `stride`, rows [N, W]
+    /// may lie apart (a slice of the columns of wider rows): it gets the words from one row to the next.
     u64* words_nd(nb::handle obj, const char* name, std::initializer_list<i64> want, bool write, std::vector<i64>& lead,
-                  u32& words)
+                  u32& words, u64* stride = nullptr)
     {
         if (obj.is_none())
             return nullptr;
@@ -189,11 +190,20 @@ public:
         const i64 cols = im.shape.back();
         if (im.dtype.bits == 32 && cols % 2 != 0)
             throw nb::value_error((quoted(name) + " holds 32-bit halves: it needs an even number of columns").c_str());
-        check_contiguous(im, name);
+        const i64 per_word = im.dtype.bits == 64 ? 1 : 2;
+        if (stride)
+        {
+            const i64 apart = im.shape[0] > 1 && cols > 0 ? im.strides[0] : cols;
+            if ((im.shape[0] > 0 && cols > 1 && im.strides[1] != 1) || apart < cols || apart % per_word != 0)
+                throw nb::type_error((quoted(name) + " must have contiguous rows of whole words").c_str());
+            *stride = static_cast<u64>(apart / per_word);
+        }
+        else
+            check_contiguous(im, name);
         if (reinterpret_cast<std::uintptr_t>(im.data) % 8 != 0)
             throw nb::type_error((quoted(name) + " must be 8-byte aligned").c_str());
         lead.assign(im.shape.begin(), im.shape.end() - 1);
-        words = static_cast<u32>(im.dtype.bits == 64 ? cols : cols / 2);
+        words = static_cast<u32>(cols / per_word);
         auto* p = static_cast<u64*>(address(im));
         keep.push_back(std::move(im.keep));
         return p;

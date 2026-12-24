@@ -13,7 +13,9 @@
 // words, goals as a pair of masks or with the derived pair, actions) with its first append, and from then on each
 // append must give exactly that set. A stream that holds no rows again (after a clear or a flush of the append-only
 // stream, or once every row of a mutable stream is removed) takes any set again. Derived words and derived goal masks
-// are only stored when some instance of the table has derived words.
+// are only stored when some instance of the table has derived words. With a schema that compares the goals with a
+// previous state (EncodingSchema::reads_previous) every row gives its previous state (EncodeInput::previous), which the
+// stream stores like the state; whether the rows also give the derived words of the previous states is part of the set.
 //
 // Inputs of a definition. With a custom schema, the rows also give the inputs of its definition (EncodeInput::inputs),
 // checked at the append as an encode checks them; which optional inputs are given is part of the set of inputs above.
@@ -63,9 +65,9 @@ public:
 
     [[nodiscard]] const std::shared_ptr<const FlatEncoder>& encoder() const noexcept;
 
-    /// Appends the `rows.states.rows` rows of `rows` with their per-row inputs (task_ids, derived, goals, actions;
-    /// the pointers of `rows` are read during the call only). Throws std::invalid_argument for rows that are invalid
-    /// or give other inputs than the rows already held; the stream is then unchanged.
+    /// Appends the `rows.states.rows` rows of `rows` with their per-row inputs (task_ids, derived, previous, goals,
+    /// actions; the pointers of `rows` are read during the call only). Throws std::invalid_argument for rows that are
+    /// invalid or give other inputs than the rows already held; the stream is then unchanged.
     void append(const EncodeInput& rows);
     /// The rows held.
     [[nodiscard]] u64 size() const;

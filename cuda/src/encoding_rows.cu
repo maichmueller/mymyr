@@ -168,6 +168,13 @@ __global__ void __launch_bounds__(k_append_threads) append_copy_kernel(DeviceEnc
         if (ring.derived)
             copy_column(in.derived, in.derived_stride, static_cast<u32>(ring.derived_stride), ring.derived,
                         ring.derived_stride, row, at, lane);
+        if (ring.previous)
+            copy_column(in.previous, in.previous_stride, u64{ring.state_words} + ring.numeric_words, ring.previous,
+                        ring.previous_stride, row, at, lane);
+        if (ring.previous_derived)
+            copy_column(in.previous_derived, in.previous_derived_stride,
+                        static_cast<u32>(ring.previous_derived_stride), ring.previous_derived,
+                        ring.previous_derived_stride, row, at, lane);
         if (ring.goal_pos)
         {
             copy_column(in.goal_pos, in.goal_stride, ring.goal_words, ring.goal_pos, ring.goal_stride, row, at, lane);

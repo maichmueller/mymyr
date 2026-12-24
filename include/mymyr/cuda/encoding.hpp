@@ -221,7 +221,8 @@ struct OutputLayout
 /// (no action). A row whose count lies outside [0, its steps] is copied with count -1, which the encode reports as
 /// an invalid row as it would the row's own count. A ring that holds subgoal layers takes rows with at most as many
 /// layers, as wide as its masks (stride 0: shared by the rows), and at most as many constant literals; the layers past
-/// a row's own are empty.
+/// a row's own are empty. A ring that holds previous states (`ring.previous`, for a schema that reads them) takes those
+/// of every append, and their derived words if it holds them.
 ///
 /// A ring that holds expansion rows (`ring.actions`: offsets [ring.graphs + 1] with offsets[0] = 0, schema, binding and
 /// index of `capacity` rows for all live rows together) takes the expansion of every append: its rows go behind those
@@ -411,9 +412,9 @@ public:
     [[nodiscard]] u64 bytes_needed(const BatchShape& shape) const;
     [[nodiscard]] u64 bytes_needed(u64 graphs, u64 history_steps = 0, u64 constant_literals = 0) const;
     /// Bytes of device scratch, independent of the output capacities. The address must be aligned to 256 bytes. With
-    /// DerivedWords::Supplied, the scratch of encodes that pass their derived words (and those of their previous states,
-    /// if the schema compares with them): smaller where a graph reads derived
-    /// atoms (no room for their evaluation), equal otherwise.
+    /// DerivedWords::Supplied, the scratch of encodes that pass their derived words (and those of their previous
+    /// states, if the schema compares with them): smaller where a graph reads derived atoms (no room for their
+    /// evaluation), equal otherwise.
     [[nodiscard]] u64 scratch_bytes(const BatchShape& shape, DerivedWords derived = DerivedWords::Evaluated) const;
     /// Sizes scratch without uploading a context or exporting a task. Uses the current CUDA device for the scan storage
     /// query.
@@ -562,9 +563,12 @@ struct RingSubgoals
 /// none. With `subgoals.layers`, each row holds that many subgoal layers (RingSubgoals), which appended rows may give
 /// (DeviceEncodeInput::subgoals, at most as many; the others are empty). With `action_rows`, the ring holds up to that
 /// many expansion rows of all its live rows together, and every append gives the expansion of its rows
-/// (DeviceEncodeInput::actions), with the overflow and invalid rows of append_rows.
-/// Construct outside capture and keep the ring, encoder and stream alive through the final replay. All operations
-/// on one ring are ordered on its stream; independent rings may run concurrently. The mutable stream is host-only.
+/// (DeviceEncodeInput::actions), with the overflow and invalid rows of append_rows. With a schema that compares the
+/// goals with a previous state (EncodingSchema::reads_previous) the ring holds it for each row and every append gives
+/// DeviceEncodeInput::previous, and with `derived` also `previous_derived`; without, a flush evaluates the derived
+/// words. Construct outside capture and keep the ring, encoder and stream alive through the final replay. All
+/// operations on one ring are ordered on its stream; independent rings may run concurrently. The mutable stream is
+/// host-only.
 class DeviceRowStream
 {
 public:

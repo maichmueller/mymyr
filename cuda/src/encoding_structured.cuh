@@ -348,8 +348,8 @@ __device__ __forceinline__ void structured_count(const EncodeParams& p, const Cu
                     u32* custom_counts = counts + c->custom_counts;
                     ed::BoundItems bound;
                     bound.input = ed::k_unbound;
-                    custom = ed::count_custom_graph<Rows>(t, *call, r.instance, r.v, r.in, r.source, custom_counts, rank,
-                                                         bound);
+                    custom = ed::count_custom_graph<Rows>(t, *call, r.instance, r.v, r.in, r.source, custom_counts,
+                                                         rank, bound);
                     // the steps of a declared history (its only input) are checked like the built-in ones
                     if (c->declared)
                         t.flags |= ed::item_mask_flags(r.v, ed::bound_items(bound, call->inputs[0], 0, r.source));

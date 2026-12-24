@@ -28,9 +28,9 @@
 //     state words x (the derived words d for a derived predicate), a positive literal holds iff its bit is set in x and a
 //     negative one iff it is clear, so the tuples are `gpos & x` and `gneg & ~x` (satisfied), `gpos & ~x` and `gneg & x`
 //     (unsatisfied), plus the constant literals that hold / do not hold.
-//   - Goal cell of an added or a kept part: the tuples of the satisfied (unsatisfied) cell whose literal held before, in
-//     the row's previous state (RowInput::previous), not as it does now (added) or as it does now (kept). The truth of a
-//     constant literal never changes.
+//   - Goal cell of an added or a kept part: the tuples of the satisfied (unsatisfied) cell whose literal held before,
+//     in the row's previous state (RowInput::previous), not as it does now (added) or as it does now (kept). The truth
+//     of a constant literal never changes.
 //     The tuples of a goal cell of any variant start with the nodes of their literals when every literal it can list
 //     has one (see the goal entities below);
 // The goal of a graph is its instance's goal (masks over the instance's fluent and derived slots, and the constant
@@ -111,9 +111,9 @@
 // The functions take what the rows of a batch bring as the template argument `Rows`, bits of RowParts, so that the
 // handling of what they do not bring is compiled out. Without k_row_layers the rows have neither subgoal layers nor
 // history steps (RowInput::layers null); the results are those with it. Without k_row_previous the context has no added
-// or kept part of the goals (ContextView::previous false) and the rows no previous state; its functions with it need the
-// goal nodes too (Nodes). The template argument `Nodes` (default true) false is in the same way for a context without node cells
-// (ContextView::goal_nodes false).
+// or kept part of the goals (ContextView::previous false) and the rows no previous state; its functions with it need
+// the goal nodes too (Nodes). The template argument `Nodes` (default true) false is in the same way for a context
+// without node cells (ContextView::goal_nodes false).
 //
 // Layouts. The cell (g, r) of G graphs and R relations is segment g * R + r in the graph-major layout and r * G + g in
 // the relation-major one (cell_segment). Graph-major positions are a prefix over the graph's own cells and need nothing
@@ -331,9 +331,9 @@ MYMYR_HD constexpr u32 node_codes(u32 role_unsatisfied, u32 role_satisfied, u32 
 MYMYR_HD constexpr u32 node_role(u32 codes, bool satisfied) { return (codes >> (satisfied ? 8 : 0)) & 0xFFu; }
 MYMYR_HD constexpr u32 node_group(u32 codes, bool satisfied) { return (codes >> (satisfied ? 24 : 16)) & 0xFFu; }
 
-/// Cell::relation of a node cell in a context with added or kept parts: per class of the literals four bits for the role
-/// of their nodes and, from bit 16 on, four for the group of the targets among them: 0 the undivided goal, k the part
-/// with GoalDerivation k, k_no_part for a class without nodes or targets.
+/// Cell::relation of a node cell in a context with added or kept parts: per class of the literals four bits for the
+/// role of their nodes and, from bit 16 on, four for the group of the targets among them: 0 the undivided goal, k the
+/// part with GoalDerivation k, k_no_part for a class without nodes or targets.
 inline constexpr u32 k_no_part = 15;
 MYMYR_HD constexpr u32 class_role_part(u32 codes, u32 cls) { return (codes >> (4u * cls)) & 15u; }
 MYMYR_HD constexpr u32 class_group_part(u32 codes, u32 cls) { return (codes >> (16u + 4u * cls)) & 15u; }
@@ -2403,7 +2403,8 @@ MYMYR_HD_COLD void accumulate_parts(GraphTotals& t, const InstanceView& v, const
     t.flags &= ~k_graph_part_targets;
     for (u32 i = 0; i < list.count; ++i)
         if (const Cell& c = list.cells[i]; carries_goal_node(c) && has_part_cell(c))
-            accumulate_part<Rows>(t, c, goal_cell_count<Rows, true>(v, part_cell<Rows>(c, list), goal_words(v, in), in));
+            accumulate_part<Rows>(t, c,
+                                  goal_cell_count<Rows, true>(v, part_cell<Rows>(c, list), goal_words(v, in), in));
 }
 
 /// The totals of a graph with no cell accumulated yet.
@@ -3391,8 +3392,9 @@ MYMYR_HD FillCursor fill_cursor(const InstanceView& v, const GraphTotals& totals
     cursor.blocks = entity_blocks<Rows>(v, totals, entity_base);
     cursor.goal_target_at = target_base;
     cursor.subgoal_target_at = target_base + totals.goal_targets;
-    cursor.history_target_at = target_base + totals.targets -
-                               (has_layers(Rows) ? targets_among(v, k_target_group_history, totals.history_targets) : 0u);
+    cursor.history_target_at =
+        target_base + totals.targets -
+        (has_layers(Rows) ? targets_among(v, k_target_group_history, totals.history_targets) : 0u);
     cursor.action_targets = cursor.history_target_at - targets_among(v, k_target_group_action, totals.actions);
     cursor.numeric_at = numeric_base;
     return cursor;
@@ -3960,8 +3962,8 @@ MYMYR_HD u64 fill_goal_run_dealt(const Group& grp, const InstanceView& v, const 
     return run.target + write.targets(holding, literals - holding);
 }
 
-/// GoalRun in a context with previous states: also where the tuples of the relations of the added and the kept parts go,
-/// by the class of their literals.
+/// GoalRun in a context with previous states: also where the tuples of the relations of the added and the kept parts
+/// go, by the class of their literals.
 template<class I>
 struct PartedRun : GoalRun<I>
 {

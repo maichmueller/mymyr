@@ -15,7 +15,8 @@ import numpy as np
 from mymyr import encoding, rl
 
 LEVELS = ("[g]", "[sg]", "[ssg]", "[sssg]")
-# the literals that a part covers: newly satisfied (8), still satisfied (4), newly unsatisfied (2), still unsatisfied (1)
+# the literals that a part covers: newly satisfied (8), still satisfied (4), newly unsatisfied (2), still unsatisfied
+# (1)
 CLASSES = {"plain": 15, "satisfied": 12, "unsatisfied": 3, "added_satisfied": 8, "kept_satisfied": 4,
            "added_unsatisfied": 2, "kept_unsatisfied": 1}
 GOAL_LANES = ("goal", "goal_derivation", "goal_satisfaction")
@@ -96,8 +97,8 @@ class Reference:
             **options, "goal_derivations": ("plain", "satisfied", "unsatisfied"), "layout": "graph"})
 
     def literals(self, graph: Graph, before: Graph) -> dict[tuple[int, str, tuple[int, ...]], int]:
-        """The goal literals of a graph, ``(level, plain relation, objects)``, and their classes; ``before`` is the graph
-        of the previous state."""
+        """The goal literals of a graph, ``(level, plain relation, objects)``, and their classes; ``before`` is the
+        graph of the previous state."""
         schema, out = self.truth.schema, {}
         for name, tuples in graph.relations.items():
             r = schema.relation_id(name)

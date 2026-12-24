@@ -1959,7 +1959,10 @@ TEST(DeviceRowStream, WrapsAndReportsEveryFlushAfterADroppedAppendUntilClear)
     const auto c = corpus()[3];
     const auto batch = make_batch(c.table, 33, c.walk, 151);
     const DeviceRows rows(ctx, stream, batch);
-    for (auto config : configs())
+    std::vector<Config> flat = configs();
+    const std::vector<Config> compared = previous_configs(false);  // the ring holds the rows' previous states too
+    flat.insert(flat.end(), compared.begin(), compared.end());
+    for (auto config : flat)
         for (const auto layout : {encoding::Layout::Graph, encoding::Layout::Relation})
             for (const auto index : {encoding::IndexType::I32, encoding::IndexType::I64})
             {
@@ -2012,6 +2015,55 @@ TEST(DeviceRowStream, WrapsAndReportsEveryFlushAfterADroppedAppendUntilClear)
                 ring.flush(out);
                 expect_same_arrays(*host.bundle, download_encoding(ctx, stream, output_layout, block));
             }
+}
+
+TEST(DeviceRowStream, TakesThePreviousStatesOfASchemaThatComparesWithThem)
+{
+    SKIP_WITHOUT_GPU();
+    const auto ctx = device_context();
+    cuda::Stream stream;
+    const auto c = corpus()[3];
+    const auto batch = make_batch(c.table, 5, c.walk, 163);
+    const DeviceRows rows(ctx, stream, batch);
+    Config config = config_named("four_parts_targets");
+    config.inputs.derived = false;
+    const auto encoder = encoding::FlatEncoder::create(c.table, config.options);
+    cuda::DeviceRowStream ring(ctx, encoder, 8, stream), derived(ctx, encoder, 8, stream, false, true),
+        plain(ctx, encoding::FlatEncoder::create(c.table, configs().front().options), 8, stream);
+    const auto refused = [&](cuda::DeviceRowStream& to, auto&& change, std::string_view part)
+    {
+        cuda::DeviceEncodeInput in = rows.input(batch, 5, config.inputs);
+        change(in);
+        try
+        {
+            to.append(in);
+            ADD_FAILURE() << "no exception, expected one with: " << part;
+        }
+        catch (const std::invalid_argument& x)
+        {
+            EXPECT_NE(std::string_view(x.what()).find(part), std::string_view::npos) << x.what();
+        }
+    };
+    refused(ring, [](auto& in) { in.previous = nullptr; }, "every append gives them");
+    refused(ring, [](auto& in) { in.previous_stride = 0; }, "the row stride of the previous states");
+    refused(plain, [](auto&) {}, "the device ring's schema does not compare with them");
+    if (batch.derived_words)
+    {
+        const auto given = [&](auto& in)
+        {
+            in.previous_derived = static_cast<const u64*>(rows.previous_derived.data());
+            in.previous_derived_stride = batch.derived_words;
+        };
+        refused(ring, given, "the device ring holds no derived words of the previous states");
+        const auto of_states = [&](auto& in)
+        {
+            in.derived = static_cast<const u64*>(rows.derived.data());
+            in.derived_stride = batch.derived_words;
+        };
+        refused(derived, of_states, "the device ring holds the derived words of the previous states");
+    }
+    ring.append(rows.input(batch, 5, config.inputs));
+    EXPECT_EQ(ring_status(ring, stream)[1], 5u);
 }
 
 TEST(DeviceRowStream, AFlushZeroesThePerGraphTailsAndWritesTheVariableTailsOnlyWhenAsked)

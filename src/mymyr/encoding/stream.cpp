@@ -24,6 +24,7 @@ namespace
 struct Inputs
 {
     bool derived = false;        // the derived words of each row
+    bool previous_derived = false;  // the derived words of each row's previous state
     bool goals = false;          // the goal masks over the fluent slots
     bool derived_goals = false;  // and over the derived slots
     bool actions = false;        // the action rows of each row's state
@@ -42,6 +43,8 @@ struct Inputs
     };
     if (inputs.derived)
         add("derived words");
+    if (inputs.previous_derived)
+        add("the derived words of the previous states");
     if (inputs.goals)
         add(inputs.derived_goals ? "goals with derived masks" : "goals");
     if (inputs.actions)
@@ -459,7 +462,8 @@ public:
     explicit RowStore(const FlatEncoder& encoder)
         : m_encoder(encoder), m_words(encoder.table().words()), m_numeric_words(encoder.table().numeric_words()),
           m_row_words(m_words + m_numeric_words), m_derived_words(encoder.context().max_derived_words()),
-          m_label_width(encoder.table().label_width()), m_subgoals(encoder.schema().has_subgoals()),
+          m_label_width(encoder.table().label_width()), m_previous(encoder.schema().reads_previous()),
+          m_subgoals(encoder.schema().has_subgoals()),
           m_history(encoder.schema().has_history()),
           m_history_actions(encoder.schema().has_history() && encoder.schema().options().history_actions),
           m_levels(encoder.schema().options().max_goal_level),
@@ -487,6 +491,10 @@ public:
             invalid("the state buffer is null");
         if (in.states.stride && in.states.stride < u64{in.states.words} + in.states.numeric_words)
             invalid("the state row stride is smaller than its width");
+        if (!m_previous && (in.previous.data || in.previous_derived))
+            invalid("previous states are given, but no part of the goals in the schema compares with them");
+        if (m_previous && n)
+            check_previous(in);
         table.check_task_ids(in.task_ids, n);
         m_encoder.check_layer_inputs(in);
         Inputs given;
@@ -495,6 +503,13 @@ public:
             if (in.derived_stride < m_derived_words)
                 invalid("the derived row stride is smaller than the derived words of an instance");
             given.derived = true;
+        }
+        if (in.previous_derived && m_derived_words)
+        {
+            if (in.previous_derived_stride < m_derived_words)
+                invalid("the derived row stride of the previous states is smaller than the derived words of an "
+                        "instance");
+            given.previous_derived = true;
         }
         if (in.goal_pos && !schema.has_goal_complete())
             invalid("goals are given, but the schema has no goal relations");
@@ -532,12 +547,18 @@ public:
                 mapped_state.resize(instance.words);
                 map_fluent_words(map, {in.states.row(g), in.states.words}, mapped_state,
                                  instance.task->atoms().fluent_slots());
+                if (m_previous)
+                    map_fluent_words(map, {in.previous.row(g), in.previous.words}, mapped_state,
+                                     instance.task->atoms().fluent_slots());
             }
             if (!map.data && in.states.words < instance.words)
                 invalid("state " + std::to_string(g) + " has " + std::to_string(in.states.words) +
                         " words, its instance needs " + std::to_string(instance.words));
             if (!map.data && !zero_tail(in.states.row(g), in.states.words, m_words))
                 invalid("state " + std::to_string(g) + " sets an atom bit its instance does not have");
+            if (m_previous && !map.data && !zero_tail(in.previous.row(g), in.previous.words, m_words))
+                invalid("the previous state of row " + std::to_string(g) +
+                        " sets an atom bit its instance does not have");
             if (in.goal_pos)
             {
                 if (in.goal_words < instance.words)
@@ -622,6 +643,23 @@ public:
         return given;
     }
 
+    /// Throws std::invalid_argument unless the rows `in` give their previous states, as wide as the states.
+    void check_previous(const EncodeInput& in) const
+    {
+        const rl::StateBatchView& previous = in.previous;
+        if (!previous.data && m_row_words)
+            invalid("this schema compares with a previous state, which the rows do not give: at the first state of an "
+                    "episode it is the state itself");
+        if (previous.rows != in.states.rows || previous.words != in.states.words ||
+            previous.numeric_words != in.states.numeric_words)
+            invalid("the previous states are " + std::to_string(previous.rows) + " rows of " +
+                    std::to_string(previous.words + previous.numeric_words) + " words, the states " +
+                    std::to_string(in.states.rows) + " rows of " +
+                    std::to_string(in.states.words + in.states.numeric_words));
+        if (previous.stride && previous.stride < u64{previous.words} + previous.numeric_words)
+            invalid("the row stride of the previous states is smaller than their width");
+    }
+
     /// Throws std::invalid_argument unless the constant literals of row g of `c` can be encoded for the row's instance
     /// with `layers` layers, and fit the stream's rows (no object column past the widest predicate set).
     void check_constants(const ConstantInput& c, u64 g, u32 instance, u32 layers, const std::string& what) const
@@ -687,8 +725,12 @@ public:
         grow(m_states, slots * m_row_words);
         grow(m_task_ids, slots);
         grow(m_spans, slots);
+        if (m_previous)
+            grow(m_previous_states, slots * m_row_words);
         if (m_inputs.derived)
             grow(m_derived, slots * m_derived_words);
+        if (m_inputs.previous_derived)
+            grow(m_previous_derived, slots * m_derived_words);
         if (m_inputs.goals)
         {
             grow(m_goal_pos, slots * m_words);
@@ -738,8 +780,12 @@ public:
             if (m_history)
                 m_history_spans.resize(m_slots);
             m_custom.resize(m_slots, m_inputs.custom);
+            if (m_previous)
+                m_previous_states.resize(m_slots * m_row_words);
             if (m_inputs.derived)
                 m_derived.resize(m_slots * m_derived_words);
+            if (m_inputs.previous_derived)
+                m_previous_derived.resize(m_slots * m_derived_words);
             if (m_inputs.goals)
             {
                 m_goal_pos.resize(m_slots * m_words);
@@ -758,22 +804,16 @@ public:
     /// Writes row g of `in` (checked) into `slot`; a slot that held a row gives up its action rows.
     void write(u32 slot, const EncodeInput& in, u64 g)
     {
-        u64* row = &m_states[usize{slot} * m_row_words];
-        const SlotMapView map = in.slot_maps ? in.slot_maps[g] : SlotMapView{in.slot_map, in.slot_map_size};
-        if (map.data)
-        {
-            const u32 instance = in.task_ids ? static_cast<u32>(in.task_ids[g]) : 0;
-            map_fluent_words(map, {in.states.row(g), in.states.words}, {row, m_words},
-                             m_encoder.table().task(instance)->atoms().fluent_slots());
-        }
-        else
-            copy_words(row, m_words, in.states.row(g), in.states.words);
-        if (m_numeric_words)
-            std::memcpy(row + m_words, in.states.row(g) + in.states.words, usize{m_numeric_words} * sizeof(u64));
+        write_state(&m_states[usize{slot} * m_row_words], in, in.states, g);
+        if (m_previous)
+            write_state(&m_previous_states[usize{slot} * m_row_words], in, in.previous, g);
         m_task_ids[slot] = in.task_ids ? in.task_ids[g] : 0;
         if (m_inputs.derived)
             copy_words(&m_derived[usize{slot} * m_derived_words], m_derived_words, in.derived + g * in.derived_stride,
                        m_derived_words);
+        if (m_inputs.previous_derived)
+            copy_words(&m_previous_derived[usize{slot} * m_derived_words], m_derived_words,
+                       in.previous_derived + g * in.previous_derived_stride, m_derived_words);
         if (m_inputs.goals)
         {
             const u64 at = g * in.goal_stride;
@@ -837,6 +877,8 @@ public:
         m_states.clear();
         m_task_ids.clear();
         m_derived.clear();
+        m_previous_states.clear();
+        m_previous_derived.clear();
         m_goal_pos.clear();
         m_goal_neg.clear();
         m_goal_derived_pos.clear();
@@ -901,6 +943,17 @@ public:
         {
             gather(m_gather_derived, m_derived, m_derived_words, in.derived);
             in.derived_stride = m_derived_words;
+        }
+        if (m_previous)
+        {
+            const u64* previous = nullptr;
+            gather(m_gather_previous, m_previous_states, m_row_words, previous);
+            in.previous = {previous, n, m_words, m_row_words, m_numeric_words};
+        }
+        if (m_inputs.previous_derived)
+        {
+            gather(m_gather_previous_derived, m_previous_derived, m_derived_words, in.previous_derived);
+            in.previous_derived_stride = m_derived_words;
         }
         if (m_inputs.goals)
         {
@@ -969,6 +1022,22 @@ public:
     }
 
 private:
+    /// The row g of `states` (the states or the previous states of `in`) in the atom slots of its instance into `row`.
+    void write_state(u64* row, const EncodeInput& in, const rl::StateBatchView& states, u64 g) const
+    {
+        const SlotMapView map = in.slot_maps ? in.slot_maps[g] : SlotMapView{in.slot_map, in.slot_map_size};
+        if (map.data)
+        {
+            const u32 instance = in.task_ids ? static_cast<u32>(in.task_ids[g]) : 0;
+            map_fluent_words(map, {states.row(g), states.words}, {row, m_words},
+                             m_encoder.table().task(instance)->atoms().fluent_slots());
+        }
+        else
+            copy_words(row, m_words, states.row(g), states.words);
+        if (m_numeric_words)
+            std::memcpy(row + m_words, states.row(g) + states.words, usize{m_numeric_words} * sizeof(u64));
+    }
+
     /// Records whether `slot` holds subgoal layers, and counts the rows that do.
     void mark_layers(u32 slot, bool has)
     {
@@ -1317,6 +1386,7 @@ private:
 
     const FlatEncoder& m_encoder;
     u32 m_words, m_numeric_words, m_row_words, m_derived_words, m_label_width;
+    bool m_previous;             // the schema compares with previous states: the store holds the row's
     bool m_subgoals, m_history;  // the schema has subgoal / history relations: the store holds the rows' layers / steps
     bool m_history_actions;      // the schema has history actions: the store holds the actions of the steps
     u32 m_levels;                // the subgoal layers stored per row: the schema's levels
@@ -1324,6 +1394,7 @@ private:
     u64 m_live = 0, m_slots = 0;
     std::vector<u32> m_free;
     std::vector<u64> m_states, m_derived, m_goal_pos, m_goal_neg, m_goal_derived_pos, m_goal_derived_neg;
+    std::vector<u64> m_previous_states, m_previous_derived;  // the rows' previous states and their derived words
     std::vector<i32> m_task_ids;
     std::vector<Span> m_spans;
     // the action arena: the schema of each row, its canonical index (its position in the full expansion of its state)
@@ -1346,7 +1417,7 @@ private:
     u64 m_history_garbage = 0;  // steps of the arena that no slot owns
     // the buffers of a flush
     std::vector<u64> m_gather_states, m_gather_derived, m_gather_goal_pos, m_gather_goal_neg, m_gather_goal_derived_pos,
-        m_gather_goal_derived_neg;
+        m_gather_goal_derived_neg, m_gather_previous, m_gather_previous_derived;
     std::vector<u64> m_gather_sub_pos, m_gather_sub_neg, m_gather_sub_derived_pos, m_gather_sub_derived_neg;
     std::vector<u64> m_gather_history_pos, m_gather_history_neg, m_gather_history_derived_pos,
         m_gather_history_derived_neg;

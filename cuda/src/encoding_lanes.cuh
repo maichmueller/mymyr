@@ -2,8 +2,9 @@
 // The count and fill kernels of the relational encoder and their launches (encoding_kernels.hpp). They loop over graphs
 // and call the per-graph functions of encoding/detail/lanes.hpp, which hold every rule of the encoding. Every kernel is
 // a template over `Nodes`: whether the context's goal relations share nodes (ContextView::goal_nodes), and `Rows`: what
-// its rows bring (encoding::detail::RowParts). encoding.cu compiles the kernels without the nodes, encoding_goal_nodes.cu
-// those with them and encoding_previous.cu those with previous states (KernelFamily). Compiled by nvcc as C++23.
+// its rows bring (encoding::detail::RowParts). encoding.cu compiles the kernels without the nodes,
+// encoding_goal_nodes.cu those with them and encoding_previous.cu those with previous states (KernelFamily). Compiled
+// by nvcc as C++23.
 
 #include "encoding_kernels.hpp"
 #include "mymyr/encoding/detail/horizon.hpp"

@@ -1,7 +1,7 @@
 """Goals split by the previous state on the device: every form equals the host encoder bit for bit, exact, with
 capacities, through the torch operators (eager, on fake tensors, compiled and replayed from a CUDA graph), from
-collations and suites, as the Simple graph and through the JAX target. test_encoding_previous.py compares the host with a
-reference.
+collations and suites, as the Simple graph and through the JAX target. test_encoding_previous.py compares the host with
+a reference.
 
     env CUDA_VISIBLE_DEVICES=0 JAX_PLATFORMS=cuda,cpu XLA_PYTHON_CLIENT_PREALLOCATE=false \\
         .venv-rl/bin/python -m pytest tests/python/test_encoding_previous_device.py
@@ -317,6 +317,58 @@ def test_device_suites_give_each_domain_its_previous_states(rows_of, capacity): 
             assert np.array_equal(getattr(batch.batches[d], name).cpu().numpy(), getattr(host.batches[d], name)), name
     with pytest.raises(ValueError, match=MESSAGE):
         encoder.encode(to_device(words, dev), to_device(ids, dev), **({"capacities": capacities} if capacity else {}))
+
+
+@needs_pddl
+@pytest.mark.parametrize("derived", [False, True])
+@pytest.mark.parametrize("form", ["four-parts", "relation-major-omit", "added-targets"])
+def test_a_device_ring_keeps_the_previous_state_of_each_row(form, derived):
+    """A ring that wraps, appended and flushed eagerly and from a CUDA graph, gives the host's encode of its rows."""
+    dev = gpu()
+    rows = beacons()
+    encoder = encoding.FlatRelationEncoder(rows.table, max_goal_level=1, **FORMS[form])
+    words, before, ids = words_of(rows, rows.states), words_of(rows, rows.previous), np.asarray(rows.task_ids, np.int32)
+    given = {"derived": derived_of(rows, rows.states), "previous_derived": derived_of(rows, rows.previous)}
+    given = given if derived else {}
+    n = len(ids)
+    want = encoder.encode(words, ids, previous=before, **given)
+    capacities = {**{unit: size + 7 for unit, size in exact_capacities(want).items()}, "graphs": n + 3}
+    stream = torch.cuda.Stream(dev)
+    with torch.cuda.stream(stream):
+        ring = encoder.device_stream(n + 3, derived=derived)
+        on_device = {"states": words, "task_ids": ids, "previous": before, **given}
+        on_device = {name: to_device(x, dev) for name, x in on_device.items()}
+
+        def fill():
+            for part in (slice(0, 2), slice(2, None)):
+                ring.append(**{name: x[part] for name, x in on_device.items()})
+            return ring.flush(capacities=capacities)
+
+        for _ in range(3):
+            same_batch(want, fill())
+        with pytest.raises(ValueError, match=MESSAGE):
+            ring.append(on_device["states"], on_device["task_ids"], derived=on_device.get("derived"))
+        if derived:
+            with pytest.raises(ValueError, match="previous_derived|derived words of the previous"):
+                ring.append(on_device["states"], on_device["task_ids"], derived=on_device["derived"],
+                            previous=on_device["previous"])
+        assert len(ring) == 0
+        graph = torch.cuda.CUDAGraph()
+        with cuda_graph(graph, stream=stream), no_host_waits():
+            captured = fill()
+        order = np.arange(n)[::-1].copy()  # a replay takes the rows, and what was before them, of its time
+        for name, x in (("states", words), ("task_ids", ids), ("previous", before), *given.items()):
+            on_device[name].copy_(to_device(x[order], dev))
+        with no_host_waits():
+            graph.replay()
+        stream.synchronize()
+        changed = encoder.encode(words[order], ids[order], previous=before[order],
+                                 **{name: x[order] for name, x in given.items()})
+        same_batch(changed, captured)
+        del graph
+    with pytest.raises(ValueError, match="previous"):
+        encoding.FlatRelationEncoder(rows.table).device_stream(4).append(
+            on_device["states"][:1], on_device["task_ids"][:1], previous=on_device["previous"][:1])
 
 
 # ------------------------------------------------------------------------------------------------ JAX

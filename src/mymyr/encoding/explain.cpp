@@ -108,10 +108,10 @@ std::string holding(GoalDerivation part)
     case GoalDerivation::Plain: return "";
     case GoalDerivation::Satisfied: return " that hold";
     case GoalDerivation::Unsatisfied: return " that do not hold";
-    case GoalDerivation::AddedSatisfied: return " that hold and did not in the previous state";
-    case GoalDerivation::AddedUnsatisfied: return " that do not hold and did in the previous state";
-    case GoalDerivation::KeptSatisfied: return " that hold and did in the previous state";
-    case GoalDerivation::KeptUnsatisfied: return " that do not hold and did not in the previous state";
+    case GoalDerivation::AddedSatisfied: return " that newly hold (not in the previous state)";
+    case GoalDerivation::AddedUnsatisfied: return " that newly do not hold (they did in the previous state)";
+    case GoalDerivation::KeptSatisfied: return " that still hold (as in the previous state)";
+    case GoalDerivation::KeptUnsatisfied: return " that still do not hold (as in the previous state)";
     }
     return "";
 }

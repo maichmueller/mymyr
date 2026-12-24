@@ -23,8 +23,8 @@ valid step ``count`` int32 [N] and the steps' actions (int32 [N, H] and [N, H, B
 concatenates the history arrays of its batches as it does every other array. What the device does not encode: the
 Simple graph with numeric relations or of a horizon. Shared statics (``statics='shared'``) keep one static block per
 instance of the batch, as on the host. The device evaluates axioms into scratch when a graph needs derived atoms and
-``derived=`` is absent; supplied derived words take precedence. The previous states of the rows (``previous=``), which an
-encoder with added or kept parts of the goals needs, are state words like the rows, and ``previous_derived=`` their
+``derived=`` is absent; supplied derived words take precedence. The previous states of the rows (``previous=``), which
+an encoder with added or kept parts of the goals needs, are state words like the rows, and ``previous_derived=`` their
 derived words.
 
 A schema bound to a relation definition (``spec=``) takes its inputs (``inputs=``) as CUDA arrays of the host forms:
@@ -87,8 +87,8 @@ _POINTER_FIELDS = len(_OUTPUTS) + len(_RELATION_SCRATCH) + 1
 # canonical index); the
 # horizon view (node offsets, edge offsets, src, dst, schema, binding, nodes, edges, label width, scratch, scratch
 # words, status); the constant literals of the goals and of the subgoal layers (rows, row stride, capacity, width); the
-# actions of the history steps (schema, binding, binding width); the previous states and their derived words (pointer, row
-# stride).
+# actions of the history steps (schema, binding, binding width); the previous states and their derived words (pointer,
+# row stride).
 _ROW_STATES = 1
 _ROW_DERIVED = 5
 _ROW_ACTIONS = 35
@@ -296,8 +296,8 @@ class Collection(NamedTuple):
 
 def _definition(encoder: Any) -> tuple[tuple, tuple[Collection, ...]]:
     """The inputs (name, kind, arity, fields: per field its name and the dtype of its array) and collections of the
-    definition of an encoder's schema, in definition order, from its logical signature: a collection's arrays are the results at its
-    positions, never found by their names."""
+    definition of an encoder's schema, in definition order, from its logical signature: a collection's arrays are the
+    results at its positions, never found by their names."""
     signature = encoder.signature
     core = _CORE_OPERANDS | _PREVIOUS_OPERANDS if encoder.reads_previous else _CORE_OPERANDS
     inputs: dict[str, list] = {}
@@ -1958,6 +1958,10 @@ class DeviceFlatStream:
     Appended rows give theirs as ``encode`` takes them (``history=``), with at most that many steps, masks as wide as
     the table's words and bindings as wide as its largest action arity; a row appended without history has none.
 
+    The ring of an encoder that compares the goals with a previous state (``reads_previous``) holds the state before
+    each row, and with ``derived`` its derived words too; every append gives them as ``encode`` takes them
+    (``previous=``, ``previous_derived=``). Without ``derived`` a flush evaluates the derived words of both.
+
     With a custom schema whose definition has inputs, each row also holds their values: ``input_shapes`` gives K of
     each object-rows input and H of each sequence (by handle or name), the most rows or items a row can hold. Appended
     rows give their inputs as ``encode`` takes them (``inputs=``); the ring keeps each row's state words, object rows
@@ -2015,6 +2019,8 @@ class DeviceFlatStream:
         self._states = torch.empty((capacity, table.words + table.numeric_words), dtype=torch.int64, device=self.device)
         self._ids = torch.empty(capacity, dtype=torch.int32, device=self.device)
         self._derived = torch.empty((capacity, table.derived_words), dtype=torch.int64, device=self.device) if derived else None
+        self._previous = torch.empty_like(self._states) if encoder.reads_previous else None
+        self._previous_derived = torch.empty_like(self._derived) if derived and encoder.reads_previous else None
         self._goals = None
         if goals:
             self._goals = tuple(torch.empty((capacity, table.words), dtype=torch.int64, device=self.device) for _ in range(2))
@@ -2052,7 +2058,8 @@ class DeviceFlatStream:
                 self._history = (*masks[:2], dt, count, *masks[2:], schema, binding)
             else:
                 self._history = (*masks[:2], dt, count, *(masks[2:] if masks[2] is not None else ()))
-        self._rows = _Rows(torch, self._states, self._ids, self._derived, self._goals, self._subgoals, self._history)
+        self._rows = _Rows(torch, self._states, self._ids, self._derived, self._goals, self._subgoals, self._history,
+                           self._previous, self._previous_derived)
         if self._actions is not None:
             offsets, schema, binding, index = self._actions
             self._rows.fields[_ROW_ACTIONS:_ROW_HORIZON] = [offsets.data_ptr(), schema.data_ptr(), binding.data_ptr(),
@@ -2092,12 +2099,14 @@ class DeviceFlatStream:
         return int(self.device_status[1].item())
 
     def append(self, states: Any, task_ids: Any = None, *, derived: Any = None, goals: Any = None,
-               history: Any = None, inputs: Any = None, subgoals: Any = None, actions: Any = None) -> None:
+               history: Any = None, inputs: Any = None, subgoals: Any = None, actions: Any = None,
+               previous: Any = None, previous_derived: Any = None) -> None:
         """Copy CUDA rows into the ring. Widths and optional inputs match the columns chosen at construction;
         ``history`` and ``subgoals`` take the forms of ``encode`` with at most the ring's steps and layers (none: the
         rows have no steps, their layers are empty); ``inputs`` the inputs of a custom schema's definition, as
         ``encode`` takes them (without rows, none is needed); ``actions`` the expansion of the rows, which every
-        append to a ring with action rows gives."""
+        append to a ring with action rows gives; ``previous`` and ``previous_derived`` the state before each row, for an
+        encoder that ``reads_previous``."""
         torch = _torch()
         self._check_stream()
         keep: list = []
@@ -2115,7 +2124,10 @@ class DeviceFlatStream:
             raise _error("the device ring holds no expansion rows: construct it with actions=<rows>"
                          if self._actions is None else
                          "the device ring holds the expansion rows of its states: every append gives them (actions=)")
-        rows = _Rows(torch, states, ids, d, g, sub, h)
+        _need_previous(self.encoder, previous is not None, previous_derived is not None)
+        before, before_derived = (None if x is None else _cuda_tensor(torch, x, name, keep)
+                                  for x, name in ((previous, "previous"), (previous_derived, "previous_derived")))
+        rows = _Rows(torch, states, ids, d, g, sub, h, before, before_derived)
         if rows.device != self.device:
             raise _error("appended rows and the device ring must be on the same device")
         if actions is not None:
@@ -2167,7 +2179,7 @@ class DeviceFlatStream:
         if caps[0] < self.capacity:
             raise _error("flush graph capacity must cover the entire device ring")
         result, scratch = _flush_rows(torch, self._native, self._stream_ptr, self._rows, self.device_status,
-                                      self.encoder, self.capacity, caps, self.device, self._derived is not None,
+                                      self.encoder, self.capacity, caps, self.device, self._rows.derived_given,
                                       inputs=None if self._inputs is None else
                                       _input_pointers(self._layout, self._inputs.views()),
                                       collections=_collection_capacities(capacities, layout, self.encoder))
@@ -2181,10 +2193,10 @@ def _flush_rows(torch: Any, native: Any, stream: int, rows: "_Rows", status: Any
     """Encodes the live rows of a ring (``rows``, with its int64 [3] ``status``: first row, live count, dropped rows)
     into a batch of the graph capacity ``capacity`` and the capacities ``caps`` (of ``_capacities``), with the private
     relation storage of a Simple-only fill, and empties the ring, on ``stream`` without a host wait. ``derived``: the
-    rows carry their derived words. ``zero_unused`` also zeroes the variable arrays past their sizes. Returns the batch
-    (its ``device_graphs`` the live count) and the scratch, which must live as long as the batch. ``inputs``: the
-    native arrays of the ring's inputs of a definition (_input_pointers), ``collections`` the capacities of its
-    collections."""
+    rows carry their derived words (and those of their previous states). ``zero_unused`` also zeroes the variable arrays
+    past their sizes. Returns the batch (its ``device_graphs`` the live count) and the scratch, which must live as long
+    as the batch. ``inputs``: the native arrays of the ring's inputs of a definition (_input_pointers), ``collections``
+    the capacities of its collections."""
     layout = layout_of(encoder)
     out = _outputs(torch, layout.specs(torch, capacity, *caps[1:5], numeric=caps[5], static_instances=caps[6],
                                        static_args=caps[7], collections=collections), device)

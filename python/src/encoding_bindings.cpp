@@ -697,12 +697,13 @@ constexpr const char* k_option_doc =
     "'added_unsatisfied' (`[sat-]`) list the goals that hold now and did not before and those that held and no longer "
     "do, 'kept_satisfied' (`[sat=]`) and 'kept_unsatisfied' (`[unsat=]`) those that hold, or do not, now as before: "
     "with one of these four names, here or in `nodes` or `targets`, a call gives the state before each row "
-    "(`previous`). In a delta horizon the added parts list what a node changes against its root. nodes: what has an entity of its own, a collection of 'object', "
-    "'goal', 'subgoal', 'action' and 'history'; 'object' is required. A relation starts with the node of its item when "
-    "every item of the relation has one, so `[+]at[g][sat]` is (goal, ball, room) with goal nodes and (ball, room) "
-    "without. 'goal' gives every goal literal a node with the role of the part it is in, goal_satisfied or "
-    "goal_unsatisfied (role goal if goal_derivations has 'plain'); 'goal_satisfied' and 'goal_unsatisfied' give a node "
-    "to one part, and 'goal_plain' to every goal in one undivided group; 'subgoal' likewise for the subgoal levels. "
+    "(`previous`). In a delta horizon the added parts list what a node changes against its root. nodes: "
+    "what has an entity of its own, a collection of 'object', 'goal', 'subgoal', 'action' and 'history'; 'object' is "
+    "required. A relation starts with the node of its item when every item of the relation has one, so "
+    "`[+]at[g][sat]` is (goal, ball, room) with goal nodes and (ball, room) without. 'goal' gives every goal literal a "
+    "node with the role of the part it is in, goal_satisfied or goal_unsatisfied (role goal if "
+    "goal_derivations has 'plain'); 'goal_satisfied' and 'goal_unsatisfied' give a node to one part, and 'goal_plain' "
+    "to every goal in one undivided group; 'subgoal' likewise for the subgoal levels. "
     "'goal_added_satisfied', 'goal_added_unsatisfied', 'goal_kept_satisfied' and 'goal_kept_unsatisfied' are the "
     "parts of these two against the previous state: a finer part takes its goals out of the coarser one named with "
     "it. "
@@ -1685,8 +1686,8 @@ struct ImportedRows
 };
 
 /// Checks that the State objects of `states` (`what`: "state" or "previous state") are states of the instances of their
-/// rows. With `maps`, states of a task with lazy atom slots get the map to the slots of their instance there (one per row,
-/// or none for a batch that needs no map); without it they are refused.
+/// rows. With `maps`, states of a task with lazy atom slots get the map to the slots of their instance there (one per
+/// row, or none for a batch that needs no map); without it they are refused.
 void check_state_tasks(ImportedRows& rows, const rl::TaskTable& table, const StateBatch& states, const i32* ids,
                        const char* what, std::vector<SlotMapView>* slot_maps)
 {
@@ -1726,17 +1727,18 @@ void check_state_tasks(ImportedRows& rows, const rl::TaskTable& table, const Sta
             }
         }
         if (given.uid() == expected.uid() ||
-            (given.fingerprint() == expected.fingerprint() && given.encoding_fingerprint() == expected.encoding_fingerprint()))
+            (given.fingerprint() == expected.fingerprint() &&
+             given.encoding_fingerprint() == expected.encoding_fingerprint()))
             continue;
-        throw nb::value_error((std::string("mymyr: encoding: ") + what + " " + std::to_string(row) + " is not a state of instance " +
-                               std::to_string(instance) + " of the table (its task id): its task differs in fingerprint or "
-                               "atom encoding")
+        throw nb::value_error((std::string("mymyr: encoding: ") + what + " " + std::to_string(row) +
+                               " is not a state of instance " + std::to_string(instance) +
+                               " of the table (its task id): its task differs in fingerprint or atom encoding")
                                   .c_str());
     }
 }
 
-/// The state rows and instance ids of a call: `state_arg` goes to rows.states; the result is the validated instance of each
-/// row (null: instance 0).
+/// The state rows and instance ids of a call: `state_arg` goes to rows.states; the result is the validated instance of
+/// each row (null: instance 0).
 const i32* import_state_rows(ImportedRows& rows, const rl::TaskTable& table, StatesLike state_arg, TaskIdsArg task_ids,
                              bool allow_maps = false)
 {
@@ -2004,8 +2006,7 @@ void import_spec_input(ImportedRows& rows, const encoding::SpecProgram::Input& i
     {
         std::vector<i64> lead;
         u32 words = 0;
-        a.words = rows.imports.words_nd(value, name.c_str(), {g}, false, lead, words);
-        a.stride = words;
+        a.words = rows.imports.words_nd(value, name.c_str(), {g}, false, lead, words, &a.stride);
         a.width = words;
         return;
     }
@@ -2462,8 +2463,8 @@ nb::list definition_inputs(const encoding::EncodingSchema& schema, const nb::dic
 void need_previous(const encoding::EncodingSchema& schema, bool given, bool derived)
 {
     if (schema.reads_previous() && !given)
-        throw nb::value_error("mymyr: encoding: this schema compares with a previous state: pass previous=, at the first "
-                              "state of an episode the states themselves");
+        throw nb::value_error("mymyr: encoding: this schema compares with a previous state: pass previous=, at the "
+                              "first state of an episode the states themselves");
     if (!schema.reads_previous() && (given || derived))
         throw nb::value_error("mymyr: encoding: previous states are given, but no part of the goals in the schema "
                               "compares with them (goal_derivations, nodes and targets name no added or kept part)");
@@ -3046,25 +3047,31 @@ PyFlatBatch flush_stream(Py& self, Arg<ann::Framework> framework, IntArg threads
     return output;
 }
 
-/// The rows of a stream's append or update: those of `encode`, with the inputs of a custom schema's definition.
+/// The rows of a stream's append or update: those of `encode`, with the previous states of a schema that compares with
+/// them and the inputs of a custom schema's definition.
 void import_stream_rows(ImportedRows& rows, const encoding::FlatEncoder& encoder, StatesLike states,
                         TaskIdsArg task_ids, DerivedArg derived, GoalsArg goals, ActionsArg actions,
-                        SubgoalsArg subgoals, HistoryArg history, const InputsArg& inputs)
+                        SubgoalsArg subgoals, HistoryArg history, const InputsArg& inputs, StatesLike previous,
+                        DerivedArg previous_derived)
 {
     if (inputs && inputs->size() != 0 && !encoder.schema().custom())
         throw nb::value_error(
             "mymyr: encoding: inputs are given, but the encoder's schema binds no relation definition with inputs");
     import_rows(rows, encoder, states, task_ids, derived, goals, actions, subgoals, history);
     need_complete_actions(rows);
+    need_previous(encoder.schema(), !previous.is_none(), !previous_derived.is_none());
+    if (!previous.is_none())
+        import_previous(rows, encoder, previous, previous_derived);
     import_spec_inputs(rows, encoder.schema(), inputs);
 }
 
 void append_to_stream(PyFlatStream& self, StatesLike states, TaskIdsArg task_ids, DerivedArg derived, GoalsArg goals,
-                      ActionsArg actions, SubgoalsArg subgoals, HistoryArg history, const InputsArg& inputs)
+                      ActionsArg actions, SubgoalsArg subgoals, HistoryArg history, const InputsArg& inputs,
+                      StatesLike previous, DerivedArg previous_derived)
 {
     ImportedRows rows;
     import_stream_rows(rows, *self.owner().encoder, states, task_ids, derived, goals, actions, subgoals, history,
-                       inputs);
+                       inputs, previous, previous_derived);
     nb::gil_scoped_release release;
     self.stream->append(rows.input);
 }
@@ -3073,12 +3080,13 @@ void append_to_stream(PyFlatStream& self, StatesLike states, TaskIdsArg task_ids
 template<class Change>
 void change_mutable_stream(PyFlatMutableStream& self, IndicesArg indices_arg, StatesLike states, TaskIdsArg task_ids,
                            DerivedArg derived, GoalsArg goals, ActionsArg actions, SubgoalsArg subgoals,
-                           HistoryArg history, const InputsArg& inputs, Change change)
+                           HistoryArg history, const InputsArg& inputs, StatesLike previous,
+                           DerivedArg previous_derived, Change change)
 {
     const std::vector<i64> indices = index_list(indices_arg);
     ImportedRows rows;
     import_stream_rows(rows, *self.owner().encoder, states, task_ids, derived, goals, actions, subgoals, history,
-                       inputs);
+                       inputs, previous, previous_derived);
     try
     {
         nb::gil_scoped_release release;
@@ -3097,7 +3105,9 @@ constexpr const char* k_row_inputs_doc =
     "With `actions`, the rows of the expansion belong to the states of this call, in order (`actions.num_states` equals "
     "the number of rows): the stream keeps their schemas and bindings, graph by graph. With a custom schema, "
     "`inputs` gives the inputs of its definition as in `encode` (every row of the stream gives the same ones): the "
-    "stream keeps each row's state words, live object rows and retained items, a ring's items in logical order. ";
+    "stream keeps each row's state words, live object rows and retained items, a ring's items in logical order. "
+    "`previous` and `previous_derived` are as in `encode`: the stream of an encoder that `reads_previous` keeps the "
+    "state before each row. ";
 }  // namespace
 
 /// Pickling of an encoder class: its table and options with the schema fingerprint; loading builds the encoder again and
@@ -4544,11 +4554,11 @@ void bind_encoding(nb::module_& parent)
              "previous_derived"_a = nb::none(),
              "Encodes the rows `states` (an array of state words [N, W] of any DLPack framework, u64 words or u32 halves "
              "[N, 2W], or a State or list of States) into one graph each. task_ids: the instance of each row (required "
-             "for a table of several instances). previous: the state before each row, in the form of the states, for an "
-             "encoder with added or kept parts of the goals (`reads_previous`), which needs it, and for no other one: the "
-             "goals of a row are compared with the same goals in it. At the first state of an episode pass the state "
-             "itself: then no goal is newly satisfied or unsatisfied. previous_derived: their derived atom words, as "
-             "`derived`. derived: the derived atom words of each row [N, D] (default: evaluated "
+             "for a table of several instances). previous: the state before each row, in the form of the states, for "
+             "an encoder with added or kept parts of the goals (`reads_previous`), which needs it, and for no other "
+             "one: the goals of a row are compared with the same goals in it. At the first state of an episode pass "
+             "the state itself: then no goal is newly satisfied or unsatisfied. previous_derived: their derived "
+             "atom words, as `derived`. derived: the derived atom words of each row [N, D] (default: evaluated "
              "here). goals: a goal for every row instead of its instance's goal, (goal_pos, goal_neg) or "
              "(goal_pos, goal_neg, goal_derived_pos, goal_derived_neg): masks over the fluent (derived) atom slots "
              "[N, W] ([N, D]), or [1, W] for one goal shared by all rows, as `rl.goal_masks` returns them, or the "
@@ -4851,7 +4861,7 @@ void bind_encoding(nb::module_& parent)
     stream_class
         .def("append", &append_to_stream, "states"_a, "task_ids"_a = nb::none(), nb::kw_only(), "derived"_a = nb::none(),
              "goals"_a = nb::none(), "actions"_a = nb::none(), "subgoals"_a = nb::none(), "history"_a = nb::none(),
-             "inputs"_a = nb::none(),
+             "inputs"_a = nb::none(), "previous"_a = nb::none(), "previous_derived"_a = nb::none(),
              (std::string("Appends the rows `states`. ") + k_row_inputs_doc +
               "A call that raises appends nothing. Errors that only the encoder sees (a state bit the instance has no "
               "atom for, actions out of canonical order, labels of another instance) raise at the flush, which then keeps "
@@ -4885,16 +4895,17 @@ void bind_encoding(nb::module_& parent)
         .def(
             "append",
             [](PyFlatMutableStream& self, IndicesArg indices, StatesLike states, TaskIdsArg task_ids, DerivedArg derived,
-               GoalsArg goals, ActionsArg actions, SubgoalsArg subgoals, HistoryArg history, const InputsArg& inputs)
+               GoalsArg goals, ActionsArg actions, SubgoalsArg subgoals, HistoryArg history, const InputsArg& inputs,
+               StatesLike previous, DerivedArg previous_derived)
             {
                 change_mutable_stream(self, indices, states, task_ids, derived, goals, actions, subgoals, history,
-                                      inputs,
+                                      inputs, previous, previous_derived,
                                       [](encoding::FlatMutableStream& stream, std::span<const i64> at,
                                          const encoding::EncodeInput& in) { stream.append(at, in); });
             },
             "indices"_a, "states"_a, "task_ids"_a = nb::none(), nb::kw_only(), "derived"_a = nb::none(),
             "goals"_a = nb::none(), "actions"_a = nb::none(), "subgoals"_a = nb::none(), "history"_a = nb::none(),
-            "inputs"_a = nb::none(),
+            "inputs"_a = nb::none(), "previous"_a = nb::none(), "previous_derived"_a = nb::none(),
             (std::string("Stores row k of `states` under `indices[k]` (an int, an integer array or a sequence of ints; "
                          "any 64-bit integers, negative ones included). ") +
              k_row_inputs_doc +
@@ -4903,16 +4914,17 @@ void bind_encoding(nb::module_& parent)
         .def(
             "update",
             [](PyFlatMutableStream& self, IndicesArg indices, StatesLike states, TaskIdsArg task_ids, DerivedArg derived,
-               GoalsArg goals, ActionsArg actions, SubgoalsArg subgoals, HistoryArg history, const InputsArg& inputs)
+               GoalsArg goals, ActionsArg actions, SubgoalsArg subgoals, HistoryArg history, const InputsArg& inputs,
+               StatesLike previous, DerivedArg previous_derived)
             {
                 change_mutable_stream(self, indices, states, task_ids, derived, goals, actions, subgoals, history,
-                                      inputs,
+                                      inputs, previous, previous_derived,
                                       [](encoding::FlatMutableStream& stream, std::span<const i64> at,
                                          const encoding::EncodeInput& in) { stream.update(at, in); });
             },
             "indices"_a, "states"_a, "task_ids"_a = nb::none(), nb::kw_only(), "derived"_a = nb::none(),
             "goals"_a = nb::none(), "actions"_a = nb::none(), "subgoals"_a = nb::none(), "history"_a = nb::none(),
-            "inputs"_a = nb::none(),
+            "inputs"_a = nb::none(), "previous"_a = nb::none(), "previous_derived"_a = nb::none(),
             (std::string("Replaces the rows under `indices` with the rows `states`, with all their inputs. ") +
              k_row_inputs_doc +
              "Raises KeyError for an index that is not held and ValueError for one that repeats; a call that raises "

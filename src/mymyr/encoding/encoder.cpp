@@ -444,8 +444,8 @@ FlatSizes FlatEncoder::count(const EncodeInput& in, ThreadPool& pool, EncodeScra
     {
         const rl::StateBatchView& previous = in.previous;
         if (graphs && states.words + states.numeric_words && !previous.data)
-            invalid("this schema compares with a previous state, which the call does not give: at the first state of an "
-                    "episode it is the state itself");
+            invalid("this schema compares with a previous state, which the call does not give: at the first state of "
+                    "an episode it is the state itself");
         if (graphs && (previous.rows != graphs || previous.words != states.words ||
                        previous.numeric_words != states.numeric_words))
             invalid("the previous states are " + std::to_string(previous.rows) + " rows of " +

@@ -24,11 +24,12 @@ encoder is collected or unregistered; tracing a function anew needs its encoder 
 the handle needs the encoder kept alive elsewhere).
 
 What the target encodes: what the device encodes, on both platforms (a function gives the same arrays wherever it
-runs): the rows with their goals, subgoal layers, history steps, previous states (``previous=``, for a schema that splits
-the goals by one) and the actions of their expansion, but no horizons, no schema the device refuses, no actions of rows with numeric values, and the rows' derived words are required where the
-device cannot evaluate the axioms a graph reads (an axiom body or object set beyond the device's matcher limits). Shared
-statics are refused because the fixed FFI result signature has no static-block arrays. Such calls raise
-``ValueError`` (``mymyr: encoding: ...``) when the function is traced.
+runs): the rows with their goals, subgoal layers, history steps, previous states (``previous=``, for a schema that
+splits the goals by one) and the actions of their expansion, but no horizons, no schema the device refuses, no actions
+of rows with numeric values, and the rows' derived words are required where the device cannot evaluate the axioms a
+graph reads (an axiom body or object set beyond the device's matcher limits). Shared statics are refused because the
+fixed FFI result signature has no static-block arrays. Such calls raise ``ValueError`` (``mymyr: encoding: ...``) when
+the function is traced.
 
 Actions: ``encode(actions=True)`` expands the rows with ``mymyr.rl.jax.expand_flat`` and encodes their actions, and
 ``actions=`` takes the rows of an expansion that the caller made (``mymyr.rl.jax.expand_flat``, an environment's

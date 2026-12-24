@@ -182,8 +182,8 @@ TEST(EncodingSchema, ThePartsAgainstThePreviousStateHaveRelationsNodesAndTargets
 
     // a goal has one node: a part and the rest of the part that it divides
     FlatOptions finer;
-    finer.nodes = std::vector<NodeName>{NodeKind::Object, {NodeKind::Goal, D::Satisfied}, {NodeKind::Goal, D::Unsatisfied},
-                                        {NodeKind::Goal, D::AddedSatisfied}};
+    finer.nodes = std::vector<NodeName>{NodeKind::Object, {NodeKind::Goal, D::Satisfied},
+                                        {NodeKind::Goal, D::Unsatisfied}, {NodeKind::Goal, D::AddedSatisfied}};
     EXPECT_THROW((void)EncodingSchema::create(blocks(), finer), std::invalid_argument);
     (*finer.nodes)[1] = {NodeKind::Goal, D::KeptSatisfied};
     finer.targets = {{NodeKind::Goal, D::AddedSatisfied}};

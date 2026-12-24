@@ -254,6 +254,9 @@ def test_explain_records_and_pickles_keep_the_parts(rows_of):
         again = pickle.loads(pickle.dumps(encoder))
         assert again.schema_fingerprint == encoder.schema_fingerprint and again.reads_previous
         same_arrays(expected, again.encode(rows.states, previous=rows.previous))
+    text = str(encoding.FlatRelationEncoder(rows.table, targets=("goal",), goal_derivations=FOUR).explain())
+    for part in ("newly hold", "newly do not hold", "still hold", "still do not hold"):
+        assert part in text, part
     assert "previous" not in str(encoding.FlatRelationEncoder(rows.table, targets=("goal",)).explain())
 
 
@@ -323,6 +326,25 @@ def test_a_definition_extends_a_preset_that_reads_previous_states(rows_of):
     free = encoding.EncodingSpec.preset(targets=("goal",))
     free.input.state_words("previous")
     assert not encoding.EncodingSchema(rows.table, spec=free).reads_previous
+
+
+def test_state_words_of_an_input_may_be_a_slice_of_wider_rows(rows_of):
+    """The words of an input are read from the first columns of wider rows, as the states are, in every word format."""
+    rows = rows_of("blocks__probBLOCKS-8-0")
+    spec = encoding.EncodingSpec()
+    earlier = spec.input.state_words("earlier")
+    on = spec.state.facts("on", arity=2) - earlier.facts("on", arity=2)
+    spec.relation("added_on", each=on, slots=on.objects)
+    encoder = encoding.FlatRelationEncoder(rows.table, spec=spec)
+    words, before = words_of(rows, rows.states), words_of(rows, rows.previous)
+    want = encoder.encode(words, inputs={"earlier": before})
+    wide = np.concatenate([before, np.full((len(before), 2), 0xFF, np.uint64)], axis=1)
+    width = before.shape[1]
+    for given in (wide[:, :width], wide.view(np.int64)[:, :width], wide.view(np.uint32)[:, : 2 * width]):
+        same_arrays(want, encoder.encode(words, inputs={"earlier": given}))
+    for given in (np.repeat(before, 2, axis=1)[:, ::2], before[::-1]):  # columns apart, rows backwards
+        with pytest.raises(TypeError, match="'earlier' must have contiguous rows of whole words"):
+            encoder.encode(words, inputs={"earlier": given})
 
 
 # ------------------------------------------------------------------------------------------------ every way to a batch
@@ -540,3 +562,55 @@ def check_jax_derived(platform):
             same_batch(host, batch)
     finally:
         ej.unregister(encoder)
+
+
+# ------------------------------------------------------------------------------------------------ streams
+
+
+@pytest.mark.parametrize("derived", [False, True])
+@pytest.mark.parametrize("form", ["four-parts", "relation-major-omit"])
+def test_a_stream_keeps_the_previous_state_of_each_row(form, derived):
+    """Appends of arrays with their previous states, derived words and goals flush to one encode of the rows; the arrays
+    may be written once an append has returned."""
+    rows = beacons()
+    encoder = encoding.FlatRelationEncoder(rows.table, max_goal_level=1, **FORMS[form])
+    words, before = words_of(rows, rows.states), words_of(rows, rows.previous)
+    ids = np.asarray(rows.task_ids, np.int32)
+    given = {"derived": derived_of(rows, rows.states), "previous_derived": derived_of(rows, rows.previous)}
+    given = given if derived else {}
+    want = encoder.encode(words, ids, previous=before, **given)
+    stream = encoder.stream()
+    for _ in range(2):
+        for part in (slice(0, 3), slice(3, 3), slice(3, None)):
+            copies = [x[part].copy() for x in (words, ids, before)]
+            stream.append(copies[0], copies[1], previous=copies[2], **{k: v[part] for k, v in given.items()})
+            for x in copies:
+                x[...] = 0
+        same_arrays(want, stream.flush())
+    stream.append(rows.states, rows.task_ids, previous=rows.previous)  # States, as encode takes them
+    same_arrays(encoder.encode(rows.states, rows.task_ids, previous=rows.previous), stream.flush())
+    with pytest.raises(ValueError, match=MESSAGE):
+        stream.append(words, ids)
+    with pytest.raises(ValueError, match="previous"):
+        encoding.FlatRelationEncoder(rows.table).stream().append(words, ids, previous=before)
+    assert len(stream) == 0
+
+
+def test_a_mutable_stream_updates_the_previous_states_with_the_rows(rows_of):
+    rows = rows_of("blocks__probBLOCKS-8-0")
+    encoder = encoding.FlatRelationEncoder(rows.table, max_goal_level=1, **FORMS["four-parts"])
+    words, before = words_of(rows, rows.states), words_of(rows, rows.previous)
+    stream, row = encoder.mutable_stream(), {}  # the row of each index
+    for call, indices, picked in (("append", [5, 2, 9, -1], [0, 1, 2, 3]), ("update", [9, 5], [4, 5]),
+                                  ("append", [3], [6])):
+        getattr(stream, call)(indices, words[picked], previous=before[picked])
+        row.update(zip(indices, picked))
+    stream.remove([2])
+    del row[2]
+    order = [row[index] for index in sorted(row)]
+    want = encoder.encode(words[order], previous=before[order])
+    same_arrays(want, stream.flush())
+    same_arrays(want, stream.flush())  # the rows stay
+    for call in (stream.append, stream.update):
+        with pytest.raises(ValueError, match=MESSAGE):
+            call([7 if call == stream.append else 9], words[:1])

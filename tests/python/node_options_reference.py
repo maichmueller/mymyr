@@ -2,7 +2,8 @@
 a schema ends up with and which calls it refuses, with the text of the refusal.
 
 A goal literal is in one of four classes, by its truth in the encoded state and in the previous one: now + 2 * before. A
-name covers one, two or all of them. Every refusal carries `fix`: option values that make the call work, which its text spells out."""
+name covers one, two or all of them. Every refusal carries `fix`: option values that make the call work, which its text
+spells out."""
 
 from __future__ import annotations
 

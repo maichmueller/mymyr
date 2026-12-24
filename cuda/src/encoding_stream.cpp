@@ -26,6 +26,26 @@ void check_ring_constants(const encoding::ConstantInput& c, const encoding::Cons
                std::to_string(ring.capacity) + " of " + std::to_string(ring.width));
 }
 
+/// The previous states of appended rows against the columns of a ring (none: ring.previous null).
+void check_ring_previous(const DeviceEncodeInput& in, const DeviceEncodeInput& ring)
+{
+    if (!ring.previous && (in.previous || in.previous_derived))
+        refuse("previous states are given, but the device ring's schema does not compare with them");
+    if (!ring.previous)
+        return;
+    if (!in.previous)
+        refuse("the device ring holds the previous state of each row: every append gives them, at the first state of "
+               "an episode the states themselves");
+    if (in.previous_stride < u64{in.state_words} + in.numeric_words)
+        refuse("the row stride of the previous states is smaller than their width");
+    if (bool(in.previous_derived) != bool(ring.previous_derived) ||
+        (in.previous_derived && in.previous_derived_stride < ring.previous_derived_stride))
+        refuse(ring.previous_derived ? "the device ring holds the derived words of the previous states: every append "
+                                       "gives them, as wide as the table's"
+                                     : "the device ring holds no derived words of the previous states: construct it "
+                                       "with derived words");
+}
+
 /// The subgoal layers of appended rows against the columns of a ring (none: ring.subgoals.layers 0).
 void check_ring_subgoals(const DeviceEncodeInput& in, const DeviceEncodeInput& ring)
 {
@@ -115,6 +135,7 @@ void append_rows(const DeviceEncodeInput& in, const DeviceEncodeInput& ring, u64
     check_ring_history(in.history, ring.history);
     check_ring_subgoals(in, ring);
     check_ring_actions(in.actions, ring.actions);
+    check_ring_previous(in, ring);
     if (!status || !ring.graphs || !ring.states || !ring.task_ids || in.graphs_device || in.row_start || in.dropped ||
         !in.states || in.state_words != ring.state_words || in.numeric_words != ring.numeric_words ||
         in.state_stride < u64{in.state_words} + in.numeric_words ||
@@ -496,7 +517,7 @@ struct DeviceRowStream::Impl
             program = schema.spec().get();
         else if (!input_extents.empty())
             throw std::invalid_argument("mymyr: encoding: input_extents are for a definition with inputs");
-        columns.reserve(28 + (program ? 8 * program->inputs.size() : 0));
+        columns.reserve(30 + (program ? 8 * program->inputs.size() : 0));
         auto allocate = [&](u64 count, u64 width) -> void*
         {
             if (width && count > std::numeric_limits<u64>::max() / width)
@@ -513,6 +534,17 @@ struct DeviceRowStream::Impl
         ring.task_ids = static_cast<i32*>(allocate(capacity, sizeof(i32)));
         if (derived && ring.derived_stride)
             ring.derived = static_cast<u64*>(allocate(capacity, ring.derived_stride * sizeof(u64)));
+        if (host->schema().reads_previous())
+        {
+            ring.previous_stride = ring.state_stride;
+            ring.previous = static_cast<u64*>(allocate(capacity, ring.previous_stride * sizeof(u64)));
+            if (ring.derived)
+            {
+                ring.previous_derived_stride = ring.derived_stride;
+                ring.previous_derived =
+                    static_cast<u64*>(allocate(capacity, ring.previous_derived_stride * sizeof(u64)));
+            }
+        }
         if (goals)
         {
             ring.goal_pos = static_cast<u64*>(allocate(capacity, ring.goal_words * sizeof(u64)));

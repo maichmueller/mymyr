@@ -21,8 +21,8 @@ struct GoalLiteralBound
 
 /// The most that a graph's goal and subgoal literals add: `graph` for the literals of the slots and, with the
 /// instance's goal, its literals of fixed truth; and `literal` for each constant literal of a row's own goal or subgoal
-/// layers. A literal holds or does not, now and in the previous state, so it has the tuples of the relations that list one
-/// of the classes (goal_class).
+/// layers. A literal holds or does not, now and in the previous state, so it has the tuples of the relations that list
+/// one of the classes (goal_class).
 struct GoalBounds
 {
     GoalLiteralBound graph, literal;

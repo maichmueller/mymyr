@@ -1671,8 +1671,8 @@ void DeviceEncoder::run(Phase phase, const detail::EncodingExecution& execution,
     if (schema.reads_previous())
     {
         if (graphs && in.state_words && !in.previous)
-            invalid("this schema compares with a previous state, which the call does not give: at the first state of an "
-                    "episode it is the state itself");
+            invalid("this schema compares with a previous state, which the call does not give: at the first state of "
+                    "an episode it is the state itself");
         if (in.previous && in.previous_stride < u64{in.state_words} + in.numeric_words)
             invalid("the row stride of the previous states is smaller than the states' width");
         if (in.previous_derived && in.previous_derived_stride < facts.derived_words)

@@ -188,8 +188,8 @@ enum class TargetGroup : u8
     SubgoalKeptUnsatisfied,
 };
 
-/// The role of the nodes of the goal literals (`subgoal`: of the subgoal levels) of a part, and the group of the targets
-/// among them. Plain is the undivided goal.
+/// The role of the nodes of the goal literals (`subgoal`: of the subgoal levels) of a part, and the group of the
+/// targets among them. Plain is the undivided goal.
 [[nodiscard]] constexpr EntityRole goal_role(bool subgoal, GoalDerivation part) noexcept
 {
     if (part == GoalDerivation::Plain)

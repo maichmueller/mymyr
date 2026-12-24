@@ -6,6 +6,7 @@
 #include "mymyr/core/thread_pool.hpp"
 #include "mymyr/encoding/collate.hpp"
 #include "mymyr/encoding/explain.hpp"
+#include "mymyr/encoding/stream.hpp"
 #include "mymyr/encoding/validate.hpp"
 
 #include <gtest/gtest.h>
@@ -379,7 +380,8 @@ TEST(PreviousState, TheStateAsItsOwnPreviousStateChangesNothing)
             EXPECT_EQ(seen[1] + seen[3], 0u);
             for (const Graph& graph : decode(*encoder->encode(in), encoder->schema()))
                 for (const auto& [cell, tuples] : graph.goals)
-                    if (cell.second == GoalDerivation::AddedSatisfied || cell.second == GoalDerivation::AddedUnsatisfied)
+                    if (cell.second == GoalDerivation::AddedSatisfied ||
+                        cell.second == GoalDerivation::AddedUnsatisfied)
                     {
                         EXPECT_TRUE(tuples.empty());
                     }
@@ -405,7 +407,8 @@ TEST(PreviousState, EveryThreadCountAndBatchSizeGivesTheSameGraphs)
             expect_same_bytes(*reference, *encoder->encode(in, pool, scratch));
         }
         const EncodeInput few = host_input(batch, 9, config.inputs);
-        const auto graphs = decode(*reference, encoder->schema()), alone = decode(*encoder->encode(few), encoder->schema());
+        const auto graphs = decode(*reference, encoder->schema());
+        const auto alone = decode(*encoder->encode(few), encoder->schema());
         ASSERT_EQ(alone.size(), 9u);
         for (u64 g = 0; g < alone.size(); ++g)
         {
@@ -492,7 +495,8 @@ TEST(PreviousState, TheNewlySatisfiedGoalsAreThoseOfADeltaHorizonFromThePrevious
                 const std::string name = std::to_string(predicate) + (sign > 0 ? "+" : "-") +
                                          std::string(to_string(cell.second));
                 for (const Tuple& tuple : tuples)
-                    got[graph_of[k]][name].insert(tuple.size() == 1 && tuple[0] >= graphs[k].num_objects ? Tuple{} : tuple);
+                    got[graph_of[k]][name].insert(
+                        tuple.size() == 1 && tuple[0] >= graphs[k].num_objects ? Tuple{} : tuple);
             }
         const auto offsets = ints(*expected, "relation_offsets"), arg_offsets = ints(*expected, "relation_arg_offsets");
         const auto args = ints(*expected, "relation_args"), entities = ints(*expected, "entity_offsets");
@@ -615,4 +619,97 @@ TEST(PreviousState, CollatedBatchesHoldTheSameGraphs)
                 EXPECT_EQ(got[g].targets, want.targets);
             }
         }
+}
+
+/// The rows [from, from + n) of `in`, whose per-row arrays have row strides.
+EncodeInput slice(const EncodeInput& in, u64 from, u64 n)
+{
+    EncodeInput out = in;
+    out.states.data = in.states.row(from);
+    out.states.rows = out.previous.rows = n;
+    out.previous.data = in.previous.row(from);
+    out.task_ids = in.task_ids + from;
+    out.derived = in.derived ? in.derived + from * in.derived_stride : nullptr;
+    out.previous_derived = in.previous_derived ? in.previous_derived + from * in.previous_derived_stride : nullptr;
+    out.goal_pos = in.goal_pos ? in.goal_pos + from * in.goal_stride : nullptr;
+    out.goal_neg = in.goal_neg ? in.goal_neg + from * in.goal_stride : nullptr;
+    out.goal_derived_pos = in.goal_derived_pos ? in.goal_derived_pos + from * in.goal_derived_stride : nullptr;
+    out.goal_derived_neg = in.goal_derived_neg ? in.goal_derived_neg + from * in.goal_derived_stride : nullptr;
+    return out;
+}
+
+TEST(PreviousState, StreamsKeepThePreviousStateOfEachRow)
+{
+    ThreadPool pool(1);
+    const auto table = table_of("features", {"p01", "p02", "p03", "p04"});
+    const Batch batch = make_batch(table, 30, true, 21);
+    for (const Config& config : previous_configs(false))
+    {
+        SCOPED_TRACE(config.name);
+        const auto encoder = FlatEncoder::create(table, config.options);
+        const EncodeInput all = host_input(batch, batch.count, config.inputs);
+        const auto expected = encoder->encode(all);
+        FlatStream stream(encoder);
+        for (const u64 first : {0u, 1u, 12u})
+            stream.append(slice(all, first, first == 0 ? 1 : first == 1 ? 11 : 18));
+        expect_same_bytes(*expected, *stream.flush(pool));
+        // under descending indices, and with rows replaced: the rows in the order of their indices
+        FlatMutableStream store(encoder);
+        for (u64 g = batch.count; g-- > 0;)
+            store.append(std::vector<i64>{static_cast<i64>(g)}, slice(all, (g + 7) % batch.count, 1));
+        for (u64 g = 0; g < batch.count; ++g)
+            store.update(std::vector<i64>{static_cast<i64>(g)}, slice(all, g, 1));
+        expect_same_bytes(*expected, *store.flush(pool));
+    }
+}
+
+TEST(PreviousState, StreamsRefuseRowsWithoutTheirPreviousState)
+{
+    ThreadPool pool(1);
+    const auto table = table_of("philosophers", {"p03-phil4"});
+    const auto encoder = FlatEncoder::create(table, four_parts());
+    const Batch batch = make_batch(table, 6, true, 5);
+    const Inputs given{true, false, false, 0, false, false, false, true};
+    const EncodeInput rows = host_input(batch, batch.count, given);
+    ASSERT_NE(rows.previous_derived, nullptr);
+    FlatStream stream(encoder), plain(FlatEncoder::create(table, FlatOptions{}));
+    stream.append(slice(rows, 0, 3));
+    const auto append = [&](FlatStream& to, auto&& change)
+    {
+        EncodeInput in = slice(rows, 3, 3);
+        change(in);
+        to.append(in);
+    };
+    expect_refused([&] { append(stream, [](EncodeInput& in) { in.previous = {}; }); },
+                   "this schema compares with a previous state");
+    expect_refused([&] { append(stream, [](EncodeInput& in) { in.previous.rows = 2; }); },
+                   "the previous states are 2 rows");
+    expect_refused([&] { append(stream, [](EncodeInput& in) { in.previous_derived = nullptr; }); },
+                   "the derived words of the previous states");
+    expect_refused([&] { append(plain, [](EncodeInput&) {}); }, "previous states are given");
+    append(stream, [](EncodeInput&) {});
+    expect_same_bytes(*encoder->encode(rows), *stream.flush(pool));
+}
+
+TEST(PreviousState, AStreamMapsThePreviousStateToTheSlotsOfItsTask)
+{
+    ThreadPool pool(1);
+    const auto fixed = test::pddl_task("blocks", "probBLOCKS-8-0");
+    TaskOptions options;
+    options.atoms = TaskOptions::Atoms::Lazy;
+    const auto lazy = Task::create(fixed->data(), options);
+    const auto twin = lazy->frozen();
+    const auto map = lazy->slot_map_to(*twin)->snapshot();
+    const State source = lazy->initial_state();
+    const auto encoder = FlatEncoder::create(lazy, four_parts());
+    std::vector<u64> before(source.words().begin(), source.words().end());
+    before[0] &= before[0] - 1;
+    EncodeInput in;
+    in.states = {source.words().data(), 1, source.size_words(), 0};
+    in.previous = {before.data(), 1, source.size_words(), 0};
+    in.slot_map = map->data();
+    in.slot_map_size = static_cast<u32>(map->size());
+    FlatStream stream(encoder);
+    stream.append(in);
+    expect_same_bytes(*encoder->encode(in), *stream.flush(pool));
 }

@@ -857,9 +857,9 @@ inline std::vector<Config> layered_node_configs()
     return out;
 }
 
-/// The configurations whose goals are compared with the previous states of the rows: relations, nodes and targets of the
-/// added and the kept parts, one by one and together, without (`layered` false) and with subgoal levels and history steps
-/// (on the batches `add_layered_rows(batch, 3, 4, ...)` makes).
+/// The configurations whose goals are compared with the previous states of the rows: relations, nodes and targets of
+/// the added and the kept parts, one by one and together, without (`layered` false) and with subgoal levels and history
+/// steps (on the batches `add_layered_rows(batch, 3, 4, ...)` makes).
 inline std::vector<Config> previous_configs(bool layered)
 {
     constexpr auto plain = GoalDerivation::Plain, satisfied = GoalDerivation::Satisfied,

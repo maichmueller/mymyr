@@ -184,8 +184,9 @@ struct DeviceEncodeInput
     const u64* derived = nullptr;
     u64 derived_stride = 0;
     // The previous state of each row, for a schema with added or kept parts of the goals, with the rules of
-    // encoding::EncodeInput: [graphs, previous_stride] rows as wide as the states (their numeric words included), in the
-    // row order of the states, and their derived words. Null `previous_derived`: evaluated like those of the states.
+    // encoding::EncodeInput: [graphs, previous_stride] rows as wide as the states (their numeric words included), in
+    // the row order of the states, and their derived words. Null `previous_derived`: evaluated like those of the
+    // states.
     const u64* previous = nullptr;
     u64 previous_stride = 0;
     const u64* previous_derived = nullptr;

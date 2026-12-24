@@ -81,8 +81,8 @@ struct Rows
     std::array<std::uintptr_t, 4> goal_constants{}, subgoal_constants{};
     // the actions of the history steps: schema, binding, binding width (mymyr.encoding._device._ROW_HISTORY_ACTIONS)
     std::uintptr_t history_action_schema = 0, history_action_binding = 0, history_action_width = 0;
-    // the previous states, then their derived words (mymyr.encoding._device._ROW_PREVIOUS and after); the previous states
-    // are as wide as the states
+    // the previous states, then their derived words (mymyr.encoding._device._ROW_PREVIOUS and after); the previous
+    // states are as wide as the states
     std::uintptr_t previous = 0;
     u64 previous_stride = 0;
     std::uintptr_t previous_derived = 0;
