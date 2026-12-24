@@ -10,7 +10,10 @@ Workload fields:
   alone: ``facts`` (the snapshot operators), ``object-rows`` or ``sequence``, or an event log: ``events`` (the
   relations of ``event_relations`` over a sequence of signed literal masks and actions, a step collection with a
   field ``dt``: per sign one relation per domain predicate, (step, objects...), and one per action family, (step,
-  binding...)) or ``events-targets`` (the same with a per-tuple target first in each tuple);
+  binding...)) or ``events-targets`` (the same with a per-tuple target first in each tuple), or ``nodes`` (nodes of
+  every fluent fact, goal literal and applicable action, their relations, and one over the node of a goal literal and
+  that of the fact that satisfies it; the open goals and the actions are targets, and the call takes the expansion of
+  the rows);
 - ``window``: H, the sequence items per row (the newest ``KEEP`` are retained); ``candidates``: K, the object rows
   per row.
 
@@ -27,7 +30,7 @@ import importlib.util
 from pathlib import Path
 
 KEEP = 8
-DEFINITIONS = ("worked", "preset-and-worked", "facts", "object-rows", "sequence", "events", "events-targets")
+DEFINITIONS = ("worked", "preset-and-worked", "facts", "object-rows", "sequence", "events", "events-targets", "nodes")
 
 
 def _harness():
@@ -67,6 +70,21 @@ def definition(name):
         names = EventNames(literal=lambda p, sign: ("+" if sign > 0 else "-") + p.name + "/" + p.arity,
                            action=lambda a: "do:" + a.name + "/" + a.arity, group="event")
         event_relations(spec, step, observed, taken, names=names, targets=name == "events-targets")
+    if name == "nodes":
+        p, a, state = spec.each_domain_predicate(static=False), spec.each_normalized_action_family(), spec.state
+        met, unmet = spec.goal.split(state)
+        fact, move = spec.entities("fact", state.facts(p)), spec.entities("move", spec.actions.of(a))
+        goal = spec.entities("goal", {"met": met, "unmet": unmet})
+        now, does = state.facts(p), spec.actions.of(a)
+        spec.relation(p.name, now, fact[now] + now.objects)
+        spec.relation(a.name + "!", does, move[does] + does.objects)
+        for sign, mark in ((1, "[+]"), (-1, "[-]")):
+            want = spec.goal.facts(p, sign)
+            both = want & now
+            spec.relation(mark + p.name, want, goal[want] + want.objects)
+            spec.relation(mark + p.name + "@", both, fact[both] + goal[both])
+        spec.targets("unmet", goal[unmet])
+        spec.targets("move", move)
     if worked or name == "sequence":
         trace = inputs["trace"] = spec.input.sequence("trace", keep_last=KEEP)
         step = spec.entities("step", trace,
@@ -109,9 +127,9 @@ def make_inputs(workload, context):
 
 
 def RelationCall(workload, context):  # noqa: N802 (a setup is called like a class)
-    """The timed call of a relation-definition workload: ``encoding_ab.LegacyCall`` with the definition's encoder and
-    ``inputs=`` (host arrays or device tensors), capacities sized from an exact host call."""
-    from mymyr import encoding
+    """The timed call of a relation-definition workload: ``encoding_ab.LegacyCall`` with the definition's encoder,
+    ``inputs=`` and ``actions=`` (host arrays or device tensors), capacities sized from an exact host call."""
+    from mymyr import encoding, rl
 
     harness = _harness()
 
@@ -143,15 +161,21 @@ def RelationCall(workload, context):  # noqa: N802 (a setup is called like a cla
                                   "taken": {"schema": put(arrays["log_schema"]), "binding": put(arrays["log_binding"])}}
                 return out
 
-            self.kwargs = {"inputs": inputs(put)}
+            self.kwargs = {"inputs": inputs(put)} if handles else {}
+            more = {}
+            if self.encoder.reads_actions:
+                more["actions"] = rl.expand(context.table(), arrays["rows"], arrays["task_ids"])
+                self.kwargs["actions"] = more["actions"] if not self.device else rl.expand(
+                    context.table(), self.rows, self.task_ids, framework="torch")
             if not self.device:
                 self.kwargs["threads"] = self.threads
             self.capacities = None
             if self.mode in ("capacity", "replay"):
-                exact = self.encoder.encode(arrays["rows"], arrays["task_ids"], inputs=inputs(lambda a: a))
+                exact = self.encoder.encode(arrays["rows"], arrays["task_ids"], inputs=inputs(lambda a: a), **more)
                 caps = self._capacities(exact, len(arrays["rows"]))
-                if "trace" in handles or "log" in handles:
-                    caps["collections"] = {"step": max(len(exact.nodes("step").entity), 1)}
+                sets = [c["name"] for c in self.encoder.signature["collections"]]
+                if sets:
+                    caps["collections"] = {name: max(len(exact.nodes(name).entity), 1) for name in sets}
                 self.capacities = caps
             self.graph = self.out = None
             if self.mode == "replay":
