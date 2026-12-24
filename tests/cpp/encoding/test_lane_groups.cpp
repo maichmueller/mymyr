@@ -109,9 +109,9 @@ private:
 };
 
 /// The arrays that the plain functions and the group functions write for the batch, against the encoder's. `lanes`: 1
-/// for SoloGroup, else a ThreadGroup of as many lanes.
-template<class I>
-void compare(const Batch& batch, const Config& config, encoding::Layout layout, u32 lanes = 1)
+/// for SoloGroup, else a ThreadGroup of as many lanes. `Rows` are the parts of the rows (ed::RowParts).
+template<class I, u32 Rows>
+void compare_rows(const Batch& batch, const Config& config, encoding::Layout layout, u32 lanes)
 {
     const auto encoder = encoding::FlatEncoder::create(batch.table, with(config.options, layout,
         sizeof(I) == 8 ? encoding::IndexType::I64 : encoding::IndexType::I32));
@@ -157,6 +157,12 @@ void compare(const Batch& batch, const Config& config, encoding::Layout layout, 
     {
         ed::RowInput row{batch.states.data() + g * batch.words,
                          batch.derived_words ? batch.derived.data() + g * batch.derived_words : nullptr};
+        if (config.inputs.previous)
+        {
+            row.previous = batch.previous.data() + g * batch.words;
+            row.previous_derived =
+                batch.derived_words ? batch.previous_derived.data() + g * batch.derived_words : nullptr;
+        }
         if (config.inputs.row_goals)
         {
             row.goal_pos = batch.goal_pos.data() + g * batch.words;
@@ -186,8 +192,8 @@ void compare(const Batch& batch, const Config& config, encoding::Layout layout, 
         const ed::RowInput row = row_of(grp, g, v, layers, levels[g].data());
         u32* const cells = (solo ? counts : group_counts)[g].data();
         u32* const scratch = ranks[g].data();
-        const ed::GraphTotals t = solo ? ed::count_graph<true>(v, row, cells, scratch)
-                                       : ed::count_graph_group<true>(grp, v, row, cells, scratch);
+        const ed::GraphTotals t = solo ? ed::count_graph<Rows>(v, row, cells, scratch)
+                                       : ed::count_graph_group<Rows>(grp, v, row, cells, scratch);
         (solo ? sizes[g] : group_sizes[g * lanes + grp.lane()]) = t;
         grp.sync();
         const u64 entity = offset("entity_offsets", g), target = offset("target_offsets", g),
@@ -196,16 +202,16 @@ void compare(const Batch& batch, const Config& config, encoding::Layout layout, 
         {
             const u64 tuple = offset("relation_offsets", g * R), arg = offset("relation_arg_offsets", g * R);
             if (solo)
-                ed::fill_graph<I, true>(v, row, g, tuple, arg, entity, t, out, target, scratch, cells, history);
+                ed::fill_graph<I, Rows>(v, row, g, tuple, arg, entity, t, out, target, scratch, cells, history);
             else
-                ed::fill_graph_group<I, true>(grp, v, row, g, tuple, arg, entity, t, out, target, scratch, cells,
+                ed::fill_graph_group<I, Rows>(grp, v, row, g, tuple, arg, entity, t, out, target, scratch, cells,
                                               history);
         }
         else if (solo)
-            ed::fill_graph_positioned<I, decltype(positions), true>(v, row, g, entity, t, out, positions, target,
+            ed::fill_graph_positioned<I, decltype(positions), Rows>(v, row, g, entity, t, out, positions, target,
                                                                     scratch, cells, history);
         else
-            ed::fill_graph_positioned_group<I, decltype(positions), true>(grp, v, row, g, entity, t, out, positions,
+            ed::fill_graph_positioned_group<I, decltype(positions), Rows>(grp, v, row, g, entity, t, out, positions,
                                                                           target, scratch, cells, history);
         grp.sync();
     };
@@ -244,6 +250,15 @@ void compare(const Batch& batch, const Config& config, encoding::Layout layout, 
     ASSERT_EQ(counts, group_counts);
     EXPECT_EQ(plain.difference(expected), "");
     EXPECT_EQ(grouped.difference(expected), "");
+}
+
+template<class I>
+void compare(const Batch& batch, const Config& config, encoding::Layout layout, u32 lanes = 1)
+{
+    if (config.inputs.previous)
+        compare_rows<I, ed::k_row_layers | ed::k_row_previous>(batch, config, layout, lanes);
+    else
+        compare_rows<I, ed::k_row_layers>(batch, config, layout, lanes);
 }
 
 class EncodingLaneCorpus : public ::testing::TestWithParam<u32> {};
@@ -303,7 +318,8 @@ TEST(EncodingLaneGroups, GoalNodesEqualThePlainForms)
         SCOPED_TRACE(c.name);
         auto batch = make_batch(c.table, 33, c.walk, 13);
         add_layered_rows(batch, 3, 4, 14);
-        for (const auto& list : {node_configs(), layered_node_configs()})
+        for (const auto& list :
+             {node_configs(), layered_node_configs(), previous_configs(false), previous_configs(true)})
             for (const Config& config : list)
             {
                 SCOPED_TRACE(config.name);
@@ -325,7 +341,8 @@ TEST(EncodingLaneGroups, GoalsOfConstantLiteralsEqualThePlainForms)
         SCOPED_TRACE(c.name);
         auto batch = make_batch(c.table, 17, c.walk, 17);
         add_layered_rows(batch, 3, 4, 18);
-        for (const auto& list : {configs(), node_configs(), layered_configs(), layered_node_configs()})
+        for (const auto& list : {configs(), node_configs(), layered_configs(), layered_node_configs(),
+                                 previous_configs(false), previous_configs(true)})
             for (Config config : list)
             {
                 if (!config.inputs.row_goals && config.inputs.layers == 0)
@@ -351,7 +368,8 @@ TEST(EncodingLaneGroups, SeveralLanesWriteWhatOneWrites)
         SCOPED_TRACE(c.name);
         auto batch = make_batch(c.table, 9, c.walk, 15);
         add_layered_rows(batch, 3, 4, 16);
-        for (const auto& list : {configs(), node_configs(), layered_configs(), layered_node_configs()})
+        for (const auto& list : {configs(), node_configs(), layered_configs(), layered_node_configs(),
+                                 previous_configs(false), previous_configs(true)})
             for (const Config& config : list)
             {
                 SCOPED_TRACE(config.name);

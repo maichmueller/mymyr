@@ -238,6 +238,11 @@ EncodeInput row_input(const EncodeInput& in, const SpecProgram* program, u64 g, 
         r.task_ids = in.task_ids + g;
     if (in.derived)
         r.derived = in.derived + g * in.derived_stride;
+    if (in.previous.data)
+        r.previous.data = in.previous.row(g);
+    r.previous.rows = in.previous.data ? 1 : 0;
+    if (in.previous_derived)
+        r.previous_derived = in.previous_derived + g * in.previous_derived_stride;
     if (in.goal_pos)
     {
         r.goal_pos = in.goal_pos + g * in.goal_stride;
@@ -418,6 +423,9 @@ HostCall::HostCall(std::shared_ptr<const FlatEncoder> encoder, CallSignature sig
         if (role == OperandRole::States && e[1] < table.numeric_words())
             invalid("the states have " + std::to_string(e[1]) + " words, fewer than the " +
                     std::to_string(table.numeric_words()) + " numeric words of the table");
+        if (role == OperandRole::Previous && e != m_logical.front())
+            invalid("the previous states have rows of " + std::to_string(e[1]) + " words, the states of " +
+                    std::to_string(m_logical.front()[1]));
         if (role == OperandRole::HistoryActionBinding && e[2] > std::numeric_limits<u32>::max())
             invalid("the history action bindings are wider than 32 bits count");
         if (role == OperandRole::HistoryActionBinding && e[2] < table.label_width())
@@ -497,6 +505,16 @@ void HostCall::encode(std::span<const void* const> operands, std::span<void* con
         case R::Derived:
             in.derived = words;
             in.derived_stride = e[1];
+            break;
+        case R::Previous:
+        {
+            const u32 numeric = m_encoder->table().numeric_words();
+            in.previous = rl::StateBatchView{words, G, static_cast<u32>(e[1] - numeric), e[1], numeric};
+            break;
+        }
+        case R::PreviousDerived:
+            in.previous_derived = words;
+            in.previous_derived_stride = e[1];
             break;
         case R::GoalPos:
         case R::GoalNeg:
@@ -600,6 +618,8 @@ void HostCall::encode(std::span<const void* const> operands, std::span<void* con
         in.num_inputs = static_cast<u32>(num_inputs);
     }
     in.states.rows = graphs;
+    if (schema.reads_previous())
+        in.previous.rows = graphs;
 
     // the results, by their logical name
     FlatBuffers out;

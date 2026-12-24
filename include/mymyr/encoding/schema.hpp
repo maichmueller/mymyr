@@ -104,7 +104,8 @@ enum class Lane : u8
     Static,           // the atoms of a static predicate (the types included)
     Derived,          // the atoms of a derived predicate in the state
     Goal,             // goal literals (and subgoal literals of a level above 0)
-    GoalDerivation,   // goal literals that hold / do not hold in the state
+    GoalDerivation,   // the parts of the goal literals: those that hold / do not hold in the state, and of these those
+                      // whose truth has changed since the previous state / has not
     GoalSatisfaction, // the same for the nodes of a horizon, and the goals a delta node newly satisfies / falsifies
     History,          // literals and actions of earlier steps, and the order of the steps
     Action,           // the ground actions of one action schema
@@ -143,13 +144,21 @@ enum class EntityRole : u8
     HistoryTarget,
     State,
     Auxiliary,  // one per graph; the entity that nullary atoms are tuples over
-    // The nodes of the goal and subgoal literals that hold, and of those that do not (FlatOptions::nodes, where the
-    // goals are divided into parts; Goal and Subgoal are the nodes of undivided ones). The codes between and after them
+    // The nodes of the parts of the goal and subgoal literals (FlatOptions::nodes, where the goals are divided into
+    // parts; Goal and Subgoal are the nodes of undivided ones), in the order of GoalDerivation. The codes after them
     // belong to k_entity_role_names.
     GoalSatisfied = 9,
-    GoalUnsatisfied = 10,
-    SubgoalSatisfied = 15,
-    SubgoalUnsatisfied = 16,
+    GoalUnsatisfied,
+    GoalAddedSatisfied,
+    GoalAddedUnsatisfied,
+    GoalKeptSatisfied,
+    GoalKeptUnsatisfied,
+    SubgoalSatisfied,
+    SubgoalUnsatisfied,
+    SubgoalAddedSatisfied,
+    SubgoalAddedUnsatisfied,
+    SubgoalKeptSatisfied,
+    SubgoalKeptUnsatisfied,
 };
 
 /// The name of the auxiliary entity of a graph.
@@ -166,10 +175,35 @@ enum class TargetGroup : u8
     State,
     // the parts of the goals and subgoals, as in EntityRole
     GoalSatisfied = 5,
-    GoalUnsatisfied = 6,
-    SubgoalSatisfied = 11,
-    SubgoalUnsatisfied = 12,
+    GoalUnsatisfied,
+    GoalAddedSatisfied,
+    GoalAddedUnsatisfied,
+    GoalKeptSatisfied,
+    GoalKeptUnsatisfied,
+    SubgoalSatisfied,
+    SubgoalUnsatisfied,
+    SubgoalAddedSatisfied,
+    SubgoalAddedUnsatisfied,
+    SubgoalKeptSatisfied,
+    SubgoalKeptUnsatisfied,
 };
+
+/// The role of the nodes of the goal literals (`subgoal`: of the subgoal levels) of a part, and the group of the targets
+/// among them. Plain is the undivided goal.
+[[nodiscard]] constexpr EntityRole goal_role(bool subgoal, GoalDerivation part) noexcept
+{
+    if (part == GoalDerivation::Plain)
+        return subgoal ? EntityRole::Subgoal : EntityRole::Goal;
+    const u8 first = static_cast<u8>(subgoal ? EntityRole::SubgoalSatisfied : EntityRole::GoalSatisfied);
+    return static_cast<EntityRole>(first + static_cast<u8>(part) - static_cast<u8>(GoalDerivation::Satisfied));
+}
+[[nodiscard]] constexpr TargetGroup goal_group(bool subgoal, GoalDerivation part) noexcept
+{
+    if (part == GoalDerivation::Plain)
+        return subgoal ? TargetGroup::Subgoal : TargetGroup::Goal;
+    const u8 first = static_cast<u8>(subgoal ? TargetGroup::SubgoalSatisfied : TargetGroup::GoalSatisfied);
+    return static_cast<TargetGroup>(first + static_cast<u8>(part) - static_cast<u8>(GoalDerivation::Satisfied));
+}
 
 /// The codes every schema lists. A schema whose nodes or targets are parts of the goals (has_goal_parts) lists every
 /// code of the three tables below, and any other schema the first ones alone, so a name has one code in all schemas.
@@ -473,6 +507,9 @@ public:
     /// Whether goal or subgoal literals have nodes that the goal relations carry with GoalNodeIn::Every: the nodes are
     /// then made from the goal itself, not from the tuples of its plain relations.
     [[nodiscard]] bool has_goal_nodes() const noexcept { return m_goal_nodes; }
+    /// Whether relations, nodes or targets are of an added or a kept part of the goals, outside of a horizon: every row
+    /// brings its previous state (reads_previous).
+    [[nodiscard]] bool reads_previous() const noexcept { return encoding::reads_previous(m_options); }
     /// Whether the schema is that of a horizon: batches then hold state entities (see FlatHorizonEncoder).
     [[nodiscard]] bool has_horizon() const noexcept { return m_options.horizon.mode != HorizonMode::None; }
 

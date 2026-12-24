@@ -25,8 +25,9 @@ std::optional<E> parse(const std::array<std::string_view, N>& names, std::string
     return std::nullopt;
 }
 
-constexpr std::array<std::string_view, 5> k_derivations = {"plain", "satisfied", "unsatisfied", "added_satisfied",
-                                                           "added_unsatisfied"};
+constexpr std::array<std::string_view, 7> k_derivations = {"plain",           "satisfied",         "unsatisfied",
+                                                           "added_satisfied", "added_unsatisfied", "kept_satisfied",
+                                                           "kept_unsatisfied"};
 constexpr std::array<std::string_view, 5> k_node_kinds = {"object", "goal", "subgoal", "action", "history"};
 constexpr std::array<std::string_view, 2> k_goal_node_in = {"every", "plain"};
 constexpr std::array<std::string_view, 2> k_unsatisfied_at = {"root", "states"};
@@ -46,7 +47,11 @@ constexpr std::array<std::string_view, 3> k_derived_relations = {"all", "domain"
 
 using Names = std::vector<NodeName>;
 
-constexpr std::array k_goal_parts = {GoalDerivation::Plain, GoalDerivation::Satisfied, GoalDerivation::Unsatisfied};
+// Every part comes after the parts that it divides.
+constexpr std::array k_goal_parts = {GoalDerivation::Plain,          GoalDerivation::Satisfied,
+                                     GoalDerivation::Unsatisfied,    GoalDerivation::AddedSatisfied,
+                                     GoalDerivation::AddedUnsatisfied, GoalDerivation::KeptSatisfied,
+                                     GoalDerivation::KeptUnsatisfied};
 
 // A value of an option as its text in the Python interface, for the advice at the end of a message.
 template<class Members, class Text>
@@ -75,21 +80,68 @@ constexpr GoalClasses classes_of(const NodeName& name) noexcept
     return goal_classes(name.part.value_or(GoalDerivation::Plain));
 }
 
-constexpr std::string_view said(GoalClasses classes) noexcept
+// The fewest parts that make up the classes.
+GoalDerivations parts_of(GoalClasses classes)
 {
-    return classes == k_all_goals         ? "satisfied and unsatisfied"
-           : classes == k_satisfied_goals ? "satisfied"
-                                          : "unsatisfied";
+    GoalDerivations out;
+    if (classes == k_all_goals)
+        return {GoalDerivation::Satisfied, GoalDerivation::Unsatisfied};
+    for (GoalDerivation part : k_goal_parts)
+        if (const GoalClasses of = goal_classes(part); (of & ~classes) == 0)
+        {
+            out.insert(part);
+            classes &= static_cast<GoalClasses>(~of);
+        }
+    return out;
+}
+
+std::string said(GoalClasses classes)
+{
+    std::string out;
+    for (GoalDerivation part : parts_of(classes).members())
+    {
+        out += out.empty() ? "" : " and ";
+        switch (part)
+        {
+            case GoalDerivation::AddedSatisfied: out += "newly satisfied"; break;
+            case GoalDerivation::AddedUnsatisfied: out += "newly unsatisfied"; break;
+            case GoalDerivation::KeptSatisfied: out += "still satisfied"; break;
+            case GoalDerivation::KeptUnsatisfied: out += "still unsatisfied"; break;
+            default: out += to_string(part); break;
+        }
+    }
+    return out;
+}
+
+// The classes that have a part among the derivations.
+GoalClasses classes_of(GoalDerivations derivations)
+{
+    GoalClasses out = 0;
+    for (GoalDerivation part : derivations.members())
+        out |= goal_classes(part);
+    return out;
 }
 
 // The derivations with a relation for each of the classes.
 GoalDerivations with_classes(GoalDerivations derivations, GoalClasses classes)
 {
-    if (classes & k_satisfied_goals)
-        derivations.insert(GoalDerivation::Satisfied);
-    if (classes & k_unsatisfied_goals)
-        derivations.insert(GoalDerivation::Unsatisfied);
+    for (GoalDerivation part : parts_of(classes).members())
+        derivations.insert(part);
     return derivations;
+}
+
+// The derivations that are a part of no other one: they divide the goals that have a relation.
+GoalDerivations outermost(GoalDerivations derivations)
+{
+    GoalDerivations out;
+    GoalClasses seen = 0;
+    for (GoalDerivation part : k_goal_parts)
+        if (derivations.contains(part) && (goal_classes(part) & seen) == 0)
+        {
+            out.insert(part);
+            seen |= goal_classes(part);
+        }
+    return out;
 }
 
 std::string unknown_node(std::string_view option, std::string_view text)
@@ -114,7 +166,8 @@ Names without_overlaps(const Names& names)
     for (const NodeName& name : distinct)
     {
         // The bare name goes before goal_plain, which goes before a part.
-        const auto rank = [](const NodeName& n) { return !n.part ? 0 : classes_of(n) == k_all_goals ? 1 : 2; };
+        const auto rank = [](const NodeName& n)
+        { return !n.part ? 0 : classes_of(n) == k_all_goals ? 1 : compares_states(*n.part) ? 3 : 2; };
         const auto wider = [&](const NodeName& other) {
             return other.kind == name.kind && (classes_of(other) & classes_of(name)) != 0 && rank(other) < rank(name);
         };
@@ -186,7 +239,7 @@ Listed read_names(std::string_view option, const Names& names, const FlatOptions
             const GoalClasses shared = other.kind == name.kind ? classes_of(other) & classes_of(name) : 0;
             if (shared != 0)
                 refuse("'" + other.str() + "' and " + text + " both name " +
-                           (shared == k_all_goals ? "all" : "the " + std::string(said(shared))) + " " + kind +
+                           (shared == k_all_goals ? "all" : "the " + said(shared)) + " " + kind +
                            "s, and a " + kind + (option == "nodes" ? " has one node" : " is listed once"),
                        rewritten(without_overlaps(names)));
         }
@@ -257,16 +310,10 @@ void resolve_nodes(FlatOptions& options)
         if (!is_goal_kind(name.kind))
             check_other("targets", name);
 
-    // The goal relations as a division of the goals: one group with the plain relation, else the parts there are.
+    // The goal relations as a division of the goals: one group with the plain relation, else the outermost parts.
     const bool undivided = relations.contains(GoalDerivation::Plain);
-    const GoalDerivations whole = undivided ? GoalDerivations{GoalDerivation::Plain} : relations;
-    const auto classes = [](GoalDerivations derivations) {
-        GoalClasses out = 0;
-        for (GoalDerivation part : k_goal_parts)
-            if (derivations.contains(part))
-                out |= goal_classes(part);
-        return out;
-    };
+    const GoalDerivations whole = outermost(relations);
+    const auto classes = [](GoalDerivations derivations) { return classes_of(derivations); };
     const GoalClasses without_relation = k_all_goals & ~classes(whole);
     const auto derivations_with = [&](GoalClasses missing) {
         return "goal_derivations=" + shown(with_classes(relations, missing));
@@ -285,7 +332,7 @@ void resolve_nodes(FlatOptions& options)
         if (all_nodes && without_relation != 0 && (given || all_targets))
             invalid(std::string(given ? "nodes" : "targets") + ": '" + level + "' is every " + level +
                     ", and goal_derivations has no relation" +
-                    (whole.empty() ? "" : " of the " + std::string(said(without_relation)) + " ones") + ": write " +
+                    (whole.empty() ? "" : " of the " + said(without_relation) + " ones") + ": write " +
                     derivations_with(without_relation));
         Used& u = used[l];
         u.nodes = all_nodes ? whole : nodes.parts[l];
@@ -302,11 +349,11 @@ void resolve_nodes(FlatOptions& options)
             invalid("targets: '" + level + "' has no nodes: write " + give_all_nodes());
         if (all_targets && have != k_all_goals)
             invalid("targets: '" + level + "' is every " + level + ", and nodes names only the " +
-                    std::string(said(have)) + " ones: write " + give_all_nodes());
+                    said(have) + " ones: write " + give_all_nodes());
         u.targets = all_targets ? u.nodes : targets.parts[l];
         const GoalClasses lacking = classes(u.targets) & ~have;
         if (lacking != 0)
-            invalid("targets: the " + std::string(said(lacking)) + " " + level + "s have no " +
+            invalid("targets: the " + said(lacking) + " " + level + "s have no " +
                     (given ? "node: write " + give_all_nodes()
                            : "relation and so no node: write " + derivations_with(lacking)));
         GoalClasses held = 0;
@@ -314,7 +361,7 @@ void resolve_nodes(FlatOptions& options)
             if (relations.contains(part) && (goal_classes(part) & ~have) == 0)
                 held |= goal_classes(part);
         if (const GoalClasses bare_nodes = have & ~held; bare_nodes != 0)
-            invalid("nodes: no " + level + " relation is about the " + std::string(said(bare_nodes)) + " " + level +
+            invalid("nodes: no " + level + " relation is about the " + said(bare_nodes) + " " + level +
                     "s alone, so their nodes would be in no tuple: write " + derivations_with(bare_nodes));
     }
 
@@ -413,18 +460,32 @@ std::vector<NodeName> parse_node_names(std::string_view option, std::span<const 
 GoalNodes goal_nodes(const FlatOptions& options, NodeKind kind) noexcept
 {
     GoalNodes out;
-    const auto collect = [kind](const std::vector<NodeName>& names, GoalClasses& classes, bool& parts) {
+    const auto collect = [kind](const std::vector<NodeName>& names, GoalClasses& classes, bool& parts, auto& part) {
         for (const NodeName& name : names)
             if (name.kind == kind)
             {
-                classes |= classes_of(name);
-                parts = parts || classes_of(name) != k_all_goals;
+                const GoalClasses held = classes_of(name);
+                classes |= held;
+                parts = parts || held != k_all_goals;
+                for (u32 c = 0; c < k_num_goal_classes; ++c)
+                    if ((held >> c) & 1u)
+                        part[c] = name.part.value_or(GoalDerivation::Plain);
             }
     };
     if (options.nodes)
-        collect(*options.nodes, out.nodes, out.node_parts);
-    collect(options.targets, out.targets, out.target_parts);
+        collect(*options.nodes, out.nodes, out.node_parts, out.node_part);
+    collect(options.targets, out.targets, out.target_parts, out.target_part);
     return out;
+}
+
+bool reads_previous(const FlatOptions& options) noexcept
+{
+    const auto compared = [](const NodeName& name) { return name.part && compares_states(*name.part); };
+    return options.horizon.mode == HorizonMode::None &&
+           (std::ranges::any_of(k_goal_parts, [&](GoalDerivation part)
+                                { return compares_states(part) && options.goal_derivations.contains(part); }) ||
+            (options.nodes && std::ranges::any_of(*options.nodes, compared)) ||
+            std::ranges::any_of(options.targets, compared));
 }
 
 bool has_goal_parts(const FlatOptions& options) noexcept
@@ -523,10 +584,14 @@ FlatOptions normalized(const FlatOptions& options)
         invalid("max_goal_level must be in [0, 3], got " + std::to_string(out.max_goal_level));
     if (out.max_goal_level == 0)
         out.repeated_literals = k_default_repeated_literals;
-    const bool added = out.goal_derivations.contains(GoalDerivation::AddedSatisfied) ||
-                       out.goal_derivations.contains(GoalDerivation::AddedUnsatisfied);
-    if (added && out.horizon.mode != HorizonMode::Delta)
-        invalid("the goal derivations added_satisfied and added_unsatisfied need the delta horizon mode");
+    const auto derives = [&](GoalDerivation part) { return out.goal_derivations.contains(part); };
+    if (horizon && (derives(GoalDerivation::KeptSatisfied) || derives(GoalDerivation::KeptUnsatisfied)))
+        invalid("the goal derivations kept_satisfied and kept_unsatisfied compare with a previous state, which a "
+                "horizon does not have");
+    if (horizon && out.horizon.mode != HorizonMode::Delta &&
+        (derives(GoalDerivation::AddedSatisfied) || derives(GoalDerivation::AddedUnsatisfied)))
+        invalid("in a horizon the goal derivations added_satisfied and added_unsatisfied compare a node with the root, "
+                "which needs the delta mode");
     if (horizon && out.nodes)
         invalid("nodes: a horizon has the nodes of its objects and its states: write nodes=None");
     if (horizon && !out.targets.empty())

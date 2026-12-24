@@ -1,8 +1,9 @@
 #pragma once
 // The count and fill kernels of the relational encoder and their launches (encoding_kernels.hpp). They loop over graphs
 // and call the per-graph functions of encoding/detail/lanes.hpp, which hold every rule of the encoding. Every kernel is
-// a template over `Nodes`: whether the context's goal relations share nodes (ContextView::goal_nodes). encoding.cu
-// compiles the kernels without them, encoding_goal_nodes.cu those with them. Compiled by nvcc as C++23.
+// a template over `Nodes`: whether the context's goal relations share nodes (ContextView::goal_nodes), and `Rows`: what
+// its rows bring (encoding::detail::RowParts). encoding.cu compiles the kernels without the nodes, encoding_goal_nodes.cu
+// those with them and encoding_previous.cu those with previous states (KernelFamily). Compiled by nvcc as C++23.
 
 #include "encoding_kernels.hpp"
 #include "mymyr/encoding/detail/horizon.hpp"
@@ -37,6 +38,19 @@ constexpr u32 k_warp = 32;
 /// kernels of goal relations that share nodes keep more values (Nodes).
 template<bool Nodes>
 constexpr u32 k_resident_blocks = Nodes ? 3 : 4;
+/// The rows of a launch by the kernels of `Family`: `layered`, those of a batch that may have subgoal layers or history
+/// steps. The kernels of previous states have one form for rows with and without layers, but for live launches, whose
+/// rows have none.
+template<KernelFamily Family>
+__host__ __device__ constexpr u32 launch_rows(bool layered, bool live = false)
+{
+    if (Family == KernelFamily::Previous)
+        return ed::k_row_previous | (live ? 0u : ed::k_row_layers);
+    return layered ? ed::k_row_layers : 0u;
+}
+template<KernelFamily Family>
+constexpr bool k_goal_nodes = Family != KernelFamily::Cells;
+
 /// The blocks of a live fill launch that stay to zero the tails when the live graphs need fewer: enough to keep the
 /// memory system busy, few enough that each one's sizes computation costs little.
 constexpr u64 k_zero_blocks = 256;
@@ -123,7 +137,7 @@ struct RowView
     u64 source;  // the row of the inputs: g, or (*row_start + g) mod row_capacity of a circular row view
 };
 
-template<bool Live, bool Layered>
+template<bool Live, u32 Rows>
 __device__ bool row_of(const EncodeParams& p, u64 g, RowView& r)
 {
     u64 source = g;
@@ -144,9 +158,18 @@ __device__ bool row_of(const EncodeParams& p, u64 g, RowView& r)
     r.in = ed::RowInput{p.states + source * p.state_stride, nullptr};
     if (p.numeric_words)
         r.in.numeric = r.in.atoms + p.state_words;
-    const bool layer_derived = Layered && p.layers.subgoals.layers != 0 && p.layers.subgoals.derived_pos != nullptr;
+    const bool layer_derived =
+        ed::has_layers(Rows) && p.layers.subgoals.layers != 0 && p.layers.subgoals.derived_pos != nullptr;
     if (p.derived && ed::reads_derived(r.v, p.goal_pos != nullptr, p.goal_derived_pos != nullptr, layer_derived))
         r.in.derived = p.derived + (Live && p.derived_logical ? g : source) * p.derived_stride;
+    if constexpr (ed::has_previous(Rows))
+    {
+        r.in.previous = p.previous + source * p.previous_stride;
+        if (p.previous_derived &&
+            ed::reads_previous_derived(r.v, p.goal_pos != nullptr, p.goal_derived_pos != nullptr, layer_derived))
+            r.in.previous_derived =
+                p.previous_derived + (Live && p.previous_derived_logical ? g : source) * p.previous_derived_stride;
+    }
     if (p.goal_pos)
     {
         r.in.goal_pos = p.goal_pos + source * p.goal_stride;
@@ -159,7 +182,7 @@ __device__ bool row_of(const EncodeParams& p, u64 g, RowView& r)
         r.in.goal_derived_pos = p.goal_derived_pos + source * p.goal_derived_stride;
         r.in.goal_derived_neg = p.goal_derived_neg + source * p.goal_derived_stride;
     }
-    if constexpr (Layered)
+    if constexpr (ed::has_layers(Rows))
     {
         if (ed::layer_validity(r.v, p.layers, source) != ed::LayerValidity::Valid)
             return false;
@@ -190,7 +213,7 @@ __device__ __forceinline__ void fill_levels(const EncodeParams& p, RowView& r, u
 
 /// The count of the graphs. A live launch writes entry i + 1 of the scanned array at i (LiveTotals), every one of them
 /// (it has no clear before it), and clears the tile states of the scan.
-template<u32 Lanes, bool Live, bool Layered, bool Nodes>
+template<u32 Lanes, bool Live, u32 Rows, bool Nodes>
 __device__ __forceinline__ void count_graphs(const EncodeParams& p)
 {
     extern __shared__ __align__(8) unsigned char shared_bytes[];
@@ -248,7 +271,7 @@ __device__ __forceinline__ void count_graphs(const EncodeParams& p)
         virtual_nodes ? reinterpret_cast<u32*>(shared_bytes) + (threadIdx.x / Lanes) * virtual_nodes : nullptr;
     RowView r;
     ed::GraphTotals t = ed::empty_totals();
-    bool ok = row_of<Live, Layered>(p, g, r);
+    bool ok = row_of<Live, Rows>(p, g, r);
     if (p.classify && (ok ? fill_lanes_for(p, r.v) != p.fill_class : !p.first_class))
         return;
     if constexpr (Live)
@@ -262,12 +285,12 @@ __device__ __forceinline__ void count_graphs(const EncodeParams& p)
     const bool counted = ok;  // a relation-major count writes the graph's cell segments
     if (ok)
     {
-        if constexpr (Layered)
+        if constexpr (ed::has_layers(Rows))
             count_levels(grp, p, r, g);
         if (p.relation_major)
         {
             const u64 cells = p.segments + 1 - shift;
-            t = ed::count_graph_group_into<Layered, Nodes>(
+            t = ed::count_graph_group_into<Rows, Nodes>(
                 grp, r.v, r.in,
                 [&](u32, const ed::Cell& c, u32 n)
                 { totals.set(cells + ed::cell_segment(true, g, c.relation, p.graphs, r.v.num_relations), n); },
@@ -276,7 +299,7 @@ __device__ __forceinline__ void count_graphs(const EncodeParams& p)
         else
         {
             u32* counts = p.cell_counts + g * p.cell_stride;
-            t = ed::count_graph_group<Layered, Nodes>(grp, r.v, r.in, counts, virtual_scratch);
+            t = ed::count_graph_group<Rows, Nodes>(grp, r.v, r.in, counts, virtual_scratch);
         }
         ok = (t.flags & (ed::k_graph_bad_row | ed::k_graph_bad_goal | ed::k_graph_bad_layers | ed::k_graph_bad_history |
                          ed::k_graph_bad_constants | ed::k_graph_omitted_literal)) == 0;
@@ -310,14 +333,14 @@ __device__ __forceinline__ void count_graphs(const EncodeParams& p)
 }
 
 /// A live launch with subgoal layers or history runs the structured kernels (launch_counts), not this one.
-template<u32 Lanes, bool Live, bool Layered, bool Nodes>
+template<u32 Lanes, bool Live, u32 Rows, bool Nodes>
 __global__ void __launch_bounds__(k_block, k_resident_blocks<Nodes>) count_kernel(const EncodeParams p)
 {
-    static_assert(!(Live && Layered));
+    static_assert(!(Live && ed::has_layers(Rows)));
     if constexpr (Live)
-        count_graphs<Lanes, true, false, Nodes>(live_params(p));
+        count_graphs<Lanes, true, Rows, Nodes>(live_params(p));
     else
-        count_graphs<Lanes, false, Layered, Nodes>(p);
+        count_graphs<Lanes, false, Rows, Nodes>(p);
 }
 
 // ------------------------------------------------------------------------------------------------ fill
@@ -597,7 +620,7 @@ __device__ void zero_unused_live(const EncodeParams& p, const enc::FlatSizes& si
 
 /// The incidence graph is emitted by the group that filled its relation arguments. Prefix differences of the
 /// relation-major scan give the graph-major tuple and argument bases without another scan or inter-block dependency.
-template<class I, bool RelationMajor, bool Layered, class Group>
+template<class I, bool RelationMajor, u32 Rows, class Group>
 __device__ void fill_simple(const Group& grp, const EncodeParams& p, const RowView& r, u64 g,
                             const ed::GraphTotals& totals, const ed::GraphOut<I>& core,
                             const ScanPositions& positions, u64 entity_base, u64 tuple_base, u64 arg_base,
@@ -629,7 +652,7 @@ __device__ void fill_simple(const Group& grp, const EncodeParams& p, const RowVi
         simple.edge_offsets[g] = static_cast<I>(2 * arg_base);
     }
     ed::simple_fill_entities_group<I>(grp, p.simple_params, simple, core.entity_role, graph);
-    const auto cells = ed::cell_list<Layered>(r.v, r.in);
+    const auto cells = ed::cell_list<Rows>(r.v, r.in);
     u64 graph_tuple = 0, graph_arg = 0;
     for (u32 i = 0; i < cells.count; ++i)
     {
@@ -733,7 +756,7 @@ __device__ void fill_cell_arrays(const EncodeParams& p, const ed::GraphOut<I>& o
 /// The thread fill of a graph-major batch without subgoal layers or history: a thread writes its graph's entities and
 /// arguments, then the warp writes the segment counts and offsets of its graphs (fill_cell_arrays), one graph after the
 /// other. Every lane of a warp with a graph of the batch takes part.
-template<class I, bool Live, bool Nodes>
+template<class I, bool Live, u32 Rows, bool Nodes>
 __device__ void fill_thread_graphs(const EncodeParams& p, const Totals& totals, const ed::GraphOut<I>& out,
                                    I* entity_offsets, u32* virtual_base, const ScanPositions& positions)
 {
@@ -755,7 +778,7 @@ __device__ void fill_thread_graphs(const EncodeParams& p, const Totals& totals, 
         if (g >= G)
             atomicOr(p.flags, 1u);
         // an invalid row is not reached: it has set the input flag
-        else if (row_of<Live, false>(p, g, r))
+        else if (row_of<Live, Rows>(p, g, r))
             mine = !p.classify || fill_lanes_for(p, r.v) == p.fill_class;
     }
     const u64 tuple_base = mine ? totals.get(2 * row + g) - totals.get(2 * row) : 0;
@@ -771,15 +794,15 @@ __device__ void fill_thread_graphs(const EncodeParams& p, const Totals& totals, 
         const u64 numeric_base = p.numeric_at ? totals.get(p.numeric_at + g) - totals.get(p.numeric_at) : 0;
         const u32* counts = p.cell_counts + g * p.cell_stride;
         const ed::GraphTotals graph =
-            ed::totals_from_counts<false, Nodes>(r.v, r.in, [&](u32 i, const ed::Cell&) { return counts[i]; });
+            ed::totals_from_counts<Rows, Nodes>(r.v, r.in, [&](u32 i, const ed::Cell&) { return counts[i]; });
         p.out.task_ids[g] = static_cast<i32>(r.instance);
         entity_offsets[g] = static_cast<I>(entity_base);
-        ed::fill_graph<I, false, false, Nodes>(r.v, r.in, g, tuple_base, arg_base, entity_base, graph, out, target_base,
-                                               virtual_scratch, Nodes || virtual_nodes ? counts : nullptr, history_base,
-                                               numeric_base);
-        fill_simple<I, false, false>(ed::SoloGroup{}, p, r, g, graph, out, positions, entity_base, tuple_base, arg_base,
-                                     counts);
-        list = ed::cell_list<false>(r.v, r.in);
+        ed::fill_graph<I, Rows, false, Nodes>(r.v, r.in, g, tuple_base, arg_base, entity_base, graph, out, target_base,
+                                              virtual_scratch, Nodes || virtual_nodes ? counts : nullptr, history_base,
+                                              numeric_base);
+        fill_simple<I, false, Rows>(ed::SoloGroup{}, p, r, g, graph, out, positions, entity_base, tuple_base, arg_base,
+                                    counts);
+        list = ed::cell_list<Rows>(r.v, r.in);
     }
     for (u32 filled = __ballot_sync(~0u, mine); filled; filled &= filled - 1)
     {
@@ -794,7 +817,7 @@ __device__ void fill_thread_graphs(const EncodeParams& p, const Totals& totals, 
 
 /// The fill of the graphs. `blocks` is the grid the loops over the cells and the tails stride with: the whole grid, or
 /// a live launch's active blocks.
-template<class I, u32 Lanes, bool RelationMajor, bool Live, bool Layered, bool Nodes>
+template<class I, u32 Lanes, bool RelationMajor, bool Live, u32 Rows, bool Nodes>
 __device__ __forceinline__ void fill_graphs(const EncodeParams& p, u64 blocks)
 {
     extern __shared__ __align__(8) unsigned char shared_bytes[];
@@ -864,9 +887,9 @@ __device__ __forceinline__ void fill_graphs(const EncodeParams& p, u64 blocks)
     }
 
     // the graphs
-    if constexpr (Lanes == 1 && !RelationMajor && !Layered)
+    if constexpr (Lanes == 1 && !RelationMajor && !ed::has_layers(Rows))
     {
-        fill_thread_graphs<I, Live, Nodes>(p, totals, out, entity_offsets, virtual_base, positions);
+        fill_thread_graphs<I, Live, Rows, Nodes>(p, totals, out, entity_offsets, virtual_base, positions);
         return;
     }
     const u64 thread = static_cast<u64>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -880,7 +903,7 @@ __device__ __forceinline__ void fill_graphs(const EncodeParams& p, u64 blocks)
         return;
     }
     RowView r;
-    if (!row_of<Live, Layered>(p, g, r))
+    if (!row_of<Live, Rows>(p, g, r))
         return;  // not reached: an invalid row has set the input flag
     if (p.classify && fill_lanes_for(p, r.v) != p.fill_class)
         return;
@@ -902,29 +925,29 @@ __device__ __forceinline__ void fill_graphs(const EncodeParams& p, u64 blocks)
         if constexpr (Lanes > 1)
         {
             const LaneGroup<Lanes> grp;
-            if constexpr (Layered)
+            if constexpr (ed::has_layers(Rows))
                 fill_levels(p, r, g);
-            const ed::GraphTotals graph = ed::totals_from_counts<Layered, Nodes>(
+            const ed::GraphTotals graph = ed::totals_from_counts<Rows, Nodes>(
                 r.v, r.in,
                 [&](u32, const ed::Cell& c) { return positions.count(ed::cell_segment(true, g, c.relation, G, R)); });
             if (grp.lane() == 0)
                 close_graph();
-            ed::fill_graph_positioned_group<I, decltype(positions), Layered, Nodes>(
+            ed::fill_graph_positioned_group<I, decltype(positions), Rows, Nodes>(
                 grp, r.v, r.in, g, entity_base, graph, out, positions, target_base, virtual_scratch, nullptr,
                 history_base);
-            fill_simple<I, true, Layered>(grp, p, r, g, graph, out, positions, entity_base, 0, 0, nullptr);
+            fill_simple<I, true, Rows>(grp, p, r, g, graph, out, positions, entity_base, 0, 0, nullptr);
         }
         else
         {
-            if constexpr (Layered)
+            if constexpr (ed::has_layers(Rows))
                 fill_levels(p, r, g);
-            const ed::GraphTotals graph = ed::totals_from_counts<Layered, Nodes>(
+            const ed::GraphTotals graph = ed::totals_from_counts<Rows, Nodes>(
                 r.v, r.in,
                 [&](u32, const ed::Cell& c) { return positions.count(ed::cell_segment(true, g, c.relation, G, R)); });
             close_graph();
-            ed::fill_graph_positioned<I, decltype(positions), Layered, Nodes>(
+            ed::fill_graph_positioned<I, decltype(positions), Rows, Nodes>(
                 r.v, r.in, g, entity_base, graph, out, positions, target_base, virtual_scratch, nullptr, history_base);
-            fill_simple<I, true, Layered>(ed::SoloGroup{}, p, r, g, graph, out, positions, entity_base, 0, 0, nullptr);
+            fill_simple<I, true, Rows>(ed::SoloGroup{}, p, r, g, graph, out, positions, entity_base, 0, 0, nullptr);
         }
     }
     else
@@ -935,40 +958,41 @@ __device__ __forceinline__ void fill_graphs(const EncodeParams& p, u64 blocks)
         if constexpr (Lanes > 1)
         {
             const LaneGroup<Lanes> grp;
-            if constexpr (Layered)
+            if constexpr (ed::has_layers(Rows))
                 fill_levels(p, r, g);
             const ed::GraphTotals graph =
-                ed::totals_from_counts<Layered, Nodes>(r.v, r.in, [&](u32 i, const ed::Cell&) { return counts[i]; });
+                ed::totals_from_counts<Rows, Nodes>(r.v, r.in, [&](u32 i, const ed::Cell&) { return counts[i]; });
             if (grp.lane() == 0)
                 close_graph();
-            ed::fill_graph_group<I, Layered, Nodes>(grp, r.v, r.in, g, tuple_base, arg_base, entity_base, graph, out,
+            ed::fill_graph_group<I, Rows, Nodes>(grp, r.v, r.in, g, tuple_base, arg_base, entity_base, graph, out,
                                              target_base, virtual_scratch, counts, history_base, numeric_base);
-            fill_simple<I, false, Layered>(grp, p, r, g, graph, out, positions, entity_base, tuple_base, arg_base,
-                                           counts);
+            fill_simple<I, false, Rows>(grp, p, r, g, graph, out, positions, entity_base, tuple_base, arg_base,
+                                        counts);
         }
         else
         {
-            if constexpr (Layered)
+            if constexpr (ed::has_layers(Rows))
                 fill_levels(p, r, g);
             const ed::GraphTotals graph =
-                ed::totals_from_counts<Layered, Nodes>(r.v, r.in, [&](u32 i, const ed::Cell&) { return counts[i]; });
+                ed::totals_from_counts<Rows, Nodes>(r.v, r.in, [&](u32 i, const ed::Cell&) { return counts[i]; });
             close_graph();
-            ed::fill_graph<I, Layered, true, Nodes>(r.v, r.in, g, tuple_base, arg_base, entity_base, graph, out,
-                                                    target_base, virtual_scratch,
-                                                    Nodes || virtual_nodes || Layered ? counts : nullptr, history_base,
-                                                    numeric_base);
-            fill_simple<I, false, Layered>(ed::SoloGroup{}, p, r, g, graph, out, positions, entity_base, tuple_base,
-                                           arg_base, counts);
+            ed::fill_graph<I, Rows, true, Nodes>(r.v, r.in, g, tuple_base, arg_base, entity_base, graph, out,
+                                                 target_base, virtual_scratch,
+                                                 Nodes || virtual_nodes || ed::has_layers(Rows) ? counts : nullptr,
+                                                 history_base,
+                                                 numeric_base);
+            fill_simple<I, false, Rows>(ed::SoloGroup{}, p, r, g, graph, out, positions, entity_base, tuple_base,
+                                        arg_base, counts);
         }
     }
 }
 
 /// A live launch is sized for the capacity: the blocks past those of the live graphs (and past the k_zero_blocks that
 /// zero the tails) exit at once.
-template<class I, u32 Lanes, bool RelationMajor, bool Live, bool Layered, bool Nodes>
+template<class I, u32 Lanes, bool RelationMajor, bool Live, u32 Rows, bool Nodes>
 __global__ void __launch_bounds__(k_block, k_resident_blocks<Nodes>) fill_kernel(const EncodeParams p)
 {
-    static_assert(!(Live && Layered));
+    static_assert(!(Live && ed::has_layers(Rows)));
     if constexpr (Live)
     {
         const EncodeParams q = live_params(p);
@@ -980,10 +1004,10 @@ __global__ void __launch_bounds__(k_block, k_resident_blocks<Nodes>) fill_kernel
             active = 1;
         if (blockIdx.x >= active)
             return;
-        fill_graphs<I, Lanes, RelationMajor, true, false, Nodes>(q, active);
+        fill_graphs<I, Lanes, RelationMajor, true, Rows, Nodes>(q, active);
     }
     else
-        fill_graphs<I, Lanes, RelationMajor, false, Layered, Nodes>(p, gridDim.x);
+        fill_graphs<I, Lanes, RelationMajor, false, Rows, Nodes>(p, gridDim.x);
 }
 
 // ------------------------------------------------------------------------------------------------ launches
@@ -996,20 +1020,20 @@ u32 blocks_for(u64 threads)
     return static_cast<u32>(blocks);
 }
 
-template<bool Nodes, u32 Lanes, bool Live>
+template<KernelFamily Family, u32 Lanes, bool Live>
 cudaError_t launch_count(const EncodeParams& p, cudaStream_t stream)
 {
     const u64 shared = count_shared_bytes(p.context.num_virtual, Lanes);
-    if constexpr (Live)
-        count_kernel<Lanes, true, false, Nodes><<<blocks_for(p.graphs * Lanes), k_block, shared, stream>>>(p);
-    else if (p.layered)
-        count_kernel<Lanes, false, true, Nodes><<<blocks_for(p.graphs * Lanes), k_block, shared, stream>>>(p);
+    constexpr u32 plain = launch_rows<Family>(false, Live), layered = launch_rows<Family>(true);
+    constexpr bool nodes = k_goal_nodes<Family>;
+    if (!Live && p.layered)
+        count_kernel<Lanes, false, layered, nodes><<<blocks_for(p.graphs * Lanes), k_block, shared, stream>>>(p);
     else
-        count_kernel<Lanes, false, false, Nodes><<<blocks_for(p.graphs * Lanes), k_block, shared, stream>>>(p);
+        count_kernel<Lanes, Live, plain, nodes><<<blocks_for(p.graphs * Lanes), k_block, shared, stream>>>(p);
     return cudaPeekAtLastError();
 }
 
-template<bool Nodes, class I, u32 Lanes, bool RelationMajor, bool Live>
+template<KernelFamily Family, class I, u32 Lanes, bool RelationMajor, bool Live>
 cudaError_t launch_fill_of(const EncodeParams& params, cudaStream_t stream)
 {
     EncodeParams p = params;
@@ -1020,35 +1044,36 @@ cudaError_t launch_fill_of(const EncodeParams& params, cudaStream_t stream)
         // the relation table of fill_cell_arrays when it fits, else its per-cell form
         const u64 table = u64{k_block / k_warp} * p.context.num_relations * sizeof(u32);
         p.relation_table = fill_shared_required(p.context.num_virtual, p.context.num_relations, 1, false,
-                                                p.index64, Nodes) + table <= k_shared_limit;
+                                                p.index64, Family) + table <= k_shared_limit;
         if (p.relation_table)
             shared += table;
     }
     // the argument table of a relation-major batch is built by every block, and its offsets copy needs at least one
     // thread per cell round: a grid of the graphs' blocks is enough, the loop strides over the cells
-    if constexpr (Live)
-        fill_kernel<I, Lanes, RelationMajor, true, false, Nodes><<<blocks_for(threads), k_block, shared, stream>>>(p);
-    else if (p.layered)
-        fill_kernel<I, Lanes, RelationMajor, false, true, Nodes><<<blocks_for(threads), k_block, shared, stream>>>(p);
+    constexpr u32 plain = launch_rows<Family>(false, Live), layered = launch_rows<Family>(true);
+    constexpr bool nodes = k_goal_nodes<Family>;
+    if (!Live && p.layered)
+        fill_kernel<I, Lanes, RelationMajor, false, layered, nodes><<<blocks_for(threads), k_block, shared, stream>>>(
+            p);
     else
-        fill_kernel<I, Lanes, RelationMajor, false, false, Nodes><<<blocks_for(threads), k_block, shared, stream>>>(p);
+        fill_kernel<I, Lanes, RelationMajor, Live, plain, nodes><<<blocks_for(threads), k_block, shared, stream>>>(p);
     return cudaPeekAtLastError();
 }
 
-template<bool Nodes, class I, bool Live>
+template<KernelFamily Family, class I, bool Live>
 cudaError_t launch_fill_index(const EncodeParams& p, const LaunchShape& shape, cudaStream_t stream)
 {
     switch (shape.fill_lanes)
     {
     case 1:
-        return p.relation_major ? launch_fill_of<Nodes, I, 1, true, Live>(p, stream)
-                                : launch_fill_of<Nodes, I, 1, false, Live>(p, stream);
+        return p.relation_major ? launch_fill_of<Family, I, 1, true, Live>(p, stream)
+                                : launch_fill_of<Family, I, 1, false, Live>(p, stream);
     case 8:
-        return p.relation_major ? launch_fill_of<Nodes, I, 8, true, Live>(p, stream)
-                                : launch_fill_of<Nodes, I, 8, false, Live>(p, stream);
+        return p.relation_major ? launch_fill_of<Family, I, 8, true, Live>(p, stream)
+                                : launch_fill_of<Family, I, 8, false, Live>(p, stream);
     case 32:
-        return p.relation_major ? launch_fill_of<Nodes, I, 32, true, Live>(p, stream)
-                                : launch_fill_of<Nodes, I, 32, false, Live>(p, stream);
+        return p.relation_major ? launch_fill_of<Family, I, 32, true, Live>(p, stream)
+                                : launch_fill_of<Family, I, 32, false, Live>(p, stream);
     default: return cudaErrorInvalidValue;
     }
 }
@@ -1071,29 +1096,32 @@ u32 structured_lanes_for(const EncodeParams& p, u64 fixed)
     return k_warp;
 }
 
-template<u32 Lanes, bool Nodes> u64 count_static_of()
+template<u32 Lanes, KernelFamily Family> u64 count_static_of()
 {
-    return std::max({static_shared(count_kernel<Lanes, false, false, Nodes>),
-                     static_shared(count_kernel<Lanes, false, true, Nodes>),
-                     static_shared(count_kernel<Lanes, true, false, Nodes>)});
+    constexpr bool nodes = k_goal_nodes<Family>;
+    return std::max({static_shared(count_kernel<Lanes, false, launch_rows<Family>(false), nodes>),
+                     static_shared(count_kernel<Lanes, false, launch_rows<Family>(true), nodes>),
+                     static_shared(count_kernel<Lanes, true, launch_rows<Family>(false, true), nodes>)});
 }
-template<class I, u32 Lanes, bool Relation, bool Nodes> u64 fill_static()
+template<class I, u32 Lanes, bool Relation, KernelFamily Family> u64 fill_static()
 {
-    static const u64 bytes = std::max({static_shared(fill_kernel<I, Lanes, Relation, false, false, Nodes>),
-                                       static_shared(fill_kernel<I, Lanes, Relation, false, true, Nodes>),
-                                       static_shared(fill_kernel<I, Lanes, Relation, true, false, Nodes>)});
+    constexpr bool nodes = k_goal_nodes<Family>;
+    static const u64 bytes =
+        std::max({static_shared(fill_kernel<I, Lanes, Relation, false, launch_rows<Family>(false), nodes>),
+                  static_shared(fill_kernel<I, Lanes, Relation, false, launch_rows<Family>(true), nodes>),
+                  static_shared(fill_kernel<I, Lanes, Relation, true, launch_rows<Family>(false, true), nodes>)});
     return bytes;
 }
-template<class I, bool Relation, bool Nodes> u64 fill_static_of(u32 lanes)
+template<class I, bool Relation, KernelFamily Family> u64 fill_static_of(u32 lanes)
 {
-    return lanes == 1 ? fill_static<I, 1, Relation, Nodes>()
-           : lanes == 8 ? fill_static<I, 8, Relation, Nodes>() : fill_static<I, 32, Relation, Nodes>();
+    return lanes == 1 ? fill_static<I, 1, Relation, Family>()
+           : lanes == 8 ? fill_static<I, 8, Relation, Family>() : fill_static<I, 32, Relation, Family>();
 }
-template<class I, bool Nodes> u64 custom_fill_static_of()
+template<class I, KernelFamily Family> u64 custom_fill_static_of()
 {
-    return std::max({static_shared(custom_fill_kernel<I, 1, Nodes>),
-                     static_shared(custom_fill_kernel<I, k_custom_lanes, Nodes>),
-                     static_shared(custom_fill_kernel<I, k_warp, Nodes>)});
+    return std::max({static_shared(custom_fill_kernel<I, 1, Family>),
+                     static_shared(custom_fill_kernel<I, k_custom_lanes, Family>),
+                     static_shared(custom_fill_kernel<I, k_warp, Family>)});
 }
 
 /// Whether a launch runs the structured kernels: a custom launch, expansion rows, a horizon, or a live launch with
@@ -1105,7 +1133,7 @@ bool runs_structured(const EncodeParams& p, bool live, const CustomBlock* custom
 
 /// The clear, the count kernel and the scan: what both the whole encoding and the counting alone start with.
 /// A custom launch (`custom` non-null) runs the structured kernels, whose blocks build the views of its inputs first.
-template<bool Nodes, bool Live>
+template<KernelFamily Family, bool Live>
 cudaError_t launch_counts(const EncodeParams& p, const LaunchShape& shape, cudaStream_t stream,
                           const CustomBlock* custom)
 {
@@ -1128,9 +1156,9 @@ cudaError_t launch_counts(const EncodeParams& p, const LaunchShape& shape, cudaS
         const u32 blocks = std::max<u32>(1, blocks_for(p.graphs * q.structured_lanes));
         const u64 shared = views + count_shared_bytes(p.context.num_virtual, q.structured_lanes);
         if (custom)
-            custom_count_kernel<Nodes><<<blocks, k_block, shared, stream>>>(q, *custom);
+            custom_count_kernel<Family><<<blocks, k_block, shared, stream>>>(q, *custom);
         else
-            structured_count_kernel<Nodes><<<blocks, k_block, shared, stream>>>(q);
+            structured_count_kernel<Family><<<blocks, k_block, shared, stream>>>(q);
         error = cudaPeekAtLastError();
         if (error != cudaSuccess)
             return error;
@@ -1147,9 +1175,9 @@ cudaError_t launch_counts(const EncodeParams& p, const LaunchShape& shape, cudaS
         first = false;
         switch (shape.lanes)
         {
-        case 4: error = launch_count<Nodes, 4, Live>(row, stream); break;
-        case 8: error = launch_count<Nodes, 8, Live>(row, stream); break;
-        case 32: error = launch_count<Nodes, 32, Live>(row, stream); break;
+        case 4: error = launch_count<Family, 4, Live>(row, stream); break;
+        case 8: error = launch_count<Family, 8, Live>(row, stream); break;
+        case 32: error = launch_count<Family, 32, Live>(row, stream); break;
         default: return cudaErrorInvalidValue;
         }
         if (error != cudaSuccess)
@@ -1176,7 +1204,7 @@ cudaError_t launch_counts(const EncodeParams& p, const LaunchShape& shape, cudaS
     }
 }
 
-template<bool Nodes, bool Live>
+template<KernelFamily Family, bool Live>
 cudaError_t launch_fills(const EncodeParams& p, const LaunchShape& shape, cudaStream_t stream,
                          const CustomBlock* custom)
 {
@@ -1185,9 +1213,9 @@ cudaError_t launch_fills(const EncodeParams& p, const LaunchShape& shape, cudaSt
         EncodeParams q = p;
         const u64 table = p.relation_major ? align8(u64{p.context.num_relations} * 8) : 0;
         const u64 views = custom ? custom->fixed.shared_bytes : 0;
-        const u64 fixed = custom ? EncodeKernels<Nodes>::custom_fill_static(p.index64)
-                                 : (p.index64 ? static_shared(structured_fill_kernel<i64, Nodes>)
-                                              : static_shared(structured_fill_kernel<i32, Nodes>));
+        const u64 fixed = custom ? EncodeKernels<Family>::custom_fill_static(p.index64)
+                                 : (p.index64 ? static_shared(structured_fill_kernel<i64, Family>)
+                                              : static_shared(structured_fill_kernel<i32, Family>));
         q.structured_lanes = structured_lanes_for(p, views + table + fixed);
         // a custom graph is written by its first lane (the others space the graphs for their scratch), or by a group
         // of its lanes, at least k_custom_lanes of them; a graph with expansion rows by one lane
@@ -1198,17 +1226,18 @@ cudaError_t launch_fills(const EncodeParams& p, const LaunchShape& shape, cudaSt
         const u64 shared = views + fill_shared_bytes(p.context.num_virtual, p.context.num_relations,
                                                      q.structured_lanes, p.relation_major);
         if (custom && !group)
-            p.index64 ? custom_fill_kernel<i64, 1, Nodes><<<blocks, k_block, shared, stream>>>(q, *custom)
-                      : custom_fill_kernel<i32, 1, Nodes><<<blocks, k_block, shared, stream>>>(q, *custom);
+            p.index64 ? custom_fill_kernel<i64, 1, Family><<<blocks, k_block, shared, stream>>>(q, *custom)
+                      : custom_fill_kernel<i32, 1, Family><<<blocks, k_block, shared, stream>>>(q, *custom);
         else if (custom && q.structured_lanes == k_custom_lanes)
-            p.index64 ? custom_fill_kernel<i64, k_custom_lanes, Nodes><<<blocks, k_block, shared, stream>>>(q, *custom)
-                      : custom_fill_kernel<i32, k_custom_lanes, Nodes><<<blocks, k_block, shared, stream>>>(q, *custom);
+            p.index64 ? custom_fill_kernel<i64, k_custom_lanes, Family><<<blocks, k_block, shared, stream>>>(q, *custom)
+                      : custom_fill_kernel<i32, k_custom_lanes, Family><<<blocks, k_block, shared, stream>>>(q,
+                                                                                                            *custom);
         else if (custom)
-            p.index64 ? custom_fill_kernel<i64, k_warp, Nodes><<<blocks, k_block, shared, stream>>>(q, *custom)
-                      : custom_fill_kernel<i32, k_warp, Nodes><<<blocks, k_block, shared, stream>>>(q, *custom);
+            p.index64 ? custom_fill_kernel<i64, k_warp, Family><<<blocks, k_block, shared, stream>>>(q, *custom)
+                      : custom_fill_kernel<i32, k_warp, Family><<<blocks, k_block, shared, stream>>>(q, *custom);
         else
-            p.index64 ? structured_fill_kernel<i64, Nodes><<<blocks, k_block, shared, stream>>>(q)
-                      : structured_fill_kernel<i32, Nodes><<<blocks, k_block, shared, stream>>>(q);
+            p.index64 ? structured_fill_kernel<i64, Family><<<blocks, k_block, shared, stream>>>(q)
+                      : structured_fill_kernel<i32, Family><<<blocks, k_block, shared, stream>>>(q);
         return cudaPeekAtLastError();
     }
     bool first = true;
@@ -1223,8 +1252,8 @@ cudaError_t launch_fills(const EncodeParams& p, const LaunchShape& shape, cudaSt
         first = false;
         LaunchShape launch = shape;
         launch.fill_lanes = k_fill_classes[kind];
-        const cudaError_t error = p.index64 ? launch_fill_index<Nodes, i64, Live>(row, launch, stream)
-                                          : launch_fill_index<Nodes, i32, Live>(row, launch, stream);
+        const cudaError_t error = p.index64 ? launch_fill_index<Family, i64, Live>(row, launch, stream)
+                                          : launch_fill_index<Family, i32, Live>(row, launch, stream);
         if (error != cudaSuccess)
             return error;
     }
@@ -1232,48 +1261,49 @@ cudaError_t launch_fills(const EncodeParams& p, const LaunchShape& shape, cudaSt
 }
 }  // namespace
 
-template<bool Nodes>
-cudaError_t EncodeKernels<Nodes>::counts(const EncodeParams& p, const LaunchShape& shape, cudaStream_t stream,
+template<KernelFamily Family>
+cudaError_t EncodeKernels<Family>::counts(const EncodeParams& p, const LaunchShape& shape, cudaStream_t stream,
                                          const CustomBlock* custom)
 {
-    return shape.live ? launch_counts<Nodes, true>(p, shape, stream, custom)
-                      : launch_counts<Nodes, false>(p, shape, stream, custom);
+    return shape.live ? launch_counts<Family, true>(p, shape, stream, custom)
+                      : launch_counts<Family, false>(p, shape, stream, custom);
 }
 
-template<bool Nodes>
-cudaError_t EncodeKernels<Nodes>::fills(const EncodeParams& p, const LaunchShape& shape, cudaStream_t stream,
+template<KernelFamily Family>
+cudaError_t EncodeKernels<Family>::fills(const EncodeParams& p, const LaunchShape& shape, cudaStream_t stream,
                                         const CustomBlock* custom)
 {
-    return shape.live ? launch_fills<Nodes, true>(p, shape, stream, custom)
-                      : launch_fills<Nodes, false>(p, shape, stream, custom);
+    return shape.live ? launch_fills<Family, true>(p, shape, stream, custom)
+                      : launch_fills<Family, false>(p, shape, stream, custom);
 }
 
-template<bool Nodes>
-u64 EncodeKernels<Nodes>::count_static(u32 lanes)
+template<KernelFamily Family>
+u64 EncodeKernels<Family>::count_static(u32 lanes)
 {
-    static const u64 a = count_static_of<4, Nodes>(), b = count_static_of<8, Nodes>(), c = count_static_of<32, Nodes>();
+    static const u64 a = count_static_of<4, Family>(), b = count_static_of<8, Family>(),
+                     c = count_static_of<32, Family>();
     return lanes == 4 ? a : lanes == 8 ? b : c;
 }
 
-template<bool Nodes>
-u64 EncodeKernels<Nodes>::fill_static(u32 lanes, bool relation_major, bool index64)
+template<KernelFamily Family>
+u64 EncodeKernels<Family>::fill_static(u32 lanes, bool relation_major, bool index64)
 {
     if (index64)
-        return relation_major ? fill_static_of<i64, true, Nodes>(lanes) : fill_static_of<i64, false, Nodes>(lanes);
-    return relation_major ? fill_static_of<i32, true, Nodes>(lanes) : fill_static_of<i32, false, Nodes>(lanes);
+        return relation_major ? fill_static_of<i64, true, Family>(lanes) : fill_static_of<i64, false, Family>(lanes);
+    return relation_major ? fill_static_of<i32, true, Family>(lanes) : fill_static_of<i32, false, Family>(lanes);
 }
 
-template<bool Nodes>
-u64 EncodeKernels<Nodes>::custom_count_static()
+template<KernelFamily Family>
+u64 EncodeKernels<Family>::custom_count_static()
 {
-    static const u64 bytes = static_shared(custom_count_kernel<Nodes>);
+    static const u64 bytes = static_shared(custom_count_kernel<Family>);
     return bytes;
 }
 
-template<bool Nodes>
-u64 EncodeKernels<Nodes>::custom_fill_static(bool index64)
+template<KernelFamily Family>
+u64 EncodeKernels<Family>::custom_fill_static(bool index64)
 {
-    static const u64 wide = custom_fill_static_of<i64, Nodes>(), narrow = custom_fill_static_of<i32, Nodes>();
+    static const u64 wide = custom_fill_static_of<i64, Family>(), narrow = custom_fill_static_of<i32, Family>();
     return index64 ? wide : narrow;
 }
 }  // namespace mymyr::cuda::detail

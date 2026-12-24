@@ -27,6 +27,7 @@ struct ScratchLayout
     u64 cell_entries = 0, scan_length = 0;
     u64 scan_temp_bytes = 0, bytes = 0;
     u64 derived = 0, axiom_views = 0;
+    u64 previous_derived = 0;  // the derived rows of the previous states (0: no graph reads them)
     u64 action_storage = 0, action_stride = 0;
     u64 relations = 0;
     u64 collections = 0;  // the collection rows of a custom schema's definition
@@ -103,6 +104,9 @@ struct EncodingFacts
     std::vector<encoding::detail::GraphWidth> widths;
     std::array<bool, 3> reads_derived{};
     bool reads_derived_layers = false;  // some instance reads derived words for subgoal layers over derived slots
+    // the same for the derived words of the previous states
+    std::array<bool, 3> reads_previous_derived{};
+    bool reads_previous_derived_layers = false;
     u32 derived_words = 0;
     u32 label_width = 0;
     bool numeric_table = false;
@@ -151,8 +155,9 @@ void check_counters(const encoding::EncodingContext& host, const EncodingFacts& 
 [[nodiscard]] bool constants_fit(const GraphBounds& bounds, const ScratchLayout& layout, u64 graphs, u64 literals);
 
 /// The scratch of a batch: scratch_layout(shape, facts.bounds, ...), followed, when an instance's graphs read derived
-/// atoms, by the derived rows and views of an evaluation of its axioms (ScratchLayout::derived, ::axiom_views). An
-/// encode that passes its derived words needs only the part before ScratchLayout::derived.
+/// atoms, by the derived rows and views of an evaluation of its axioms (ScratchLayout::derived, ::axiom_views) and the
+/// derived rows of the previous states, whose evaluation follows in the same views. An encode that passes its derived
+/// words needs only the part before ScratchLayout::derived.
 [[nodiscard]] ScratchLayout encoding_scratch_layout(const BatchShape& shape, const EncodingFacts& facts,
                                                     encoding::Layout layout, u64 relations,
                                                     const CustomGraphBound* custom = nullptr);

@@ -35,6 +35,21 @@ u64 space_horizon_builder_scratch_bytes(u32 states, u64 edges, u32 graphs);
 cudaError_t launch_space_horizons(const DeviceHorizonSpace& space, const DeviceSpaceHorizonBuild& output,
                                 cudaStream_t stream);
 
+/// The sets the count and fill kernels are compiled in, by the contexts they encode, so that none has code that its
+/// contexts do not need.
+enum class KernelFamily : u32
+{
+    Cells = 0,     // no goal nodes that relations share (encoding.cu)
+    Nodes = 1,     // with them (ContextView::goal_nodes; encoding_goal_nodes.cu)
+    Previous = 2,  // rows that bring a previous state (ContextView::previous; encoding_previous.cu)
+};
+inline KernelFamily kernel_family(const encoding::detail::ContextView& context)
+{
+    return context.previous     ? KernelFamily::Previous
+           : context.goal_nodes ? KernelFamily::Nodes
+                                : KernelFamily::Cells;
+}
+
 /// Everything the kernels read: device pointers and sizes.
 struct EncodeParams
 {
@@ -48,6 +63,12 @@ struct EncodeParams
     const i32* task_ids = nullptr;
     const u64* derived = nullptr;
     u64 derived_stride = 0;
+    // the previous states of the rows, of a context with added or kept parts of the goals (ContextView::previous): as
+    // wide as the states and of the same source rows, and their derived words like `derived`
+    const u64* previous = nullptr;
+    u64 previous_stride = 0;
+    const u64* previous_derived = nullptr;
+    u64 previous_derived_stride = 0;
     const u64* goal_pos = nullptr;
     const u64* goal_neg = nullptr;
     u64 goal_stride = 0;
@@ -115,6 +136,7 @@ struct EncodeParams
     const u64* row_start = nullptr;
     u64 row_capacity = 0;
     bool derived_logical = false;      // `derived` is indexed by the logical row (evaluated words), not the source row
+    bool previous_derived_logical = false;  // the same for `previous_derived`
     const u64* rows_overflow = nullptr;  // nonzero: rows were dropped before the encode; the batch reports k_overflow_capacity
     u64* output_graphs = nullptr;      // receives the live graph count
     void* scan_state = nullptr;        // the tile states of the scan over the live totals (live_scan::State, one site)
@@ -220,9 +242,9 @@ static_assert(sizeof(EncodeParams) + sizeof(CustomBlock) <= k_parameter_budget,
 [[nodiscard]] u64 custom_shared_bytes(u32 inputs, u32 input_fields, u32 collections, u32 collection_fields);
 
 /// Whether the kernels of a custom launch fit a block's shared memory (k_shared_limit) with the views of its inputs and
-/// collections (`views`: custom_shared_bytes) and a warp per graph; `goal_nodes` as in EncodeKernels.
+/// collections (`views`: custom_shared_bytes) and a warp per graph; `family` as in EncodeKernels.
 [[nodiscard]] bool custom_launch_fits(u32 virtual_nodes, u32 relations, bool relation_major, bool index64, u64 views,
-                                      bool goal_nodes);
+                                      KernelFamily family);
 
 /// How a batch is launched.
 struct LaunchShape
@@ -300,15 +322,13 @@ __host__ __device__ inline u32 fill_class_of(u32 lanes) { return lanes == 1 ? 0u
 /// the relation-major fill, the argument position of every relation.
 [[nodiscard]] u64 count_shared_bytes(u32 virtual_nodes, u32 lanes);
 [[nodiscard]] u64 fill_shared_bytes(u32 virtual_nodes, u32 relations, u32 lanes, bool relation_major);
-/// The whole shared memory of a block of the kernels, with their static part; `goal_nodes` as in EncodeKernels.
-[[nodiscard]] u64 count_shared_required(u32 virtual_nodes, u32 lanes, bool goal_nodes);
+/// The whole shared memory of a block of the kernels, with their static part; `family` as in EncodeKernels.
+[[nodiscard]] u64 count_shared_required(u32 virtual_nodes, u32 lanes, KernelFamily family);
 [[nodiscard]] u64 fill_shared_required(u32 virtual_nodes, u32 relations, u32 lanes, bool relation_major, bool index64,
-                                       bool goal_nodes);
+                                       KernelFamily family);
 
-/// The count and fill kernels, compiled in two sets: with `Nodes` for the contexts whose goal relations share nodes
-/// (ContextView::goal_nodes; encoding_goal_nodes.cu), and without for every other context (encoding.cu), whose kernels
-/// have no code for the nodes.
-template<bool Nodes>
+/// The count and fill kernels of a family of contexts.
+template<KernelFamily Family>
 struct EncodeKernels
 {
     /// The clear, the count kernel and the scan. A custom launch (`custom` non-null) runs the structured kernels, whose

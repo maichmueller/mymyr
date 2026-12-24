@@ -121,18 +121,18 @@ MYMYR_HD Traversal custom_traversal(const CustomView& view, u32 instance, u32 li
 MYMYR_HD bool is_custom_entry(u32 entry) { return (entry & k_custom_ref) != 0u; }
 MYMYR_HD u32 custom_entry_index(u32 entry) { return entry & ~k_custom_ref; }
 
-/// The index of the native cell list that cell_list<Layered>(v, in) returns, among the k_traversal_lists lists: the
+/// The index of the native cell list that cell_list<Rows>(v, in) returns, among the k_traversal_lists lists: the
 /// four base lists (0: with the instance's goal and actions, 1: with row goals and actions, 2 and 3: the same without
 /// actions), then the twelve lists of rows with subgoal layers (4 ...), history steps (8 ...) or both (12 ...), then the
 /// sixteen fixed lists (16 + 4 * extension + base) of rows with constant literals.
-template<bool Layered>
+template<u32 Rows>
 MYMYR_HD u32 cell_list_index(const RowInput& in)
 {
     const u32 base = (in.goal_pos != nullptr ? 1u : 0u) + (in.actions.count != 0 ? 0u : 2u);
     u32 extension = 0;
-    if (Layered && in.layers)
+    if (has_layers(Rows) && in.layers)
         extension = (in.layers->subgoals.layers != 0 ? 1u : 0u) | (in.layers->history.masks.layers != 0 ? 2u : 0u);
-    if (has_row_constants<Layered>(in))
+    if (has_row_constants<Rows>(in))
         return 16u + 4u * extension + base;
     return extension != 0 ? 4u + 4u * (extension - 1u) + base : base;
 }
@@ -1205,7 +1205,7 @@ struct CustomTotals
 /// tuple (with predicate virtual nodes: `virtual_scratch` holds count_graph's flags), then the entity count. The item
 /// cells bind their sequences in `bound` (bound_items), which the caller may read on. `g` is the graph's row of the
 /// call's inputs (the source row of a circular row view).
-template<bool Layered>
+template<u32 Rows>
 MYMYR_HD CustomTotals count_custom_graph(GraphTotals& t, const SpecCall& call, u32 instance, const InstanceView& v,
                                          const RowInput& in, u64 g, u32* counts, u32* virtual_scratch,
                                          BoundItems& bound)
@@ -1257,7 +1257,7 @@ MYMYR_HD CustomTotals count_custom_graph(GraphTotals& t, const SpecCall& call, u
         else
             own.entities += used;
     }
-    t.entities = entity_count<Layered>(t, v);
+    t.entities = entity_count<Rows>(t, v);
     return own;
 }
 
@@ -1299,13 +1299,13 @@ MYMYR_HD CustomTotals custom_totals_from_counts(GraphTotals& t, const SpecCall& 
 
 /// virtual_ranks over the native cells of graph g (their counts `native_counts`, in list order) and its custom cells
 /// (`custom_counts`): `rank[p]` the number of used predicates below p if p has a tuple in either, else k_no_virtual.
-template<bool Layered>
+template<u32 Rows>
 MYMYR_HD void custom_virtual_ranks(const InstanceView& v, const RowInput& in, const SpecCall& call, u32 instance,
                                    const u32* native_counts, const u32* custom_counts, u32* rank)
 {
     for (u32 p = 0; p < v.num_virtual; ++p)
         rank[p] = 0;
-    const CellList list = cell_list<Layered>(v, in);
+    const CellList list = cell_list<Rows>(v, in);
     for (u32 i = 0; i < list.count; ++i)
     {
         const u32 p = v.relation_virtual[list.cells[i].relation];
@@ -1407,7 +1407,7 @@ MYMYR_HD void fill_tuple_targets(const Group& grp, u32 n, u64 first, u64 at, u32
 /// other custom cells, the per-tuple targets, and the goal cells with nodes (fill_goal_runs); lane 0 writes the other
 /// goal cells and the action cells. `virtual_scratch` is shared by the lanes. A graph with expansion rows is written by
 /// one lane.
-template<class I, bool Layered, bool RelationMajor, bool Nodes = true, class Positions, class Group>
+template<class I, u32 Rows, bool RelationMajor, bool Nodes = true, class Positions, class Group>
 MYMYR_HD void fill_graph_custom(const Group& grp, const InstanceView& v, const RowInput& in, const SpecCall& call,
                                 u32 instance, u64 g, u64 source, u64 tuple_base, u64 arg_base, u64 entity_base,
                                 const GraphTotals& totals, const GraphOut<I>& out, const CollectionOut<I>* collections,
@@ -1421,17 +1421,17 @@ MYMYR_HD void fill_graph_custom(const Group& grp, const InstanceView& v, const R
     FillCursor cursor = [&]
     {
         if constexpr (solo)
-            return begin_graph<I, Layered>(v, in, g, entity_base, totals, out, target_base, native_counts, nullptr,
-                                           history_base);
+            return begin_graph<I, Rows>(v, in, g, entity_base, totals, out, target_base, native_counts, nullptr,
+                                        history_base);
         else
-            return begin_graph_group<I, Layered>(grp, v, in, g, entity_base, totals, out, target_base, native_counts,
-                                                 nullptr, history_base);
+            return begin_graph_group<I, Rows>(grp, v, in, g, entity_base, totals, out, target_base, native_counts,
+                                              nullptr, history_base);
     }();
     if (has_virtual_nodes(v) && virtual_scratch)
     {
         grp.sync();
         if (lane == 0)
-            custom_virtual_ranks<Layered>(v, in, call, instance, native_counts, custom_counts, virtual_scratch);
+            custom_virtual_ranks<Rows>(v, in, call, instance, native_counts, custom_counts, virtual_scratch);
         grp.sync();
         cursor.rank = virtual_scratch;
         if constexpr (solo)
@@ -1447,9 +1447,9 @@ MYMYR_HD void fill_graph_custom(const Group& grp, const InstanceView& v, const R
     u64 own_written = 0;
     const u64 auxiliary = auxiliary_entity(v, entity_base);
     const u32 R = v.num_relations;
-    const CellList list = cell_list<Layered>(v, in);
+    const CellList list = cell_list<Rows>(v, in);
     const CustomCells cells = custom_cells(call.custom, instance);
-    const Traversal traversal = custom_traversal(call.custom, instance, cell_list_index<Layered>(in));
+    const Traversal traversal = custom_traversal(call.custom, instance, cell_list_index<Rows>(in));
     const CustomCellInfo* infos = call.custom.info + (cells.cells - call.custom.cells);
     I* counts = out.relation_counts ? out.relation_counts + g * R : nullptr;
     I* offsets = out.relation_offsets + g * R;
@@ -1522,7 +1522,7 @@ MYMYR_HD void fill_graph_custom(const Group& grp, const InstanceView& v, const R
                 if (action)
                     fill_action_cell<I>(v, c, in, entity_base, cursor, out, dst);
                 else
-                    fill_cell_at<I, Layered>(v, c, in, entity_base, auxiliary, graph_tuple, cursor, out, dst);
+                    fill_cell_at<I, Rows>(v, c, in, entity_base, auxiliary, graph_tuple, cursor, out, dst);
             }
             else if (action)
             {
@@ -1534,7 +1534,7 @@ MYMYR_HD void fill_graph_custom(const Group& grp, const InstanceView& v, const R
                 advance_cursor(cursor, c, n);
             }
             else
-                fill_cell_group<I, Layered>(grp, v, c, in, entity_base, auxiliary, graph_tuple, cursor, out, dst, n);
+                fill_cell_group<I, Rows>(grp, v, c, in, entity_base, auxiliary, graph_tuple, cursor, out, dst, n);
             close(c.relation, n, c.arity);
             continue;
         }
@@ -1589,7 +1589,7 @@ MYMYR_HD void fill_graph_custom(const Group& grp, const InstanceView& v, const R
             at += static_cast<u64>(n) * c.arity;
             return &c;
         };
-        fill_goal_runs<I, Layered>(grp, v, list, in, runs, cell_at, entity_base, auxiliary, cursor, out);
+        fill_goal_runs<I, Rows>(grp, v, list, in, runs, cell_at, entity_base, auxiliary, cursor, out);
     }
     gaps(R);
 }

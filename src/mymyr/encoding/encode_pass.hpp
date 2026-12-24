@@ -208,6 +208,9 @@ struct EncodeScratch::Impl
     std::unique_ptr<u64[]> derived;  // [rows, derived_stride] when the rows' derived words are evaluated here
     u64 derived_capacity = 0;
     u64 derived_stride = 0;
+    std::unique_ptr<u64[]> previous_derived;  // the same for the previous states of the rows
+    u64 previous_derived_capacity = 0;
+    u64 previous_derived_stride = 0;
     std::vector<u64> bounds;  // horizon: the first graph of each member, and the graphs (members + 1 entries)
     std::vector<u32> edge_order;  // horizon: the canonical edge lists of every graph (horizon_order_words per graph)
     std::vector<detail::Member> members;

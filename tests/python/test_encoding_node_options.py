@@ -3,14 +3,16 @@ implementation of their resolution (node_options_reference.py): every combinatio
 with the same text, and the advice of a refusal leads to a call that works."""
 
 import itertools
+import random
 
 import pytest
 
 from mymyr import encoding
 from conftest import text_task
-from node_options_reference import DEFAULT_DERIVATIONS, PARTS, Refused, repaired, resolve
+from node_options_reference import COMPARED, DEFAULT_DERIVATIONS, HALVES, PARTS, Refused, repaired, resolve
 
 NAMES = ("goal", "goal_plain", "goal_satisfied", "goal_unsatisfied")
+WHERE = ("every", "every", "every", "plain")
 RESOLVED = ("goal_derivations", "nodes", "targets", "goal_node_in")
 
 
@@ -40,7 +42,7 @@ def check(task, call, seen):
     assert again.options == options and again.schema_fingerprint == schema.schema_fingerprint
 
 
-@pytest.mark.parametrize("derivations", subsets(PARTS), ids=lambda parts: "-".join(parts) or "none")
+@pytest.mark.parametrize("derivations", subsets(HALVES), ids=lambda parts: "-".join(parts) or "none")
 def test_goal_names_resolve_as_the_reference_says(derivations):
     task, seen = text_task("gripper__prob05"), set()
     for nodes in (None, *subsets(NAMES)):
@@ -55,6 +57,27 @@ def test_goal_names_resolve_as_the_reference_says(derivations):
     assert seen
 
 
+@pytest.mark.parametrize("seed", range(4))
+def test_the_parts_against_a_previous_state_resolve_as_the_reference_says(seed):
+    task, seen, rng = text_task("gripper__prob05"), set(), random.Random(seed)
+    names = ("goal", *(f"goal_{part}" for part in PARTS))
+
+    def some(names, limit):
+        return tuple(rng.sample(names, rng.randint(0, limit)))
+
+    for _ in range(1500):
+        nodes = rng.choice((None, ("object", *some(names, 4), *subgoals(some(names, 4)))))
+        call = dict(max_goal_level=1, goal_derivations=some(PARTS, 7), nodes=nodes, goal_node_in=rng.choice(WHERE),
+                    targets=(*some(names, 4), *subgoals(some(names, 4))))
+        check(task, call, seen)
+    # each of the four parts is a relation, a node and a target alone and with each of the others
+    for parts in subsets(COMPARED)[1:]:
+        goals = tuple(f"goal_{part}" for part in parts)
+        for derivations, nodes in itertools.product((DEFAULT_DERIVATIONS, parts), (None, ("object", *goals))):
+            check(task, dict(goal_derivations=derivations, nodes=nodes, targets=goals), seen)
+    assert seen
+
+
 @pytest.mark.parametrize("history", [False, True])
 @pytest.mark.parametrize("include_actions", [False, True])
 def test_the_other_kinds_resolve_as_the_reference_says(history, include_actions):
@@ -66,7 +89,7 @@ def test_the_other_kinds_resolve_as_the_reference_says(history, include_actions)
 
 
 @pytest.mark.parametrize("option", ["nodes", "targets"])
-@pytest.mark.parametrize("name", ["goals", "goal_", "goal_kept_satisfied", "goal_added_satisfied", "predicate", "state",
+@pytest.mark.parametrize("name", ["goals", "goal_", "goal_kept", "goal_newly_satisfied", "predicate", "state",
                                   "fluent", "atom", "action_satisfied", ""])
 def test_unknown_names_are_refused_with_the_kinds_there_are(option, name):
     call = {option: ("object", name) if option == "nodes" else (name,)}

@@ -217,6 +217,14 @@ struct EncodeInput
     const i32* task_ids = nullptr;  // [N] the instance of each row; null: instance 0
     const u64* derived = nullptr;   // [N, derived_stride] the derived words of each row; null: evaluated here
     u64 derived_stride = 0;         // words from one row of `derived` to the next (at least max_derived_words())
+    // The previous state of each row, for a schema with added or kept parts of the goals (EncodingSchema::
+    // reads_previous), which needs it, and for no other one: N rows as wide as those of `states`, whose slots they have
+    // (the slot maps map them too). At the first state of an episode it is the state itself: then no goal is newly
+    // satisfied or unsatisfied. The history steps are not read for it. `previous_derived` are the derived words of the
+    // rows [N, previous_derived_stride]; null: evaluated here.
+    rl::StateBatchView previous{};
+    const u64* previous_derived = nullptr;
+    u64 previous_derived_stride = 0;
     // The goal of each row, replacing its instance's goal (and its constant part): masks over the fluent slots, as the
     // goal masks of rl (rl::goal_masks) and, optionally, over the derived slots, `goal_pos` and `goal_neg` both or
     // neither, likewise the derived pair. A row of a mask array is `*_words` wide, at least as wide as the words (derived

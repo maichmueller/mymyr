@@ -29,6 +29,7 @@ struct FlatPass
     u32 R;
     bool relation_major;
     bool evaluate;  // the derived words of the rows are evaluated here, into s.derived
+    bool evaluate_previous;  // those of their previous states, into s.previous_derived
     u64 starts_stride;  // the words of run starts of one graph: num_schemas + 1 with expansion rows, else 0
     // the subgoal layers and history of the call, as the lanes read them
     detail::LayerSource source = {in.subgoals, in.history, context.schema().options().history_max_steps.value_or(0),
@@ -68,6 +69,20 @@ struct FlatPass
         return in.derived ? in.derived + g * s.derived_stride : s.derived.get() + g * s.derived_stride;
     }
 
+    /// The derived words of the previous state of graph g (null if not read).
+    [[nodiscard]] const u64* previous_derived_of(u64 g, const detail::InstanceView& v) const noexcept
+    {
+        if (!detail::reads_previous_derived(v, in.goal_pos != nullptr, in.goal_derived_pos != nullptr,
+                                            in.subgoals.layers != 0 && in.subgoals.derived_pos != nullptr))
+            return nullptr;
+        return (in.previous_derived ? in.previous_derived : s.previous_derived.get()) + g * s.previous_derived_stride;
+    }
+
+    /// Calls `fn` with what the passes are instantiated for: the RowParts of the call's rows, the lanes beyond the
+    /// relation arrays and the shared goal nodes, as integral constants.
+    template<class Fn>
+    void dispatch(Fn&& fn) const;
+
     /// What the lanes read for graph g of `instance`: the state row, its derived words (null if not needed) and the
     /// goal masks of the row (null: the instance's goal).
     /// Whether graph g has expansion rows.
@@ -80,23 +95,23 @@ struct FlatPass
     [[nodiscard]] u32 history_used(u64 g) const noexcept { return detail::history_used(source, g); }
 
     /// Whether graph g has constant literals (of its own goal, of its subgoal layers): its cells are a fixed list.
-    template<bool Layered>
+    template<u32 Rows>
     [[nodiscard]] bool has_constants(u64 g) const noexcept
     {
         return (in.goal_pos && in.goal_constants.rows && detail::constant_rows(in.goal_constants, g).count != 0) ||
-               (Layered && in.subgoals.layers != 0 && in.subgoal_constants.rows &&
+               (has_layers(Rows) && in.subgoals.layers != 0 && in.subgoal_constants.rows &&
                 detail::constant_rows(in.subgoal_constants, g).count != 0);
     }
 
     /// The cells of graph g of `v`'s instance (detail::cell_list of its row).
-    template<bool Layered>
+    template<u32 Rows>
     [[nodiscard]] detail::CellList cells_of(const detail::InstanceView& v, u64 g) const noexcept
     {
-        if (!Layered)
-            return has_constants<false>(g) ? detail::cell_list(v, true, has_actions(g), false, false, true)
+        if (!has_layers(Rows))
+            return has_constants<Rows>(g) ? detail::cell_list(v, true, has_actions(g), false, false, true)
                                            : detail::cell_list(v, in.goal_pos != nullptr, has_actions(g));
         return detail::cell_list(v, in.goal_pos != nullptr, has_actions(g), in.subgoals.layers != 0,
-                                 history_used(g) != 0, has_constants<true>(g));
+                                 history_used(g) != 0, has_constants<Rows>(g));
     }
 
     /// Gives `row` the subgoal layers and history steps of graph g, stored in `layers`, when it has any. Out of line:
@@ -120,18 +135,28 @@ struct FlatPass
 
     /// The input of graph g; `layers` is the storage of its subgoal layers and history steps (the row refers to it iff
     /// it has any). `Lanes`: the batch has numeric rows.
-    template<bool Layered, bool Lanes>
+    template<u32 Rows, bool Lanes>
     [[nodiscard]] detail::RowInput row_input(u64 g, const detail::InstanceView& v, u32* starts, u32* cursors,
                                              detail::RowLayers& layers, std::vector<u64>& mapped) const
     {
         detail::RowInput row{in.states.row(g), derived_of(g, v)};
         if (const SlotMapView map = map_of(g); map.data)
         {
-            mapped.resize(v.words);
-            map_fluent_words(map, {row.atoms, in.states.words}, mapped,
-                             context.table().task(instance_of(g))->atoms().fluent_slots());
+            mapped.resize(u64{v.words} * (has_previous(Rows) ? 2u : 1u));
+            const u32 slots = context.table().task(instance_of(g))->atoms().fluent_slots();
+            map_fluent_words(map, {row.atoms, in.states.words}, {mapped.data(), v.words}, slots);
             row.atoms = mapped.data();
+            if constexpr (has_previous(Rows))
+            {
+                map_fluent_words(map, {in.previous.row(g), in.previous.words}, {mapped.data() + v.words, v.words},
+                                 slots);
+                row.previous = mapped.data() + v.words;
+            }
         }
+        else if constexpr (has_previous(Rows))
+            row.previous = in.previous.row(g);
+        if constexpr (has_previous(Rows))
+            row.previous_derived = previous_derived_of(g, v);
         if constexpr (Lanes)
             if (in.states.numeric_words != 0)
                 row.numeric = in.states.row(g) + in.states.words;
@@ -161,7 +186,7 @@ struct FlatPass
                            cursors,
                            x.index ? x.index + first : nullptr};
         }
-        if constexpr (Layered)
+        if constexpr (has_layers(Rows))
             attach_layers(g, layers, row);
         return row;
     }
@@ -239,11 +264,28 @@ void with_flags(Fn&& fn, bool flag, Flags... flags)
     flag ? bind(std::true_type{}) : bind(std::false_type{});
 }
 
+template<class Fn>
+void FlatPass::dispatch(Fn&& fn) const
+{
+    if (view.previous)  // one pair of passes, for rows with and without layers and for contexts with and without nodes
+        return with_flags(
+            [&](auto with_lanes)
+            {
+                fn(std::integral_constant<u32, detail::k_row_layers | detail::k_row_previous>{}, with_lanes,
+                   std::true_type{});
+            },
+            lanes);
+    with_flags(
+        [&](auto with_layers, auto with_lanes, auto nodes)
+        { fn(std::integral_constant<u32, with_layers ? detail::k_row_layers : 0u>{}, with_lanes, nodes); },
+        layered, lanes, view.goal_nodes);
+}
+
 /// Pass one of a member: validates its graphs, evaluates their derived words, counts them, and (relation-major) tallies
 /// the tuples per relation. An invalid graph is recorded by kind and counts as empty. `Nodes`: the goal cells of the
 /// context share nodes (ContextView::goal_nodes). `Custom`: the schema binds a definition, whose inputs are checked
 /// before anything is read from them and whose custom cells and collections are counted beside the native cells.
-template<bool Layered, bool Lanes, bool Nodes, bool Custom = false>
+template<u32 Rows, bool Lanes, bool Nodes, bool Custom = false>
 void count_range(const FlatPass& p, u32 t)
 {
     const auto [lo, hi] = ThreadPool::slice(p.graphs, t, p.members);
@@ -297,7 +339,7 @@ void count_range(const FlatPass& p, u32 t)
             m.bad_slice = std::min(m.bad_slice, g);
             continue;
         }
-        if (Layered && refuse_layers(p, m, v, g))
+        if (has_layers(Rows) && refuse_layers(p, m, v, g))
             continue;
         if constexpr (Custom)
             if (refuse_inputs(p.call, v, g))
@@ -306,30 +348,33 @@ void count_range(const FlatPass& p, u32 t)
                 continue;
             }
         detail::RowLayers layers;
-        const detail::RowInput input = p.row_input<Layered, Lanes>(
+        const detail::RowInput input = p.row_input<Rows, Lanes>(
             g, v, p.starts_stride ? m.action_starts.data() + (g - lo) * p.starts_stride : nullptr,
             m.action_cursors.data(), layers, m.mapped_state);
-        const u64* row = input.atoms;
-        const u64* derived = input.derived;
-        if (derived && p.evaluate)
+        const auto evaluate = [&](const u64* row, const u64* numeric, u64* dst, u64 stride)
         {
-            u64* dst = p.s.derived.get() + g * p.s.derived_stride;
-            std::fill_n(dst, p.s.derived_stride, u64{0});
-            if (!detail::has_foreign_atom_bits(v, row))  // the row is refused after the pass
-            {
-                const Task& task = *table.instance(instance).task;
-                const WorkspaceLease workspace = task.workspace();
-                auto& engine = workspace->engine();
-                engine.set_state(row, v.words);
-                engine.set_numeric(input.numeric);
-                engine.build_view();
-                workspace->axioms().evaluate();
-                std::copy_n(engine.derived(), bits::words_for(task.atoms().derived_slots()), dst);
-            }
-        }
-        if (Layered && input.layers)
+            std::fill_n(dst, stride, u64{0});
+            if (detail::has_foreign_atom_bits(v, row))
+                return;  // the row is refused after the pass
+            const Task& task = *table.instance(instance).task;
+            const WorkspaceLease workspace = task.workspace();
+            auto& engine = workspace->engine();
+            engine.set_state(row, v.words);
+            engine.set_numeric(numeric);
+            engine.build_view();
+            workspace->axioms().evaluate();
+            std::copy_n(engine.derived(), bits::words_for(task.atoms().derived_slots()), dst);
+        };
+        if (input.derived && p.evaluate)
+            evaluate(input.atoms, input.numeric, p.s.derived.get() + g * p.s.derived_stride, p.s.derived_stride);
+        if constexpr (has_previous(Rows))
+            if (input.previous_derived && p.evaluate_previous)
+                evaluate(input.previous,
+                         p.in.previous.numeric_words != 0 ? p.in.previous.row(g) + p.in.previous.words : nullptr,
+                         p.s.previous_derived.get() + g * p.s.previous_derived_stride, p.s.previous_derived_stride);
+        if (has_layers(Rows) && input.layers)
             p.bind_levels(v, input, layers, m.effective);
-        const detail::CellList cells = detail::cell_list<Layered>(v, input);
+        const detail::CellList cells = detail::cell_list<Rows>(v, input);
         // a custom schema's graph: the custom cells' counts follow the native ones (none with empty inputs: such a
         // graph has no custom part)
         [[maybe_unused]] bool custom_empty = false;
@@ -348,7 +393,7 @@ void count_range(const FlatPass& p, u32 t)
             cell_counts = m.cell_counts.data() + at;
         }
         detail::GraphTotals& totals = m.totals[g - lo];
-        totals = detail::count_graph<Layered, Nodes>(v, input, cell_counts, m.virtual_scratch.data());
+        totals = detail::count_graph<Rows, Nodes>(v, input, cell_counts, m.virtual_scratch.data());
         if constexpr (Custom)
         {
             // the custom cells and collections, and what they add to the native blocks
@@ -357,8 +402,8 @@ void count_range(const FlatPass& p, u32 t)
                 u32* counts = cell_counts + cells.count;
                 detail::BoundItems bound;
                 bound.input = detail::k_unbound;
-                m.custom_totals[g - lo] = detail::count_custom_graph<Layered>(totals, p.call, instance, v, input, g,
-                                                                              counts, m.virtual_scratch.data(), bound);
+                m.custom_totals[g - lo] = detail::count_custom_graph<Rows>(totals, p.call, instance, v, input, g,
+                                                                           counts, m.virtual_scratch.data(), bound);
             }
         }
         if (totals.flags & (detail::k_graph_bad_row | detail::k_graph_bad_goal | detail::k_graph_bad_action_order |

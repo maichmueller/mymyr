@@ -21,7 +21,8 @@ struct GoalLiteralBound
 
 /// The most that a graph's goal and subgoal literals add: `graph` for the literals of the slots and, with the
 /// instance's goal, its literals of fixed truth; and `literal` for each constant literal of a row's own goal or subgoal
-/// layers. A literal holds or does not, so it has the tuples of the relations of one of the two.
+/// layers. A literal holds or does not, now and in the previous state, so it has the tuples of the relations that list one
+/// of the classes (goal_class).
 struct GoalBounds
 {
     GoalLiteralBound graph, literal;
@@ -35,7 +36,7 @@ u64 fixed_goal_literals(const InstanceView& v, const Cell& c, bool row_goals)
     if (row_goals || goal_op_level(c.op) != 0)
         return 0;
     const RowInput row{nullptr, nullptr};
-    return constant_count<false, Nodes>(v, c, goal_words(v, row), row);
+    return constant_count<k_row_previous, Nodes>(v, c, goal_words(v, row), row);
 }
 
 /// The bounds over the goal cells of the list cell_list(v, row_goals, actions, levels, history, fixed) of a context of
@@ -44,12 +45,12 @@ inline GoalBounds goal_bounds(const EncodingSchema& schema, const InstanceView& 
                               bool levels, bool history, bool fixed)
 {
     GoalBounds out;
-    // per goal level, predicate and sign: the slots, and the relations that a literal which does not hold and one which
-    // holds has tuples in
+    const bool previous = schema.reads_previous();
+    // per goal level, predicate and sign: the slots, and the relations that a literal of each class has tuples in
     struct Group
     {
         u64 slots = 0;
-        std::array<u64, 2> tuples{}, args{};
+        std::array<u64, 4> tuples{}, args{};
         bool own_nodes = false, own_targets = false;
     };
     std::map<std::tuple<u32, i32, i8>, Group> groups;
@@ -65,11 +66,11 @@ inline GoalBounds goal_bounds(const EncodingSchema& schema, const InstanceView& 
         Group& group = groups[{goal_op_level(c.op), relation.predicate, relation.sign}];
         const u64 slots = c.b - c.a, literals = fixed_goal_literals<false>(v, c, row_goals);
         group.slots = std::max(group.slots, slots);
-        for (const bool satisfied : {false, true})
-            if (goal_mode_takes(mode, satisfied))
+        for (u32 cls = 0; cls < 4; ++cls)
+            if (((listed_classes(c.op) >> cls) & 1u) != 0)
             {
-                group.tuples[satisfied ? 1 : 0] += 1;
-                group.args[satisfied ? 1 : 0] += c.arity;
+                group.tuples[cls] += 1;
+                group.args[cls] += c.arity;
             }
         out.graph.tuples += literals;
         out.graph.args += literals * c.arity;
@@ -105,14 +106,22 @@ inline GoalBounds goal_bounds(const EncodingSchema& schema, const InstanceView& 
         const Cell& c = nodes.cells[i];
         out.graph.nodes += (c.b - c.a) + fixed_goal_literals<true>(v, c, row_goals);
         bool targets = false;
-        for (const bool satisfied : {false, true})
+        const auto targeted = [&](u32 op)
         {
-            if (node_group(c.relation, satisfied) == k_no_code)
-                continue;
+            Cell part = c;
+            part.op = op;
             targets = true;
-            out.graph.targets += fixed_goal_literals<true>(
-                v, with_goal_mode(c, satisfied ? GoalMode::Satisfied : GoalMode::Unsatisfied), row_goals);
+            out.graph.targets += fixed_goal_literals<true>(v, part, row_goals);
+        };
+        if (previous)
+        {
+            if (const u32 classes = target_classes(c.relation); classes != 0)
+                targeted(goal_op_of(goal_op_derived(c.op), goal_op_negative(c.op), classes, goal_op_level(c.op)));
         }
+        else
+            for (const bool satisfied : {false, true})
+                if (node_group(c.relation, satisfied) != k_no_code)
+                    targeted(with_goal_mode(c, satisfied ? GoalMode::Satisfied : GoalMode::Unsatisfied).op);
         out.graph.targets += targets ? c.b - c.a : 0u;
         if (takes_row_literals(c))
         {

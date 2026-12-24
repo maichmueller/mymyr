@@ -63,6 +63,7 @@ bool full_suite()
 
 struct DeviceRows
 {
+    cuda::DeviceBuffer previous, previous_derived;
     cuda::DeviceBuffer states, task_ids, derived, goal_pos, goal_neg, goal_derived_pos, goal_derived_neg;
     cuda::DeviceBuffer layer_pos, layer_neg, layer_derived_pos, layer_derived_neg;
     cuda::DeviceBuffer step_pos, step_neg, step_derived_pos, step_derived_neg, step_dt, step_count;
@@ -80,6 +81,8 @@ struct DeviceRows
         upload(states, b.states);
         upload(task_ids, b.task_ids);
         upload(derived, b.derived);
+        upload(previous, b.previous);
+        upload(previous_derived, b.previous_derived);
         upload(goal_pos, b.goal_pos);
         upload(goal_neg, b.goal_neg);
         upload(goal_derived_pos, b.goal_derived_pos);
@@ -111,6 +114,16 @@ struct DeviceRows
         {
             in.derived = static_cast<const u64*>(derived.data());
             in.derived_stride = b.derived_words;
+        }
+        if (inputs.previous)
+        {
+            in.previous = static_cast<const u64*>(previous.data());
+            in.previous_stride = b.words;
+            if (inputs.derived && b.derived_words)
+            {
+                in.previous_derived = static_cast<const u64*>(previous_derived.data());
+                in.previous_derived_stride = b.derived_words;
+            }
         }
         if (inputs.row_goals)
         {
@@ -249,12 +262,13 @@ cuda::BatchShape shape_of(u64 graphs, const encoding::FlatSizes& s)
     return {graphs, s.entities, s.args, s.targets, s.history};
 }
 
-/// The configurations of the matrix, the layered ones and those with goal nodes, each with the batches they run on: the
-/// rows of every batch have subgoal layers and history steps.
+/// The configurations of the matrix, the layered ones, those with goal nodes and those with previous states, each with
+/// the batches they run on: the rows of every batch have subgoal layers and history steps.
 std::vector<Config> all_configs()
 {
     std::vector<Config> out = configs();
-    for (const auto& more : {layered_configs(), node_configs(), layered_node_configs()})
+    for (const auto& more : {layered_configs(), node_configs(), layered_node_configs(), previous_configs(false),
+                             previous_configs(true)})
         out.insert(out.end(), more.begin(), more.end());
     return out;
 }
@@ -395,7 +409,9 @@ TEST(DeviceEncode, EveryLaunchConfigurationGivesTheSameBytes)
         for (const Config& config : {configs().back(), layered_configs()[9],
                                      config_named("split_open_targets_row_goals"),
                                      config_named("all_relations_targets_virtual"),
-                                     config_named("split_levels_and_history_targets")})
+                                     config_named("split_levels_and_history_targets"),
+                                     config_named("added_nodes_of_divided_relations"),
+                                     config_named("levels_and_history_targets_by_part")})
         for (const auto layout : {encoding::Layout::Graph, encoding::Layout::Relation})
         {
             SCOPED_TRACE(std::string(config.name) + (layout == encoding::Layout::Graph ? " graph-major" : " relation-major"));
@@ -744,7 +760,7 @@ Batch rows_of(const Batch& b, i32 id)
 {
     Batch out = b;
     out.states.clear(); out.task_ids.clear(); out.derived.clear(); out.goal_pos.clear(); out.goal_neg.clear();
-    out.goal_derived_pos.clear(); out.goal_derived_neg.clear();
+    out.goal_derived_pos.clear(); out.goal_derived_neg.clear(); out.previous.clear(); out.previous_derived.clear();
     out.count = 0;
     for (u64 g = 0; g < b.count; ++g)
     {
@@ -756,6 +772,8 @@ Batch rows_of(const Batch& b, i32 id)
         words(b.goal_pos, out.goal_pos, b.words);
         words(b.goal_neg, out.goal_neg, b.words);
         words(b.derived, out.derived, b.derived_words);
+        words(b.previous, out.previous, b.words);
+        words(b.previous_derived, out.previous_derived, b.derived_words);
         words(b.goal_derived_pos, out.goal_derived_pos, b.derived_words);
         words(b.goal_derived_neg, out.goal_derived_neg, b.derived_words);
         out.task_ids.push_back(id);
@@ -914,7 +932,9 @@ TEST(DeviceEncode, ACapturedEncodeReplaysWithinTheWidthClassLaunchBudget)
         for (const Config& config : {configs()[1], configs()[4], configs().back(), layered_configs()[7],
                                      layered_configs()[9], config_named("split_targets"),
                                      config_named("split_levels_targets_by_part_virtual"),
-                                     config_named("split_levels_and_history_targets")})
+                                     config_named("split_levels_and_history_targets"),
+                                     config_named("added_nodes_of_divided_relations"),
+                                     config_named("levels_and_history_targets_by_part")})
             for (const auto layout : {encoding::Layout::Graph, encoding::Layout::Relation})
             {
                 SCOPED_TRACE(std::string(config.name) + (layout == encoding::Layout::Graph ? " graph-major" : " relation-major"));
@@ -3640,7 +3660,7 @@ TEST(DeviceEncode, ThreadFillWithoutARelationTableEqualsTheHost)
         ASSERT_EQ(nv, 0u);
         const u64 shared =
             cuda::detail::fill_shared_required(nv, relations, 1, false, index == encoding::IndexType::I64,
-                                               encoder->context().view().goal_nodes);
+                                               cuda::detail::kernel_family(encoder->context().view()));
         ASSERT_LE(shared, cuda::detail::k_shared_limit);
         const u64 relation_table = u64{cuda::detail::k_encode_block / 32} * sizeof(u32) * relations;
         ASSERT_GT(shared + relation_table, cuda::detail::k_shared_limit);
@@ -3688,20 +3708,20 @@ TEST(DeviceEncode, AutomaticSharedMemoryFloorsEqualTheHostForFlatAndLayeredRows)
                     const auto encoder = encoding::FlatEncoder::create(table, with(config.options, layout, index));
                     const u32 nv = encoder->context().view().num_virtual, relations = encoder->schema().num_relations();
                     const bool relation = layout == encoding::Layout::Relation, index64 = index == encoding::IndexType::I64;
-                    const bool goal_nodes = encoder->context().view().goal_nodes;
+                    const auto family = cuda::detail::kernel_family(encoder->context().view());
                     const u32 count_lanes = predicates == 150 ? 4u : predicates == 400 ? 8u : 32u;
-                    ASSERT_LE(cuda::detail::count_shared_required(nv, count_lanes, goal_nodes),
+                    ASSERT_LE(cuda::detail::count_shared_required(nv, count_lanes, family),
                               cuda::detail::k_shared_limit);
                     if (count_lanes != 4)
                     {
-                        ASSERT_GT(cuda::detail::count_shared_required(nv, count_lanes == 8 ? 4u : 8u, goal_nodes),
+                        ASSERT_GT(cuda::detail::count_shared_required(nv, count_lanes == 8 ? 4u : 8u, family),
                                   cuda::detail::k_shared_limit);
                     }
                     const u32 previous = floor == 8 ? 1u : 8u;
                     ASSERT_GT(
-                        cuda::detail::fill_shared_required(nv, relations, previous, relation, index64, goal_nodes),
+                        cuda::detail::fill_shared_required(nv, relations, previous, relation, index64, family),
                         cuda::detail::k_shared_limit);
-                    ASSERT_LE(cuda::detail::fill_shared_required(nv, relations, floor, relation, index64, goal_nodes),
+                    ASSERT_LE(cuda::detail::fill_shared_required(nv, relations, floor, relation, index64, family),
                               cuda::detail::k_shared_limit);
                     const auto reference = host_reference(*encoder, host_input(batch, 33, config.inputs));
                     cuda::DeviceEncoder device(ctx, encoder);

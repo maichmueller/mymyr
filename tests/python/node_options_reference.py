@@ -1,16 +1,22 @@
 """A second implementation of how `goal_derivations=`, `nodes=` and `targets=` of the flat encoders resolve: which names
 a schema ends up with and which calls it refuses, with the text of the refusal.
 
-A goal literal is satisfied (bit 1) or unsatisfied (bit 0) in the encoded state. A name covers one class or both. Every
-refusal carries `fix`: option values that make the call work, which its text spells out."""
+A goal literal is in one of four classes, by its truth in the encoded state and in the previous one: now + 2 * before. A
+name covers one, two or all of them. Every refusal carries `fix`: option values that make the call work, which its text spells out."""
 
 from __future__ import annotations
 
 from typing import Any
 
-PLAIN, SATISFIED, UNSATISFIED = PARTS = ("plain", "satisfied", "unsatisfied")
-CLASSES = {PLAIN: 3, SATISFIED: 2, UNSATISFIED: 1}
-SAID = {3: "satisfied and unsatisfied", 2: "satisfied", 1: "unsatisfied"}
+PLAIN, SATISFIED, UNSATISFIED = HALVES = ("plain", "satisfied", "unsatisfied")
+COMPARED = ("added_satisfied", "added_unsatisfied", "kept_satisfied", "kept_unsatisfied")
+PARTS = HALVES + COMPARED
+ALL = 0b1111
+CLASSES = dict(zip(PARTS, (ALL, 0b1010, 0b0101, 0b0010, 0b0100, 0b1000, 0b0001)))
+WORDS = dict(
+    zip(PARTS[1:], ("satisfied", "unsatisfied", "newly satisfied", "newly unsatisfied", "still satisfied",
+                    "still unsatisfied"))
+)
 DEFAULT_DERIVATIONS = (SATISFIED, UNSATISFIED)
 LEVELS = ("goal", "subgoal")
 KINDS = ("object", "goal", "subgoal", "action", "history")
@@ -48,6 +54,28 @@ def classes_of(parts: Any) -> int:
     return out
 
 
+def parts_of(classes: int) -> Names:
+    """The fewest derivations that cover the classes, the satisfied and the unsatisfied ones for all of them."""
+    out = []
+    for part in PARTS[1:]:
+        if not CLASSES[part] & ~classes:
+            out.append(part)
+            classes &= ~CLASSES[part]
+    return tuple(out)
+
+
+def said(classes: int) -> str:
+    """The classes in the words of a message."""
+    return " and ".join(WORDS[part] for part in parts_of(classes))
+
+
+def outermost(derivations: Names) -> Names:
+    """The derivations that are a part of no other one."""
+    return tuple(
+        part for part in derivations if not any(x != part and not CLASSES[part] & ~CLASSES[x] for x in derivations)
+    )
+
+
 def level_of(name: str) -> str | None:
     """The level of a goal or subgoal name, None for another kind."""
     head = name.partition("_")[0]
@@ -56,16 +84,14 @@ def level_of(name: str) -> str | None:
 
 def with_classes(derivations: Names, classes: int) -> Names:
     """`derivations` with a relation for each of the classes."""
-    return ordered(
-        {*derivations} | ({SATISFIED} if classes & 2 else set()) | ({UNSATISFIED} if classes & 1 else set())
-    )
+    return ordered({*derivations, *parts_of(classes)})
 
 
 def widest(names: Names) -> Names:
     """`names` without those that share goals with a wider or an earlier one."""
     used = dict.fromkeys(LEVELS, 0)
     held = []
-    for name in sorted((x for x in names if level_of(x)), key=lambda x: (-CLASSES[part_of(x)], "_" in x)):
+    for name in sorted((x for x in names if level_of(x)), key=lambda x: (-CLASSES[part_of(x)].bit_count(), "_" in x)):
         level = str(level_of(name))
         if not used[level] & CLASSES[part_of(name)]:
             held.append(name)
@@ -111,7 +137,7 @@ def read(names: Names, option: str, max_goal_level: int) -> tuple[dict[str, list
                 shared := CLASSES[part_of(name)] & CLASSES[part_of(other)]
             ):
                 held = "has one node" if option == "nodes" else "is listed once"
-                goals = "all" if shared == 3 else f"the {SAID[shared]}"
+                goals = "all" if shared == ALL else f"the {said(shared)}"
                 raise Refused(
                     f"{option}: '{other}' and '{name}' both name {goals} {level}s, and a {level} {held}",
                     **{option: widest(tuple(dict.fromkeys(names)))},
@@ -157,8 +183,8 @@ def resolve(
         if name not in node_others:
             raise Refused(f"targets: '{name}' has no nodes", nodes=(*(nodes or ()), name))
 
-    whole = (PLAIN,) if PLAIN in relations else relations
-    missing_relations = 3 & ~classes_of(whole)
+    whole = outermost(relations)
+    missing_relations = ALL & ~classes_of(whole)
     used: dict[str, tuple[Names, Names]] = {}
     for level in LEVELS:
         named_nodes, named_targets = node_parts[level], target_parts[level]
@@ -167,7 +193,7 @@ def resolve(
             continue
         if named_nodes == [None]:
             if missing_relations and (given or named_targets == [None]):
-                lacks = f"relation of the {SAID[missing_relations]} ones" if whole else "relation"
+                lacks = f"relation of the {said(missing_relations)} ones" if whole else "relation"
                 raise Refused(
                     f"{'nodes' if given else 'targets'}: '{level}' is every {level}, and goal_derivations has no "
                     f"{lacks}",
@@ -183,25 +209,25 @@ def resolve(
         if named_targets == [None]:
             if not node_set:
                 raise Refused(f"targets: '{level}' has no nodes", **all_nodes)
-            if have != 3:
+            if have != ALL:
                 raise Refused(
-                    f"targets: '{level}' is every {level}, and nodes names only the {SAID[have]} ones", **all_nodes
+                    f"targets: '{level}' is every {level}, and nodes names only the {said(have)} ones", **all_nodes
                 )
             target_set = node_set
         else:
             target_set = ordered(named_targets)
         lacking = classes_of(target_set) & ~have
         if lacking and given:
-            raise Refused(f"targets: the {SAID[lacking]} {level}s have no node", **all_nodes)
+            raise Refused(f"targets: the {said(lacking)} {level}s have no node", **all_nodes)
         if lacking:
             raise Refused(
-                f"targets: the {SAID[lacking]} {level}s have no relation and so no node",
+                f"targets: the {said(lacking)} {level}s have no relation and so no node",
                 goal_derivations=with_classes(relations, lacking),
             )
         held = classes_of(d for d in relations if not CLASSES[d] & ~have)
         if have & ~held:
             raise Refused(
-                f"nodes: no {level} relation is about the {SAID[have & ~held]} {level}s alone, so their nodes would be "
+                f"nodes: no {level} relation is about the {said(have & ~held)} {level}s alone, so their nodes would be "
                 "in no tuple",
                 goal_derivations=with_classes(relations, have & ~held),
             )

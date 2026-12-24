@@ -17,7 +17,7 @@ namespace
 /// traversal (fill_graph_custom) and its collections' entities and arrays. Relation-major, the offsets of a tile's
 /// segments are scanned from the counts of both kinds of cells before the tile's graphs are filled. `Nodes` as in
 /// count_range.
-template<class I, bool Layered, bool Lanes, bool Nodes>
+template<class I, u32 Rows, bool Lanes, bool Nodes>
 void fill_custom_range(const FlatPass& p, const FlatBuffers& b, const CollectionOut<I>* collections, u32 t)
 {
     const auto [lo, hi] = ThreadPool::slice(p.graphs, t, p.members);
@@ -56,10 +56,10 @@ void fill_custom_range(const FlatPass& p, const FlatBuffers& b, const Collection
         const detail::GraphTotals& totals = m.totals[g - lo];
         const detail::CustomTotals& sizes = m.custom_totals[g - lo];
         detail::RowLayers layers;
-        const detail::RowInput row = p.row_input<Layered, Lanes>(
+        const detail::RowInput row = p.row_input<Rows, Lanes>(
             g, v, p.starts_stride ? m.action_starts.data() + (g - lo) * p.starts_stride : nullptr,
             m.action_cursors.data(), layers, m.mapped_state);
-        if (Layered && row.layers)
+        if (has_layers(Rows) && row.layers)
             p.bind_levels(v, row, layers, m.effective);
         entity_offsets[g] = static_cast<I>(entity);
         b.task_ids[g] = p.in.task_ids ? p.in.task_ids[g] : 0;
@@ -67,22 +67,22 @@ void fill_custom_range(const FlatPass& p, const FlatBuffers& b, const Collection
         {
             // no custom tuple and no collection entity: the native cells alone, and the collections' offsets
             if (p.relation_major)
-                detail::fill_graph_relation_major<I, Layered, Nodes>(v, row, g, entity, totals, out, target,
+                detail::fill_graph_relation_major<I, Rows, Nodes>(v, row, g, entity, totals, out, target,
                                                                      virtual_scratch, native_counts, history);
             else
-                detail::fill_graph<I, Layered, true, Nodes>(v, row, g, tuple, arg, entity, totals, out, target,
+                detail::fill_graph<I, Rows, true, Nodes>(v, row, g, tuple, arg, entity, totals, out, target,
                                                             virtual_scratch, native_counts, history);
             for (u32 k = 0; k < p.call.num_collections; ++k)
                 collections[k].offsets[g] = static_cast<I>(m.collection_run[k]);
         }
         else if (p.relation_major)
-            detail::fill_graph_custom<I, Layered, true, Nodes>(detail::SoloGroup{}, v, row, p.call, instance, g, g,
+            detail::fill_graph_custom<I, Rows, true, Nodes>(detail::SoloGroup{}, v, row, p.call, instance, g, g,
                                                                tuple, arg, entity, totals, out, collections,
                                                                m.collection_run.data(), m.collection_base.data(),
                                                                target, virtual_scratch, native_counts, custom_counts,
                                                                history, detail::ArrayArgPositions<I>{out});
         else
-            detail::fill_graph_custom<I, Layered, false, Nodes>(detail::SoloGroup{}, v, row, p.call, instance, g, g,
+            detail::fill_graph_custom<I, Rows, false, Nodes>(detail::SoloGroup{}, v, row, p.call, instance, g, g,
                                                                 tuple, arg, entity, totals, out, collections,
                                                                 m.collection_run.data(), m.collection_base.data(),
                                                                 target, virtual_scratch, native_counts, custom_counts,
@@ -91,13 +91,13 @@ void fill_custom_range(const FlatPass& p, const FlatBuffers& b, const Collection
         tuple += totals.tuples + sizes.tuples;
         arg += totals.args + sizes.args;
         target += totals.targets + sizes.targets;
-        if constexpr (Layered)
+        if constexpr (has_layers(Rows))
             history += totals.history_steps;
     };
     // the cells of graph g: its native cell list and its custom cells, none when the graph's custom part is empty (the
     // count pass stores no custom counts for it); the custom cells' counts follow the native ones
     InstanceViews list_views(p.view);
-    const auto native_cells = [&](u64 g) { return p.cells_of<Layered>(list_views.of(p.instance_of(g)), g); };
+    const auto native_cells = [&](u64 g) { return p.cells_of<Rows>(list_views.of(p.instance_of(g)), g); };
     const auto custom_cells = [&](u64 g)
     {
         return m.custom_totals[g - lo].present ? detail::custom_cells(p.call.custom, p.instance_of(g))
@@ -322,8 +322,7 @@ void count_custom_range(const FlatPass& p, u32 t)
     if (p.lean)
         count_lean_range(p, t);
     else
-        with_flags([&](auto layered, auto lanes, auto nodes) { count_range<layered, lanes, nodes, true>(p, t); },
-                   p.layered, p.lanes, p.view.goal_nodes);
+        p.dispatch([&](auto rows, auto lanes, auto nodes) { count_range<rows, lanes, nodes, true>(p, t); });
 }
 
 void fill_custom(const FlatPass& p, const FlatBuffers& work, const FlatBuffers& out, IndexType index, ThreadPool& pool)
@@ -353,9 +352,8 @@ void fill_custom(const FlatPass& p, const FlatBuffers& work, const FlatBuffers& 
                 if (p.lean)
                     fill_lean_range<I>(p, work, collections, t);
                 else
-                    with_flags([&](auto layered, auto lanes, auto nodes)
-                               { fill_custom_range<I, layered, lanes, nodes>(p, work, collections, t); },
-                               p.layered, p.lanes, p.view.goal_nodes);
+                    p.dispatch([&](auto rows, auto lanes, auto nodes)
+                               { fill_custom_range<I, rows, lanes, nodes>(p, work, collections, t); });
             });
     };
     if (index == IndexType::I64)

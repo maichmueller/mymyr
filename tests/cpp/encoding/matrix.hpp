@@ -52,6 +52,8 @@ struct Batch
     std::vector<u64> states;  // [count, words]
     std::vector<i32> task_ids;
     std::vector<u64> derived;  // [count, derived_words], the axiom evaluation of each row; empty without derived atoms
+    std::vector<u64> previous, previous_derived;  // the previous state of each row, as `states` and `derived`: the row
+                                                  // itself or any other one of its instance
     std::vector<u64> goal_pos, goal_neg;                  // [count, words] masks over a subset of the row's fluent slots
     std::vector<u64> goal_derived_pos, goal_derived_neg;  // [count, derived_words]
     // Subgoal layers: [count, layers, words] masks over each row's slots (derived: [count, layers, derived_words]);
@@ -207,6 +209,19 @@ inline Batch make_batch(const rl::TaskTablePtr& table, u64 count, bool walk, u64
     b.goal_neg = std::move(goal_neg);
     b.goal_derived_pos = std::move(goal_derived_pos);
     b.goal_derived_neg = std::move(goal_derived_neg);
+    std::vector<std::vector<u64>> rows_of(instances);
+    for (u64 g = 0; g < count; ++g)
+        rows_of[static_cast<u32>(b.task_ids[g])].push_back(g);
+    std::mt19937_64 pick(seed + 7);
+    for (u64 g = 0; g < count; ++g)
+    {
+        const auto& rows = rows_of[static_cast<u32>(b.task_ids[g])];
+        const auto from = static_cast<std::ptrdiff_t>(pick() % 4 ? rows[pick() % rows.size()] : g);
+        const std::ptrdiff_t W = b.words, D = b.derived_words;
+        b.previous.insert(b.previous.end(), b.states.begin() + from * W, b.states.begin() + (from + 1) * W);
+        b.previous_derived.insert(b.previous_derived.end(), b.derived.begin() + from * D,
+                                  b.derived.begin() + (from + 1) * D);
+    }
     return b;
 }
 
@@ -307,6 +322,7 @@ struct Inputs
     bool history = false;        // the history steps given
     bool history_count = false;  // with the valid steps of each row (else every step is valid)
     bool constants = false;      // the batch's constant literals with the row goals and the subgoal layers given
+    bool previous = false;       // the previous states given, with their derived words if `derived`
 };
 
 /// The constant literals of a batch at `rows` (host or device), the batch's layout.
@@ -470,6 +486,15 @@ inline encoding::EncodeInput host_input(const Batch& b, u64 n, const Inputs& inp
     {
         in.derived = b.derived.data();
         in.derived_stride = b.derived_words;
+    }
+    if (inputs.previous)
+    {
+        in.previous = {b.previous.data(), n, b.words, 0, 0};
+        if (inputs.derived && b.derived_words)
+        {
+            in.previous_derived = b.previous_derived.data();
+            in.previous_derived_stride = b.derived_words;
+        }
     }
     if (inputs.row_goals)
     {
@@ -829,6 +854,108 @@ inline std::vector<Config> layered_node_configs()
             o.goal_node_in = GoalNodeIn::Plain;
         },
         Inputs{true, true, false, 2, true, true});
+    return out;
+}
+
+/// The configurations whose goals are compared with the previous states of the rows: relations, nodes and targets of the
+/// added and the kept parts, one by one and together, without (`layered` false) and with subgoal levels and history steps
+/// (on the batches `add_layered_rows(batch, 3, 4, ...)` makes).
+inline std::vector<Config> previous_configs(bool layered)
+{
+    constexpr auto plain = GoalDerivation::Plain, satisfied = GoalDerivation::Satisfied,
+                   unsatisfied = GoalDerivation::Unsatisfied, newly = GoalDerivation::AddedSatisfied,
+                   undone = GoalDerivation::AddedUnsatisfied, still = GoalDerivation::KeptSatisfied,
+                   open = GoalDerivation::KeptUnsatisfied;
+    const auto goal = [](GoalDerivation part) { return NodeName{NodeKind::Goal, part}; };
+    const auto subgoal = [](GoalDerivation part) { return NodeName{NodeKind::Subgoal, part}; };
+    std::vector<Config> out;
+    auto add = [&](const char* name, encoding::GoalDerivations derivations, auto&& change, Inputs inputs)
+    {
+        encoding::FlatOptions o = test::encoder_options();
+        o.goal_derivations = std::move(derivations);
+        change(o);
+        inputs.previous = true;
+        out.push_back({name, o, inputs});
+    };
+    const auto none = [](auto&) {};
+    if (!layered)
+    {
+        add("added_relations_alone", {newly, undone}, none, {});
+        add("every_relation_row_goals", {plain, satisfied, unsatisfied, newly, undone, still, open}, none,
+            {true, true, true});
+        add("four_parts_targets", {newly, undone, still, open}, [](auto& o) { o.targets = {NodeKind::Goal}; }, {});
+        add("four_parts_row_goals_virtual", {newly, undone, still, open},
+            [&](auto& o)
+            {
+                o.targets = {goal(newly), goal(undone)};
+                o.predicate_virtual_nodes = true;
+            },
+            {true, true, true});
+        add("added_nodes_of_divided_relations", {satisfied, unsatisfied},
+            [&](auto& o)
+            {
+                o.nodes = {NodeKind::Object, goal(unsatisfied), goal(newly), goal(still)};
+                o.targets = {goal(newly), goal(unsatisfied)};
+            },
+            {true, true, true});
+        add("kept_targets_of_undivided_relations", {plain, newly},
+            [&](auto& o)
+            {
+                o.targets = {goal(open)};
+                o.nullary = encoding::Nullary::Arity0;
+            },
+            {true, true, true});
+        add("one_part_alone", {undone}, [&](auto& o) { o.targets = {goal(undone)}; }, {true, true, true});
+        add("three_parts_nodes_of_two", {still, unsatisfied, newly},
+            [&](auto& o)
+            {
+                o.nodes = {NodeKind::Object, goal(newly), goal(unsatisfied)};
+                o.nullary = encoding::Nullary::Omit;
+                o.emit_counts = false;
+            },
+            {true, true, false});
+        return out;
+    }
+    add("levels_four_parts_targets", {newly, undone, still, open},
+        [](auto& o)
+        {
+            o.max_goal_level = 3;
+            o.targets = {NodeKind::Goal, NodeKind::Subgoal};
+        },
+        {true, true, true, 3});
+    add("levels_relations_alone_virtual", {plain, newly, open},
+        [](auto& o)
+        {
+            o.max_goal_level = 2;
+            o.predicate_virtual_nodes = true;
+        },
+        {true, false, false, 2});
+    add("levels_and_history_targets_by_part", {satisfied, unsatisfied, newly, undone},
+        [&](auto& o)
+        {
+            o.max_goal_level = 2;
+            o.history = true;
+            o.history_max_steps = 2;
+            o.targets = {goal(newly), subgoal(undone), subgoal(satisfied), NodeKind::History};
+            o.predicate_virtual_nodes = true;
+        },
+        {true, true, true, 2, true, true});
+    add("levels_undivided_relations_kept_targets", {plain, satisfied},
+        [&](auto& o)
+        {
+            o.max_goal_level = 3;
+            o.targets = {goal(newly), goal(open), subgoal(still)};
+            o.nullary = encoding::Nullary::Arity0;
+        },
+        {true, true, true, 3});
+    add("history_nodes_four_parts", {newly, undone, still, open},
+        [&](auto& o)
+        {
+            o.history = true;
+            o.nodes = {NodeKind::Object, NodeKind::Goal, NodeKind::History};
+            o.targets = {goal(newly)};
+        },
+        {true, false, false, 0, true, false});
     return out;
 }
 

@@ -18,6 +18,7 @@ namespace mymyr::encoding
 {
 namespace
 {
+using detail::has_layers;
 using detail::k_none;
 using detail::Member;
 using detail::members_for;
@@ -100,6 +101,10 @@ bool same_input(const EncodeInput& a, const EncodeInput& b)
            a.history.action_width == b.history.action_width && a.states.data == b.states.data &&
            a.states.rows == b.states.rows && a.states.words == b.states.words &&
            a.states.stride == b.states.stride && a.states.numeric_words == b.states.numeric_words &&
+           a.previous.data == b.previous.data && a.previous.rows == b.previous.rows &&
+           a.previous.words == b.previous.words && a.previous.stride == b.previous.stride &&
+           a.previous.numeric_words == b.previous.numeric_words && a.previous_derived == b.previous_derived &&
+           a.previous_derived_stride == b.previous_derived_stride &&
            a.slot_map == b.slot_map && a.slot_map_size == b.slot_map_size && a.slot_maps == b.slot_maps &&
            a.task_ids == b.task_ids && a.derived == b.derived && a.derived_stride == b.derived_stride &&
            a.goal_pos == b.goal_pos && a.goal_neg == b.goal_neg && a.goal_stride == b.goal_stride &&
@@ -111,7 +116,7 @@ bool same_input(const EncodeInput& a, const EncodeInput& b)
 }
 
 /// Pass two of a member: the positions (relation-major) and the contents of its graphs. `Nodes` as in count_range.
-template<class I, bool Layered, bool Lanes, bool Nodes>
+template<class I, u32 Rows, bool Lanes, bool Nodes>
 void fill_range(const FlatPass& p, const FlatBuffers& b, u32 t)
 {
     const auto [lo, hi] = ThreadPool::slice(p.graphs, t, p.members);
@@ -150,22 +155,22 @@ void fill_range(const FlatPass& p, const FlatBuffers& b, u32 t)
         const detail::InstanceView& v = views.of(instance);
         const detail::GraphTotals& totals = m.totals[g - lo];
         detail::RowLayers layers;
-        const detail::RowInput row = p.row_input<Layered, Lanes>(
+        const detail::RowInput row = p.row_input<Rows, Lanes>(
             g, v, p.starts_stride ? m.action_starts.data() + (g - lo) * p.starts_stride : nullptr,
             m.action_cursors.data(), layers, m.mapped_state);
-        if (Layered && row.layers)
+        if (has_layers(Rows) && row.layers)
             p.bind_levels(v, row, layers, m.effective);
         entity_offsets[g] = static_cast<I>(entity);
         b.task_ids[g] = p.in.task_ids ? p.in.task_ids[g] : 0;
         if (p.relation_major)
-            detail::fill_graph_relation_major<I, Layered, Nodes>(v, row, g, entity, totals, out, target,
-                                                                 virtual_scratch, graph_counts, history);
+            detail::fill_graph_relation_major<I, Rows, Nodes>(v, row, g, entity, totals, out, target,
+                                                              virtual_scratch, graph_counts, history);
         else
-            detail::fill_graph<I, Layered, true, Nodes>(v, row, g, tuple, arg, entity, totals, out, target,
-                                                        virtual_scratch, graph_counts, history, numeric);
+            detail::fill_graph<I, Rows, true, Nodes>(v, row, g, tuple, arg, entity, totals, out, target,
+                                                     virtual_scratch, graph_counts, history, numeric);
         if constexpr (Lanes)
             if (p.simple)
-                detail::simple_fill_graph<I>(p.simple_params, simple, out, p.cells_of<Layered>(v, g), graph_counts,
+                detail::simple_fill_graph<I>(p.simple_params, simple, out, p.cells_of<Rows>(v, g), graph_counts,
                                              p.relation_major, g,
                                              {entity, totals.entities, tuple, totals.tuples, arg, totals.args,
                                               row.numeric, v.numeric_storage});
@@ -175,10 +180,10 @@ void fill_range(const FlatPass& p, const FlatBuffers& b, u32 t)
         target += totals.targets;
         if constexpr (Lanes)
             numeric += detail::numeric_slot_count(v);
-        if constexpr (Layered)
+        if constexpr (has_layers(Rows))
             history += totals.history_steps;
     };
-    const auto cells_of = [&](u64 g) { return p.cells_of<Layered>(views.of(p.instance_of(g)), g); };
+    const auto cells_of = [&](u64 g) { return p.cells_of<Rows>(views.of(p.instance_of(g)), g); };
     detail::fill_member<I>(m, {p.graphs, p.R, p.relation_major, p.s.arity.data()}, lo, hi, out.relation_offsets,
                            out.relation_arg_offsets, fill_one, cells_of);
 }
@@ -435,6 +440,24 @@ FlatSizes FlatEncoder::count(const EncodeInput& in, ThreadPool& pool, EncodeScra
         invalid("the state row stride is smaller than its width");
     if (in.derived && in.derived_stride < context.max_derived_words())
         invalid("the derived row stride is smaller than the derived words of an instance");
+    if (m_schema->reads_previous())
+    {
+        const rl::StateBatchView& previous = in.previous;
+        if (graphs && states.words + states.numeric_words && !previous.data)
+            invalid("this schema compares with a previous state, which the call does not give: at the first state of an "
+                    "episode it is the state itself");
+        if (graphs && (previous.rows != graphs || previous.words != states.words ||
+                       previous.numeric_words != states.numeric_words))
+            invalid("the previous states are " + std::to_string(previous.rows) + " rows of " +
+                    std::to_string(previous.words + previous.numeric_words) + " words, the states " +
+                    std::to_string(graphs) + " rows of " + std::to_string(states.words + states.numeric_words));
+        if (previous.stride && previous.stride < u64{previous.words} + previous.numeric_words)
+            invalid("the row stride of the previous states is smaller than their width");
+        if (in.previous_derived && in.previous_derived_stride < context.max_derived_words())
+            invalid("the derived row stride of the previous states is smaller than the derived words of an instance");
+    }
+    else if (in.previous.data || in.previous_derived)
+        invalid("previous states are given, but no part of the goals in the schema compares with them");
     if (in.goal_pos && !m_schema->has_goal_complete())
         invalid("goals are given, but the schema has no goal relations");
     if ((in.goal_pos == nullptr) != (in.goal_neg == nullptr))
@@ -485,12 +508,20 @@ FlatSizes FlatEncoder::count(const EncodeInput& in, ThreadPool& pool, EncodeScra
         s.derived_capacity = graphs * s.derived_stride;
         s.derived = std::make_unique_for_overwrite<u64[]>(s.derived_capacity);
     }
+    const bool evaluate_previous =
+        m_schema->reads_previous() && !in.previous_derived && context.max_derived_words() > 0;
+    s.previous_derived_stride = in.previous_derived ? in.previous_derived_stride : context.max_derived_words();
+    if (evaluate_previous && graphs * s.previous_derived_stride > s.previous_derived_capacity)
+    {
+        s.previous_derived_capacity = graphs * s.previous_derived_stride;
+        s.previous_derived = std::make_unique_for_overwrite<u64[]>(s.previous_derived_capacity);
+    }
     const u32 members = members_for(graphs, pool);
     s.members.resize(members);
 
     // 2. validate, evaluate and count, in parallel over the graphs
     const detail::ContextView view = context.view();
-    const FlatPass pass{in, s, context, view, graphs, members, R, relation_major, evaluate,
+    const FlatPass pass{in, s, context, view, graphs, members, R, relation_major, evaluate, evaluate_previous,
                     in.actions ? u64{view.num_schemas} + 1 : 0};
     run(pool, members,
         [&pass](u32 t)
@@ -498,9 +529,7 @@ FlatSizes FlatEncoder::count(const EncodeInput& in, ThreadPool& pool, EncodeScra
             if (pass.custom)
                 detail::count_custom_range(pass, t);
             else
-                detail::with_flags([&](auto layered, auto lanes, auto nodes)
-                                   { count_range<layered, lanes, nodes>(pass, t); },
-                                   pass.layered, pass.lanes, pass.view.goal_nodes);
+                pass.dispatch([&](auto rows, auto lanes, auto nodes) { count_range<rows, lanes, nodes>(pass, t); });
         });
     u64 bad_id = k_none, narrow = k_none, bad_bits = k_none, narrow_goal = k_none, bad_goal_bits = k_none;
     u64 bad_slice = k_none, bad_action_order = k_none, bad_action_label = k_none, bad_constants = k_none;
@@ -569,6 +598,16 @@ FlatSizes FlatEncoder::count(const EncodeInput& in, ThreadPool& pool, EncodeScra
     if (bad_input != k_none)
         invalid(detail::input_fault_text(*context.program(), s.call,
                                          detail::instance_view(pass.view, pass.instance_of(bad_input)), bad_input));
+    if (bad_bits != k_none && pass.view.previous)
+    {
+        const detail::InstanceView v = detail::instance_view(pass.view, pass.instance_of(bad_bits));
+        const bool mapped = pass.map_of(bad_bits).data != nullptr;
+        if (mapped || (!detail::has_foreign_atom_bits(v, states.row(bad_bits)) &&
+                       (!in.derived || !detail::any_bit_from(in.derived + bad_bits * in.derived_stride,
+                                                             v.derived_words, v.derived_slots))))
+            invalid("the previous state of row " + std::to_string(bad_bits) +
+                    " sets an atom bit its instance does not have");
+    }
     if (bad_bits != k_none)
         invalid("row " + std::to_string(bad_bits) + " sets an atom bit its instance does not have");
     if (bad_subgoal_bits != k_none)
@@ -775,6 +814,8 @@ void FlatEncoder::fill(const EncodeInput& in, const FlatSizes& sizes, const Flat
     else
     {
         const bool evaluate = !in.derived && m_context->max_derived_words() > 0;
+        const bool evaluate_previous =
+            schema.reads_previous() && !in.previous_derived && m_context->max_derived_words() > 0;
         const detail::ContextView view = m_context->view();
         const FlatPass pass{in,
                         s,
@@ -785,6 +826,7 @@ void FlatEncoder::fill(const EncodeInput& in, const FlatSizes& sizes, const Flat
                         static_cast<u32>(schema.num_relations()),
                         options.layout == Layout::Relation,
                         evaluate,
+                        evaluate_previous,
                         in.actions ? u64{view.num_schemas} + 1 : 0};
         if (pass.custom)
             detail::fill_custom(pass, work, out, options.index, pool);
@@ -792,13 +834,12 @@ void FlatEncoder::fill(const EncodeInput& in, const FlatSizes& sizes, const Flat
             run(pool, members,
                 [&pass, &work, wide = options.index == IndexType::I64](u32 t)
                 {
-                    detail::with_flags(
-                        [&](auto layered, auto lanes, auto nodes)
+                    pass.dispatch(
+                        [&](auto rows, auto lanes, auto nodes)
                         {
-                            wide ? fill_range<i64, layered, lanes, nodes>(pass, work, t)
-                                 : fill_range<i32, layered, lanes, nodes>(pass, work, t);
-                        },
-                        pass.layered, pass.lanes, pass.view.goal_nodes);
+                            wide ? fill_range<i64, rows, lanes, nodes>(pass, work, t)
+                                 : fill_range<i32, rows, lanes, nodes>(pass, work, t);
+                        });
                 });
     }
     auto close = [&]<class I>(I)

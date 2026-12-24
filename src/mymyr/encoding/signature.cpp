@@ -178,6 +178,11 @@ LogicalSignature logical_signature(const EncodingSchema& schema)
         operand("action_index", "int32", {"X"}, true, R::ActionIndex);
         operand("action_status", "int32", {"1"}, true, R::ActionStatus);
     }
+    if (schema.reads_previous())
+    {
+        operand("previous", "uint64", {"G", "W"}, false, R::Previous);
+        operand("previous_derived", "uint64", {"G", "D"}, true, R::PreviousDerived);
+    }
     if (schema.spec())
         for (u32 k = 0; k < schema.spec()->inputs.size(); ++k)
         {

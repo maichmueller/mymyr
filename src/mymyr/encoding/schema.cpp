@@ -55,6 +55,8 @@ std::string_view derivation_suffix(GoalDerivation derivation)
     case GoalDerivation::Unsatisfied: return "[unsat]";
     case GoalDerivation::AddedSatisfied: return "[sat+]";
     case GoalDerivation::AddedUnsatisfied: return "[sat-]";
+    case GoalDerivation::KeptSatisfied: return "[sat=]";
+    case GoalDerivation::KeptUnsatisfied: return "[unsat=]";
     }
     return "";
 }
@@ -248,6 +250,10 @@ void Catalog::build_flat(u32 predicate, bool state_relation, bool top)
                 for (GoalDerivation derivation : o.goal_derivations.members())
                 {
                     const bool plain = derivation == GoalDerivation::Plain;
+                    // the literals of a static predicate never change
+                    if (source.kind == PredicateKind::Static && (derivation == GoalDerivation::AddedSatisfied ||
+                                                                 derivation == GoalDerivation::AddedUnsatisfied))
+                        continue;
                     Key goal = key(sign, static_cast<u8>(level));
                     if (!plain)
                         goal.derivation = derivation;
@@ -859,13 +865,21 @@ std::pair<u8, u8> EncodingSchema::target_roles(u8 group) const
         { return static_cast<u8>(std::ranges::find(names, name) - names.begin()); };
         const std::string_view part = k_target_group_names[group];
         const bool goal = part.starts_with("goal_"), subgoal = part.starts_with("subgoal_");
-        const bool divided = goal_nodes(m_options, goal ? NodeKind::Goal : NodeKind::Subgoal).node_parts;
-        if (goal)
-            return {divided ? code(k_entity_role_names, part) : static_cast<u8>(EntityRole::Goal),
-                    static_cast<u8>(SlotRole::GoalTarget)};
-        if (subgoal)
-            return {divided ? code(k_entity_role_names, part) : static_cast<u8>(EntityRole::Subgoal),
-                    static_cast<u8>(SlotRole::SubgoalTarget)};
+        if (goal || subgoal)
+        {
+            const SlotRole slot = goal ? SlotRole::GoalTarget : SlotRole::SubgoalTarget;
+            // the role of the nodes that hold the whole part, else the one of its name
+            const GoalNodes nodes = goal_nodes(m_options, goal ? NodeKind::Goal : NodeKind::Subgoal);
+            if (!nodes.node_parts)
+                return pair(goal_role(subgoal, GoalDerivation::Plain), slot);
+            const GoalDerivation own = *parse_goal_derivation(part.substr(part.find('_') + 1));
+            for (u32 c = 0; c < k_num_goal_classes; ++c)
+                if (((nodes.nodes & goal_classes(own)) >> c) & 1u)
+                    if (const GoalDerivation holder = nodes.node_part[c];
+                        (goal_classes(own) & ~goal_classes(holder)) == 0)
+                        return pair(goal_role(subgoal, holder), slot);
+            return pair(goal_role(subgoal, own), slot);
+        }
         return {code(k_entity_role_names, part), code(k_slot_role_names, std::string(part) + "_slot")};
     }
     const std::string name(m_target_group_names.at(group));
@@ -1141,6 +1155,11 @@ std::shared_ptr<const EncodingSchema> SchemaBuilder::bind(const DomainSignature&
     const FlatOptions& o = schema->m_options;
     if (o.horizon.mode != HorizonMode::None)
         invalid("a custom schema encodes single states: extend a preset without a horizon");
+    if (encoding::reads_previous(o))
+        for (const SpecProgram::Input& in : program->inputs)
+            if (in.name == "previous" || in.name == "previous_derived")
+                invalid("the input '" + in.name + "' is named like the previous state that the goals of the extended "
+                        "preset compare with: rename it");
     for (const SpecProgram::Collection& c : program->collections)
     {
         const SpecProgram::CollectionArrays arrays = c.arrays();

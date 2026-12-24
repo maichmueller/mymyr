@@ -4,13 +4,14 @@
 // (LaunchShape::custom_lanes, raised to what the scratch needs).
 // Included inside encoding_lanes.cuh's implementation namespace, after its scan and output helpers.
 
-/// row_of with the graph's expansion rows, or its horizon (never with `Nodes`: no horizon has goal nodes).
-template<bool Nodes>
+/// row_of with the graph's expansion rows, or its horizon (in the family KernelFamily::Cells: a horizon has no goal
+/// nodes).
+template<KernelFamily Family>
 __device__ bool structured_row(const EncodeParams& p, u64 g, RowView& r, ed::HorizonGraph& h)
 {
-    if (!row_of<true, true>(p, g, r))
+    if (!row_of<true, launch_rows<Family>(true)>(p, g, r))
         return false;
-    const bool horizon = !Nodes && p.horizon_mode;
+    const bool horizon = !k_goal_nodes<Family> && p.horizon_mode;
     if (!horizon && !p.actions.offsets)
         return true;
     if (!horizon)
@@ -264,10 +265,12 @@ __device__ ed::CellList horizon_cells(const RowView& r)
 /// The count of the structured kernels. `Custom`: a custom launch, whose graphs also count their inputs' validity, their
 /// custom cells (after the native ones in the graph's cell counts, at CustomFixed::custom_counts) and their collections'
 /// entities (the collection rows from `collection_at`).
-template<bool Nodes, bool Custom>
+template<KernelFamily Family, bool Custom>
 __device__ __forceinline__ void structured_count(const EncodeParams& p, const CustomFixed* c, const ed::SpecCall* call,
                                                  u64 collection_at, unsigned char* shared_bytes)
 {
+    constexpr bool Nodes = k_goal_nodes<Family>;
+    constexpr u32 Rows = launch_rows<Family>(true);
     if (blockIdx.x == 0 && threadIdx.x == 0)
     {
         if ((p.actions.offsets && p.actions.offsets[0] != 0) ||
@@ -290,7 +293,7 @@ __device__ __forceinline__ void structured_count(const EncodeParams& p, const Cu
     RowView r;
     ed::HorizonGraph h;
     ed::GraphTotals t = ed::empty_totals();
-    bool ok = structured_row<Nodes>(p, g, r, h);
+    bool ok = structured_row<Family>(p, g, r, h);
     u32* counts = p.cell_counts + g * p.cell_stride;
     ed::CustomTotals custom{0, 0, 0, 0, 0};
     if constexpr (Custom)
@@ -330,10 +333,10 @@ __device__ __forceinline__ void structured_count(const EncodeParams& p, const Cu
         else
         {
             count_levels(ed::SoloGroup{}, p, r, g);
-            t = ed::count_graph<true, Nodes>(r.v, r.in, counts, rank);
+            t = ed::count_graph<Rows, Nodes>(r.v, r.in, counts, rank);
             if (p.relation_major)
             {
-                const ed::CellList list = ed::cell_list<true>(r.v, r.in);
+                const ed::CellList list = ed::cell_list<Rows>(r.v, r.in);
                 for (u32 i = 0; i < list.count; ++i)
                     Totals{p.totals, p.wide}.set(p.segments + 1 + ed::cell_segment(true, g, list.cells[i].relation,
                                                                                  p.graphs, r.v.num_relations), counts[i]);
@@ -345,7 +348,7 @@ __device__ __forceinline__ void structured_count(const EncodeParams& p, const Cu
                     u32* custom_counts = counts + c->custom_counts;
                     ed::BoundItems bound;
                     bound.input = ed::k_unbound;
-                    custom = ed::count_custom_graph<true>(t, *call, r.instance, r.v, r.in, r.source, custom_counts, rank,
+                    custom = ed::count_custom_graph<Rows>(t, *call, r.instance, r.v, r.in, r.source, custom_counts, rank,
                                                          bound);
                     // the steps of a declared history (its only input) are checked like the built-in ones
                     if (c->declared)
@@ -391,22 +394,22 @@ __device__ __forceinline__ void structured_count(const EncodeParams& p, const Cu
                        ok ? ed::sequence_window(call->inputs[call->collections[k].input], r.source).used : 0u);
 }
 
-template<bool Nodes>
+template<KernelFamily Family>
 __global__ void structured_count_kernel(const EncodeParams params)
 {
     extern __shared__ __align__(8) unsigned char shared_bytes[];
-    structured_count<Nodes, false>(live_params(params), nullptr, nullptr, 0, shared_bytes);
+    structured_count<Family, false>(live_params(params), nullptr, nullptr, 0, shared_bytes);
 }
 
 /// The count of a custom launch: the views of its inputs first, in the block's shared memory before the predicate
 /// scratch.
-template<bool Nodes>
+template<KernelFamily Family>
 __global__ void custom_count_kernel(const EncodeParams params, const __grid_constant__ CustomBlock c)
 {
     extern __shared__ __align__(8) unsigned char shared_bytes[];
     const CustomCall<i32> custom = custom_call<i32>(c, shared_bytes);
     const EncodeParams p = live_params(params);
-    structured_count<Nodes, true>(p, &c.fixed, &custom.call, collection_rows(p, c.fixed),
+    structured_count<Family, true>(p, &c.fixed, &custom.call, collection_rows(p, c.fixed),
                                   shared_bytes + c.fixed.shared_bytes);
 }
 
@@ -415,10 +418,12 @@ __global__ void custom_count_kernel(const EncodeParams params, const __grid_cons
 /// relation order (encoding::detail::fill_graph_custom) by a group of `Lanes` lanes (p.structured_lanes; never with
 /// expansion rows) or by the first of its lanes (Lanes 1), and whose collections' entities, arrays and size words are
 /// written beside; any other graph is written by its first lane.
-template<class I, bool Nodes, bool Custom, u32 Lanes = 1>
+template<class I, KernelFamily Family, bool Custom, u32 Lanes = 1>
 __device__ __forceinline__ void structured_fill(const EncodeParams& p, const CustomFixed* c, const CustomCall<I>* custom,
                                                 u64 collection_at, unsigned char* shared_bytes)
 {
+    constexpr bool Nodes = k_goal_nodes<Family>;
+    constexpr u32 Rows = launch_rows<Family>(true);
     const Totals totals{p.totals, p.wide};
     u64 base = 0;
     auto* first = reinterpret_cast<u64*>(shared_bytes);
@@ -484,7 +489,7 @@ __device__ __forceinline__ void structured_fill(const EncodeParams& p, const Cus
     const u64 g = p.order ? p.order[gi] : gi;
     RowView r;
     ed::HorizonGraph h;
-    if (!structured_row<Nodes>(p, g, r, h))
+    if (!structured_row<Family>(p, g, r, h))
         return;
     u32* rank = reinterpret_cast<u32*>(shared_bytes + (p.relation_major ? align8(R * 8) : 0)) +
                 (threadIdx.x / lanes) * p.context.num_virtual;
@@ -509,7 +514,7 @@ __device__ __forceinline__ void structured_fill(const EncodeParams& p, const Cus
         fill_levels(p, r, g);
         const u32* custom_counts = counts + c->custom_counts;
         ed::GraphTotals t =
-            ed::totals_from_counts<true, Nodes>(r.v, r.in, [&](u32 i, const ed::Cell&) { return counts[i]; });
+            ed::totals_from_counts<Rows, Nodes>(r.v, r.in, [&](u32 i, const ed::Cell&) { return counts[i]; });
         const ed::CustomTotals own = ed::custom_totals_from_counts(t, custom->call, r.instance, r.source, custom_counts);
         // the graph's native entities, before its collections' and own targets (the entity row counts all of them)
         t.entities = totals.get(g + 1) - entity - own.entities;
@@ -517,11 +522,11 @@ __device__ __forceinline__ void structured_fill(const EncodeParams& p, const Cus
         // direct calls: a generic lambda around them keeps the frames of both layouts apart (twice the stack)
         using Group = std::conditional_t<(Lanes > 1), LaneGroup<Lanes>, ed::SoloGroup>;
         if (p.relation_major)
-            ed::fill_graph_custom<I, true, true, Nodes>(
+            ed::fill_graph_custom<I, Rows, true, Nodes>(
                 Group{}, r.v, r.in, custom->call, r.instance, g, r.source, 0, 0, entity, t, out, custom->collections,
                 collection_positions, collection_base, target, rank, counts, custom_counts, history, positions);
         else
-            ed::fill_graph_custom<I, true, false, Nodes>(
+            ed::fill_graph_custom<I, Rows, false, Nodes>(
                 Group{}, r.v, r.in, custom->call, r.instance, g, r.source, tuple, arg, entity, t, out,
                 custom->collections, collection_positions, collection_base, target, rank, counts, custom_counts,
                 history, ed::ArrayArgPositions<I>{out});
@@ -531,21 +536,21 @@ __device__ __forceinline__ void structured_fill(const EncodeParams& p, const Cus
     {
         fill_levels(p, r, g);
         const ed::GraphTotals t =
-            ed::totals_from_counts<true, Nodes>(r.v, r.in, [&](u32 i, const ed::Cell&) { return counts[i]; });
+            ed::totals_from_counts<Rows, Nodes>(r.v, r.in, [&](u32 i, const ed::Cell&) { return counts[i]; });
         const u64 history = p.history_at ? totals.get(p.history_at + g) - totals.get(p.history_at) : 0;
         const u64 numeric = p.numeric_at ? totals.get(p.numeric_at + g) - totals.get(p.numeric_at) : 0;
         if (p.relation_major)
-            ed::fill_graph_positioned<I, ScanPositions, true, Nodes>(r.v, r.in, g, entity, t, out, positions, target,
+            ed::fill_graph_positioned<I, ScanPositions, Rows, Nodes>(r.v, r.in, g, entity, t, out, positions, target,
                                                                      rank, counts, history);
         else
-            ed::fill_graph<I, true, true, Nodes>(r.v, r.in, g, tuple, arg, entity, t, out, target, rank, counts,
+            ed::fill_graph<I, Rows, true, Nodes>(r.v, r.in, g, tuple, arg, entity, t, out, target, rank, counts,
                                                  history, numeric);
         if (p.simple)
         {
             if (p.relation_major)
-                fill_simple<I, true, true>(ed::SoloGroup{}, p, r, g, t, out, positions, entity, tuple, arg, counts);
+                fill_simple<I, true, Rows>(ed::SoloGroup{}, p, r, g, t, out, positions, entity, tuple, arg, counts);
             else
-                fill_simple<I, false, true>(ed::SoloGroup{}, p, r, g, t, out, positions, entity, tuple, arg, counts);
+                fill_simple<I, false, Rows>(ed::SoloGroup{}, p, r, g, t, out, positions, entity, tuple, arg, counts);
         }
         return;
     }
@@ -590,21 +595,21 @@ __device__ __forceinline__ void structured_fill(const EncodeParams& p, const Cus
     }
 }
 
-template<class I, bool Nodes>
+template<class I, KernelFamily Family>
 __global__ void structured_fill_kernel(const EncodeParams params)
 {
     extern __shared__ __align__(8) unsigned char shared_bytes[];
-    structured_fill<I, Nodes, false>(live_params(params), nullptr, nullptr, 0, shared_bytes);
+    structured_fill<I, Family, false>(live_params(params), nullptr, nullptr, 0, shared_bytes);
 }
 
 /// The fill of a custom launch: the views of its inputs and collections first, in the block's shared memory before the
 /// argument table and the predicate scratch; each graph by a group of `Lanes` lanes.
-template<class I, u32 Lanes, bool Nodes>
+template<class I, u32 Lanes, KernelFamily Family>
 __global__ void custom_fill_kernel(const EncodeParams params, const __grid_constant__ CustomBlock c)
 {
     extern __shared__ __align__(8) unsigned char shared_bytes[];
     const CustomCall<I> custom = custom_call<I>(c, shared_bytes);
     const EncodeParams p = live_params(params);
-    structured_fill<I, Nodes, true, Lanes>(p, &c.fixed, &custom, collection_rows(p, c.fixed),
+    structured_fill<I, Family, true, Lanes>(p, &c.fixed, &custom, collection_rows(p, c.fixed),
                                     shared_bytes + c.fixed.shared_bytes);
 }

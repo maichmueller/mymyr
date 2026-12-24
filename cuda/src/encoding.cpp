@@ -142,6 +142,14 @@ std::shared_ptr<detail::EncodingFacts> context_facts(const encoding::EncodingCon
         // subgoal layers over derived slots read derived atoms under every goal mode (evaluation modes 3 to 5)
         const bool layer_reads = levels && (inst.needs_derived & ed::k_needs_row_goal_derived) != 0;
         facts.reads_derived_layers = facts.reads_derived_layers || layer_reads;
+        if (v.previous)
+        {
+            facts.reads_previous_derived_layers =
+                facts.reads_previous_derived_layers || (levels && ed::reads_previous_derived(inst, true, false, true));
+            for (u32 m = 0; m < 3; ++m)
+                facts.reads_previous_derived[m] =
+                    facts.reads_previous_derived[m] || ed::reads_previous_derived(inst, m != 0, m == 2, false);
+        }
         for (u32 m = 0; m < 3; ++m)
         {
             const bool goal_reads = ed::reads_derived(inst, m != 0, m == 2);
@@ -929,6 +937,11 @@ ScratchLayout encoding_scratch_layout(const BatchShape& shape, const EncodingFac
         out.derived = out.bytes;
         out.axiom_views = add(out.derived, round_up(mul(mul(shape.graphs, facts.derived_words), sizeof(u64))));
         out.bytes = add(out.axiom_views, round_up(mul(mul(shape.graphs, facts.axiom_view_words), sizeof(u64))));
+        if (std::ranges::contains(facts.reads_previous_derived, true) || facts.reads_previous_derived_layers)
+        {
+            out.previous_derived = out.bytes;
+            out.bytes = add(out.bytes, round_up(mul(mul(shape.graphs, facts.derived_words), sizeof(u64))));
+        }
     }
     return out;
 }
@@ -1239,21 +1252,21 @@ LaunchPlan plan_launch(const encoding::detail::ContextView& context, u64 relatio
                        const LaunchConfig& launch)
 {
     const u32 virtual_nodes = context.num_virtual;
-    const bool goal_nodes = context.goal_nodes;
+    const detail::KernelFamily family = detail::kernel_family(context);
     u32 lanes = launch.count_lanes ? launch.count_lanes : 4;
     if (!launch.count_lanes)
         for (const u32 candidate : {4u, 8u, 32u})
-            if (detail::count_shared_required(virtual_nodes, candidate, goal_nodes) <= detail::k_shared_limit)
+            if (detail::count_shared_required(virtual_nodes, candidate, family) <= detail::k_shared_limit)
             {
                 lanes = candidate;
                 break;
             }
-    if (detail::count_shared_required(virtual_nodes, lanes, goal_nodes) > detail::k_shared_limit)
+    if (detail::count_shared_required(virtual_nodes, lanes, family) > detail::k_shared_limit)
         invalid("the schema has too many predicate virtual nodes for the count kernel");
     auto fits = [&](u32 fill_lanes)
     {
         return detail::fill_shared_required(virtual_nodes, static_cast<u32>(relations), fill_lanes, relation_major,
-                                            index64, goal_nodes) <= detail::k_shared_limit;
+                                            index64, family) <= detail::k_shared_limit;
     };
     // more lanes per graph keep fewer graphs' scratch in a block
     u32 floor = 1;
@@ -1547,7 +1560,7 @@ void DeviceEncoder::run(Phase phase, const detail::EncodingExecution& execution,
         if (!detail::custom_launch_fits(context.view.num_virtual, static_cast<u32>(schema.num_relations()),
                                         opts.layout == encoding::Layout::Relation,
                                         opts.index == encoding::IndexType::I64, custom->fixed.shared_bytes,
-                                        context.view.goal_nodes))
+                                        detail::kernel_family(context.view)))
             invalid("the definition's " + std::to_string(program->inputs.size()) + " inputs and " +
                     std::to_string(program->collections.size()) + " collections, " +
                     std::to_string(schema.num_relations()) + " relations and " +
@@ -1582,6 +1595,9 @@ void DeviceEncoder::run(Phase phase, const detail::EncodingExecution& execution,
     const u32 mode = goal_mode + (layer_derived ? 3 : 0);
     const bool evaluate =
         graphs && !in.derived && (facts.reads_derived[goal_mode] || (layer_derived && facts.reads_derived_layers));
+    const bool evaluate_previous = graphs && !in.previous_derived &&
+                                   (facts.reads_previous_derived[goal_mode] ||
+                                    (layer_derived && facts.reads_previous_derived_layers));
     const bool horizon = schema.has_horizon();
     if (horizon || in.actions.offsets)
     {
@@ -1595,7 +1611,7 @@ void DeviceEncoder::run(Phase phase, const detail::EncodingExecution& execution,
 
     if (!block || reinterpret_cast<std::uintptr_t>(block) % 256 || bytes < detail::required_bytes(layout, false))
         invalid("the scratch is null, too small, or not aligned to 256 bytes");
-    if (evaluate && (!layout.derived || !layout.axiom_views || bytes < layout.bytes))
+    if ((evaluate || evaluate_previous) && (!layout.derived || !layout.axiom_views || bytes < layout.bytes))
         invalid("the scratch has no room to evaluate the derived atoms the graphs read: pass derived words, or size the "
                 "scratch with DerivedWords::Evaluated");
 
@@ -1652,6 +1668,18 @@ void DeviceEncoder::run(Phase phase, const detail::EncodingExecution& execution,
         invalid("the state row stride is smaller than its width");
     if (in.derived && in.derived_stride < facts.derived_words)
         invalid("the derived row stride is smaller than the derived words of an instance");
+    if (schema.reads_previous())
+    {
+        if (graphs && in.state_words && !in.previous)
+            invalid("this schema compares with a previous state, which the call does not give: at the first state of an "
+                    "episode it is the state itself");
+        if (in.previous && in.previous_stride < u64{in.state_words} + in.numeric_words)
+            invalid("the row stride of the previous states is smaller than the states' width");
+        if (in.previous_derived && in.previous_derived_stride < facts.derived_words)
+            invalid("the derived row stride of the previous states is smaller than the derived words of an instance");
+    }
+    else if (in.previous || in.previous_derived)
+        invalid("previous states are given, but no part of the goals in the schema compares with them");
     if (in.goal_pos && !schema.has_goal_complete())
         invalid("goals are given, but the schema has no goal relations");
     if ((in.goal_pos == nullptr) != (in.goal_neg == nullptr))
@@ -1848,6 +1876,10 @@ void DeviceEncoder::run(Phase phase, const detail::EncodingExecution& execution,
     p.task_ids = in.task_ids;
     p.derived = in.derived;
     p.derived_stride = in.derived_stride;
+    p.previous = in.previous;
+    p.previous_stride = in.previous_stride;
+    p.previous_derived = in.previous_derived;
+    p.previous_derived_stride = in.previous_derived_stride;
     p.goal_pos = in.goal_pos;
     p.goal_neg = in.goal_neg;
     p.goal_stride = in.goal_stride;
@@ -1938,22 +1970,24 @@ void DeviceEncoder::run(Phase phase, const detail::EncodingExecution& execution,
         p.scan_state = scratch.scan_temp;
         p.scan_tiles = detail::live_scan_tiles(shape.scan_length);
     }
-    if (evaluate)
+    if (evaluate || evaluate_previous)
     {
         auto* base = static_cast<std::byte*>(block);
-        p.derived = reinterpret_cast<u64*>(base + layout.derived);
-        p.derived_stride = facts.derived_words;
-        p.derived_logical = true;
-        if (phase != Phase::Fill && !facts.class_ow[mode].empty())
+        // evaluates the derived words of the rows of `states` (the states or their previous states) into the scratch
+        // at `at`; the views of the evaluation are free again when its kernels are done, in stream order
+        const auto evaluate_rows = [&](const u64* states, u64 stride, u64 at)
         {
+            if (phase == Phase::Fill || facts.class_ow[mode].empty())
+                return;
             // the evaluation flags the rows of instances it cannot evaluate: the clear goes first
-            check(detail::launch_clear(shape, stream), "encoding kernels (clear)");
+            if (!shape.cleared)
+                check(detail::launch_clear(shape, stream), "encoding kernels (clear)");
             shape.cleared = true;
             lifted::EncodingAxioms ax;
             ax.instances = static_cast<const lifted::EncodingAxiomInstance*>(facts.axiom_block->data());
             ax.count = static_cast<u32>(facts.axioms.size());
-            ax.states = in.states;
-            ax.stride = in.state_stride;
+            ax.states = states;
+            ax.stride = stride;
             ax.words = in.state_words;
             ax.rows = input_rows;
             ax.task_ids = in.task_ids;
@@ -1968,7 +2002,7 @@ void DeviceEncoder::run(Phase phase, const detail::EncodingExecution& execution,
             ax.mode = mode;
             ax.views = reinterpret_cast<u64*>(base + layout.axiom_views);
             ax.view_words = facts.axiom_view_words;
-            ax.derived = reinterpret_cast<u64*>(base + layout.derived);
+            ax.derived = reinterpret_cast<u64*>(base + at);
             ax.derived_words = facts.derived_words;
             ax.invalid = scratch.flags;
             ax.live = horizon ? reinterpret_cast<const i64*>(scratch.action_storage) : in.graphs_device;
@@ -1978,6 +2012,20 @@ void DeviceEncoder::run(Phase phase, const detail::EncodingExecution& execution,
             ax.class_fc = facts.class_fc[mode].data();
             ax.launches = static_cast<u32>(facts.class_ow[mode].size());
             check(lifted::launch_encoding_axioms(ax, stream), "encoding axiom kernels");
+        };
+        if (evaluate)
+        {
+            p.derived = reinterpret_cast<u64*>(base + layout.derived);
+            p.derived_stride = facts.derived_words;
+            p.derived_logical = true;
+            evaluate_rows(in.states, in.state_stride, layout.derived);
+        }
+        if (evaluate_previous)
+        {
+            p.previous_derived = reinterpret_cast<u64*>(base + layout.previous_derived);
+            p.previous_derived_stride = facts.derived_words;
+            p.previous_derived_logical = true;
+            evaluate_rows(in.previous, in.previous_stride, layout.previous_derived);
         }
     }
     const detail::CustomBlock* definition = custom ? &*custom : nullptr;

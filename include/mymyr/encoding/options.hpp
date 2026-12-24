@@ -6,6 +6,7 @@
 #include "mymyr/core/types.hpp"
 #include "mymyr/encoding/repeated_literals.hpp"
 
+#include <array>
 #include <initializer_list>
 #include <optional>
 #include <span>
@@ -49,9 +50,11 @@ private:
     u32 m_bits = 0;
 };
 
-/// The variants of a goal relation. Plain lists the goal literals themselves; Satisfied / Unsatisfied list the literals
-/// that hold / do not hold in the encoded state (without the goal target slot). AddedSatisfied / AddedUnsatisfied list
-/// the goal literals a horizon node newly satisfies / newly falsifies relative to its root (delta horizons only).
+/// The parts of the goal literals that have relations, nodes or targets of their own. Plain is every literal; Satisfied /
+/// Unsatisfied are the literals that hold / do not hold in the encoded state. The added and kept parts divide these two
+/// by the previous state of the row: AddedSatisfied and AddedUnsatisfied are the literals whose truth has changed since
+/// then (newly satisfied, newly unsatisfied), KeptSatisfied and KeptUnsatisfied those whose truth has not (still
+/// satisfied, still unsatisfied). In a delta horizon the added parts compare a node with its root instead.
 enum class GoalDerivation : u8
 {
     Plain,
@@ -59,6 +62,8 @@ enum class GoalDerivation : u8
     Unsatisfied,
     AddedSatisfied,
     AddedUnsatisfied,
+    KeptSatisfied,
+    KeptUnsatisfied,
 };
 
 /// The things that can be entities of a graph and targets of a batch: the objects, the literals of the goal, those of
@@ -79,7 +84,7 @@ enum class NodeKind : u8
 struct NodeName
 {
     NodeKind kind = NodeKind::Object;
-    /// Goals and subgoals: Plain, Satisfied, Unsatisfied, or nullopt for the bare name.
+    /// Goals and subgoals: the part, or nullopt for the bare name.
     std::optional<GoalDerivation> part = std::nullopt;
 
     constexpr NodeName() noexcept = default;
@@ -329,7 +334,7 @@ struct FlatOptions
 /// - goal_node_in = Plain with goal nodes other than one undivided group of a schema with the plain goal derivation;
 /// - history_max_steps, history_actions or history_order without history, history_max_steps of 0, or history together
 ///   with a horizon mode;
-/// - added goal derivations without the delta horizon mode;
+/// - added goal derivations in a horizon mode other than delta, and kept ones in any horizon mode;
 /// - nodes or targets together with a horizon mode (the state nodes are the targets of a horizon);
 /// - the action horizon mode without action relations;
 /// - a parent, sibling or cousin relation, or a root policy other than Include, without a horizon mode;
@@ -337,25 +342,34 @@ struct FlatOptions
 ///   entity_arrays = auto, and, without the Relations output, a layout other than Graph or emit_counts = false.
 [[nodiscard]] FlatOptions normalized(const FlatOptions& options);
 
-/// Sets of goal literals by whether they hold in the encoded state: bit 0 the unsatisfied ones, bit 1 the satisfied
-/// ones.
+/// Sets of goal literals by whether they hold in the encoded state and whether that is as in the previous state: bit 0
+/// the still unsatisfied ones, bit 1 the newly unsatisfied, bit 2 the still satisfied, bit 3 the newly satisfied ones.
 using GoalClasses = u8;
-inline constexpr GoalClasses k_unsatisfied_goals = 1;
-inline constexpr GoalClasses k_satisfied_goals = 2;
-inline constexpr GoalClasses k_all_goals = 3;
+inline constexpr u32 k_num_goal_classes = 4;
+inline constexpr GoalClasses k_unsatisfied_goals = 3;
+inline constexpr GoalClasses k_satisfied_goals = 12;
+inline constexpr GoalClasses k_all_goals = 15;
 
-/// The literals a goal relation of the derivation lists in the encoded state.
+/// The literals a goal relation of the derivation lists.
 [[nodiscard]] constexpr GoalClasses goal_classes(GoalDerivation derivation) noexcept
 {
     switch (derivation)
     {
         case GoalDerivation::Plain: return k_all_goals;
-        case GoalDerivation::Satisfied:
-        case GoalDerivation::AddedSatisfied: return k_satisfied_goals;
-        case GoalDerivation::Unsatisfied:
-        case GoalDerivation::AddedUnsatisfied: return k_unsatisfied_goals;
+        case GoalDerivation::Satisfied: return k_satisfied_goals;
+        case GoalDerivation::Unsatisfied: return k_unsatisfied_goals;
+        case GoalDerivation::AddedSatisfied: return 8;
+        case GoalDerivation::AddedUnsatisfied: return 2;
+        case GoalDerivation::KeptSatisfied: return 4;
+        case GoalDerivation::KeptUnsatisfied: return 1;
     }
     return 0;
+}
+
+/// Whether the part depends on the previous state: an added or a kept part.
+[[nodiscard]] constexpr bool compares_states(GoalDerivation derivation) noexcept
+{
+    return derivation >= GoalDerivation::AddedSatisfied;
 }
 
 /// The nodes and targets among the literals of the goal or of the subgoal levels.
@@ -367,6 +381,9 @@ struct GoalNodes
     /// Whether the nodes have a role, and the targets a group, for each part (otherwise the one of the kind).
     bool node_parts = false;
     bool target_parts = false;
+    /// Per class (bit) of `nodes` and of `targets`: the part it is listed in, Plain without parts.
+    std::array<GoalDerivation, k_num_goal_classes> node_part{};
+    std::array<GoalDerivation, k_num_goal_classes> target_part{};
 
     [[nodiscard]] friend constexpr bool operator==(const GoalNodes&, const GoalNodes&) noexcept = default;
 };
@@ -375,6 +392,9 @@ struct GoalNodes
 [[nodiscard]] GoalNodes goal_nodes(const FlatOptions& options, NodeKind kind) noexcept;
 /// Whether some nodes or targets of the normalized options are parts of the goals or subgoals.
 [[nodiscard]] bool has_goal_parts(const FlatOptions& options) noexcept;
+/// Whether the normalized options have relations, nodes or targets of an added or a kept part of the goals, outside of a
+/// horizon: the rows of such an encoding bring a previous state each (EncodeInput::previous).
+[[nodiscard]] bool reads_previous(const FlatOptions& options) noexcept;
 /// Whether the normalized options name nodes, or targets, of the kind.
 [[nodiscard]] bool names_node(const FlatOptions& options, NodeKind kind) noexcept;
 [[nodiscard]] bool names_target(const FlatOptions& options, NodeKind kind) noexcept;
@@ -384,9 +404,9 @@ struct GoalNodes
 /// `family` names the family in the message.
 void require_repeated_statics(const FlatOptions& options, std::string_view family);
 
-/// The text of an enumerator ("plain", "satisfied", "unsatisfied", "added_satisfied", "added_unsatisfied"; "object",
-/// "goal", "subgoal", "action", "history"; "every", "plain"; "root", "states"; "graph", "relation"; "auto", "always";
-/// "repeat", "shared"; "int32", "int64";
+/// The text of an enumerator ("plain", "satisfied", "unsatisfied", "added_satisfied", "added_unsatisfied",
+/// "kept_satisfied", "kept_unsatisfied"; "object", "goal", "subgoal", "action", "history"; "every", "plain"; "root",
+/// "states"; "graph", "relation"; "auto", "always"; "repeat", "shared"; "int32", "int64";
 /// "every", "lowest", "highest"; "float32", "float64"; "none", "full", "delta", "action"; "include", "exclude",
 /// "encode_only"; "relations", "simple"; "auxiliary", "arity0", "omit"; "all", "domain", "none"),
 /// and its inverse: nullopt for text that names no enumerator.

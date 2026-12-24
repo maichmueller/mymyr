@@ -153,6 +153,55 @@ TEST(EncodingSchema, ARelationCarriesTheNodesThatAllItsGoalsHave)
     EXPECT_EQ(both->target_group_names()[static_cast<u8>(TargetGroup::SubgoalSatisfied)], "subgoal_satisfied");
 }
 
+TEST(EncodingSchema, ThePartsAgainstThePreviousStateHaveRelationsNodesAndTargets)
+{
+    using D = GoalDerivation;
+    const std::vector<SlotRole> bare{R::Argument, R::Argument}, noded{R::GoalTarget, R::Argument, R::Argument};
+    FlatOptions options;
+    options.goal_derivations = {D::AddedSatisfied, D::AddedUnsatisfied, D::KeptSatisfied, D::KeptUnsatisfied};
+    options.max_goal_level = 1;
+    options.targets = {{NodeKind::Goal, D::AddedSatisfied}, {NodeKind::Goal, D::KeptUnsatisfied}};
+    const auto four = EncodingSchema::create(blocks(), options);
+    EXPECT_TRUE(four->reads_previous());
+    for (const char* name : {"[+]on[g][sat+]", "[-]on[g][sat-]", "[+]on[g][sat=]", "[-]on[g][unsat=]"})
+        EXPECT_EQ(roles(*four, name), noded) << name;
+    EXPECT_EQ(roles(*four, "[+]on[sg][sat+]"), bare);
+    EXPECT_FALSE(has(*four, "[+]on[g][sat]"));
+    DomainSignature d = blocks();
+    d.predicates.push_back({"heavy", 1, PredicateKind::Static});
+    const auto with_static = EncodingSchema::create(d, options);
+    EXPECT_TRUE(has(*with_static, "[+]heavy[g][sat=]"));
+    EXPECT_FALSE(has(*with_static, "[+]heavy[g][sat+]"));  // static literals never change
+    EXPECT_EQ(four->entity_role_names()[static_cast<u8>(goal_role(false, D::AddedSatisfied))], "goal_added_satisfied");
+    EXPECT_EQ(four->entity_role_names()[static_cast<u8>(goal_role(true, D::KeptUnsatisfied))],
+              "subgoal_kept_unsatisfied");
+    EXPECT_EQ(four->target_group_names()[static_cast<u8>(goal_group(false, D::KeptUnsatisfied))],
+              "goal_kept_unsatisfied");
+    EXPECT_EQ(four->target_group_names()[static_cast<u8>(goal_group(true, D::AddedUnsatisfied))],
+              "subgoal_added_unsatisfied");
+
+    // a goal has one node: a part and the rest of the part that it divides
+    FlatOptions finer;
+    finer.nodes = std::vector<NodeName>{NodeKind::Object, {NodeKind::Goal, D::Satisfied}, {NodeKind::Goal, D::Unsatisfied},
+                                        {NodeKind::Goal, D::AddedSatisfied}};
+    EXPECT_THROW((void)EncodingSchema::create(blocks(), finer), std::invalid_argument);
+    (*finer.nodes)[1] = {NodeKind::Goal, D::KeptSatisfied};
+    finer.targets = {{NodeKind::Goal, D::AddedSatisfied}};
+    const auto divided = EncodingSchema::create(blocks(), finer);
+    EXPECT_TRUE(divided->reads_previous());
+    EXPECT_EQ(roles(*divided, "[+]on[g][sat]"), noded);
+    const GoalNodes nodes = goal_nodes(normalized(finer), NodeKind::Goal);
+    EXPECT_EQ(nodes.nodes, k_all_goals);
+    EXPECT_EQ(nodes.targets, goal_classes(D::AddedSatisfied));
+    EXPECT_EQ(nodes.node_part, (std::array{D::Unsatisfied, D::Unsatisfied, D::KeptSatisfied, D::AddedSatisfied}));
+
+    EXPECT_FALSE(EncodingSchema::create(blocks())->reads_previous());
+    FlatOptions delta;
+    delta.horizon.mode = HorizonMode::Delta;
+    delta.goal_derivations = {D::AddedSatisfied};
+    EXPECT_FALSE(EncodingSchema::create(blocks(), delta)->reads_previous());  // its nodes are compared with the root
+}
+
 TEST(EncodingSchema, NullaryStaticAndDerivedOptionsSelectRelations)
 {
     FlatOptions options;
@@ -406,7 +455,12 @@ TEST(EncodingSchema, InvalidOptionsAndDomainsThrow)
     };
     fails([](FlatOptions& o) { o.max_goal_level = 4; });
     fails([](FlatOptions& o) { o.targets = {NodeKind::Subgoal}; });
-    fails([](FlatOptions& o) { o.goal_derivations = {GoalDerivation::AddedSatisfied}; });
+    for (const GoalDerivation kept : {GoalDerivation::KeptSatisfied, GoalDerivation::KeptUnsatisfied})
+        fails([&](FlatOptions& o)
+              {
+                  o.horizon.mode = HorizonMode::Delta;
+                  o.goal_derivations = {kept};
+              });
     fails([](FlatOptions& o)
           {
               o.horizon.mode = HorizonMode::Full;
@@ -465,10 +519,13 @@ TEST(EncodingOptions, NormalizationAndText)
     EXPECT_EQ(normalized(o).horizon.root, RootPolicy::Exclude);
     EXPECT_EQ(normalized(FlatOptions{}).horizon.root, RootPolicy::Include);
     EXPECT_EQ(normalized(FlatOptions{}).repeated_literals, RepeatedLiterals::Every);
-    for (const auto text : {"plain", "satisfied", "unsatisfied", "added_satisfied", "added_unsatisfied"})
+    for (const auto text : {"plain", "satisfied", "unsatisfied", "added_satisfied", "added_unsatisfied",
+                            "kept_satisfied", "kept_unsatisfied"})
         EXPECT_EQ(to_string(*parse_goal_derivation(text)), text);
     for (const auto text : {"object", "goal", "goal_plain", "goal_satisfied", "goal_unsatisfied", "subgoal",
-                            "subgoal_plain", "subgoal_satisfied", "subgoal_unsatisfied", "action", "history"})
+                            "goal_added_satisfied", "goal_kept_unsatisfied", "subgoal_plain", "subgoal_satisfied",
+                            "subgoal_unsatisfied", "subgoal_added_unsatisfied", "subgoal_kept_satisfied", "action",
+                            "history"})
         EXPECT_EQ(NodeName::parse(text)->str(), text);
     for (const auto text : {"every", "plain"})
         EXPECT_EQ(to_string(*parse_goal_node_in(text)), text);

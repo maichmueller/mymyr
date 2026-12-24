@@ -59,25 +59,15 @@ public:
             const GoalNodes goals = goal_nodes(schema.options(), subgoal ? NodeKind::Subgoal : NodeKind::Goal);
             Level& level = m_levels[subgoal ? 1 : 0];
             level.targets = goals.targets;
-            const u8 whole = static_cast<u8>(subgoal ? EntityRole::Subgoal : EntityRole::Goal);
-            const std::array<u8, 2> parts = {
-                static_cast<u8>(subgoal ? EntityRole::SubgoalUnsatisfied : EntityRole::GoalUnsatisfied),
-                static_cast<u8>(subgoal ? EntityRole::SubgoalSatisfied : EntityRole::GoalSatisfied)};
-            const u8 all = static_cast<u8>(subgoal ? TargetGroup::Subgoal : TargetGroup::Goal);
-            const std::array<u8, 2> groups = {
-                static_cast<u8>(subgoal ? TargetGroup::SubgoalUnsatisfied : TargetGroup::GoalUnsatisfied),
-                static_cast<u8>(subgoal ? TargetGroup::SubgoalSatisfied : TargetGroup::GoalSatisfied)};
-            for (usize k = 0; k < 2; ++k)
+            for (u32 cls = 0; cls < k_num_goal_classes; ++cls)
             {
-                const GoalClasses part = k == 0 ? k_unsatisfied_goals : k_satisfied_goals;
-                level.group[k] = goals.target_parts ? groups[k] : all;
-                if ((goals.nodes & part) != 0)
-                {
-                    const u8 role = goals.node_parts ? parts[k] : whole;
-                    level.role[k] = role;
-                    m_kinds[role] = subgoal ? k_is_subgoal : k_is_goal;
-                    m_classes[role] |= part;
-                }
+                const GoalClasses held = static_cast<GoalClasses>(1u << cls);
+                level.group[cls] = static_cast<u8>(goal_group(subgoal, goals.target_part[cls]));
+                if ((goals.nodes & held) == 0)
+                    continue;
+                const u8 role = static_cast<u8>(goal_role(subgoal, goals.node_part[cls]));
+                m_kinds[role] = subgoal ? k_is_subgoal : k_is_goal;
+                m_classes[role] |= held;
             }
         }
     }
@@ -86,19 +76,19 @@ public:
     [[nodiscard]] bool listed() const { return m_listed; }
     [[nodiscard]] bool is_goal(u8 role) const { return m_kinds[role] == k_is_goal; }
     [[nodiscard]] bool is_subgoal(u8 role) const { return m_kinds[role] == k_is_subgoal; }
-    /// The literals an entity of this role can stand for, by whether they hold.
+    /// The literals an entity of this role can stand for.
     [[nodiscard]] GoalClasses classes(u8 role) const { return m_classes[role]; }
     /// The literals of the goal or of the subgoal levels whose nodes are targets.
     [[nodiscard]] GoalClasses targets(bool subgoal) const { return m_levels[subgoal ? 1 : 0].targets; }
-    /// The target group of the literals that hold, or that do not.
-    [[nodiscard]] u8 group(bool subgoal, bool satisfied) const { return m_levels[subgoal ? 1 : 0].group[satisfied]; }
+    /// The target group of the literals of class `cls` (a bit of GoalClasses).
+    [[nodiscard]] u8 group(bool subgoal, u32 cls) const { return m_levels[subgoal ? 1 : 0].group[cls]; }
 
 private:
     static constexpr u8 k_is_goal = 1, k_is_subgoal = 2;
     struct Level
     {
         GoalClasses targets = 0;
-        std::array<u8, 2> role{}, group{};  // of the literals that do not hold, and of those that hold
+        std::array<u8, k_num_goal_classes> group{};  // of the literals of each class
     };
     bool m_listed;
     std::array<Level, 2> m_levels{};
@@ -724,7 +714,7 @@ static void validate_relations(const rl::ArrayBundle& batch, const EncodingSchem
                     LiteralNode& node = literal_nodes[static_cast<usize>(entity - goal_start)];
                     node.classes &= goal_classes(relation.derivation.value_or(GoalDerivation::Plain));
                     if (node.classes == 0)
-                        fail("a tuple of " + where + " starts with the node of a goal of the other part");
+                        fail("a tuple of " + where + " starts with the node of a goal of another part");
                     if (!node.objects)
                     {
                         node.objects = at + 1;
@@ -875,14 +865,11 @@ static void validate_relations(const rl::ArrayBundle& batch, const EncodingSchem
             if (!stored)
                 continue;
             bool grouped = false;
-            for (const bool satisfied : {false, true})
-            {
-                const auto part = goal_classes(satisfied ? GoalDerivation::Satisfied : GoalDerivation::Unsatisfied);
-                grouped = grouped || ((node.classes & targets & part) != 0 &&
-                                      target_group[next_target] == goal_check.group(subgoal, satisfied));
-            }
+            for (u32 cls = 0; cls < k_num_goal_classes; ++cls)
+                grouped = grouped || (((node.classes & targets) >> cls & 1u) != 0 &&
+                                      target_group[next_target] == goal_check.group(subgoal, cls));
             if (!grouped)
-                fail("the targets of graph " + std::to_string(g) + " list a goal in the group of the other part");
+                fail("the targets of graph " + std::to_string(g) + " list a goal in the group of another part");
             ++next_target;
         }
         if (goal_check.listed() && next_target != target_start + literal_targets)

@@ -50,6 +50,8 @@ struct Binding
         ActionParent,
         ActionIndex,
         ActionStatus,
+        Previous,
+        PreviousDerived,
         InputWords,
         InputCount,
         InputObjects,
@@ -138,6 +140,7 @@ detail::Binding::Role operand_role(const encoding::SignatureArray& operand)
     static_assert(same(B::States, R::States) && same(B::GoalDerivedNeg, R::GoalDerivedNeg) &&
                   same(B::SubgoalDerivedNeg, R::SubgoalDerivedNeg) && same(B::HistoryCount, R::HistoryCount) &&
                   same(B::HistoryActionBinding, R::HistoryActionBinding) && same(B::ActionStatus, R::ActionStatus) &&
+                  same(B::PreviousDerived, R::PreviousDerived) &&
                   same(B::InputHead, R::InputHead) && same(B::InputMaskDerivedNeg, R::InputMaskDerivedNeg) &&
                   same(B::InputBinding, R::InputBinding));
     if (operand.role > R::InputBinding)
@@ -318,6 +321,13 @@ PreparedEncode DeviceEncoder::prepare(const PreparedShape& shape) const
                 in.state_stride = extent(i, 1);
                 break;
             case detail::Binding::Derived: in.derived_stride = extent(i, 1); break;
+            case detail::Binding::Previous:
+                if (extent(i, 1) != in.state_stride)
+                    invalid("the previous states have rows of " + std::to_string(extent(i, 1)) +
+                            " words, the states of " + std::to_string(in.state_stride));
+                in.previous_stride = extent(i, 1);
+                break;
+            case detail::Binding::PreviousDerived: in.previous_derived_stride = extent(i, 1); break;
             case detail::Binding::GoalPos:
                 in.goal_words = narrow(extent(i, 1), name);
                 in.goal_stride = extent(i, 1);
@@ -546,7 +556,7 @@ PreparedEncode DeviceEncoder::prepare(const PreparedShape& shape) const
                                                detail::custom_shared_bytes(static_cast<u32>(num_inputs), input_fields,
                                                                            static_cast<u32>(num_collections),
                                                                            collection_fields),
-                                               m_context->m_view.goal_nodes))
+                                               detail::kernel_family(m_context->m_view)))
         invalid("the definition's inputs and collections, relations and predicate virtual nodes need more shared "
                 "memory than a block has");
     PreparedEncode prepared;
@@ -554,7 +564,8 @@ PreparedEncode DeviceEncoder::prepare(const PreparedShape& shape) const
     prepared.m_signature = std::move(signature);
     prepared.m_shape = shape;
     prepared.m_generation = m_context->generation();
-    prepared.m_scratch_bytes = detail::required_bytes(state->layout, in.derived_stride == 0);
+    prepared.m_scratch_bytes = detail::required_bytes(
+        state->layout, in.derived_stride == 0 || (schema.reads_previous() && in.previous_derived_stride == 0));
     prepared.m_addresses = program ? detail::custom_addresses(*program) : 0;
     prepared.m_state = std::move(state);
     return prepared;
@@ -625,6 +636,8 @@ void PreparedEncode::encode(const EncodingAcquisition& context, cudaStream_t str
         case detail::Binding::States: in.states = words; break;
         case detail::Binding::TaskIds: in.task_ids = ints; break;
         case detail::Binding::Derived: in.derived = words; break;
+        case detail::Binding::Previous: in.previous = words; break;
+        case detail::Binding::PreviousDerived: in.previous_derived = words; break;
         case detail::Binding::GoalPos: in.goal_pos = words; break;
         case detail::Binding::GoalNeg: in.goal_neg = words; break;
         case detail::Binding::GoalDerivedPos: in.goal_derived_pos = words; break;

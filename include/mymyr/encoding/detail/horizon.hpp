@@ -76,7 +76,8 @@ MYMYR_HD constexpr u32 horizon_op(HorizonKind kind, HorizonScope scope, bool lea
     return (static_cast<u32>(kind) << 8) | (static_cast<u32>(scope) << 12) | (lead ? 1u << 14 : 0u) |
            (minus ? 1u << 15 : 0u) | low;
 }
-MYMYR_HD constexpr bool is_horizon_op(u32 op) { return op >= k_horizon_op_base; }
+/// Horizon ops have a HorizonKind, which begins with 1; the class bits of a goal op are above the ones that hold it.
+MYMYR_HD constexpr bool is_horizon_op(u32 op) { return ((op >> 8) & 15u) != 0; }
 MYMYR_HD constexpr HorizonKind horizon_kind(u32 op) { return static_cast<HorizonKind>((op >> 8) & 15u); }
 MYMYR_HD constexpr HorizonScope horizon_scope(u32 op) { return static_cast<HorizonScope>((op >> 12) & 3u); }
 MYMYR_HD constexpr bool horizon_lead(u32 op) { return ((op >> 14) & 1u) != 0; }

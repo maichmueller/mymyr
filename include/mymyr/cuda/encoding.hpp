@@ -411,7 +411,8 @@ public:
     [[nodiscard]] u64 bytes_needed(const BatchShape& shape) const;
     [[nodiscard]] u64 bytes_needed(u64 graphs, u64 history_steps = 0, u64 constant_literals = 0) const;
     /// Bytes of device scratch, independent of the output capacities. The address must be aligned to 256 bytes. With
-    /// DerivedWords::Supplied, the scratch of encodes that pass their derived words: smaller where a graph reads derived
+    /// DerivedWords::Supplied, the scratch of encodes that pass their derived words (and those of their previous states,
+    /// if the schema compares with them): smaller where a graph reads derived
     /// atoms (no room for their evaluation), equal otherwise.
     [[nodiscard]] u64 scratch_bytes(const BatchShape& shape, DerivedWords derived = DerivedWords::Evaluated) const;
     /// Sizes scratch without uploading a context or exporting a task. Uses the current CUDA device for the scan storage

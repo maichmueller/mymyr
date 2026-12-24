@@ -1491,9 +1491,11 @@ using json::Value;
 using json::Writer;
 
 /// Whether format 1 says the nodes and targets of the normalized options: `target_sources` alone, with the nodes that
-/// follow from it.
+/// follow from it, and no part of the goals that a previous state decides.
 bool in_format_1(const FlatOptions& o)
 {
+    if (reads_previous(o))
+        return false;
     FlatOptions implied = o;
     implied.nodes = std::nullopt;
     const bool goals = names_target(o, NodeKind::Goal) || names_target(o, NodeKind::Subgoal);

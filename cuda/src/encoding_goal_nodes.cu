@@ -5,5 +5,5 @@
 
 namespace mymyr::cuda::detail
 {
-template struct EncodeKernels<true>;
+template struct EncodeKernels<KernelFamily::Nodes>;
 }  // namespace mymyr::cuda::detail

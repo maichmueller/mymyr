@@ -6,8 +6,9 @@
 
 namespace mymyr::cuda::detail
 {
-template struct EncodeKernels<false>;
-extern template struct EncodeKernels<true>;  // encoding_goal_nodes.cu
+template struct EncodeKernels<KernelFamily::Cells>;
+extern template struct EncodeKernels<KernelFamily::Nodes>;     // encoding_goal_nodes.cu
+extern template struct EncodeKernels<KernelFamily::Previous>;  // encoding_previous.cu
 
 namespace
 {
@@ -213,31 +214,43 @@ u64 fill_shared_bytes(u32 virtual_nodes, u32 relations, u32 lanes, bool relation
     return (relation_major ? align8(u64{relations} * 8) : 0) + graphs_in_flight * virtual_nodes * sizeof(u32);
 }
 
-u64 count_shared_required(u32 virtual_nodes, u32 lanes, bool goal_nodes)
+namespace
+{
+/// `call` with the kernels of `family`.
+template<class Call>
+auto with_kernels(KernelFamily family, Call&& call)
+{
+    switch (family)
+    {
+    case KernelFamily::Nodes: return call(EncodeKernels<KernelFamily::Nodes>{});
+    case KernelFamily::Previous: return call(EncodeKernels<KernelFamily::Previous>{});
+    default: return call(EncodeKernels<KernelFamily::Cells>{});
+    }
+}
+}  // namespace
+
+u64 count_shared_required(u32 virtual_nodes, u32 lanes, KernelFamily family)
 {
     return count_shared_bytes(virtual_nodes, lanes) +
-           (goal_nodes ? EncodeKernels<true>::count_static(lanes) : EncodeKernels<false>::count_static(lanes));
+           with_kernels(family, [&](auto kernels) { return kernels.count_static(lanes); });
 }
 
 u64 fill_shared_required(u32 virtual_nodes, u32 relations, u32 lanes, bool relation_major, bool index64,
-                         bool goal_nodes)
+                         KernelFamily family)
 {
     return fill_shared_bytes(virtual_nodes, relations, lanes, relation_major) +
-           (goal_nodes ? EncodeKernels<true>::fill_static(lanes, relation_major, index64)
-                       : EncodeKernels<false>::fill_static(lanes, relation_major, index64));
+           with_kernels(family, [&](auto kernels) { return kernels.fill_static(lanes, relation_major, index64); });
 }
 
 bool custom_launch_fits(u32 virtual_nodes, u32 relations, bool relation_major, bool index64, u64 views,
-                        bool goal_nodes)
+                        KernelFamily family)
 {
     // the fewest graphs per block: a warp per graph
     const u64 predicates = count_shared_bytes(virtual_nodes, k_warp);
     const u64 count = views + predicates +
-                      (goal_nodes ? EncodeKernels<true>::custom_count_static()
-                                  : EncodeKernels<false>::custom_count_static());
+                      with_kernels(family, [](auto kernels) { return kernels.custom_count_static(); });
     const u64 fill = views + (relation_major ? align8(u64{relations} * 8) : 0) + predicates +
-                     (goal_nodes ? EncodeKernels<true>::custom_fill_static(index64)
-                                 : EncodeKernels<false>::custom_fill_static(index64));
+                     with_kernels(family, [&](auto kernels) { return kernels.custom_fill_static(index64); });
     return count <= k_shared_limit && fill <= k_shared_limit;
 }
 
@@ -261,8 +274,8 @@ namespace
 cudaError_t launch_counts(const EncodeParams& p, const LaunchShape& shape, cudaStream_t stream,
                           const CustomBlock* custom)
 {
-    return p.context.goal_nodes ? EncodeKernels<true>::counts(p, shape, stream, custom)
-                                : EncodeKernels<false>::counts(p, shape, stream, custom);
+    return with_kernels(kernel_family(p.context),
+                        [&](auto kernels) { return kernels.counts(p, shape, stream, custom); });
 }
 }  // namespace
 
@@ -306,8 +319,8 @@ cudaError_t launch_count_sizes(const EncodeParams& p, const LaunchShape& shape, 
 
 cudaError_t launch_fill(const EncodeParams& p, const LaunchShape& shape, cudaStream_t stream, const CustomBlock* custom)
 {
-    const cudaError_t error = p.context.goal_nodes ? EncodeKernels<true>::fills(p, shape, stream, custom)
-                                                   : EncodeKernels<false>::fills(p, shape, stream, custom);
+    const cudaError_t error = with_kernels(kernel_family(p.context), [&](auto kernels)
+                                           { return kernels.fills(p, shape, stream, custom); });
     if (error != cudaSuccess)
         return error;
     if (p.zero_unused && (p.out.history_offsets || p.out.history_entity || p.out.history_dt) &&

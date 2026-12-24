@@ -100,6 +100,22 @@ u64 goal_literals(const detail::InstanceView& v, const std::set<std::pair<i32, i
     return out;
 }
 
+/// Which of the goal literals a part has, as the end of "the goal literals".
+std::string holding(GoalDerivation part)
+{
+    switch (part)
+    {
+    case GoalDerivation::Plain: return "";
+    case GoalDerivation::Satisfied: return " that hold";
+    case GoalDerivation::Unsatisfied: return " that do not hold";
+    case GoalDerivation::AddedSatisfied: return " that hold and did not in the previous state";
+    case GoalDerivation::AddedUnsatisfied: return " that do not hold and did in the previous state";
+    case GoalDerivation::KeptSatisfied: return " that hold and did in the previous state";
+    case GoalDerivation::KeptUnsatisfied: return " that do not hold and did not in the previous state";
+    }
+    return "";
+}
+
 /// The nodes a graph of `context` can have. `schema` is its schema over the table's own domain.
 std::vector<NodePlan> node_plans(const EncodingContext& context, const EncodingSchema& schema)
 {
@@ -153,8 +169,7 @@ std::vector<NodePlan> node_plans(const EncodingContext& context, const EncodingS
             continue;
         const bool goal = kind == NodeKind::Goal;
         const std::string name(to_string(kind)), literals = goal ? "goal literals" : "subgoal literals";
-        const auto part = [&](GoalClasses c)
-        { return name + (c == k_satisfied_goals ? "_satisfied" : "_unsatisfied"); };
+        const auto role_of = [&](GoalDerivation part) { return entity(static_cast<u8>(goal_role(!goal, part))); };
         for (const NodeName& listed : *options.nodes)
         {
             if (listed.kind != kind)
@@ -162,17 +177,21 @@ std::vector<NodePlan> node_plans(const EncodingContext& context, const EncodingS
             const GoalClasses held = goal_classes(listed.part.value_or(GoalDerivation::Plain));
             NodePlan plan;
             plan.name = listed.str();
-            plan.role = held == k_all_goals ? name : part(held);
-            plan.source = "the " + literals +
-                          (held == k_all_goals ? "" : held == k_satisfied_goals ? " that hold" : " that do not hold");
+            plan.role = role_of(listed.part.value_or(GoalDerivation::Plain));
+            plan.source = "the " + literals + holding(listed.part.value_or(GoalDerivation::Plain));
             if (nodes.targets & held)
             {
                 if (!nodes.target_parts)
                     plan.targets.push_back(name);
                 else
-                    for (const GoalClasses c : {k_satisfied_goals, k_unsatisfied_goals})
-                        if (nodes.targets & held & c)
-                            plan.targets.push_back(part(c));
+                    for (u32 part = 1; part <= static_cast<u32>(GoalDerivation::KeptUnsatisfied); ++part)
+                        for (u32 cls = 0; cls < k_num_goal_classes; ++cls)
+                            if ((((nodes.targets & held) >> cls) & 1u) != 0 &&
+                                nodes.target_part[cls] == static_cast<GoalDerivation>(part))
+                            {
+                                plan.targets.push_back(role_of(static_cast<GoalDerivation>(part)));
+                                break;
+                            }
             }
             std::set<std::pair<i32, i8>> signs;  // the predicates and signs of the relations that carry the nodes
             plan.relations = relations_with(
@@ -423,6 +442,14 @@ Explanation explain(const EncodingContext& context)
         out.relations.push_back(std::move(plan));
     }
     out.nodes = node_plans(context, *local);
+    if (schema.reads_previous())
+    {
+        InputRequirement requirement{"previous", std::string(to_string(InputKind::StateWords)), false, {}};
+        for (const SignatureArray& array : logical_signature(schema).operands)
+            if (array.role == OperandRole::Previous || array.role == OperandRole::PreviousDerived)
+                requirement.arrays.push_back(array);
+        out.inputs.push_back(std::move(requirement));
+    }
     if (program)
     {
         const LogicalSignature signature = logical_signature(schema);
