@@ -299,7 +299,7 @@ def _register_goals(what: int) -> None:
         masks = [(m, dim) for m, dim in ((goal_pos, dims[3]), (goal_neg, dims[4])) if m is not None]
         if any(dim is not None or m.shape[0] != 1 for m, dim in masks):  # else one row for the rows of every call
             maps = [m.unsqueeze(0) if dim is None else m.movedim(dim, 0) for m, dim in masks]
-            if all(m.shape[1] == 1 for m in maps):  # a row for all rows of a call; masks of different shapes are refused
+            if all(m.shape[1] == 1 for m in maps):  # else masks of different shapes are refused
                 maps = [m.expand(-1, n, -1) for m in maps]
             masks = [(m.expand(info.batch_size, -1, -1).flatten(0, 1), None) for m in maps]
         out = op(table, _flat(info, states, dims[1]), _flat(info, task_ids, dims[2]), *(m for m, _ in masks))
