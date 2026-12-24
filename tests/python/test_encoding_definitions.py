@@ -1,6 +1,7 @@
 """Definitions with node sets: sources over states and literals, conjunctions of masks, `N[x]`, targets, and the sets of
 a preset, checked against the second implementation in definition_reference.py."""
 
+import functools
 import itertools
 import pickle
 import random
@@ -263,6 +264,33 @@ def several_nodes():
     spec.relation(a.name, x, move[x] + x.objects)
     spec.targets("todo", goal[todo])
     return spec
+
+
+def rows_of_open_goals():
+    """`several_nodes` over states in which every number of goal literals is open, from all of them to none: the
+    encoder, the arguments of calls of four rows with arrays of one shape, their batches, and capacities for each."""
+    drop = """ (:action drop :parameters (?obj ?room ?gripper)
+   :precondition (and (ball ?obj) (room ?room) (gripper ?gripper) (carry ?obj ?gripper) (at-robby ?room))
+   :effect (and (at ?obj ?room) (free ?gripper) (not (carry ?obj ?gripper)))))"""
+    task = mymyr.Task(mymyr.Domain.from_string(GRIPPER[:-1] + drop).instantiate_string(PROBLEM))
+    encoder = FlatRelationEncoder(task, spec=several_nodes())
+    words, seen, k = np.asarray(task.encode([task.initial_state])), set(), 0
+    seen.add(words[0].tobytes())
+    while k < len(words):
+        for row in np.asarray(task.encode(task.successor_states(task.decode(words[k])))):
+            if row.tobytes() not in seen:
+                seen.add(row.tobytes())
+                words = np.concatenate([words, row[None]])
+        k += 1
+    count = np.diff(encoder.encode(words, actions=True).target_offsets)
+    of = {n: np.flatnonzero(count == n) for n in range(4)}
+    assert all(len(rows) for rows in of.values())
+    picks = [np.resize(of[3], 4), np.resize(of[0], 4), np.array([of[n][0] for n in (0, 3, 1, 2)]), np.resize(of[2], 4)]
+    given = same_room([dict(states=words[rows], task_ids=np.zeros(4, np.int32), actions=rl.expand(task, words[rows]))
+                       for rows in picks])
+    host = [encoder.encode(words[rows], actions=True) for rows in picks]
+    capacities = {**functools.reduce(larger_of, map(needed, host)), "graphs": 4}
+    return encoder, given, host, capacities
 
 
 @pytest.mark.parametrize("layout,index_dtype", LAYOUTS)
@@ -547,7 +575,7 @@ def test_a_stream_keeps_the_derived_literals_of_an_encoder_that_reads_no_derived
     assert_same(stream.flush(), batch)
 
 
-# ------------------------------------------------------------------------------------------------ the helpers of targets
+# ------------------------------------------------------------------------------------------------ helpers of targets
 
 
 def shared_nodes():
@@ -570,7 +598,10 @@ def arrays_of(place):
         torch = pytest.importorskip("torch")
         if device == "cuda" and not torch.cuda.is_available():
             pytest.skip("no visible CUDA device (set CUDA_VISIBLE_DEVICES)")
-        to = lambda x: torch.from_numpy(np.array(x.view(np.int64) if x.dtype == np.uint64 else x)).to(device)  # noqa: E731
+
+        def to(x):
+            return torch.from_numpy(np.array(x.view(np.int64) if x.dtype == np.uint64 else x)).to(device)
+
         return to, lambda encoder, words, **given: encoder.encode(to(words), **given)
     jax = pytest.importorskip("jax")
     encoding_jax = pytest.importorskip("mymyr.encoding.jax")
@@ -648,7 +679,8 @@ def test_actions_that_no_node_and_no_relation_reads_are_bounded_too():
     encoder, words = FlatRelationEncoder(task, spec=spec), np.asarray(task.encode([task.initial_state]))
     exact = encoder.encode(words, actions=True)
     assert exact.nodes("move").offsets.tolist() == [0, 2] and rl.expand(task, words).total == 4
-    room = {"graphs": 1, "entities": len(exact.entity_role), "args": len(exact.relation_args), "collections": {"move": 2}}
+    room = {"graphs": 1, "entities": len(exact.entity_role), "args": len(exact.relation_args),
+            "collections": {"move": 2}}
     batch = encoder.encode(words, actions=True, capacities=room)
     assert not batch.sizes["overflow"]
     for name, value in exact.as_dict().items():

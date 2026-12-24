@@ -17,8 +17,8 @@ from mymyr.encoding import FlatRelationEncoder, _call
 from conftest import cuda_graph, no_host_waits, text_task
 import definition_reference as reference
 from test_encoding_cuda import device_masks, gpu, same_batch, to_device
-from test_encoding_definitions import (definition_of, larger, larger_of, moved, needed, same_room, several_nodes,
-                                       short_of, two_rooms)
+from test_encoding_definitions import (definition_of, larger, larger_of, moved, needed, rows_of_open_goals, same_room,
+                                       several_nodes, short_of, two_rooms)
 
 torch = pytest.importorskip("torch")
 rt = pytest.importorskip("mymyr.rl.torch")
@@ -151,6 +151,58 @@ def test_the_operator_equals_the_host_on_fakes_compiled_and_captured(seed):
                 graph.replay()
             torch.cuda.synchronize()
             check(captured, given[1], rows)
+        del graph
+    finally:
+        rt.unregister(handle)
+        torch._dynamo.reset()
+
+
+@pytest.mark.needs_gil
+@pytest.mark.torch_compile
+@pytest.mark.filterwarnings("ignore:The CUDA Graph is empty")
+def test_one_graph_and_one_compiled_function_hold_every_number_of_open_goals():
+    """The nodes of the open goals come and go, down to none in the whole batch: one captured graph and one compilation
+    give the batch of the host for each."""
+    from torch._dynamo.testing import CompileCounterWithBackend
+
+    dev = gpu()
+    encoder, given, _, capacities = rows_of_open_goals()
+    host = [encoder.encode(capacities=capacities, **x) for x in given]
+    sizes = list(_call.capacities_of(encoder, capacities))
+
+    def slots_of(given):
+        x = moved(given, lambda x: to_device(x, dev))
+        return _call.operands(encoder, x.pop("states"), x.pop("task_ids"), **x)
+
+    check = lambda out, want: same_batch(want, encoding.DeviceFlatBatch.from_call(encoder, out, 4))  # noqa: E731
+    handle = rt.register(encoder)
+    try:
+        call = lambda ops: torch.ops.mymyr.encode_flat_v2(handle, ops, sizes)  # noqa: E731
+        rows = [slots_of(x) for x in given]
+        torch._dynamo.reset()
+        counter = CompileCounterWithBackend("aot_eager")
+        compiled = torch.compile(call, fullgraph=True, backend=counter)
+        for x, want in zip(rows, host):
+            check(call(x), want)
+            check(compiled(x), want)
+        assert counter.frame_count == 1
+        slots = [None if x is None else x.clone() for x in rows[0]]
+        stream = torch.cuda.Stream(dev)
+        stream.wait_stream(torch.cuda.default_stream(dev))
+        with torch.cuda.stream(stream):
+            call(slots)
+        stream.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with cuda_graph(graph, stream=stream), no_host_waits():
+            captured = call(slots)
+        for x, want in zip(rows, host):
+            for slot, value in zip(slots, x):
+                if slot is not None:
+                    slot.copy_(value)
+            with no_host_waits():
+                graph.replay()
+            torch.cuda.synchronize()
+            check(captured, want)
         del graph
     finally:
         rt.unregister(handle)

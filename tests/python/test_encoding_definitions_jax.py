@@ -11,8 +11,8 @@ import pytest
 
 import definition_reference as reference
 from conftest import no_host_waits
-from test_encoding_definitions import (definition_of, larger, larger_of, moved, needed, one_goal_for_all, same_room,
-                                       short_of)
+from test_encoding_definitions import (definition_of, larger, larger_of, moved, needed, one_goal_for_all,
+                                       rows_of_open_goals, same_room, short_of)
 
 jax = pytest.importorskip("jax")
 ej = pytest.importorskip("mymyr.encoding.jax")
@@ -78,3 +78,19 @@ def test_one_row_of_goals_with_constant_literals_stands_for_all(platform):
     capacities = needed(host)
     encode = jax.jit(lambda x: ej.encode(encoder, capacities=capacities, **x))
     same_batch(encoder.encode(capacities=capacities, **given), encode(on(given, platform)))
+
+
+@pytest.mark.parametrize("platform", ["cpu", "cuda"])
+def test_one_jitted_function_holds_every_number_of_open_goals(platform):
+    """The nodes of the open goals come and go, down to none in the whole batch, without another compilation."""
+    if platform not in PLATFORMS:
+        pytest.skip("no visible CUDA device")
+    encoder, given, host, capacities = rows_of_open_goals()
+    encode = jax.jit(lambda x: ej.encode(encoder, capacities=capacities, **x))
+    arrays = [on(x, platform) for x in given]
+    for k, (x, want) in enumerate(zip(arrays, host)):
+        with no_host_waits(platform == "cuda" and k > 0):
+            batch = encode(x)
+        same_batch(encoder.encode(capacities=capacities, **given[k]), batch)
+        assert not batch.sizes["overflow"] and int(batch.target_offsets[-1]) == len(want.target_entity)
+    assert encode._cache_size() == 1
