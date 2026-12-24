@@ -333,6 +333,7 @@ on a CUDA device a batch of torch tensors.
 | goals split by the previous state of the rows (`previous=`) | yes | yes | yes |
 | exact, with capacities, and with a count of live rows | yes | yes | yes |
 | a definition (`spec=`) with collections and their fields | yes | yes | yes |
+| a definition with nodes of facts, goal literals and actions | yes | yes | yes |
 | action rows (`actions=`) | yes | yes | yes |
 | horizons and transitions | yes | yes | no (a) |
 | numeric functions | yes | yes | no (b) |

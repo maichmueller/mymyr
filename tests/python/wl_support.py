@@ -78,6 +78,7 @@ BATCHES = {
     "goals split by the previous state of the rows (`previous=`)": {},
     "exact, with capacities, and with a count of live rows": {},
     "a definition (`spec=`) with collections and their fields": {},
+    "a definition with nodes of facts, goal literals and actions": {},
     "action rows (`actions=`)": {},
     "horizons and transitions": {"JAX": NOT_IN_JAX["horizons"]},
     "numeric functions": {"JAX": NOT_IN_JAX["numeric"]},
@@ -217,6 +218,17 @@ def _collections(layout, index):
                 inputs=call_inputs(handles, drawn, 5, 4, True, tasks.words))
 
 
+def _nodes(layout, index):
+    """Nodes of facts, goal literals and actions, in relations of one and of two of them, with goals of the rows: the
+    atoms of other rows."""
+    from test_encoding_definitions import several_nodes
+
+    task = text_task(BLOCKS)
+    states = rows(task, steps=2, walks=1)
+    encoder = encoding.FlatRelationEncoder(task, spec=several_nodes(), layout=layout, index_dtype=index)
+    return Case(encoder, states, goals=(np.flip(states, 0).copy(), np.zeros_like(states)), expand=task)
+
+
 def _shared(layout):
     front_end()
     domain = mymyr.Domain.from_string((ROOT / "tests/data/ipc/ferry-ipc/train/domain.pddl").read_text())
@@ -242,7 +254,7 @@ def _graphs(count=60, most=6, seed=4, **options):
     return Case(arena.encoder(test_wl.ARITIES, **options), states, ids, inputs=inputs)
 
 
-(_RELATIONS, _LAYERS, _PREVIOUS, _ROOM, _DEFINITION, _ACTIONS, _HORIZONS, _NUMERIC, _SIMPLE, _STATICS,
+(_RELATIONS, _LAYERS, _PREVIOUS, _ROOM, _DEFINITION, _NODES, _ACTIONS, _HORIZONS, _NUMERIC, _SIMPLE, _STATICS,
  _SUITES) = BATCHES
 # for each kind of batch the row of BATCHES that it is an example of, and what makes its Case; the row _ROOM is every
 # kind with capacities, and _SUITES several batches in one
@@ -277,6 +289,8 @@ KINDS = {
     "numeric in the relation layout": (_NUMERIC, lambda: _numeric("cs-drone", "relation", "float64")),
     "collections": (_DEFINITION, lambda: _collections("graph", "int32")),
     "collections in the relation layout": (_DEFINITION, lambda: _collections("relation", "int64")),
+    "nodes of facts, goals and actions": (_NODES, lambda: _nodes("graph", "int32")),
+    "nodes of facts, goals and actions in the relation layout": (_NODES, lambda: _nodes("relation", "int64")),
     "simple": (_SIMPLE, lambda: _simple(("simple",))),
     "simple beside relations": (_SIMPLE, lambda: _simple(("relations", "simple"))),
     "shared statics": (_STATICS, lambda: _shared("graph")),
