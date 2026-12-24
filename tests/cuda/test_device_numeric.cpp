@@ -191,7 +191,7 @@ void compare_env_and_rollouts(const cuda::ContextPtr& ctx, const TaskPtr& task)
     for (bool autoreset : {false, true})
         for (bool custom : {false, true})
         {
-            if (custom && task->compiled().goal.uses_derived) continue;
+            if (custom && !table->instance(0).goal_undecided.empty()) continue;  // no goal masks
             rl::EnvConfig cfg; cfg.autoreset = autoreset; cfg.max_steps = {7}; cfg.seed = 17;
             cfg.costs = test::has_step_costs(rl::TaskSuite::of(table));
             cuda::DeviceEnv device(ctx, table, cfg);

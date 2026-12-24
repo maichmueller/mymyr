@@ -183,6 +183,7 @@ TaskTable::TaskTable(Private, std::vector<TaskPtr> tasks)
         in.goal_neg = g.neg;
         in.goal_derived = g.uses_derived();
         in.goal_unsatisfiable = g.unsatisfiable;
+        in.goal_undecided = g.undecided;
         m_words = std::max(m_words, in.words);
         m_numeric_words = std::max(m_numeric_words, in.numeric_words);
         m_derived_words = std::max(m_derived_words, in.derived_words);

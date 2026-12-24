@@ -228,7 +228,8 @@ def test_per_env_goals_over_a_table_with_axioms(tmp_path):
     eager.reset(goal_pos=torch.from_numpy(new_pos.view(np.int64)).to(dev), goal_neg=torch.zeros_like(eager.goal_neg))
     for _ in range(4):
         got = eager.step(final=True)
-        want = rl.goal_test(got.final_states.cpu().numpy().view(np.uint64), new_pos, np.zeros_like(new_pos))
+        want = rl.is_goal(table, got.final_states.cpu().numpy().view(np.uint64), ids,
+                          goals=(new_pos, np.zeros_like(new_pos)))
         assert np.array_equal(got.goal.cpu().numpy(), want)
     for env in (captured, eager):
         env.check_errors()

@@ -81,6 +81,13 @@ an instance sampler, ``reset_counts`` [N] int32 (the sampler's per-env counters,
 - ``mymyr::target_visited(target, role, ref, entity_offsets, live, row_offsets, row_index, succ_hash, status, table,
   count, env_rows)``: whether each action target of an encoded batch reaches a visited successor (bool [T]; one
   thread per target, the observations' ``action_visited``).
+- ``mymyr::instance_rows(table, what, task_ids)`` / ``mymyr::numeric_values(table, states, task_ids=None)``: an array of
+  each row's instance and the numeric values of rows, what the row functions of ``mymyr.rl`` run in compiled code
+  (``mymyr.rl.torch._rows``).
+- ``mymyr::is_goal(table, states, task_ids=None, goal_pos=None, goal_neg=None)`` /
+  ``mymyr::num_unsatisfied_goals(...)``: whether each row satisfies the goal of its instance or its masks (bool [N]),
+  and how many parts of it do not hold (int32 [N]), each with the rows' status (uint8 [N]); ``mymyr::row_status(...)``:
+  the status alone.
 - ``mymyr::literal_slots`` / ``mymyr::literal_masks``: CUDA lookup of table predicate ids and instance-local objects
   on a registered encoder; kinds and slots, or goal/subgoal masks, with a device status scalar for invalid input.
   ``literal_keys`` makes the keys of literals from the first.
@@ -150,6 +157,34 @@ _inplace_key = _keyset(_key.ADInplaceOrView).raw_repr()  # of every plain tensor
 _dispatch_keys = torch._C._dispatch_keys
 
 
+def _ordinary_state() -> bool:
+    """Whether this thread dispatches ordinary eager calls: no mode, transform, functionalization or tracing is
+    active."""
+    return not (
+        torch.compiler.is_compiling()
+        # Modes, transforms and functionalization add keys to the thread's dispatch state.
+        or torch._C._dispatch_tls_local_include_set().raw_repr() & ~_eager_tls_keys
+        or torch._C._dispatch_tls_local_exclude_set().raw_repr() & ~_eager_excluded_keys
+        or torch._C._len_torch_dispatch_stack()
+        or torch._C._are_functorch_transforms_active()
+        or torch._C._is_torch_function_mode_enabled()
+        or torch.jit.is_tracing()
+    )
+
+
+def _ordinary_tensors(tensors: list[Any]) -> bool:
+    """Whether an implementation may read ``tensors`` themselves: CPU or CUDA tensors with data and without a
+    gradient."""
+    inference = torch.is_inference_mode_enabled()
+    for tensor in tensors:
+        if type(tensor) is not Tensor or tensor.requires_grad:
+            return False
+        keys = _dispatch_keys(tensor).raw_repr()
+        if keys & _not_eager_tensor_keys or not (inference or keys & _inplace_key):
+            return False
+    return True
+
+
 def _tensors_at(values: tuple, positions: tuple[tuple[int, ...], tuple[int, ...]]) -> list[Any]:
     """The arguments of an op at ``positions``, (those of tensors, those of lists of tensors), without None."""
     tensors, lists = positions
@@ -164,28 +199,13 @@ class _EagerOp(torch.library.CustomOpDef):
     """A custom op with direct execution for plain CPU/CUDA tensors in ordinary dispatch state."""
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        if (
-            torch.compiler.is_compiling()
-            or self._eager_disabled
-            # Modes, transforms and functionalization add keys to the thread's dispatch state.
-            or torch._C._dispatch_tls_local_include_set().raw_repr() & ~_eager_tls_keys
-            or torch._C._dispatch_tls_local_exclude_set().raw_repr() & ~_eager_excluded_keys
-            or torch._C._len_torch_dispatch_stack()
-            or torch._C._are_functorch_transforms_active()
-            or torch._C._is_torch_function_mode_enabled()
-            or torch.jit.is_tracing()
-        ):
+        if self._eager_disabled or not _ordinary_state():
             return super().__call__(*args, **kwargs)
         values = args
         if len(args) < len(self._eager_arguments):
             values += tuple([kwargs.get(name, default) for name, default in self._eager_arguments[len(args):]])
-        inference = torch.is_inference_mode_enabled()
-        for tensor in _tensors_at(values, self._eager_tensors):
-            if type(tensor) is not Tensor or tensor.requires_grad:
-                return super().__call__(*args, **kwargs)
-            keys = _dispatch_keys(tensor).raw_repr()
-            if keys & _not_eager_tensor_keys or not (inference or keys & _inplace_key):
-                return super().__call__(*args, **kwargs)
+        if not _ordinary_tensors(_tensors_at(values, self._eager_tensors)):
+            return super().__call__(*args, **kwargs)
         if mutated := self._mutated(values):
             # Invalidate saved tensors before the implementation can write and then raise.
             torch.autograd.graph.increment_version(mutated)

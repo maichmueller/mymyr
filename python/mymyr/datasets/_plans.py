@@ -235,7 +235,8 @@ def plan_rows(
     if task_ids is None:
         row = np.ascontiguousarray(np.asarray(task.encode([task.initial_state]), dtype=np.uint64))
     else:
-        row = np.ascontiguousarray(np.asarray(source.initial_states(task_ids), dtype=np.uint64))
+        wide = rl.initial_states(source, task_ids)  # rows as wide as the source; the replay has the task's own width
+        row = np.concatenate([wide[:, : task.words], wide[:, source.words:]], axis=1)
     width = int(source.label_width)
     n = len(actions)
     rows = [row[0]]

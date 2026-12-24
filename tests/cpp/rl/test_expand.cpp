@@ -4,6 +4,7 @@
 
 #include "../support/suite.hpp"
 #include "mymyr/rl/expand.hpp"
+#include "mymyr/rl/row_goals.hpp"
 #include "mymyr/rl/task_arrays.hpp"
 #include "mymyr/successor/successors.hpp"
 #include "mymyr/task/task.hpp"
@@ -584,10 +585,9 @@ TEST_P(RlTaskArrays, GoalMasksAgreeWithIsGoalAndLayoutEncodesCids)
         const std::vector<u64> rows = pack(states, W);
         std::vector<u8> flags(states.size());
         std::vector<i32> counts(states.size());
-        rl::goal_test(rl::StateBatchView{rows.data(), states.size(), W, 0}, rl::StateBatchView{pos, 1, GW, 0},
-                      rl::StateBatchView{neg, 1, GW, 0}, flags.data());
-        rl::goal_count(rl::StateBatchView{rows.data(), states.size(), W, 0}, rl::StateBatchView{pos, 1, GW, 0},
-                       rl::StateBatchView{neg, 1, GW, 0}, counts.data());
+        const rl::RowGoalMasks masks{rl::StateBatchView{pos, 1, GW, 0}, rl::StateBatchView{neg, 1, GW, 0}};
+        rl::row_goals(*rl::TaskTable::single(task), rl::StateBatchView{rows.data(), states.size(), W, 0}, nullptr,
+                      &masks, {.holds = flags.data(), .count = counts.data()});
         for (usize i = 0; i < states.size(); ++i)
         {
             ASSERT_EQ(flags[i], task->is_goal(states[i]) ? 1 : 0);

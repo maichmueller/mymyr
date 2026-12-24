@@ -842,7 +842,7 @@ GoalMasks goal_masks(const Task& task)
 {
     GoalMasks g;
     const plan::Goal& goal = task.compiled().goal;
-    g.unsatisfiable = goal.unsatisfiable;
+    u32 unreachable = 0;  // the positive literals over atoms without a slot
     const AtomIndex& A = task.atoms();
     u32 max_slot = 0;
     std::vector<std::pair<u32, bool>> fluent;
@@ -853,14 +853,14 @@ GoalMasks goal_masks(const Task& task)
         // one it always holds.
         if (c.pat.base >= A.layout().total)
         {
-            g.unsatisfiable |= c.pos;
+            unreachable += c.pos ? 1 : 0;
             continue;
         }
         // frozen slots: an atom without a slot is not relaxed-reachable, so it is in no state either
         const u32 s = A.frozen() ? A.find(c.pat.base) : A.intern(c.pat.base);
         if (s == AtomIndex::k_empty)
         {
-            g.unsatisfiable |= c.pos;
+            unreachable += c.pos ? 1 : 0;
             continue;
         }
         if (c.pat.kind == plan::LitKind::Derived)
@@ -876,6 +876,16 @@ GoalMasks goal_masks(const Task& task)
     g.neg.assign(W, 0);
     for (auto [s, pos] : fluent)
         bits::set((pos ? g.pos : g.neg).data(), s);
+    g.open = unreachable + (goal.unsatisfiable ? 1 : 0);
+    g.unsatisfiable = g.open > 0;
+    if (g.uses_derived())
+        g.undecided = "derived literals";
+    else if (!task.compiled().num.goal.empty())
+        g.undecided = "numeric constraints";
+    else if (goal.unsatisfiable)
+        g.undecided = "a statically false part";
+    else if (unreachable)
+        g.undecided = "a positive literal over an atom that no reachable state has";
     return g;
 }
 

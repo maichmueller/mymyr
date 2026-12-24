@@ -142,7 +142,8 @@ public:
 
     // ------------------------------------------------------------------------------------ goal
     /// The task goal's propositions (distinct; static goal literals, negated derived atoms and negated atoms outside R
-    /// are left out). goal_unreachable(): a positive goal atom has no proposition at all.
+    /// are left out). goal_unreachable(): a positive goal atom has no proposition at all, or no state is a goal
+    /// (plan::Goal::unsatisfiable).
     [[nodiscard]] std::span<const u32> goal() const noexcept { return m_goal; }
     [[nodiscard]] bool goal_unreachable() const noexcept { return m_goal_unreachable; }
 

@@ -132,10 +132,10 @@ def test_masks_tables_suites_pool():
     table = rl.TaskTable([first, second])
     ids = np.array([1, 0, 1, 0], np.int32)
     pool = rl.ThreadPool(3)
-    check_equal(table, table.initial_states(ids), ids, pool)
+    check_equal(table, rl.initial_states(table, ids), ids, pool)
     suite = rl.TaskSuite([table, rl.TaskTable([text_task(SMALL_TASKS[0])])])
     ids = np.array([2, 1, 0, 2], np.int32)
-    check_equal(suite, suite.initial_states(ids), ids, pool)
+    check_equal(suite, rl.initial_states(suite, ids), ids, pool)
 
 
 def test_masks_concurrent_first_use():

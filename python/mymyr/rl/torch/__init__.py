@@ -25,7 +25,9 @@ of one):
   handle, ``goal_masks_of`` makes the goals that literal keys name, and
   ``encode_flat_v2`` encodes rows through an encoder's call signature (CPU and CUDA tensors);
   ``applicable_schemas`` / ``applicable_objects`` / ``is_applicable`` (:mod:`mymyr.rl.torch._masks`) are the action
-  masks of mymyr.rl on a table handle, with a status scalar in place of errors on a device.
+  masks of mymyr.rl on a table handle, with a status scalar in place of errors on a device;
+  ``is_goal`` / ``num_unsatisfied_goals`` / ``row_status`` / ``numeric_values`` / ``instance_rows``
+  (:mod:`mymyr.rl.torch._rows`) are its functions of rows.
   These Python entry points call their implementations directly in eager mode, keeping torch's compiler modules
   unloaded. Compilation and fake or meta tensors use the registered ``torch.ops.mymyr`` ops.
   All have fake implementations: they trace under ``torch.compile`` without graph breaks

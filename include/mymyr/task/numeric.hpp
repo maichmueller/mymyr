@@ -190,7 +190,7 @@ struct Numeric
     std::vector<u32> slot_function;     // per slot
     std::vector<u32> slot_args_begin;   // slots + 1
     std::vector<ObjectId> slot_args;
-    std::vector<NumCheck> goal;         // ground numeric goal constraints
+    std::vector<NumCheck> goal;         // ground numeric goal constraints (those over static functions are folded)
 
     bool has_aux = false;  // the domain declares total-cost
     f64 aux_initial = 0;

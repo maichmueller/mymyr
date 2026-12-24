@@ -8,7 +8,7 @@
 // Destination-passing: the rows, the outputs, the views scratch ([rows, view_words()] u64 words) and the status word
 // are device memory the caller owns; a call runs on one stream, zeroes its outputs and status first, synchronizes
 // nothing and allocates nothing, so calls can be captured into CUDA graphs and replayed. Conditions under which the
-// host functions throw set bits of the status word instead (cuda/mask_kernels.hpp: maskk::k_bad_task_id, ...); the
+// host functions throw set bits of the status word instead (rl/row_status.hpp, cuda/mask_kernels.hpp); the
 // outputs of such rows are zero or unspecified.
 //
 // Tasks the kernels run: those of the device matchers (ChunkGenerator::unsupported) without numeric fluents and axioms,

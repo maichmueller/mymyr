@@ -29,6 +29,7 @@
 #include "mymyr/cuda/lifted.hpp"
 #include "mymyr/cuda/suite_expand.hpp"
 #include "mymyr/rl/expand.hpp"
+#include "mymyr/rl/row_goals.hpp"
 #include "mymyr/rl/task_suite.hpp"
 
 #include <gtest/gtest.h>
@@ -1360,7 +1361,8 @@ TEST(DeviceTaskSuiteEnv, AxiomGoalQueriesEqualHost)
         reachable_rows(S, 256, rows, ids);
         const u64 N = ids.size();
         std::vector<u8> want(N);
-        rl::is_goal(S, rl::StateBatchView{rows.data(), N, S.words(), S.words(), 0}, ids.data(), want.data());
+        rl::row_goals(S, rl::StateBatchView{rows.data(), N, S.words(), S.words(), 0}, ids.data(), nullptr,
+                      {.holds = want.data()});
         EXPECT_GT(std::count(want.begin(), want.end(), u8{1}), 0);
         cuda::DeviceEnv env(ctx, ns.suite, config(3), cuda::DeviceEnv::Path::Fast);
         DeviceEnvs d(ctx, env, ids, false);

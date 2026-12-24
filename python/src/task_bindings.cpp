@@ -2527,9 +2527,11 @@ void bind_task(nb::module_& m)
             [](const PyTask& t, FrameworkArg framework) {
                 const Framework fw = parse_framework(framework, nb::none());
                 auto g = t.core->goal_masks();
-                if (g->uses_derived())
-                    throw nb::value_error("mymyr: the goal mentions derived predicates; a mask test cannot decide it "
-                                          "(use rl.is_goal)");
+                if (!g->undecided.empty())
+                    throw nb::value_error(("mymyr: the goal has " + g->undecided +
+                                           "; a mask test cannot decide it (rl.is_goal does; encoding.goal_masks makes "
+                                           "goal inputs of encoders)")
+                                              .c_str());
                 auto one = [&](const std::vector<u64>& v) {
                     ArraySpec s{std::shared_ptr<const void>(g, v.data()), v.data(), rl::DType::U64,
                                 {static_cast<i64>(v.size())}, {}, true, true};
@@ -2538,7 +2540,10 @@ void bind_task(nb::module_& m)
                 return nb::typed<nb::tuple, ann::Any, ann::Any>(nb::make_tuple(one(g->pos), one(g->neg)));
             },
             "framework"_a = nb::none(),
-            "(gpos, gneg): the goal's positive and negative fluent atoms as state words (zero-copy, read-only).")
+            "(gpos, gneg): the goal as masks over the state words, its positive and its negative fluent atoms "
+            "(zero-copy, read-only). Raises ValueError for a goal that the masks do not decide: derived literals, "
+            "numeric constraints, a statically false part, or a positive literal over an atom that no reachable state "
+            "has.")
         .def("__reduce__", &task_reduce)
         .def("__repr__", [](const PyTask& t) {
             return "Task(" + t.core->data->domain_name + "/" + t.core->data->problem_name + ", " +

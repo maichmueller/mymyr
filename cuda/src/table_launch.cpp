@@ -242,7 +242,8 @@ void Fanout::join(cudaStream_t s, u32 n)
 }
 AxiomClosure AxiomClosure::create(const ContextPtr& ctx, u32 n, const std::function<rl::dev::TaskView(u32)>& device_view,
                                   const std::function<rl::dev::TaskView(u32)>& host_view,
-                                  const std::function<const Task&(u32)>& task, cudaStream_t s)
+                                  const std::function<const Task&(u32)>& task, cudaStream_t s,
+                                  const std::function<bool(u32)>& needed)
 {
     AxiomClosure c;
     c.instances = n;
@@ -250,6 +251,8 @@ AxiomClosure AxiomClosure::create(const ContextPtr& ctx, u32 n, const std::funct
     std::vector<u64> at(n), len(n);
     for (u32 g = 0; g < n; ++g)
     {
+        if (needed && !needed(g))
+            continue;
         const rl::dev::TaskView hv = host_view(g);
         c.words = std::max<u32>({c.words, 1u, bits::words_for(hv.derived_slots)});
         bool fc = false;
@@ -276,6 +279,11 @@ AxiomClosure AxiomClosure::create(const ContextPtr& ctx, u32 n, const std::funct
     std::vector<lifted::EncodingAxiomInstance> rec(n);
     for (u32 g = 0; g < n; ++g)
     {
+        if (needed && !needed(g))
+        {
+            rec[g].modes = 0;
+            continue;
+        }
         rec[g].view = device_view(g);
         rec[g].reads = len[g] ? static_cast<const u64*>(c.reads.data()) + at[g] : nullptr;
         rec[g].modes = 1;  // evaluated under mode 0, run()'s

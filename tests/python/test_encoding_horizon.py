@@ -182,7 +182,7 @@ def test_a_table_of_several_instances_takes_task_ids():
     tasks = [text_task("blocks__probBLOCKS-8-0"), text_task("gripper__prob05")]
     first = text_task("blocks__probBLOCKS-8-0")
     table = rl.TaskTable([first, tasks[0]])
-    roots = table.initial_states([0, 1])
+    roots = rl.initial_states(table, [0, 1])
     view = expand_horizons(table, np.asarray(roots), [0, 1], depth=1, max_children=2)
     encoder = encoding.FlatHorizonEncoder(table, horizon_mode="action", goal_derivations=())
     batch = encoder.encode(view)
@@ -230,10 +230,7 @@ def test_a_per_graph_goal_replaces_the_instances(blocks):
     table, view = horizon_of(blocks, depth=1, max_children=2, roots=roots)
     encoder = encoder_of(blocks, goal_derivations=("plain", "satisfied"))
     own = encoder.encode(view)
-    goal = rl.goal_masks(table, [0, 0]) if hasattr(rl, "goal_masks") else None
-    if goal is None:
-        pytest.skip("no goal masks")
-    shared = tuple(np.ascontiguousarray(g[:1]) for g in goal)
+    shared = tuple(np.ascontiguousarray(g[:1]) for g in rl.goal_masks(table, [0, 0]))
     batch = encoder.encode(view, goals=shared)
     assert batch.num_graphs == own.num_graphs == len(roots)
     with pytest.raises(ValueError, match="goals\\[0\\] \\(goal_pos\\) has 5 rows"):

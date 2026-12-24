@@ -118,3 +118,31 @@ same reason the torch operators `mymyr::reset`, `mymyr::step` and `mymyr::step_s
   applicable](parsing-and-tasks.md#semantics) there, in environments, expansions and searches alike.
 - Every `when` of an action counts for its cost, also when several have the same condition: the cost of
   `(when (p) (increase (total-cost) 3)) (when (p) (increase (total-cost) 4))` is 7 where `(p)` holds.
+
+### Goals and values of state rows
+
+The [functions of state rows](conventions.md#rows-of-states) take NumPy arrays, torch tensors on the CPU and CUDA and
+JAX arrays on the CPU and a GPU, trace under `torch.compile`, `jax.jit` and `vmap`, and give their results where the
+arrays are.
+
+| Before | Now |
+|---|---|
+| `rl.goal_test(states, gpos, gneg)` | `rl.is_goal(table, states, task_ids, goals=(gpos, gneg))` |
+| `rl.goal_count(states, gpos, gneg)` | `rl.num_unsatisfied_goals(table, states, task_ids, goals=(gpos, gneg))` |
+| `rl.is_goal(..., framework=)`, `rl.numeric_values(..., framework=)` | no `framework`: the result is in the framework and on the device of the rows |
+| `table.initial_states(task_ids)`, `suite.initial_states(task_ids)` | `rl.initial_states(table, task_ids)`, whose rows have `table.words` atom words whatever the ids are |
+| `rl::goal_test`, `rl::goal_count`, `rl::is_goal` in `rl/expand.hpp` (C++) | `rl::row_goals` in `rl/row_goals.hpp` |
+| `cuda::ChunkGenerator::goal_count` (C++) | `count_goal_states`: it counts goal states |
+
+- The [goal count](conventions.md#names) has one meaning: a repeated literal counts once, and numeric constraints and a
+  statically false goal count too. The heuristic `"goal_count"`, `layer_order="goal_count"` and SIW can expand other
+  states and find other plans for tasks with such goals than before.
+- `max`, `add`, `ff`, `set_additive`, `h2`, `lmcut` and `lmcount` are infinite for a goal that is statically false, and
+  `heuristic="perfect"` ends with `UNSOLVABLE` there in place of an error.
+- `rl.goal_masks` and the `goal_masks()` of a task, a table and a suite raise `ValueError` for every goal that masks
+  over the fluent atoms do not decide: also for numeric constraints, a statically false part and a positive literal over
+  an atom that no reachable state has, not for derived literals alone. Environments with `goals=True` refuse those goals
+  in the same way. `rl.is_goal` decides every goal, and `encoding.goal_masks` makes the goal inputs of encoders.
+- Task id -1 is a padding row for the functions of rows, also in host memory: it does not raise there.
+- State rows and goal masks that repeat one row in memory (`np.broadcast_to`, `torch.expand`) are read as what they show
+  in host memory. On a device calls such as `rl.expand` raise `TypeError` for them: pass a contiguous copy.

@@ -176,10 +176,8 @@ suite = rl.TaskSuite.group([
     mymyr.Task.from_text("tests/data/tasks/blocks__probBLOCKS-8-0.txt"),
 ])
 suite_encoder = encoding.SuiteEncoder(suite, targets=("action",))
-resident = datasets.StateRows(
-    torch.as_tensor(np.asarray(suite.initial_states()).view(np.int64).copy(), device="cuda:0"),
-    torch.arange(len(suite), dtype=torch.int32, device="cuda:0"),
-)
+instances = torch.arange(len(suite), dtype=torch.int32, device="cuda:0")
+resident = datasets.StateRows(rl.initial_states(suite, instances), instances)
 capacities = {d: dict(graphs=len(suite), entities=2048, args=8192, targets=2048)
               for d in range(suite.num_domains)}
 collate_suite = datasets.EncodingCollate(suite_encoder, actions=True, capacities=capacities)

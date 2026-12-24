@@ -144,11 +144,10 @@ def test_rows_cost_their_own_instance_width(grippers):
     assert small.decode(wide) == states
     fixed = rl.expand(table, narrow, ids, words=table.words)
     assert fixed.words == table.words and np.array_equal(fixed.succ[:, :1], base.succ) and not fixed.succ[:, 1:].any()
-    # a mixed batch is as wide as its widest instance
-    mixed = table.initial_states(np.array([0, 1, 0], np.int32))
-    assert mixed.shape == (3, 2)
-    assert rl.expand(table, mixed, np.array([0, 1, 0], np.int32)).words == 2
-    assert table.initial_states().shape == (3, 7)
+    # a mixed batch may be as wide as its widest instance
+    mixed = rl.initial_states(table, [0, 1, 0])
+    assert mixed.shape == table.initial_states().shape == (3, 7) and not mixed[:, 2:].any()
+    assert rl.expand(table, mixed[:, :2], np.array([0, 1, 0], np.int32)).words == 2
     # the pool: each batch as wide as its envs' instances (and those they autoreset into; kept without a sampler)
     pool = rl.CpuEnvPool(table, 8, threads=2, seed=1, sampler=None)
     assert pool.words is None

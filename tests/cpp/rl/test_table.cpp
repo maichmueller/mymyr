@@ -602,7 +602,7 @@ TEST(TableEnv, NextTaskIdsAndPerEnvGoals)
         // per-env goals equal to the instances' goals give the same episodes (instances without derived goals)
         bool derived = false;
         for (const auto& in : T.instances())
-            derived = derived || in.goal_derived || in.goal_unsatisfiable;
+            derived = derived || !in.goal_undecided.empty();
         if (derived)
         {
             Envs g(T, ids, true);

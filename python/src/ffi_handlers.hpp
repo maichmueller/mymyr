@@ -1,7 +1,7 @@
 #pragma once
 // What the handlers of the XLA FFI targets share (rl_jax_bindings.cpp: environments and expansions,
-// encoding_jax_bindings.cpp: encoders, encoding_wl_jax_bindings.cpp: the Weisfeiler-Leman refinement): how the body of
-// one runs and how it fails.
+// rl_row_jax_bindings.cpp: the goals of rows, encoding_jax_bindings.cpp: encoders, encoding_wl_jax_bindings.cpp: the
+// Weisfeiler-Leman refinement): how the body of one runs and how it fails.
 
 #include "xla/ffi/api/ffi.h"
 

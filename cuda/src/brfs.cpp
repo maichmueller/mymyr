@@ -159,7 +159,7 @@ struct DeviceBrfs::Impl
     /// A chunk of a layer: parents [b, b + ns); its candidate capacity (0: from the estimate), whether its last
     /// parent precedes the search's first goal state (the parents before it, redone after a goal halt), and whether the
     /// generator still holds its count (it halted for room as the last chunk of its group: it resumes at its rows, with
-    /// its goal count).
+    /// its goal-state count).
     struct Chunk
     {
         u64 b = 0;
@@ -488,7 +488,7 @@ DeviceBrfsResult DeviceBrfs::Impl::run()
         std::vector<u64> host_row;
         u64* prow = nullptr;
         auto* d_total = static_cast<u32*>(window_total.ensure(ctx, sizeof(u32), s));
-        // the state's views and counts, and its goal count in the record, from its own row
+        // the state's views and counts, and its goal-state count in the record, from its own row
         auto begin_state = [&]
         {
             const auto th = Clock::now();
@@ -507,7 +507,7 @@ DeviceBrfsResult DeviceBrfs::Impl::run()
             gen->begin(ChunkInput{prow, W, W, 1, host ? host_row.data() : nullptr, W, static_cast<u32>(b)}, witness, canonical);
             st.host_ms += ms_since(th);
             gen->views();
-            gen->goal_count(&d_rec->goals);
+            gen->count_goal_states(&d_rec->goals);
             gen->count();
             const HostWait counts("the successor counts of a state");
             counts.copy(off.data(), gen->seg_offsets(), off.size() * sizeof(u32), cudaMemcpyDeviceToHost, s);
@@ -662,7 +662,7 @@ DeviceBrfsResult DeviceBrfs::Impl::run()
                 window_cap = w.rows / 2;
                 continue;
             }
-            // the window's control block and record (the state's goal count goes with its first window)
+            // the window's control block and record (the state's goal-state count goes with its first window)
             *h_ctl = state_set::ChunkCtl{static_cast<u32>(count), 0, 0, 0};
             *h_rec = state_set::ChunkRecord{};
             if (f == 0)
@@ -740,7 +740,7 @@ DeviceBrfsResult DeviceBrfs::Impl::run()
                 throw std::logic_error("mymyr: device BrFS: a sorted segment found no scratch (internal error)");
             if (x.halt & state_set::k_halt_goal)
             {
-                // a goal state, stopped at before its expansion (only the first window carries the goal count)
+                // a goal state, stopped at before its expansion (only the first window carries the goal-state count)
                 ++st.chunks;
                 r.num_goal_states += 1;
                 stop = true;
@@ -874,7 +874,7 @@ DeviceBrfsResult DeviceBrfs::Impl::run()
                 check(state_set::launch_gather_parents(rows(), lc, prow, static_cast<u32>(C), s), "launch_gather_parents");
                 gen->begin(ChunkInput{prow, W, W, static_cast<u32>(C), nullptr, W, 0, &lc->ns}, witness, canonical);
                 gen->views();
-                gen->goal_count(&lc->rec.goals);
+                gen->count_goal_states(&lc->rec.goals);
                 gen->count();
                 // the chunk's parents whose candidates fit the capacity
                 check(state_set::launch_loop_size(lc, gen->seg_offsets(), S, {cap, lim.table, budget, o.stop_at_goal}, s),
@@ -1054,7 +1054,7 @@ DeviceBrfsResult DeviceBrfs::Impl::run()
             auto* h_rec = reinterpret_cast<state_set::ChunkRecord*>(h_ctl + 1);
             auto* h_cand = reinterpret_cast<u32*>(h_rec + G);  // exact: the chunk's candidates
             // the control block and the records, in one upload (state_set::ChunkCtl, ChunkRecord; a resumed chunk's
-            // record keeps its goal count)
+            // record keeps its goal-state count)
             auto init_ctl = [&]
             {
                 *h_ctl = state_set::ChunkCtl{static_cast<u32>(count), 0, 0, 0};
@@ -1108,7 +1108,7 @@ DeviceBrfsResult DeviceBrfs::Impl::run()
                         ev[1]->record(s);
                     if (!ck.counted)
                     {
-                        gen->goal_count(&rec->goals);
+                        gen->count_goal_states(&rec->goals);
                         if (overlap)
                         {
                             gen->count_device();

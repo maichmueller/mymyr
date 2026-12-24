@@ -1,5 +1,5 @@
-"""The XLA FFI targets of mymyr.rl.jax (and those of mymyr.encoding: the encoders and the refinement of
-mymyr.encoding.wl): registration and the typed ``jax.ffi.ffi_call`` wrappers.
+"""The XLA FFI targets of mymyr.rl.jax and mymyr.rl (and those of mymyr.encoding: the encoders and the refinement of
+mymyr.encoding.wl): registration and the typed ``jax.ffi.ffi_call`` wrappers of the environments and expansions.
 
 Every call carries the environment's registry handle as the int64 attribute ``handle`` (FFI attributes are scalars; the
 table and the configuration stay native), and the rows' instances as an int32 operand ``task_ids``. The environment state is updated in place: its arrays are both operands and
@@ -25,7 +25,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from mymyr._core import _encoding_jax, _encoding_wl, _rl_jax
+from mymyr._core import _encoding_jax, _encoding_wl, _rl_jax, _rl_rows_jax
 
 __all__ = ["register", "registered", "TARGETS"]
 
@@ -41,6 +41,8 @@ TARGETS = (
     "mymyr_expand",
     "mymyr_expand_flat",
     "mymyr_expand_flat_sync",
+    "mymyr_row_goals",
+    "mymyr_row_goals_sync",
     "mymyr_encode_flat",
     "mymyr_encode_flat_v2",
     "mymyr_wl_refine",
@@ -58,15 +60,15 @@ def register() -> None:
     with _lock:
         if _done:
             return
-        targets = [*_rl_jax.ffi_targets(), *_encoding_jax.ffi_targets(), *_encoding_wl.ffi_targets()]
+        modules = (_rl_jax, _rl_rows_jax, _encoding_jax, _encoding_wl)
+        targets = [target for module in modules for target in module.ffi_targets()]
         if not targets:
             raise RuntimeError(
                 "mymyr: this mymyr was built without the XLA FFI headers (jaxlib was not found when it was built); "
                 "rebuild it in an environment with jaxlib to use mymyr.rl.jax"
             )
         cuda = _has_cuda()
-        # the state types of stateful targets
-        types = (*_rl_jax.ffi_types(), *_encoding_jax.ffi_types(), *_encoding_wl.ffi_types())
+        types = [registered_type for module in modules for registered_type in module.ffi_types()]  # of stateful targets
         for name, platform, registration in types:
             if platform.lower() != "cuda" or cuda:
                 jax.ffi.register_ffi_type(name, registration, platform=platform)

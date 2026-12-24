@@ -741,12 +741,12 @@ void ChunkGenerator::views()
     m_parents.derived_words = dw;
 }
 
-void ChunkGenerator::goal_count(u32* out)
+void ChunkGenerator::count_goal_states(u32* out)
 {
     if (m_task->numeric_slots())
         check(numeric::launch_goals(m_view, m_parents, out, nullptr, m_parents.rows, nullptr, m_s), "numeric goals");
     else
-        check(lifted::launch_goal_count(m_view, m_parents, out, m_s), "launch_goal_count");
+        check(lifted::launch_count_goal_states(m_view, m_parents, out, m_s), "launch_count_goal_states");
 }
 
 void ChunkGenerator::count()

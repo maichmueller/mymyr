@@ -581,7 +581,10 @@ def test_semantics_against_the_reference(tasks):
         states = explore(t, task, ref)
         total_states += len(states)
         space = mymyr.datasets.state_space(task, remove_if_unsolvable=False)
-        assert space is not None and space.num_states == len(ref.states), seed
+        if space is None:  # a goal that is statically false has no space
+            assert not any(ref.goal) and search.astar(task, heuristic="blind").stats.expanded == 0, seed
+        else:
+            assert space.num_states == len(ref.states), seed
         want = ref.hstar[0]
         for kind in ("blind", "max", "h2", "perfect"):
             r = search.astar(task, heuristic=kind)

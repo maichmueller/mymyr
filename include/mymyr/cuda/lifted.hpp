@@ -167,7 +167,7 @@ struct SuccessorRows
 };
 
 /// Goal test of the parents: out[0] += the goal states among them, out[1] = min(out[1], row of the first one).
-cudaError_t launch_goal_count(const rl::dev::TaskView& t, Parents p, u32* out, cudaStream_t s);
+cudaError_t launch_count_goal_states(const rl::dev::TaskView& t, Parents p, u32* out, cudaStream_t s);
 /// out[i] = 1 iff row i of `states` (rows of `words` words) is a goal state, for i < min(n, *n_dev) (n_dev may be
 /// null). Goals with derived literals need the CPU (their derived bitsets).
 cudaError_t launch_goal_rows(const rl::dev::TaskView& t, const u64* states, u32 words, u64 n, const u32* n_dev, u8* out,

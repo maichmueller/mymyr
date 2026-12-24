@@ -125,12 +125,20 @@ using TaskIdsArg = Arg<std::variant<ann::ArrayLike, nb::typed<nb::sequence, int>
 /// The atom words States are packed at: the widest of their tasks' words (at least 1; 1 for anything but States).
 [[nodiscard]] u32 packed_words(nb::handle states);
 
+/// The task ids that a call takes.
+enum class TaskIdRange : u8
+{
+    Instances,  // 0, ..., instances - 1
+    Padded,     // also -1, the id of a padding row
+    Any,        // every integer: the call itself reports the ids that name no instance
+};
+
 /// The host task ids of a batch of `rows` rows: an int32 array (read in place), an int64 array or a sequence of ints
-/// (converted into `copy`, range-checked against `instances`), or None (null, which the entry points accept for a table
-/// of one only). `keep` holds what the pointer points into; `noun` names the instances' owner in messages.
+/// (converted into `copy`, checked against `range`), or None (null, which the entry points accept for a table of one
+/// only). `keep` holds what the pointer points into; `noun` names the instances' owner in messages.
 [[nodiscard]] const i32* import_task_ids(nb::handle obj, u64 rows, u32 instances, std::vector<i32>& copy,
                                          std::shared_ptr<void>& keep, const char* name = "task_ids",
-                                         const char* noun = "table");
+                                         const char* noun = "table", TaskIdRange range = TaskIdRange::Instances);
 
 /// The table of a mymyr.rl.InstanceSampler (None: empty, no sampling), for EnvConfig::instance_thresholds.
 [[nodiscard]] std::vector<u32> thresholds_of(nb::handle sampler);

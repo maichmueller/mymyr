@@ -108,30 +108,13 @@ public:
 class GoalCountHeuristic final : public Heuristic
 {
 public:
-    explicit GoalCountHeuristic(const Task& task) : m_task(task)
-    {
-        if (task.compiled().goal.uses_derived)
-            m_ws = std::make_unique<Workspace>(task);
-    }
+    explicit GoalCountHeuristic(const Task& task) : m_ws(task) {}
     [[nodiscard]] Kind kind() const noexcept override { return Kind::GoalCount; }
 
     Value evaluate(StateView s) override
     {
         ++m_stats.evaluations;
-        const plan::Goal& g = m_task.compiled().goal;
-        u32 open = 0;
-        if (m_ws)
-        {
-            Successors& succ = m_ws->successors();
-            succ.prepare(s);
-            for (const plan::Check& c : g.lits)
-                open += !succ.engine().holds(c);
-            return open;
-        }
-        const AtomIndex& atoms = m_task.atoms();
-        for (const plan::Check& c : g.lits)  // ground literals: the key is the pattern's base
-            open += bits::test(s.w, s.nw, atoms.find(c.pat.base)) != c.pos;
-        return open;
+        return m_ws.successors().unsatisfied_goals(s);
     }
 
     Value evaluate(StateView s, std::span<const search::GoalSpec::AtomGoal> goals) override
@@ -151,9 +134,7 @@ public:
             if (g.needs_view())
             {
                 // derived literals: on the state's closure under the axioms
-                if (!m_ws)
-                    m_ws = std::make_unique<Workspace>(m_task);
-                Successors& succ = m_ws->successors();
+                Successors& succ = m_ws.successors();
                 if (!prepared)
                     succ.prepare(s);
                 prepared = true;
@@ -174,8 +155,7 @@ public:
     }
 
 private:
-    const Task& m_task;
-    std::unique_ptr<Workspace> m_ws;
+    Workspace m_ws;
 };
 
 using detail::GoalLit;
@@ -235,7 +215,8 @@ public:
         else
         {
             ++m_stats.lifted;
-            v = lifted().evaluate(s, task_goal());
+            LiftedRelaxation& relaxation = lifted();
+            v = m_task.compiled().goal.unsatisfiable ? k_dead_end : relaxation.evaluate(s, task_goal());
         }
         m_stats.dead_ends += v == k_dead_end;
         return v;

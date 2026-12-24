@@ -678,6 +678,14 @@ void release_completed(std::unique_ptr<SuiteExpander>& expander, const Event& re
     ready.synchronize("the work of a released workspace");
     expander.reset();
 }
+
+void release_completed(const ContextPtr& ctx, std::shared_ptr<const RowGoals>& goals)
+{
+    if (!goals)
+        return;
+    CompletedRelease release(ctx);
+    goals.reset();
+}
 }  // namespace detail
 
 // ------------------------------------------------------------------------------------------------ LastUse

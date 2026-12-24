@@ -104,6 +104,20 @@ def test_heuristic_dead_ends(ctx):
     assert mc.Heuristic.DEAD_END == 0xFFFFFFFF
 
 
+@pytest.mark.parametrize("problem", ["static_false", "contradiction"])
+def test_a_goal_that_no_state_can_have_is_a_dead_end(ctx, problem):
+    goals = ROOT / "tests/data/pddl/goals"
+    task = mymyr.Task.from_pddl(goals / "domain.pddl", goals / f"{problem}.pddl")
+    states = walk(task, steps=10)
+    for kind in ("max", "add", "ff", "h2", "set_additive"):
+        h = mc.Heuristic(task, kind, ctx=ctx)
+        cpu = mymyr.search.Heuristic(task, kind)
+        assert list(h.evaluate(states)) == [h.reference(s) for s in states] == [cpu(s) for s in states]
+        assert set(h.evaluate(states)) == {math.inf}, kind
+    dev, cpu = mc.astar(task, heuristic="max", ctx=ctx), mymyr.search.astar(task, heuristic="max")
+    assert not dev.solved and (dev.status, dev.stats.expanded) == (cpu.status, cpu.stats.expanded)
+
+
 @pytest.mark.parametrize("name", ["blocks__probBLOCKS-8-0", "logistics00__probLOGISTICS-6-1", "depot__p02"])
 @pytest.mark.parametrize("h", ["blind", "max"])
 def test_astar_batch_one_is_the_cpu_search(ctx, name, h):

@@ -31,6 +31,8 @@
 - :mod:`mymyr.rl.jax.rng`: the counter-based Philox in jnp; :func:`novelty_update` (width-1 novelty rewards) and
   :func:`prefix_masks` (factored action masks from the binding table) as jitted jnp functions equal to the native
   ``mymyr.rl`` versions.
+- The functions of rows of :mod:`mymyr.rl` (``is_goal``, ``num_unsatisfied_goals``, ``row_status``, ``initial_states``,
+  ``numeric_values``, ...) take JAX arrays, under ``jit``, ``vmap`` and ``scan`` too.
 - The policy helpers of :mod:`mymyr.rl` (``segment_log_softmax``, ``segment_sample``, ``segment_take``,
   ``segment_pad``, ``gae``, ...) take JAX arrays, under ``jit``, ``vmap`` and ``scan`` too; ``segment_sample`` takes an
   environment's key, ``state.env_ids`` and ``state.draws``.

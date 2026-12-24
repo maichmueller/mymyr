@@ -1,11 +1,11 @@
 # Heuristics
 
 Create a heuristic with `mymyr.search.Heuristic(task, kind)`. Built-in kinds are `"blind"`, `"goal_count"`, `"max"`,
-`"add"`, `"ff"`, `"h2"`, `"set_additive"`, `"lmcut"` and `"lmcount"`, one name each. `"goal_count"` is the number of
-fluent and derived goal literals that do not hold. Call the object on a state for its value. Positive infinity means the
-heuristic proves the state is a dead end. LM-cut and the landmark count, whose value depends on the path to a state,
-have their own section in the [search guide](search.md#lm-cut-and-the-landmark-count). Option names and defaults follow
-the [API conventions](conventions.md).
+`"add"`, `"ff"`, `"h2"`, `"set_additive"`, `"lmcut"` and `"lmcount"`, one name each. `"goal_count"` is the
+[goal count](conventions.md#names): how many parts of the goal do not hold. Call the object on a state for its value.
+Positive infinity means the heuristic proves the state is a dead end. LM-cut and the landmark count, whose value depends
+on the path to a state, have their own section in the [search guide](search.md#lm-cut-and-the-landmark-count). Option
+names and defaults follow the [API conventions](conventions.md).
 
 ```python
 from pathlib import Path
@@ -28,7 +28,9 @@ print(perfect(state), result.cost)
 ```
 
 `max`, `add`, `ff`, `h2` and `set_additive` are delete-relaxation heuristics. They ignore numeric conditions and
-effects. Set-additive sums the costs of its union of supporting actions.
+effects. Set-additive sums the costs of its union of supporting actions. A goal that is statically false (a literal over
+a static predicate or a constraint over static functions fails, or an atom is wanted both true and false) is a dead end
+for every one of them, and for `lmcut` and `lmcount`: the value is infinity in every state.
 
 Costs follow the task's objective by default (`costs="auto"`): every action costs 1 in a task without action costs and
 metric, and its action cost otherwise. `costs="unit"` and `costs="real"` override this. Real costs are exact for zero

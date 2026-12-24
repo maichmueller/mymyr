@@ -1,7 +1,8 @@
 #pragma once
 // Offset-addressed numeric programs of a device task. State values are canonical IEEE-754 doubles, one per fluent
-// slot. Programs preserve the CPU's postfix evaluation order; function tables map lifted arguments to slots or
-// static values. All pointers address the same immutable task block.
+// slot, or the numeric words of a state row in the storage of its task (RowNumbers). Programs preserve the CPU's
+// postfix evaluation order; function tables map lifted arguments to slots or static values. All pointers address the
+// same immutable task block.
 
 #include "mymyr/core/types.hpp"
 
@@ -57,6 +58,19 @@ struct NumericView
 [[nodiscard]] MYMYR_HD f64 numeric_nan() { return numeric_double(0x7FF8000000000000ULL); }
 [[nodiscard]] MYMYR_HD f64 numeric_value(const u64* values, u32 slot) { return numeric_double(values[slot]); }
 
+/// The numeric words of a state row: doubles (storage 0), or int32 values, two per word, low half first (storage 1).
+struct RowNumbers
+{
+    const u64* words = nullptr;
+    u32 storage = 0;
+};
+[[nodiscard]] MYMYR_HD f64 numeric_value(RowNumbers values, u32 slot)
+{
+    if (values.storage == 0)
+        return numeric_double(values.words[slot]);
+    return static_cast<f64>(static_cast<i32>(static_cast<u32>(values.words[slot >> 1] >> ((slot & 1) * 32))));
+}
+
 [[nodiscard]] MYMYR_HD u64 numeric_key(const NumericView& n, u32 table, u32 off, u32 arity,
                                              u32 objects, const u32* bind)
 {
@@ -94,8 +108,10 @@ struct NumericView
     }
 }
 
-[[nodiscard]] MYMYR_HD f64 numeric_eval(const NumericView& n, u32 begin, u32 end, const u64* values,
-                                               const u32* bind, u32 objects)
+/// The value of a program in a state; `values`: anything that numeric_value() takes.
+template<class Values>
+[[nodiscard]] MYMYR_HD f64 numeric_eval(const NumericView& n, u32 begin, u32 end, Values values, const u32* bind,
+                                        u32 objects)
 {
     f64 stack[64];
     u32 sp = 0;
@@ -128,8 +144,8 @@ struct NumericView
     return stack[0];
 }
 
-[[nodiscard]] MYMYR_HD bool numeric_holds(const NumericView& n, u32 check, const u64* values,
-                                                 const u32* bind, u32 objects)
+template<class Values>
+[[nodiscard]] MYMYR_HD bool numeric_holds(const NumericView& n, u32 check, Values values, const u32* bind, u32 objects)
 {
     const u32* c = n.checks + u64{check} * 5;
     const f64 l = numeric_eval(n, c[1], c[2], values, bind, objects);

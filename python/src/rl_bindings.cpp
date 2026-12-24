@@ -4,7 +4,6 @@
 //                                             table (the suite of its domain)
 //   expand(table, states, task_ids)           flat CSR + optional padded view, canonical order, labels
 //   expand_into(table, states, task_ids, succ=..., ...)   destination-passing into caller arrays
-//   is_goal / goal_test / goal_count           bulk goal tests
 //   random_walks                              the native rollout reference loop
 //   successor_bounds                          per instance, a bound of every reachable state's successor count
 //   ThreadPool                               a user-held pool for splitting one batch over threads
@@ -22,6 +21,7 @@
 #include "py_expansion.hpp"
 #include "py_formula.hpp"
 #include "py_pool.hpp"
+#include "py_rows.hpp"
 #include "py_table.hpp"
 #include "translate_bindings.hpp"
 #include "py_task.hpp"
@@ -133,13 +133,18 @@ u32 packed_words(nb::handle states)
 }
 
 const i32* import_task_ids(nb::handle obj, u64 rows, u32 instances, std::vector<i32>& copy, std::shared_ptr<void>& keep,
-                           const char* name, const char* noun)
+                           const char* name, const char* noun, TaskIdRange range)
 {
     if (obj.is_none())
         return nullptr;
     const std::string q = std::string("mymyr: '") + name + "'";
     auto checked = [&](i64 v, u64 row) {
-        if (v < 0 || v >= static_cast<i64>(instances))
+        if (range == TaskIdRange::Any)  // an id past int32 stays one that names no instance
+        {
+            using Limits = std::numeric_limits<i32>;
+            return static_cast<i32>(std::clamp<i64>(v, Limits::min(), Limits::max()));
+        }
+        if (v < (range == TaskIdRange::Padded ? -1 : 0) || v >= static_cast<i64>(instances))
             throw nb::value_error(("mymyr: task id " + std::to_string(v) + " of row " + std::to_string(row) +
                                    " is outside the " + noun + "'s " + std::to_string(instances) + " instances")
                                       .c_str());
@@ -457,22 +462,6 @@ rl::ExpandOptions expand_options(bool canonical, bool witness, bool validate, bo
     return o;
 }
 
-/// Output framework and word encoding: the input's, unless a framework is named.
-std::pair<Framework, WordEncoding> output_kind(const StateBatch& in, nb::handle framework, bool from_array)
-{
-    if (!framework.is_none())
-    {
-        const Framework fw = parse_framework(framework, nb::none());
-        // another framework gets its own word encoding; "dlpack" is framework-neutral and keeps the input's
-        if (!from_array || (fw != in.fw && fw != Framework::DLPack))
-            return {fw, default_words(fw)};
-        return {fw, in.enc};
-    }
-    if (!from_array)
-        return {Framework::Numpy, default_words(Framework::Numpy)};
-    return {in.fw, in.enc};
-}
-
 template<class Table>
 void run_expand(const Table& table, const rl::StateBatchView& in, const i32* ids, rl::Expansion& x,
                 const rl::ExpandOptions& o, PyPool* pool, u32 threads)
@@ -543,48 +532,6 @@ struct ExpansionSource
         else
             run_expand(*ref.suite, in, ids, x, opt, pool, threads);
     }
-};
-
-/// The rows of a batch over a suite: [N, W + NN] (States packed at the widest of their tasks' words).
-template<class Table>
-StateBatch import_table_states(nb::handle states, const Table& t)
-{
-    return import_rows(states, packed_words(states), t.numeric_words());
-}
-
-/// The task ids of a batch (see import_task_ids) with what keeps them alive.
-struct TaskIds
-{
-    const i32* ptr = nullptr;
-    std::vector<i32> copy;
-    std::shared_ptr<void> keep;
-    template<class Table>
-    TaskIds(nb::handle obj, u64 rows, const Table& t)
-    {
-        ptr = import_task_ids(obj, rows, t.size(), copy, keep, "task_ids", t.noun());
-    }
-    /// The ids of `batch` (read in place or converted), checked against the suite, and its States against the
-    /// instance of their row: ValueError for a State of another task.
-    template<class Table>
-    TaskIds(nb::handle obj, const StateBatch& batch, const Table& t) : TaskIds(obj, batch.view.rows, t)
-    {
-        if (batch.owners.empty() || (!ptr && t.size() > 1))
-            return;  // arrays: the caller's encoding; no ids for a suite of several: the expansion reports it
-        t.check_task_ids(ptr, batch.view.rows);
-        for (u64 i = 0; i < batch.owners.size(); ++i)
-        {
-            const u32 g = ptr ? static_cast<u32>(ptr[i]) : 0;
-            if (batch.owners[i] == t.task(g)->uid())
-                continue;
-            const std::string which = batch.single ? std::string("the state") : "state " + std::to_string(i);
-            throw nb::value_error((t.size() == 1 ? "mymyr: " + which + " belongs to another task"
-                                                 : "mymyr: " + which + " is not a state of instance " + std::to_string(g) +
-                                                       " of the " + t.noun() + " (its task id)")
-                                      .c_str());
-        }
-    }
-    TaskIds(const TaskIds&) = delete;
-    TaskIds& operator=(const TaskIds&) = delete;
 };
 
 // ------------------------------------------------------------------------------------------------ argument types
@@ -836,16 +783,6 @@ ResultDict expand_into(SuiteArg table, StatesLike states, TaskIdsArg task_ids, A
     return r;
 }
 
-nb::object bool_array(std::shared_ptr<Block> block, u64 n, Framework fw)
-{
-    ArraySpec s;
-    s.owner = block;
-    s.data = block->data();
-    s.dtype = rl::DType::Bool;
-    s.shape = {static_cast<i64>(n)};
-    return export_array(std::move(s), fw, default_words(fw));
-}
-
 /// Whether an action-mask call runs on the device: some of its arrays are CUDA arrays (ValueError in a CPU build).
 bool device_masks(std::initializer_list<nb::handle> arrays)
 {
@@ -876,13 +813,6 @@ struct MaskSchema
             throw nb::type_error("mymyr: schema must be an int or an int32 array [N]");
     }
 };
-
-ArrayOut mask_output(std::shared_ptr<Block> block, std::vector<i64> shape, const StateBatch& in)
-{
-    const Framework fw = in.packed ? Framework::Numpy : in.fw;
-    ArraySpec s{block, block->data(), rl::DType::Bool, std::move(shape), {}, false, false};
-    return ArrayOut(export_array(std::move(s), fw, default_words(fw)));
-}
 
 std::string words_repr(const PyExpansion& e)
 {
@@ -932,11 +862,7 @@ std::shared_ptr<const rl::ArrayBundle> suite_metadata(PySuite& t)
 /// An [I, W] u64 word array of the instances' goal masks (a fresh block; `pos`: the positive literals).
 nb::object goal_rows(const rl::TaskSuite& s, bool pos, Framework fw)
 {
-    for (u32 g = 0; g < s.size(); ++g)
-        if (s.instance(g).goal_derived)
-            throw nb::value_error(("mymyr: the goal of instance " + std::to_string(g) +
-                                   " mentions derived predicates; a mask test cannot decide it (use rl.is_goal)")
-                                      .c_str());
+    check_goal_masks(s);
     const u64 I = s.size(), W = s.words();
     auto block = Block::make(std::max<u64>(I * W, 1) * sizeof(u64));
     auto* w = reinterpret_cast<u64*>(block->data());
@@ -950,33 +876,15 @@ nb::object goal_rows(const rl::TaskSuite& s, bool pos, Framework fw)
     return export_array(std::move(a), fw, default_words(fw));
 }
 
-/// The initial states of instances `task_ids` (None: every instance, in order) as rows [n, W + NN], W their widest
-/// instance's words (a fresh block; TaskSuite::initial_row).
-nb::object initial_rows(const rl::TaskSuite& s, nb::handle task_ids, Framework fw)
+/// The initial states of the instances as rows [I, W + NN] (a fresh block; TaskSuite::initial_row).
+nb::object initial_rows(const rl::TaskSuite& s, Framework fw)
 {
-    std::vector<i32> all, copy;
-    std::shared_ptr<void> keep;
-    const i32* ids = nullptr;
-    u64 n = s.size();
-    if (task_ids.is_none())
-    {
-        all.resize(n);
-        for (u64 g = 0; g < n; ++g)
-            all[g] = static_cast<i32>(g);
-        ids = all.data();
-    }
-    else
-    {
-        n = nb::len(task_ids);
-        ids = import_task_ids(task_ids, n, s.size(), copy, keep, "task_ids", s.noun());
-        s.check_task_ids(ids, n);
-    }
-    const u32 W = s.batch_words(ids, n), RW = W + s.numeric_words();
-    auto block = Block::make(std::max<u64>(n * RW, 1) * sizeof(u64));
+    const u32 I = s.size(), W = s.words(), RW = W + s.numeric_words();
+    auto block = Block::make(std::max<u64>(u64{I} * RW, 1) * sizeof(u64));
     auto* w = reinterpret_cast<u64*>(block->data());
-    for (u64 i = 0; i < n; ++i)
-        s.initial_row(static_cast<u32>(ids[i]), w + i * RW, W, s.numeric_words());
-    ArraySpec a{block, w, rl::DType::U64, {static_cast<i64>(n), static_cast<i64>(RW)}, {}, true, true};
+    for (u32 g = 0; g < I; ++g)
+        s.initial_row(g, w + u64{g} * RW, W, s.numeric_words());
+    ArraySpec a{block, w, rl::DType::U64, {static_cast<i64>(I), static_cast<i64>(RW)}, {}, true, true};
     return export_array(std::move(a), fw, default_words(fw));
 }
 
@@ -2025,16 +1933,17 @@ void bind_rl(nb::module_& parent)
         .def(
             "goal_masks", [](const PyTable& t, FrameworkArg framework) { return goal_masks_of(*t.suite, framework); },
             "framework"_a = nb::none(),
-            "(gpos, gneg) [I, words]: each instance's positive and negative fluent goal literals as state words "
-            "(read-only). rl.goal_masks(table, task_ids) gathers per-env copies.")
+            "(gpos, gneg) [I, words]: each instance's goal as masks over the state words, its positive and its "
+            "negative fluent atoms (read-only); rl.goal_masks(table, task_ids) gathers per-env copies. Raises "
+            "ValueError when an instance has a goal that the masks do not decide (Task.goal_masks).")
         .def(
             "initial_states",
-            [](const PyTable& t, TaskIdsArg task_ids, FrameworkArg framework) {
-                return ArrayOut(initial_rows(*t.suite, task_ids, parse_framework(framework, nb::none())));
+            [](const PyTable& t, FrameworkArg framework) {
+                return ArrayOut(initial_rows(*t.suite, parse_framework(framework, nb::none())));
             },
-            "task_ids"_a = nb::none(), "framework"_a = nb::none(),
-            "The initial states of instances task_ids [n] (None: every instance, in order) as rows [n, W + numeric_words] "
-            "(read-only), W the widest of these instances' words (words with task_ids=None).")
+            "framework"_a = nb::none(),
+            "The instances' initial states as rows [I, words + numeric_words] (read-only); rl.initial_states(table, "
+            "task_ids) gathers rows of them.")
         .def("__reduce__", &table_reduce)
         .def("__repr__", [](const PyTable& t) {
             const auto& I = t.table->instances();
@@ -2179,15 +2088,17 @@ void bind_rl(nb::module_& parent)
         .def(
             "goal_masks", [](const PySuite& t, FrameworkArg framework) { return goal_masks_of(*t.suite, framework); },
             "framework"_a = nb::none(),
-            "(gpos, gneg) [I, words]: each instance's fluent goal literals as state words (read-only).")
+            "(gpos, gneg) [I, words]: each instance's goal as masks over the state words, its positive and its "
+            "negative fluent atoms (read-only); rl.goal_masks(table, task_ids) gathers per-env copies. Raises "
+            "ValueError when an instance has a goal that the masks do not decide (Task.goal_masks).")
         .def(
             "initial_states",
-            [](const PySuite& t, TaskIdsArg task_ids, FrameworkArg framework) {
-                return ArrayOut(initial_rows(*t.suite, task_ids, parse_framework(framework, nb::none())));
+            [](const PySuite& t, FrameworkArg framework) {
+                return ArrayOut(initial_rows(*t.suite, parse_framework(framework, nb::none())));
             },
-            "task_ids"_a = nb::none(), "framework"_a = nb::none(),
-            "The initial states of instances task_ids [n] (None: every instance, in order) as rows [n, W + numeric_words] "
-            "(read-only), W the widest of these instances' words (words with task_ids=None).")
+            "framework"_a = nb::none(),
+            "The instances' initial states as rows [I, words + numeric_words] (read-only); rl.initial_states(table, "
+            "task_ids) gathers rows of them.")
         .def("__getstate__",
              [](nb::handle self) {
                  const SuiteRef r = suite_of(self);
@@ -2424,7 +2335,7 @@ void bind_rl(nb::module_& parent)
                 nb::gil_scoped_release release;
                 rl::schema_masks(*ref.suite, in.view, ids.ptr, reinterpret_cast<u8*>(block->data()), p ? p->pool.get() : nullptr);
             }
-            return mask_output(block, {static_cast<i64>(in.view.rows), S}, in);
+            return row_array(block, rl::DType::Bool, {static_cast<i64>(in.view.rows), S}, in);
         },
         "table"_a, "states"_a, "task_ids"_a = nb::none(), nb::kw_only(), "pool"_a = nb::none(),
         "Applicable schemas [N, S] bool without an expansion. A schema is true iff an applicable full binding exists; "
@@ -2462,7 +2373,7 @@ void bind_rl(nb::module_& parent)
                 rl::parameter_masks(*ref.suite, in.view, ids.ptr, sch.data, pre, stride, depth,
                                     reinterpret_cast<u8*>(block->data()), O, p ? p->pool.get() : nullptr);
             }
-            return mask_output(block, {static_cast<i64>(in.view.rows), O}, in);
+            return row_array(block, rl::DType::Bool, {static_cast<i64>(in.view.rows), O}, in);
         },
         "table"_a, "states"_a, "schema"_a, "prefix"_a.none(), "depth"_a, "task_ids"_a = nb::none(), nb::kw_only(),
         "num_objects"_a = nb::none(), "pool"_a = nb::none(),
@@ -2494,78 +2405,13 @@ void bind_rl(nb::module_& parent)
                 rl::is_applicable(*ref.suite, in.view, ids.ptr, sch.data, bind, static_cast<u32>(shape[1]),
                                   reinterpret_cast<u8*>(block->data()), p ? p->pool.get() : nullptr);
             }
-            return mask_output(block, {static_cast<i64>(in.view.rows)}, in);
+            return row_array(block, rl::DType::Bool, {static_cast<i64>(in.view.rows)}, in);
         },
         "table"_a, "states"_a, "schema"_a, "binding"_a, "task_ids"_a = nb::none(), nb::kw_only(), "pool"_a = nb::none(),
         "Full-label applicability [N] bool without an expansion, including numeric effect applicability. "
         "schema is an int or int32 [N]; binding is int32 [N, L], with instance-local objects and ignored padding "
         "past the schema's arity. L below a valid selected schema's arity raises ValueError. "
         "Invalid labels are false. On CUDA arrays it runs on their device.");
-    m.def(
-        "is_goal",
-        [](SuiteArg table, StatesLike states, TaskIdsArg task_ids, FrameworkArg framework) {
-            const SuiteRef ref = suite_of(table);
-            StateBatch in = import_table_states(states, *ref.suite);
-            const TaskIds ids(task_ids, in, *ref.suite);
-            const auto [fw, enc] = output_kind(in, framework, !in.packed);
-            auto block = Block::make(std::max<u64>(in.view.rows, 1));
-            {
-                nb::gil_scoped_release release;
-                rl::is_goal(*ref.suite, in.view, ids.ptr, reinterpret_cast<u8*>(block->data()));
-            }
-            return ArrayOut(bool_array(block, in.view.rows, fw));
-        },
-        "table"_a, "states"_a, "task_ids"_a = nb::none(), "framework"_a = nb::none(),
-        "Goal flags [N]: row i under the goal test of instance task_ids[i] (axioms evaluated where the goal needs them).");
-    m.def(
-        "numeric_values",
-        [](SuiteArg table, StatesLike states, TaskIdsArg task_ids, FrameworkArg framework) {
-            const SuiteRef ref = suite_of(table);
-            StateBatch in = import_table_states(states, *ref.suite);
-            const TaskIds ids(task_ids, in, *ref.suite);
-            const auto [fw, enc] = output_kind(in, framework, !in.packed);
-            const u32 S = rl::max_numeric_slots(*ref.suite);
-            const u64 N = in.view.rows;
-            auto block = Block::make(std::max<u64>(N * S, 1) * sizeof(f64));
-            auto* out = reinterpret_cast<f64*>(block->data());
-            {
-                nb::gil_scoped_release release;
-                rl::numeric_values(*ref.suite, in.view, ids.ptr, out, S);
-            }
-            ArraySpec a{block, out, rl::DType::F64, {static_cast<i64>(N), static_cast<i64>(S)}, {}, false, false};
-            return ArrayOut(export_array(std::move(a), fw, default_words(fw)));
-        },
-        "table"_a, "states"_a, "task_ids"_a = nb::none(), "framework"_a = nb::none(),
-        "The numeric values of rows [N, S] (S the most numeric slots of any instance): row i holds instance "
-        "task_ids[i]'s values in its numeric_names order, decoded from the table's numeric storage, then NaN. float64 "
-        "in NumPy and torch; a JAX array is float32 unless jax_enable_x64 is on, as JAX has no float64 without it "
-        "(each value rounded to the nearest float32).");
-    auto goal_fn = [](bool count) {
-        return [count](StatesLike states, ArrayArg gpos, ArrayArg gneg, FrameworkArg framework) -> ArrayOut {
-            StateBatch in = import_states(states, 0);
-            StateBatch p = import_states(gpos, 0);
-            StateBatch n = import_states(gneg, 0);
-            const auto [fw, enc] = output_kind(in, framework, !in.packed);
-            auto block = Block::make(std::max<u64>(in.view.rows, 1) * sizeof(i32));
-            {
-                nb::gil_scoped_release release;
-                if (count)
-                    rl::goal_count(in.view, p.view, n.view, reinterpret_cast<i32*>(block->data()));
-                else
-                    rl::goal_test(in.view, p.view, n.view, reinterpret_cast<u8*>(block->data()));
-            }
-            if (!count)
-                return bool_array(block, in.view.rows, fw);
-            ArraySpec s{block, block->data(), rl::DType::I32, {static_cast<i64>(in.view.rows)}, {}, false, false};
-            return export_array(std::move(s), fw, enc);
-        };
-    };
-    m.def("goal_test", goal_fn(false), "states"_a, "gpos"_a, "gneg"_a, "framework"_a = nb::none(),
-          "Mask goal test [N] bool: (s & gpos) == gpos and (s & gneg) == 0; masks are one row or one row per state.");
-    m.def("goal_count", goal_fn(true), "states"_a, "gpos"_a, "gneg"_a, "framework"_a = nb::none(),
-          "The goal literals that do not hold, per state [N] int32 (0: the goal holds): popcount(gpos & ~s) + "
-          "popcount(gneg & s); masks as for goal_test. A distance to the goal, as Heuristic(task, 'goal_count') is; "
-          "layer_order='goal_count' of the searches ranks by the literals that do hold.");
     m.def(
         "random_walks",
         [](TaskArg task, IntArg steps_in, IntArg episode_in, IntArg seed_in, bool canonical, bool witness) {

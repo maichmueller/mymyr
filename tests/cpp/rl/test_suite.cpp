@@ -14,6 +14,7 @@
 #include "mymyr/rl/env.hpp"
 #include "mymyr/rl/expand.hpp"
 #include "mymyr/rl/pool.hpp"
+#include "mymyr/rl/row_goals.hpp"
 #include "mymyr/rl/task_arrays.hpp"
 #include "mymyr/rl/task_suite.hpp"
 #include "mymyr/rl/task_table.hpp"
@@ -514,14 +515,16 @@ TEST(TaskSuiteExpand, SuiteEqualsTheDomainsApart)
                 ASSERT_GT(apart.total, 0u);
                 expect_flat_equal(expand_flat(*S, b.rows.data(), b.ids.size(), W, b.ids.data(), L), apart);
                 expect_flat_equal(expand_flat(*S, b.rows.data(), b.ids.size(), W, b.ids.data(), L, &pool), apart);
-                // goal flags of the rows (is_goal) are the domains'
+                // goal flags of the rows (row_goals) are the domains'
                 std::vector<u8> g(b.ids.size()), h(b.ids.size());
-                rl::is_goal(*S, rl::StateBatchView{b.rows.data(), b.ids.size(), W, 0}, b.ids.data(), g.data());
+                rl::row_goals(*S, rl::StateBatchView{b.rows.data(), b.ids.size(), W, 0}, b.ids.data(), nullptr,
+                              {.holds = g.data()});
                 for (u64 r = 0; r < b.ids.size(); ++r)
                 {
                     const rl::TaskSuite::Ref ref = S->ref(static_cast<u32>(b.ids[r]));
                     const i32 lid = static_cast<i32>(ref.local);
-                    rl::is_goal(*S->table(ref.domain), rl::StateBatchView{b.rows.data() + r * W, 1, W, 0}, &lid, &h[r]);
+                    rl::row_goals(*S->table(ref.domain), rl::StateBatchView{b.rows.data() + r * W, 1, W, 0}, &lid,
+                                  nullptr, {.holds = &h[r]});
                 }
                 EXPECT_EQ(g, h);
                 if (::testing::Test::HasFatalFailure())
@@ -682,7 +685,7 @@ TEST(TaskSuiteEnv, NextTaskIdsAcrossDomainsAndPerEnvGoals)
         // per-env goals: equal to the instances' goals they give the same episodes (suites without derived goals)
         bool derived = false;
         for (u32 g = 0; g < I; ++g)
-            derived = derived || S->instance(g).goal_derived || S->instance(g).goal_unsatisfiable;
+            derived = derived || !S->instance(g).goal_undecided.empty();
         if (derived)
         {
             Envs g(W, L, ids, true);

@@ -117,8 +117,9 @@ endif()
 # ------------------------------------------------------------------------------------------------ task tables
 if(TARGET mymyr_frontend)
     # Task tables on the host: mixed-instance expand, environments and the CPU pool on the instance sets of
-    # tests/cpp/rl/table_instance_sets.hpp; task suites (instances of several domains, rl/test_suite.cpp)
-    add_executable(mymyr_table_tests rl/test_table.cpp rl/test_suite.cpp)
+    # tests/cpp/rl/table_instance_sets.hpp; task suites (instances of several domains, rl/test_suite.cpp); goals of
+    # states (rl/test_row_goals.cpp)
+    add_executable(mymyr_table_tests rl/test_table.cpp rl/test_suite.cpp rl/test_row_goals.cpp)
     target_link_libraries(mymyr_table_tests PRIVATE mymyr::frontend mymyr_warnings GTest::gtest_main)
     target_compile_definitions(mymyr_table_tests PRIVATE
         MYMYR_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
@@ -213,6 +214,12 @@ if(TARGET mymyr_cuda)
         target_link_libraries(mymyr_device_masks_tests PRIVATE mymyr::cuda mymyr::frontend mymyr_warnings GTest::gtest_main)
         target_compile_definitions(mymyr_device_masks_tests PRIVATE MYMYR_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
         gtest_discover_tests(mymyr_device_masks_tests DISCOVERY_TIMEOUT 60
+            PROPERTIES TIMEOUT 1800 LABELS cuda ENVIRONMENT "CUDA_VISIBLE_DEVICES=0")
+        # the goals of state rows on the device against rl::row_goals
+        add_executable(mymyr_device_row_goals_tests ${PROJECT_SOURCE_DIR}/tests/cuda/test_device_row_goals.cpp)
+        target_link_libraries(mymyr_device_row_goals_tests PRIVATE mymyr::cuda mymyr::frontend mymyr_warnings GTest::gtest_main)
+        target_compile_definitions(mymyr_device_row_goals_tests PRIVATE MYMYR_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+        gtest_discover_tests(mymyr_device_row_goals_tests DISCOVERY_TIMEOUT 60
             PROPERTIES TIMEOUT 1800 LABELS cuda ENVIRONMENT "CUDA_VISIBLE_DEVICES=0")
         # the derived words of the device expand against rl::expand
         add_executable(mymyr_device_derived_tests ${PROJECT_SOURCE_DIR}/tests/cuda/test_device_derived.cpp)

@@ -442,6 +442,8 @@ mymyr's worker that frees the memory of captured graphs waits on its own thread,
   `encoding.action_entities`, `rl.decode` of device rows, `rl.jax.as_words`, a JAX array on a GPU given to a host
   operation or to a JAX call that runs in host memory (another of its arrays is committed there, or no array is
   committed and JAX's default device is the CPU), arrays on a GPU given to an environment on the CPU;
+- `rl.is_goal` and `rl.num_unsatisfied_goals` of rows on a device under the goals of a table with a goal over axioms
+  that the device cannot evaluate (the [RL guide](rl.md) says which);
 - `encoding.wl.hierarchy` and `encoding.wl.conflicts` of what is on a device, and `encoding.wl.refine` and
   `encoding.wl.stable` at the levels 2 and 3 of an exact batch that may have a graph above `max_entities`;
 - host values given to a call on a torch device: `task_ids`, masks, actions, goals, instance weights and the `index` of
@@ -457,10 +459,11 @@ A few cases are counted without being warned of or refused:
   first use of a table or an encoder on a device or a stream, which uploads what it needs: the first `encode` of an
   encoder, the first runs of a jitted function that uses it (the first, and the one in which XLA records its command
   buffers, usually the second or the third; an eager JAX call is such a function for its shapes and options), the first
-  `rl.object_offsets`, `rl.task_domains`, `rl.goal_masks(table, task_ids)`, `encoding.goal_masks_of(source, keys,
-  task_ids)` or weighted `InstanceSampler.sample` with CUDA ids, and the first `encoding.wl.refine` or
-  `encoding.wl.stable` of a schema with an `ignore` and a `neighbors`. The later ones do not wait. Make the first one
-  before a CUDA graph capture, which it cannot be part of;
+  `rl.initial_states`, `rl.goal_masks(table, task_ids)`, `rl.object_offsets`, `rl.task_domains`,
+  `encoding.goal_masks_of(source, keys, task_ids)` or weighted `InstanceSampler.sample` with CUDA ids, the first
+  `rl.numeric_values`, `rl.is_goal`, `rl.num_unsatisfied_goals` or `rl.row_status` of CUDA rows (one upload for the last
+  three), and the first `encoding.wl.refine` or `encoding.wl.stable` of a schema with an `ignore` and a `neighbors`. The
+  later ones do not wait. Make the first one before a CUDA graph capture, which it cannot be part of;
 - destruction, and the release of page-locked and managed host memory, which CUDA does not free while the device works;
 - the cleanup of a call that failed.
 
@@ -476,7 +479,7 @@ What is built from arrays that are already on a device reads them, and is report
   mymyr's alone). torch's mode refuses the uploads of a first use, too: make the first calls before such a block. It
   does not see `torch.cuda.synchronize()`, nor the one with which `with torch.cuda.graph(...)` begins.
 - The constants of a function compiled with `torch.compile`: host arrays that become part of the trace (host `task_ids`,
-  the tables of `rl.object_offsets`) are copied to the device by the compiled code. Pass device tensors.
+  the table of a weighted `InstanceSampler`) are copied to the device by the compiled code. Pass device tensors.
 - JAX's own waits, such as `block_until_ready` and `np.asarray(array)`. JAX refuses the reads of its device arrays in a
   block `with jax.transfer_guard_device_to_host("disallow"):`. In a jitted call mymyr's handlers run with the
   mode of the thread that XLA runs them on. With one GPU that is the thread that makes the call; in other setups XLA may

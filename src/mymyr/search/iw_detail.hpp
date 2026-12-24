@@ -29,11 +29,11 @@ public:
         Task,
         AnyOf,
         Custom,
-        Counter,  // fewer unsatisfied task goal literals than `threshold`
+        Counter,  // a goal count (Successors::unsatisfied_goals) below `threshold`
     };
 
     static GoalTest from_spec(const Task& task, const GoalSpec& spec);
-    /// The SIW subproblem goal: count(state) < threshold, over the task's goal literals (each once).
+    /// The SIW subproblem goal: the task's goal count of the state is below `threshold`.
     static GoalTest counter(const Task& task, u32 threshold);
 
     [[nodiscard]] bool task_goal() const noexcept { return m_kind == Kind::Task; }
@@ -43,21 +43,17 @@ public:
     /// Whether test() may run on several threads at once (each with its own Successors): every kind but Custom,
     /// whose user function runs on the calling thread.
     [[nodiscard]] bool concurrent() const noexcept { return m_kind != Kind::Custom; }
-    /// The task's goal contains a false static literal. Custom and AnyOf
-    /// goals are never statically false.
+    /// No state is a goal of the task (plan::Goal::unsatisfiable). Custom and AnyOf goals are never statically false.
     [[nodiscard]] bool statically_false() const noexcept { return m_static_false; }
 
     /// Goal test of state s. `prepared`: succ.prepare() already ran on it.
     [[nodiscard]] bool test(Successors& succ, StateView s, bool prepared) const;
-    /// Unsatisfied task goal literals (each distinct literal once; numeric goal constraints are not counted, ).
+    /// The task's goal count of s: how many parts of its goal do not hold (Successors::unsatisfied_goals).
     [[nodiscard]] u32 unsatisfied(Successors& succ, StateView s, bool prepared) const;
 
 private:
-    void point(Successors& succ, StateView s, bool prepared) const;
-
     Kind m_kind = Kind::Task;
     const GoalSpec* m_spec = nullptr;
-    std::vector<plan::Check> m_lits;  // Task and Counter: the task's goal literals, deduplicated
     u32 m_threshold = 0;
     bool m_view = false;
     bool m_static_false = false;

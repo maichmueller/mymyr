@@ -15,6 +15,7 @@
 #include "mymyr/cuda/suite_expand.hpp"
 #include "mymyr/cuda/suite_kernels.hpp"
 #include "mymyr/cuda/waits.hpp"
+#include "mymyr/rl/row_goals.hpp"
 #include "mymyr/rl/step_costs.hpp"
 #include "table_launch.hpp"
 
@@ -928,8 +929,9 @@ struct DeviceEnv::Impl
             if (batch.task_ids)
                 rows.copy(goal_ids.data(), batch.task_ids, goal_ids.size() * sizeof(i32), cudaMemcpyDeviceToHost, s);
             rows.stream(s);
-            rl::is_goal(*suite, rl::StateBatchView{goal_rows.data(), batch.rows, W, W + NN, NN},
-                        batch.task_ids ? goal_ids.data() : nullptr, goal_host.data());
+            rl::row_goals(*suite, rl::StateBatchView{goal_rows.data(), batch.rows, W, W + NN, NN},
+                          batch.task_ids ? goal_ids.data() : nullptr, nullptr, {.holds = goal_host.data()},
+                          rl::Invalid::Throw, nullptr, "DeviceEnv::goal");
             const HostWait flags("the goal flags' upload");
             flags.copy(goal, goal_host.data(), batch.rows, cudaMemcpyHostToDevice, s);
             flags.stream(s);

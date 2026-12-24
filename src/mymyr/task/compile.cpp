@@ -1508,6 +1508,7 @@ private:
 
     void compile_goal()
     {
+        std::set<std::vector<u32>> seen[2];  // by polarity: a repeated literal is one part of the goal
         for (const Literal& l : T.literals_of(T.goal))
         {
             if (C.kinds[l.pred.v] == PredKind::Static)
@@ -1516,11 +1517,19 @@ private:
                     C.goal.unsatisfiable = true;
                 continue;
             }
+            if (!seen[l.positive].insert(literal_key(l)).second)
+                continue;
             C.goal.lits.push_back(check(l));
             C.goal.uses_derived |= C.kinds[l.pred.v] == PredKind::Derived;
         }
         for (const NumericConstraint& c : T.constraints_of(T.goal))
-            N.goal.push_back(compile_check(c));
+        {
+            const plan::NumCheck nc = compile_check(c);
+            if (!constant(nc.lhs) || !constant(nc.rhs))
+                N.goal.push_back(nc);
+            else if (!plan::holds(N, nc, nullptr, nullptr))
+                C.goal.unsatisfiable = true;  // no state changes it: decided here, as a static literal is
+        }
         // The goal as written, expanded into ground literals the goal implies (TaskData::encoding_goal), decides what
         // goal normalization hides in axioms: a statically false literal there (a disjunction whose disjuncts are all
         // statically false, a quantified equality that fails), or an atom it wants both true and false.
@@ -1529,21 +1538,30 @@ private:
             C.goal.unsatisfiable = true;
     }
 
+    /// Whether a ground program is a constant: folding leaves one for every expression over static functions.
+    [[nodiscard]] bool constant(plan::NumProg p) const
+    {
+        return p.end == p.begin + 1 && N.code[p.begin].op == plan::NumOp::Const;
+    }
+
+    /// The predicate and terms of a literal.
+    [[nodiscard]] std::vector<u32> literal_key(const Literal& l) const
+    {
+        std::vector<u32> k{l.pred.v};
+        for (Term x : T.terms_of(l))
+            k.push_back(static_cast<u32>(x));
+        return k;
+    }
+
     /// Whether a conjunction of ground literals wants one atom both true and false.
     [[nodiscard]] bool contradictory(std::span<const Literal> lits) const
     {
         std::set<std::vector<u32>> positive;
-        auto key = [&](const Literal& l)
-        {
-            std::vector<u32> k{l.pred.v};
-            for (Term x : T.terms_of(l))
-                k.push_back(static_cast<u32>(x));
-            return k;
-        };
         for (const Literal& l : lits)
             if (l.positive)
-                positive.insert(key(l));
-        return std::ranges::any_of(lits, [&](const Literal& l) { return !l.positive && positive.contains(key(l)); });
+                positive.insert(literal_key(l));
+        return std::ranges::any_of(lits,
+                                   [&](const Literal& l) { return !l.positive && positive.contains(literal_key(l)); });
     }
 
     // ------------------------------------------------------------------------------------------------ layout

@@ -11,6 +11,7 @@ from mymyr import search
 from mymyr.search import Status
 
 from conftest import text_task
+from row_tasks import parts_task
 
 
 def pddl(domain, problem):
@@ -367,6 +368,15 @@ def test_statically_false_goals_are_unsolvable_at_once(problem):
         assert r.status == Status.UNSOLVABLE, (name, r.status)
         assert r.stats.expanded == 0, name
     assert not any(task.is_goal(s) for s in [task.initial_state, *task.successor_states(task.initial_state)])
+
+
+@pytest.mark.parametrize("name", ["false", "false function"])
+def test_a_statically_false_goal_ends_every_best_first_search_at_once(name):
+    task = parts_task(name)
+    for heuristic in ("blind", "goal_count", "max", "add", "ff", "h2", "set_additive", "lmcut", "lmcount", "perfect"):
+        for run in (search.astar, search.gbfs):
+            r = run(task, heuristic=heuristic)
+            assert (r.status, r.stats.expanded) == (Status.UNSOLVABLE, 0), (run, heuristic)
 
 
 def test_brfs_without_stop_at_goal_expands_the_space_of_a_statically_false_goal():

@@ -92,10 +92,10 @@ NO_WAITS = {
     "encoding/_suite.py:_states_of",
     "encoding/jax.py:_packed_words",
     "encoding/jax.py:_target_call.call",
-    "rl/__init__.py:object_offsets",
-    "rl/__init__.py:task_domains.domains",
+    "rl/_rows.py:object_offsets",
     "rl/jax/_env.py:Env.__init__",
     "rl/jax/_inputs.py:JaxInputs.__init__",
+    "rl/jax/_rows.py:_instances.upload",
     "rl/_match.py:DeviceGoalTemplates.to",
     "rl/gym/_env.py:Env._index",
     "rl/gym/_vector.py:VectorEnv._capture",
@@ -530,7 +530,8 @@ WAITING = {
     "DeviceStateSpace.state": (lambda c: with_cuda("state_space")(c, c.task, ctx=c.ctx), lambda c, s: s.state(1)),
     "a host operation": (lambda c: with_cuda("to_memory")(c, c.host, "pinned", ctx=c.ctx),
                          lambda c, pinned: rl.is_goal(c.table, pinned)),
-    "a host operation / JAX ids": (lambda c: c.jax(c.ids), lambda c, ids: rl.goal_masks(c.table, ids, "torch")),
+    "rl.goal_masks / JAX ids for tensors": (
+        lambda c: c.jax(c.ids), lambda c, ids: rl.goal_masks(c.table, ids, "torch")),
     "a host operation / JAX ids for a host batch": (
         host_jax_batch, lambda c, b: encoding.action_of_target(b[0], default_jax(c.ids))),
     "a host operation / JAX ids for an encoding in host memory": (
@@ -819,6 +820,9 @@ def test_a_call_that_reads_device_arrays_is_reported_once(case):
                              lambda: rj.expand(case.table, rows, 8, ids, capacity=99),
                              lambda: jax_encode(e, rows, ids, actions=True, capacities=BATCH_CAPS),
                              lambda: jax_encode(e, rows, ids, actions=True),
+                             lambda: rl.is_goal(case.table, rows, ids),
+                             lambda: rl.numeric_values(case.table, rows, ids),
+                             lambda: on_a_cpu_default(lambda: rl.goal_masks(case.table, ids)),
                              lambda: rj.EpisodeStats(1).update(env.step(0, state)[-1])),
         "Env.expand": (lambda: env.expand(state.states, 8, ids), lambda: env.expand(state.states, 8, ids, capacity=99)),
         "Env.expand_flat": (lambda: env.expand_flat(state.states, 99, ids),),
@@ -1108,10 +1112,12 @@ def table_reads(table, ids):
     counters = torch.zeros_like(ids)
     sampler = rl.InstanceSampler(3, weights=[1.0, 2.0, 5.0])
     return {
+        "rl.initial_states": lambda: rl.initial_states(table, ids),
         "rl.object_offsets": lambda: rl.object_offsets(table, ids),
         "rl.goal_masks": lambda: torch.cat(rl.goal_masks(table, ids), 1),
         "rl.task_domains": lambda: rl.task_domains(table, ids),
         "goal_masks_of": lambda: encoding.goal_masks_of(table, 16 + torch.zeros_like(ids), ids).pos,
+        "rl.is_goal": lambda: rl.is_goal(table, rl.initial_states(table, ids), ids),
         "InstanceSampler.sample": lambda: sampler.sample(7, ids, counters),
     }
 

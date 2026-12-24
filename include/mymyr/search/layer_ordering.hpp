@@ -69,7 +69,7 @@ struct LayerOrdering
         InOrder,     // layer by layer in generation order
         Reverse,     // every next layer reversed
         Randomized,  // every next layer shuffled
-        GoalCount,   // every next layer stably sorted by satisfied goal literals
+        GoalCount,   // every next layer stably sorted by the goal count (fewest unsatisfied parts of the goal first)
         Scored,      // every next layer sorted by the scores of `scorer` (lower first)
     };
     /// Which successors of a beam search mark the novelty table (see above).
@@ -85,9 +85,9 @@ struct LayerOrdering
     /// Every ordered kind: once the next layer holds this many entries, the current expansion and the rest of the
     /// current layer are dropped. Exclusive with beam_width.
     u32 max_next_layer_states = ~u32{0};
-    /// GoalCount: states that satisfy more of the task's goal literals first (false: fewer first). The score counts
-    /// the distinct fluent and derived goal literals that hold (positive ones true, negative ones false); numeric
-    /// goal constraints are not counted. It is the task's goal even when the search has another goal.
+    /// GoalCount: states with a smaller goal count first (false: a larger one first). The goal count is that of the
+    /// heuristic Kind::GoalCount (Successors::unsatisfied_goals): how many distinct fluent and derived literals and
+    /// numeric constraints of the task's goal do not hold. It is the task's goal even when the search has another goal.
     bool prefer_more_satisfied_goals = true;
     /// Every ordered kind: keep only the first beam_width entries of each ordered next layer (~0: no beam).
     u32 beam_width = ~u32{0};
