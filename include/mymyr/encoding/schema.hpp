@@ -327,6 +327,19 @@ struct CustomCollection
     u8 slot_role = 0;    // the role of a slot that refers to one of them (EncodingSchema::slot_role_names)
 };
 
+/// What the expansion rows of a call take of the capacities of a batch: a row is a node (some are: `entities`), a tuple
+/// of at least `args` arguments (0: no row is only a tuple) or one of the `graph_rows` actions without parameters of
+/// its graph. One node or tuple stands for at most `rows` expansion rows, since the schemas of one action family merge
+/// equal actions. The rows of a schema that no node set and no relation reads take nothing: they count as nodes and as
+/// tuples of one argument, so that a call's capacities still bound its expansion.
+struct ActionCosts
+{
+    bool entities = false;
+    u32 args = 0;
+    u32 graph_rows = 0;
+    u32 rows = 1;
+};
+
 /// The name of the relation of the positive or negative goal literals of a predicate at a goal level (0: the goal),
 /// `[+]at[g]`: the goal and subgoal nodes of a graph are in the order of these names, whichever goal relations a schema
 /// has.
@@ -550,6 +563,9 @@ public:
     {
         return m_options.include_actions || (m_spec && m_spec->reads_actions());
     }
+    /// What the expansion rows of a call take of a batch's capacities, for a schema that reads_actions(). `arities`:
+    /// the parameters of the domain's action schemas (rl::TaskTable::schema_arities).
+    [[nodiscard]] ActionCosts action_costs(std::span<const u32> arities) const;
     /// The largest subgoal level that a batch encodes, 0 for none: FlatOptions::max_goal_level, or of a definition
     /// without a preset the largest level it reads.
     [[nodiscard]] u32 subgoal_levels() const noexcept { return m_options.max_goal_level; }

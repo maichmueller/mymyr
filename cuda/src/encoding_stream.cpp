@@ -497,7 +497,7 @@ struct DeviceRowStream::Impl
                    "many levels, not " + std::to_string(options.max_goal_level));
         if (!subgoals.layers && (subgoals.derived || subgoals.constant_literals))
             refuse("derived masks and constant literals of subgoal layers need subgoal layers");
-        if (action_rows && !options.include_actions)
+        if (action_rows && !host->schema().reads_actions())
             refuse("expansion rows need a schema with action relations");
         if (action_rows > static_cast<u64>(std::numeric_limits<i32>::max()))
             refuse("the expansion rows of a device ring are counted in int32: at most 2**31 - 1");

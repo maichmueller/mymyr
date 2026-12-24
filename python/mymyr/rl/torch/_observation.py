@@ -14,6 +14,8 @@ from mymyr._core import _rl
 from mymyr._core._encoding import FlatRelationEncoder
 from mymyr._waits import as_tensor, first_upload, host_wait, to_device
 from mymyr.encoding import _device
+from mymyr.encoding._actions import _ACTION_ROLE
+from mymyr.encoding._metadata import _node_items
 from mymyr.rl._actions import ActionRows
 
 __all__ = ["ActionRows", "SuiteObservation"]
@@ -165,10 +167,9 @@ class Observer:
             raise ValueError("mymyr: obs_drop_noops needs obs_actions=True")
         if not self.actions and any(s is not None for s in self.successors):
             raise ValueError("mymyr: obs_capacities['successors'] bounds the expansion of obs_actions=True")
-        self.goals = [_goal_lanes(e) for e in encoders]
+        self.goals = [e.reads_goals for e in encoders]
         # the observations list targets (and so carry action_visited with visited tables)
-        self.has_targets = self.actions and all(
-            bool(e.options["targets"]) or e.options["horizon_mode"] is not None for e in encoders)
+        self.has_targets = self.actions and all(e.has_targets for e in encoders)
         self._implicit = [bool(e.schema.implicit_entities) for e in encoders]
         if self.actions:
             for e in encoders:
@@ -575,6 +576,8 @@ def _targets_visited(batch: Any, rows: ActionRows, visited: Tensor, count: Tenso
     if implicit:
         return torch.zeros(0, dtype=torch.bool, device=visited.device)
     target, role, ref, entity_offsets, live = _target_arrays(batch, visited.device)
+    for own in _node_items(batch)[1]:  # the actions of a definition are nodes of its own roles
+        role = torch.where(role == own, _ACTION_ROLE, role)
     if env_rows is not None:
         env_rows = env_rows[:entity_offsets.shape[0] - 1]  # the batch's graphs
     args =(target, role, ref, entity_offsets, live, rows.offsets, rows.index, rows.succ_hash, rows.status, visited,
@@ -589,7 +592,3 @@ def _source_of(table: Any) -> Any:
 
 def _table_of(table: Any) -> Any:
     return rl.as_table(_source_of(table))
-
-
-def _goal_lanes(encoder: Any) -> bool:
-    return any(lane in _device._GOAL_LANES for lane in encoder.relation_lanes)

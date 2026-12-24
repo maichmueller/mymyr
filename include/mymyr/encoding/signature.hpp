@@ -18,7 +18,9 @@
 // action_index the optional parent and canonical index of each row, and action_status the expansion's status word (bit
 // 0: more successors than rows, bit 1: an invalid row), which the size words' status reports. Without them a graph
 // has no action entities. A schema with added or kept parts of the goals has the core operands `previous` (required)
-// and `previous_derived` after these (EncodeInput::previous).
+// and `previous_derived` after these (EncodeInput::previous). The constant literals of the rows are the last core
+// operands: `goal_constants` [G, Cg, Mg] with goal relations and `subgoal_constants` [G, Cs, Ms] with subgoal relations
+// (ConstantInput: at most Cg or Cs literals per row, each a row of Mg or Ms entries), each given only with its masks.
 // Results: the schema's base arrays in the order of the flat batch (task_ids, num_objects, the entity arrays, the
 // relation arrays, goal_complete, the target and history arrays, the Simple, numeric and static block arrays), then per
 // collection of the definition by name its offsets, entities and fields by name, then with shared statics the three
@@ -26,7 +28,8 @@
 // tuples, args, targets, history, status, and one live count per collection.
 //
 // Extents are symbols: G (graphs), W (the widest row's fluent words), D (derived words), L (subgoal layers), H (history
-// steps), B (the history binding width), X (expansion rows), Bx (their binding width), R (relations), E (entities), A
+// steps), Cg, Mg, Cs and Ms (the constant literals per row and their width, of the goals and of the subgoal layers), B
+// (the history binding width), X (expansion rows), Bx (their binding width), R (relations), E (entities), A
 // (arguments), T (targets), S (history steps of the batch), N (numeric values), I (instances of the static blocks), Rs
 // (static relations), As (static block arguments), K[name] and H[name] (the rows of an object-rows input, the items of
 // a sequence), B[name.field] (the binding width of a tagged binding) and C[name] (a collection's entities), products
@@ -42,8 +45,8 @@
 namespace mymyr::encoding
 {
 /// What an operand of a signature is: a core array (the states, task ids, derived words, the goal, subgoal and history
-/// arrays and the expansion rows), a part of a definition's input, or the live rows of a call. Executors bind operands
-/// by their roles, never by their names: an input may be named like a core array.
+/// arrays, the expansion rows, the previous states and the constant literals), a part of a definition's input, or the
+/// live rows of a call. Executors bind operands by their roles, never by their names.
 enum class OperandRole : u8
 {
     States,
@@ -73,6 +76,8 @@ enum class OperandRole : u8
     ActionStatus,
     Previous,             // the previous states, of a schema with added or kept parts of the goals
     PreviousDerived,
+    GoalConstants,        // the constant literals of the row goals (EncodeInput::goal_constants)
+    SubgoalConstants,     // those of the subgoal layers
     InputWords,           // the words of a state-words input
     InputCount,           // the count of an object-rows input or a sequence
     InputObjects,         // the objects of an object-rows input
@@ -141,7 +146,7 @@ struct LogicalSignature
 /// operand): every required operand; the masks of a pair together; the expansion rows with their offsets, schemas and
 /// bindings together, their parents, indices and status only with them; history steps (masks, dt, actions) with
 /// their dt, the derived masks with the masks, the action schemas and bindings together, and the dt only with masks
-/// or actions; the operands of an input together, but for a sequence's ring head (only with its count) and the derived
-/// masks of a field. Throws std::invalid_argument naming the first violation.
+/// or actions; constant literals only with the goal or subgoal masks; the operands of an input together, but for a
+/// sequence's ring head (only with its count) and the derived masks of a field. Throws std::invalid_argument naming the first violation.
 void check_presence(const EncodingSchema& schema, const LogicalSignature& signature, std::span<const u8> present);
 }

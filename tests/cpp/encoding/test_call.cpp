@@ -1,8 +1,9 @@
 // The framework call of a flat schema (mymyr/encoding/call.hpp): the call signature of the worked definition in both
 // word forms, its refusals, and the host call against the capacity form of the CPU encoder, byte for byte: every
 // result in both word forms and ring layouts, a live prefix, an invalid row, the rows of an expansion and its status
-// word, and shapes that do not match.
+// word, the constant literals of goals and subgoal layers, and shapes that do not match.
 
+#include "matrix.hpp"
 #include "relations_support.hpp"
 #include "support.hpp"
 
@@ -574,6 +575,101 @@ TEST(EncodingCall, ExpansionRowsThatAreNotCompleteOrNotOfTheirStateAreFlagged)
         if (s.operands[i].name == "action_binding")
             narrow.extents[i][1] -= 1;
     expect_refused([&] { HostCall refused(encoder, s, narrow); }, "fewer than the table's label width");
+}
+
+TEST(EncodingCall, TheConstantLiteralsOfTheGoalsAndTheSubgoalLayersAreOperands)
+{
+    namespace m = test::encoding_matrix;
+    const auto table = m::table_of("gripper", {"p01", "p02"});
+    FlatOptions options = test::encoder_options();
+    options.goal_derivations = {GoalDerivation::Plain, GoalDerivation::Satisfied};
+    options.max_goal_level = 2;
+    const auto encoder = FlatEncoder::create(table, options);
+    const u64 n = 24;
+    m::Batch batch = m::make_batch(table, n, true, 71);
+    m::add_layered_rows(batch, 2, 1, 73);
+    m::Inputs inputs;
+    inputs.row_goals = inputs.constants = true;
+    inputs.layers = 2;
+    m::add_constant_rows(batch, encoder->context(), inputs.layers, 4, 72);
+    const EncodeInput in = m::host_input(batch, n, inputs);
+    const LogicalSignature logical = logical_signature(encoder->schema());
+    const auto present = [&](auto&& given)
+    {
+        std::vector<u8> bits;
+        for (const SignatureArray& a : logical.operands)
+            bits.push_back(given(a.name));
+        return bits;
+    };
+    const auto core = [](std::string_view name)
+    {
+        return name == "states" || name == "task_ids" || name == "goal_pos" || name == "goal_neg" ||
+               name == "subgoal_pos" || name == "subgoal_neg";
+    };
+    const CallForm form{WordForm::Words, WordForm::Words, false, false};
+    const CallSignature s = call_signature(
+        encoder->schema(),
+        present([&](std::string_view name) { return core(name) || name.ends_with("_constants"); }), form);
+    Operands o;
+    for (const SignatureArray& a : s.operands)
+    {
+        const bool subgoals = a.name.starts_with("subgoal");
+        if (a.name == "task_ids")
+            o.data.push_back(batch.task_ids.data()), o.extents.push_back({n});
+        else if (a.name.ends_with("_constants"))
+        {
+            EXPECT_EQ(a.extents, (subgoals ? std::vector<std::string>{"G", "Cs", "Ms"}
+                                           : std::vector<std::string>{"G", "Cg", "Mg"}));
+            EXPECT_TRUE(a.optional && a.dtype == "int32");
+            o.data.push_back((subgoals ? batch.layer_constants : batch.goal_constants).data());
+            o.extents.push_back({n, batch.constant_capacity, batch.constant_width});
+        }
+        else if (subgoals)
+        {
+            o.data.push_back((a.name == "subgoal_pos" ? batch.layer_pos : batch.layer_neg).data());
+            o.extents.push_back({n, batch.layers, batch.words});
+        }
+        else
+        {
+            const std::vector<u64>& words =
+                a.name == "states" ? batch.states : a.name == "goal_pos" ? batch.goal_pos : batch.goal_neg;
+            o.data.push_back(words.data());
+            o.extents.push_back({n, batch.words});
+        }
+    }
+    const auto exact = encoder->encode(in);
+    ThreadPool pool(1);
+    EncodeScratch scratch;
+    const FlatSizes sizes = encoder->count(in, pool, scratch);
+    EncodeInput bare = in;
+    bare.goal_constants = bare.subgoal_constants = {};
+    EXPECT_GT(sizes.args, encoder->count(bare, pool, scratch).args) << "no constant literal";
+    CallShape shape;
+    shape.extents = o.extents;
+    shape.capacities = BatchShape{0, sizes.entities, sizes.args, sizes.targets, sizes.history, 0};
+    const HostCall call(encoder, s, shape);
+    const auto got = encode(call, o);
+    for (usize i = 0; i < got.size(); ++i)
+    {
+        const std::string& name = call.signature().results[i].name;
+        if (name == "sizes")
+            continue;
+        const rl::ArrayInfo* info = exact->find(name);
+        ASSERT_NE(info, nullptr) << name;
+        ASSERT_EQ(info->elements() * rl::dtype_bytes(info->dtype), got[i].size()) << name;
+        if (!got[i].empty())
+        {
+            EXPECT_EQ(std::memcmp(got[i].data(), exact->data(*info), got[i].size()), 0) << name;
+        }
+    }
+    // the literals of a goal or a layer belong to its masks
+    const auto call_with = [&](auto&& given) { return call_signature(encoder->schema(), present(given), form); };
+    expect_refused([&] { (void)call_with([](std::string_view name)
+                                         { return name == "states" || name == "goal_constants"; }); },
+                   "without the goal masks");
+    expect_refused([&] { (void)call_with([](std::string_view name)
+                                         { return name == "states" || name == "subgoal_constants"; }); },
+                   "without the subgoal masks");
 }
 
 TEST(EncodingCall, AShapeThatDoesNotMatchTheVariantIsRefused)

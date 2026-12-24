@@ -475,7 +475,7 @@ class Env:
                              if encode else (None, None))
         visited = None
         if actions is not None and self.visited_capacity and all(
-                e.options["targets"] for e in self.observation_encoders):
+                e.has_targets for e in self.observation_encoders):
             visited = self._action_visited(encoding, actions, state)
         return Observation(state.states, state.count, state.task_ids, state.goal_pos, state.goal_neg, state.at_goal,
                            encoding, actions, visited, arrays)
@@ -1058,13 +1058,15 @@ def _targets_visited(batch: Any, rows: ActionRows, state: EnvState, owner: Any) 
     """Whether the successor of each target of a batch (bool [targets]; False for a target that is not an action) is in
     the visited table of its environment: graph g is environment ``owner[g]`` (None: g)."""
     from mymyr.encoding import action_rows
+    from mymyr.encoding._metadata import _lists, _node_items
 
     from ._ops import visited_mask
 
     if batch.implicit_entities:  # no action entities
         return jnp.zeros((0,), jnp.bool_)
     targets = batch.target_entity.shape[0]
-    if "action" not in batch.schema.options["targets"] or not rows.parent.shape[0]:
+    if ("action" not in batch.schema.options["targets"] and not _lists(batch, _node_items(batch)[1])
+            or not rows.parent.shape[0]):
         return jnp.zeros((targets,), jnp.bool_)
     row = action_rows(batch, rows)
     at = jnp.maximum(row, 0)
@@ -1087,7 +1089,6 @@ def _observation(table: Any, observation: Any, capacities: Any, actions: bool, d
 
     from mymyr import rl
     from mymyr._core._encoding import FlatRelationEncoder
-    from mymyr.encoding import _device
     from mymyr.encoding import jax as encoding_jax
 
     suite = isinstance(table, _rl.TaskSuite) and table.num_domains > 1
@@ -1128,14 +1129,13 @@ def _observation(table: Any, observation: Any, capacities: Any, actions: bool, d
         successors = [successors_capacity(c.pop("successors", None)) for c in caps]
         if not actions and any(s is not None for s in successors):
             raise ValueError("mymyr: obs_capacities['successors'] bounds the expansion of obs_actions=True")
-    goal_lanes = [any(lane in _device._GOAL_LANES for lane in e.relation_lanes) for e in encoders]
     for d, encoder in enumerate(encoders):
         try:
-            encoding_jax._check_observation(encoder, goals and goal_lanes[d])
+            encoding_jax._check_observation(encoder, goals and encoder.reads_goals)
         except ValueError as error:
             which = f"encoder {d}: " if suite else ""
             raise ValueError(f"mymyr: observation: {which}{str(error).removeprefix('mymyr: encoding: ')}") from None
-    return encoders, tables, caps, successors, goal_lanes
+    return encoders, tables, caps, successors, [e.reads_goals for e in encoders]
 
 
 def as_words(x: Union[np.ndarray, Any]) -> np.ndarray:

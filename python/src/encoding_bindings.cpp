@@ -10,6 +10,7 @@
 
 #include "mymyr/core/threads.hpp"
 #include "mymyr/encoding/capacity.hpp"
+#include "mymyr/encoding/detail/node_bounds.hpp"
 #include "mymyr/encoding/encoder.hpp"
 #include "mymyr/encoding/collate.hpp"
 #include "mymyr/encoding/hgraph.hpp"
@@ -24,6 +25,7 @@
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/pair.h>
 #include <nanobind/stl/string.h>
+#include <nanobind/stl/tuple.h>
 #include <nanobind/stl/vector.h>
 
 #include <algorithm>
@@ -1012,9 +1014,56 @@ void define_schema_properties(nb::class_<Py>& cls, SchemaOf schema_of)
             "Whether a batch encodes the applicable actions that a call gives (`actions`): the options have action "
             "relations (`include_actions`), or the definition reads EncodingSpec.actions.")
         .def_prop_ro(
+            "reads_goals", [schema_of](const Py& self) { return schema_of(self).has_goal_complete(); },
+            "Whether a batch encodes the goals of its rows (`goals`) and stores `goal_complete`: the schema has goal "
+            "relations or nodes, or the definition reads EncodingSpec.goal or EncodingSpec.subgoal.")
+        .def_prop_ro(
+            "has_targets", [schema_of](const Py& self) { return schema_of(self).has_targets(); },
+            "Whether a batch lists targets (`target_offsets`, `target_entity`, `target_group`): of the option "
+            "`targets`, of a horizon's states or of the definition (EncodingSpec.targets).")
+        .def(
+            "_action_costs",
+            [schema_of](const Py& self, const std::vector<u32>& arities)
+            {
+                const encoding::ActionCosts c = schema_of(self).action_costs(arities);
+                return std::tuple(c.entities, c.args, c.graph_rows, c.rows);
+            },
+            "arities"_a)
+        .def_prop_ro(
+            "_node_items",
+            [schema_of](const Py& self)
+            {
+                // the entity roles of the goal literals and of the actions among the nodes of a definition, those of
+                // the preset's goal nodes included where their references are literal keys; none for a preset
+                const encoding::BoundNodes& nodes = schema_of(self).nodes();
+                std::set<int> goals, actions;
+                const encoding::FlatOptions& options = schema_of(self).options();
+                if (schema_of(self).spec() && !options.goal_derivations.empty() &&
+                    options.goal_node_in != encoding::GoalNodeIn::Plain)
+                {
+                    const std::span<const std::string_view> names = schema_of(self).entity_role_names();
+                    for (usize code = 0; code < std::min(names.size(), encoding::k_entity_role_names.size()); ++code)
+                        if (names[code] == encoding::k_entity_role_names[code] &&
+                            (names[code].starts_with("goal") || names[code].starts_with("subgoal")))
+                            goals.insert(static_cast<int>(code));
+                }
+                for (const encoding::detail::NodeCell& cell : nodes.cells)
+                    for (u32 k = 0; k < cell.parts; ++k)
+                    {
+                        const encoding::detail::NodePart& part = nodes.parts[cell.first_part + k];
+                        if (cell.kind == static_cast<u32>(encoding::detail::NodeCellKind::Actions))
+                            actions.insert(part.code);
+                        else if (cell.kind == static_cast<u32>(encoding::detail::NodeCellKind::Facts) &&
+                                 encoding::detail::literal_level(nodes.expressions[part.expression]) >= 0)
+                            goals.insert(part.code);
+                    }
+                return std::pair(std::vector<int>(goals.begin(), goals.end()),
+                                 std::vector<int>(actions.begin(), actions.end()));
+            })
+        .def_prop_ro(
             "reads_previous", [schema_of](const Py& self) { return schema_of(self).reads_previous(); },
             "Whether a call gives the state before each row (`previous`): goal_derivations, nodes or targets name an "
-            "added or a kept part of the goals (never with a horizon).")
+            "added or a kept part of the goals (never with a horizon), or the definition reads EncodingSpec.previous.")
         .def_prop_ro(
             "relation_names",
             [schema_of](const Py& self)

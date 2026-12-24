@@ -426,6 +426,9 @@ HostCall::HostCall(std::shared_ptr<const FlatEncoder> encoder, CallSignature sig
         if (role == OperandRole::Previous && e != m_logical.front())
             invalid("the previous states have rows of " + std::to_string(e[1]) + " words, the states of " +
                     std::to_string(m_logical.front()[1]));
+        if ((role == OperandRole::GoalConstants || role == OperandRole::SubgoalConstants) &&
+            (e[1] > std::numeric_limits<u32>::max() || e[2] > std::numeric_limits<u32>::max()))
+            invalid("the operand '" + m_signature.operands[i].name + "' has an extent past 32 bits");
         if (role == OperandRole::HistoryActionBinding && e[2] > std::numeric_limits<u32>::max())
             invalid("the history action bindings are wider than 32 bits count");
         if (role == OperandRole::HistoryActionBinding && e[2] < table.label_width())
@@ -516,6 +519,16 @@ void HostCall::encode(std::span<const void* const> operands, std::span<void* con
             in.previous_derived = words;
             in.previous_derived_stride = e[1];
             break;
+        case R::GoalConstants:
+        case R::SubgoalConstants:
+        {
+            ConstantInput& c = a.role == R::GoalConstants ? in.goal_constants : in.subgoal_constants;
+            c.rows = p ? ints : reinterpret_cast<const i32*>(g_empty);
+            c.stride = e[1] * e[2];
+            c.capacity = static_cast<u32>(e[1]);
+            c.width = static_cast<u32>(e[2]);
+            break;
+        }
         case R::GoalPos:
         case R::GoalNeg:
             (a.role == R::GoalPos ? in.goal_pos : in.goal_neg) = words;

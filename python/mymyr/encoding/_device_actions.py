@@ -201,10 +201,30 @@ def _bounded_on_host(table: Any, states: Any, ids: Any, rows: int, work: int, li
     return x
 
 
+_costs: weakref.WeakKeyDictionary[Any, tuple[bool, int, int, int]] = weakref.WeakKeyDictionary()
+
+
+def _action_costs(encoder: Any) -> tuple[bool, int, int, int]:
+    """What the expansion rows of an encoder with a definition take of its batch's capacities: whether some are nodes,
+    the fewest arguments of those that are only tuples (0: none is), the actions without parameters of a graph that are
+    neither, and the most rows that one node or tuple stands for."""
+    costs = _costs.get(encoder)
+    if costs is None:
+        costs = _costs[encoder] = encoder._action_costs(table_of(encoder).schema_arities)
+    return costs
+
+
 def actions_bound(encoder: Any, capacities: Any) -> int:
     """The most encoded actions that a batch of these capacities holds: an entity each, or, for actions without nodes,
     the arguments over those of the narrowest action relation, and one for each graph and action relation without
-    arguments (``nullary='omit'`` leaves its tuples out of the encoding, not out of the expansion)."""
+    arguments (``nullary='omit'`` leaves its tuples out of the encoding, not out of the expansion). Actions that a
+    definition reads into neither nodes nor relations take no room: they count as those that are nodes and those that
+    are tuples of one argument do."""
+    if encoder.custom:
+        nodes, narrowest, per_graph, _ = _action_costs(encoder)
+        return min(0x7fffffff, (int(capacities.get("entities", 0)) if nodes else 0)
+                   + (int(capacities.get("args", 0)) // narrowest if narrowest else 0)
+                   + int(capacities["graphs"]) * per_graph)
     nodes = encoder.options["nodes"]
     if nodes is None or "action" in nodes:
         return int(capacities.get("entities", 0))
@@ -217,6 +237,8 @@ def actions_bound(encoder: Any, capacities: Any) -> int:
 def action_capacity(encoder: Any, actions: int) -> int:
     """The expansion rows that ``actions`` encoded actions of ``encoder`` can stand for: split schemas can yield
     several expansion rows for one encoded action."""
+    if encoder.custom:
+        return min(0x7fffffff, actions * _action_costs(encoder)[3])
     from collections import Counter
 
     multiplicity = max(Counter(encoder.schema_relations).values(), default=1)

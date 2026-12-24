@@ -16,7 +16,9 @@ from mymyr.encoding._metadata import (
     _by_domain,
     _end,
     _graphs,
+    _lists,
     _namespace,
+    _node_items,
     _of_suite,
     _options,
     _owner,
@@ -53,6 +55,8 @@ def _error(message: str) -> ValueError:
 
 def _need_actions(batch: Any) -> None:
     """Refuses a batch whose schema cannot have action entities."""
+    if _node_items(batch)[1]:
+        return
     options = _options(batch)
     if not options["include_actions"] or options["horizon_mode"] is not None:
         raise _error("the batch has no action entities: its schema has no action relations")
@@ -63,9 +67,18 @@ def _need_actions(batch: Any) -> None:
 def _need_targets(batch: Any) -> None:
     """Refuses a batch whose schema cannot have action targets."""
     _need_actions(batch)
-    if "action" not in _options(batch)["targets"]:
+    if "action" not in _options(batch)["targets"] and not _lists(batch, _node_items(batch)[1]):
         raise _error("the batch has no action targets: its schema's targets do not list 'action' "
                      "(action_entities lists its action entities)")
+
+
+def _is_action(batch: Any, role: Any) -> Any:
+    """Whether entities of the roles ``role`` are actions: those of a preset, or nodes of a definition's actions."""
+    found = role == _ACTION_ROLE
+    for own in _node_items(batch)[1]:
+        if own != _ACTION_ROLE:
+            found = found | (role == own)
+    return found
 
 
 def _full(reference: Any, shape: Any, value: int) -> Any:
@@ -144,7 +157,7 @@ def _indices(batch: Any, entities: Any, known: Any) -> Any:
     if role.shape[0] == 0:
         return _full(role, entities.shape, _NONE)
     at = xp.where(known, entities, 0)
-    return _wide(xp.where(known & (role[at] == _ACTION_ROLE), ref[at], _NONE))
+    return _wide(xp.where(known & _is_action(batch, role[at]), ref[at], _NONE))
 
 
 def _inside(batch: Any, entities: Any) -> Any:
@@ -418,7 +431,7 @@ def action_entities(batch: FlatBatch | DeviceFlatBatch | JaxFlatBatch | SuiteBat
     role = _array(batch, "entity_role")
     host_wait("action_entities", "the number of action entities", offsets)
     ids = _arange(offsets, role.shape[0])
-    return _wide(ids[(role == _ACTION_ROLE) & (ids < _end(batch, offsets))])
+    return _wide(ids[_is_action(batch, role) & (ids < _end(batch, offsets))])
 
 
 @_where_it_is
@@ -446,7 +459,7 @@ def action_entities_of(batch: FlatBatch | DeviceFlatBatch | JaxFlatBatch, indice
     if tuple(owner.shape) != (rows,):
         raise _error(f"graphs must be [{rows}], one graph per row of the indices, not {list(owner.shape)}")
     entities = _arange(offsets, role.shape[0])
-    used = (role == _ACTION_ROLE) & (entities < _end(batch, offsets))
+    used = _is_action(batch, role) & (entities < _end(batch, offsets))
     return _find(used, _owner(batch, offsets, entities), ref, _along(owner < _graphs(batch, offsets), indices),
                  _along(owner, indices), indices, ascending=False)
 

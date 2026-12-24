@@ -118,7 +118,7 @@ def action_arrays(encoder: Any, actions: Any, device: Any, graphs: int, keep: li
 
 
 def bind_actions(encoder: Any, rows: Any, actions: Any) -> None:
-    if not encoder.options["include_actions"]:
+    if not encoder.reads_actions:
         raise d._error("actions are given, but the schema has no action relations")
     a = action_arrays(encoder, actions, rows.device, rows.graphs, rows.tensors)
     status = a.status

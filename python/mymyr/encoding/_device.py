@@ -98,7 +98,6 @@ _ROW_CONSTANTS = 55
 _ROW_HISTORY_ACTIONS = 63
 _ROW_PREVIOUS = 66
 _ROW_FIELDS = 70
-_GOAL_LANES = {"goal", "goal_derivation", "goal_satisfaction"}
 _SIZE_FIELDS = ("entities", "tuples", "args", "targets", "history", "overflow")
 # The operands of every schema's signature before a definition's inputs (no input takes their names).
 _CORE_OPERANDS = frozenset((
@@ -106,6 +105,7 @@ _CORE_OPERANDS = frozenset((
     "subgoal_neg", "subgoal_derived_pos", "subgoal_derived_neg", "history_pos", "history_neg", "history_dt",
     "history_count", "history_derived_pos", "history_derived_neg", "history_action_schema", "history_action_binding",
     "action_offsets", "action_schema", "action_binding", "action_parent", "action_index", "action_status",
+    "goal_constants", "subgoal_constants",
 ))
 # Those of a schema that compares the goals with a previous state (``reads_previous``) alone.
 _PREVIOUS_OPERANDS = frozenset(("previous", "previous_derived"))
@@ -143,7 +143,7 @@ class _Layout:
     equal schemas (:func:`layout_of`), so that what a trace of torch.compile reads of a batch is the same object for
     every batch of the schema."""
 
-    __slots__ = ("__weakref__", "schema", "fingerprint", "options", "target_roles",
+    __slots__ = ("__weakref__", "schema", "fingerprint", "options", "target_roles", "_node_items",
                  "counts", "entity_arrays", "goal_complete", "history", "index", "relations", "targets",
                  "numeric", "numeric_dtype", "numeric_relations", "emits_relations", "simple", "shared",
                  "static_relations", "argumentless_relations", "custom", "inputs", "collections")
@@ -153,6 +153,8 @@ class _Layout:
         self.fingerprint = encoder.schema_fingerprint
         self.options = options = encoder.options
         self.target_roles = target_roles(encoder)
+        # the entity roles of the definition's nodes of goal literals, and of its nodes of actions
+        self._node_items = tuple(map(tuple, encoder._node_items))
         numeric_relations = encoder.relation_lanes.count("numeric")
         # the refusals of the device encoder (DeviceEncoder::check_schema), also where the build has no CUDA backend
         if numeric_relations and "simple" in options["outputs"]:
@@ -172,9 +174,9 @@ class _Layout:
         self.emits_relations = "relations" in options["outputs"]
         self.simple = "simple" in options["outputs"]
         self.counts = self.emits_relations and bool(options["emit_counts"])
-        self.targets = bool(options["targets"]) or options["horizon_mode"] is not None
+        self.targets = encoder.has_targets
         self.history = bool(options["history"])
-        self.goal_complete = any(lane in _GOAL_LANES for lane in encoder.relation_lanes)
+        self.goal_complete = encoder.reads_goals
         self.custom = bool(encoder.custom)
         self.inputs, self.collections = _definition(encoder) if self.custom else ((), ())
 

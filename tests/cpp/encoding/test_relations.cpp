@@ -1792,6 +1792,42 @@ TEST(EncodingNodeSets, OneRelationTakesNodesOfSeveralSetsAndObjects)
                         *FlatEncoder::create(table, spec, PhysicalOptions{})->encode(in));
 }
 
+TEST(EncodingNodeSets, TheRowsOfAnExpansionCostWhatTheNodesAndRelationsOfTheirActionsTake)
+{
+    const auto table = rl::TaskTable::single(two_balls());
+    const std::vector<u32> arities = table->schema_arities();  // go with three parameters, press with none
+    const auto costs = [&](auto&& declare)
+    {
+        EncodingSpec spec;
+        spec.relation("at", spec.state().facts({"at", 2}), spec.state().facts({"at", 2}).objects());
+        declare(spec);
+        return FlatEncoder::create(table, spec)->schema().action_costs(arities);
+    };
+    // every action is a node
+    const ActionCosts nodes = costs(
+        [](EncodingSpec& spec)
+        { spec.entities("move", {spec.actions().of("go", 3), spec.actions().of("press", 0)}); });
+    EXPECT_TRUE(nodes.entities);
+    EXPECT_EQ(nodes.args, 0u);
+    EXPECT_EQ(nodes.graph_rows, 0u);
+    // go is a tuple of six arguments; press, which nothing reads, is applicable at most once in a graph
+    const ActionCosts tuples = costs(
+        [](EncodingSpec& spec)
+        {
+            const BindingItems go = spec.actions().of("go", 3);
+            spec.relation("go", go, go.objects() + go.objects());
+        });
+    EXPECT_FALSE(tuples.entities);
+    EXPECT_EQ(tuples.args, 6u);
+    EXPECT_EQ(tuples.graph_rows, 1u);
+    EXPECT_EQ(tuples.rows, 1u);
+    // go is read by nothing: its rows count as nodes and as tuples of one argument
+    const ActionCosts unread = costs([](EncodingSpec& spec)
+                                     { spec.entities("move", {spec.actions().of("press", 0)}); });
+    EXPECT_TRUE(unread.entities);
+    EXPECT_EQ(unread.args, 1u);
+}
+
 TEST(EncodingNodeSets, ADeclarationWithoutOneNodePerItemIsRefusedWithItsConflict)
 {
     EncodingSpec spec;

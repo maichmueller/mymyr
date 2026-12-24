@@ -4,10 +4,10 @@ the XLA FFI target ``mymyr_encode_flat_v2`` (``mymyr.encoding.jax``).
 
 The positional list has one slot per operand of the encoder's logical signature (``encoder.signature["operands"]``:
 the states, task ids, derived words, the goal, subgoal, history and expansion arrays the schema has, the previous states
-and their derived words where it compares the goals with them, then the
-definition's inputs by name: state words as one array, object rows as ``<name>.count`` and ``<name>.objects``, a
-sequence as ``<name>.count``, ``<name>.head`` and one ``<name>.<field>`` per field by name), then one slot for the live
-rows; None marks an absent operand. Which slots are given (the presence bitmap) selects the variant: a present operand
+and their derived words where it compares the goals with them, the constant literals of the goals and the subgoal
+layers, then the definition's inputs by name: state words as one array, object rows as ``<name>.count`` and
+``<name>.objects``, a sequence as ``<name>.count``, ``<name>.head`` and one ``<name>.<field>`` per field by name), then
+one slot for the live rows; None marks an absent operand. Which slots are given (the presence bitmap) selects the variant: a present operand
 may be empty (extent 0), and changing the bitmap selects another variant. The results are the arrays the schema stores
 in the order of the flat batch, then each collection's offsets, entity ids and fields, then ``sizes``.
 
@@ -232,6 +232,16 @@ def _input_parts(name: str, kind: str, fields: tuple, value: Any) -> dict[str, A
     return out
 
 
+def _every_row(value: Any, states: Any) -> Any:
+    """The goal array ``value`` with a row for each row of ``states``: one row stands for all."""
+    shape = getattr(value, "shape", ())
+    if not len(shape) or shape[0] != 1 or states.shape[0] == 1:
+        return value
+    if hasattr(value, "expand"):  # a torch tensor
+        return value.expand(states.shape[0], *shape[1:])
+    return value.repeat(states.shape[0], axis=0)
+
+
 _GOALS = ("goal_pos", "goal_neg", "goal_derived_pos", "goal_derived_neg")
 _SUBGOALS = ("subgoal_pos", "subgoal_neg", "subgoal_derived_pos", "subgoal_derived_neg")
 _HISTORY = ("history_pos", "history_neg", "history_dt", "history_count", "history_derived_pos", "history_derived_neg",
@@ -243,7 +253,8 @@ def operands(encoder: Any, states: Any, task_ids: Any = None, *, derived: Any = 
              live: Any = None, of: Optional[Template] = None, previous: Any = None,
              previous_derived: Any = None) -> list:
     """The positional slots of one call: the arguments of ``FlatRelationEncoder.encode`` placed in the encoder's
-    logical operand order (None: absent), the live rows last. ``goals`` (pos, neg) or all four masks; ``subgoals``
+    logical operand order (None: absent), the live rows last. ``goals`` (pos, neg) or all four masks, with the
+    constant literals of a ``GoalMasks`` (``constants``), one row of either for all states or one each; ``subgoals``
     likewise; ``history`` the 3-, 4-, 6- or 8-array forms; ``actions`` an expansion (offsets, schema, binding and
     optional parent, index, status); ``inputs`` {input handle or name: value}; ``previous`` the previous states, for an
     encoder that ``reads_previous``, and ``previous_derived`` their derived words. With the encoder's template ``of``
@@ -268,13 +279,11 @@ def operands(encoder: Any, states: Any, task_ids: Any = None, *, derived: Any = 
     for names, given, what in ((_GOALS, goals, "goals"), (_SUBGOALS, subgoals, "subgoals")):
         if given is None:
             continue
-        if getattr(given, "constants", None) is not None:
-            raise _error(f"the constant literals of {what} are not operands of the call signature: encode them with "
-                         "FlatRelationEncoder.encode or encode_flat")
         if isinstance(given, str) or not hasattr(given, "__len__") or len(given) not in (2, 4):
             raise _error(f"{what} must be (pos, neg) or (pos, neg, derived_pos, derived_neg)")
         for name, value in zip(names, given):
-            put(name, value)
+            put(name, _every_row(value, states))
+        put(f"{what[:-1]}_constants", _every_row(getattr(given, "constants", None), states))
     if history is not None:
         if isinstance(history, str) or not hasattr(history, "__len__") or len(history) not in (3, 4, 6, 8):
             raise _error("history must be (pos, neg, dt), (pos, neg, dt, count), (pos, neg, dt, count, derived_pos, "

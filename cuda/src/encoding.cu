@@ -216,9 +216,22 @@ u64 fill_shared_bytes(u32 virtual_nodes, u32 relations, u32 lanes, bool relation
 
 namespace
 {
-/// `call` with the kernels of `family`.
+/// `call` with the kernels of `family`; the custom kernels are the only ones of a family with node sets.
 template<class Call>
 auto with_kernels(KernelFamily family, Call&& call)
+{
+    switch (family)
+    {
+    case KernelFamily::Sets: return call(EncodeKernels<KernelFamily::Sets>{});
+    case KernelFamily::PreviousSets: return call(EncodeKernels<KernelFamily::PreviousSets>{});
+    case KernelFamily::Nodes: return call(EncodeKernels<KernelFamily::Nodes>{});
+    case KernelFamily::Previous: return call(EncodeKernels<KernelFamily::Previous>{});
+    default: return call(EncodeKernels<KernelFamily::Cells>{});
+    }
+}
+/// `call` with the kernels of `family` for a launch without a definition.
+template<class Call>
+auto with_plain_kernels(KernelFamily family, Call&& call)
 {
     switch (family)
     {
@@ -227,19 +240,24 @@ auto with_kernels(KernelFamily family, Call&& call)
     default: return call(EncodeKernels<KernelFamily::Cells>{});
     }
 }
+KernelFamily launch_family(const EncodeParams& p, const CustomBlock* custom)
+{
+    return kernel_family(p.context, custom ? &custom->fixed.custom : nullptr);
+}
 }  // namespace
 
 u64 count_shared_required(u32 virtual_nodes, u32 lanes, KernelFamily family)
 {
     return count_shared_bytes(virtual_nodes, lanes) +
-           with_kernels(family, [&](auto kernels) { return kernels.count_static(lanes); });
+           with_plain_kernels(family, [&](auto kernels) { return kernels.count_static(lanes); });
 }
 
 u64 fill_shared_required(u32 virtual_nodes, u32 relations, u32 lanes, bool relation_major, bool index64,
                          KernelFamily family)
 {
     return fill_shared_bytes(virtual_nodes, relations, lanes, relation_major) +
-           with_kernels(family, [&](auto kernels) { return kernels.fill_static(lanes, relation_major, index64); });
+           with_plain_kernels(family,
+                              [&](auto kernels) { return kernels.fill_static(lanes, relation_major, index64); });
 }
 
 bool custom_launch_fits(u32 virtual_nodes, u32 relations, bool relation_major, bool index64, u64 views,
@@ -274,7 +292,7 @@ namespace
 cudaError_t launch_counts(const EncodeParams& p, const LaunchShape& shape, cudaStream_t stream,
                           const CustomBlock* custom)
 {
-    return with_kernels(kernel_family(p.context),
+    return with_kernels(launch_family(p, custom),
                         [&](auto kernels) { return kernels.counts(p, shape, stream, custom); });
 }
 }  // namespace
@@ -319,7 +337,7 @@ cudaError_t launch_count_sizes(const EncodeParams& p, const LaunchShape& shape, 
 
 cudaError_t launch_fill(const EncodeParams& p, const LaunchShape& shape, cudaStream_t stream, const CustomBlock* custom)
 {
-    const cudaError_t error = with_kernels(kernel_family(p.context), [&](auto kernels)
+    const cudaError_t error = with_kernels(launch_family(p, custom), [&](auto kernels)
                                            { return kernels.fills(p, shape, stream, custom); });
     if (error != cudaSuccess)
         return error;

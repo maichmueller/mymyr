@@ -348,8 +348,8 @@ __device__ __forceinline__ void structured_count(const EncodeParams& p, const Cu
                     u32* custom_counts = counts + c->custom_counts;
                     ed::BoundItems bound;
                     bound.input = ed::k_unbound;
-                    custom = ed::count_custom_graph<Rows>(t, *call, r.instance, r.v, r.in, r.source, custom_counts,
-                                                         rank, bound);
+                    custom = ed::count_custom_graph<Rows, writes_node_sets(Family)>(
+                        t, *call, r.instance, r.v, r.in, r.source, custom_counts, rank, bound);
                     // the steps of a declared history (its only input) are checked like the built-in ones
                     if (c->declared)
                         t.flags |= ed::item_mask_flags(r.v, ed::bound_items(bound, call->inputs[0], 0, r.source));
@@ -388,7 +388,16 @@ __device__ __forceinline__ void structured_count(const EncodeParams& p, const Cu
         totals.set(p.history_at + 1 + g, t.history_steps);
     if (p.numeric_at)
         totals.set(p.numeric_at + 1 + g, ok ? ed::numeric_slot_count(r.v) : 0);
-    if constexpr (Custom)
+    if constexpr (Custom && writes_node_sets(Family))
+    {
+        if (ok)
+            ed::for_each_collection_size(*call, r.instance, r.source, counts + c->custom_counts, [&](u32 k, u32 n)
+                                         { totals.set(collection_at + k * row + 1 + g, n); });
+        else
+            for (u32 k = 0; k < call->num_collections; ++k)
+                totals.set(collection_at + k * row + 1 + g, 0);
+    }
+    else if constexpr (Custom)
         for (u32 k = 0; k < call->num_collections; ++k)
             totals.set(collection_at + k * row + 1 + g,
                        ok ? ed::sequence_window(call->inputs[call->collections[k].input], r.source).used : 0u);
@@ -515,21 +524,25 @@ __device__ __forceinline__ void structured_fill(const EncodeParams& p, const Cus
         const u32* custom_counts = counts + c->custom_counts;
         ed::GraphTotals t =
             ed::totals_from_counts<Rows, Nodes>(r.v, r.in, [&](u32 i, const ed::Cell&) { return counts[i]; });
-        const ed::CustomTotals own = ed::custom_totals_from_counts(t, custom->call, r.instance, r.source, custom_counts);
+        constexpr bool Sets = writes_node_sets(Family);
+        u64* node_first = Sets ? c->node_first + g * c->custom.num_node_cells : nullptr;
+        const ed::CustomTotals own =
+            ed::custom_totals_from_counts<Sets>(t, custom->call, r.instance, r.source, custom_counts);
         // the graph's native entities, before its collections' and own targets (the entity row counts all of them)
         t.entities = totals.get(g + 1) - entity - own.entities;
         const u64 history = p.history_at ? totals.get(p.history_at + g) - totals.get(p.history_at) : 0;
         // direct calls: a generic lambda around them keeps the frames of both layouts apart (twice the stack)
         using Group = std::conditional_t<(Lanes > 1), LaneGroup<Lanes>, ed::SoloGroup>;
         if (p.relation_major)
-            ed::fill_graph_custom<I, Rows, true, Nodes>(
+            ed::fill_graph_custom<I, Rows, true, Nodes, Sets>(
                 Group{}, r.v, r.in, custom->call, r.instance, g, r.source, 0, 0, entity, t, out, custom->collections,
-                collection_positions, collection_base, target, rank, counts, custom_counts, history, positions);
+                collection_positions, collection_base, target, rank, counts, custom_counts, history, positions,
+                node_first);
         else
-            ed::fill_graph_custom<I, Rows, false, Nodes>(
+            ed::fill_graph_custom<I, Rows, false, Nodes, Sets>(
                 Group{}, r.v, r.in, custom->call, r.instance, g, r.source, tuple, arg, entity, t, out,
                 custom->collections, collection_positions, collection_base, target, rank, counts, custom_counts,
-                history, ed::ArrayArgPositions<I>{out});
+                history, ed::ArrayArgPositions<I>{out}, node_first);
         return;
     }
     if (Nodes || !p.horizon_mode)

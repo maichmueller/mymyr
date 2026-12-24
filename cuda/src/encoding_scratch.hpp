@@ -18,10 +18,11 @@ namespace mymyr::cuda::detail
 /// sign and slot kind, and a word with their LevelPlanes::present) take `level_stride` u64 words each. The scan is two
 /// kernels.
 /// Offsets are bytes into the scratch. Scratch bytes: 16 per graph and 4 per cell (graph-major, narrow), plus the
-/// levels and the scan's storage.
+/// levels, the scan's storage and 8 per node cell of a definition.
 struct ScratchLayout
 {
     u64 flags = 0, totals = 0, cell_counts = 0, level_storage = 0, scan_temp = 0;
+    u64 node_first = 0;   // [G, node cells] u64: the first entity of each node cell of a definition in each graph
     u64 cell_stride = 0;  // entries from the counts of one graph to the next
     u64 level_stride = 0;  // words from the levels of one graph to the next
     u64 cell_entries = 0, scan_length = 0;
@@ -52,6 +53,7 @@ struct ScratchLayout
 struct CustomGraphBound
 {
     u64 tuples = 0, args = 0, entities = 0;
+    u64 targets = 0;  // the targets among the nodes of the definition's sets and of the preset's
 };
 
 /// Uses the current CUDA device for the CUB query; throws CudaError or std::overflow_error. The width of the totals
@@ -70,6 +72,7 @@ struct ScratchView
     u64 cell_stride = 0;
     u64* level_storage = nullptr;  // [G, level_stride] words
     u64 level_stride = 0;
+    u64* node_first = nullptr;  // [G, node cells]
     u32* action_storage = nullptr;
     u64 action_stride = 0;
     void* scan_temp = nullptr;
@@ -126,6 +129,7 @@ struct EncodingFacts
     bool declared = false;  // the definition is a preset's history run as declarations (EncodingContext::declares_history)
     std::vector<encoding::detail::CustomCell> input_cells;
     std::vector<u64> item_tuples, item_args, item_targets;
+    std::vector<u64> item_nodes, item_node_targets;  // the same for the nodes of an item's facts and their targets
     std::vector<encoding::detail::InputView> inputs;
     std::vector<u32> collection_inputs;
 };

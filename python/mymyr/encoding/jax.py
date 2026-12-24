@@ -25,7 +25,7 @@ the handle needs the encoder kept alive elsewhere).
 
 What the target encodes: what the device encodes, on both platforms (a function gives the same arrays wherever it
 runs): the rows with their goals, subgoal layers, history steps, previous states (``previous=``, for a schema that
-splits the goals by one) and the actions of their expansion, but no horizons, no schema the device refuses, no actions
+``reads_previous``) and the actions of their expansion, but no horizons, no schema the device refuses, no actions
 of rows with numeric values, and the rows' derived words are required where the device cannot evaluate the axioms a
 graph reads (an axiom body or object set beyond the device's matcher limits). Shared statics are refused because the
 fixed FFI result signature has no static-block arrays. Such calls raise ``ValueError`` (``mymyr: encoding: ...``) when
@@ -1369,8 +1369,7 @@ def encode(
     ``FlatRelationEncoder.encode`` takes them (state words [N, W] words or [N, 2 W] halves, object rows ``(count,
     objects)``, a sequence ``(count, *fields)``, a dict with an optional ``head`` or a ``SequenceRing``; int32
     counts, objects and fields), arrays or tracers; a call without rows (N = 0) may leave them out. Such a schema's
-    capacities name each collection's capacity (``collections``: by name or handle); the goals and subgoal layers take
-    no constant literals.
+    capacities name each collection's capacity (``collections``: by name or handle).
 
     previous: the state before each row, in the form of ``states``, for a schema that splits the goals by a previous
     state (``encoder.reads_previous``: 'goal_added_satisfied' and the other added and kept parts), at the first state of

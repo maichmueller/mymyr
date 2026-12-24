@@ -2,7 +2,8 @@
 // batches of mixed instances with native and custom relations interleaved, in both layouts and index types, eager and
 // prepared; captured encodes replayed after in-place changes of their inputs; the capacity, index and input statuses;
 // collections of live row counts; the address limit of a launch; refreshes across the 32-bit totals; definitions over
-// derived atoms; and prepared encodes of expansion rows and shared static blocks, with and without a definition. Every
+// derived atoms; prepared encodes of expansion rows and shared static blocks, with and without a definition; and nodes
+// of facts, goal literals and actions in one definition. Every
 // device array has slack after it, so a read past an input stays inside its buffer.
 
 #include "../cpp/encoding/matrix.hpp"
@@ -76,8 +77,8 @@ Operand operand(const T* data, std::vector<u64> extents)
     return o;
 }
 
-/// The operands of a host call by signature name: the states, task ids and derived words, the expansion rows, and the
-/// definition's inputs.
+/// The operands of a host call by signature name: the states, task ids and derived words, the goals over fluent atoms
+/// with their constant literals, the expansion rows, and the definition's inputs.
 Operands operands_of(const EncodingSchema& schema, const EncodeInput& in)
 {
     Operands out;
@@ -87,6 +88,13 @@ Operands operands_of(const EncodingSchema& schema, const EncodeInput& in)
         out["task_ids"] = operand(in.task_ids, {G});
     if (in.derived)
         out["derived"] = operand(in.derived, {G, in.derived_stride});
+    if (in.goal_pos)
+    {
+        out["goal_pos"] = operand(in.goal_pos, {G, in.goal_stride});
+        out["goal_neg"] = operand(in.goal_neg, {G, in.goal_stride});
+    }
+    if (const ConstantInput& c = in.goal_constants; c.rows)
+        out["goal_constants"] = operand(c.rows, {G, c.capacity, c.width});
     if (const rl::Expansion* x = in.actions)
     {
         out["action_offsets"] = operand(x->offsets, {G + 1});
@@ -399,6 +407,14 @@ std::unique_ptr<Eager> eager_of(const EncodingSchema& schema, const LogicalSigna
             in.derived = words;
             in.derived_stride = x[1];
         }
+        else if (name == "goal_pos" || name == "goal_neg")
+        {
+            (name == "goal_pos" ? in.goal_pos : in.goal_neg) = words;
+            in.goal_stride = x[1];
+            in.goal_words = static_cast<u32>(x[1]);
+        }
+        else if (name == "goal_constants")
+            in.goal_constants = {ints, x[1] * x[2], static_cast<u32>(x[1]), static_cast<u32>(x[2])};
         else if (name == "action_offsets")
             in.actions.offsets = ints;
         else if (name == "action_schema")
@@ -1846,6 +1862,121 @@ TEST(DeviceRelations, PreparedEncodesOfSharedStaticBlocksEqualTheHostAndTheEager
                     if (::testing::Test::HasFailure())
                         return;
                 }
+    }
+}
+
+/// Gripper with one node per fact, goal literal and applicable action: a relation over the literals that hold takes the
+/// node of the fact and that of the literal, the actions are nodes of one set although their schemas differ, and goals
+/// over a static predicate are nodes beside those over fluent ones.
+EncodingSpec node_definition()
+{
+    EncodingSpec spec(Nullary::Arity0);
+    const Facts held = spec.state().facts({"at", 2}), want = spec.goal().facts({"at", 2}, 1);
+    const Facts free = spec.state().facts({"free", 1});
+    const auto [done, todo] = spec.goal().split(spec.state());
+    const BindingItems pick = spec.actions().of("pick", 3), move = spec.actions().of("move", 2);
+    const NodeSet fact = spec.entities("fact", {held, free});
+    const NodeSet goal = spec.entities("goal", {{"done", done}, {"todo", todo}});
+    const NodeSet act = spec.entities("act", {pick, move});
+    const Facts both = want & held, open = want - held, balls = spec.goal().facts({"ball", 1}, 1);
+    spec.relation("meets", both, both.objects() + fact[both] + goal[both] + both.objects());
+    spec.relation("open", open, goal[open] + open.objects());
+    spec.relation("balls", balls, goal[balls] + balls.objects());
+    spec.relation("free", free, fact[free] + free.objects());
+    spec.relation("pick", pick, act[pick] + pick.objects());
+    spec.relation("move", move, act[move] + move.objects());
+    spec.targets("open", goal[todo]);
+    spec.targets("act", act);
+    return spec;
+}
+
+/// Rows of the node definition: a batch with goals, their constant literals and the actions of each state.
+struct NodeRows
+{
+    test::encoding_matrix::Batch batch;
+    std::unique_ptr<Labels> labels;
+    EncodeInput in;
+};
+
+std::unique_ptr<NodeRows> node_rows(const FlatEncoder& encoder, u64 G, u64 capacity, u64 seed)
+{
+    const rl::TaskTablePtr& table = encoder.context().table_ptr();
+    auto rows = std::make_unique<NodeRows>();
+    rows->batch = test::encoding_matrix::make_batch(table, G, true, seed);
+    test::encoding_matrix::add_constant_rows(rows->batch, encoder.context(), 0, 5, seed + 1);
+    test::encoding_matrix::Inputs inputs;
+    inputs.row_goals = inputs.constants = true;
+    rows->in = test::encoding_matrix::host_input(rows->batch, G, inputs);
+    rows->labels = labels_of(*table, rows->in, capacity, true, false);
+    rows->in.actions = &rows->labels->x;
+    return rows;
+}
+
+TEST(DeviceRelations, NodesOfFactsGoalLiteralsAndActionsEqualTheHostEagerAndPrepared)
+{
+    SKIP_WITHOUT_GPU();
+    const auto ctx = device_context();
+    cuda::Stream stream;
+    const auto table = test::encoding_matrix::corpus()[4].table;  // gripper
+    u64 seed = 211;
+    for (const auto& [layout, index] : physical_modes())
+    {
+        const auto encoder = FlatEncoder::create(table, node_definition(), physical_of(layout, index));
+        cuda::DeviceEncoder device(ctx, encoder);
+        device.reserve(cuda::BatchShape{41, 0, 0, 0}, stream);
+        for (const u64 G : {1u, 41u})
+            for (const u64 extra : {0u, 19u})
+            {
+                SCOPED_TRACE(std::to_string(G) + " rows, " + std::to_string(extra) + " spare entries");
+                const auto rows = node_rows(*encoder, G, 24 * G, ++seed);
+                expect_device_equals_host(ctx, stream, device, *encoder->encode(rows->in),
+                                          operands_of(encoder->schema(), rows->in),
+                                          capacities_of(*encoder, rows->in, extra));
+                if (::testing::Test::HasFailure())
+                    return;
+            }
+    }
+}
+
+TEST(DeviceRelations, ACapturedEncodeOfGoalAndActionNodesReplaysNewRows)
+{
+    SKIP_WITHOUT_GPU();
+    const auto ctx = device_context();
+    cuda::Stream stream;
+    const auto table = test::encoding_matrix::corpus()[4].table;  // gripper
+    const u64 G = 23, capacity = 24 * G;
+    const auto encoder = FlatEncoder::create(table, node_definition(), physical_of(Layout::Graph, IndexType::I32));
+    const EncodingSchema& schema = encoder->schema();
+    const LogicalSignature signature = logical_signature(schema);
+    cuda::DeviceEncoder device(ctx, encoder);
+    std::vector<std::unique_ptr<NodeRows>> rows;
+    for (const u64 seed : {301u, 302u, 303u})
+        rows.push_back(node_rows(*encoder, G, capacity, seed));
+    Capacities caps = capacities_of(*encoder, rows[0]->in, 3);
+    for (const auto& r : rows)
+    {
+        const Capacities c = capacities_of(*encoder, r->in, 3);
+        caps.shape.entities = std::max(caps.shape.entities, c.shape.entities);
+        caps.shape.args = std::max(caps.shape.args, c.shape.args);
+        caps.shape.targets = std::max(caps.shape.targets, c.shape.targets);
+        for (usize k = 0; k < c.collections.size(); ++k)
+            caps.collections[k] = std::max(caps.collections[k], c.collections[k]);
+    }
+    const Operands operands = operands_of(schema, rows[0]->in);
+    const cuda::PreparedEncode prepared = device.prepare(prepared_shape(signature, operands, G, caps));
+    const Call call = device_call(ctx, stream, schema, signature, operands, caps);
+    cuda::DeviceBuffer scratch(ctx, prepared.scratch_bytes(), stream);
+    const cuda::EncodingAcquisition context = device.context().acquire(stream);
+    const auto graph = capture(stream, [&]
+                               { prepared.encode(context, stream, scratch.data(), scratch.size(), call.in, call.out); });
+    EXPECT_EQ(graph->nodes.copies, 0u) << "a copy between the host and the device";
+    EXPECT_EQ(graph->nodes.others, 0u) << "an allocation or another node";
+    for (const auto& r : rows)
+    {
+        for (const auto& [name, o] : operands_of(schema, r->in))
+            rewrite(call, signature, stream, name, o);
+        cuda::check(cudaGraphLaunch(graph->exec, stream), "replay");
+        expect_host_bytes(*encoder->encode(r->in), download(call, signature, stream));
     }
 }
 

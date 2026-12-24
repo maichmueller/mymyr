@@ -84,8 +84,13 @@ an encode call from the inputs of an observation.
 ### Relation definitions
 
 A definition declares [node sets](encoding.md#node-sets) over facts, goal and subgoal literals, actions and the rows of
-its inputs, and a relation takes any number of nodes of any of them. Definitions stored by an earlier release load with
-the same fingerprint, relations and batches.
+its inputs, and a relation takes any number of nodes of any of them, on the CPU, on CUDA devices, in torch and in JAX.
+Definitions stored by an earlier release load with the same fingerprint, relations and batches.
+
+The [call of an encoder](encoding.md#the-call-of-a-relation-definition) with goals or subgoal layers has the optional
+operands `goal_constants` and `subgoal_constants`, the constant literals of the masks: `encoder.signature["operands"]`
+lists them before the inputs of a definition, so find the operands of `mymyr::encode_flat_v2` by their names. An input
+of a definition can no longer have one of these two names.
 
 | Before | Now |
 |---|---|

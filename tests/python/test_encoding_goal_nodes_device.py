@@ -275,25 +275,30 @@ def test_opcheck_of_the_op_with_goal_nodes(rows_of):  # noqa: F811
         rt.unregister(handle)
 
 
+def first(masks, live):
+    """The masks of the first ``live`` rows with their constant literals."""
+    part = [x[:live] for x in masks]
+    return type(masks)(*part, *[None] * (4 - len(part)), masks.unsatisfiable[:live],
+                       constants=None if masks.constants is None else masks.constants[:live])
+
+
 @pytest.mark.needs_gil
 @pytest.mark.parametrize("form", ["every-target", "open-goals"])
 def test_the_call_of_the_signature_equals_the_host(rows_of, form):  # noqa: F811
     """mymyr::encode_flat_v2: the operands of ``encode`` in the encoder's logical order, then the live rows."""
     from mymyr.encoding import _call
 
-    rows = rows_of("blocks__probBLOCKS-8-0")
+    rows = rows_of("gripper__prob05")
     encoder = encoding.FlatRelationEncoder(rows.table, max_goal_level=2, **FORMS[form])
     (words, _, given), (device_words, _, device_given) = tables_of(rows, encoder, "goals", "subgoals", "actions")
-    # the masks alone: the constant literals of goals are not operands of the call
-    given, device_given = ({key: value if key == "actions" else tuple(value) for key, value in g.items()}
-                           for g in (given, device_given))
+    assert given["goals"].constants is not None or given["subgoals"].constants is not None
     need = exact_capacities(encoder.encode(words, **given))
     capacities = {unit: size + 3 * (unit != "graphs") for unit, size in need.items()}
     sizes = list(_call.capacities_of(encoder, capacities))
     handle = rt.register(encoder)
     try:
         for live in (len(words), 3, 0):
-            masks = {key: tuple(x[:live] for x in value) for key, value in given.items() if key != "actions"}
+            masks = {key: first(value, live) for key, value in given.items() if key != "actions"}
             host = encoder.encode(words[:live], actions=rl.expand(rows.table, words[:live]), **masks)
             count = torch.tensor([live], device=gpu())
             slots = _call.operands(encoder, device_words, live=count, **device_given)

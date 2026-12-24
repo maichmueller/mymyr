@@ -172,9 +172,12 @@ struct GraphBounds
     /// A custom schema (EncodingSchema::custom): the most custom cells of an instance, the most tuples and arguments of
     /// its cells over the facts of an instance (their slot ranges and static rows), and the collections of its
     /// definition. Its cells over inputs and its collections (`custom_inputs`) are bounded by the extents of a call's
-    /// inputs, not by the table.
+    /// inputs, not by the table. `node_cells`: the node cells of its sets; `custom_nodes`, `custom_targets`: the most
+    /// nodes of an instance's graph in its sets and the targets among all node cells, but those of actions and items;
+    /// `constant_custom`: what a constant literal of a row adds to the totals of its graph.
     bool custom = false;
     u64 custom_cells = 0, custom_tuples = 0, custom_args = 0;
+    u64 node_cells = 0, custom_nodes = 0, custom_targets = 0, constant_custom = 0;
     u32 collections = 0;
     bool custom_inputs = false;
 };

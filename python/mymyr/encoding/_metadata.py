@@ -74,6 +74,20 @@ def _options(batch: Any) -> Any:
     return batch.schema.options if options is None else options
 
 
+def _node_items(batch: Any) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """The entity roles of the goal literals and of the actions among the nodes of the batch's definition (none for a
+    preset); a device batch keeps them in its layout, which torch.compile traces."""
+    goals, actions = getattr(batch, "_layout", batch.schema)._node_items
+    return tuple(goals), tuple(actions)
+
+
+def _lists(batch: Any, roles: tuple[int, ...]) -> bool:
+    """Whether the targets of the batch's schema can be nodes of one of these entity roles."""
+    listed = getattr(getattr(batch, "_layout", None), "target_roles", None)
+    listed = target_roles(batch.schema) if listed is None else listed
+    return any(role in listed for role in roles)
+
+
 def _search(boundaries: Any, values: Any, side: str = "left") -> Any:
     """``searchsorted`` of values of any memory layout: torch warns about those that are not contiguous, which a
     transposed argument and what is computed from it are."""

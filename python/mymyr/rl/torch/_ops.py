@@ -76,8 +76,8 @@ an instance sampler, ``reset_counts`` [N] int32 (the sampler's per-env counters,
   their derived words (``previous`` [N, W], ``previous_derived`` [N, D]).
 - ``mymyr::encode_flat_v2(encoder, operands, capacities, threads=1)``: the same encoding through the encoder's call
   signature (version 2), on CPU and CUDA tensors: ``operands`` one tensor or None per logical operand of the encoder
-  (the definition's inputs included), then the live rows; ``capacities`` entities, args, targets, history and one per
-  collection; returns the variant's results (``DeviceFlatBatch.from_call`` wraps them).
+  (the constant literals of its goals and the definition's inputs included), then the live rows; ``capacities``
+  entities, args, targets, history and one per node set of the definition; returns the variant's results (``DeviceFlatBatch.from_call`` wraps them).
 - ``mymyr::visited_mask(table, count, succ_hash, parent, rows)``: membership of successor hashes in visited tables
   (bool [M]); ``mymyr::clear_visited(env, ...)``: restarts the visited tables of rows.
 - ``mymyr::target_visited(target, role, ref, entity_offsets, live, row_offsets, row_index, succ_hash, status, table,

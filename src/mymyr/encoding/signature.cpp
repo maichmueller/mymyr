@@ -10,11 +10,12 @@ namespace
 {
 [[noreturn]] void invalid(const std::string& why) { throw std::invalid_argument("mymyr: encoding: " + why); }
 
-constexpr std::array<std::string_view, 25> k_core_operands = {
+constexpr std::array<std::string_view, 27> k_core_operands = {
     "states", "task_ids", "derived", "goal_pos", "goal_neg", "goal_derived_pos", "goal_derived_neg", "subgoal_pos",
     "subgoal_neg", "subgoal_derived_pos", "subgoal_derived_neg", "history_pos", "history_neg", "history_dt",
     "history_count", "history_derived_pos", "history_derived_neg", "history_action_schema", "history_action_binding",
-    "action_offsets", "action_schema", "action_binding", "action_parent", "action_index", "action_status"};
+    "action_offsets", "action_schema", "action_binding", "action_parent", "action_index", "action_status",
+    "goal_constants", "subgoal_constants"};
 }  // namespace
 
 bool is_core_operand(std::string_view name) noexcept
@@ -72,6 +73,10 @@ void check_presence(const EncodingSchema& schema, const LogicalSignature& signat
                 invalid("the operand '" + operands[core[static_cast<usize>(role)]].name +
                         "' is given without the expansion rows");
     }
+    if (given(R::GoalConstants) && !given(R::GoalPos))
+        invalid("the constant literals of the goals are given without the goal masks");
+    if (given(R::SubgoalConstants) && !given(R::SubgoalPos))
+        invalid("the constant literals of the subgoal layers are given without the subgoal masks");
     if (schema.has_history())
     {
         const bool masks = given(R::HistoryPos), actions = given(R::HistoryActionSchema);
@@ -183,6 +188,10 @@ LogicalSignature logical_signature(const EncodingSchema& schema)
         operand("previous", "uint64", {"G", "W"}, false, R::Previous);
         operand("previous_derived", "uint64", {"G", "D"}, true, R::PreviousDerived);
     }
+    if (schema.has_goal_complete())
+        operand("goal_constants", "int32", {"G", "Cg", "Mg"}, true, R::GoalConstants);
+    if (schema.has_subgoals())
+        operand("subgoal_constants", "int32", {"G", "Cs", "Ms"}, true, R::SubgoalConstants);
     if (schema.spec())
         for (u32 k = 0; k < schema.spec()->inputs.size(); ++k)
         {

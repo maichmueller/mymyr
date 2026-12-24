@@ -6,6 +6,7 @@
 #include "encoding_scratch.hpp"
 #include "mymyr/encoding/detail/goal_bounds.hpp"
 #include "mymyr/encoding/detail/horizon.hpp"
+#include "mymyr/encoding/detail/node_bounds.hpp"
 #include "mymyr/cuda/lifted.hpp"
 #include "mymyr/cuda/waits.hpp"
 #include "mymyr/rl/task_arrays.hpp"
@@ -13,9 +14,11 @@
 #include <algorithm>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 
 namespace mymyr::cuda
@@ -126,7 +129,7 @@ std::shared_ptr<detail::EncodingFacts> context_facts(const encoding::EncodingCon
     bounds.history = history;
     bounds.numeric_words = host.table().numeric_words();
     bounds.schemas = v.num_schemas;
-    bounds.variable_inputs = schema.options().include_actions || schema.has_horizon();
+    bounds.variable_inputs = schema.reads_actions() || schema.has_horizon();
     const u32 instances = host.table().size();
     std::vector<u32> modes(instances, 0);
     for (u32 i = 0; i < instances; ++i)
@@ -154,9 +157,12 @@ std::shared_ptr<detail::EncodingFacts> context_facts(const encoding::EncodingCon
         {
             const bool goal_reads = ed::reads_derived(inst, m != 0, m == 2);
             facts.reads_derived[m] = facts.reads_derived[m] || goal_reads;
-            if (goal_reads)
+            // the axioms of an instance whose definition reads derived atoms of the previous state alone, too
+            const bool evaluated =
+                goal_reads || (v.previous && ed::reads_previous_derived(inst, m != 0, m == 2, false));
+            if (evaluated)
                 modes[i] |= 1u << m;
-            if (goal_reads || layer_reads)
+            if (evaluated || layer_reads)
                 modes[i] |= 1u << (m + 3);
         }
         // Cell scratch covers every optional lane combination. Fixed-row output bounds omit expansion tuples,
@@ -257,7 +263,35 @@ std::shared_ptr<detail::EncodingFacts> context_facts(const encoding::EncodingCon
         facts.item_tuples.assign(custom.num_inputs, 0);
         facts.item_args.assign(custom.num_inputs, 0);
         facts.item_targets.assign(custom.num_inputs, 0);
+        facts.item_nodes.assign(custom.num_inputs, 0);
+        facts.item_node_targets.assign(custom.num_inputs, 0);
         std::vector<u64> item_tuples(custom.num_inputs), item_args(custom.num_inputs), item_targets(custom.num_inputs);
+        // the expressions and node cells of a definition: the bound of an item is that of one item of each input
+        const ed::NodeTables tables = custom.nodes ? ed::node_tables(custom) : ed::NodeTables{};
+        std::vector<ed::InputView> one(custom.num_inputs, ed::InputView{});
+        for (ed::InputView& input : one)
+            input.extent = input.keep_last = 1;
+        const auto one_action = [](const u32*, u32) { return u64{0}; };  // counted in 64 bits (variable_inputs)
+        bounds.node_cells = custom.num_node_cells;
+        // the entries of the totals that a constant literal of a row adds, by its level, predicate and sign
+        std::map<std::tuple<i32, u32, u32>, u64> constants;
+        const auto constant = [&constants](const ed::MaskExpression& e, u64 entries)
+        {
+            if (const i32 level = ed::literal_level(e); level >= 0)
+            {
+                u64& total = constants[{level, e.predicate, e.flags & ed::k_mask_negative}];
+                total = add(total, entries);
+            }
+        };
+        for (u32 k = 0; k < tables.num_cells; ++k)
+        {
+            const ed::NodeCell& cell = tables.cells[k];
+            // a node is an entity and an entry of its set
+            if (cell.kind == static_cast<u32>(ed::NodeCellKind::Facts))
+                constant(tables.expressions[tables.parts[cell.first_part].expression],
+                         (cell.block == static_cast<u32>(ed::NodeBlock::Own) ? 2u : 0u) +
+                             (cell.targets != 0 ? 1u : 0u));
+        }
         for (u32 i = 0; i < instances; ++i)
         {
             const ed::CustomCells cells = ed::custom_cells(custom, i);
@@ -270,6 +304,20 @@ std::shared_ptr<detail::EncodingFacts> context_facts(const encoding::EncodingCon
             {
                 const ed::CustomCell& cell = cells.cells[c];
                 const auto op = static_cast<ed::CustomOp>(cell.op);
+                if (op == ed::CustomOp::Actions)
+                    continue;
+                if (op == ed::CustomOp::Expression)
+                {
+                    const ed::MaskExpression& e = tables.expressions[cell.operand];
+                    const u64 n = ed::expression_bound(ed::instance_view(v, i), e, false);
+                    u64& to = e.input == ed::k_no_node_input ? tuples : item_tuples[e.input];
+                    u64& to_args = e.input == ed::k_no_node_input ? args : item_args[e.input];
+                    to = add(to, n);
+                    to_args = add(to_args, mul(n, cell.arity));
+                    if (i == 0)
+                        constant(e, 1 + u64{cell.arity});
+                    continue;
+                }
                 if (op == ed::CustomOp::Rows || op == ed::CustomOp::Items || op == ed::CustomOp::Pairs)
                 {
                     if (i == 0)
@@ -289,8 +337,24 @@ std::shared_ptr<detail::EncodingFacts> context_facts(const encoding::EncodingCon
                 tuples = add(tuples, cell.b - cell.a);
                 args = add(args, mul(cell.b - cell.a, cell.arity));
             }
+            u64 nodes = 0, targets = 0;
+            std::vector<u64> item_nodes(custom.num_inputs, 0), item_node_targets(custom.num_inputs, 0);
+            for (u32 k = 0; k < tables.num_cells; ++k)
+            {
+                const ed::NodeCell& cell = tables.cells[k];
+                const u64 n = ed::node_cell_bound(custom, ed::instance_view(v, i), cell, one.data(), false, one_action);
+                const bool graph = cell.input == ed::k_no_node_input;
+                u64& of_nodes = graph ? nodes : item_nodes[cell.input];
+                u64& of_targets = graph ? targets : item_node_targets[cell.input];
+                of_nodes = add(of_nodes, cell.block == static_cast<u32>(ed::NodeBlock::Own) ? n : 0);
+                of_targets = add(of_targets, cell.targets != 0 ? n : 0);
+            }
+            bounds.custom_nodes = std::max(bounds.custom_nodes, nodes);
+            bounds.custom_targets = std::max(bounds.custom_targets, targets);
             for (u32 k = 0; k < custom.num_inputs; ++k)
             {
+                facts.item_nodes[k] = std::max(facts.item_nodes[k], item_nodes[k]);
+                facts.item_node_targets[k] = std::max(facts.item_node_targets[k], item_node_targets[k]);
                 facts.item_tuples[k] = std::max(facts.item_tuples[k], item_tuples[k]);
                 facts.item_args[k] = std::max(facts.item_args[k], item_args[k]);
                 facts.item_targets[k] = std::max(facts.item_targets[k], item_targets[k]);
@@ -311,11 +375,17 @@ std::shared_ptr<detail::EncodingFacts> context_facts(const encoding::EncodingCon
         for (u32 k = 0; k < custom.num_collections; ++k)
             facts.collection_inputs.push_back(
                 custom.collections[u64{k} * ed::k_collection_columns + ed::k_collection_input]);
-        bounds.custom_inputs = !facts.input_cells.empty() || custom.num_collections != 0 ||
-                               std::ranges::any_of(facts.item_tuples, [](u64 n) { return n != 0; });
+        const auto counted = [](u64 n) { return n != 0; };
+        bounds.custom_inputs =
+            !facts.input_cells.empty() ||
+            std::ranges::any_of(facts.collection_inputs, [](u32 input) { return input != ed::k_no_node_input; }) ||
+            std::ranges::any_of(facts.item_tuples, counted) || std::ranges::any_of(facts.item_nodes, counted) ||
+            std::ranges::any_of(facts.item_node_targets, counted);
+        for (const auto& [key, entries] : constants)
+            bounds.constant_custom = std::max(bounds.constant_custom, entries);
     }
     if (!facts.derived_words ||
-        !(facts.reads_derived[0] || facts.reads_derived[1] || facts.reads_derived[2] || facts.reads_derived_layers))
+        std::ranges::all_of(modes, [](u32 evaluated) { return evaluated == 0; }))
         return out;
     facts.axioms.resize(instances);
     for (u32 i = 0; i < instances; ++i)
@@ -844,6 +914,7 @@ bool constants_fit(const GraphBounds& bounds, const ScratchLayout& layout, u64 g
     u64 literal = add(add(bounds.constant_entities, bounds.constant_targets), bounds.constant_tuples);
     if (!layout.relation_major)
         literal = add(literal, bounds.constant_args);
+    literal = add(literal, bounds.constant_custom);
     return mul(graphs, add(add(layout.graph_scan, mul(literals, literal)), bounds.constant_auxiliary ? 1 : 0)) <=
            std::numeric_limits<u32>::max();
 }
@@ -872,8 +943,9 @@ ScratchLayout scratch_layout(const BatchShape& shape, const GraphBounds& bounds,
     bool unbounded = false;
     if (bounds.custom)
     {
-        const CustomGraphBound part = custom ? *custom : CustomGraphBound{bounds.custom_tuples, bounds.custom_args, 0};
-        graph = add(graph, add(part.tuples, mul(2, part.entities)));
+        const CustomGraphBound part = custom ? *custom : CustomGraphBound{bounds.custom_tuples, bounds.custom_args,
+                                                                            bounds.custom_nodes, bounds.custom_targets};
+        graph = add(graph, add(add(part.tuples, mul(2, part.entities)), part.targets));
         if (!out.relation_major)
             graph = add(graph, part.args);
         unbounded = bounds.custom_inputs && !custom;
@@ -888,7 +960,8 @@ ScratchLayout scratch_layout(const BatchShape& shape, const GraphBounds& bounds,
     out.cell_counts = round_up(add(k_flag_bytes, mul(out.wide ? 8 : 4, out.scan_length)));
     // a graph's native cell counts, then (a custom schema) its custom cell counts: relation-major, for the structured
     // kernels alone, which also encode the subgoal layers and the history steps of a live row count
-    out.cell_stride = add(bounds.cells, bounds.custom_cells);
+    // (and the two words of each of its node cells)
+    out.cell_stride = add(add(bounds.cells, bounds.custom_cells), mul(2, bounds.node_cells));
     const bool counts =
         !out.relation_major || bounds.variable_inputs || bounds.custom || bounds.levels || bounds.history;
     out.cell_entries = counts ? mul(G, out.cell_stride) : 0;
@@ -900,7 +973,8 @@ ScratchLayout scratch_layout(const BatchShape& shape, const GraphBounds& bounds,
     out.action_storage = add(out.level_storage, round_up(mul(8, mul(G, out.level_stride))));
     // Independent cursors per graph: the action merge is serial within a graph.
     out.action_stride = bounds.variable_inputs ? add(mul(2, bounds.schemas), 3) : 0;
-    out.scan_temp = add(out.action_storage, round_up(mul(4, mul(G, out.action_stride))));
+    out.node_first = add(out.action_storage, round_up(mul(4, mul(G, out.action_stride))));
+    out.scan_temp = add(out.node_first, round_up(mul(8, mul(G, bounds.node_cells))));
     out.scan_temp_bytes = totals_scan_temp_bytes(out.scan_length, out.wide);
     out.bytes = add(out.scan_temp, round_up(out.scan_temp_bytes));
     return out;
@@ -908,7 +982,8 @@ ScratchLayout scratch_layout(const BatchShape& shape, const GraphBounds& bounds,
 
 CustomGraphBound custom_graph_bound(const EncodingFacts& facts, const u64* extents)
 {
-    CustomGraphBound out{facts.bounds.custom_tuples, facts.bounds.custom_args, 0};
+    CustomGraphBound out{facts.bounds.custom_tuples, facts.bounds.custom_args, facts.bounds.custom_nodes,
+                         facts.bounds.custom_targets};
     std::vector<encoding::detail::InputView> inputs = facts.inputs;
     for (usize k = 0; k < inputs.size(); ++k)
         inputs[k].extent = extents[k];
@@ -919,7 +994,8 @@ CustomGraphBound custom_graph_bound(const EncodingFacts& facts, const u64* exten
         out.args = add(out.args, mul(n, cell.arity));
     }
     for (const u32 input : facts.collection_inputs)
-        out.entities = add(out.entities, std::min<u64>(extents[input], inputs[input].keep_last));
+        if (input != encoding::detail::k_no_node_input)
+            out.entities = add(out.entities, std::min<u64>(extents[input], inputs[input].keep_last));
     // the item cells per retained item, their per-tuple targets with the entities (they are entities and targets)
     for (usize k = 0; k < inputs.size(); ++k)
     {
@@ -927,6 +1003,9 @@ CustomGraphBound custom_graph_bound(const EncodingFacts& facts, const u64* exten
         out.tuples = add(out.tuples, mul(used, facts.item_tuples[k]));
         out.args = add(out.args, mul(used, facts.item_args[k]));
         out.entities = add(out.entities, mul(used, facts.item_targets[k]));
+        const u64 rows = encoding::detail::used_items(inputs[k]);
+        out.entities = add(out.entities, mul(rows, facts.item_nodes[k]));
+        out.targets = add(out.targets, mul(rows, facts.item_node_targets[k]));
     }
     return out;
 }
@@ -966,6 +1045,7 @@ ScratchView scratch_view(const ScratchLayout& layout, void* block) noexcept
     out.level_stride = layout.level_stride;
     out.action_storage = reinterpret_cast<u32*>(base + layout.action_storage);
     out.action_stride = layout.action_stride;
+    out.node_first = reinterpret_cast<u64*>(base + layout.node_first);
     out.scan_temp = base + layout.scan_temp;
     out.scan_temp_bytes = layout.scan_temp_bytes;
     out.wide = layout.wide;
@@ -997,9 +1077,6 @@ void DeviceEncoder::check_schema(const encoding::EncodingSchema& schema)
     if (schema.stores_node_value()) refuse("Simple with numeric relations");
     // the nodes and edges of a horizon are encoded into relations only
     if (schema.has_horizon() && schema.emits_simple()) refuse("Simple horizons");
-    if (!schema.nodes().empty() || (schema.custom() && schema.spec()->reads_actions()))
-        refuse("definitions with nodes of literals, atoms or actions, conjunctions of masks, the actions of a call or "
-               "targets of node sets: encode on the CPU");
     if (schema.custom())
     {
         if (const u32 n = detail::custom_addresses(*schema.spec()); n > detail::k_custom_addresses)
@@ -1566,7 +1643,7 @@ void DeviceEncoder::run(Phase phase, const detail::EncodingExecution& execution,
         if (!detail::custom_launch_fits(context.view.num_virtual, static_cast<u32>(schema.num_relations()),
                                         opts.layout == encoding::Layout::Relation,
                                         opts.index == encoding::IndexType::I64, custom->fixed.shared_bytes,
-                                        detail::kernel_family(context.view)))
+                                        detail::kernel_family(context.view, &custom->fixed.custom)))
             invalid("the definition's " + std::to_string(program->inputs.size()) + " inputs and " +
                     std::to_string(program->collections.size()) + " collections, " +
                     std::to_string(schema.num_relations()) + " relations and " +
@@ -1650,8 +1727,8 @@ void DeviceEncoder::run(Phase phase, const detail::EncodingExecution& execution,
     }
     if (in.actions.offsets)
     {
-        if (!opts.include_actions)
-            invalid("device expansion rows require action relations");
+        if (!schema.reads_actions())
+            invalid("device expansion rows require action relations, or a definition that reads the actions");
         if ((in.actions.capacity && !in.actions.schema) ||
             (in.actions.capacity && in.actions.label_width && !in.actions.binding))
             invalid("the device expansion needs schema and binding arrays");
@@ -1917,6 +1994,8 @@ void DeviceEncoder::run(Phase phase, const detail::EncodingExecution& execution,
         p.layers.history = {};
     }
     p.fill_floor = fill_floor;
+    if (custom)
+        custom->fixed.node_first = scratch.node_first;
     p.level_storage = scratch.level_storage;
     p.level_stride = scratch.level_stride;
     p.order = launch.order;

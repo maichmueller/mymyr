@@ -572,11 +572,12 @@ Explanation explain(const EncodingContext& context)
     if (program)
     {
         const LogicalSignature signature = logical_signature(schema);
-        for (const SpecProgram::Input& in : program->inputs)
+        for (u32 k = 0; k < program->inputs.size(); ++k)
         {
+            const SpecProgram::Input& in = program->inputs[k];
             InputRequirement requirement{in.name, std::string(to_string(in.kind)), in.optional, {}};
             for (const SignatureArray& array : signature.operands)
-                if (array.name == in.name || array.name.starts_with(in.name + "."))
+                if (array.input == k)
                     requirement.arrays.push_back(array);
             out.inputs.push_back(std::move(requirement));
         }

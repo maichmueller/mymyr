@@ -42,9 +42,23 @@ enum class KernelFamily : u32
     Cells = 0,     // no goal nodes that relations share (encoding.cu)
     Nodes = 1,     // with them (ContextView::goal_nodes; encoding_goal_nodes.cu)
     Previous = 2,  // rows that bring a previous state (ContextView::previous; encoding_previous.cu)
+    // the launches of definitions with node sets over literals, atoms and actions, and of their relations
+    // (CustomView::nodes), without and with a previous state (encoding_sets.cu, encoding_previous_sets.cu): custom
+    // kernels only
+    Sets = 3,
+    PreviousSets = 4,
 };
-inline KernelFamily kernel_family(const encoding::detail::ContextView& context)
+/// Whether the kernels of a family write node sets (encoding::detail::fill_graph_custom with `Sets`).
+__host__ __device__ constexpr bool writes_node_sets(KernelFamily family)
 {
+    return family == KernelFamily::Sets || family == KernelFamily::PreviousSets;
+}
+/// The kernels of a context, or of a launch of the definition `custom` in it.
+inline KernelFamily kernel_family(const encoding::detail::ContextView& context,
+                                  const encoding::detail::CustomView* custom = nullptr)
+{
+    if (custom && custom->nodes)
+        return context.previous ? KernelFamily::PreviousSets : KernelFamily::Sets;
     return context.previous     ? KernelFamily::Previous
            : context.goal_nodes ? KernelFamily::Nodes
                                 : KernelFamily::Cells;
@@ -212,6 +226,7 @@ struct CustomFixed
     CustomItemInput items[k_custom_item_inputs]{};  // per sequence with signed masks or a tagged binding, in input order
     u64 capacity[k_custom_collections]{};  // per collection: the entries of its entity and field arrays
     u64 shared_bytes = 0;             // the dynamic shared memory of the views a block builds (custom_shared_bytes)
+    u64* node_first = nullptr;        // [graphs, CustomView::num_node_cells] the first entity of each node cell
     u32 custom_counts = 0;            // the first entry of a graph's custom cell counts in the cell count scratch
     u32 addresses = 0;                // the entries of CustomBlock::address in use
     u32 declared = 0;                 // a preset's history run as declarations: its steps are the sequence `history`,
@@ -327,7 +342,7 @@ __host__ __device__ inline u32 fill_class_of(u32 lanes) { return lanes == 1 ? 0u
 [[nodiscard]] u64 fill_shared_required(u32 virtual_nodes, u32 relations, u32 lanes, bool relation_major, bool index64,
                                        KernelFamily family);
 
-/// The count and fill kernels of a family of contexts.
+/// The count and fill kernels of a family of contexts. A family with node sets has the custom ones only.
 template<KernelFamily Family>
 struct EncodeKernels
 {

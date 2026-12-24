@@ -25,7 +25,9 @@ from mymyr.encoding._metadata import (
     _by_domain,
     _cast,
     _graphs,
+    _lists,
     _namespace,
+    _node_items,
     _of_suite,
     _options,
     _target_offsets,
@@ -137,6 +139,8 @@ def target_mask(batch: FlatBatch | DeviceFlatBatch | JaxFlatBatch | SuiteBatch |
 
 def _need_keys(batch: Any) -> None:
     """Refuses a batch whose goal targets do not carry literal keys."""
+    if _lists(batch, _node_items(batch)[0]):
+        return
     options = _options(batch)
     if not any(name.startswith(("goal", "subgoal")) for name in options["targets"]):
         raise _error("goal_of_target: the batch has no goal targets: its schema's targets are "
@@ -179,10 +183,16 @@ def goal_of_target(batch: FlatBatch | DeviceFlatBatch | JaxFlatBatch | SuiteBatc
     count = xp.where(live, offsets[1:] - offsets[:-1], 0)
     known = (slots >= 0) & (slots < _along(count, slots))
     at = xp.where(known, _along(offsets[:-1], slots) + slots, 0)
-    group = _array(batch, "target_group")[at]
-    # the goals, the subgoals and their parts
-    goal = (group < 2) | ((group >= _CODES["goal_satisfied"]) & (group <= _CODES["subgoal_kept_unsatisfied"]))
-    return _wide(xp.where(known & goal, _array(batch, "entity_ref")[entities[at]], -1))
+    ref = _array(batch, "entity_ref")[entities[at]]
+    if own := _node_items(batch)[0]:  # a definition: by the roles of its goal nodes, in any group
+        role = _array(batch, "entity_role")[entities[at]]
+        goal = role == own[0]
+        for code in own[1:]:
+            goal = goal | (role == code)
+    else:  # the goals, the subgoals and their parts
+        group = _array(batch, "target_group")[at]
+        goal = (group < 2) | ((group >= _CODES["goal_satisfied"]) & (group <= _CODES["subgoal_kept_unsatisfied"]))
+    return _wide(xp.where(known & goal, ref, -1))
 
 
 # ------------------------------------------------------------------------------------------------ the slots of a source

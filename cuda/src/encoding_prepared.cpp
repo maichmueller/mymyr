@@ -52,6 +52,8 @@ struct Binding
         ActionStatus,
         Previous,
         PreviousDerived,
+        GoalConstants,
+        SubgoalConstants,
         InputWords,
         InputCount,
         InputObjects,
@@ -140,7 +142,7 @@ detail::Binding::Role operand_role(const encoding::SignatureArray& operand)
     static_assert(same(B::States, R::States) && same(B::GoalDerivedNeg, R::GoalDerivedNeg) &&
                   same(B::SubgoalDerivedNeg, R::SubgoalDerivedNeg) && same(B::HistoryCount, R::HistoryCount) &&
                   same(B::HistoryActionBinding, R::HistoryActionBinding) && same(B::ActionStatus, R::ActionStatus) &&
-                  same(B::PreviousDerived, R::PreviousDerived) &&
+                  same(B::PreviousDerived, R::PreviousDerived) && same(B::SubgoalConstants, R::SubgoalConstants) &&
                   same(B::InputHead, R::InputHead) && same(B::InputMaskDerivedNeg, R::InputMaskDerivedNeg) &&
                   same(B::InputBinding, R::InputBinding));
     if (operand.role > R::InputBinding)
@@ -328,6 +330,16 @@ PreparedEncode DeviceEncoder::prepare(const PreparedShape& shape) const
                 in.previous_stride = extent(i, 1);
                 break;
             case detail::Binding::PreviousDerived: in.previous_derived_stride = extent(i, 1); break;
+            case detail::Binding::GoalConstants:
+            case detail::Binding::SubgoalConstants:
+            {
+                encoding::ConstantInput& c =
+                    b.role == detail::Binding::GoalConstants ? in.goal_constants : in.subgoal_constants;
+                c.capacity = narrow(extent(i, 1), name);
+                c.width = narrow(extent(i, 2), name);
+                c.stride = mul(extent(i, 1), extent(i, 2), name);
+                break;
+            }
             case detail::Binding::GoalPos:
                 in.goal_words = narrow(extent(i, 1), name);
                 in.goal_stride = extent(i, 1);
@@ -373,7 +385,7 @@ PreparedEncode DeviceEncoder::prepare(const PreparedShape& shape) const
         state->operands.push_back(b);
     }
     // the expansion rows: their offsets and labels together, the parent, index and status with them
-    if (opts.include_actions)
+    if (schema.reads_actions())
     {
         const bool rows = present(at(encoding::OperandRole::ActionOffsets));
         if (rows && opts.outputs != encoding::Outputs{encoding::Output::Relations})
@@ -542,7 +554,14 @@ PreparedEncode DeviceEncoder::prepare(const PreparedShape& shape) const
     state->collection_capacities = shape.collections;
 
     // the 32-bit counters of a graph, which the extents bound
-    detail::check_counters(*m_context->host(), facts, opts, in, extents);
+    // (constant literals count where the call has rows of them: any address stands for theirs)
+    static constexpr i32 constant_row = 0;
+    DeviceEncodeInput counted = in;
+    if (counted.goal_constants.capacity != 0)
+        counted.goal_constants.rows = &constant_row;
+    if (counted.subgoal_constants.capacity != 0)
+        counted.subgoal_constants.rows = &constant_row;
+    detail::check_counters(*m_context->host(), facts, opts, counted, extents);
     // the scratch, laid out for the inputs' extents
     state->scratch_shape.graphs = G;
     std::optional<detail::CustomGraphBound> bound;
@@ -550,13 +569,17 @@ PreparedEncode DeviceEncoder::prepare(const PreparedShape& shape) const
         bound = detail::custom_graph_bound(facts, extents.data());
     state->layout = detail::encoding_scratch_layout(state->scratch_shape, facts, opts.layout, schema.num_relations(),
                                                     bound ? &*bound : nullptr);
+    if (const u64 literals = u64{in.goal_constants.capacity} + in.subgoal_constants.capacity;
+        literals && !detail::constants_fit(facts.bounds, state->layout, G, literals))
+        invalid("the constant literals of the rows could take the sizes past the 32-bit totals of the scratch: "
+                "give fewer literals per row or fewer rows");
     if (program && !detail::custom_launch_fits(m_context->m_view.num_virtual, static_cast<u32>(schema.num_relations()),
                                                opts.layout == encoding::Layout::Relation,
                                                opts.index == encoding::IndexType::I64,
                                                detail::custom_shared_bytes(static_cast<u32>(num_inputs), input_fields,
                                                                            static_cast<u32>(num_collections),
                                                                            collection_fields),
-                                               detail::kernel_family(m_context->m_view)))
+                                               detail::kernel_family(m_context->m_view, &facts.custom)))
         invalid("the definition's inputs and collections, relations and predicate virtual nodes need more shared "
                 "memory than a block has");
     PreparedEncode prepared;
@@ -638,6 +661,8 @@ void PreparedEncode::encode(const EncodingAcquisition& context, cudaStream_t str
         case detail::Binding::Derived: in.derived = words; break;
         case detail::Binding::Previous: in.previous = words; break;
         case detail::Binding::PreviousDerived: in.previous_derived = words; break;
+        case detail::Binding::GoalConstants: in.goal_constants.rows = ints; break;
+        case detail::Binding::SubgoalConstants: in.subgoal_constants.rows = ints; break;
         case detail::Binding::GoalPos: in.goal_pos = words; break;
         case detail::Binding::GoalNeg: in.goal_neg = words; break;
         case detail::Binding::GoalDerivedPos: in.goal_derived_pos = words; break;

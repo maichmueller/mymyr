@@ -4,6 +4,7 @@ a preset, checked against the second implementation in definition_reference.py."
 import itertools
 import pickle
 import random
+import types
 
 import numpy as np
 import pytest
@@ -49,6 +50,86 @@ def needed(batch):
     if names := list(batch.schema.spec.nodes):
         out["collections"] = {name: len(batch.nodes(name).entity) for name in names}
     return out
+
+
+def short_of(need):
+    """The capacities `need` with one entry less of each kind that it has."""
+    for unit in ("entities", "args", "targets"):
+        if need.get(unit):
+            yield {**need, unit: need[unit] - 1}
+    for name, size in need.get("collections", {}).items():
+        if size:
+            yield {**need, "collections": {**need["collections"], name: size - 1}}
+
+
+def larger(need, by=5):
+    return {unit: {name: n + by for name, n in size.items()} if unit == "collections" else size + by
+            for unit, size in need.items()}
+
+
+def larger_of(a, b):
+    """The larger capacity of each kind."""
+    return {unit: larger_of(size, b[unit]) if isinstance(size, dict) else max(size, b[unit])
+            for unit, size in a.items()}
+
+
+def moved(value, move):
+    """The arguments of an encode with `move` of each array."""
+    if value is None:
+        return None
+    if isinstance(value, dict):
+        return {name: moved(x, move) for name, x in value.items()}
+    if hasattr(value, "constants"):
+        return type(value)(*(moved(x, move) for x in (value.pos, value.neg, value.derived_pos, value.derived_neg)),
+                           value.unsatisfiable, constants=moved(value.constants, move))
+    if hasattr(value, "binding"):  # expansion rows
+        return types.SimpleNamespace(**{name: moved(getattr(value, name), move)
+                                        for name in ("offsets", "schema", "binding", "parent")})
+    return move(np.ascontiguousarray(value))
+
+
+def padded(masks, room):
+    """Goal masks with room for `room` constant literals per row."""
+    rows, held, width = masks.constants.shape
+    constants = np.concatenate([masks.constants, np.full((rows, room - held, width), -1, np.int32)], 1)
+    return type(masks)(masks.pos, masks.neg, masks.derived_pos, masks.derived_neg, masks.unsatisfiable,
+                       constants=constants)
+
+
+def padded_rows(actions, size):
+    """Expansion rows with room for `size` of them."""
+    rows = {name: np.asarray(getattr(actions, name)) for name in ("schema", "binding", "parent")}
+    return types.SimpleNamespace(offsets=np.asarray(actions.offsets), index=None, status=None, **{
+        name: np.concatenate([x, np.full((size - len(x), *x.shape[1:]), -1, np.int32)]) for name, x in rows.items()})
+
+
+def same_room(given):
+    """The arguments of several calls of one encoder and as many rows, with arrays of one shape: room for as many
+    constant literals per row and as many expansion rows as any of them has."""
+    for name in ("goals", "subgoals"):
+        held = [x[name].constants for x in given if name in x]
+        if held and held[0] is not None:
+            room = max(c.shape[1] for c in held)
+            for x in given:
+                x[name] = padded(x[name], room)
+    size = max((len(x["actions"].schema) for x in given if "actions" in x), default=0)
+    for x in given:
+        if "actions" in x:
+            x["actions"] = padded_rows(x["actions"], size)
+    return given
+
+
+def one_goal_for_all():
+    """The arguments of three rows with one row of goals, two literals of it static, and the encoder: a node for each
+    goal literal."""
+    table = reference.table()
+    spec = EncodingSpec()
+    fixed, open_goals = spec.goal.facts("road", 1, arity=2), spec.goal.facts("at", 1, arity=1)
+    for name, want in (("fixed", fixed), ("goal", open_goals)):
+        spec.relation(f"{name}_goal", want, spec.entities(name, want)[want] + want.objects)
+    states = np.repeat(np.asarray(table.tasks[0].encode([table.tasks[0].initial_state])), 3, 0)
+    goals = encoding.goal_masks(table, [["(road a b)", "(road b a)", "(at b)"]], [0], fixed="encode")
+    return dict(states=states, task_ids=np.zeros(3, np.int32), goals=goals), FlatRelationEncoder(table, spec=spec)
 
 
 @pytest.mark.parametrize("seed", range(4))
@@ -123,9 +204,8 @@ def test_the_torch_operator_encodes_random_definitions_on_the_cpu(live):
 
     for seed in range(400, 412):
         rng, definition, encoder = definition_of(seed)
-        call = reference.random_call(rng, definition, encoder, 4, fixed=False)
+        call = reference.random_call(rng, definition, encoder, 4)
         given = call.arguments()
-        given.update({name: tuple(given[name])[:4] for name in ("goals", "subgoals") if name in given})
         rows = 3 if live else 4
         batch = encoder.encode(**{**call.arguments(0, rows)})
         capacities = {name: size + 3 if name != "collections" else {n: c + 1 for n, c in size.items()}
@@ -467,48 +547,110 @@ def test_a_stream_keeps_the_derived_literals_of_an_encoder_that_reads_no_derived
     assert_same(stream.flush(), batch)
 
 
-# ------------------------------------------------------------------------------------------------------ other devices
-
-REFUSED = "the device does not encode definitions with nodes of literals"
+# ------------------------------------------------------------------------------------------------ the helpers of targets
 
 
-def met_goals(task):
-    """An encoder of the goal literals that hold, and the words of the initial state."""
-    spec = EncodingSpec()
-    held, want = spec.state.facts("at", arity=2), spec.goal.facts("at", 1, arity=2)
-    goal = spec.entities("goal", want)
-    spec.relation("met", want & held, goal[want & held])
-    return FlatRelationEncoder(task, spec=spec), np.asarray(task.encode([task.initial_state]))
+def shared_nodes():
+    """A preset with nodes of its goals and a definition's nodes of actions, both of them targets of one group."""
+    spec = EncodingSpec.preset(nodes=("object", "goal"), targets=(), include_actions=False)
+    x = spec.actions.of("move", arity=2)
+    move = spec.entities("move", x)
+    spec.relation("moves", x, move[x] + x.objects)
+    spec.targets("choice", spec.nodes["goal"])
+    spec.targets("choice", move)
+    return spec
 
 
-@pytest.mark.parametrize("platform", ["cpu", "gpu"])
-def test_jax_refuses_a_definition_with_nodes_of_literals(platform):
+def arrays_of(place):
+    """What moves an array of NumPy to a framework and a device, and the encode there."""
+    framework, device = place
+    if framework == "numpy":
+        return np.asarray, lambda encoder, words, **given: encoder.encode(words, **given)
+    if framework == "torch":
+        torch = pytest.importorskip("torch")
+        if device == "cuda" and not torch.cuda.is_available():
+            pytest.skip("no visible CUDA device (set CUDA_VISIBLE_DEVICES)")
+        to = lambda x: torch.from_numpy(np.array(x.view(np.int64) if x.dtype == np.uint64 else x)).to(device)  # noqa: E731
+        return to, lambda encoder, words, **given: encoder.encode(to(words), **given)
     jax = pytest.importorskip("jax")
+    encoding_jax = pytest.importorskip("mymyr.encoding.jax")
     try:
-        device = jax.devices(platform)[0]
+        (where, *_) = jax.devices(device)
     except RuntimeError:
-        pytest.skip("needs a CUDA device")
-    from mymyr.encoding import jax as mjax
-
-    encoder, words = met_goals(two_rooms())
-    halves = jax.device_put(words.view(np.uint32), device)
-    with pytest.raises(ValueError, match=REFUSED):
-        mjax.encode(encoder, halves, capacities={"graphs": 1, "entities": 64, "args": 64})
+        pytest.skip("JAX has no CUDA device")
+    to = lambda x: jax.device_put(x, where)  # noqa: E731
+    return to, lambda encoder, words, **given: encoding_jax.encode(encoder, to(words.view(np.uint32)), **given)
 
 
-def test_cuda_calls_refuse_a_definition_with_nodes_of_literals():
-    torch = pytest.importorskip("torch")
-    if not torch.cuda.is_available():
-        pytest.skip("needs a CUDA device")
+@pytest.mark.parametrize("place", [("numpy", "cpu"), ("torch", "cpu"), ("torch", "cuda"), ("jax", "cpu"),
+                                   ("jax", "cuda")], ids="-".join)
+@pytest.mark.parametrize("capacities", [False, True], ids=["exact", "capacities"])
+def test_the_helpers_read_the_nodes_of_goals_and_actions(place, capacities):
     task = two_rooms()
-    encoder, words = met_goals(task)
-    words = torch.from_numpy(words.view(np.int64).copy()).cuda()
-    capacities = {"graphs": 1, "entities": 64, "args": 64, "collections": {"goal": 8}}
-    calls = [lambda: encoder.encode(words),
-             lambda: encoder.encode(words, capacities=capacities),
-             lambda: encoder.device_stream(4, device=0),
-             lambda: encoding.SuiteEncoder(rl.TaskSuite([rl.as_table(task)]), spec=encoder.spec).encode(
-                 words, torch.zeros(1, dtype=torch.int32, device="cuda"))]
-    for call in calls:
-        with pytest.raises(ValueError, match=REFUSED):
-            call()
+    to, encode = arrays_of(place)
+    words = np.asarray(task.encode([task.initial_state, *task.successor_states(task.initial_state)]))
+    applicable = rl.expand(task, words)
+    host = lambda x: x if isinstance(x, np.ndarray) else np.asarray(x.cpu() if hasattr(x, "cpu") else x)  # noqa: E731
+    for spec, chosen in ((several_nodes(), "todo"), (shared_nodes(), "choice")):
+        encoder = FlatRelationEncoder(task, spec=spec)
+        room = dict(capacities={"graphs": len(words), **{unit: size for unit, size in encoder.capacity_bounds(
+            task, len(words)).items() if unit != "graphs"}}) if capacities else {}
+        batch = encode(encoder, words, actions=True, **room)
+        want = encoder.encode(words, actions=True)
+        role = np.array(encoder.schema.entity_role_names)[np.asarray(want.entity_role)]
+        ref, offsets = np.asarray(want.entity_ref), np.asarray(want.target_offsets)
+        # the actions: the entities, their successors and the inverse
+        entities = host(encoding.action_entities(batch))
+        assert entities.tolist() == np.flatnonzero(role == "move").tolist() and len(entities)
+        assert host(encoding.action_indices(batch, to(entities))).tolist() == ref[entities].tolist()
+        graph = np.searchsorted(np.asarray(want.entity_offsets), entities, side="right") - 1
+        back = encoding.action_entities_of(batch, to(ref[entities].astype(np.int32)), to(graph.astype(np.int32)))
+        assert host(back).tolist() == entities.tolist()
+        # the targets: per slot the literal of a goal or the action of a move
+        most = int(np.diff(offsets).max())
+        slots = np.tile(np.arange(most + 1, dtype=np.int32), (len(words), 1))
+        inside = slots < np.diff(offsets)[:, None]
+        at = np.asarray(want.target_entity)[np.where(inside, offsets[:-1, None] + slots, 0)]
+        keys = np.where(inside & (role[at] != "move"), ref[at], -1)
+        np.testing.assert_array_equal(host(encoding.goal_of_target(batch, to(slots))), keys)
+        mask = host(encoding.target_mask(batch, chosen))
+        assert mask[: len(want.target_entity)].all() and not mask[len(want.target_entity):].any()
+        if chosen == "choice":
+            actions = np.where(inside & (role[at] == "move"), ref[at], -1)
+            np.testing.assert_array_equal(host(encoding.action_of_target(batch, to(slots))), actions)
+            targets = host(encoding.target_of_action(batch, to(np.where(actions < 0, -1, actions).astype(np.int32))))
+            np.testing.assert_array_equal(targets, np.where(actions < 0, -1, slots))
+            rows = host(encoding.action_rows(batch, applicable if place[0] == "numpy" else None))
+            live = np.asarray(want.target_entity)
+            first = np.asarray(applicable.offsets)[np.searchsorted(want.entity_offsets, live, side="right") - 1]
+            np.testing.assert_array_equal(rows[: len(live)], np.where(role[live] == "move", first + ref[live], -1))
+        else:
+            with pytest.raises(ValueError, match="no action targets"):
+                encoding.action_of_target(batch, to(slots))
+        # a goal that one policy chooses is the goal of another
+        first = keys[:, 0]
+        if place[0] != "jax":  # its literals are read on the host
+            own = encoding.goal_masks_of(encoder, to(first.astype(np.int64)))
+            goal = [encoding.literal_text(encoder, [key]) for key in first]
+            assert all(text and text[0] for text in goal)
+            again = encode(encoder, words, actions=True, goals=own)
+            assert (np.diff(host(again.target_offsets))[: len(words)] >= 0).all()
+
+
+def test_actions_that_no_node_and_no_relation_reads_are_bounded_too():
+    """A definition may read some actions alone: every applicable action still counts against the capacities."""
+    task = two_rooms()
+    spec = EncodingSpec()
+    at, x = spec.state.facts("at", arity=2), spec.actions.of("move", arity=2)
+    move = spec.entities("move", x)
+    spec.relation("at", at, at.objects)
+    spec.relation("move", x, move[x] + x.objects)
+    encoder, words = FlatRelationEncoder(task, spec=spec), np.asarray(task.encode([task.initial_state]))
+    exact = encoder.encode(words, actions=True)
+    assert exact.nodes("move").offsets.tolist() == [0, 2] and rl.expand(task, words).total == 4
+    room = {"graphs": 1, "entities": len(exact.entity_role), "args": len(exact.relation_args), "collections": {"move": 2}}
+    batch = encoder.encode(words, actions=True, capacities=room)
+    assert not batch.sizes["overflow"]
+    for name, value in exact.as_dict().items():
+        if np.ndim(value) and name != "sizes":
+            np.testing.assert_array_equal(batch.as_dict()[name], value, err_msg=name)

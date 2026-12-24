@@ -45,7 +45,7 @@ constexpr u32 k_resident_blocks = Nodes ? 3 : 4;
 template<KernelFamily Family>
 __host__ __device__ constexpr u32 launch_rows(bool layered, bool live = false)
 {
-    if (Family == KernelFamily::Previous)
+    if (Family == KernelFamily::Previous || Family == KernelFamily::PreviousSets)
         return ed::k_row_previous | (live ? 0u : ed::k_row_layers);
     return layered ? ed::k_row_layers : 0u;
 }
@@ -1132,8 +1132,45 @@ bool runs_structured(const EncodeParams& p, bool live, const CustomBlock* custom
     return custom || p.actions.offsets || p.horizon_mode || (live && (p.layered || p.history_at));
 }
 
+/// The scan of the whole totals.
+cudaError_t scan_totals(const EncodeParams& p, const LaunchShape& shape, cudaStream_t stream)
+{
+    size_t temp_bytes = shape.scan_temp_bytes;
+    return p.wide ? cub::DeviceScan::InclusiveSum(shape.scan_temp, temp_bytes, static_cast<u64*>(p.totals),
+                                                  scan_size(shape.scan_length), stream)
+                  : cub::DeviceScan::InclusiveSum(shape.scan_temp, temp_bytes, static_cast<u32*>(p.totals),
+                                                  scan_size(shape.scan_length), stream);
+}
+
+/// The structured count kernels (`custom` non-null: their blocks build the views of the definition's inputs first) and
+/// the scan, after the clear.
+template<KernelFamily Family, bool Live>
+cudaError_t launch_structured_counts(const EncodeParams& p, const LaunchShape& shape, cudaStream_t stream,
+                                     const CustomBlock* custom)
+{
+    if constexpr (Live)
+    {
+        // Structured rows use an inclusive scan with zeros outside the live totals.
+        const cudaError_t error = cudaMemsetAsync(p.totals, 0, shape.scan_length * (p.wide ? 8 : 4), stream);
+        if (error != cudaSuccess)
+            return error;
+    }
+    EncodeParams q = p;
+    const u64 views = custom ? custom->fixed.shared_bytes : 0;
+    q.structured_lanes = structured_lanes_for(p, views);
+    const u32 blocks = std::max<u32>(1, blocks_for(p.graphs * q.structured_lanes));
+    const u64 shared = views + count_shared_bytes(p.context.num_virtual, q.structured_lanes);
+    if (custom)
+        custom_count_kernel<Family><<<blocks, k_block, shared, stream>>>(q, *custom);
+    else if constexpr (writes_node_sets(Family))
+        return cudaErrorInvalidValue;
+    else
+        structured_count_kernel<Family><<<blocks, k_block, shared, stream>>>(q);
+    const cudaError_t error = cudaPeekAtLastError();
+    return error != cudaSuccess ? error : scan_totals(p, shape, stream);
+}
+
 /// The clear, the count kernel and the scan: what both the whole encoding and the counting alone start with.
-/// A custom launch (`custom` non-null) runs the structured kernels, whose blocks build the views of its inputs first.
 template<KernelFamily Family, bool Live>
 cudaError_t launch_counts(const EncodeParams& p, const LaunchShape& shape, cudaStream_t stream,
                           const CustomBlock* custom)
@@ -1141,122 +1178,110 @@ cudaError_t launch_counts(const EncodeParams& p, const LaunchShape& shape, cudaS
     cudaError_t error = shape.cleared ? cudaSuccess : launch_clear(shape, stream);
     if (error != cudaSuccess)
         return error;
-    const bool structured = runs_structured(p, Live, custom);
-    if (structured)
+    if (writes_node_sets(Family) || runs_structured(p, Live, custom))
+        return launch_structured_counts<Family, Live>(p, shape, stream, custom);
+    if constexpr (!writes_node_sets(Family))
     {
-        if constexpr (Live)
+        bool first = true;
+        for (u32 kind = 0; kind < 3; ++kind)
         {
-            // Structured rows use an inclusive scan with zeros outside the live totals.
-            error = cudaMemsetAsync(p.totals, 0, shape.scan_length * (p.wide ? 8 : 4), stream);
+            if (!(shape.fill_mask & (1u << kind)))
+                continue;
+            EncodeParams row = p;
+            row.classify = (shape.fill_mask & (shape.fill_mask - 1)) != 0;
+            row.fill_class = k_fill_classes[kind];
+            row.first_class = first;
+            first = false;
+            switch (shape.lanes)
+            {
+            case 4: error = launch_count<Family, 4, Live>(row, stream); break;
+            case 8: error = launch_count<Family, 8, Live>(row, stream); break;
+            case 32: error = launch_count<Family, 32, Live>(row, stream); break;
+            default: return cudaErrorInvalidValue;
+            }
             if (error != cudaSuccess)
                 return error;
         }
-        EncodeParams q = p;
-        const u64 views = custom ? custom->fixed.shared_bytes : 0;
-        q.structured_lanes = structured_lanes_for(p, views);
-        const u32 blocks = std::max<u32>(1, blocks_for(p.graphs * q.structured_lanes));
-        const u64 shared = views + count_shared_bytes(p.context.num_virtual, q.structured_lanes);
-        if (custom)
-            custom_count_kernel<Family><<<blocks, k_block, shared, stream>>>(q, *custom);
-        else
-            structured_count_kernel<Family><<<blocks, k_block, shared, stream>>>(q);
-        error = cudaPeekAtLastError();
-        if (error != cudaSuccess)
-            return error;
-    }
-    bool first = true;
-    for (u32 kind = 0; !structured && kind < 3; ++kind)
-    {
-        if (!(shape.fill_mask & (1u << kind)))
-            continue;
-        EncodeParams row = p;
-        row.classify = (shape.fill_mask & (shape.fill_mask - 1)) != 0;
-        row.fill_class = k_fill_classes[kind];
-        row.first_class = first;
-        first = false;
-        switch (shape.lanes)
+        if constexpr (Live)
         {
-        case 4: error = launch_count<Family, 4, Live>(row, stream); break;
-        case 8: error = launch_count<Family, 8, Live>(row, stream); break;
-        case 32: error = launch_count<Family, 32, Live>(row, stream); break;
-        default: return cudaErrorInvalidValue;
-        }
-        if (error != cudaSuccess)
-            return error;
-    }
-    if (Live && !structured)
-    {
-        const live_scan::State st = live_scan::state_at(static_cast<u64*>(p.scan_state), p.scan_tiles, 1, 0);
-        if (p.wide)
-            return live_scan::launch(LiveTotals<u64>{static_cast<u64*>(p.totals), p.graphs_device, p.graphs,
+            const live_scan::State st = live_scan::state_at(static_cast<u64*>(p.scan_state), p.scan_tiles, 1, 0);
+            if (p.wide)
+                return live_scan::launch(LiveTotals<u64>{static_cast<u64*>(p.totals), p.graphs_device, p.graphs,
+                                                         p.context.num_relations, p.relation_major, p.numeric_at != 0},
+                                         shape.scan_length - 1, static_cast<u64*>(p.totals), st, stream);
+            return live_scan::launch(LiveTotals<u32>{static_cast<u32*>(p.totals), p.graphs_device, p.graphs,
                                                      p.context.num_relations, p.relation_major, p.numeric_at != 0},
-                                     shape.scan_length - 1, static_cast<u64*>(p.totals), st, stream);
-        return live_scan::launch(LiveTotals<u32>{static_cast<u32*>(p.totals), p.graphs_device, p.graphs,
-                                                 p.context.num_relations, p.relation_major, p.numeric_at != 0},
-                                 shape.scan_length - 1, static_cast<u32*>(p.totals), st, stream);
+                                     shape.scan_length - 1, static_cast<u32*>(p.totals), st, stream);
+        }
     }
-    else
-    {
-        size_t temp_bytes = shape.scan_temp_bytes;
-        return p.wide ? cub::DeviceScan::InclusiveSum(shape.scan_temp, temp_bytes, static_cast<u64*>(p.totals),
-                                                      scan_size(shape.scan_length), stream)
-                      : cub::DeviceScan::InclusiveSum(shape.scan_temp, temp_bytes, static_cast<u32*>(p.totals),
-                                                      scan_size(shape.scan_length), stream);
-    }
+    return scan_totals(p, shape, stream);
+}
+
+/// The structured fill kernels, a custom launch's (`custom` non-null) or the others'.
+template<KernelFamily Family>
+cudaError_t launch_structured_fills(const EncodeParams& p, const LaunchShape& shape, cudaStream_t stream,
+                                    const CustomBlock* custom)
+{
+    if (writes_node_sets(Family) && !custom)
+        return cudaErrorInvalidValue;
+    EncodeParams q = p;
+    const u64 table = p.relation_major ? align8(u64{p.context.num_relations} * 8) : 0;
+    const u64 views = custom ? custom->fixed.shared_bytes : 0;
+    u64 fixed = 0;
+    if (custom)
+        fixed = EncodeKernels<Family>::custom_fill_static(p.index64);
+    else if constexpr (!writes_node_sets(Family))
+        fixed = p.index64 ? static_shared(structured_fill_kernel<i64, Family>)
+                          : static_shared(structured_fill_kernel<i32, Family>);
+    q.structured_lanes = structured_lanes_for(p, views + table + fixed);
+    // a custom graph is written by its first lane (the others space the graphs for their scratch), or by a group
+    // of its lanes, at least k_custom_lanes of them; a graph with expansion rows by one lane
+    const bool group = custom && shape.custom_lanes > 1 && !p.actions.offsets;
+    if (group)
+        q.structured_lanes = q.structured_lanes > k_custom_lanes ? k_warp : k_custom_lanes;
+    const u32 blocks = std::max<u32>(1, blocks_for(p.graphs * q.structured_lanes));
+    const u64 shared = views + fill_shared_bytes(p.context.num_virtual, p.context.num_relations,
+                                                 q.structured_lanes, p.relation_major);
+    if (custom && !group)
+        p.index64 ? custom_fill_kernel<i64, 1, Family><<<blocks, k_block, shared, stream>>>(q, *custom)
+                  : custom_fill_kernel<i32, 1, Family><<<blocks, k_block, shared, stream>>>(q, *custom);
+    else if (custom && q.structured_lanes == k_custom_lanes)
+        p.index64 ? custom_fill_kernel<i64, k_custom_lanes, Family><<<blocks, k_block, shared, stream>>>(q, *custom)
+                  : custom_fill_kernel<i32, k_custom_lanes, Family><<<blocks, k_block, shared, stream>>>(q, *custom);
+    else if (custom)
+        p.index64 ? custom_fill_kernel<i64, k_warp, Family><<<blocks, k_block, shared, stream>>>(q, *custom)
+                  : custom_fill_kernel<i32, k_warp, Family><<<blocks, k_block, shared, stream>>>(q, *custom);
+    else if constexpr (!writes_node_sets(Family))
+        p.index64 ? structured_fill_kernel<i64, Family><<<blocks, k_block, shared, stream>>>(q)
+                  : structured_fill_kernel<i32, Family><<<blocks, k_block, shared, stream>>>(q);
+    return cudaPeekAtLastError();
 }
 
 template<KernelFamily Family, bool Live>
 cudaError_t launch_fills(const EncodeParams& p, const LaunchShape& shape, cudaStream_t stream,
                          const CustomBlock* custom)
 {
-    if (runs_structured(p, Live, custom))
+    if (writes_node_sets(Family) || runs_structured(p, Live, custom))
+        return launch_structured_fills<Family>(p, shape, stream, custom);
+    if constexpr (!writes_node_sets(Family))
     {
-        EncodeParams q = p;
-        const u64 table = p.relation_major ? align8(u64{p.context.num_relations} * 8) : 0;
-        const u64 views = custom ? custom->fixed.shared_bytes : 0;
-        const u64 fixed = custom ? EncodeKernels<Family>::custom_fill_static(p.index64)
-                                 : (p.index64 ? static_shared(structured_fill_kernel<i64, Family>)
-                                              : static_shared(structured_fill_kernel<i32, Family>));
-        q.structured_lanes = structured_lanes_for(p, views + table + fixed);
-        // a custom graph is written by its first lane (the others space the graphs for their scratch), or by a group
-        // of its lanes, at least k_custom_lanes of them; a graph with expansion rows by one lane
-        const bool group = custom && shape.custom_lanes > 1 && !p.actions.offsets;
-        if (group)
-            q.structured_lanes = q.structured_lanes > k_custom_lanes ? k_warp : k_custom_lanes;
-        const u32 blocks = std::max<u32>(1, blocks_for(p.graphs * q.structured_lanes));
-        const u64 shared = views + fill_shared_bytes(p.context.num_virtual, p.context.num_relations,
-                                                     q.structured_lanes, p.relation_major);
-        if (custom && !group)
-            p.index64 ? custom_fill_kernel<i64, 1, Family><<<blocks, k_block, shared, stream>>>(q, *custom)
-                      : custom_fill_kernel<i32, 1, Family><<<blocks, k_block, shared, stream>>>(q, *custom);
-        else if (custom && q.structured_lanes == k_custom_lanes)
-            p.index64 ? custom_fill_kernel<i64, k_custom_lanes, Family><<<blocks, k_block, shared, stream>>>(q, *custom)
-                      : custom_fill_kernel<i32, k_custom_lanes, Family><<<blocks, k_block, shared, stream>>>(q,
-                                                                                                            *custom);
-        else if (custom)
-            p.index64 ? custom_fill_kernel<i64, k_warp, Family><<<blocks, k_block, shared, stream>>>(q, *custom)
-                      : custom_fill_kernel<i32, k_warp, Family><<<blocks, k_block, shared, stream>>>(q, *custom);
-        else
-            p.index64 ? structured_fill_kernel<i64, Family><<<blocks, k_block, shared, stream>>>(q)
-                      : structured_fill_kernel<i32, Family><<<blocks, k_block, shared, stream>>>(q);
-        return cudaPeekAtLastError();
-    }
-    bool first = true;
-    for (u32 kind = 0; kind < 3; ++kind)
-    {
-        if (!(shape.fill_mask & (1u << kind)))
-            continue;
-        EncodeParams row = p;
-        row.classify = (shape.fill_mask & (shape.fill_mask - 1)) != 0;
-        row.fill_class = k_fill_classes[kind];
-        row.first_class = first;
-        first = false;
-        LaunchShape launch = shape;
-        launch.fill_lanes = k_fill_classes[kind];
-        const cudaError_t error = p.index64 ? launch_fill_index<Family, i64, Live>(row, launch, stream)
-                                          : launch_fill_index<Family, i32, Live>(row, launch, stream);
-        if (error != cudaSuccess)
-            return error;
+        bool first = true;
+        for (u32 kind = 0; kind < 3; ++kind)
+        {
+            if (!(shape.fill_mask & (1u << kind)))
+                continue;
+            EncodeParams row = p;
+            row.classify = (shape.fill_mask & (shape.fill_mask - 1)) != 0;
+            row.fill_class = k_fill_classes[kind];
+            row.first_class = first;
+            first = false;
+            LaunchShape launch = shape;
+            launch.fill_lanes = k_fill_classes[kind];
+            const cudaError_t error = p.index64 ? launch_fill_index<Family, i64, Live>(row, launch, stream)
+                                              : launch_fill_index<Family, i32, Live>(row, launch, stream);
+            if (error != cudaSuccess)
+                return error;
+        }
     }
     return cudaSuccess;
 }

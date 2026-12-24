@@ -1294,7 +1294,9 @@ MYMYR_HD CustomTotals count_custom_graph(GraphTotals& t, const SpecCall& call, u
 
 /// What count_custom_graph gives graph g of `instance` from its custom cells' counts `counts`, without counting them
 /// again: the history steps, history targets and auxiliary flag it adds to the native totals `t` (of totals_from_counts,
-/// whose entities and virtuals stay unset), and the graph's custom part. `g` is the graph's row of the call's inputs.
+/// whose entities and virtuals stay unset), and the graph's custom part. `g` is the graph's row of the call's inputs,
+/// `Sets` as in count_custom_graph.
+template<bool Sets = false>
 MYMYR_HD CustomTotals custom_totals_from_counts(GraphTotals& t, const SpecCall& call, u32 instance, u64 g,
                                                 const u32* counts)
 {
@@ -1317,8 +1319,20 @@ MYMYR_HD CustomTotals custom_totals_from_counts(GraphTotals& t, const SpecCall& 
             t.flags |= k_graph_auxiliary;
     }
     own.entities = own.targets;
+    if constexpr (Sets)
+    {
+        const NodeTables tables = node_tables(call.custom);
+        const u32* nodes = counts + cells.count;
+        for (u32 k = 0; k < tables.num_cells; ++k)
+        {
+            own.entities += tables.cells[k].block == static_cast<u32>(NodeBlock::Own) ? nodes[2u * k] : 0u;
+            own.targets += nodes[2u * k + 1u];
+        }
+    }
     for (u32 k = 0; k < call.num_collections; ++k)
     {
+        if (Sets && call.collections[k].input == k_no_node_input)
+            continue;
         const u32 used = sequence_window(call.inputs[call.collections[k].input], g).used;
         if (call.collections[k].history)
             t.history_steps += used;
@@ -1326,6 +1340,27 @@ MYMYR_HD CustomTotals custom_totals_from_counts(GraphTotals& t, const SpecCall& 
             own.entities += used;
     }
     return own;
+}
+
+/// Calls sink(k, n) for each collection k of a call with the entities n that graph g has in it, from the counts of the
+/// graph's custom cells and node cells `counts` (count_custom_graph with `Sets`); `g` is the graph's row of the call's
+/// inputs.
+template<class Sink>
+MYMYR_HD void for_each_collection_size(const SpecCall& call, u32 instance, u64 g, const u32* counts, const Sink& sink)
+{
+    const NodeTables tables = node_tables(call.custom);
+    const u32* nodes = counts + custom_cells(call.custom, instance).count;
+    u32 cell = 0;
+    while (cell < tables.num_cells && tables.cells[cell].collection == k_no_node_input)
+        ++cell;
+    for (u32 k = 0; k < call.num_collections; ++k)
+    {
+        const u32 input = call.collections[k].input;
+        u32 n = input != k_no_node_input ? sequence_window(call.inputs[input], g).used : 0u;
+        for (; cell < tables.num_cells && tables.cells[cell].collection == k; ++cell)
+            n += tables.cells[cell].block == static_cast<u32>(NodeBlock::Own) ? nodes[2u * cell] : 0u;
+        sink(k, n);
+    }
 }
 
 /// virtual_ranks over the native cells of graph g (their counts `native_counts`, in list order) and its custom cells
@@ -1425,18 +1460,21 @@ MYMYR_HD void fill_tuple_targets(const Group& grp, u32 n, u64 first, u64 at, u32
 /// two words per cell of count_custom_graph), the native blocks and the entity `custom_base` after them, and the
 /// entities and outputs of its node sets like fill_collections, whose arguments these are: the block of a set over
 /// other sources than one sequence is that of its node cells. Writes the targets of the node cells from `target_at` on.
-/// Returns the entity after the blocks.
-template<class I, u32 Rows>
-MYMYR_HD u64 fill_node_sets(const NodeCall& n, u64 g, const EntityBlocks& blocks, u64 custom_base, const u32* counts,
-                            const CollectionOut<I>* collections, u64* positions, u64* collection_base, u64* node_first,
-                            u64 target_at, const GraphOut<I>& out)
+/// Returns the entity after the blocks. The lanes of `grp` take the node cells in turns; `node_first` is theirs
+/// together, each lane gets the positions and bases.
+template<class I, u32 Rows, class Group>
+MYMYR_HD u64 fill_node_sets(const Group& grp, const NodeCall& n, u64 g, const EntityBlocks& blocks, u64 custom_base,
+                            const u32* counts, const CollectionOut<I>* collections, u64* positions,
+                            u64* collection_base, u64* node_first, u64 target_at, const GraphOut<I>& out)
 {
     const u32 cells = n.tables.num_cells;
     const auto fill = [&](u32 k, u64 first, I* entity, u64 position)
     {
-        node_first[k] = first;
+        const bool mine = k % grp.size() == grp.lane();
+        if (mine)
+            node_first[k] = first;
         const NodeCell& c = n.tables.cells[k];
-        if (counts[2u * k] != 0u && (c.block == static_cast<u32>(NodeBlock::Own) || counts[2u * k + 1u] != 0u))
+        if (mine && counts[2u * k] != 0u && (c.block == static_cast<u32>(NodeBlock::Own) || counts[2u * k + 1u] != 0u))
             fill_node_cell<I, Rows>(n, c, first, entity, position, target_at, out);
         target_at += counts[2u * k + 1u];
     };
@@ -1455,10 +1493,11 @@ MYMYR_HD u64 fill_node_sets(const NodeCall& n, u64 g, const EntityBlocks& blocks
         const bool history = n.call.collections[s].history != 0u;
         const u64 first = history ? blocks.history_step : base;
         collection_base[s] = first;
-        c.offsets[g] = static_cast<I>(positions[s]);
+        if (grp.lane() == 0)
+            c.offsets[g] = static_cast<I>(positions[s]);
         u32 size = 0;
         if (n.call.collections[s].input != k_no_node_input)
-            size = fill_collection<I>(SoloGroup{}, n.call, s, n.g, first, positions[s], out.entity_role, out.entity_ref,
+            size = fill_collection<I>(grp, n.call, s, n.g, first, positions[s], out.entity_role, out.entity_ref,
                                       c.entity, c.fields);
         for (; k < cells && n.tables.cells[k].collection == s; ++k)
         {
@@ -1491,7 +1530,7 @@ MYMYR_HD u64 fill_node_sets(const NodeCall& n, u64 g, const EntityBlocks& blocks
 /// goal cells and the action cells. `virtual_scratch` is shared by the lanes. A graph with expansion rows is written by
 /// one lane.
 ///
-/// `Sets` as in count_custom_graph: one lane writes the graph, and `node_first` is scratch of one word per node cell.
+/// `Sets` as in count_custom_graph; `node_first` is scratch of one word per node cell, which the lanes share.
 template<class I, u32 Rows, bool RelationMajor, bool Nodes = true, bool Sets = false, class Positions, class Group>
 MYMYR_HD void fill_graph_custom(const Group& grp, const InstanceView& v, const RowInput& in, const SpecCall& call,
                                 u32 instance, u64 g, u64 source, u64 tuple_base, u64 arg_base, u64 entity_base,
@@ -1535,9 +1574,12 @@ MYMYR_HD void fill_graph_custom(const Group& grp, const InstanceView& v, const R
         items.input = k_unbound;
         const u32* node_counts = custom_counts + cells.count;
         if (call.custom.num_node_cells != 0)
-            own_targets = fill_node_sets<I, Rows>(node_call(call, v, in, source, items), g, cursor.blocks,
+        {
+            own_targets = fill_node_sets<I, Rows>(grp, node_call(call, v, in, source, items), g, cursor.blocks,
                                                   entity_base + totals.entities, node_counts, collections, positions,
                                                   collection_base, node_first, own_at, out);
+            grp.sync();
+        }
         else
             own_targets = fill_collections<I>(grp, call, g, source, entity_base + totals.entities,
                                               cursor.blocks.history_step, collections, positions, collection_base, out);
@@ -1561,6 +1603,7 @@ MYMYR_HD void fill_graph_custom(const Group& grp, const InstanceView& v, const R
     BoundItems bound;     // the items of the sequence the item cells read
     bound.input = k_unbound;
     GoalRunCells runs;
+    [[maybe_unused]] u32 column = 0;  // the columns of the general cells so far
     u32 r = 0;
     // the segments from r up to `to` are empty
     const auto gaps = [&](u32 to)
@@ -1651,7 +1694,7 @@ MYMYR_HD void fill_graph_custom(const Group& grp, const InstanceView& v, const R
         if (Sets && (infos[i].flags & k_cell_general) != 0u)
         {
             if constexpr (Sets)
-                fill_general_cell<I, Rows>(node_call(call, v, in, source, bound), c, slots,
+                fill_general_cell<I, Rows>(grp, column, node_call(call, v, in, source, bound), c, slots,
                                            ItemEntities{entity_base, own_auxiliary,
                                                         predicate_entity(v, cursor, c.relation), k_no_entity,
                                                         collection_base},

@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <stdexcept>
 #include <tuple>
 #include <set>
@@ -937,6 +938,60 @@ std::vector<u8> EncodingSchema::target_entity_roles() const
         for (u32 k = 0; k < cell.parts && cell.targets != 0; ++k)
             roles.insert(m_nodes.parts[cell.first_part + k].code);
     return {roles.begin(), roles.end()};
+}
+
+ActionCosts EncodingSchema::action_costs(std::span<const u32> arities) const
+{
+    // the cheapest way to count the rows of each schema: a node, else its widest tuple
+    struct Cost
+    {
+        bool node = false;
+        u32 args = 0, rows = 0;
+    };
+    std::vector<Cost> costs(arities.size());
+    const auto read = [&](std::span<const u32> schemas, bool node, u32 args)
+    {
+        const Cost cost{node, node ? 0 : args, static_cast<u32>(schemas.size())};
+        for (const u32 s : schemas)
+        {
+            Cost& c = costs.at(s);
+            if (node || args != 0)
+                if (std::tuple(node, cost.args, c.rows) > std::tuple(c.node, c.args, cost.rows))
+                    c = cost;
+        }
+    };
+    if (m_options.include_actions)
+    {
+        std::map<i32, std::vector<u32>> preset;
+        for (u32 s = 0; s < m_schema_relation.size(); ++s)
+            if (m_schema_relation[s] >= 0)
+                preset[m_schema_relation[s]].push_back(s);
+        for (const auto& [id, schemas] : preset)
+            read(schemas, names_node(m_options, NodeKind::Action), relation(static_cast<u32>(id)).arity);
+    }
+    for (const detail::NodeCell& cell : m_nodes.cells)
+        if (cell.kind == static_cast<u32>(detail::NodeCellKind::Actions) &&
+            cell.block == static_cast<u32>(detail::NodeBlock::Own))
+            read(std::span(m_nodes.schemas).subspan(cell.a, cell.b - cell.a), true, 0);
+    for (const CustomRelation& r : m_custom)
+        if (m_spec->operators[r.producer].op == SpecOp::Actions)
+            read(r.schemas, false, static_cast<u32>(r.slots.size()));
+    ActionCosts out;
+    for (usize s = 0; s < costs.size(); ++s)
+    {
+        const Cost& c = costs[s];
+        out.rows = std::max(out.rows, c.rows);
+        if (!c.node && arities[s] == 0)
+        {
+            ++out.graph_rows;
+            continue;
+        }
+        const u32 args = c.node ? 0u : std::max(c.args, 1u);
+        out.entities = out.entities || c.node || c.args == 0;
+        if (args != 0)
+            out.args = out.args == 0 ? args : std::min(out.args, args);
+    }
+    return out;
 }
 
 SlotGroup slot_group(const FlatOptions& options, ProjectionKind kind, u32 arity, Nullary nullary)

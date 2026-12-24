@@ -245,6 +245,7 @@ struct FactSet
     u32 arity;
     const i32* table;  // the objects of the slots
     FixedFacts fixed;
+    u32 whole;      // the expression that has every fact of `fixed`, `count` if they have to be looked at one by one
     bool per_item;  // the facts are of the items of a sequence
 
     /// The facts of the expressions that `expression(k)` numbers, k below `size`.
@@ -275,6 +276,8 @@ struct FactSet
     /// The expression that has the fact without a slot with the objects `objects`, `count` for none.
     [[nodiscard]] MYMYR_HD u32 fixed_part(const i32* objects) const
     {
+        if (whole != count)
+            return whole;
         for (u32 k = 0; k < count; ++k)
             if (fixed_fact<Rows>(n, *expressions[k], objects, arity))
                 return k;
@@ -295,6 +298,8 @@ struct FactSet
         u32 total = 0;
         for (u32 w = first_word(); w < end_word(); ++w)
             total += popcount64(word(w, item));
+        if (whole != count)
+            return total + fixed.count;
         for (u32 k = 0; k < fixed.count; ++k)
             total += fixed_part(fixed.row(k)) != count ? 1u : 0u;
         return total;
@@ -305,22 +310,35 @@ struct FactSet
     template<class Emit>
     MYMYR_HD void each(u64 item, const Emit& emit) const
     {
-        u32 k = next_fixed(0);
-        for (u32 w = first_word(); w < end_word(); ++w)
+        // one call of emit: a kernel has its code once
+        u32 k = next_fixed(0), w = first_word();
+        const u32 end = end_word();
+        u64 bits = w < end ? word(w, item) : 0u;
+        for (;;)
         {
-            u64 bits = word(w, item);
-            while (bits)
+            while (bits == 0u && ++w < end)
+                bits = word(w, item);
+            u32 index = k;
+            const i32* objects = nullptr;
+            if (bits != 0u)
             {
-                const u32 slot = w * 64u + lowest_bit64(bits);
-                bits &= bits - 1u;
-                const i32* objects = table + static_cast<u64>(slot) * n.v.max_arity;
-                for (; k < fixed.count && tuple_before(fixed.row(k), objects, arity); k = next_fixed(k + 1u))
-                    emit(true, k, fixed.row(k));
-                emit(false, slot, objects);
+                index = w * 64u + lowest_bit64(bits);
+                objects = table + static_cast<u64>(index) * n.v.max_arity;
             }
+            const bool without_slot =
+                k < fixed.count && (bits == 0u || tuple_before(fixed.row(k), objects, arity));
+            if (without_slot)
+            {
+                index = k;
+                objects = fixed.row(k);
+                k = next_fixed(k + 1u);
+            }
+            else if (bits != 0u)
+                bits &= bits - 1u;
+            else
+                return;
+            emit(without_slot, index, objects);
         }
-        for (; k < fixed.count; k = next_fixed(k + 1u))
-            emit(true, k, fixed.row(k));
     }
 
 private:
@@ -349,6 +367,21 @@ private:
         arity = r[k_literal_arity];
         table = derived ? n.v.derived_args : n.v.slot_args;
         fixed = fixed_facts<Rows>(n, e);
+        // a static atom holds in every state
+        whole = count;
+        for (u32 k = 0; k < count && fixed.count != 0 && !fixed.constants; ++k)
+        {
+            bool states = true;
+            for (u32 t = 0; t < expressions[k]->num_terms; ++t)
+            {
+                const u32 code = expressions[k]->terms[t];
+                const MaskSource source = static_cast<MaskSource>(code & 7u);
+                states = states && (code & k_term_holds) != 0 &&
+                         (source == MaskSource::State || source == MaskSource::Previous);
+            }
+            if (states)
+                whole = k;
+        }
         per_item = e.input != k_no_node_input;
     }
     /// The bits of word `w` in the predicate's slots.
@@ -385,9 +418,11 @@ struct NodeRank
 {
     FactSet<Rows, k_max_node_parts> nodes;
     u64 item = 0;
-    u32 before = 0;  // the nodes of the items before
+    u32 before = 0;    // the nodes of the items before
     u32 in_words = 0;  // those of the item in the words before `w`
     u32 w = 0;
+    u32 in_fixed = 0;  // those without a slot before fact `next` of them
+    u32 next = 0;
 
     MYMYR_HD NodeRank(const NodeCall& n, const NodeCell& c) : nodes(n, n.tables.parts + c.first_part, c.parts) {}
 
@@ -398,41 +433,38 @@ struct NodeRank
         if (nodes.per_item && j != 0)
             before += nodes.size(item);
         item = nodes.per_item ? at : 0u;
-        in_words = 0;
+        in_words = in_fixed = next = 0;
         w = nodes.first_word();
     }
     /// The nodes with smaller objects than the fact of slot `slot`, which has the objects `objects`.
     [[nodiscard]] MYMYR_HD u32 of_slot(u32 slot, const i32* objects)
     {
-        for (; w < (slot >> 6); ++w)
-            in_words += popcount64(nodes.word(w, item));
-        const u64 below = nodes.word(slot >> 6, item) & ((u64{1} << (slot & 63u)) - 1u);
-        return before + in_words + popcount64(below) + fixed_before(objects);
+        return before + slots_before(slot) + fixed_before(objects);
     }
     /// The same for a fact without a slot.
-    [[nodiscard]] MYMYR_HD u32 of_fixed(const i32* objects) const
+    [[nodiscard]] MYMYR_HD u32 of_fixed(const i32* objects)
     {
         u32 end = nodes.lo;
         if (nodes.lo < nodes.hi)
             (void)find_literal_row(nodes.table, nodes.n.v.max_arity, nodes.lo, nodes.hi, objects, nodes.arity, end);
-        u32 rank = before + fixed_before(objects);
-        for (u32 q = nodes.first_word(); end > nodes.lo && q <= ((end - 1u) >> 6); ++q)
-        {
-            u64 bits = nodes.word(q, item);
-            if (q == (end >> 6))
-                bits &= (u64{1} << (end & 63u)) - 1u;
-            rank += popcount64(bits);
-        }
-        return rank;
+        return before + slots_before(end) + fixed_before(objects);
     }
 
 private:
-    [[nodiscard]] MYMYR_HD u32 fixed_before(const i32* objects) const
+    /// The nodes of the item in the slots of the predicate below `end`.
+    [[nodiscard]] MYMYR_HD u32 slots_before(u32 end)
     {
-        u32 total = 0;
-        for (u32 k = 0; k < nodes.fixed.count && tuple_before(nodes.fixed.row(k), objects, nodes.arity); ++k)
-            total += nodes.fixed_part(nodes.fixed.row(k)) != nodes.count ? 1u : 0u;
-        return total;
+        for (; w < (end >> 6); ++w)
+            in_words += popcount64(nodes.word(w, item));
+        const u64 below = (u64{1} << (end & 63u)) - 1u;
+        // the word past the last one of the predicate is not read
+        return in_words + (below != 0 && end > nodes.lo ? popcount64(nodes.word(end >> 6, item) & below) : 0u);
+    }
+    [[nodiscard]] MYMYR_HD u32 fixed_before(const i32* objects)
+    {
+        for (; next < nodes.fixed.count && tuple_before(nodes.fixed.row(next), objects, nodes.arity); ++next)
+            in_fixed += nodes.fixed_part(nodes.fixed.row(next)) != nodes.count ? 1u : 0u;
+        return in_fixed;
     }
 };
 
@@ -453,6 +485,8 @@ MYMYR_HD u32 schema_action_count(const NodeCall& n, const u32* schemas, u32 coun
 {
     if (n.in.actions.count == 0)
         return 0;
+    if (count == 1u)
+        return n.in.actions.starts[schemas[0] + 1u] - n.in.actions.starts[schemas[0]];
     ActionRuns runs = schema_runs(n, schemas, count, arity);
     u32 total = 0, row = 0;
     while (action_runs_next(runs, row))
@@ -503,7 +537,7 @@ MYMYR_HD FactSet<Rows, k_max_node_parts> target_facts(const NodeCall& n, const N
 }
 
 template<u32 Rows>
-MYMYR_HD NodeCounts count_node_cell(const NodeCall& n, const NodeCell& c)
+MYMYR_NOINLINE NodeCounts count_node_cell(const NodeCall& n, const NodeCell& c)
 {
     NodeCounts out;
     if (c.kind != static_cast<u32>(NodeCellKind::Facts))
@@ -529,8 +563,8 @@ MYMYR_HD NodeCounts count_node_cell(const NodeCall& n, const NodeCell& c)
 /// (the literal key, the row of a fact without a slot, the canonical successor index of an action, the row of an item)
 /// and their entries of the set's `entity` array from `position` on. Writes its targets from `target_at` on.
 template<class I, u32 Rows>
-MYMYR_HD void fill_node_cell(const NodeCall& n, const NodeCell& c, u64 first, I* entity, u64 position, u64 target_at,
-                             const GraphOut<I>& out)
+MYMYR_NOINLINE void fill_node_cell(const NodeCall& n, const NodeCell& c, u64 first, I* entity, u64 position,
+                                   u64 target_at, const GraphOut<I>& out)
 {
     const bool own = c.block == static_cast<u32>(NodeBlock::Own);
     const NodePart* parts = n.tables.parts + c.first_part;
@@ -572,28 +606,26 @@ MYMYR_HD void fill_node_cell(const NodeCall& n, const NodeCell& c, u64 first, I*
                 break;
             }
         const u32 start = nodes.per_item ? sequence_window(n.call.inputs[e.input], n.g).start : 0u;
-        const auto walk = [&](const auto& target_of_slot, const auto& target_of_fixed)
+        // without targets the parts stand for them: `node` lists none
+        const bool lists = c.targets != 0;
+        FactSet<Rows, k_max_node_parts> listed(n, lists ? targets : parts, lists ? c.targets : 1u);
+        listed.fixed = nodes.fixed;
+        const ItemRun run = fact_items(nodes);
+        for (u32 j = 0; j < run.used; ++j)
         {
-            const ItemRun run = fact_items(nodes);
-            for (u32 j = 0; j < run.used; ++j)
-            {
-                const u64 item = item_slot(run, j);
-                nodes.each(item,
-                           [&](bool fixed, u32 index, const i32* objects)
-                           {
-                               const i32 ref = nodes.per_item ? static_cast<i32>(start + j)
-                                               : fixed        ? nodes.fixed.ref(index)
-                                                              : literal_key(index, level, derived, negative);
-                               node(fixed ? nodes.fixed_part(objects) : nodes.slot_part(index, item),
-                                    fixed ? target_of_fixed(objects) : target_of_slot(index, item), ref);
-                           });
-            }
-        };
-        if (c.targets == 0)
-            return walk([](u32, u64) { return 0u; }, [](const i32*) { return 0u; });
-        const FactSet<Rows, k_max_node_parts> listed = target_facts<Rows>(n, c, nodes);
-        return walk([&](u32 slot, u64 item) { return listed.slot_part(slot, item); },
-                    [&](const i32* objects) { return listed.fixed_part(objects); });
+            const u64 item = item_slot(run, j);
+            nodes.each(item,
+                       [&](bool fixed, u32 index, const i32* objects)
+                       {
+                           const i32 ref = nodes.per_item ? static_cast<i32>(start + j)
+                                           : fixed        ? nodes.fixed.ref(index)
+                                                          : literal_key(index, level, derived, negative);
+                           const auto part_in = [&](const auto& set)
+                           { return fixed ? set.fixed_part(objects) : set.slot_part(index, item); };
+                           node(part_in(nodes), lists ? part_in(listed) : 0u, ref);
+                       });
+        }
+        return;
     }
     const u32* schemas = n.tables.schemas + c.a;
     if (c.kind == static_cast<u32>(NodeCellKind::Actions))
@@ -623,7 +655,7 @@ MYMYR_HD void fill_node_cell(const NodeCall& n, const NodeCell& c, u64 first, I*
 
 /// The tuples of a general custom cell (k_cell_general) in the graph.
 template<u32 Rows>
-MYMYR_HD u32 count_general_cell(const NodeCall& n, const CustomCell& c)
+MYMYR_NOINLINE u32 count_general_cell(const NodeCall& n, const CustomCell& c)
 {
     switch (static_cast<CustomOp>(c.op))
     {
@@ -700,58 +732,55 @@ MYMYR_HD void each_general_tuple(const NodeCall& n, const CustomCell& c, const B
 }
 
 /// Writes the tuples of general cell `c` with the slots `slots` to `dst`, one column after the other: the nodes of node
-/// cell k start at entity node_first[k].
-template<class I, u32 Rows>
-MYMYR_HD void fill_general_cell(const NodeCall& n, const CustomCell& c, const CustomSlot* slots, const ItemEntities& e,
-                                const u64* node_first, I* dst)
+/// cell k start at entity node_first[k]. The lanes of `grp` take the columns of a graph's cells in turns, `column_at`
+/// counting them.
+template<class I, u32 Rows, class Group>
+MYMYR_NOINLINE void fill_general_cell(const Group& grp, u32& column_at, const NodeCall& n, const CustomCell& c,
+                                      const CustomSlot* slots, const ItemEntities& e, const u64* node_first, I* dst)
 {
     const bool pairs = c.op == static_cast<u32>(CustomOp::Pairs);
     const u32 left = pairs ? c.a : 0u, right = pairs ? c.b : 0u, arity = c.arity;
-    const auto no_item = [](u32, u64) {};
     for (u32 s = 0; s < arity; ++s)
     {
+        if (column_at++ % grp.size() != grp.lane())
+            continue;
         const CustomSlot& slot = slots[s];
-        const auto column = [&](const auto& entity)
+        const NodeCell* cell = slot.kind == k_slot_node ? n.tables.cells + slot.column : nullptr;
+        if (cell && cell->kind == static_cast<u32>(NodeCellKind::Facts))
         {
-            each_general_tuple<Rows>(n, c, no_item,
-                                     [&](u32 t, u32 j, bool, u32, const i32* objects)
-                                     { dst[static_cast<u64>(t) * arity + s] = static_cast<I>(entity(t, j, objects)); });
-        };
-        const auto place = [&](u32 j) { return slot.position == 1u ? j + left : slot.position == 2u ? j + right : j; };
-        switch (slot.kind)
-        {
-        case k_slot_object:
-            column([&](u32, u32, const i32* objects) { return e.entity_base + static_cast<u64>(objects[slot.column]); });
-            break;
-        case k_slot_entity:
-            column([&](u32, u32 j, const i32*) { return e.collection_base[slot.collection] + place(j); });
-            break;
-        case k_slot_row_node:
-            column([&](u32, u32 j, const i32*) { return node_first[slot.column] + place(j); });
-            break;
-        case k_slot_predicate: column([&](u32, u32, const i32*) { return e.predicate; }); break;
-        case k_slot_auxiliary: column([&](u32, u32, const i32*) { return e.auxiliary; }); break;
-        case k_slot_node:
-        {
-            const NodeCell& cell = n.tables.cells[slot.column];
             const u64 first = node_first[slot.column];
-            if (cell.kind != static_cast<u32>(NodeCellKind::Facts))
-            {
-                // the items of the relation are those of the cell, in one order
-                column([&](u32 t, u32, const i32*) { return first + t; });
-                break;
-            }
-            NodeRank<Rows> rank(n, cell);
+            NodeRank<Rows> rank(n, *cell);
             each_general_tuple<Rows>(n, c, [&](u32 j, u64 item) { rank.begin(j, item); },
                                      [&](u32 t, u32, bool fixed, u32 index, const i32* objects)
                                      {
                                          const u32 at = fixed ? rank.of_fixed(objects) : rank.of_slot(index, objects);
                                          dst[static_cast<u64>(t) * arity + s] = static_cast<I>(first + at);
                                      });
-            break;
+            continue;
         }
+        // the entity of a tuple: `base`, plus the tuple's ordinal, the place of its item or one of its objects
+        u64 base = 0;
+        switch (slot.kind)
+        {
+        case k_slot_object: base = e.entity_base; break;
+        case k_slot_entity: base = e.collection_base[slot.collection]; break;
+        case k_slot_node:  // the items of the relation are those of the node cell, in one order
+        case k_slot_row_node: base = node_first[slot.column]; break;
+        case k_slot_predicate: base = e.predicate; break;
+        case k_slot_auxiliary: base = e.auxiliary; break;
         default: break;
         }
+        const u32 shift = slot.position == 1u ? left : slot.position == 2u ? right : 0u;
+        const bool places = slot.kind == k_slot_entity || slot.kind == k_slot_row_node;
+        each_general_tuple<Rows>(n, c, [](u32, u64) {},
+                                 [&](u32 t, u32 j, bool, u32, const i32* objects)
+                                 {
+                                     const u64 at = slot.kind == k_slot_object ? static_cast<u64>(objects[slot.column])
+                                                    : places                   ? u64{j} + shift
+                                                    : cell                     ? u64{t}
+                                                                               : u64{0};
+                                     dst[static_cast<u64>(t) * arity + s] = static_cast<I>(base + at);
+                                 });
     }
 }
 }  // namespace mymyr::encoding::detail
