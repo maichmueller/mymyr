@@ -474,6 +474,11 @@ TEST(PddlSemantics, TheCostOfAStep)
     const auto conditional = task("(increase (total-cost) 3) (when (p) (increase (total-cost) 4))");
     EXPECT_EQ(cost(*conditional), 7);
     EXPECT_TRUE(needs_state(*conditional));
+    // several `when`s of one condition: all of their effects count
+    EXPECT_EQ(cost(*task("(when (p) (increase (total-cost) 3)) (when (p) (increase (total-cost) 4))")), 7);
+    EXPECT_EQ(cost(*task("(when (p) (increase (total-cost) 3)) (when (p) (when (p) (increase (total-cost) (x))))"
+                         " (when (p) (increase (x) 1)) (when (p) (increase (total-cost) 0.5))",
+                         "(:metric minimize (total-cost))", "(= (x) 8)")), 11.5);
     const auto fluent = task("(increase (total-cost) (x)) (increase (x) 1)", "(:metric minimize (total-cost))", "(= (x) 8)");
     EXPECT_EQ(cost(*fluent), 8);
     EXPECT_TRUE(needs_state(*fluent));
@@ -500,6 +505,8 @@ TEST(PddlSemantics, TheCostOfAStep)
                                       std::pair{"(scale-up (total-cost) 2)", "depend on the total cost before it"},
                                       std::pair{"(scale-down (total-cost) 2)", "depend on the total cost before it"},
                                       std::pair{"(when (p) (assign (total-cost) 1))", "depend on the total cost before it"},
+                                      std::pair{"(when (p) (increase (total-cost) 3)) (when (p) (assign (total-cost) 1))",
+                                                "depend on the total cost before it"},
                                       std::pair{"(decrease (total-cost) 1)", "decreases total-cost"}})
         try
         {

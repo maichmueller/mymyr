@@ -116,3 +116,5 @@ same reason the torch operators `mymyr::reset`, `mymyr::step` and `mymyr::step_s
   `num_instances` in 2^32 of the weighted draws give another instance than before; uniform draws are the same.
 - An action whose `total-cost` effect has no value in a state is [not
   applicable](parsing-and-tasks.md#semantics) there, in environments, expansions and searches alike.
+- Every `when` of an action counts for its cost, also when several have the same condition: the cost of
+  `(when (p) (increase (total-cost) 3)) (when (p) (increase (total-cost) 4))` is 7 where `(p)` holds.

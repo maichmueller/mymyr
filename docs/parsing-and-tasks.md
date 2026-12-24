@@ -58,7 +58,8 @@ The semantics of the supported PDDL fragment are as follows; the notes at the en
   effect reads the values of that state. A numeric effect that fires conflicts with an earlier one of the same action
   on the same ground function: an `assign` with any other effect, an additive effect (`increase`, `decrease`) with a
   multiplicative one (`scale-up`, `scale-down`). A conflict makes the action inapplicable; effects that do not fire
-  take no part in one. `total-cost` effects follow the same rules.
+  take no part in one. `total-cost` effects follow the same rules. The parser keeps one of several literally equal
+  `when` effects of one `and`, so write an increase that shall count twice as one effect with the sum.
 - **Numeric values.** A ground function without a value in `:init` is undefined, and so is an expression that reads
   an undefined value or divides by zero. A comparison with an undefined side is false, in preconditions, goals, axiom
   bodies and effect conditions alike. An action is inapplicable when an effect that fires has an undefined value,

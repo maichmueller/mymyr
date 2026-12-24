@@ -707,6 +707,7 @@ public:
 
     /// A lifted effect over the parameters. Effects are grouped by condition in an
     /// std::unordered_map keyed by the condition pointer, and the conditional effects are created while iterating it.
+    /// A group holds one effect on total-cost; every further one of the same condition is a conditional effect of its own.
     std::vector<u32> effects(loki::Effect effect, const std::vector<u32>& action_params)
     {
         struct Group
@@ -762,7 +763,13 @@ public:
                 if (k.func.at(f) == kFluent)
                     g.nes.push_back(r.ne.id(key));
                 else if (k.func.at(f) == kAuxiliary)
-                    g.aux = r.nea.id(key);
+                {
+                    const u32 id = r.nea.id(key);
+                    if (g.aux)  // another `when` of the same condition: an effect of its own
+                        groups.push_back(Group{*c, {}, {}, id});
+                    else
+                        g.aux = id;
+                }
                 else
                     throw std::logic_error("translate_lifted: Function<StaticTag> must not exist.");
             }
