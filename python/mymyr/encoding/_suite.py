@@ -177,6 +177,11 @@ class SuiteEncoder:
         """The ``EncodingSchema`` of each domain."""
         return tuple(e.schema for e in self.encoders)
 
+    @property
+    def reads_previous(self) -> bool:
+        """Whether an encoder splits the goals by a previous state, so that :meth:`encode` needs ``previous=``."""
+        return any(getattr(e, "reads_previous", False) for e in self.encoders)
+
     def encode(
         self,
         states: SupportsDLPack | Sequence[Any],
@@ -208,18 +213,18 @@ class SuiteEncoder:
         each domain's encoder reads its rows' share. ``previous`` (rows like ``states``: an array of as many words, or a
         list of States) holds the state before each row, for encoders that split the goals by a previous state
         (``reads_previous``), and ``previous_derived`` their derived words. ``actions=True`` expands every domain's rows
-        (``rl.expand`` over the domain's table) and encodes their actions; a mapping from a domain to an ``rl.Expansion`` of that domain's rows (in the order of the call,
-        over the domain's table with the domain's instance numbers) or to its labels (``rl.ActionRows``) is used instead
-        where it names a domain.
+        (``rl.expand`` over the domain's table) and encodes their actions; a mapping from a domain to an
+        ``rl.Expansion`` of that domain's rows (in the order of the call, over the domain's table with the domain's
+        instance numbers) or to its labels (``rl.ActionRows``) is used instead where it names a domain.
         ``drop_noops=True`` (with ``actions=True``) expands with ``rl.expand(..., drop_noops=True)``: the actions whose
-        successor equals the state are left out unless every successor of the state is one, and the action entities
-        keep their canonical successor index as ``entity_ref``. ``witness_pruning=True`` (with ``actions=True``) expands
-        with ``rl.expand(..., witness_pruning=True)``, as an environment with that option does.
-        ``framework``, ``threads`` and ``pool`` are as in ``encode``; ``capacities`` maps a domain to its capacities,
-        and every domain with rows needs an entry. With ``actions=True`` a domain's capacities bound its expansion
-        as a device's capacity call does, on the CPU too: the kept rows by the rows that its ``entities`` action
-        entities can stand for, the successors before the drop by the optional key ``successors`` (default: the same
-        rows); a batch whose expansion exceeds them overflows (``capacity_overflow``, all arrays zero).
+        successor equals the state are left out unless every successor of the state is one, and the action entities keep
+        their canonical successor index as ``entity_ref``. ``witness_pruning=True`` (with ``actions=True``) expands with
+        ``rl.expand(..., witness_pruning=True)``, as an environment with that option does. ``framework``, ``threads``
+        and ``pool`` are as in ``encode``; ``capacities`` maps a domain to its capacities, and every domain with rows
+        needs an entry. With ``actions=True`` a domain's capacities bound its expansion as a device's capacity call
+        does, on the CPU too: the kept rows by the rows that its ``entities`` action entities can stand for, the
+        successors before the drop by the optional key ``successors`` (default: the same rows); a batch whose expansion
+        exceeds them overflows (``capacity_overflow``, all arrays zero).
 
         On CUDA, exact calls over several domains copy only the per-domain counts to the host to size the groups;
         one domain uses the known input row count. Each domain's exact expansion and encoding also waits for its

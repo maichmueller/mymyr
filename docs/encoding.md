@@ -521,7 +521,9 @@ levels. The satisfied and the unsatisfied literals stay the division without the
 - **`previous=`** gives the state before each row, in the form of `states` (an array of as many words, or `State`s of
   the row's instance). An encoder with one of these parts needs it (`encoder.reads_previous`), and any other encoder
   refuses it. At the first state of an episode pass the state itself: every literal is then a kept one. The previous
-  state is not a step of the [history](#history), and nothing else of it is encoded.
+  state is not a step of the [history](#history), and nothing else of it is encoded. The reinforcement learning
+  environments keep the previous states of such an observation encoder
+  [themselves](rl.md#observations-that-compare-the-goals-with-the-previous-state).
 - The goal and the subgoal layers are the row's own, and their literals are compared in the two states. A constant
   literal has the same truth in both.
 - Derived literals are compared by their truth in each state: the encoder evaluates the axioms of both, unless
@@ -1835,11 +1837,11 @@ assert mutable.flush().num_graphs == 1       # the rows are kept
 assert len(mutable) == 1
 ```
 
-- **`FlatStream.append(states, task_ids=None, *, derived=None, goals=None, actions=None, subgoals=None,
-  history=None, inputs=None)`** takes the arguments of `encode` and adds the rows. `flush(*, framework=None, threads=1, pool=None,
-  capacities=None)` takes the remaining arguments of `encode`, encodes the rows in the order of the appends and
-  **empties** the stream. A flush that raises, or whose batch overflowed its `capacities`, keeps the rows. `clear()`
-  drops the rows, `len(stream)` counts them, `stream.encoder` is the encoder.
+- **`FlatStream.append(states, task_ids=None, *, derived=None, goals=None, actions=None, subgoals=None, history=None,
+  inputs=None, previous=None, previous_derived=None)`** takes the arguments of `encode` and adds the rows. `flush(*,
+  framework=None, threads=1, pool=None, capacities=None)` takes the remaining arguments of `encode`, encodes the rows in
+  the order of the appends and **empties** the stream. A flush that raises, or whose batch overflowed its `capacities`,
+  keeps the rows. `clear()` drops the rows, `len(stream)` counts them, `stream.encoder` is the encoder.
 - **`FlatMutableStream`** stores each row under an index: `append(indices, states, task_ids=None, *, ...)` adds rows
   under new indices, `update(indices, states, ...)` replaces the rows under held ones (with all their inputs), and
   `remove(indices)` drops them. An index is an int, an integer array or a sequence of ints; any 64-bit integer,
@@ -1851,6 +1853,9 @@ assert len(mutable) == 1
   has empty layers and no history, the same batch as `encode` gives for it. A stream stores `max_goal_level` layers per
   row and the valid steps of each history, and a flush pads the histories to the longest, so rows with histories of
   every length can share a stream.
+- **Previous states.** Every append and update of an encoder that `reads_previous` gives the [state before each
+  row](#goals-newly-reached-and-undone) (`previous=`), which the stream keeps with the row; `previous_derived=` is
+  given with every row or with none.
 - **Per-row inputs.** `derived`, `goals` and `actions` are as in `encode`, with one rule: every row of a stream gives
   the same inputs. The first rows appended to a stream without rows decide (a stream with `goals` keeps a goal for
   every row, a stream with `actions` the action rows of every state, a single `[1, W]` goal is copied for every row),
@@ -2535,6 +2540,10 @@ action), or none (its rows have no steps). The ring holds the steps' literal mas
 actions alone, which needs `history_actions`), their derived masks with `history_derived=True` and, with
 `history_actions`, their actions; an append's masks are as wide as the table's words and its action bindings
 `label_width` wide. The ring accepts shared statics and Simple output, but no horizons. Mutable streams are host-only.
+The ring of an encoder that [compares the goals with a previous state](#goals-newly-reached-and-undone) also holds the
+state before each row, and with `derived=True` its derived words: every append gives them (`previous=`,
+`previous_derived=`).
+
 With a custom schema (`spec=`) whose definition has inputs, `input_shapes` gives `K` of each object-rows input and `H`
 of each sequence (by handle or name, as for `capacity_bounds`), and an append gives the inputs of its rows as `encode`
 takes them (`inputs=`). The ring keeps each row's state words, object rows and a sequence's items in logical order (a

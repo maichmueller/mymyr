@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 
 import mymyr
-from mymyr import rl
+from mymyr import encoding, rl
 from mymyr.rl._inputs import attach
 from conftest import no_host_waits
 from python_children import run_code
@@ -64,7 +64,24 @@ CASES = {
     "suite": (suite, dict(max_steps=8, costs=True, goals=True)),
     "numeric": (lambda: lakes("metric"), dict(max_steps=8, costs=True, track_visited=16)),
     "history": (moves, dict(max_steps=6)),
+    "previous": (linking, dict(max_steps=6)),
 }
+
+
+def observed(case, table):
+    """The options of torch's and JAX's environments for the arrays of a case that its observations read: the providers
+    of a definition's inputs, or an encoder that compares the goals with the previous states."""
+    if case == "history":
+        return dict(obs_inputs=definition()[1])
+    if case == "previous":
+        return dict(observation=comparing(table), obs_capacities={"entities": 1024, "args": 4096})
+    return {}
+
+
+@functools.cache
+def comparing(table):
+    return encoding.FlatRelationEncoder(table, goal_derivations=("added_satisfied", "kept_unsatisfied"),
+                                        include_actions=False)
 
 
 def host(x):
@@ -92,9 +109,10 @@ class Pool:
         self.n, self.table = n, table()
         self.env = rl.CpuEnvPool(self.table, n, threads=threads, **{"seed": 5, **options, **more})
         self.inputs = None
-        if case == "history":
-            self.inputs = rl.HostInputs(attach(definition()[1], None), num_envs=n, words=self.table.words,
-                                        label_width=self.env.label_width, autoreset=self.env.autoreset)
+        if case in ("history", "previous"):
+            given = attach(definition()[1], None) if case == "history" else attach(None, [comparing(self.table)])
+            self.inputs = rl.HostInputs(given, num_envs=n, words=self.table.words, label_width=self.env.label_width,
+                                        autoreset=self.env.autoreset)
             self.inputs.reset(self.env.reset())
 
     def step(self, t):
@@ -138,7 +156,7 @@ class Torch:
         self.n, self.table = n, table()
         if device == "cuda" and actions == "label" and (why := rt.fast_unsupported(self.table, actions="label")):
             pytest.skip(why)
-        inputs = dict(obs_inputs=definition()[1]) if case == "history" else {}
+        inputs = observed(case, self.table)
         self.torch, self.env = torch, rt.BatchedEnv(
             self.table, n, device=device, path=path, actions=actions, **{"seed": 5, **options, **inputs, **more})
 
@@ -206,7 +224,7 @@ class Jax:
 
         table, options = CASES[case]
         self.n, self.table = n, table()
-        inputs = dict(obs_inputs=definition()[1]) if case == "history" else {}
+        inputs = observed(case, self.table)
         self.env = rj.Env(self.table, device=device, path=path, **{**options, **inputs, **more})
         self.multi = self.env.num_instances > 1
         self.key, (self.state, _) = 5, self.env.reset(seed, n if self.multi else np.zeros(n, np.int32))
@@ -302,7 +320,7 @@ def test_other_environments_continue_from_a_state_dict(case, backend):
     env = open_env(backend, case)
     run(env, 0, 40)
     state = env.state_dict()
-    if case == "history" and backend.startswith("pool"):
+    if case in ("history", "previous") and backend.startswith("pool"):
         pytest.skip("the providers of a pool have no state dict of their own")
     assert not {"count", "at_goal", "counts", "views"} & state.keys()
     want, after = run(env, 40, 70), env.columns(order=False)
@@ -317,7 +335,7 @@ def test_other_environments_continue_from_a_state_dict(case, backend):
 
 
 @pytest.mark.parametrize("backend", [b for b in TORCH if not b.startswith("label")])
-@pytest.mark.parametrize("case", ["everything", "history", "manual"])
+@pytest.mark.parametrize("case", ["everything", "history", "previous", "manual"])
 def test_a_snapshot_holds_every_tensor_of_the_environments(case, backend):
     """A tensor that an environment gets is a column of its snapshots or one of these."""
     env = open_env(backend, case).env
@@ -353,7 +371,7 @@ def test_rows_continue_from_the_rows_of_an_index(case, backend):
         want = {name: x if name in KEPT else np.where(where.reshape(-1, *[1] * (x.ndim - 1)), source[name][rows], x)
                 for name, x in own.items()}
         equal(env.columns(order=False), want)
-        if case == "history" and backend.startswith("pool"):
+        if case in ("history", "previous") and backend.startswith("pool"):
             run(env, 40, 45)
             continue
         other = open_env(backend, case)

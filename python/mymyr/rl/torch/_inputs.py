@@ -17,6 +17,7 @@ from mymyr.rl._inputs import (
     Trace,
     TransitionRecorder,
     check_external,
+    state_width,
 )
 
 from . import _ops
@@ -86,9 +87,10 @@ class TorchInputs:
     pre-step columns staged by the step before (or by a reset or refresh), writes the final observation's views, starts
     the autoreset rows over and stages the reached rows for the next step.
 
-    ``task`` [N] the task each row's provider state is numbered by, ``stage`` [N, words] and ``pre_steps`` [N] the
-    staged pre-step columns, ``previous`` [N, words] the previous observations' state words, ``final_previous`` the
-    final observation's (with autoreset), and one ring per recorder. :meth:`clear` serves resets and :meth:`refresh`
+    ``task`` [N] the task each row's provider state is numbered by, ``stage`` [N, state words] and ``pre_steps`` [N]
+    the staged pre-step columns, ``previous`` [N, state words] the previous observations' states, ``final_previous``
+    the final observation's (with autoreset), and one ring per recorder. The state words are the atom words, or whole
+    rows for an encoder that compares the goals with the previous state. :meth:`clear` serves resets and :meth:`refresh`
     rows whose task id the caller changed."""
 
     def __init__(self, attachments: tuple[Attachment, ...], num_envs: int, words: int, label_width: int,
@@ -96,6 +98,7 @@ class TorchInputs:
         n = num_envs
         self.attachments = attachments
         self.words = words
+        self.state_words = state_width(attachments, words, row_words)
         self.label_width = label_width
         recorders = [a for a in attachments if isinstance(a.provider, TransitionRecorder)]
         if len(recorders) > _MAX_RINGS:
@@ -103,12 +106,12 @@ class TorchInputs:
         has_previous = any(isinstance(a.provider, PreviousObservation) for a in attachments)
         i64 = dict(dtype=torch.int64, device=device)
         self.task = torch.full((n,), -1, dtype=torch.int32, device=device)
-        self.stage = (torch.zeros((n, words), **i64)
+        self.stage = (torch.zeros((n, self.state_words), **i64)
                       if has_previous or any(a.provider.words or a.provider.effects for a in recorders) else None)
         self.pre_steps = (torch.zeros(n, dtype=torch.int32, device=device)
                           if any(a.provider.timestamp for a in recorders) else None)
-        self.previous = torch.zeros((n, words), **i64) if has_previous else None
-        self.final_previous = torch.zeros((n, words), **i64) if has_previous and autoreset else None
+        self.previous = torch.zeros((n, self.state_words), **i64) if has_previous else None
+        self.final_previous = torch.zeros((n, self.state_words), **i64) if has_previous and autoreset else None
         self.rings = {a.name: _Ring(a.provider, n, words, label_width, autoreset, device) for a in recorders}
         for a in attachments:
             if isinstance(a.provider, ExternalInput):
@@ -120,7 +123,7 @@ class TorchInputs:
             columns += ring.columns()
         self._columns = {f"inputs.{name}": t for name, t in zip(names, columns) if t is not None}
         self.env = env
-        _ops.set_inputs(env, n, words, row_words, label_width, autoreset,
+        _ops.set_inputs(env, n, words, row_words, self.state_words, label_width, autoreset,
                         [ring.recorder.capacity for ring in self.rings.values()], columns)
         self._views = {final: self._arrays(final) for final in (False, True)}
 
@@ -146,7 +149,7 @@ class TorchInputs:
     def clear(self, mask: Optional[Tensor], states: Tensor, task_ids: Tensor, steps: Optional[Tensor] = None) -> None:
         """The rows with ``mask`` (None: every row) start over: ``previous`` = their states, empty rings, their states
         and step counters (``steps``) staged; every row takes its task id."""
-        words = states[:, : self.words]
+        words = states[:, : self.state_words]
         for t, new in ((self.previous, words), (self.stage, words), (self.pre_steps, steps)):
             if t is None:
                 continue
@@ -163,12 +166,12 @@ class TorchInputs:
         stages its state (the caller may have written any row)."""
         changed = self.task != task_ids
         if self.previous is not None:
-            _rows_where(changed, states[:, : self.words], self.previous)
+            _rows_where(changed, states[:, : self.state_words], self.previous)
         for ring in self.rings.values():
             ring.clear(changed)
         self.task.copy_(task_ids)
         if self.stage is not None:
-            self.stage.copy_(states[:, : self.words])
+            self.stage.copy_(states[:, : self.state_words])
         if self.pre_steps is not None:
             self.pre_steps.copy_(steps)
 
@@ -176,7 +179,9 @@ class TorchInputs:
         out: dict[str, Any] = {}
         for a in self.attachments:
             if isinstance(a.provider, PreviousObservation):
-                out[a.name] = self.final_previous if final else self.previous
+                previous = self.final_previous if final else self.previous
+                whole = a.kind == "state_rows" or previous is None or self.state_words == self.words
+                out[a.name] = previous if whole else previous[:, : self.words]
             elif isinstance(a.provider, TransitionRecorder):
                 out[a.name] = self.rings[a.name].trace(final)
             else:

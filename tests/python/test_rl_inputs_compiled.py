@@ -18,7 +18,7 @@ import pytest
 
 import mymyr
 from mymyr import encoding, rl
-from mymyr.rl._inputs import encoder_inputs
+from mymyr.rl import encode_inputs
 from test_encoding_relations import BLOCKS
 from test_encoding_spec import worked_example
 from test_rl_inputs import Oracle, definition, suite, table  # noqa: F401
@@ -58,7 +58,7 @@ def executor(encoder, states, task_ids, inputs, words, graphs=None):
     at the capacities with ``graphs`` rows (None: exact)."""
     caps = None if graphs is None else {"graphs": graphs, **CAPS}
     return encoder.encode(words64(states, words), np.asarray(on_host(task_ids), np.int32),
-                          inputs=encoder_inputs(encoder, on_host(inputs)), capacities=caps)
+                          **encode_inputs(encoder, on_host(inputs)), capacities=caps)
 
 
 def assert_padded(batch, want, where):

@@ -1063,6 +1063,7 @@ std::optional<rl::Inputs> step_providers(const Entry& e, const StepCall& c, ffi:
     p.rows = N;
     p.words = e.W;
     p.row_words = e.row_words();
+    p.state_words = e.W;  // the encoder in JAX takes no table with numeric functions
     p.label_width = static_cast<u32>(L);
     p.autoreset = e.cfg.autoreset;
     p.states = c.s.states.as<u64>();

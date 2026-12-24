@@ -460,12 +460,14 @@ def refresh_impl(
 _input_forms: dict[int, list[tuple]] = {}  # environment handle -> the (dtype, shape) of its input providers' buffers
 
 
-def set_inputs(env: int, rows: int, words: int, row_words: int, label_width: int, autoreset: bool,
+def set_inputs(env: int, rows: int, words: int, row_words: int, state_words: int, label_width: int, autoreset: bool,
                capacities: list[int], columns: list[Optional[Tensor]]) -> None:
     """Registers the input providers of an environment, whose steps then take their buffers (``inputs`` of
-    :func:`step`) and update them. ``capacities``: a ring's per recorder; ``columns``: the buffers in the order of
+    :func:`step`) and update them. ``state_words``: the words of a staged or previous state (``words``, or ``row_words``
+    with the numeric ones). ``capacities``: a ring's per recorder; ``columns``: the buffers in the order of
     ``Env._set_inputs`` (None: not kept)."""
-    lookup(env)._set_inputs(rows, words, row_words, label_width, autoreset, capacities, [t is not None for t in columns])
+    lookup(env)._set_inputs(rows, words, row_words, state_words, label_width, autoreset, capacities,
+                            [t is not None for t in columns])
     _input_forms[env] = [(t.dtype, tuple(t.shape)) for t in columns if t is not None]
 
 

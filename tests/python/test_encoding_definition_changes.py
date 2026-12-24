@@ -13,7 +13,7 @@ import pytest
 
 from mymyr import encoding, rl
 from mymyr.encoding import _call
-from mymyr.rl._inputs import encoder_inputs
+from mymyr.rl import encode_inputs
 from conftest import cuda_graph
 from test_rl_inputs import Oracle
 from test_rl_inputs_compiled import (  # noqa: F401 (blocks_table is a fixture)
@@ -100,7 +100,7 @@ def test_the_cpu_executor_encodes_the_changed_declaration(blocks_table, variant,
     tuples = pairs = 0
     for seed in range(1, 7):
         states, ids, inputs = sample(blocks_table, seed)
-        batch = encoder.encode(states, ids, inputs=encoder_inputs(encoder, inputs))
+        batch = encoder.encode(states, ids, **encode_inputs(encoder, inputs))
         now, before = on_facts(blocks_table, states, ids), on_facts(blocks_table, inputs["previous"], ids)
         want = [n - b if options["source"] == "added" else b - n for n, b in zip(now, before)]
         got = local_tuples(batch, options["name"])
@@ -124,7 +124,7 @@ def gpu_visible():
 
 
 def torch_operands(torch, encoder, states, ids, inputs, device):
-    slots = _call.operands(encoder, states, ids, inputs=encoder_inputs(encoder, inputs))
+    slots = _call.operands(encoder, states, ids, **encode_inputs(encoder, inputs))
     return [None if s is None else torch.from_numpy(np.ascontiguousarray(s).view(np.int64) if s.dtype == np.uint64
                                                     else np.ascontiguousarray(s)).to(device) for s in slots]
 
@@ -201,20 +201,20 @@ def test_device_calls_encode_the_changed_declaration_eager_and_captured(blocks_t
     rows = torch.from_numpy(states.view(np.int64)).to(device)
     task_ids = torch.from_numpy(ids).to(device)
     given = device_inputs(torch, inputs, device)
-    by_handle = lambda x: encoder_inputs(encoder, x)  # noqa: E731
-    same_batch(executor(encoder, states, ids, inputs, words), encoder.encode(rows, task_ids, inputs=by_handle(given)))
+    keywords = encode_inputs(encoder, given)
+    same_batch(executor(encoder, states, ids, inputs, words), encoder.encode(rows, task_ids, **keywords))
     caps = {"graphs": len(ids), **CAPS}
-    assert_padded(encoder.encode(rows, task_ids, inputs=by_handle(given), capacities=caps),
+    assert_padded(encoder.encode(rows, task_ids, **keywords, capacities=caps),
                   executor(encoder, states, ids, inputs, words, len(ids)), "capacities")
 
     stream = torch.cuda.Stream(device)
     stream.wait_stream(torch.cuda.current_stream(device))
     with torch.cuda.stream(stream):
-        encoder.encode(rows, task_ids, inputs=by_handle(given), capacities=caps)
+        encoder.encode(rows, task_ids, **keywords, capacities=caps)
     stream.synchronize()
     graph = torch.cuda.CUDAGraph()
     with cuda_graph(graph, stream=stream):
-        captured = encoder.encode(rows, task_ids, inputs=by_handle(given), capacities=caps)
+        captured = encoder.encode(rows, task_ids, **keywords, capacities=caps)
     for seed in (6, 7):
         states, ids, inputs = sample(blocks_table, seed)
         rows.copy_(torch.from_numpy(states.view(np.int64)))
@@ -268,12 +268,12 @@ def test_a_captured_cuda_consumer_reads_the_changed_relation_by_name(blocks_tabl
     stream = torch.cuda.Stream(device)
     stream.wait_stream(torch.cuda.current_stream(device))
     with torch.cuda.stream(stream):
-        warm = encoder.encode(rows, task_ids, inputs=encoder_inputs(encoder, given), capacities=caps)
+        warm = encoder.encode(rows, task_ids, **encode_inputs(encoder, given), capacities=caps)
         consume(torch, warm, layout, relation, len(encoder.relation_names), CAPS["entities"])
     stream.synchronize()
     graph = torch.cuda.CUDAGraph()
     with cuda_graph(graph, stream=stream):
-        batch = encoder.encode(rows, task_ids, inputs=encoder_inputs(encoder, given), capacities=caps)
+        batch = encoder.encode(rows, task_ids, **encode_inputs(encoder, given), capacities=caps)
         degree = consume(torch, batch, layout, relation, len(encoder.relation_names), CAPS["entities"])
     touched = 0
     for seed in (9, 10, 11):

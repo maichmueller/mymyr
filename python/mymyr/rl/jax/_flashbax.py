@@ -14,6 +14,12 @@ transitions survive re-expansion)::
     next_state  uint32 [2 RW]   the state the step reached (info["final_states"]: before the autoreset)
     goal        bool            the reached state is a goal state
     goal_pos / goal_neg  uint32 [2W]  (goals=True) per-transition goal masks, for goal-conditioned buffers and HER
+    previous    uint32 [2W]     the state before ``state``, of an environment whose observations are encoded with it
+                                (an encoder with added or kept parts of the goals, or a definition with a state words
+                                input of the name ``previous``)
+
+The state before ``next_state`` is ``state``: encode a sampled ``state`` with ``previous=previous`` and its
+``next_state`` with ``previous=state``, both with the goal masks the transition is relabelled with.
 
 :func:`transition_spec` gives the shapes and dtypes (a dict of ``jax.ShapeDtypeStruct``: flashbax's item buffers take
 an example item, ``buffer.init(transition_example(env))``), :func:`transition_item` the batch [N] of one step, ready for
@@ -55,6 +61,9 @@ def transition_spec(env: Env, *, labels: bool = True, goals: bool = False) -> di
         w2 = 2 * env.words
         spec["goal_pos"] = jax.ShapeDtypeStruct((w2,), jnp.uint32)
         spec["goal_neg"] = jax.ShapeDtypeStruct((w2,), jnp.uint32)
+    for a in env.input_attachments:
+        if a.name == "previous" and a.kind in ("state_rows", "state_words"):
+            spec["previous"] = jax.ShapeDtypeStruct((2 * env.words,), jnp.uint32)
     return spec
 
 
@@ -78,7 +87,7 @@ def transition_item(
     autoreset) when the environment reports it, else the new observation's state (equal without autoreset).
     Autoreset environments must report final states: otherwise replay cannot recover the reached state.
     ``goal_pos`` / ``goal_neg`` ([W2] or [N, W2]) override the source observation's goal masks; otherwise its
-    nonempty masks are included automatically (the spec with goals=True)."""
+    nonempty masks are included automatically (the spec with goals=True), and so are the previous states."""
     _, obs2, reward, terminated, truncated, info = step
     if "final_states" not in info:
         if "no_autoreset" not in info:
@@ -110,4 +119,7 @@ def transition_item(
         gn = jnp.asarray(goal_neg, jnp.uint32)
         item["goal_pos"] = jnp.broadcast_to(gp, (n, gp.shape[-1]))
         item["goal_neg"] = jnp.broadcast_to(gn, (n, gn.shape[-1]))
+    previous = None if obs.inputs is None else obs.inputs.get("previous")
+    if hasattr(previous, "shape"):  # state words, not the arrays of object rows or a sequence of that name
+        item["previous"] = previous
     return item

@@ -1347,15 +1347,17 @@ The graph mode builds observations with the native encoder (with `include_action
 [native encoding](encoding.md) documents. The graph holds the instance's goal, split into the literals that hold in the
 state and those that do not; `graph_options={"targets": ("goal",)}` gives every goal literal a node and lists it as a
 target (`"goal_unsatisfied"`: the open ones alone), and `{"goal_derivations": ()}` leaves the goal out. An observation
-holds the state and the goal, not the state's applicable actions: with `include_actions=True` its action relations are
-empty and `"action"` among the targets lists none, and `env.applicable_actions()` has the actions. The space is a `Dict`
-of `Box` for the arrays of fixed length and of `Sequence(..., stack=True)` for the arrays whose length depends on the
-state, such as `relation_args`. With a relation definition (`graph_options={"spec": spec}`) it also holds each
-collection's `<name>_offsets` (a `Box`), `<name>_entity` (batch-global entity ids up to the encoder's `capacity_bounds`
-for the providers' capacities) and `<name>_<field>` (int32 values), and the batch's size words `sizes`. A Gymnasium
-`Graph` space has nodes and binary edges, while the encoder's relations have any arity. It supports the classical tasks
-of one domain. The bits mode gives a fixed-size vector for standard networks; slot `i` is atom slot `i` of the current
-instance, and the instances of a table number their atoms independently.
+holds the state and the goal (with the parts of the goal against the [previous
+state](#observations-that-compare-the-goals-with-the-previous-state) also what the last step did to it), not the state's
+applicable actions: with `include_actions=True` its action relations are empty and `"action"` among the targets lists
+none, and `env.applicable_actions()` has the actions. The space is a `Dict` of `Box` for the arrays of fixed length and
+of `Sequence(..., stack=True)` for the arrays whose length depends on the state, such as `relation_args`. With a
+relation definition (`graph_options={"spec": spec}`) it also holds each collection's `<name>_offsets` (a `Box`),
+`<name>_entity` (batch-global entity ids up to the encoder's `capacity_bounds` for the providers' capacities) and
+`<name>_<field>` (int32 values), and the batch's size words `sizes`. A Gymnasium `Graph` space has nodes and binary
+edges, while the encoder's relations have any arity. It supports the classical tasks of one domain. The bits mode gives
+a fixed-size vector for standard networks; slot `i` is atom slot `i` of the current instance, and the instances of a
+table number their atoms independently.
 
 ### Actions
 
@@ -1844,10 +1846,11 @@ single launch and gives what `rollout` gives, byte for byte.
 **The update.** The tensors of a rollout, eager or replayed, carry no autograd history: `extras` are the numbers of the
 policy that acted. An update therefore runs the network again on what the policy saw. Either collate the recorded
 encodings, `encoding.collate([out.initial.encoding, *out.obs[:-1]])`, or encode the rows of
-`seen = out.observed(rows)`, where `rows` picks a minibatch (only its rows are copied): pass `inputs=seen.inputs` for a
-relation definition with inputs, `goals=(seen.goal_pos, seen.goal_neg)` with `goals=True`, and the expansion of the rows
-as `actions=` when the observations hold actions. A suite's rows are encoded by a
-[`SuiteEncoder`](encoding.md#several-domains-and-resident-datasets).
+`seen = out.observed(rows)`, where `rows` picks a minibatch (only its rows are copied): pass
+`**rl.encode_inputs(encoder, seen.inputs)` for the inputs of a relation definition and the [previous
+states](#observations-that-compare-the-goals-with-the-previous-state), `goals=(seen.goal_pos, seen.goal_neg)` with
+`goals=True`, and the expansion of the rows as `actions=` when the observations hold actions. A suite's rows are encoded
+by a [`SuiteEncoder`](encoding.md#several-domains-and-resident-datasets).
 
 The actor-critic below scores the first 64 successors from the number of tuples of each relation. It computes returns
 that continue from the values of truncated states and of the last observation, and takes one policy gradient step per
@@ -2216,10 +2219,10 @@ environment refuses to start without one), and a handle of another definition is
 state per environment, update it with fixed array operations at every reset and step (no callback per fact or step)
 and give the encoder ready arrays; `Observation.inputs` and `StepResult.inputs` / `final_inputs` (JAX:
 `info["final_inputs"]`) hold them as `{input name: arrays}`, so a replay buffer can store them and an offline call
-can pass the same arrays explicitly (an encode call takes them by input name, a recorder's `rl.Trace` as it is, on
-the host and on a device). A torch `Rollout` stacks every step's arrays in `inputs` / `final_inputs`.
-`env.input_attachments` lists the resolved attachments (`rl.Attachment`: the row mapping `"env"`, the task mapping
-`"row"`, the dtypes, the device and the time of observation).
+can pass the same arrays explicitly (`encode(states, task_ids, **rl.encode_inputs(encoder, inputs))`: an encode call
+takes them by input name, a recorder's `rl.Trace` as it is, on the host and on a device). A torch `Rollout` stacks every
+step's arrays in `inputs` / `final_inputs`. `env.input_attachments` lists the resolved attachments (`rl.Attachment`: the
+row mapping `"env"`, the task mapping `"row"`, the dtypes, the device and the time of observation).
 
 - **`rl.PreviousObservation()`** (a `state_words` input): each environment's previous observed state words on its
   task. A step makes the observed state the previous one, moving or not; a reset (partial, autoreset, into another
@@ -2278,13 +2281,14 @@ the call; inside `lax.scan` the carry is updated in place. An environment record
 (`TransitionRecorder.bytes_per_env`); the environment adds 4 for the task its providers' state is numbered by,
 `8 * words` for the previous words (with a `PreviousObservation` or a recorder of words or effects) and 4 for the
 pre-step step counter (with a timestamp field).
-`rl.bytes_per_env(attachments, words, label_width)` gives the total; external arrays are the caller's. The
-providers of an environment allocate more than this state: `rl.HostInputs` keeps the current words (that a step
-takes the previous ones from) beside the previous words; a torch environment the staged pre-step words, the final
-observation's previous words and ring counters and an age column in place of an unread clock column; a JAX
-environment's `InputState` the staged pre-step words beside the previous words and the age column in place of an
-unread clock column. `HostInputs.nbytes_per_env` and `env.input_bytes_per_env` report the bytes allocated per
-environment. Without providers an environment keeps nothing and its step does no extra work.
+`rl.bytes_per_env(attachments, words, label_width, row_words)` gives the total (`row_words`: the words of a state row,
+which are kept with the numeric ones for an encoder that compares the goals with the previous state); external arrays
+are the caller's. The providers of an environment allocate more than this state: `rl.HostInputs` keeps the current words
+(that a step takes the previous ones from) beside the previous words; a torch environment the staged pre-step words, the
+final observation's previous words and ring counters and an age column in place of an unread clock column; a JAX
+environment's `InputState` the staged pre-step words beside the previous words and the age column in place of an unread
+clock column. `HostInputs.nbytes_per_env` and `env.input_bytes_per_env` report the bytes allocated per environment.
+Without providers an environment keeps nothing and its step does no extra work.
 
 **Where the observation is encoded.** The observation encoder reads the providers' arrays wherever the environment
 encodes it: on the CPU; on a device, eagerly, under `torch.compile(fullgraph=True)` and captured by `env.capture` or
@@ -2368,6 +2372,70 @@ assert added_counts(batch) == [[0, 0, 0, 0], [0, 0, 0, 0]]
 batch = pool.step(actions=np.array([0, 1, 2, 0]))
 watched.step(batch)
 assert added_counts(batch) == [[1, 0, 0, 1], [0, 0, 1, 0]]  # two moves and a mark
+```
+
+### Observations that compare the goals with the previous state
+
+An encoder with the parts `added_satisfied`, `added_unsatisfied`, `kept_satisfied` or `kept_unsatisfied` of the goals
+([goals newly reached and undone](encoding.md#goals-newly-reached-and-undone), `encoder.reads_previous`) shows what the
+last step did to the goal: which literals are newly satisfied, newly unsatisfied, still satisfied and still
+unsatisfied. It needs the state before each row, and the environments keep it themselves. Nothing is attached: the
+torch `BatchedEnv` and the JAX `Env` with such an `observation=`, the graph observations of the Gymnasium environments
+(`graph_options={"goal_derivations": ("satisfied", "added_satisfied")}`) and `rl.HostInputs(None, encoders=[encoder],
+...)` over a `CpuEnvPool` have a `PreviousObservation` under the name `previous`, on the terms of the list above:
+
+- a step, moving or not, makes the observed state the previous one; at a reset, an autoreset and for a row whose task id
+  the caller changed before a refresh the previous state is the state itself, so that nothing is newly satisfied or
+  undone at the start of an episode;
+- `final_obs` compares the reached state with the state before the step: the step that satisfies the goal shows its
+  last literals as newly satisfied;
+- a goal that a reset sets (`goals=True`) is compared in both states like the instance's own.
+
+`inputs["previous"]` of an observation, a step and a rollout holds the states as whole rows, `[N, row_words]`, in the
+word format of `states`: the numeric words of a numeric task decide its derived atoms (give `HostInputs` the
+`numeric_words=` of the table then). `rl.encode_inputs(encoder, inputs)` turns the inputs into the keywords of an
+encode call, `previous=` among them, also for the rows of a suite and its `SuiteEncoder`. In a suite the domains
+whose encoders have such parts get the previous states of their rows and the others none. An encoding without these
+parts keeps nothing and costs nothing more. In `env.input_attachments` the attachment has the kind `"state_rows"`. A
+relation definition that extends a preset with these parts can have further inputs, with providers as above, but none
+of the name `previous`; one in another domain of the suite is refused as well.
+
+**Snapshots.** `snapshot`, `restore`, `state_dict` and `load_state_dict` of the environments, and `snapshot` and
+`restore` of a `HostInputs`, hold the previous states like the other providers' arrays, so a restored environment
+observes what it did.
+
+**Replay and relabelling.** Store `inputs["previous"]` with each state. The state before the reached one
+(`final_states`) is the source state of the transition, so a reached state needs no column of its own. The previous
+states do not depend on the goal: under a relabelled goal encode the same rows with `goals=` and the same `previous=`,
+and the parts are those of the new goal. The transitions of JAX (`transition_spec`, `transition_item`) hold a `previous`
+column when the environment has the attachment.
+[`examples/rl_goal_progress.py`](../examples/rl_goal_progress.py) counts the goal literals that random steps satisfy
+and undo.
+
+```python
+progress = encoding.FlatRelationEncoder(
+    walk, goal_derivations=("added_satisfied", "added_unsatisfied", "kept_satisfied", "kept_unsatisfied"),
+    targets=("goal_added_satisfied",), include_actions=False)
+pool = rl.CpuEnvPool(walk, 4, seed=0, max_steps=10, sampler=None)
+kept = rl.HostInputs(None, encoders=[progress], num_envs=4, words=walk.words, label_width=pool.label_width,
+                     autoreset=True)
+batch = pool.reset(task_ids=np.array([0, 1, 0, 1], np.int32))
+kept.reset(batch)
+transitions = []
+for _ in range(3):
+    states, task_ids = np.array(batch.states), np.array(batch.task_ids)
+    previous = kept.arrays()["previous"]
+    batch = pool.step(actions=np.zeros(4, np.int64))
+    final = kept.step(batch)
+    assert np.array_equal(final["previous"], states)  # what was before the reached states
+    transitions.append((states, task_ids, previous, np.array(batch.final_states)))
+states, task_ids, previous, reached = (np.stack(column) for column in zip(*transitions))
+
+# the last reached state of each environment as the goal of its transitions: which of them made parts of it true?
+goals = np.broadcast_to(reached[-1], reached.shape).reshape(12, -1)
+observed = progress.encode(reached.reshape(12, -1), task_ids.reshape(12), previous=states.reshape(12, -1),
+                           goals=(goals, np.zeros_like(goals)))
+assert observed.relation("[+]at[g][sat+]").counts().reshape(3, 4)[-1].tolist() == [1, 1, 1, 1]
 ```
 
 ## A learning smoke example

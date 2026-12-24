@@ -158,7 +158,7 @@ def test_owned_inputs_copy_the_external_arrays(table, form):
             assert got_count is not count and got_objects is not objects
             assert got_count.tolist() == [1 + (t - 1) % 3 if t else 1] * 4
             again = encoder.encode(states[:, : env.words].numpy().view(np.uint64), r.task_ids.numpy(),
-                                   inputs=rl._inputs.encoder_inputs(encoder, inputs))
+                                   **rl.encode_inputs(encoder, inputs))
             assert_same_batch(again, encoded)
     borrowed = env.step(copy=False).inputs["candidates"]
     assert (borrowed[0] if form == "tuple" else borrowed["count"]) is count

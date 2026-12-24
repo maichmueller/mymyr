@@ -45,6 +45,7 @@ struct Inputs
     u64 rows = 0;
     u32 words = 0;        // atom words of a state
     u32 row_words = 0;    // the stride of `states`
+    u32 state_words = 0;  // words of a row of `stage` and `previous`: `words`, or `row_words` with the numeric words
     u32 label_width = 0;  // binding columns of the step's labels and of the rings
     u8 autoreset = 0;
     // the step (its in-place state after the autoreset, and its outputs)
@@ -58,10 +59,10 @@ struct Inputs
     const u64* final_states = nullptr;  // [rows, row_words] the reached states before the autoreset (null: not given)
     // per environment
     i32* task = nullptr;            // [rows] the task the provider state is numbered by
-    u64* stage = nullptr;           // [rows, words] the next step's pre-step words (null: not needed)
+    u64* stage = nullptr;           // [rows, state_words] the next step's pre-step words (null: not needed)
     i32* stage_steps = nullptr;     // [rows] the next step's pre-step counters (null: no timestamp)
-    u64* previous = nullptr;        // [rows, words] the next observation's previous words (null: none attached)
-    u64* final_previous = nullptr;  // [rows, words] the final observation's (null: not wanted)
+    u64* previous = nullptr;        // [rows, state_words] the next observation's previous words (null: none)
+    u64* final_previous = nullptr;  // [rows, state_words] the final observation's (null: not wanted)
     u32 num_rings = 0;
     InputRing rings[k_input_rings];
 };
@@ -70,7 +71,8 @@ struct Inputs
 [[nodiscard]] inline bool inputs_valid(const Inputs& p) noexcept
 {
     bool words = false, timestamp = false;
-    bool ok = p.states && p.task && p.schema && p.num_rings <= k_input_rings &&
+    bool ok = p.states && p.task && p.schema && p.num_rings <= k_input_rings && p.state_words >= p.words &&
+              p.state_words <= p.row_words &&
               (!p.autoreset || (p.terminated && p.truncated));
     for (u32 r = 0; ok && r < p.num_rings; ++r)
     {
@@ -96,7 +98,7 @@ template<class Sync>
 MYMYR_HD void inputs_row(const Inputs& p, u64 i, u32 lane, u32 lanes, Sync sync)
 {
     const u64* reached = p.states + i * p.row_words;
-    const u64* pre = p.stage ? p.stage + i * p.words : nullptr;
+    const u64* pre = p.stage ? p.stage + i * p.state_words : nullptr;
     const i32 schema = p.schema[i];
     const bool moved = schema >= 0;
     const bool done = p.autoreset && (p.terminated[i] || p.truncated[i]);
@@ -158,14 +160,14 @@ MYMYR_HD void inputs_row(const Inputs& p, u64 i, u32 lane, u32 lanes, Sync sync)
         R.head[i] = h2;
         R.executed[i] = e2;
     }
-    for (u32 w = lane; pre && w < p.words; w += lanes)
+    for (u32 w = lane; pre && w < p.state_words; w += lanes)
     {
         const u64 before = pre[w], now = reached[w];
         if (p.final_previous)
-            p.final_previous[i * p.words + w] = before;
+            p.final_previous[i * p.state_words + w] = before;
         if (p.previous)
-            p.previous[i * p.words + w] = done ? now : before;
-        p.stage[i * p.words + w] = now;
+            p.previous[i * p.state_words + w] = done ? now : before;
+        p.stage[i * p.state_words + w] = now;
     }
     if (lane == 0)
     {

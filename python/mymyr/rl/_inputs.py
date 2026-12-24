@@ -5,7 +5,9 @@ A definition can read inputs beside the states: state words aligned with the row
 sequences of steps. In a rollout an environment supplies them through providers attached once, by input handle, when
 the environment (its observer) is built:
 
-- :class:`PreviousObservation` for a ``state_words`` input: each environment's previous observed state;
+- :class:`PreviousObservation` for a ``state_words`` input: each environment's previous observed state. An environment
+  attaches one itself, under the name ``previous``, for an encoder that compares the goals with a previous state
+  (``encoder.reads_previous``: the added and kept parts of the goals);
 - :class:`TransitionRecorder` for a ``sequence`` input: a ring of each environment's executed transitions;
 - :class:`ExternalInput` for any input: arrays that the caller produces.
 
@@ -34,7 +36,11 @@ __all__ = [
     "Trace",
     "TransitionRecorder",
     "attach",
+    "encode_inputs",
 ]
+
+# The name of the attachment that an encoder with added or kept parts of the goals reads.
+PREVIOUS = "previous"
 
 # The int32 columns a recorder can give a sequence field.
 FIELD_COLUMNS = ("age", "clock", "timestamp")
@@ -52,7 +58,11 @@ class PreviousObservation:
     does not move (an invalid action, a stuck or an absorbing state) ``previous`` equals the current state. A reset (a
     partial one, an autoreset, one into another instance or domain) sets ``previous`` to the new state, so that the
     first observation of an episode has no newly true facts; so does a refresh of a row whose task id changed. The
-    final observation of an autoresetting step sees the pre-step state of its episode."""
+    final observation of an autoresetting step sees the pre-step state of its episode.
+
+    An encoder that compares the goals with a previous state (``encoder.reads_previous``) needs no attachment from the
+    caller: the environment attaches this provider as ``previous`` itself, with whole state rows (their numeric words
+    too), which the encoder takes as ``encode(previous=)``."""
 
 
 @dataclass(frozen=True, init=False)
@@ -192,6 +202,8 @@ class Trace(NamedTuple):
 class Attachment(NamedTuple):
     """A provider attached to an input of a definition, resolved once when the environment is built.
 
+    ``kind`` is the input's kind (``"state_words"``, ``"object_rows"``, ``"sequence"``), or ``"state_rows"`` for the
+    previous states ``previous`` that the environment attaches itself for an encoder that compares the goals with them.
     ``rows`` and ``task`` give the row and task mapping (row ``i`` of every array is environment ``i``, numbered by
     the environment's task), ``dtypes`` the arrays and their dtypes, ``device`` where they live, ``time`` when the
     arrays are taken: ``"previous observation"``, ``"after the transition"`` (the recorder's window includes the
@@ -217,6 +229,12 @@ def _input_records(spec: Any) -> dict[str, dict]:
     return {record["name"]: record for record in spec.to_dict()["inputs"]}
 
 
+def declared_inputs(encoder: Any) -> frozenset:
+    """The names of the provided arrays that ``encoder`` reads: the inputs of its definition, and :data:`PREVIOUS` where
+    it compares the goals with a previous state."""
+    return frozenset(_input_records(encoder.spec)) | ({PREVIOUS} if encoder.reads_previous else set())
+
+
 def _contract(record: dict) -> dict:
     """What the arrays of an input are: the record without its name, requiredness and window (a provider serves the
     declarations of one contract, whatever window each of them reads)."""
@@ -228,7 +246,7 @@ def _dtypes(record: dict, provider: Any, words_dtype: str) -> tuple:
     masks, ``<input>.<field>.schema`` and ``.binding`` of tagged bindings; a recorder gives no derived masks), then a
     recorder's words and label columns."""
     kind, name = record["kind"], record["name"]
-    if kind == "state_words":
+    if kind in ("state_words", "state_rows"):
         return ((name, words_dtype),)
     if kind == "object_rows":
         return ((name + ".count", "int32"), (name + ".objects", "int32"))
@@ -258,7 +276,8 @@ def attach(inputs: Optional[Mapping[Any, Any]], encoders: Optional[list], *, dev
 
     The definitions of several domains may declare an input of one name: one provider serves them when they declare
     it alike (its kind, fields and their types, arity and dtype; the windows may differ), and the input is required
-    when any of them requires it.
+    when any of them requires it. Encoders that compare the goals with a previous state (``reads_previous``) add the
+    attachment ``previous`` of the kind ``state_rows``.
 
     Raises TypeError for a key that is no input handle or a value that is no provider, and ValueError for a handle of
     another definition, an input that the definitions declare differently, a provider of another input kind, a
@@ -330,32 +349,47 @@ def attach(inputs: Optional[Mapping[Any, Any]], encoders: Optional[list], *, dev
             raise ValueError(f"mymyr: the required input '{name}' of the observation encoder's definition has no "
                              "provider: attach one with obs_inputs={handle: provider} (PreviousObservation, "
                              "TransitionRecorder or ExternalInput)")
+    if encoders and any(e.reads_previous for e in encoders):
+        if PREVIOUS in declared:  # a definition with such goals declares no input of this name: another domain's does
+            raise ValueError(f"mymyr: the input '{PREVIOUS}' of one domain's definition has the name of the previous "
+                             "states that another domain's encoder compares the goals with: name the input otherwise")
+        record = {"name": PREVIOUS, "kind": "state_rows", "optional": False}
+        out[PREVIOUS] = Attachment(PREVIOUS, "state_rows", PreviousObservation(), False, record, "env", "row",
+                                   _dtypes(record, None, words_dtype), device, _TIME[PreviousObservation])
     return tuple(out[name] for name in sorted(out))
 
 
 def domain_inputs(attachments: tuple[Attachment, ...], encoders: list) -> tuple[tuple[str, ...], ...]:
-    """Per encoder (one per domain) the names of the attached inputs its definition declares: the inputs its rows
-    are encoded with."""
+    """Per encoder (one per domain) the names of the attached inputs it reads (:func:`declared_inputs`): the inputs its
+    rows are encoded with."""
     names = [a.name for a in attachments]
     out = []
     for encoder in encoders:
-        declared = _input_records(encoder.spec)
+        declared = declared_inputs(encoder)
         out.append(tuple(name for name in names if name in declared))
     return tuple(out)
 
 
-def bytes_per_env(attachments: tuple[Attachment, ...], words: int, label_width: int) -> int:
+def state_width(attachments: tuple[Attachment, ...], words: int, row_words: int) -> int:
+    """The words that the providers keep of a state row: its atom words ``words``, or all ``row_words`` for an encoder
+    that takes the previous states as rows (the numeric words decide derived atoms)."""
+    return int(row_words if any(a.kind == "state_rows" for a in attachments) else words)
+
+
+def bytes_per_env(attachments: tuple[Attachment, ...], words: int, label_width: int,
+                  row_words: Optional[int] = None) -> int:
     """The bytes that the providers of ``attachments`` keep per environment: the recorders' rings
     (:meth:`TransitionRecorder.bytes_per_env`), the owner task (4), the previous words (``8 * words``, with a
-    PreviousObservation or a recorder of words or effects) and the pre-step timestamp (4, with a timestamp column).
-    External arrays are the caller's and not counted."""
+    PreviousObservation or a recorder of words or effects; ``8 * row_words``, the numeric words too, for an encoder that
+    compares the goals with the previous state) and the pre-step timestamp (4, with a timestamp column). External
+    arrays are the caller's and not counted. ``row_words``: default ``words``."""
     if not attachments:
         return 0
     recorders = [a.provider for a in attachments if isinstance(a.provider, TransitionRecorder)]
     total = 4 + sum(r.bytes_per_env(words, label_width) for r in recorders)
     if any(isinstance(a.provider, PreviousObservation) for a in attachments) or any(
             r.words or r.effects for r in recorders):
-        total += 8 * int(words)
+        total += 8 * state_width(attachments, words, words if row_words is None else row_words)
     if any(r.timestamp for r in recorders):
         total += 4
     return total
@@ -367,7 +401,7 @@ def inputs_layout(attachments: tuple) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for a in attachments:
         if isinstance(a.provider, PreviousObservation):
-            out[a.name] = {"provider": "PreviousObservation"}
+            out[a.name] = {"provider": "PreviousObservation", **({"rows": "state"} if a.kind == "state_rows" else {})}
         elif isinstance(a.provider, TransitionRecorder):
             r = a.provider
             recorded = {column for _, column in r.fields}
@@ -493,17 +527,20 @@ class HostInputs:
     takes (state words uint64 [B, words], a recorder's :class:`Trace`, an external input's value), owned copies.
 
     ``attachments``: :func:`attach`'s result, or a dict {input handle: provider} with ``encoders`` (one per domain)
-    to check it against. ``words``: the atom words of a row (the table's or suite's ``words``); ``label_width``: the
+    to check it against (None: the encoders need no provider but the previous states, which are attached here).
+    ``words``: the atom words of a row (the table's or suite's ``words``); ``numeric_words``: its numeric words, needed
+    with an encoder that compares the goals with the previous state over tasks that have them; ``label_width``: the
     pool's; ``autoreset``: whether the pool autoresets finished environments within the step."""
 
     def __init__(self, attachments: Any, *, num_envs: int, words: int, label_width: int, autoreset: bool,
-                 encoders: Optional[list] = None) -> None:
+                 encoders: Optional[list] = None, numeric_words: int = 0) -> None:
         if not isinstance(attachments, tuple):
             attachments = attach(attachments, encoders)
         n = int(num_envs)
         self.attachments = attachments
         self.num_envs = n
         self.words = int(words)
+        self.state_words = state_width(attachments, self.words, self.words + int(numeric_words))
         self.label_width = int(label_width)
         self.autoreset = bool(autoreset)
         self.task = np.full(n, -1, np.int32)
@@ -512,8 +549,8 @@ class HostInputs:
         self.previous = self.current = None
         if any(isinstance(a.provider, PreviousObservation) for a in attachments) or any(
                 a.provider.words or a.provider.effects for a in recorders):
-            self.previous = np.zeros((n, self.words), np.uint64)
-            self.current = np.zeros((n, self.words), np.uint64)
+            self.previous = np.zeros((n, self.state_words), np.uint64)
+            self.current = np.zeros((n, self.state_words), np.uint64)
         # the episode step counter of the current observation, when a recorder stamps its items with it
         self.steps = np.zeros(n, np.int32) if any(a.provider.timestamp for a in recorders) else None
         self.rings = {a.name: _HostRing(a.provider, n, self.words, self.label_width) for a in recorders}
@@ -528,12 +565,17 @@ class HostInputs:
         return sum(array.nbytes for array in self._columns().values()) // max(self.num_envs, 1)
 
     def _rows(self, batch: Any) -> tuple[np.ndarray, np.ndarray]:
-        ids = np.asarray(batch.env_ids, np.int64)
-        states = np.asarray(batch.states)
-        words = np.zeros((len(ids), self.words), np.uint64)
+        return np.asarray(batch.env_ids, np.int64), self._state_rows(batch, batch.states)
+
+    def _state_rows(self, batch: Any, states: Any) -> np.ndarray:
+        """``states`` (rows of ``batch``) as wide as the kept rows: the atom words, then the numeric ones if kept."""
+        states = np.asarray(states)
+        out = np.zeros((len(states), self.state_words), np.uint64)
         w = min(int(batch.words), self.words)
-        words[:, :w] = states[:, :w]
-        return ids, words
+        out[:, :w] = states[:, :w]
+        if self.state_words > self.words:
+            out[:, self.words:] = states[:, int(batch.words):]
+        return out
 
     def reset(self, batch: Any) -> None:
         """Takes a reset's batch: its environments start with ``previous`` = their states and empty rings."""
@@ -557,16 +599,14 @@ class HostInputs:
             raise ValueError("mymyr: HostInputs.step takes a step's batch (use reset for a reset's)")
         ids, words = self._rows(batch)
         pre = None if self.current is None else self.current[ids]
-        post = None
-        if pre is not None:
-            post = np.zeros_like(words)
-            w = min(int(batch.words), self.words)
-            post[:, :w] = np.asarray(batch.final_states)[:, :w]  # the reached states before the autoreset
+        # the reached states before the autoreset
+        post = None if pre is None else self._state_rows(batch, batch.final_states)
         schema = np.asarray(batch.schema)
         moved = schema >= 0
         pre_steps = None if self.steps is None else self.steps[ids]
         for ring in self.rings.values():
-            ring.append(ids, moved, pre, post, pre_steps, schema, np.asarray(batch.binding))
+            ring.append(ids, moved, None if pre is None else pre[:, : self.words],
+                        None if post is None else post[:, : self.words], pre_steps, schema, np.asarray(batch.binding))
         if self.previous is not None:
             self.previous[ids] = pre
         final = self.arrays(ids)
@@ -623,7 +663,7 @@ class HostInputs:
         out: dict[str, Any] = {}
         for a in self.attachments:
             if isinstance(a.provider, PreviousObservation):
-                out[a.name] = self.previous[rows].copy()
+                out[a.name] = (self.previous if a.kind == "state_rows" else self.previous[:, : self.words])[rows].copy()
             elif isinstance(a.provider, TransitionRecorder):
                 out[a.name] = self.rings[a.name].trace(rows)
             else:
@@ -663,12 +703,21 @@ def take_rows(inputs: Mapping[str, Any], rows: Any) -> dict[str, Any]:
     return {name: take(value) for name, value in inputs.items()}
 
 
-def encoder_inputs(encoder: Any, inputs: Mapping[str, Any]) -> dict[Any, Any]:
-    """``inputs`` ({input name: arrays}, as the providers give them) keyed by the input handles of ``encoder``'s
-    definition (an encode call reads a recorder's Trace as it reads a ``SequenceRing``, the logical window oldest
-    first)."""
-    spec = encoder.spec
-    return {spec.input[name]: value for name, value in inputs.items()}
+def encode_inputs(encoder: Any, inputs: Optional[Mapping[str, Any]]) -> dict[str, Any]:
+    """The keywords with which ``encoder`` encodes the rows of ``inputs`` ({input name: arrays}, what an environment's
+    observation, step or rollout holds as ``inputs``): ``encoder.encode(states, task_ids, **encode_inputs(encoder,
+    inputs))``, the same for ``mymyr.encoding.jax.encode`` and, over a suite, for a ``SuiteEncoder``.
+
+    ``previous`` are the previous states of an encoder that compares the goals with them (``encoder.reads_previous``),
+    ``inputs`` the arrays of its definition's inputs by name (an encode call reads a recorder's :class:`Trace` as it
+    reads a ``SequenceRing``, the logical window oldest first). Empty (None or no arrays): no keywords."""
+    given = dict(inputs or {})
+    out: dict[str, Any] = {}
+    if encoder.reads_previous and PREVIOUS in given:
+        out[PREVIOUS] = given.pop(PREVIOUS)
+    if given:
+        out["inputs"] = given
+    return out
 
 
 def probe_inputs(attachments: tuple[Attachment, ...], words: np.ndarray) -> dict[str, Any]:

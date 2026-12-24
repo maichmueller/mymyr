@@ -444,17 +444,18 @@ public:
     /// their arrays (step_ptrs) and updates them after itself (rl::apply_inputs on the CPU; envk::launch_inputs on its
     /// stream on CUDA). `capacities`: a ring's per recorder. `present`: which of the arrays of each_input() there are,
     /// in that order. clear_inputs() unregisters them.
-    void set_inputs(u64 rows, u32 words, u32 row_words, u32 label_width, bool autoreset,
+    void set_inputs(u64 rows, u32 words, u32 row_words, u32 state_words, u32 label_width, bool autoreset,
                     const std::vector<u32>& capacities, const std::vector<bool>& present)
     {
         if (capacities.size() > rl::k_input_rings)
             throw nb::value_error("mymyr: an environment records at most 4 sequence inputs");
-        if (words != m_W || label_width != m_L)
+        if (words != m_W || label_width != m_L || state_words < words || state_words > row_words)
             throw nb::value_error("mymyr: the rollout inputs' widths differ from the environment's");
         rl::Inputs in;
         in.rows = rows;
         in.words = words;
         in.row_words = row_words;
+        in.state_words = state_words;
         in.label_width = label_width;
         in.autoreset = autoreset ? 1 : 0;
         in.num_rings = static_cast<u32>(capacities.size());
@@ -1174,9 +1175,10 @@ void bind_rl_torch(nb::module_& parent)
              "instance_thresholds, episode_return, episode_cost, episode_over, outcome, final_task_ids, final_steps, "
              "final_return, cost, final_cost; 0: None) of checked tensors, and those of the rollout inputs' arrays "
              "(_set_inputs); binding_stride is the input binding width.")
-        .def("_set_inputs", &PyEnv::set_inputs, "rows"_a, "words"_a, "row_words"_a, "label_width"_a, "autoreset"_a,
-             "capacities"_a, "present"_a,
-             "Registers the rollout inputs that the environment's steps update natively: the capacity of each ring, and "
+        .def("_set_inputs", &PyEnv::set_inputs, "rows"_a, "words"_a, "row_words"_a, "state_words"_a, "label_width"_a,
+             "autoreset"_a, "capacities"_a, "present"_a,
+             "Registers the rollout inputs that the environment's steps update natively: state_words, the words of a "
+             "row of stage and previous (words, or row_words with the numeric words), the capacity of each ring, and "
              "which arrays a step gets of task, stage, stage_steps, previous and final_previous, then per ring of count, "
              "head, executed, final_count, final_head, clock, age, timestamp, words, schema, binding, added and "
              "removed.")

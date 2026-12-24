@@ -75,7 +75,11 @@ The goals can be divided further by the state before each row: the parts `added_
 (newly satisfied, newly unsatisfied) are open to every encoder, not only to `delta` horizons, and `kept_satisfied` and
 `kept_unsatisfied` are the rest. They are names of `goal_derivations`, and with `goal_` or `subgoal_` of `nodes` and
 `targets`; `encode(previous=)` gives the states. See [Goals newly reached and
-undone](encoding.md#goals-newly-reached-and-undone).
+undone](encoding.md#goals-newly-reached-and-undone). The environments of every framework keep the previous states of an
+observation encoder with these parts themselves and give them as `inputs["previous"]` ([Observations that compare the
+goals with the previous state](rl.md#observations-that-compare-the-goals-with-the-previous-state)), and the streams and
+device rings keep them with their rows (`append(previous=)`). `rl.encode_inputs(encoder, inputs)` makes the keywords of
+an encode call from the inputs of an observation.
 
 ### Sizes
 

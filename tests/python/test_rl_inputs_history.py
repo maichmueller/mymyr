@@ -251,4 +251,4 @@ def test_host_inputs_of_recorded_events_follow_the_model(table):
         check_items(model, final["events"], table.words)
         check_items(oracle.snapshot(range(n)), inputs.arrays()["events"], table.words)
         encoder.encode(numpy_words(batch.states)[:, : table.words], np.asarray(batch.task_ids, np.int32),
-                       inputs=rl._inputs.encoder_inputs(encoder, inputs.arrays()))
+                       **rl.encode_inputs(encoder, inputs.arrays()))

@@ -118,7 +118,10 @@ Environments: :mod:`mymyr.rl.torch` (needs torch) has batched planning environme
 RNG of the random policy; :mod:`mymyr.rl.jax` the functional JAX environment; :class:`CpuEnvPool` EnvPool-style
 asynchronous environments on the CPU (send / recv from any number of Python threads). They continue from saved states:
 ``snapshot`` and ``restore`` branch and go back within a program (:class:`EnvSnapshot` for the pool), ``state_dict`` and
-``load_state_dict`` make checkpoints.
+``load_state_dict`` make checkpoints. An observation encoder reads arrays beside the states, the inputs of a relation
+definition and the state before each row, which the environments keep (:class:`PreviousObservation`,
+:class:`TransitionRecorder`, :class:`ExternalInput`; :class:`HostInputs` for the pool); :func:`encode_inputs` gives the
+keywords with which ``encode`` takes them for stored rows.
 
 RL helpers: :func:`prefix_masks` / :func:`schema_masks` (factored action masks from an expansion's labels),
 :func:`novelty_update` (width-1 novelty rewards over per-environment atom tables) and :func:`her_relabel` (hindsight
@@ -181,6 +184,7 @@ from mymyr.rl._inputs import (
     Trace,
     TransitionRecorder,
     bytes_per_env,
+    encode_inputs,
 )
 from mymyr.rl._actions import ActionRows
 from mymyr.rl._episodes import EpisodeStats, EpisodeTotals, Outcome
@@ -249,6 +253,7 @@ __all__ = [
     "is_applicable",
     "as_table",
     "decode",
+    "encode_inputs",
     "expand",
     "expand_into",
     "gae",

@@ -420,7 +420,7 @@ def test_host_providers_encode_like_explicit_arrays(table):
     seen = dict(wrapped=0, items=0)
 
     def observe(arrays, snapshot, rows, task_ids):
-        got = encoder.encode(rows, task_ids, inputs=rl._inputs.encoder_inputs(encoder, arrays))
+        got = encoder.encode(rows, task_ids, **rl.encode_inputs(encoder, arrays))
         want = encoder.encode(rows, task_ids, inputs=explicit_inputs(spec, snapshot, 3, table.words))
         assert_same_batch(got, want)
         seen["wrapped"] += int((np.asarray(arrays["trace"].head) > 0).sum())

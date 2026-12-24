@@ -497,7 +497,8 @@ def _input_extents(definition: dict, attachments: tuple, probe: dict) -> dict[st
 class GraphObserver:
     """Relational graphs of rows through mymyr.encoding: the arrays of the encoder's FlatBatch as a dict (one graph
     per row; the scalars of ``as_dict`` are left out). With ``options["spec"]`` (a relation definition) the inputs of
-    the definition come from the providers ``inputs`` ({input handle: provider}, see ``mymyr.rl.HostInputs``)."""
+    the definition come from the providers ``inputs`` ({input handle: provider}, see ``mymyr.rl.HostInputs``). With
+    added or kept parts of the goals in the options the environment keeps the previous states itself."""
 
     def __init__(self, problems: Problems, options: Optional[dict], inputs: Optional[dict] = None) -> None:
         from mymyr.encoding import FlatRelationEncoder
@@ -613,12 +614,9 @@ class GraphObserver:
     def observe(self, rows: np.ndarray, task_ids: np.ndarray, inputs: Optional[dict] = None,
                 batch: bool = False) -> Any:
         """The graphs of the rows; ``inputs``: the providers' arrays of the rows ({input name: arrays})."""
-        extra = {}
-        if inputs:
-            from mymyr.rl._inputs import encoder_inputs
+        from mymyr.rl._inputs import encode_inputs
 
-            extra["inputs"] = encoder_inputs(self.encoder, inputs)
-        out = self.encoder.encode(rows[:, : self.problems.words], task_ids, **extra)
+        out = self.encoder.encode(rows[:, : self.problems.words], task_ids, **encode_inputs(self.encoder, inputs))
         if batch:
             return out
         arrays = out.as_dict()

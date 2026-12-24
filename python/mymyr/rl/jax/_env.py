@@ -377,7 +377,7 @@ class Env:
 
         attachments = attach(obs_inputs, self.observation_encoders, device=str(self.device), words_dtype="uint32")
         self._inputs = JaxInputs(attachments, self.words, self.label_width) if attachments else None
-        # the attached inputs that each domain's definition declares (its rows are encoded with these)
+        # the attached inputs that each domain's encoder reads (its rows are encoded with these)
         self._domain_inputs = (domain_inputs(attachments, self.observation_encoders)
                                if self.observation_encoders is not None else ())
         # the definitions and inputs that a call's external arrays name
@@ -509,15 +509,13 @@ class Env:
 
         with self._reading("Env.encode", states, task_ids, goal_pos, goal_neg, inputs), self._dev():
             if len(encoders) == 1:
-                extra = {}
-                if inputs:
-                    from mymyr.rl._inputs import encoder_inputs
+                from mymyr.rl._inputs import encode_inputs
 
-                    extra["inputs"] = encoder_inputs(encoders[0], inputs)
                 caps = self._obs_caps(0, states.shape[0])
                 given, rows = self._obs_expansion(encoding_jax, 0, states, task_ids, caps)
                 return encoding_jax.encode(encoders[0], states, task_ids, actions=given, capacities=caps,
-                                           goals=self._obs_goal_pair(0, goal_pos, goal_neg), **extra), rows
+                                           goals=self._obs_goal_pair(0, goal_pos, goal_neg),
+                                           **encode_inputs(encoders[0], inputs)), rows
             return self._encode_suite(encoding_jax, states, task_ids, goal_pos, goal_neg, inputs)
 
     def _obs_expansion(self, encoding_jax: Any, d: int, states: Any, task_ids: Any, caps: Optional[dict],
@@ -557,14 +555,11 @@ class Env:
         """One batch per domain: the rows of each domain moved to the front of rows of their own (in row order),
         encoded as the live rows of a batch of N; the providers' arrays ``inputs`` move with their rows, to the domain
         encoders with relation definitions. With ``obs_actions`` also the expansion rows of each batch."""
-        from mymyr.rl._inputs import encoder_inputs
+        from mymyr.rl._inputs import encode_inputs
 
         def given(d: int, take: Any) -> dict:
-            encoder = self.observation_encoders[d]
-            if not inputs or not encoder.custom:
-                return {}
-            own = {name: inputs[name] for name in self._domain_inputs[d] if name in inputs}
-            return {"inputs": encoder_inputs(encoder, jax.tree_util.tree_map(take, own))}
+            own = {name: inputs[name] for name in self._domain_inputs[d] if name in inputs} if inputs else {}
+            return encode_inputs(self.observation_encoders[d], jax.tree_util.tree_map(take, own))
 
         D = len(self.observation_encoders)
         n = states.shape[0]
