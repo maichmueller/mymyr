@@ -164,7 +164,7 @@ def test_actions_opt_in_on_the_cpu(gripper):
 
 
 def test_refusals(gripper, sets):  # noqa: F811
-    with pytest.raises(ValueError, match="action relations"):
+    with pytest.raises(ValueError, match="an encoder that reads the actions"):
         rt.BatchedEnv(gripper, 4, observation=encoding.FlatRelationEncoder(gripper, include_actions=False),
                       obs_actions=True)
     other = encoding.FlatRelationEncoder(rl.TaskTable(sets["gripper"][:2]))
