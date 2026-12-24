@@ -465,9 +465,10 @@ def test_device_label_steps_equal_index_steps():
     labelled.close()
 
 
-def target_reference(table, batch, states, task_ids, history, env_rows=None):
-    """action_visited of a batch from sets of States: per target, whether its entity is an action whose successor (in
-    the full canonical expansion of its graph's state) is in the history of the graph's environment."""
+def target_reference(table, batch, states, task_ids, history, env_rows=None, action_role=4):
+    """action_visited of a batch from sets of States: per target, whether its entity is an action (its role is
+    ``action_role``) whose successor (in the full canonical expansion of its graph's state) is in the history of the
+    graph's environment."""
     torch = pytest.importorskip("torch")
     columns = batch.as_dict("numpy")
     sizes = batch.sizes
@@ -484,7 +485,7 @@ def target_reference(table, batch, states, task_ids, history, env_rows=None):
     want = np.zeros(len(batch.target_entity), bool)  # a device batch's targets at their capacity
     for t in range(live):
         e = int(targets[t])
-        if role[e] != 4:
+        if role[e] != action_role:
             continue
         g = int(np.searchsorted(offsets, e, side="right") - 1)
         row = g if env_rows is None else int(env_rows[g])

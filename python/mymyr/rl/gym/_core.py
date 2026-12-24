@@ -494,11 +494,21 @@ def _input_extents(definition: dict, attachments: tuple, probe: dict) -> dict[st
     return out
 
 
+def _nodes_of_items(definition: dict) -> bool:
+    """Whether a definition (``spec.to_dict()``) has nodes of facts, goal literals or actions, whose ``entity_ref`` is
+    the key of the literal or the index of the action, not the row of an input."""
+    operators = definition["operators"]
+    return any(operators[source["each"]]["op"] != "rows"
+               for nodes in definition["collections"] for source in nodes.get("sources", ()))
+
+
 class GraphObserver:
     """Relational graphs of rows through mymyr.encoding: the arrays of the encoder's FlatBatch as a dict (one graph
     per row; the scalars of ``as_dict`` are left out). With ``options["spec"]`` (a relation definition) the inputs of
-    the definition come from the providers ``inputs`` ({input handle: provider}, see ``mymyr.rl.HostInputs``). With
-    added or kept parts of the goals in the options the environment keeps the previous states itself."""
+    the definition come from the providers ``inputs`` ({input handle: provider}, see ``mymyr.rl.HostInputs``), and a
+    definition that reads the actions (``encoder.reads_actions``) gets the applicable ones of every state. With added or
+    kept parts of the goals in the options, or a definition that reads the previous states, the environment keeps them
+    itself."""
 
     def __init__(self, problems: Problems, options: Optional[dict], inputs: Optional[dict] = None) -> None:
         from mymyr.encoding import FlatRelationEncoder
@@ -513,6 +523,7 @@ class GraphObserver:
         if options.get("spec") is not None:
             defaults = {k: v for k, v in _GRAPH_DEFAULTS.items() if k in _GRAPH_PHYSICAL}
         self.encoder = FlatRelationEncoder(problems.domain_table(), **{**defaults, **options})
+        self.actions = options.get("spec") is not None and bool(self.encoder.reads_actions)
         self.attachments = attach(inputs, [self.encoder])
         self.num_relations = int(self.encoder.num_relations)
         task = problems.tasks[0]
@@ -524,7 +535,7 @@ class GraphObserver:
             initial = probe_inputs(self.attachments, words)
             probe = self.observe(words, np.zeros(1, np.int32), initial, batch=True)
         else:
-            probe = self.encoder.encode([task.initial_state], [0])
+            probe = self.encoder.encode([task.initial_state], [0], **({"actions": True} if self.actions else {}))
         arrays = {k: v for k, v in probe.as_dict().items() if isinstance(v, np.ndarray)}
         self.keys = tuple(arrays)
         self.dtypes = {k: v.dtype for k, v in arrays.items()}
@@ -538,14 +549,16 @@ class GraphObserver:
         if options.get("spec") is not None:
             definition = self.encoder.spec.to_dict()
             extents = _input_extents(definition, self.attachments, initial)
-            # the entities of one graph with the collections' entities; entity_ref of a collection's entity is its
-            # item's index in the window of its sequence
+            # the entities of one graph with those of the node sets; entity_ref of a node of an input's row is the
+            # index of the row (in the window of a sequence)
             bound = None
             if None not in extents.values():
-                bound = self.encoder.capacity_bounds(problems.domain_table(), 1, actions=False,
+                bound = self.encoder.capacity_bounds(problems.domain_table(), 1, actions=self.actions,
                                                      input_shapes=extents).get("entities")  # fmt: skip
             self.max_entities = _INT32_MAX if bound is None else max(int(bound), self.max_entities)
             self.max_ref = _INT32_MAX - 1 if bound is None else max([self.max_ref, *(h - 1 for h in extents.values())])
+            if _nodes_of_items(definition):
+                self.min_ref, self.max_ref = -(_INT32_MAX + 1), _INT32_MAX
             for collection in _definition(self.encoder)[1]:
                 self.collection_offsets.add(collection.offsets)
                 self.collection_entity.add(collection.entity)
@@ -579,7 +592,7 @@ class GraphObserver:
     def space(self, n: int = 1) -> spaces.Dict:
         """The space of the observations of ``n`` rows (one graph per row). The entity ids of relation_args,
         target_entity and of each collection's ``<name>_entity`` are batch-global; a collection's field values
-        ``<name>_<field>`` are any int32; ``sizes`` (a definition's batch: its size words) has one shape for every
+        ``<name>_<field>`` are any int32, and so is entity_ref with nodes of facts, goal literals or actions; ``sizes`` (a definition's batch: its size words) has one shape for every
         ``n``."""
         out: dict[str, spaces.Space] = {}
         for key in self.keys:
@@ -616,7 +629,10 @@ class GraphObserver:
         """The graphs of the rows; ``inputs``: the providers' arrays of the rows ({input name: arrays})."""
         from mymyr.rl._inputs import encode_inputs
 
-        out = self.encoder.encode(rows[:, : self.problems.words], task_ids, **encode_inputs(self.encoder, inputs))
+        given = encode_inputs(self.encoder, inputs)
+        if self.actions:
+            given["actions"] = True
+        out = self.encoder.encode(rows[:, : self.problems.words], task_ids, **given)
         if batch:
             return out
         arrays = out.as_dict()

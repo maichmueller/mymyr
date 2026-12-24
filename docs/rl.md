@@ -1354,14 +1354,16 @@ target (`"goal_unsatisfied"`: the open ones alone), and `{"goal_derivations": ()
 holds the state and the goal (with the parts of the goal against the [previous
 state](#observations-that-compare-the-goals-with-the-previous-state) also what the last step did to it), not the state's
 applicable actions: with `include_actions=True` its action relations are empty and `"action"` among the targets lists
-none, and `env.applicable_actions()` has the actions. The space is a `Dict` of `Box` for the arrays of fixed length and
-of `Sequence(..., stack=True)` for the arrays whose length depends on the state, such as `relation_args`. With a
-relation definition (`graph_options={"spec": spec}`) it also holds each collection's `<name>_offsets` (a `Box`),
-`<name>_entity` (batch-global entity ids up to the encoder's `capacity_bounds` for the providers' capacities) and
-`<name>_<field>` (int32 values), and the batch's size words `sizes`. A Gymnasium `Graph` space has nodes and binary
-edges, while the encoder's relations have any arity. It supports the classical tasks of one domain. The bits mode gives
-a fixed-size vector for standard networks; slot `i` is atom slot `i` of the current instance, and the instances of a
-table number their atoms independently.
+none, and `env.applicable_actions()` has the actions. A [relation definition](encoding.md#relation-definitions) that
+reads `spec.actions` gets them: its nodes and relations of actions are those of the state's applicable actions. The
+space is a `Dict` of `Box` for the arrays of fixed length and of `Sequence(..., stack=True)` for the arrays whose length
+depends on the state, such as `relation_args`. With a relation definition (`graph_options={"spec": spec}`) it also holds
+each collection's `<name>_offsets` (a `Box`), `<name>_entity` (batch-global entity ids up to the encoder's
+`capacity_bounds` for the providers' capacities) and `<name>_<field>` (int32 values; with nodes of facts, goal literals
+or actions `entity_ref` is any int32 too), and the batch's size words `sizes`. A Gymnasium `Graph` space has nodes and
+binary edges, while the encoder's relations have any arity. It supports the classical tasks of one domain. The bits mode
+gives a fixed-size vector for standard networks; slot `i` is atom slot `i` of the current instance, and the instances of
+a table number their atoms independently.
 
 ### Actions
 
