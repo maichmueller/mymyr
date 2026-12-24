@@ -626,20 +626,29 @@ void SchemaBuilder::assemble(EncodingSchema& target, const DomainSignature& doma
         }
     }
     {
+        // a relation of a definition has the node of its predicate only in a slot of its own
+        const auto predicate_of = [&](u32 id)
+        {
+            const Relation& relation = schema->m_relations[id];
+            const std::span roles(schema->m_roles.data() + schema->m_role_offsets[id],
+                                  schema->m_role_offsets[id + 1] - schema->m_role_offsets[id]);
+            return relation.lane == Lane::Custom && !std::ranges::contains(roles, SlotRole::Predicate) ? -1
+                                                                                                       : relation.predicate;
+        };
         // the key of a predicate: its plain state relation, else its first relation
         std::unordered_map<i32, i32> key;
         for (u32 id = 0; id < schema->m_relations.size(); ++id)
         {
             const Relation& relation = schema->m_relations[id];
-            if (relation.predicate < 0)
+            if (predicate_of(id) < 0)
                 continue;
             const auto [held, first] = key.try_emplace(relation.predicate, static_cast<i32>(id));
             if (!first && is_plain_state_relation(relation) &&
                 !is_plain_state_relation(schema->m_relations[static_cast<u32>(held->second)]))
                 held->second = static_cast<i32>(id);
         }
-        for (const Relation& relation : schema->m_relations)
-            schema->m_virtual_key.push_back(relation.predicate < 0 ? -1 : key.at(relation.predicate));
+        for (u32 id = 0; id < schema->m_relations.size(); ++id)
+            schema->m_virtual_key.push_back(predicate_of(id) < 0 ? -1 : key.at(predicate_of(id)));
         // the rank of a predicate: its place among the predicates that have relations, ordered by name
         std::vector<i32> predicates;
         for (const auto& [predicate, relation] : key)
@@ -649,8 +658,8 @@ void SchemaBuilder::assemble(EncodingSchema& target, const DomainSignature& doma
         std::unordered_map<i32, i32> rank;
         for (usize i = 0; i < predicates.size(); ++i)
             rank.emplace(predicates[i], static_cast<i32>(i));
-        for (const Relation& relation : schema->m_relations)
-            schema->m_virtual_rank.push_back(relation.predicate < 0 ? -1 : rank.at(relation.predicate));
+        for (u32 id = 0; id < schema->m_relations.size(); ++id)
+            schema->m_virtual_rank.push_back(predicate_of(id) < 0 ? -1 : rank.at(predicate_of(id)));
         schema->m_num_virtual_predicates = static_cast<u32>(predicates.size());
     }
     schema->m_goal_complete = std::ranges::any_of(

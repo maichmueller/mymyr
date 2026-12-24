@@ -934,9 +934,10 @@ print(labels.schema[row].tolist(), labels.binding[row].tolist())
 
 ### Predicate virtual nodes
 
-With `predicate_virtual_nodes=True` a graph has one **predicate virtual node** (the last entities of the graph) for each
-predicate that one of its tuples has a relation of: the relations of a predicate are its state relation, its goal
-relations (`[+]on[g]`, `[+]on[g][sat]`, ...) and its history relations. A tuple of such a relation has the node as an
+With `predicate_virtual_nodes=True` a graph has one **predicate virtual node** (the last entities of the graph,
+before the node sets of a [definition](#node-sets) that extends the preset) for each predicate that one of its tuples
+has a relation of: the relations of a predicate are its state relation, its goal relations (`[+]on[g]`,
+`[+]on[g][sat]`, ...) and its history relations. A tuple of such a relation has the node as an
 extra argument right before the predicate's own arguments (after the goal entity of a goal tuple that has one); action
 tuples have no predicate slot. A node exists only if some tuple uses it, so a predicate without tuples in the graph has
 no node, and the nodes are numbered by the name of their predicate (ascending, bytewise), whatever relations the schema
@@ -1952,9 +1953,9 @@ assert defined_batch.relation("next_step").counts().tolist() == [0, 2]
 - **State words.** `definition.input.state_words(name)`: uint64 `[G, W]`, one row of words per row on the row's task,
   read like the states; `words.facts(predicate, arity=...)` are the facts they set.
 - **Conjunctions.** Facts and literals of one predicate (or family) combine to those that are in some masks and not in
-  others, at most four of them: `a & b` are the items of both, `a - b` those of `a` that `b` does not have (`b` may add
-  one mask to those of `a`), and `literals.true_in(state)` and `literals.false_in(state)` the literals that hold there
-  or do not. `state` is `definition.state`, `definition.previous` or a state-words input. `goal.split(state)` gives
+  others, at most four of them, whose literals are of one sign: `a & b` are the items of both, `a - b` those of `a` that
+  `b` does not have (`b` may add one mask to those of `a`), and `literals.true_in(state)` and `literals.false_in(state)`
+  the literals that hold there or do not. `state` is `definition.state`, `definition.previous` or a state-words input. `goal.split(state)` gives
   both parts of all literals of the goal. The order in which a conjunction is written does not matter: equal ones have
   equal text and fingerprints.
 - **Object rows.** `definition.input.object_rows(name, arity=...)`: `count` int32 `[G]` and `objects` int32
@@ -1980,6 +1981,8 @@ assert defined_batch.relation("next_step").counts().tolist() == [0, 2]
 - **Nothing to attach to.** What the objects of a literal or action without arguments are is the definition's
   `EncodingSpec(nullary=...)`: `'auxiliary'` (the default) the auxiliary entity of the graph, `'arity0'` no slot and
   `'omit'` no relation. The objects of a nullary atom are none. `x.objects_as(policy)` says it for one relation.
+  In a definition that extends a preset with [predicate virtual nodes](#predicate-virtual-nodes), the objects of a
+  literal start with the node of its predicate; those of an atom do not.
 
 A call passes `inputs={handle or name: arrays}`: state words as an array, object rows as `(count, objects)` or
 `{"count": ..., "objects": ...}`, a sequence as `{"count": ..., field: ...}` (with an optional `"head"`), a
@@ -2048,8 +2051,9 @@ relations of actions are those of the `actions` of the call, whatever the backen
 - **The order.** A graph has its objects, the auxiliary entity, the nodes of a preset, then the declared sets by
   name. The nodes of a set are ordered by what they are about: the name (`at`, `[+]at[g]`, the action), the row and the
   objects. `entity_ref` is the literal key of a literal or atom (level and sign 0 for an atom; for a static one its
-  place among the static atoms of the instance, in the order of `table.predicate_names` and then of their objects), the
-  canonical successor index of an action and the position of a row in its input.
+  place among the static atoms of the instance, those of its types included, in the order of `table.predicate_names` and
+  then of their objects), the canonical successor index of an action and the position of a row in its input, also for the
+  literals that the masks of the row hold.
 - **Targets.** `definition.targets(group, N)` lists every node of a set and `definition.targets(group, N[x])` those of
   the items of `x`, in entity order after the targets of a preset. A node is listed in one group.
 - **The functions of targets** know what the nodes of a definition stand for: `goal_of_target` gives the literal key of
@@ -2111,7 +2115,8 @@ equals only itself).
 most one graph can have, and `relations`, those whose tuples hold one); the inputs a call takes with their dtypes and
 shapes; and the instances whose derived words are evaluated. `explanation.relation(name)` and `explanation.node(name)`
 look one up, and `str(explanation)` prints it all. `max_nodes` of the goals is for graphs that keep the goal of their
-instance.
+instance, and neither maximum counts the literals of fixed truth of a row's own goals (`goal_constants`,
+`subgoal_constants`).
 
 ```python
 plan = defined.explain().relation("next_step")

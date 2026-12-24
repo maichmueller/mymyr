@@ -518,7 +518,171 @@ def test_static_members_of_a_family_have_no_relation_in_a_comparison_of_states()
     assert names == [f"new_{n}" for n in changing] + [f"reached_{n}" for n in changing]
 
 
+def tuples_of_actions(options=None):
+    """The states of the instances and an encoder of a relation over the objects of the actions: no node set and no
+    conjunction, alone or beside the relations of a preset."""
+    table = reference.table()
+    spec = EncodingSpec() if options is None else EncodingSpec.preset(**options)
+    action = spec.each_normalized_action_family()
+    does = spec.actions.of(action)
+    spec.relation("does_" + action.name, does, does.objects_as("arity0"))
+    words = np.zeros((2, table.words), np.uint64)
+    for row, task in zip(words, table.tasks):
+        own = np.asarray(task.encode([task.initial_state]))[0]
+        row[: len(own)] = own
+    return dict(states=words, task_ids=np.array([0, 1], np.int32)), FlatRelationEncoder(table, spec=spec)
+
+
+@pytest.mark.parametrize("options", [None, {}, {"include_actions": False}, {"targets": ("action",)}])
+def test_a_definition_that_reads_only_actions_beside_its_preset_has_their_tuples(options):
+    given, encoder = tuples_of_actions(options)
+    table = reference.table()
+    rows = rl.expand(table, *given.values())
+    # two rows with the schemas that one action was split into are one item
+    expected = [{(table.schema_names[rows.schema[r]], *(o for o in rows.binding[r].tolist() if o >= 0))
+                 for r in range(rows.offsets[g], rows.offsets[g + 1])} for g in range(2)]
+    graphs = graphs_of(encoder.encode(actions=True, **given))
+    for graph, actions in zip(graphs, expected):
+        held = [(name.removeprefix("does_"), *row) for name, tuples in graph.relations.items()
+                if name.startswith("does_") for row in tuples]
+        assert actions and sorted(held) == sorted(actions)
+
+
+@pytest.mark.parametrize("kinds", [{}, {"static": False}, {"static": False, "derived": False}])
+def test_the_goal_of_the_instance_is_the_same_goal_given_by_a_row(kinds):
+    """The constant literals count among each other, also those that the definition has no node and no relation for: the
+    static ones here, before one over an atom that no state can have."""
+    table = reference.table("reachable")
+    spec = EncodingSpec()
+    p = spec.each_domain_predicate(**kinds)
+    for name, sign in (("have", 1), ("avoid", -1)):
+        want = spec.goal.facts(p, sign)
+        spec.relation(f"{name}_" + p.name, want, spec.entities(name, want)[want] + want.objects)
+    encoder = FlatRelationEncoder(table, spec=spec)
+    texts = [["(road a b)", "(road b b)", "(at c)", "(link b c)", "(open)", "(reach a c)", "(not (at a))",
+              "(not (reach c a))"], ["(big b)", "(at b)", "(not (link a b))"]]
+    ids = np.array([0, 1], np.int32)
+    states = [task.initial_state for task in table.tasks]
+    goals = encoding.goal_masks(table, texts, ids, fixed="encode")
+    own, given = (encoder.encode(states, task_ids=ids, **x).as_dict() for x in ({}, {"goals": goals}))
+    assert own.keys() == given.keys()
+    for name in own.keys() - {"goal_complete"}:  # a row's goal is complete, whatever the definition reads of it
+        assert np.array_equal(own[name], given[name]), name
+
+
+@pytest.mark.parametrize("own", [False, True])
+def test_a_subgoal_repeats_a_literal_of_a_goal_that_the_definition_does_not_read(own):
+    """With `repeated_literals="lowest"` a literal of the goal is no literal of the subgoal, whoever gives the goal."""
+    task = reference.table().tasks[0]
+    spec = EncodingSpec.preset(max_goal_level=1, repeated_literals="lowest", nullary="omit")
+    for name, arity in (("open", 0), ("lit", 0), ("at", 1)):
+        want = spec.subgoal(1).facts(name, 1, arity=arity)
+        spec.relation("sub_" + name, want, want.objects_as("arity0") + spec.entities("n_" + name, want)[want])
+    encoder = FlatRelationEncoder(task, spec=spec)
+    goals = None if own else encoding.goal_masks(encoder, [["(at c)", "(open)", "(link b c)"]])
+    subgoals = encoding.subgoal_masks(encoder, [[["(open)", "(lit)", "(at b)", "(at c)"]]])
+    batch = encoder.encode([task.initial_state], goals=goals, subgoals=subgoals)
+    assert {name: batch.relation("sub_" + name).counts().tolist() for name in ("open", "lit", "at")} == {
+        "open": [0], "lit": [1], "at": [1]}
+
+
+def test_predicates_without_a_slot_in_a_relation_have_no_virtual_node():
+    """The tuples of `gone` have the objects alone, so the predicate of a fact that the state lost has no node."""
+    task = text_task("blocks__probBLOCKS-8-0")
+    spec = EncodingSpec.preset(predicate_virtual_nodes=True, goal_derivations=())
+    p = spec.each_domain_predicate(static=False)
+    gone = spec.previous.facts(p) - spec.state.facts(p)
+    spec.relation("gone_" + p.name, gone, gone.objects)
+    encoder = FlatRelationEncoder(task, spec=spec)
+    first = task.initial_state
+    batch = encoder.encode([task.successor_states(first)[0]], previous=[first])
+    assert batch.relation("gone_handempty").counts().tolist() == [1]
+    virtual = np.asarray(batch.entity_role) == encoder.schema.entity_role_names.index("predicate_virtual")
+    assert set(np.flatnonzero(virtual).tolist()) <= set(np.asarray(batch.relation_args).tolist())
+    names = {encoder.relation_names[r] for r in np.asarray(batch.entity_ref)[virtual]}
+    assert "handempty" not in names and names >= {"clear", "holding"}
+
+
+def test_targets_may_be_the_literals_that_the_items_of_an_input_hold():
+    """That a named predicate may be static, whose atoms have one node per graph, does not matter to signed masks."""
+    task = text_task("blocks__probBLOCKS-8-0")
+    spec = EncodingSpec()
+    log = spec.input.sequence("log", keep_last=2)
+    seen = log.signed_atom_masks("seen")
+    clear = seen.facts("clear", 1, arity=1) & spec.previous.facts("clear", arity=1)
+    item = spec.entities("item", {"fact": spec.state.facts(spec.each_domain_predicate()), "event": clear})
+    spec.targets("event", item[clear])
+    encoder = FlatRelationEncoder(task, spec=spec)
+    words = np.asarray(task.encode([task.initial_state]))
+    masks = {"pos": words[:, None], "neg": np.zeros_like(words[:, None])}
+    batch = encoder.encode(words, inputs={log: {"count": np.array([1], np.int32), "seen": masks}}, previous=words)
+    event = encoder.schema.entity_role_names.index("event")
+    held = np.asarray(batch.entity_role)[np.asarray(batch.target_entity)]
+    assert len(held) == sum(atom.startswith("(clear") for atom in map(str, task.initial_state.atoms())) > 0
+    assert set(held.tolist()) == {event}
+
+
+def test_targets_have_the_nodes_that_the_items_have_in_the_domain():
+    """`want` has the node of its literal, and in a domain where the predicate is static that of its atom as well: such
+    a domain is refused, and nothing else is on its account."""
+    task = reference.table().tasks[0]
+
+    def spec_of(name):
+        spec = EncodingSpec()
+        want = spec.goal.facts(name, 1, arity=2) & spec.state.facts(name, arity=2)
+        kept = spec.previous.facts(name, arity=2) & spec.state.facts(name, arity=2)
+        item = spec.entities("item", {"want": want, "kept": kept})
+        spec.targets("kept", item[kept])
+        spec.targets("want", item[want])
+        return spec
+
+    encoder = FlatRelationEncoder(task, spec=spec_of("link"))
+    goals = encoding.goal_masks(encoder, [["(link a b)", "(link b c)"]])
+    batch = encoder.encode([task.initial_state], previous=[task.initial_state], goals=goals)
+    names = encoder.schema.target_group_names
+    assert [names[g] for g in np.asarray(batch.target_group)] == ["want", "kept"]
+    assert len(set(np.asarray(batch.target_entity).tolist())) == 2
+    with pytest.raises(ValueError, match="road"):
+        FlatRelationEncoder(task, spec=spec_of("road"))
+
+
+def test_the_facts_of_a_nullary_predicate_need_no_slot():
+    """One tuple per graph and no argument: of the state, of state words and of conjunctions."""
+    task = text_task("blocks__probBLOCKS-8-0")
+    spec = EncodingSpec()
+    words = spec.input.state_words("words")
+    now, then = spec.state.facts("handempty", arity=0), words.facts("handempty", arity=0)
+    for name, facts in (("now", now), ("then", then), ("both", now & then), ("lost", then - now)):
+        spec.relation(name, facts, facts.objects)
+    encoder = FlatRelationEncoder(task, spec=spec)
+    rows = np.asarray(task.encode([task.initial_state, task.successor_states(task.initial_state)[0]]))
+    batch = encoder.encode(rows, inputs={"words": rows[[0, 0]]})
+    assert {name: batch.relation(name).counts().tolist() for name in encoder.relation_names} == {
+        "now": [1, 0], "then": [1, 1], "both": [1, 0], "lost": [0, 1]}
+
+
 # ------------------------------------------------------------------------------------------------ records and copies
+
+
+def test_the_order_of_the_declarations_does_not_change_the_record():
+    def spec_of(order, sources):
+        spec = EncodingSpec()
+        want, now = spec.goal.facts("at", 1, arity=2), spec.state.facts("at", arity=2)
+        met, unmet = want & now, want - now
+        gone, avoid = spec.previous.facts("at", arity=2) - now, spec.goal.facts("at", -1, arity=2)
+        parts = [("met", met), ("unmet", unmet), ("gone", gone), ("avoid", avoid)]
+        item = spec.entities("item", dict(parts[k] for k in sources))
+        for group in order:
+            spec.targets(group, item[{"b": met, "a": unmet, "c": gone}[group]])
+        return spec
+
+    specs = [spec_of(order, sources) for order in itertools.permutations("abc")
+             for sources in ((0, 1, 2, 3), (3, 2, 1, 0), (2, 0, 3, 1))]
+    assert len({spec.fingerprint for spec in specs}) == 1
+    for spec in specs:
+        record = spec.to_dict()
+        assert EncodingSpec.from_dict(record).to_dict() == record
+        assert EncodingSpec.from_dict(record) == spec == pickle.loads(pickle.dumps(spec))
 
 
 def test_equal_conjunctions_have_one_text_and_fingerprint():

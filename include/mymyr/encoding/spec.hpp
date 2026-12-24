@@ -586,7 +586,8 @@ public:
     [[nodiscard]] PositionRef item() const;
     /// The predicate's arguments of each fact, one slot per argument; for a family's facts the arguments of each
     /// member, resolved when the definition is bound. The objects of a nullary literal follow the definition's nullary
-    /// policy, those of a nullary atom are none.
+    /// policy, those of a nullary atom are none. Beside a preset with predicate virtual nodes the objects of a literal
+    /// start with the node of its predicate.
     [[nodiscard]] Slots objects() const;
     /// The same with a nullary policy of these slots alone.
     [[nodiscard]] Slots objects_as(Nullary nullary) const;

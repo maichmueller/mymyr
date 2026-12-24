@@ -10,9 +10,10 @@ import numpy as np
 import pytest
 
 import definition_reference as reference
+from mymyr import rl
 from conftest import no_host_waits
 from test_encoding_definitions import (definition_of, larger, larger_of, moved, needed, one_goal_for_all,
-                                       rows_of_open_goals, same_room, short_of)
+                                       rows_of_open_goals, same_room, short_of, tuples_of_actions)
 
 jax = pytest.importorskip("jax")
 ej = pytest.importorskip("mymyr.encoding.jax")
@@ -76,6 +77,20 @@ def test_one_row_of_goals_with_constant_literals_stands_for_all(platform):
     assert len(fixed) == 6 and (host.entity_ref[fixed] < -1).all()
     same_batch(host, ej.encode(encoder, **on(given, platform)))
     capacities = needed(host)
+    encode = jax.jit(lambda x: ej.encode(encoder, capacities=capacities, **x))
+    same_batch(encoder.encode(capacities=capacities, **given), encode(on(given, platform)))
+
+
+@pytest.mark.parametrize("platform", ["cpu", "cuda"])
+def test_a_definition_that_reads_only_actions_equals_the_host(platform):
+    if platform not in PLATFORMS:
+        pytest.skip("no visible CUDA device")
+    given, encoder = tuples_of_actions()
+    given["actions"] = rl.expand(reference.table(), *given.values())
+    host = encoder.encode(**given)
+    assert host.relation("does_go").counts().tolist() == [1, 0]
+    capacities = needed(host)
+    same_batch(host, ej.encode(encoder, **on(given, platform)))
     encode = jax.jit(lambda x: ej.encode(encoder, capacities=capacities, **x))
     same_batch(encoder.encode(capacities=capacities, **given), encode(on(given, platform)))
 

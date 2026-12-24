@@ -400,7 +400,8 @@ void bind_encoding_spec(nb::module_& module)
                      "sequence (`step[facts.item]`, the same as `step[facts]`).")
         .def_prop_ro("objects", &encoding::Facts::objects,
                      "The predicate's arguments of each fact, one slot each (of a family: each member's arguments). A "
-                     "nullary literal has the slot that the definition's nullary policy gives, a nullary atom none.")
+                     "nullary literal has the slot that the definition's nullary policy gives, a nullary atom none. "
+                     "Beside a preset with predicate virtual nodes those of a literal start with its predicate's node.")
         .def(
             "objects_as", [](const encoding::Facts& self, const std::string& nullary)
             { return self.objects_as(nullary_policy(nullary)); }, "nullary"_a,

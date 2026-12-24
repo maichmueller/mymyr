@@ -494,7 +494,7 @@ InstanceRows build_instance(const rl::TaskTable& table, u32 index, const std::ve
                             const GoalRelations& goal_relations, const LayerRelations& layer_relations,
                             const std::vector<Cell>& action_cells, const std::vector<Cell>& step_cells,
                             const EncodingSchema& schema, const GoalNodeCells& goal_nodes, bool previous,
-                            const std::vector<u8>& goal_reads, u32 max_arity,
+                            const std::vector<u8>& goal_reads, bool reads_layers, u32 max_arity,
                             const HorizonRelations* horizon)
 {
     const rl::TaskTable::Instance& instance = table.instance(index);
@@ -644,12 +644,13 @@ InstanceRows build_instance(const rl::TaskTable& table, u32 index, const std::ve
         const u32 sign = literal.positive ? 0 : 1;
         const bool has_goal_relation = horizon ? horizon->goal[u64{tp} * 2 + sign] != 0
                                                : goal_relations.any(tp, sign, 0) || goal_reads[u64{tp} * 2 + sign] != 0;
-        if (!has_goal_relation)
-        {
-            if (kind[ip] != rl::k_pred_static)
-                out.goal_complete = 0;
+        if (!has_goal_relation && kind[ip] != rl::k_pred_static)
+            out.goal_complete = 0;
+        // Without a relation a literal has no tuple. The goal of a definition that reads literals still has it, as a
+        // row's own goal does: a literal of fixed truth counts among the constant literals, whose references are their
+        // places, and a literal of the goal may be left out of the subgoals (or the other way round) as a repeated one.
+        if (!has_goal_relation && !reads_layers)
             continue;
-        }
         std::vector<i32> objects;
         for (formalism::Term term : data.terms_of(literal))
             objects.push_back(static_cast<i32>(formalism::term_object(term).v));
@@ -1503,20 +1504,24 @@ std::shared_ptr<const EncodingContext> EncodingContext::build(rl::TaskTablePtr t
     }
     // the goal literals that the expressions of a definition read, by predicate and sign
     std::vector<u8> goal_reads(u64{table->num_domain_predicates()} * 2, 0);
+    bool reads_layers = false;  // literals of the goal or of a subgoal
     if (bound)
         for (const detail::MaskExpression& e : bound->nodes().expressions)
             for (u32 k = 0; k < e.num_terms; ++k)
-                if (static_cast<detail::MaskSource>(e.terms[k] & 7u) == detail::MaskSource::Goal &&
-                    e.terms[k] >> detail::k_term_index_shift == 0)
-                    goal_reads[u64{e.predicate} * 2 + ((e.flags & detail::k_mask_negative) != 0 ? 1 : 0)] = 1;
+                if (static_cast<detail::MaskSource>(e.terms[k] & 7u) == detail::MaskSource::Goal)
+                {
+                    reads_layers = true;
+                    if (e.terms[k] >> detail::k_term_index_shift == 0)
+                        goal_reads[u64{e.predicate} * 2 + ((e.flags & detail::k_mask_negative) != 0 ? 1 : 0)] = 1;
+                }
     const GoalNodeCells goal_nodes = describe_goal_nodes(*own, schema->reads_previous());
     std::vector<InstanceRows> instances;
     instances.reserve(table->size());
     for (u32 i = 0; i < table->size(); ++i)
     {
         instances.push_back(build_instance(*table, i, state_relation, goal_relations, layer_relations, action_cells,
-                                           step_cells, *own, goal_nodes, schema->reads_previous(), goal_reads, max_arity,
-                                           horizon ? &horizon_relations : nullptr));
+                                           step_cells, *own, goal_nodes, schema->reads_previous(), goal_reads,
+                                           reads_layers, max_arity, horizon ? &horizon_relations : nullptr));
         const u64 slots = std::max(instances.back().fluent_slots, instances.back().derived_slots);
         if ((own->has_goal_nodes() || (bound && !bound->nodes().cells.empty())) && slots >= k_max_key_slots)
             throw std::invalid_argument("mymyr: encoding: instance " + std::to_string(i) + " has " +
@@ -1824,7 +1829,9 @@ std::shared_ptr<const EncodingContext> EncodingContext::build(rl::TaskTablePtr t
                                                    collection.history ? 1u : 0u});
             at += collection.fields.size();
         }
-        const BoundNodes* nodes = bound && !bound->nodes().empty() ? &bound->nodes() : nullptr;
+        // a relation of actions is a general cell, also in a definition without expressions and node sets
+        const BoundNodes* nodes =
+            bound && (!bound->nodes().empty() || program.reads_actions()) ? &bound->nodes() : nullptr;
         context->m_input_driven = !nodes && std::ranges::all_of(program.relations, [&program](const SpecProgram::Relation& r)
         {
             const SpecOp op = program.operators[r.producer].op;

@@ -4489,7 +4489,7 @@ void bind_encoding(nb::module_& parent)
         [](nb::handle self, Arg<ann::EncodingCollectionKey> nodes) -> Arg<ann::EncodingNodeSetView>
         {
             const PyFlatBatch& b = nb::cast<const PyFlatBatch&>(self);
-            if (!b.schema->custom() || b.schema->spec()->collections.empty())
+            if (!b.schema->custom())
                 throw nb::value_error("mymyr: encoding: the batch's schema declares no node set");
             const u32 k = definition_index(*b.schema, nodes, true, "nodes");
             const encoding::SpecProgram::Collection& c = b.schema->spec()->collections[k];

@@ -151,22 +151,31 @@ Naming naming(const Conjunction& x, std::span<const Conjunction> parts)
                   { return std::ranges::none_of(parts, [&](const Conjunction& part) { return home_of(part) == home; }); });
     Naming out;
     const std::vector<PredicateClass> all = classes(x);
-    std::vector<u8> used(homes.size(), 0);
+    std::vector<u8> used(homes.size(), 0), spare(homes.size(), 0);
     usize named = 0, twice = 0;
+    const bool masked = std::ranges::any_of(x.terms, [](const MaskTerm& t)
+                                            { return t.mask.source == TermSource::Masks && t.holds; });
+    std::vector<u8> mine(homes.size(), 0);
     for (const PredicateClass& c : all)
     {
         usize found = 0;
         // no fact of a contradictory conjunction asks for a node
         const bool none = contradictory(x, c);
-        for (usize h = 0; h < homes.size() && !(none && found > 0); ++h)
-            if (inside(x, homes[h], parts, c))
-                ++found, used[h] = 1;
+        for (usize h = 0; h < homes.size(); ++h)
+            found += mine[h] = !(none && found > 0) && inside(x, homes[h], parts, c) ? 1 : 0;
+        // signed masks hold no static literal, and a domain where the fact has two nodes is refused: what its nodes
+        // would be says nothing about the others
+        const bool idle = none || found > 1 || (masked && c.kind == PredicateKind::Static);
+        for (usize h = 0; h < homes.size(); ++h)
+            (idle ? spare : used)[h] |= mine[h];
         named += found > 0 ? 1 : 0;
         twice += found > 1 ? 1 : 0;
     }
     // every member of a family has its node; whether a named predicate does may depend on what it is in the domain
     out.verdict = x.filter && named < all.size() ? Verdict::No : verdict(named, all.size());
     out.twice = x.filter ? twice > 0 : named > 0 && twice == named;
+    if (std::ranges::none_of(used, [](u8 u) { return u != 0; }))
+        used = std::move(spare);
     for (usize h = 0; h < homes.size(); ++h)
         if (used[h])
             out.homes.push_back(std::move(homes[h]));

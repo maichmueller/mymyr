@@ -18,7 +18,7 @@ from conftest import cuda_graph, no_host_waits, text_task
 import definition_reference as reference
 from test_encoding_cuda import device_masks, gpu, same_batch, to_device
 from test_encoding_definitions import (definition_of, larger, larger_of, moved, needed, rows_of_open_goals, same_room,
-                                       several_nodes, short_of, two_rooms)
+                                       several_nodes, short_of, tuples_of_actions, two_rooms)
 
 torch = pytest.importorskip("torch")
 rt = pytest.importorskip("mymyr.rl.torch")
@@ -85,6 +85,16 @@ def test_relations_over_nodes_of_facts_goals_and_actions_equal_the_host(name):
         same_batch(encoder.encode(words, actions=True, capacities=capacities), batch)
         bounds = encoder.capacity_bounds(rl.as_table(task), len(words))
         assert not encoder.encode(to_device(words, dev), actions=True, capacities=bounds).sizes["overflow"]
+
+
+@pytest.mark.parametrize("options", [None, {"targets": ("goal",)}])
+def test_a_definition_that_reads_only_actions_beside_its_preset_equals_the_host(options):
+    given, encoder = tuples_of_actions(options)
+    device_given = moved(given, lambda x: to_device(x, gpu()))
+    host = encoder.encode(actions=True, **given)
+    assert host.relation("does_go").counts().tolist() == [1, 0]
+    same_batch(host, encoder.encode(actions=True, **device_given))
+    same_batch(host, encoder.encode(actions=True, capacities=needed(host), **device_given))
 
 
 # ------------------------------------------------------------------------------------------------ the operator

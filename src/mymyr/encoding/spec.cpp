@@ -835,7 +835,8 @@ void check_same_facts(const SpecState& state, const SpecNode& x, const SpecNode&
         invalid("the masks " + x.key + " and " + y.key + " are over different slot universes (" +
                 std::string(kind_text(*ux)) + " and " + std::string(kind_text(*uy)) + ")");
     if (x.sign != 0 && y.sign != 0 && x.sign != y.sign)
-        invalid("the literals " + x.key + " and " + y.key + " have two signs: no literal is among both");
+        invalid("the literals " + x.key + " and " + y.key + " have two signs: the literals that one conjunction reads "
+                "are of one sign");
     const std::string rows = conjunction_of(state, x).rows, other = conjunction_of(state, y).rows;
     if (!rows.empty() && !other.empty() && (rows != other || x.field != y.field))
         invalid("the facts " + x.key + " and " + y.key + " are of the rows of two inputs, " + quoted(rows) + " and " +
@@ -1780,7 +1781,8 @@ RelationHandle EncodingSpec::relation(const NameTemplate& name_template, const S
             invalid("relation " + quoted(name) + ": the objects of " + of.key + " are not the objects of its items (" +
                     source.key + "): an invalid projection");
     }
-    if (slots.terms().empty() && !(facts && source.arity == 0 && !family && source.input == k_none))
+    if (slots.terms().empty() &&
+        !(facts && source.arity == 0 && !family && conjunction_of(*m_state, source).rows.empty()))
         invalid("relation " + quoted(name) + " has no slot: only the facts of a nullary predicate (at most one tuple "
                 "per graph) make a relation without slots");
     SpecNode node;
@@ -1885,7 +1887,8 @@ void detail::SpecState::freeze()
         out->inputs.push_back(std::move(input));
     }
 
-    // operators: a post-order walk from the node sets and relations by name and the targets, deduplicated by key
+    // operators: a post-order walk from the node sets and relations by name and the targets by group, deduplicated by
+    // key, so the form does not depend on the order of the declarations
     std::vector<u8> state(nodes.size(), 0);  // 1: on the walk's path, 2: lowered
     std::vector<u32> lowered(nodes.size(), k_none);  // the operator of a source node (an input's Rows or Items)
     std::unordered_map<std::string, u32> by_key;
@@ -1947,7 +1950,9 @@ void detail::SpecState::freeze()
         if (node.each != k_none)
             collection.input = program_index[node.each];
         collection.role = node.role;
-        for (const auto& [role, source] : node.sources)
+        std::vector<std::pair<std::string, u32>> sources = node.sources;
+        std::ranges::sort(sources, {}, [&](const auto& source) -> const std::string& { return nodes[source.second].key; });
+        for (const auto& [role, source] : sources)
             collection.sources.push_back({lower(lower, source), role});
         std::ranges::sort(collection.sources);
         collection.history = node.history;
@@ -2008,8 +2013,20 @@ void detail::SpecState::freeze()
         out->collection_dep_offsets.push_back(static_cast<u32>(out->collection_deps.size()));
         out->relations.push_back(std::move(relation));
     }
-    for (const TargetDeclaration& t : targets)
+    const auto target_order = [&](const TargetDeclaration& t)
     {
+        std::vector<std::string_view> keys;
+        for (u32 source : t.sources)
+            keys.push_back(nodes[source].key);
+        return std::tuple(std::string_view(t.group), std::string_view(nodes[t.set].key), std::move(keys));
+    };
+    std::vector<const TargetDeclaration*> listed;
+    for (const TargetDeclaration& t : targets)
+        listed.push_back(&t);
+    std::ranges::sort(listed, {}, [&](const TargetDeclaration* t) { return target_order(*t); });
+    for (const TargetDeclaration* declared : listed)
+    {
+        const TargetDeclaration& t = *declared;
         SpecProgram::Target target{t.group, program_index[t.set], nodes[t.set].preset, {}};
         for (u32 source : t.sources)
             target.sources.push_back(lower(lower, source));

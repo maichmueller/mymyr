@@ -492,12 +492,12 @@ public:
     [[nodiscard]] std::span<const i32> schema_history_relations() const noexcept { return m_schema_history_relation; }
 
     /// The key of a relation's predicate for the predicate virtual nodes, a relation id: the predicate's plain state
-    /// relation, or its first relation if the schema has none; -1 for a relation without a predicate. The entity_ref
-    /// of a virtual node is its key.
+    /// relation, or its first relation if the schema has none; -1 for a relation without a predicate and for one of a
+    /// definition that has no slot for the node. The entity_ref of a virtual node is its key.
     [[nodiscard]] i32 virtual_key(u32 relation) const { return m_virtual_key.at(relation); }
 
     /// The rank of a relation's predicate among the predicates that have relations, by ascending name of the domain
-    /// predicate; -1 for a relation without a predicate. A graph numbers its virtual nodes in the order of these ranks.
+    /// predicate; -1 where virtual_key has none. A graph numbers its virtual nodes in the order of these ranks.
     [[nodiscard]] i32 virtual_rank(u32 relation) const { return m_virtual_rank.at(relation); }
 
     /// The predicates that have relations (the distinct ranks).
