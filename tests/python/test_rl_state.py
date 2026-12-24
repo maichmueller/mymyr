@@ -641,12 +641,59 @@ def _branching(env):
         for _ in range(2):
             out.append(env.step(copy=True).reward)
         env.restore(saved, index=index, mask=mask)
-        out += [env.states.clone(), env.step().states]
+        out += [env.observation().states, env.step().states]
         env.restore(saved)
         out += [env.draws.clone() + index, env.step().states]
         return out
 
     return body
+
+
+def _owned(env):
+    """A function that returns what its steps own, of every step, and nothing that is computed from it."""
+
+    def tensors(x):
+        if hasattr(x, "detach"):
+            return [x]
+        items = x.values() if isinstance(x, dict) else x if isinstance(x, (tuple, list)) else ()
+        return [t for item in items for t in tensors(item)]
+
+    def body():
+        out = tensors(env.observation())
+        for _ in range(3):
+            out += tensors(tuple(env.step()))
+        return out + tensors(env.observation())
+
+    return body
+
+
+@pytest.mark.needs_gil
+@pytest.mark.torch_compile
+@pytest.mark.parametrize("mode", ["aot_eager", "inductor"])
+@pytest.mark.parametrize("case", ["walks", "one instance", "everything", "history"])
+@pytest.mark.parametrize("device", DEVICES)
+def test_compiled_steps_own_what_they_return(device, case, mode):
+    """The states, counts, goals and inputs of each step of a compiled function are those of that step."""
+    from test_rl_inputs_compiled import inductor_or_skip
+
+    torch, rt = pytest.importorskip("torch"), pytest.importorskip("mymyr.rl.torch")
+    visible(device)
+    if mode == "inductor":
+        inductor_or_skip(torch, device)
+    table, options = CASES[case]
+    inputs = dict(obs_inputs=definition()[1]) if case == "history" else {}
+    envs = [rt.BatchedEnv(table(), N, device=device, seed=5, **options, **inputs) for _ in range(2)]
+    torch._dynamo.reset()
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # the compiler's own
+            compiled = torch.compile(_owned(envs[1]), backend=mode, fullgraph=True)
+            for _ in range(3):
+                want, got = _owned(envs[0])(), compiled()
+                assert len(got) == len(want)
+                assert [i for i, (a, b) in enumerate(zip(got, want)) if not torch.equal(a, b)] == []
+    finally:
+        torch._dynamo.reset()
 
 
 @pytest.mark.needs_gil
@@ -745,6 +792,7 @@ def test_a_checkpoint_continues_in_another_process(tmp_path, case, source, targe
 # ------------------------------------------------------------------------------------------------ TorchRL
 
 
+@pytest.mark.needs_gil
 @pytest.mark.parametrize("device", DEVICES)
 def test_planning_environments_save_as_modules(device):
     """The state of a PlanningEnv is a part of the module that holds it."""

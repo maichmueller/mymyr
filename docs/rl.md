@@ -421,6 +421,10 @@ CUDA graphs: use `observation(copy=False)` or `step(copy=False)` only when inten
 or copy them before the next mutation. `BatchedEnv.rollout` returns new tensors; the results of a captured rollout are
 the graph's own and the next replay overwrites them (see [Rollouts with a policy](#rollouts-with-a-policy)).
 
+In a function under `torch.compile` take copies of an environment's tensors with `observation()`, not with
+`env.states.clone()`: when a function writes a tensor in several steps, torch's default backend, inductor, may drop a
+`clone()` between them that the function only returns, and the result then has the values of a later step.
+
 JAX `transition_item` records the source observation's instance and goals and uses the reached state, not the
 autoreset observation, as its next state. Autoreset replay requires the step's final states (`final=True`, the default); the
 helper raises rather than recording an unrelated reset row when a step was made with `final=False`. An environment

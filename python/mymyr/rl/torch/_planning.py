@@ -11,7 +11,7 @@ from torchrl.envs import EnvBase
 
 from mymyr._waits import host_wait, to_device, wait_scope
 
-from . import _state
+from . import _ops, _state
 from ._batched import BatchedEnv
 
 __all__ = ["PlanningEnv"]
@@ -158,7 +158,7 @@ class PlanningEnv(EnvBase):
 
     def _observation(self, copy: bool = True) -> dict:
         e = self._env
-        keep = (lambda x: x.clone()) if copy else (lambda x: x)
+        keep = _ops.owned if copy else (lambda x: x)
         obs = {"state": keep(e.states), "task_id": e.task_ids.to(torch.int64), "count": e.count.to(torch.int64),
                "steps": e.steps.to(torch.int64), "episode_return": keep(e.episode_return),
                "outcome": keep(self._outcome)}
@@ -233,7 +233,7 @@ class PlanningEnv(EnvBase):
     def _present(self, over: torch.Tensor) -> TensorDictBase:
         """:meth:`observe` with ``truncated`` where ``over`` in a state that is not terminal."""
         env = self._env
-        terminated = env.at_goal.clone()
+        terminated = _ops.owned(env.at_goal)
         if env.core.dead_end == "no_successors" and env.core.dead_end_terminal:
             terminated = terminated | (env.count == 0)
         truncated = over & ~terminated

@@ -191,7 +191,7 @@ class TorchInputs:
         views = self._views[final]
         if not copy:
             return dict(views)
-        return map_arrays(Tensor.clone, views)
+        return map_arrays(_ops.owned, views)
 
 
 def map_arrays(fn: Callable[..., Any], value: Any, *others: Any) -> Any:

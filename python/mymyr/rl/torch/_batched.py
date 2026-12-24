@@ -414,7 +414,7 @@ class BatchedEnv:
 
     def _observation(self, copy: bool, encode: bool = True) -> Observation:
         """:meth:`observation`; ``encode=False`` leaves out the encoding and what belongs to it."""
-        keep = (lambda tensor: tensor.clone()) if copy else (lambda tensor: tensor)
+        keep = _ops.owned if copy else (lambda tensor: tensor)
         inputs = None if self._inputs is None else self._inputs.arrays(copy)
         encoding, actions = self._observe(inputs) if encode else (None, None)
         return Observation(
@@ -465,7 +465,7 @@ class BatchedEnv:
         final observation); the step returns the task ids, and the providers' pre-step columns are staged already."""
         if self._observer is None or not final or not self._autoreset:
             return None
-        return () if self.goal_pos is None else (self.goal_pos.clone(), self.goal_neg.clone())
+        return () if self.goal_pos is None else (_ops.owned(self.goal_pos), _ops.owned(self.goal_neg))
 
     def _after_step(self, before: Optional[tuple], written: tuple, final: bool, owned: bool = True,
                     returned: bool = True) -> tuple[Any, Any]:

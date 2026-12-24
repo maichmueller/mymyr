@@ -77,6 +77,7 @@ def _exercise_ops(task_path, traced=None):
                 "restore": (env.handle, [env.task_ids, env.counts, env.steps],
                             [env.task_ids.clone(), env.counts.clone(), env.steps.clone()],
                             torch.tensor([1, 0], device=device), positive),
+                "owned_copy": (states,),
                 "refresh": refresh,
                 "refresh_sync": refresh,
                 "step": step,
