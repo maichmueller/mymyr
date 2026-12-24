@@ -48,7 +48,8 @@ def needed(batch):
     out = dict(graphs=batch.num_graphs, entities=len(batch.entity_role), args=int(batch.relation_arg_offsets[-1]))
     if "target_entity" in batch.as_dict():
         out["targets"] = len(batch.target_entity)
-    if names := list(batch.schema.spec.nodes):
+    # The node sets of the definition: those of a preset have no arrays and no capacity of their own.
+    if names := [name for name in batch.schema.spec.nodes if f"{name}_offsets" in batch.as_dict()]:
         out["collections"] = {name: len(batch.nodes(name).entity) for name in names}
     return out
 
