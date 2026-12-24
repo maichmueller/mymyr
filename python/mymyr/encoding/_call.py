@@ -3,7 +3,8 @@ list (the call signature, version 2), shared by the torch operator ``mymyr::enco
 the XLA FFI target ``mymyr_encode_flat_v2`` (``mymyr.encoding.jax``).
 
 The positional list has one slot per operand of the encoder's logical signature (``encoder.signature["operands"]``:
-the states, task ids, derived words, the goal, subgoal, history and expansion arrays the schema has, then the
+the states, task ids, derived words, the goal, subgoal, history and expansion arrays the schema has, the previous states
+and their derived words where it compares the goals with them, then the
 definition's inputs by name: state words as one array, object rows as ``<name>.count`` and ``<name>.objects``, a
 sequence as ``<name>.count``, ``<name>.head`` and one ``<name>.<field>`` per field by name), then one slot for the live
 rows; None marks an absent operand. Which slots are given (the presence bitmap) selects the variant: a present operand
@@ -22,7 +23,7 @@ from collections.abc import Callable, Mapping
 from typing import Any, Optional
 
 from mymyr._core import _encoding
-from mymyr.encoding._device import _BINDING_PARTS, _MASK_PARTS, _definition, _field_parts
+from mymyr.encoding._device import _BINDING_PARTS, _MASK_PARTS, _definition, _field_parts, _need_previous
 
 __all__ = ["CallBinding", "Template", "capacities_of", "operands", "template"]
 
@@ -66,7 +67,7 @@ class Template:
     variants by presence bitmap and form."""
 
     __slots__ = ("encoder", "names", "index", "inputs", "input_index", "required", "collections", "relations",
-                 "variants", "lock", "__weakref__")
+                 "reads_previous", "variants", "lock", "__weakref__")
 
     def __init__(self, encoder: Any) -> None:
         signature = encoder.signature
@@ -76,7 +77,7 @@ class Template:
         self.names = tuple(op["name"] for op in signature["operands"])
         self.index = {name: k for k, name in enumerate(self.names)}
         if encoder.custom:
-            inputs, self.collections = _definition(signature)
+            inputs, self.collections = _definition(encoder)
             # per input its name, kind, arity and its fields (name, dtype)
             self.inputs = inputs
         else:
@@ -92,6 +93,7 @@ class Template:
             if arrays:
                 self.required.append((slots, arrays))
         self.relations = encoder.num_relations
+        self.reads_previous = bool(encoder.reads_previous)
         self.variants: dict = {}
         self.lock = threading.Lock()
 
@@ -238,14 +240,17 @@ _HISTORY = ("history_pos", "history_neg", "history_dt", "history_count", "histor
 
 def operands(encoder: Any, states: Any, task_ids: Any = None, *, derived: Any = None, goals: Any = None,
              subgoals: Any = None, history: Any = None, actions: Any = None, inputs: Any = None,
-             live: Any = None, of: Optional[Template] = None) -> list:
+             live: Any = None, of: Optional[Template] = None, previous: Any = None,
+             previous_derived: Any = None) -> list:
     """The positional slots of one call: the arguments of ``FlatRelationEncoder.encode`` placed in the encoder's
     logical operand order (None: absent), the live rows last. ``goals`` (pos, neg) or all four masks; ``subgoals``
     likewise; ``history`` the 3-, 4-, 6- or 8-array forms; ``actions`` an expansion (offsets, schema, binding and
-    optional parent, index, status); ``inputs`` {input handle or name: value}. With the encoder's template ``of``
+    optional parent, index, status); ``inputs`` {input handle or name: value}; ``previous`` the previous states, for an
+    encoder that ``reads_previous``, and ``previous_derived`` their derived words. With the encoder's template ``of``
     and inputs by name, the placement calls nothing native (it traces under torch.compile)."""
     t = template(encoder) if of is None else of
     slots: list = [None] * (len(t.names) + 1)
+    _need_previous(t, previous is not None, previous_derived is not None)
 
     def put(name: str, value: Any) -> None:
         if value is None:
@@ -258,6 +263,8 @@ def operands(encoder: Any, states: Any, task_ids: Any = None, *, derived: Any = 
     put("states", states)
     put("task_ids", task_ids)
     put("derived", derived)
+    put("previous", previous)
+    put("previous_derived", previous_derived)
     for names, given, what in ((_GOALS, goals, "goals"), (_SUBGOALS, subgoals, "subgoals")):
         if given is None:
             continue

@@ -81,13 +81,19 @@ struct Rows
     std::array<std::uintptr_t, 4> goal_constants{}, subgoal_constants{};
     // the actions of the history steps: schema, binding, binding width (mymyr.encoding._device._ROW_HISTORY_ACTIONS)
     std::uintptr_t history_action_schema = 0, history_action_binding = 0, history_action_width = 0;
+    // the previous states, then their derived words (mymyr.encoding._device._ROW_PREVIOUS and after); the previous states
+    // are as wide as the states
+    std::uintptr_t previous = 0;
+    u64 previous_stride = 0;
+    std::uintptr_t previous_derived = 0;
+    u64 previous_derived_stride = 0;
     // the rows the scratch covers: the graphs, or every node of a horizon view
     [[nodiscard]] u64 input_rows() const noexcept
     {
         return horizon[0] ? std::max<u64>(graphs, horizon[k_horizon_nodes]) : graphs;
     }
 };
-constexpr usize k_row_fields = 66;
+constexpr usize k_row_fields = 70;
 
 Rows rows_of(const std::vector<std::uintptr_t>& v)
 {
@@ -125,6 +131,10 @@ Rows rows_of(const std::vector<std::uintptr_t>& v)
     r.history_action_schema = v[i++];
     r.history_action_binding = v[i++];
     r.history_action_width = v[i++];
+    r.previous = v[i++];
+    r.previous_stride = v[i++];
+    r.previous_derived = v[i++];
+    r.previous_derived_stride = v[i++];
     return r;
 }
 
@@ -166,6 +176,10 @@ cuda::DeviceEncodeInput input_of(const Rows& r, u32 numeric_words = 0)
     in.task_ids = ptr<const i32>(r.task_ids);
     in.derived = ptr<const u64>(r.derived);
     in.derived_stride = r.derived_stride;
+    in.previous = ptr<const u64>(r.previous);
+    in.previous_stride = r.previous_stride;
+    in.previous_derived = ptr<const u64>(r.previous_derived);
+    in.previous_derived_stride = r.previous_derived_stride;
     in.goal_pos = ptr<const u64>(r.goal_pos);
     in.goal_neg = ptr<const u64>(r.goal_neg);
     in.goal_stride = r.goal_stride;

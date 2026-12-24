@@ -115,7 +115,8 @@ def _states(states: Any, idx: Any, table: Any, suite: Any) -> Any:
 
 def encode(encoder: Any, states: Any, task_ids: Any, *, derived: Any, goals: Any, actions: Any,
            subgoals: Any, history: Any, framework: Any, threads: Any, pool: Any, capacities: Any,
-           drop_noops: bool = False, witness_pruning: bool = False, inputs: Any = None) -> Any:
+           drop_noops: bool = False, witness_pruning: bool = False, inputs: Any = None,
+           previous: Any = None, previous_derived: Any = None) -> Any:
     from mymyr import rl
     from mymyr.encoding._flat import split_successors
     from mymyr.encoding._suite import SuiteBatch
@@ -142,6 +143,10 @@ def encode(encoder: Any, states: Any, task_ids: Any, *, derived: Any, goals: Any
     n, device = states.shape[0], states.device
     if ids.dtype != torch.int32 or ids.shape != (n,) or ids.device != device:
         raise d._error("suite task_ids must be int32 [N] on the states' device")
+    if previous is not None:
+        previous = d._words(torch, d._cuda_tensor(torch, previous, "previous", keep), "previous")
+        if previous.shape != states.shape or previous.device != device:
+            raise d._error("'previous' must have the shape of 'states', on their device")
     suite = encoder.suite
     if n and not len(suite):
         raise d._error("a nonempty batch needs instances in its suite")
@@ -202,6 +207,9 @@ def encode(encoder: Any, states: Any, task_ids: Any, *, derived: Any, goals: Any
             mask = row < live
             part = torch.where(mask[:, None], part, 0)
             part_ids = torch.where(mask, part_ids, 0)
+        before = None if previous is None else _states(previous, idx, table, suite)
+        if before is not None and live is not None:
+            before = torch.where(mask[:, None], before, 0)
         exp = given.get(k)
         if exp is None and actions is True:
             if live is None:
@@ -216,15 +224,16 @@ def encode(encoder: Any, states: Any, task_ids: Any, *, derived: Any, goals: Any
                                       witness_pruning=witness_pruning)
         if exp is not None:
             expansions[k] = exp
-        per_row = [_input(v, idx, n, keep) for v in (derived, goals, subgoals, history)]
+        per_row = [_input(v, idx, n, keep) for v in (derived, goals, subgoals, history, previous_derived)]
         taken = _inputs(inputs, idx, n, keep)
         if live is None:
             kwargs = dict(derived=per_row[0], goals=per_row[1], actions=exp, subgoals=per_row[2], history=per_row[3],
-                          inputs=taken, framework=framework)
+                          inputs=taken, framework=framework, previous=before, previous_derived=per_row[4])
             batches[k] = part_encoder.encode(part, part_ids, threads=threads,
                                              **{name: value for name, value in kwargs.items() if value is not None})
         else:
-            checked = d._Rows(torch, part, part_ids, per_row[0], per_row[1], per_row[2], per_row[3])
+            d._need_previous(part_encoder, before is not None, per_row[4] is not None)
+            checked = d._Rows(torch, part, part_ids, *per_row[:4], before, per_row[4])
             if exp is not None:
                 from mymyr.encoding._device_horizon import bind_actions
                 bind_actions(part_encoder, checked, exp)

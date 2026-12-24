@@ -24,8 +24,8 @@ encoder is collected or unregistered; tracing a function anew needs its encoder 
 the handle needs the encoder kept alive elsewhere).
 
 What the target encodes: what the device encodes, on both platforms (a function gives the same arrays wherever it
-runs): the rows with their goals, subgoal layers, history steps and the actions of their expansion, but no horizons, no
-schema the device refuses, no actions of rows with numeric values, and the rows' derived words are required where the
+runs): the rows with their goals, subgoal layers, history steps, previous states (``previous=``, for a schema that splits
+the goals by one) and the actions of their expansion, but no horizons, no schema the device refuses, no actions of rows with numeric values, and the rows' derived words are required where the
 device cannot evaluate the axioms a graph reads (an axiom body or object set beyond the device's matcher limits). Shared
 statics are refused because the fixed FFI result signature has no static-block arrays. Such calls raise
 ``ValueError`` (``mymyr: encoding: ...``) when the function is traced.
@@ -957,7 +957,9 @@ def _call(handle: int, reg: _Registration, operands: tuple, graphs: int, entitie
     results = (*((tuple(shape), dtype) for shape, dtype in specs.values()), ((len(_SIZE_FIELDS), 2), jnp.uint32))
     attributes = (("args", args), ("entities", entities), ("handle", handle), ("history", history),
                   ("targets", targets), ("threads", threads))
-    scratch = _scratch(reg, handle, graphs, operands[2].shape[0] != 0)
+    # the derived words count as given if the call has all that the encoder reads: also those of the previous states
+    given = operands[2].shape[0] != 0 and (operands[-1].shape[0] != 0 or operands[-2].ndim != 2)
+    scratch = _scratch(reg, handle, graphs, given)
     out = _target_call("mymyr_encode_flat", tuple(operands), results, scratch, attributes)
     arrays = {name: out[k] for k, name in enumerate(specs) if reg.layout.present(name)}
     return arrays, out[len(specs)]
@@ -1048,7 +1050,7 @@ def _call_v2(handle: int, reg: _Registration, present: tuple, operands: list, gr
 
 def _encode_call(handle: int, reg: _Registration, states: Any, task_ids: Any, derived: Any, goals: Any,
                  subgoals: Any, history: Any, inputs: Any, capacities: Optional[dict], threads: int,
-                 live: Any, actions: Any, expansion: dict) -> JaxFlatBatch:
+                 live: Any, actions: Any, expansion: dict, previous: Any, previous_derived: Any) -> JaxFlatBatch:
     """``encode`` of a schema with relation definitions (mymyr_encode_flat_v2)."""
     from mymyr.encoding import _call
 
@@ -1065,11 +1067,11 @@ def _encode_call(handle: int, reg: _Registration, states: Any, task_ids: Any, de
             raise _error("live rows need capacities (the arrays keep the entries of every row)")
         count = live_count(live, graphs)
         live = jnp.stack([count.astype(jnp.uint32), jnp.uint32(0)])
-    need = reg.info["needs_derived"]
-    if derived is None and need and graphs:
-        goal_mode = 0 if goals is None else (1 if len(goals) == 2 else 2)
-        if need[goal_mode + (3 if subgoals is not None and len(subgoals) == 4 else 0)]:
-            raise _error(_NEEDS_DERIVED + " (pass derived=)")
+    if derived is None or (previous is not None and previous_derived is None):
+        _check_evaluated(reg, graphs, goals, subgoals is not None and len(subgoals) == 4, previous)
+    if previous is not None:
+        previous, previous_derived = _previous(reg, previous, previous_derived, rows)
+        previous_derived = previous_derived if previous_derived.ndim == 2 else None
     caps = successors = None
     if capacities is not None:
         capacities, successors = _split(capacities, actions)
@@ -1082,7 +1084,8 @@ def _encode_call(handle: int, reg: _Registration, states: Any, task_ids: Any, de
         bound = None if caps is None else actions_bound(encoder, {"graphs": graphs, **capacities})
         actions, kept = _action_operands(encoder, reg, actions, rows, ids, count, bound, successors, expansion)
     slots = _call.operands(encoder, rows, task_ids, derived=derived, goals=goals, subgoals=subgoals,
-                           history=history, actions=actions, inputs=inputs, live=live)
+                           history=history, actions=actions, inputs=inputs, live=live, previous=previous,
+                           previous_derived=previous_derived)
     reg.template.complete(slots, graphs, lambda shape, dtype: jnp.zeros(shape, _CALL_INPUTS[dtype]))
     present = tuple(s is not None for s in slots)
     v = reg.template.variant(present, "halves", "halves")
@@ -1257,6 +1260,35 @@ def observed_actions(encoder: Any, table: Any, states: Any, ids: Any, capacities
     return _expanded(encoder, reg, table, rows, ids, live, bound, successors, expansion)
 
 
+def _check_evaluated(reg: _Registration, graphs: int, goals: Any, derived_layers: bool, previous: Any) -> None:
+    """Refuses a call without all the derived words that it reads if the device cannot evaluate them: ``derived_layers``
+    of a call whose subgoal layers have derived literals."""
+    need = reg.info["needs_derived"]
+    goal_mode = 0 if goals is None else (1 if len(goals) == 2 else 2)
+    if need and graphs and need[goal_mode + (3 if derived_layers else 0)]:
+        raise _error(_NEEDS_DERIVED + (" (pass derived=)" if previous is None else
+                                       " (pass derived= and previous_derived=)"))
+
+
+def _previous(reg: _Registration, previous: Any, derived: Any, rows: Any) -> tuple[Any, Any]:
+    """The operands of the previous states, rows like ``rows``, and of their derived words ([0]: not given)."""
+    none = jnp.zeros((0,), jnp.uint32)
+    if previous is None:
+        return none, none
+    words = _halves(previous, "previous", True)
+    if words.shape != rows.shape:
+        raise _error(f"'previous' must have the shape of 'states': {list(words.shape)} halves, the states "
+                     f"{list(rows.shape)}")
+    if derived is None:
+        return words, none
+    derived = _halves(derived, "previous_derived", True)
+    if derived.shape[0] != rows.shape[0]:
+        raise _error(f"'previous_derived' has {derived.shape[0]} rows, the states {rows.shape[0]}")
+    if derived.shape[1] // 2 < reg.info["derived_words"]:
+        raise _error(f"'previous_derived' needs at least {reg.info['derived_words']} words per row")
+    return words, derived
+
+
 @where_its_arrays_are
 def encode(
     encoder: Any,
@@ -1274,6 +1306,8 @@ def encode(
     threads: int = 1,
     live: Any = None,
     inputs: Any = None,
+    previous: Any = None,
+    previous_derived: Any = None,
 ) -> JaxFlatBatch:
     """``FlatRelationEncoder.encode`` of the rows ``states`` as an XLA FFI call: the CPU encoder on the CPU, the device
     kernels on CUDA, with equal arrays. Usable inside ``jax.jit``, ``lax.scan`` and ``jax.vmap`` (each vmapped batch
@@ -1335,7 +1369,12 @@ def encode(
     objects)``, a sequence ``(count, *fields)``, a dict with an optional ``head`` or a ``SequenceRing``; int32
     counts, objects and fields), arrays or tracers; a call without rows (N = 0) may leave them out. Such a schema's
     capacities name each collection's capacity (``collections``: by name or handle); the goals and subgoal layers take
-    no constant literals."""
+    no constant literals.
+
+    previous: the state before each row, in the form of ``states``, for a schema that splits the goals by a previous
+    state (``encoder.reads_previous``: 'goal_added_satisfied' and the other added and kept parts), at the first state of
+    an episode the state itself. previous_derived: their derived words, in the form of ``derived``; the target evaluates
+    them, as well as those of the rows, unless both are given."""
     actions = None if actions is False else actions
     if (drop_noops or witness_pruning) and actions is not True:
         raise _error(f"{'drop_noops' if drop_noops else 'witness_pruning'} needs actions=True")
@@ -1344,11 +1383,12 @@ def encode(
     handle, reg = _registration(encoder)
     info = reg.info
     _check(reg)
+    _device._need_previous(reg.template, previous is not None, previous_derived is not None)
     if isinstance(threads, bool) or not isinstance(threads, int) or threads < 0:
         raise _error(f"threads must be an int of at least 0, got {threads!r}")
     if reg.layout.custom:
         return _encode_call(handle, reg, states, task_ids, derived, goals, subgoals, history, inputs, capacities,
-                            threads, live, actions, expansion)
+                            threads, live, actions, expansion, previous, previous_derived)
     if inputs:
         raise _error("inputs are given, but the encoder's schema binds no relation definition with inputs")
     rows = _halves(states, "states", True)
@@ -1359,12 +1399,9 @@ def encode(
         raise _error("goals are given, but the schema has no goal relations")
     layers = _subgoals(subgoals, graphs, reg)
     steps = _history(history, graphs, reg)
+    if derived is None or (previous is not None and previous_derived is None):
+        _check_evaluated(reg, graphs, goals, layers[2].ndim == 3 and layers[0].shape[1] != 0, previous)
     if derived is None:
-        need = info["needs_derived"]
-        goal_mode = 0 if goals is None else (1 if len(goals) == 2 else 2)
-        derived_layers = layers[2].ndim == 3 and layers[0].shape[1] != 0
-        if need and graphs and need[goal_mode + (3 if derived_layers else 0)]:
-            raise _error(_NEEDS_DERIVED + " (pass derived=)")
         derived_words = jnp.zeros((0,), jnp.uint32)
     else:
         derived_words = _halves(derived, "derived", True)
@@ -1398,7 +1435,7 @@ def encode(
     operands = (rows, ids, derived_words, goal_pos, goal_neg, goal_derived_pos, goal_derived_neg, *layers, *steps[:6],
                 live_words, _constants(goals, "goals.constants", graphs, info["constant_width"]),
                 _constants(subgoals, "subgoals.constants", graphs, info["constant_width"]), *steps[6:],
-                *action_operands)
+                *action_operands, *_previous(reg, previous, previous_derived, rows))
     static = (
         tuple(n for n in _ARRAYS if reg.layout.present(n)),
         reg.layout.relations,

@@ -22,6 +22,11 @@ part (``target_mask(batch, "goal_unsatisfied")``), ``goal_of_target`` the key of
 ``goal_masks_of`` the goal of its own that a key names; ``literal_keys`` gives the keys of literals and
 ``literal_text`` writes them. They take NumPy, torch and JAX arrays.
 
+The goals are divided by whether they hold, and on request by whether that is as in the state before: the parts
+``added_satisfied``, ``added_unsatisfied``, ``kept_satisfied`` and ``kept_unsatisfied`` can be named one by one for the
+relations (``goal_derivations=``), the nodes and the targets (``"goal_added_satisfied"``). Such an encoder
+(``encoder.reads_previous``) takes the state before each row, ``encode(..., previous=...)``.
+
 FlatHorizonEncoder encodes horizons: a root state and the nodes below it, given as a HorizonView (node rows, offsets and
 edges; ``rl.expand`` rows have this form), into one graph each with the facts of the nodes, the goal's satisfaction at
 them, their deltas to the root and the action and parent edges. ``horizon(table, roots, depth)`` and

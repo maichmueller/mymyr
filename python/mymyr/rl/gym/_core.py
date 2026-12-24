@@ -545,7 +545,7 @@ class GraphObserver:
                                                      input_shapes=extents).get("entities")  # fmt: skip
             self.max_entities = _INT32_MAX if bound is None else max(int(bound), self.max_entities)
             self.max_ref = _INT32_MAX - 1 if bound is None else max([self.max_ref, *(h - 1 for h in extents.values())])
-            for collection in _definition(self.encoder.signature)[1]:
+            for collection in _definition(self.encoder)[1]:
                 self.collection_offsets.add(collection.offsets)
                 self.collection_entity.add(collection.entity)
                 self.collection_values.update(collection.arrays[2:])

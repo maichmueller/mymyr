@@ -580,7 +580,8 @@ encoding::FlatOptions schema_options(nb::handle goal_derivations, nb::handle nod
     FlatOptions options;
     options.goal_derivations = choice_set<GoalDerivation>(
         goal_derivations, "goal_derivations", parse_goal_derivation,
-        "'plain', 'satisfied', 'unsatisfied', 'added_satisfied', 'added_unsatisfied'");
+        "'plain', 'satisfied', 'unsatisfied', 'added_satisfied', 'added_unsatisfied', 'kept_satisfied', "
+        "'kept_unsatisfied'");
     if (!nodes.is_none())
         options.nodes = node_names(nodes, "nodes");
     options.targets = node_names(targets, "targets");
@@ -692,16 +693,22 @@ constexpr const char* k_option_doc =
     "goal_derivations: which literals the goal relations list. By default a goal literal that holds in the encoded "
     "state is a tuple of its 'satisfied' relation `[+]p[g][sat]` / `[-]p[g][sat]`, one that does not hold a tuple of "
     "its 'unsatisfied' relation `[+]p[g][unsat]` / `[-]p[g][unsat]`. 'plain' has one relation `[+]p[g]` / `[-]p[g]` "
-    "with every goal literal, beside the others if they are listed too. 'added_satisfied' and 'added_unsatisfied' "
-    "list what a node of the delta horizon changes. nodes: what has an entity of its own, a collection of 'object', "
+    "with every goal literal, beside the others if they are listed too. 'added_satisfied' (`[sat+]`) and "
+    "'added_unsatisfied' (`[sat-]`) list the goals that hold now and did not before and those that held and no longer "
+    "do, 'kept_satisfied' (`[sat=]`) and 'kept_unsatisfied' (`[unsat=]`) those that hold, or do not, now as before: "
+    "with one of these four names, here or in `nodes` or `targets`, a call gives the state before each row "
+    "(`previous`). In a delta horizon the added parts list what a node changes against its root. nodes: what has an entity of its own, a collection of 'object', "
     "'goal', 'subgoal', 'action' and 'history'; 'object' is required. A relation starts with the node of its item when "
     "every item of the relation has one, so `[+]at[g][sat]` is (goal, ball, room) with goal nodes and (ball, room) "
     "without. 'goal' gives every goal literal a node with the role of the part it is in, goal_satisfied or "
     "goal_unsatisfied (role goal if goal_derivations has 'plain'); 'goal_satisfied' and 'goal_unsatisfied' give a node "
     "to one part, and 'goal_plain' to every goal in one undivided group; 'subgoal' likewise for the subgoal levels. "
+    "'goal_added_satisfied', 'goal_added_unsatisfied', 'goal_kept_satisfied' and 'goal_kept_unsatisfied' are the "
+    "parts of these two against the previous state: a finer part takes its goals out of the coarser one named with "
+    "it. "
     "None: the objects, the actions with include_actions, and what targets needs. targets: which nodes a batch lists "
     "as targets, a collection of the same names without 'object': 'goal' is every goal, in the groups its nodes have, "
-    "'goal_satisfied' and 'goal_unsatisfied' one group. goal_node_in: 'every' puts the node of a goal into each goal "
+    "'goal_satisfied' and the other parts one group each. goal_node_in: 'every' puts the node of a goal into each goal "
     "relation all of whose literals have nodes; 'plain' puts it into the plain relation alone (for undivided goals), "
     "and its entity_ref is then the position of its tuple. max_goal_level: subgoal levels beyond the goal (0 to 3): "
     "the relations `[sg]`, `[ssg]`, `[sssg]` of each level hold the literals of the `subgoals` layers of a row. "
@@ -1000,6 +1007,10 @@ void define_schema_properties(nb::class_<Py>& cls, SchemaOf schema_of)
             "Whether the entity arrays are implicit under these options: entity_role and entity_ref are then omitted "
             "from batches (entity_arrays='auto' and every entity is an object or the auxiliary entity).")
         .def_prop_ro(
+            "reads_previous", [schema_of](const Py& self) { return schema_of(self).reads_previous(); },
+            "Whether a call gives the state before each row (`previous`): goal_derivations, nodes or targets name an "
+            "added or a kept part of the goals (never with a horizon).")
+        .def_prop_ro(
             "relation_names",
             [schema_of](const Py& self)
             { return relation_column(schema_of(self), [](const encoding::Relation& r) { return r.name; }); },
@@ -1051,7 +1062,8 @@ void define_schema_properties(nb::class_<Py>& cls, SchemaOf schema_of)
                                             : std::nullopt;
                     });
             },
-            "The goal derivation of each relation (satisfied, unsatisfied, added_satisfied, added_unsatisfied), None "
+            "The goal derivation of each relation (satisfied, unsatisfied, added_satisfied, added_unsatisfied, "
+            "kept_satisfied, kept_unsatisfied), None "
             "for plain goal relations (every goal literal) and relations without a goal.")
         .def_prop_ro(
             "relation_predicates",
@@ -1126,7 +1138,8 @@ void define_schema_properties(nb::class_<Py>& cls, SchemaOf schema_of)
             "The roles of the entities of a graph; the role of an entity is its index. The auxiliary role is used by "
             "the nullary relations under nullary='auxiliary', and by the nullary numeric functions under "
             "nullary='auxiliary' and nullary='omit'. The roles of the parts of the goals (goal_satisfied, "
-            "goal_unsatisfied, subgoal_satisfied, subgoal_unsatisfied) exist when `nodes` or `targets` name parts.")
+            "goal_unsatisfied, goal_added_satisfied, goal_added_unsatisfied, goal_kept_satisfied, "
+            "goal_kept_unsatisfied, then the same of the subgoals) exist when `nodes` or `targets` name parts.")
         .def_prop_ro(
             "simple_label_names",
             [schema_of](const Py& self) { return schema_of(self).simple_label_names(); },
@@ -1652,7 +1665,8 @@ void import_history(rlimp::Imports& imports, HistoryCopies& copies, nb::handle h
 /// them alive.
 struct ImportedRows
 {
-    StateBatch states;
+    StateBatch states, previous;
+    std::vector<u64> previous_copy;  // the previous states in the width of the states
     std::unordered_map<const SlotMap*, std::shared_ptr<const std::vector<u32>>> map_snapshots;
     std::vector<SlotMapView> slot_maps;
     std::unordered_map<const std::vector<u32>*, std::vector<u32>> missing_slots;
@@ -1670,24 +1684,19 @@ struct ImportedRows
     encoding::EncodeInput input;
 };
 
-/// The state rows and instance ids of a call: `state_arg` goes to rows.states; the result is the validated instance of each
-/// row (null: instance 0).
-const i32* import_state_rows(ImportedRows& rows, const rl::TaskTable& table, StatesLike state_arg, TaskIdsArg task_ids,
-                             bool allow_maps = false)
+/// Checks that the State objects of `states` (`what`: "state" or "previous state") are states of the instances of their
+/// rows. With `maps`, states of a task with lazy atom slots get the map to the slots of their instance there (one per row,
+/// or none for a batch that needs no map); without it they are refused.
+void check_state_tasks(ImportedRows& rows, const rl::TaskTable& table, const StateBatch& states, const i32* ids,
+                       const char* what, std::vector<SlotMapView>* slot_maps)
 {
-    rows.states = import_rows(state_arg, packed_words(state_arg), table.numeric_words());
-    const StateBatch& states = rows.states;
-    const i32* ids = import_task_ids(task_ids, states.view.rows, table.size(), rows.ids_copy, rows.ids_keep);
-    if (states.view.rows && table.size() > 1 && !ids)
-        throw nb::value_error("mymyr: encoding: task_ids are required for a multi-instance table");
-    table.check_task_ids(ids, states.view.rows);
     std::map<std::pair<u64, u32>, std::shared_ptr<SlotMap>> maps;
     for (u64 row = 0; row < states.owner_tasks.size(); ++row)
     {
         const u32 instance = ids ? static_cast<u32>(ids[row]) : 0;
         const Task& expected = *table.task(instance);
         const Task& given = *states.owner_tasks[row];
-        if (allow_maps && !given.atoms().frozen())
+        if (slot_maps && !given.atoms().frozen())
         {
             auto [entry, inserted] = maps.try_emplace({given.uid(), instance});
             if (inserted)
@@ -1698,10 +1707,10 @@ const i32* import_state_rows(ImportedRows& rows, const rl::TaskTable& table, Sta
                 if (fresh)
                     cached->second = map->snapshot();
                 const auto& snapshot = cached->second;
-                if (rows.slot_maps.empty())
-                    rows.slot_maps.resize(states.view.rows);
+                if (slot_maps->empty())
+                    slot_maps->resize(states.view.rows);
                 static const u32 empty_map = 0;
-                rows.slot_maps[row] = {snapshot->empty() ? &empty_map : snapshot->data(),
+                (*slot_maps)[row] = {snapshot->empty() ? &empty_map : snapshot->data(),
                                        static_cast<u32>(snapshot->size())};
                 auto [missing, inserted] = rows.missing_slots.try_emplace(snapshot.get());
                 if (inserted)
@@ -1719,11 +1728,25 @@ const i32* import_state_rows(ImportedRows& rows, const rl::TaskTable& table, Sta
         if (given.uid() == expected.uid() ||
             (given.fingerprint() == expected.fingerprint() && given.encoding_fingerprint() == expected.encoding_fingerprint()))
             continue;
-        throw nb::value_error(("mymyr: encoding: state " + std::to_string(row) + " is not a state of instance " +
+        throw nb::value_error((std::string("mymyr: encoding: ") + what + " " + std::to_string(row) + " is not a state of instance " +
                                std::to_string(instance) + " of the table (its task id): its task differs in fingerprint or "
                                "atom encoding")
                                   .c_str());
     }
+}
+
+/// The state rows and instance ids of a call: `state_arg` goes to rows.states; the result is the validated instance of each
+/// row (null: instance 0).
+const i32* import_state_rows(ImportedRows& rows, const rl::TaskTable& table, StatesLike state_arg, TaskIdsArg task_ids,
+                             bool allow_maps = false)
+{
+    rows.states = import_rows(state_arg, packed_words(state_arg), table.numeric_words());
+    const StateBatch& states = rows.states;
+    const i32* ids = import_task_ids(task_ids, states.view.rows, table.size(), rows.ids_copy, rows.ids_keep);
+    if (states.view.rows && table.size() > 1 && !ids)
+        throw nb::value_error("mymyr: encoding: task_ids are required for a multi-instance table");
+    table.check_task_ids(ids, states.view.rows);
+    check_state_tasks(rows, table, states, ids, "state", allow_maps ? &rows.slot_maps : nullptr);
     return ids;
 }
 
@@ -1826,6 +1849,55 @@ void import_expansion(ImportedRows& rows, nb::handle actions, const rl::TaskTabl
                                    " of the encoder's table: it differs in fingerprint or atom encoding")
                                       .c_str());
     }
+}
+
+/// The previous states of the rows (`previous_arg`, States or an array as the states) and their derived words.
+void import_previous(ImportedRows& rows, const encoding::FlatEncoder& encoder, StatesLike previous_arg,
+                     DerivedArg derived_arg)
+{
+    const rl::TaskTable& table = encoder.table();
+    const rl::StateBatchView& states = rows.states.view;
+    encoding::EncodeInput& input = rows.input;
+    rows.previous = import_rows(previous_arg, packed_words(previous_arg), table.numeric_words());
+    const rl::StateBatchView& previous = rows.previous.view;
+    if (previous.rows != states.rows)
+        throw nb::value_error(("mymyr: encoding: previous has " + std::to_string(previous.rows) +
+                               " rows, the states " + std::to_string(states.rows))
+                                  .c_str());
+    std::vector<SlotMapView> maps;
+    check_state_tasks(rows, table, rows.previous, input.task_ids, "previous state", &maps);
+    const auto map_of = [](const std::vector<SlotMapView>& of, u64 row)
+    { return of.empty() ? static_cast<const u32*>(nullptr) : of[row].data; };
+    for (u64 row = 0; row < states.rows && !(maps.empty() && rows.slot_maps.empty()); ++row)
+        if (map_of(maps, row) != map_of(rows.slot_maps, row))
+            throw nb::value_error(("mymyr: encoding: the state and the previous state of row " + std::to_string(row) +
+                                   " have other atom slots: give states of one task")
+                                      .c_str());
+    input.previous = previous;
+    // packed States are as wide as the widest of them, which the two lists need not agree in
+    if (previous.words != states.words && !rows.previous.owner_tasks.empty())
+    {
+        const u64 width = u64{states.words} + states.numeric_words;
+        rows.previous_copy.assign(states.rows * width, 0);
+        for (u64 row = 0; row < states.rows; ++row)
+        {
+            const u64* from = previous.row(row);
+            u64* to = rows.previous_copy.data() + row * width;
+            const u32 words = std::min(previous.words, states.words);
+            std::copy_n(from, words, to);
+            if (std::any_of(from + words, from + previous.words, [](u64 w) { return w != 0; }))
+                throw nb::value_error(("mymyr: encoding: the previous state of row " + std::to_string(row) +
+                                       " is wider than the states")
+                                          .c_str());
+            std::copy_n(from + previous.words, previous.numeric_words, to + states.words);
+        }
+        input.previous = {rows.previous_copy.data(), states.rows, states.words, width, states.numeric_words};
+    }
+    std::vector<i64> extents;
+    u32 words = 0;
+    input.previous_derived =
+        rows.imports.words_nd(derived_arg, "previous_derived", {static_cast<i64>(states.rows)}, false, extents, words);
+    input.previous_derived_stride = words;
 }
 
 void import_rows(ImportedRows& rows, const encoding::FlatEncoder& encoder, StatesLike state_arg, TaskIdsArg task_ids,
@@ -2386,19 +2458,32 @@ nb::list definition_inputs(const encoding::EncodingSchema& schema, const nb::dic
     return list;
 }
 
+/// Refuses a call without the previous states that the schema compares with, and one with previous states for no use.
+void need_previous(const encoding::EncodingSchema& schema, bool given, bool derived)
+{
+    if (schema.reads_previous() && !given)
+        throw nb::value_error("mymyr: encoding: this schema compares with a previous state: pass previous=, at the first "
+                              "state of an episode the states themselves");
+    if (!schema.reads_previous() && (given || derived))
+        throw nb::value_error("mymyr: encoding: previous states are given, but no part of the goals in the schema "
+                              "compares with them (goal_derivations, nodes and targets name no added or kept part)");
+}
+
 /// The rows of a call that has device arrays are encoded on the device (mymyr.encoding._device).
 Arg<ann::EncodingBatch> encode(PyFlatEncoder& self, StatesLike state_arg, TaskIdsArg task_ids, DerivedArg derived_arg,
                                GoalsArg goals_arg, ActionsArg actions_arg, SubgoalsArg subgoals_arg,
                                HistoryArg history_arg, Arg<ann::Framework> framework, IntArg threads_in,
                                PoolArg pool_in, CapacitiesArg capacities_in, Arg<PyFlatBatch> into,
-                               const InputsArg& inputs)
+                               const InputsArg& inputs, StatesLike previous_arg, DerivedArg previous_derived_arg)
 {
     const u32 threads = threads_arg(threads_in);
+    need_previous(self.encoder->schema(), !previous_arg.is_none(), !previous_derived_arg.is_none());
     if (inputs && inputs->size() != 0 && !self.encoder->schema().custom())
         throw nb::value_error(
             "mymyr: encoding: inputs are given, but the encoder's schema binds no relation definition with inputs");
     if (on_device(state_arg) || on_device(task_ids) || on_device(derived_arg) || on_device(goals_arg, true) ||
-        on_device(subgoals_arg, true) || on_device(history_arg, true))
+        on_device(subgoals_arg, true) || on_device(history_arg, true) || on_device(previous_arg) ||
+        on_device(previous_derived_arg))
     {
         if (!into.is_none())
             throw nb::value_error("mymyr: encoding: into is for rows in host memory");
@@ -2424,7 +2509,8 @@ Arg<ann::EncodingBatch> encode(PyFlatEncoder& self, StatesLike state_arg, TaskId
             nb::module_::import_("mymyr.encoding._device")
                 .attr("encode")(nb::find(&self), state_arg, task_ids, derived_arg, goals_arg, actions_arg,
                                 subgoals_arg, history_arg, framework, threads_in, pool_in, device_capacities,
-                                nb::arg("inputs") = device_inputs));
+                                nb::arg("inputs") = device_inputs, nb::arg("previous") = previous_arg,
+                                nb::arg("previous_derived") = previous_derived_arg));
     }
     const std::optional<Capacities> capacities =
         capacities_in ? std::optional(capacities_of(*capacities_in, self.encoder->schema()))
@@ -2432,6 +2518,8 @@ Arg<ann::EncodingBatch> encode(PyFlatEncoder& self, StatesLike state_arg, TaskId
     ImportedRows rows;
     import_rows(rows, *self.encoder, state_arg, task_ids, derived_arg, goals_arg, actions_arg, subgoals_arg,
                 history_arg);
+    if (!previous_arg.is_none())
+        import_previous(rows, *self.encoder, previous_arg, previous_derived_arg);
     import_spec_inputs(rows, self.encoder->schema(), inputs);
     if (!capacities)
         need_complete_actions(rows);
@@ -2714,7 +2802,8 @@ constexpr std::pair<const char*, const char*> k_batch_arrays[] = {
      "entity order. Absent like target_offsets."},
     {"target_group",
      "uint8 [T]: the group of each target, an index into target_group_names (0: goal, 1: subgoal, 2: action, 3: "
-     "history, 4: state; 5: goal_satisfied, 6: goal_unsatisfied, 11: subgoal_satisfied, 12: subgoal_unsatisfied). "
+     "history, 4: state; 5 to 10: the goals that are satisfied, unsatisfied, added_satisfied, added_unsatisfied, "
+     "kept_satisfied, kept_unsatisfied; 11 to 16: the subgoals likewise). "
      "Absent like target_offsets."},
     {"history_offsets",
      "index [G + 1]: graph g's history steps are [history_offsets[g], history_offsets[g + 1]). Absent without "
@@ -4451,10 +4540,15 @@ void bind_encoding(nb::module_& parent)
         .def("encode", &encode, "states"_a, "task_ids"_a = nb::none(), nb::kw_only(), "derived"_a = nb::none(),
              "goals"_a = nb::none(), "actions"_a = nb::none(), "subgoals"_a = nb::none(), "history"_a = nb::none(),
              "framework"_a = nb::none(), "threads"_a = 1, "pool"_a = nb::none(),
-             "capacities"_a = nb::none(), "into"_a = nb::none(), "inputs"_a = nb::none(),
+             "capacities"_a = nb::none(), "into"_a = nb::none(), "inputs"_a = nb::none(), "previous"_a = nb::none(),
+             "previous_derived"_a = nb::none(),
              "Encodes the rows `states` (an array of state words [N, W] of any DLPack framework, u64 words or u32 halves "
              "[N, 2W], or a State or list of States) into one graph each. task_ids: the instance of each row (required "
-             "for a table of several instances). derived: the derived atom words of each row [N, D] (default: evaluated "
+             "for a table of several instances). previous: the state before each row, in the form of the states, for an "
+             "encoder with added or kept parts of the goals (`reads_previous`), which needs it, and for no other one: the "
+             "goals of a row are compared with the same goals in it. At the first state of an episode pass the state "
+             "itself: then no goal is newly satisfied or unsatisfied. previous_derived: their derived atom words, as "
+             "`derived`. derived: the derived atom words of each row [N, D] (default: evaluated "
              "here). goals: a goal for every row instead of its instance's goal, (goal_pos, goal_neg) or "
              "(goal_pos, goal_neg, goal_derived_pos, goal_derived_neg): masks over the fluent (derived) atom slots "
              "[N, W] ([N, D]), or [1, W] for one goal shared by all rows, as `rl.goal_masks` returns them, or the "

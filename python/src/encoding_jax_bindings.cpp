@@ -29,7 +29,9 @@
 //               action_schema int32 [M], action_binding int32 [M, B], action_parent and action_index int32 [M] and
 //               action_status int32 [1] (or [0]: none; offsets, schema and binding come together): the rows of an
 //               expansion of the states, for a schema with action relations. Rows whose status is not 0 are not encoded
-//               (encoding::refused_actions)
+//               (encoding::refused_actions); previous uint32 [N, 2 W], the state before each row, for a schema that
+//               compares with it (EncodingSchema::reads_previous), and for no other ([0]), and previous_derived uint32
+//               [N, 2 D] (or [0]: evaluated like the derived words of the states), its derived words
 //   attributes  args, entities, targets, history: the capacities of relation_args, of the entity arrays, of the
 //               target arrays and of the history step arrays; handle: the registry handle; threads: the CPU target's
 //               worker threads (0: one per hardware thread; the CUDA target ignores it)
@@ -392,6 +394,8 @@ enum : usize
     action_parent,
     action_index,
     action_status,
+    previous,
+    previous_derived,
     count
 };
 constexpr const char* names[count] = {
@@ -400,7 +404,7 @@ constexpr const char* names[count] = {
     "subgoal_derived_neg", "history_pos",   "history_neg",       "history_dt",         "history_count",
     "history_derived_pos", "history_derived_neg", "live", "goal_constants", "subgoal_constants",
     "history_action_schema", "history_action_binding", "action_offsets", "action_schema", "action_binding",
-    "action_parent", "action_index", "action_status"};
+    "action_parent", "action_index", "action_status", "previous", "previous_derived"};
 }  // namespace operand
 
 /// One call's inputs and destinations, checked against the encoder (shapes and dtypes; the rows' contents are the
@@ -411,6 +415,7 @@ struct Call
     Words states;
     const i32* task_ids = nullptr;
     Words derived, goal_pos, goal_neg, goal_derived_pos, goal_derived_neg;
+    Words previous, previous_derived;
     encoding::LayerInput subgoals{};
     encoding::HistoryInput history{};
     encoding::ConstantInput goal_constants{}, subgoal_constants{};
@@ -545,6 +550,22 @@ Call call_of(const EncoderEntry& e, i64 args, i64 entities, i64 history, i64 tar
         fail("'derived' must have one row per state");
     if (c.derived.data && c.derived.words < enc.context().max_derived_words())
         fail("'derived' needs " + std::to_string(enc.context().max_derived_words()) + " words per row");
+    const ffi::AnyBuffer& previous = buffers[operand::previous];
+    c.previous = words_of(previous, "previous");
+    c.previous_derived = words_of(buffers[operand::previous_derived], "previous_derived");
+    const bool given = previous.dimensions().size() == 2;  // also without entries: no rows, or states without words
+    if (given != schema.reads_previous())
+        fail(given ? "previous states are given, but no part of the goals in the schema compares with them"
+                   : "this schema compares with a previous state: pass previous=, at the first state of an episode the "
+                     "states themselves");
+    if (given && !std::ranges::equal(previous.dimensions(), sdims))
+        fail("'previous' must have the shape of 'states'");
+    if (c.previous_derived.data && !given)
+        fail("'previous_derived' is given without 'previous'");
+    if (c.previous_derived.data && (c.previous_derived.rows != c.graphs ||
+                                    c.previous_derived.words < enc.context().max_derived_words()))
+        fail("'previous_derived' needs one row per state of " + std::to_string(enc.context().max_derived_words()) +
+             " words");
     c.goal_pos = words_of(buffers[operand::goal_pos], "goal_pos");
     c.goal_neg = words_of(buffers[operand::goal_neg], "goal_neg");
     c.goal_derived_pos = words_of(buffers[operand::goal_derived_pos], "goal_derived_pos");
@@ -847,6 +868,10 @@ ffi::Error encode_cpu(CpuCall* call, i64 args, i64 entities, i64 /*handle*/, i64
         in.task_ids = c.task_ids;
         in.derived = c.derived.data;
         in.derived_stride = c.derived.words;
+        if (e.encoder->schema().reads_previous())
+            in.previous = {c.previous.data, graphs, c.states.words, c.states.words, 0};
+        in.previous_derived = c.previous_derived.data;
+        in.previous_derived_stride = c.previous_derived.words;
         set_goal(c, c.goal_pos, c.goal_neg, in, false);
         set_goal(c, c.goal_derived_pos, c.goal_derived_neg, in, true);
         in.goal_constants = c.goal_constants;
@@ -973,7 +998,9 @@ ffi::Error encode_cuda(cudaStream_t st, i32 ordinal, CudaCall* call, i64 args, i
             return;
         }
         const encoding::BatchShape shape = c.capacities;
-        const cuda::DerivedWords derived = c.derived.data ? cuda::DerivedWords::Supplied : cuda::DerivedWords::Evaluated;
+        const cuda::DerivedWords derived = c.derived.data && (c.previous_derived.data || !c.previous.data)
+                                               ? cuda::DerivedWords::Supplied
+                                               : cuda::DerivedWords::Evaluated;
         const u64 need = d->encoder->scratch_bytes(*d->held, shape, derived);
         const auto base = reinterpret_cast<std::uintptr_t>(c.scratch);
         const u64 pad = (k_scratch_align - base % k_scratch_align) % k_scratch_align;
@@ -988,6 +1015,10 @@ ffi::Error encode_cuda(cudaStream_t st, i32 ordinal, CudaCall* call, i64 args, i
         in.task_ids = c.task_ids;
         in.derived = c.derived.data;
         in.derived_stride = c.derived.words;
+        in.previous = c.previous.data;
+        in.previous_stride = c.previous.words;
+        in.previous_derived = c.previous_derived.data;
+        in.previous_derived_stride = c.previous_derived.words;
         set_goal(c, c.goal_pos, c.goal_neg, in, false);
         set_goal(c, c.goal_derived_pos, c.goal_derived_neg, in, true);
         in.goal_constants = c.goal_constants;

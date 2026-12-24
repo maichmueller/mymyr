@@ -194,6 +194,8 @@ class SuiteEncoder:
         capacities: Mapping[int, Mapping[str, int]] | None = None,
         drop_noops: bool = False,
         witness_pruning: bool = False,
+        previous: SupportsDLPack | Sequence[Any] | None = None,
+        previous_derived: SupportsDLPack | None = None,
     ) -> SuiteBatch:
         """Encodes the rows ``states`` (an array ``[N, W]`` of state words, or a list of States) of the instances
         ``task_ids`` (global numbers of the suite) into one batch per domain.
@@ -203,8 +205,10 @@ class SuiteEncoder:
         their share. ``inputs`` ({input handle or name: arrays}) holds the arrays of the definition's inputs (``spec=``)
         in the forms of ``FlatRelationEncoder.encode``, over the rows of the call as well: each array's leading axis is
         the rows (the state words, an object rows' count and objects, a sequence's count, ring head and fields), and
-        each domain's encoder reads its rows' share. ``actions=True`` expands every domain's rows (``rl.expand`` over the domain's table) and encodes
-        their actions; a mapping from a domain to an ``rl.Expansion`` of that domain's rows (in the order of the call,
+        each domain's encoder reads its rows' share. ``previous`` (rows like ``states``: an array of as many words, or a
+        list of States) holds the state before each row, for encoders that split the goals by a previous state
+        (``reads_previous``), and ``previous_derived`` their derived words. ``actions=True`` expands every domain's rows
+        (``rl.expand`` over the domain's table) and encodes their actions; a mapping from a domain to an ``rl.Expansion`` of that domain's rows (in the order of the call,
         over the domain's table with the domain's instance numbers) or to its labels (``rl.ActionRows``) is used instead
         where it names a domain.
         ``drop_noops=True`` (with ``actions=True``) expands with ``rl.expand(..., drop_noops=True)``: the actions whose
@@ -247,7 +251,8 @@ class SuiteEncoder:
 
             return encode(self, states, task_ids, derived=derived, goals=goals, actions=actions, subgoals=subgoals,
                           history=history, inputs=inputs, framework=framework, threads=threads, pool=pool,
-                          capacities=capacities, drop_noops=drop_noops, witness_pruning=witness_pruning)
+                          capacities=capacities, drop_noops=drop_noops, witness_pruning=witness_pruning,
+                          previous=previous, previous_derived=previous_derived)
         for name, given in (("drop_noops", drop_noops), ("witness_pruning", witness_pruning)):
             if given and actions is not True:
                 raise ValueError(f"mymyr: encoding: {name} needs actions=True")
@@ -257,6 +262,12 @@ class SuiteEncoder:
             states = np.fromiter(states, object, count=rows)  # so that a domain's States are taken by one index
         else:
             rows = int(states.shape[0])
+        if previous is not None:
+            before = len(previous) if isinstance(previous, (list, tuple)) else int(previous.shape[0])
+            if before != rows:
+                raise ValueError(f"mymyr: encoding: 'previous' has {before} rows, the states {rows}")
+            if isinstance(previous, (list, tuple)):
+                previous = np.fromiter(previous, object, count=rows)
         split = _Split(suite, task_ids, rows)
         global_ids = split.ids.astype(np.int32)
         domain = np.asarray(suite.domain_of, np.int32)[split.ids]
@@ -298,6 +309,8 @@ class SuiteEncoder:
                 "inputs": _take_inputs(inputs, idx, rows),
                 "framework": framework,
                 "capacities": caps,
+                "previous": None if previous is None else _states_of(previous, idx, table.words, "previous"),
+                "previous_derived": _take_input(previous_derived, idx, rows, "previous_derived"),
             }  # the inputs a call does not give are left out: not every encoder takes all of them
             batches[d] = encoder.encode(
                 part,
@@ -311,10 +324,10 @@ class SuiteEncoder:
         return SuiteBatch(batches, domain, index, row_ids, global_ids, expansions)
 
 
-def _states_of(states: Any, idx: np.ndarray, words: int) -> Any:
+def _states_of(states: Any, idx: np.ndarray, words: int, name: str = "states") -> Any:
     """The rows `idx` of the states (a list of the States for an object array of them), limited to the `words` atom
     words of a domain's table."""
     if isinstance(states, np.ndarray) and states.dtype == object:
         return states[idx].tolist()
-    return _take(states, idx, words, "states")
+    return _take(states, idx, words, name)
 

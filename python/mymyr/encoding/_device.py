@@ -23,7 +23,9 @@ valid step ``count`` int32 [N] and the steps' actions (int32 [N, H] and [N, H, B
 concatenates the history arrays of its batches as it does every other array. What the device does not encode: the
 Simple graph with numeric relations or of a horizon. Shared statics (``statics='shared'``) keep one static block per
 instance of the batch, as on the host. The device evaluates axioms into scratch when a graph needs derived atoms and
-``derived=`` is absent; supplied derived words take precedence.
+``derived=`` is absent; supplied derived words take precedence. The previous states of the rows (``previous=``), which an
+encoder with added or kept parts of the goals needs, are state words like the rows, and ``previous_derived=`` their
+derived words.
 
 A schema bound to a relation definition (``spec=``) takes its inputs (``inputs=``) as CUDA arrays of the host forms:
 state words [N, W], object rows ``(count, objects)``, a sequence ``(count, *fields)``, a dict with an optional ring
@@ -85,7 +87,8 @@ _POINTER_FIELDS = len(_OUTPUTS) + len(_RELATION_SCRATCH) + 1
 # canonical index); the
 # horizon view (node offsets, edge offsets, src, dst, schema, binding, nodes, edges, label width, scratch, scratch
 # words, status); the constant literals of the goals and of the subgoal layers (rows, row stride, capacity, width); the
-# actions of the history steps (schema, binding, binding width).
+# actions of the history steps (schema, binding, binding width); the previous states and their derived words (pointer, row
+# stride).
 _ROW_STATES = 1
 _ROW_DERIVED = 5
 _ROW_ACTIONS = 35
@@ -93,7 +96,8 @@ _ROW_HORIZON = 43
 _ROW_HORIZON_NODES = _ROW_HORIZON + 6
 _ROW_CONSTANTS = 55
 _ROW_HISTORY_ACTIONS = 63
-_ROW_FIELDS = 66
+_ROW_PREVIOUS = 66
+_ROW_FIELDS = 70
 _GOAL_LANES = {"goal", "goal_derivation", "goal_satisfaction"}
 _SIZE_FIELDS = ("entities", "tuples", "args", "targets", "history", "overflow")
 # The operands of every schema's signature before a definition's inputs (no input takes their names).
@@ -103,6 +107,8 @@ _CORE_OPERANDS = frozenset((
     "history_count", "history_derived_pos", "history_derived_neg", "history_action_schema", "history_action_binding",
     "action_offsets", "action_schema", "action_binding", "action_parent", "action_index", "action_status",
 ))
+# Those of a schema that compares the goals with a previous state (``reads_previous``) alone.
+_PREVIOUS_OPERANDS = frozenset(("previous", "previous_derived"))
 # The items of a sequence without fields, whose count only int32 bounds.
 _FIELDLESS_ITEMS = 0x7FFFFFFF
 _OVERFLOW_CAPACITY, _OVERFLOW_INDEX, _OVERFLOW_INPUT = 1, 2, 4
@@ -170,7 +176,7 @@ class _Layout:
         self.history = bool(options["history"])
         self.goal_complete = any(lane in _GOAL_LANES for lane in encoder.relation_lanes)
         self.custom = bool(encoder.custom)
-        self.inputs, self.collections = _definition(encoder.signature) if self.custom else ((), ())
+        self.inputs, self.collections = _definition(encoder) if self.custom else ((), ())
 
     def collection_arrays(self) -> list[str]:
         """The arrays of the definition's collections, in their order: offsets, entity and fields of each."""
@@ -288,14 +294,16 @@ class Collection(NamedTuple):
         return dict(zip(self.fields, self.arrays[2:], strict=True))
 
 
-def _definition(signature: dict) -> tuple[tuple, tuple[Collection, ...]]:
-    """The inputs (name, kind, arity, fields: per field its name and the dtype of its array) and collections of a
-    schema's definition, in definition order, from its logical signature: a collection's arrays are the results at its
+def _definition(encoder: Any) -> tuple[tuple, tuple[Collection, ...]]:
+    """The inputs (name, kind, arity, fields: per field its name and the dtype of its array) and collections of the
+    definition of an encoder's schema, in definition order, from its logical signature: a collection's arrays are the results at its
     positions, never found by their names."""
+    signature = encoder.signature
+    core = _CORE_OPERANDS | _PREVIOUS_OPERANDS if encoder.reads_previous else _CORE_OPERANDS
     inputs: dict[str, list] = {}
     for array in signature["operands"]:
         name = array["name"]
-        if name in _CORE_OPERANDS:
+        if name in core:
             continue
         base, _, part = name.partition(".")
         entry = inputs.setdefault(base, [base, "state_words", 0, []])
@@ -911,7 +919,7 @@ class _Rows:
     __slots__ = ("device", "fields", "graphs", "history_actions", "history_layers", "tensors")
 
     def __init__(self, torch: Any, states: Any, task_ids: Any, derived: Any, goals: Any, subgoals: Any = None,
-                 history: Any = None):
+                 history: Any = None, previous: Any = None, previous_derived: Any = None):
         if states.device.type != "cuda":
             raise _error(f"'states' is on {states.device}: the rows must be CUDA tensors")
         w = _words(torch, states, "states")
@@ -965,14 +973,43 @@ class _Rows:
         constants = [*self._constants(torch, getattr(goals, "constants", None), "goals.constants", graphs, tensors),
                      *self._constants(torch, getattr(subgoals, "constants", None), "subgoals.constants", graphs,
                                       tensors)]
+        before = self._previous(torch, previous, previous_derived, w, tensors)
         self.tensors = tensors
         self.fields = [graphs, w.data_ptr() if w.numel() else 0, _stride(w), w.shape[1], ids_ptr, derived_ptr,
                        derived_stride, *goal[:4], *goal[4:], *sub, *hist]
         self.fields += [0] * (_ROW_CONSTANTS - _ROW_ACTIONS)  # no expansion rows, no horizon view
         self.fields += constants
         self.fields += self.history_actions
+        self.fields += before
         if len(self.fields) != _ROW_FIELDS:
             raise AssertionError("the row fields have a fixed length")
+
+    @property
+    def derived_given(self) -> bool:
+        """Whether the call gives every derived word that a graph can read: nothing is evaluated."""
+        previous, _, derived, _ = self.fields[_ROW_PREVIOUS:_ROW_FIELDS]
+        return self.fields[_ROW_DERIVED] != 0 and (derived != 0 or previous == 0)
+
+    def _previous(self, torch: Any, previous: Any, derived: Any, states: Any, tensors: list) -> list[int]:
+        """The fields of the previous states, rows like ``states``, and of their derived words."""
+        if previous is None:
+            if derived is not None:
+                raise _error("'previous_derived' is given without 'previous'")
+            return [0] * 4
+        out: list[int] = []
+        for t, name in ((previous, "previous"), (derived, "previous_derived")):
+            if t is None:
+                out += [0, 0]
+                continue
+            w = _words(torch, t, name)
+            if w.shape[0] != states.shape[0]:
+                raise _error(f"'{name}' has {w.shape[0]} rows, the states {states.shape[0]}")
+            if name == "previous" and w.shape[1] != states.shape[1]:
+                raise _error(f"'previous' has rows of {w.shape[1]} words, the states of {states.shape[1]}")
+            self._same_device(w, name)
+            out += [w.data_ptr() if w.numel() else 0, _stride(w)]
+            tensors.append(w)
+        return out
 
     def _same_device(self, t: Any, name: str) -> None:
         if t.device != self.device:
@@ -1207,9 +1244,19 @@ def _relation_scratch(torch: Any, out: dict, layout: _Layout, graphs: int, args:
         out[name] = torch.empty(entries, dtype=index, device=device)
 
 
+def _need_previous(encoder: Any, given: bool, derived: bool = False) -> None:
+    """Refuses a call without the previous states that the encoder compares with, and one with them for no use."""
+    if encoder.reads_previous and not given:
+        raise _error("this schema compares with a previous state: pass previous=, at the first state of an episode the "
+                     "states themselves")
+    if not encoder.reads_previous and (given or derived):
+        raise _error("previous states are given, but no part of the goals in the schema compares with them "
+                     "(goal_derivations, nodes and targets name no added or kept part)")
+
+
 def _scratch(torch: Any, native: Any, stream: int, graphs: int, device: Any, derived: bool) -> Any:
-    """Per-call scratch, owned by the graph's private allocator pool during capture; `derived`: the rows' derived words
-    are given, so nothing is evaluated."""
+    """Per-call scratch, owned by the graph's private allocator pool during capture; `derived`: the derived words of the
+    rows (and of their previous states) are given, so nothing is evaluated."""
     return torch.empty(native.scratch_bytes(stream, graphs, derived), dtype=torch.uint8, device=device)
 
 
@@ -1227,14 +1274,17 @@ def encode_arrays(
     horizon: Any = None,
     inputs: Any = None,
     collections: tuple = (),
+    previous: Any = None,
+    previous_derived: Any = None,
 ) -> dict[str, Any]:
     """The arrays of checked tensors, by name (absent arrays empty), and int64 sizes: entities, tuples, args, targets,
     history, overflow flags, each collection's entities and the numeric count when stored. Sizes are None without
     capacities. ``inputs``: a definition's inputs, per input its value or None; ``collections``: their capacities."""
     torch = _torch()
     layout = layout_of(encoder)
+    _need_previous(encoder, previous is not None, previous_derived is not None)
     if horizon is None:
-        rows = _Rows(torch, states, task_ids, derived, goals, subgoals, history)
+        rows = _Rows(torch, states, task_ids, derived, goals, subgoals, history, previous, previous_derived)
         if actions is not None:
             from mymyr.encoding._device_horizon import bind_actions
             bind_actions(encoder, rows, actions)
@@ -1338,7 +1388,7 @@ def _encode_rows(encoder: Any, rows: Any, capacities: Any, keep: Any = None, *, 
         out = _outputs(torch, specs, device)
         out["_entity_capacity"] = entities
         _relation_scratch(torch, out, layout, rows.graphs, args, device)
-        scratch = _scratch(torch, native, stream, scratch_rows, device, rows.fields[_ROW_DERIVED] != 0)
+        scratch = _scratch(torch, native, stream, scratch_rows, device, rows.derived_given)
         native.encode(stream, rows.fields, _pointers(out),
                       [out["task_ids"].shape[0], entities, args, targets, steps, numeric, static_instances, static_args,
                        *collections],
@@ -1356,6 +1406,8 @@ def _encode_rows(encoder: Any, rows: Any, capacities: Any, keep: Any = None, *, 
                              "endpoints, a history count outside [0, steps], a bit that its instance has no atom "
                              "for, a constant literal that it cannot encode, or a derived literal over a helper "
                              "predicate that include_derived='domain' leaves out" +
+                             (" (or a previous state with a bit that its instance has no atom for)"
+                              if encoder.reads_previous else "") +
                              (" (or an input of the definition with a count, ring head or object outside its bounds)"
                               if layout.inputs else ""))
             if flags & _OVERFLOW_INDEX:
@@ -1398,6 +1450,8 @@ def encode(
     capacities: Any,
     *,
     inputs: Any = None,
+    previous: Any = None,
+    previous_derived: Any = None,
 ) -> "DeviceFlatBatch":
     """``FlatRelationEncoder.encode`` for arguments that are CUDA arrays (``inputs``: a definition's inputs, per input
     its value or None)."""
@@ -1424,8 +1478,10 @@ def encode(
                             goals)
     sub = _cuda_tuple(torch, subgoals, "subgoals", keep)
     hist = _cuda_tuple(torch, history, "history", keep)
+    before, before_derived = (None if x is None else _cuda_tensor(torch, x, name, keep)
+                              for x, name in ((previous, "previous"), (previous_derived, "previous_derived")))
     arrays = encode_arrays(encoder, s, ids, d, g, caps, keep, sub, hist, actions=actions, inputs=inputs,
-                           collections=collections)
+                           collections=collections, previous=before, previous_derived=before_derived)
     return DeviceFlatBatch(encoder, arrays, exact=caps is None)
 
 

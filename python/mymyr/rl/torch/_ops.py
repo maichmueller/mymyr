@@ -70,8 +70,9 @@ an instance sampler, ``reset_counts`` [N] int32 (the sampler's per-env counters,
   views follow as keyword tensors: ``action_schema``, ``action_binding``, ``action_offsets``, ``action_parent``,
   ``node_offsets``, ``edge_offsets``, ``edge_src``, ``edge_dst``, ``edge_schema``, ``edge_binding`` and
   ``action_succ``, and so do the constant literals of the goals and subgoal layers (``goal_constants``,
-  ``subgoal_constants``: int32 [N or 1, K, C], ``GoalMasks.constants``) and the actions of the history steps
-  (``history_action_schema`` int32 [N, H], ``history_action_binding`` int32 [N, H, B]).
+  ``subgoal_constants``: int32 [N or 1, K, C], ``GoalMasks.constants``), the actions of the history steps
+  (``history_action_schema`` int32 [N, H], ``history_action_binding`` int32 [N, H, B]) and the previous states with
+  their derived words (``previous`` [N, W], ``previous_derived`` [N, D]).
 - ``mymyr::encode_flat_v2(encoder, operands, capacities, threads=1)``: the same encoding through the encoder's call
   signature (version 2), on CPU and CUDA tensors: ``operands`` one tensor or None per logical operand of the encoder
   (the definition's inputs included), then the live rows; ``capacities`` entities, args, targets, history and one per
@@ -1225,6 +1226,8 @@ def encode_flat(
     subgoal_constants: Optional[Tensor] = None,
     history_action_schema: Optional[Tensor] = None,
     history_action_binding: Optional[Tensor] = None,
+    previous: Optional[Tensor] = None,
+    previous_derived: Optional[Tensor] = None,
 ) -> list[Tensor]:
     """``mymyr::encode_flat``: ``FlatRelationEncoder.encode`` of the device rows ``states`` [N, W] (int64 words; the
     other arguments as in ``encode``: ``task_ids`` int32 [N], ``derived`` [N, D], the goal masks [N or 1, W] and
@@ -1251,7 +1254,9 @@ def encode_flat(
     and ``subgoal_constants`` (int32 [N or 1, K, C]) are the constant literals of the goals and the subgoal layers
     (``GoalMasks.constants``, ``LayerMasks.constants``). ``history_action_schema`` int32 [N, H] and
     ``history_action_binding`` int32 [N, H, B] are the actions of the history steps (``history_masks``' last two
-    arrays, for ``history_actions=True``); with them the history masks may be None (steps of actions alone). The
+    arrays, for ``history_actions=True``); with them the history masks may be None (steps of actions alone).
+    ``previous`` [N, W] is the state before each row, which an encoder with added or kept parts of the goals needs
+    (``encoder.reads_previous``), and ``previous_derived`` [N, D] its derived words (None: evaluated here). The
     arguments after ``numeric`` are passed by keyword."""
     goals = (goal_pos, goal_neg, goal_derived_pos, goal_derived_neg)
     given = [g for g in goals if g is not None]
@@ -1305,7 +1310,8 @@ def encode_flat(
         actions = None
     arrays = _device.encode_arrays(
         enc, states, task_ids, derived, _with_constants(tuple(given) or None, goal_constants), caps,
-        subgoals=subgoals, history=steps, actions=actions, horizon=horizon
+        subgoals=subgoals, history=steps, actions=actions, horizon=horizon, previous=previous,
+        previous_derived=previous_derived
     )
     return [arrays[name] for name in _device.DeviceFlatBatch.array_names]
 
@@ -1361,6 +1367,8 @@ def _(
     subgoal_constants=None,
     history_action_schema=None,
     history_action_binding=None,
+    previous=None,
+    previous_derived=None,
 ):  # fmt: skip
     if node_offsets is not None:
         states = states[:node_offsets.shape[0] - 1]

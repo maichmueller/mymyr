@@ -3,7 +3,7 @@
 An encoder without goal nodes gives the tuples of every goal relation. The reference reads from them which goal literals
 a graph lists at which level and whether they hold, numbers the ones that get a node (the goal, then the subgoal
 levels, by relation name and then by objects), and writes the node in front of every tuple of the relations all of whose
-literals have one."""
+literals have one. Whether a literal held before is read from the same encoder over the previous states."""
 
 from __future__ import annotations
 
@@ -15,7 +15,9 @@ import numpy as np
 from mymyr import encoding, rl
 
 LEVELS = ("[g]", "[sg]", "[ssg]", "[sssg]")
-CLASSES = {"plain": 3, "satisfied": 2, "unsatisfied": 1}
+# the literals that a part covers: newly satisfied (8), still satisfied (4), newly unsatisfied (2), still unsatisfied (1)
+CLASSES = {"plain": 15, "satisfied": 12, "unsatisfied": 3, "added_satisfied": 8, "kept_satisfied": 4,
+           "added_unsatisfied": 2, "kept_unsatisfied": 1}
 GOAL_LANES = ("goal", "goal_derivation", "goal_satisfaction")
 
 
@@ -70,8 +72,9 @@ def parts_of(names: tuple[str, ...], level: str) -> dict[int, str]:
     return out
 
 
-def label_of(parts: dict[int, str], satisfied: bool) -> str | None:
-    return next((label for classes, label in parts.items() if classes & (2 if satisfied else 1)), None)
+def label_of(parts: dict[int, str], literal: int) -> str | None:
+    """The label of the finest part that covers a literal of the class ``literal``."""
+    return next((parts[classes] for classes in sorted(parts, key=int.bit_count) if classes & literal), None)
 
 
 class Reference:
@@ -92,18 +95,23 @@ class Reference:
         self.truth = encoding.FlatRelationEncoder(encoder.table, **{
             **options, "goal_derivations": ("plain", "satisfied", "unsatisfied"), "layout": "graph"})
 
-    def literals(self, graph: Graph) -> dict[tuple[int, str, tuple[int, ...]], bool]:
-        """The goal literals of a graph, ``(level, plain relation, objects)``, and whether they hold."""
+    def literals(self, graph: Graph, before: Graph) -> dict[tuple[int, str, tuple[int, ...]], int]:
+        """The goal literals of a graph, ``(level, plain relation, objects)``, and their classes; ``before`` is the graph
+        of the previous state."""
         schema, out = self.truth.schema, {}
         for name, tuples in graph.relations.items():
             r = schema.relation_id(name)
             if schema.relation_lanes[r] not in GOAL_LANES or schema.relation_derivations[r] is not None:
                 continue
-            held = set(graph.relations.get(name + "[sat]", ()))
-            assert held | set(graph.relations.get(name + "[unsat]", ())) == set(tuples)
-            for row in tuples:
-                key = schema.relation_levels[r], name, self.objects(schema, r, row)
-                out[key] = row in held
+            # by their objects: the numbers of the other entities differ between the two graphs
+            held, held_before = ({self.objects(schema, r, row) for row in g.relations.get(name + "[sat]", ())}
+                                 for g in (graph, before))
+            literals = [self.objects(schema, r, row) for row in tuples]
+            assert held | {self.objects(schema, r, row) for row in graph.relations.get(name + "[unsat]", ())} == set(
+                literals)
+            for objects in literals:
+                holds = objects in held
+                out[schema.relation_levels[r], name, objects] = 1 << (2 * holds + (holds != (objects in held_before)))
         return out
 
     @staticmethod
@@ -150,8 +158,9 @@ class Reference:
                 out[literal] = -2 - constants[level, schema.relation_predicates[relation], negative, *literal[2]]
         return out
 
-    def graph(self, flat: Graph, truth: Graph, task_id: int, constants: dict[tuple[int, ...], int]) -> Graph:
-        held = self.literals(truth)
+    def graph(self, flat: Graph, truth: Graph, before: Graph, task_id: int,
+              constants: dict[tuple[int, ...], int]) -> Graph:
+        held = self.literals(truth, before)
         order = sorted(held, key=lambda literal: (literal[0] > 0, literal[1].encode(), literal[2]))
         keys = self.keys(order, task_id, constants)
         first = next((i for i, (role, _) in enumerate(flat.entities)
@@ -173,6 +182,9 @@ class Reference:
             rows = [tuple(map(moved, row)) for row in tuples]
             if self.flat.schema.relation_lanes[r] in GOAL_LANES:
                 level, derivation = self.flat.schema.relation_levels[r], self.flat.schema.relation_derivations[r]
+                listed = [k for k, classes in held.items() if classes & CLASSES[derivation or "plain"]
+                          and k[:2] == (level, name[: name.index("g]") + 2])]
+                assert sorted(k[2] for k in listed) == [self.objects(self.flat.schema, r, row) for row in tuples], name
                 covered = 0
                 for classes in self.nodes["subgoal" if level else "goal"]:
                     covered |= classes
@@ -184,11 +196,13 @@ class Reference:
         return Graph(flat.entities[:first] + entities + flat.entities[first:],
                      targets + [(moved(e), group) for e, group in flat.targets], relations)
 
-    def encode(self, states: Any, task_ids: Any = None, **inputs: Any) -> list[Graph]:
-        flat = self.flat.encode(states, task_ids, **inputs)
+    def encode(self, states: Any, task_ids: Any = None, previous: Any = None, **inputs: Any) -> list[Graph]:
+        flat = self.flat.encode(states, task_ids, **inputs,
+                                **({"previous": previous} if self.flat.reads_previous else {}))
         truth = self.truth.encode(states, task_ids, **inputs)
+        before = truth if previous is None else self.truth.encode(previous, task_ids, **inputs)
         ids = np.asarray(flat.task_ids).tolist()
-        return [self.graph(*graph) for graph in zip(graphs_of(flat), graphs_of(truth), ids,
+        return [self.graph(*graph) for graph in zip(graphs_of(flat), graphs_of(truth), graphs_of(before), ids,
                                                     self.constants(ids, inputs))]
 
 
