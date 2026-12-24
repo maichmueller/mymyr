@@ -299,12 +299,12 @@ uint32 halves in JAX; `hierarchy` and `conflicts` count classes on the host.
 import torch
 
 tensors = torch.tensor(states.view(np.int64))  # .to("cuda") for a batch and colours on the GPU
-plain_goals = encoding.FlatRelationEncoder(task, include_actions=False)
-colors = wl.refine(plain_goals.encode(tensors), 2)
+without_actions = encoding.FlatRelationEncoder(task, include_actions=False)
+colors = wl.refine(without_actions.encode(tensors), 2)
 assert colors.graph.shape == (3, 125) and colors.graph.dtype == torch.int64
-same = wl.refine(plain_goals.encode(states), 2)
+same = wl.refine(without_actions.encode(states), 2)
 assert np.array_equal(colors.graph.cpu().numpy().view(np.uint64), same.graph)
-assert wl.hierarchy(plain_goals.encode(tensors), distance).needed is not None
+assert wl.hierarchy(without_actions.encode(tensors), distance).needed is not None
 ```
 
 Where the calls run, with every option and the same results:
@@ -389,7 +389,7 @@ room = dict(graphs=64, entities=2048, args=8192)
 
 
 def look():
-    return wl.stable(plain_goals.encode(rows, capacities=room), k=2)
+    return wl.stable(without_actions.encode(rows, capacities=room), k=2)
 
 
 stream = torch.cuda.Stream()
@@ -404,7 +404,7 @@ torch.cuda.synchronize()
 graph.replay()
 torch.cuda.synchronize()
 assert int(captured.status) == 0
-again = wl.stable(plain_goals.encode(states[61:125]), k=2)
+again = wl.stable(without_actions.encode(states[61:125]), k=2)
 assert np.array_equal(captured.graph.cpu().numpy().view(np.uint64), again.graph)
 del graph
 ```

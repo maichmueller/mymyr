@@ -16,6 +16,7 @@ import encoding_fixtures as fixtures
 import mymyr
 import wl_oracle
 from conftest import ROOT, text_task, walk
+from encoding_options import THREE_GOALS
 from horizon_support import expand_horizons
 from mymyr import encoding, rl
 from mymyr._core import _encoding_wl
@@ -956,6 +957,23 @@ def test_ignored_parts_are_as_if_the_batch_did_not_have_them(options):
     assert (roles == "action").any() and ((ignored.entity == 0) == (roles == "action")).all()
     lanes = np.asarray(full.schema.relation_lanes)[np.asarray(encoding.tuple_relation(batch))]
     assert ((ignored.tuple == 0) == (lanes == "action")).all()
+
+
+@pytest.mark.parametrize("left_out", THREE_GOALS)
+def test_a_goal_node_stays_while_a_relation_of_its_goal_counts(left_out):
+    """Goals in three relations without those of one of them: the colours of an encoder that has the other two."""
+    task = text_task(BLOCKS)
+    states = rows(task)
+    left = tuple(name for name in THREE_GOALS if name != left_out)
+    full, other = (encoding.FlatRelationEncoder(task, include_actions=False, goal_derivations=derivations,
+                                                nodes=("object", "goal_plain")) for derivations in (THREE_GOALS, left))
+    ignore = [name for name in full.schema.relation_names if name not in other.schema.relation_names]
+    batch, expected = full.encode(states), other.encode(states)
+    assert ignore and (batch.entity_role == full.schema.entity_role_names.index("goal")).any()
+    for how in every_way((1, 2)):
+        ignored = wl.stable(batch, ignore=ignore, **how)
+        np.testing.assert_array_equal(ignored.graph, wl.stable(expected, **how).graph)
+    assert (ignored.entity != 0).all()
 
 
 def test_ignored_relations_of_a_definition():

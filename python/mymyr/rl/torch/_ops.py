@@ -1310,7 +1310,7 @@ def goal_masks_of(source: int, keys: Tensor, task_ids: Optional[Tensor] = None,
 
     A key that names no literal, and with ``fluent_only`` (the goals of an environment) one of a derived predicate,
     raises ValueError on the CPU; on CUDA it sets the status to 4 and gives an empty goal.
-    The first CUDA call with ``task_ids`` uploads a table: warm it on the capture stream before CUDA graph capture, and
+    The first CUDA call with ``task_ids`` uploads a table for every stream: make one before a CUDA graph capture, and
     retain the registered source through the last replay. No host synchronization occurs.
     """
     from mymyr.encoding._goals import goal_masks_of as masks_of

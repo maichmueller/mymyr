@@ -14,6 +14,7 @@ import mymyr
 from mymyr import encoding, rl
 from mymyr.encoding import _call
 from conftest import assert_same, cuda_graph, no_host_waits, text_task, walk
+from encoding_options import THREE_GOALS
 from test_encoding_action_maps import capacities, gpu, idle_task, rows_of, suite_case, task_of, to_device
 
 OPTIONS = [{}, {"drop_noops": True}, {"witness_pruning": True}]
@@ -454,7 +455,7 @@ class Ring:
         self.task = idle_task() if name == "floortile" else task_of(name)
         self.rows = rows_of(self.task, steps=8)
         self.encoder = encoding.FlatRelationEncoder(
-            self.task, layout=layout, max_goal_level=2, targets=("goal", "subgoal", "action"), **options)
+            self.task, layout=layout, max_goal_level=2, **{"targets": ("goal", "subgoal", "action"), **options})
         states = walk(self.task, steps=8, walks=1, seed=3)
         layers = [[[str(a) for a in list(states[(i + k) % len(states)].atoms())[:3]] for k in range(1 + i % 2)]
                   for i in range(len(self.rows))]
@@ -501,6 +502,25 @@ def test_the_device_ring_holds_subgoal_layers_and_expansion_rows(name, options, 
     # rows without layers have empty ones
     ring.append(case.device_rows, actions=direct.action_rows)
     assert_same(ring.flush(capacities=caps), encoder.encode(case.rows, actions=True, **options))
+
+
+@pytest.mark.parametrize("options", [
+    {"nodes": ("object", "goal_unsatisfied", "subgoal"), "targets": ("goal_unsatisfied", "subgoal_satisfied")},
+    {"nodes": ("object", "goal", "subgoal"), "targets": ("goal_satisfied",), "goal_derivations": THREE_GOALS},
+], ids=["open_goals", "three_relations"])
+def test_the_device_ring_holds_bare_actions_beside_goal_nodes(options):
+    torch, device = gpu()
+    case = Ring(torch, device, "split", "relation", **options)
+    n, encoder = len(case.rows), case.encoder
+    assert "action" not in encoder.options["nodes"]
+    want = encoder.encode(case.rows, actions=True, subgoals=case.layers)
+    caps = case.capacities(want, n + 1)
+    ring = encoder.device_stream(n + 1, subgoals=True, actions=int(want.action_rows.offsets[-1]),
+                                 constant_literals=case.layers.constants.shape[1])
+    for _ in range(3):  # the rows wrap around the ring
+        for part in (slice(0, 3), slice(3, n)):
+            ring.append(case.device_rows[part], subgoals=case.masks(part), actions=case.expansion(part))
+        assert_same(ring.flush(capacities=caps), want)
 
 
 def test_a_captured_ring_replays_layers_and_actions():

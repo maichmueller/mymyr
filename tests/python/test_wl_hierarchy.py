@@ -314,8 +314,8 @@ def test_only_the_colors_of_the_items_are_computed(arena, monkeypatch):  # noqa:
         monkeypatch.setattr(_encoding_wl, name, watch(getattr(_encoding_wl, name)))
     task = text_task(BLOCKS)
     states = rows(task)
-    acting = encoding.FlatRelationEncoder(task, targets=("action",)).encode(states,
-                                                                                   actions=expanded(task, states))
+    acting = encoding.FlatRelationEncoder(task, targets=("action",)).encode(
+        states, actions=expanded(task, states))
     cycles = arena.encode([(3, False, [("e", (i, (i + 1) % 3)) for i in range(3)])] * 2, ARITIES)
     # the entities of the states with actions all differ at the first step above level 1
     for batch, of, wanted, calls in ((cycles, "graph", [True, False, False], 6), (cycles, "e", [True, False, True], 6),

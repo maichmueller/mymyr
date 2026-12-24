@@ -340,8 +340,8 @@ def bounded_rows(encoder: Any, table: Any, states: Any, ids: Any, actions: int, 
                  witness_pruning: bool = False, device: Any = None) -> ActionRows:
     """The rows of the expansion that an encoding of at most ``actions`` actions (``actions_bound`` of its capacities)
     encodes, in arrays of ``action_capacity(encoder, actions)`` rows. ``successors`` bounds the successors before
-    ``drop_noops`` drops any (default: the rows of the arrays). ``table`` holds the encoder's instances; the order is canonical, as an encoding
-    needs it."""
+    ``drop_noops`` drops any (default: the rows of the arrays). ``table`` holds the encoder's instances; the order is
+    canonical, as an encoding needs it."""
     from mymyr.encoding._device_actions import action_capacity, expansion_rows
 
     flat = expand_flat(table, _own_words(table, states, ids), ids,

@@ -49,7 +49,7 @@ def case():
         goals=encoding.FlatRelationEncoder(task, targets=("goal",)).encode(rows),
         numpy_goals=encoding.FlatRelationEncoder(task, targets=("goal",)).encode(rows, framework="numpy"),
         numpy_targets=encoding.FlatRelationEncoder(task, targets=("action",)).encode(rows, actions=actions,
-                                                                                            framework="numpy"),
+                                                                                     framework="numpy"),
         literals=torch.from_numpy(encoding.goal_masks(task, [[static]] * N, fixed="encode").constants),
         pool=rl.CpuEnvPool(table, N, threads=1, sampler=None, autoreset=False))
 
