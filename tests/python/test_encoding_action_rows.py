@@ -295,6 +295,7 @@ def tensors_of(torch, slots):
     return [None if s is None else s if isinstance(s, torch.Tensor) else tensor(s) for s in slots]
 
 
+@pytest.mark.needs_gil
 @pytest.mark.parametrize("layout", ["graph", "relation"])
 @pytest.mark.parametrize("drop", [False, True])
 @pytest.mark.parametrize("name", ["gripper", "split", "floortile"])
@@ -336,6 +337,7 @@ def test_the_torch_call_of_a_definition_takes_expansion_rows_on_the_cpu(name, dr
         rt.unregister(handle)
 
 
+@pytest.mark.needs_gil
 @pytest.mark.parametrize("custom", [False, True])
 @pytest.mark.parametrize("dev", ["cpu", "cuda"])
 def test_bounded_actions_of_no_rows_need_no_task_ids(dev, custom):
@@ -366,6 +368,7 @@ def test_bounded_actions_of_no_rows_need_no_task_ids(dev, custom):
         rt.unregister(handle)
 
 
+@pytest.mark.needs_gil
 @pytest.mark.parametrize("drop", [False, True])
 @pytest.mark.parametrize("name", ["gripper", "floortile"])
 def test_bounded_actions_on_cpu_tensors_equal_the_expansion(name, drop):

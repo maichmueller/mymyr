@@ -8,6 +8,7 @@ import contextlib
 import gc
 import random
 import re
+import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
@@ -450,6 +451,7 @@ def test_a_captured_call_reads_other_contents(how, arena, cuda):
                 assert_colors(out, wanted(call(part), extents_of(held), out.tuple is not None), cuda)
 
 
+@pytest.mark.needs_gil
 def test_a_traced_call_reads_no_status(arena, device):
     """The tensors with which torch.func.functionalize and torch.export trace have no memory: the status says there what
     an eager call on an exact batch raises."""
@@ -577,6 +579,7 @@ def test_threads_share_batches_and_rules(device):
                 assert_colors(got, whole[at], device)
 
 
+@pytest.mark.needs_gil
 @pytest.mark.parametrize("change, message", [
     (lambda a: a[:-1], "the rule takes the"),
     (lambda a: [None, *a[1:]], "the batch has no"),
@@ -603,6 +606,7 @@ def test_the_ops_check_their_arrays(change, message, arena, device):
         torch.ops.mymyr.wl_refine(-5, arrays, 1, 2, False, 0, entities)
 
 
+@pytest.mark.needs_gil
 def test_the_op_for_some_of_the_graphs(arena, device):
     rng = random.Random(9)
     graphs = [random_graph(rng, 6) for _ in range(24)]
@@ -631,10 +635,16 @@ def test_the_op_for_some_of_the_graphs(arena, device):
 
 @pytest.fixture
 def compiler():
-    """Compiled functions of this test alone."""
-    torch._dynamo.reset()
+    """Compiled functions of this test alone. Nothing is compiled where torch._dynamo is not loaded: in the parent of the
+    child process that runs the test (needs_gil)."""
+
+    def reset():
+        if "torch._dynamo" in sys.modules:
+            torch._dynamo.reset()
+
+    reset()
     yield
-    torch._dynamo.reset()
+    reset()
 
 
 def with_room(encoder, batch, device, room):

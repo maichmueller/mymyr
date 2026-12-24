@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import os
 import pathlib
 import re
 import mymyr
@@ -57,6 +58,10 @@ def test_documentation_python_blocks(page, tmp_path):
             statements.append("import torch; torch.cuda.synchronize()")
         script = tmp_path / f"{page.stem}.py"
         script.write_text("namespace = {'__name__': '__main__'}\n" + "\n".join(statements) + "\n")
-        run_python(script, cwd=ROOT, timeout=None if has_cuda else 45)
+        # torch's optimizers import torch._dynamo, which loads triton where it is installed, and triton enables the GIL:
+        # an error under -W error, unless the GIL is enabled from the start
+        needs_gil = any("torch.optim." in source for _, source in runnable)
+        run_python(script, cwd=ROOT, env={**os.environ, "PYTHON_GIL": "1"} if needs_gil else None,
+                   timeout=None if has_cuda else 45)
 
     print(f"docs {page.name}: {len(runnable)} blocks run, {skipped} skipped")

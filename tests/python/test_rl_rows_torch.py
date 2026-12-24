@@ -364,6 +364,7 @@ def test_wrong_arguments_of_the_goals_raise_on_every_device(dev):
 
 
 # ------------------------------------------------------------------------------------------------ transforms
+@pytest.mark.needs_gil
 @pytest.mark.parametrize("dev", DEVICES)
 def test_vmap_maps_the_goals(dev):
     device = device_of(dev)
@@ -418,6 +419,7 @@ def test_vmap_maps_the_goals(dev):
         c.table, words[:, : 2 * m].reshape(4 * m, -1), ids[:, : 2 * m].reshape(-1)).reshape(2, -1))
 
 
+@pytest.mark.needs_gil
 @pytest.mark.parametrize("dev", DEVICES)
 def test_vmap_maps_the_calls(dev):
     device = device_of(dev)

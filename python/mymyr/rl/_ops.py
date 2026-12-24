@@ -64,7 +64,6 @@ def _zeros(fw: str, like: Any, shape: tuple, dtype: str) -> Any:
 
 
 _TORCH_DTYPES: dict[Any, tuple[int, int]] = {}
-_VIEW = _rl_ops.TENSOR_VIEW
 
 
 def is_fake(x: Any) -> bool:
@@ -136,7 +135,9 @@ def tensor_view(x: Any) -> Any:
     code = _TORCH_DTYPES.get(x.dtype)
     if code is None or x.layout != torch.strided:
         return x  # the DLPack import reports what it does not support
-    return (_VIEW, x.data_ptr(), code[0], code[1], device, x.shape, x.stride())
+    # read from its module: typing keeps the functions with overloads, and what their modules refer to, until after
+    # the interpreter's last collection, where nanobind reports an object that is still alive as leaked
+    return (_rl_ops.TENSOR_VIEW, x.data_ptr(), code[0], code[1], device, x.shape, x.stride())
 
 
 def _stream(fw: str, like: Any) -> Optional[int]:

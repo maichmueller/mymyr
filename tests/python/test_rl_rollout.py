@@ -783,6 +783,7 @@ def test_observed_rows(make, steps, dev):
             out.observed(bad)
 
 
+@pytest.mark.needs_gil
 @pytest.mark.parametrize("case", ["states", "history"])
 @pytest.mark.parametrize("rows", [torch.arange(8) * 3, slice(0, 24, 3)], ids=["tensor", "slice"])
 def test_a_minibatch_costs_its_rows_whatever_the_length_of_the_rollout(make, case, rows):

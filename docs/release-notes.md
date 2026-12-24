@@ -128,6 +128,10 @@ same reason the torch operators `mymyr::reset`, `mymyr::step` and `mymyr::step_s
   applicable](parsing-and-tasks.md#semantics) there, in environments, expansions and searches alike.
 - Every `when` of an action counts for its cost, also when several have the same condition: the cost of
   `(when (p) (increase (total-cost) 3)) (when (p) (increase (total-cost) 4))` is 7 where `(p)` holds.
+- Under `torch.compile` with its default backend, inductor, a function of two or more steps returned the `states`,
+  `task_ids`, `count`, `at_goal` and goal masks of a later step in the results of an earlier one. The results of
+  `step` and `observation` are now those of their own step on every backend. A `clone()` of your own is
+  still subject to it: see [Transition ownership and replay](rl.md#transition-ownership-and-replay).
 
 ### Goals and values of state rows
 

@@ -333,6 +333,7 @@ def without_rows(table, form):
     return encoder, states, ids, {"events": given}, dict(CAPS, collections={"moment": 8})
 
 
+@pytest.mark.needs_gil
 @pytest.mark.parametrize("form", ["definition", "events"])
 @pytest.mark.parametrize("dev", torch_devices())
 def test_the_torch_operator_without_rows_needs_no_inputs(table, dev, form):

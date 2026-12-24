@@ -19,6 +19,7 @@ from test_rl_table import gpu_device
 from wl_support import tensors_of
 
 torch = pytest.importorskip("torch")
+pytestmark = pytest.mark.needs_gil  # torch's fake tensors import torch._dynamo
 
 MESSAGE = "elements but no memory"
 N = 6

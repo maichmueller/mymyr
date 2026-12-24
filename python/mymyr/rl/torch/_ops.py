@@ -44,6 +44,7 @@ an instance sampler, ``reset_counts`` [N] int32 (the sampler's per-env counters,
 - ``mymyr::restore(env, dst, src, index, mask)``: the environments' tensors ``dst`` continue from the rows of the saved
   tensors ``src`` in place: row i from row ``index[i]`` (int64 [N]; None: row i) where ``mask[i]`` (None: everywhere).
   ``dst[0]`` is task_ids and ``dst[1]`` counts; the rest are the other tensors of the state in any order.
+- ``mymyr::owned_copy(x)``: a new tensor with the values of ``x``, which later ops of a compiled function leave as it is.
 - ``mymyr::random_actions(env, draws, count, first_env, max_actions)``: the random policy's next choices [N] int64
   (the counter-based RNG at the draw counters; no step).
 - ``mymyr::expand(table, states, task_ids, k, witness_pruning, canonical_order)``: the padded expansion [N, k] with the same fields as expand_flat.
@@ -773,6 +774,24 @@ def set_instance_weights(env: int, weights: Tensor, thresholds: Tensor) -> None:
 @set_instance_weights.register_fake
 def _(env, weights, thresholds):
     return None
+
+
+@_op("mymyr::owned_copy", mutates_args=())
+def owned_copy(x: Tensor) -> Tensor:
+    """``mymyr::owned_copy``: a new tensor with the values of ``x`` (:func:`owned`)."""
+    return x.clone()
+
+
+@owned_copy.register_fake
+def _(x):
+    return torch.empty_like(x)
+
+
+def owned(x: Tensor) -> Tensor:
+    """A copy of ``x`` that later writes to ``x`` leave as it is, also as an output of a compiled function. Between two
+    in-place custom ops, torch's inductor takes a ``clone`` for a no-op: a function that only returns it would return
+    a later write. It keeps the output of a custom op."""
+    return owned_copy(x) if torch.compiler.is_compiling() and not x.requires_grad else x.clone()
 
 
 @_op("mymyr::restore", mutates_args=("dst",))
