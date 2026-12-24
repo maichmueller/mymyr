@@ -31,11 +31,11 @@ class Graph(NamedTuple):
     relations: dict[str, list[tuple[int, ...]]]
 
 
-def graphs_of(batch: Any) -> list[Graph]:
-    """The graphs of a host batch in either layout."""
+def graphs_of(batch: Any, graphs: int | None = None) -> list[Graph]:
+    """The graphs of a host batch in either layout; ``graphs`` of them are live where the batch has more."""
     schema = batch.schema
     roles, groups = schema.entity_role_names, schema.target_group_names
-    count, relations = batch.num_graphs, schema.num_relations
+    count, relations = batch.num_graphs if graphs is None else graphs, schema.num_relations
     entity_offsets, relation_offsets = np.asarray(batch.entity_offsets), np.asarray(batch.relation_offsets)
     arg_offsets, args = np.asarray(batch.relation_arg_offsets), np.asarray(batch.relation_args)
     role, ref = np.asarray(batch.entity_role), np.asarray(batch.entity_ref)
